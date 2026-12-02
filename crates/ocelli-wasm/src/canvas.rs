@@ -516,10 +516,19 @@ pub(crate) fn volume_move_surface(
                 "no device is open".to_owned(),
             ));
         };
-        let (from, to) = if to_slab {
-            (plane_id, slab_id)
-        } else {
-            (slab_id, plane_id)
+        // N4's lead ruling after slice 4 review pass 2: the `(from, to)`
+        // choice is the machine's, read off the plan's own `Move { to }`.
+        let (from_row, to_row) = plan
+            .move_rows()
+            .unwrap_or_else(|| unreachable!("a moving plan names its rows"));
+        let (from, to) = match (from_row, to_row) {
+            (crate::surface_state::SurfaceRow::Plane, crate::surface_state::SurfaceRow::Slab) => {
+                (plane_id, slab_id)
+            }
+            (crate::surface_state::SurfaceRow::Slab, crate::surface_state::SurfaceRow::Plane) => {
+                (slab_id, plane_id)
+            }
+            _ => unreachable!("a move runs between the two distinct rows"),
         };
         graph
             .move_surface(from, to)
@@ -798,6 +807,21 @@ pub(crate) fn volume_rebind_surface(
                     graph
                         .bind_surface(id, held, extent)
                         .map_err(|error| error.to_string())?;
+                    // S2's lead ruling after slice 4 review pass 2: the
+                    // flag the table keeps follows the bind itself, the
+                    // state machine's `after_rebind`, whatever it said at
+                    // the loss. The transition sits at the step where the
+                    // bind happens, so a rebind step failing after it, the
+                    // stored rebind or the slab row's, leaves the flag
+                    // false and the re-show's move acting on the row that
+                    // holds the surface.
+                    if let Some(row) = rows.get_mut(index).and_then(Option::as_mut) {
+                        let state = crate::surface_state::SurfaceState::new(
+                            row.surface_on_slab,
+                            row.slab.is_some(),
+                        );
+                        row.surface_on_slab = state.after_rebind().on_slab();
+                    }
                 }
                 // D1's ruling: the row owns a stored extent, so the rebind
                 // goes through `rebind_stored`, and the caller uploads
@@ -829,17 +853,10 @@ pub(crate) fn volume_rebind_surface(
                 }
             }
         }
-        // D2's lead ruling after slice 4 review pass 1: the seam bound the
-        // rebuilt surface to the plane row, so the flag the table keeps
-        // follows it, the state machine's `after_rebind`, whatever it said
-        // at the loss. The admitted slab re-show's move, the resize and
-        // the later plane draws then act on the row that holds the
-        // surface.
-        if let Some(row) = rows.get_mut(index).and_then(Option::as_mut) {
-            let state =
-                crate::surface_state::SurfaceState::new(row.surface_on_slab, row.slab.is_some());
-            row.surface_on_slab = state.after_rebind().on_slab();
-        }
+        // The steps ran. The flag the table keeps followed the bind step
+        // itself, S2's lead ruling after slice 4 review pass 2, so a step
+        // failing after it left through the `?` with the flag already
+        // false.
         Ok(())
     })
 }
@@ -1058,8 +1075,13 @@ fn attach_with_context(
     let (slab, surface_on_slab) = match prior {
         Some((slab, on_slab)) => {
             let state = crate::surface_state::SurfaceState::new(on_slab, slab.is_some());
-            match state.reattach_plan() {
-                crate::surface_state::ReattachPlan::KeepSlabRow => (slab, false),
+            let plan = state.reattach_plan();
+            // N4's lead ruling after slice 4 review pass 2: the flag the
+            // table keeps is the machine's answer to which row holds the
+            // surface after the re-attach, not a literal at both arms.
+            let surface_on_slab = plan.holds_after() == crate::surface_state::SurfaceRow::Slab;
+            let slab = match plan {
+                crate::surface_state::ReattachPlan::KeepSlabRow => slab,
                 crate::surface_state::ReattachPlan::ReleaseSlabRow => {
                     if let Some(slab_id) = slab {
                         let Some(graph) = table.graph.as_mut() else {
@@ -1067,9 +1089,10 @@ fn attach_with_context(
                         };
                         graph.remove(slab_id).map_err(|error| error.to_string())?;
                     }
-                    (None, false)
+                    None
                 }
-            }
+            };
+            (slab, surface_on_slab)
         }
         None => (None, false),
     };
@@ -1132,9 +1155,12 @@ fn placeholder_views(
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
+    // D1, the lead ruling after slice 4 review pass 2: the source is
+    // already the view `placeholder_source_view` returned, and wgpu
+    // 30.0.1's `TextureView` has no `create_view` of its own.
     (
         target.create_view(&wgpu::TextureViewDescriptor::default()),
-        source.create_view(&wgpu::TextureViewDescriptor::default()),
+        source,
     )
 }
 

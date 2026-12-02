@@ -48,6 +48,22 @@ impl MovePlan {
         matches!(self, MovePlan::Move { .. })
     }
 
+    /// Which row the plan's move runs from, the answer the canvas's
+    /// `move_surface` call consumes, N4's lead ruling after slice 4
+    /// review pass 2: the `(from, to)` choice is the machine's, read off
+    /// the plan's own `Move { to }`, never off the request's flag again.
+    /// A move runs between the two distinct rows, so the answer is the
+    /// row the surface sits on now and the row the plan names.
+    pub(crate) fn move_rows(self) -> Option<(SurfaceRow, SurfaceRow)> {
+        match self {
+            MovePlan::Move { to } => Some(match to {
+                SurfaceRow::Slab => (SurfaceRow::Plane, SurfaceRow::Slab),
+                SurfaceRow::Plane => (SurfaceRow::Slab, SurfaceRow::Plane),
+            }),
+            MovePlan::Stay | MovePlan::RefusedNoSlabRow => None,
+        }
+    }
+
     /// Which row a refusal after the request's own move restores the
     /// surface to, D3: the move back happens only when the request moved
     /// it, and it moves back off the slab row the request had claimed. A
@@ -87,6 +103,16 @@ pub(crate) enum ReattachPlan {
     /// row's graph slot. The slot is released through `remove` and the id
     /// cleared, a later slab request registering a fresh row.
     ReleaseSlabRow,
+}
+
+impl ReattachPlan {
+    /// Which row holds the surface after the re-attach, N4's lead ruling
+    /// after slice 4 review pass 2: either way the new surface binds to
+    /// the plane row, so the flag the table keeps says plane, the
+    /// machine's answer rather than a literal at both arms.
+    pub(crate) fn holds_after(self) -> SurfaceRow {
+        SurfaceRow::Plane
+    }
 }
 
 /// A GPU cell's surface bookkeeping, one cell of the canvas table.
@@ -224,6 +250,12 @@ mod rows {
             "the first slab request moves the surface to the slab row"
         );
         assert!(plan.moves_surface(), "the move is this request's own");
+        assert_eq!(
+            plan.move_rows(),
+            Some((SurfaceRow::Plane, SurfaceRow::Slab)),
+            "the move runs from the plane row to the plan's own row, N4's \
+             answer"
+        );
         let slab_cell = plane_cell.after_move(plan);
         assert_eq!(slab_cell.holds(), SurfaceRow::Slab);
         assert!(slab_cell.on_slab(), "the flag follows the move");
@@ -291,6 +323,41 @@ mod rows {
         );
     }
 
+    /// S3's lead ruling after slice 4 review pass 2: the re-show driver's
+    /// failure arm keeps the plan its own `MoveToSlab` step gave and asks
+    /// that plan's `refusal_restores`, never a second decision, and the
+    /// answer names the plane row. A refused move back is the arm's own
+    /// best effort: the refusal still lands and the plane fallback still
+    /// draws, the worker halves the S5 row pins, the fallback drawing the
+    /// entry's plane on the plane row the recovery rebind bound.
+    /// Red when the kept plan's answer names nothing, the driver then
+    /// leaving the surface on the slab row the failed draw claimed.
+    #[test]
+    fn the_reshow_failure_asks_the_plan_its_own_move_gave() {
+        let plane_cell = SurfaceState::new(false, true);
+        let plan = plane_cell.move_plan(true);
+        assert_eq!(
+            plan,
+            MovePlan::Move {
+                to: SurfaceRow::Slab
+            },
+            "the driver's own MoveToSlab moved the surface"
+        );
+        assert_eq!(
+            plan.refusal_restores(),
+            Some(SurfaceRow::Plane),
+            "the kept plan's answer names the move back"
+        );
+        let restored = plane_cell.after_move(plan).after_move(MovePlan::Move {
+            to: SurfaceRow::Plane,
+        });
+        assert_eq!(
+            restored.holds(),
+            SurfaceRow::Plane,
+            "the move back leaves the surface where the fallback draws"
+        );
+    }
+
     /// Plan row 532's refusal column, "Refusal keeps the last drawn slab",
     /// and D3: a refused request on a cell already showing its slab moves
     /// nothing, the request having moved nothing, so the worker, the
@@ -351,39 +418,34 @@ mod rows {
         );
     }
 
-    /// AC24: a resize reconfigures the row that holds the surface. On a
-    /// plane cell that is the plane row.
+    /// AC24 and plan row 534: a resize and a window change on a plane
+    /// cell both reach the plane row, the row that holds the surface, the
+    /// plane path's own `set_voi` row. One assertion carries both
+    /// targeting questions, N5's lead ruling after slice 4 review pass 2
+    /// folding the rows that asserted the same answer twice.
     #[test]
-    fn a_resize_on_a_plane_cell_targets_the_plane_row() {
+    fn a_resize_and_a_window_change_on_a_plane_cell_target_the_plane_row() {
         let plane_cell = SurfaceState::new(false, true);
-        assert_eq!(plane_cell.holds(), SurfaceRow::Plane);
+        assert_eq!(
+            plane_cell.holds(),
+            SurfaceRow::Plane,
+            "the resize and the window change target the plane row"
+        );
     }
 
-    /// AC24 and F-253 slice 4: a resize on a slab cell reconfigures the
-    /// slab row, the row that holds the surface between the slab draw and
-    /// the plane draw.
+    /// AC24 and plan row 534, the slab cell's half: a resize and a window
+    /// change on a slab cell both reach the slab row, the row holding the
+    /// surface between the slab draw and the plane draw, so the slab
+    /// redraws under the new window and no stale plane window survives
+    /// the move back, D1's ruling's targeting half.
     #[test]
-    fn a_resize_on_a_slab_cell_targets_the_slab_row() {
+    fn a_resize_and_a_window_change_on_a_slab_cell_target_the_slab_row() {
         let slab_cell = SurfaceState::new(true, true);
-        assert_eq!(slab_cell.holds(), SurfaceRow::Slab);
-    }
-
-    /// Plan row 534: a window change on a plane cell reaches the plane
-    /// row, the plane path's own `set_voi` row.
-    #[test]
-    fn a_window_change_on_a_plane_cell_reaches_the_plane_row() {
-        let plane_cell = SurfaceState::new(false, true);
-        assert_eq!(plane_cell.holds(), SurfaceRow::Plane);
-    }
-
-    /// Plan row 534: a window change on a slab cell reaches the slab row,
-    /// the row holding the surface, so the slab redraws under the new
-    /// window and no stale plane window survives the move back, D1's
-    /// ruling's targeting half.
-    #[test]
-    fn a_window_change_on_a_slab_cell_reaches_the_slab_row() {
-        let slab_cell = SurfaceState::new(true, true);
-        assert_eq!(slab_cell.holds(), SurfaceRow::Slab);
+        assert_eq!(
+            slab_cell.holds(),
+            SurfaceRow::Slab,
+            "the resize and the window change target the slab row"
+        );
     }
 
     /// D1's lead ruling after slice 4 review pass 1, the stale-mark half:
@@ -436,12 +498,14 @@ mod rows {
             "the re-show's move runs, the flag no longer lying about the position"
         );
         let shown = rebound.after_move(reshow);
-        assert_eq!(shown.holds(), SurfaceRow::Slab);
-        // The resize during the slab view reconfigures the slab row.
+        // The resize during the slab view reconfigures the row that holds
+        // the surface, the same answer the slab draw's move left, N5's
+        // fold of the twice-asserted holds.
         assert_eq!(
             shown.holds(),
             SurfaceRow::Slab,
-            "the resize targets the slab row"
+            "the slab view holds the surface, so the resize targets the \
+             slab row"
         );
         // The next plane draw moves the surface back and draws.
         let plane_draw = shown.move_plan(false);
@@ -455,6 +519,39 @@ mod rows {
         assert_eq!(shown.after_move(plane_draw).holds(), SurfaceRow::Plane);
     }
 
+    /// S2's lead ruling after slice 4 review pass 2: the flag clears at
+    /// the bind itself, so a rebind step failing after it, the stored
+    /// rebind or the slab row's, leaves the flag false. The canvas seam
+    /// applies `after_rebind` at the `Bind` step, where the bind happens,
+    /// and the failing step leaves through its own error with the flag
+    /// already false, the re-show's move then acting on the plane row the
+    /// bind bound. Red when the transition waits for the whole loop, the
+    /// state pass 1's D2 found.
+    #[test]
+    fn a_rebind_step_failing_after_the_bind_leaves_the_flag_false() {
+        let slab_cell = SurfaceState::new(true, true);
+        // The bind step: the rebuilt surface binds to the plane row, so
+        // the flag says plane whatever it said at the loss.
+        let bound = slab_cell.after_rebind();
+        assert!(
+            !bound.on_slab(),
+            "the flag clears at the bind, the surface being on the plane \
+             row"
+        );
+        // A later step refuses, the stored rebind or the slab row's: the
+        // state stands where the bind left it, and the re-show's move acts
+        // on the plane row.
+        let reshow = bound.move_plan(true);
+        assert_eq!(
+            reshow,
+            MovePlan::Move {
+                to: SurfaceRow::Slab
+            },
+            "the re-show's move runs against the row the bind bound"
+        );
+        assert_eq!(bound.after_move(reshow).holds(), SurfaceRow::Slab);
+    }
+
     /// S6's lead ruling, the plane-state half: re-attaching a canvas while
     /// the plane row holds the surface keeps the slab row id, the slab row
     /// being unbound, AC15's reuse preserved. Red on the first cut, which
@@ -466,6 +563,11 @@ mod rows {
             plane_cell.reattach_plan(),
             ReattachPlan::KeepSlabRow,
             "the slab row is unbound, so the id is kept"
+        );
+        assert_eq!(
+            plane_cell.reattach_plan().holds_after(),
+            SurfaceRow::Plane,
+            "either way the new surface binds to the plane row, N4's answer"
         );
     }
 

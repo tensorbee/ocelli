@@ -402,8 +402,11 @@ In scope, the local route, over F-203's volume worker:
     the surface on the row that holds it.
   - The slab draw: `set_voi` with the cell's chain before `show_slab`, so the
     stamp's rescale pair is the series' (`graph.rs:4446-4452`), then
-    `set_view` with the fitted camera, then `show_slab` with the `SlabTag`,
-    then one tick. The camera comes from one fit function taking width,
+    `show_slab` with the `SlabTag`, then `set_view` with the fitted
+    camera, then one tick. D2's lead ruling after slice 4 review pass 2
+    amended the order: the request's camera reaches the graph only when
+    its draw is admitted, so a refusal leaves the held binding its own
+    camera. The camera comes from one fit function taking width,
     height, `column_mm` and `row_mm`, which `plane_camera` then calls, so the
     fit exists once.
   - Blend change on the held slab calls `set_slab_blend` and ticks. Window
@@ -508,7 +511,7 @@ cell apply to a slab cell unchanged.
 | Page Thickness and Blend controls | `volume-worker.js` `slab` kind, `volume_slab` | Thickness 0 sends `plane`, above 0 sends `slab`, batched per frame | `slabFacts` or a named `status` refusal |
 | Worker slab admission | `named_slab_frame`, `oblique_slab_frame`, `named_slab_reach`, `slab_sample_count`, `slab_thickness_for` | Tier, wire values, `max_tex_3d`, `held + request <= SLAB_HOST_BYTES` | Admitted count and maximum, or a named refusal before allocation |
 | Worker slab sampling | `Volume::slab_samples` (`slab.rs:126`) | Resident volume, admitted frame and thickness | `SlabImage`, dropped after upload |
-| Slab draw, tiers A and B | `set_voi`, `set_view`, `show_slab`, `tick` | Cell chain, fitted camera, slab row holding the surface | Reduced, windowed, fitted pixels in the cell's canvas |
+| Slab draw, tiers A and B | `set_voi`, `show_slab`, `set_view`, `tick` | Cell chain, fitted camera, slab row holding the surface | Reduced, windowed, fitted pixels in the cell's canvas |
 | Blend change | `set_slab_blend` | Held slab binding | One redraw, no re-stage, no host recompute |
 | Window change on a slab cell | `set_voi` on the row holding the surface | Same chain as the plane | Uniform update and one redraw |
 | Mode switch | `move_surface` | Plane row and slab row of one cell | One canvas, the active row draws |
