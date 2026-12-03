@@ -1,7 +1,7 @@
 # Volumes
 
-**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252
-**Last updated:** 2026-12-02
+**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253
+**Last updated:** 2026-12-03
 
 HLD section 19's volume, made into `crates/ocelli-volume`. Spacing comes from
 `ImagePositionPatient` projected on the slice normal, DICOM PS3.3
@@ -387,16 +387,27 @@ zero dimension, or a spacing that is not strictly positive is
 
 ## Thick slab
 
-`Volume::slab_plane` builds the same axis frame as `reslice`.
-`Volume::slab_samples` then walks along the patient normal. `M` is the
-matrix whose column `i` is `spacing[i] * direction.col(i)`. `d` is the
-inverse of `M` times the unit normal. The step in millimetres is
-`1 / length(d)`. The index step is `d / length(d)`. It is not
-`SpacingBetweenSlices` and it is not `SliceThickness`.
+`named_slab_frame` shares the named plane's still axis, display axes and
+flips. It puts the origin at the integral index of output pixel (0, 0)
+and signs the still-axis direction to agree with the patient row crossed
+with the column. `oblique_slab_frame` maps the oblique plane's origin and
+spaced display axes into volume indices and keeps its output grid.
+
+`Volume::slab_samples` walks along the patient normal. A normal that matches
+a signed volume axis bit for bit uses its spacing times the direction's
+length and a signed unit index step. For other normals, `M` has columns
+`spacing[i] * direction.col(i)`, and `d` is the inverse of `M` times the unit normal. The step in
+millimetres is `1 / length(d)`, and the index step is `d / length(d)`.
 
 Integer `t` is included when `abs(t * step_mm)` is within half the
-thickness. `t = 0` is the centre. Thickness 0 is that one sample. A
-non-finite or negative thickness, or a sample count that does not fit in
+thickness. `t = 0` is the centre. Thickness 0 is that one sample.
+`Volume::slab_sample_count` uses the same inclusion rule before reading
+any voxel. `Volume::slab_thickness_for` gives twice the step count on one
+side times the step in millimetres. For a named slab, `named_slab_reach`
+is the lesser of the distances in index steps from the still index to
+either end. The worker refuses a named slab that exceeds that reach.
+
+A non-finite or negative thickness, or a sample count that does not fit in
 `u32`, is `VolumeError::SlabThickness` and allocates nothing. A zero
 normal, a non-finite normal, a non-positive spacing, or a singular `M` is
 `VolumeError::SlabNormal`.
@@ -405,10 +416,10 @@ Each included index is one `sample_at` call. A pixel with any absent
 sample is `PlaneSample::Absent` in every slot of its column. It is not
 stored zero and it is not a reduction of the samples that did land.
 
-Composite display is the centre sample. MIP, MinIP and average reduce the
-stored samples and then apply the existing VOI once. That window is
-`LutChain` in `ocelli-pixel`. This crate does not keep a second copy.
-Display of the column is `RenderGraph::show_slab`.
+Composite display loads the centre sample. MIP, MinIP and average reduce
+modality values after the graph stages them, then apply the existing VOI
+once. `RenderGraph::show_slab` draws the column and uses the same LUT chain
+as the other image passes.
 
 ## One patient point on a held plane
 

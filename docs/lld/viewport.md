@@ -1,7 +1,7 @@
 # Viewport
 
-**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283
-**Last updated:** 2026-12-02
+**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253
+**Last updated:** 2026-12-03
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
 `RenderGraph::set_view` uploads the CSS matrix `View::camera_matrix` returns
@@ -329,9 +329,10 @@ the absent texels enter the raster as the placeholder value, and the
 background is applied after `raster_into` from the raster's own
 source-to-device mapping. The mask is not a second GPU upload.
 
-The showcase consumer of this section is the folder viewer's Images page. Its
-volume worker owns each MPR cell's canvas, and a plane request draws through
-this file's entry points: the GPU arm uploads and draws through
+The showcase consumer is the folder viewer's Images page. Its volume worker
+owns each MPR cell's canvas. On the GPU tier a cell's plane and slab rows
+take turns binding that same canvas as the reader changes thickness. For a
+plane request the GPU arm uploads and draws through
 `show_ortho` on tier A and tier B, with the plane fitted to its cell from its
 first draw through the plane camera the cell's facts aspect names, and the
 tier C arm draws `present_cpu_plane` into the cell's own slot and publishes
@@ -352,10 +353,15 @@ does not draw composite. A dimension above the device 3D limit returns
 `ExtentUnavailable` and does not upload a clipped image.
 
 A present pixel is drawn by one of the four slab pipelines. An absent
-pixel discards. The pass loads the colour target, so the previous pixel
-stays. `uploads` does not change. Tier A and tier B share that shader.
-Tier C does not draw a slab. The sample grid remains available on the host.
-F-X004 does not present a slab.
+pixel discards. A bound surface clears to black. An unbound pass keeps
+the previous colour at an absent pixel when it loads the attachment, as a
+later pass on a shared target does. Tier A and tier B share that
+shader, and slab staging leaves the stack upload counter alone.
+
+The showcase offers MIP, MinIP and average at a nonzero thickness. At
+zero it draws the ordinary MPR plane. Tier C refuses a slab by name and
+keeps the last drawn plane. The page restores the drawn snapshot and its
+planar turn when the newest plane or slab request is refused.
 
 ## Slice sync
 

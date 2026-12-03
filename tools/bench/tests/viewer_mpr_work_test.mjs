@@ -1152,11 +1152,9 @@ test("installMprHooks records an accepted reply, a stale discard and a refusal a
   // comparison that decides consumed goes red here and not only in a live
   // run, where the same inversion records every accepted reply as stale,
   // ends every sample invalid and records no figure.
-  // D3, review pass 2: the stub takes the page's real arguments, the five
-  // `volumePlaneReply(vp, generation, mode, index, reply)` the plane post's
-  // callback hands it, page.html's volumePlaneReply and its caller, so a
-  // hook that forwards three lands the facts reply in mode's position and
-  // this row goes red.
+  // The plane post's callback passes the drawn record and the reply
+  // separately. The facts event must keep the reply id and status while
+  // the page uses the mode and index from the drawn record.
   const seen = [];
   const page = {
     volumeSend() { return "sent"; },
@@ -1164,9 +1162,9 @@ test("installMprHooks records an accepted reply, a stale discard and a refusal a
     // The page's own handler consumes a reply by writing the cell's facts,
     // so a reply that writes them is accepted and one that leaves them is
     // discarded as stale, the two outcomes the page's plane handler has.
-    volumePlaneReply(vp, generation, mode, index, reply) {
-      seen.push([generation, mode, index, reply && reply.id]);
-      if (reply && reply.accept) vp.mprFacts = { generation: reply.id, mode, index };
+    volumePlaneReply(vp, generation, drawn, reply) {
+      seen.push([generation, drawn.mode, drawn.index, reply && reply.id]);
+      if (reply && reply.accept) vp.mprFacts = { generation: reply.id, mode: drawn.mode, index: drawn.index };
     },
     // The hooks now also wrap the slab handler, so the stand-in page
     // declares it, doing nothing: this row drives the plane hook alone.
@@ -1180,8 +1178,8 @@ test("installMprHooks records an accepted reply, a stale discard and a refusal a
     page.volumeSend({ kind: "plane", id: 7 });
     page.volumeReply({ kind: "status", id: 9, ok: false });
     page.volumeReply({ kind: "status", id: 12, ok: false, name: "tier-c-unavailable" });
-    page.volumePlaneReply(vp, 1, "axial", 10, { id: 7, ok: true, accept: true });
-    page.volumePlaneReply(vp, 1, "axial", 11, { id: 8, ok: true, accept: false });
+    page.volumePlaneReply(vp, 1, { mode: "axial", index: 10 }, { id: 7, ok: true, accept: true });
+    page.volumePlaneReply(vp, 1, { mode: "axial", index: 11 }, { id: 8, ok: true, accept: false });
     assert.deepEqual(seen, [
       [1, "axial", 10, 7],
       [1, "axial", 11, 8],
@@ -1198,6 +1196,8 @@ test("installMprHooks records an accepted reply, a stale discard and a refusal a
       "a refusal without a name records null, not undefined");
     assert.equal(events[2].name, "tier-c-unavailable",
       "the named refusal's name reaches the record the tier C outcome reads");
+    assert.equal(events[3].ok, true, "the accepted reply retains its own status");
+    assert.equal(events[4].ok, true, "the stale reply retains its own status");
     assert.equal(events[3].consumed, true, "an accepted reply changed the cell's facts");
     assert.equal(events[4].consumed, false, "a reply the page discarded as stale did not");
     assert.deepEqual(vp.mprFacts, { generation: 7, mode: "axial", index: 10 },

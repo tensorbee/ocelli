@@ -1,7 +1,7 @@
 # The benchmark harness
 
-**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203
-**Last updated:** 2026-11-28
+**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-253
+**Last updated:** 2026-12-03
 
 HLD `docs/hld/23-performance-rules.md` section 26 ends with a rule that names an
 instrument:
@@ -723,10 +723,17 @@ row, and the A and B rows are filled only by a run on a host that resolves
 them. The two runners land in the story while it is in
 progress, as the gate allows, and no figure is recorded until the
 end-of-sprint batch.
-The shared browser work lives in `tools/bench/src/viewer_work.mjs` and, for
-the two MPR subjects, `tools/bench/src/viewer_mpr_work.mjs`, outside the
-runner directory, so the registry does not treat it as a subject. Each
-runner file only calls one measurement.
+F-253 adds `viewer.slab_step` using the same synthetic MPR series. It holds
+a 5 mm axial slab and times a one-index step from its `slab` message to the
+matching `slabFacts` reply. It issues 12 serial steps on each of five fresh
+pages and reports their median without a threshold. A refusal, stale reply
+or tier mismatch invalidates the run and produces no figure. The functional
+self-test uses three steps on one page. On tier C it reports that the
+measurement does not apply.
+
+The shared browser work lives in `tools/bench/src/viewer_work.mjs` and
+`tools/bench/src/viewer_mpr_work.mjs`. Each registered runner calls one
+measurement.
 
 `viewer.scroll_rate` dispatches one ArrowDown inside each
 `requestAnimationFrame` callback and counts a presented frame when the
