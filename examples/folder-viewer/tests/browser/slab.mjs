@@ -397,6 +397,36 @@ const INSTRUMENT = () => {
   window.__holdSlab = false;
   window.__heldSlabs = [];
   window.__refusePlane = null;
+  // The in-order refusal, slice 5 review pass 6's hook: a plane at this
+  // index is refused only after every earlier plane or slab request has
+  // its reply, the order the real worker keeps, so a refusal of the
+  // newest request lands after the reply of a request sent before it.
+  // The check runs when the refused request goes out and on every reply
+  // that arrives, never on a timer.
+  window.__refuseInOrder = null;
+  // The held refusal: a plane at this index is answered with a refusal
+  // only when the test releases it, so a reader action can land while the
+  // request is pending, the lead's correction after slice 5 review pass 6.
+  window.__refuseHeld = null;
+  const heldRefusals = [];
+  window.__releaseRefusals = () => {
+    for (const [worker, reply] of heldRefusals.splice(0)) {
+      worker.dispatchEvent(new MessageEvent("message", { data: reply }));
+    }
+  };
+  const pendingInOrder = [];
+  const answered = (id) => window.__log.some((entry) => entry.dir === "in"
+    && entry.m && entry.m.id === id);
+  const flushInOrder = () => {
+    for (let at = pendingInOrder.length - 1; at >= 0; at -= 1) {
+      const [worker, reply, earlier] = pendingInOrder[at];
+      if (!earlier.every(answered)) continue;
+      pendingInOrder.splice(at, 1);
+      setTimeout(() => {
+        worker.dispatchEvent(new MessageEvent("message", { data: reply }));
+      }, 0);
+    }
+  };
   window.__releaseHeldSlabs = () => {
     window.__holdSlab = false;
     const held = window.__heldSlabs;
@@ -424,7 +454,10 @@ const INSTRUMENT = () => {
       super(url, opts);
       this.__url = String(url);
       if (this.__url.includes("volume")) {
-        this.addEventListener("message", (e) => window.__log.push({ dir: "in", f: window.__frames, m: summarize(e.data) }));
+        this.addEventListener("message", (e) => {
+          window.__log.push({ dir: "in", f: window.__frames, m: summarize(e.data) });
+          flushInOrder();
+        });
       }
     }
     postMessage(m, t) {
@@ -446,6 +479,27 @@ const INSTRUMENT = () => {
           setTimeout(() => {
             this.dispatchEvent(new MessageEvent("message", { data: reply }));
           }, 0);
+          return;
+        }
+        if (window.__refuseInOrder !== null && m && typeof m === "object"
+          && m.kind === "plane" && m.index === window.__refuseInOrder) {
+          const reply = { kind: "status", ok: false, id: m.id,
+            name: "plane-out-of-range", code: 26,
+            residencyId: viewports[m.viewport].mprResidency,
+            viewport: m.viewport, generation: m.generation };
+          const earlier = window.__log.filter((entry) => entry.dir === "out"
+            && (entry.m.kind === "plane" || entry.m.kind === "slab")
+            && entry.m.id < m.id).map((entry) => entry.m.id);
+          pendingInOrder.push([this, reply, earlier]);
+          flushInOrder();
+          return;
+        }
+        if (window.__refuseHeld !== null && m && typeof m === "object"
+          && m.kind === "plane" && m.index === window.__refuseHeld) {
+          heldRefusals.push([this, { kind: "status", ok: false, id: m.id,
+            name: "plane-out-of-range", code: 26,
+            residencyId: viewports[m.viewport].mprResidency,
+            viewport: m.viewport, generation: m.generation }]);
           return;
         }
       }
@@ -721,6 +775,9 @@ async function waitAnyReply(page, id, timeout = 30000) {
 
 const outSlabs = async (page) => (await log(page))
   .filter((entry) => entry.dir === "out" && entry.m.kind === "slab")
+  .map((entry) => entry.m);
+const outRequests = async (page) => (await log(page))
+  .filter((entry) => entry.dir === "out" && (entry.m.kind === "plane" || entry.m.kind === "slab"))
   .map((entry) => entry.m);
 const presentedEvents = async (page) => (await log(page))
   .filter((entry) => entry.dir === "in" && entry.m.kind === "events")
@@ -2442,8 +2499,9 @@ async function observeAcquiredRestore(url, chromium, folder) {
  * reply, sagittal then coronal in one frame, keep the turn the same way,
  * the second switch finding the cell already off the drawn mode. A
  * refused scroll inside the drawn mode leaves the reader's current turn
- * alone. Red with the rotation restore dropped, and red at the two
- * switches with the turn recorded on every switch.
+ * alone, the reader's own turn having reached the drawn snapshot. Red
+ * with the rotation restore dropped, and red at the refused scroll with
+ * the reader's turn kept out of the snapshot.
  */
 async function observeTurnRestore(url, chromium, folder) {
   const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
@@ -2493,7 +2551,7 @@ async function observeTurnRestore(url, chromium, folder) {
     await waitReply(page, coronal.id, false);
     await page.evaluate(() => { window.__refusePlane = null; });
     assert.deepEqual(await turn(), { rotation: 90, transform: "rotate(90deg)", mode: "axial" },
-      "two switches before the refusal kept the turn, red with the turn recorded on every switch");
+      "two switches before the refusal kept the turn");
 
     // A refused scroll inside the drawn mode, after the reader turned the
     // plane one more notch, leaves that turn alone.
@@ -2506,10 +2564,143 @@ async function observeTurnRestore(url, chromium, folder) {
     await waitReply(page, scroll.id, false);
     await page.evaluate(() => { window.__refusePlane = null; });
     assert.deepEqual(await turn(), { rotation: 100, transform: "rotate(100deg)", mode: "axial" },
-      "a refused scroll inside the drawn mode left the reader's turn alone");
+      "a refused scroll inside the drawn mode left the reader's turn alone, red with the reader's turn kept out of the snapshot");
     assert.equal(await page.evaluate(() => viewports[0].mprIndex), STILL,
       "the refused scroll restored the drawn still index");
     console.log("f-253-turn-restore: the refused switches kept the planar turn");
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+}
+
+/**
+ * f-253-turn-snapshot, D1 of slice 5 review pass 6, on the GPU: the drawn
+ * snapshot records the turn the shown picture is displayed at, so every
+ * refusal of the cell's newest request shows the picture at that turn.
+ * The planar rotate tool turns the axial plane 90 degrees. A switch to
+ * sagittal and back to axial in one frame sends one axial request, which
+ * is refused, and the held axial plane comes back at 90. Then sagittal
+ * and coronal go out in two frames, the worker draws sagittal, and the
+ * coronal refusal, answered in the worker's order after the sagittal
+ * reply, leaves the cell on sagittal at its own turn 0, never the axial
+ * 90. A drag rotate while a further switch is held turns the shown
+ * sagittal picture, and that switch's refusal shows it at the dragged
+ * turn. Red with the snapshot's turn restore dropped, with the mode
+ * switch's reset written into the snapshot, and at the held switch with
+ * the reader's turn kept to the snapshot's mode.
+ */
+async function observeTurnSnapshot(url, chromium, folder) {
+  const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
+  try {
+    const page = await openPage(browser, url, { folder });
+    await pickSeries(page, 0, 1);
+    await mode(page, 0, "axial");
+    await waitFacts(page, 0, 45000);
+    await waitPresented(page, 0);
+    await waitPlaneSettled(page, 0);
+    const turn = () => page.evaluate(() => ({
+      rotation: viewports[0].rotation, transform: viewports[0].dom.mprWrap.style.transform,
+      mode: viewports[0].mprMode,
+    }));
+    await page.evaluate(() => setTool("rotate-planar"));
+    const box = await page.locator('.cell[data-cell="0"]').boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    for (let notch = 1; notch <= 9; notch += 1) {
+      await page.mouse.wheel(0, 120);
+      await page.waitForFunction((want) => viewports[0].rotation === want, notch * 10);
+    }
+    assert.deepEqual(await turn(), { rotation: 90, transform: "rotate(90deg)", mode: "axial" },
+      "the planar rotate tool turned the axial plane 90 degrees");
+
+    // Away to sagittal and back to axial in one frame: one axial request
+    // at the still index goes out and is refused.
+    await clearLog(page);
+    await page.evaluate((still) => {
+      window.__refusePlane = still;
+      const select = viewports[0].dom.mprSelect;
+      select.value = "sagittal";
+      select.dispatchEvent(new Event("change"));
+      select.value = "axial";
+      select.dispatchEvent(new Event("change"));
+    }, STILL);
+    const axial = await waitOutMatch(page, "plane", { viewport: 0, mode: 1, index: STILL });
+    await waitReply(page, axial.id, false);
+    await page.evaluate(() => { window.__refusePlane = null; });
+    assert.deepEqual((await outRequests(page)).map((m) => [m.kind, m.mode, m.index]),
+      [["plane", 1, STILL]], "the away and back switch sent the one axial request");
+    assert.deepEqual(await turn(), { rotation: 90, transform: "rotate(90deg)", mode: "axial" },
+      "the refused axial request showed the held axial plane at its 90, red with the turn restore dropped");
+    // The turn re-fits the canvas box and the worker redraws at the new
+    // extent on its own schedule, so a fingerprint taken after the turn
+    // races that redraw. The one refused request above is the witness that
+    // nothing else was drawn, and the snapshot still names the axial plane.
+    assert.equal(await page.evaluate(() => viewports[0].mprShownSnap.mode), "axial",
+      "the held axial plane stays the shown picture");
+
+    // Sagittal, then coronal in the next frame before either reply. The
+    // worker draws sagittal at its centre 24 and the coronal request at
+    // its centre 16 is refused after the sagittal reply.
+    await clearLog(page);
+    await page.evaluate(() => {
+      window.__refuseInOrder = 16;
+      const select = viewports[0].dom.mprSelect;
+      select.value = "sagittal";
+      select.dispatchEvent(new Event("change"));
+      volumeFlush();
+      select.value = "coronal";
+      select.dispatchEvent(new Event("change"));
+      volumeFlush();
+    });
+    const sagittal = await waitOutMatch(page, "plane", { viewport: 0, mode: 2, index: 24 });
+    const coronal = await waitOutMatch(page, "plane", { viewport: 0, mode: 3, index: 16 });
+    await waitReply(page, sagittal.id, true);
+    await waitReply(page, coronal.id, false);
+    await page.evaluate(() => { window.__refuseInOrder = null; });
+    assert.deepEqual(await turn(), { rotation: 0, transform: "none", mode: "sagittal" },
+      "the refused coronal request left the drawn sagittal plane at its own turn 0, never the axial 90");
+    assert.equal(await page.evaluate(() => viewports[0].mprIndex), 24,
+      "the refused coronal request restored the drawn sagittal still index");
+    assert.deepEqual(await snapshotMismatches(page, 0), [],
+      "every control and the cell's state equal the drawn sagittal snapshot");
+
+    // A reader turn while a switch is pending, the lead's correction after
+    // slice 5 review pass 6: the canvas still shows the drawn sagittal
+    // plane, so a drag rotate turns that picture. The switch to coronal
+    // is held, the reader drags a quarter turn about the cell centre, and
+    // the coronal refusal shows the sagittal plane at the dragged turn.
+    await clearLog(page);
+    await page.evaluate(() => { window.__refuseHeld = 16; });
+    await mode(page, 0, "coronal");
+    const held = await waitOutMatch(page, "plane", { viewport: 0, mode: 3, index: 16 });
+    await page.waitForFunction(() => viewports[0].rotation === 0);
+    const cell = await page.locator('.cell[data-cell="0"]').boundingBox();
+    const cx = cell.x + cell.width / 2;
+    const cy = cell.y + cell.height / 2;
+    await page.mouse.move(cx + 100, cy);
+    await page.mouse.down();
+    for (let step = 1; step <= 9; step += 1) {
+      const angle = (step / 9) * (Math.PI / 2);
+      await page.mouse.move(cx + 100 * Math.cos(angle), cy + 100 * Math.sin(angle));
+    }
+    await page.mouse.up();
+    await page.waitForFunction(() => viewports[0].rotation !== 0);
+    const dragged = await page.evaluate(() => viewports[0].rotation);
+    assert.equal(await page.evaluate(() => viewports[0].mprMode), "coronal",
+      "the drag landed while the coronal switch was pending");
+    await page.evaluate(() => { window.__refuseHeld = null; window.__releaseRefusals(); });
+    await waitReply(page, held.id, false);
+    assert.deepEqual(await turn(), { rotation: dragged, transform: `rotate(${dragged}deg)`, mode: "sagittal" },
+      "the refused switch showed the sagittal plane at the reader's latest turn, red with the mode condition on the reader's turn");
+    // The turn re-fits the canvas box, so the bitmap is redrawn at the new
+    // extent and a fingerprint is no witness here. The witness is that the
+    // held coronal request was the only plane or slab request and the
+    // snapshot still names the drawn sagittal plane.
+    assert.deepEqual((await outRequests(page)).map((m) => [m.kind, m.mode, m.index]),
+      [["plane", 3, 16]], "the held coronal request was the only plane request");
+    assert.equal(await page.evaluate(() => viewports[0].mprShownSnap.mode), "sagittal",
+      "the drawn sagittal plane stays the shown picture");
+    console.log("f-253-turn-snapshot: the refusals showed the drawn picture at its own turn");
     await page.close();
   } finally {
     await browser.close();
@@ -2709,6 +2900,8 @@ async function main() {
     console.log("f-253-acquired-restore: all asserted");
     await observeTurnRestore(server.url, chromium, folder);
     console.log("f-253-turn-restore: all asserted");
+    await observeTurnSnapshot(server.url, chromium, folder);
+    console.log("f-253-turn-snapshot: all asserted");
     await observePrimary(server.url, chromium, folder);
     console.log("f-253-primary: all asserted");
     await observeSurface(server.url, chromium, folder);

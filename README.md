@@ -516,8 +516,11 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    its reason and restores the whole drawn state: the Thickness input, the
    Blend select and the still position go back to the drawn slab's values,
    and to thickness 0 and the shown plane when no slab is held, the drawn
-   picture itself unchanged. A refused mode switch also puts back the
-   plane's planar turn, and in Acquired the stack image the plane showed.
+   picture itself unchanged. A refusal also shows the drawn picture at the
+   planar turn it was displayed at, so a mode switch's reset of the turn
+   is undone and a turn the reader gave the shown picture is kept, even
+   one given while the switch was pending, and in Acquired the stack image
+   the plane showed comes back.
    A refusal of a request the cell has already replaced with a newer one
    restores nothing, because the newer request's reply sets the state when
    it lands. While a slab is drawn the probe

@@ -2317,6 +2317,9 @@ function blankViewport(cell) {
     // the still index, the two oblique angles, the committed thickness,
     // the blend wire code, whether the draw held a slab, and the accepted
     // reply's facts record the letters, the readout and the maximum read.
+    // Its rotation is the planar turn the shown picture is displayed at,
+    // D1 of slice 5 review pass 6, written by the accepted reply and
+    // followed by the reader's own turns through volumeReaderTurn.
     // An accepted plane or slab reply writes it, never a request send, and
     // a mode change leaves it standing, so every refusal of either kind
     // restores the cell and every control from it.
@@ -2324,10 +2327,9 @@ function blankViewport(cell) {
     // F-253, the lead's design after slice 5 review pass 5. mprSendSeq
     // counts the cell's plane and slab requests, each request's drawn
     // record carrying its value, so a refusal restores only when its
-    // request is the cell's newest, D1. mprDrawnRotation is the planar
-    // turn the drawn plane showed, recorded by a mode switch before it
-    // resets the turn, so a refused switch puts it back, D3.
-    mprSendSeq: 0, mprDrawnRotation: null,
+    // request is the cell's newest, D1. The turn the shown picture is
+    // displayed at lives in the snapshot, D1 of slice 5 review pass 6.
+    mprSendSeq: 0,
     dom: null
   };
 }
@@ -4825,6 +4827,7 @@ document.getElementById("rotate").addEventListener("click", () => {
   if (!remoteLocalAction(vp)) return;
   if (mprCell(vp)) { status.textContent = "Rotate is not available in an MPR mode, because the volume worker draws the cell's plane."; return; }
   vp.rotation = (vp.rotation + 90) % 360;
+  volumeReaderTurn(vp);
   layoutViewport(vp);
   renderInk(vp);
   paintEdges(vp);
@@ -9843,6 +9846,7 @@ function resetView(vp) {
   // the reset window is fetched uninverted.
   vp.invert = false;
   vp.rotation = 0;
+  volumeReaderTurn(vp);
   vp.flipH = false;
   vp.flipV = false;
   vp.zoomMode = "fit";
@@ -10617,6 +10621,7 @@ function onWheel(event) {
     if (Math.abs(wheelAcc) >= 40) {
       wheelAcc = 0;
       vp.rotation = (((vp.rotation + 10 * sign) % 360) + 360) % 360;
+      volumeReaderTurn(vp);
       layoutViewport(vp);
       renderInk(vp);
       paintEdges(vp);
@@ -11022,6 +11027,7 @@ function onPointerMove(event) {
     const next = ((Math.round(drag.originRotation - sweep) % 360) + 360) % 360;
     if (next !== vp.rotation) {
       vp.rotation = next;
+      volumeReaderTurn(vp);
       pointerPlaces = true;
       try {
         layoutViewport(vp);
@@ -18086,18 +18092,18 @@ function volumeThicknessCommit(vp, value) {
 // them. A named plane's viewIndex follows the still index, D8, and an
 // acquired snapshot restores the stack image its request named, D2 of
 // slice 5 review pass 5, the acquired still index being a staged stack
-// position and viewIndex the stack image the scroll wrote. A refused mode
-// switch puts back the planar turn the drawn plane showed, D3 of the same
-// pass, and a refusal inside the drawn mode leaves the reader's current
-// turn alone. A cell with no snapshot holds no drawn plane, so nothing
+// position and viewIndex the stack image the scroll wrote. The planar turn
+// comes back from the snapshot whatever the modes, D1 of slice 5 review
+// pass 6: the snapshot's turn is the one the shown picture is displayed
+// at, so a refusal shows the drawn picture at that turn, a mode switch's
+// reset to 0 undone and a reader's turn of the shown picture kept. A cell
+// with no snapshot holds no drawn plane, so nothing
 // stands to restore. No reply is read: the canvas kept the drawn picture,
 // the refused request never drew.
 function volumeRefusalRestore(vp) {
   const snap = vp && vp.mprShownSnap;
   if (!snap) return;
-  if (vp.mprMode !== snap.mode && Number.isFinite(vp.mprDrawnRotation)) {
-    vp.rotation = vp.mprDrawnRotation;
-  }
+  if (Number.isFinite(snap.rotation)) vp.rotation = snap.rotation;
   vp.mprMode = snap.mode;
   vp.mprIndex = snap.index;
   vp.viewIndex = snap.mode === "acquired" ? snap.viewIndex : snap.index;
@@ -18112,6 +18118,19 @@ function volumeRefusalRestore(vp) {
   paintEdges(vp);
   paintOverlays(vp);
   syncVolumeBar(vp);
+}
+
+// The reader's own turn of an MPR cell's shown picture, D1 of slice 5
+// review pass 6 and the lead's correction after it. The rotate button, the
+// wheel and drag rotate and a reset call it after they write vp.rotation,
+// so the drawn snapshot keeps the turn the shown picture is displayed at.
+// Until an accepted reply replaces the snapshot the canvas shows its
+// picture, so every reader turn is a turn of that picture, a mode switch
+// pending or not. A mode switch's reset to 0 never calls it, the shown
+// picture being unchanged by the switch. A stack cell holds no snapshot.
+function volumeReaderTurn(vp) {
+  const snap = vp && vp.mprShownSnap;
+  if (snap) snap.rotation = vp.rotation;
 }
 
 // The slab readout's words: the latest reply record's sample count and
@@ -18315,11 +18334,6 @@ function volumeSetMode(vp, mode) {
   if (mode === "stack" || mode == null) { volumeLeaveCell(vp); return; }
   if (mprCell(vp)) {
     if (vp.mprMode === mode) return;
-    // D3 of slice 5 review pass 5: the turn of the drawn plane is recorded
-    // before the reset below, so a refused switch puts it back. Only a
-    // switch from the drawn mode records it, so a second switch before the
-    // reply never overwrites the record with the reset 0.
-    if (!vp.mprShownSnap || vp.mprMode === vp.mprShownSnap.mode) vp.mprDrawnRotation = vp.rotation;
     vp.mprMode = mode;
     // D2: the mode change marks the plane dirty and clears the previous
     // plane's facts, so the batched flush sends the new plane and no old
@@ -18338,7 +18352,9 @@ function volumeSetMode(vp, mode) {
     // plane's shape has no meaning on another plane's, and the stack's own
     // rotation stays saved in mprStackRotation for the return. The layout
     // re-runs now, before the new facts reply, so the wrap's turn and the
-    // fitted box follow the reset at once.
+    // fitted box follow the reset at once. The reset leaves the drawn
+    // snapshot's turn alone, D1 of slice 5 review pass 6: the canvas still
+    // shows the drawn picture, and a refusal shows it at that turn again.
     vp.rotation = 0;
     volumeLayout(vp);
     // The entry still index, D8's ruling: a named plane starts at the
@@ -18414,10 +18430,9 @@ function volumeEnterCell(vp, mode) {
   vp.mprStackRotation = vp.rotation;
   vp.rotation = 0;
   // The lead's design after slice 5 review pass 5: the entry starts the
-  // cell's send sequence and holds no drawn turn, the snapshot being
-  // empty until the first accepted reply.
+  // cell's send sequence, the snapshot being empty until the first
+  // accepted reply.
   vp.mprSendSeq = 0;
-  vp.mprDrawnRotation = null;
   vp.mprPendingStart = true;
   // D9's ruling: the worker's applied window rules the plane at entry, so
   // the stack view's reader override does not follow the cell into an MPR
@@ -18896,8 +18911,9 @@ function volumeSlabReply(vp, generation, drawn, reply) {
   // The accepted reply is the slab draw, the presented event's own
   // confirmation riding behind it: the drawn record lands in the cell's
   // snapshot, the request's own fields beside the reply's facts record,
-  // the lead ruling after slice 5 review pass 4.
-  vp.mprShownSnap = { ...drawn, facts: vp.mprFacts };
+  // the lead ruling after slice 5 review pass 4, and the turn the reader
+  // shows the picture at, D1 of slice 5 review pass 6.
+  vp.mprShownSnap = { ...drawn, facts: vp.mprFacts, rotation: vp.rotation };
   volumeLayout(vp);
   // D3: each accepted facts reply repaints the letters, the corners and
   // the scale from the record's own facts, the reply's applied window
@@ -18951,8 +18967,9 @@ function volumePlaneReply(vp, generation, drawn, reply) {
   if (!vp.mprEntryWindow) vp.mprEntryWindow = { ...vp.mprWindow };
   // The accepted reply is the plane draw: the drawn record lands in the
   // cell's snapshot, thickness 0 and no slab held, the lead ruling after
-  // slice 5 review pass 4.
-  vp.mprShownSnap = { ...drawn, facts: vp.mprFacts };
+  // slice 5 review pass 4, and the turn the reader shows the picture at,
+  // D1 of slice 5 review pass 6.
+  vp.mprShownSnap = { ...drawn, facts: vp.mprFacts, rotation: vp.rotation };
   volumeLayout(vp);
   // D3: each accepted facts reply repaints the letters, the corners and
   // the scale from the plane's own facts, the reply's applied window
