@@ -8,28 +8,30 @@ import { processInventory } from "./comparison_run.mjs";
 const exec = promisify(execFile);
 export const VIDEO_RSS_PERIOD_MS = 20;
 
-/** One owned-family reading from a single successful ps read. ps rss is
- * KiB on the equipped host, so every row must name an expected pid, once,
- * with a whole number of KiB. A pid the read does not report, or reports
- * with RSS 0, has exited: macOS ps answers an exited child that has not
- * been reaped yet with a row whose RSS is 0 and whose exit code is still 0,
- * and a pid absent from the read has no resident memory left to count.
- * Both come back named in missing rather than as a refusal, because Chrome
- * children exit as a matter of course between the inventory and the read.
+/** A single successful ps read, with RSS in KiB. Without a qualified
+ * browser root, every expected process must have a positive reading.
+ * A caller that knows the browser root may omit exited children under
+ * that root's lifetime. macOS ps can omit an exited process or report it
+ * with RSS 0 before reaping it. Both are excluded from the reading, but
+ * the root itself must still have a positive reading.
  */
-export function parseVideoRss(text, expected) {
+export function parseVideoRss(text, expected, rootPid = null) {
   const values = new Map();
+  const seen = new Set();
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     const row = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
     if (!row) throw new Error("video RSS sample has an invalid process row");
     const pid = Number(row[1]), bytes = Number(row[2]) * 1024;
-    if (!expected.has(pid) || values.has(pid) || !Number.isSafeInteger(bytes)) throw new Error("video RSS sample has an invalid process value");
+    if (!expected.has(pid) || seen.has(pid) || !Number.isSafeInteger(bytes) ||
+        (bytes === 0 && rootPid === null)) throw new Error("video RSS sample has an invalid process value");
+    seen.add(pid);
     if (bytes === 0) continue;
     values.set(pid, bytes);
   }
-  const missing = [...expected].filter((pid) => !values.has(pid));
-  return { values, missing };
+  if (rootPid !== null && !values.has(rootPid)) throw new Error("the root browser process is missing from the RSS sample");
+  if (rootPid === null && values.size !== expected.size) throw new Error("video RSS sample omitted an owned process");
+  return values;
 }
 
 async function readProcessRss(pids) {
@@ -64,18 +66,8 @@ export function startVideoRss(browser, nativePid = null, services = {}) {
         const pids = await inventory(browser, nativePid);
         if (!(pids instanceof Set) || !pids.size || [...pids].some((pid) => !Number.isSafeInteger(pid) || pid <= 0) ||
             (nativePid !== null && !pids.has(nativePid))) throw new Error("invalid owned process inventory");
-        const { values, missing } = parseVideoRss(await read(pids), pids);
-        // A Chrome child that exits between the inventory and the read is
-        // normal: the sample counts the survivors and skips the exited
-        // pids, whether ps omits their rows or reports them with RSS 0
-        // before the reaping. A read that reports none of the owned family
-        // is refused outright. The root browser process is refused
-        // separately: any read that lacks the root pid means the browser
-        // itself is gone, whatever else survives, and that stays a
-        // failure, as does the next inventory's CDP session once the root
-        // has died.
-        if (missing.length === pids.size) throw new Error("the owned browser process family is gone");
-        if (rootPid !== null && !values.has(rootPid)) throw new Error("the root browser process is missing from the RSS sample");
+        const values = parseVideoRss(await read(pids), pids, rootPid);
+        if (nativePid !== null && !values.has(nativePid)) throw new Error("the viewer process is missing from the RSS sample");
         if (stopped) break;
         const total = [...values.values()].reduce((sum, bytes) => sum + bytes, 0);
         if (!Number.isSafeInteger(total)) throw new Error("invalid owned RSS total");

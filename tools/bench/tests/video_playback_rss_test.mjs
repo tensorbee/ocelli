@@ -16,30 +16,39 @@ function withinBound(promise) {
   ]).finally(() => clearTimeout(timer));
 }
 
-test("RSS parses KiB and an exited owned pid comes back missing, never a value", () => {
+test("RSS requires every owned process without a qualified browser root", () => {
   const owned = new Set([101, 102, 201]);
-  // Hand-computed: ps rss is KiB on the equipped host, so 10 KiB is
-  // 10 * 1024 = 10240 bytes, 20 KiB is 20480 and 30 KiB is 30720.
-  const full = parseVideoRss("101 10\n102 20\n201 30\n", owned);
-  assert.deepEqual([...full.values], [[101, 10240], [102, 20480], [201, 30720]]);
-  assert.deepEqual(full.missing, []);
-  // 102 exited between the inventory and the read: the survivors stand and
-  // the exited pid is named as missing instead of refusing the sample.
-  const partial = parseVideoRss("101 10\n201 30\n", owned);
-  assert.deepEqual([...partial.values], [[101, 10240], [201, 30720]]);
-  assert.deepEqual(partial.missing, [102]);
-  // An exited child that ps has not reaped yet is reported as a row with
-  // RSS 0, with ps exit 0. There is no resident memory left to count, so
-  // the row is the same event as an absent one: the pid comes back named
-  // in missing, never as a reading and never as a refusal.
-  const unreaped = parseVideoRss("101 10\n102 0\n201 30\n", owned);
-  assert.deepEqual([...unreaped.values], [[101, 10240], [201, 30720]]);
-  assert.deepEqual(unreaped.missing, [102]);
-  assert.deepEqual(parseVideoRss("", owned).missing, [101, 102, 201]);
-  assert.throws(() => parseVideoRss("101 10\n102 20\n201 30\n999 100\n", owned), /invalid/);
-  assert.throws(() => parseVideoRss("101 10\n102 20\n201 30\n101 10\n", owned), /invalid/);
-  assert.throws(() => parseVideoRss("101 10\n102 x\n", owned), /row/);
+  assert.deepEqual([...parseVideoRss("101 10\n102 20\n201 30\n", owned)],
+    [[101, 10240], [102, 20480], [201, 30720]]);
+  assert.throws(() => parseVideoRss("101 10\n201 30\n", owned),
+    { message: "video RSS sample omitted an owned process" });
+  assert.throws(() => parseVideoRss("101 10\n102 0\n201 30\n", owned),
+    { message: "video RSS sample has an invalid process value" });
 });
+
+test("RSS skips exited browser children when the qualified root is still alive", () => {
+  const owned = new Set([101, 102, 201]);
+  const survivors = [[101, 10240], [201, 30720]];
+  // Both successful ps outputs describe the same exit, before and after reaping.
+  assert.deepEqual([...parseVideoRss("101 10\n201 30\n", owned, 101)], survivors);
+  assert.deepEqual([...parseVideoRss("101 10\n102 0\n201 30\n", owned, 101)], survivors);
+  assert.throws(() => parseVideoRss("102 20\n201 30\n", owned, 101),
+    { message: "the root browser process is missing from the RSS sample" });
+  assert.throws(() => parseVideoRss("101 0\n102 20\n201 30\n", owned, 101),
+    { message: "the root browser process is missing from the RSS sample" });
+  assert.throws(() => parseVideoRss("101 10\n102 20\n201 30\n999 100\n", owned, 101), /invalid/);
+  assert.throws(() => parseVideoRss("101 10\n102 20\n201 30\n101 10\n", owned, 101), /invalid/);
+  assert.throws(() => parseVideoRss("101 10\n102 x\n", owned, 101), /row/);
+});
+
+// One ps read may name an owned PID only once, even when a row reports exit.
+for (const [first, second] of [[0, 20], [20, 0], [0, 0]]) {
+  test(`RSS rejects duplicate PID rows reporting ${first} then ${second} KiB`, () => {
+    const owned = new Set([101, 102, 201]);
+    assert.throws(() => parseVideoRss(`101 10\n102 ${first}\n102 ${second}\n201 30\n`, owned, 101),
+      { message: "video RSS sample has an invalid process value" });
+  });
+}
 
 test("the sampler keeps the whole owned scope and stop aborts its20ms wait once", async () => {
   let waited, calls = 0;
@@ -97,33 +106,31 @@ test("a child that exits between inventory and read is skipped for that sample a
   assert.equal(result.sampled_peak_bytes, 61440);
 });
 
-test("a read that lacks the root browser process still fails the run, even with stop already requested", async () => {
-  let reads = 0, stopPromise = null, reportStop, release, sampler;
-  const handed = new Promise((resolve) => { reportStop = resolve; });
-  const held = new Promise((resolve) => { release = resolve; });
-  sampler = startVideoRss({}, 201, {
-    rootPid: 101,
-    clock: () => 0,
-    inventory: async () => new Set([101, 102, 201]),
-    read: async () => {
-      reads += 1;
-      if (reads === 1) return "101 10\n102 20\n201 30\n";
-      // The root browser process has died: its row and the child's come
-      // back with RSS 0, exited but not yet reaped, while the viewer
-      // server pid (201) survives. Stop is requested while this read is
-      // still in flight. Survivors without the root cannot carry the
-      // sample: a dead browser beside a living viewer server must fail
-      // the run, never pass as a low reading.
-      stopPromise = sampler.stop();
-      reportStop();
-      return held;
-    },
-    wait: async () => {},
+for (const [owner, secondSample] of [
+  ["browser root", "101 0\n102 0\n201 30\n"],
+  ["native viewer", "101 10\n102 20\n201 0\n"],
+]) {
+  test(`a read without the ${owner} fails the run even if stop is already requested`, async () => {
+    let reads = 0, stopPromise = null, reportStop, release, sampler;
+    const handed = new Promise((resolve) => { reportStop = resolve; });
+    const held = new Promise((resolve) => { release = resolve; });
+    sampler = startVideoRss({}, 201, {
+      rootPid: 101,
+      clock: () => 0,
+      inventory: async () => new Set([101, 102, 201]),
+      read: async () => {
+        if (++reads === 1) return "101 10\n102 20\n201 30\n";
+        stopPromise = sampler.stop();
+        reportStop();
+        return held;
+      },
+      wait: async () => {},
+    });
+    await withinBound(handed);
+    release(secondSample);
+    await assert.rejects(stopPromise, /collection failed/);
   });
-  await handed;
-  release("101 0\n102 0\n201 30\n");
-  await assert.rejects(stopPromise, /collection failed/);
-});
+}
 
 test("a read that fails outright still fails the run", async () => {
   let reads = 0, stopPromise = null, reportStop, sampler;
