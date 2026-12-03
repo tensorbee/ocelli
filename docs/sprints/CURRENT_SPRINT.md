@@ -72,3 +72,4 @@ A story is done when its last review has no defect or smell, its feature profile
 - **F-254**: carried by the same operator ruling. Fusion depends on F-203's volume worker, now in the tree, and no F-254 code is in the S49 tree.
 - **F-261**: carried by the same operator ruling. No F-261 code is in the S49 tree.
 - **F-264**: carried by the same operator ruling. It depends on F-251, carried with it, and no F-264 code is in the S49 tree.
+- **F-242**: carried by operator ruling on 2026-12-02. Its decoder, both playback routes and the lazy MPEG-2 module are integrated in S49, and AC16 to AC18 stay open because the `codec.mpeg2_decode` bench subject and the 300-frame MPEG-2 clips they measure do not exist yet. The first S50 task is that subject and its clips.

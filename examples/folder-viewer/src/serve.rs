@@ -220,9 +220,14 @@ struct Reply {
 
 /// One concrete delivery owner. JSON and waveform bodies keep their
 /// collected capacity charged, while video streams borrow their allocation
-/// through the existing source lease.
+/// through the existing source lease. A library reply holds the shared
+/// immutable bytes its file was last read into and borrows them for the
+/// write, so no reply copies them again.
 enum ReplyOwner {
     Stream(SourceLease),
+    /// The served library bytes of [`library_reply`]'s bounded cache, shared
+    /// by every reply for one file.
+    Library(std::sync::Arc<[u8]>),
     Body {
         _charge: InflightCharge,
     },
@@ -232,10 +237,10 @@ enum ReplyOwner {
 }
 impl Reply {
     fn bytes(&self) -> &[u8] {
-        if let Some(ReplyOwner::Stream(source)) = self.owner.as_deref() {
-            source.stream()
-        } else {
-            &self.body
+        match self.owner.as_deref() {
+            Some(ReplyOwner::Stream(source)) => source.stream(),
+            Some(ReplyOwner::Library(bytes)) => bytes,
+            _ => &self.body,
         }
     }
 }
@@ -845,11 +850,7 @@ fn get_reply(viewer: &Viewer, request: &Request) -> Reply {
         return bare(200, "application/json", body.into_bytes());
     }
     if request.path == "/mark-documents.mjs" {
-        return bare(
-            200,
-            "text/javascript; charset=utf-8",
-            MARK_DOCUMENTS.as_bytes().to_vec(),
-        );
+        return library_reply(&library_root(), &request.path, test_arming());
     }
     if request.path == "/render-worker.js" {
         return worker_script_reply(RENDER_WORKER);
@@ -965,12 +966,59 @@ const LIBRARY_FILES: &[&str] = &[
 ];
 
 /// The repository root this crate was built in. `/lib/` reads under it at
-/// request time, so the crate builds and its tests run without the library build.
+/// request time, revalidated by each resolved file's length and
+/// modification time, so the crate builds and its tests run without the
+/// library build and a rebuild is served without a restart.
 fn library_root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// `GET /lib/ocelli-core/<name>.js` and `GET /lib/dcmjs.js`.
+/// The served library bytes, held per resolved file and shared.
+///
+/// The bound: an entry exists only for a resolved file path from
+/// [`library_reply`]'s fixed match arms, which name the fixed module routes,
+/// dcmjs's one build and the names in [`LIBRARY_FILES`], or for the one
+/// fixed [`MARK_DOCUMENTS`] route. A request path that resolves to none of
+/// them is refused before any read and never enters the map, so the map
+/// holds at most the bytes of that fixed set and never grows with traffic.
+/// A file entry is replaced, never added to: a request whose
+/// `std::fs::metadata` length or modification time differs from the
+/// entry's re-reads the file and replaces the bytes, so a rebuild while the
+/// viewer runs is served fresh. A file whose read fails is not cached, so
+/// a missing build keeps answering its error until the build exists. A
+/// metadata error falls back to the old uncached read for that request.
+/// The static entry is the compiled-in script, pinned at compile time,
+/// with no file behind it to revalidate.
+type LibraryBytes = std::collections::HashMap<std::path::PathBuf, LibraryEntry>;
+
+/// One cached library payload, keyed by its resolved source.
+///
+/// A file entry carries the length and modification time
+/// `std::fs::metadata` reported when its bytes were read, and a request
+/// whose stat differs on either re-reads the file and replaces the entry.
+/// The static entry is the compiled-in mark-documents script, which has no
+/// file behind it and nothing to revalidate.
+enum LibraryEntry {
+    File {
+        len: u64,
+        modified: Option<std::time::SystemTime>,
+        bytes: std::sync::Arc<[u8]>,
+    },
+    Static(std::sync::Arc<[u8]>),
+}
+
+/// What a request resolves to before any read: a file named by the fixed
+/// match arms, or the compiled-in script. The request never names a file.
+enum LibraryPayload {
+    File(std::path::PathBuf),
+    Static(&'static [u8]),
+}
+
+static LIBRARY_BYTES: std::sync::LazyLock<std::sync::Mutex<LibraryBytes>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// `GET /lib/ocelli-core/<name>.js`, `GET /lib/dcmjs.js` and
+/// `GET /mark-documents.mjs`.
 ///
 /// The first serves `packages/core/dist/<name>.js` only when `<name>` is in
 /// [`LIBRARY_FILES`], and the file read is named by the listed constant, not
@@ -985,11 +1033,31 @@ fn library_root() -> std::path::PathBuf {
 /// `X-Ocelli-Error: library`, and a missing module build with
 /// `X-Ocelli-Error: wasm`, which is how the page knows what is missing.
 ///
+/// Each resolved file is held in [`LIBRARY_BYTES`] and served from those
+/// shared bytes, re-read and its entry replaced when its length or
+/// modification time changes, so a repeated page open neither re-reads nor
+/// re-allocates an unchanged file and a rebuild is served fresh. Reply
+/// bytes and headers are unchanged.
+///
 /// Armed, the three module routes the workers import serve the panic-probe
 /// trap builds from the gitignored out-dirs instead, so a worker's own
 /// instance is the probe build, and a missing build names the trap build
 /// command. Unarmed, the served builds and every message are unchanged.
 fn library_reply(root: &std::path::Path, path: &str, armed: bool) -> Reply {
+    let read = |file: &std::path::Path| std::fs::read(file);
+    library_reply_through(&LIBRARY_BYTES, root, path, armed, &read)
+}
+
+/// [`library_reply`] with the cache and the read named, so a test can count
+/// the file reads the cache absorbs through this seam and hold its own
+/// bounded map.
+fn library_reply_through(
+    cache: &std::sync::Mutex<LibraryBytes>,
+    root: &std::path::Path,
+    path: &str,
+    armed: bool,
+    read: &dyn Fn(&std::path::Path) -> std::io::Result<Vec<u8>>,
+) -> Reply {
     // Armed, the three module routes the workers already import read the
     // panic-probe builds out of the gitignored out-dirs, and a missing
     // build names the trap build command. Unarmed, the directories, bytes
@@ -1014,78 +1082,185 @@ fn library_reply(root: &std::path::Path, path: &str, armed: bool) -> Reply {
                 "the volume module build is not on disk. Run bin/ocelli.sh wasm-volume in the repository",
             )
         };
-    let (file, content_type, code, missing) = match path {
+    let (payload, content_type, code, missing) = match path {
         "/lib/ocelli-wasm/ocelli_wasm.js" => (
-            Some(root.join(render_dir).join("ocelli_wasm.js")),
+            Some(LibraryPayload::File(
+                root.join(render_dir).join("ocelli_wasm.js"),
+            )),
             "text/javascript; charset=utf-8",
             "wasm",
             render_missing,
         ),
         "/lib/ocelli-wasm/ocelli_wasm_bg.wasm" => (
-            Some(root.join(render_dir).join("ocelli_wasm_bg.wasm")),
+            Some(LibraryPayload::File(
+                root.join(render_dir).join("ocelli_wasm_bg.wasm"),
+            )),
             "application/wasm",
             "wasm",
             render_missing,
         ),
         "/lib/ocelli-wasm-decode/ocelli_wasm.js" => (
-            Some(root.join(decode_dir).join("ocelli_wasm.js")),
+            Some(LibraryPayload::File(
+                root.join(decode_dir).join("ocelli_wasm.js"),
+            )),
             "text/javascript; charset=utf-8",
             "wasm",
             decode_missing,
         ),
         "/lib/ocelli-wasm-decode/ocelli_wasm_bg.wasm" => (
-            Some(root.join(decode_dir).join("ocelli_wasm_bg.wasm")),
+            Some(LibraryPayload::File(
+                root.join(decode_dir).join("ocelli_wasm_bg.wasm"),
+            )),
             "application/wasm",
             "wasm",
             decode_missing,
         ),
         "/lib/ocelli-video/ocelli_wasm.js" => (
-            Some(root.join("crates/ocelli-wasm/pkg-video/ocelli_wasm.js")),
+            Some(LibraryPayload::File(
+                root.join("crates/ocelli-wasm/pkg-video/ocelli_wasm.js"),
+            )),
             "text/javascript; charset=utf-8",
             "library",
             "the video module build is not on disk. Run bin/ocelli.sh wasm-video in the repository",
         ),
         "/lib/ocelli-video/ocelli_wasm_bg.wasm" => (
-            Some(root.join("crates/ocelli-wasm/pkg-video/ocelli_wasm_bg.wasm")),
+            Some(LibraryPayload::File(
+                root.join("crates/ocelli-wasm/pkg-video/ocelli_wasm_bg.wasm"),
+            )),
             "application/wasm",
             "library",
             "the video module build is not on disk. Run bin/ocelli.sh wasm-video in the repository",
         ),
         "/lib/ocelli-volume/ocelli_wasm.js" => (
-            Some(root.join(volume_dir).join("ocelli_wasm.js")),
+            Some(LibraryPayload::File(
+                root.join(volume_dir).join("ocelli_wasm.js"),
+            )),
             "text/javascript; charset=utf-8",
             "wasm",
             volume_missing,
         ),
         "/lib/ocelli-volume/ocelli_wasm_bg.wasm" => (
-            Some(root.join(volume_dir).join("ocelli_wasm_bg.wasm")),
+            Some(LibraryPayload::File(
+                root.join(volume_dir).join("ocelli_wasm_bg.wasm"),
+            )),
             "application/wasm",
             "wasm",
             volume_missing,
         ),
         "/lib/dcmjs.js" => (
-            Some(root.join("node_modules/dcmjs/build/dcmjs.es.js")),
+            Some(LibraryPayload::File(
+                root.join("node_modules/dcmjs/build/dcmjs.es.js"),
+            )),
             "text/javascript; charset=utf-8",
             "library",
             "dcmjs is not installed. Run npm ci in the repository",
+        ),
+        // The compiled-in marks script, served from the same shared cache
+        // as the `/lib/` files instead of copied per request. There is no
+        // file behind the static entry, so the error code and message are
+        // never read.
+        "/mark-documents.mjs" => (
+            Some(LibraryPayload::Static(MARK_DOCUMENTS.as_bytes())),
+            "text/javascript; charset=utf-8",
+            "library",
+            "the static script has no file to miss",
         ),
         _ => (
             path.strip_prefix("/lib/ocelli-core/")
                 .and_then(|rest| rest.strip_suffix(".js"))
                 .and_then(|asked| LIBRARY_FILES.iter().find(|name| **name == asked))
-                .map(|name| root.join("packages/core/dist").join(format!("{name}.js"))),
+                .map(|name| {
+                    LibraryPayload::File(root.join("packages/core/dist").join(format!("{name}.js")))
+                }),
             "text/javascript; charset=utf-8",
             "library",
             "the library build is not on disk. Run npm run build -w @ocelli/core in the repository",
         ),
     };
-    let Some(file) = file else {
+    let Some(payload) = payload else {
         return text_reply(404, None, "not found");
     };
-    match std::fs::read(file) {
-        Ok(bytes) => bare(200, content_type, bytes),
-        Err(_) => text_reply(404, Some(code), missing),
-    }
+    // The bounded cache: one entry per resolved served file, never a
+    // request path, replaced and never added to. A failed read is not
+    // cached, so a missing build keeps answering its error, and the lock is
+    // held across the read so concurrent first requests share one read
+    // instead of racing two.
+    let bytes = match payload {
+        // The static script is pinned at compile time, so its entry
+        // needs no stat and no read, keyed by the one fixed route.
+        LibraryPayload::Static(static_bytes) => {
+            let mut held = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match held.get(std::path::Path::new(path)) {
+                Some(LibraryEntry::Static(bytes)) => std::sync::Arc::clone(bytes),
+                _ => {
+                    let bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(static_bytes);
+                    held.insert(
+                        std::path::PathBuf::from(path),
+                        LibraryEntry::Static(std::sync::Arc::clone(&bytes)),
+                    );
+                    bytes
+                }
+            }
+        }
+        LibraryPayload::File(file) => {
+            // The stat is taken before the cache lock, so a hit holds the
+            // lock only for the map lookup and compare. A rebuild landing
+            // between the stat and the read stores the new bytes under the
+            // old stat, which the next request's stat corrects with one
+            // extra read.
+            let stat = std::fs::metadata(&file);
+            let mut held = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match stat {
+                // Revalidation: one stat per request allocates nothing, and
+                // a length or modification time that differs from the
+                // entry's re-reads the file and replaces the entry, so a
+                // rebuild while the viewer runs is served fresh.
+                Ok(meta) => {
+                    let modified = meta.modified().ok();
+                    let mut cached = None;
+                    if let Some(LibraryEntry::File {
+                        len,
+                        modified: held_modified,
+                        bytes,
+                    }) = held.get(&file)
+                        && *len == meta.len()
+                        && *held_modified == modified
+                    {
+                        cached = Some(std::sync::Arc::clone(bytes));
+                    }
+                    match cached {
+                        Some(bytes) => bytes,
+                        None => match read(&file) {
+                            Ok(bytes) => {
+                                let bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(bytes);
+                                held.insert(
+                                    file.clone(),
+                                    LibraryEntry::File {
+                                        len: meta.len(),
+                                        modified,
+                                        bytes: std::sync::Arc::clone(&bytes),
+                                    },
+                                );
+                                bytes
+                            }
+                            Err(_) => return text_reply(404, Some(code), missing),
+                        },
+                    }
+                }
+                // A metadata error falls back to the old uncached read for
+                // this request, served and not stored.
+                Err(_) => match read(&file) {
+                    Ok(bytes) => std::sync::Arc::from(bytes),
+                    Err(_) => return text_reply(404, Some(code), missing),
+                },
+            }
+        }
+    };
+    shared(200, content_type, bytes)
 }
 
 fn held_reply(viewer: &Viewer) -> Reply {
@@ -3459,6 +3634,26 @@ fn bare(status: u16, content_type: &'static str, body: Vec<u8>) -> Reply {
         html_page: None,
         worker_policy: false,
         owner: None,
+    }
+}
+
+/// A library reply whose body is the shared immutable bytes the cache holds
+/// for its file. The reply borrows those bytes for the write instead of
+/// copying them per request. A first read copies the file once, into the
+/// cache's own allocation, and a revalidated read replaces that entry.
+fn shared(status: u16, content_type: &'static str, body: std::sync::Arc<[u8]>) -> Reply {
+    Reply {
+        status,
+        content_type,
+        error: None,
+        grey: None,
+        body: Vec::new(),
+        source: None,
+        file_id: None,
+        held_flag: None,
+        html_page: None,
+        worker_policy: false,
+        owner: Some(Box::new(ReplyOwner::Library(body))),
     }
 }
 
@@ -6629,7 +6824,7 @@ mod tests {
                 let reply = library_reply(&root, path, false);
                 if reply.status != 200
                     || reply.content_type != "text/javascript; charset=utf-8"
-                    || reply.body != body.as_bytes()
+                    || reply.bytes() != body.as_bytes()
                 {
                     return Err(format!("{path} answered {}", reply.status));
                 }
@@ -6668,12 +6863,421 @@ mod tests {
             {
                 return Err("a missing module did not name the library build".to_owned());
             }
-            let reply = library_reply(&root, "/lib/dcmjs.js", false);
+            // The dcmjs file was served once at the top of this test, so the
+            // process cache holds its bytes and answers from them, which is
+            // the read-once contract. The missing-file reply this assertion
+            // checks is the state of a server that has not yet read the
+            // file, so it goes through the seam with an empty map.
+            let fresh: std::sync::Mutex<LibraryBytes> =
+                std::sync::Mutex::new(std::collections::HashMap::new());
+            let read = |file: &std::path::Path| std::fs::read(file);
+            let reply = library_reply_through(&fresh, &root, "/lib/dcmjs.js", false, &read);
             if reply.status != 404
                 || reply.error != Some("library")
                 || reply.body != b"dcmjs is not installed. Run npm ci in the repository"
             {
                 return Err(format!("a missing dcmjs answered {}", reply.status));
+            }
+            Ok(())
+        })();
+        std::fs::remove_dir_all(&root).map_err(|error| error.to_string())?;
+        checked
+    }
+
+    #[test]
+    fn library_bytes_read_once_then_served_shared() -> Result<(), String> {
+        // The served library set is read once and shared while the file is
+        // unchanged: the same path requested twice drives one read through
+        // the seam, and both replies carry the file's own bytes with the
+        // unchanged content type. The listed index module's file was written
+        // by `library_root` as "export const index = 1;\n", and that exact
+        // content is the expected reply body. A rebuild of the file is
+        // covered by `library_cache_revalidates_the_file_it_holds`.
+        let root = library_root("cache-shared")?;
+        let checked = (|| {
+            let cache: std::sync::Mutex<LibraryBytes> =
+                std::sync::Mutex::new(std::collections::HashMap::new());
+            let reads = std::cell::RefCell::new(Vec::new());
+            let counted = |file: &std::path::Path| {
+                reads.borrow_mut().push(file.to_path_buf());
+                std::fs::read(file)
+            };
+            let served = root.join("packages/core/dist/index.js");
+            let body = b"export const index = 1;\n";
+            for _ in 0..2 {
+                let reply = library_reply_through(
+                    &cache,
+                    &root,
+                    "/lib/ocelli-core/index.js",
+                    false,
+                    &counted,
+                );
+                if reply.status != 200
+                    || reply.content_type != "text/javascript; charset=utf-8"
+                    || reply.bytes() != body
+                {
+                    return Err(format!("index answered {}", reply.status));
+                }
+            }
+            if reads.borrow().as_slice() != [served.as_path()] {
+                return Err(format!(
+                    "two requests drove {} reads, expected one read of the resolved dist path",
+                    reads.borrow().len()
+                ));
+            }
+            let held = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if held.len() != 1 || !held.contains_key(&served) {
+                return Err("the cache does not hold exactly the resolved file".to_owned());
+            }
+            drop(held);
+            // The file is rebuilt with a different length. The stat
+            // differs from the entry, so the cache re-reads the file,
+            // replaces the entry and serves the new bytes, as before the
+            // cache. Hand-counted: "export const index = 22;\n" is 25
+            // bytes, one longer than the cached 24.
+            let rebuilt = b"export const index = 22;\n";
+            std::fs::write(&served, rebuilt).map_err(|e| e.to_string())?;
+            let reply =
+                library_reply_through(&cache, &root, "/lib/ocelli-core/index.js", false, &counted);
+            if reply.status != 200 || reply.bytes() != rebuilt {
+                return Err("a rebuilt file was not served fresh".to_owned());
+            }
+            if reads.borrow().len() != 2 {
+                return Err(format!(
+                    "a rebuilt file drove {} reads, expected the re-read",
+                    reads.borrow().len()
+                ));
+            }
+            let held = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if held.len() != 1 || !held.contains_key(&served) {
+                return Err("a re-read added a second entry".to_owned());
+            }
+            Ok(())
+        })();
+        std::fs::remove_dir_all(&root).map_err(|error| error.to_string())?;
+        checked
+    }
+
+    #[test]
+    fn library_cache_revalidates_the_file_it_holds() -> Result<(), String> {
+        // The S49 rssfix ruling: every request stats the resolved file, and
+        // the cached entry is re-read and replaced when the stat's length
+        // or modification time differs from the entry's, so a rebuild while
+        // the viewer runs is served fresh. A metadata error falls back to
+        // the old uncached read for that request, and an unchanged file is
+        // read once across requests. The modification times are set
+        // explicitly with `FileTimes`, never by sleeping, so the rows do
+        // not depend on the clock. Hand-counted lengths: "export const
+        // index = 1;\n" is 24 bytes, "= 1234;\n" and "= 4321;\n" are 27,
+        // and "= 5;\n" is 24, so the same-length row keeps the length the
+        // entry holds and the last length row changes it under an unchanged
+        // time.
+        let root = library_root("cache-revalidate")?;
+        let checked = (|| {
+            let cache: std::sync::Mutex<LibraryBytes> =
+                std::sync::Mutex::new(std::collections::HashMap::new());
+            let reads = std::cell::RefCell::new(Vec::new());
+            let counted = |file: &std::path::Path| {
+                reads.borrow_mut().push(file.to_path_buf());
+                std::fs::read(file)
+            };
+            let served = root.join("packages/core/dist/index.js");
+            let set_mtime = |seconds: u64| -> Result<(), String> {
+                let file = std::fs::File::options()
+                    .write(true)
+                    .open(&served)
+                    .map_err(|error| error.to_string())?;
+                file.set_times(std::fs::FileTimes::new().set_modified(
+                    std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds),
+                ))
+                .map_err(|error| error.to_string())
+            };
+            let served_bytes = |row: &str, reply: &Reply, expected: &[u8]| -> Result<(), String> {
+                if reply.status != 200 {
+                    return Err(format!("{row} answered {}", reply.status));
+                }
+                if reply.content_type != "text/javascript; charset=utf-8" {
+                    return Err(format!("{row} answered {}", reply.content_type));
+                }
+                if reply.bytes() != expected {
+                    return Err(format!("{row} served stale or wrong bytes"));
+                }
+                Ok(())
+            };
+            // The first request reads the file once.
+            let reply =
+                library_reply_through(&cache, &root, "/lib/ocelli-core/index.js", false, &counted);
+            served_bytes("the first request", &reply, b"export const index = 1;\n")?;
+            if reads.borrow().len() != 1 {
+                return Err(format!(
+                    "the first request drove {} reads, expected one",
+                    reads.borrow().len()
+                ));
+            }
+            // A rebuild with a different length is served fresh, whatever
+            // its modification time.
+            let rebuilt = b"export const index = 1234;\n";
+            std::fs::write(&served, rebuilt).map_err(|e| e.to_string())?;
+            let reply =
+                library_reply_through(&cache, &root, "/lib/ocelli-core/index.js", false, &counted);
+            served_bytes("the rebuilt length row", &reply, rebuilt)?;
+            if reads.borrow().len() != 2 {
+                return Err(format!(
+                    "a different length drove {} reads, expected the re-read",
+                    reads.borrow().len()
+                ));
+            }
+            // A rebuild with the same length and an explicitly newer
+            // modification time is served fresh too. "export const index =
+            // 4321;\n" is also 27 bytes, and 1_900_000_000 is a fixed
+            // instant after today, so only the time differs.
+            let rebuilt = b"export const index = 4321;\n";
+            std::fs::write(&served, rebuilt).map_err(|e| e.to_string())?;
+            set_mtime(1_900_000_000)?;
+            let reply =
+                library_reply_through(&cache, &root, "/lib/ocelli-core/index.js", false, &counted);
+            served_bytes("the newer time row", &reply, rebuilt)?;
+            if reads.borrow().len() != 3 {
+                return Err(format!(
+                    "a newer modification time drove {} reads, expected the re-read",
+                    reads.borrow().len()
+                ));
+            }
+            // Either difference is enough: the length changes back under an
+            // unchanged modification time, and the file is still served
+            // fresh. "export const index = 5;\n" is 24 bytes, against the
+            // 27 the entry holds, and the time is set to the same fixed
+            // instant the entry now holds.
+            let rebuilt = b"export const index = 5;\n";
+            std::fs::write(&served, rebuilt).map_err(|e| e.to_string())?;
+            set_mtime(1_900_000_000)?;
+            let reply =
+                library_reply_through(&cache, &root, "/lib/ocelli-core/index.js", false, &counted);
+            served_bytes("the equal time row", &reply, rebuilt)?;
+            if reads.borrow().len() != 4 {
+                return Err(format!(
+                    "a different length under an equal time drove {} reads, expected the re-read",
+                    reads.borrow().len()
+                ));
+            }
+            // The unchanged file is read once across requests: two further
+            // requests drive no read at all.
+            for _ in 0..2 {
+                let reply = library_reply_through(
+                    &cache,
+                    &root,
+                    "/lib/ocelli-core/index.js",
+                    false,
+                    &counted,
+                );
+                served_bytes("the unchanged row", &reply, rebuilt)?;
+            }
+            if reads.borrow().len() != 4 {
+                return Err(format!(
+                    "unchanged requests drove {} reads, expected four",
+                    reads.borrow().len()
+                ));
+            }
+            // A metadata error falls back to the old uncached read for that
+            // request. The file is gone, so the stat fails, and the seam
+            // read stands in for a rebuild that answers: each request reads
+            // once, so the second request reads again instead of serving
+            // the first request's bytes.
+            std::fs::remove_file(&served).map_err(|e| e.to_string())?;
+            let fallback = |file: &std::path::Path| -> std::io::Result<Vec<u8>> {
+                reads.borrow_mut().push(file.to_path_buf());
+                Ok(b"export const rebuilt = 1;\n".to_vec())
+            };
+            for _ in 0..2 {
+                let reply = library_reply_through(
+                    &cache,
+                    &root,
+                    "/lib/ocelli-core/index.js",
+                    false,
+                    &fallback,
+                );
+                served_bytes(
+                    "the metadata error row",
+                    &reply,
+                    b"export const rebuilt = 1;\n",
+                )?;
+            }
+            if reads.borrow().len() != 6 {
+                return Err(format!(
+                    "a metadata error drove {} reads, expected one uncached read per request",
+                    reads.borrow().len()
+                ));
+            }
+            // A read error after a successful stat is not cached either:
+            // the file is on disk, so the stat succeeds, and the seam read
+            // stands in for a permission refusal or a file removed between
+            // the stat and the read. The reply is the 404 with its error
+            // code, the held entry keeps the bytes it already had, and the
+            // next request through a working read serves the file. Hand
+            // count: "export const index = 7;\n" is 24 bytes, the same
+            // length the entry holds, so the recovery read is driven by the
+            // fresh modification time alone.
+            let rebuilt = b"export const index = 7;\n";
+            std::fs::write(&served, rebuilt).map_err(|e| e.to_string())?;
+            let failing = |file: &std::path::Path| -> std::io::Result<Vec<u8>> {
+                reads.borrow_mut().push(file.to_path_buf());
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "the seam read refused",
+                ))
+            };
+            let reply =
+                library_reply_through(&cache, &root, "/lib/ocelli-core/index.js", false, &failing);
+            if reply.status != 404 || reply.error != Some("library") {
+                return Err(format!(
+                    "a read error after a stat answered {} {:?}",
+                    reply.status, reply.error
+                ));
+            }
+            if reply.body
+                != b"the library build is not on disk. Run npm run build -w @ocelli/core in the repository"
+            {
+                return Err("a read error after a stat did not name the library build".to_owned());
+            }
+            if reads.borrow().len() != 7 {
+                return Err(format!(
+                    "a read error after a stat drove {} reads, expected the one failed read",
+                    reads.borrow().len()
+                ));
+            }
+            match cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&served)
+            {
+                Some(LibraryEntry::File { bytes, .. })
+                    if bytes.as_ref() == &b"export const index = 5;\n"[..] => {}
+                _ => return Err("a failed read replaced the held entry".to_owned()),
+            }
+            let reply =
+                library_reply_through(&cache, &root, "/lib/ocelli-core/index.js", false, &counted);
+            served_bytes("the recovery row", &reply, rebuilt)?;
+            if reads.borrow().len() != 8 {
+                return Err(format!(
+                    "the recovery request drove {} reads, expected the re-read",
+                    reads.borrow().len()
+                ));
+            }
+            Ok(())
+        })();
+        std::fs::remove_dir_all(&root).map_err(|error| error.to_string())?;
+        checked
+    }
+
+    #[test]
+    fn mark_documents_is_served_from_the_shared_cache() -> Result<(), String> {
+        // N1. The compiled-in marks script is served from the same shared
+        // cache as the `/lib/` files instead of copied per request: the one
+        // fixed route resolves to one static entry, no file is read through
+        // the seam, the served bytes are the compiled-in script itself, and
+        // two requests leave the map holding that one entry.
+        let cache: std::sync::Mutex<LibraryBytes> =
+            std::sync::Mutex::new(std::collections::HashMap::new());
+        let reads = std::cell::RefCell::new(Vec::new());
+        let counted = |file: &std::path::Path| {
+            reads.borrow_mut().push(file.to_path_buf());
+            std::fs::read(file)
+        };
+        for _ in 0..2 {
+            let reply = library_reply_through(
+                &cache,
+                std::path::Path::new(""),
+                "/mark-documents.mjs",
+                false,
+                &counted,
+            );
+            if reply.status != 200
+                || reply.content_type != "text/javascript; charset=utf-8"
+                || reply.bytes() != MARK_DOCUMENTS.as_bytes()
+            {
+                return Err(format!("/mark-documents.mjs answered {}", reply.status));
+            }
+        }
+        if !reads.borrow().is_empty() {
+            return Err("the static route drove a file read".to_owned());
+        }
+        let held = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if held.len() != 1 || !held.contains_key(std::path::Path::new("/mark-documents.mjs")) {
+            return Err("the static route never entered the shared cache".to_owned());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn library_cache_refuses_outside_paths_and_never_caches_them() -> Result<(), String> {
+        // The bound: only a path that resolves to a served file reaches the
+        // map. Every refused path answers as before, drives no read through
+        // the seam, and leaves the map empty, including a listed name whose
+        // build is missing, which keeps its library error and is not cached.
+        let root = library_root("cache-bound")?;
+        let checked = (|| {
+            let cache: std::sync::Mutex<LibraryBytes> =
+                std::sync::Mutex::new(std::collections::HashMap::new());
+            let reads = std::cell::RefCell::new(Vec::new());
+            let counted = |file: &std::path::Path| {
+                reads.borrow_mut().push(file.to_path_buf());
+                std::fs::read(file)
+            };
+            for path in [
+                "/lib/ocelli-core/index.test.js",
+                "/lib/ocelli-core/other.js",
+                "/lib/ocelli-core/../x.js",
+                "/lib/ocelli-core/index",
+                "/lib/other.js",
+                "/lib/dcmjs.es.js",
+            ] {
+                let reply = library_reply_through(&cache, &root, path, false, &counted);
+                if reply.status != 404 || reply.error.is_some() {
+                    return Err(format!(
+                        "{path} answered {} {:?} instead of the plain refusal",
+                        reply.status, reply.error
+                    ));
+                }
+                if !reads.borrow().is_empty() {
+                    return Err(format!("{path} drove a read"));
+                }
+                if !cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty()
+                {
+                    return Err(format!("{path} entered the cache"));
+                }
+            }
+            let absent = LIBRARY_FILES
+                .iter()
+                .find(|name| **name != "index")
+                .ok_or_else(|| "the list has one name".to_owned())?;
+            let reply = library_reply_through(
+                &cache,
+                &root,
+                &format!("/lib/ocelli-core/{absent}.js"),
+                false,
+                &counted,
+            );
+            if reply.status != 404 || reply.error != Some("library") {
+                return Err(format!("a missing {absent} answered {}", reply.status));
+            }
+            if reads.borrow().len() != 1 {
+                return Err("the missing build was not read once".to_owned());
+            }
+            if !cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+            {
+                return Err("a failed read was cached".to_owned());
             }
             Ok(())
         })();
@@ -6705,7 +7309,7 @@ mod tests {
                 let reply = library_reply(&root, &format!("/lib/ocelli-core/{name}.js"), false);
                 assert_eq!(reply.status, 200);
                 assert_eq!(reply.content_type, "text/javascript; charset=utf-8");
-                assert_eq!(reply.body, bytes.as_bytes());
+                assert_eq!(reply.bytes(), bytes.as_bytes());
             }
             let video = root.join("crates/ocelli-wasm/pkg-video");
             std::fs::create_dir_all(&video).map_err(|e| e.to_string())?;
@@ -6732,7 +7336,7 @@ mod tests {
                 let reply = library_reply(&root, &path, false);
                 assert_eq!(reply.status, 200);
                 assert_eq!(reply.content_type, mime);
-                assert_eq!(reply.body, bytes);
+                assert_eq!(reply.bytes(), bytes);
             }
             Ok(())
         })();
@@ -7042,10 +7646,10 @@ mod tests {
                 let reply = library_reply(&root, path, true);
                 if reply.status != 200
                     || reply.content_type != mime
-                    || reply.body != bytes
+                    || reply.bytes() != bytes
                     || reply.error.is_some()
                 {
-                    if reply.status == 200 && reply.content_type == mime && reply.body != bytes {
+                    if reply.status == 200 && reply.content_type == mime && reply.bytes() != bytes {
                         return Err(format!("armed {path} served the unarmed build"));
                     }
                     return Err(format!("armed {path} answered {}", reply.status));
@@ -7054,7 +7658,7 @@ mod tests {
                 if plain.status != 200 || plain.error.is_some() {
                     return Err(format!("unarmed {path} answered {}", plain.status));
                 }
-                if plain.body == bytes {
+                if plain.bytes() == bytes {
                     return Err(format!("unarmed {path} served the trap build"));
                 }
             }
@@ -7148,7 +7752,7 @@ mod tests {
                 let reply = library_reply(&root, path, false);
                 if reply.status != 200
                     || reply.content_type != mime
-                    || reply.body != bytes
+                    || reply.bytes() != bytes
                     || reply.error.is_some()
                 {
                     return Err(format!("{path} answered {}", reply.status));
@@ -7280,7 +7884,7 @@ mod tests {
                 let reply = library_reply(&root, path, false);
                 if reply.status != 200
                     || reply.content_type != mime
-                    || reply.body != bytes
+                    || reply.bytes() != bytes
                     || reply.error.is_some()
                 {
                     return Err(format!("{path} answered {}", reply.status));

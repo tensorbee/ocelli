@@ -1,7 +1,7 @@
 # Frame open
 
-**F-IDs that contributed:** F-191, F-210, F-229, F-239, F-240, F-202
-**Last updated:** 2026-11-28
+**F-IDs that contributed:** F-191, F-210, F-229, F-239, F-240, F-202, F-241
+**Last updated:** 2026-12-02
 
 `open_frame` reads one Part 10 object and returns the inputs `LutChain`
 already accepts. It does not map samples. The example helper maps the
@@ -138,6 +138,34 @@ stay absent.
 A private creator is an odd group element `(gggg,00xx)` with `xx` from `0x10`
 to `0xFF`. The record is the creator string. Private values are not copied
 into it.
+
+## Video streams and `YBR_PARTIAL_420`, F-241
+
+`video_stream(metadata, pixel_data, transfer_syntax)` extracts one video
+stream's bytes and nothing else. It refuses a transfer syntax outside the
+sixteen video ones with `NotVideoTransferSyntax`, runs the photometric gate
+below, refuses Pixel Data that is not encapsulated with `NotEncapsulated`,
+and refuses a stream of no bytes, zero fragments or empty ones with
+`EmptyStream`. The fragments are concatenated in one allocation sized once
+from the fragments themselves, so the copy never regrows per fragment. A
+present `(7FE0,0003)`, Encapsulated Pixel Data Value Total Length, PS3.5
+A.4 note 2, must account for the whole stream: the VR is UV, the dictionary's
+row for the tag, so a conformant value projects as one Unsigned64, and the
+one value may be the byte count or the byte count without the one trailing
+zero pad byte an odd-length stream carries. An empty value maps to absent
+exactly as a missing element does, PS3.5 7.4.5, because the element is
+Type 3. Any other length is refused naming the tag rather than cutting the
+bytes or ignoring the element.
+
+`photometric_of` runs for both routes and the routes refuse differently.
+The frame route refuses `YBR_PARTIAL_420` with `VideoOnlyPhotometric`,
+naming the video-only code rather than an unknown one, because PS3.5 8.2.5
+to 8.2.11 put the code on the video transfer syntaxes only. The video route
+accepts `YBR_PARTIAL_420`, and `MONOCHROME2` only on the syntaxes whose
+section allows a single-component stream, PS3.5 8.2.5 and 8.2.6 for the
+MPEG-2 ones, while 8.2.7 requires `YBR_PARTIAL_420` and no `MONOCHROME2` is
+transcribed for the H.264 and HEVC sections. Any other known code on the
+video route is refused with `NotVideoPhotometric`.
 
 ## Palette tables and the ICC flag, F-239
 

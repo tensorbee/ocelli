@@ -4,8 +4,8 @@
 **Normative source**: `docs/hld/13-core-types.md` sections 16 and 16.1,
 `docs/hld/15-lut-chain.md` sections 18 through 18.3, DICOM PS3.3 C.7.6.2,
 C.7.6.3, C.7.9 and C.11
-**F-IDs that contributed:** F-018, F-029, F-030, F-041, F-044, F-046, F-216, F-229, F-239, F-240, F-227, F-271, F-279, F-247
-**Last updated:** 2026-11-20
+**F-IDs that contributed:** F-018, F-029, F-030, F-041, F-044, F-046, F-216, F-229, F-239, F-240, F-227, F-271, F-279, F-247, F-241
+**Last updated:** 2026-12-02
 
 Living current-state document. It describes what the code does today.
 
@@ -471,7 +471,7 @@ arithmetic and `ocelli-codec` carrying five codec libraries, so the mapping
 between them is owed by whichever story first wires a decoder's output into this
 stage. `PixelRepresentation` already has this shape for the same reason.
 
-### The routes, and the two that are refused
+### The routes, and the three that are refused
 
 | Resolved space | What happens |
 |---|---|
@@ -480,6 +480,7 @@ stage. `PixelRepresentation` already has this shape for the same reason.
 | `YBR_FULL` | inverse full-range matrix |
 | `YBR_FULL_422` | chroma replicated across the pair, then the full-range matrix |
 | `YBR_PARTIAL_422` | chroma replicated, then the partial-range matrix |
+| `YBR_PARTIAL_420` | no stored form at all, PS3.5 8.2: the stored-sample route refuses it with `VideoPlanesRequired`, and the route is the decoded planes, below |
 | `YBR_ICT`, `YBR_RCT`, `XYB` | refused, `CodecOwnedColorTransform` |
 | `MONOCHROME1`, `MONOCHROME2` | refused, `ColorTransformNotApplicable` |
 
@@ -528,6 +529,51 @@ for an `XYB` frame would be refused here rather than passed through as RGB.
 
 The 4:2:2 upsample **replicates** rather than interpolating. PS3.3 names no
 filter, so interpolation would invent values the standard does not define.
+
+### The 4:2:0 video route, F-241
+
+`YBR_PARTIAL_420` is the one colour space whose samples never arrive as
+stored values: PS3.5 8.2 forbids a native encoding of it, so the route is
+the three decoded planes, and the stored-sample entry points refuse the
+space by name. `video_planes_from_copy` builds `VideoPlanes` from the tight
+decoded-plane formats the browser and native video routes share: `I420`,
+separate 8-bit luma, Cb and Cr planes, `Nv12`, 8-bit luma followed by
+interleaved Cb, Cr pairs, and `I420P10`, separate little-endian 16-bit words
+with 10 meaningful bits.
+
+`ColorTransform::map_video_planes` converts one frame. It refuses a
+non-420 transform with `VideoPlanesRequired`, refuses an odd column count or
+an odd row count with `SubsampledChromaAlignment`, because 4:2:0 chroma is
+half the luma resolution on both axes, and checks each plane's length
+against the pixel count before a sample is read. Luma is read per pixel and
+one Cb, Cr pair is shared by each 2 by 2 block. The 8-bit offsets scale by
+`2^(n - 8)` in both ranges: the studio rule of ITU-R BT.709 Part 4 and
+BT.601, and the full-range chroma offset `128 * 2^(n - 8)` is exactly
+Rec. ITU-T H.273 8.3's `2^(n - 1)`, so one scale serves both.
+
+The inverse matrix and range come from the stream's own colour description
+through `VideoMatrix::select`, and from PS3.3's equations when the stream
+signals none: `matrix_coefficients` 1 selects BT.709, 5 and 6 select BT.601,
+and 2, the unspecified code point, selects PS3.3's equations, which are the
+studio-range form of BT.601, PS3.5 8.2.8. Any other value, BT.2020 among
+them, is refused with `UnsupportedMatrixCoefficients` naming the value
+rather than drawn through a matrix it does not signal. A full-range flag of
+1 selects the full-range form of the signalled matrix. The description is
+attached once through `with_video_colour`, which refuses a transform that is
+not the 4:2:0 space with `VideoColourNotApplicable`.
+
+On this route the display scale is the shift applied after the matrix,
+F-241 item 8, because that matrix runs at the planes' own depth. Studio
+range returns to 8 bits by the display scale's exact division. Full range
+quantises by Rec. ITU-T H.273 (V4) 8.3, equations 36 to 38, whose n-bit
+excursion is `2^n - 1` and not `255 * 2^(n - 8)`, so the output is
+normalised by the excursion's reciprocal gain `255 / (2^n - 1)`, which only
+equals the display scale's division at 8 bits, where both are 1. No ICC
+profile attaches to this space: its matrix and range are the stream's own
+description, F-240's device-profile subset does not attach, and `icc`
+answers `None` there so the caller names the omission instead of it staying
+quiet, D-30. The measured divergence from the browser's own colour, AC16,
+is recorded under "F-241 candidate Chrome video colour observation" below.
 
 ### The inverse matrices, and a measured divergence
 

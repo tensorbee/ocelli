@@ -1,7 +1,7 @@
 # Render graph
 
-**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282
-**Last updated:** 2026-11-15
+**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246
+**Last updated:** 2026-12-02
 
 HLD section 22's graph and scheduler, made into `crates/ocelli-render::graph`.
 
@@ -475,6 +475,50 @@ tie rule the hardware states. No tier C path is the counterpart of that store,
 because tier C always draws monochrome through a table, and no colour route on
 any tier reaches it. By the lead's ruling R3 the store is recorded as measured
 and not changed.
+
+## The CPU raster's interpolation mode, F-246
+
+`Interpolation` in `crates/ocelli-render/src/interpolation.rs` declares the
+two modes a stack display samples with: `Nearest` is `0` and `Linear` is `1`.
+`Interpolation::from_mode` refuses any other value with
+`InterpolationError::Unavailable`, so an undeclared mode is refused before
+anything changes.
+
+`CpuRaster::set_interpolation(mode: u32)` is a trial: it changes the next
+draw and marks the frame dirty only when the mode actually changes, so an
+identical repeat invalidates nothing. A mode that is not one of the two
+declared ones is refused `RasterError::Unavailable` before the raster's state
+moves, so a refusal preserves the mode and every drawn byte. Both modes are
+available on tier C. The declared table's tier B linear capability is the
+caller's fact through `available_when`, whose `tier_b_linear: false` is the
+test double: a draw that must refuse linear on tier B refuses it and does not
+return the nearest texel in its place.
+
+The two modes sample at different geometric points. Nearest forwards the same
+numbers to `texel_of`, which reads a corner-origin image coordinate. Linear
+treats `0` as the centre of texel `(0, 0)` and blends the four texels around
+the coordinate, weighted by the fractions, through `blend_points` and
+`blend_display`. The raster passes an index to linear and `index + 0.5` to
+`texel_of`, so the two modes are never one geometric point. A linear
+footprint that leaves the image is `InterpolationError::Outside` and is not
+clamped, so the destination stays unchanged. The native preview route's
+display draw uses the same `blend_points` weights and the same Nearest texel
+rule for its target-extent sampling, subtracting 0.5 on both axes before it
+blends.
+
+F-246 changed nothing on the GPU route. That route has taken a mode since
+F-194: `RenderGraph::set_stack_interpolation` writes it into the camera
+uniform's spare lane `scale.y`, the stack shader blends four `textureLoad`s
+for Linear, and a mode the tier does not offer, or Linear on an orthographic
+plane, is refused with `GraphError::InterpolationUnavailable` or
+`SecondInterpolant`. The folder viewer's display route does not drive the GPU
+setter: its mode travels to the CPU raster alone.
+
+On wasm the raster's setter is reached through `setCpuInterpolation`, the
+`ocelli-wasm` canvas export that maps the session's own setter onto it, and
+the folder viewer's render worker applies the mode it receives beside the
+frame in F-202's one-command batch. `wasm-bindgen` stays in `ocelli-wasm`
+alone and no pixel crosses that boundary: the mode travels as one integer.
 
 ## Tiers
 

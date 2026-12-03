@@ -1,7 +1,7 @@
 # Public API
 
-**F-IDs that contributed:** F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-068, F-069, F-072, F-071, F-073, F-074, F-075, F-076, F-077, F-078, F-079, F-080, F-084, F-081, F-082, F-083, F-085, F-086, F-087, F-088, F-090, F-091, F-089, F-092, F-093, F-094, F-095, F-098, F-099, F-096, F-097, F-196, F-105, F-108, F-106, F-107, F-109, F-112, F-114, F-111, F-115, F-116, F-117, F-118, F-199, F-200, F-201, F-230, F-231, F-236, F-225, F-215, F-245, F-205, F-279, F-247, F-248, F-249, F-263, F-265, F-284, F-202
-**Last updated:** 2026-11-29
+**F-IDs that contributed:** F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-068, F-069, F-072, F-071, F-073, F-074, F-075, F-076, F-077, F-078, F-079, F-080, F-084, F-081, F-082, F-083, F-085, F-086, F-087, F-088, F-090, F-091, F-089, F-092, F-093, F-094, F-095, F-098, F-099, F-096, F-097, F-196, F-105, F-108, F-106, F-107, F-109, F-112, F-114, F-111, F-115, F-116, F-117, F-118, F-199, F-200, F-201, F-230, F-231, F-236, F-225, F-215, F-245, F-205, F-279, F-247, F-248, F-249, F-263, F-265, F-284, F-202, F-252, F-283, F-241
+**Last updated:** 2026-12-02
 
 The viewport, scene and tool surface. It is a new API, HLD section 2.1.
 F-101 built the wire. F-104 moved every boundary number into one Rust table
@@ -119,10 +119,13 @@ means refining. `readViewportState` reads a 96-byte copy into plain numbers.
 `ocelli-dicom` exports `has_presentation_mask` and `presentation_mask`
 beside `read_overlays`, and `ocelli-render` exports `mask_display_bytes`
 beside `display_index`. These are Rust-side exports for the two drawing
-consumers. `@ocelli/core` gains nothing: the mask never crosses the
-wasm boundary, no new command kind, ring kind or TypeScript declaration
-exists for it, and the page sees only the toggle, the two reply headers and
-the notice text.
+consumers. `@ocelli/core` gains nothing: no `@ocelli/core` export, command
+kind, ring kind or TypeScript declaration exists for the mask. On the remote
+route the mask bits do cross a wasm boundary without ever being pixels: the
+decode module's `mask_ptr` and `mask_len` exports hand the wire form to the
+page's worker relay, and the render module's `accept_presentation_mask`
+accepts it beside the frame commit, so the library surface still sees only
+the page's toggle, the two reply headers and the notice text.
 
 ## Options and refusals
 
@@ -199,6 +202,31 @@ folder viewer example's own, written in `examples/folder-viewer/src` and
 served by that viewer, and the library's surface is unchanged by it. The
 pieces the example reuses, `holdSessionBytes` and `exportDecodedFrame` in
 `packages/core/src/bulk.ts`, already shipped.
+
+## The video source, F-241
+
+F-241 adds the library video surface, `packages/core/src/video.ts`, exported
+from the package index: the `VideoSource` class, `loadVideo`, `readMetadata`,
+`VideoError` and `VideoControlRefused`, the `VIDEO_ERROR_CODES` worker codes,
+and the value and protocol types beside them, `VideoStream`, `VideoMetadata`,
+`VideoSourceOptions`, `VideoPresentationState` and
+`VideoModuleExports` among them. A `VideoSource` owns one worker built on
+`packages/core/src/video.worker.ts` and binds one presentation canvas whose
+control transfers to it, so the element must not already have been
+transferred. The inputs are mutually exclusive and typed as never together: a
+`stream`, an `instance` or a `dicomweb` request. `VideoSourceOptions` has a
+declared key list, `VIDEO_SOURCE_OPTION_KEYS` in `options.ts`, whose
+completeness against the type is a compile-time check, and `moduleUrl`
+names the built video module's `ocelli_wasm.js` while `mpeg2ModuleUrl` names
+F-242's MPEG-2 module, required for an MPEG-2 stream and refused when present
+and not a non-empty string. The stream bytes cross by structured clone, not
+by transfer, so a refused open leaves the caller's stream intact for its
+retry, and the presentation is a worker-side fence: an obsolete response
+cannot settle, refuse or publish a newer show. `readMetadata` parses the
+worker's metadata JSON into a `VideoMetadata` on the main thread, and
+`VIDEO_ERROR_CODES` is the one numeric code vocabulary both sides share, so
+a refusal crosses the worker boundary as a code and a message, never as a
+pixel.
 
 ## Scene and stack viewport
 
@@ -404,6 +432,8 @@ F-086 adds `interpolate_labelmap` in `ocelli-seg`. A slice is a key when any sam
 F-087 adds `windowDrag`, `windowRegion`, `stackDrag` and `MANIPULATION_TOOLS` in `packages/core`. A window drag adds the horizontal pixel delta divided by 256 to the centre, and the upward pixel delta divided by 256 to the width. A width that is not greater than 0 is refused. The caller basis is not written. A region window uses the mid-span of the caller samples, and a span of 0 is refused. A stack step truncates the upward delta divided by 256 toward zero, and a step of 0 is refused. Pan and zoom stay the F-069 expressions. The five names bind to Pan, Zoom, SetWindow, SetWindow and Scroll. These functions do not pack a command and do not apply a VOI LUT.
 
 F-088 adds `crosshairLines`, `referenceLines` and `referenceCursor` in `packages/core`. The horizontal segment spans the viewport width at the projected y. The vertical segment spans the viewport height at the projected x. The edges are inside. A point outside, a non-finite coordinate, or a non-positive side returns nothing. `referenceLines` is `crosshairLines`. The functions do not project and do not read a frame of reference.
+
+F-252 adds the linked cursor's geometry. `ocelli_viewport::link` adds `point_on_plane`, the patient point of an index point on an `ImagePlane`, PS3.3 C.7.6.2.1.1, refused when either spacing is zero, because `index_to_world` substitutes 1.0 there, `locate_on_plane`, the inverse projection as a `PlaneLocation` of fractional column, fractional row, first pixel centre 0, and the signed distance along `slice_normal`, and `nearest_slice_to_point`, the index into a stack of `Option<ImagePlane>` whose plane is nearest the point, each slice measured against its own `slice_normal`, ties to the highest index, a `None` entry skipped. `ocelli-volume` adds `HeldPlane::follow`, `HeldPlane::offset_from_plane`, `nearest_index`, `within_display_threshold`, `page_from_index`, `index_from_page`, `page_inside`, `named_hold` and `ObliquePlane::locate`, described beside their sections in `docs/lld/volumes.md`, and `ocelli_viewport::link` re-exports the threshold, dead-zone, page-pixel and plane-location rules with `HeldPlane` beside `FrameOfReferenceUid`, so the folder viewer reaches every rule through one crate and no rule has a second copy. `volume_cursor_cell` and `volume_cursor_point` in `ocelli-wasm`'s volume module are the MPR exports the volume worker calls, and neither returns a pixel. The behaviour is cornerstone3D 5.8.2's `ReferenceCursors` with two deliberate departures: `nearest_slice_to_point` is the scan over the whole stack, not `getClosestStackImageIndexForPoint`'s walk from the shown index, which breaks on the first increase and assumes spatial order a page list need not have, and the cursor draws F-088's full-span lines in place of the four-arm cursor, a style difference and not a capability loss. The threshold, the dead zone, the rounding and the page-pixel convention live in the Rust side, which the `/cursor` route and the volume worker call rather than restate.
 
 F-090 adds `rotationDrag`, `orientationQuadrant` and `ROTATION_TOOLS` in `packages/core`. The drag is the F-069 delta. It adds the horizontal pixel delta divided by 256 to the caller radians. TrackballRotate, VolumeRotate and PlanarRotate bind to Rotate. The quadrant truncates the angle divided by a quarter turn toward zero, then wraps into 0, 1, 2 or 3. A negative quarter turn is 3. OrientationController is that function and is not a registry tool. The module does not write a camera.
 

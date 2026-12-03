@@ -27,6 +27,7 @@ pub(crate) enum SurfaceRow {
 /// What a surface move request plans, the state machine's answer to
 /// "whether a request moves it".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "volume-worker"))]
 pub(crate) enum MovePlan {
     /// The surface already sits on the requested row, the no-op the
     /// repeated slab request and the plane path's every draw take.
@@ -39,6 +40,7 @@ pub(crate) enum MovePlan {
     RefusedNoSlabRow,
 }
 
+#[cfg(any(test, feature = "volume-worker"))]
 impl MovePlan {
     /// Whether the plan moves the surface at all, the answer
     /// `volume_move_surface` reports so a caller knows whether its own
@@ -122,11 +124,6 @@ impl SurfaceState {
         }
     }
 
-    /// Whether the surface sits on the slab row.
-    pub(crate) fn on_slab(self) -> bool {
-        self.on_slab
-    }
-
     /// Which row holds the surface, the machine's first answer. It is the
     /// row a resize reconfigures, AC24's "the row that holds it", and the
     /// row a window change calls `set_voi` on, plan row 534: a slab cell's
@@ -137,6 +134,25 @@ impl SurfaceState {
         } else {
             SurfaceRow::Plane
         }
+    }
+
+    /// The plan for re-attaching a canvas to this cell, S6's lead ruling
+    /// after slice 4 review pass 1: the slab row id is kept or its graph
+    /// slot is released, never a slot leaked with the id dropped.
+    pub(crate) fn reattach_plan(self) -> ReattachPlan {
+        if self.on_slab {
+            ReattachPlan::ReleaseSlabRow
+        } else {
+            ReattachPlan::KeepSlabRow
+        }
+    }
+}
+
+#[cfg(any(test, feature = "volume-worker"))]
+impl SurfaceState {
+    /// Whether the surface sits on the slab row.
+    pub(crate) fn on_slab(self) -> bool {
+        self.on_slab
     }
 
     /// The plan for a request that wants the surface on the slab row
@@ -183,17 +199,6 @@ impl SurfaceState {
         Self {
             on_slab: false,
             has_slab_row: self.has_slab_row,
-        }
-    }
-
-    /// The plan for re-attaching a canvas to this cell, S6's lead ruling
-    /// after slice 4 review pass 1: the slab row id is kept or its graph
-    /// slot is released, never a slot leaked with the id dropped.
-    pub(crate) fn reattach_plan(self) -> ReattachPlan {
-        if self.on_slab {
-            ReattachPlan::ReleaseSlabRow
-        } else {
-            ReattachPlan::KeepSlabRow
         }
     }
 

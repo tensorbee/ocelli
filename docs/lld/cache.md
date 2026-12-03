@@ -1,7 +1,7 @@
 # Cache
 
 **F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227, F-246, F-248, F-275, F-279, F-203
-**Last updated:** 2026-11-28
+**Last updated:** 2026-12-02
 
 One budget, three tiers, explicit eviction. HLD section 8's sentence, and HLD
 section 20's `Budgeted` trait and `Lru<K, V>`, made into `crates/ocelli-cache`.
@@ -311,12 +311,16 @@ not yet written.
 
 F-246's display requests are admitted through this same gate by the drawn
 target's byte length, not the source's, and the native process keeps no cache
-of display replies. The only reply identity the page owns today is its
-`cacheKey` over the request inputs. The full display cache key the F-246 plan
-lists under its step 4, source and file and frame, window, preset, invert and
-mask, mode and unrotated target extent, is the page's identity and lands with
-the page slice, plan step 6. Until then a display reply is drawn per request
-and charged like any other grey.
+of display replies. The page's reply identity is its `cacheKey`: the file's
+serial, the frame, the window word, which takes the chosen override window
+first, else the active preset, else `colour` for a colour image, and the
+file's window key and series header otherwise, the invert flag, the
+presentation-mask toggle, and, for
+a view that derives one display request, the committed or trialled
+interpolation mode and the unrotated target extent as `mode@WxH`. A
+source-size reply, a waveform, a video and a remote cell derive no display
+request and keep the empty tail word, so those keys are unchanged from their
+pre-F-246 shape.
 
 A page that abandons a request closes its connection, which releases its grey
 at once, within a millisecond when measured. A client that keeps a connection

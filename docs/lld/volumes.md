@@ -1,7 +1,7 @@
 # Volumes
 
-**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203
-**Last updated:** 2026-11-28
+**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252
+**Last updated:** 2026-12-02
 
 HLD section 19's volume, made into `crates/ocelli-volume`. Spacing comes from
 `ImagePositionPatient` projected on the slice normal, DICOM PS3.3
@@ -24,6 +24,9 @@ C.7.6.2.1.1. `SpacingBetweenSlices`, `SliceThickness`, `SliceLocation`,
 | `VolumeKey` | The series id a cached volume is stored under |
 | `VolumeCache` | Its own `Lru` on `CacheTier::Decoded`, with its own budget |
 | `HeldPlane` | One plane held at an index. The anchor is the world point of index 0. `Volume` does not store this plane or the UID |
+| `PlaneLocation` | Where a patient point sits against one plane: the fractional column and row, first pixel centre 0, and the signed distance along the plane's unit normal |
+| `Follow` | What a follow asks of a held plane: `Kept`, or `Moved(u32)`, the whole index the plane moves to |
+| `FollowRefusal` | Why a follow cannot name an index: `Edge`, the point beyond either face of the extent, or `Unavailable`, inputs that cannot define one |
 | `PlaneRecord` | One slice's header-only evidence: frame of reference, `ImagePlane`, `StoredPixelDescription`, Rescale Slope, Rescale Intercept and Modality LUT form |
 | `ModalityLutKind` | `Rescale` or `Sequence`, the form of one instance's Modality LUT |
 | `PlaneCandidate` | The one grouped set of plane records, ready for `Volume::assemble_planes` |
@@ -228,6 +231,19 @@ that is not strictly positive is `VolumeError::ObliquePlane`. Nothing is
 allocated. `PlaneOutOfRange` stays the fixed-index error for `OrthoPlane`.
 Axial, sagittal and coronal stay `OrthoPlane`. `reslice` is unchanged.
 
+`ObliquePlane::locate(point)` is the inverse of `pixel_world`, PS3.3
+C.7.6.2.1.1. It builds the three columns `row * column_mm`,
+`column * row_mm` and the unit `row x column`, the construction
+`ImagePlane::index_to_world` uses for a stack plane, and applies the inverse
+of that three-by-three matrix to `point - origin`. The first two components
+are `column` and `row`, and the third is `distance_mm`, the signed distance
+`unit_normal . (point - origin)` a display threshold compares. It is `None`
+for a non-finite point, a zero or non-finite `row x column`, a determinant
+that is zero or not finite, or any result that is not finite.
+`pixel_world` stays the one forward equation and is not rewritten, so a
+patient point crosses between a held plane and a reslice through one pair of
+functions.
+
 Display on tier A and tier B reuses `show_ortho`. That path adds no second
 upload, but the plane now carries a presence mask beside its texture,
 written in the same upload and applied after the LUT in the shared stack
@@ -334,6 +350,20 @@ The plane equation is public as `ObliquePlane::pixel_world(column, row)` in
 worker's probe reads it for the pointer readout's patient position, and
 nothing re-derives the equation across the wasm boundary.
 
+`named_hold(volume, name, index)` is the held still plane of one named plane
+and that axis's extent, the cursor's hold on an MPR cell. The still axis
+resolves through the same resolver `named_plane` uses, so the axis a named
+cell holds and the axis it follows cannot disagree. The hold's anchor is
+`volume.voxel_world` of still index 0, its normal
+`volume.direction.col(still)`, its spacing `volume.spacing[still]` and its
+index the held index, and the extent is `volume.dims[still]`. The direction
+columns are the orientation's row and column and the unit slice normal, so
+the hold's normal is unit length. An `index` outside `[0, dim - 1]` on the
+resolved still axis, or a zero dimension there, is
+`VolumeError::PlaneOutOfRange`, the same range authority `named_plane`
+applies, so a hold and a reslice of the same named cell accept the same
+indexes.
+
 ## The user oblique
 
 `oblique_plane(volume, base, horizontal_degrees, vertical_degrees)`
@@ -402,6 +432,53 @@ point is `PlaneSyncError::Unavailable`. A non-finite result is the same
 error. There is no tolerance on the length. The same index is the result
 on tier A, tier B and tier C. The function has no tier argument and creates
 no device.
+
+F-252's follow rule sits beside it. `HeldPlane::offset_from_plane` is the
+signed millimetre offset of `point` from the plane's current origin, the
+anchor plus the stored index times spacing along the normal, and
+`index_through_point`, `follow` and the volume worker's draw distance all
+call it, so they cannot disagree about where the plane sits or how far the
+point is from it.
+
+`HeldPlane::follow(point, extent)` names what the plane does for `point`, in
+this order: the signed offset, then the dead zone, then the rounding. The
+dead zone compares the offset itself, not a product rebuilt from an index.
+An offset whose absolute value is below `DEAD_ZONE_MM`, 0.5 mm, is
+`Follow::Kept`. Outside the dead zone the fractional index is
+`index + offset / spacing_mm`, exactly what `index_through_point` returns,
+rounded by `nearest_index` over `extent`. A rounded index equal to the held
+index is `Follow::Kept`, otherwise `Follow::Moved(index)`. A
+`FollowRefusal::Edge` refusal keeps the plane where it is, so the caller
+reads it as "stay". `FollowRefusal::Unavailable` covers the same inputs
+`index_through_point` refuses. The follow does not write the plane and does
+not read a voxel or a UID, like `index_through_point`.
+
+`nearest_index(fractional, extent)` is the rounding rule. The edges are
+symmetric: a fractional index from `-0.5` to `extent - 0.5` inclusive maps
+to the nearest whole index inside `0` to `extent - 1`, an interior tie goes
+to the higher index, and a tie at either edge resolves inward, so `f = -0.5`
+names 0 and `f = extent - 0.5` names `extent - 1`. A fractional index below
+`-0.5` or above `extent - 0.5` is `FollowRefusal::Edge`, a non-finite
+fractional index or a zero extent `FollowRefusal::Unavailable`. It is not
+`(f + 0.5).floor()`, which maps `0.49999999999999994` to 1, and not
+`f64::round`, which maps `-0.5` to `-1`. Its interior step is
+`round_half_up_nonneg`, the one rounding step of the crate, shared with the
+reslice sampler's `voxel_nearest`, so the cursor and the nearest-neighbour
+reslice cannot round differently. `f - floor` is exact for every finite
+non-negative `f64`, so the comparison with 0.5 is exact.
+
+The display threshold and the page-pixel convention are the same module's
+plain functions and constants, re-exported through `ocelli_viewport::link`
+beside `HeldPlane`, so the rule exists once and no caller restates it:
+`DISPLAY_THRESHOLD_MM`, 5.0 mm, cornerstone3D 5.8.2's `ReferenceCursors`
+`displayThreshold`, with `within_display_threshold` its one comparison, which
+is strict, `distance_mm.abs() < DISPLAY_THRESHOLD_MM`, so a point exactly 5 mm
+from the plane is hidden,
+`PAGE_PIXEL_CENTRE` with `page_from_index` and `index_from_page`, page pixel
+`c` covering `[c, c + 1)` with its centre at `c + 0.5`, and `page_inside`,
+`0 <= x <= width` and `0 <= y <= height`, edges included, a non-finite
+coordinate outside. The arithmetic is `f64` CPU arithmetic, so tiers A, B
+and C give the same answers, and none of it allocates.
 
 ## Two volumes on one patient plane
 
