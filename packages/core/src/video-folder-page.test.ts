@@ -173,6 +173,62 @@ describe("private Folder page owners", () => {
     await page.ensure(target(1, { cell: 8, purpose: "trial" }));
     expect(FakeWorker.all).toHaveLength(2); expect(wants.at(-1)).toMatchObject({ slot: 8, issue: 1 });
   });
+  it("retargets the same worker and epoch when a seek follows the aborted show's microtasks", async () => {
+    const { page, releases, setHit } = boot();
+    const first = await page.ensure(target()), worker = FakeWorker.all[0]!, abort = new AbortController();
+    worker.holdShow = true;
+    const obsolete = page.ensure(target(1, { signal: abort.signal }));
+    await until(() => commands(worker, "folderShow").length === 2);
+    abort.abort();
+    await expect(obsolete).rejects.toMatchObject({ code: 16 });
+
+    // As in twoCellsAndLateCopy, the viewer qualifies its next seek
+    // asynchronously and has no speculative work left in the queue.
+    setHit(true);
+    const next = await page.ensure(target(2));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(next.want).toMatchObject({ sample: 2, epoch: first.want.epoch, issue: 3 });
+    expect(FakeWorker.all).toHaveLength(1);
+    expect(commands(worker, "folderRetarget").at(-1)).toMatchObject({ want: next.want });
+    expect(worker.terminated).toBe(false);
+    expect(releases).toEqual([]);
+  });
+  it("leaves an active replacement turn to release the old source", async () => {
+    const { page, releases, fetcher } = boot(), description = held<Response>();
+    const defaultFetch = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation((input, init) => String(input) === "/video-source" &&
+      new Headers(init?.headers).get("X-Ocelli-File") === "c.d" ? description.promise : defaultFetch(input, init));
+    await page.ensure(target());
+    const worker = FakeWorker.all[0]!, abort = new AbortController();
+    worker.holdShow = true;
+    const obsolete = page.ensure(target(1, { signal: abort.signal }));
+    await until(() => commands(worker, "folderShow").length === 2);
+    abort.abort();
+    await expect(obsolete).rejects.toMatchObject({ code: 16 });
+
+    const next = page.ensure(target(2, { file: "c.d" }));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const releasedDuringDescription = worker.terminated || releases.length !== 0;
+    description.resolve(json(source("c.d")));
+    const replacement = await next;
+    expect(releasedDuringDescription).toBe(false);
+    expect(worker.terminated).toBe(true);
+    expect(releases.map(release => release.issue)).toEqual([3]);
+    expect(replacement.want).toMatchObject({ file: "c.d", issue: 4 });
+  });
+  it("revokes an aborted show's worker and native slot when the cell stays idle", async () => {
+    const { page, releases } = boot();
+    await page.ensure(target());
+    const worker = FakeWorker.all[0]!, abort = new AbortController();
+    worker.holdShow = true;
+    const obsolete = page.ensure(target(1, { signal: abort.signal }));
+    await until(() => commands(worker, "folderShow").length === 2);
+    abort.abort();
+    await expect(obsolete).rejects.toMatchObject({ code: 16 });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(worker.terminated).toBe(true);
+    expect(releases).toEqual([{ page: PAGE, slot: 0, issue: 3 }]);
+  });
   it("does not release a newer pending want when an older upload times out", async () => {
     const { page, releases, wants } = boot(); await page.ensure(target());
     const worker = FakeWorker.all[0]!, old = wants[0]!; worker.holdRetarget = true;
