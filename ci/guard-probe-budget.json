@@ -320,7 +320,7 @@
     "bench.video-metrics": 7,
     "bench.video-page": 5,
     "bench.video-page-observe": 9,
-    "bench.video-rss": 7,
+    "bench.video-rss": 10,
     "bench.video-runner": 2,
     "bindgen": 3,
     "bootstrap-importer": 5,

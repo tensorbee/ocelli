@@ -19,7 +19,8 @@
 //   rss           ps -o rss= every 20 ms over the owned process family
 //   decode30      AC24: a fresh producer decoding one group of pictures from
 //                 its random access point to frame 29, proved from the
-//                 worker's actual VideoDecoder traffic
+//                 worker's actual VideoDecoder traffic, including the
+//                 next key frame that drains reordered output
 //
 // The recorded value is the median of the HD clip's five first-frame
 // samples. Everything else is detail. There is no threshold on this row and
@@ -56,7 +57,7 @@ import {
   videoSeekBattery,
   videoCineSampleRun,
 } from "../video_playback_page.mjs";
-import { attachDecodeProbe, foldDecode30, foldDecode30Trial } from "../video_playback_decode.mjs";
+import { attachDecodeProbe, COLD_SEEK_TARGET, foldDecode30, foldDecode30Trial } from "../video_playback_decode.mjs";
 import { startVideoRss } from "../video_playback_rss.mjs";
 import { browserRootPid } from "../comparison_run.mjs";
 
@@ -67,7 +68,6 @@ export const FIRST_FRAME_SAMPLES = 5;
 export const CINE_MS = 10000;
 export const SEEK_TIMEOUT_MS = 30000;
 export const DECODE_REPETITIONS = 5;
-export const DECODE_TARGET = 29;
 
 /** The browser renderer string, named so a run cannot hide the adapter. */
 export function browserRendererScript() {
@@ -202,6 +202,21 @@ async function closePageOf(page) {
   }
 }
 
+/** Close each fresh page even when its observation fails. */
+async function observePage(open, observe) {
+  const page = await open();
+  let result;
+  try {
+    result = await observe(page);
+  } catch (error) {
+    await closePageOf(page);
+    throw error;
+  }
+  const closed = await closePageOf(page);
+  if (closed) throw closed;
+  return result;
+}
+
 /**
  * One clip's whole observation session. Every page the clip opens installs
  * the commit observer and the identity reader before navigation, opens in
@@ -247,77 +262,50 @@ export async function measureClip(clip, context, services) {
   const sampler = services.sampler(browser, server.pid, { rootPid: await services.browserRootPid(browser) });
   try {
     for (let index = 0; index < FIRST_FRAME_SAMPLES; index += 1) {
-      const page = await openVideoPage();
-      let readFailure = null;
-      try {
-        firstFrames.push(await page.evaluate(videoFirstFrameSample));
-      } catch (error) {
-        readFailure = error;
-      }
-      // A page that cannot be closed invalidates the samples taken over it.
-      const closed = await closePageOf(page);
-      if (readFailure !== null) throw readFailure;
-      if (closed !== null) throw closed;
+      firstFrames.push(await observePage(openVideoPage, (page) => page.evaluate(videoFirstFrameSample)));
     }
 
-    const page = await openVideoPage();
-    let probe = null;
-    let sessionFailure = null;
-    try {
-      probe = await services.probe(page);
-      // Warm the picture once, so cine and the seeks observe a presented
-      // frame and their clocks do not include the folder open.
+    await observePage(openVideoPage, async (page) => {
+      // Both instruments observe a presented frame before their clocks start.
       await page.evaluate(videoFirstFrameSample);
       cine = await page.evaluate(videoCineSampleRun, CINE_MS);
       seeks = await page.evaluate(videoSeekBattery, { indices: seekIndices, timeoutMs: SEEK_TIMEOUT_MS });
-      // The producer scopes that exist before the repetitions belong to the
-      // warm-up. A repetition's counts bind only to a scope started after
-      // that repetition's own release.
-      let seenScopes = (await probe.countsByScope()).scopes.length;
-      const repetitions = [];
-      for (let index = 0; index < DECODE_REPETITIONS; index += 1) {
-        const observation = await page.evaluate(
-          videoDecode30, { target: DECODE_TARGET, timeoutMs: SEEK_TIMEOUT_MS },
-        );
-        const report = await probe.countsByScope();
-        const fresh = report.scopes.length > seenScopes ? report.scopes.at(-1) : null;
-        seenScopes = Math.max(seenScopes, report.scopes.length);
-        repetitions.push({
-          ...observation,
-          counts: fresh?.counts ?? null,
-          scope_index: fresh?.index ?? null,
-          fold: observation.available === false
-            ? { status: "unavailable", reason: observation.reason, inputs: null, outputs: null }
-            : foldDecode30({
-              counts: fresh?.counts ?? null,
-              presentedIdentity: observation.observed,
-              elapsedMs: observation.elapsed_ms,
-              freshScope: fresh !== null,
-              newCommit: observation.fresh_commit === true,
-            }),
-        });
-      }
-      // The repetition rows travel with the trial: each repetition's own
-      // observation, its bound counts and its verdict are detail.
-      decode30 = { repetitions: repetitions.length, rows: repetitions, ...foldDecode30Trial(repetitions) };
-    } catch (error) {
-      sessionFailure = error;
+    });
+
+    const repetitions = [];
+    for (let index = 0; index < DECODE_REPETITIONS; index += 1) {
+      // A fresh folder page posts the clip under a new native file ID.
+      // Its opening reaches frame 0. Random seeks from the preceding page cannot
+      // serve frame 29 in this page's native cache.
+      repetitions.push(await observePage(openVideoPage, async (page) => {
+        const probe = await services.probe(page);
+        try {
+          const observation = await page.evaluate(
+            videoDecode30, { target: COLD_SEEK_TARGET, timeoutMs: SEEK_TIMEOUT_MS },
+          );
+          const { scopes, failures } = await probe.countsByScope();
+          const fresh = scopes.length === 1 && failures.length === 0 ? scopes[0] : null;
+          const reason = observation.reason ?? (failures.length > 0 ? "the cold seek worker probe failed" : null);
+          return {
+            ...observation,
+            counts: fresh?.counts ?? null,
+            scope_index: fresh?.index ?? null,
+            fold: reason !== null
+              ? { status: "unavailable", reason, inputs: null, outputs: null }
+              : foldDecode30({
+                counts: fresh?.counts ?? null,
+                presentedIdentity: observation.observed,
+                elapsedMs: observation.elapsed_ms,
+                freshScope: fresh !== null,
+                newCommit: observation.fresh_commit === true,
+              }),
+          };
+        } finally {
+          await probe.dispose?.();
+        }
+      }));
     }
-    let cleanupFailure = null;
-    try {
-      const closed = await closePageOf(page);
-      if (closed !== null) cleanupFailure = closed;
-    } finally {
-      try {
-        await probe?.dispose?.();
-      } catch (error) {
-        cleanupFailure = cleanupFailure ?? new Error(
-          `the video decode probe could not be disposed: ${String(error?.message ?? error)}`,
-        );
-      }
-    }
-    if (sessionFailure !== null) throw sessionFailure;
-    if (cleanupFailure !== null) throw cleanupFailure;
+    decode30 = { repetitions: repetitions.length, rows: repetitions, ...foldDecode30Trial(repetitions) };
   } finally {
     rss = await sampler.stop();
   }

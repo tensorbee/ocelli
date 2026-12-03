@@ -241,6 +241,21 @@ test("a retained physical 29 from the previous producer never satisfies a repeti
   assert.ok(realm.framesRequested() > 1, "the first old 29 did not end the observation");
 });
 
+test("a paint during release cannot qualify the timed cold seek", async () => {
+  const realm = fakeClockRealm();
+  const state = { commitSequence: 4 };
+  realm.globals.window.__videoBench = state;
+  realm.globals.window.videoClient = async () => ({
+    release: async () => { state.commitSequence = 5; },
+  });
+  realm.globals.window.__videoReadIdentity = () => 29;
+  const observation = realm.run(videoDecode30.toString(), { target: 29, timeoutMs: 100 });
+  await realm.settle(200);
+  const result = await observation;
+  assert.equal(result.release_watermark, 5);
+  assert.equal(result.fresh_commit, false);
+});
+
 test("a new physical commit presenting the target completes the repetition with its request in the clock", async () => {
   const realm = fakeClockRealm();
   const state = { commitSequence: 4 };

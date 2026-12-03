@@ -1,6 +1,6 @@
 # The benchmark harness
 
-**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-253
+**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-252, F-253, F-270, F-277
 **Last updated:** 2026-12-03
 
 HLD `docs/hld/23-performance-rules.md` section 26 ends with a rule that names an
@@ -393,6 +393,14 @@ exactly 15 values, and its standing test proves the recorded value is their
 median, the structured and documented series agree, every point is inside the
 band, and the tolerance remains exactly 10 per cent.
 
+F-270 observed 0.7986 ms on the S49 base `410a747f` and 0.7298 ms on the
+integrated tip `60854fe5` on host class
+`darwin|27.0.0|arm64|Apple_M4_Max|16|51539607552`. Both are release
+medians over 31 samples with four decodes per sample and checksum 1563934.
+The tip was measured with FSEvents and other system activity recorded and
+memory pressure 1 before and after. These are AC12 observations with no
+threshold.
+
 F-027 adds `decode.transfer_syntax.htj2k`, the P0 kill criterion's number and
 the subject Appendix A gate A1 has been pointing at since F-006. Its release
 runner measures one `.203` decode of the same 64 by 96 manifest-backed mono16
@@ -696,8 +704,19 @@ F-216 measures the local series viewer. The five subjects are `viewer.open`,
 F-277 adds one subject beside them, `viewer.auto_window_peak`, whose runner
 measures the kernel peak resident set size difference between a no-window
 decode and its windowed control at the largest admitted frame, one fresh
-release process per case, and records no figure until an authorized
-acquisition run takes one.
+release process per case. The S49 release acquisition on host class
+`darwin|27.0.0|arm64|Apple_M4_Max|16|51539607552` recorded these differences.
+
+| Tree | Pair 1 | Pair 2 | Pair 3 |
+| --- | ---: | ---: | ---: |
+| Base `69f318b7` | 272,613,376 B | 272,629,760 B | 272,646,144 B |
+| Changed `e2c0c086` | 4,177,920 B | 4,177,920 B | 4,177,920 B |
+
+Memory pressure was 1 before and after all six changed-tree cases. With
+`s = 16,384 B` and `sigma = 32,768 B`, the fixed AC2 bound is 4,243,456 B.
+All changed pairs pass. The named mutant measured 71,270,400 B and is
+rejected. The resolution check is 98,304 B.
+
 F-203 defines two subjects beside them, `viewer.mpr_first_plane` and
 `viewer.mpr_plane_step`. `viewer.mpr_first_plane` starts when the page enters
 an MPR mode on a cell, the moment it posts the volume worker's first `stage`
@@ -720,9 +739,8 @@ sample: a refusal status, a reply the page discards as stale and a page whose
 tier differs from the run's first sample each invalidate the sample, and the
 runner counts them. A headless run resolves tier C and fills only that tier's
 row, and the A and B rows are filled only by a run on a host that resolves
-them. The two runners land in the story while it is in
-progress, as the gate allows, and no figure is recorded until the
-end-of-sprint batch.
+them.
+
 F-253 adds `viewer.slab_step` using the same synthetic MPR series. It holds
 a 5 mm axial slab and times a one-index step from its `slab` message to the
 matching `slabFacts` reply. It issues 12 serial steps on each of five fresh
@@ -730,6 +748,19 @@ pages and reports their median without a threshold. A refusal, stale reply
 or tier mismatch invalidates the run and produces no figure. The functional
 self-test uses three steps on one page. On tier C it reports that the
 measurement does not apply.
+
+The 2026-12-03 release batch on integrated code `60854fe5` used Chromium
+151.0.7922.34 and Apple M4 Max Metal for its headed runs. The operator
+authorized acquisition with the macOS FSEvents daemon active. Memory
+pressure was 1 before and after the headed run.
+
+| Subject | Tier | Median | Valid samples |
+| --- | --- | ---: | ---: |
+| `viewer.mpr_first_plane` | A | 10,232.1 ms | 5 |
+| `viewer.mpr_plane_step` | A | 4.0 ms | 60 |
+| `viewer.slab_step` | A | 13.3 ms | 60 |
+| `viewer.cursor_stack_pair` | C | 3.4 ms | 40 |
+| `viewer.cursor_mpr_preset` | A | 21.7 ms | 40 |
 
 The shared browser work lives in `tools/bench/src/viewer_work.mjs` and
 `tools/bench/src/viewer_mpr_work.mjs`. Each registered runner calls one
@@ -776,6 +807,11 @@ term `2 * P * 4 MiB` for the series rounds' and per-image decodes' pools,
 `serverRssBound`'s `SERIES_POOL_BYTES`, with the fixed constant at 16 MiB so
 the total stays F-216's 528,194,192 bytes. The implementer's runs during the
 story are informational only, taken on a loaded host.
+
+The S49 release resident run on integrated code `60854fe5` and the same
+host class exercised all three `pet_no_window` rounds and observed a peak
+of 450,052,096 B. It reported the 528,194,192 B bound met and measured
+0.92 percent above the existing F-216 baseline, within the recorded band.
 
 The figures of record for F-227 are one run of `bin/ocelli.sh bench
 viewer.open viewer.first_image` on 2026-11-11, release build, nine samples
@@ -1012,6 +1048,34 @@ This mode writes ignored `colour-comparison.json`, `colour-comparison.md` and
 trials and the complete process receipts remain in the JSON, with separate
 memory bounds. No equipped comparison or cost conclusion follows from the
 fake-tool contract tests or bounded functional smoke checks.
+
+### Production video seek reference, F-241
+
+The `viewer.video_playback` subject compares each clip's random-seek p95
+with its median production cold seek to physical frame 29 on the same
+host. Each of five cold trials opens a new page and posts the clip under
+a new native file ID. It releases the opening producer before starting
+the clock. The fresh worker must feed the 30 pictures in the group and
+the next key frame at identity 30 to drain reordered output. It must
+close all 30 group outputs and the page must show frame 29 in a new
+physical commit. A cached seek cannot supply these events.
+
+The 2026-12-03 release observations used stable Chrome 158.0.8127.107 on
+the F-216 host class. All cold trials proved the required inputs,
+outputs and physical commit. Both runs completed the seek battery for
+each clip without an identity miss.
+
+| Run | Clip | Random seek p95 | Cold seek median | Bound |
+| --- | --- | ---: | ---: | --- |
+| First | HD | 229.2 ms | 219.8 ms | Exceeded |
+| First | SD | 50.5 ms | 66.7 ms | Met |
+| Confirmatory | HD | 199.6 ms | 216.7 ms | Met |
+| Confirmatory | SD | 50.6 ms | 66.2 ms | Met |
+
+Memory pressure was 1 in both runs. The first run ended with endpoint
+security scanning active. The confirmatory run recorded lower scanner
+activity during its sampled intervals, with activity rising again at the
+end. Both observations are retained.
 
 ### Video comparison mode, F-241
 

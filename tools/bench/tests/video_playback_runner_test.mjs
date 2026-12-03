@@ -10,7 +10,7 @@ import {
   FIRST_FRAME_SAMPLES,
   DECODE_REPETITIONS,
 } from "../src/runners/viewer_video_playback.mjs";
-import { counts30 } from "./helpers/decode_counts.mjs";
+import { coldSeekCounts } from "./helpers/decode_counts.mjs";
 
 // Every service below is labelled injected data. No browser, no viewer
 // process, no RSS reading and no fixture generation runs in these controls,
@@ -28,10 +28,11 @@ class Script {
     this.firstIdentity = 0;
     this.firstFrameMs = 10;
     this.seekObservations = null;
-    this.decodeCounts = () => counts30();
+    this.decodeCounts = () => coldSeekCounts();
     this.decodeObserved = 29;
     this.decode30Unavailable = null;
     this.decode30StartsFreshWorker = true;
+    this.decodeProbeFails = false;
     this.decode30Calls = 0;
     this.pageCloseFails = false;
     this.rss = { sample_period_ms: 20, scope: "owned-browser-family-plus-native", sampled_peak_bytes: 1024, samples: [{ at_ms: 0, total_bytes: 1024 }] };
@@ -71,6 +72,7 @@ class FakePage {
     this.inits = [];
     this.waits = [];
     this.inputs = 0;
+    this.coldSeeks = 0;
     this.closed = false;
     // The page's own lifecycle: the initial readiness sentence is up, no
     // series is listed and no physical commit has happened yet.
@@ -121,6 +123,7 @@ class FakePage {
       case "videoSeekBattery":
         return this.script.seekObservationsFor(arg.indices.length === 50 ? 300 : 250);
       case "videoDecode30": {
+        this.coldSeeks += 1;
         // A repetition that releases its cell starts a fresh worker.
         if (this.script.decode30StartsFreshWorker) this.script.decode30Calls += 1;
         if (this.script.decode30Unavailable !== null) {
@@ -191,18 +194,22 @@ function fakeServices(script, root) {
       },
     }),
     browserRootPid: async () => 4244,
-    probe: () => ({
-      countsByScope: async () => ({
-        // One scope belongs to the warm-up; each repetition that released
-        // its cell started one more.
-        scopes: Array.from(
-          { length: 1 + (script.decode30StartsFreshWorker ? script.decode30Calls : 0) },
-          (_, index) => ({ index, counts: script.decodeCounts() }),
-        ),
-        failures: [],
-      }),
-      dispose: () => { disposedProbes += 1; },
-    }),
+    probe: (page) => {
+      const before = script.decode30Calls;
+      return {
+        countsByScope: async () => ({
+          scopes: Array.from(
+            { length: script.decode30Calls - before },
+            (_, index) => ({ index, counts: script.decodeCounts() }),
+          ),
+          failures: script.decodeProbeFails ? ["labelled worker to read"] : [],
+        }),
+        dispose: () => {
+          assert.equal(page.closed, false);
+          disposedProbes += 1;
+        },
+      };
+    },
     setFolderInput: async (page, dir) => page.locator("#folder").setInputFiles(dir),
     disposedProbes: () => disposedProbes,
     pages,
@@ -290,11 +297,14 @@ test("the runner records the whole clip session with labelled services, and neve
     // Every repetition bound its counts to its own fresh worker scope.
     for (const repetition of result.detail.clips.hd.decode30.rows) {
       assert.equal(repetition.fold.status, "observed");
-      assert.equal(repetition.scope_index, repetition.commit_sequence, "the scope the repetition itself started");
+      assert.equal(repetition.scope_index, 0, "the only new worker on the fresh page");
       assert.notEqual(repetition.counts, null);
     }
-    // The probe's own listeners were disposed after each clip's session.
-    assert.equal(services.disposedProbes(), 2);
+    assert.equal(services.disposedProbes(), 2 * DECODE_REPETITIONS);
+    const coldPages = services.pages.filter((page) => page.coldSeeks > 0);
+    assert.equal(coldPages.length, 2 * DECODE_REPETITIONS);
+    assert.ok(coldPages.every((page) => page.inputs === 1 && page.coldSeeks === 1),
+      "each repetition posted the clip on a fresh page");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -373,7 +383,7 @@ test("a decode-30 repetition without the exact count is an unavailable cause, an
     const script = new Script();
     script.cine = CINE;
     script.decodeCounts = () => {
-      const counts = counts30();
+      const counts = coldSeekCounts();
       counts.decode_calls.pop();
       return counts;
     };
@@ -381,7 +391,7 @@ test("a decode-30 repetition without the exact count is an unavailable cause, an
     const decode30 = result.detail.clips.hd.decode30;
     assert.equal(decode30.status, "unavailable");
     assert.equal(decode30.median_ms, null);
-    assert.match(decode30.reason, /29 inputs/);
+    assert.match(decode30.reason, /30 inputs/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -401,6 +411,23 @@ test("a repetition the page cannot establish is unavailable with the page's own 
     assert.equal(decode30.median_ms, null);
     assert.match(decode30.reason, /no video cell client/);
     assert.equal(decode30.rows[0].counts, null, "no counts are attributed to an unestablished repetition");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a probe read failure cannot publish a cold-seek figure from its counts", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ocelli-video-runner-"));
+  try {
+    await writeFile(join(root, "labelled-viewer-binary"), "binary");
+    const script = new Script();
+    script.cine = CINE;
+    script.decodeProbeFails = true;
+    const result = await run({ outDir: root, build: true }, fakeServices(script, root));
+    const cold = result.detail.clips.hd.decode30;
+    assert.equal(cold.status, "unavailable");
+    assert.equal(cold.median_ms, null);
+    assert.match(cold.reason, /worker probe failed/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

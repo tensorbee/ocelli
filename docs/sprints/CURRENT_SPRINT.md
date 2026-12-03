@@ -7,21 +7,21 @@
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-203 | E38.13 | Orthographic and oblique MPR in the single showcase viewer | All | 6w | pending |
+| F-203 | E38.13 | Orthographic and oblique MPR in the single showcase viewer | All | 6w | in-progress |
 | F-251 | E38.46 | Labelmap, contour and surface segmentation displays in the showcase | All | 5w | pending |
 | F-252 | E38.47 | Patient-space linked cursor in the showcase | All | 4w | in-progress |
 | F-253 | E38.48 | MIP, MinIP and average slab controls in the showcase | All | 6w | in-progress |
 | F-254 | E38.49 | Patient-space multi-volume fusion in the showcase | All | 5w | pending |
 | F-261 | E38.56 | Fractional between-slice stack sampling in the showcase | All | 3w | pending |
 | F-264 | E38.59 | Segmentation editing and DICOM interchange in the showcase | All | 5w | pending |
-| F-283 | E38.71 | Rotation, advanced magnify, slice intersection and overlay grid controls in the showcase | All | 5w | pending |
-| F-284 | E38.72 | Annotation eraser, sculptor and visible undo and redo in the showcase | All | 3w | pending |
-| F-288 | E38.74 | Measured cornerstone comparison of ECG waveform viewing in the showcase | All | 1w | pending |
-| F-202 | E38.12 | Worker decode and owned frame render in the single showcase viewer | All | 6w | in-progress |
+| F-283 | E38.71 | Rotation, advanced magnify, slice intersection and overlay grid controls in the showcase | All | 5w | in-progress |
+| F-284 | E38.72 | Annotation eraser, sculptor and visible undo and redo in the showcase | All | 3w | done |
+| F-288 | E38.74 | Measured cornerstone comparison of ECG waveform viewing in the showcase | All | 1w | done |
+| F-202 | E38.12 | Worker decode and owned frame render in the single showcase viewer | All | 6w | done |
 | F-241 | E4.11 | DICOM video in the folder viewer and @ocelli/core | All | 12w | in-progress |
 | F-242 | E4.12 | MPEG-2 video decoded in Rust | All | 8w | in-progress |
 | F-245 | E38.40 | One showcase viewer for local, DICOMweb and future user-facing workflows | All | 4w | in-progress |
-| F-246 | E38.41 | Nearest and linear display interpolation controls in the showcase | All | 3w | pending |
+| F-246 | E38.41 | Nearest and linear display interpolation controls in the showcase | All | 3w | in-progress |
 | F-247 | E38.42 | DICOM overlay planes and display shutters drawn in the showcase | All | 4w | in-progress |
 | F-270 | E4.15 | JPEG 2000 irreversible decode within a measured bound of OpenJPEG | Rust | 3w | in-progress |
 | F-273 | E38.64 | Reference scalar normalization for the equipped comparison | All | 3w | pending |
@@ -66,10 +66,10 @@ A story is done when its last review has no defect or smell, its feature profile
 
 ## Carried forward from S49
 
-- **F-273**: the operator's real-study hold continues, by operator ruling in the S49 design round on 2026-11-23. The equipped comparison stays unavailable and no S49 work is spent on it.
-- **F-278**: waits behind held F-273, carried with it by the same ruling of 2026-11-23.
-- **F-251**: carried by operator ruling during the S49 run, which started F-252 and F-253 in its place. No F-251 code is in the S49 tree and its approved plan stands.
-- **F-254**: carried by the same operator ruling. Fusion depends on F-203's volume worker, now in the tree, and no F-254 code is in the S49 tree.
-- **F-261**: carried by the same operator ruling. No F-261 code is in the S49 tree.
-- **F-264**: carried by the same operator ruling. It depends on F-251, carried with it, and no F-264 code is in the S49 tree.
-- **F-242**: carried by operator ruling on 2026-12-02. Its decoder, both playback routes and the lazy MPEG-2 module are integrated in S49, and AC16 to AC18 stay open because the `codec.mpeg2_decode` bench subject and the 300-frame MPEG-2 clips they measure do not exist yet. The first S50 task is that subject and its clips.
+- **F-273** the operator's real-study hold continues, by operator ruling in the S49 design round on 2026-11-23. The equipped comparison stays unavailable and no S49 work is spent on it.
+- **F-278** waits behind held F-273, carried with it by the same ruling of 2026-11-23.
+- **F-251** carried by operator ruling during the S49 run, which started F-252 and F-253 in its place. No F-251 code is in the S49 tree and its approved plan stands.
+- **F-254** carried by the same operator ruling. Fusion depends on F-203's volume worker, now in the tree, and no F-254 code is in the S49 tree.
+- **F-261** carried by the same operator ruling. No F-261 code is in the S49 tree.
+- **F-264** carried by the same operator ruling. It depends on F-251, carried with it, and no F-264 code is in the S49 tree.
+- **F-242** carried by operator ruling on 2026-12-02. Its decoder, both playback routes and the lazy MPEG-2 module are integrated in S49, and AC16 to AC18 stay open because the `codec.mpeg2_decode` bench subject and the 300-frame MPEG-2 clips they measure do not exist yet. The first S50 task is that subject and its clips.

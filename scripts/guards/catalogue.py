@@ -20795,11 +20795,12 @@ GUARDS: tuple[Guard, ...] = (
         gate="bench",
         spec="F-241 AC23, the ps RSS instrument over the owned process "
              "family",
-        refuses="A ps reading whose rows are not pid and rss pairs, name an "
-                "unowned or repeated process, or carry a non-positive byte "
-                "count, a sample that omits an owned process, and a sampler "
-                "whose owned-process inventory, byte total or sample clock "
-                "is invalid, or that stopped without observing a process.",
+        refuses="Malformed, unowned or repeated ps rows, a missing or "
+                "zero reading for an owned process without a browser root, "
+                "and a missing or zero reading for either owner when the "
+                "root is known. Also refuses an invalid root PID, process "
+                "inventory, byte total or sample clock, or a stop without "
+                "a sample.",
         claims=("*",),
         probes=(
             Probe("bench.video-rss.row",
@@ -20846,7 +20847,7 @@ GUARDS: tuple[Guard, ...] = (
                   "video RSS collection failed",
                   control=_VIDEO_RSS_SAMPLER_HEALTHY,
                   level=1,
-                  note="The loop's three internal refusals collapse into the "
+                  note="The loop's internal refusals collapse into the "
                        "one collected failure, so each probe isolates one "
                        "through an input that fails that check alone. This "
                        "one is an inventory carrying a non-positive pid. "
@@ -20854,6 +20855,59 @@ GUARDS: tuple[Guard, ...] = (
                        "0 is accepted, one sample lands, and the "
                        "macrotask wait lets the probe stop the sampler, so "
                        "it reports acceptance instead of spinning."),
+            Probe("bench.video-rss.root-pid",
+                  None,
+                  _node_guard_call(
+                      "sampler with a zero root PID",
+                      "const { startVideoRss: start } = await import("
+                      "'./tools/bench/src/video_playback_rss.mjs');\n",
+                      "let inventoried = false;\n"
+                      "const sampler = start({}, null, { rootPid: 0, "
+                      "clock: () => 0, inventory: async () => { "
+                      "inventoried = true; return new Set([101]); }, "
+                      "read: async () => '101 10\\n', "
+                      + _VIDEO_RSS_PROBE_WAIT + " });\n"
+                      "await new Promise((done) => setImmediate(done));\n"
+                      "await sampler.stop().catch((error) => { "
+                      "if (!inventoried) throw error; });",
+                      "video RSS collection failed"),
+                  "video RSS collection failed",
+                  control=_VIDEO_RSS_SAMPLER_HEALTHY,
+                  level=1,
+                  note="Require refusal before inventory. With the root PID "
+                       "check deleted, the later missing-root refusal alone "
+                       "cannot satisfy this probe."),
+            Probe("bench.video-rss.missing-root",
+                  None,
+                  _node_guard_call(
+                      "rss sample with a live child and a missing root",
+                      "const { parseVideoRss: parse } = await import("
+                      "'./tools/bench/src/video_playback_rss.mjs');\n",
+                      "parse('102 10\\n', new Set([101, 102]), 101)",
+                      "the root browser process is missing from the RSS sample"),
+                  "the root browser process is missing from the RSS sample",
+                  control=_VIDEO_RSS_HEALTHY,
+                  level=1,
+                  note="A surviving child does not qualify a sample after "
+                       "the root disappeared."),
+            Probe("bench.video-rss.missing-viewer",
+                  None,
+                  _node_guard_call(
+                      "rss sampler with a live root and a missing viewer",
+                      "const { startVideoRss: start } = await import("
+                      "'./tools/bench/src/video_playback_rss.mjs');\n",
+                      "const sampler = start({}, 102, { rootPid: 101, "
+                      "clock: () => 0, inventory: async () => "
+                      "new Set([101, 102]), read: async () => '101 10\\n', "
+                      + _VIDEO_RSS_PROBE_WAIT + " });\n"
+                      "await new Promise((done) => setImmediate(done));\n"
+                      "await sampler.stop()",
+                      "video RSS collection failed"),
+                  "video RSS collection failed",
+                  control=_VIDEO_RSS_SAMPLER_HEALTHY,
+                  level=1,
+                  note="The root qualifies browser child churn, but the "
+                       "separate native viewer must still be present."),
             Probe("bench.video-rss.byte-total",
                   None,
                   _node_guard_call(
@@ -20925,20 +20979,11 @@ GUARDS: tuple[Guard, ...] = (
         ),
         covered_by=("tools/bench/tests/video_playback_rss_test.mjs "
                     "(run by the `bench` gate)",),
-        limit="The sampler loop's three internal refusals, an invalid "
-              "owned-process inventory, an invalid byte total and an "
-              "invalid sample clock, all collapse into the one collected "
-              "failure, so the message cannot tell them apart. The input "
-              "can: the `sampler-loop`, `byte-total` and `sample-clock` "
-              "probes each fail one of the three checks alone and pass the "
-              "other two, so deleting any one of them turns its probe "
-              "green. `no-sample` drives the stop that observed no process "
-              "sample. All four run through injected inventory, read, "
-              "clock and wait services, which is the module's own "
-              "contract. `video_playback_rss_test.mjs` drives the "
-              "collected failure through a malformed reading, and the "
-              "parser's invalid-value and omitted-process refusals "
-              "directly. The "
+        limit="Sampler refusals collapse into one collected failure. Each "
+              "probe isolates its own check through injected inventory, "
+              "read, clock and wait services. The root PID probe also "
+              "requires refusal before inventory. The parser probes reach "
+              "malformed, omitted and missing-root rows directly. The "
               "default services, ps and F-223's process inventory, run "
               "only in an authorized acquisition.",
     ),
