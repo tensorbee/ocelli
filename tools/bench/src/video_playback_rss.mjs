@@ -8,18 +8,29 @@ import { processInventory } from "./comparison_run.mjs";
 const exec = promisify(execFile);
 export const VIDEO_RSS_PERIOD_MS = 20;
 
-/** A complete owned-process reading. ps rss is KiB on the equipped host. */
-export function parseVideoRss(text, expected) {
+/** A single successful ps read, with RSS in KiB. Without a qualified
+ * browser root, every expected process must have a positive reading.
+ * A caller that knows the browser root may omit exited children under
+ * that root's lifetime. macOS ps can omit an exited process or report it
+ * with RSS 0 before reaping it. Both are excluded from the reading, but
+ * the root itself must still have a positive reading.
+ */
+export function parseVideoRss(text, expected, rootPid = null) {
   const values = new Map();
+  const seen = new Set();
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     const row = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
     if (!row) throw new Error("video RSS sample has an invalid process row");
     const pid = Number(row[1]), bytes = Number(row[2]) * 1024;
-    if (!expected.has(pid) || values.has(pid) || !Number.isSafeInteger(bytes) || bytes <= 0) throw new Error("video RSS sample has an invalid process value");
+    if (!expected.has(pid) || seen.has(pid) || !Number.isSafeInteger(bytes) ||
+        (bytes === 0 && rootPid === null)) throw new Error("video RSS sample has an invalid process value");
+    seen.add(pid);
+    if (bytes === 0) continue;
     values.set(pid, bytes);
   }
-  if (values.size !== expected.size || [...expected].some((pid) => !values.has(pid))) throw new Error("video RSS sample omitted an owned process");
+  if (rootPid !== null && !values.has(rootPid)) throw new Error("the root browser process is missing from the RSS sample");
+  if (rootPid === null && values.size !== expected.size) throw new Error("video RSS sample omitted an owned process");
   return values;
 }
 
@@ -29,16 +40,21 @@ async function readProcessRss(pids) {
 }
 
 /** Start only inside an explicitly authorized acquisition window.
- * Inventory reuses F-223's actual owned browser family, including its decoder
- * and GPU processes, plus the Ocelli native PID when present. No global RSS
- * total or unrelated browser is included. Injected services are functional
- * controls, never acquisition results.
+ * Inventory reuses F-223's actual owned browser family, including its
+ * decoder and GPU processes, plus the Ocelli native PID when present. The
+ * caller passes the Chrome root process id, found the way browserRootPid
+ * finds it, as services.rootPid: every sample whose read lacks that pid is
+ * then refused, whatever else survives, so a dead browser beside a living
+ * viewer server fails the run instead of passing as a low reading. No
+ * global RSS total or unrelated browser is included. Injected services are
+ * functional controls, never acquisition results.
  */
 export function startVideoRss(browser, nativePid = null, services = {}) {
   const inventory = services.inventory ?? processInventory;
   const read = services.read ?? readProcessRss;
   const clock = services.clock ?? (() => performance.now());
   const wait = services.wait ?? ((ms, signal) => setTimeout(ms, undefined, { signal }));
+  const rootPid = services.rootPid ?? null;
   const abort = new globalThis.AbortController(), samples = [];
   let stopped = false, failure = null, stopping = null;
   const start = clock();
@@ -46,10 +62,12 @@ export function startVideoRss(browser, nativePid = null, services = {}) {
   const running = (async () => {
     try {
       while (!stopped) {
+        if (rootPid !== null && (!Number.isSafeInteger(rootPid) || rootPid <= 0)) throw new Error("invalid root browser process pid");
         const pids = await inventory(browser, nativePid);
         if (!(pids instanceof Set) || !pids.size || [...pids].some((pid) => !Number.isSafeInteger(pid) || pid <= 0) ||
             (nativePid !== null && !pids.has(nativePid))) throw new Error("invalid owned process inventory");
-        const values = parseVideoRss(await read(pids), pids);
+        const values = parseVideoRss(await read(pids), pids, rootPid);
+        if (nativePid !== null && !values.has(nativePid)) throw new Error("the viewer process is missing from the RSS sample");
         if (stopped) break;
         const total = [...values.values()].reduce((sum, bytes) => sum + bytes, 0);
         if (!Number.isSafeInteger(total)) throw new Error("invalid owned RSS total");

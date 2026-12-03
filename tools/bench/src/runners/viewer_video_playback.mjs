@@ -58,6 +58,7 @@ import {
 } from "../video_playback_page.mjs";
 import { attachDecodeProbe, foldDecode30, foldDecode30Trial } from "../video_playback_decode.mjs";
 import { startVideoRss } from "../video_playback_rss.mjs";
+import { browserRootPid } from "../comparison_run.mjs";
 
 const exec = promisify(execFile);
 
@@ -178,7 +179,8 @@ function defaultServices() {
       });
       return { browser, version: browser.version(), channel: "chrome" };
     },
-    sampler: (browser, nativePid) => startVideoRss(browser, nativePid),
+    sampler: startVideoRss,
+    browserRootPid: (browser) => browserRootPid(browser),
     probe: (page) => attachDecodeProbe(page),
     setFolderInput: (page, dir) => page.locator("#folder").setInputFiles(dir),
   };
@@ -242,7 +244,7 @@ export async function measureClip(clip, context, services) {
   let seeks = null;
   let decode30 = null;
   let rss = null;
-  const sampler = services.sampler(browser, server.pid);
+  const sampler = services.sampler(browser, server.pid, { rootPid: await services.browserRootPid(browser) });
   try {
     for (let index = 0; index < FIRST_FRAME_SAMPLES; index += 1) {
       const page = await openVideoPage();

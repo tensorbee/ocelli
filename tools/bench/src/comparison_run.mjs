@@ -172,13 +172,28 @@ function cpuSeconds(text) {
   return parts.reduce((seconds, part) => seconds * 60 + part, 0);
 }
 
-export async function processInventory(browser, nativePid = null) {
+async function browserProcessInfo(browser) {
   const session = await browser.newBrowserCDPSession();
-  let processes;
-  try { processes = (await session.send("SystemInfo.getProcessInfo")).processInfo; }
+  try { return (await session.send("SystemInfo.getProcessInfo")).processInfo; }
   finally { await session.detach(); }
+}
+
+function rootOf(processes) {
   const root = processes.find((process) => process.type === "browser")?.id;
   if (!Number.isSafeInteger(root)) throw new Error("the browser process inventory has no root", { cause: comparisonFailure(1) });
+  return root;
+}
+
+/** The Chrome root browser process id, found the way processInventory finds
+ * it. A measurement session resolves it once and hands it to its RSS
+ * collector as the pid every sample's read must still report. */
+export async function browserRootPid(browser) {
+  return rootOf(await browserProcessInfo(browser));
+}
+
+export async function processInventory(browser, nativePid = null) {
+  const processes = await browserProcessInfo(browser);
+  const root = rootOf(processes);
   const { stdout } = await exec("ps", ["-A", "-o", "pid=,ppid="]);
   const pids = parseProcessTree(stdout, root);
   for (const process of processes) pids.add(process.id);
