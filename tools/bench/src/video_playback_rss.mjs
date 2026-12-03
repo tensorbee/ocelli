@@ -8,10 +8,15 @@ import { processInventory } from "./comparison_run.mjs";
 const exec = promisify(execFile);
 export const VIDEO_RSS_PERIOD_MS = 20;
 
-/** A complete owned-process reading. ps rss is KiB on the equipped host. An
- * owned pid absent from a successful ps read exited between the inventory
- * and the read, which Chrome children do as a matter of course, so it comes
- * back named in missing rather than as a refusal. */
+/** One owned-family reading from a single successful ps read. ps rss is
+ * KiB on the equipped host, so every row must name an expected pid, once,
+ * with a whole number of KiB. A pid the read does not report, or reports
+ * with RSS 0, has exited: macOS ps answers an exited child that has not
+ * been reaped yet with a row whose RSS is 0 and whose exit code is still 0,
+ * and a pid absent from the read has no resident memory left to count.
+ * Both come back named in missing rather than as a refusal, because Chrome
+ * children exit as a matter of course between the inventory and the read.
+ */
 export function parseVideoRss(text, expected) {
   const values = new Map();
   for (const line of text.split("\n")) {
@@ -19,7 +24,8 @@ export function parseVideoRss(text, expected) {
     const row = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
     if (!row) throw new Error("video RSS sample has an invalid process row");
     const pid = Number(row[1]), bytes = Number(row[2]) * 1024;
-    if (!expected.has(pid) || values.has(pid) || !Number.isSafeInteger(bytes) || bytes <= 0) throw new Error("video RSS sample has an invalid process value");
+    if (!expected.has(pid) || values.has(pid) || !Number.isSafeInteger(bytes)) throw new Error("video RSS sample has an invalid process value");
+    if (bytes === 0) continue;
     values.set(pid, bytes);
   }
   const missing = [...expected].filter((pid) => !values.has(pid));
@@ -32,16 +38,21 @@ async function readProcessRss(pids) {
 }
 
 /** Start only inside an explicitly authorized acquisition window.
- * Inventory reuses F-223's actual owned browser family, including its decoder
- * and GPU processes, plus the Ocelli native PID when present. No global RSS
- * total or unrelated browser is included. Injected services are functional
- * controls, never acquisition results.
+ * Inventory reuses F-223's actual owned browser family, including its
+ * decoder and GPU processes, plus the Ocelli native PID when present. The
+ * caller passes the Chrome root process id, found the way browserRootPid
+ * finds it, as services.rootPid: every sample whose read lacks that pid is
+ * then refused, whatever else survives, so a dead browser beside a living
+ * viewer server fails the run instead of passing as a low reading. No
+ * global RSS total or unrelated browser is included. Injected services are
+ * functional controls, never acquisition results.
  */
 export function startVideoRss(browser, nativePid = null, services = {}) {
   const inventory = services.inventory ?? processInventory;
   const read = services.read ?? readProcessRss;
   const clock = services.clock ?? (() => performance.now());
   const wait = services.wait ?? ((ms, signal) => setTimeout(ms, undefined, { signal }));
+  const rootPid = services.rootPid ?? null;
   const abort = new globalThis.AbortController(), samples = [];
   let stopped = false, failure = null, stopping = null;
   const start = clock();
@@ -49,17 +60,22 @@ export function startVideoRss(browser, nativePid = null, services = {}) {
   const running = (async () => {
     try {
       while (!stopped) {
+        if (rootPid !== null && (!Number.isSafeInteger(rootPid) || rootPid <= 0)) throw new Error("invalid root browser process pid");
         const pids = await inventory(browser, nativePid);
         if (!(pids instanceof Set) || !pids.size || [...pids].some((pid) => !Number.isSafeInteger(pid) || pid <= 0) ||
             (nativePid !== null && !pids.has(nativePid))) throw new Error("invalid owned process inventory");
         const { values, missing } = parseVideoRss(await read(pids), pids);
         // A Chrome child that exits between the inventory and the read is
-        // normal: the sample counts the survivors and skips the missing
-        // pids. A read that reports none of the owned family is the root
-        // browser process gone, because its death takes the family with it,
-        // and that stays a failure, as does the next inventory's CDP session
-        // once the root has died.
+        // normal: the sample counts the survivors and skips the exited
+        // pids, whether ps omits their rows or reports them with RSS 0
+        // before the reaping. A read that reports none of the owned family
+        // is refused outright. The root browser process is refused
+        // separately: any read that lacks the root pid means the browser
+        // itself is gone, whatever else survives, and that stays a
+        // failure, as does the next inventory's CDP session once the root
+        // has died.
         if (missing.length === pids.size) throw new Error("the owned browser process family is gone");
+        if (rootPid !== null && !values.has(rootPid)) throw new Error("the root browser process is missing from the RSS sample");
         if (stopped) break;
         const total = [...values.values()].reduce((sum, bytes) => sum + bytes, 0);
         if (!Number.isSafeInteger(total)) throw new Error("invalid owned RSS total");

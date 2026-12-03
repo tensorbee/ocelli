@@ -44,6 +44,7 @@ import {
   videoSeekBattery,
 } from "./video_playback_page.mjs";
 import { startVideoRss } from "./video_playback_rss.mjs";
+import { browserRootPid } from "./comparison_run.mjs";
 import {
   SIDES,
   summarise,
@@ -496,7 +497,7 @@ export async function measureVideoMemorySession(side, context, request) {
   let actor = null;
   try {
     actor = await launchVideoSide(side, context);
-    sampler = startVideoRss(actor.browser, actor.server?.pid ?? null);
+    sampler = startVideoRss(actor.browser, actor.server?.pid ?? null, { rootPid: await browserRootPid(actor.browser) });
     for (const clip of request.clips) {
       await openClipFirstFrame(actor, clip);
       await measureCine(actor, request.cineSeconds);

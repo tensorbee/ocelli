@@ -28,6 +28,13 @@ test("RSS parses KiB and an exited owned pid comes back missing, never a value",
   const partial = parseVideoRss("101 10\n201 30\n", owned);
   assert.deepEqual([...partial.values], [[101, 10240], [201, 30720]]);
   assert.deepEqual(partial.missing, [102]);
+  // An exited child that ps has not reaped yet is reported as a row with
+  // RSS 0, with ps exit 0. There is no resident memory left to count, so
+  // the row is the same event as an absent one: the pid comes back named
+  // in missing, never as a reading and never as a refusal.
+  const unreaped = parseVideoRss("101 10\n102 0\n201 30\n", owned);
+  assert.deepEqual([...unreaped.values], [[101, 10240], [201, 30720]]);
+  assert.deepEqual(unreaped.missing, [102]);
   assert.deepEqual(parseVideoRss("", owned).missing, [101, 102, 201]);
   assert.throws(() => parseVideoRss("101 10\n102 20\n201 30\n999 100\n", owned), /invalid/);
   assert.throws(() => parseVideoRss("101 10\n102 20\n201 30\n101 10\n", owned), /invalid/);
@@ -39,6 +46,7 @@ test("the sampler keeps the whole owned scope and stop aborts its20ms wait once"
   const ready = new Promise((resolve) => { waited = resolve; });
   const browser = { labelled: true };
   const sampler = startVideoRss(browser, 201, {
+    rootPid: 101,
     clock: () => 100,
     inventory: async (actualBrowser, native) => {
       assert.equal(actualBrowser, browser); assert.equal(native, 201);
@@ -64,6 +72,7 @@ test("a child that exits between inventory and read is skipped for that sample a
   let reads = 0, waits = 0, stopPromise = null, reportStop, sampler;
   const handed = new Promise((resolve) => { reportStop = resolve; });
   sampler = startVideoRss({}, 201, {
+    rootPid: 101,
     clock: () => 0,
     inventory: async () => new Set([101, 102, 201]),
     read: async () => {
@@ -88,19 +97,23 @@ test("a child that exits between inventory and read is skipped for that sample a
   assert.equal(result.sampled_peak_bytes, 61440);
 });
 
-test("a read that reports none of the owned family still fails the run, even with stop already requested", async () => {
+test("a read that lacks the root browser process still fails the run, even with stop already requested", async () => {
   let reads = 0, stopPromise = null, reportStop, release, sampler;
   const handed = new Promise((resolve) => { reportStop = resolve; });
   const held = new Promise((resolve) => { release = resolve; });
   sampler = startVideoRss({}, 201, {
+    rootPid: 101,
     clock: () => 0,
     inventory: async () => new Set([101, 102, 201]),
     read: async () => {
       reads += 1;
       if (reads === 1) return "101 10\n102 20\n201 30\n";
-      // No owned row at all is the root browser process gone: its death
-      // takes the family with it, so the survivors cannot carry the sample.
-      // Stop is requested while this read is still in flight.
+      // The root browser process has died: its row and the child's come
+      // back with RSS 0, exited but not yet reaped, while the viewer
+      // server pid (201) survives. Stop is requested while this read is
+      // still in flight. Survivors without the root cannot carry the
+      // sample: a dead browser beside a living viewer server must fail
+      // the run, never pass as a low reading.
       stopPromise = sampler.stop();
       reportStop();
       return held;
@@ -108,7 +121,7 @@ test("a read that reports none of the owned family still fails the run, even wit
     wait: async () => {},
   });
   await handed;
-  release("");
+  release("101 0\n102 0\n201 30\n");
   await assert.rejects(stopPromise, /collection failed/);
 });
 
@@ -116,6 +129,7 @@ test("a read that fails outright still fails the run", async () => {
   let reads = 0, stopPromise = null, reportStop, sampler;
   const handed = new Promise((resolve) => { reportStop = resolve; });
   sampler = startVideoRss({}, 201, {
+    rootPid: 101,
     clock: () => 0,
     inventory: async () => new Set([101, 201]),
     read: async () => {
@@ -139,6 +153,7 @@ test("an inventory failure after a good sample still fails the run", async () =>
   let inventories = 0, stopPromise = null, reportStop, sampler;
   const handed = new Promise((resolve) => { reportStop = resolve; });
   sampler = startVideoRss({}, 201, {
+    rootPid: 101,
     clock: () => 0,
     inventory: async () => {
       inventories += 1;
@@ -157,13 +172,32 @@ test("an inventory failure after a good sample still fails the run", async () =>
 });
 
 test("no owned process at all is refused before any read", async () => {
-  const sampler = startVideoRss({}, 201, {
+  let reads = 0;
+  const sampler = startVideoRss({}, null, {
+    rootPid: 101,
     clock: () => 0,
     inventory: async () => new Set(),
-    read: async () => { throw new Error("must not read an empty inventory"); },
+    read: async () => { reads += 1; throw new Error("must not read an empty inventory"); },
     wait: async () => {},
   });
   await assert.rejects(sampler.stop(), /collection failed/);
+  // Refused by the inventory's own size guard, so no read ran: an empty
+  // inventory has no family to read and the guard is the only pre-read
+  // check this shape reaches.
+  assert.equal(reads, 0);
+});
+
+test("an invalid root process pid is refused before any read", async () => {
+  let reads = 0;
+  const sampler = startVideoRss({}, null, {
+    rootPid: 0,
+    clock: () => 0,
+    inventory: async () => { reads += 1; return new Set([101]); },
+    read: async () => "101 10\n",
+    wait: async () => {},
+  });
+  await assert.rejects(sampler.stop(), /collection failed/);
+  assert.equal(reads, 0);
 });
 
 test("the20ms target cadence includes collection work instead of adding20ms after it", async () => {
@@ -171,6 +205,7 @@ test("the20ms target cadence includes collection work instead of adding20ms afte
   const ready = new Promise((resolve) => { entered = resolve; });
   const times = [0, 7, 7];
   const sampler = startVideoRss({}, null, {
+    rootPid: 101,
     clock: () => times.shift(),
     inventory: async () => new Set([101]),
     read: async () => "101 10\n",

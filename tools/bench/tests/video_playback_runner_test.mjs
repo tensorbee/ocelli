@@ -190,6 +190,7 @@ function fakeServices(script, root) {
         return script.rss;
       },
     }),
+    browserRootPid: async () => 4244,
     probe: () => ({
       countsByScope: async () => ({
         // One scope belongs to the warm-up; each repetition that released
