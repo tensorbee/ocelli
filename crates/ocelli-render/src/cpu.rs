@@ -5,7 +5,7 @@
 //! [`ColorTransform`]. It does not open a device and it does not allocate
 //! while shading.
 
-use ocelli_core::{Canvas, Index, Pt, Stored, Transform, exact_f32_integer};
+use ocelli_core::{Canvas, Index, Pt, Stored, Transform};
 use ocelli_pixel::{
     ColorTransform, ColourWindow, DecodedLayout, DecodedPhotometric, LutChain, MaskHit,
     PhotometricInterpretation, PixelDataEncoding, PixelError, PlanarConfiguration,
@@ -1363,13 +1363,23 @@ pub fn converted_rgb_bytes_into(
     {
         return Err(RasterError::Unavailable);
     }
-    // The cached RGB stays immutable. The window runs on the scratch copy
-    // and the byte sink is the only step after it.
-    let destination = scratch.get_mut(..rgb.len()).ok_or(RasterError::Extent)?;
-    destination.copy_from_slice(rgb);
-    window.apply_in_place(destination);
-    for (pixel, bytes) in destination.iter().zip(out.chunks_exact_mut(3)) {
-        bytes.copy_from_slice(&rgb_bytes(*pixel));
+    if window.is_identity() {
+        // The admission above proved the cached channels finite. Leave the
+        // cached RGB immutable and quantize it directly without a copy.
+        for (pixel, bytes) in rgb.iter().zip(out.chunks_exact_mut(3)) {
+            bytes.copy_from_slice(&[
+                finite_channel_byte(pixel.r),
+                finite_channel_byte(pixel.g),
+                finite_channel_byte(pixel.b),
+            ]);
+        }
+    } else {
+        let destination = scratch.get_mut(..rgb.len()).ok_or(RasterError::Extent)?;
+        destination.copy_from_slice(rgb);
+        window.apply_in_place(destination);
+        for (pixel, bytes) in destination.iter().zip(out.chunks_exact_mut(3)) {
+            bytes.copy_from_slice(&rgb_bytes(*pixel));
+        }
     }
     Ok(())
 }
@@ -1598,26 +1608,26 @@ fn write_pixel(out: &mut [u8], index: usize, rgba: [u8; 4]) -> Result<(), Raster
 /// monochrome tie decision is the table address in `colour.rs` and not this.
 ///
 /// The pinned standard library rounds to the nearest integer with ties to
-/// even. The guards keep every non-finite channel at zero, including positive
-/// infinity. For the remaining positive value below 255, the rounded integer
-/// is exactly representable and lies in 0 through 255. The shared exact-integer
-/// reader and checked conversion therefore preserve that integer unchanged.
-/// This final store does not change the separate monochrome table address.
+/// even. A non-finite value produces zero. The saturating byte conversion
+/// clips the rounded result to 0 through 255 and preserves every integer
+/// in that interval exactly.
+/// This final colour store leaves the monochrome table address unchanged.
 ///
-/// F-246 slice A exposes it as the one colour display quantizer, so the
-/// display provider quantizes a blended channel through the same rule the
-/// band sink uses and never re-derives a rounding rule.
+/// F-246 slice A exposes this quantizer so the display provider uses the
+/// same rule when it quantizes a blended channel.
 pub fn byte_from_channel(value: f32) -> u8 {
-    if !value.is_finite() || value <= 0.0 {
-        return 0;
+    if value.is_finite() {
+        finite_channel_byte(value)
+    } else {
+        0
     }
-    if value >= 255.0 {
-        return 255;
-    }
-    match exact_f32_integer(value.round_ties_even()) {
-        Ok(integer) => u8::try_from(integer.magnitude).unwrap_or(0),
-        Err(_) => 0,
-    }
+}
+
+/// Round a finite channel before the saturating byte conversion. The cast
+/// clips the integral result outside 0 through 255 and is exact inside it.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn finite_channel_byte(value: f32) -> u8 {
+    value.round_ties_even() as u8
 }
 
 fn f64_from_u32(value: u32) -> f64 {
@@ -1645,7 +1655,7 @@ mod tests {
         ] {
             assert_eq!(byte_from_channel(f32::from_bits(bits)), 0);
         }
-        // IEEE-754 zero, subnormal and finite endpoints, with no float cast.
+        // IEEE-754 zeros, subnormals and finite endpoints.
         for bits in [0x0000_0000, 0x8000_0000, 0x0000_0001, 0x8000_0001] {
             assert_eq!(byte_from_channel(f32::from_bits(bits)), 0);
         }

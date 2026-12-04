@@ -1552,8 +1552,9 @@ after VideoFrame has closed and before wasm land_frame conversion, the Folder
 branch posts the owned tight planes directly from the worker. For Folder
 only, allocate48 plus allocationSize once and give copyTo a Uint8Array view
 of the payload range at offset48. After closing the frame, fill the fixed
-header and fetch the whole owned buffer. No Blob, concatenation or second
-full planes vector is used to prepend the header. Library keeps its existing
+header in that buffer. The worker takes an immutable Blob snapshot only
+after validating the complete prefixed envelope and sends it as the raw
+HTTP body. The header is filled in place. Library keeps its existing
 offset0 ArrayBuffer copy and landing. The copied-frame representation records
 the payload offset and length explicitly, never treats the prefix as a plane.
 A private upload callback stays in the worker and receives no wasm view. It does not
@@ -2172,3 +2173,25 @@ canvas showed the previous frame in 63 of 150 HD requests and 12 of 150 SD reque
 exceeded the reference first-frame time for both clips and missed the HD
 playback rate target. The figures and session RSS are in
 `docs/lld/benchmarks.md`. AC25 remains open on performance.
+
+## Folder transport performance investigation, 2026-12-04
+
+A synthetic Chrome diagnostic measured median worker upload dispatch to
+response headers at 113 ms for the ArrayBuffer body and 9 ms for the Blob
+snapshot of the same envelope. The worker posts the same bytes, content
+type and reservation tuple to the same route. The copy remains worker
+local and no plane enters a worker message. The snapshot can use temporary
+browser-owned storage for one request body. The exact owner RSS comparison
+remains due on the production candidate under AC25.
+
+The native preview's default colour window quantizes the immutable cached
+RGB directly after the existing extent, scratch and finiteness admission.
+The shared quantizer rounds ties to even, clips the rounded value to a byte
+and preserves the nonfinite refusal or zero policy of each caller. Other
+windows draw from a scratch copy through the existing window provider.
+
+The combined diagnostic measured 29.67 frames per second in the synthetic
+HD workload and 118 ms to first visible frame, with the Blob upload and
+native preview changes. This is local diagnostic evidence. AC25 still
+requires the full controlled HD and SD comparison, including first-frame
+latency and resident memory.
