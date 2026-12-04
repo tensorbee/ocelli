@@ -1,6 +1,6 @@
 # The benchmark harness
 
-**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-252, F-253, F-270, F-277, F-247
+**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-252, F-253, F-270, F-277, F-247, F-246
 **Last updated:** 2026-12-04
 
 HLD `docs/hld/23-performance-rules.md` section 26 ends with a rule that names an
@@ -401,6 +401,13 @@ The tip was measured with FSEvents and other system activity recorded and
 memory pressure 1 before and after. These are AC12 observations with no
 threshold.
 
+The controlled 2026-12-04 repeat measured 0.8092 ms at `410a747f` and
+0.7115 ms with the release codec from `60854fe5`, whose codec sources and
+lockfile match the shipping revision `df3940be`. Both runs exited 0 and
+retained 31 samples with four decodes each and checksum 1563934. The two
+host samples around each run recorded memory pressure 1 and detected no
+competing browser, viewer, compiler or development listener.
+
 F-027 adds `decode.transfer_syntax.htj2k`, the P0 kill criterion's number and
 the subject Appendix A gate A1 has been pointing at since F-006. Its release
 runner measures one `.203` decode of the same 64 by 96 manifest-backed mono16
@@ -717,6 +724,11 @@ Memory pressure was 1 before and after all six changed-tree cases. With
 All changed pairs pass. The named mutant measured 71,270,400 B and is
 rejected. The resolution check is 98,304 B.
 
+For F-277 AC9, fresh release viewers at `524534a9` before the change and
+`df3940be` on the shipping revision each opened with an empty cache. A
+`POST /preview` of the same synthetic `pet_no_window` image produced
+identical 16,384-byte grey payloads and `X-Ocelli-Auto-Window: image`.
+
 F-203 defines two subjects beside them, `viewer.mpr_first_plane` and
 `viewer.mpr_plane_step`. `viewer.mpr_first_plane` starts when the page enters
 an MPR mode on a cell, the moment it posts the volume worker's first `stage`
@@ -818,6 +830,30 @@ registered baseline band. The F-247 pair spans the integrated changes
 between the two revisions. It also supplies the controlled local before
 and after observations for F-241 AC22.
 
+F-246 used the same historical instrument on the required S49 base
+`410a747f` and the shipping product at `df3940be`. The CT, DX and
+no-window PET fixture hashes matched. Memory pressure stayed at 1 across
+107 before-run host samples and 103 after-run samples. The five local
+viewer subjects from the design and the additional viewer open observation
+measured the following release values.
+
+| Subject | F-246 before `410a747f` | F-246 after `df3940be` |
+| --- | ---: | ---: |
+| `viewer.first_image` | 11.0 ms | 9.9 ms |
+| `viewer.window_step` | 2.80 ms | 0.70 ms |
+| `viewer.scroll_rate` | 109.07 fps | 109.09 fps |
+| `viewer.resident_memory` | 452,722,688 B | 479,281,152 B |
+| `viewer.colour_frame` | 2,829.74 ms | 2,957.44 ms |
+| `viewer.open`, additional | 982 ms | 1,034 ms |
+
+The base command exited 0. The after command exited 1 because window step
+moved below its existing band. The other banded subjects stayed within
+their bands. Colour has no comparison band. These values reflect the
+changes between the two revisions. The separate `render.first_frame`
+worker session benchmark measured 7.5 ms before and 7.6 ms after on tier C.
+Each controlled run used the same 128 by 128 monochrome canvas at DPR 1,
+verified its release artifact receipt, kept 11 samples and exited 0.
+
 The synthetic Part 10 files are written under `tools/bench/out/`, which is
 ignored. They are not staged.
 
@@ -842,6 +878,14 @@ The S49 release resident run on integrated code `60854fe5` and the same
 host class exercised all three `pet_no_window` rounds and observed a peak
 of 450,052,096 B. It reported the 528,194,192 B bound met and measured
 0.92 percent above the existing F-216 baseline, within the recorded band.
+
+F-277 AC10 uses the F-247 controlled after run at `df3940be`. It observed
+a peak of 473,415,680 B and included three `pet_no_window` opens. The current
+`serverRssBound` computes 528,194,192 B for the recorded 256 MiB budget,
+two permits, 17,400,538-byte DX input and 8,700,000 source pixels. The
+historical runner used for the controlled comparison computes the same
+total for this workload. The peak was 6.16 percent above the existing
+445,956,096 B resident-memory baseline, within its 12 percent band.
 
 The figures of record for F-227 are one run of `bin/ocelli.sh bench
 viewer.open viewer.first_image` on 2026-11-11, release build, nine samples

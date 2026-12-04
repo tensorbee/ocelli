@@ -1,7 +1,7 @@
 # Cache
 
-**F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227, F-246, F-248, F-275, F-279, F-203
-**Last updated:** 2026-12-02
+**F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227, F-246, F-248, F-275, F-279, F-203, F-277
+**Last updated:** 2026-12-04
 
 One budget, three tiers, explicit eviction. HLD section 8's sentence, and HLD
 section 20's `Budgeted` trait and `Lru<K, V>`, made into `crates/ocelli-cache`.
@@ -240,11 +240,12 @@ at most 4 MiB at once. The resident bound is therefore `B + 4 S_max +
 P (2 S_max + 5 N_max) + 2 * P * 4 MiB + 16 MiB`. The operator kept F-216's
 total, 528,194,192 bytes at its named budget, on 2026-11-07, and answered
 F-277's open question on 2026-11-14 by keeping the total and widening the pool
-term. The answer is conditional: the smaller allowance must be proved to cover
-the binary, thread stacks and measured allocator slack, and that proof is
-AC10, whose evidence is still open and lands with the end-of-sprint batch.
-Under that condition the fixed constant for those needs is 16 MiB rather than
-F-227's 24 MiB, and the widened term fits inside the same total. At the named
+term. The calculation uses 16 MiB for the binary, thread stacks and
+allocator slack, down from 24 MiB in F-227. AC10 checks the total over
+the named workload. The F-247 controlled after run, reused for AC10,
+measured 473,415,680 bytes against the unchanged 528,194,192-byte resident
+bound on the F-216 host class. [Benchmarks](benchmarks.md) records the
+workload and the bound calculation. At the named
 radiograph the widening and the dropped constant cancel, so the bound's figure
 stays 259,758,560 bytes.
 `viewer.resident_memory` opens the

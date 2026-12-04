@@ -66,6 +66,7 @@ A story is done when its last review has no defect or smell, its feature profile
 
 ## Carried forward from S49
 
+- **F-203** the operator carried the remote MPR phase to S50 on 2026-12-04. Local orthographic and oblique MPR are integrated. AC15 and AC26 stay open for bounded DICOMweb series retrieval, remote volume staging, the browser coverage and the delivery documentation.
 - **F-273** the operator's real-study hold continues, by operator ruling in the S49 design round on 2026-11-23. The equipped comparison stays unavailable and no S49 work is spent on it.
 - **F-278** waits behind held F-273, carried with it by the same ruling of 2026-11-23.
 - **F-251** carried by operator ruling during the S49 run, which started F-252 and F-253 in its place. No F-251 code is in the S49 tree and its approved plan stands.

@@ -89,10 +89,11 @@ function flatInstance(uid, dataset) {
 
 // The monochrome image pixel head, PS3.3 C.7.6.3, in the element order the
 // Rust fixtures use: window pair, then rescale pair, then VOI LUT Function.
-function monoHead({ uid, photometric, columns, rows, representation, slope, intercept, center, width, fn }) {
+function monoHead({ uid, photometric, columns, rows, representation, slope, intercept, center, width, fn, shutter = [] }) {
   const parts = [
     shortEl(8, 0x16, "UI", text(SC_SOP, true)), shortEl(8, 0x18, "UI", text(uid, true)),
     shortEl(8, 0x60, "CS", text("OT")),
+    ...shutter,
     shortEl(0x20, 0xd, "UI", text(STUDY, true)), shortEl(0x20, 0xe, "UI", text(SERIES, true)),
     shortEl(0x28, 2, "US", u16(1)), shortEl(0x28, 4, "CS", text(photometric)),
     shortEl(0x28, 8, "IS", text("1")),
@@ -107,15 +108,28 @@ function monoHead({ uid, photometric, columns, rows, representation, slope, inte
   return parts;
 }
 
+// PS3.3 C.7.6.11: the one-based inclusive rectangle stays visible. A
+// presentation value of 0x8000 gives round(32768 * 255 / 65535) = 128.
+function rectangularShutter(left, right, top, bottom) {
+  return [
+    shortEl(0x18, 0x1600, "CS", text("RECTANGULAR")),
+    shortEl(0x18, 0x1602, "IS", text(String(left))),
+    shortEl(0x18, 0x1604, "IS", text(String(right))),
+    shortEl(0x18, 0x1606, "IS", text(String(top))),
+    shortEl(0x18, 0x1608, "IS", text(String(bottom))),
+    shortEl(0x18, 0x1622, "US", u16(0x8000))
+  ];
+}
+
 // AC20's base frame at AC1's inputs, HLD 18.2 and 18.3, PS3.3 C.11.1 and
 // C.11.2.1.2: columns 4, rows 1, 16-bit words, Pixel Representation 1,
 // stored -160, -60, 40, 240, rescale 1 and 0, window 40/400, no VOI LUT
 // Function, so C.11.2.1.2.2's LINEAR default stands.
-function windowedMonoInstance(uid, photometric) {
+function windowedMonoInstance(uid, photometric, shutter = []) {
   const stored = Buffer.alloc(8);
   [-160, -60, 40, 240].forEach((value, at) => stored.writeInt16LE(value, at * 2));
   return flatInstance(uid, [
-    ...monoHead({ uid, photometric, columns: 4, rows: 1, representation: 1, slope: "1", intercept: "0", center: "40", width: "400", fn: null }),
+    ...monoHead({ uid, photometric, columns: 4, rows: 1, representation: 1, slope: "1", intercept: "0", center: "40", width: "400", fn: null, shutter }),
     longEl(0x7fe0, 0x10, "OW", stored)
   ]);
 }
@@ -228,13 +242,14 @@ function autoWindowInstance(uid) {
 // (200, 100, 0) and entry 5 (0, 50, 250), every other entry black,
 // including the decoy entries 4 and 10 that a modality index would read
 // through the fixture's rescale slope 2.
-function paletteInstance(uid) {
+function paletteInstance(uid, shutter = []) {
   const red = [0, 0, 200, 0, 0, 0, 0, 0, 0, 0, 0, 0];
   const green = [0, 0, 100, 0, 0, 50, 0, 0, 0, 0, 0, 0];
   const blue = [0, 0, 0, 0, 0, 250, 0, 0, 0, 0, 0, 0];
   return flatInstance(uid, [
     shortEl(8, 0x16, "UI", text(SC_SOP, true)), shortEl(8, 0x18, "UI", text(uid, true)),
     shortEl(8, 0x60, "CS", text("OT")),
+    ...shutter,
     shortEl(0x20, 0xd, "UI", text(STUDY, true)), shortEl(0x20, 0xe, "UI", text(SERIES, true)),
     shortEl(0x28, 2, "US", u16(1)), shortEl(0x28, 4, "CS", text("PALETTE COLOR")),
     shortEl(0x28, 8, "IS", text("1")),
@@ -272,6 +287,8 @@ const PALETTE = "2.25.202106";
 const MONO2 = "2.25.202107";
 const SLOPE2 = "2.25.202108";
 const BROKEN_RLE = "2.25.202109";
+const SHUTTER_MONO1 = "2.25.202110";
+const SHUTTER_PALETTE = "2.25.202111";
 
 function waveformImage(uid) {
   const sop = "1.2.840.10008.5.1.4.1.1.9.1.2";
@@ -622,7 +639,9 @@ async function main() {
       { uid: LEXACT, part10: linearExactInstance(LEXACT) }, { uid: SIGMOID, part10: sigmoidInstance(SIGMOID) },
       { uid: MONO1, part10: windowedMonoInstance(MONO1, "MONOCHROME1") }, { uid: PALETTE, part10: paletteInstance(PALETTE) },
       { uid: MONO2, part10: windowedMonoInstance(MONO2, "MONOCHROME2") }, { uid: SLOPE2, part10: slopeTwoInstance(SLOPE2) },
-      { uid: BROKEN_RLE, part10: brokenRleInstance(BROKEN_RLE) }] });
+      { uid: BROKEN_RLE, part10: brokenRleInstance(BROKEN_RLE) },
+      { uid: SHUTTER_MONO1, part10: windowedMonoInstance(SHUTTER_MONO1, "MONOCHROME1", rectangularShutter(2, 4, 1, 1)) },
+      { uid: SHUTTER_PALETTE, part10: paletteInstance(SHUTTER_PALETTE, rectangularShutter(1, 1, 2, 2)) }] });
   const nativePort = await freePort();
   let viewer, browser, proxy;
   const observations = [];
@@ -1685,6 +1704,37 @@ async function main() {
         assert.ok(ports.posts.length >= 1 && ports.posts.every((post) => post.transfers.length === 0),
           `a page-side port post carried a transfer: ${JSON.stringify(ports.posts)}`);
         console.log(`AC12: the image route's outbound set is exact over ${decodeStages.length} stages and ${commands.length} batches`);
+      }
+
+      // F-247 AC22. The shutter covers the top row after palette lookup.
+      // C.7.9 maps the visible index 5 to RGB 0, 50, 250, while the top
+      // row receives the C.7.6.11 presentation value mapped to grey 128.
+      {
+        await show(SHUTTER_PALETTE);
+        assert.deepEqual(await readGrid(1, 2, [[0, 0], [0, 1]]),
+          [[128, 128, 128, 255], [0, 50, 250, 255]],
+          "F-247 AC22: the remote shutter replaces the palette colour");
+        console.log("F-247 AC22: the remote palette shutter draws grey 128");
+      }
+
+      // F-247 AC23. The MONOCHROME1 frame's left column is outside the
+      // C.7.6.11 rectangle. The visible columns use AC20's LINEAR bytes.
+      // Wait on a visible column so the assertion checks the mask after
+      // the requested draw rather than waiting for it to become correct.
+      {
+        const points = [[0, 0], [1, 0], [2, 0], [3, 0]];
+        await show(SHUTTER_MONO1);
+        assert.deepEqual((await readGrid(4, 1, points)).map((rgba) => rgba[0]),
+          [128, 191, 127, 0], "F-247 AC23: the shutter on the initial inverse draw");
+        await vpage.click("#invert");
+        await waitByte(4, 1, [1, 0], 64);
+        assert.deepEqual((await readGrid(4, 1, points)).map((rgba) => rgba[0]),
+          [128, 64, 128, 255], "F-247 AC23: the shutter keeps its value after inversion is turned off");
+        await vpage.click("#invert");
+        await waitByte(4, 1, [1, 0], 191);
+        assert.deepEqual((await readGrid(4, 1, points)).map((rgba) => rgba[0]),
+          [128, 191, 127, 0], "F-247 AC23: the shutter keeps its value after inversion is restored");
+        console.log("F-247 AC23: the remote shutter keeps grey 128 across both inversion changes");
       }
 
       assert.deepEqual(vErrors, []);
