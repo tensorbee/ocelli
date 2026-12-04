@@ -1238,3 +1238,34 @@ Implemented by a Claude implementer under the hybrid rule, reviewed by a separat
 
 - **D1, the turn belongs to the snapshot.** The drawn snapshot records the planar turn the shown picture is displayed at. An accepted reply writes it with the reader's turn at that moment (0 after a mode switch). The reader's own rotation of the shown picture (the rotate button, the wheel and drag rotate, a reset) updates it while the cell is on the snapshot's mode. A mode switch's reset to 0 does not, because the picture has not changed. Every refusal of the cell's newest request restores the turn from the snapshot, whatever the modes. `mprDrawnRotation` goes. Rows: switching away and back in one frame with the newest axial refused restores the axial turn. An accepted switch then a refused switch shows the accepted plane at its own turn, not the earlier plane's. The earlier cases stay green. The README and more.html turn sentence states the rule.
 - **Correction, the same day.** The pass 6 ruling's "while the cell is on the snapshot's mode" condition is withdrawn. Until an accepted reply replaces the snapshot, the canvas shows the snapshot's picture, so every reader turn is a turn of that displayed picture and updates the snapshot's turn, a turn made while a switch is pending included. A mode switch's own reset to 0 still never does.
+
+## WebGL2 volume presentation follow-up, 2026-12-04
+
+The browser's WebGL2 adapter requires a surface attached to the same GL
+context used during adapter resolution. The volume worker keeps that
+private OffscreenCanvas for the life of the adapter. The transferred cell
+canvases receive a 2D context owned by the same worker. A plane and its
+slab share one cell's presentation texture and rectangle.
+
+The graph draws each dirty row at the cell's own pixel origin. It composes
+the drawn cell textures into disjoint integer rectangles on the private
+surface, then submits one command buffer. The worker copies the drawn
+rectangles into the cell canvases in the same task after presentation.
+A cell without a new draw keeps its own last displayed picture. The
+private surface uses RGBA8 unorm because the slab shader has already
+produced display values. The browser's sRGB surface option otherwise
+changed the expected composite byte 51 to 124 before the 2D copy.
+
+The worker packs cells into horizontal shelves at attach or resize, starting
+with the tallest cells. It checks the packed surface against the device's
+actual 2D texture limit before moving the accepted layout or cell extent.
+A resize the surface cannot fit uses the existing oversize-surface refusal.
+Slab sampling and its texture limits continue to use their existing
+admission path.
+
+The explicit `slab.mjs --tier-b` run checks actual Tier B binds with WebGPU
+absent from the worker, two independent cells, the four hand-computed blend
+bytes, surface handover, a held-slab resize and window changes on the restored
+plane. On the Apple M4 Max ANGLE renderer the fixture passed. A crop that
+always read the first rectangle turned the second cell's byte assertion red.
+The overlap and size-refusal unit tests were also challenged by mutation.

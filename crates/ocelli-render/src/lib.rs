@@ -90,6 +90,7 @@ pub mod slab;
 mod surface;
 pub mod tier_b;
 pub mod voi;
+mod volume_surface;
 
 pub use brick_upload::{BrickPlan, BrickUploadError, brick_bytes_match, brick_format, brick_plan};
 pub use caps::{

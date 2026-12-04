@@ -60,6 +60,8 @@ struct Table {
     /// wins over this, so a later device does not keep a stale label.
     tier: Option<&'static str>,
     rows: Vec<Option<ViewportRow>>,
+    #[cfg(feature = "volume-worker")]
+    webgl: Option<WebGlVolume>,
 }
 
 impl Table {
@@ -74,7 +76,78 @@ impl Table {
             graph: None,
             tier: None,
             rows,
+            #[cfg(feature = "volume-worker")]
+            webgl: None,
         }
+    }
+}
+
+#[cfg(feature = "volume-worker")]
+struct WebGlVolume {
+    // wgpu's WebGL adapter accepts surfaces from the GL context it was
+    // resolved against. Keep the probe canvas as the private source.
+    source: OffscreenCanvas,
+    cells: [Option<(OffscreenCanvas, OffscreenCanvasRenderingContext2d)>; CAPACITY],
+}
+
+#[cfg(feature = "volume-worker")]
+impl WebGlVolume {
+    fn new(source: OffscreenCanvas) -> Self {
+        Self {
+            source,
+            cells: std::array::from_fn(|_| None),
+        }
+    }
+
+    fn make_cell(
+        canvas: OffscreenCanvas,
+    ) -> Result<(OffscreenCanvas, OffscreenCanvasRenderingContext2d), String> {
+        let context: OffscreenCanvasRenderingContext2d = canvas
+            .get_context("2d")
+            .map_err(js_error)?
+            .ok_or_else(|| "the volume canvas has no 2d context".to_owned())?
+            .dyn_into()
+            .map_err(|_| "the volume canvas context is not 2d".to_owned())?;
+        context
+            .set_global_composite_operation("copy")
+            .map_err(js_error)?;
+        Ok((canvas, context))
+    }
+
+    fn publish(&self, graph: &RenderGraph) -> Result<(), crate::volume::VolumeRefusal> {
+        // Preserve clean cells across private surface clears and repacks.
+        // Each destination remains the owner of its last published frame.
+        for (cell, target) in self.cells.iter().enumerate() {
+            let (Some((canvas, context)), Some([x, y, width, height])) =
+                (target, graph.volume_cell_frame(cell))
+            else {
+                continue;
+            };
+            let publication_error = |error| crate::volume::VolumeRefusal::Graph(js_error(error));
+            if canvas.width() != width || canvas.height() != height {
+                canvas.set_width(width);
+                canvas.set_height(height);
+                // Resizing resets the owned 2D context's drawing state.
+                context
+                    .set_global_composite_operation("copy")
+                    .map_err(publication_error)?;
+            }
+            let (width, height) = (f64::from(width), f64::from(height));
+            context
+                .draw_image_with_offscreen_canvas_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
+                    &self.source,
+                    f64::from(x),
+                    f64::from(y),
+                    width,
+                    height,
+                    0.0,
+                    0.0,
+                    width,
+                    height,
+                )
+                .map_err(publication_error)?;
+        }
+        Ok(())
     }
 }
 
@@ -141,12 +214,18 @@ pub(crate) fn resize_offscreen_canvas_checked(
     css_height: f64,
     dpr: f64,
 ) -> Result<(), ResizeRejection> {
-    let extent = sized(canvas, css_width, css_height, dpr)?;
+    let extent = device_extent(css_width, css_height, dpr).map_err(ResizeRejection::Extent)?;
     let index = row_index(viewport)?;
     TABLE.with(|table| {
         let Ok(mut table) = table.try_borrow_mut() else {
             return Err(ResizeRejection::TableBusy);
         };
+        #[cfg(feature = "volume-worker")]
+        if table.webgl.is_some() {
+            return resize_bound(&mut table, index, extent);
+        }
+        canvas.set_width(extent.0);
+        canvas.set_height(extent.1);
         resize_bound(&mut table, index, extent)
     })
 }
@@ -268,6 +347,7 @@ pub(crate) fn with_volume_graph<R>(
             adapter,
             graph,
             rows,
+            webgl,
             ..
         } = &mut *table;
         let id = rows
@@ -284,7 +364,14 @@ pub(crate) fn with_volume_graph<R>(
                 "no device is open".to_owned(),
             ));
         };
-        body(graph, context, adapter, id)
+        let before = graph.submissions();
+        let result = body(graph, context, adapter, id);
+        if let Some(webgl) = webgl
+            && graph.submissions() != before
+        {
+            webgl.publish(graph)?;
+        }
+        result
     })
 }
 
@@ -326,6 +413,7 @@ pub(crate) fn with_volume_surface_row<R>(
             adapter,
             graph,
             rows,
+            webgl,
             ..
         } = &mut *table;
         let row = rows.get(index).and_then(Option::as_ref).ok_or_else(|| {
@@ -350,7 +438,14 @@ pub(crate) fn with_volume_surface_row<R>(
                 "no device is open".to_owned(),
             ));
         };
-        body(graph, context, adapter, id, state)
+        let before = graph.submissions();
+        let result = body(graph, context, adapter, id, state);
+        if let Some(webgl) = webgl
+            && graph.submissions() != before
+        {
+            webgl.publish(graph)?;
+        }
+        result
     })
 }
 
@@ -388,6 +483,7 @@ pub(crate) fn with_volume_slab_row<R>(
             adapter,
             graph,
             rows,
+            webgl,
             ..
         } = &mut *table;
         let id = rows
@@ -404,7 +500,14 @@ pub(crate) fn with_volume_slab_row<R>(
                 "no device is open".to_owned(),
             ));
         };
-        body(graph, context, adapter, id)
+        let before = graph.submissions();
+        let result = body(graph, context, adapter, id);
+        if let Some(webgl) = webgl
+            && graph.submissions() != before
+        {
+            webgl.publish(graph)?;
+        }
+        result
     })
 }
 
@@ -706,11 +809,26 @@ pub(crate) fn volume_install_recovered(recovered: &Recovered) -> Result<(), Stri
         let Ok(mut table) = table.try_borrow_mut() else {
             return Err("viewport table is busy".to_owned());
         };
-        let Table { context, graph, .. } = &mut *table;
+        let Table {
+            context,
+            adapter,
+            graph,
+            webgl,
+            ..
+        } = &mut *table;
         let (Some(context), Some(graph)) = (context.as_ref(), graph.as_mut()) else {
             return Err("no device is open".to_owned());
         };
         crate::volume::install_recovered_sets_slab_max(graph, context, recovered);
+        if let (Some(webgl), Some(adapter)) = (webgl, adapter) {
+            let (surface, format) = create_webgl_volume_surface(context, adapter, webgl)?;
+            if format != graph.color_format() {
+                return Err("the recovered WebGL2 surface changed format".to_owned());
+            }
+            graph
+                .bind_volume_surface(context, surface)
+                .map_err(|error| error.to_string())?;
+        }
         Ok(())
     })
 }
@@ -744,6 +862,7 @@ pub(crate) fn volume_rebind_surface(
             adapter,
             graph,
             rows,
+            webgl,
             ..
         } = &mut *table;
         let index = row_index(viewport).map_err(|error| error.to_string())?;
@@ -757,9 +876,15 @@ pub(crate) fn volume_rebind_surface(
             .and_then(Option::as_ref)
             .map(|row| row.id)
             .ok_or_else(|| "this viewport has no surface".to_owned())?;
-        let surface = context
-            .attach_target(wgpu::SurfaceTarget::OffscreenCanvas(canvas.clone()))
-            .map_err(|error| error.to_string())?;
+        let mut surface = if webgl.is_some() {
+            None
+        } else {
+            Some(
+                context
+                    .attach_target(wgpu::SurfaceTarget::OffscreenCanvas(canvas.clone()))
+                    .map_err(|error| error.to_string())?,
+            )
+        };
         // D2, the lead ruling after slice C2b review pass 2, consumed
         // through N3's seam after slice C2b review pass 3: the driver runs
         // exactly `rebind_steps`' steps in their order, the surface
@@ -779,7 +904,6 @@ pub(crate) fn volume_rebind_surface(
         // The loop itself is the host-compiled `rebind_loop`, S1's lead
         // ruling after slice 4 review pass 4: this code supplies the
         // steps and the flag application, the loop placing the reset.
-        let mut surface = Some(surface);
         let row = rows.get(index).and_then(Option::as_ref);
         let held_slab = row.map(|row| row.slab.is_some()).unwrap_or(false);
         let on_slab = row.map(|row| row.surface_on_slab).unwrap_or(false);
@@ -793,6 +917,9 @@ pub(crate) fn volume_rebind_surface(
             held_slab,
             |step| match step {
                 crate::volume::RebindStep::Configure => {
+                    if webgl.is_some() {
+                        return Ok(());
+                    }
                     let held = surface.as_ref().unwrap_or_else(|| {
                         unreachable!("the surface is bound once, at the seam's bind step")
                     });
@@ -808,6 +935,11 @@ pub(crate) fn volume_rebind_surface(
                     Ok(())
                 }
                 crate::volume::RebindStep::Bind => {
+                    if webgl.is_some() {
+                        return graph
+                            .configure_volume_cell(context, adapter, index, id, extent)
+                            .map_err(|error| error.to_string());
+                    }
                     let held = surface.take().unwrap_or_else(|| {
                         unreachable!("the surface is bound once, at the seam's bind step")
                     });
@@ -856,6 +988,67 @@ pub(crate) fn volume_rebind_surface(
         // false.
         Ok(())
     })
+}
+
+#[cfg(feature = "volume-worker")]
+fn create_webgl_volume_surface(
+    context: &GpuContext,
+    adapter: &ResolvedAdapter,
+    webgl: &WebGlVolume,
+) -> Result<(wgpu::Surface<'static>, wgpu::TextureFormat), String> {
+    let surface = context
+        .attach_target(wgpu::SurfaceTarget::OffscreenCanvas(webgl.source.clone()))
+        .map_err(|error| error.to_string())?;
+    let format = context
+        .configure_volume_surface(&surface, adapter, (1, 1))
+        .map_err(|error| error.to_string())?;
+    Ok((surface, format))
+}
+
+fn create_canvas_surface(
+    context: &GpuContext,
+    adapter: &ResolvedAdapter,
+    canvas: OffscreenCanvas,
+    extent: (u32, u32),
+) -> Result<(wgpu::Surface<'static>, wgpu::TextureFormat), String> {
+    let surface = context
+        .attach_target(wgpu::SurfaceTarget::OffscreenCanvas(canvas))
+        .map_err(|error| error.to_string())?;
+    let format = context
+        .configure_viewport(&surface, adapter, extent)
+        .map_err(|error| error.to_string())?;
+    Ok((surface, format))
+}
+
+struct WorkerAdapter {
+    adapter: ResolvedAdapter,
+    #[cfg(feature = "volume-worker")]
+    webgl: Option<WebGlVolume>,
+}
+
+async fn resolve_worker_adapter() -> Option<WorkerAdapter> {
+    let mut clock = browser_clock();
+    if let Some(adapter) = resolve_adapter(TierRequest::Auto, &mut clock).await {
+        return Some(WorkerAdapter {
+            adapter,
+            #[cfg(feature = "volume-worker")]
+            webgl: None,
+        });
+    }
+    #[cfg(feature = "volume-worker")]
+    {
+        let canvas = OffscreenCanvas::new(1, 1).ok()?;
+        let target = wgpu::SurfaceTarget::OffscreenCanvas(canvas.clone());
+        if let ocelli_render::WebGlProbe::Opened(opened) =
+            ocelli_render::resolve_webgl(target, &mut clock).await
+        {
+            return Some(WorkerAdapter {
+                adapter: opened.adapter,
+                webgl: Some(WebGlVolume::new(canvas)),
+            });
+        }
+    }
+    None
 }
 
 async fn ensure_device() -> Result<(), String> {
@@ -932,11 +1125,16 @@ async fn open_session() -> Result<Option<(ResolvedAdapter, GpuContext)>, String>
     let adapter = match retained {
         Some(adapter) => adapter,
         None => {
-            let mut clock = browser_clock();
-            match resolve_adapter(TierRequest::Auto, &mut clock).await {
-                Some(adapter) => adapter,
-                None => return Ok(None),
-            }
+            let Some(chosen) = resolve_worker_adapter().await else {
+                return Ok(None);
+            };
+            #[cfg(feature = "volume-worker")]
+            TABLE.with(|table| {
+                if let Ok(mut table) = table.try_borrow_mut() {
+                    table.webgl = chosen.webgl;
+                }
+            });
+            chosen.adapter
         }
     };
     let context = match adapter.open().await {
@@ -980,20 +1178,40 @@ fn attach_with_context(
     canvas: OffscreenCanvas,
     extent: (u32, u32),
 ) -> Result<(), String> {
-    let surface = context
-        .attach_target(wgpu::SurfaceTarget::OffscreenCanvas(canvas))
-        .map_err(|error| error.to_string())?;
-    let format = {
-        let Some(adapter) = table.adapter.as_ref() else {
-            return Err("tier C opens no device, so no surface was attached".to_owned());
-        };
-        context
-            .configure_viewport(&surface, adapter, extent)
-            .map_err(|error| error.to_string())?
+    let adapter = table
+        .adapter
+        .as_ref()
+        .ok_or_else(|| "tier C opens no device, so no surface was attached".to_owned())?;
+    #[cfg(feature = "volume-worker")]
+    let (mut surface, format) = if let Some(webgl) = table.webgl.as_ref() {
+        if let Some(graph) = &table.graph {
+            (None, graph.color_format())
+        } else {
+            let (surface, format) = create_webgl_volume_surface(context, adapter, webgl)?;
+            (Some(surface), format)
+        }
+    } else {
+        let (surface, format) = create_canvas_surface(context, adapter, canvas.clone(), extent)?;
+        (Some(surface), format)
     };
+    #[cfg(not(feature = "volume-worker"))]
+    let (surface, format) = create_canvas_surface(context, adapter, canvas, extent)?;
     if table.graph.is_none() {
         let graph =
             RenderGraph::new(context, CAPACITY, format).map_err(|error| error.to_string())?;
+        #[cfg(feature = "volume-worker")]
+        let graph = {
+            let mut graph = graph;
+            if table.webgl.is_some() {
+                let created = surface
+                    .take()
+                    .ok_or_else(|| "the volume surface was not created".to_owned())?;
+                graph
+                    .bind_volume_surface(context, created)
+                    .map_err(|error| error.to_string())?;
+            }
+            graph
+        };
         table.graph = Some(graph);
     } else if table
         .graph
@@ -1049,11 +1267,34 @@ fn attach_with_context(
     let Some(graph) = table.graph.as_mut() else {
         return Err("the render graph was not created".to_owned());
     };
-    if let Err(error) = graph.bind_surface(id, surface, extent) {
+    #[cfg(feature = "volume-worker")]
+    let binding = if let (Some(webgl), Some(adapter)) = (&mut table.webgl, &table.adapter) {
+        WebGlVolume::make_cell(canvas).and_then(|destination| {
+            let cell = webgl
+                .cells
+                .get_mut(index)
+                .ok_or_else(|| "volume cell is outside the table".to_owned())?;
+            graph
+                .configure_volume_cell(context, adapter, index, id, extent)
+                .map_err(|error| error.to_string())?;
+            *cell = Some(destination);
+            Ok(())
+        })
+    } else {
+        let surface = surface.ok_or_else(|| "the volume surface was not created".to_owned())?;
+        graph
+            .bind_surface(id, surface, extent)
+            .map_err(|error| error.to_string())
+    };
+    #[cfg(not(feature = "volume-worker"))]
+    let binding = graph
+        .bind_surface(id, surface, extent)
+        .map_err(|error| error.to_string());
+    if let Err(error) = binding {
         if existing.is_none() {
             let _ = graph.remove(id);
         }
-        return Err(error.to_string());
+        return Err(error);
     }
     // S6's lead ruling after slice 4 review pass 1: re-attaching a canvas
     // to a cell that already has a row applies the state machine's
@@ -1624,14 +1865,11 @@ pub async fn resolved_tier() -> String {
     if let Some(label) = cached {
         return label.to_owned();
     }
-    let mut clock = browser_clock();
-    let (label, resolved) = match resolve_adapter(TierRequest::Auto, &mut clock).await {
-        Some(adapter) => (
-            crate::tier_label::tier_name(adapter.resolution().caps.tier),
-            Some(adapter),
-        ),
-        None => ("C", None),
-    };
+    let resolved = resolve_worker_adapter().await;
+    let label = resolved
+        .as_ref()
+        .map(|chosen| crate::tier_label::tier_name(chosen.adapter.resolution().caps.tier))
+        .unwrap_or("C");
     TABLE.with(|table| {
         if let Ok(mut table) = table.try_borrow_mut()
             && table.adapter.is_none()
@@ -1639,7 +1877,13 @@ pub async fn resolved_tier() -> String {
             && !table.unavailable
         {
             match resolved {
-                Some(adapter) => table.adapter = Some(adapter),
+                Some(chosen) => {
+                    table.adapter = Some(chosen.adapter);
+                    #[cfg(feature = "volume-worker")]
+                    {
+                        table.webgl = chosen.webgl;
+                    }
+                }
                 None => {
                     table.unavailable = true;
                     table.tier = Some("C");
