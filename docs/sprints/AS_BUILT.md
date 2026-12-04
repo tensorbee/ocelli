@@ -6725,3 +6725,51 @@ The digests above are prefixes as the report records them. The full decode diges
 **LLD updated.** `docs/lld/viewport.md`, `docs/lld/volumes.md`, `docs/lld/feature-availability.md`, `docs/lld/public-api.md` and the volume worker message contract.
 
 **User-facing documentation.** `README.md`, Use and More describe the linked cursor and where it is available.
+
+## F-245, One showcase viewer for local, DICOMweb and future user-facing workflows, completed 2026-12-04
+
+**What was built.** The native folder viewer is the canonical showcase for local folders and configured DICOMweb sources. The npm launcher starts the same viewer and builds its assets. The source chooser queries studies, series and instances through QIDO-RS, and stages a validated WADO-RS instance with its identity, bounded payload and digest. Discovery and staging preserve the local study, marks, documents and checks. F-202 owns the subsequent remote decode and display.
+
+**HLD sections implemented.** 8, ownership of transient encoded bytes, and 27.2, verification of synthetic fixtures. No render path or parity row is added.
+
+**Deviations.** None added by this story.
+
+**Crates / packages modified.** `ocelli-dicom`, `@ocelli/core`, the folder viewer, and the npm launcher.
+
+**Tests added.** The suites cover the typed QIDO and Part 10 inputs, WADO identity and digest mismatch, bounded parsing, generation and source changes, immutable receipts, a take-once staged body, the live source chooser, local state preservation and launcher ownership.
+
+**Fixture provenance.** Synthetic QIDO and Part 10 fixtures use PS3.18 for the DICOMweb envelopes and PS3.10 for the file format. Independent digest controls distinguish same-length bodies. The workflow adds no pixel arithmetic.
+
+**Verification.** Independent review pass 7 found zero defects and zero smells. All ten S46 browser suites and `dicomweb.mjs` passed in Linux viewer-browser job [145276942929](https://github.com/tensorbee/ocelli/actions/runs/47400393619/job/145276942929) at `cdfe57ca`. A subsequent MPR suite failed on that job's CPU adapter. Both AC8 release runs passed all five existing bands under the controlled acquisition in `docs/lld/benchmarks.md`.
+
+**Corpus.** Feature-profile corpus gate. The browser workflow uses synthetic files.
+
+**Tier coverage.** QIDO, bounded native parsing and WADO-RS staging use the same route on tiers A, B and C. Remote rendering belongs to F-202.
+
+**LLD updated.** `docs/lld/dicomweb.md`, `docs/lld/dicom-ingest.md`, `docs/lld/public-api.md`, `docs/lld/feature-availability.md`, `docs/lld/build-targets.md`, `docs/lld/benchmarks.md` and the LLD index.
+
+**User-facing documentation.** `README.md`, Use and More describe the canonical launcher, source chooser and the capabilities of the DICOMweb source.
+
+## F-283, Rotation, advanced magnify, slice intersection and overlay grid controls in the showcase, completed 2026-12-04
+
+**What was built.** The folder viewer adds planar rotation, a persistent magnifying lens, slice intersections and overlay grids. A shared link request carries typed reference, cut and grid sources. The viewer keeps each overlay's visibility independent and names the controls unavailable in remote, waveform, tiled or MPR views. ETDRS placement uses the image laterality and calibrated spacing rules. Saved Cobb measurements carry the unit's coding scheme version.
+
+**HLD sections implemented.** 16, coordinate spaces for plane geometry, and 27.2, verification of synthetic fixtures. The manipulation and utility surface gains the four delivered controls described by the plan.
+
+**Deviations.** None added by this story.
+
+**Crates / packages modified.** The folder viewer and `@ocelli/core`.
+
+**Tests added.** Browser cases exercise the rotation, sampled lens, named refusals, cut and grid attribution, independent hide paths, inherited marks and the shared drawings on the integrated local and remote routes. Rust and TypeScript fixtures pin the link grammar and geometry, ETDRS placement and its refusal conditions, and Cobb document round trips.
+
+**Fixture provenance.** Synthetic image spacing, orientation and laterality use PS3.3 10.7.1.3, C.7.6.2.1.1, C.7.6.1 and C.7.3.1 as recorded in the design plan. The browser cases compare the hand-computed cut endpoints and the lens samples specified there.
+
+**Verification.** The final AC14 and AC15 implementation review found zero defects and zero smells. The integrated macOS viewer-browser gate exited 0 and covered the new controls, layer retention, remote refusals and the S46 regressions. Its advanced view suite exercised AC2 under Linear and AC14 to AC16 on MPR and tiled cells. In a separate run, Linux viewer-browser job [145276942929](https://github.com/tensorbee/ocelli/actions/runs/47400393619/job/145276942929) at `cdfe57ca` passed the spline deletion case with Ctrl-click and the off-handle control. The corresponding macOS case uses Cmd-click. Windows remains an open external observation under AC13.
+
+**Corpus.** Feature-profile corpus gate. The geometry, lens and browser fixtures are synthetic.
+
+**Tier coverage.** The four controls share the page's geometry and overlay path. Planar rotation on an eligible MPR cell was observed on tier A. Local stack lens and overlays use the same page controls with the native CPU raster. The controls request no adapter of their own.
+
+**LLD updated.** `docs/lld/viewport.md`, `docs/lld/feature-availability.md` and `docs/lld/public-api.md`.
+
+**User-facing documentation.** `README.md`, Use, More and the page help describe the four controls and the availability rules. README records the two observed spline deletion chords.

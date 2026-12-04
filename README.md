@@ -802,10 +802,9 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    spacing gives. The height reports the row span between its two points,
    in millimetres or pixels, not the distance. The spline evaluates the
    closed ring through three or more control points over the Catmull-Rom,
-   Linear, B-spline and Cardinal types. Shift click adds a control point
-   and Ctrl click, Cmd click on a Mac, deletes one, a chord observed on
-   macOS only. A chord press on the spline itself away from a control
-   point does nothing. The livewire searches the cheapest path between
+   Linear, B-spline and Cardinal types. Shift click adds a control point.
+   To delete a control point, use Ctrl-click on Linux or Cmd-click on macOS.
+   The deletion chord works on the control point itself. The livewire searches the cheapest path between
    anchors over the window the viewport shows
    and closes on a double click, Enter, or a click within ten canvas
    pixels of the first anchor. The ETDRS grid needs isotropic Pixel

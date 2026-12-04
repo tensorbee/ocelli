@@ -14,13 +14,13 @@
 | F-254 | E38.49 | Patient-space multi-volume fusion in the showcase | All | 5w | pending |
 | F-261 | E38.56 | Fractional between-slice stack sampling in the showcase | All | 3w | pending |
 | F-264 | E38.59 | Segmentation editing and DICOM interchange in the showcase | All | 5w | pending |
-| F-283 | E38.71 | Rotation, advanced magnify, slice intersection and overlay grid controls in the showcase | All | 5w | in-progress |
+| F-283 | E38.71 | Rotation, advanced magnify, slice intersection and overlay grid controls in the showcase | All | 5w | done |
 | F-284 | E38.72 | Annotation eraser, sculptor and visible undo and redo in the showcase | All | 3w | done |
 | F-288 | E38.74 | Measured cornerstone comparison of ECG waveform viewing in the showcase | All | 1w | done |
 | F-202 | E38.12 | Worker decode and owned frame render in the single showcase viewer | All | 6w | done |
 | F-241 | E4.11 | DICOM video in the folder viewer and @ocelli/core | All | 12w | in-progress |
 | F-242 | E4.12 | MPEG-2 video decoded in Rust | All | 8w | in-progress |
-| F-245 | E38.40 | One showcase viewer for local, DICOMweb and future user-facing workflows | All | 4w | in-progress |
+| F-245 | E38.40 | One showcase viewer for local, DICOMweb and future user-facing workflows | All | 4w | done |
 | F-246 | E38.41 | Nearest and linear display interpolation controls in the showcase | All | 3w | done |
 | F-247 | E38.42 | DICOM overlay planes and display shutters drawn in the showcase | All | 4w | done |
 | F-270 | E4.15 | JPEG 2000 irreversible decode within a measured bound of OpenJPEG | Rust | 3w | done |

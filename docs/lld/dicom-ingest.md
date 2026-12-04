@@ -1,7 +1,7 @@
 # DICOM ingest
 
 **F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265
-**Last updated:** 2026-11-23
+**Last updated:** 2026-12-04
 
 `ocelli-dicom` owns the first ingest boundary. It accepts an in-memory DICOM
 Part 10 file, resolves its declared transfer syntax, and returns the complete
