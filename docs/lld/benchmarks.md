@@ -1,7 +1,7 @@
 # The benchmark harness
 
-**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-252, F-253, F-270, F-277
-**Last updated:** 2026-12-03
+**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-252, F-253, F-270, F-277, F-247
+**Last updated:** 2026-12-04
 
 HLD `docs/hld/23-performance-rules.md` section 26 ends with a rule that names an
 instrument:
@@ -787,6 +787,36 @@ existing canonical local path only. Remote search and staging are not
 measured, and no remote memory or timing claim exists. The DICOMweb workflow
 is proved by `examples/folder-viewer/tests/browser/dicomweb.mjs`, which is a
 correctness suite and measures nothing.
+
+#### Controlled S49 viewer comparisons
+
+The 2026-12-04 release acquisitions used Node 24.13.0, Playwright 1.62.1 and
+Chromium 151.0.7922.34 on host class
+`darwin|27.0.0|arm64|Apple_M4_Max|16|51539607552`. Each revision was built
+in a separate worktree and Cargo target. The F-245 pair used identical
+viewer timing source and entry point. The F-247 pair used the instrument
+from its before tree on both revisions. The captured CT, DX and
+`pet_no_window` fixture hashes matched within each pair. All 184 host
+samples recorded normal memory pressure and detected no competing
+browser, viewer or development listener. Raw runs and host captures
+are retained separately.
+
+| Subject | F-245 AC8 before `1f2809c0` | F-245 AC8 after `ac962c64` | F-247 AC19 before `6134e92e` | F-247 AC19 after `df3940be` |
+| --- | ---: | ---: | ---: | ---: |
+| `viewer.open` | 990 ms | 1,013 ms | 1,012 ms | 1,057 ms |
+| `viewer.first_image` | 10.7 ms | 10.1 ms | 11.4 ms | 9.8 ms |
+| `viewer.scroll_rate` | 108.89 fps | 109.06 fps | 109.09 fps | 109.08 fps |
+| `viewer.window_step` | 2.00 ms | 2.80 ms | 2.90 ms | 0.70 ms |
+| `viewer.resident_memory` | 468,910,080 B | 476,446,720 B | 449,642,496 B | 473,415,680 B |
+| `viewer.colour_frame` |  |  | 2,714.14 ms | 2,935.86 ms |
+
+All five F-245 subjects were within their existing bands on both revisions.
+The F-247 comparison at `df3940be` exited 1 because window step was
+70.8 percent below its existing baseline. The other four banded subjects
+were within their bands. Colour increased by 8.2 percent and has no
+registered baseline band. The F-247 pair spans the integrated changes
+between the two revisions. It also supplies the controlled local before
+and after observations for F-241 AC22.
 
 The synthetic Part 10 files are written under `tools/bench/out/`, which is
 ignored. They are not staged.
