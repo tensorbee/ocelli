@@ -67,6 +67,7 @@ import { longEl, shortEl, startViewer, stopViewer } from "../../../../tools/benc
 import { loadPlaywright } from "./aspect.mjs";
 import { startSyntheticDicomweb } from "./dicomweb.mjs";
 import { ensureTrapProbe } from "./trap-probe.mjs";
+import { installPagePortObserver } from "./page-port-observer.mjs";
 
 const STUDY = "2.25.203001";
 const SERIES = "2.25.203002";
@@ -337,12 +338,10 @@ function minimalIccProfile(space, pcs) {
 // every page port, and any post on ports assigned to either worker. React's
 // scheduler uses a separate page-local port to post a bare null wakeup.
 async function installPageInboundWrap(page) {
+  await page.evaluate(installPagePortObserver);
   await page.evaluate(() => {
     window.__f247Inbound = [];
-    window.__f247PortPosts = 0;
     window.__f247DecodeFrames = [];
-    const workerPorts = new WeakSet();
-    const localWakeups = new WeakMap();
     const hasArrayBuffer = (value, depth) => {
       if (depth > 8 || value === null || typeof value !== "object") return false;
       if (value instanceof ArrayBuffer) return true;
@@ -374,24 +373,8 @@ async function installPageInboundWrap(page) {
         if (this.__f247Decode && message?.kind === "decode") {
           window.__f247DecodeFrames.push(message.frame);
         }
-        const transfer = Array.isArray(args[1]) ? args[1] : args[1]?.transfer ?? [];
-        for (const item of transfer) {
-          if (!(item instanceof MessagePort)) continue;
-          workerPorts.add(item);
-          window.__f247PortPosts += localWakeups.get(item) ?? 0;
-          localWakeups.delete(item);
-        }
         return Reflect.apply(OriginalWorker.prototype.postMessage, this, args);
       }
-    };
-    const portPost = MessagePort.prototype.postMessage;
-    MessagePort.prototype.postMessage = function (...args) {
-      if (args.length === 1 && args[0] === null && !workerPorts.has(this)) {
-        localWakeups.set(this, (localWakeups.get(this) ?? 0) + 1);
-      } else {
-        window.__f247PortPosts += 1;
-      }
-      return Reflect.apply(portPost, this, args);
     };
   });
 }
@@ -1288,7 +1271,7 @@ async function main() {
       `the resident return answers from the cache with no second decode, got ${JSON.stringify(decodes)}`);
     const inboundAfterSteps = await page.evaluate(() => ({
       frames: [...window.__f247Inbound],
-      portPosts: window.__f247PortPosts
+      portPosts: window.__ocelliPagePortPosts()
     }));
     // AC24. No page-inbound message carries any ArrayBuffer at all, so no
     // transfer list can have carried the mask; every relayed facts object

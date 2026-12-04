@@ -616,11 +616,11 @@ export async function observeRestored(url, chromium, set) {
   }
 }
 
+// The timing rows below use the normal request path.
 export async function observeProbe(url, chromium, set) {
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
-    await armPassthroughRoute(page);
     page.setDefaultTimeout(180000);
     await page.addInitScript(countReads);
     const sink = [];
@@ -652,7 +652,6 @@ export async function observeQueuedProbe(url, chromium, set) {
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
-    await armPassthroughRoute(page);
     await page.addInitScript(countReads);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(set.folder);

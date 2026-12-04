@@ -2143,3 +2143,22 @@ request for frame 29. Verify one initial configure and one cold reset
 configure, key identities 0 and 30, all group inputs 0 through 29 and all
 group outputs 0 through 29. The reference requires a physical commit
 after its setup watermark. No benchmark tolerance or gate changes.
+
+## Operator-approved AC22 colour reference, 2026-12-04
+
+Use the registered `viewer.colour_frame` subject on the F-216 host with
+the same instrument and four synthetic workloads at both release builds.
+Freeze the maximum absolute paired difference across three base-only
+pairs before any tip observation. A fourth base pair must fall within that
+reference. Then measure four base and tip pairs, alternating the order.
+Use each run's untagged RGB8 held-window median and express the paired
+difference as tip minus base divided by their mean. Compare each paired
+increase with the frozen reference. The five F-216 subjects retain their
+standing bands and thresholds.
+
+The comparison of `bcb40b67` and `85cfb7a5` froze 1.013 percent. The
+holdout measured 0.436 percent. All four tip pairs exceeded the colour
+reference, with a 7.82 percent median paired slowdown. AC22 stays open.
+The five F-216 observations and all four pairs are in
+`docs/lld/benchmarks.md`. The measured reference was approved for this
+acquisition, and the standing benchmark and gates keep their existing rules.

@@ -881,6 +881,45 @@ worker session benchmark measured 7.5 ms before and 7.6 ms after on tier C.
 Each controlled run used the same 128 by 128 monochrome canvas at DPR 1,
 verified its release artifact receipt, kept 11 samples and exited 0.
 
+#### F-241 AC22 release comparison
+
+The 2026-12-04 comparison used pre-video `bcb40b67` and sprint tip
+`85cfb7a5` on the F-216 host. Both revisions used identical benchmark
+source, the same registered subjects, Node 24.13.0 and Playwright 1.62.1.
+The five standard viewer subjects used Chromium 151.0.7922.34. The native
+colour subject used four synthetic files with matching SHA-256 digests
+across builds.
+
+The approved comparison froze 1.013% before any tip timing, the maximum of
+three base-only paired differences (0.604%, 0.258%, 1.013%). The separate
+held-out base pair measured 0.436%. Signed differences divide tip minus base
+by the mean of the two observations. The registered colour scalar is the
+median held-window time for untagged RGB8.
+
+| Pair order | Base RGB8 | Tip RGB8 | Paired difference |
+| --- | ---: | ---: | ---: |
+| base then tip | 2,642.86 ms | 2,909.67 ms | +9.61% |
+| tip then base | 2,657.89 ms | 2,880.60 ms | +8.04% |
+| base then tip | 2,699.14 ms | 2,853.34 ms | +5.55% |
+| tip then base | 2,675.46 ms | 2,886.47 ms | +7.59% |
+| Median | 2,666.67 ms | 2,883.54 ms | +7.82% |
+
+The tip exceeded the frozen colour reference in all four pairs. AC22
+remains open.
+
+| Standard viewer subject | Base | Tip | Existing band at base / tip |
+| --- | ---: | ---: | --- |
+| `viewer.open` | 1,005 ms | 1,067 ms | within / within |
+| `viewer.first_image` | 10.8 ms | 9.7 ms | within / within |
+| `viewer.window_step` | 2.70 ms | 0.70 ms | within / moved |
+| `viewer.scroll_rate` | 109.08 fps | 109.10 fps | within / within |
+| `viewer.resident_memory` | 449,396,736 B | 457,834,496 B | within / within |
+
+Both revisions met all five functional benchmark thresholds. Window step
+improved from 2.70 ms to 0.70 ms and was below its existing range. The
+1,112 qualified host samples reported normal memory pressure and no competing
+browser, viewer or development listener. Both runs used the standing baseline.
+
 The synthetic Part 10 files are written under `tools/bench/out/`, which is
 ignored. They are not staged.
 

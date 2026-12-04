@@ -234,7 +234,13 @@ async function codecCase(browser, url, folder, name, codec, depth) {
       assert.notEqual(codec, "mpeg2", "an MPEG-2 corpus row plays natively and must paint");
       assert.equal(codec, "hevc", "H.264 is required on the selected Chrome host");
       const refusals = initial.workers.flatMap(worker => worker.replies).filter(reply => reply.ok === false);
-      assert.ok(refusals.some(reply => [3, 7].includes(reply.code)), "refusal is not codec support or pixel format");
+      const refusalFacts = {
+        name, notice: initial.notice, errors,
+        replies: initial.workers.flatMap(worker => worker.replies),
+        nativeError: initial.error,
+      };
+      assert.ok(refusals.some(reply => [3, 7].includes(reply.code)),
+        `refusal is not codec support or pixel format: ${JSON.stringify(refusalFacts)}`);
       assert.match(initial.notice, /support|format|decode/i);
       checkNoPixelMessages(initial); assert.deepEqual(errors, []);
       return { name, depth, disposition: "named-refusal", framesChecked: 0, notice: initial.notice };
