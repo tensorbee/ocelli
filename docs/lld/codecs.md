@@ -1,7 +1,7 @@
 # Codec registry
 
 **F-IDs that contributed:** F-023, F-024, F-025, F-026, F-027, F-028, F-030, F-X021, F-217, F-229, F-239, F-243, F-241, F-242, F-270, F-202
-**Last updated:** 2026-12-02
+**Last updated:** 2026-12-04
 
 `ocelli-codec` owns decoder capability, registration, and exact Transfer
 Syntax UID dispatch. Concrete adapters cover native Implicit and Explicit VR

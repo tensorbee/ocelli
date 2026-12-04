@@ -426,13 +426,17 @@ jobs:
       CARGO_BUILD_JOBS: "1"
       BINARYEN_CORES: "1"
       OCELLI_VIEWER_BINARY: ${{ github.workspace }}/target/release/ocelli-folder-viewer
-      OCELLI_VIDEO_CORPUS: ${{ runner.temp }}/ocelli-video-corpus
-      OCELLI_VIDEO_NEGATIVE_FIXTURES: ${{ runner.temp }}/ocelli-video-negative
-      OCELLI_VIDEO_LIBRARY_FIXTURES: ${{ runner.temp }}/ocelli-video-library
-      OCELLI_VIDEO_BROWSER_REPORT: ${{ runner.temp }}/ocelli-video-reports/folder.json
-      OCELLI_VIDEO_COLOUR_REPORT: ${{ runner.temp }}/ocelli-video-reports/colour.json
     steps:
       - uses: actions/checkout@v5
+      - name: Set video fixture and report paths
+        run: |
+          printf '%s\n' \
+            "OCELLI_VIDEO_CORPUS=$RUNNER_TEMP/ocelli-video-corpus" \
+            "OCELLI_VIDEO_NEGATIVE_FIXTURES=$RUNNER_TEMP/ocelli-video-negative" \
+            "OCELLI_VIDEO_LIBRARY_FIXTURES=$RUNNER_TEMP/ocelli-video-library" \
+            "OCELLI_VIDEO_BROWSER_REPORT=$RUNNER_TEMP/ocelli-video-reports/folder.json" \
+            "OCELLI_VIDEO_COLOUR_REPORT=$RUNNER_TEMP/ocelli-video-reports/colour.json" \
+            >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@1.97.1
         with:
           targets: wasm32-unknown-unknown

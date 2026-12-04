@@ -249,6 +249,9 @@ Otherwise record `not measured` rather than inventing a capacity input.
 | F-288 | Measured cornerstone comparison of ECG waveform viewing in the showcase | S49 | 1w | not measured | 2026-11-24 |
 | F-202 | Worker decode and owned frame render in the single showcase viewer | S49 | 6w | not measured | 2026-11-28 |
 | F-284 | Annotation eraser, sculptor and visible undo and redo in the showcase | S49 | 3w | not measured | 2026-11-29 |
+| F-247 | DICOM overlay planes and display shutters in the showcase | S49 | 4w | not measured | 2026-12-04 |
+| F-270 | JPEG 2000 irreversible decode within a measured bound of OpenJPEG | S49 | 3w | not measured | 2026-12-04 |
+| F-277 | Per-image auto window memory bounded | S49 | 1w | not measured | 2026-12-04 |
 
 ## S46 acceptance status correction, 2026-11-09
 

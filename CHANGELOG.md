@@ -741,7 +741,7 @@ Repository bootstrap. Nothing is published.
 - In the local folder viewer, a linked region window reads `manual` in the target, a region drag on a colour image windows all three channels by one Rec. 709 luminance window over the rectangle, and frames whose buffers disagree with their description are refused by name at open and at commit.
 - In the local folder viewer, every window change, including W/L drags, Reset, linked copies and stored defaults, routes through one per-viewport commit, so a refused window leaves the image and window as they were and a late reply never paints over a newer choice.
 - DICOM video playback is integrated in `@ocelli/core` and the folder viewer. H.264 and supported HEVC in MP4 and MPEG-TS play through the browser's `VideoDecoder`, and MPEG-2 Main profile decodes in Rust, in `@ocelli/core` through a separate lazily loaded MPEG-2 module named by the `mpeg2ModuleUrl` or `moduleUrl` option, and in the folder viewer in the local process. The folder viewer displays MONOCHROME2 MPEG-2 through its grayscale path. Unsupported browsers, output formats, colour declarations and MPEG-2 forms, including a profile other than Main, are refused by name. Safari runtime and the remaining timing and memory acceptance work are tracked in the video designs.
-- The folder viewer draws the file's DICOM overlay planes and display shutter on the local route through one toolbar toggle, described on the More page. The remote display applies the same presentation mask to the drawn frame, through the same toggle, and names an overlay it could not read, a shutter value that is absent or an accept that arrived stale on the remote cell's corner notice. This story is still in progress.
+- The folder viewer draws the file's DICOM overlay planes and display shutter on the local route through one toolbar toggle, described on the More page. The remote display applies the same presentation mask to the drawn frame, through the same toggle, and names an overlay it could not read, a shutter value that is absent or an accept that arrived stale on the remote cell's corner notice.
 - The folder viewer displays a fetched remote DICOMweb instance in the active cell through the browser decode and render workers, and the local study, its marks, documents and checks stay as they are.
 
 ### Changed
@@ -782,6 +782,8 @@ Repository bootstrap. Nothing is published.
 
 ### Fixed
 
+- JPEG 2000 decoding handles the corrected reconstruction of rate-truncated and odd-origin images and clamps samples to the stored value range.
+- The local viewer bounds each per-image automatic window pool to 4 MiB while reading samples directly from the decoded frame.
 - A video seek arriving while a previous request is being cancelled can reuse the active worker. Neighbour prefetch still waits for the visible request.
 - Drawable layers on a shared render target redraw together, with ordered clear and load operations.
 

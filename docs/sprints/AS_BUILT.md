@@ -6601,3 +6601,79 @@ The digests above are prefixes as the report records them. The full decode diges
 **Deviations from the design plan.** The lead rulings after slice A2 and after slice B review passes 1 to 12, recorded in the plan. The sculptor's radius follows the plan's rule over cornerstone3D 5.8.2's. A sculpt drag with no mark in its circle does nothing, where cornerstone takes the nearest freehand mark at any distance. The hold design moved from one guard per handler to one document capture listener after review pass 9, and the page-lock fix after pass 11 ties the inert class to the held sculpt alone.
 
 **Notes for future sessions.** AC6's measured history footprint is 58,131,048 bytes against its bound of 120,000,000, recorded with its workload in annotation-state.ts. The F-283 merge exposed a laterality defect, a grid rebuilt by undo losing its side, fixed in dd1f9a1a and pinned by a row that rebuilds while the other eye is displayed. marks-history.mjs once leaked a folder viewer per run through `stopViewer(server)`, fixed in 550e2dcf. The SH4 "More snapshot check" names no instrument in the tree, as for F-263 and F-283. F-292 (arrow labels through Save and Load marks) is filed from slice B review pass 2, and F-264 depends on F-284.
+
+## F-247, DICOM overlay planes and display shutters, completed 2026-12-04
+
+**What was built.** The showcase draws graphic and region overlay planes and display shutters on local and remote frames under one toolbar toggle. Both routes use `frame_presentation_mask` to build the mask. The local preview applies it after the display chain. The remote decode worker sends the mask to the render worker, which keeps it with the committed frame and restores it on a resident hit. The page receives the presentation notice. The pointer readout reports the underlying image value through a shutter.
+
+**HLD sections implemented.** The tier rule in section 7, the display chain in section 18, and the owned worker boundary in section 24.
+
+**Deviations.** None added. The remote mask uses F-202's worker-to-worker channel under D-34.
+
+**Crates / packages modified.** `ocelli-dicom`, `ocelli-pixel`, `ocelli-render`, `ocelli-wasm` and the folder viewer. The existing decode and render size checks cover the module changes.
+
+**Tests added.** Overlay packing and shutter shapes, display values and colour, presentation mask wire format, refusal and retention, and matching local and remote bytes. The browser cases drive the toggle, readout and multi-frame masks, cover remote resident return and retry, and check the worker transfer boundary.
+
+**Fixture provenance.** The fixtures use synthetic Part 10 objects and independently computed display values. The bit positions and frame coverage follow DICOM PS3.3 C.9.2 and PS3.5 8.1.2. The shutter shapes and presentation values follow PS3.3 C.7.6.11, C.7.6.15 and C.10.7.1.1. The palette and interpolation rows compute their expected final display values from the plan.
+
+**Verification.** Independent local pass 3 and remote pass 4 each found zero defects and zero smells. The remote palette and inversion browser cases passed, with one rejected mutation each and a clean bounded GLM follow-up. The integrated feature profile includes the render and decode size checks. The 2026-12-04 controlled release pair recorded all six AC19 measurements in `docs/lld/benchmarks.md`. Window step on the after tree measured 0.70 ms and moved below its existing band. Colour frame rose from 2,714.14 ms to 2,935.86 ms across the two revisions, with no registered comparison band.
+
+**Corpus.** The feature profile's corpus run. The named overlay and shutter fixtures are synthetic.
+
+**Tier coverage.** Tiers A, B and C use the same local preview post-pass and remote CPU raster for the mask. The viewer's comparison row records that cornerstone3D 5.8.2 parses the overlay metadata and draws neither overlays nor shutters.
+
+**LLD updated.** `docs/lld/overlays.md`, `pixel-pipeline.md`, `feature-availability.md`, `build-targets.md`, `public-api.md` and `README.md`. `docs/lld/benchmarks.md` records AC19.
+
+**User-facing documentation.** `README.md` describes the toggle and the readout through a shutter. The Use book covers mask placement in the LUT chain and filled region planes. The More page describes both routes, the tier answers and the divergence from cornerstone3D 5.8.2.
+
+**Deviations from the design plan.** The approved remote amendments keep the mask exports out of the video module, carry a closed presentation notice code inside the existing facts record and put the notice in the affected cell's corner.
+
+## F-270, JPEG 2000 irreversible decode within a measured bound of OpenJPEG, completed 2026-12-04
+
+**What was built.** The JPEG 2000 adapter carries each coefficient's reconstructed bit plane through dequantisation. The vendored patch corrects scalar-derived quantisation, reversible truncation and the 9/7 origin parity, and clamps reconstructed samples to the declared signed or unsigned stored range. The marker-count heuristic is removed under the design ruling and the remaining corruption refusals retain their caller-buffer contract.
+
+**HLD sections implemented.** The JPEG 2000 registry and reference comparison contract in section 21 and the measured decoder subject in section 26.
+
+**Deviations.** D-31 records the approved extension to the vendored patch. D-20 and D-22 continue to cover the patch and source provenance.
+
+**Crates / packages modified.** `vendor/ritk-codecs-0.6.0`, `ocelli-codec` and the vendor source pins and licence records.
+
+**Tests added.** Hand-derived dequantisation and reconstruction cases, independent OpenJPEG fixture comparisons, representative rate-truncated and odd-origin inputs, and named refusal and mutation checks. The JPEG 2000 codec suite, vendored published suite and source pins run in the standing gates.
+
+**Fixture provenance.** The hand cases derive from ITU-T T.800 Annexes B, E and F. The synthetic codestreams, OpenJPEG version and output digests are recorded alongside the measured matrix in `docs/lld/codecs.md`.
+
+**Verification.** Integration pass 3 found zero defects and zero smells. The controlled F-216-class AC12 runs both exited 0, with medians of 0.8092 ms at `410a747f` and 0.7115 ms for the shipping codec at `60854fe5`. The builds decoded the same input with checksum 1563934 and kept 31 samples of four decodes each. AC12 is an observation with no threshold.
+
+**Corpus.** The feature profile corpus run and tracked JPEG 2000 fixture comparisons. The differential fixtures are synthetic.
+
+**Tier coverage.** The codec executes through the same library boundary across render tiers. The stand-alone speed figure comes from the native release decoder.
+
+**LLD updated.** `docs/lld/codecs.md` records the decoder matrix and `docs/lld/benchmarks.md` records the timing.
+
+**User-facing documentation.** No change. The three user-facing documents name JPEG 2000 as a supported family and the repair adds no command or viewer control.
+
+## F-277, Per-image auto window memory bounded, completed 2026-12-04
+
+**What was built.** The local viewer computes each fallback automatic window from strided samples read directly from the decoded frame. A single decode reserves at most one 4 MiB sample pool. Series-window rounds share the existing work limits, so the two routes together hold at most `2 * P` pools. The remote decode worker computes its per-image window from its own unpacked frame buffer.
+
+**HLD sections implemented.** The viewer cache and allocation bound in section 20 and the benchmark evidence in section 26.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-pixel`, `ocelli-wasm`, the folder viewer and `tools/bench`.
+
+**Tests added.** Hand-computed stored samples and stride edges, the sample cap and fallback window bases, error mapping and the remote decode worker's existing unpacked provider. The release benchmark compares fresh process peaks with and without window tags and exercises its preconditions and comparison through permanent instrument tests.
+
+**Fixture provenance.** The stored-value fixtures cite DICOM PS3.3 C.7.6.3 and cover 8, 16 and 32-bit containers, both byte orders, High Bit masking and sign extension. The fresh HTTP comparison used one synthetic no-window PET image from the benchmark workload.
+
+**Verification.** Product pass 4 found zero defects and zero smells. Three changed-tree peak differences of 4,177,920 B stayed below the fixed 4,243,456 B bound, and the named mutant exceeded it. Fresh release previews before `524534a9` and on shipping code `df3940be` returned identical 16,384 bytes and the per-image auto window label. The controlled shipping release recorded 473,415,680 B resident memory against 528,194,192 B. See `docs/lld/benchmarks.md` for the host and workload details.
+
+**Corpus.** The feature profile's corpus run. The performance and comparison workload inputs are synthetic.
+
+**Tier coverage.** The window is computed on the host and consumed by the existing render paths. The local decode reservation is independent of the render tier.
+
+**LLD updated.** `docs/lld/cache.md`, `docs/lld/pixel-pipeline.md` and `docs/lld/benchmarks.md`.
+
+**User-facing documentation.** `README.md` and the Use book name the per-image memory reservation. The More page documents the frame provider and the delivered window policy.
+
+**Deviations from the design plan.** The coordinator correction keeps the remote decode worker on its existing unpacked provider, where it already needs that frame buffer.

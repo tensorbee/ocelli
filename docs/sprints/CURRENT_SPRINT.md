@@ -22,10 +22,10 @@
 | F-242 | E4.12 | MPEG-2 video decoded in Rust | All | 8w | in-progress |
 | F-245 | E38.40 | One showcase viewer for local, DICOMweb and future user-facing workflows | All | 4w | in-progress |
 | F-246 | E38.41 | Nearest and linear display interpolation controls in the showcase | All | 3w | in-progress |
-| F-247 | E38.42 | DICOM overlay planes and display shutters drawn in the showcase | All | 4w | in-progress |
-| F-270 | E4.15 | JPEG 2000 irreversible decode within a measured bound of OpenJPEG | Rust | 3w | in-progress |
+| F-247 | E38.42 | DICOM overlay planes and display shutters drawn in the showcase | All | 4w | done |
+| F-270 | E4.15 | JPEG 2000 irreversible decode within a measured bound of OpenJPEG | Rust | 3w | done |
 | F-273 | E38.64 | Reference scalar normalization for the equipped comparison | All | 3w | pending |
-| F-277 | E38.67 | Per-image auto window memory bounded | Rust | 1w | in-progress |
+| F-277 | E38.67 | Per-image auto window memory bounded | Rust | 1w | done |
 | F-278 | E38.68 | Comparison page states what it is | TS | 1w | pending |
 
 `grep -c '^| F-[0-9]' docs/sprints/CURRENT_SPRINT.md` prints the story count. The Status column is hand-typed from BACKLOG status at sync, and `python3 scripts/sprint_workflow.py status` is authoritative.

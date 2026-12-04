@@ -1,7 +1,7 @@
 # Overlays
 
 **F-IDs that contributed:** F-193, F-247
-**Last updated:** 2026-12-02
+**Last updated:** 2026-12-04
 
 `read_overlays` reads top-level overlay groups and the display shutter for one frame. It does not decode Pixel Data. Since F-247 the viewer draws what it reads: the frame's display mask is built beside the reader, applied after the whole LUT chain, and never inverted by the user's invert toggle.
 
