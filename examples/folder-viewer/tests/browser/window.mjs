@@ -69,6 +69,7 @@
 // Browser globals inside page.evaluate callbacks.
 /* global requestAnimationFrame, dragWindow */
 
+import { choosePicker } from "./select-picker.mjs";
 import { Buffer } from "node:buffer";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1011,26 +1012,31 @@ export async function observeProfileKeys(url, chromium) {
       profile: document.getElementById("mouse-profile").value,
       stored: document.defaultView.localStorage.getItem("ocelli.mouse"),
       tools: Array.from(document.querySelectorAll('button[id^="tool-"].active')).map((node) => node.id),
-      focused: document.activeElement === document.getElementById("mouse-profile"),
+      focused: document.activeElement?.getAttribute("data-picker-for") === "mouse-profile",
     }));
-    const control = page.locator("#mouse-profile");
+    const source = page.locator("#mouse-profile");
+    const control = source.locator("..").locator('button[role="combobox"]');
     await control.focus();
-    await control.selectOption("scroll-left");
+    await choosePicker(page, source, "scroll-left");
     await page.keyboard.press("w");
     const chosen = await read();
     await control.focus();
     await page.keyboard.press("p");
     const focusedKey = await read();
-    await control.selectOption("window-left");
+    await choosePicker(page, source, "window-left");
     await page.reload();
     const reloaded = await read();
-    await control.focus();
-    await control.dispatchEvent("keydown", { key: "ArrowUp" });
-    await control.selectOption("ocelli");
+    await control.press("Space");
+    const menu = page.getByRole("listbox");
+    await menu.waitFor();
+    await page.waitForFunction(() => document.activeElement?.getAttribute("data-option-value") === "window-left");
+    await page.keyboard.press("Home");
+    await page.waitForFunction(() => document.activeElement?.getAttribute("data-option-value") === "ocelli");
+    await page.keyboard.press("Enter");
+    await menu.waitFor({ state: "hidden" });
+    await page.waitForFunction(() => document.activeElement?.getAttribute("data-picker-for") === "mouse-profile");
     const keyboardChoice = await read();
-    await control.dispatchEvent("keydown", { key: "ArrowDown" });
-    await control.dispatchEvent("pointerdown");
-    await control.selectOption("scroll-left");
+    await choosePicker(page, source, "scroll-left");
     await page.keyboard.press("w");
     const pressedChoice = await read();
     return { chosen, focusedKey, reloaded, keyboardChoice, pressedChoice };

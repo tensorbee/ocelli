@@ -95,6 +95,7 @@
    volumeProbePixel, volumeRequestProbe, volumeSendResize, volumeSchedule,
    OffscreenCanvas, requestAnimationFrame, PerformanceObserver */
 
+import { choosePicker } from "./select-picker.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -314,7 +315,7 @@ async function openPage(browser, url, options = {}) {
 
 const sel = (cell) => `.cell[data-cell="${cell}"] .mpr-select`;
 async function mode(page, cell, m) {
-  await page.locator(sel(cell)).selectOption(m);
+  await choosePicker(page, page.locator(sel(cell)), m);
 }
 async function pickSeries(page, cell, n) {
   const box = await page.locator(`.cell[data-cell="${cell}"]`).boundingBox();
@@ -1497,7 +1498,7 @@ async function observeInterpHide(url, chromium, folder) {
     // The committed Linear. The commit is waited for by its own observables,
     // the mode committed, no trial standing, the select at the committed
     // value and the selector visible.
-    await page.locator('.cell[data-cell="0"] .interp-select').selectOption("1");
+    await choosePicker(page, page.locator('.cell[data-cell="0"] .interp-select'), "1");
     await page.waitForFunction(() => viewports[0].interpolation === 1
       && !viewports[0].interpTrial && viewports[0].dom.interpSelect.value === "1"
       && !viewports[0].dom.interp.hidden, null, { timeout: 30000 });

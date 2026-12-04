@@ -39,7 +39,7 @@ const LIFECYCLE = ["remoteTestTrapArm", "remoteWaveformView", "remoteLayoutWavef
   "remoteChooseInterpolation",
   "remoteReleaseDecodeAt", "remoteReleaseDecode", "remoteReleaseRenderAt", "remoteReleaseRender",
   "remoteShutdownOwner", "remotePairPoisoned", "remotePairDisposeAll", "remoteDecodeReply",
-  "remoteRenderReply", "remoteRelease", "remoteFetchInstance", "onWheel", "onKey",
+  "remoteRenderReply", "remoteRelease", "remoteFetchInstance", "onWheel", "onKey", "viewerPickerTarget",
   "assignText", "assignEdge", "paintOverlays", "presentationNotice", "paintScale", "paintEdges", "renderInk", "clearLine",
   // F-252. paintOverlays checks the deferred cursor entries beside the
   // paint, and onPointerMove schedules the cursor beside the readout.
@@ -330,7 +330,7 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
   }
   for (const name of new Set(["remoteSyncPresets", "remoteCatalogue", "positionRemotePanel", "remoteOwns", "remoteState", "remoteError", "blankViewport", "fileSerial", "drawable", "autoWords", "iccWarning", "turnedOrFlipped",
     // F-246. The selector state paintOverlays and the lifecycle resync.
-    "updateInterpControl", ...names])) {
+    "updateInterpControl", "setViewerSelect", ...names])) {
     const text = functions.get(name);
     if (!text) throw new Error("missing actual page function " + name);
     runInContext(text, context);

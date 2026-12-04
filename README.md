@@ -155,8 +155,13 @@ npm ci
 npm run dev
 ```
 
+`npm ci` builds the viewer's styled dropdowns. Rebuild them with
+`npm run build -w @ocelli/folder-viewer` before running the local viewer
+browser gate after editing the browser module.
+
 `npm run dev` runs `bin/folder-viewer-dev.mjs`. The launcher builds
-`@ocelli/core`, builds the native backend with cargo, selects the binary from
+`@ocelli/core` and the viewer's browser module, builds the native backend
+with cargo, selects the binary from
 cargo's compiler-artifact output rather than a hardcoded target path, and
 runs it. A custom `CARGO_TARGET_DIR` is honoured. The backend prints its
 address on stdout, an ephemeral port unless `OCELLI_PORT` is set, and opening

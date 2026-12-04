@@ -11,10 +11,36 @@ links.
 import sys
 import unittest
 from pathlib import Path
+from subprocess import CompletedProcess
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import decode_graph_check as d  # noqa: E402
+
+
+class CargoOutput(unittest.TestCase):
+    @patch.object(d.subprocess, "run")
+    def test_successful_graph_uses_plain_stdout_without_progress(self, run):
+        graph = "ocelli-wasm v0.1.0\nflate2 v1.1.0\n"
+        run.return_value = CompletedProcess([], 0, graph, "  Downloaded flate2 v1.1.0\n")
+
+        self.assertEqual(d.cargo_tree(["--prefix", "none"]), (0, graph))
+        self.assertIn("--color=never", run.call_args.args[0])
+
+    @patch.object(d.subprocess, "run")
+    def test_failed_graph_keeps_cargo_diagnostic(self, run):
+        diagnostic = "error: could not resolve the dependency graph\n"
+        run.return_value = CompletedProcess([], 101, "", diagnostic)
+
+        self.assertEqual(d.cargo_tree([]), (101, diagnostic))
+
+    @patch.object(d.subprocess, "run")
+    def test_workspace_features_use_plain_cargo_output(self, run):
+        run.return_value = CompletedProcess([], 0, "wgpu v30.0.1|std,webgpu\n", "")
+
+        self.assertEqual(d.wgpu_features("wasm32-unknown-unknown"), (0, {"std", "webgpu"}))
+        self.assertIn("--color=never", run.call_args.args[0])
 
 
 class Mpeg2WorkerFeatureSet(unittest.TestCase):

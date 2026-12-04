@@ -81,6 +81,7 @@
 // Playwright. The remote half uses the same binary the gate built, as
 // remote-display.mjs does.
 
+import { choosePicker } from "./select-picker.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { createServer } from "node:net";
@@ -648,7 +649,7 @@ async function waitTileBacking(page, cell, tile, want) {
 }
 
 async function choose(page, cell, mode) {
-  await page.locator(`.cell[data-cell="${cell}"] .interp-select`).selectOption(String(mode));
+  await choosePicker(page, page.locator(`.cell[data-cell="${cell}"] .interp-select`), String(mode));
 }
 
 async function cornerWindow(page, cell) {

@@ -1764,6 +1764,8 @@ def _drop_the_frontend_wasm_pack_step(box: Sandbox) -> None:
     box.substitute(
         ".github/workflows/ci.yml",
         "      - uses: jetli/wasm-pack-action@v0.4.0\n"
+        "        with:\n"
+        "          version: v0.15.0\n"
         "      - run: npm ci",
         "      - run: npm ci")
 

@@ -214,7 +214,7 @@
   }
   .toolbar .sep { width: 1px; height: 20px; background: var(--edge); margin: 0 6px; flex: none; }
   .toolbar .spacer { flex: 1; min-width: 8px; }
-  #lens-factor { align-self: center; height: 28px; padding: 0 2px; border-radius: 6px; border: 1px solid var(--edge); background: var(--raised); color: var(--ink); font: inherit; font-size: 12px; }
+  #lens-factor, [data-picker-for="lens-factor"] { align-self: center; height: 28px; padding: 0 6px; border-radius: 6px; border: 1px solid var(--edge); background: var(--raised); color: var(--ink); font: inherit; font-size: 12px; }
   #ecg-controls { display: flex; flex-wrap: wrap; gap: 8px; }
   #ecg-controls input[type="number"] { width: 64px; }
   #ecg-controls output { flex-basis: 100%; }
@@ -416,7 +416,7 @@
     transform: translateX(-50%);
     z-index: 3;
   }
-  .interp select {
+  .interp :is(select, .viewer-select-trigger) {
     font: 12px/1.35 ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
     color: #f0f0f0;
     background: rgba(0, 0, 0, 0.55);
@@ -766,7 +766,64 @@
   .compare-body { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
   .compare-pick, .compare-copy { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   .compare-pick label { display: flex; gap: 4px; align-items: center; color: var(--muted); font-size: 12px; }
-  .compare-pick select {
+
+  viewer-select, .viewer-select-host { display: contents; }
+  .profile-row viewer-select:has(#mouse-profile) { display: inline-flex; flex: 1; min-width: 0; }
+  .profile-row viewer-select:has(#mouse-profile) .viewer-select-trigger { width: 100%; }
+  .viewer-select-trigger {
+    display: inline-flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 7px;
+    padding: 2px 7px;
+    min-height: 25px;
+    max-width: min(40ch, 50vw);
+    border: 1px solid var(--edge);
+    border-radius: 6px;
+    background: var(--raised);
+    color: var(--ink);
+    font: inherit;
+    text-align: start;
+  }
+  .viewer-select-trigger:hover:not(:disabled),
+  .viewer-select-trigger[data-state="open"] { background: var(--hover); border-color: var(--muted); }
+  .viewer-select-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .viewer-select-chevron {
+    flex: none;
+    width: 5px;
+    height: 5px;
+    transform: translateY(-1px) rotate(45deg);
+    border-right: 1px solid currentColor;
+    border-bottom: 1px solid currentColor;
+    font-size: 0;
+  }
+  .viewer-select-content {
+    box-sizing: border-box;
+    z-index: 100;
+    min-width: var(--radix-select-trigger-width);
+    max-width: min(44ch, var(--radix-select-content-available-width));
+    max-height: var(--radix-select-content-available-height);
+    padding: 3px;
+    border: 1px solid var(--edge);
+    border-radius: 8px;
+    background: var(--panel);
+    color: var(--ink);
+    box-shadow: 0 5px 18px rgb(0 0 0 / 55%);
+  }
+  .viewer-select-option {
+    position: relative;
+    padding: 4px 24px 4px 7px;
+    border-radius: 4px;
+    overflow-wrap: anywhere;
+    cursor: default;
+  }
+  .viewer-select-option[data-highlighted] { background: var(--hover); outline: none; }
+  .viewer-select-option[data-disabled] { opacity: 0.5; }
+  .viewer-select-check { position: absolute; inset-inline-end: 7px; }
+  .viewer-select-scroll { text-align: center; color: var(--muted); }
+  [data-radix-select-viewport] { scrollbar-width: none; -ms-overflow-style: none; -webkit-overflow-scrolling: touch; }
+  [data-radix-select-viewport]::-webkit-scrollbar { display: none; }
+  .compare-pick :is(select, .viewer-select-trigger) {
     max-width: 40ch;
     background: var(--ground);
     color: var(--ink);
@@ -996,7 +1053,7 @@
   <button type="button" class="icon" id="toggle-cross" aria-label="Pointer cross" data-key="C"><svg class="i"><use href="#i-cross"/></svg><span class="sr">Pointer cross</span></button>
   <button type="button" class="icon" id="toggle-mag" aria-label="Magnifier" data-key="M"><svg class="i"><use href="#i-mag"/></svg><span class="sr">Magnifier</span></button>
   <button type="button" class="icon" id="toggle-lens" aria-label="Magnify lens" aria-pressed="false"><svg class="i"><use href="#i-lens"/></svg><span class="sr">Magnify lens</span></button>
-  <select id="lens-factor" aria-label="Lens factor"><option value="1.5">1.5×</option><option value="2">2×</option><option value="2.5">2.5×</option><option value="3" selected>3×</option><option value="3.5">3.5×</option><option value="4">4×</option><option value="4.5">4.5×</option><option value="5">5×</option></select>
+  <viewer-select><select id="lens-factor" aria-label="Lens factor"><option value="1.5">1.5×</option><option value="2">2×</option><option value="2.5">2.5×</option><option value="3" selected>3×</option><option value="3.5">3.5×</option><option value="4">4×</option><option value="4.5">4.5×</option><option value="5">5×</option></select></viewer-select>
   <button type="button" class="icon active" id="toggle-corners" aria-label="Corners" data-key="A"><svg class="i"><use href="#i-corners"/></svg><span class="sr">Corners</span></button>
   <button type="button" class="icon active" id="toggle-overlays" aria-label="Overlays and shutter"><svg class="i"><use href="#i-overlay"/></svg><span class="sr">Overlays and shutter</span></button>
   <button type="button" class="icon active" id="toggle-letters" aria-label="Orientation letters" data-key="N"><svg class="i"><use href="#i-letters"/></svg><span class="sr">Orientation letters</span></button>
@@ -1060,7 +1117,7 @@
     </div>
     <div class="overlay br"></div>
     <div class="scale" hidden><span class="scale-label"></span><div class="scale-line"></div></div>
-    <label class="interp" hidden><span class="sr">Interpolation</span><select class="interp-select" aria-label="Interpolation" data-sentence="The interpolation this viewport draws with. Nearest shows stored texels, Linear blends the display chain's own values. The choice is per viewport and links never copy it."><option value="0">Nearest</option><option value="1">Linear</option></select></label>
+    <label class="interp" hidden><span class="sr">Interpolation</span><viewer-select><select class="interp-select" aria-label="Interpolation" data-sentence="The interpolation this viewport draws with. Nearest shows stored texels, Linear blends the display chain's own values. The choice is per viewport and links never copy it."><option value="0">Nearest</option><option value="1">Linear</option></select></viewer-select></label>
     <div class="edge left" hidden></div>
     <div class="edge right" hidden></div>
     <div class="edge top" hidden></div>
@@ -1070,25 +1127,25 @@
     <svg class="cursor-layer" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="none" hidden></svg>
     <div class="mpr-bar" hidden>
       <label>Plane
-        <select class="mpr-select">
+        <viewer-select><select class="mpr-select" aria-label="Plane">
           <option value="stack">Stack</option>
           <option value="acquired">Acquired</option>
           <option value="axial">Axial</option>
           <option value="sagittal">Sagittal</option>
           <option value="coronal">Coronal</option>
           <option value="oblique">Oblique</option>
-        </select>
+        </select></viewer-select>
       </label>
       <label class="mpr-angle" hidden>H <input class="mpr-angle-x" type="number" step="1" value="0" aria-label="Oblique horizontal angle"></label>
       <label class="mpr-angle" hidden>V <input class="mpr-angle-y" type="number" step="1" value="0" aria-label="Oblique vertical angle"></label>
       <label class="mpr-slab-thickness" hidden>Thickness <input class="mpr-thickness" type="number" min="0" step="0.1" value="0" aria-label="Slab thickness in millimetres"></label>
       <label class="mpr-slab-blend" hidden>Blend
-        <select class="mpr-blend-select" aria-label="Slab blend">
+        <viewer-select><select class="mpr-blend-select" aria-label="Slab blend">
           <option value="0">Composite</option>
           <option value="1">MIP</option>
           <option value="2">MinIP</option>
           <option value="3">Average</option>
-        </select>
+        </select></viewer-select>
       </label>
       <span class="mpr-slab-readout" hidden></span>
     </div>
@@ -1128,12 +1185,12 @@
     <div id="window-list"></div>
     <p class="note-text" id="window-note">Drag with the W/L tool, or over a region with the region window tool, to set your own window. Reset returns to the first usable window in the file.</p>
     <label class="profile-row">Default preset
-      <select id="default-preset" aria-label="Default preset">
+      <viewer-select><select id="default-preset" aria-label="Default preset">
         <option value="none">None</option>
         <option value="soft_tissue">Soft tissue</option>
         <option value="lung">Lung</option>
         <option value="bone">Bone</option>
-      </select>
+      </select></viewer-select>
     </label>
   </section>
   <section>
@@ -1158,12 +1215,12 @@
     <div class="row" id="swatches"></div>
     <div class="row" id="spline-row">
       <label>Spline
-        <select id="spline-type" aria-label="Spline type">
+        <viewer-select><select id="spline-type" aria-label="Spline type">
           <option value="catmullrom">Catmull-Rom</option>
           <option value="linear">Linear</option>
           <option value="bspline">B-spline</option>
           <option value="cardinal">Cardinal</option>
-        </select>
+        </select></viewer-select>
       </label>
       <label>Scale <input id="spline-scale" type="number" value="0.5" min="0.1" step="0.1" aria-label="Cardinal scale"></label>
     </div>
@@ -1185,11 +1242,11 @@
   <section>
     <h2>MOUSE</h2>
     <label class="profile-row">Profile
-      <select id="mouse-profile" aria-label="Mouse profile">
+      <viewer-select><select id="mouse-profile" aria-label="Mouse profile" data-blur-after-pointer>
         <option value="ocelli">Ocelli</option>
         <option value="scroll-left">Scroll on left</option>
         <option value="window-left">Window on left</option>
-      </select>
+      </select></viewer-select>
     </label>
     <div class="keys" id="mouse-keys"></div>
     <div class="keys">
@@ -1241,8 +1298,8 @@
       <summary>Compare</summary>
       <div class="compare-body">
         <div class="compare-pick">
-          <label>A <select id="compare-a"></select></label>
-          <label>B <select id="compare-b"></select></label>
+          <label>A <viewer-select><select id="compare-a" aria-label="Compare A"></select></viewer-select></label>
+          <label>B <viewer-select><select id="compare-b" aria-label="Compare B"></select></viewer-select></label>
         </div>
         <div class="compare-copy">
           <button type="button" id="copy-tag" disabled>Copy tag</button>
@@ -1273,7 +1330,14 @@
     </div>
   </div>
 </div>
+<script type="module" src="/lib/viewer-select.js"></script>
 <script>
+function setViewerSelect(select, value) {
+  if (select.value === value) return;
+  select.value = value;
+  select.parentElement.dispatchEvent(new Event("viewer-select-sync"));
+}
+
 const SVGNS = "http://www.w3.org/2000/svg";
 // The test-only arming flags of AC25 and AC26. The serving process injects
 // the bootstrap line under OCELLI_TEST_ARMING only, so without it nothing
@@ -4771,7 +4835,7 @@ document.getElementById("toggle-inspector").addEventListener("click", () => togg
 if (prefs.values.hideSeries) document.body.classList.add("no-series");
 if (prefs.values.hideInspector) document.body.classList.add("no-inspector");
 syncPanels();
-profileSelect.value = activeProfile;
+setViewerSelect(profileSelect, activeProfile);
 paintMouseKeys();
 // A key pressed on the focused control is the control's own, and the page's
 // tool keys do not run there. A pointer choice gives the focus back to the
@@ -4786,7 +4850,7 @@ profileSelect.addEventListener("change", () => {
 });
 fpsInput.value = String(prefs.values.cineFps);
 fpsValue.textContent = fpsInput.value;
-defaultPresetSelect.value = prefs.values.defaultPreset;
+setViewerSelect(defaultPresetSelect, prefs.values.defaultPreset);
 paintPrefsNote();
 useSliderButton.addEventListener("click", () => {
   useSlider = !useSlider;
@@ -5175,7 +5239,7 @@ window.addEventListener("storage", (event) => {
   if (profileRefreshed) {
     values.mouseProfile = resolved.values.mouseProfile;
     activeProfile = values.mouseProfile;
-    profileSelect.value = activeProfile;
+    setViewerSelect(profileSelect, activeProfile);
     paintMouseKeys();
     mouseUnsaved.hidden = true;
   }
@@ -5197,7 +5261,7 @@ window.addEventListener("storage", (event) => {
     if (hidden && !values.hideInspector) scheduleHistogram();
   }
   if (!prefs.writeFailures.hideSeries || !prefs.writeFailures.hideInspector) syncPanels();
-  if (!prefs.writeFailures.defaultPreset) defaultPresetSelect.value = values.defaultPreset;
+  if (!prefs.writeFailures.defaultPreset) setViewerSelect(defaultPresetSelect, values.defaultPreset);
   paintPrefsNote();
 });
 scrubber.addEventListener("input", () => {
@@ -5219,6 +5283,7 @@ wrap.addEventListener("contextmenu", (event) => event.preventDefault());
 // A double click finishes a spline or livewire draft,
 // LivewireContourTool.js 162 to 188.
 wrap.addEventListener("dblclick", (event) => {
+  if (viewerPickerTarget(event)) return;
   if (draft && CLICK_SHAPES.includes(draft.kind)) {
     event.preventDefault();
     finishClickDraft();
@@ -5793,7 +5858,7 @@ function paintPrefsNote() {
 function setProfile(id) {
   if (!PROFILE_IDS.includes(id)) return;
   activeProfile = id;
-  profileSelect.value = id;
+  setViewerSelect(profileSelect, id);
   const outcome = savePreference("mouseProfile", id);
   mouseUnsaved.hidden = outcome.kept;
   paintMouseKeys();
@@ -7492,7 +7557,7 @@ function updateInterpControl(vp) {
   const offered = !mprCell(vp) && Boolean(remoteImage || image);
   if (dom.interp.hidden !== !offered) dom.interp.hidden = !offered;
   const committed = String(vp.interpolation);
-  if (dom.interpSelect.value !== committed) dom.interpSelect.value = committed;
+  setViewerSelect(dom.interpSelect, committed);
 }
 
 function refuseInterpolation(vp, sentence) {
@@ -10544,6 +10609,7 @@ function pixelDelta(event) {
 }
 
 function onWheel(event) {
+  if (viewerPickerTarget(event)) return;
   // The wheel acts on the viewport under the pointer and makes it active,
   // except while a press is held, which keeps its own viewport.
   const under = viewportAt(event.clientX, event.clientY);
@@ -10768,6 +10834,7 @@ function pointerMode(event) {
 }
 
 function onPointerDown(event) {
+  if (viewerPickerTarget(event)) return;
   const vp = activeViewport();
   if (vp.signalDisplayed && !remoteOwns(vp)) { if (remoteLocalAction(vp)) signalPointerDown(vp, event); return; }
   if (remoteOwns(vp)) {
@@ -10919,6 +10986,7 @@ function onPointerDown(event) {
 }
 
 function onPointerMove(event) {
+  if (viewerPickerTarget(event)) return;
   const remoteVp = remoteOwner?.vp, waveform = remoteWaveformInput(remoteVp);
   if (waveform?.gesture?.pointer === event.pointerId) { remoteWaveformMove(remoteVp, event); return; }
   if (drag?.remote) { remotePointerMove(event); return; }
@@ -14262,7 +14330,12 @@ async function readDocuments(files, generation, before) {
   status.textContent = lead + parts.join(" ");
 }
 
+function viewerPickerTarget(event) {
+  return event.target?.closest?.(".viewer-select-trigger, .viewer-select-content");
+}
+
 function onKey(event) {
+  if (viewerPickerTarget(event)) return;
   if (event.key === "Escape") {
     const vp = activeViewport(), waveform = remoteWaveformInput(vp);
     if (waveform && (waveform.gesture || waveform.caliperEnabled || waveform.caliperPoints)) {
@@ -14997,7 +15070,7 @@ function fillCompareSelect(select, keep, other) {
     select.append(option);
     if (compareSame(choice, keep)) chosen = option.value;
   });
-  select.value = chosen;
+  setViewerSelect(select, chosen);
 }
 
 function fillComparePickers(a, b) {
@@ -16112,7 +16185,7 @@ function ensureViewport(cell) {
     // draw commits, and every refusal path restores it.
     vp.dom.interpSelect.addEventListener("change", () => {
       const mode = Number(vp.dom.interpSelect.value);
-      vp.dom.interpSelect.value = String(vp.interpolation);
+      setViewerSelect(vp.dom.interpSelect, String(vp.interpolation));
       if (mode === 0 || mode === 1) chooseInterpolation(vp, mode);
     });
     // F-203. The per-cell orientation controls. A mode change goes through
@@ -16296,7 +16369,7 @@ function closeLayoutPicker() {
 // A held sculpt owns the pointer, the lead ruling after review pass 6,
 // D1: a second pointer pressing another cell mid-drag changes nothing.
 function activateUnder(event) {
-  if (event.target === noteInput) return;
+  if (event.target === noteInput || event.target?.closest?.(".viewer-select-content")) return;
   if (drag || move || grip || sculpt) return;
   const vp = viewportAt(event.clientX, event.clientY);
   if (vp && vp.cell !== activeCell) setActive(vp.cell);
@@ -19100,7 +19173,7 @@ function syncVolumeBar(vp) {
   if (dom.mprBar.hidden !== !shown) dom.mprBar.hidden = !shown;
   if (!shown) return;
   const mode = vp.mprMode || "stack";
-  if (dom.mprSelect.value !== mode) dom.mprSelect.value = mode;
+  setViewerSelect(dom.mprSelect, mode);
   const oblique = vp.mprMode === "oblique";
   // D2, review pass 5: the label carries the hidden attribute the input
   // sits in, so an oblique cell shows the whole label and a non-oblique
@@ -19134,9 +19207,7 @@ function syncVolumeBar(vp) {
       dom.mprThickness.value = String(vp.mprThicknessMm);
     }
   }
-  if (dom.mprBlendSelect.value !== String(vp.mprBlend)) {
-    dom.mprBlendSelect.value = String(vp.mprBlend);
-  }
+  setViewerSelect(dom.mprBlendSelect, String(vp.mprBlend));
   const words = volumeSlabReadout(vp.mprFacts, vp.mprDrawnThickness);
   if (dom.mprSlabReadout.textContent !== words) dom.mprSlabReadout.textContent = words;
   if (dom.mprSlabReadout.hidden !== !words) dom.mprSlabReadout.hidden = !words;

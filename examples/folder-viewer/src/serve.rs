@@ -1147,6 +1147,14 @@ fn library_reply_through(
             "wasm",
             volume_missing,
         ),
+        "/lib/viewer-select.js" => (
+            Some(LibraryPayload::File(
+                root.join("examples/folder-viewer/dist/viewer-select.js"),
+            )),
+            "text/javascript; charset=utf-8",
+            "library",
+            "the viewer controls are not built. Run npm run build -w @ocelli/folder-viewer in the repository",
+        ),
         "/lib/dcmjs.js" => (
             Some(LibraryPayload::File(
                 root.join("node_modules/dcmjs/build/dcmjs.es.js"),

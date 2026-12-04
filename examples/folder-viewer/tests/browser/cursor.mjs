@@ -58,6 +58,7 @@
 // counted through the page's network, and the volume worker's cursor
 // messages through a Worker hook the init script installs.
 
+import { choosePicker } from "./select-picker.mjs";
 import { Buffer } from "node:buffer";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -930,7 +931,7 @@ async function observeMprPreset(url, chromium, folder) {
     // draws the cursor where the point locates on it and names
     // oblique-fixed-centre, and its angles stay 0, the plane unturned by
     // the cursor.
-    await page.locator('.cell[data-cell="2"] .mpr-select').selectOption("oblique");
+    await choosePicker(page, page.locator('.cell[data-cell="2"] .mpr-select'), "oblique");
     await page.waitForFunction(() => viewports[2].mprMode === "oblique" && viewports[2].mprFacts, null, { timeout: 30000 });
     await page.waitForTimeout(500);
     await page.mouse.move(at.x, at.y);
@@ -968,7 +969,7 @@ async function observeMprPreset(url, chromium, folder) {
     if (!beforeMode[1] || beforeMode[1].hidden || beforeMode[1].children === 0) {
       problems.push("cell 1 holds no drawn cursor before the mode-change row, so the row shows nothing");
     }
-    await page.locator('.cell[data-cell="1"] .mpr-select').selectOption("coronal");
+    await choosePicker(page, page.locator('.cell[data-cell="1"] .mpr-select'), "coronal");
     const afterMode = await cursorLayers(page);
     if (afterMode[1] && !afterMode[1].hidden && afterMode[1].children > 0) {
       problems.push("the sagittal cell's cursor stayed drawn through the mode change");
@@ -982,8 +983,8 @@ async function observeMprPreset(url, chromium, folder) {
     await page.evaluate(() => { window.__cursorHold = true; });
     await page.mouse.move(at.x + 3, at.y);
     await page.waitForFunction(() => window.__cursorHeld.length > 0, null, { timeout: 15000 });
-    await page.locator('.cell[data-cell="1"] .mpr-select').selectOption("stack");
-    await page.locator('.cell[data-cell="1"] .mpr-select').selectOption("coronal");
+    await choosePicker(page, page.locator('.cell[data-cell="1"] .mpr-select'), "stack");
+    await choosePicker(page, page.locator('.cell[data-cell="1"] .mpr-select'), "coronal");
     await page.waitForFunction(() => viewports[1].mprMode === "coronal" && viewports[1].mprFacts, null, { timeout: 30000 });
     await page.evaluate(() => { window.__cursorHold = false; });
     const refusalBefore = await page.evaluate(() => window.__volumeInLog.length);
@@ -1291,9 +1292,9 @@ async function observeMixed(url, chromium, folder) {
       await page.locator("#series-list button", { hasText: "#1" }).click();
     }
     await page.waitForFunction(() => [1, 2, 3].every((c) => viewports[c] && viewports[c].paintedImage), null, { timeout: 10000 });
-    await page.locator('.cell[data-cell="0"] .mpr-select').selectOption("axial");
-    await page.locator('.cell[data-cell="1"] .mpr-select').selectOption("sagittal");
-    await page.locator('.cell[data-cell="2"] .mpr-select').selectOption("coronal");
+    await choosePicker(page, page.locator('.cell[data-cell="0"] .mpr-select'), "axial");
+    await choosePicker(page, page.locator('.cell[data-cell="1"] .mpr-select'), "sagittal");
+    await choosePicker(page, page.locator('.cell[data-cell="2"] .mpr-select'), "coronal");
     await page.waitForFunction(() => [0, 1, 2].every((c) => viewports[c].mprFacts && viewports[c].mprResidency > 0), null, { timeout: 30000 });
     await page.waitForFunction(() => viewports[3].viewIndex === 0, null, { timeout: 10000 });
     await page.waitForTimeout(300);
@@ -1364,11 +1365,11 @@ async function observeMixed(url, chromium, folder) {
     // lies past the volume's edge, so the answer is edge and kept: the
     // plane stays, the cursor draws at the located page point (10.5, 20.5)
     // and the cell names the edge sentence, AC9's edge rows and D2.
-    await page.locator('.cell[data-cell="1"] .mpr-select').selectOption("stack");
+    await choosePicker(page, page.locator('.cell[data-cell="1"] .mpr-select'), "stack");
     await page.locator('.cell[data-cell="1"]').click();
     await page.locator("#series-list button", { hasText: "#3" }).click();
     await page.waitForFunction(() => viewports[1].paintedImage, null, { timeout: 10000 });
-    await page.locator('.cell[data-cell="1"] .mpr-select').selectOption("axial");
+    await choosePicker(page, page.locator('.cell[data-cell="1"] .mpr-select'), "axial");
     await page.waitForFunction(() => viewports[1].mprMode === "axial" && viewports[1].mprFacts, null, { timeout: 30000 });
     await page.waitForTimeout(300);
     await page.evaluate(() => showIndex(viewports[3], 3));
@@ -1474,7 +1475,7 @@ async function observeMixed(url, chromium, folder) {
       const layer = document.querySelector('.cell[data-cell="3"] .cursor-layer');
       return Boolean(layer && !layer.hidden && layer.childElementCount > 0);
     }, null, { timeout: 15000 });
-    await page.locator('.cell[data-cell="3"] .mpr-select').selectOption("axial");
+    await choosePicker(page, page.locator('.cell[data-cell="3"] .mpr-select'), "axial");
     const entered = await cursorLayers(page);
     if (entered[3] && !entered[3].hidden && entered[3].children > 0) {
       problems.push("the stack cell's cursor stayed drawn through its entry into an MPR mode");
@@ -1486,7 +1487,7 @@ async function observeMixed(url, chromium, folder) {
       const layer = document.querySelector('.cell[data-cell="3"] .cursor-layer');
       return Boolean(layer && !layer.hidden && layer.childElementCount > 0);
     }, null, { timeout: 15000 });
-    await page.locator('.cell[data-cell="3"] .mpr-select').selectOption("stack");
+    await choosePicker(page, page.locator('.cell[data-cell="3"] .mpr-select'), "stack");
     await page.waitForFunction(() => !viewports[3].mprMode, null, { timeout: 10000 });
     const left = await cursorLayers(page);
     if (left[3] && !left[3].hidden && left[3].children > 0) {
@@ -1499,7 +1500,7 @@ async function observeMixed(url, chromium, folder) {
     // stack cell draws on it and names the oblique sentence, and one wheel
     // step on the stack cell, whose reference-line pass settles every
     // viewport's notice, leaves the sentence and the draw alone.
-    await page.locator('.cell[data-cell="2"] .mpr-select').selectOption("oblique");
+    await choosePicker(page, page.locator('.cell[data-cell="2"] .mpr-select'), "oblique");
     await page.waitForFunction(() => viewports[2].mprMode === "oblique" && viewports[2].mprFacts, null, { timeout: 30000 });
     await page.waitForTimeout(300);
     await page.evaluate(() => showIndex(viewports[3], 0));

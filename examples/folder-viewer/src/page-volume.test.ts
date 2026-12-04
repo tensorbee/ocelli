@@ -356,7 +356,7 @@ describe("F203 slice D page halves", () => {
     // the volume worker draws the plane, so the control hides even though
     // the cell still holds a stack image.
     const p = page(
-      ["updateInterpControl", "mprCell"],
+      ["updateInterpControl", "setViewerSelect", "mprCell"],
       {
         remoteOwns: () => false,
         remoteOwner: null,
@@ -409,7 +409,7 @@ describe("F203 slice D page halves", () => {
     // D5: a Length drag on an MPR cell makes no mark, whether the tool was
     // chosen there or while the cell still showed its acquired frame.
     const p = page(
-      ["onPointerDown", "mprCell", "isDraw", "DRAW"],
+      ["onPointerDown", "viewerPickerTarget", "mprCell", "isDraw", "DRAW"],
       {
         activeViewport: () => vp,
         remoteOwns: () => false,
@@ -450,7 +450,7 @@ describe("F203 slice D page halves", () => {
     // own mode, not the tool everywhere.
     const stackVp = { mprMode: null, signalDisplayed: false, tileMode: false, cell: 1 };
     const p2 = page(
-      ["onPointerDown", "mprCell", "isDraw", "DRAW"],
+      ["onPointerDown", "viewerPickerTarget", "mprCell", "isDraw", "DRAW"],
       {
         activeViewport: () => stackVp,
         remoteOwns: () => false,

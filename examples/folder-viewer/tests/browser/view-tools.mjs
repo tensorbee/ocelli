@@ -28,6 +28,7 @@
 // goes red. The other rows assert the nodes the reply reached, the reasons
 // beside the toggled viewport's notices and the status line.
 
+import { choosePicker } from "./select-picker.mjs";
 import { Buffer } from "node:buffer";
 import http from "node:http";
 import net from "node:net";
@@ -708,7 +709,7 @@ async function mprSourceAndClear(page, url, folder) {
   const stack = await observe(page, 0);
   // Cell 1 enters the acquired plane through the cell's own Plane select.
   await clickCell(page, 1);
-  await page.locator('.cell[data-cell="1"] .mpr-select').selectOption("acquired");
+  await choosePicker(page, page.locator('.cell[data-cell="1"] .mpr-select'), "acquired");
   await page.waitForFunction(() => viewports[1].mprFacts && viewports[1].mprResidency > 0, null, { timeout: 30000 });
   await page.waitForTimeout(800);
   const mprState = await page.evaluate(() => ({
@@ -725,7 +726,7 @@ async function mprSourceAndClear(page, url, folder) {
   // The toggled cell itself enters an MPR mode through its own Plane
   // select. The sentence is read as the change handler writes it, before
   // the worker's first reply can arrive.
-  await page.locator('.cell[data-cell="0"] .mpr-select').selectOption("acquired");
+  await choosePicker(page, page.locator('.cell[data-cell="0"] .mpr-select'), "acquired");
   const sentence = await page.evaluate(() => document.getElementById("status").textContent);
   await page.waitForFunction(() => viewports[0].mprFacts && viewports[0].mprResidency > 0, null, { timeout: 30000 });
   await page.waitForTimeout(800);
@@ -1174,10 +1175,10 @@ async function magRotated(page, url) {
  * hides with it on the switch to Linear and shows again on Nearest, and the
  * disc is never redrawn from the target raster the Linear reply puts in the
  * cell's grey. The sentence is the page's own linear-unavailable words. */
-async function lensLinear(page, url) {
+export async function lensLinear(page, url) {
   const SENTENCE = "The lens is not available while linear display interpolation is selected, because its sampling is nearest only.";
   const choose = async (mode) => {
-    await page.locator(".cell[data-cell='0'] .interp-select").selectOption(String(mode));
+    await choosePicker(page, page.locator(".cell[data-cell='0'] .interp-select"), String(mode));
     await page.waitForFunction((want) => {
       const vp = activeViewport();
       return Boolean(vp.grey) && (vp.grey.sourceWidth != null) === (want === 1);
@@ -1205,8 +1206,37 @@ async function lensLinear(page, url) {
   // Back to Nearest: the lens arms, the placing click places one lens, and
   // the disc draws from the source-size grey.
   await choose(0);
-  await page.locator("#lens-factor").selectOption("2");
+  await choosePicker(page, page.locator("#lens-factor"), "2");
   await page.locator("#toggle-lens").click();
+  // Move the picture under the selector. Opening the picker must leave the
+  // lens armed even when the same coordinates could place it on the image.
+  const previousScale = await page.evaluate(() => {
+    const vp = activeViewport();
+    const previous = vp.scale;
+    vp.scale = 16;
+    layoutViewport(vp);
+    return previous;
+  });
+  const interpolation = page.locator('button[role="combobox"][aria-label="Interpolation"]');
+  const box = await interpolation.boundingBox();
+  const underPicture = box && await page.evaluate(({ x, y, width, height }) => {
+    const vp = activeViewport();
+    const point = clientToImage(vp, x + width / 2, y + height / 2);
+    return point && point.x > 0 && point.x < vp.imageWidth && point.y > 0 && point.y < vp.imageHeight;
+  }, box);
+  if (!underPicture) throw new Error("the interpolation picker did not cover the image");
+  await interpolation.click();
+  await page.getByRole("listbox").waitFor();
+  if (!await page.evaluate(() => activeViewport().lensArmed && !activeViewport().lens)) {
+    throw new Error("opening interpolation consumed an armed lens");
+  }
+  await page.keyboard.press("Escape");
+  await page.getByRole("listbox").waitFor({ state: "hidden" });
+  await page.evaluate((scale) => {
+    const vp = activeViewport();
+    vp.scale = scale;
+    layoutViewport(vp);
+  }, previousScale);
   const at = await page.evaluate(() => imageToClient(activeViewport(), { x: 64, y: 48 }));
   await page.mouse.click(at.x, at.y);
   await page.waitForTimeout(150);
@@ -1321,7 +1351,7 @@ async function lensFixture(page, url) {
     layoutViewport(vp);
   });
   await page.locator("#tool-length").click();
-  await page.locator("#lens-factor").selectOption("2");
+  await choosePicker(page, page.locator("#lens-factor"), "2");
   await page.locator("#toggle-lens").click();
   const armed = await page.evaluate(() => ({
     pressed: document.getElementById("toggle-lens").getAttribute("aria-pressed"),
@@ -1485,7 +1515,7 @@ async function lensFixture(page, url) {
     }
   }
   // The factor travels from the select, and lensFactor refuses 1.7 by name.
-  await page.locator("#lens-factor").selectOption("2.5");
+  await choosePicker(page, page.locator("#lens-factor"), "2.5");
   await page.waitForTimeout(100);
   const factor = await page.evaluate(() => {
     const refused = lensFactor(1.7);
@@ -1660,7 +1690,7 @@ async function mprControls(page, url, folder) {
   // accepted toggle would send a request body, and the counters can go
   // red under a deleted refusal. The outlined cell comes back to the MPR
   // cell 0 before the refusals are driven.
-  await page.locator('.cell[data-cell="1"] .mpr-select').selectOption("stack");
+  await choosePicker(page, page.locator('.cell[data-cell="1"] .mpr-select'), "stack");
   await page.waitForFunction(() => viewports[1].mprMode === null, null, { timeout: 15000 });
   await page.waitForTimeout(600);
   const stackSource = await page.evaluate(() => ({
@@ -1835,7 +1865,7 @@ async function mprTurnCarry(page, url, folder) {
     wrap: viewports[0].dom.mprWrap.style.transform,
     mode: viewports[0].mprMode,
   }));
-  await page.locator('.cell[data-cell="0"] .mpr-select').selectOption("stack");
+  await choosePicker(page, page.locator('.cell[data-cell="0"] .mpr-select'), "stack");
   await page.waitForFunction(() => viewports[0].mprMode === null, null, { timeout: 15000 });
   await page.waitForTimeout(600);
   const left = await page.evaluate(() => ({
@@ -1882,7 +1912,7 @@ async function mprTurnFitRows(page, url, folder) {
   }));
   // Sagittal chosen in the Plane control on the turned cell: the new
   // plane starts unturned.
-  await page.locator('.cell[data-cell="0"] .mpr-select').selectOption("sagittal");
+  await choosePicker(page, page.locator('.cell[data-cell="0"] .mpr-select'), "sagittal");
   await page.waitForFunction(() => viewports[0].mprMode === "sagittal" && viewports[0].mprFacts && viewports[0].mprResidency > 0, null, { timeout: 30000 });
   await page.waitForTimeout(800);
   const changed = await page.evaluate(() => ({
@@ -2548,6 +2578,7 @@ async function main() {
       try {
         return await scenario(page);
       } finally {
+        await page.unrouteAll({ behavior: "wait" });
         await page.close();
       }
     };

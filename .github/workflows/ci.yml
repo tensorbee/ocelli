@@ -369,6 +369,8 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          version: v0.15.0
       - run: npm ci
       # F-218. High and critical advisories in the published npm runtime.
       # The audit asks the registry, so a new advisory can turn this red
@@ -396,6 +398,8 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          version: v0.15.0
 
       # Story E1.2's note is "CI fails if the module exceeds the agreed
       # budget", and a wasm-pack build needs no GPU. Release profile only:
@@ -442,6 +446,8 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          version: v0.15.0
       - uses: actions/setup-node@v4
         with:
           node-version: "24"

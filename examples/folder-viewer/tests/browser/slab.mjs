@@ -132,6 +132,7 @@
 // one, so the page's onmessage handler receives it like a real reply.
 /* global volumeWorker, setLayout, setTool, volumeThicknessCommit, volumeFlush, volumeStagedPosition, OffscreenCanvas, requestAnimationFrame, MessageEvent */
 
+import { choosePicker } from "./select-picker.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -542,7 +543,7 @@ async function countGpu(page) {
 
 const sel = (cell) => `.cell[data-cell="${cell}"] .mpr-select`;
 async function mode(page, cell, m) {
-  await page.locator(sel(cell)).selectOption(m);
+  await choosePicker(page, page.locator(sel(cell)), m);
 }
 /** Pick the series in the cell: `n` is the list's own number, and
  * `images`, when given, narrows the list's two same-numbered series of
@@ -567,7 +568,7 @@ async function setThickness(page, cell, value) {
   await input.press("Tab");
 }
 async function setBlend(page, cell, value) {
-  await page.locator(`.cell[data-cell="${cell}"] .mpr-blend-select`).selectOption(value);
+  await choosePicker(page, page.locator(`.cell[data-cell="${cell}"] .mpr-blend-select`), value);
 }
 
 const log = (page) => page.evaluate(() => window.__log);

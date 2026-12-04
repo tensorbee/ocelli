@@ -190,8 +190,8 @@ async function runPhase(command, args, options) {
   return code
 }
 
-async function runCoreBuild() {
-  return await runPhase('npm', ['run', 'build', '-w', '@ocelli/core'], {
+async function runBrowserBuild() {
+  return await runPhase('npm', ['run', 'build', '-w', '@ocelli/core', '-w', '@ocelli/folder-viewer'], {
     cwd: ROOT,
     stdio: 'inherit'
   })
@@ -260,10 +260,10 @@ async function main() {
     return
   }
 
-  const npmCode = await runCoreBuild()
+  const npmCode = await runBrowserBuild()
   if (stopping) return
   if (npmCode !== 0) {
-    fail('core build failed')
+    fail('browser build failed')
     process.exitCode = 1
     return
   }

@@ -53,6 +53,7 @@
 
 /* global Response, allImages, probeActive, changedFiles, displayedImage, compareState, setActive, setLayout, loadSeries, remoteRelease, closeModal, headerRows, Clipboard, Navigator, HTMLCanvasElement, navigator, compareChoiceList, compareSourceKey, compareSame, compareChoice, fillCompareSelect, fillComparePickers, retireCompare, compareStatus, openCompare, closeCompare, resetCompare, compareSourceChanged, compareSelectionChanged, sendCompare, compareIds, compareRefusal, fetchCompare, compareResultText, compareCell, paintCompareRows, selectCompareRow, syncCopyControls, compareTsv, copyCompare */
 
+import { choosePicker } from "./select-picker.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
@@ -326,7 +327,7 @@ async function choose(page, side, label) {
     const held = await page.evaluate(() => allImages().map((image) => `${image.file.webkitRelativePath || image.file.name}:${image.frame}`));
     throw new Error(`#compare-${side} offers ${JSON.stringify(listed)}, not ${JSON.stringify(label)}, over ${JSON.stringify(held)}, A ${JSON.stringify(await options(page, "a"))}`);
   }
-  await page.locator(`#compare-${side}`).selectOption(label === "" ? { value: "" } : { label });
+  await choosePicker(page, page.locator(`#compare-${side}`), label === "" ? { value: "" } : { label });
 }
 
 const options = (page, side) => page.evaluate((id) => Array.from(document.getElementById(id).options).map((option) => option.textContent), `compare-${side}`);

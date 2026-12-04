@@ -359,12 +359,14 @@ def manifests() -> list[str]:
 
 def cargo_tree(extra: list[str]) -> tuple[int, str]:
     command = [
-        "cargo", "tree", "-p", "ocelli-wasm",
+        "cargo", "tree", "--color=never", "-p", "ocelli-wasm",
         "--target", "wasm32-unknown-unknown",
         "-e", "normal", *extra,
     ]
     result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
-    text = result.stdout + result.stderr
+    # Cargo prints download and index progress on stderr even on success.
+    # Keep that stream for errors and only parse stdout for a graph.
+    text = result.stdout if result.returncode == 0 else result.stdout + result.stderr
     return result.returncode, text
 
 
@@ -376,7 +378,7 @@ def wgpu_features(target: str | None) -> tuple[int, set[str]]:
     `cargo tree -p ocelli-wasm`.
     """
     command = [
-        "cargo", "tree", "-e", "normal",
+        "cargo", "tree", "--color=never", "-e", "normal",
         "--prefix", "none", "--format", "{p}|{f}",
     ]
     if target is not None:

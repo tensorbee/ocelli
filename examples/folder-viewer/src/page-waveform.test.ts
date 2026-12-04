@@ -271,7 +271,7 @@ describe("local waveform route, draw and lifetime", () => {
 });
 
 function installActual(h: ReturnType<typeof signalHarness>, ...names: string[]) {
-  for (const name of names) runInContext(functions.get(name)!, h.context);
+  for (const name of ["viewerPickerTarget", ...names]) runInContext(functions.get(name)!, h.context);
   // F-252. onPointerMove's cursor entry beside the readout is the page's
   // actual source, so its schedule half and state come with it, off while
   // cursorState.on stays false.
@@ -615,7 +615,7 @@ describe("local waveform caliper cancellation", () => {
     const owner = h.vp.signal as { caliperEnabled: boolean; gesture: unknown; caliper: unknown };
     owner.caliperEnabled = true;
     h.call("signalPointerDown", h.vp, { clientX: 10, clientY: 70, button: 0, pointerId: 8, preventDefault: vi.fn() });
-    runInContext(functions.get("onKey")!, h.context); h.call("onKey", { key: "Escape" });
+    installActual(h, "onKey"); h.call("onKey", { key: "Escape" });
     expect(owner.caliperEnabled).toBe(false); expect(owner.gesture).toBeNull(); expect(owner.caliper).toBeNull();
     expect(h.dom.canvas.releasePointerCapture).toHaveBeenCalledWith(8);
   });
