@@ -1,13 +1,10 @@
 //! The MP4 sample table.
 //!
-//! ISO/IEC 14496-12 was not available to read, because its free copy sits
-//! behind a licence agreement this work did not accept. The box layouts here
-//! are from Apple's QuickTime File Format, the documentation's "Atoms" page
-//! and its pages for each sample table atom, which that document says are
-//! functionally identical to the ISO boxes. The `colr` box of type `nclx`,
-//! the avcC and hvcC records of ISO/IEC 14496-15 and the esds descriptors of
-//! ISO/IEC 14496-1 were not available either, and each is marked where it is
-//! read.
+//! The first implementation followed Apple's QuickTime File Format and its
+//! sample table atoms. The subsequent ISO/IEC 14496-12:2012 review checked
+//! the media header, sample table layout, timing and colour information.
+//! The avcC and hvcC records of ISO/IEC 14496-15 and the esds descriptors of
+//! ISO/IEC 14496-1 are marked where they are read.
 
 use std::ops::Range;
 
@@ -515,10 +512,8 @@ fn fragmented() -> VideoError {
     }
 }
 
-/// "Media header atom": version and flags, then two 32-bit times before the
-/// 32-bit time scale, the only version that document gives. Version 1, with
-/// the two times widened to 64 bits, is the ISO/IEC 14496-12 form, which was
-/// not available to read.
+/// ISO/IEC 14496-12:2012 8.4.2.2. The 32-bit timescale follows two 32-bit
+/// timestamps in version 0 and two 64-bit timestamps in version 1.
 fn media_timescale(data: &[u8], mdhd: &Mp4Box) -> Result<std::num::NonZeroU32, VideoError> {
     let offset = match be_u8(mdhd.bytes(data), 0, "MP4 media header")? {
         0 => FULL_BOX + 8,
@@ -834,10 +829,9 @@ fn descriptor(body: &[u8], position: usize) -> Result<(u8, usize), VideoError> {
     ))
 }
 
-/// The `colr` box. Type `nclc`, "Color parameter atom", holds three 16-bit
-/// indexes. Type `nclx`, ISO/IEC 14496-12 12.1.5, not available to read, holds
-/// the same three Rec. ITU-T H.273 code points and then a byte whose top bit
-/// is full_range_flag. Any other type, an ICC profile, carries no code points.
+/// ISO/IEC 14496-12:2012 8.5.2.2 places the range flag after the three 16-bit
+/// `nclx` colour code points. QuickTime's `nclc` carries the three indexes
+/// without the range byte. ICC profile types carry no colour code points.
 fn colr_box(data: &[u8], colr: &Mp4Box) -> Result<Option<ColourDescription>, VideoError> {
     let kind = be::<4>(colr.bytes(data), 0, "colr box")?;
     let full_range = match &kind {
@@ -912,18 +906,25 @@ fn sample_table(data: &[u8], stbl: &Mp4Box) -> Result<Vec<Decoded>, VideoError> 
         ));
     }
 
-    // "Composition offset atom": runs of a sample count and an offset with
-    // CT(n) = DT(n) + CTTS(n). That document allows a negative offset in any
-    // version. Here version 1 is signed, the ISO/IEC 14496-12 rule, which was
-    // not available to read. A version 0 offset with its top bit set is
-    // refused, because the two documents read it differently.
+    // ISO/IEC 14496-12:2012 8.6.1.3 defines unsigned version 0 offsets
+    // and signed version 1 offsets.
     if let Some(ctts) = child(b"ctts") {
-        let signed = be_u8(ctts.bytes(data), 0, "MP4 composition offset box")? == 1;
+        let signed = match be_u8(ctts.bytes(data), 0, "MP4 composition offset box")? {
+            0 => false,
+            1 => true,
+            _ => {
+                return Err(malformed(
+                    "MP4 composition offset box",
+                    "a version other than 0 or 1",
+                ));
+            }
+        };
         let mut samples = decoded.iter_mut();
         for (run_count, raw) in runs(data, &ctts, "MP4 composition offset box")? {
             let offset = if signed {
                 i64::from(i32::from_be_bytes(raw.to_be_bytes()))
             } else if raw > 0x7FFF_FFFF {
+                // QuickTime would interpret this version 0 value as negative.
                 return Err(malformed(
                     "MP4 composition offset box",
                     "a version 0 offset of 2^31 or more, which QuickTime reads as negative",

@@ -59,6 +59,7 @@ use crate::voi::{
     MODALITY_FOLD, ModalityRoute, RouteError, StoredRoute, VOI_WGSL, VoiParams, VoiParamsError,
     check_container, fill_modality_table,
 };
+use crate::volume_surface::VolumeSurface;
 
 /// HLD section 22 listed stack, volume raycast and segmentation overlay.
 /// F-054 adds the thick slab.
@@ -1697,6 +1698,7 @@ pub struct RenderGraph {
     gpu: Vec<Option<GpuSlot>>,
     /// Parallel to `gpu`. `None` keeps F-038's caller-supplied colour view.
     surfaces: Vec<Option<AttachedSurface>>,
+    volume_surface: Option<VolumeSurface>,
     /// Surface textures acquired for this frame, presented after the submit.
     /// Capacity is fixed at creation so a tick does not grow it.
     frame_textures: Vec<Option<wgpu::SurfaceTexture>>,
@@ -1977,6 +1979,7 @@ impl RenderGraph {
             registry: Registry::new(capacity),
             gpu,
             surfaces,
+            volume_surface: None,
             frame_textures,
             frame_passes,
             keys: compiled.keys,
@@ -2589,6 +2592,9 @@ impl RenderGraph {
             return Err(GraphError::UnknownViewport);
         }
         let index = usize::try_from(id.0).unwrap_or(usize::MAX);
+        if let Some(volume_surface) = &mut self.volume_surface {
+            volume_surface.remove_row(id);
+        }
         // The frame texture borrows the surface, so it goes first.
         if let Some(held) = self.frame_textures.get_mut(index) {
             *held = None;
@@ -2633,6 +2639,9 @@ impl RenderGraph {
         surface: wgpu::Surface<'static>,
         extent: (u32, u32),
     ) -> Result<(), GraphError> {
+        if self.volume_surface.is_some() {
+            return Err(GraphError::SurfaceAlreadyBound);
+        }
         let index = usize::try_from(id.0).unwrap_or(usize::MAX);
         if self
             .registry
@@ -2661,6 +2670,73 @@ impl RenderGraph {
         Ok(())
     }
 
+    /// Bind the private WebGL2 surface, previously configured at 1 by 1.
+    ///
+    /// # Errors
+    ///
+    /// A surface is already bound to this graph.
+    pub fn bind_volume_surface(
+        &mut self,
+        ctx: &GpuContext,
+        surface: wgpu::Surface<'static>,
+    ) -> Result<(), GraphError> {
+        if self.volume_surface.is_some() || self.surfaces.iter().any(Option::is_some) {
+            return Err(GraphError::SurfaceAlreadyBound);
+        }
+        self.volume_surface = Some(VolumeSurface::new(
+            ctx,
+            surface,
+            self.format,
+            self.surfaces.len(),
+        ));
+        Ok(())
+    }
+
+    /// Attach or resize one cell on the shared WebGL2 surface. A reattach
+    /// returns its presentation to the plane row.
+    ///
+    /// # Errors
+    ///
+    /// A missing row or surface, or an extent the shared surface cannot hold.
+    pub fn configure_volume_cell(
+        &mut self,
+        ctx: &GpuContext,
+        adapter: &ResolvedAdapter,
+        cell: usize,
+        row: ViewportId,
+        extent: (u32, u32),
+    ) -> Result<(), SurfaceError> {
+        let state = self
+            .registry
+            .state_mut(row)
+            .ok_or(SurfaceError::NotAttached)?;
+        let surface = self
+            .volume_surface
+            .as_mut()
+            .ok_or(SurfaceError::NotAttached)?;
+        let old_row = surface.row(cell);
+        surface.update(ctx, adapter, cell, row, extent)?;
+        state.surface_bound = true;
+        state.dirty.camera = true;
+        if let Some(old_row) = old_row.filter(|old| *old != row)
+            && let Some(old) = self.registry.state_mut(old_row)
+        {
+            old.surface_bound = false;
+        }
+        Ok(())
+    }
+
+    /// Rectangle drawn by a cell in the most recent submitted shared frame.
+    /// Read this in the worker's presentation task after a successful tick.
+    #[must_use]
+    pub fn volume_cell_frame(&self, cell: usize) -> Option<[u32; 4]> {
+        let rect = self
+            .volume_surface
+            .as_ref()?
+            .rect(cell, &self.frame_passes)?;
+        Some([rect.x, rect.y, rect.width, rect.height])
+    }
+
     /// Reconfigure a bound surface to `extent` and drop its previous texture.
     ///
     /// The held frame texture is dropped before `configure`, because wgpu
@@ -2684,6 +2760,10 @@ impl RenderGraph {
         id: ViewportId,
         extent: (u32, u32),
     ) -> Result<(), SurfaceError> {
+        if let Some(surface) = &self.volume_surface {
+            let cell = surface.cell_index(id).ok_or(SurfaceError::NotAttached)?;
+            return self.configure_volume_cell(ctx, adapter, cell, id, extent);
+        }
         let index = usize::try_from(id.0).unwrap_or(usize::MAX);
         if let Some(held) = self.frame_textures.get_mut(index) {
             *held = None;
@@ -2758,6 +2838,9 @@ impl RenderGraph {
         }
         if to_bound {
             return Err(GraphError::SurfaceAlreadyBound);
+        }
+        if let Some(volume_surface) = &mut self.volume_surface {
+            volume_surface.move_row(from, to);
         }
         let moved = self.surfaces.get_mut(from_index).and_then(Option::take);
         if let Some(slot) = self.surfaces.get_mut(to_index) {
@@ -5220,6 +5303,7 @@ impl RenderGraph {
             *slot = None;
         }
         self.fusion = None;
+        self.volume_surface = None;
         self.bricks.clear();
         self.brick_stamps.clear();
         for held in &mut self.frame_textures {
@@ -5311,7 +5395,12 @@ impl RenderGraph {
                     .get(index)
                     .and_then(Option::as_ref)
                     .is_some_and(|state| state.surface_bound);
-                (attached.is_some() == bound) || self.surface_flag_exempt(index)
+                let shared = self.volume_surface.as_ref().is_some_and(|surface| {
+                    surface
+                        .color(ViewportId(u32::try_from(index).unwrap_or(u32::MAX)))
+                        .is_some()
+                });
+                ((attached.is_some() || shared) == bound) || self.surface_flag_exempt(index)
             }),
             "surface grouping: an attached surface must be marked bound and a marked bound viewport must have an attached surface"
         );
@@ -5319,7 +5408,7 @@ impl RenderGraph {
         let mut any_encodable = false;
         for (index, state) in self.registry.states.iter().enumerate() {
             let Some(state) = state else { continue };
-            if !state.dirty.any() {
+            if !state.dirty.any() || (self.volume_surface.is_some() && !state.surface_bound) {
                 continue;
             }
             let key = PipelineKey {
@@ -5345,9 +5434,18 @@ impl RenderGraph {
                 None => FrameOutcome::Noop,
             };
         }
-        self.mark_shared_targets();
-        self.acquire_dirty_surfaces();
-        self.encode_frame(ctx, first_unavailable)
+        let shared_frame = match self.volume_surface.as_ref() {
+            Some(surface) => match surface.acquire() {
+                Some(texture) => Some(texture),
+                None => return FrameOutcome::Noop,
+            },
+            None => None,
+        };
+        if self.volume_surface.is_none() {
+            self.mark_shared_targets();
+            self.acquire_dirty_surfaces();
+        }
+        self.encode_frame(ctx, first_unavailable, shared_frame)
     }
 
     fn discard_frame_textures(&mut self) {
@@ -5454,6 +5552,7 @@ impl RenderGraph {
         &mut self,
         ctx: &GpuContext,
         first_unavailable: Option<ViewportId>,
+        shared_frame: Option<wgpu::SurfaceTexture>,
     ) -> FrameOutcome {
         let tier = self.tier;
         let RenderGraph {
@@ -5462,6 +5561,7 @@ impl RenderGraph {
             surfaces,
             frame_textures,
             frame_passes,
+            volume_surface,
             pipelines,
             keys,
             submissions,
@@ -5480,7 +5580,7 @@ impl RenderGraph {
                 let Some(state) = registry.states.get(index).and_then(Option::as_ref) else {
                     continue;
                 };
-                if !state.dirty.any() {
+                if !state.dirty.any() || (volume_surface.is_some() && !state.surface_bound) {
                     continue;
                 }
                 let key = PipelineKey {
@@ -5546,7 +5646,10 @@ impl RenderGraph {
                 continue;
             }
             let caller = &slot.target;
-            let view = surface_view.as_ref().unwrap_or(caller);
+            let shared_view = volume_surface.as_ref().and_then(|surface| {
+                surface.color(ViewportId(u32::try_from(index).unwrap_or(u32::MAX)))
+            });
+            let view = shared_view.or(surface_view.as_ref()).unwrap_or(caller);
             {
                 if let Some(begun) = frame_passes.get_mut(index) {
                     *begun = true;
@@ -5611,7 +5714,18 @@ impl RenderGraph {
                 None => FrameOutcome::Noop,
             };
         }
+        let composition_passes = if let (Some(surface), Some(texture)) =
+            (volume_surface.as_ref(), shared_frame.as_ref())
+        {
+            surface.compose(&mut encoder, texture, frame_passes);
+            1
+        } else {
+            0
+        };
         ctx.queue().submit(std::iter::once(encoder.finish()));
+        if let Some(texture) = shared_frame {
+            ctx.queue().present(texture);
+        }
         *submissions += 1;
         for held in frame_textures.iter_mut() {
             if let Some(texture) = held.take() {
@@ -5620,7 +5734,9 @@ impl RenderGraph {
         }
         FrameOutcome::Submitted {
             viewports: encoded,
-            passes: encoded.saturating_add(fusion_passes),
+            passes: encoded
+                .saturating_add(fusion_passes)
+                .saturating_add(composition_passes),
         }
     }
 

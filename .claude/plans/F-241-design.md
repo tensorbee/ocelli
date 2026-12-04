@@ -143,7 +143,7 @@ No HLD section mentions video, MPEG, H.264, HEVC or `YBR_PARTIAL_420`. `grep -n 
 5. **Timing.** Cine plays each sample at its own presentation time from the stream. Frame Time, Frame Time Vector and Cine Rate are read through F-192's `read_timing` and compared with the stream, and a disagreement is reported on the page, without changing which frame is shown.
 6. **Colour.** PS3.3 C.7.6.3.1.2 gives one studio-range matrix, the BT.601 form of the `YBR_PARTIAL_422` equations. An HD H.264 stream usually signals BT.709 matrix coefficients in its VUI, and PS3.5 8.2.8 says the stream's characteristics should control decompression. These give different pixels for the same file, and neither choice is visible in a screenshot. **Decided by the operator, question 5:** the stream's signalled colour description when present, PS3.3's BT.601 equations otherwise, shown in the inspector, per PS3.5 8.2.8. Applied by the lead as follows. The description read is the H.264 or HEVC VUI `matrix_coefficients` and `video_full_range_flag`, or the MP4 `colr` box of type `nclx` when the VUI has none. `matrix_coefficients` 1 selects BT.709, 5 and 6 select BT.601, and 2, unspecified, or an absent description selects PS3.3's equations. A full-range flag of 1 selects the full-range form of the signalled matrix. Any other value, BT.2020 among them, is refused by name with the value in the sentence rather than drawn through a matrix it does not signal. The inspector names the matrix, the range and where each came from.
 7. **Chroma upsampling.** PS3.3 says only that chroma is sampled at half rate in both directions. The conversion replicates each chroma sample across its 2 by 2 block, as F-030 replicates 4:2:2 chroma across its pair, so the arithmetic is exact and hand-computable. A browser's `<video>` path filters chroma, and the difference is measured, AC16, and recorded under D14, never scored.
-8. **Bit depth.** HEVC Main 10 gives 10-bit samples in 16-bit words. The studio-range offsets and excursions at `n` bits are the 8-bit ones multiplied by `2^(n - 8)`, Y black at `16 * 4 = 64` and chroma zero at `128 * 4 = 512` for `n = 10`, the quantisation rule of ITU-R BT.709 Part 4 and BT.601, which AC20 checks against the text. The conversion runs at the stream's bit depth with those offsets, and F-239's display scaling rule, shift by `n - 8` with `n` Bits Stored, applies after it, so a 10-bit frame is scaled by 10. The draft applied the 8-bit equations to 10-bit samples, which would put black at code 64 of 1023.
+8. **Bit depth.** HEVC Main 10 gives 10-bit samples in 16-bit words. The studio-range offsets and excursions at `n` bits are the 8-bit ones multiplied by `2^(n - 8)`, Y black at `16 * 4 = 64` and chroma zero at `128 * 4 = 512` for `n = 10`, the quantisation rule of ITU-R BT.709 Part 4 and BT.601, which AC20 checks against the text. The conversion runs at the stream's bit depth with those offsets, and F-239's display scaling rule, shift by `n - 8` with `n` Bits Stored, applies after it, so a 10-bit sample is shifted right by two bits. The draft applied the 8-bit equations to 10-bit samples, which would put black at code 64 of 1023.
 9. **Stereo and 3D syntaxes.** `.105` carries frame-packed 3D in a 2D frame, which is drawn as stored with a sentence saying it is frame-packed. `.106` carries a base view any High Profile decoder decodes and a second view it does not, so the base view is drawn with a sentence naming the missing view.
 10. **Audio.** PS3.5 8.2.12 lets a stream carry audio. Audio is not played, and the page says the file has an audio track. cornerstone3D 5.8.2 mutes by default and has no other audio handling.
 11. **Interlace.** An interlaced H.264 stream at 1080 lines is decoded to frames as the decoder outputs them, and the page names it interlaced. No deinterlacing is applied.
@@ -2211,3 +2211,19 @@ The AC22 held-out pre-video pair differed by 3.218%, exceeding the frozen
 1.013% reference. The approved method left the candidate colour comparison
 inconclusive. The five standard viewer subjects met their functional floors.
 Window step was again faster than its existing range.
+
+## Composition offset versions, 2026-12-04
+
+ISO/IEC 14496-12:2012 section 8.6.1.3 defines unsigned offsets for
+`ctts` version 0 and signed offsets for version 1. The MP4 demuxer now
+refuses undefined versions before applying any composition offsets. It
+still refuses version 0 offsets with the high bit set because the
+QuickTime File Format interprets those offsets as negative. Sections
+8.4.2.2 and 8.5.2.2 also confirm the media header timescale and the
+`nclx` colour and range fields. [ISO/IEC 14496-12:2012, corrected fourth edition](https://ossrs.net/lts/zh-cn/assets/files/ISO_IEC_14496-12-base-format-2012-b70dd5f101daecd072700609842c9649.pdf)
+
+The new synthetic fixture test changes the version byte of the existing
+single-track H.264 MP4 to 2 and requires the composition offset box's
+named malformed result. The old version check accepted the file and
+failed the new test. With the refusal restored, all 78 demux tests
+passed. This verifies the composition-offset part of AC20.

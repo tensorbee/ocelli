@@ -525,6 +525,48 @@ async function openPage(browser, url, options = {}) {
   return page;
 }
 
+const WEBGL_ARGS = ["--use-gl=angle", "--use-angle=metal", "--ignore-gpu-blocklist"];
+
+// Disable WebGPU in the production worker before it resolves its tier.
+// Observe the selected adapter and real canvas binds without supplying a
+// substitute renderer or changing the worker's messages.
+async function countWebGlBinds(page, cells) {
+  const observed = new Map();
+  const binding = page.waitForEvent("console", {
+    predicate: (message) => {
+      const match = /^\[slab-webgl\] (\d+) ([ABC]) ([01])$/.exec(message.text());
+      if (!match) return false;
+      observed.set(Number(match[1]), [match[2], Number(match[3])]);
+      return cells.every((cell) => observed.has(cell));
+    },
+  }).then(() => {
+    for (const cell of cells) {
+      assert.deepEqual(observed.get(cell), ["B", 1], `cell ${cell} binds a resolved WebGL2 adapter`);
+    }
+  });
+  void binding.catch(() => {});
+  await page.route("**/volume-worker.js", async (route) => {
+    const response = await route.fetch();
+    const body = await response.text();
+    const observe = `
+      Object.defineProperty(self.navigator, "gpu", { value: undefined });
+      const send = self.postMessage;
+      self.postMessage = function observeBind(message, ...args) {
+        const result = send.call(this, message, ...args);
+        if (message.kind === "status" && message.ok && typeof message.gpu === "number") {
+          import("/lib/ocelli-volume/ocelli_wasm.js").then(async (wasm) => {
+            const tier = await wasm.resolvedTier();
+            console.log("[slab-webgl] " + message.viewport + " " + tier + " " + message.gpu);
+          });
+        }
+        return result;
+      };
+    `;
+    await route.fulfill({ response, body: observe + body });
+  });
+  return { binding };
+}
+
 /** The GPU counter's route and console collection, installed before the
  * first MPR entry, the volume module loading on the first bind. */
 async function countGpu(page) {
@@ -980,20 +1022,39 @@ async function observeTierSlab(url, chromium, folder) {
  * and step, and each blend change rides one repeated slab message and
  * redraws the hand bytes, PS3.3 C.11.2.1.2.1 and C.7.6.2 Table C.7-10.
  */
-async function observePrimary(url, chromium, folder) {
-  const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
+async function observePrimary(url, chromium, folder, webGl = false) {
+  const browser = await chromium.launch({ headless: true, args: webGl ? WEBGL_ARGS : GPU_ARGS });
   try {
     const page = await openPage(browser, url, { folder });
-    const gpuLines = await countGpu(page);
+    const observer = webGl ? await countWebGlBinds(page, [0, 1]) : null;
+    const gpuLines = webGl ? [] : await countGpu(page);
+    if (webGl) await page.evaluate(() => setLayout(2, 1));
     await pickSeries(page, 0, 1);
     await mode(page, 0, "axial");
     await waitFacts(page, 0, 45000);
     await waitPresented(page, 0);
     await waitPlaneSettled(page, 0);
-    assert.ok(gpuLines.some((line) => line === "installed"),
-      "the GPU row's realm is instrumented, N1's marker rule");
-    assert.ok(gpuLines.some((line) => line.startsWith("adapter ") && line.endsWith(" resolved")),
-      `the GPU row's realm resolved an adapter, got ${JSON.stringify(gpuLines)}`);
+    let secondPlane = null;
+    if (observer) {
+      await pickSeries(page, 1, 1);
+      await mode(page, 1, "axial");
+      await observer.binding;
+      await waitFacts(page, 1, 45000);
+      await waitPlaneSettled(page, 1);
+      const extent = await page.evaluate(() => {
+        const canvas = viewports[1].mprCanvas;
+        return { width: canvas.width, height: canvas.height };
+      });
+      const centre = axialAt(extent, 24, 16);
+      assert.deepEqual(await pollBytes(page, 1, [centre], COMPOSITE_BYTE), [COMPOSITE_BYTE],
+        "the second WebGL2 cell presents its own plane");
+      secondPlane = await fingerprint(page, 1);
+    } else {
+      assert.ok(gpuLines.some((line) => line === "installed"),
+        "the GPU row's realm is instrumented, N1's marker rule");
+      assert.ok(gpuLines.some((line) => line.startsWith("adapter ") && line.endsWith(" resolved")),
+        `the GPU row's realm resolved an adapter, got ${JSON.stringify(gpuLines)}`);
+    }
 
     // The facts reply's maximum reaches the control: the axial plane at
     // index 6 of the extent 12 has the reach 5 and the step 5.0 mm, so
@@ -1090,6 +1151,10 @@ async function observePrimary(url, chromium, folder) {
     assert.deepEqual(avgBytes, [AVERAGE_BYTE, AVERAGE_BYTE, AVERAGE_BYTE], "average reads 102");
     const avgWords = await slabWords(page, 0);
     assert.equal(avgWords.blend, "3", "the blend select shows the committed Average");
+    if (secondPlane !== null) {
+      assert.equal(await fingerprint(page, 1), secondPlane,
+        "the second cell retains its plane through changes to the first cell");
+    }
     console.log("f-253-primary: the controls, the selection, the batching and the four blends all asserted");
     await page.close();
   } finally {
@@ -1126,12 +1191,14 @@ function sagittalAt(drawn, c, r) {
   ];
 }
 
-async function observeSurface(url, chromium, folder) {
-  const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
+async function observeSurface(url, chromium, folder, webGl = false) {
+  const browser = await chromium.launch({ headless: true, args: webGl ? WEBGL_ARGS : GPU_ARGS });
   try {
     const page = await openPage(browser, url, { folder });
+    const observer = webGl ? await countWebGlBinds(page, [0]) : null;
     await pickSeries(page, 0, 1);
     await mode(page, 0, "sagittal");
+    if (observer) await observer.binding;
     await waitFacts(page, 0, 45000);
     await waitPresented(page, 0);
     await waitPlaneSettled(page, 0);
@@ -2886,6 +2953,12 @@ async function main() {
   console.log(`viewer ${server.url} pid ${server.pid}`);
   try {
     writeFolder(folder);
+    if (process.argv.includes("--tier-b")) {
+      await observePrimary(server.url, chromium, folder, true);
+      await observeSurface(server.url, chromium, folder, true);
+      console.log("the tier B slab and surface rows: all asserted");
+      return;
+    }
     writeTwoSeries(seriesFolder);
     await observeTierSlab(server.url, chromium, folder);
     console.log("the tier C rows: all asserted");

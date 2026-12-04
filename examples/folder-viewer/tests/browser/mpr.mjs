@@ -751,7 +751,9 @@ async function observeRows(url, chromium, folder) {
  * adapter ends on tier C and says so.
  */
 async function observeTier(url, chromium, folder) {
-  const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
+  // This row measures WebGPU detection and its CPU fallback. The slab suite
+  // exercises WebGL2 on its own, with WebGPU unavailable.
+  const browser = await chromium.launch({ headless: true, args: [...GPU_ARGS, "--disable-webgl"] });
   try {
     const page = await openPage(browser, url, { folder });
     const gpuLines = [];

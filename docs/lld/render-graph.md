@@ -205,7 +205,15 @@ extent and the colour table bytes, so nothing but GPU objects is rebuilt.
 The kept camera is the CSS matrix and the device pixel ratio. `rebind`
 writes those into a new 80-byte `DeviceCamera` uniform.
 
-**A bound surface is the colour attachment for that tick.** `bind_surface`
+A browser WebGL2 volume worker uses one private surface for all of its
+cells. Every dirty plane or slab renders at its own origin into an RGBA8
+unorm target. A render pass composites those targets into the shared
+surface in the same encoder. After the single submit and present, the
+worker copies the drawn rectangles to its cell canvases within the same
+task. The graph tracks the rectangle and active row by logical cell
+through a plane-to-slab handover.
+
+**An individually bound surface is the colour attachment for that tick.** `bind_surface`
 records the surface and its extent, sets the camera flag and marks the slot
 surface-bound for the stale grouping. It does not call
 `rebind` and it does not increment `uploads`. `tick` calls

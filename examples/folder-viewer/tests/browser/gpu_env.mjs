@@ -6,8 +6,8 @@
 /** The GPU row launch args: a realm whose worker resolves an adapter. */
 export const GPU_ARGS = ["--enable-unsafe-webgpu", "--enable-features=WebGPU", "--use-angle=metal", "--ignore-gpu-blocklist"];
 
-/** The tier C row launch args: a realm whose worker realm has no WebGPU. */
-export const TIER_C_ARGS = ["--disable-features=WebGPU"];
+/** Both GPU APIs are unavailable in the dedicated tier C rows. */
+export const TIER_C_ARGS = ["--disable-features=WebGPU", "--disable-webgl"];
 
 /**
  * The worker-realm GPU counter, mpr.mjs's own prefix: every

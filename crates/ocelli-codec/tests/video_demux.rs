@@ -2189,24 +2189,35 @@ fn a_section_failing_its_crc_is_refused() -> TestResult {
     Ok(())
 }
 
+/// ISO/IEC 14496-12:2012 8.6.1.3 gives offsets no meaning in version 2.
+#[test]
+fn an_undefined_composition_offset_version_is_refused() -> TestResult {
+    let mut input = fixture("h264_gop12.mp4")?;
+    let offset = composition_offset_box(&input)?.body;
+    let version = input
+        .get_mut(offset)
+        .ok_or("ctts version byte out of range")?;
+    *version = 2;
+    let error = demux(&input, VideoCodec::H264)
+        .err()
+        .ok_or("version 2 was accepted")?;
+    assert!(matches!(
+        error,
+        VideoError::Malformed {
+            structure: "MP4 composition offset box",
+            reason: "a version other than 0 or 1",
+        }
+    ));
+    Ok(())
+}
+
 /// A version 0 ctts offset with its top bit set is unsigned under ISO/IEC
 /// 14496-12 and negative under the QuickTime File Format, so the two read a
 /// different frame order and the demuxer refuses rather than choose.
 #[test]
 fn an_ambiguous_composition_offset_is_refused() -> TestResult {
     let mut input = fixture("h264_gop12.mp4")?;
-    let top = boxes(&input, 0, input.len())?;
-    let moov = top
-        .into_iter()
-        .find(|candidate| &candidate.kind == b"moov")
-        .ok_or("no moov")?;
-    let trak = require(&input, moov, b"trak")?;
-    let stbl = require(
-        &input,
-        require(&input, require(&input, trak, b"mdia")?, b"minf")?,
-        b"stbl",
-    )?;
-    let ctts = require(&input, stbl, b"ctts")?;
+    let ctts = composition_offset_box(&input)?;
     // Version 0, then the first run's offset at body + 8 + 4.
     let edits = [
         (ctts.body, 0u8),
@@ -2225,6 +2236,21 @@ fn an_ambiguous_composition_offset_is_refused() -> TestResult {
         .ok_or("an ambiguous offset was accepted")?;
     assert!(error.to_string().contains("QuickTime"), "{error}");
     Ok(())
+}
+
+fn composition_offset_box(input: &[u8]) -> TestResult<Mp4Box> {
+    let top = boxes(input, 0, input.len())?;
+    let moov = top
+        .into_iter()
+        .find(|candidate| &candidate.kind == b"moov")
+        .ok_or("no moov")?;
+    let trak = require(input, moov, b"trak")?;
+    let stbl = require(
+        input,
+        require(input, require(input, trak, b"mdia")?, b"minf")?,
+        b"stbl",
+    )?;
+    require(input, stbl, b"ctts")
 }
 
 /// Two samples at one presentation time have no order. `h264_poc2.mp4` has no

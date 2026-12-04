@@ -7286,7 +7286,6 @@ mod glue {
             // moved by a resize that cannot carry its input.
             ocelli_render::device_extent(css_width, css_height, dpr)
                 .map_err(resize_scale_refusal)?;
-            worker_result(|worker| worker.resize_cell(viewport, css_width, css_height, dpr))?;
             // D1, review pass 4, and S1, review pass 6: the canvas table's
             // own rejection text, the surface reconfigure's wgpu text among
             // it, is never echoed. Each cause names itself through the
@@ -7295,10 +7294,30 @@ mod glue {
             // own fixed name and nonzero code the worker's transcription
             // shares, distinct from the bind's device-open one message
             // earlier.
-            crate::canvas::resize_offscreen_canvas_checked(
-                viewport, &canvas, css_width, css_height, dpr,
-            )
-            .map_err(resize_surface_refusal)?;
+            let resize_surface = || {
+                crate::canvas::resize_offscreen_canvas_checked(
+                    viewport, &canvas, css_width, css_height, dpr,
+                )
+                .map_err(resize_surface_refusal)
+            };
+            if tier == "B" {
+                // Validate the cell before admitting its shared layout. A
+                // refused layout must also retain the worker's old box.
+                with_worker(|worker| {
+                    let index = worker.cell_index(viewport).map_err(refusal_string)?;
+                    if worker.cells.get(index).and_then(Option::as_ref).is_none() {
+                        return Err(refusal_string(VolumeRefusal::NoCell));
+                    }
+                    resize_surface()?;
+                    worker
+                        .resize_cell(viewport, css_width, css_height, dpr)
+                        .map_err(refusal_string)
+                })
+                .ok_or_else(|| "the volume worker is busy".to_owned())??;
+            } else {
+                worker_result(|worker| worker.resize_cell(viewport, css_width, css_height, dpr))?;
+                resize_surface()?;
+            }
             // D4: the refit runs before the tick, so the held view redraws
             // fitted to the cell's new box, not stretched by the old
             // camera. A cell that holds a slab fits the slab's own grid,
