@@ -34,6 +34,9 @@ pub enum RasterError {
     /// The target does not fit the pre-sized device extent.
     #[error("cpu raster extent is outside the pre-sized canvas")]
     Extent,
+    /// The source scratch could not be reserved.
+    #[error("cpu raster scratch allocation was refused")]
+    ScratchAllocation,
     /// `out` is not exactly four bytes per target pixel.
     #[error("cpu raster output length does not match the target")]
     OutputLength,
@@ -354,10 +357,16 @@ impl CpuRaster {
     /// # Errors
     ///
     /// [`RasterError::Extent`] when the grid is empty or the count overflows.
+    /// [`RasterError::ScratchAllocation`] when the source scratch cannot grow.
     pub fn reserve_rgb_source(&mut self, columns: u32, rows: u32) -> Result<(), RasterError> {
         let pixels = pixel_count([columns, rows])?;
         if self.rgb_scratch.len() < pixels {
-            self.rgb_scratch = vec![Rgb::BLACK; pixels];
+            let mut scratch = Vec::new();
+            scratch
+                .try_reserve_exact(pixels)
+                .map_err(|_| RasterError::ScratchAllocation)?;
+            scratch.resize(pixels, Rgb::BLACK);
+            self.rgb_scratch = scratch;
             self.allocations = self.allocations.saturating_add(1);
         }
         Ok(())

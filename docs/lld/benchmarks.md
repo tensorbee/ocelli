@@ -774,6 +774,33 @@ pressure was 1 before and after the headed run.
 | `viewer.cursor_stack_pair` | C | 3.4 ms | 40 |
 | `viewer.cursor_mpr_preset` | A | 21.7 ms | 40 |
 
+The 2026-12-04 controlled release batch on `44e8a77d` used Apple M4 Max
+and Chromium 151.0.7922.34. Every host sample reported memory pressure 1
+with no competing browser, viewer or build process. The headed MPR runs
+resolved tier A. The stack cursor used the tier C raster in the headed
+browser. Scroll and resident memory used headless Chromium.
+
+| Subject | Result | Valid samples |
+| --- | ---: | ---: |
+| `viewer.mpr_first_plane` | 10,232.4 ms | 5 pages |
+| `viewer.mpr_plane_step` | 4.10 ms | 60 steps |
+| `viewer.slab_step` | 13.35 ms | 60 steps |
+| `viewer.cursor_stack_pair` | 3.35 ms | 40 exchanges |
+| `viewer.cursor_mpr_preset` | 21.45 ms | 40 exchanges |
+| `viewer.scroll_rate` | 109.11 frames per second | 5 runs |
+| `viewer.resident_memory` | 442,449,920 B peak RSS | 2,040 readings |
+
+Both cursor configurations recorded zero refused, dropped or unclosed
+exchanges and zero worker refusals.
+
+On the same host, the release volume worker held a 16 MiB benchmark volume
+on tier A. Its Wasm linear memory capacity was 36,896,768 B after the first
+plane and 40,632,320 B at its peak across the 5, 7 and 5 mm thickness
+sequence and 12 slab slice steps. The worker's memory cannot shrink during
+these operations, so the last read captures its peak reserved capacity.
+This figure includes all Wasm linear memory. The diagnostic did not sample
+live allocations or the worker's JavaScript heap.
+
 The shared browser work lives in `tools/bench/src/viewer_work.mjs` and
 `tools/bench/src/viewer_mpr_work.mjs`. Each registered runner calls one
 measurement.
@@ -1138,6 +1165,17 @@ The 2026-12-03 release observations used stable Chrome 158.0.8127.107 on
 the F-216 host class. All cold trials proved the required inputs,
 outputs and physical commit. Both runs completed the seek battery for
 each clip without an identity miss.
+
+The AC23 acquisition also recorded five first-frame trials per clip, ten
+seconds of cine, the 50-seek battery and the owned browser and native RSS
+sampled every 20 ms. Late signals are samples of the player's late-state
+indicator. The first-frame, seek and cine figures below are from the same
+confirmatory run.
+
+| Clip | First frame median | Presented fps | Stream fps | Late signals | Seek median | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| HD | 225.4 ms | 5.40 | 30 | 589 | 192.6 ms | 1,901,625,344 B |
+| SD | 72.6 ms | 24.28 | 25 | 35 | 50.0 ms | 1,704,198,144 B |
 
 | Run | Clip | Random seek p95 | Cold seek median | Bound |
 | --- | --- | ---: | ---: | --- |

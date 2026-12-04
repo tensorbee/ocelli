@@ -407,14 +407,14 @@
   }
   /* F-246. The per-cell interpolation selector. It sits above the bottom
      edge's centre line, where neither corner text nor the scale bar nor an
-     edge letter reaches, and it is the one cell control that places its own
-     pointer events. */
+     edge letter reaches. Keep it above the remote canvas so it can receive
+     pointer events in both local and remote cells. */
   .interp {
     position: absolute;
     bottom: 34px;
     left: 50%;
     transform: translateX(-50%);
-    z-index: 3;
+    z-index: 5;
   }
   .interp :is(select, .viewer-select-trigger) {
     font: 12px/1.35 ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;

@@ -217,6 +217,12 @@ pollster = { workspace = true }
 name = "presented_frame"
 required-features = ["render-worker"]
 
+# F-246 AC10. This fixture links the production renderer for the isolated
+# Wasm allocator refusal control and is never part of a shipped module.
+[[example]]
+name = "rgb_reservation"
+required-features = ["render-worker"]
+
 [dependencies]
 ocelli-cache = { path = "../ocelli-cache" }
 # HLD section 4's crate table puts the error model in ocelli-core, and F-005's

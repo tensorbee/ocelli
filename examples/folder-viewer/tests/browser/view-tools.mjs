@@ -457,12 +457,17 @@ async function cutGeometry(page, url, folder) {
 async function twoHolders(page, url, folder) {
   const link = intercept(page);
   await openLocal(page, url, folder, 2, 2, [[0, 1], [1, 2], [2, 3], [3, 4]]);
+  // All four fixture sources participate in these cut results, including
+  // the auto-filled fourth viewport in the linked-scroll case.
+  await page.waitForFunction(() => viewports.slice(0, 4).every((vp) =>
+    vp.paintedImage && vp.paintedImage === currentImage(vp)), null, { timeout: 15000 });
   await clickCell(page, 0);
   await page.locator("#toggle-sliceinter").click();
   await clickCell(page, 1);
   await page.locator("#toggle-sliceinter").click();
   await page.waitForFunction(cutVisible, 0, { timeout: 10000 });
   await page.waitForFunction(cutVisible, 1, { timeout: 10000 });
+  await page.waitForFunction(() => !linkState.busy && !linkState.want, null, { timeout: 10000 });
   const body = link.bodies.at(-1);
   const cell0 = await observe(page, 0);
   const cell1 = await observe(page, 1);
@@ -477,6 +482,9 @@ async function twoHolders(page, url, folder) {
 async function replyDrivenMove(page, url, folder) {
   const link = intercept(page);
   await openLocal(page, url, folder, 3, 3, [[0, 1], [1, 3], [2, 2]]);
+  // The auto-filled fourth viewport also supplies a cut.
+  await page.waitForFunction(() => viewports.slice(0, 4).every((vp) =>
+    vp.paintedImage && vp.paintedImage === currentImage(vp)), null, { timeout: 15000 });
   // Linked scroll on, and the toggle on in cells 1 and 2.
   await page.locator("#link").click();
   await page.locator("#link-scroll").click();
@@ -486,6 +494,7 @@ async function replyDrivenMove(page, url, folder) {
   await clickCell(page, 2);
   await page.locator("#toggle-sliceinter").click();
   await page.waitForFunction(cutVisible, 2, { timeout: 10000 });
+  await page.waitForFunction(() => !linkState.busy && !linkState.want, null, { timeout: 10000 });
   const before = await observe(page, 2);
   const cell1Index = await page.evaluate(() => viewports[1].viewIndex);
   // Scroll the axial cell 0 two images, to z = 2. One more request may
@@ -493,8 +502,9 @@ async function replyDrivenMove(page, url, folder) {
   // follow-up, is held, so the page can be read after cell 1's new grey
   // lands and before the held reply is released.
   await clickCell(page, 0);
-  await page.mouse.wheel(0, 240);
+  await page.waitForFunction(() => !linkState.busy && !linkState.want, null, { timeout: 10000 });
   link.holdAfter(link.bodies.length + 1);
+  await page.mouse.wheel(0, 240);
   await page.waitForFunction((at) => viewports[1].viewIndex !== at, cell1Index, { timeout: 10000 });
   await page.waitForFunction((cell) => {
     const vp = viewports[cell];
@@ -506,6 +516,7 @@ async function replyDrivenMove(page, url, folder) {
   const heldCount = link.held.length;
   await link.release();
   await page.waitForFunction(cutVisible, 2, { timeout: 10000 });
+  await page.waitForFunction(() => !linkState.busy && !linkState.want, null, { timeout: 10000 });
   const after = await observe(page, 2);
   return { before, heldCell2, heldCell1, after, bodies: link.bodies.length, heldCount };
 }

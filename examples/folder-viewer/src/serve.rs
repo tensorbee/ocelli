@@ -9014,6 +9014,19 @@ mod tests {
         if source != "decoded" {
             return Err(format!("the pooled preview source was {source}"));
         }
+        // The response can close before the queued grey return publishes its
+        // workspace count. Drain both worker queues before reading the census.
+        let first = viewer
+            .acquire_decode(None, &mut || true)
+            .ok_or("the first decode worker was absent")?;
+        let second = viewer
+            .acquire_decode(None, &mut || true)
+            .ok_or("the second decode worker was absent")?;
+        if first.worker() == second.worker() {
+            return Err("both census barriers used the same decode queue".to_owned());
+        }
+        first.call(|| ()).ok_or("the first decode queue closed")?;
+        second.call(|| ()).ok_or("the second decode queue closed")?;
         let census = viewer.memory_census();
         if census.inflight != 0 || census.frames != 1 || census.workspace == 0 {
             return Err(format!(

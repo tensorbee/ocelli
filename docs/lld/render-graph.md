@@ -502,6 +502,11 @@ caller's fact through `available_when`, whose `tier_b_linear: false` is the
 test double: a draw that must refuse linear on tier B refuses it and does not
 return the nearest texel in its place.
 
+The CPU raster reserves RGB scratch for a larger source before replacing its
+current scratch. A failed allocation returns `RasterError::ScratchAllocation`
+and preserves the raster generation, interpolation and allocation count.
+A subsequent valid reservation can reuse or replace the current scratch.
+
 The two modes sample at different geometric points. Nearest forwards the same
 numbers to `texel_of`, which reads a corner-origin image coordinate. Linear
 treats `0` as the centre of texel `(0, 0)` and blends the four texels around

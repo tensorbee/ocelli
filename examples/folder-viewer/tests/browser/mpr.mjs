@@ -1440,6 +1440,7 @@ async function observeFocusAndMarks(url, chromium, folder) {
     await mode(page, 0, "coronal");
     await waitFacts(page, 0, 45000);
     const indexBefore = (await state(page, 0)).index;
+    await page.locator("#tool-scroll").focus();
     await page.keyboard.press("ArrowDown");
     await page.waitForFunction((index) => viewports[0].mprIndex === index + 1,
       indexBefore, { timeout: 30000 });

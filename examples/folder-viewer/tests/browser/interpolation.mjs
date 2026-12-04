@@ -650,6 +650,11 @@ async function waitTileBacking(page, cell, tile, want) {
 
 async function choose(page, cell, mode) {
   await choosePicker(page, page.locator(`.cell[data-cell="${cell}"] .interp-select`), String(mode));
+  // The following scenario uses viewer shortcuts. Radix returns focus
+  // to its trigger after closing. Wait for that before moving focus.
+  await page.waitForFunction((cell) => viewports[cell].dom.interpSelect.parentElement
+    .querySelector('button[role="combobox"]') === document.activeElement, cell);
+  await page.locator("#tool-scroll").focus();
 }
 
 async function cornerWindow(page, cell) {
@@ -831,8 +836,15 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     await page.mouse.down();
     await page.mouse.move(canvasBox.x + 60, canvasBox.y + 40, { steps: 8 });
     await page.mouse.up();
-    await page.waitForFunction(() => /WW /.test(
-      document.querySelector('.cell[data-cell="0"] .overlay.br').textContent || ""), null, { timeout: 20000 });
+    // Wait for the drag's committed draw. The existing W/L corner can
+    // already be visible while the final trial and its draw are pending.
+    await page.waitForFunction(() => {
+      const vp = viewports[0];
+      const image = currentImage(vp);
+      return image && vp.overrideWindow?.from === "manual" && !vp.draftWindow
+        && vp.trialInFlight == null && !vp.liveBusy && !vp.mainBusy
+        && vp.paintedImage === image && vp.paintedKey === cacheKey(image, vp);
+    }, null, { timeout: 20000 });
     const dragRequests = previews.headers.slice(requestCount);
     assert.ok(dragRequests.length >= 1, "the window drag asked for previews");
     const dragDisplay = dragRequests.filter((request) => request.mode === "1");
@@ -841,7 +853,6 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
       assert.deepEqual([Number(request.width), Number(request.height)], fitWant,
         "the display target rides the dragged request unchanged");
     }
-    await page.waitForTimeout(400);
     const dragged = await cellState(page, 0, points);
     assert.equal(dragged.select, "1", "the mode survives the window drag");
     const windowPair = await cornerWindow(page, 0);
@@ -858,6 +869,13 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     // Reset keeps the mode and restores the stored window, so the following
     // legs derive their bytes at the identity window again.
     await page.keyboard.press("Shift+r");
+    await page.waitForFunction(() => {
+      const vp = viewports[0];
+      const image = currentImage(vp);
+      return image && !vp.overrideWindow && !vp.draftWindow
+        && vp.trialInFlight == null && !vp.liveBusy && !vp.mainBusy
+        && vp.paintedImage === image && vp.paintedKey === cacheKey(image, vp);
+    }, null, { timeout: 20000 });
     await waitBacking(page, 0, fitWant);
     const reset0 = await cellState(page, 0, points);
     assert.equal(reset0.select, "1", "Reset keeps the committed mode");
@@ -1350,7 +1368,14 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     const nearestCleared = await page.evaluate(() => document.getElementById("status").textContent);
     assert.equal(nearestCleared, "", "the cap sentence clears when the Nearest commit lands");
     await page.keyboard.press("\\");
-    await page.waitForFunction(() => viewports[1].zoomMode === "one", null, { timeout: 20000 });
+    await page.waitForFunction(() => viewports[1].zoomMode === "one", null, { timeout: 20000 })
+      .catch(async (error) => {
+        console.error("Nearest 1:1 state:", await page.evaluate(() => ({
+          focus: document.activeElement?.outerHTML.slice(0, 150), activeCell,
+          zoom: viewports[1].zoomMode, status: document.getElementById("status").textContent,
+        })));
+        throw error;
+      });
     const oneToOneCleared = await page.evaluate(() => ({
       status: document.getElementById("status").textContent,
       mode: viewports[1].zoomMode,
@@ -2970,9 +2995,10 @@ async function runRemote(browser, binary, observations) {
     observations.push({ case: "remote-linear", border: borderGot });
     console.error("case done:", "remote-linear");
 
-    // The identical repeat commits nothing new: the trial rides, the worker
-    // marks no dirty frame and the canvas stays byte-identical.
-    await choose(page, 0, 1);
+    // Radix emits a change only for a new selection. Submit the identical
+    // intent at the viewer entry point to check that the worker keeps the
+    // canvas byte-identical even when it receives a second trial.
+    await page.evaluate(() => chooseInterpolation(viewports[0], 1));
     await page.waitForFunction(() => window.__f246Trials.length === 2
       && window.__f246Trials[1].interpolation === 1
       && window.__f246Trials[1].generation === 2, null, { timeout: 20000 });

@@ -333,15 +333,16 @@ function minimalIccProfile(space, pcs) {
 // display. The Worker subclass records every message the page receives with
 // a whole-payload walk for ArrayBuffers, so a relayed mask buffer is seen
 // wherever it hides, and each facts object's own field set is recorded. The
-// MessagePort.prototype.postMessage wrap is the F-265 mechanism: both
-// channel ends were transferred into the workers, so the page's own port
-// posts count stays at zero and any mask the page itself forwarded would
-// show as a port post with a transfer.
+// MessagePort.prototype.postMessage wrap rejects payloads and transfers on
+// every page port, and any post on ports assigned to either worker. React's
+// scheduler uses a separate page-local port to post a bare null wakeup.
 async function installPageInboundWrap(page) {
   await page.evaluate(() => {
     window.__f247Inbound = [];
     window.__f247PortPosts = 0;
     window.__f247DecodeFrames = [];
+    const workerPorts = new WeakSet();
+    const localWakeups = new WeakMap();
     const hasArrayBuffer = (value, depth) => {
       if (depth > 8 || value === null || typeof value !== "object") return false;
       if (value instanceof ArrayBuffer) return true;
@@ -373,12 +374,23 @@ async function installPageInboundWrap(page) {
         if (this.__f247Decode && message?.kind === "decode") {
           window.__f247DecodeFrames.push(message.frame);
         }
+        const transfer = Array.isArray(args[1]) ? args[1] : args[1]?.transfer ?? [];
+        for (const item of transfer) {
+          if (!(item instanceof MessagePort)) continue;
+          workerPorts.add(item);
+          window.__f247PortPosts += localWakeups.get(item) ?? 0;
+          localWakeups.delete(item);
+        }
         return Reflect.apply(OriginalWorker.prototype.postMessage, this, args);
       }
     };
     const portPost = MessagePort.prototype.postMessage;
     MessagePort.prototype.postMessage = function (...args) {
-      window.__f247PortPosts += 1;
+      if (args.length === 1 && args[0] === null && !workerPorts.has(this)) {
+        localWakeups.set(this, (localWakeups.get(this) ?? 0) + 1);
+      } else {
+        window.__f247PortPosts += 1;
+      }
       return Reflect.apply(portPost, this, args);
     };
   });
@@ -1281,7 +1293,8 @@ async function main() {
     // AC24. No page-inbound message carries any ArrayBuffer at all, so no
     // transfer list can have carried the mask; every relayed facts object
     // carries the plain presentation token and no mask field, on the facts
-    // object or the envelope; and the page itself never posts on a port.
+    // object or the envelope. The page sends no port payload and never
+    // posts on a port assigned to either worker.
     for (const entry of inboundAfterSteps.frames) {
       assert.equal(entry.buffer, false,
         `no page-inbound message carries an ArrayBuffer: ${JSON.stringify(entry)}`);
@@ -1294,7 +1307,7 @@ async function main() {
           `the relayed facts object names no mask field: ${JSON.stringify(entry)}`);
       }
     }
-    assert.equal(inboundAfterSteps.portPosts, 0, "the page never posts on a port");
+    assert.equal(inboundAfterSteps.portPosts, 0, "the page sent a port payload or posted on a worker port");
     const presentations = inboundAfterSteps.frames
       .filter((entry) => entry.kind === "facts").map((entry) => entry.factsPresentation);
     assert.ok(presentations.length > 0, "the masked display relayed facts");
