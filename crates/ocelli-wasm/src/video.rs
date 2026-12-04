@@ -108,7 +108,7 @@ pub enum VideoRefusal {
     CodedSize,
     /// The stream signals a colour description outside the set item 6 names.
     Colour(&'static str),
-    /// Bits Stored disagrees with the decoded planes' depth, PS3.5 8.2.8.
+    /// Bits Stored disagrees with the decoded planes' depth.
     BitsStored {
         /// Bits Stored as the data set carries it.
         bits_stored: u16,
@@ -192,8 +192,7 @@ impl fmt::Display for VideoRefusal {
             }
             Self::BitsStored { bits_stored, depth } => write!(
                 f,
-                "Bits Stored {bits_stored} disagrees with the {depth} bit depth the decoder \
-                 produced, and PS3.5 8.2.8 makes the stream authoritative"
+                "Bits Stored {bits_stored} disagrees with the {depth}-bit output from the decoder"
             ),
             Self::Format => f.write_str(
                 "the decoder produced a pixel format outside I420, NV12 and I420P10, which \

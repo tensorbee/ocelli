@@ -2181,8 +2181,7 @@ response headers at 113 ms for the ArrayBuffer body and 9 ms for the Blob
 snapshot of the same envelope. The worker posts the same bytes, content
 type and reservation tuple to the same route. The copy remains worker
 local and no plane enters a worker message. The snapshot can use temporary
-browser-owned storage for one request body. The exact owner RSS comparison
-remains due on the production candidate under AC25.
+browser-owned storage for one request body.
 
 The native preview's default colour window quantizes the immutable cached
 RGB directly after the existing extent, scratch and finiteness admission.
@@ -2192,6 +2191,23 @@ windows draw from a scratch copy through the existing window provider.
 
 The combined diagnostic measured 29.67 frames per second in the synthetic
 HD workload and 118 ms to first visible frame, with the Blob upload and
-native preview changes. This is local diagnostic evidence. AC25 still
-requires the full controlled HD and SD comparison, including first-frame
-latency and resident memory.
+native preview changes.
+
+## Controlled follow-up at `81a797b0`, 2026-12-04
+
+AC23 completed on both clips and AC24 met the approved seek bound. All 100
+random seeks returned the requested frame. Each of five cold trials per
+clip exercised the next key frame to drain the 30 group outputs. HD random
+seek p95 was 50.8 ms against a cold median of 67.3 ms. SD p95 was 17.3 ms
+against 39.0 ms.
+
+The balanced AC25 comparison measured HD cine at 29.59 fps and SD cine at
+24.59 fps. Ocelli again returned all 300 requested frames. Its median first
+physical frame was 116.1 ms for HD and 94.3 ms for SD, against 57.6 ms and
+56.0 ms in cornerstone3D. The complete comparison, including RSS, is in
+`docs/lld/benchmarks.md`. AC25 remains open on startup and cine rate.
+
+The AC22 held-out pre-video pair differed by 3.218%, exceeding the frozen
+1.013% reference. The approved method left the candidate colour comparison
+inconclusive. The five standard viewer subjects met their functional floors.
+Window step was again faster than its existing range.

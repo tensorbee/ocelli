@@ -1243,6 +1243,18 @@ suite needs Chrome stable through Playwright's `channel: 'chrome'`, because
 the repository's bundled Chromium has no H.264, and it fails loudly when the
 built module or the browser is missing rather than reading as skipped.
 
+### Safari HEVC observations
+
+On 2026-12-04, Safari 27.0.1 (22625.1.29.11.28) ran the release folder
+viewer from `81a797b0` on the F-216 Mac. The 60-frame synthetic HEVC Main
+MP4 displayed a frame, advanced during playback and displayed frame 32
+after pausing and seeking. The HEVC Main MPEG-TS displayed frame 33 after
+seeking. These are manual playback and seek observations.
+
+The HEVC Main 10 MP4 and MPEG-TS each reported that Bits Stored 10
+disagreed with the 8-bit output from the decoder. The viewer refused both
+at that check. Successful Main 10 decode remains open on this host.
+
 ## MPEG-2 video, normative preparation (F-242)
 
 This section is preparation, recorded on 2026-11-19, before any decoder code

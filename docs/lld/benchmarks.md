@@ -920,6 +920,24 @@ improved from 2.70 ms to 0.70 ms and was below its existing range. The
 1,112 qualified host samples reported normal memory pressure and no competing
 browser, viewer or development listener. Both runs used the standing baseline.
 
+The rerun on sprint revision `81a797b0` used the original pre-video build
+and the same benchmark source. The held-out base pair measured 2,536.92 ms
+and 2,619.90 ms, a 3.218% difference. This exceeded the frozen 1.013% band,
+so the approved method stopped before comparing candidate colour timings.
+The colour result remains inconclusive.
+
+| Standard viewer subject | Base | Tip | Existing band at base / tip |
+| --- | ---: | ---: | --- |
+| `viewer.open` | 1,000 ms | 1,042 ms | within / within |
+| `viewer.first_image` | 10.6 ms | 9.6 ms | within / within |
+| `viewer.window_step` | 2.10 ms | 0.70 ms | within / moved |
+| `viewer.scroll_rate` | 109.10 fps | 108.84 fps | within / within |
+| `viewer.resident_memory` | 462,782,464 B | 432,668,672 B | within / within |
+
+The tip met all five functional thresholds and again improved window step
+beyond its existing band. The retained comparison used a candidate build
+from the sprint checkout and the same reference benchmark source.
+
 A separate RGB8 diagnostic used the same synthetic input and held-window
 readout to bracket the opening S49 revision. The pre-video build took
 2,687.18 ms. At `410a747f`, the two observations were 2,917.49 and
@@ -1236,6 +1254,17 @@ security scanning active. The confirmatory run recorded lower scanner
 activity during its sampled intervals, with activity rising again at the
 end. Both observations are retained.
 
+The `81a797b0` rerun used stable Chrome 158.0.8127.108 and a release binary
+with SHA-256 `f751756ecd28bd1546d8cc08861557a0f31edb5794c81c3b9be5088be2413cd1`.
+All 100 random seeks returned the requested frame. Each cold trial observed
+31 inputs through the reorder drain, 30 group outputs and physical frame 29.
+Both clips met the AC24 bound.
+
+| Clip | First frame median | Presented fps | Stream fps | Late signals | Seek median | Seek p95 | Cold seek median | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| HD | 66.2 ms | 29.66 | 30 | 17 | 49.9 ms | 50.8 ms | 67.3 ms | 1,934,999,552 B |
+| SD | 45.5 ms | 24.57 | 25 | 0 | 16.6 ms | 17.3 ms | 39.0 ms | 1,745,190,912 B |
+
 ### Video comparison mode, F-241
 
 `bin/ocelli.sh bench --compare-cornerstone --video --video-dir <root>` runs
@@ -1323,6 +1352,24 @@ identity miss showed
 the previous frame after the viewport's completed seek. Ocelli took
 longer to show the first frame on both clips and missed the HD playback
 rate target. AC25's measured performance target remains open.
+
+The follow-up at `81a797b0` repeated the balanced comparison after the
+upload and preview changes. Both sides used Chrome 158.0.8127.108. All
+101 host samples qualified and the instrument exited zero.
+
+| Observation | Clip | Ocelli | cornerstone3D |
+| --- | --- | ---: | ---: |
+| First physical frame | HD | 116.1 ms | 57.6 ms |
+| First physical frame | SD | 94.3 ms | 56.0 ms |
+| Presented frames per second | HD | 29.59 | 29.99 |
+| Presented frames per second | SD | 24.59 | 25.07 |
+| Identity misses across all requests | HD | 0 / 150 | 63 / 150 |
+| Identity misses across all requests | SD | 0 / 150 | 12 / 150 |
+| Peak session RSS | Both | 1,909,473,280 B | 841,924,608 B |
+
+The HD cine rate rose from 5.59 fps to 29.59 fps. Startup still exceeded
+the reference on both clips and both cine rates remained lower. The
+reference misses still showed the previous frame. AC25 remains open.
 
 ## Measured largest colour frames, F-239 and F-240
 
