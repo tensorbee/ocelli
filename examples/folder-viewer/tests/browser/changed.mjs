@@ -498,6 +498,10 @@ function countReads() {
   };
   const state = { names: [], reads: 0, bytes: 0, inFlight: 0, peak: 0, first: 0, last: 0 };
   window.__f224Reads = state;
+  function settled() {
+    state.inFlight -= 1;
+    state.last = window.performance.now();
+  }
   window.Blob.prototype.arrayBuffer = function countedArrayBuffer() {
     state.names.push(names.get(this) || "");
     state.reads += 1;
@@ -505,10 +509,16 @@ function countReads() {
     state.inFlight += 1;
     if (state.inFlight > state.peak) state.peak = state.inFlight;
     if (!state.first) state.first = window.performance.now();
-    return original.call(this).finally(() => {
-      state.inFlight -= 1;
-      state.last = window.performance.now();
-    });
+    return original.call(this).then(
+      (bytes) => {
+        settled();
+        return bytes;
+      },
+      (error) => {
+        settled();
+        throw error;
+      },
+    );
   };
 }
 
@@ -632,7 +642,10 @@ export async function observeProbe(url, chromium, set) {
     await quiet(page);
     await resetReads(page);
     await page.locator("#series-list button").first().click();
-    await until(async () => (await readCounts(page)).reads >= set.paths.length, "the probe's reads", 10000).catch(() => {});
+    // Poll the scalar in the page at the existing interval. Read the file
+    // names after the sweep instead of copying them during measurement.
+    await page.waitForFunction((count) => window.__f224Reads.reads >= count,
+      set.paths.length, { polling: 50, timeout: 10000 }).catch(() => {});
     await quiet(page);
     const state = await readCounts(page);
     return {

@@ -920,6 +920,14 @@ improved from 2.70 ms to 0.70 ms and was below its existing range. The
 1,112 qualified host samples reported normal memory pressure and no competing
 browser, viewer or development listener. Both runs used the standing baseline.
 
+A separate RGB8 diagnostic used the same synthetic input and held-window
+readout to bracket the opening S49 revision. The pre-video build took
+2,687.18 ms. At `410a747f`, the two observations were 2,917.49 and
+2,869.28 ms. The measured tip took 2,955.54 ms. The opening build already
+showed most of the slowdown. These single-workload observations narrow
+the history under investigation. The four paired AC22 observations
+supply the acceptance result.
+
 The synthetic Part 10 files are written under `tools/bench/out/`, which is
 ignored. They are not staged.
 
@@ -1275,9 +1283,13 @@ three fifty-seek batteries per side per clip through each side's own seek
 entry, where a wrong physical frame is a miss with its cause and never a
 faster success.
 
-Every trial that does not complete, and every presented identity that does
-not qualify, becomes a miss row with its cause and an invalid summary cell.
-The summary carries no threshold and no pass or fail. The mode writes
+An incomplete trial or an unreadable identity invalidates its summary cell.
+A legible wrong frame in a complete seek battery counts toward its miss
+total and retains its requested and observed identities. The reference
+media server honours single byte-range requests so Chrome can seek. A
+completed reference seek reads the canvas at the viewport's own post-seek
+draw. The summary reports observations for the acceptance decision. The
+mode writes
 ignored `video-comparison.json` and `video-comparison.txt`, the text
 rendered by the video record's own renderer rather than the image report's.
 One attempt owns only its own mode's artifact names, so a video attempt
@@ -1286,6 +1298,31 @@ attempt never removes the video reports. Video actors register in the
 comparison context before any resource is acquired, a failed startup rolls
 its browser and native process back while preserving the primary error, and
 a failing cleanup marks the run so it cannot read green.
+
+#### Controlled AC25 observations
+
+On 2026-12-04, commit `dc32b08e` ran the release comparison on the F-216
+host in Chrome 158.0.8127.108 on both sides, with Playwright 1.62.1 and
+cornerstone3D 5.8.2. All 112 host-environment checks qualified. The timing and RSS
+figures below are medians. Each identity row covers three batteries of
+50 requests per side. The RSS row uses three sessions per side over both
+clips.
+
+| Observation | Clip | Ocelli | cornerstone3D |
+| --- | --- | ---: | ---: |
+| First physical frame | HD | 259.4 ms | 56.6 ms |
+| First physical frame | SD | 117.4 ms | 55.1 ms |
+| Presented frames per second | HD | 5.59 | 29.98 |
+| Presented frames per second | SD | 24.77 | 24.99 |
+| Identity misses across all requests | HD | 0 / 150 | 63 / 150 |
+| Identity misses across all requests | SD | 0 / 150 | 12 / 150 |
+| Peak session RSS | Both | 1,945,747,456 B | 839,352,320 B |
+
+Ocelli showed all 300 requested frames in the seek batteries. Each reference
+identity miss showed
+the previous frame after the viewport's completed seek. Ocelli took
+longer to show the first frame on both clips and missed the HD playback
+rate target. AC25's measured performance target remains open.
 
 ## Measured largest colour frames, F-239 and F-240
 

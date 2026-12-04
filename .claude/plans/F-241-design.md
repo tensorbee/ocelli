@@ -2162,3 +2162,13 @@ reference, with a 7.82 percent median paired slowdown. AC22 stays open.
 The five F-216 observations and all four pairs are in
 `docs/lld/benchmarks.md`. The measured reference was approved for this
 acquisition, and the standing benchmark and gates keep their existing rules.
+
+## Controlled AC25 comparison, 2026-12-04
+
+The complete release comparison ran on the F-216 host at `dc32b08e`.
+Both sides used stable Chrome 158.0.8127.108 with the same synthetic clips.
+Ocelli showed all 300 requested frames in the seek batteries. The reference
+canvas showed the previous frame in 63 of 150 HD requests and 12 of 150 SD requests. Ocelli
+exceeded the reference first-frame time for both clips and missed the HD
+playback rate target. The figures and session RSS are in
+`docs/lld/benchmarks.md`. AC25 remains open on performance.
