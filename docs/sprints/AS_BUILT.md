@@ -6677,3 +6677,51 @@ The digests above are prefixes as the report records them. The full decode diges
 **User-facing documentation.** `README.md` and the Use book name the per-image memory reservation. The More page documents the frame provider and the delivered window policy.
 
 **Deviations from the design plan.** The coordinator correction keeps the remote decode worker on its existing unpacked provider, where it already needs that frame buffer.
+
+## F-246, Nearest and linear display interpolation controls in the showcase, completed 2026-12-04
+
+**What was built.** The folder viewer stores the display interpolation mode per cell. Nearest remains the default. Linear blends the four unrounded display values after the source recipe and before quantization. The remote CPU raster uses the same interpolation rules and keeps its last committed pixels and configuration when a display request refuses. The RGB scratch reservation returns a typed allocation refusal and permits a smaller retry in the same raster.
+
+**HLD sections implemented.** 18, display pipeline, and 23, bounded work on the display path.
+
+**Deviations.** None added by this story.
+
+**Crates / packages modified.** `ocelli-render`, `ocelli-wasm`, `@ocelli/core` and the folder viewer. The selection and decoded frame remain with their existing owners.
+
+**Tests added.** The native and remote interpolation cases check target extents, asymmetric samples, window and invert operations, masks, refusal, late response, independent per-cell choice and canvas retention. The separate bounded Wasm example checks an actual RGB scratch allocation refusal, state retention and a valid retry. Its unrestricted control accepts the larger reservation and reuses the scratch.
+
+**Fixture provenance.** Synthetic monochrome, RGB, palette and mask samples with independently calculated display values, using PS3.3 C.11.2.1.2 and C.11.2.1.2.1 as recorded in the design plan. The bounded allocation fixture uses synthetic extents and computes no pixel values.
+
+**Verification.** Integration pass 2 and the AC10 repair review found zero defects and zero smells. The bounded original renderer failed the acceptance fixture, and the repaired bounded and ordinary Wasm builds passed it. The controlled six release comparisons are recorded in `docs/lld/benchmarks.md`. The integrated local viewer-browser suite passed the interpolation cases on the staged test tree, including local and remote real-canvas draws, the per-cell state and named refusals.
+
+**Corpus.** Feature-profile corpus gate. All browser fixtures added for the story are synthetic.
+
+**Tier coverage.** Local and remote showcase interpolation use the CPU raster, including a controlled tier C first-frame comparison. The existing GPU interpolation path retains its declared tier behaviour.
+
+**LLD updated.** `docs/lld/viewport.md`, `docs/lld/render-graph.md`, `docs/lld/series-open.md`, `docs/lld/cache.md` and `docs/lld/benchmarks.md`.
+
+**User-facing documentation.** `README.md`, the Use book and the More page describe the per-cell selection and the mode refusals.
+
+## F-252, Patient-space linked cursor in the showcase, completed 2026-12-04
+
+**What was built.** The Linked cursor control locates a pointer in patient space and shows its projected position in other eligible cells. Stack cells choose their nearest plane, named and oblique MPR cells use the held volume geometry, and the viewer keeps the cursor transient. The route and the volume worker share the geometry and refusal rules. Slab and remote cells show their declared availability.
+
+**HLD sections implemented.** 13, viewport responsibilities, and 16, coordinate spaces.
+
+**Deviations.** None added by this story.
+
+**Crates / packages modified.** `ocelli-volume`, `ocelli-viewport`, `ocelli-wasm`, the folder viewer and its benchmark workload.
+
+**Tests added.** Native plane location and nearest slice, named and oblique volume geometry, cursor route and worker ownership, and real browser tests for projection, layout changes, refusals, replay and clearing. Two separate benchmark subjects measure the stack pair and MPR preset.
+
+**Fixture provenance.** Synthetic plane and volume fixtures. Spacing and orientation follow PS3.3 C.7.6.2.1.1 and PS3.3 10.7.1.3. The cursor adds no patient pixel data or pixel arithmetic.
+
+**Verification.** The idle-host release batch measured the stack pair at 3.35 ms on tier C and MPR at 21.45 ms on tier A, with zero refused, dropped or unclosed exchanges. The same batch measured scroll and MPR plane step. The full integrated local viewer-browser gate passed, including the cursor and its link, window-link and MPR regressions. The volume-worker host run passed 247 tests across its three executing groups.
+
+**Corpus.** Feature-profile corpus gate. The cursor regression and performance inputs are synthetic.
+
+**Tier coverage.** Stack cursor on the tier C raster and MPR preset on tier A were measured. Cursor geometry and SVG presentation follow the shared path.
+
+**LLD updated.** `docs/lld/viewport.md`, `docs/lld/volumes.md`, `docs/lld/feature-availability.md`, `docs/lld/public-api.md` and the volume worker message contract.
+
+**User-facing documentation.** `README.md`, Use and More describe the linked cursor and where it is available.

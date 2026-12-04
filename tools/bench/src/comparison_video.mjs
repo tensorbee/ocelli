@@ -474,9 +474,8 @@ export async function measureSeekBattery(actor, seekIndices, timeoutMs) {
     return actor.page.evaluate((request) => (async ({ indices, timeoutMs }) => {
       const observations = [];
       for (const requested of indices) {
-        await globalThis.window.__videoBench.seek(requested);
-        const wait = await globalThis.window.__videoBench.waitIdentity(requested, timeoutMs);
-        observations.push({ requested, observed: wait.observed, elapsed_ms: wait.elapsed_ms });
+        const observation = await globalThis.window.__videoBench.seek(requested, timeoutMs);
+        observations.push({ requested, ...observation });
       }
       return observations;
     })(request), { indices: seekIndices, timeoutMs });

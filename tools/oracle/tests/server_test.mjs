@@ -7,9 +7,11 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { sep } from "node:path";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, sep } from "node:path";
 
-import { resolveServedPath } from "../src/server.mjs";
+import { resolveServedPath, serveDirectory } from "../src/server.mjs";
 
 const BASE = `${sep}srv${sep}page${sep}dist`;
 
@@ -53,4 +55,43 @@ test("a sibling directory sharing a name prefix is refused", () => {
 
 test("the served directory itself resolves to itself", () => {
   assert.equal(resolveServedPath(BASE, "/."), BASE);
+});
+
+test("the static video route supplies seekable media byte ranges", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ocelli-oracle-media-"));
+  try {
+    await writeFile(join(root, "clip.mp4"), "0123456789");
+    const server = await serveDirectory(root);
+    try {
+      const url = `${server.origin}/clip.mp4`;
+      for (const [range, contentRange, bytes] of [
+        ["bytes=0-", "bytes 0-9/10", "0123456789"],
+        ["bytes=4-6", "bytes 4-6/10", "456"],
+        ["bytes=7-99", "bytes 7-9/10", "789"],
+        ["bytes=-2", "bytes 8-9/10", "89"],
+      ]) {
+        const reply = await globalThis.fetch(url, { headers: { range } });
+        assert.equal(reply.status, 206, range);
+        assert.equal(reply.headers.get("content-type"), "video/mp4");
+        assert.equal(reply.headers.get("accept-ranges"), "bytes");
+        assert.equal(reply.headers.get("content-range"), contentRange);
+        assert.equal(reply.headers.get("content-length"), String(bytes.length));
+        assert.equal(await reply.text(), bytes);
+      }
+      const refused = await globalThis.fetch(url, { headers: { range: "bytes=10-" } });
+      assert.equal(refused.status, 416);
+      assert.equal(refused.headers.get("content-range"), "bytes */10");
+      await refused.arrayBuffer();
+
+      const full = await globalThis.fetch(url);
+      assert.equal(full.status, 200);
+      assert.equal(full.headers.get("content-type"), "video/mp4");
+      assert.equal(full.headers.get("content-range"), null);
+      assert.equal(await full.text(), "0123456789");
+    } finally {
+      await server.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

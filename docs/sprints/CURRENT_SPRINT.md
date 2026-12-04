@@ -9,7 +9,7 @@
 |------|----------|-------|-------|-----|--------|
 | F-203 | E38.13 | Orthographic and oblique MPR in the single showcase viewer | All | 6w | in-progress |
 | F-251 | E38.46 | Labelmap, contour and surface segmentation displays in the showcase | All | 5w | pending |
-| F-252 | E38.47 | Patient-space linked cursor in the showcase | All | 4w | in-progress |
+| F-252 | E38.47 | Patient-space linked cursor in the showcase | All | 4w | done |
 | F-253 | E38.48 | MIP, MinIP and average slab controls in the showcase | All | 6w | in-progress |
 | F-254 | E38.49 | Patient-space multi-volume fusion in the showcase | All | 5w | pending |
 | F-261 | E38.56 | Fractional between-slice stack sampling in the showcase | All | 3w | pending |
@@ -21,7 +21,7 @@
 | F-241 | E4.11 | DICOM video in the folder viewer and @ocelli/core | All | 12w | in-progress |
 | F-242 | E4.12 | MPEG-2 video decoded in Rust | All | 8w | in-progress |
 | F-245 | E38.40 | One showcase viewer for local, DICOMweb and future user-facing workflows | All | 4w | in-progress |
-| F-246 | E38.41 | Nearest and linear display interpolation controls in the showcase | All | 3w | in-progress |
+| F-246 | E38.41 | Nearest and linear display interpolation controls in the showcase | All | 3w | done |
 | F-247 | E38.42 | DICOM overlay planes and display shutters drawn in the showcase | All | 4w | done |
 | F-270 | E4.15 | JPEG 2000 irreversible decode within a measured bound of OpenJPEG | Rust | 3w | done |
 | F-273 | E38.64 | Reference scalar normalization for the equipped comparison | All | 3w | pending |

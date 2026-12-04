@@ -252,6 +252,8 @@ Otherwise record `not measured` rather than inventing a capacity input.
 | F-247 | DICOM overlay planes and display shutters in the showcase | S49 | 4w | not measured | 2026-12-04 |
 | F-270 | JPEG 2000 irreversible decode within a measured bound of OpenJPEG | S49 | 3w | not measured | 2026-12-04 |
 | F-277 | Per-image auto window memory bounded | S49 | 1w | not measured | 2026-12-04 |
+| F-246 | Nearest and linear display interpolation controls in the showcase | S49 | 3w | not measured | 2026-12-04 |
+| F-252 | Patient-space linked cursor in the showcase | S49 | 4w | not measured | 2026-12-04 |
 
 ## S46 acceptance status correction, 2026-11-09
 

@@ -1,7 +1,7 @@
 # Series open
 
-**F-IDs that contributed:** F-192, F-214, F-280
-**Last updated:** 2026-12-02
+**F-IDs that contributed:** F-192, F-214, F-280, F-246
+**Last updated:** 2026-12-04
 
 `assemble_display` orders a bag of already parsed frames into display groups. It does not build a volume and it does not scan a directory.
 
@@ -56,4 +56,6 @@ The folder viewer's pooled series window has a declared failure lifetime. Any de
 
 Pixel Data is not copied into the metadata projection. The projection is the one frame open already uses.
 
-The optional display headers and the source and target extent facts that F-246's plan listed for this file are recorded in `viewport.md` instead, beside the native `/preview` display route they serve.
+The native `/preview` route keeps the source extent and drawn target extent
+separate when a cell requests display interpolation. The request headers
+and reply facts are documented beside the [viewport display route](viewport.md).

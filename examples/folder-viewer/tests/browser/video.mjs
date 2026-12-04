@@ -239,7 +239,8 @@ async function codecCase(browser, url, folder, name, codec, depth) {
         replies: initial.workers.flatMap(worker => worker.replies),
         nativeError: initial.error,
       };
-      assert.ok(refusals.some(reply => [3, 7].includes(reply.code)),
+      // The video refusal protocol pins Format to 7 and Unsupported to 8.
+      assert.ok(refusals.some(reply => [7, 8].includes(reply.code)),
         `refusal is not codec support or pixel format: ${JSON.stringify(refusalFacts)}`);
       assert.match(initial.notice, /support|format|decode/i);
       checkNoPixelMessages(initial); assert.deepEqual(errors, []);

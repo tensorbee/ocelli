@@ -433,13 +433,13 @@ their actual viewer workflow and matrix evidence before completion.
 | F-204 | E38.14 | S47 | One stored pixel per device pixel in the single showcase viewer | All | 2w | F-245, F-207 | done |
 | F-205 | E38.15 | S47 | Validated shared preferences in the single showcase viewer | All | 3w | F-245, F-214 | done |
 | F-245 | E38.40 | S49 | One showcase viewer for local, DICOMweb and future user-facing workflows | All | 4w | F-207, F-228, F-231, F-021 | in-progress |
-| F-246 | E38.41 | S49 | Nearest and linear display interpolation controls in the showcase | All | 3w | F-202, F-245, F-194 | in-progress |
+| F-246 | E38.41 | S49 | Nearest and linear display interpolation controls in the showcase | All | 3w | F-202, F-245, F-194 | done |
 | F-247 | E38.42 | S49 | DICOM overlay planes and display shutters drawn in the showcase | All | 4w | F-202, F-245, F-193 | done |
 | F-248 | E38.43 | S48 | Image and region histograms in the showcase | All | 3w | F-202, F-245, F-075, F-211 | done |
 | F-249 | E38.44 | S48 | Searchable recursive metadata browser in the showcase | All | 4w | F-202, F-245, F-225 | done |
 | F-250 | E38.45 | S48 | Metadata comparison and copy in the showcase | All | 2w | F-249 | done |
 | F-251 | E38.46 | S49 | Labelmap, contour and surface segmentation displays in the showcase | All | 5w | F-203, F-202, F-245, F-064, F-065, F-066 | pending |
-| F-252 | E38.47 | S49 | Patient-space linked cursor in the showcase | All | 4w | F-203, F-209, F-088 | in-progress |
+| F-252 | E38.47 | S49 | Patient-space linked cursor in the showcase | All | 4w | F-203, F-209, F-088 | done |
 | F-253 | E38.48 | S49 | MIP, MinIP and average slab controls in the showcase | All | 6w | F-203, F-054 | in-progress |
 | F-254 | E38.49 | S49 | Patient-space multi-volume fusion in the showcase | All | 5w | F-203, F-056 | pending |
 | F-255 | E38.50 | S50 | Actual 3D volume viewport in the showcase | All | 6w | F-203, F-059, F-057 | pending |
