@@ -10,7 +10,7 @@
 | F-203 | E38.13 | Orthographic and oblique MPR in the single showcase viewer | All | 6w | in-progress |
 | F-251 | E38.46 | Labelmap, contour and surface segmentation displays in the showcase | All | 5w | pending |
 | F-252 | E38.47 | Patient-space linked cursor in the showcase | All | 4w | done |
-| F-253 | E38.48 | MIP, MinIP and average slab controls in the showcase | All | 6w | in-progress |
+| F-253 | E38.48 | MIP, MinIP and average slab controls in the showcase | All | 6w | done |
 | F-254 | E38.49 | Patient-space multi-volume fusion in the showcase | All | 5w | pending |
 | F-261 | E38.56 | Fractional between-slice stack sampling in the showcase | All | 3w | pending |
 | F-264 | E38.59 | Segmentation editing and DICOM interchange in the showcase | All | 5w | pending |

@@ -1269,3 +1269,15 @@ bytes, surface handover, a held-slab resize and window changes on the restored
 plane. On the Apple M4 Max ANGLE renderer the fixture passed. A crop that
 always read the first rectangle turned the second cell's byte assertion red.
 The overlap and size-refusal unit tests were also challenged by mutation.
+
+## Integrated acceptance evidence, 2026-12-04
+
+Release tree `bb7ad286` passed the floor, corpus, GPU and viewer-browser
+gates. The explicit Tier B slab run passed on the Apple M4 Max ANGLE
+WebGL2 adapter. The normal browser suites include the Tier C refusal
+and retained plane.
+
+The release render and volume Wasm measured 2,237,656 and 4,428,433 bytes
+against ceilings of 2,317,649 and 4,583,005 bytes. The matching pre-follow-up
+build measured 2,229,286 and 4,408,713 bytes. The registered measurements
+and reserved worker Wasm memory observation are in `docs/lld/benchmarks.md`.

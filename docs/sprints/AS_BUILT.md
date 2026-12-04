@@ -6773,3 +6773,27 @@ The digests above are prefixes as the report records them. The full decode diges
 **LLD updated.** `docs/lld/viewport.md`, `docs/lld/feature-availability.md` and `docs/lld/public-api.md`.
 
 **User-facing documentation.** `README.md`, Use, More and the page help describe the four controls and the availability rules. README records the two observed spline deletion chords.
+
+## F-253, MIP, MinIP and average slab controls in the showcase, completed 2026-12-04
+
+**What was built.** The folder viewer offers slab thickness and four blend modes in local MPR cells. The volume worker samples in patient space, checks extent and memory before staging and keeps the last accepted view on a refusal. Zero thickness uses the existing plane path. On WebGL2, one worker-owned context composes the affected cells into a shared surface and publishes their rectangles to the corresponding worker-owned canvases.
+
+**HLD sections implemented.** 13, viewport responsibilities, 16, coordinate spaces, 23, rendering performance, and 27.2, synthetic fixture verification.
+
+**Deviations.** None added by this story.
+
+**Crates / packages modified.** `ocelli-volume`, `ocelli-render`, `ocelli-wasm`, and the folder viewer and its benchmark workload.
+
+**Tests added.** Native and browser fixtures cover sample count, projected step, patient-space geometry, the four reductions, cell and surface ownership, admitted and refused extents, retained draws, resumption after a worker trap and the slab probe refusal. The Tier B browser fixture checks independent cells, surface handover, resize and exact blend bytes. The overlap, oversize and wrong-crop mutations triggered their intended assertions. The restored checks passed.
+
+**Fixture provenance.** Synthetic planes and volumes use PS3.3 C.7.6.2.1.1 for geometry and C.11.2.1.2.1 for the four hand-computed display values.
+
+**Verification.** The integrated floor, corpus, GPU and viewer-browser gates passed. The browser checks exercised the actual Tier B ANGLE path. Release render and volume Wasm measured 2,237,656 and 4,428,433 bytes after the follow-up, up from 2,229,286 and 4,408,713 bytes respectively, both inside the standing ceilings. The controlled Tier A and memory observations are in `docs/lld/benchmarks.md`.
+
+**Corpus.** Feature-profile corpus gate. Browser and performance inputs for the slab rows are synthetic.
+
+**Tier coverage.** Automated Tier A and Tier B hardware draws passed. Tier C keeps the plane and names unsupported positive thickness. Hardware WebGL2 device loss was outside the run. Remote slab availability follows the outstanding remote MPR phase.
+
+**LLD updated.** `docs/lld/volumes.md`, `docs/lld/viewport.md`, `docs/lld/render-graph.md`, `docs/lld/feature-availability.md`, the volume worker message contract and `docs/lld/benchmarks.md`.
+
+**User-facing documentation.** Use and More describe thickness and blend, hardware requirements, remote availability and the slab probe refusal.

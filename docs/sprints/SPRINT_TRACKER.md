@@ -256,6 +256,7 @@ Otherwise record `not measured` rather than inventing a capacity input.
 | F-252 | Patient-space linked cursor in the showcase | S49 | 4w | not measured | 2026-12-04 |
 | F-245 | One showcase viewer for local, DICOMweb and future user-facing workflows | S49 | 4w | not measured | 2026-12-04 |
 | F-283 | Rotation, advanced magnify, slice intersection and overlay grid controls in the showcase | S49 | 5w | not measured | 2026-12-04 |
+| F-253 | MIP, MinIP and average slab controls in the showcase | S49 | 6w | not measured | 2026-12-04 |
 
 ## S46 acceptance status correction, 2026-11-09
 

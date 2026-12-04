@@ -801,6 +801,24 @@ these operations, so the last read captures its peak reserved capacity.
 This figure includes all Wasm linear memory. The diagnostic did not sample
 live allocations or the worker's JavaScript heap.
 
+The F-253 follow-up ran the same subjects on release tree `bb7ad286` on
+2026-12-04. Chromium 151.0.7922.34 used the Apple M4 Max Metal adapter
+for the headed runs. All 77 host snapshots, including the separate
+heap diagnostic, qualified at memory pressure 1.
+
+| Subject | Result | Valid samples |
+| --- | ---: | ---: |
+| `viewer.mpr_first_plane` (tier A) | 10,230.1 ms | 5 pages |
+| `viewer.mpr_plane_step` (tier A) | 3.90 ms | 60 steps |
+| `viewer.slab_step` (tier A) | 13.40 ms | 60 steps |
+| `viewer.resident_memory` | 451,788,800 B peak RSS | 2,060 readings |
+
+The 16 MiB synthetic series produced zero plane or slab refusals or
+stale replies. Peak reserved worker Wasm linear memory was 40,632,320 B
+across the same thickness and slice sequence. The last sample reads the
+capacity of the Wasm linear memory buffer. The reported timings are
+observations.
+
 The shared browser work lives in `tools/bench/src/viewer_work.mjs` and
 `tools/bench/src/viewer_mpr_work.mjs`. Each registered runner calls one
 measurement.
