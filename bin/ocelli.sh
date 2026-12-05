@@ -433,6 +433,7 @@ run_gate() {
                    tools/bench/tests/comparison_run_test.mjs \
                    tools/bench/tests/comparison_sampler_context_test.mjs \
                    tools/bench/tests/comparison_colour_test.mjs \
+                   tools/bench/tests/comparison_memory_test.mjs \
                    tools/bench/tests/video_playback_metrics_test.mjs \
                    tools/bench/tests/video_playback_rss_test.mjs \
                    tools/bench/tests/video_playback_fixture_test.mjs \

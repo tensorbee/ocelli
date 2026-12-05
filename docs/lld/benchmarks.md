@@ -1,6 +1,6 @@
 # The benchmark harness
 
-**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-252, F-253, F-270, F-277, F-247, F-246
+**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-252, F-253, F-270, F-277, F-247, F-246, F-295
 **Last updated:** 2026-12-05
 
 HLD `docs/hld/23-performance-rules.md` section 26 ends with a rule that names an
@@ -17,6 +17,53 @@ confident. `tools/bench` is the instrument. This file is the design behind it.
 authority on each subject's blocking story and that story's backlog status.
 It moves when the backlog moves. A count of runners or recorded numbers written
 here goes stale the first time a story lands.
+
+## Synthetic-only memory investigation
+
+F-295 adds a private marker-bearing selection of the generated CT stack:
+
+```bash
+bin/ocelli.sh bench --compare-cornerstone --synthetic-memory \
+  --out tools/bench/out/synthetic-memory
+```
+
+The selection refuses equipped input paths, including `OCELLI_PSEUDO_DIR`,
+and cannot publish or update a baseline. It writes only
+`synthetic-memory.json` and `synthetic-memory.md` under its output directory.
+The equipped comparison and its hold remain separate.
+
+The production path uses the pinned reference, release viewer and comparator.
+The two viewers must pass the existing pixel precheck before three alternating
+pairs of fresh process cohorts run. Each session opens the generated stack,
+scrolls using the standing protocol, applies nine window changes and releases
+the study while the browser remains alive. Required sample phases are baseline,
+settled first paint, scroll, window sequence and confirmed release. Each phase
+needs a complete product-process collection, from inventory start through
+validated footprint response, inside its recorded host-clock interval. Samples
+that began before the phase remain in raw evidence and cannot qualify it.
+
+The standing CT generator remains unchanged by default. The private selection
+adds eleven binary identity cells and high/low guards to each slice. Checks at
+first paint and the final settled scroll/window frame compare actual canvas
+samples with hand-derived LINEAR values, alongside requested and presented
+indices and selected-file identity. An ignored-key sequence or wrong slice
+cannot qualify only by dispatching the expected number of key events.
+
+The macOS footprint collector includes the native viewer on the Ocelli side
+and the browser process tree on both sides. Its minimum pause between sampling
+rounds is 250 ms, in addition to collection cost. Other platforms report the
+collector unavailable. Owner counters such as the page's grey cache, native
+held bytes, reference image cache and dataset cache remain separate attribution.
+They are not added to process footprint. Sampled concurrent footprint and the
+sum of per-process peaks remain distinct figures.
+
+The post-release phase waits for the native held-file and frame counts to
+clear, or for the reference's dataset and image caches to purge. It retains
+the resulting counters alongside the process samples. Reference file-manager
+purge is confined to this terminal synthetic session, preserving the ordinary
+open path's cache-key policy. Controlled-host acquisition and attribution
+remain acceptance work until an actual complete receipt is recorded. This
+instrument introduces no performance target or product optimization.
 
 ## The defect it exists to prevent
 

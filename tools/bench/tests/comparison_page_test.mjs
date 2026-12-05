@@ -7,8 +7,9 @@ import { createRequire } from "node:module";
 import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { mono16Part10 } from "../src/viewer_work.mjs";
-import { launchSide, openFolder, scroll, prepareInputs, windowStep, pixelPrecheck, measureAll, runComparison } from "../src/comparison_run.mjs";
+import { mono16Part10, memoryFramePixels } from "../src/viewer_work.mjs";
+import { launchSide, openFolder, scroll, prepareInputs, windowStep, pixelPrecheck, measureAll, runComparison, syntheticMemoryAttribution, releaseSyntheticMemory, syntheticMemoryWitness } from "../src/comparison_run.mjs";
+import { qualifyMemoryScroll } from "../src/comparison_memory.mjs";
 import { repoPath } from "../src/paths.mjs";
 import { buildPage } from "../../oracle/build-page.mjs";
 import { serveDirectory } from "../../oracle/src/server.mjs";
@@ -71,12 +72,35 @@ test("actual presented frames stay distinct from pending work and hidden stages"
     const comparator = await launchSide("cornerstone", context);
     await openFolder(comparator, directory);
     await assertCommittedPageState(comparator);
+    const referenceHeld = await syntheticMemoryAttribution(comparator);
+    assert(referenceHeld.image_cache_bytes > 0);
+    assert(referenceHeld.dataset_count > 0);
+    await releaseSyntheticMemory(comparator);
+    await releaseSyntheticMemory(comparator);
+    assert.deepEqual(await syntheticMemoryAttribution(comparator), {
+      image_cache_bytes: 0, dataset_cache_bytes: 0, dataset_count: 0, selected_files: 0,
+    });
+    assert.equal(await comparator.page.evaluate(() => window.__bench.snapshot().blank), true);
+    await comparator.page.evaluate(() => {
+      window.__bench.releaseMemory = async () => ({ image_cache_bytes: 1,
+        dataset_cache_bytes: 0, dataset_count: 0, selected_files: 0 });
+    });
+    await assert.rejects(releaseSyntheticMemory(comparator), /retained its released caches/);
     await comparator.close();
     const native = await launchSide("ocelli", context);
     await openFolder(native, directory);
     await native.page.evaluate(() => { document.querySelector(".cell.active .stage").hidden = true; });
     const delivery = await scroll(native);
     assert(delivery.blank > 0, "the actual hidden native stage is sampled");
+    const nativeHeld = await syntheticMemoryAttribution(native);
+    assert(nativeHeld.native.files > 0);
+    await releaseSyntheticMemory(native);
+    await releaseSyntheticMemory(native);
+    const released = await syntheticMemoryAttribution(native);
+    assert.equal(released.native.files, 0);
+    assert.equal(released.native.frames, 0);
+    assert.equal(released.page.grey_cache_bytes, 0);
+    assert.equal(released.page.file_count, 0);
     await native.close();
   } finally {
     await Promise.allSettled([...context.actors].map(actor => actor.close()));
@@ -85,6 +109,58 @@ test("actual presented frames stay distinct from pending work and hidden stages"
   }
 });
 
+
+test("memory witnesses distinguish physical slices, windows and ignored scroll keys", {
+  skip: process.env.OCELLI_COMPARISON_BROWSER !== "1",
+}, async () => {
+  const temp = await mkdtemp(join(tmpdir(), "comparison-memory-witness-"));
+  const context = { actors: new Set(), headed: false, binary: repoPath("target", "release", "ocelli-folder-viewer") };
+  let server;
+  try {
+    const directory = join(temp, "ct"); await mkdir(directory);
+    for (const index of [0, 1]) {
+      await writeFile(join(directory, `ct-${String(index).padStart(4, "0")}.dcm`), mono16Part10({
+        rows: 512, columns: 512, pixels: memoryFramePixels(index), instanceNumber: String(index + 1),
+        sopClass: "1.2.840.10008.5.1.4.1.1.2", sopUid: `2.25.29501${index}`,
+        seriesUid: "2.25.295010", modality: "CT",
+      }));
+    }
+    const dist = join(temp, "page"); await buildPage({ dist });
+    server = await serveDirectory(dist); context.origin = server.origin;
+    const require = createRequire(new URL("../../oracle/package.json", import.meta.url));
+    context.chromium = require("playwright").chromium;
+    for (const side of ["ocelli", "cornerstone"]) {
+      const actor = await launchSide(side, context);
+      await openFolder(actor, directory);
+      const first = await syntheticMemoryWitness(actor, 0, 40);
+      assert.equal(first.index, 0);
+      await assert.rejects(syntheticMemoryWitness(actor, 0, 48), /marker/);
+      await actor.page.evaluate(() => {
+        window.__ignoreMemoryKeys = event => { if (event.key === "ArrowDown") event.stopImmediatePropagation(); };
+        window.addEventListener("keydown", window.__ignoreMemoryKeys, true);
+      });
+      const ignored = await scroll(actor);
+      assert(ignored.keys >= 120);
+      assert.equal(ignored.frames, 0);
+      assert.throws(() => qualifyMemoryScroll(ignored), /scroll/);
+      await actor.page.evaluate(() => {
+        window.removeEventListener("keydown", window.__ignoreMemoryKeys, true);
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+      });
+      const next = await syntheticMemoryWitness(actor, 1, 40);
+      assert.notDeepEqual(next.samples, first.samples);
+      for (let index = 0; index < 9; index += 1) await windowStep(actor, 40 + index);
+      const windowed = await syntheticMemoryWitness(actor, 1, 48);
+      assert.notDeepEqual(windowed.samples, next.samples);
+      await releaseSyntheticMemory(actor);
+      await actor.close();
+    }
+  } finally {
+    await Promise.allSettled([...context.actors].map(actor => actor.close()));
+    if (server) await server.close();
+    await rm(temp, { recursive: true, force: true });
+  }
+});
 
 // Exercise the actual prepared subset, rather than the regular-file source
 // directory used by the presentation-state control above.

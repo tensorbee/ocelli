@@ -714,6 +714,44 @@ folderInput.addEventListener("change", () => {
   }
 });
 
+// F-295 counters describe named owners, separately from process footprint.
+function memorySnapshot() {
+  const datasets = dicomImageLoader.wadouri.dataSetCacheManager.getInfo();
+  return { image_cache_bytes: cache.getCacheSize(),
+    dataset_cache_bytes: datasets.cacheSizeInBytes,
+    dataset_count: datasets.numberOfDataSetsCached,
+    selected_files: folderInput.files?.length ?? 0 };
+}
+
+async function memoryWitness(points) {
+  await ensureSettled("memory witness");
+  const viewport = state.viewport;
+  const imageData = viewport.getImageData().imageData;
+  const canvas = viewport.getCanvas();
+  const box = canvas.getBoundingClientRect();
+  const samples = points.map(([column, row]) => {
+    const world = imageData.indexToWorld([column, row, 0]);
+    const point = viewport.worldToCanvas(world);
+    return Array.from(canvas.getContext("2d").getImageData(
+      Math.floor(point[0] * canvas.width / box.width),
+      Math.floor(point[1] * canvas.height / box.height), 1, 1,
+    ).data);
+  });
+  return { ...selected(), index: presentedIndex, requested_index: index, samples };
+}
+
+async function releaseMemory() {
+  const imageIds = state.imageIds ?? [];
+  await Promise.allSettled(imageIds.map(id => cache.getImageLoadObject(id)?.promise).filter(Boolean));
+  await open([]);
+  folderInput.value = "";
+  // This synthetic-only cohort performs no later open, so index reuse cannot
+  // alias another generation. Ordinary opens retain their existing policy.
+  dicomImageLoader.wadouri.fileManager.purge();
+  await new Promise(resolve => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve)));
+  return memorySnapshot();
+}
+
 window.__bench = {
   ready,
   metadata,
@@ -723,5 +761,8 @@ window.__bench = {
   windowChange,
   capture,
   renderer,
+  memorySnapshot,
+  memoryWitness,
+  releaseMemory,
 };
 window.__benchLoaded = true;

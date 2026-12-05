@@ -222,6 +222,24 @@ export function filledPixels(count, stored) {
   return bytes;
 }
 
+/** F-295's private CT witness. Eleven bits cover all1693 physical frames.
+ * Each16x16 cell has stored0 or240, with high/low guard cells around them.
+ * The standing F-216 workload keeps its original constant pixels.
+ */
+export function memoryFramePixels(index) {
+  if (!Number.isSafeInteger(index) || index < 0 || index >= CT_COUNT) throw new Error("invalid synthetic memory frame index");
+  const pixels = filledPixels(CT_EDGE * CT_EDGE, STORED);
+  for (let cell = 0; cell < 13; cell += 1) {
+    const value = cell === 0 || (cell < 12 && ((index >>> (cell - 1)) & 1)) ? 240 : 0;
+    for (let row = 16; row < 32; row += 1) {
+      for (let column = 16 + cell * 32; column < 32 + cell * 32; column += 1) {
+        pixels.writeUInt16LE(value, (row * CT_EDGE + column) * 2);
+      }
+    }
+  }
+  return pixels;
+}
+
 /**
  * Explicit VR little endian Part 10, one mono16 frame. By default unsigned,
  * slope 1 and Window Center 40, Width 400 LINEAR. `window: null` writes no
@@ -457,7 +475,7 @@ async function ensureSeries(dir, spec) {
       seriesUid: `2.25.216${spec.uid}0001`,
       modality: spec.modality,
       instanceNumber: String(index + 1),
-      pixels,
+      pixels: spec.memoryIdentity ? memoryFramePixels(index) : pixels,
     });
     await writeFile(join(dir, name), bytes);
   }
@@ -516,7 +534,7 @@ async function ensurePetSeries(dir) {
   await writeFile(stampPath, stamp);
 }
 
-export async function ensureWorkloads(outDir) {
+export async function ensureWorkloads(outDir, memoryIdentity = false) {
   const ctDir = join(outDir, "viewer-ct");
   const dxDir = join(outDir, "viewer-dx");
   await ensureSeries(ctDir, {
@@ -528,6 +546,7 @@ export async function ensureWorkloads(outDir) {
     uid: "1",
     sopClass: CT_SOP,
     modality: "CT",
+    ...(memoryIdentity ? { memoryIdentity: true } : {}),
   });
   await ensureSeries(dxDir, {
     count: 1,

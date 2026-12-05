@@ -50,6 +50,8 @@ export const USAGE = `bin/ocelli.sh bench [options]
 
   --compare-cornerstone  compare both local viewers, requires --pseudo or OCELLI_PSEUDO_DIR
   --pseudo <dir>         local comparison input root, never written to reports
+  --synthetic-memory     three paired memory sessions using generated CT only,
+                         mutually exclusive with equipped inputs and publication
   --video                the video comparison mode of --compare-cornerstone, requires
                          --video-dir or OCELLI_VIDEO_DIR, runs the corpus producer's
                          clips on both sides through each side's real video route
@@ -92,6 +94,7 @@ skip, and a skipped gate is not a pass here.
 export function parseArgs(argv) {
   const options = {
     compareCornerstone: false,
+    syntheticMemory: false,
     colourCase: null,
     pseudo: null,
     video: false,
@@ -123,6 +126,7 @@ export function parseArgs(argv) {
     const arg = argv[index];
     switch (arg) {
       case "--compare-cornerstone": options.compareCornerstone = true; break;
+      case "--synthetic-memory": options.syntheticMemory = true; break;
       case "--video": options.video = true; break;
       case "--video-dir": options.videoDir = value(++index, arg); break;
       case "--colour-case": options.colourCase = value(++index, arg); break;
@@ -192,6 +196,9 @@ export function parseArgs(argv) {
     if (options.compare || options.accept || options.subject || options.story || options.why || options.list || options.only.length || options.tolerance !== null || Object.keys(options.tolerances).length || options.toleranceWhy) {
       throw new Error("--compare-cornerstone refuses baseline and subject comparison options");
     }
+    if (options.syntheticMemory && (options.pseudo !== null || options.publish || options.colourCase || options.video || options.videoDir !== null)) {
+      throw new Error("--synthetic-memory refuses equipped inputs, video, colour cases and publication");
+    }
     if (options.video) {
       if (options.publish || options.colourCase || options.pseudo !== null || options.software) {
         throw new Error("--video refuses the image and colour comparison options. The video mode runs the corpus producer's clips and no image workload");
@@ -204,7 +211,7 @@ export function parseArgs(argv) {
     if (options.publish && options.colourCase) throw new Error("--publish refuses supplemental colour cases");
     if (options.publish && !options.build) throw new Error("--publish refuses --no-build for a comparison");
     if (!argv.includes("--out")) options.out = join(DEFAULT_OUT, "compare");
-  } else if (options.pseudo !== null || options.publish || options.software || options.colourCase !== null || options.video || options.videoDir !== null) {
+  } else if (options.pseudo !== null || options.publish || options.software || options.colourCase !== null || options.video || options.videoDir !== null || options.syntheticMemory) {
     throw new Error("--pseudo, --video, --video-dir, --publish, --software and --colour-case require --compare-cornerstone");
   }
   if (options.accept && (!options.story || !options.why)) {

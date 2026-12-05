@@ -20,6 +20,15 @@
 Repository performance rules require measurement with the existing benchmark
 before optimising. The operator asked for investigation and directory cleanup.
 
+
+The private physical-frame witness follows
+[PS3.3 C.11.2.1.2.1](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.11.2.html),
+Default LINEAR Function, read in edition 2026e. For width400 and output0 to255,
+clamp `((stored - (center - 0.5)) / 399 + 0.5) * 255` to the output range.
+Slope1 and intercept0 preserve stored0 and240. At center40 the rounded
+outputs are102 and255. At center48 they are97 and251. The existing
+monochrome1-LSB raster allowance in HLD25.1 is unchanged.
+
 ## What the specification does not cover
 
 Process footprint and cache-owned bytes answer different questions. Use both
@@ -43,7 +52,14 @@ Reuse the existing process inventory, sampler and release viewer paths.
 Where the equipped route requires held inputs, add a named synthetic-only
 measurement selection using the existing harness and synthetic generator.
 Use a fresh product process set per side and pair the same visible actions
-and presentation. Preserve the equipped route, claim and inputs. The proposed invocation is `bin/ocelli.sh bench --compare-cornerstone
+and presentation. Independent review found that the standing generated CT
+stack has the same pixels in every slice. Keep that standing workload
+unchanged and use a private memory selection with eleven binary frame-identity
+cells and high/low guard cells. The cells contain stored0 or240 in16 by16
+source-pixel rectangles. Verify their hand-derived display values at settled
+first paint and after the final scroll and window steps, alongside presented
+index, requested index, filename and dimensions. Record observed scroll
+transitions and reject ignored keys or a different settled frame. Preserve the equipped route, claim and inputs. The proposed invocation is `bin/ocelli.sh bench --compare-cornerstone
 --synthetic-memory --out <ignored-output>`, mutually exclusive with equipped
 inputs and publish. Reuse the generated CT stack, open and settle its first
 frame, scroll using the current protocol, execute nine window changes, then
@@ -63,7 +79,8 @@ post-release sample. Release builds only. No public API change or optimisation t
 
 Start a new process cohort, confirm the expected frame and presentation,
 capture phase boundaries on the same monotonic host clock as sampler
-observations, with at least one complete product-PID sample before open,
+observations, requiring the complete product collection start and end inside
+the phase, with at least one complete product-PID sample before open,
 after settled first paint, during the window sequence, and after release.
 The Ocelli collector includes the native server and Chromium's renderer and
 GPU PIDs, while the collection and fixture infrastructure remain separate.

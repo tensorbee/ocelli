@@ -446,7 +446,7 @@ their actual viewer workflow and matrix evidence before completion.
 | F-256 | E38.51 | S50 | Volume transfer functions, shading and clipping in the showcase | All | 3w | F-255, F-060, F-061, F-062 | pending |
 | F-257 | E38.52 | S50 | Prior-study search and side-by-side reading in the showcase | All | 4w | F-245, F-202, F-209, F-021, F-203 | pending |
 | F-258 | E38.53 | S50 | Rendered exports, document workflows and planned GSPS read/apply in the showcase | All | 5w | F-245, F-215, F-196, F-205, F-203, F-255 | pending |
-| F-259 | E38.54 | S50 | Safe JPEG XL JPEG Recompression decoding and showcase workflow | All | 5w | F-229, F-239, F-244, F-245 | pending |
+| F-259 | E38.54 | S50 | Safe JPEG XL JPEG Recompression decoding and showcase workflow | All | 5w | F-229, F-239, F-244, F-245 | in-progress |
 | F-260 | E38.55 | S50 | Browser-owned DICOM conformance checks in the showcase | All | 4w | F-202, F-225, F-234 | pending |
 | F-261 | E38.56 | S50 | Fractional between-slice stack sampling in the showcase | All | 3w | F-203, F-246, F-051 | pending |
 | F-262 | E38.57 | S50 | One-viewer feature inventory, parity matrix and standing workflow gate | All | 3w | F-202, F-203, F-204, F-205, F-245, F-246, F-247, F-248, F-249, F-250, F-251, F-252, F-253, F-254, F-255, F-256, F-257, F-258, F-259, F-260, F-261, F-263, F-283, F-284, F-264, F-241, F-242, F-265 | pending |
@@ -460,8 +460,8 @@ their actual viewer workflow and matrix evidence before completion.
 | F-289 | E38.75 | - | One grey quantizer for both viewer routes: the local preview route and the remote route quantize a linear grey window through the same rule, so a series window or preset draws the same byte on both, measured over every stored value of a fixture, replacing today's measured one-code divergence between display_index and the reference's 1024-wide ramp, with the oracle deciding which rule both follow | Rust | 1w | F-202 | pending |
 | F-292 | E38.76 | - | Arrow labels survive Save and Load marks: a saved arrow's label is written to and read back from its DICOM SR TID 1500 group, so Load marks restores it as undo already does, with a round trip row for every labelled kind | All | 1w | F-284 | pending |
 | F-293 | E38.77 | - | Crosshair rotation and oblique cells following the linked cursor: an ocelli-volume oblique provider carries a centre and a roll, so dragging a crosshair rotates the other viewports about the dragged viewport's normal around the cursor point, and an oblique cell follows the patient-space cursor | All | 3w | F-252, F-203 | pending |
-| F-294 | E19.15 | S50 | Product-only README and runnable JavaScript usage in the npm package | Build | 1w | F-003, F-116 | pending |
-| F-295 | E38.78 | S50 | Comparative viewer memory investigation and cleanup of retired merged worktrees | All | 2w | F-216 | pending |
+| F-294 | E19.15 | S50 | Product-only README and runnable JavaScript usage in the npm package | Build | 1w | F-003, F-116 | in-progress |
+| F-295 | E38.78 | S50 | Comparative viewer memory investigation and cleanup of retired merged worktrees | All | 2w | F-216 | in-progress |
 
 ### M14, Out-of-core volume streaming
 
@@ -476,7 +476,7 @@ Bounded GPU residency on unbounded data. The first of the three checkable claims
 | F-123 | E30.5 | S53 | Chunk-cost indicator surface | Rust | 3w | F-122 | pending |
 | F-124 | E30.6 | S53 | 4D and time-series as a first-class chunked axis | Rust | 12w | F-122 | pending |
 | F-222 | E30.7 | S46 | Pyramid means skip non-finite F32 samples: a coarser level averages only the finite samples of its box by their overlap weight, a box with no finite sample stays NaN, and negative zero is written as positive zero | Rust | 1w | F-119 | done |
-| F-276 | E30.8 | S50 | Pyramid means across differing rescales and padding: a coarser ocelli-volume level either refuses a box whose slices carry different Rescale Slope or Intercept or averages each slice through its own rescale, chosen at design, and samples in the Pixel Padding Value range never enter a level mean, with hand-computed fixtures citing PS3.3 C.11.1 and C.7.5.1.1.2 | Rust | 2w | F-119, F-222 | pending |
+| F-276 | E30.8 | S50 | Pyramid means across differing rescales and padding: a coarser ocelli-volume level either refuses a box whose slices carry different Rescale Slope or Intercept or averages each slice through its own rescale, chosen at design, and samples in the Pixel Padding Value range never enter a level mean, with hand-computed fixtures citing PS3.3 C.11.1 and C.7.5.1.1.2 | Rust | 2w | F-119, F-222 | in-progress |
 
 ### M15, The WebGPU compute subsystem
 

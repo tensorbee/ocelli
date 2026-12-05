@@ -598,6 +598,10 @@ const config = tseslint.config(
       KeyboardEvent: "readonly", requestAnimationFrame: "readonly", btoa: "readonly",
       activeViewport: "readonly", chooseWindow: "readonly", currentImage: "readonly",
       CACHE_BYTE_BUDGET: "readonly",
+      // F-295 observes and releases the same page-owned caches in its
+      // synthetic-only cohort. These are existing classic-script bindings.
+      cacheBytes: "readonly", cache: "readonly", openIds: "readonly",
+      readFolder: "readonly", restoredSource: "writable",
     } },
   },
   {

@@ -18875,6 +18875,7 @@ GUARDS: tuple[Guard, ...] = (
                 "subject whose story is not in progress or done.",
         claims=("*",),
         covered_by=("tools/bench/tests/run_test.mjs (run by the `bench` gate)",
+                    "tools/bench/tests/comparison_memory_test.mjs",
                     "tools/bench/tests/comparison_video_test.mjs (run by the "
                     "`bench` gate)"),
         probes=(
@@ -19096,7 +19097,7 @@ GUARDS: tuple[Guard, ...] = (
         id="bench.viewer-work",
         file="tools/bench/src/viewer_work.mjs",
         gate="bench",
-        spec="F-216 design, the folder viewer subjects",
+        spec="F-216 design, the folder viewer subjects, and F-295's private memory marker",
         refuses="A viewer measurement that has no samples, a Part 10 element "
                 "whose length does not match its VR, a page that does not "
                 "expose the timed hooks, a scroll that delivered too few keys "
@@ -19127,8 +19128,10 @@ GUARDS: tuple[Guard, ...] = (
             "a restart left the gone sentence on the page",
             "the restart did not re-post the file",
             r"/preview carried a body \$ times while the file was held",
+            "invalid synthetic memory frame index",
         ),
-        covered_by=("tools/bench/tests/viewer_work_test.mjs",),
+        covered_by=("tools/bench/tests/viewer_work_test.mjs",
+                    "tools/bench/tests/comparison_memory_test.mjs"),
     ),
     Guard(
         id="bench.viewer-mpr-work",
@@ -20130,8 +20133,14 @@ GUARDS: tuple[Guard, ...] = (
                      "split_hld's."),
         ),
         covered_by=("tools/bench/tests/comparison_run_test.mjs",
-                    "tools/bench/tests/comparison_page_test.mjs"),
-        limit="Permanent Node controls exercise clock origins, per-side trial "
+                    "tools/bench/tests/comparison_page_test.mjs",
+                    "tools/bench/tests/comparison_memory_test.mjs",
+                    "tools/bench/tests/comparison_sampler_context_test.mjs"),
+        limit="F-295 synthetic selector, phase clock and cohort refusals have "
+              "permanent memory and sampler-context tests. Release predicates "
+              "have opted-in real-browser controls. No floor-only run claims "
+              "host footprint or real release evidence. "
+              "Permanent Node controls exercise clock origins, per-side trial "
               "counts, privacy, failed CT preconditions, signal cleanup, "
               "retained environment and invalid-publication refusals, and "
               "setup-only CPU coherence retries through actual orchestration. "
@@ -21253,6 +21262,21 @@ GUARDS: tuple[Guard, ...] = (
               "The page refusals need the equipped browser and synthetic "
               "functional checks, not a floor-only Node test. Positive actual "
               "canvas capture does not demonstrate every defensive refusal.",
+    ),
+    Guard(
+        id="bench.synthetic-memory",
+        file="tools/bench/src/comparison_memory.mjs",
+        gate="bench",
+        spec="F-295 AC1 and AC2, complete matched synthetic process cohorts",
+        refuses="A missing product process, absent workload phase, invalid "
+                "sample interval, unconfirmed release or changed browser identity.",
+        claims=("*",),
+        covered_by=("tools/bench/tests/comparison_memory_test.mjs",),
+        limit="Permanent controls use explicit fictional process receipts and "
+              "exercise the actual controller with injected acquisition. Real "
+              "browser execution and macOS footprint collection remain separate "
+              "acceptance evidence. No synthetic result qualifies the held "
+              "equipped comparison.",
     ),
     Guard(
         id="bench.colour-comparison",

@@ -15,16 +15,16 @@
 | F-256 | E38.51 | Volume transfer functions, shading and clipping in the showcase | All | 3w | pending |
 | F-257 | E38.52 | Prior-study search and side-by-side reading in the showcase | All | 4w | pending |
 | F-258 | E38.53 | Rendered exports, document workflows and planned GSPS read/apply in the showcase | All | 5w | pending |
-| F-259 | E38.54 | Safe JPEG XL JPEG Recompression decoding and showcase workflow | All | 5w | pending |
+| F-259 | E38.54 | Safe JPEG XL JPEG Recompression decoding and showcase workflow | All | 5w | in-progress |
 | F-260 | E38.55 | Browser-owned DICOM conformance checks in the showcase | All | 4w | pending |
 | F-261 | E38.56 | Fractional between-slice stack sampling in the showcase | All | 3w | pending |
 | F-262 | E38.57 | One-viewer feature inventory, parity matrix and standing workflow gate | All | 3w | pending |
 | F-264 | E38.59 | Segmentation editing and DICOM interchange in the showcase | All | 5w | pending |
 | F-273 | E38.64 | Reference scalar normalization for the equipped comparison | All | 3w | pending |
-| F-276 | E30.8 | Pyramid means across differing rescales and padding | Rust | 2w | pending |
+| F-276 | E30.8 | Pyramid means across differing rescales and padding | Rust | 2w | in-progress |
 | F-278 | E38.68 | Comparison page states what it is | TS | 1w | pending |
-| F-294 | E19.15 | Product-only README and runnable JavaScript usage in the npm package | Build | 1w | pending |
-| F-295 | E38.78 | Comparative viewer memory investigation and cleanup of retired merged worktrees | All | 2w | pending |
+| F-294 | E19.15 | Product-only README and runnable JavaScript usage in the npm package | Build | 1w | in-progress |
+| F-295 | E38.78 | Comparative viewer memory investigation and cleanup of retired merged worktrees | All | 2w | in-progress |
 
 `grep -c '^| F-[0-9]' docs/sprints/CURRENT_SPRINT.md` counts the sprint stories.
 `python3 scripts/sprint_workflow.py status` reports the current workflow state.

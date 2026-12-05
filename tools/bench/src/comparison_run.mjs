@@ -15,6 +15,7 @@ import { repoPath, benchPath } from "./paths.mjs";
 import { hostClass } from "./hostclass.mjs";
 import { ensureReleaseBinary, ensureWorkloads, startViewer, stopViewer, reportedBuild, SERVER_PERMITS } from "./viewer_work.mjs";
 import { readColourComparisonInput, measureColourComparison } from "./comparison_colour.mjs";
+import { collectMemoryPairs, renderMemorySummary, MEMORY_MARKER_POINTS, qualifyMemoryWitness, qualifyMemoryScroll } from "./comparison_memory.mjs";
 import {
   buildVideoComparisonPage,
   collectPreparedVideoComparison,
@@ -229,11 +230,12 @@ async function cpuBaseline(browser, nativePid) {
 
 export function startProcessSampler(browser, nativePid = null, infrastructurePid = process.pid) {
   let stopped = false, failure = null;
-  const samples = [], infrastructure = [], sampleTimes = [];
+  const samples = [], infrastructure = [], sampleTimes = [], sampleStarts = [], inventories = [];
   const started = performance.now();
   const running = (async () => {
     while (!stopped) {
       let stage = "inventory";
+      const sampleStarted = performance.now() - started;
       try {
         const pids = await processInventory(browser, nativePid);
         const args = ["-f", "bytes", ...[...pids].flatMap((pid) => ["-p", String(pid)])];
@@ -245,7 +247,8 @@ export function startProcessSampler(browser, nativePid = null, infrastructurePid
         if ([...pids].some((pid) => !figures.has(pid))) throw new Error("a footprint sample omitted a product process", { cause: comparisonFailure(1) });
         stage = "product-values";
         if ([...figures.values()].some(({ footprint, peak }) => !Number.isFinite(footprint) || footprint <= 0 || !Number.isFinite(peak) || peak < footprint)) throw new Error("a footprint sample did not observe positive product memory and its peak", { cause: comparisonFailure(1) });
-        samples.push(figures); sampleTimes.push(performance.now() - started);
+        samples.push(figures); sampleStarts.push(sampleStarted);
+        sampleTimes.push(performance.now() - started); inventories.push([...pids]);
         stage = "infrastructure-tool";
         const infra = await exec("/usr/bin/footprint", ["-f", "bytes", "-p", String(infrastructurePid)], { maxBuffer: 4 * 1024 * 1024 });
         stage = "infrastructure-parse";
@@ -269,7 +272,22 @@ export function startProcessSampler(browser, nativePid = null, infrastructurePid
       await pause(FOOTPRINT_PERIOD);
     }
   })();
-  return { async stop() { stopped = true; await running; if (failure || !samples.length) throw new Error(failure || "no process memory sample was observed", { cause: comparisonFailure(1) }); return { figures: memoryFigures(samples), samples: samples.map((sample) => [...sample]), sample_times_ms: sampleTimes, infrastructure }; } };
+  return {
+    now: () => performance.now() - started,
+    async sampleAfter(at) {
+      if (!Number.isFinite(at) || at < 0) throw new Error("the memory phase has an invalid sample clock", { cause: comparisonFailure(1) });
+      while (!sampleStarts.some(time => time >= at)) {
+        if (failure || stopped) throw new Error(failure || "the memory phase did not obtain a product sample", { cause: comparisonFailure(1) });
+        await pause(25);
+      }
+    },
+    async stop() {
+      stopped = true; await running;
+      if (failure || !samples.length) throw new Error(failure || "no process memory sample was observed", { cause: comparisonFailure(1) });
+      return { figures: memoryFigures(samples), samples: samples.map((sample) => [...sample]),
+        sample_times_ms: sampleTimes, sample_start_times_ms: sampleStarts, inventories, infrastructure };
+    },
+  };
 }
 
 // Runs before the product page. Its only product intervention is observation
@@ -460,6 +478,8 @@ export async function measureColourMemorySession(side, { directory, caseSpec, co
 export async function scroll(actor) {
   return actor.page.evaluate((side) => new Promise((done) => {
     let start = null, keys = 0, frames = 0, blank = 0, previous = -1;
+    const indices = new Array(152);
+    let count = 0;
     function observe() {
       const state = side === "ocelli" ? window.__comparison : window.__bench.snapshot();
       const stage = side === "ocelli" ? document.querySelector(".cell.active .stage") : null;
@@ -467,14 +487,21 @@ export async function scroll(actor) {
       const visibleFault = fault && !fault.hidden && (fault.textContent || "").trim();
       const missing = state.blank || (side === "ocelli" && (!stage || stage.hidden || visibleFault));
       if (missing) blank += 1;
-      else if (state.index !== previous) { if (previous >= 0) frames += 1; previous = state.index; }
+      else if (state.index !== previous) {
+        if (previous >= 0) frames += 1;
+        previous = state.index;
+        if (count < indices.length) indices[count++] = state.index;
+      }
     }
     function frame() {
       const now = performance.now();
       if (start === null) start = now;
       observe();
       if (keys >= 150 || now - start >= 3000) {
-        setTimeout(() => { observe(); done({ keys, frames, blank, elapsed_ms: performance.now() - start }); }, 300);
+        setTimeout(() => {
+          observe(); const elapsed_ms = performance.now() - start;
+          done({ keys, frames, blank, elapsed_ms, presented_indices: indices.slice(0, count) });
+        }, 300);
         return;
       }
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })); keys += 1;
@@ -558,7 +585,8 @@ export async function runPairComparator(comparator, reference, candidate, width,
 }
 
 export async function pixelPrecheck(context, inputs, temp) {
-  if (!inputs.directories["pseudo-ct"]) throw new Error("the pixel precondition has no qualifying pseudo CT series", { cause: comparisonFailure(2) });
+  const ctDirectory = inputs.directories["synthetic-ct"] || inputs.directories["pseudo-ct"];
+  if (!ctDirectory) throw new Error("the pixel precondition has no qualifying pseudo CT series", { cause: comparisonFailure(2) });
   let sides = [];
   try {
     for (const side of SIDES) sides.push(await launchSide(side, context));
@@ -566,7 +594,7 @@ export async function pixelPrecheck(context, inputs, temp) {
     if (meta[0].version !== meta[1].version || meta[0].renderer !== meta[1].renderer) return { environmentRefusal: "environment_mismatch", metadata: meta };
     if (/swiftshader/i.test(meta[0].renderer) && !context.software) return { needsHeaded: true, metadata: meta };
     const frames = [];
-    for (const actor of sides) { await openFolder(actor, inputs.directories["pseudo-ct"]); frames.push(await capture(actor)); }
+    for (const actor of sides) { await openFolder(actor, ctDirectory); frames.push(await capture(actor)); }
     if (frames[0].name !== frames[1].name || frames[0].size !== frames[1].size) throw new Error("the two sides selected different images", { cause: comparisonFailure(1) });
     if (frames[0].width !== frames[1].width || frames[0].height !== frames[1].height) throw new Error("the pixel-check dimensions disagree", { cause: comparisonFailure(1) });
     const raw = [join(temp, "candidate.raw"), join(temp, "reference.raw")];
@@ -689,6 +717,110 @@ async function memorySession(actor, inputs) {
   return { ...figures, cpu: cpuFigure(before, after), before: [...before], after: [...after] };
 }
 
+export async function syntheticMemoryAttribution(actor) {
+  if (actor.side === "cornerstone") return actor.page.evaluate(() => window.__bench.memorySnapshot());
+  const native = await fetch(`${actor.server.url}held`).then(response => response.json());
+  const page = await actor.page.evaluate(() => ({ grey_cache_bytes: cacheBytes,
+    grey_cache_entries: cache.size, file_count: openIds.size }));
+  return { native, page };
+}
+
+export async function syntheticMemoryWitness(actor, expected, center) {
+  await actor.page.waitForFunction(({ side, expected }) => {
+    const state = side === "ocelli" ? window.__comparison : window.__bench.snapshot();
+    return !state.blank && state.index === expected;
+  }, { side: actor.side, expected });
+  const witness = actor.side === "cornerstone"
+    ? await actor.page.evaluate(points => window.__bench.memoryWitness(points), MEMORY_MARKER_POINTS)
+    : await actor.page.evaluate(points => {
+      const vp = activeViewport(), image = currentImage(vp);
+      const canvas = document.querySelector(".cell.active canvas.view");
+      const context = canvas.getContext("2d");
+      return { name: image.file.name, size: image.file.size,
+        rows: image.info.rows, columns: image.info.columns,
+        index: window.__comparison.index, requested_index: vp.viewIndex,
+        samples: points.map(([column, row]) => Array.from(context.getImageData(column, row, 1, 1).data)) };
+    }, MEMORY_MARKER_POINTS);
+  qualifyMemoryWitness(witness, expected, center);
+  return witness;
+}
+
+export async function releaseSyntheticMemory(actor) {
+  if (actor.side === "cornerstone") {
+    const counters = await actor.page.evaluate(() => window.__bench.releaseMemory());
+    if (counters.image_cache_bytes !== 0 || counters.dataset_cache_bytes !== 0 ||
+        counters.dataset_count !== 0 || counters.selected_files !== 0) {
+      throw new Error("the synthetic reference retained its released caches", { cause: comparisonFailure(1) });
+    }
+    return;
+  }
+  await actor.page.evaluate(async () => {
+    await readFolder([]);
+    document.getElementById("folder").value = "";
+    restoredSource = null;
+  });
+  const deadline = performance.now() + 120000;
+  while (performance.now() < deadline) {
+    const counters = await syntheticMemoryAttribution(actor);
+    if (counters.native.files === 0 && counters.native.frames === 0 && counters.native.inflight === 0 &&
+        counters.page.grey_cache_bytes === 0 && counters.page.file_count === 0) return;
+    await pause(50);
+  }
+  throw new Error("the synthetic viewer did not confirm cache release", { cause: comparisonFailure(1) });
+}
+
+export async function measureSyntheticMemorySession(side, context, directory) {
+  const actor = await launchSide(side, context, false);
+  let sampler;
+  try {
+    const root = await browserRootPid(actor.browser);
+    sampler = startProcessSampler(actor.browser, actor.server?.pid ?? null);
+    const phases = [], attribution = {};
+    async function phase(name, action) {
+      const start = sampler.now();
+      await action();
+      await sampler.sampleAfter(start);
+      phases.push({ name, start_ms: start, end_ms: sampler.now() });
+    }
+    await phase("baseline", async () => {});
+    await actor.navigate();
+    await openFolder(actor, directory);
+    await phase("first-paint", async () => {
+      attribution.first_paint = { ...await syntheticMemoryAttribution(actor),
+        witness: await syntheticMemoryWitness(actor, 0, 40) };
+    });
+    await phase("scroll", async () => {
+      const result = await scroll(actor);
+      qualifyMemoryScroll(result);
+      attribution.scroll = result;
+    });
+    await phase("windows", async () => {
+      const windowStart = sampler.now();
+      for (let index = 0; index < 9; index += 1) {
+        await windowStep(actor, 40 + index);
+        if (index === 3) await sampler.sampleAfter(windowStart);
+      }
+      attribution.windows = { ...await syntheticMemoryAttribution(actor),
+        witness: await syntheticMemoryWitness(actor, attribution.scroll.keys, 48) };
+    });
+    await releaseSyntheticMemory(actor);
+    await phase("released", async () => {});
+    const counters = await syntheticMemoryAttribution(actor);
+    const released = side === "ocelli"
+      ? counters.native.files === 0 && counters.native.frames === 0 && counters.native.inflight === 0 &&
+        counters.page.grey_cache_bytes === 0 && counters.page.file_count === 0
+      : counters.image_cache_bytes === 0 && counters.dataset_cache_bytes === 0 && counters.dataset_count === 0 && counters.selected_files === 0;
+    attribution.released = released;
+    attribution.after_release = counters;
+    const observed = await sampler.stop(); sampler = null;
+    return { ...observed, side, browser_root_pid: root, native_pid: actor.server?.pid ?? null,
+      interval_ms: FOOTPRINT_PERIOD, phases, attribution,
+      browser_version: actor.browser.version(), renderer: await browserRenderer(actor.page) };
+  } finally {
+    try { if (sampler) await sampler.stop(); } finally { await actor.close(); }
+  }
+}
+
 export async function measureAll(context, inputs, definition) {
   const metrics = {}, raw = [];
   const memory = { ocelli: [], cornerstone: [] };
@@ -775,10 +907,14 @@ async function executeComparison(options = {}, services = {}) {
   if (options.publish && options.build === false) throw new Error("publication refuses a pre-existing comparison build", { cause: comparisonFailure(2) });
   if (options.publish && options.colourCase) throw new Error("publication refuses the supplemental colour case mode", { cause: comparisonFailure(2) });
   const environment = options.environment || process.env;
-  const pseudo = options.pseudo || environment.OCELLI_PSEUDO_DIR;
+  const syntheticMemory = options.syntheticMemory === true;
+  if (syntheticMemory && (options.pseudo || environment.OCELLI_PSEUDO_DIR || options.video || options.videoDir || options.colourCase || options.publish)) {
+    throw new Error("synthetic memory refuses equipped inputs and other comparison modes", { cause: comparisonFailure(2) });
+  }
+  const pseudo = syntheticMemory ? null : options.pseudo || environment.OCELLI_PSEUDO_DIR;
   const video = options.video === true;
   const videoDir = video ? (options.videoDir || environment.OCELLI_VIDEO_DIR) : null;
-  if (!video && !pseudo) throw new Error("--compare-cornerstone needs --pseudo or OCELLI_PSEUDO_DIR", { cause: comparisonFailure(2) });
+  if (!video && !syntheticMemory && !pseudo) throw new Error("--compare-cornerstone needs --pseudo or OCELLI_PSEUDO_DIR", { cause: comparisonFailure(2) });
   if (video && !videoDir) throw new Error("--video needs --video-dir or OCELLI_VIDEO_DIR", { cause: comparisonFailure(2) });
   const out = resolve(options.out || benchPath("out", "compare"));
   const colourInput = options.colourCase
@@ -786,7 +922,7 @@ async function executeComparison(options = {}, services = {}) {
   // These two folder names are public generator selectors. Uncontrolled
   // names below each selected root and every header value remain denied.
   const calibrationRoot = colourInput?.calibrationDirectory || pseudo;
-  if (!video && !services.prepare) {
+  if (!video && !syntheticMemory && !services.prepare) {
     const files = await listInputFiles(calibrationRoot);
     let found = false;
     for (const file of files) {
@@ -803,7 +939,7 @@ async function executeComparison(options = {}, services = {}) {
   // This attempt owns only its own mode's artifact names. A video attempt
   // never touches the image and colour reports, and a failed image or
   // colour attempt never touches the video reports.
-  const artifacts = video
+  const artifacts = syntheticMemory ? ["synthetic-memory.json", "synthetic-memory.md"] : video
     ? ["video-comparison.json", "video-comparison.txt"]
     : ["comparison.json", "comparison.txt", "colour-comparison.json", "colour-comparison.md", "colour-comparison.sha256"];
   const onSignal = (name) => {
@@ -821,6 +957,14 @@ async function executeComparison(options = {}, services = {}) {
     // beside its red exit, for this attempt's own mode only.
     await Promise.all(artifacts.map((name) => rm(join(out, name), { force: true })));
     temp = await mkdtemp(join(os.tmpdir(), "ocelli-comparison-"));
+    if (syntheticMemory && process.platform !== "darwin" && !services.measureMemory) {
+      const record = { format: "ocelli-synthetic-memory-1", state: "unavailable",
+        reason: `The approved process-footprint collector is unavailable on ${process.platform}.`,
+        machine: hostClass(os), started: startedAt };
+      await writePair(join(out, artifacts[0]), join(out, artifacts[1]),
+        JSON.stringify(record, null, 2) + "\n", renderMemorySummary(record));
+      return outcome = { state: record.state, record };
+    }
     if (video) {
       // The video branch shares the route's exclusive-host check, its lock,
       // its temp root, its signal handling, its build and its
@@ -878,7 +1022,14 @@ async function executeComparison(options = {}, services = {}) {
     if (!services.prepare) {
       try { parser = oracleRequire("dicom-parser"); } catch { throw new Error("the comparison requires the pinned tools/oracle install", { cause: comparisonFailure(2) }); }
     }
-    const inputs = await (services.prepare || prepareInputs)(calibrationRoot, temp, parser, !options.colourCase);
+    let inputs;
+    if (syntheticMemory && !services.prepare) {
+      const generated = await ensureWorkloads(join(temp, "synthetic"), true);
+      const denySet = { names: [], ids: [], dates: [], institutions: [], uids: [], paths: [] };
+      const rows = await readHeaders(await listInputFiles(generated.ctDir), "synthetic", generated.ctDir, parser, denySet);
+      inputs = { directories: { "synthetic-ct": generated.ctDir }, selections: {}, denySet,
+        identity: inputIdentity(rows.map(row => row.digest)), count: rows.length };
+    } else inputs = await (services.prepare || prepareInputs)(calibrationRoot, temp, parser, !options.colourCase);
     if (colourInput && !services.prepare) await readHeaders(await listInputFiles(colourInput.targetDirectory), "pseudo", colourInput.targetDirectory, parser, inputs.denySet);
     checkSignal();
     context = { ...(await (services.build || prepareBuild)(options, out)), headed: false, software: Boolean(options.software), actors: new Set(), interrupted: false };
@@ -903,8 +1054,10 @@ async function executeComparison(options = {}, services = {}) {
         headed: context.headed, metrics: {},
         refusals: [RUN_REFUSALS[kind].message, "The environment check refused before pixel comparison or timings."],
       };
-      const bodies = safeOutputs(record, inputs.denySet);
-      await writePair(join(out, "comparison.json"), join(out, "comparison.txt"), bodies.json, bodies.text);
+      const bodies = syntheticMemory
+        ? { json: JSON.stringify(record, null, 2) + "\n", text: renderMemorySummary(record) }
+        : safeOutputs(record, inputs.denySet);
+      await writePair(join(out, syntheticMemory ? artifacts[0] : "comparison.json"), join(out, syntheticMemory ? artifacts[1] : "comparison.txt"), bodies.json, bodies.text);
       return outcome = { state: record.state, record, refusal: kind };
     }
     const pins = context.pins || {};
@@ -922,9 +1075,27 @@ async function executeComparison(options = {}, services = {}) {
     context.pixelPrecheck = { verdict: checked.verdict, input_identity: inputs.identity, browser: record.browser, versions: record.versions, defaults: record.defaults, not_shown: NOT_SHOWN };
     if (!checked.verdict?.passes || checked.verdict.low_information) {
       record.state = "refused_pixels";
-      const bodies = safeOutputs(record, inputs.denySet);
-      await writePair(join(out, "comparison.json"), join(out, "comparison.txt"), bodies.json, bodies.text);
+      const bodies = syntheticMemory
+        ? { json: JSON.stringify(record, null, 2) + "\n", text: renderMemorySummary(record) }
+        : safeOutputs(record, inputs.denySet);
+      await writePair(join(out, syntheticMemory ? artifacts[0] : "comparison.json"), join(out, syntheticMemory ? artifacts[1] : "comparison.txt"), bodies.json, bodies.text);
       return outcome = { state: record.state, record };
+    }
+    if (syntheticMemory) {
+      const observed = await (services.measureMemory || collectMemoryPairs)((side) =>
+        measureSyntheticMemorySession(side, context, inputs.directories["synthetic-ct"]));
+      checkSignal();
+      if (context.source) {
+        const after = await sourceIdentity();
+        if (after.head !== context.source.head || after.index_tree !== context.source.index_tree) throw new Error("the comparison source changed during the run", { cause: comparisonFailure(1) });
+      }
+      const result = { ...record, format: "ocelli-synthetic-memory-1", state: "measured",
+        scope: "generated-ct-only", count: inputs.count, source: context.source, ...observed };
+      delete result.metrics;
+      const json = JSON.stringify(result, null, 2) + "\n", text = renderMemorySummary(result);
+      if (scanRecordForDenied(result, inputs.denySet).length || scanForDenied(json, inputs.denySet).length || scanForDenied(text, inputs.denySet).length) throw new Error("synthetic memory output contains denied input values", { cause: comparisonFailure(2) });
+      await writePair(join(out, artifacts[0]), join(out, artifacts[1]), json, text);
+      return outcome = { state: result.state, record: result };
     }
     if (colourInput) {
       const result = await (services.measureColour || measureColourComparison)({ caseId: options.colourCase, context, directory: pseudo,
