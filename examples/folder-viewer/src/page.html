@@ -516,6 +516,11 @@
     border-radius: 4px;
     font-size: 12px;
   }
+  .fusion-controls:not([hidden]) {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
   .mpr-bar input {
     width: 5em;
   }
@@ -1150,6 +1155,12 @@
         </select></viewer-select>
       </label>
       <span class="mpr-slab-readout" hidden></span>
+      <div class="fusion-controls" hidden>
+        <label>Overlay <viewer-select><select class="fusion-overlay" aria-label="Fusion overlay"></select></viewer-select></label>
+        <label hidden>Base opacity <input class="fusion-base-opacity" type="range" min="0" max="1" step="0.05" aria-label="Fusion base opacity"></label>
+        <label hidden>Overlay opacity <input class="fusion-front-opacity" type="range" min="0" max="1" step="0.05" aria-label="Fusion overlay opacity"></label>
+        <button type="button" class="fusion-close" hidden>End fusion</button>
+      </div>
     </div>
     <div class="remote-wrap" hidden></div>
   </div>
@@ -2371,6 +2382,7 @@ function blankViewport(cell) {
     // residency this cell's hold names. The dirty flags mark the batched
     // request the next animation frame sends, one per cell per frame.
     mprMode: null, mprIndex: 0, mprHorizontal: 0, mprVertical: 0,
+    mprFusion: null,
     mprGeneration: 0, mprResidency: 0, mprFacts: null,
     mprWindow: null, mprEntryWindow: null, mprExtents: null,
     mprStackIndex: 0, mprPendingStart: false,
@@ -6522,6 +6534,7 @@ function loadSeries(vp, key) {
   }
   const series = seriesByKey.get(key);
   if (!vp || !series) return;
+  volumeFusionSourceLeaving(vp);
   if (vp.signal || vp.signalRequest || vp.signalDisplayed) retireSignal(vp);
   if (vp.cell === activeCell) {
     stopPlay();
@@ -7194,6 +7207,7 @@ async function showIndex(vp, next) {
   // wrapped against the construct reply's extent, never by the slice
   // count, and the stack image the cell left stays saved for the return.
   if (mprCell(vp)) {
+    if (vp.mprFusion) return false;
     const mprSeries = seriesOf(vp);
     if (!mprSeries || !mprSeries.images.length) return false;
     // A real series replace is one the cell had staged: the trap clears
@@ -10217,6 +10231,7 @@ function chooseRow(vp, number) {
 // passes `propagate: false`, so it never copies to the linked viewports and
 // never overwrites a reader-set window in one of them.
 async function chooseWindow(vp, next, options = {}) {
+  if (vp.mprFusion) { volumeSentence("End fusion before changing the plane window."); return false; }
   if (vp.signalDisplayed && !remoteOwns(vp)) { status.textContent = "Not available on a waveform."; return false; }
   if (remoteOwns(vp) && !vp.mprRemote?.shown) return remoteChooseWindow(vp, next, options);
   // An MPR cell's window is the volume worker's: a numeric window the
@@ -10928,6 +10943,7 @@ function pointerMode(event) {
 function onPointerDown(event) {
   if (viewerPickerTarget(event)) return;
   const vp = activeViewport();
+  if (vp.mprFusion || event.target?.closest?.(".fusion-controls")) return;
   if (vp.signalDisplayed && !remoteOwns(vp)) { if (remoteLocalAction(vp)) signalPointerDown(vp, event); return; }
   if (remoteOwns(vp) && !vp.mprRemote?.shown) {
     if (viewportAt(event.clientX, event.clientY) === vp) {
@@ -16265,6 +16281,11 @@ function ensureViewport(cell) {
       mprThickness: node.querySelector(".mpr-thickness"),
       mprBlendSelect: node.querySelector(".mpr-blend-select"),
       mprSlabReadout: node.querySelector(".mpr-slab-readout"),
+      fusionBar: node.querySelector(".fusion-controls"),
+      fusionOverlay: node.querySelector(".fusion-overlay"),
+      fusionBaseOpacity: node.querySelector(".fusion-base-opacity"),
+      fusionFrontOpacity: node.querySelector(".fusion-front-opacity"),
+      fusionClose: node.querySelector(".fusion-close"),
       corners: {
         tl: node.querySelector(".overlay.tl"),
         tr: node.querySelector(".overlay.tr"),
@@ -16298,6 +16319,13 @@ function ensureViewport(cell) {
     // the one entry point, and an oblique cell's two angles resend the
     // plane with the angles the inputs name.
     vp.dom.mprSelect.addEventListener("change", () => volumeSetMode(vp, vp.dom.mprSelect.value));
+    vp.dom.fusionOverlay.addEventListener("change", () => {
+      const value = vp.dom.fusionOverlay.value;
+      if (value !== "") volumeFusionEnter(vp, viewports[Number(value)]);
+    });
+    vp.dom.fusionBaseOpacity.addEventListener("input", () => volumeFusionOpacity(vp, "back", vp.dom.fusionBaseOpacity.valueAsNumber));
+    vp.dom.fusionFrontOpacity.addEventListener("input", () => volumeFusionOpacity(vp, "front", vp.dom.fusionFrontOpacity.valueAsNumber));
+    vp.dom.fusionClose.addEventListener("click", () => volumeFusionLeave(vp, true));
     const readAngle = (input, field) => {
       input.addEventListener("change", () => {
         vp[field] = Number(input.value) || 0;
@@ -16411,6 +16439,7 @@ function setLayout(columns, rows, mprSource) {
     if (!shown && remoteOwner?.vp === vp && remoteOwner.waveform) remoteClearWaveformInput(vp, remoteOwner.waveform);
     if (vp.dom.cell.hidden !== !shown) vp.dom.cell.hidden = !shown;
     if (shown) continue;
+    volumeFusionSourceLeaving(vp);
     releaseVideoCell(vp);
     const oldSignal = vp.signal;
     const heldSignal = oldSignal && vp.signalDisplayed && oldSignal.readyDone && signalCurrent(vp, oldSignal, true) ? oldSignal : null;
@@ -17655,7 +17684,7 @@ function applyCursorMpr(reply, mprTargets, ticket) {
     const target = mprTargets[at];
     const record = records[at];
     const vp = target.vp;
-    if (!record || !mprCell(vp) || record.residencyId !== vp.mprResidency
+    if (!record || !mprCell(vp) || vp.mprFusion?.applied || record.residencyId !== vp.mprResidency
         || !cursorStampHolds(record, vp)) {
       clearCursor(vp);
       continue;
@@ -18489,6 +18518,7 @@ function volumeSchedule() {
 function volumeFlush() {
   for (const vp of shownViewports()) {
     if (!mprCell(vp) || !vp.mprResidency) continue;
+    if (vp.mprFusion && volumeFusionFlush(vp)) continue;
     if (vp.mprResizeDirty) {
       vp.mprResizeDirty = false;
       volumeSendResize(vp);
@@ -18532,6 +18562,195 @@ function volumeFlush() {
   if (volumeWorker) volumeSend({ kind: "status", id: volumeNextId++ }, null, null);
 }
 
+// This entry adopts two settled local residencies. A source's MPR cell
+// keeps its own hold and the prepare call takes separate fusion pins.
+function volumeFusionSource(vp) {
+  if (!vp || !cellShown(vp) || vp.remoteDisplayed || vp.mprRemote || !vp.mprResidency ||
+      vp.mprSeriesKey !== vp.seriesKey || vp.mprSpawn !== volumeSpawn) return null;
+  return { vp, key: vp.seriesKey, generation: vp.mprGeneration,
+    series: volumeSeriesIds.get(vp.seriesKey), residencyId: vp.mprResidency };
+}
+
+function volumeFusionCurrent(vp, fusion) {
+  return vp.mprFusion === fusion && fusion.worker === volumeWorker &&
+    [fusion.back, fusion.front].every((source) => {
+      const current = volumeFusionSource(source.vp);
+      return current && current.key === source.key && current.generation === source.generation &&
+        current.series === source.series && current.residencyId === source.residencyId;
+    });
+}
+
+function volumeFusionPair(source) {
+  return { series: source.series, residencyId: source.residencyId };
+}
+
+function volumeFusionMatches(vp, fusion, reply, id, kind) {
+  return reply?.ok === true && reply.kind === kind && reply.id === id && reply.viewport === vp.cell &&
+    reply.generation === fusion.back.generation && typeof reply.serial === "bigint" && reply.serial > 0n &&
+    reply.back?.series === fusion.back.series && reply.back.residencyId === fusion.back.residencyId &&
+    reply.front?.series === fusion.front.series && reply.front.residencyId === fusion.front.residencyId;
+}
+
+function volumeFusionRelease(vp, fusion, serial) {
+  if (serial === null || fusion.worker !== volumeWorker || vp.mprGeneration !== fusion.back.generation) return;
+  volumeSend({ kind: "fusion-release", id: volumeNextId++, viewport: vp.cell,
+    generation: fusion.back.generation, serial }, null, null);
+}
+
+function volumeFusionLeave(vp, redraw) {
+  const fusion = vp.mprFusion;
+  if (!fusion) return;
+  vp.mprFusion = null;
+  volumeFusionRelease(vp, fusion, fusion.serial);
+  if (redraw && (fusion.applied || fusion.inFlight)) {
+    vp.mprPlaneDirty = true;
+    volumeLayout(vp);
+  }
+  if (vp.dom.fusionBar) syncVolumeBar(vp);
+  if (redraw) volumeSchedule();
+}
+
+function volumeFusionSourceLeaving(source) {
+  for (const vp of viewports) {
+    if (vp === source || vp.mprFusion?.front.vp === source) volumeFusionLeave(vp, vp !== source);
+  }
+}
+
+function volumeFusionEnter(vp, overlay) {
+  if (vp.mprFusion) return;
+  const back = volumeFusionSource(vp);
+  const front = volumeFusionSource(overlay);
+  const stamp = vp.mprShownStamp;
+  const baseWindow = vp.overrideWindow || vp.mprWindow;
+  const overlayWindow = overlay?.overrideWindow || overlay?.mprWindow;
+  if (!volumeWorker || !back?.series || !front?.series || back.key === front.key ||
+      !vp.mprFacts || !overlay.mprFacts || !baseWindow || !overlayWindow || !stamp ||
+      !Number.isInteger(stamp.index) || stamp.mode < 0 || stamp.mode > 3 ||
+      vp.mprShownSnap?.slab || vp.mprPlaneDirty || vp.mprResizeDirty || vp.mprShownSnap?.seq !== vp.mprSendSeq) {
+    volumeSentence("Open two different local series as settled planes, then choose an overlay cell.");
+    volumeFusionSync(vp);
+    return;
+  }
+  if (shownViewports().some((candidate) => candidate.mprFusion)) {
+    volumeRefuseSentence({ name: "fusion-active" });
+    volumeFusionSync(vp);
+    return;
+  }
+  const fusion = {
+    worker: volumeWorker, back, front, mode: stamp.mode, index: stamp.index,
+    extent: { width: vp.mprSentWidth, height: vp.mprSentHeight }, serial: null,
+    settings: {
+      back: { ...volumeWindowMessage(vp, baseWindow), opacity: 1, preset: 0 },
+      front: { ...volumeWindowMessage(overlay, overlayWindow), opacity: 0.5, preset: 0 },
+    },
+    dirty: false, inFlight: false, applied: null,
+  };
+  vp.mprFusion = fusion;
+  syncVolumeBar(vp);
+  volumeSentence("Preparing fusion.");
+  const id = volumeNextId++;
+  const sent = volumeSend({ kind: "fusion-prepare", id, viewport: vp.cell, generation: back.generation,
+    back: volumeFusionPair(back), front: volumeFusionPair(front) }, null, (reply) => {
+    const matches = volumeFusionMatches(vp, fusion, reply, id, "fusionPrepared");
+    if (!volumeFusionCurrent(vp, fusion)) {
+      if (matches) volumeFusionRelease(vp, fusion, reply.serial);
+      if (vp.mprFusion === fusion) volumeFusionLeave(vp, false);
+      return;
+    }
+    if (!matches) {
+      volumeFusionLeave(vp, false);
+      volumeRefuseSentence(reply?.ok === false ? reply : { name: "fusion-stale" });
+      return;
+    }
+    fusion.serial = reply.serial;
+    fusion.dirty = true;
+    volumeSchedule();
+  });
+  if (!sent && vp.mprFusion === fusion) volumeFusionLeave(vp, false);
+}
+
+function volumeFusionOpacity(vp, side, opacity) {
+  const fusion = vp.mprFusion;
+  if (!fusion || !Number.isFinite(opacity) || opacity < 0 || opacity > 1 ||
+      fusion.settings[side].opacity === opacity) return;
+  fusion.settings[side].opacity = opacity;
+  fusion.dirty = true;
+  volumeSchedule();
+}
+
+function volumeFusionFlush(vp) {
+  const fusion = vp.mprFusion;
+  if (!volumeFusionCurrent(vp, fusion)) {
+    volumeFusionLeave(vp, true);
+    return false;
+  }
+  // The initial frame and control commits share the ordinary MPR rAF.
+  // Leave size changes pending while this private surface is adopted.
+  if (fusion.serial === null || fusion.inFlight || !fusion.dirty) return true;
+  fusion.dirty = false;
+  fusion.inFlight = true;
+  const id = volumeNextId++;
+  const request = {
+    kind: "fusion", id, viewport: vp.cell, generation: fusion.back.generation, serial: fusion.serial,
+    mode: fusion.mode, index: fusion.index,
+    back: { ...volumeFusionPair(fusion.back), ...fusion.settings.back },
+    front: { ...volumeFusionPair(fusion.front), ...fusion.settings.front },
+  };
+  const sent = volumeSend(request, null, (reply) => {
+    if (!volumeFusionCurrent(vp, fusion)) {
+      if (vp.mprFusion === fusion) volumeFusionLeave(vp, true);
+      return;
+    }
+    fusion.inFlight = false;
+    const matches = volumeFusionMatches(vp, fusion, reply, id, "fusionFacts") &&
+      reply.serial === request.serial && reply.mode === request.mode && reply.index === request.index;
+    if (!matches) {
+      volumeRefuseSentence(reply?.ok === false ? reply : { name: "fusion-not-presented" });
+      if (!fusion.applied) {
+        volumeFusionLeave(vp, false);
+        return;
+      }
+      if (!fusion.dirty) {
+        fusion.settings.back.opacity = fusion.applied.back;
+        fusion.settings.front.opacity = fusion.applied.front;
+      }
+    } else {
+      if (!fusion.applied) {
+        clearCursor(vp);
+        volumeSentence("Fusion displayed.");
+      }
+      fusion.applied = { back: request.back.opacity, front: request.front.opacity };
+      volumeLayout(vp);
+    }
+    syncVolumeBar(vp);
+    if (fusion.dirty) volumeSchedule();
+  });
+  if (!sent && vp.mprFusion === fusion) volumeFusionLeave(vp, true);
+  return true;
+}
+
+function volumeFusionSync(vp) {
+  const { fusionBar, fusionOverlay, fusionBaseOpacity, fusionFrontOpacity, fusionClose } = vp.dom;
+  const fusion = vp.mprFusion;
+  const choices = shownViewports().filter((other) => other !== vp);
+  fusionBar.hidden = !fusion && (!vp.mprMode || vp.remoteDisplayed || vp.mprRemote || choices.length === 0);
+  if (fusionBar.hidden) return;
+  const values = ["", ...choices.map((other) => String(other.cell))];
+  if (fusionOverlay.options.length !== values.length ||
+      values.some((value, index) => fusionOverlay.options[index].value !== value)) {
+    fusionOverlay.replaceChildren(new Option("Choose cell", ""),
+      ...choices.map((other) => new Option(`Cell ${other.cell + 1}`, String(other.cell))));
+  }
+  setViewerSelect(fusionOverlay, fusion ? String(fusion.front.vp.cell) : "");
+  fusionOverlay.disabled = Boolean(fusion);
+  fusionBaseOpacity.closest("label").hidden = !fusion;
+  fusionFrontOpacity.closest("label").hidden = !fusion;
+  fusionClose.hidden = !fusion;
+  if (!fusion) return;
+  fusionBaseOpacity.value = String(fusion.settings.back.opacity);
+  fusionFrontOpacity.value = String(fusion.settings.front.opacity);
+}
+
 // The orientation mode's one entry point, the per-cell select and the MPR
 // preset both land here. Stack returns the cell to the acquired-frame
 // stack view, where the per-frame tools work again; a pending plane reply
@@ -18541,6 +18760,7 @@ function volumeSetMode(vp, mode, remoteSource) {
   if (mode === "stack" || mode == null) { volumeLeaveCell(vp); return; }
   if (mprCell(vp)) {
     if (vp.mprMode === mode) return;
+    volumeFusionSourceLeaving(vp);
     vp.mprMode = mode;
     // D2: the mode change marks the plane dirty and clears the previous
     // plane's facts, so the batched flush sends the new plane and no old
@@ -18675,6 +18895,7 @@ function volumeEnterCell(vp, mode, remoteSource) {
 // because a transferred element cannot get a 2D context again.
 function volumeLeaveCell(vp) {
   if (!mprCell(vp)) return;
+  volumeFusionSourceLeaving(vp);
   const named = vp.mprMode !== "acquired";
   const remote = vp.mprRemote;
   if (vp.mprResidency || remote?.cohort) {
@@ -18753,6 +18974,7 @@ function volumeLeaveCell(vp) {
 function volumePrepareCell(vp) {
   const refusal = volumeEntryRefusal(vp);
   if (refusal) { volumeSentence(refusal); return; }
+  volumeFusionSourceLeaving(vp);
   if (!volumeEnsure()) return;
   // D8's ruling: the trap's fault text clears once a prepare starts, so a
   // cell whose plane is drawn again never keeps the dead cell's sentence
@@ -19111,7 +19333,8 @@ function volumeLayout(vp) {
   // size beside a cell of another shape.
   const frameBox = vp.dom.cell.getBoundingClientRect();
   if (!frameBox.width || !frameBox.height) return;
-  const facts = vp.mprFacts;
+  const fusion = vp.mprFusion?.applied ? vp.mprFusion : null;
+  const facts = fusion ? null : vp.mprFacts;
   let boxWidth = frameBox.width;
   let boxHeight = frameBox.height;
   if (facts && facts.width && facts.height) {
@@ -19127,6 +19350,12 @@ function volumeLayout(vp) {
     const fit = Math.min(frameBox.width / extents.width, frameBox.height / extents.height);
     boxWidth = Math.max(1, Math.floor(gridWidth * fit));
     boxHeight = Math.max(1, Math.floor(gridHeight * fit));
+  }
+  if (fusion && fusion.extent.width > 0 && fusion.extent.height > 0) {
+    const { width, height } = fusion.extent;
+    const fit = Math.min(frameBox.width / width, frameBox.height / height);
+    boxWidth = Math.max(1, Math.floor(width * fit));
+    boxHeight = Math.max(1, Math.floor(height * fit));
   }
   const left = Math.floor((frameBox.width - boxWidth) / 2);
   const top = Math.floor((frameBox.height - boxHeight) / 2);
@@ -19340,7 +19569,7 @@ function volumePlaneReply(vp, generation, drawn, reply) {
 // rides the batched flush through scheduleLive. The commit itself lives in
 // chooseWindow, the window fields' one entry point.
 function volumeSendWindow(vp) {
-  if (!vp.mprResidency) return;
+  if (!vp.mprResidency || vp.mprFusion) return;
   const win = vp.draftWindow || vp.overrideWindow || vp.mprWindow;
   if (!win) return;
   volumeSend({
@@ -19392,6 +19621,7 @@ function volumeSendProbe(vp) {
 }
 
 function volumeProbeReply(vp, generation, column, row, reply) {
+  if (vp.mprFusion?.applied) return;
   if (generation !== vp.mprGeneration || !mprCell(vp) || !reply) return;
   if (reply.ok !== true) {
     // A refused probe names the refusal in its own reply and lands no ring
@@ -19432,7 +19662,7 @@ function volumeProbeWords(reply) {
 // whose offset pair inside the wrap no transform moves.
 function volumePoint(vp, event) {
   const canvas = vp.mprCanvas;
-  if (!canvas || !vp.mprFacts) return null;
+  if (!canvas || !vp.mprFacts || vp.mprFusion?.applied) return null;
   const cellBox = vp.dom.cell.getBoundingClientRect();
   if (!cellBox.width || !cellBox.height || !canvas.offsetWidth || !canvas.offsetHeight) return null;
   const unturned = volumeUnturnPoint(volumeTurnAbout(vp), event.clientX, event.clientY);
@@ -19479,7 +19709,7 @@ function syncVolumeBar(vp) {
   // record, never a stored value of the page's own, pass 6 of slice 3b,
   // and the readout prints the reply's sample count and maximum with the
   // presented payload's drawn thickness beside them.
-  const slabShown = Boolean(vp.mprMode);
+  const slabShown = Boolean(vp.mprMode) && !vp.mprFusion;
   const thicknessLabel = dom.mprThickness.closest("label");
   const blendLabel = dom.mprBlendSelect.closest("label");
   if (thicknessLabel && thicknessLabel.hidden !== !slabShown) thicknessLabel.hidden = !slabShown;
@@ -19497,7 +19727,8 @@ function syncVolumeBar(vp) {
   setViewerSelect(dom.mprBlendSelect, String(vp.mprBlend));
   const words = volumeSlabReadout(vp.mprFacts, vp.mprDrawnThickness);
   if (dom.mprSlabReadout.textContent !== words) dom.mprSlabReadout.textContent = words;
-  if (dom.mprSlabReadout.hidden !== !words) dom.mprSlabReadout.hidden = !words;
+  if (dom.fusionBar) volumeFusionSync(vp);
+  dom.mprSlabReadout.hidden = !words || !slabShown;
 }
 
 // The spawn, or the respawn after a trap. The cohort's per-spawn state
@@ -19548,6 +19779,7 @@ function volumeTrap() {
   cursorState.busy = false;
   cursorFlight += 1;
   for (const vp of viewports) {
+    vp.mprFusion = null;
     if (!mprCell(vp) || !vp.dom) continue;
     vp.mprGeneration += 1;
     if (vp.mprRemote) {
@@ -19627,6 +19859,7 @@ function volumeDispose() {
   volumePending.clear();
   volumeStagedKeys.clear();
   volumeSeriesIds.clear();
+  for (const vp of viewports) vp.mprFusion = null;
 }
 
 // The MPR preset: the outlined cell's series in the three by one layout,
@@ -19636,6 +19869,7 @@ function volumeDispose() {
 document.getElementById("mpr-preset").addEventListener("click", () => {
   const source = activeViewport();
   if (!source) return;
+  if (source.mprFusion) volumeFusionLeave(source, true);
   const refusal = volumeEntryRefusal(source);
   if (refusal) { status.textContent = refusal; return; }
   const key = source.seriesKey;
