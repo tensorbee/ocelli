@@ -740,6 +740,8 @@ VOLUME_EXPORTS = (
     "volume_bulk_ticket",
     "volume_release_bulk",
     "volume_stage",
+    "volume_stage_remote",
+    "volume_discard_remote_stage",
     "volume_construct",
     "volume_plane",
     "volume_slab",

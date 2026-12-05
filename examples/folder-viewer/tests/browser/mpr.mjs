@@ -123,10 +123,9 @@ const SAGITTAL_LETTERS = ["A", "P", "H", "F"];
 const ASPECT = 48 / 32;
 const ASPECT_TOLERANCE = 0.02;
 
-function text(value) {
-  // PS3.5 6.2. The string VRs pad with a space, which the staged parse
-  // trims, the same builder remote-display.mjs's fixture stages.
-  return Buffer.from(value.length % 2 ? value + " " : value, "ascii");
+function text(value, nul = false) {
+  // PS3.5 6.2: UI pads with one NULL, other text VRs with a space.
+  return Buffer.from(value.length % 2 ? value + (nul ? "\0" : " ") : value, "ascii");
 }
 function u16(value) {
   const bytes = Buffer.alloc(2);
@@ -144,16 +143,16 @@ function u32(value) {
  * attributes. `k` is the slice's own index in the series' geometry and
  * the Instance Number is k+1, PS3.3 C.7.6.2.1-1 for the plane elements.
  */
-function mprSlice({ uid, series, number, k, z, windowCenter, spacing = "1.0\\1.0" }) {
+function mprSlice({ uid, series, number, k, z, windowCenter, spacing = "1.0\\1.0", study = STUDY }) {
   const sopClass = "1.2.840.10008.5.1.4.1.1.2";
   const columns = 48;
   const rows = 32;
   const meta = Buffer.concat([
     longEl(0x0002, 0x0001, "OB", Buffer.from([0, 1])),
-    shortEl(0x0002, 0x0002, "UI", text(sopClass)),
-    shortEl(0x0002, 0x0003, "UI", text(uid)),
-    shortEl(0x0002, 0x0010, "UI", text("1.2.840.10008.1.2.1")),
-    shortEl(0x0002, 0x0012, "UI", text("2.25.203")),
+    shortEl(0x0002, 0x0002, "UI", text(sopClass, true)),
+    shortEl(0x0002, 0x0003, "UI", text(uid, true)),
+    shortEl(0x0002, 0x0010, "UI", text("1.2.840.10008.1.2.1", true)),
+    shortEl(0x0002, 0x0012, "UI", text("2.25.203", true)),
   ]);
   const groupLength = Buffer.alloc(4);
   groupLength.writeUInt32LE(meta.length);
@@ -169,16 +168,16 @@ function mprSlice({ uid, series, number, k, z, windowCenter, spacing = "1.0\\1.0
     Buffer.from("DICM"),
     shortEl(0x0002, 0x0000, "UL", u32(meta.length)),
     meta,
-    shortEl(0x0008, 0x0016, "UI", text(sopClass)),
-    shortEl(0x0008, 0x0018, "UI", text(uid)),
+    shortEl(0x0008, 0x0016, "UI", text(sopClass, true)),
+    shortEl(0x0008, 0x0018, "UI", text(uid, true)),
     shortEl(0x0008, 0x0060, "CS", text("CT")),
-    shortEl(0x0020, 0x000d, "UI", text(STUDY)),
-    shortEl(0x0020, 0x000e, "UI", text(series)),
+    shortEl(0x0020, 0x000d, "UI", text(study, true)),
+    shortEl(0x0020, 0x000e, "UI", text(series, true)),
     shortEl(0x0020, 0x0011, "IS", text(number)),
     shortEl(0x0020, 0x0013, "IS", text(String(k + 1))),
     // PS3.3 C.7.6.2.1-1: the slices of one volume share one Frame of
     // Reference UID, which the volume route refuses without.
-    shortEl(0x0020, 0x0052, "UI", text("2.25.2031103")),
+    shortEl(0x0020, 0x0052, "UI", text("2.25.2031103", true)),
     shortEl(0x0018, 0x0050, "DS", text("5")),
     shortEl(0x0020, 0x0032, "DS", text(`0\\0\\${z}`)),
     shortEl(0x0020, 0x0037, "DS", text("1\\0\\0\\0\\1\\0")),
@@ -1633,6 +1632,7 @@ async function observeRemoteMpr(binary, chromium, folder) {
   let inFlight = 0;
   let maxInFlight = 0;
   let hold = true;
+  let refusalCase = "";
   const browser = await chromium.launch({ args: GPU_ARGS });
   const server = await startViewer(binary, {
     OCELLI_VIEWER_STUDIES_SERVICE_URL: upstream,
@@ -1666,13 +1666,21 @@ async function observeRemoteMpr(binary, chromium, folder) {
         await new Promise(resolve => pending.set(member.uid, resolve));
       }
       const boundary = "ocelli-mpr-fixture";
+      const invalid = refusalCase && member.uid === `${ASC}.1`;
+      const part10 = invalid ? mprSlice({
+        uid: refusalCase === "sop" ? `${ASC}.999` : member.uid,
+        study: refusalCase === "study" ? "2.25.999" : STUDY,
+        series: refusalCase === "series" ? "2.25.999" : ASC,
+        number: "1", k: 0, z: 0, windowCenter: 40, spacing: "2.0\\1.5",
+      }) : member.part10;
       const body = Buffer.concat([
-        Buffer.from(`--${boundary}\r\nContent-Type: application/dicom\r\nContent-Length: ${member.part10.length}\r\n\r\n`),
-        member.part10,
+        Buffer.from(`--${boundary}\r\nContent-Type: application/dicom\r\nContent-Location: ${instances}/${member.uid}\r\nContent-Length: ${part10.length}\r\n\r\n`),
+        part10,
         Buffer.from(`\r\n--${boundary}--\r\n`),
       ]);
+      const declaredBoundary = invalid && refusalCase === "boundary" ? "wrong-boundary" : boundary;
       await route.fulfill({
-        headers: cors, contentType: `multipart/related; type="application/dicom"; boundary=${boundary}`, body,
+        headers: cors, contentType: `multipart/related; type="application/dicom"; boundary=${declaredBoundary}`, body,
       });
     } catch (error) {
       if (!page.isClosed() && !/aborted|already handled|not found/i.test(String(error))) throw error;
@@ -1687,14 +1695,21 @@ async function observeRemoteMpr(binary, chromium, folder) {
     await mode(page, 0, "axial");
     await waitFacts(page, 0);
     const moduleCount = await page.evaluate(() => window.__volumeFetches);
-    await mode(page, 0, "stack");
-
+    // Replace the local MPR source directly. The remote Display commit
+    // must retire its local residency before the next plane selection.
     await page.click("#source-dicomweb");
     await page.locator("#remote-list button", { hasText: STUDY }).click();
     await page.locator("#remote-list button", { hasText: ASC }).click();
     await page.locator("#remote-list button", { hasText: selected }).click();
+    await page.waitForFunction(() => {
+      const state = document.getElementById("remote-state")?.textContent || "";
+      if (state.includes("refused")) throw new Error(state);
+      return state.startsWith("The remote instance is fetched and validated.");
+    });
     await page.locator("#remote-display").click();
     await page.waitForFunction(() => viewports[0].remoteDisplayed);
+    assert.equal(await page.evaluate(() => viewports[0].mprMode), null,
+      "remote activation retired the local MPR source");
     await mode(page, 0, "acquired");
     await pollRemote(() => pending.size === 2, "two remote WADO requests were admitted");
     assert.equal(await page.evaluate(() => viewports[0].dom.remoteWrap.hidden), false, "staging kept the remote stack visible");
@@ -1709,17 +1724,58 @@ async function observeRemoteMpr(binary, chromium, folder) {
     assert.equal(acquired.index, 2, "the acquired plane starts at the originally displayed SOP");
     assert.equal(acquired.facts.columnMm, 1.5);
     assert.equal(acquired.facts.rowMm, 2);
+    const acquiredProbe = await probeAt(page, 0, 0.02, 0.5);
+    // PS3.3 C.7.6.2.1-1: selected k=2 has modality 20*k at
+    // column zero and patient z=5*k, independently of UID arrival order.
+    assert.equal(acquiredProbe.value, 40, "the remote acquired probe identifies physical slice k=2");
+    assert.equal(acquiredProbe.patientZ, 10, "the remote plane uses the selected slice's patient position");
     assert.equal(maxInFlight, 2);
     assert.deepEqual([...requested].sort(), membership.map(member => member.uid).sort());
     assert.equal(requested.filter(uid => uid === first).length, 1);
     assert.equal(await page.evaluate(() => window.__volumeFetches), moduleCount, "the local and remote route share one module");
     assert.equal(await page.evaluate(() => viewports[0].dom.remoteWrap.hidden), true, "the settled plane owns the surface");
+    await page.locator("#series-list button", { hasText: "#2" }).first().click();
+    assert.match(await page.locator("#remote-state").textContent(), /Show local before opening a local series/);
+    assert.equal((await state(page, 0)).residency, acquired.residency,
+      "refused local-series replacement preserves the remote residency");
+    assert.equal((await probeAt(page, 0, 0.02, 0.5)).value, 40,
+      "refused local-series replacement preserves physical remote pixels");
+    await page.evaluate(() => setTool("wl"));
+    const beforeWindow = await page.evaluate(() => ({ ...viewports[0].mprWindow }));
+    const centre = await canvasCenter(page, 0);
+    await page.mouse.move(centre.x, centre.y);
+    await page.mouse.down();
+    await page.mouse.move(centre.x + 25, centre.y + 15, { steps: 3 });
+    await page.mouse.up();
+    await page.waitForFunction((prior) => viewports[0].mprWindow &&
+      (viewports[0].mprWindow.center !== prior.center || viewports[0].mprWindow.width !== prior.width), beforeWindow);
+    assert.equal(await page.evaluate(() => viewports[0].remoteDisplayed), true,
+      "ordinary plane W/L preserves the remote owner");
+    assert.equal((await state(page, 0)).residency, acquired.residency);
+    await page.evaluate(() => setTool("scroll"));
 
     await mode(page, 0, "sagittal");
     await waitFacts(page, 0);
     const sagittal = await state(page, 0);
     assert.deepEqual([sagittal.facts.width, sagittal.facts.height], [32, 4]);
     assert.deepEqual([sagittal.facts.columnMm, sagittal.facts.rowMm], [2, 5]);
+    await choosePicker(page, page.locator('.cell[data-cell="0"] .mpr-blend-select'), "3");
+    const thickness = page.locator('.cell[data-cell="0"] .mpr-thickness');
+    await thickness.fill("3");
+    await thickness.press("Tab");
+    const gpuBind = (await log(page)).some(entry => entry.dir === "in" && entry.m.kind === "status" && entry.m.gpu === 1);
+    if (gpuBind) {
+      await page.waitForFunction(() => viewports[0].mprFacts?.sampleCount === 3);
+      assert.equal(await page.evaluate(() => viewports[0].mprDrawnSlab), true,
+        "the remote residency draws an average slab through the same worker");
+    } else {
+      await page.waitForFunction(() => viewports[0].mprThicknessMm === 0);
+      assert.match(await statusText(page), /tier-c-unavailable/,
+        "the remote CPU plane names its unavailable thick slab and keeps the plane");
+    }
+    await thickness.fill("0");
+    await thickness.press("Tab");
+    await page.waitForFunction(() => viewports[0].mprShownSnap?.thickness === 0);
     await mode(page, 0, "stack");
     assert.equal(await page.evaluate(() => viewports[0].dom.remoteWrap.hidden), false);
 
@@ -1733,6 +1789,37 @@ async function observeRemoteMpr(binary, chromium, folder) {
     await waitFacts(page, 0);
     assert.equal(await page.evaluate(() => viewports[0].dom.remoteWrap.hidden), true);
     assert.equal(requested.filter(uid => uid === selected).length, 1, "cancellation and retry reuse the displayed instance");
+
+    for (const rejected of ["study", "series", "sop", "boundary"]) {
+      await mode(page, 0, "stack");
+      refusalCase = rejected;
+      await mode(page, 0, "axial");
+      await page.waitForFunction(() => viewports[0].mprMode === null, null, { timeout: 40000 });
+      assert.equal(await page.evaluate(() => viewports[0].dom.remoteWrap.hidden), false,
+        `${rejected} refusal preserves the displayed remote stack`);
+      assert.equal(await page.evaluate(() => viewports[0].remoteDisplayed), true,
+        `${rejected} refusal preserves the remote source`);
+      assert.match(await statusText(page), rejected === "boundary" ? /parse/ : /remote-identity/,
+        `${rejected} refusal is named`);
+      refusalCase = "";
+      await mode(page, 0, "acquired");
+      await waitFacts(page, 0);
+      const retried = await probeAt(page, 0, 0.02, 0.5);
+      assert.equal(retried.value, 40, `${rejected} refusal leaves a valid physical-frame retry`);
+    }
+    assert.equal(requested.filter(uid => uid === selected).length, 1, "all refusal retries reuse the displayed snapshot");
+    await mode(page, 0, "stack");
+    await page.click("#mpr-preset");
+    for (const cell of [0, 1, 2]) await waitFacts(page, cell);
+    const preset = await page.evaluate(() => viewports.slice(0, 3).map(vp => ({
+      shown: vp.dom.cell.getClientRects().length > 0, mode: vp.mprMode,
+      residency: vp.mprResidency, cohort: vp.mprRemote?.cohort?.series,
+    })));
+    assert.ok(preset.every(cell => cell.shown), "the remote MPR preset opens three visible cells");
+    assert.deepEqual(preset.map(cell => cell.mode), ["axial", "sagittal", "coronal"]);
+    assert.equal(new Set(preset.map(cell => cell.residency)).size, 1, "the preset shares one remote residency");
+    assert.equal(new Set(preset.map(cell => cell.cohort)).size, 1, "the preset shares one retrieval cohort");
+    assert.equal(requested.filter(uid => uid === selected).length, 1, "the remote preset reuses the displayed snapshot");
     assert.deepEqual(errors, []);
   } finally {
     for (const release of pending.values()) release();

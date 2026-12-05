@@ -39,6 +39,7 @@ const constants = new Map(declarations
   .map(node => [node.name.getText(parsed), node.getText(parsed)]));
 
 function page(names: string[], globals: Record<string, unknown> = {}) {
+  if (names.includes("volumeSeriesId")) names = [...names, "volumeNextSeriesId"];
   if (names.some(name => ["volumeConstructCell", "volumeSendPlane", "volumeSendWindow", "volumeSendProbe", "volumeLeaveCell"].includes(name))) {
     names = [...new Set([...names, "volumeViewportSeries"])];
   }
@@ -58,6 +59,206 @@ function page(names: string[], globals: Record<string, unknown> = {}) {
     return fn(...args);
   } };
 }
+
+describe("F203 remote MPR admission", () => {
+  const identity = { studyUid: "2.25.20301", seriesUid: "2.25.20302", instanceUid: "2.25.203.2" };
+
+  function inventory(pages: Array<Array<Record<string, unknown>>>) {
+    const staged: Array<{ identity: { instanceUid: string }; body: ArrayBuffer }> = [];
+    const requested: Array<{ instanceUid: string }> = [];
+    const offsets: number[] = [];
+    const controller = new AbortController();
+    const body = new Uint8Array([7, 8, 9]).buffer;
+    const source = {
+      identity, boundary: "remote-slices", body,
+      provider: {
+        searchInstances: (_study: string, _series: string, options: { offset: number }) => {
+          offsets.push(options.offset);
+          return Promise.resolve({ rows: pages.shift() ?? [] });
+        },
+        retrieveVolumeSlices: (identities: Array<{ instanceUid: string }>) => {
+          requested.push(...identities);
+          return Promise.resolve();
+        },
+      },
+    };
+    const cohort = { source, controller, cells: new Map(), selectedIndex: null, ready: false };
+    const p = page(["volumeFetchRemoteCohort"], {
+      volumeStageRemoteSlice: (_cohort: unknown, slice: typeof staged[number]) => {
+        staged.push(slice);
+        return Promise.resolve();
+      },
+    });
+    return { p, cohort, staged, requested, offsets, body };
+  }
+
+  it("captures terminal pagination and stable source order without fetching the selected instance twice", async () => {
+    const observation = inventory([
+      [{ instanceUid: "2.25.203.3" }, { instanceUid: identity.instanceUid }],
+      [{ instanceUid: "2.25.203.1" }], [],
+    ]);
+    await observation.p.call("volumeFetchRemoteCohort", observation.cohort);
+    expect(observation.offsets).toEqual([0, 2, 3]);
+    expect(observation.cohort.selectedIndex).toBe(1);
+    expect(observation.requested.map(row => row.instanceUid)).toEqual(["2.25.203.1", "2.25.203.3"]);
+    expect(observation.staged).toHaveLength(1);
+    const selected = observation.staged.at(0);
+    if (!selected) throw new Error("selected slice was not staged");
+    expect(selected.body).not.toBe(observation.body);
+    expect(new Uint8Array(selected.body)).toEqual(new Uint8Array(observation.body));
+    expect(observation.cohort.ready).toBe(true);
+  });
+
+  it.each([
+    { name: "repeated page", pages: [[{ instanceUid: identity.instanceUid }], [{ instanceUid: identity.instanceUid }]] },
+    { name: "missing displayed SOP", pages: [[{ instanceUid: "2.25.203.1" }, { instanceUid: "2.25.203.3" }], []] },
+    { name: "wrong parent study", pages: [[{ instanceUid: identity.instanceUid, returnedStudyUid: "2.25.999" }]] },
+    { name: "wrong parent series", pages: [[{ instanceUid: identity.instanceUid, returnedSeriesUid: "2.25.999" }]] },
+    { name: "more than 2048 unique instances", pages: [Array.from({ length: 2049 }, (_, index) => ({ instanceUid: `2.25.203.${index}` }))] },
+  ])("refuses $name before staging or fetching missing slices", async ({ pages }) => {
+    const observation = inventory(pages);
+    await expect(observation.p.call("volumeFetchRemoteCohort", observation.cohort)).rejects.toHaveProperty("refusal");
+    expect(observation.staged).toEqual([]);
+    expect(observation.requested).toEqual([]);
+    expect(observation.cohort.ready).toBe(false);
+  });
+
+  it("ends the previous local MPR before activating a remote stack in the same cell", () => {
+    const canvas = { style: {} };
+    const source = {};
+    const vp = {
+      cell: 0, mprMode: "axial" as string | null, remoteDisplayed: false,
+      zoomMode: "fit", dom: {
+        cell: { clientWidth: 200, clientHeight: 150 },
+        remoteWrap: { children: [canvas], hidden: true },
+      },
+    };
+    let released = 0;
+    const p = page(["showRemoteFrame", "mprCell"], {
+      remoteOwner: { spawn: 1, vp, sourceKind: 0, frames: 1, volumeSource: source },
+      remotePairs: new Map([[1, { canvas }]]), activeCell: -1,
+      volumeLeaveCell: (cell: typeof vp) => { released += 1; cell.mprMode = null; },
+      syncVolumeBar: () => undefined, scheduleLink: () => undefined,
+      syncChecksBadge: () => undefined, remotePrepareActivation: () => undefined,
+      document: { getElementById: () => ({ hidden: false }) },
+      positionRemotePanel: () => undefined, remoteSyncViewportChrome: () => undefined,
+      remoteState: () => undefined, remoteIccNotice: () => "",
+      paintOverlays: () => undefined, paintEdges: () => undefined,
+      clearLine: () => undefined, remoteSyncActions: () => undefined,
+    });
+    p.call("showRemoteFrame", vp);
+    expect(released).toBe(1);
+    expect(vp.mprMode).toBeNull();
+    expect(vp.remoteDisplayed).toBe(true);
+    // An ordinary repaint of the same remote owner releases no other hold.
+    p.call("showRemoteFrame", vp);
+    expect(released).toBe(1);
+  });
+
+  it("keeps the remote stack visible until the matching first presented plane", () => {
+    const vp = {
+      cell: 0, mprMode: "axial", mprGeneration: 3, mprResidency: 7,
+      mprRemote: { shown: false }, mprFacts: null, mprEntryWindow: null,
+      mprShownSnap: null, mprDrawnSlab: false, mprDrawnThickness: 0,
+      dom: { remoteWrap: { hidden: false } },
+    };
+    let synced = 0;
+    const p = page(["volumePlaneReply", "volumeEvents", "mprCell", "volumeModeWire", "volumeWindowFnName"], {
+      viewports: [vp], valueState: { cell: -1 },
+      syncStage: () => { synced += 1; },
+      volumeLayout: () => undefined, paintEdges: () => undefined,
+      paintOverlays: () => undefined, syncVolumeBar: () => undefined,
+      volumeSchedule: () => undefined,
+    });
+    const drawn = { mode: "axial", index: 2, horizontal: 0, vertical: 0, thickness: 0, seq: 1 };
+    p.call("volumePlaneReply", vp, 3, drawn, {
+      ok: true, residencyId: 7, width: 48, height: 32,
+      columnMm: 1.5, rowMm: 2, windowCentre: 40, windowWidth: 400,
+    });
+    expect(vp.mprRemote.shown).toBe(false);
+    expect(vp.dom.remoteWrap.hidden).toBe(false);
+    const presented = { kind: "presented", viewport: 0, residency: 7,
+      mode: 1, index: 2, horizontal: 0, vertical: 0, slabThickness: 0 };
+    p.call("volumeEvents", [{ ...presented, residency: 6 }, { ...presented, index: 1 }]);
+    expect(vp.mprRemote.shown).toBe(false);
+    p.call("volumeEvents", [presented]);
+    expect(vp.mprRemote.shown).toBe(true);
+    expect(vp.dom.remoteWrap.hidden).toBe(true);
+    expect(synced).toBe(1);
+    p.call("volumeEvents", [presented]);
+    expect(synced).toBe(1);
+  });
+
+  it("names a local-series replacement refusal while preserving shown remote MPR", () => {
+    const notices: string[] = [];
+    const vp = { remoteDisplayed: true, mprRemote: { shown: true }, mprMode: "axial", mprResidency: 7, seriesKey: "old-local" };
+    const p = page(["loadSeries", "remoteOwns"], {
+      remoteState: (notice: string) => { notices.push(notice); },
+      remoteSyncViewportChrome: () => undefined,
+      seriesByKey: { get: () => { throw new Error("a refused replacement must not look up local series"); } },
+    });
+    p.call("loadSeries", vp, "new-local");
+    expect(notices).toEqual(["Show local before opening a local series."]);
+    expect(vp).toMatchObject({ remoteDisplayed: true, mprMode: "axial", mprResidency: 7, seriesKey: "old-local" });
+  });
+
+  it("admits the MPR preset layout only for the displayed remote source", () => {
+    const source = {};
+    const remote = { remoteDisplayed: true, remoteMprSource: source };
+    let refusals = 0;
+    const p = page(["setLayout"], {
+      viewports: [remote], remoteOwns: () => true,
+      remoteLocalAction: () => { refusals += 1; return false; },
+      remoteDisplayTarget: null, MAX_SIDE: 3, layout: {},
+      clamp: (value: number, low: number, high: number) => Math.min(high, Math.max(low, value)),
+      ensureViewport: () => { throw new Error("layout admission reached"); },
+    });
+    expect(() => p.call("setLayout", 3, 1, source)).toThrow("layout admission reached");
+    expect(refusals).toBe(0);
+    expect(() => p.call("setLayout", 3, 1, {})).not.toThrow();
+    expect(refusals).toBe(1);
+    expect(() => p.call("setLayout", 3, 1)).not.toThrow();
+    expect(refusals).toBe(2);
+  });
+
+  it("gives remote cohorts distinct numeric identities without retaining their encoded sources in the ID map", () => {
+    const sourceA = { body: new ArrayBuffer(4) };
+    const sourceB = { body: new ArrayBuffer(4) };
+    const a = { mprRemote: { source: sourceA, cohort: null } };
+    const b = { mprRemote: { source: sourceB, cohort: null } };
+    const p = page(["volumeStageRemote", "volumeRemoteCohorts", "volumeSeriesId", "volumeSeriesIds"], {
+      volumeFetchRemoteCohort: () => new Promise<void>(() => undefined),
+    });
+    const localId = p.call("volumeSeriesId", "local-series");
+    p.call("volumeStageRemote", a, 1);
+    p.call("volumeStageRemote", b, 1);
+    const cohorts = p.context.volumeRemoteCohorts as Map<unknown, { series: number }>;
+    expect(new Set([localId, cohorts.get(sourceA)?.series, cohorts.get(sourceB)?.series]).size).toBe(3);
+    expect([...((p.context.volumeSeriesIds as Map<unknown, number>).keys())]).toEqual(["local-series"]);
+    expect(p.call("volumeSeriesId", "local-series")).toBe(localId);
+  });
+
+  it("keeps a shared cohort alive until the last waiting cell leaves", () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const source = {};
+    const a = { mprRemote: null as unknown };
+    const b = { mprRemote: null as unknown };
+    const cohort = { source, series: 31, controller: new AbortController(), cells: new Map([[a, 1], [b, 2]]) };
+    a.mprRemote = { cohort };
+    b.mprRemote = { cohort };
+    const p = page(["volumeDetachRemote", "volumeNextId", "volumeRemoteCohorts"], {
+      volumeSend: (message: Record<string, unknown>) => { sent.push(message); },
+    });
+    (p.context.volumeRemoteCohorts as Map<unknown, unknown>).set(source, cohort);
+    p.call("volumeDetachRemote", a);
+    expect(cohort.controller.signal.aborted).toBe(false);
+    expect(sent).toEqual([]);
+    p.call("volumeDetachRemote", b);
+    expect(cohort.controller.signal.aborted).toBe(true);
+    expect(sent).toMatchObject([{ kind: "remote-discard", series: 31 }]);
+    expect((p.context.volumeRemoteCohorts as Map<unknown, unknown>).size).toBe(0);
+  });
+});
 
 describe("F203 slice D page halves", () => {
   it("maps the five plane modes to the worker's wire codes", () => {
@@ -482,6 +683,27 @@ describe("F203 slice D page halves", () => {
     p2.call("onPointerDown", event);
     expect((p2.context.status as { textContent: string }).textContent).toBe("");
     expect(runInContext("draft && draft.kind", p2.context)).toBe("length");
+  });
+
+  it("starts a remote plane W/L drag from its applied window without a local frame window", async () => {
+    const vp = { cell: 0, mprMode: "axial", remoteDisplayed: true, mprRemote: { shown: true },
+      mprWindow: { center: 59, width: 400, fn: "LINEAR" }, mprWindowDirty: false };
+    let scheduled = 0;
+    const p = page(["onPointerDown", "viewerPickerTarget", "mprCell", "isDraw", "DRAW", "dragWindow", "knownFunction", "scheduleLive"], {
+      activeViewport: () => vp, viewportAt: () => vp, remoteOwns: () => true,
+      remoteLocalAction: () => true, displayedImage: () => null,
+      currentWindowText: () => "", pointerMode: () => "wl", lensPressMode: () => "",
+      sculpt: null, draft: null, tool: "wl", selected: null, drag: null,
+      wrap: { setPointerCapture: () => undefined },
+      SHAPES: [], CLICK_SHAPES: [], NAV: ["wl"], paintMarks: () => undefined,
+      renderInk: () => undefined, volumeSchedule: () => { scheduled += 1; },
+    });
+    p.call("onPointerDown", { button: 0, pointerId: 7, clientX: 20, clientY: 30,
+      target: { closest: () => null }, preventDefault: () => undefined });
+    expect(runInContext("drag && [drag.originCenter, drag.originWidth]", p.context)).toEqual([59, 400]);
+    await p.call("scheduleLive", vp);
+    expect(vp.mprWindowDirty).toBe(true);
+    expect(scheduled).toBe(1);
   });
 
   it("schedules the histogram on an MPR entry, leave and mode change", () => {

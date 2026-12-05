@@ -1,7 +1,7 @@
 # Cache
 
 **F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227, F-246, F-248, F-275, F-279, F-203, F-277
-**Last updated:** 2026-12-04
+**Last updated:** 2026-12-05
 
 One budget, three tiers, explicit eviction. HLD section 8's sentence, and HLD
 section 20's `Budgeted` trait and `Lru<K, V>`, made into `crates/ocelli-cache`.
@@ -203,6 +203,17 @@ runs, `VolumeError::ResidencyExceeded`, and when a new construct would pass
 the budget's sum it evicts only the residencies no other viewport holds,
 least recently used first, and refuses with the table untouched when even
 all of them together free too little.
+
+For DICOMweb MPR, the displayed source owns one selected multipart snapshot
+bounded at 32 MiB. The page transfers a copy on entry so a retry does not
+fetch the selected instance again. Source release drops that snapshot.
+Remote pending bodies share a separate aggregate 256 MiB staging cap in the
+volume worker. At most two provider operations are live, including QIDO and
+WADO, and a collector waits for its received body to stage before admitting
+another. Successful construct drops the pending bodies. The last recipient's
+cancellation discards its pending cohort without clearing local staging or
+another cohort. The selected snapshot, pending encoded bytes and assembled
+volume are separate bounds.
 
 An upload is held only while it is read and decoded. The folder viewer keeps
 at most four request bodies at once. That four is the coefficient of `S_max`

@@ -849,9 +849,8 @@ export class DicomwebProvider {
       }
       reject(new OcelliError("Network", "qido search failed"));
     } finally {
-      this.#live.delete(entry);
       this.#removeExternalListener(externalSignal, externalListener);
-      this.#drainQueued();
+      this.#releaseOperation(entry);
     }
   }
 

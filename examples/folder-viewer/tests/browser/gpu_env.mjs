@@ -3,8 +3,13 @@
 // identical copies in mpr.mjs and slab.mjs and could drift. One module
 // exports them, both suites import it, and each still runs on its own.
 
-/** The GPU row launch args: a realm whose worker resolves an adapter. */
-export const GPU_ARGS = ["--enable-unsafe-webgpu", "--enable-features=WebGPU", "--use-angle=metal", "--ignore-gpu-blocklist"];
+/** Select the native browser backend on macOS and Linux. */
+const GPU_BACKEND = process.platform === "darwin"
+  ? ["--enable-features=WebGPU", "--use-angle=metal"]
+  : process.platform === "linux"
+    ? ["--enable-features=Vulkan,WebGPU", "--use-angle=vulkan"]
+    : ["--enable-features=WebGPU"];
+export const GPU_ARGS = ["--enable-unsafe-webgpu", ...GPU_BACKEND, "--ignore-gpu-blocklist"];
 
 /** Both GPU APIs are unavailable in the dedicated tier C rows. */
 export const TIER_C_ARGS = ["--disable-features=WebGPU", "--disable-webgl"];

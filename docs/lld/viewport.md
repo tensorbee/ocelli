@@ -1,7 +1,7 @@
 # Viewport
 
 **F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253
-**Last updated:** 2026-12-04
+**Last updated:** 2026-12-05
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
 `RenderGraph::set_view` uploads the CSS matrix `View::camera_matrix` returns
@@ -342,6 +342,17 @@ browser answers with at bind time, refused by name unless the fresh adapter's
 facts, full limits and full feature set match the resolved candidate's, and
 the tier resolves once per worker, the adapter `resolvedTier` kept stored for
 the open, so a GPU bind never runs a second detection.
+
+Local and DICOMweb series use that same worker. A remote cohort is shared
+by its waiting cells, independently of their canvas generations. The selected
+instance's retained multipart snapshot is staged once, and missing instances
+are retrieved against the complete bounded inventory. Every body carries its
+expected Study, Series and SOP Instance UID through the bulk adapter. The
+worker validates those identities before geometry and decode. A remote stack
+remains visible until the matching first presented plane, and a failed entry
+returns to that stack. Leaving the final recipient aborts retrieval and drops
+only that cohort's pending bytes. A new remote Display retires a previous local
+MPR hold before its plane controls can target the new source.
 
 ## Thick slab
 

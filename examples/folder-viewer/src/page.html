@@ -507,7 +507,7 @@
     left: 50%;
     bottom: 6px;
     transform: translateX(-50%);
-    z-index: 3;
+    z-index: 5;
     display: flex;
     gap: 6px;
     align-items: center;
@@ -4624,6 +4624,7 @@ function showRemoteFrame(vp) {
   pair.canvas.style.width = Math.max(1, dom.cell.clientWidth) + "px";
   pair.canvas.style.height = Math.max(1, dom.cell.clientHeight) + "px";
   const activating = !vp.remoteDisplayed;
+  if (activating && mprCell(vp)) volumeLeaveCell(vp);
   if (activating && vp.zoomMode === "one") {
     fitView(vp, { remoteActivation: true, propagate: false });
   }
@@ -6499,7 +6500,11 @@ function greyAspect(facts) {
 // series row did before viewports. Only a drop keeps the view of a viewport
 // that already shows the series, which `onCellDrop` decides.
 function loadSeries(vp, key) {
-  if (remoteOwns(vp)) return;
+  if (remoteOwns(vp)) {
+    remoteState("Show local before opening a local series.");
+    remoteSyncViewportChrome(vp);
+    return;
+  }
   const series = seriesByKey.get(key);
   if (!vp || !series) return;
   if (vp.signal || vp.signalRequest || vp.signalDisplayed) retireSignal(vp);
@@ -10768,7 +10773,7 @@ function onWheel(event) {
 
 async function scheduleLive(vp) {
   if (vp.signalDisplayed || vp.signalRequest) return false;
-  if (remoteOwns(vp)) return;
+  if (remoteOwns(vp) && !vp.mprRemote?.shown) return;
   // An MPR cell's drag preview is the window message, sent with the next
   // animation frame's batched flush. No grey trial is fetched.
   if (mprCell(vp)) {
@@ -10954,7 +10959,7 @@ function onPointerDown(event) {
   // D9: with none adopted yet there is no window to start from, so the
   // drag keeps the plane.
   if (mode === "wl" && mprCell(vp) && !vp.draftWindow && !vp.mprWindow && !vp.overrideWindow) return;
-  if (mode === "wl" && !vp.shownWindow && !vp.overrideWindow && currentWindowText(vp, "windowCenter") === "") return;
+  if (mode === "wl" && !mprCell(vp) && !vp.shownWindow && !vp.overrideWindow && currentWindowText(vp, "windowCenter") === "") return;
   // The eraser and the sculptor route here, before the generic drag the
   // press would otherwise start. A press on a mark's own six screen pixel
   // hit stroke never reaches this line, because the early return above
@@ -16349,9 +16354,10 @@ function openTile(vp, event) {
 
 // Columns and rows each from 1 to MAX_SIDE. A cell the layout hides keeps
 // its record, and its tokens move on so no late frame paints into it.
-function setLayout(columns, rows) {
+function setLayout(columns, rows, mprSource) {
   const remote = viewports.find(vp => remoteOwns(vp));
-  if (remote && !remoteLocalAction(remote)) return;
+  const sameMprSource = mprSource && remote?.remoteMprSource === mprSource;
+  if (remote && !sameMprSource && !remoteLocalAction(remote)) return;
   if (remoteDisplayTarget?.vp) remoteLocalAction(remoteDisplayTarget.vp);
   const width = clamp(Math.floor(Number(columns) || 1), 1, MAX_SIDE);
   const height = clamp(Math.floor(Number(rows) || 1), 1, MAX_SIDE);
@@ -18293,6 +18299,7 @@ let volumeNextId = 1;
 let volumeRaf = 0;
 // The page's numeric series keys, one staged set per key, per spawn.
 const volumeSeriesIds = new Map();
+let volumeNextSeriesId = 1;
 // The staged record, S1 and D1: a key is "staging" while its bytes are in
 // flight, so three preset cells over one series post the bytes once, and
 // "resident" once a construct took them. The worker drops a series' staged
@@ -18309,11 +18316,12 @@ const volumePending = new Map();
 // The staged set's numeric key, an arbitrary correlation in the way the
 // decode route's id is, never a DICOM UID and never a native SeriesId.
 function volumeSeriesId(key) {
-  let id = volumeSeriesIds.get(key);
+  let id = key === undefined ? undefined : volumeSeriesIds.get(key);
   if (id === undefined) {
-    id = volumeSeriesIds.size + 1;
+    id = volumeNextSeriesId;
     if (id > 0xFFFFFFFF) return 0;
-    volumeSeriesIds.set(key, id);
+    volumeNextSeriesId += 1;
+    if (key !== undefined) volumeSeriesIds.set(key, id);
   }
   return id;
 }
@@ -18379,6 +18387,17 @@ function volumeEvents(events) {
     if (!event || event.kind !== "presented" || !Number.isInteger(event.viewport)) continue;
     const vp = viewports[event.viewport];
     if (!vp || !mprCell(vp) || event.residency !== vp.mprResidency) continue;
+    const accepted = vp.mprShownSnap;
+    if (vp.mprRemote && !vp.mprRemote.shown && accepted &&
+      event.mode === volumeModeWire(accepted.mode) &&
+      event.index === accepted.index &&
+      event.horizontal === Math.fround(accepted.horizontal) &&
+      event.vertical === Math.fround(accepted.vertical) &&
+      event.slabThickness === Math.fround(accepted.thickness)) {
+      vp.mprRemote.shown = true;
+      vp.dom.remoteWrap.hidden = true;
+      syncStage(vp);
+    }
     const drawn = Number(event.slabThickness);
     if (Number.isFinite(drawn)) {
       const slab = drawn > 0;
@@ -18784,7 +18803,7 @@ function volumeStageRemote(vp, generation) {
     source, cells: new Map([[vp, generation]]), controller: new AbortController(),
     series: 0, selectedIndex: null, ready: false,
   };
-  cohort.series = volumeSeriesId(cohort);
+  cohort.series = volumeSeriesId();
   remote.cohort = cohort;
   volumeRemoteCohorts.set(source, cohort);
   volumeFetchRemoteCohort(cohort).catch((error) => {
@@ -19167,11 +19186,6 @@ function volumeSlabReply(vp, generation, drawn, reply) {
     if (drawn.seq === vp.mprSendSeq) volumeRefusalRestore(vp);
     return;
   }
-  if (vp.mprRemote && !vp.mprRemote.shown) {
-    vp.mprRemote.shown = true;
-    vp.dom.remoteWrap.hidden = true;
-    syncStage(vp);
-  }
   // F-252. The accepted reply stamps what the cell shows with the mode
   // and index its slab message carried, the slab's centre plane the
   // cursor reads, the sprint merge review's D1 ruling.
@@ -19228,11 +19242,6 @@ function volumePlaneReply(vp, generation, drawn, reply) {
     // writes the truth when it lands.
     if (drawn.seq === vp.mprSendSeq) volumeRefusalRestore(vp);
     return;
-  }
-  if (vp.mprRemote && !vp.mprRemote.shown) {
-    vp.mprRemote.shown = true;
-    vp.dom.remoteWrap.hidden = true;
-    syncStage(vp);
   }
   // F-252. The accepted reply stamps what the cell shows with the mode
   // and index its plane message carried.
@@ -19437,6 +19446,7 @@ function volumeEnsure() {
   if (volumeWorker) return volumeWorker;
   volumeSpawn += 1;
   volumeSeriesIds.clear();
+  volumeNextSeriesId = 1;
   volumeStagedKeys.clear();
   volumeStageWaiters.clear();
   volumePending.clear();
@@ -19562,12 +19572,12 @@ document.getElementById("mpr-preset").addEventListener("click", () => {
   const refusal = volumeEntryRefusal(source);
   if (refusal) { status.textContent = refusal; return; }
   const key = source.seriesKey;
-  setLayout(3, 1);
+  const remoteSource = source.mprRemote?.source || source.remoteMprSource;
+  setLayout(3, 1, remoteSource);
   const modes = ["axial", "sagittal", "coronal"];
   for (let cell = 0; cell < modes.length; cell += 1) {
     const vp = viewports[cell];
     if (!vp) continue;
-    const remoteSource = source.mprRemote?.source || source.remoteMprSource;
     if (remoteSource) {
       if (vp.mprRemote?.source !== remoteSource && mprCell(vp)) volumeLeaveCell(vp);
       volumeSetMode(vp, modes[cell], remoteSource);

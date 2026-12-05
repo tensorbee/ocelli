@@ -330,7 +330,7 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
   }
   for (const name of new Set(["remoteSyncPresets", "remoteCatalogue", "positionRemotePanel", "remoteOwns", "remoteState", "remoteError", "blankViewport", "fileSerial", "drawable", "autoWords", "iccWarning", "turnedOrFlipped",
     // F-246. The selector state paintOverlays and the lifecycle resync.
-    "updateInterpControl", "setViewerSelect", ...names])) {
+    "updateInterpControl", "setViewerSelect", "syncVolumeBar", "mprCell", ...names])) {
     const text = functions.get(name);
     if (!text) throw new Error("missing actual page function " + name);
     runInContext(text, context);

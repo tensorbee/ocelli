@@ -53,7 +53,7 @@ import {
   writeCommands,
   writeStack,
 } from "./index.js";
-import { previewCpuCanvasResize } from "./bulk.js";
+import { previewCpuCanvasResize, writeVolumeInstance, type SessionVolumeExports } from "./bulk.js";
 import type { CacheReleasedPayload, PackedCommand } from "./index.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -1313,5 +1313,74 @@ describe("wasm session boundary", () => {
     expect(
       showResident(wasm, { index: 1, epoch, content: 0x2_0000_0007n, columns: 512, rows: 512 }),
     ).toBe(false);
+  });
+});
+
+
+/** F-203 remote admission uses the real release volume exports, separately
+ * from the render-session dev module above. Build with bin/ocelli.sh
+ * wasm-volume before the explicit boundary suite. No canvas or GPU is
+ * required for ticketed encoded-byte staging and pending-cohort discard. */
+async function loadVolumeModule(): Promise<SessionVolumeExports & {
+  volume_stage_remote(ticket: number, len: number, series: number, instance: number, stack: number, boundary: string, identity: string): number;
+  volume_discard_remote_stage(series: number): number;
+}> {
+  const root = join(ROOT, "crates/ocelli-wasm/pkg-volume");
+  const glue = await import(`${pathToFileURL(join(root, "ocelli_wasm.js")).href}?volume=${instance++}`);
+  const raw = await glue.default({ module_or_path: await readFile(join(root, "ocelli_wasm_bg.wasm")) });
+  return { ...glue, memory: raw.memory };
+}
+
+describe("volume remote staging built boundary", () => {
+  it("refuses zero allocation and stale tickets after actual address reuse", async () => {
+    const wasm = await loadVolumeModule();
+    expect(wasm.volume_alloc(0)).toBe(0);
+    expect(wasm.volume_bulk_ticket()).toBe(0);
+    const oldAddress = wasm.volume_alloc(4);
+    const oldTicket = wasm.volume_bulk_ticket();
+    expect(oldAddress).toBeGreaterThan(0);
+    expect(wasm.volume_release_bulk(oldTicket)).toBe(1);
+    const address = wasm.volume_alloc(4);
+    const ticket = wasm.volume_bulk_ticket();
+    expect(address).toBe(oldAddress);
+    expect(ticket).not.toBe(oldTicket);
+    expect(wasm.volume_release_bulk(oldTicket)).toBe(0);
+    expect(wasm.volume_stage_remote(oldTicket, 4, 31, 0, 0, "boundary", "2.25.1\n2.25.2\n2.25.3")).toBe(0);
+    expect(wasm.volume_bulk_ticket()).toBe(ticket);
+    expect(wasm.volume_stage_remote(ticket, 4, 31, 0, 0, "boundary", "bad-identity")).toBe(0);
+    expect(wasm.volume_bulk_ticket()).toBe(ticket);
+    expect(wasm.volume_release_bulk(ticket)).toBe(1);
+    writeVolumeInstance(wasm, new Uint8Array([1, 2, 3, 4]), {
+      series: 31, instance: 0, stack: 0, kind: 1, boundary: "boundary",
+      expected: ["2.25.1", "2.25.2", "2.25.3"],
+    });
+    expect(wasm.volume_bulk_ticket()).toBe(0);
+    expect(wasm.volume_discard_remote_stage(31)).toBe(1);
+    expect(wasm.volume_discard_remote_stage(31)).toBe(0);
+  });
+
+  it("builds the public adapter view after real memory growth and preserves local staging on remote discard", async () => {
+    const wasm = await loadVolumeModule();
+    const before = wasm.memory.buffer;
+    const bytes = new Uint8Array(before.byteLength + 65536);
+    bytes[0] = 17;
+    bytes[bytes.length - 1] = 29;
+    writeVolumeInstance(wasm, new Uint8Array([3, 4]), { series: 40, instance: 0, stack: 0, kind: 0 });
+    writeVolumeInstance(wasm, bytes, {
+      series: 41, instance: 0, stack: 0, kind: 1, boundary: "boundary",
+      expected: ["2.25.1", "2.25.2", "2.25.3"],
+    });
+    expect(wasm.memory.buffer).not.toBe(before);
+    expect(wasm.volume_bulk_ticket()).toBe(0);
+    expect(wasm.volume_discard_remote_stage(41)).toBe(1);
+    expect(wasm.volume_discard_remote_stage(40)).toBe(0);
+    // Replacing a still-local slot after remote discard confirms it was
+    // retained as local, rather than removed or converted to remote.
+    expect(() => writeVolumeInstance(wasm, new Uint8Array([5, 6]), {
+      series: 40, instance: 0, stack: 0, kind: 1, boundary: "boundary",
+      expected: ["2.25.1", "2.25.2", "2.25.3"],
+    })).toThrowError(expect.objectContaining({ code: "CommitRefused" }));
+    expect(wasm.volume_bulk_ticket()).toBe(0);
+    writeVolumeInstance(wasm, new Uint8Array([7, 8]), { series: 40, instance: 0, stack: 0, kind: 0 });
   });
 });

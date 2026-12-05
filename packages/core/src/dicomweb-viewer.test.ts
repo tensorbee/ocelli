@@ -2083,9 +2083,10 @@ it("refuses a pre-aborted searchStudies signal before any state change", async (
 });
 
 describe("remote volume collection", () => {
-  const identities = Array.from({ length: 4 }, (_, index) => ({
+  const identityAt = (index: number): InstanceIdentity => ({
     studyUid: STUDY_UID, seriesUid: SERIES_UID, instanceUid: `2.25.60${index}`,
-  }));
+  });
+  const identities = [identityAt(0), identityAt(1), identityAt(2), identityAt(3)] as const;
 
   function response(uid: string) {
     const boundary = "volume-" + uid;
@@ -2133,6 +2134,121 @@ describe("remote volume collection", () => {
       await collected;
     } finally {
       controller.abort();
+      provider.dispose();
+    }
+  });
+
+  it("wakes queued volume slices when a QIDO admission settles", async () => {
+    // One replaced QIDO ignores its abort until its body arrives. Together
+    // with the current QIDO it occupies both provider slots. The first
+    // completion must wake the independent volume owner without waiting for
+    // another WADO completion to release a slot.
+    const searches: Array<(value: Response) => void> = [];
+    const received: string[] = [];
+    const captured: CapturedCalls = { native: [], upstream: [] };
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const call: NativeCall = {
+        url: observedUrl(input), method: observedMethod(input, init),
+        headers: observedHeaders(input, init), bodyBytes: await readBodyBytes(input, init),
+      };
+      captured.native.push(call);
+      return nativeOkResponse(call, "study", []);
+    });
+    const provider = new DicomwebProvider({
+      studiesServiceUrl: UPSTREAM_URL, wadoUriUrl: WADO_URL,
+      fetch: async (input) => {
+        const url = observedUrl(input);
+        if (new URL(url).pathname.endsWith("/studies")) {
+          return await new Promise<Response>(resolve => searches.push(resolve));
+        }
+        return response(url.split("/").at(-1) ?? "");
+      },
+    });
+    const controller = new AbortController();
+    const first = provider.searchStudies().catch(error => error as unknown);
+    await vi.waitFor(() => expect(searches).toHaveLength(1));
+    const second = provider.searchStudies().catch(error => error as unknown);
+    await vi.waitFor(() => expect(searches).toHaveLength(2));
+    const collected = provider.retrieveVolumeSlices([identities[0]], controller.signal, async slice => {
+      received.push(slice.identity.instanceUid);
+    }).catch(error => error as unknown);
+    try {
+      expect(received).toEqual([]);
+      searches[0]?.(new Response(UPSTREAM_BYTES.slice(), {
+        headers: { "Content-Type": "application/dicom+json" },
+      }));
+      const replaced = await first;
+      expect(replaced).toBeInstanceOf(OcelliError);
+      expect((replaced as OcelliError).code).toBe("Aborted");
+      await vi.waitFor(() => expect(received).toEqual([identities[0].instanceUid]));
+      await collected;
+    } finally {
+      controller.abort();
+      searches[1]?.(new Response(UPSTREAM_BYTES.slice(), {
+        headers: { "Content-Type": "application/dicom+json" },
+      }));
+      await Promise.all([first, second, collected]);
+      provider.dispose();
+    }
+  });
+
+  it.each([
+    ["duplicate SOP", [identities[0], identities[0]]],
+    ["another study", [identities[0], { ...identities[1], studyUid: "2.25.999" }]],
+    ["another series", [identities[0], { ...identities[1], seriesUid: "2.25.999" }]],
+    ["malformed SOP", [identities[0], { ...identities[1], instanceUid: "not-a-uid" }]],
+  ])("refuses %s before traffic and accepts a subsequent valid collection", async (_name, rejected) => {
+    const upstream = vi.fn(async (input: RequestInfo | URL) => response(observedUrl(input).split("/").at(-1) ?? ""));
+    const provider = new DicomwebProvider({
+      studiesServiceUrl: UPSTREAM_URL, wadoUriUrl: WADO_URL, fetch: upstream,
+    });
+    const receive = vi.fn(async () => undefined);
+    try {
+      await expectOcelliCode(provider.retrieveVolumeSlices(rejected, new AbortController().signal, receive), "InvalidRequest");
+      expect(upstream).not.toHaveBeenCalled();
+      expect(receive).not.toHaveBeenCalled();
+      await provider.retrieveVolumeSlices([identities[0]], new AbortController().signal, receive);
+      expect(receive).toHaveBeenCalledTimes(1);
+    } finally {
+      provider.dispose();
+    }
+  });
+
+  it("aborts one collection without canceling a separate volume owner", async () => {
+    const pending = new Map<string, { resolve: (value: Response) => void; signal: AbortSignal }>();
+    const provider = new DicomwebProvider({
+      studiesServiceUrl: UPSTREAM_URL, wadoUriUrl: WADO_URL,
+      fetch: async (input, init) => {
+        const uid = observedUrl(input).split("/").at(-1) ?? "";
+        const signal = init?.signal;
+        if (!signal) throw new Error("missing request signal");
+        return await new Promise<Response>((resolve, reject) => {
+          pending.set(uid, { resolve, signal });
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      },
+    });
+    const canceled = new AbortController();
+    const surviving = new AbortController();
+    const canceledReceive = vi.fn(async () => undefined);
+    const survivingReceive = vi.fn(async () => undefined);
+    const first = provider.retrieveVolumeSlices([identities[0]], canceled.signal, canceledReceive).catch(error => error as unknown);
+    const second = provider.retrieveVolumeSlices([identities[1]], surviving.signal, survivingReceive);
+    try {
+      await vi.waitFor(() => expect(pending.size).toBe(2));
+      canceled.abort();
+      const refused = await first;
+      expect(refused).toBeInstanceOf(OcelliError);
+      expect((refused as OcelliError).code).toBe("Aborted");
+      expect(pending.get(identities[1].instanceUid)?.signal.aborted).toBe(false);
+      pending.get(identities[1].instanceUid)?.resolve(response(identities[1].instanceUid));
+      await second;
+      expect(canceledReceive).not.toHaveBeenCalled();
+      expect(survivingReceive).toHaveBeenCalledTimes(1);
+    } finally {
+      canceled.abort();
+      surviving.abort();
+      await Promise.allSettled([first, second]);
       provider.dispose();
     }
   });
