@@ -7,7 +7,7 @@
 // --all-probes, --absent-overlay, --independent-voi and --rotated select
 // extra detached folder observations. --refusals and --lifetime select public
 // two-cell ownership and refusal controls.
-/* global remoteOwner, remoteStagedMeta, requestAnimationFrame */
+/* global openIds, remoteOwner, remoteStagedMeta, requestAnimationFrame, volumeWorker */
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -175,6 +175,11 @@ const traceVolume = () => {
         }
         window.__fusionTrace.push({ direction: "in", data });
       });
+    }
+
+    terminate() {
+      super.terminate();
+      if (this.volume) this.fusionTerminated = true;
     }
 
     postMessage(message, transfer) {
@@ -744,18 +749,31 @@ async function checkPublicRefusal(page, index, overlayLabel, name) {
   assert.deepEqual(work, [], "the refusal started no staging, preparation or replacement plane");
 }
 
-async function checkFusionLifetime(page, applied, baseBefore, front) {
-  const cell = cellAt(page, 0);
-  const peer = cellAt(page, 1);
+async function holdFusionDraw(page, applied) {
   await page.evaluate(() => { window.__holdNextFusionFacts = true; });
-  await cell.getByLabel("Fusion overlay opacity", { exact: true }).evaluate((input) => {
+  await cellAt(page, 0).getByLabel("Fusion overlay opacity", { exact: true }).evaluate((input) => {
     input.valueAsNumber = 0.75;
     input.dispatchEvent(new window.Event("input", { bubbles: true }));
   });
-  const held = await page.waitForFunction((id) => {
+  const handle = await page.waitForFunction((id) => {
     const data = window.__heldFusionFacts?.data;
     return data && data.id > id && data;
-  }, applied.request.id).then((handle) => handle.jsonValue());
+  }, applied.request.id);
+  return handle.jsonValue();
+}
+
+async function replayFusionDraw(page) {
+  await page.evaluate(() => {
+    const { worker, data } = window.__heldFusionFacts;
+    worker.onmessage({ data, target: worker });
+    window.__heldFusionFacts = null;
+  });
+}
+
+async function checkFusionLifetime(page, applied, baseBefore, front) {
+  const cell = cellAt(page, 0);
+  const peer = cellAt(page, 1);
+  const held = await holdFusionDraw(page, applied);
   assert.equal(held.serial, applied.reply.serial);
   assert.deepEqual(held.back, applied.reply.back);
   assert.deepEqual(held.front, applied.reply.front);
@@ -774,11 +792,7 @@ async function checkFusionLifetime(page, applied, baseBefore, front) {
   await waitSettledPlane(page, 0, 0, 1);
   assert.deepEqual(await capturePlane(page, 0), baseBefore);
 
-  await page.evaluate(() => {
-    const { worker, data } = window.__heldFusionFacts;
-    worker.onmessage({ data, target: worker });
-    window.__heldFusionFacts = null;
-  });
+  await replayFusionDraw(page);
   assert.equal(await page.evaluate(() => viewports[0].mprFusion), null);
   assert.deepEqual(await capturePlane(page, 0), baseBefore);
   const nextFront = await settleAcquired(page, 1, 0);
@@ -791,6 +805,52 @@ async function checkFusionLifetime(page, applied, baseBefore, front) {
   const redrawn = await waitExchange(page, { command: "fusion", reply: "fusionFacts", after: prepared.request.id });
   assert.equal(redrawn.reply.ok, true, redrawn.reply.name);
   assert.equal(redrawn.reply.serial, prepared.reply.serial);
+  await checkPixels(page, redrawn.reply.rect, [0, 128, 255, 255]);
+  return redrawn;
+}
+
+async function checkFolderForget(page, applied, folder) {
+  const cell = cellAt(page, 0);
+  const held = await holdFusionDraw(page, applied);
+  const ids = await page.evaluate(() => [...openIds]);
+  assert.ok(ids.length > 0, "the synthetic folder has actual owned decoder IDs");
+  const forgotten = page.waitForResponse((response) => {
+    const request = response.request();
+    if (!new URL(response.url()).pathname.endsWith("/forget") || request.method() !== "POST") return false;
+    const body = request.postData()?.split("\n");
+    return body && ids.every((id) => body.includes(id));
+  });
+  await page.locator("#folder").setInputFiles(folder);
+  assert.equal((await forgotten).ok(), true);
+  await page.waitForFunction(() => window.__heldFusionFacts?.worker.fusionTerminated &&
+    volumeWorker !== window.__heldFusionFacts.worker && !viewports[0].mprFusion);
+  await selectSeries(page, 0, 1);
+  await page.locator("#scrub").evaluate((input) => {
+    input.valueAsNumber = 1;
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+  await page.waitForFunction(() => viewports[0].viewIndex === 1 &&
+    Number(viewports[0].paintedImage?.info?.instanceNumber) === 2);
+  await settleAcquired(page, 0, 1);
+  await choosePicker(page, cell.locator(".fusion-overlay"), { label: "Folder series 2" });
+  const prepared = await waitExchange(page, { command: "fusion-prepare", reply: "fusionPrepared", after: held.id });
+  assert.equal(prepared.reply.ok, true, prepared.reply.name);
+  const redrawn = await waitExchange(page, { command: "fusion", reply: "fusionFacts", after: prepared.request.id });
+  assert.equal(redrawn.reply.ok, true, redrawn.reply.name);
+  await checkPixels(page, redrawn.reply.rect, [0, 128, 255, 255]);
+  await page.evaluate(() => {
+    const held = window.__heldFusionFacts;
+    if (!held.worker.fusionTerminated || !volumeWorker || volumeWorker === held.worker ||
+        volumeWorker.__ocelliSpawn === held.worker.__ocelliSpawn) {
+      throw new Error("the new pair did not present from a different worker lifetime");
+    }
+    const current = viewports[0].mprFusion;
+    held.worker.onmessage({ data: held.data, target: held.worker });
+    window.__heldFusionFacts = null;
+    if (viewports[0].mprFusion !== current || !current.presentation || current.applied.front.opacity !== 0.5) {
+      throw new Error("retired worker reply changed the fresh pair");
+    }
+  });
   await checkPixels(page, redrawn.reply.rect, [0, 128, 255, 255]);
 }
 
@@ -1071,8 +1131,9 @@ async function fusedDisplay(browser, url, folder, { tier, direct, detachedRemote
     console.log(`F-254 Tier ${tier}: separate base and overlay windows and inversions changed the exact physical pixels without resampling`);
   }
   if (lifetime) {
-    await checkFusionLifetime(page, quarter, baseBefore, front);
-    console.log(`F-254 Tier ${tier}: overlay generation retirement released the held ticket, late actual facts stayed stale and a new pair drew`);
+    const redrawn = await checkFusionLifetime(page, quarter, baseBefore, front);
+    await checkFolderForget(page, redrawn, folder);
+    console.log(`F-254 Tier ${tier}: generation retirement and folder forget rejected late actual facts and a fresh pair drew`);
     return;
   }
   if (resize) await fusionResize(page, tier, quarter, gpu, peerBefore);

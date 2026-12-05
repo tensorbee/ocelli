@@ -2892,7 +2892,11 @@ async function observeMaxQuiet(url, chromium, folder) {
       const reread = entries.find((entry, at) => at > presented && entry.dir === "out"
         && entry.m.kind === "plane" && entry.m.viewport === 1);
       return reread ? reread.m.id : false;
-    }, [sag, sagReply.residencyId], { timeout: 20000 });
+    }, [sag, sagReply.residencyId], { timeout: 20000 }).catch(async (error) => {
+      const trace = (await log(page)).filter(({ m }) => ["slab", "plane", "events"].includes(m.kind));
+      console.log("f-253-max-quiet mode-switch trace", JSON.stringify(trace));
+      throw error;
+    });
     await waitReply(page, await modeReread.jsonValue(), true);
     console.log("f-253-max-quiet: the equal-thickness mode switch re-read the neighbour");
     await page.close();
@@ -2956,6 +2960,11 @@ async function main() {
   console.log(`viewer ${server.url} pid ${server.pid}`);
   try {
     writeFolder(folder);
+    if (process.argv.includes("--max-quiet")) {
+      await observeMaxQuiet(server.url, chromium, folder);
+      console.log("f-253-max-quiet: all asserted");
+      return;
+    }
     if (process.argv.includes("--tier-b")) {
       await observePrimary(server.url, chromium, folder, true);
       await observeSurface(server.url, chromium, folder, true);

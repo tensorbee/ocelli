@@ -2025,6 +2025,159 @@ mod format_decision {
         Ok(())
     }
 
+    #[test]
+    #[ignore = "requires an equipped adapter for the fused alpha readback"]
+    fn fusion_gpu_omits_each_absent_source_and_keeps_both_absent_transparent()
+    -> Result<(), FusionError> {
+        use super::{Decision, Dirty, FusionRequest, decide, stage};
+        use ocelli_core::Pt;
+        use ocelli_pixel::{
+            LutChain, ModalityTransform, PhotometricInterpretation, PresentationLutEvidence,
+            VoiFunction, VoiTransform,
+        };
+        use ocelli_volume::{
+            FrameOfReferenceUid, FusionPlane, Level, SlicePresence, Volume, VoxelKind, VoxelStore,
+        };
+
+        let started = std::time::Instant::now();
+        let mut clock = || u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let adapter =
+            pollster::block_on(crate::resolve_adapter(crate::TierRequest::Auto, &mut clock))
+                .ok_or(FusionError::Unavailable)?;
+        let tier = adapter.resolution().caps.tier;
+        let context = pollster::block_on(adapter.open()).map_err(|_| FusionError::Unavailable)?;
+        let dims = [2, 2, 1];
+        let spacing = [1.0; 3];
+        let volume = || Volume {
+            dims,
+            spacing,
+            origin: Pt::new(0.0, 0.0, 0.0),
+            direction: glam::DMat3::IDENTITY,
+            voxel: VoxelKind::U8,
+            data: VoxelStore::new(dims, VoxelKind::U8),
+            levels: vec![Level {
+                dims,
+                spacing,
+                offset: 0,
+            }],
+            present: SlicePresence::new(1),
+            order: Vec::new(),
+        };
+        let mut present = volume();
+        present.place(0, &[5; 4]).map_err(|_| FusionError::Plane)?;
+        let absent = volume();
+        let frame = FrameOfReferenceUid("2.25.254".to_owned());
+        let modality =
+            ModalityTransform::new(None, Some(1.0), Some(0.0)).map_err(|_| FusionError::Plane)?;
+        let voi = VoiTransform::new(None, &[2.0], &[2.0], 0, VoiFunction::Linear, 0.0, 255.0)
+            .map_err(|_| FusionError::Plane)?;
+        let chain = LutChain::new(
+            modality,
+            voi,
+            PhotometricInterpretation::Monochrome2,
+            PresentationLutEvidence::Absent,
+        )
+        .map_err(|_| FusionError::Plane)?;
+        let plane = FusionPlane {
+            origin: Pt::new(0.0, 0.0, 0.0),
+            row_dir: (1.0, 0.0, 0.0),
+            column_dir: (0.0, 1.0, 0.0),
+            column_mm: 1.0,
+            row_mm: 1.0,
+            width: 2,
+            height: 2,
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let device = context.device();
+        for (back, front, missing, pixel) in [
+            (&present, &absent, [0, 4], [191, 191, 191, 255]),
+            (&absent, &present, [4, 0], [64, 64, 64, 255]),
+            (&absent, &absent, [4, 4], [0, 0, 0, 0]),
+        ] {
+            let request = FusionRequest {
+                volume_a: back,
+                frame_a: &frame,
+                volume_b: front,
+                frame_b: &frame,
+                chain_a: &chain,
+                chain_b: &chain,
+                opacity_a: 0.75,
+                opacity_b: 0.25,
+                colormap_a: None,
+                colormap_b: None,
+                plane: &plane,
+            };
+            let Decision::Encode(stamp) = decide(tier, &request, Dirty::full(), None, None, None)
+            else {
+                return Err(FusionError::Unavailable);
+            };
+            let mut slot = None;
+            stage(
+                &context, &adapter, tier, &mut slot, format, &request, *stamp,
+            )?;
+            let view = slot.as_mut().ok_or(FusionError::Unavailable)?;
+            assert_eq!(view.absent(), missing);
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("fused absence pixel readback"),
+                size: 512,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            assert_eq!(view.encode(&mut encoder), 2);
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: view.output().texture(),
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(2),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: 2,
+                    height: 2,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let submission = context.queue().submit(std::iter::once(encoder.finish()));
+            let view = buffer.slice(..);
+            let (send, receive) = std::sync::mpsc::channel();
+            view.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = send.send(result);
+            });
+            let deadline = std::time::Duration::from_secs(10);
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: Some(deadline),
+                })
+                .map_err(|_| FusionError::Unavailable)?;
+            receive
+                .recv_timeout(deadline)
+                .map_err(|_| FusionError::Unavailable)?
+                .map_err(|_| FusionError::Unavailable)?;
+            let data = view
+                .get_mapped_range()
+                .map_err(|_| FusionError::Unavailable)?;
+            for offset in [0, 4, 256, 260] {
+                assert_eq!(
+                    data.get(offset..offset + 4),
+                    Some(pixel.as_slice()),
+                    "mask counts {missing:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn sampleable() -> wgpu::TextureFormatFeatures {
         wgpu::TextureFormatFeatures {
             allowed_usages: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
