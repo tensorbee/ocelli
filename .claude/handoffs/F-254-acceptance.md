@@ -28,7 +28,7 @@ checkpoint. The logs below are retained under the worker's ignored
 | AC13 | Forced CPU rejected peer, direct folder and remote selections by name while keeping the preceding frame. Direct staging did not start on refused tier C. Native refusal controls cover the format and mode boundaries. | Demonstrate named oblique and second-fused-cell refusals through public controls, and qualify an unsupported format path. |
 | AC14 | Detached native fusion, the local peer, and selected actual standing DICOMweb MPR passed in worker scope. | Full registered viewer-browser gate with the final combined tree. |
 | AC15 | More, Use and the five affected LLD topics describe the observed product paths and their limits. | Apply the product-only README update on the combined tree and run the documentation and viewer gates. |
-| AC16 | No equipped release timing was acquired. No duration or performance comparison is claimed. | Register the two approved workloads and acquire ready-to-published first frame and twelve warmed opacity updates over five fresh pages on each independent A and B configuration. |
+| AC16 | No equipped release timing was acquired. No duration or performance comparison is claimed. | Acquire the registered first-frame and twelve warmed opacity updates over five fresh pages on each independent A and B configuration. |
 
 ## Release evidence by checkpoint
 

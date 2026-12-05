@@ -305,6 +305,30 @@
       "note": "An increase is worse. The workload is the runner's own series, written by geometricCtPart10 in tools/bench/src/viewer_mpr_work.mjs: 128 axial slices of 256 by 256 16-bit pixels, 16,777,216 bytes assembled, well inside the volume worker's 268,435,456-byte VOLUME_RESIDENCY_BYTES, in the same Frame of Reference UID PS3.3 C.7.4.1.1.1 names as the 8-slice sagittal stack series the stack-pair subject's exchanges cross. No corpus data in git: the runner writes the series to a fresh temporary directory and removes it. The recorded value is one figure, the median of the MPR preset's own samples, and the recorded detail carries the volume worker's own tier, the samples and the median beside it. The runner lands in this story while it is in progress, as scripts/bench_check.py allows, and no figure is recorded until the end-of-sprint idle-host batch, where viewer.scroll_rate and viewer.mpr_plane_step are re-measured beside it. A headless launch resolves tier C, so this runner fills only the C row, and the A and B rows wait for a run on a host that resolves them."
     },
     {
+      "id": "viewer.fusion_first_frame",
+      "title": "Prepared paired volumes to the first applied fusion frame",
+      "definition_hld": "23-performance-rules.md section 26",
+      "definition": "Starts at the active page's initial fusion draw post for two already prepared local 16-bit synthetic CT and PET residencies. Ends when the same generation, ticket, source pair and fitted extent are applied by the real page handler. A matching fact alone cannot qualify a frame the page discarded. Five fresh pages use the same source geometry and extent per tier. Wrong-tier, refused and unapplied attempts are invalid and recorded. The figure is the median of the five valid samples on one independently observed release tier.",
+      "unit": "ms",
+      "dimensions": ["host", "profile", "series", "tier"],
+      "tiers": ["A", "B"],
+      "subject_story": "F-254",
+      "feeds": ["F-254"],
+      "note": "Report the two equipped tier observations separately. No threshold or comparative claim is defined."
+    },
+    {
+      "id": "viewer.fusion_opacity_step",
+      "title": "One warmed opacity change to its applied fusion frame",
+      "definition_hld": "23-performance-rules.md section 26",
+      "definition": "Starts at the active page's fusion draw post after one changed opacity on a warmed paired plane and ends when the same generation, ticket, source pair, fitted extent and opacity are applied. Use the same local 16-bit CT/PET geometry as viewer.fusion_first_frame. Issue twelve ordered opacity changes per page over five fresh pages. Each step waits for the prior matched applied result and keeps the sample planes, source and extent. Wrong-tier, refused and unapplied attempts are invalid and recorded. The figure is the median of the 60 valid steps on one independently observed release tier.",
+      "unit": "ms",
+      "dimensions": ["host", "profile", "series", "tier"],
+      "tiers": ["A", "B"],
+      "subject_story": "F-254",
+      "feeds": ["F-254"],
+      "note": "Never accept a wrong-tier value or a hidden CPU result. No threshold or comparative claim is defined."
+    },
+    {
       "id": "viewer.slab_step",
       "title": "One one-index slab step's post at the held thickness to its slabFacts reply",
       "definition_hld": "23-performance-rules.md section 26",

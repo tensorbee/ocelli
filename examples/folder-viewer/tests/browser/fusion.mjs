@@ -38,7 +38,8 @@ function word(value) {
   return bytes;
 }
 
-function fusionSlice(series, index, unexpectedUid) {
+function fusionSlice(series, index, unexpectedUid, bits = 8) {
+  const stored = bits === 16 ? Buffer.concat(series.values[index].map(word)) : Buffer.from(series.values[index]);
   const seriesUid = `${STUDY}.${series.number}`;
   const sopUid = unexpectedUid ?? `${seriesUid}.${index + 1}`;
   const ui = (value) => padded(value, "\0");
@@ -71,25 +72,25 @@ function fusionSlice(series, index, unexpectedUid) {
     shortEl(0x0028, 0x0010, "US", word(2)),
     shortEl(0x0028, 0x0011, "US", word(2)),
     shortEl(0x0028, 0x0030, "DS", padded(series.spacing)),
-    shortEl(0x0028, 0x0100, "US", word(8)),
-    shortEl(0x0028, 0x0101, "US", word(8)),
-    shortEl(0x0028, 0x0102, "US", word(7)),
+    shortEl(0x0028, 0x0100, "US", word(bits)),
+    shortEl(0x0028, 0x0101, "US", word(bits)),
+    shortEl(0x0028, 0x0102, "US", word(bits - 1)),
     shortEl(0x0028, 0x0103, "US", word(0)),
     shortEl(0x0028, 0x1050, "DS", padded(series.centre)),
     shortEl(0x0028, 0x1051, "DS", padded("2")),
     shortEl(0x0028, 0x1052, "DS", padded("0")),
     shortEl(0x0028, 0x1053, "DS", padded("1")),
     shortEl(0x0028, 0x1056, "CS", padded("LINEAR")),
-    longEl(0x7fe0, 0x0010, "OB", Buffer.from(series.values[index])),
+    longEl(0x7fe0, 0x0010, bits === 16 ? "OW" : "OB", stored),
   ]);
 }
 
-export function writeFusionFolder(folder, includeLocalOverlay = true, includeMismatch = false) {
+export function writeFusionFolder(folder, includeLocalOverlay = true, includeMismatch = false, bits = 8) {
   const seriesList = includeLocalOverlay ? [BASE, FRONT] : [BASE];
   if (includeMismatch) seriesList.push({ ...FRONT, number: 3, frameOfReference: "1.2.4" });
   for (const series of seriesList) {
     series.values.forEach((_, index) => {
-      writeFileSync(join(folder, `${series.number}-${index}.dcm`), fusionSlice(series, index));
+      writeFileSync(join(folder, `${series.number}-${index}.dcm`), fusionSlice(series, index, undefined, bits));
     });
   }
 }
@@ -180,14 +181,14 @@ const traceVolume = () => {
 
 const cellAt = (page, cell) => page.locator(`.cell[data-cell="${cell}"]`);
 
-async function selectSeries(page, cell, number) {
+export async function selectSeries(page, cell, number) {
   await cellAt(page, cell).click({ position: { x: 5, y: 5 } });
   await page.locator("#series-list button", { hasText: `#${number}` }).click();
   await page.waitForFunction(([index, series]) => Number(viewports[index]?.paintedImage?.info?.seriesNumber) === series,
     [cell, number]);
 }
 
-async function settleAcquired(page, cell, expectedIndex) {
+export async function settleAcquired(page, cell, expectedIndex) {
   await choosePicker(page, cellAt(page, cell).locator(".mpr-select"), "acquired");
   const handle = await page.waitForFunction(([index, position]) => {
     const vp = viewports[index];
@@ -438,7 +439,7 @@ async function fusionDeviceRecovery(page, applied, gpu, peer, remote) {
   console.log(`F-254 Tier A ${remote ? "DICOMweb" : "two-cell local"}: replacement device republished the held RGBA and preserved the exact pair for retry`);
 }
 
-async function checkPixels(page, rect, expected) {
+export async function checkPixels(page, rect, expected) {
   await page.waitForFunction(([bounds, wanted]) => {
     const source = document.querySelector('.cell[data-cell="0"] .mpr-plane');
     if (!source?.width || !source.height) return false;
@@ -480,12 +481,12 @@ async function captureCanvas(locator) {
   });
 }
 
-const WEBGL_ARGS = [
+export const WEBGL_ARGS = [
   "--use-gl=angle", process.platform === "darwin" ? "--use-angle=metal" : "--use-angle=vulkan",
   "--ignore-gpu-blocklist",
 ];
 
-const WEBGL_WRAP = `
+export const WEBGL_WRAP = `
 Object.defineProperty(self.navigator, "gpu", { value: undefined });
 (() => {
   const get = self.OffscreenCanvas.prototype.getContext;
@@ -945,7 +946,10 @@ async function main() {
   for (const asset of ["crates/ocelli-wasm/pkg-volume/ocelli_wasm_bg.wasm", "packages/core/dist/bulk.js"]) {
     if (!existsSync(repoPath(asset))) throw new Error(`build the release viewer assets first (${asset} is missing)`);
   }
-  const tier = process.argv.includes("--tier-c") ? "C" : process.argv.includes("--tier-b") ? "B" : "A";
+  const tierArguments = [["--tier-a", "A"], ["--tier-b", "B"], ["--tier-c", "C"]];
+  const selectedTiers = tierArguments.filter(([flag]) => process.argv.includes(flag));
+  if (selectedTiers.length > 1) throw new Error("choose one F-254 browser tier");
+  const tier = selectedTiers[0]?.[1] ?? "A";
   const remote = process.argv.includes("--direct-remote");
   const remoteBase = process.argv.includes("--remote-base");
   const direct = remoteBase || remote || process.argv.includes("--direct-local");

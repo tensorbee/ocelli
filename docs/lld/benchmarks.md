@@ -193,12 +193,16 @@ machine that recorded it, and against nothing else.
 
 F-254 specifies `viewer.fusion_first_frame` and
 `viewer.fusion_opacity_step` for a fixed synthetic paired volume on
-independently observed release WebGPU and WebGL2 configurations. First
-frame starts with the pair ready and ends at the matching publication.
-Opacity timing uses twelve warmed published steps per page, with five
-fresh pages per configuration. The subjects remain pending registration
-and equipped measurements. Functional browser pixel and submission
-witnesses carry no duration claim.
+independently observed release WebGPU and WebGL2 configurations. The
+registered runners start at a fusion worker post after both local
+16-bit residencies are prepared. The matching page-applied reply ends the
+span. The first-frame median uses five fresh pages. Opacity timing uses
+twelve serial changes on each of five fresh pages after warming the
+plane. Run each GPU tier independently with `OCELLI_F254_TIER=A` or
+`OCELLI_F254_TIER=B`. Refused and wrong-tier attempts stay visible and
+produce no qualified median. Equipped measurements remain open. The
+functional browser gate defaults to the forced CPU refusal fixture and
+uses the same tier option for an equipped local run.
 
 ## The subject registry, and why the rows exist before the subjects do
 
