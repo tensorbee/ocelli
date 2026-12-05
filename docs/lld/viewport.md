@@ -1,6 +1,6 @@
 # Viewport
 
-**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253
+**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-254
 **Last updated:** 2026-12-05
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
@@ -373,6 +373,20 @@ The showcase offers MIP, MinIP and average at a nonzero thickness. At
 zero it draws the ordinary MPR plane. Tier C refuses a slab by name and
 keeps the last drawn plane. The page restores the drawn snapshot and its
 planar turn when the newest plane or slab request is refused.
+
+## Fusion pane
+
+A settled acquired or named MPR plane can own the single fused row. It
+keeps the base plane's spatial grid and fits the output by physical
+spacing. The base and overlay controls each have a window, function,
+invert, opacity and palette. Only a reply for the current generation,
+source pair and ticket can publish controls and readiness. Its result
+includes each source's absent-sample count and the fitted device rectangle.
+
+A pointer probe maps its fitted output pixel to a patient position and
+reports the available stored values independently. Named refusals keep the
+last applied controls. A refused resize retains the committed extent for
+retry. Close releases the pair and re-shows the base plane.
 
 ## Slice sync
 

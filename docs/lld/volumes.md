@@ -1,6 +1,6 @@
 # Volumes
 
-**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276
+**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276, F-254
 **Last updated:** 2026-12-05
 
 HLD section 19's volume, made into `crates/ocelli-volume`. Spacing comes from
@@ -549,6 +549,21 @@ longer than the device's reported 3D limit. The pinned tier B floor for that lim
 256, which is the size a brick edge of 128 is guaranteed to fit. This crate
 does not clamp the reported limit and does not apply the check. Tier C
 assembles the same volume, because there is no device path to diverge from.
+
+## Live fusion volume ownership
+
+The folder viewer pairs two monochrome volumes whose nonempty Frame of
+Reference UIDs agree. It samples each provider at the patient position of
+the base plane independently. A detached folder overlay is admitted through
+a claimed staging lease. A DICOMweb overlay uses bounded membership and
+instance staging with encoded source identity checks. An already held
+volume can supply a side without another staging pass.
+
+The worker pins the exact resolved pair for the live viewport and checks
+the generation and ticket on updates, probes and release. Pending detached
+work can be canceled independently of the committed pair. An absent
+sample retains its own mask and yields no stored value in a probe. A
+present stored zero applies the source's own LUT chain.
 
 ## What this does not do
 

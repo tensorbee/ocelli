@@ -3,6 +3,7 @@
 // Pass --tier-c for the independent unavailable control. --direct-local
 // selects the folder overlay. --direct-remote selects a detached DICOMweb
 // overlay in a single cell and also checks the public scalar probe.
+// --terminal-fault selects real destruction in A or WebGL2 loss in B.
 /* global remoteOwner, remoteStagedMeta, requestAnimationFrame */
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
@@ -264,13 +265,16 @@ function retirePhysicalFusionDevice() {
     if (data?.kind === "stage" && data.canvas) cells.set(data.canvas, data.viewport);
   });
   const channel = new globalThis.BroadcastChannel("ocelli-f254-device-control");
-  channel.onmessage = ({ data }) => {
-    if (data !== "retire device" || !active) return;
+  channel.onmessage = async ({ data }) => {
+    if (!active || !["retire device", "destroy device"].includes(data)) return;
     const { device, notify } = active;
     active = null;
-    notify({ reason: "unknown", message: "Synthetic recoverable loss for the fusion fixture" });
+    if (data === "retire device") {
+      notify({ reason: "unknown", message: "Synthetic recoverable loss for the fusion fixture" });
+    }
     device.destroy();
-    channel.postMessage("retired");
+    const loss = await device.lost;
+    channel.postMessage(data === "retire device" ? "retired" : loss.reason);
   };
   globalThis.GPUAdapter.prototype.requestDevice = async function (descriptor) {
     const device = await requestDevice.call(this, descriptor);
@@ -495,6 +499,86 @@ Object.defineProperty(self.navigator, "gpu", { value: undefined });
 })();
 `;
 
+function armPhysicalWebGlLoss() {
+  const get = globalThis.OffscreenCanvas.prototype.getContext;
+  const contexts = new Set();
+  globalThis.OffscreenCanvas.prototype.getContext = function (kind, ...args) {
+    const context = get.call(this, kind, ...args);
+    if (kind === "webgl2" && context) contexts.add(context);
+    return context;
+  };
+  const channel = new globalThis.BroadcastChannel("ocelli-f254-device-control");
+  channel.onmessage = ({ data }) => {
+    if (data !== "lose atlas context") return;
+    // The live atlas has the published cell extent. Tiny capability
+    // probes are not eligible and a second candidate is a fixture error.
+    const live = [...contexts].filter(({ canvas }) => canvas.width > 1 && canvas.height > 1);
+    if (live.length !== 1) {
+      channel.postMessage(`expected one live WebGL2 atlas, found ${live.length}`);
+      return;
+    }
+    const [context] = live;
+    const lose = context.getExtension("WEBGL_lose_context");
+    if (!lose) {
+      channel.postMessage("WEBGL_lose_context unavailable");
+      return;
+    }
+    context.canvas.addEventListener("webglcontextlost", () => {
+      channel.postMessage(context.isContextLost() ? "webglcontextlost" : "atlas remained live");
+    }, { once: true });
+    lose.loseContext();
+  };
+}
+
+async function fusionTerminalFault(page, tier, applied, gpu, peer) {
+  const fused = await capturePlane(page, 0);
+  const heldFacts = () => page.evaluate(() => {
+    const { applied, extent, presentation } = viewports[0].mprFusion;
+    return { applied, extent, presentation };
+  });
+  const before = await heldFacts();
+  const signal = await page.evaluate((data) => new Promise((resolve, reject) => {
+    const channel = new window.BroadcastChannel("ocelli-f254-device-control");
+    const timeout = setTimeout(() => { channel.close(); reject(new Error("fusion terminal fault was not delivered")); }, 10000);
+    channel.onmessage = (event) => {
+      clearTimeout(timeout);
+      channel.close();
+      resolve(event.data);
+    };
+    channel.postMessage(data);
+  }), tier === "A" ? "destroy device" : "lose atlas context");
+  assert.equal(signal, tier === "A" ? "destroyed" : "webglcontextlost");
+
+  const opacity = cellAt(page, 0).locator('input[aria-label="Fusion overlay opacity"]');
+  let after = applied.request.id;
+  for (const requested of [0.5, 0.75]) {
+    await opacity.evaluate((input, value) => {
+      input.valueAsNumber = value;
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    }, requested);
+    const { request, reply } = await waitExchange(page, {
+      command: "fusion", reply: "fusionFacts", after, opacity: requested, preset: 1,
+    });
+    assert.equal(reply.ok, false, "lost hardware must not publish applied fusion facts");
+    const lossNames = tier === "A" ? ["device-lost"] : ["device-lost", "graph-refused"];
+    assert.ok(lossNames.includes(reply.name), `unexpected lost hardware refusal: ${reply.name}`);
+    assert.equal(reply.viewport, applied.request.viewport);
+    assert.equal(reply.generation, applied.request.generation);
+    assert.equal(request.serial, applied.reply.serial);
+    assert.equal(await opacity.inputValue(), "0.25");
+    after = request.id;
+  }
+  assert.deepEqual(await heldFacts(), before);
+  if (tier === "A") {
+    assert.deepEqual(gpu.filter((line) => line.includes("fusion physical device")),
+      ["[gpucount] fusion physical device 1"], "a deliberately destroyed device is terminal");
+  } else {
+    assert.deepEqual(await capturePlane(page, 0), fused, "lost atlas contents cannot replace the held 2D canvas");
+    assert.deepEqual(await capturePlane(page, 1), peer, "the failed fused draw cannot change a clean peer");
+  }
+  console.log(`F-254 Tier ${tier}: observed ${signal} and independently refused two ordinary fusion changes`);
+}
+
 async function checkDetachedStaging(page, cutoff, prepare) {
   const trace = await page.evaluate((after) => window.__fusionTrace.filter(({ data }) => data.id > after), cutoff);
   const claims = trace.filter(({ direction, data }) => direction === "out" && data.kind === "fusion-local-claim");
@@ -543,7 +627,7 @@ async function checkFusionProbe(page, applied, after = applied.request.id) {
   });
 }
 
-async function fusedDisplay(browser, url, folder, { tier, direct, detachedRemote, remoteBase, resize, recovery }) {
+async function fusedDisplay(browser, url, folder, { tier, direct, detachedRemote, remoteBase, resize, recovery, terminal }) {
   const cpu = tier === "C";
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
   page.setDefaultTimeout(30000);
@@ -556,8 +640,9 @@ async function fusedDisplay(browser, url, folder, { tier, direct, detachedRemote
     const response = await route.fetch();
     const prefix = tier === "B" ? WEBGL_WRAP : "";
     const resizeControl = resize ? `(${refuseNextFusionResize})();\n` : "";
-    const recoveryControl = recovery ? `(${retirePhysicalFusionDevice})();\n` : "";
-    await route.fulfill({ response, body: prefix + GPU_COUNT_WRAP + resizeControl + recoveryControl + await response.text() });
+    const deviceControl = recovery || terminal && tier === "A" ? `(${retirePhysicalFusionDevice})();\n` : "";
+    const webGlLoss = terminal && tier === "B" ? `(${armPhysicalWebGlLoss})();\n` : "";
+    await route.fulfill({ response, body: prefix + GPU_COUNT_WRAP + resizeControl + deviceControl + webGlLoss + await response.text() });
   });
   const sources = [remoteBase ? BASE : null, detachedRemote ? FRONT : null].filter(Boolean);
   const fixtures = sources.length ? await routeRemoteSeries(page, new URL(url).origin, sources) : new Map();
@@ -774,6 +859,7 @@ async function fusedDisplay(browser, url, folder, { tier, direct, detachedRemote
   await checkPixels(page, quarter.reply.rect, [0, 64, 255, 255]);
   if (resize) await fusionResize(page, tier, quarter, gpu, peerBefore);
   if (recovery) await fusionDeviceRecovery(page, quarter, gpu, peerBefore, remote);
+  if (terminal) await fusionTerminalFault(page, tier, quarter, gpu, peerBefore);
   if (baseRemote) {
     assert.deepEqual(await shownRemote(), heldRemote);
     assert.deepEqual([...baseRemote.requests].sort(), baseRemote.uids);
@@ -813,8 +899,12 @@ async function main() {
   const direct = remoteBase || remote || process.argv.includes("--direct-local");
   const resize = process.argv.includes("--resize");
   const recovery = process.argv.includes("--recover");
+  const terminal = process.argv.includes("--terminal-fault");
   if (resize && (direct || tier === "C")) throw new Error("resize controls require an admitted GPU pair in two cells");
   if (recovery && (resize || tier !== "A")) throw new Error("device recovery control requires Tier A without other injections");
+  if (terminal && (direct || resize || recovery || tier === "C")) {
+    throw new Error("terminal GPU fault control requires the two-cell route without other injections");
+  }
   const { chromium } = await loadPlaywright();
   const binary = process.env.F254_VIEWER_BINARY ?? await ensureViewerBinary("release", true);
   const folder = mkdtempSync(join(tmpdir(), "ocelli-f254-fusion-"));
@@ -827,7 +917,7 @@ async function main() {
     try {
       const browser = await chromium.launch({ args: { A: GPU_ARGS, B: WEBGL_ARGS, C: TIER_C_ARGS }[tier] });
       try {
-        await fusedDisplay(browser, server.url, folder, { tier, direct, detachedRemote: remote, remoteBase, resize, recovery });
+        await fusedDisplay(browser, server.url, folder, { tier, direct, detachedRemote: remote, remoteBase, resize, recovery, terminal });
       } finally {
         await browser.close();
       }
