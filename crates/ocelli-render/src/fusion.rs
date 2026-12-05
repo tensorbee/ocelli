@@ -8,13 +8,14 @@
 use bytemuck::{Pod, Zeroable};
 use ocelli_core::{Display, Stored};
 use ocelli_pixel::{DIRECTION_COSINE_TOLERANCE, LutChain, Rgb};
+use ocelli_viewport::view::{View, f32_from_f64};
 use ocelli_volume::{FusionPlane, PlaneSample, Volume, VoxelKind, world_on_plane};
 use wgpu::util::DeviceExt;
 
 use crate::caps::Tier;
 use crate::colour::{byte_from_channel, display_index};
 use crate::gpu::GpuContext;
-use crate::graph::{Dirty, TABLE_INDEX_WGSL, Upload, aligned_row_bytes};
+use crate::graph::{Dirty, TABLE_INDEX_WGSL, Upload, ViewportId, aligned_row_bytes};
 use crate::probe::ResolvedAdapter;
 use crate::voi::{MODALITY_FOLD, ModalityRoute, VOI_WGSL, VoiParams, VoiParamsError};
 
@@ -48,6 +49,79 @@ pub struct FusionRequest<'a> {
     pub colormap_b: Option<&'a [Rgb]>,
     /// Shared plane.
     pub plane: &'a FusionPlane,
+}
+
+/// The configured device extent of the viewport that owns a fused image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FusionViewportTarget {
+    /// The graph row holding the cell's physical surface.
+    pub viewport: ViewportId,
+    /// Configured device-pixel width and height.
+    pub extent: [u32; 2],
+}
+
+impl FusionViewportTarget {
+    /// The fitted rectangle in device pixels, ordered x, y, width, height.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FusionError::Plane`] for an invalid or unrepresentable fit.
+    pub fn fitted_rect(self, plane: &FusionPlane) -> Result<[f32; 4], FusionError> {
+        let spacing = [plane.column_mm, plane.row_mm];
+        if self.extent.contains(&0)
+            || plane.width == 0
+            || plane.height == 0
+            || spacing
+                .iter()
+                .any(|value| !value.is_finite() || *value <= 0.0)
+        {
+            return Err(FusionError::Plane);
+        }
+        let [width, height] = self.extent.map(f64::from);
+        let mut view = View::default();
+        view.set_spacing(spacing[0], spacing[1]);
+        view.fit(width, height, plane.width, plane.height);
+        let (left, top) = view.offset(plane.width, plane.height);
+        let [fit_width, fit_height] = [
+            view.scale() * spacing[0] * f64::from(plane.width),
+            view.scale() * spacing[1] * f64::from(plane.height),
+        ];
+        let [x, y, right, bottom] = [
+            left.max(0.0),
+            top.max(0.0),
+            (left + fit_width).min(width),
+            (top + fit_height).min(height),
+        ]
+        .map(f32_from_f64);
+        let rect = [x, y, right - x, bottom - y];
+        if [left, top, fit_width, fit_height]
+            .iter()
+            .any(|value| !value.is_finite())
+            || rect[2] <= 0.0
+            || rect[3] <= 0.0
+        {
+            return Err(FusionError::Plane);
+        }
+        Ok(rect)
+    }
+}
+
+/// Correlates one admitted viewport fusion draw with the graph's presentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FusionViewportStamp(pub(crate) u64);
+
+/// Why a request could not be staged for the live fusion viewport.
+#[derive(Debug, thiserror::Error, PartialEq)]
+pub enum FusionViewportError {
+    /// A different cell already owns the fusion binding.
+    #[error("a fusion viewport is already active")]
+    InUse,
+    /// The viewport does not own a surface with the requested extent.
+    #[error("the fusion viewport surface is unavailable")]
+    Surface,
+    /// A common fusion input or provider error.
+    #[error(transparent)]
+    Fusion(#[from] FusionError),
 }
 
 /// Why a fusion frame was not published.
@@ -533,7 +607,132 @@ pub(crate) struct FusionGpu {
     sample_uploads: u64,
 }
 
+/// Presized copy from the two-pass fusion result into its cell surface.
+pub(crate) struct FusionSurfacePass {
+    pub(crate) target: FusionViewportTarget,
+    pub(crate) stamp: FusionViewportStamp,
+    pub(crate) drawn: Option<FusionViewportStamp>,
+    pub(crate) rect: [f32; 4],
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    source: wgpu::BindGroup,
+}
+
+impl FusionSurfacePass {
+    pub(crate) fn new(
+        ctx: &GpuContext,
+        format: wgpu::TextureFormat,
+        target: FusionViewportTarget,
+        stamp: FusionViewportStamp,
+        rect: [f32; 4],
+        view: &wgpu::TextureView,
+    ) -> Self {
+        let device = ctx.device();
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ocelli fusion surface source"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ocelli fusion surface layout"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ocelli fusion surface shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("volume_surface.wgsl").into()),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ocelli fusion surface copy"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vertex"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fragment"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let source = fusion_surface_source(device, &layout, view);
+        Self {
+            target,
+            stamp,
+            drawn: None,
+            rect,
+            layout,
+            pipeline,
+            source,
+        }
+    }
+
+    pub(crate) fn replace_source(&mut self, ctx: &GpuContext, view: &wgpu::TextureView) {
+        self.source = fusion_surface_source(ctx.device(), &self.layout, view);
+    }
+
+    pub(crate) fn encode(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ocelli fusion surface copy"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        let [x, y, width, height] = self.rect;
+        pass.set_viewport(x, y, width, height, 0.0, 1.0);
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.source, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
+fn fusion_surface_source(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("ocelli fusion surface source"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(view),
+        }],
+    })
+}
+
 impl FusionGpu {
+    pub(crate) fn output(&self) -> &wgpu::TextureView {
+        &self.output
+    }
+
     pub(crate) fn dirty(&self) -> Dirty {
         self.dirty
     }
