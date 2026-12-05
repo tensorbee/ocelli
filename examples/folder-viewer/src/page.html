@@ -1136,6 +1136,7 @@
           <option value="sagittal">Sagittal</option>
           <option value="coronal">Coronal</option>
           <option value="oblique">Oblique</option>
+          <option value="ray">3D volume</option>
         </select></viewer-select>
       </label>
       <label class="mpr-angle" hidden>H <input class="mpr-angle-x" type="number" step="1" value="0" aria-label="Oblique horizontal angle"></label>
@@ -1150,6 +1151,8 @@
         </select></viewer-select>
       </label>
       <span class="mpr-slab-readout" hidden></span>
+      <button class="mpr-ray-reset" type="button" hidden>Reset view</button>
+      <span class="mpr-ray-progress" role="status" hidden></span>
     </div>
     <div class="remote-wrap" hidden></div>
   </div>
@@ -2378,6 +2381,8 @@ function blankViewport(cell) {
     // residency this cell's hold names. The dirty flags mark the batched
     // request the next animation frame sends, one per cell per frame.
     mprMode: null, mprIndex: 0, mprHorizontal: 0, mprVertical: 0,
+    mprRayControls: null, mprRayFacts: null,
+    mprConstructPending: null,
     mprGeneration: 0, mprResidency: 0, mprFacts: null,
     mprWindow: null, mprEntryWindow: null, mprExtents: null,
     mprStackIndex: 0, mprPendingStart: false,
@@ -5369,6 +5374,7 @@ wrap.addEventListener("pointerdown", onPointerDown);
 wrap.addEventListener("pointermove", onPointerMove);
 wrap.addEventListener("pointerup", onPointerUp);
 wrap.addEventListener("pointercancel", onPointerUp);
+wrap.addEventListener("lostpointercapture", volumeLostPointerCapture);
 wrap.addEventListener("lostpointercapture", remoteLostPointerCapture);
 wrap.addEventListener("pointerleave", () => {
   hideCross(); mag.hidden = true;
@@ -6179,6 +6185,7 @@ async function readFolder(fileList) {
   thumbGeneration += 1;
   resetChecks();
   resetCompare();
+  volumeDispose();
   resetViewports();
   const files = Array.from(fileList);
   // Operator ruling of 2026-11-20. The source is kept for the persisted
@@ -7191,6 +7198,7 @@ function drawSignal(vp, owner) {
 }
 
 async function showIndex(vp, next) {
+  if (vp?.mprMode === "ray") return;
   // A remote frame owns this cell: no local navigation runs until
   // remoteRelease clears the field, and the release itself clears it before
   // its own restore repaint.
@@ -8813,7 +8821,8 @@ function syncStage(vp) {
   // the stack stage: the stack canvas stays hidden and the dedicated
   // element shows once the worker holds it.
   if (mprCell(vp)) {
-    if (vp.mprRemote && !vp.mprRemote.shown) {
+    if ((vp.mprRemote && !vp.mprRemote.shown) ||
+        (vp.mprMode === "ray" && !vp.mprShownSnap)) {
       if (dom.mprWrap) dom.mprWrap.hidden = true;
       syncVolumeBar(vp);
       return;
@@ -9850,6 +9859,7 @@ function resetViewports() {
     fresh.mainBusy = vp.mainBusy;
     fresh.mainTail = vp.mainTail;
     fresh.viewContext = vp.viewContext;
+    fresh.mprGeneration = (vp.mprGeneration || 0) + 1;
     fresh.dom = vp.dom;
     Object.assign(vp, fresh);
     const dom = vp.dom;
@@ -9910,6 +9920,7 @@ function nextUnshownKey() {
 }
 
 function fitView(vp, options = {}) {
+  if (vp?.mprMode === "ray") { volumeSetRayControls(vp, volumeRayFit()); return; }
   if (!options.remoteActivation && vp.signalDisplayed && !remoteOwns(vp)) { status.textContent = "Not available on a waveform."; return false; }
   if (!options.remoteActivation && vp.mprRemote?.shown) { volumeLayout(vp); return; }
   if (!options.remoteActivation && remoteOwns(vp)) { remoteViewAction(vp, "fit"); return; }
@@ -9999,6 +10010,7 @@ function oneToOneView(vp) {
 }
 
 function resetView(vp) {
+  if (vp?.mprMode === "ray") { volumeSetRayControls(vp, volumeRayFit()); return; }
   if (vp.signalDisplayed && !remoteOwns(vp)) { status.textContent = "Not available on a waveform."; return false; }
   if (vp.mprRemote?.shown) {
     vp.mprRemote.invert = false;
@@ -10739,6 +10751,16 @@ function onWheel(event) {
     setActive(under.cell);
   }
   const vp = activeViewport();
+  if (vp?.mprMode === "ray") {
+    event.preventDefault();
+    if (!vp.mprRayFacts || held || !noteInput.hidden || !modal.hidden) return;
+    const delta = pixelDelta(event);
+    if (delta) {
+      const zoom = clamp(vp.mprRayControls.zoom * Math.exp(-clamp(delta, -300, 300) * 0.003), 0.15, 12);
+      volumeSetRayControls(vp, { zoom });
+    }
+    return;
+  }
   if (remoteOwns(vp) && !vp.mprRemote?.shown) {
     if (remoteWaveformInput(vp)) { remoteWaveformWheel(vp, event); return; }
     event.preventDefault();
@@ -10950,6 +10972,14 @@ function pointerMode(event) {
 function onPointerDown(event) {
   if (viewerPickerTarget(event)) return;
   const vp = activeViewport();
+  if (vp?.mprMode === "ray" && viewportAt(event.clientX, event.clientY) === vp) {
+    if (event.target.closest(".mpr-bar") || !vp.mprRayFacts || drag || sculpt ||
+        !noteInput.hidden || !modal.hidden || (event.button !== 0 && event.button !== 2)) return;
+    event.preventDefault();
+    drag = { volumeRay: true, cell: vp.cell, id: event.pointerId, button: event.button, x: event.clientX, y: event.clientY };
+    wrap.setPointerCapture(event.pointerId);
+    return;
+  }
   if (vp.signalDisplayed && !remoteOwns(vp)) { if (remoteLocalAction(vp)) signalPointerDown(vp, event); return; }
   if (remoteOwns(vp) && !vp.mprRemote?.shown) {
     if (viewportAt(event.clientX, event.clientY) === vp) {
@@ -11105,6 +11135,27 @@ function onPointerDown(event) {
 
 function onPointerMove(event) {
   if (viewerPickerTarget(event)) return;
+  if (drag?.volumeRay && drag.id === event.pointerId) {
+    const motion = drag;
+    const vp = viewports[motion.cell];
+    if (vp?.mprMode !== "ray" || !vp.mprRayFacts) { drag = null; return; }
+    const dx = event.clientX - motion.x;
+    const dy = event.clientY - motion.y;
+    motion.x = event.clientX;
+    motion.y = event.clientY;
+    if (!dx && !dy) return;
+    const current = vp.mprRayControls;
+    if (motion.button === 2) {
+      const mm = vp.mprRayFacts.millimetresPerPixel * (window.devicePixelRatio || 1);
+      volumeSetRayControls(vp, { panXmm: current.panXmm - dx * mm, panYmm: current.panYmm - dy * mm });
+    } else {
+      volumeSetRayControls(vp, {
+        azimuthDeg: (current.azimuthDeg + dx * 0.6) % 360,
+        elevationDeg: clamp(current.elevationDeg + dy * 0.6, -89.5, 89.5),
+      });
+    }
+    return;
+  }
   const remoteVp = remoteOwner?.vp, waveform = remoteWaveformInput(remoteVp);
   if (waveform?.gesture?.pointer === event.pointerId) { remoteWaveformMove(remoteVp, event); return; }
   if (drag?.remote) { remotePointerMove(event); return; }
@@ -11292,6 +11343,11 @@ function onPointerMove(event) {
 }
 
 function onPointerUp(event) {
+  if (drag?.volumeRay && drag.id === event.pointerId) {
+    drag = null;
+    if (wrap.hasPointerCapture(event.pointerId)) wrap.releasePointerCapture(event.pointerId);
+    return;
+  }
   const remoteVp = remoteOwner?.vp, waveform = remoteWaveformInput(remoteVp);
   if (waveform?.gesture?.pointer === event.pointerId) { remoteWaveformUp(remoteVp, event); return; }
   if (drag?.remote) {
@@ -16405,6 +16461,8 @@ function ensureViewport(cell) {
       mprThickness: node.querySelector(".mpr-thickness"),
       mprBlendSelect: node.querySelector(".mpr-blend-select"),
       mprSlabReadout: node.querySelector(".mpr-slab-readout"),
+      mprRayReset: node.querySelector(".mpr-ray-reset"),
+      mprRayProgress: node.querySelector(".mpr-ray-progress"),
       corners: {
         tl: node.querySelector(".overlay.tl"),
         tr: node.querySelector(".overlay.tr"),
@@ -16438,6 +16496,7 @@ function ensureViewport(cell) {
     // the one entry point, and an oblique cell's two angles resend the
     // plane with the angles the inputs name.
     vp.dom.mprSelect.addEventListener("change", () => volumeSetMode(vp, vp.dom.mprSelect.value));
+    vp.dom.mprRayReset.addEventListener("click", () => volumeSetRayControls(vp, volumeRayFit()));
     const readAngle = (input, field) => {
       input.addEventListener("change", () => {
         vp[field] = Number(input.value) || 0;
@@ -18426,6 +18485,19 @@ function volumeThicknessCommit(vp, value) {
 function volumeRefusalRestore(vp) {
   const snap = vp && vp.mprShownSnap;
   if (!snap) return;
+  if (snap.mode === "ray") {
+    vp.mprMode = "ray";
+    vp.mprFacts = null;
+    vp.mprShownStamp = null;
+    vp.mprRayFacts = snap.ray;
+    vp.mprRayControls = volumeRayControls(snap.ray);
+    vp.rotation = 0;
+    volumeLayout(vp);
+    syncStage(vp);
+    paintEdges(vp);
+    paintOverlays(vp);
+    return;
+  }
   if (Number.isFinite(snap.rotation)) vp.rotation = snap.rotation;
   vp.mprMode = snap.mode;
   vp.mprIndex = snap.index;
@@ -18683,6 +18755,9 @@ function volumeSetMode(vp, mode, remoteSource) {
   if (mode === "stack" || mode == null) { volumeLeaveCell(vp); return; }
   if (mprCell(vp)) {
     if (vp.mprMode === mode) return;
+    if (vp.mprMode === "ray" && drag?.volumeRay && drag.cell === vp.cell) drag = null;
+    if (mode === "ray") vp.mprRayControls = volumeRayFit();
+    if (mode === "ray" || vp.mprMode === "ray") vp.mprSendSeq += 1;
     vp.mprMode = mode;
     // D2: the mode change marks the plane dirty and clears the previous
     // plane's facts, so the batched flush sends the new plane and no old
@@ -18705,7 +18780,7 @@ function volumeSetMode(vp, mode, remoteSource) {
     // snapshot's turn alone, D1 of slice 5 review pass 6: the canvas still
     // shows the drawn picture, and a refusal shows it at that turn again.
     vp.rotation = 0;
-    volumeLayout(vp);
+    if (mode !== "ray") volumeLayout(vp);
     // The entry still index, D8's ruling: a named plane starts at the
     // centre of its own axis, the acquired plane at the slice holding the
     // image the cell left the stack with.
@@ -18777,6 +18852,7 @@ function volumeEnterCell(vp, mode, remoteSource) {
   }
   vp.mprRemote = source ? { source, cohort: null, shown: false, invert: false } : null;
   vp.mprMode = mode;
+  if (mode === "ray") vp.mprRayControls = volumeRayFit();
   vp.mprStackIndex = vp.viewIndex;
   // F-252. The layer is cleared when the cell enters an MPR mode.
   clearCursor(vp);
@@ -18817,12 +18893,19 @@ function volumeEnterCell(vp, mode, remoteSource) {
 // because a transferred element cannot get a 2D context again.
 function volumeLeaveCell(vp) {
   if (!mprCell(vp)) return;
+  if (vp.mprMode === "ray" && drag?.volumeRay && drag.cell === vp.cell) drag = null;
+  vp.mprRayFacts = null;
+  vp.mprRayControls = null;
   const named = vp.mprMode !== "acquired";
   const remote = vp.mprRemote;
-  if (vp.mprResidency || remote?.cohort) {
+  const leavingSeries = vp.mprConstructPending?.series ?? (
+    vp.mprResidency || remote?.cohort ? volumeViewportSeries(vp) : 0
+  );
+  vp.mprConstructPending = null;
+  if (leavingSeries) {
     volumeSend({
       kind: "release", id: volumeNextId++, generation: vp.mprGeneration,
-      series: volumeViewportSeries(vp), viewport: vp.cell,
+      series: leavingSeries, viewport: vp.cell,
     }, null, null);
   }
   if (remote) {
@@ -18904,10 +18987,14 @@ function volumePrepareCell(vp) {
   // the generation it was constructed with, before the new stage bumps
   // it. The old volume stays resident for the other cells still holding
   // it and drops when the last hold releases.
-  if (vp.mprResidency && vp.mprSeriesKey) {
+  const previousSeries = vp.mprConstructPending?.series ?? (
+    vp.mprResidency && vp.mprSeriesKey ? volumeSeriesId(vp.mprSeriesKey) : 0
+  );
+  vp.mprConstructPending = null;
+  if (previousSeries) {
     volumeSend({
       kind: "release", id: volumeNextId++, generation: vp.mprGeneration,
-      series: volumeSeriesId(vp.mprSeriesKey), viewport: vp.cell,
+      series: previousSeries, viewport: vp.cell,
     }, null, null);
   }
   const canvas = volumeCellCanvas(vp);
@@ -18941,6 +19028,7 @@ function volumePrepareCell(vp) {
   try {
     offscreen = canvas.transferControlToOffscreen();
   } catch {
+    if (vp.mprMode === "ray" && !vp.mprShownSnap) volumeLeaveCell(vp);
     volumeSentence("The cell's plane canvas could not be prepared, so its MPR mode shows nothing.");
     return;
   }
@@ -18963,7 +19051,7 @@ function volumePrepareCell(vp) {
 function volumeStageContinues(vp, generation, reply) {
   if (generation !== vp.mprGeneration || !mprCell(vp)) return;
   if (!reply || reply.ok !== true) {
-    if (vp.mprRemote && !vp.mprRemote.shown) volumeLeaveCell(vp);
+    if ((vp.mprRemote && !vp.mprRemote.shown) || (vp.mprMode === "ray" && !vp.mprShownSnap)) volumeLeaveCell(vp);
     volumeRefuseSentence(reply);
     return;
   }
@@ -19096,7 +19184,7 @@ function volumeStageSeries(vp, generation) {
     return;
   }
   const state = volumeStagedKeys.get(key);
-  if (state === "staging") {
+  if (state && state !== "resident") {
     volumeStageWaiters.get(key).push({ vp, generation });
     return;
   }
@@ -19111,48 +19199,58 @@ function volumeStageSeries(vp, generation) {
     volumeSentence("The page's series keys are past the volume route's count, so the volume is not constructed.");
     return;
   }
-  volumeStagedKeys.set(key, "staging");
-  volumeStageWaiters.set(key, []);
+  const attempt = {};
+  const owner = { vp, generation };
+  const waiting = [];
+  volumeStagedKeys.set(key, attempt);
+  volumeStageWaiters.set(key, waiting);
   let remaining = plan.length;
   let stopped = false;
+  const ownsAttempt = () => volumeStagedKeys.get(key) === attempt;
+  const stillCurrent = (entry) => entry.generation === entry.vp.mprGeneration && entry.vp.seriesKey === key && mprCell(entry.vp);
+  const currentSender = () => stillCurrent(owner) ? owner : waiting.find(stillCurrent);
   const abandon = () => {
-    // The staging died or its cell left: the record resets, so a later
-    // entry stages the series again, and the waiters' own next use
-    // re-prepares them.
-    if (volumeStagedKeys.get(key) === "staging") volumeStagedKeys.delete(key);
+    // The shared attempt died or all its cells left. A later entry can
+    // try again, without disturbing a newly opened worker's attempt.
+    stopped = true;
+    if (!ownsAttempt()) return;
+    volumeStagedKeys.delete(key);
     volumeStageWaiters.delete(key);
   };
   const fail = () => {
-    if (stopped) return;
-    stopped = true;
+    if (stopped || !ownsAttempt()) return;
+    const current = currentSender();
     abandon();
-    volumeSentence("The series' slices could not be staged, so the volume is not constructed.");
+    if (current) volumeSentence("The series' slices could not be staged, so the volume is not constructed.");
   };
   for (const entry of plan) {
     const image = series.images[entry.instance];
     if (!image || !image.file) { fail(); return; }
     image.file.arrayBuffer().then((body) => {
-      // A cell the page has left stages nothing: its generation moved on
-      // and its own entry chain is dead.
-      if (stopped) return;
-      if (generation !== vp.mprGeneration || !mprCell(vp)) {
+      // A shared write is admitted by a current cell. The staged bytes
+      // belong to the series, so a joined cell can finish the same attempt.
+      if (stopped || !ownsAttempt()) return;
+      const sender = currentSender();
+      if (!sender) {
         abandon();
         return;
       }
       volumeSend({
-        kind: "bytes", id: volumeNextId++, generation,
-        series: seriesId, viewport: vp.cell,
+        kind: "bytes", id: volumeNextId++, generation: sender.generation,
+        series: seriesId, viewport: sender.vp.cell,
         index: entry.stack, responseKind: 0, buffer: body,
       }, [body], (reply) => {
-        if (stopped || generation !== vp.mprGeneration) return;
+        if (stopped || !ownsAttempt()) return;
+        if (!currentSender()) { abandon(); return; }
         if (!reply || reply.ok !== true) { fail(); return; }
         remaining -= 1;
         if (remaining === 0) {
           volumeStagedKeys.set(key, "resident");
-          const waiting = volumeStageWaiters.get(key) || [];
           volumeStageWaiters.delete(key);
-          volumeConstructCell(vp, generation);
-          for (const waiter of waiting) volumeConstructCell(waiter.vp, waiter.generation);
+          if (stillCurrent(owner)) volumeConstructCell(vp, generation);
+          for (const entry of waiting) {
+            if (stillCurrent(entry)) volumeConstructCell(entry.vp, entry.generation);
+          }
         }
       });
     }, fail);
@@ -19184,10 +19282,14 @@ function volumeStartIndex(vp) {
 }
 
 function volumeConstructCell(vp, generation) {
+  const pending = { series: volumeViewportSeries(vp) };
+  vp.mprConstructPending = pending;
   volumeSend({
     kind: "construct", id: volumeNextId++, generation,
-    series: volumeViewportSeries(vp), viewport: vp.cell,
+    series: pending.series, viewport: vp.cell,
   }, null, (reply) => {
+    if (vp.mprConstructPending !== pending) return;
+    vp.mprConstructPending = null;
     if (generation !== vp.mprGeneration || !mprCell(vp)) return;
     if (!reply || reply.ok !== true || !Number.isSafeInteger(reply.residencyId) || reply.residencyId <= 0) {
       if (vp.mprRemote) {
@@ -19205,6 +19307,7 @@ function volumeConstructCell(vp, generation) {
         volumeStageSeries(vp, generation);
         return;
       }
+      if (vp.mprMode === "ray" && !vp.mprShownSnap) volumeLeaveCell(vp);
       volumeRefuseSentence(reply);
       return;
     }
@@ -19232,7 +19335,7 @@ function volumeCellCanvas(vp) {
   const canvas = document.createElement("canvas");
   canvas.className = "mpr-plane";
   wrap.append(canvas);
-  wrap.hidden = Boolean(vp.mprRemote && !vp.mprRemote.shown);
+  wrap.hidden = Boolean(vp.mprRemote && !vp.mprRemote.shown) || (vp.mprMode === "ray" && !vp.mprShownSnap);
   vp.mprCanvas = canvas;
   vp.mprSpawn = volumeSpawn;
   vp.mprTransferred = false;
@@ -19253,7 +19356,9 @@ function volumeLayout(vp) {
   // size beside a cell of another shape.
   const frameBox = vp.dom.cell.getBoundingClientRect();
   if (!frameBox.width || !frameBox.height) return;
-  const facts = vp.mprFacts;
+  const shownRay = vp.mprMode === "ray" && vp.mprShownSnap?.mode === "ray";
+  const facts = vp.mprMode === "ray" && vp.mprShownSnap?.mode !== "ray"
+    ? vp.mprShownSnap?.facts : vp.mprFacts;
   let boxWidth = frameBox.width;
   let boxHeight = frameBox.height;
   if (facts && facts.width && facts.height) {
@@ -19272,7 +19377,7 @@ function volumeLayout(vp) {
   }
   const left = Math.floor((frameBox.width - boxWidth) / 2);
   const top = Math.floor((frameBox.height - boxHeight) / 2);
-  if (canvas.style.width !== boxWidth + "px") {
+  if (canvas.style.width !== boxWidth + "px" || (shownRay && canvas.style.height !== boxHeight + "px")) {
     canvas.style.width = boxWidth + "px";
     canvas.style.height = boxHeight + "px";
     canvas.style.left = left + "px";
@@ -19300,7 +19405,7 @@ function volumeLayout(vp) {
   // comparison keeps those units, never the device extent twice squared.
   const width = Math.max(1, Math.round(boxWidth));
   const height = Math.max(1, Math.round(boxHeight));
-  if (!facts || (width === vp.mprSentWidth && height === vp.mprSentHeight && dpr === vp.mprSentDpr)) return;
+  if ((!facts && !shownRay) || (width === vp.mprSentWidth && height === vp.mprSentHeight && dpr === vp.mprSentDpr)) return;
   vp.mprSentWidth = width;
   vp.mprSentHeight = height;
   vp.mprSentDpr = dpr;
@@ -19308,7 +19413,72 @@ function volumeLayout(vp) {
   volumeSchedule();
 }
 
+function volumeRayFit() {
+  return { azimuthDeg: 0, elevationDeg: 0, panXmm: 0, panYmm: 0, zoom: 1 };
+}
+
+function volumeLostPointerCapture(event) {
+  if (drag?.volumeRay && drag.id === event.pointerId) drag = null;
+}
+
+function volumeRayControls({ azimuthDeg, elevationDeg, panXmm, panYmm, zoom }) {
+  return { azimuthDeg, elevationDeg, panXmm, panYmm, zoom };
+}
+
+function volumeSetRayControls(vp, controls) {
+  if (vp.mprMode !== "ray") return;
+  vp.mprRayControls = { ...(vp.mprRayControls || volumeRayFit()), ...controls };
+  vp.mprPlaneDirty = true;
+  if (!vp.mprResidency && vp.mprSpawn !== volumeSpawn) volumePrepareCell(vp);
+  volumeSchedule();
+}
+
+function volumeSendRay(vp) {
+  const generation = vp.mprGeneration;
+  const seq = ++vp.mprSendSeq;
+  volumeSend({
+    kind: "ray", id: volumeNextId++, generation, viewport: vp.cell,
+    series: volumeViewportSeries(vp), ...(vp.mprRayControls || volumeRayFit()),
+  }, null, (reply) => volumeRayReply(vp, generation, seq, reply));
+}
+
+function volumeRayReply(vp, generation, seq, reply) {
+  if (vp.mprMode !== "ray" || generation !== vp.mprGeneration || seq !== vp.mprSendSeq) return;
+  if (reply?.ok !== true || reply.kind !== "rayFacts" || reply.residencyId !== vp.mprResidency) {
+    if (vp.mprShownSnap) {
+      if (!vp.mprPlaneDirty) volumeRefusalRestore(vp);
+    } else {
+      volumeLeaveCell(vp);
+    }
+    volumeRefuseSentence(reply);
+    return;
+  }
+  const firstRay = vp.mprShownSnap?.mode !== "ray";
+  vp.mprRayFacts = reply;
+  vp.mprShownSnap = { mode: "ray", ray: reply, rotation: 0 };
+  vp.mprShownStamp = null;
+  vp.mprFacts = null;
+  vp.mprDrawnStamp = null;
+  vp.mprDrawnSlab = false;
+  vp.mprDrawnThickness = 0;
+  if (vp.mprRemote && !vp.mprRemote.shown) {
+    vp.mprRemote.shown = true;
+    vp.dom.remoteWrap.hidden = true;
+    if (vp.remoteDisplayed) remoteSyncViewportChrome(vp);
+  }
+  if (firstRay) vp.mprSentWidth = 0;
+  volumeLayout(vp);
+  syncStage(vp);
+  paintEdges(vp);
+  paintOverlays(vp);
+  if (reply.residentBricks < reply.totalBricks) {
+    vp.mprPlaneDirty = true;
+    volumeSchedule();
+  }
+}
+
 function volumeSendPlane(vp) {
+  if (vp.mprMode === "ray") { volumeSendRay(vp); return; }
   const fields = volumePlaneFields(vp);
   if (!fields) return;
   const generation = vp.mprGeneration;
@@ -19373,6 +19543,7 @@ function volumeSendPlane(vp) {
 // record.
 function volumeSlabReply(vp, generation, drawn, reply) {
   if (generation !== vp.mprGeneration || !mprCell(vp)) return;
+  if (vp.mprMode === "ray") return;
   if (!reply || reply.ok !== true || reply.residencyId !== vp.mprResidency) {
     if (vp.mprRemote && !vp.mprRemote.shown) {
       if (drawn.seq !== vp.mprSendSeq) return;
@@ -19409,6 +19580,7 @@ function volumeSlabReply(vp, generation, drawn, reply) {
   // the lead ruling after slice 5 review pass 4, and the turn the reader
   // shows the picture at, D1 of slice 5 review pass 6.
   vp.mprShownSnap = { ...drawn, facts: vp.mprFacts, rotation: vp.rotation };
+  vp.mprRayFacts = null;
   volumeLayout(vp);
   // D3: each accepted facts reply repaints the letters, the corners and
   // the scale from the record's own facts, the reply's applied window
@@ -19433,6 +19605,7 @@ function volumeSlabReply(vp, generation, drawn, reply) {
 // again.
 function volumePlaneReply(vp, generation, drawn, reply) {
   if (generation !== vp.mprGeneration || !mprCell(vp)) return;
+  if (vp.mprMode === "ray") return;
   if (!reply || reply.ok !== true || reply.residencyId !== vp.mprResidency) {
     if (vp.mprRemote && !vp.mprRemote.shown) {
       if (drawn.seq !== vp.mprSendSeq) return;
@@ -19469,6 +19642,7 @@ function volumePlaneReply(vp, generation, drawn, reply) {
   // slice 5 review pass 4, and the turn the reader shows the picture at,
   // D1 of slice 5 review pass 6.
   vp.mprShownSnap = { ...drawn, facts: vp.mprFacts, rotation: vp.rotation };
+  vp.mprRayFacts = null;
   volumeLayout(vp);
   // D3: each accepted facts reply repaints the letters, the corners and
   // the scale from the plane's own facts, the reply's applied window
@@ -19508,6 +19682,10 @@ function volumeSendResize(vp) {
     // new state's own resize message is already on the wire.
     if (generation !== vp.mprGeneration || !mprCell(vp)) return;
     if (!reply || reply.ok !== true) volumeRefuseSentence(reply);
+    else if (vp.mprMode === "ray") {
+      vp.mprPlaneDirty = true;
+      volumeSchedule();
+    }
   });
 }
 
@@ -19601,6 +19779,13 @@ function syncVolumeBar(vp) {
   if (dom.mprBar.hidden !== !shown) dom.mprBar.hidden = !shown;
   if (!shown) return;
   const mode = vp.mprMode || "stack";
+  const ray = mode === "ray";
+  if (dom.mprRayReset) dom.mprRayReset.hidden = !ray;
+  const pending = ray && vp.mprRayFacts && vp.mprRayFacts.residentBricks < vp.mprRayFacts.totalBricks;
+  if (dom.mprRayProgress) {
+    dom.mprRayProgress.hidden = !pending;
+    if (pending) dom.mprRayProgress.textContent = `Volume bricks ${vp.mprRayFacts.residentBricks} of ${vp.mprRayFacts.totalBricks}`;
+  }
   setViewerSelect(dom.mprSelect, mode);
   const oblique = vp.mprMode === "oblique";
   // D2, review pass 5: the label carries the hidden attribute the input
@@ -19621,7 +19806,7 @@ function syncVolumeBar(vp) {
   // record, never a stored value of the page's own, pass 6 of slice 3b,
   // and the readout prints the reply's sample count and maximum with the
   // presented payload's drawn thickness beside them.
-  const slabShown = Boolean(vp.mprMode);
+  const slabShown = Boolean(vp.mprMode) && !ray;
   const thicknessLabel = dom.mprThickness.closest("label");
   const blendLabel = dom.mprBlendSelect.closest("label");
   if (thicknessLabel && thicknessLabel.hidden !== !slabShown) thicknessLabel.hidden = !slabShown;
@@ -19637,7 +19822,7 @@ function syncVolumeBar(vp) {
     }
   }
   setViewerSelect(dom.mprBlendSelect, String(vp.mprBlend));
-  const words = volumeSlabReadout(vp.mprFacts, vp.mprDrawnThickness);
+  const words = ray ? "" : volumeSlabReadout(vp.mprFacts, vp.mprDrawnThickness);
   if (dom.mprSlabReadout.textContent !== words) dom.mprSlabReadout.textContent = words;
   if (dom.mprSlabReadout.hidden !== !words) dom.mprSlabReadout.hidden = !words;
 }
@@ -19654,17 +19839,23 @@ function volumeEnsure() {
   volumeStagedKeys.clear();
   volumeStageWaiters.clear();
   volumePending.clear();
+  let worker;
   try {
-    volumeWorker = new Worker("/volume-worker.js", { type: "module" });
+    worker = new Worker("/volume-worker.js", { type: "module" });
   } catch {
     volumeWorker = null;
     volumeSentence("The volume worker could not start, so the MPR modes show nothing.");
     return null;
   }
-  volumeWorker.__ocelliSpawn = volumeSpawn;
-  volumeWorker.onmessage = (event) => volumeReply(event && event.data, event && event.target);
-  volumeWorker.onerror = () => volumeTrap();
-  return volumeWorker;
+  volumeWorker = worker;
+  worker.__ocelliSpawn = volumeSpawn;
+  worker.onmessage = (event) => {
+    if (volumeWorker === worker) volumeReply(event && event.data, event && event.target);
+  };
+  worker.onerror = () => {
+    if (volumeWorker === worker) volumeTrap();
+  };
+  return worker;
 }
 
 // The trap's owner recovery, S4: the worker is terminated and the cohort's
@@ -19691,6 +19882,7 @@ function volumeTrap() {
   cursorFlight += 1;
   for (const vp of viewports) {
     if (!mprCell(vp) || !vp.dom) continue;
+    if (vp.mprMode === "ray" && drag?.volumeRay && drag.cell === vp.cell) drag = null;
     vp.mprGeneration += 1;
     if (vp.mprRemote) {
       vp.mprRemote.cohort = null;
@@ -19702,7 +19894,10 @@ function volumeTrap() {
       }
     }
     vp.mprResidency = 0;
+    vp.mprConstructPending = null;
     vp.mprFacts = null;
+    if (vp.mprRayFacts) vp.mprRayControls = volumeRayControls(vp.mprRayFacts);
+    vp.mprRayFacts = null;
     vp.mprWindow = null;
     vp.mprEntryWindow = null;
     vp.mprExtents = null;
@@ -19754,9 +19949,8 @@ function volumeRefuseSentence(reply) {
   volumeSentence(name ? "The volume route refused: " + name + "." : "The volume route refused the request.");
 }
 
-// Page exit. The cohort dies with the page, the same rule the remote pair
-// keeps, and a persisted pageshow's fresh open rebuilds every cell's
-// record through resetViewports.
+// Folder replacement or page exit retires every old volume canvas and its
+// staging state before another study can register the same cell numbers.
 function volumeDispose() {
   if (volumeRaf) {
     cancelAnimationFrame(volumeRaf);
@@ -19768,6 +19962,7 @@ function volumeDispose() {
   volumeClearRemoteCohorts();
   volumePending.clear();
   volumeStagedKeys.clear();
+  volumeStageWaiters.clear();
   volumeSeriesIds.clear();
 }
 

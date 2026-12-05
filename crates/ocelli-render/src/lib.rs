@@ -85,12 +85,15 @@ pub mod opacity;
 pub mod ortho;
 pub mod probe;
 pub mod progressive;
+mod ray_camera;
 pub mod shade;
 pub mod slab;
 mod surface;
 pub mod tier_b;
 pub mod voi;
 mod volume_surface;
+
+pub use ray_camera::{VolumeRayCamera, VolumeRayCameraError};
 
 pub use brick_upload::{BrickPlan, BrickUploadError, brick_bytes_match, brick_format, brick_plan};
 pub use caps::{

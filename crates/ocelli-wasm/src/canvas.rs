@@ -32,6 +32,7 @@ use web_sys::OffscreenCanvasRenderingContext2d;
 
 use crate::canvas_rejection::ResizeRejection;
 use crate::session::bind::with_session;
+use crate::surface_state::{SurfaceRow, SurfaceState};
 
 /// Viewports one worker may attach. One context, not a pool.
 const CAPACITY: usize = 8;
@@ -43,11 +44,29 @@ struct ViewportRow {
     /// `None` until then, and the reuse check the table itself holds: a
     /// row with an id registers nothing again.
     slab: Option<ViewportId>,
-    /// Which row holds the cell's one surface, the mode switch's own
-    /// bookkeeping: `true` from the slab draw's move to the slab row until
-    /// the plane draw's move back, `move_surface`'s caller state. Resize
-    /// reconfigures the row this names.
-    surface_on_slab: bool,
+    ray: Option<RayRow>,
+    /// Which row owns the cell's one surface. Resizes target that row.
+    active: SurfaceRow,
+}
+
+#[derive(Clone, Copy)]
+struct RayRow {
+    id: ViewportId,
+    residency: ocelli_cache::VolumeId,
+}
+
+impl ViewportRow {
+    fn state(&self) -> SurfaceState {
+        SurfaceState::with_rows(self.active, self.slab.is_some(), self.ray.is_some())
+    }
+
+    fn row(&self, kind: SurfaceRow) -> Option<ViewportId> {
+        match kind {
+            SurfaceRow::Plane => Some(self.id),
+            SurfaceRow::Slab => self.slab,
+            SurfaceRow::Ray => self.ray.map(|ray| ray.id),
+        }
+    }
 }
 
 struct Table {
@@ -114,7 +133,15 @@ impl WebGlVolume {
         Ok((canvas, context))
     }
 
-    fn publish(&self, graph: &RenderGraph) -> Result<(), crate::volume::VolumeRefusal> {
+    fn publish(&self, graph: &mut RenderGraph) -> Result<(), crate::volume::VolumeRefusal> {
+        let result = self.copy_frame(graph);
+        if result.is_err() {
+            graph.retry_volume_publication();
+        }
+        result
+    }
+
+    fn copy_frame(&self, graph: &RenderGraph) -> Result<(), crate::volume::VolumeRefusal> {
         // Preserve clean cells across private surface clears and repacks.
         // Each destination remains the owner of its last published frame.
         for (cell, target) in self.cells.iter().enumerate() {
@@ -224,9 +251,12 @@ pub(crate) fn resize_offscreen_canvas_checked(
         if table.webgl.is_some() {
             return resize_bound(&mut table, index, extent);
         }
-        canvas.set_width(extent.0);
-        canvas.set_height(extent.1);
-        resize_bound(&mut table, index, extent)
+        resize_bound(&mut table, index, extent)?;
+        if canvas.width() != extent.0 || canvas.height() != extent.1 {
+            canvas.set_width(extent.0);
+            canvas.set_height(extent.1);
+        }
+        Ok(())
     })
 }
 
@@ -242,18 +272,12 @@ fn resize_bound(
     // a slab cell's slab row from the slab draw's move until the plane
     // draw's move back, the plane row otherwise. The row is the host state
     // machine's `holds` answer, the glue applying it.
-    let id = match table.rows.get(index).and_then(Option::as_ref) {
-        Some(row) => {
-            let state =
-                crate::surface_state::SurfaceState::new(row.surface_on_slab, row.slab.is_some());
-            match state.holds() {
-                crate::surface_state::SurfaceRow::Slab => row.slab,
-                crate::surface_state::SurfaceRow::Plane => Some(row.id),
-            }
-        }
-        None => return Err(ResizeRejection::NoSurface),
-    }
-    .ok_or(ResizeRejection::NoSurface)?;
+    let id = table
+        .rows
+        .get(index)
+        .and_then(Option::as_ref)
+        .and_then(|row| row.row(row.state().holds()))
+        .ok_or(ResizeRejection::NoSurface)?;
     let Table {
         context,
         adapter,
@@ -422,12 +446,8 @@ pub(crate) fn with_volume_surface_row<R>(
         // The surface row is the host state machine's `holds` answer, the
         // glue applying it: a window change on a slab cell reaches the
         // slab row, a plane cell's its plane row.
-        let state =
-            crate::surface_state::SurfaceState::new(row.surface_on_slab, row.slab.is_some());
-        let id = match state.holds() {
-            crate::surface_state::SurfaceRow::Slab => row.slab,
-            crate::surface_state::SurfaceRow::Plane => Some(row.id),
-        };
+        let state = row.state();
+        let id = row.row(state.holds());
         let id = id.ok_or_else(|| {
             crate::volume::VolumeRefusal::Graph("the cell's surface names no row".to_owned())
         })?;
@@ -470,6 +490,21 @@ pub(crate) fn with_volume_slab_row<R>(
         ViewportId,
     ) -> Result<R, crate::volume::VolumeRefusal>,
 ) -> Result<R, crate::volume::VolumeRefusal> {
+    with_volume_named_row(viewport, SurfaceRow::Slab, body)
+}
+
+/// Run graph work for a cell's registered alternate row.
+#[cfg(feature = "volume-worker")]
+pub(crate) fn with_volume_named_row<R>(
+    viewport: u32,
+    kind: SurfaceRow,
+    body: impl FnOnce(
+        &mut RenderGraph,
+        &GpuContext,
+        &ResolvedAdapter,
+        ViewportId,
+    ) -> Result<R, crate::volume::VolumeRefusal>,
+) -> Result<R, crate::volume::VolumeRefusal> {
     TABLE.with(|table| {
         let Ok(mut table) = table.try_borrow_mut() else {
             return Err(crate::volume::VolumeRefusal::Graph(
@@ -489,9 +524,11 @@ pub(crate) fn with_volume_slab_row<R>(
         let id = rows
             .get(index)
             .and_then(Option::as_ref)
-            .and_then(|row| row.slab)
+            .and_then(|row| row.row(kind))
             .ok_or_else(|| {
-                crate::volume::VolumeRefusal::Graph("this cell has no slab row".to_owned())
+                crate::volume::VolumeRefusal::Graph(
+                    "this cell has no requested render row".to_owned(),
+                )
             })?;
         let (Some(context), Some(adapter), Some(graph)) =
             (context.as_ref(), adapter.as_ref(), graph.as_mut())
@@ -508,6 +545,85 @@ pub(crate) fn with_volume_slab_row<R>(
             webgl.publish(graph)?;
         }
         result
+    })
+}
+
+/// Register a bound-volume candidate row without moving the visible surface.
+#[cfg(feature = "volume-worker")]
+pub(crate) fn volume_register_ray_row(
+    viewport: u32,
+    residency: ocelli_cache::VolumeId,
+    pass: ocelli_render::VolumePass,
+    route: ocelli_render::StoredRoute,
+) -> Result<(), crate::volume::VolumeRefusal> {
+    TABLE.with(|table| {
+        let mut table = table
+            .try_borrow_mut()
+            .map_err(|_| crate::volume::VolumeRefusal::TableBusy)?;
+        let index = row_index(viewport).map_err(crate::volume::graph_refusal)?;
+        let Table {
+            rows,
+            context,
+            graph,
+            ..
+        } = &mut *table;
+        let row = rows
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .ok_or(crate::volume::VolumeRefusal::NoCell)?;
+        if row.ray.is_some() {
+            return Ok(());
+        }
+        let (Some(ctx), Some(graph)) = (context.as_ref(), graph.as_mut()) else {
+            return Err(crate::volume::VolumeRefusal::TierCUnavailable);
+        };
+        let target = crate::volume::placeholder_target(ctx.device(), graph.color_format());
+        let source = crate::volume::placeholder_source(ctx.device());
+        let id = graph
+            .register(
+                ctx,
+                target,
+                source,
+                ocelli_render::Pass::VolumeRaycast(pass),
+                route,
+            )
+            .map_err(|error| match error {
+                ocelli_render::GraphError::CapacityExhausted => {
+                    crate::volume::VolumeRefusal::RayCapacity
+                }
+                error => crate::volume::graph_refusal(error),
+            })?;
+        row.ray = Some(RayRow { id, residency });
+        Ok(())
+    })
+}
+
+/// Drop the ray row after moving a visible ray back to its plane row.
+#[cfg(feature = "volume-worker")]
+pub(crate) fn volume_release_ray_row(viewport: u32) -> Result<(), crate::volume::VolumeRefusal> {
+    TABLE.with(|table| {
+        let mut table = table
+            .try_borrow_mut()
+            .map_err(|_| crate::volume::VolumeRefusal::TableBusy)?;
+        let index = row_index(viewport).map_err(crate::volume::graph_refusal)?;
+        let Table { rows, graph, .. } = &mut *table;
+        let Some(row) = rows.get_mut(index).and_then(Option::as_mut) else {
+            return Ok(());
+        };
+        let Some(ray) = row.ray else { return Ok(()) };
+        let graph = graph
+            .as_mut()
+            .ok_or(crate::volume::VolumeRefusal::DeviceLost)?;
+        if row.active == SurfaceRow::Ray {
+            graph
+                .move_surface(ray.id, row.id)
+                .map_err(crate::volume::graph_refusal)?;
+            row.active = SurfaceRow::Plane;
+        }
+        graph.remove(ray.id).map_err(crate::volume::graph_refusal)?;
+        graph.release_unused_volume_ray_bricks(ray.residency);
+        row.ray = None;
+        Ok(())
     })
 }
 
@@ -585,6 +701,22 @@ pub(crate) fn volume_move_surface(
     viewport: u32,
     to_slab: bool,
 ) -> Result<crate::surface_state::MovePlan, crate::volume::VolumeRefusal> {
+    volume_move_surface_to(
+        viewport,
+        if to_slab {
+            SurfaceRow::Slab
+        } else {
+            SurfaceRow::Plane
+        },
+    )
+}
+
+/// Move a cell's surface to an already registered row.
+#[cfg(feature = "volume-worker")]
+pub(crate) fn volume_move_surface_to(
+    viewport: u32,
+    target: SurfaceRow,
+) -> Result<crate::surface_state::MovePlan, crate::volume::VolumeRefusal> {
     TABLE.with(|table| {
         let Ok(mut table) = table.try_borrow_mut() else {
             return Err(crate::volume::VolumeRefusal::Graph(
@@ -594,49 +726,39 @@ pub(crate) fn volume_move_surface(
         let index = row_index(viewport)
             .map_err(|error| crate::volume::VolumeRefusal::Graph(error.to_string()))?;
         let Table { graph, rows, .. } = &mut *table;
-        let (plane_id, slab_id, state) = {
-            let row = rows.get(index).and_then(Option::as_ref).ok_or_else(|| {
-                crate::volume::VolumeRefusal::Graph("this viewport has no surface".to_owned())
-            })?;
-            let state =
-                crate::surface_state::SurfaceState::new(row.surface_on_slab, row.slab.is_some());
-            (row.id, row.slab, state)
-        };
-        let plan = state.move_plan(to_slab);
-        if plan == crate::surface_state::MovePlan::RefusedNoSlabRow {
+        let row = rows
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .ok_or(crate::volume::VolumeRefusal::NoCell)?;
+        let state = row.state();
+        let plan = state.move_to(target);
+        if matches!(
+            plan,
+            crate::surface_state::MovePlan::RefusedNoSlabRow
+                | crate::surface_state::MovePlan::RefusedNoRayRow
+        ) {
             return Err(crate::volume::VolumeRefusal::Graph(
-                "this cell has no slab row".to_owned(),
+                "this cell has no requested surface row".to_owned(),
             ));
         }
-        if !plan.moves_surface() {
+        let Some(destination) = plan.destination() else {
             return Ok(plan);
-        }
-        let slab_id = slab_id.ok_or_else(|| {
-            crate::volume::VolumeRefusal::Graph("this cell has no slab row".to_owned())
-        })?;
+        };
+        let from = row
+            .row(state.holds())
+            .ok_or(crate::volume::VolumeRefusal::NoCell)?;
+        let to = row
+            .row(destination)
+            .ok_or(crate::volume::VolumeRefusal::NoCell)?;
         let Some(graph) = graph.as_mut() else {
             return Err(crate::volume::VolumeRefusal::Graph(
                 "no device is open".to_owned(),
             ));
         };
-        // N4's lead ruling after slice 4 review pass 3: the plan's own
-        // `Move { to }` is matched directly, the source being the row the
-        // surface sits on now, so no `unreachable!` stands in for a case
-        // the row pair cannot name. `moves_surface` answered true above,
-        // so the plan is a `Move` and the match's two arms are the whole
-        // of it.
-        if let crate::surface_state::MovePlan::Move { to } = plan {
-            let (from, to) = match to {
-                crate::surface_state::SurfaceRow::Slab => (plane_id, slab_id),
-                crate::surface_state::SurfaceRow::Plane => (slab_id, plane_id),
-            };
-            graph
-                .move_surface(from, to)
-                .map_err(|error| crate::volume::VolumeRefusal::Graph(error.to_string()))?;
-        }
-        if let Some(row) = rows.get_mut(index).and_then(Option::as_mut) {
-            row.surface_on_slab = state.after_move(plan).on_slab();
-        }
+        graph
+            .move_surface(from, to)
+            .map_err(crate::volume::graph_refusal)?;
+        row.active = state.after_move(plan).holds();
         Ok(plan)
     })
 }
@@ -695,42 +817,29 @@ pub(crate) fn volume_release_slab_row(viewport: u32) -> Result<(), crate::volume
             return Ok(());
         };
         let Table { graph, rows, .. } = &mut *table;
-        let (plane_id, state) = {
-            let row = rows.get(index).and_then(Option::as_ref).ok_or_else(|| {
-                crate::volume::VolumeRefusal::Graph("this viewport has no surface".to_owned())
-            })?;
-            let state =
-                crate::surface_state::SurfaceState::new(row.surface_on_slab, row.slab.is_some());
-            (row.id, state)
-        };
+        let row = rows
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .ok_or(crate::volume::VolumeRefusal::NoCell)?;
         // The surface moves back before the row releases, the machine's
         // plane plan: a slab-held surface moved back, a plane-held one
         // staying put, so the removal never strands the surface on a row
         // the table no longer names.
-        let plan = state.move_plan(false);
-        if plan.moves_surface() {
-            let Some(graph) = graph.as_mut() else {
-                return Err(crate::volume::VolumeRefusal::Graph(
-                    "no device is open".to_owned(),
-                ));
-            };
-            graph
-                .move_surface(slab_id, plane_id)
-                .map_err(|error| crate::volume::VolumeRefusal::Graph(error.to_string()))?;
-        }
-        let surface_on_slab = state.after_move(plan).on_slab();
         let Some(graph) = graph.as_mut() else {
             return Err(crate::volume::VolumeRefusal::Graph(
                 "no device is open".to_owned(),
             ));
         };
+        if row.active == SurfaceRow::Slab {
+            graph
+                .move_surface(slab_id, row.id)
+                .map_err(crate::volume::graph_refusal)?;
+            row.active = SurfaceRow::Plane;
+        }
         graph
             .remove(slab_id)
             .map_err(|error| crate::volume::VolumeRefusal::Graph(error.to_string()))?;
-        if let Some(row) = rows.get_mut(index).and_then(Option::as_mut) {
-            row.slab = None;
-            row.surface_on_slab = surface_on_slab;
-        }
+        row.slab = None;
         Ok(())
     })
 }
@@ -906,8 +1015,9 @@ pub(crate) fn volume_rebind_surface(
         // steps and the flag application, the loop placing the reset.
         let row = rows.get(index).and_then(Option::as_ref);
         let held_slab = row.map(|row| row.slab.is_some()).unwrap_or(false);
-        let on_slab = row.map(|row| row.surface_on_slab).unwrap_or(false);
+        let on_slab = row.is_some_and(|row| row.state().on_slab());
         let slab_id = row.and_then(|row| row.slab);
+        let ray_id = row.and_then(|row| row.ray);
         // S1's lead ruling after slice 4 review pass 4: the loop is the
         // host-compiled `rebind_loop`, this code supplying its wasm32
         // steps and the flag application, the loop placing the reset at
@@ -978,10 +1088,21 @@ pub(crate) fn volume_rebind_surface(
             // machine's answer at the bind step.
             |flag| {
                 if let Some(row) = rows.get_mut(index).and_then(Option::as_mut) {
-                    row.surface_on_slab = flag;
+                    row.active = if flag {
+                        SurfaceRow::Slab
+                    } else {
+                        SurfaceRow::Plane
+                    };
                 }
             },
         )?;
+        if let Some(ray) = ray_id {
+            // The recovery re-show registers and admits against fresh limits.
+            graph.remove(ray.id).map_err(|error| error.to_string())?;
+            if let Some(row) = rows.get_mut(index).and_then(Option::as_mut) {
+                row.ray = None;
+            }
+        }
         // The steps ran. The flag the table keeps followed the bind step
         // itself, S2's lead ruling after slice 4 review pass 2, so a step
         // failing after it left through the `?` with the flag already
@@ -1309,15 +1430,18 @@ fn attach_with_context(
         .rows
         .get(index)
         .and_then(Option::as_ref)
-        .map(|row| (row.slab, row.surface_on_slab));
-    let (slab, surface_on_slab) = match prior {
-        Some((slab, on_slab)) => {
-            let state = crate::surface_state::SurfaceState::new(on_slab, slab.is_some());
+        .map(|row| (row.slab, row.ray, row.state()));
+    let (slab, active) = match prior {
+        Some((slab, ray, state)) => {
             let plan = state.reattach_plan();
             // N4's lead ruling after slice 4 review pass 2: the flag the
             // table keeps is the machine's answer to which row holds the
             // surface after the re-attach, not a literal at both arms.
-            let surface_on_slab = plan.holds_after() == crate::surface_state::SurfaceRow::Slab;
+            let active = plan.holds_after();
+            if let Some(ray) = ray {
+                graph.remove(ray.id).map_err(|error| error.to_string())?;
+                graph.release_unused_volume_ray_bricks(ray.residency);
+            }
             let slab = match plan {
                 crate::surface_state::ReattachPlan::KeepSlabRow => slab,
                 crate::surface_state::ReattachPlan::ReleaseSlabRow => {
@@ -1330,15 +1454,16 @@ fn attach_with_context(
                     None
                 }
             };
-            (slab, surface_on_slab)
+            (slab, active)
         }
-        None => (None, false),
+        None => (None, SurfaceRow::Plane),
     };
     if let Some(slot) = table.rows.get_mut(index) {
         *slot = Some(ViewportRow {
             id,
             slab,
-            surface_on_slab,
+            ray: None,
+            active,
         });
     }
     Ok(())

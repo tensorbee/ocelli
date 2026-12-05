@@ -205,6 +205,10 @@ impl BrickResidency {
         self.textures.clear();
     }
 
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&BrickKey) -> bool) {
+        self.textures.retain(|key, _| keep(key));
+    }
+
     pub(crate) fn texture(&self, key: &BrickKey) -> Option<&wgpu::Texture> {
         self.textures.get(key)
     }

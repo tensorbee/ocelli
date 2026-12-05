@@ -1,6 +1,6 @@
 # Volumes
 
-**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276
+**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276, F-255
 **Last updated:** 2026-12-05
 
 HLD section 19's volume, made into `crates/ocelli-volume`. Spacing comes from
@@ -539,6 +539,21 @@ Two volumes are drawn together only when the caller passes the same
 `FrameOfReferenceUID` string for both and neither string is empty. A
 trailing space is a different string. The volume still does not store the
 UID. There is no SUV and no patient weight.
+
+## Orthographic volume camera
+
+The renderer fits the physical voxel box to the device extent and keeps
+the fitted scale across orbit angles. The volume basis maps the camera
+right, down and forward axes to patient millimetres. Pan uses the first
+two axes in millimetres. Every device pixel starts its own parallel ray
+at the pixel centre. Its parameter stays in patient millimetres after
+the conversion to continuous voxel indices.
+
+The volume worker starts this route from the immutable F-203 residency.
+It checks the entire level-0 brick count against the adapter's compiled
+ray slots before uploading. Subsequent requests advance GPU residency,
+and the camera only samples complete bricks that the graph has bound.
+The worker's applied facts report resident and total bricks separately.
 
 ## Tiers A, B and C
 

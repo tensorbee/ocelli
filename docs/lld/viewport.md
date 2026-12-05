@@ -1,6 +1,6 @@
 # Viewport
 
-**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253
+**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255
 **Last updated:** 2026-12-05
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
@@ -373,6 +373,17 @@ The showcase offers MIP, MinIP and average at a nonzero thickness. At
 zero it draws the ordinary MPR plane. Tier C refuses a slab by name and
 keeps the last drawn plane. The page restores the drawn snapshot and its
 planar turn when the newest plane or slab request is refused.
+
+## Volume camera in the folder viewer
+
+The 3D row shares the volume worker's cell and source generation with the
+plane and slab. A request carries azimuth and elevation in degrees,
+image-plane pan in millimetres and a positive zoom. The worker fits the
+camera at the current device extent. The visible surface moves only
+after the ray row and its initial brick set have been staged. A refused
+draw restores the prior surface owner. Camera facts name the applied
+residency and frame. The viewport uses that identity to discard a late
+reply after the source changes.
 
 ## Slice sync
 

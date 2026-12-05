@@ -168,7 +168,7 @@
     <tr data-features="F-203"><th scope="row">Orthographic and oblique MPR</th><td>Supported volume viewports</td><td>Built, CPU MPR included</td><td><span class="viewer-state part">Partial</span>MPR preset and per-cell plane modes on Images over local and bounded DICOMweb series, with the browser evidence case examples/folder-viewer/tests/browser/mpr.mjs. The selected remote instance is reused, identities and geometry are validated, and failed entry keeps the remote stack. On the local route the series is held twice, the worker's resident volume and the native held cache's slices beside it</td><td class="delivery">S50: F-203</td></tr>
     <tr data-features="F-253"><th scope="row">MIP, MinIP and average slabs</th><td>Supported GPU blend modes</td><td>GPU reductions built</td><td><span class="viewer-state part">Partial</span>Thickness and Blend controls in every MPR mode over local and bounded DICOMweb series, drawn by the volume worker through the slab pass, with browser evidence in examples/folder-viewer/tests/browser/slab.mjs and mpr.mjs. Tiers A and B draw every blend, tier C refuses by name above 0 mm thickness, and labelmap edge projection is not one of the four slab blends here</td><td class="delivery">S49: F-253</td></tr>
     <tr data-features="F-254"><th scope="row">PET/CT and multi-volume fusion</th><td>Supported</td><td>GPU fusion built</td><td><span class="viewer-state none">Not yet</span>No paired-volume workflow</td><td class="delivery">S50: F-254</td></tr>
-    <tr data-features="F-255"><th scope="row">3D volume rendering</th><td>Supported</td><td>GPU ray rendering built</td><td><span class="viewer-state none">Not yet</span>No 3D viewport</td><td class="delivery">S50: F-255</td></tr>
+    <tr data-features="F-255"><th scope="row">3D volume rendering</th><td>Supported</td><td>Composite orthographic rays on the GPU</td><td><span class="viewer-state part">Partial</span>Orbit, pan, zoom and reset for admitted monochrome volumes</td><td class="delivery">S50: F-255</td></tr>
     <tr data-features="F-256"><th scope="row">Volume opacity, shading and clipping</th><td>Supported APIs</td><td>Built</td><td><span class="viewer-state none">Not yet</span>No volume controls</td><td class="delivery">S50: F-256</td></tr>
     <tr data-features="F-251"><th scope="row">Labelmap, contour and surface segmentation display</th><td>Supported</td><td>Rendering built</td><td><span class="viewer-state none">Not yet</span>No segmentation display workflow</td><td class="delivery">S50: F-251</td></tr>
     <tr data-features="F-264"><th scope="row">Segmentation editing and interchange</th><td>Tools and adapters supported</td><td>Tool and format foundations built</td><td><span class="viewer-state none">Not yet</span>No complete viewer editing workflow</td><td class="delivery">S50: F-264</td></tr>
@@ -232,8 +232,9 @@
     <li><a href="#reference">Reference lines and cursor</a><span class="mark">implemented</span></li>
     <li><a href="#series">Several series</a><span class="mark">partial</span></li>
     <li><a href="#mpr">MPR</a><span class="mark">partial</span></li>
+    <li><a href="#volume-3d">3D volume</a><span class="mark">partial</span></li>
     <li><a href="#slab">Slab</a><span class="mark">partial</span></li>
-    <li><a href="#volume">Volume rendering</a><span class="mark">not yet</span></li>
+    <li><a href="#volume">Volume rendering</a><span class="mark">partial</span></li>
     <li><a href="#fusion">Fusion</a><span class="mark">not yet</span></li>
     <li><a href="#histogram">Histogram</a><span class="mark">implemented</span></li>
     <li><a href="#auto-window">Automatic window</a><span class="mark">implemented</span></li>
@@ -395,6 +396,13 @@ present_cpu_plane(&amp;mut raster, &amp;view, &amp;presentation, &amp;oblique, B
     <p class="tiers">Tiers A and B present through <code>present_plane</code> and <code>RenderGraph::show_ortho</code>. Tier C presents through <code>present_cpu_plane</code> into <code>CpuRaster</code>. Under <code>Background::Refuse</code> an absent sample or a raster refusal writes nothing. Under <code>Background::Mask</code> an absent texel carries a placeholder value and a presence mask. On tiers A and B the plane shader draws display byte 0 at that texel after the LUT, under any window and under invert. On tier C the background pass after <code>raster_into</code> draws it, through the raster's own source-to-device mapping.</p>
   </section>
 
+  <section class="feature" id="volume-3d">
+    <h2>3D volume</h2>
+    <p>Choose <strong>3D volume</strong> from a cell's Plane menu. Drag with the primary mouse button to orbit an orthographic view, drag with the secondary button to pan, and use the wheel to zoom. <strong>Reset view</strong> restores the fitted camera. Choose another Plane mode or <strong>Stack</strong> to return to slice viewing.</p>
+    <p>The volume worker uses a geometrically consistent monochrome series opened from a folder or a bounded DICOMweb source. It checks the whole volume against the current device's brick capacity and reports how many bricks are shown during upload. The previous view stays available if an entry is refused.</p>
+    <p class="tiers">The composite ray requires a supported WebGPU or WebGL2 device. The CPU tier reports 3D volume unavailable. The browser test is <code>examples/folder-viewer/tests/browser/volume-ray.mjs</code>.</p>
+  </section>
+
   <section class="feature" id="slab">
     <h2>Slab</h2>
     <span class="status part">Partial. The Images page's MPR cells carry a Thickness input and a Blend select over local and bounded DICOMweb series, drawn by the volume worker through the slab pass, with browser evidence in examples/folder-viewer/tests/browser/slab.mjs and mpr.mjs.</span>
@@ -420,7 +428,7 @@ graph.set_slab_blend(viewport, BlendMode::Average)?;  // a uniform update, no re
 
   <section class="feature" id="volume">
     <h2>Volume rendering</h2>
-    <span class="status none">Not yet in the viewer. The library has GPU volume rendering. CPU volume rendering is unavailable.</span>
+    <span class="status part">Partial. The viewer's <a href="#volume-3d">3D volume</a> mode draws composite orthographic rays on supported WebGPU and WebGL2 devices.</span>
     <p>Volume rendering casts a ray through the whole volume and accumulates colour and opacity, so a reader sees bone, vessels or an organ surface in three dimensions. It is for orientation and communication, not for measurement.</p>
     <p class="where">Lives in <code>ocelli-render</code>, <code>crates/ocelli-render/src/graph.rs</code>, with <code>OpacityTable</code> in <code>opacity.rs</code>, <code>ShadeWeights</code> in <code>shade.rs</code> and <code>ClipPlane</code> in <code>clip.rs</code>.</p>
 <details class="api-details"><summary>Library API details</summary>

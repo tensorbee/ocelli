@@ -745,6 +745,9 @@ VOLUME_EXPORTS = (
     "volume_construct",
     "volume_plane",
     "volume_slab",
+    # F-255 submits camera controls and applied frame facts in fixed
+    # buffers owned by the volume worker. It exports no pixel readback.
+    "volume_draw_rays",
     "volume_window",
     "volume_probe",
     "volume_facts",
