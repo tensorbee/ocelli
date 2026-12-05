@@ -46,8 +46,8 @@ use crate::caps::Tier;
 use crate::clip::{CLIP_UNIFORM_BYTES, ClipList, PatientFrame};
 use crate::colour::{ColourLut, ColourParams};
 use crate::fusion::{
-    self, FusionError, FusionGpu, FusionRequest, FusionSurfacePass, FusionViewportError,
-    FusionViewportStamp, FusionViewportTarget,
+    self, FusionError, FusionGpu, FusionPresentation, FusionRequest, FusionSurfacePass,
+    FusionViewportError, FusionViewportStamp, FusionViewportTarget,
 };
 use crate::gpu::{GpuContext, Recovered, SurfaceError, first_render_attachment};
 use crate::interpolation::Interpolation;
@@ -5932,6 +5932,15 @@ impl RenderGraph {
     /// publishing a reply. A failed copy dirties the row for another tick.
     #[must_use]
     pub fn presented_fusion_rect(&self, stamp: FusionViewportStamp) -> Option<[f32; 4]> {
+        self.presented_fusion_facts(stamp).map(|facts| facts.rect)
+    }
+
+    /// The rectangle and source absence counts for the exact presented grid.
+    ///
+    /// The WebGL2 caller confirms its private surface copy before reporting
+    /// these facts outside the graph.
+    #[must_use]
+    pub fn presented_fusion_facts(&self, stamp: FusionViewportStamp) -> Option<FusionPresentation> {
         let pass = self.fusion_surface.as_ref()?;
         if pass.stamp != stamp
             || pass.drawn != Some(stamp)
@@ -5940,7 +5949,10 @@ impl RenderGraph {
         {
             return None;
         }
-        Some(pass.rect)
+        Some(FusionPresentation {
+            rect: pass.rect,
+            absent: self.fusion.as_ref()?.absent(),
+        })
     }
 
     /// Release the fusion binding if this row owns it.

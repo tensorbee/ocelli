@@ -5,7 +5,8 @@ use std::sync::LazyLock;
 use js_sys::DataView;
 use ocelli_pixel::{PhotometricInterpretation, Rgb};
 use ocelli_render::fusion::{
-    FusionError, FusionRequest, FusionViewportError, FusionViewportStamp, FusionViewportTarget,
+    FusionError, FusionPresentation, FusionRequest, FusionViewportError, FusionViewportStamp,
+    FusionViewportTarget,
 };
 use ocelli_render::{ColourLut, DeviceState, FrameOutcome, PresetId, ViewportId, device_extent};
 use ocelli_volume::{FusionPlane, plane_from_named};
@@ -24,6 +25,7 @@ const LOCAL_PREPARE_BYTES: usize = 40;
 const TICKET_BYTES: usize = 20;
 const DRAW_BYTES: usize = 80;
 const FACTS_BYTES: usize = 60;
+const COVERAGE_FACTS_BYTES: usize = 80;
 const PROBE_BYTES: usize = 40;
 const POINT_BYTES: usize = 72;
 
@@ -108,7 +110,7 @@ pub(super) struct AppliedFusion {
     row: ViewportId,
     plane: FusionPlane,
     stamp: FusionViewportStamp,
-    rect: [f32; 4],
+    presentation: FusionPresentation,
     uploads: u64,
     submissions: u64,
 }
@@ -118,11 +120,17 @@ impl AppliedFusion {
         write_ticket(reply, self.ticket);
         reply.set_uint32_endian(20, self.plane.width, true);
         reply.set_uint32_endian(24, self.plane.height, true);
-        for (index, lane) in self.rect.into_iter().enumerate() {
+        for (index, lane) in self.presentation.rect.into_iter().enumerate() {
             reply.set_float32_endian(28 + index * 4, lane, true);
         }
         write_u64(reply, 44, self.uploads);
         write_u64(reply, 52, self.submissions);
+        if reply.byte_length() == COVERAGE_FACTS_BYTES {
+            let [back_absent, front_absent] = self.presentation.absent;
+            reply.set_uint32_endian(60, 1, true);
+            write_u64(reply, 64, back_absent);
+            write_u64(reply, 72, front_absent);
+        }
     }
 }
 
@@ -161,11 +169,23 @@ pub fn volume_fusion_prepare(request: &DataView, reply: &DataView) -> bool {
 /// handles, plane mode and index. Each side then has three f32 words for
 /// window centre, width and opacity, followed by u32 invert, function and
 /// preset. The reply starts with the prepare reply layout and appends grid
-/// size, fitted device rect and u64 upload and submission counts.
+/// size, fitted device rect and u64 upload and submission counts. An
+/// extended reply appends u32 readiness and the u64 base and overlay
+/// absence counts. Readiness is 1 on a matched presentation, including
+/// a source whose samples are all absent.
 #[wasm_bindgen(js_name = volume_fusion_draw)]
 pub fn volume_fusion_draw(request: &DataView, reply: &DataView) -> bool {
-    if request.byte_length() != DRAW_BYTES || reply.byte_length() != FACTS_BYTES {
+    if request.byte_length() != DRAW_BYTES
+        || !matches!(reply.byte_length(), FACTS_BYTES | COVERAGE_FACTS_BYTES)
+    {
         return false;
+    }
+    if reply.byte_length() == COVERAGE_FACTS_BYTES {
+        // A reused reply must never carry an earlier frame's coverage on a
+        // refusal. The original 60-byte reply contract is unchanged.
+        reply.set_uint32_endian(60, 0, true);
+        write_u64(reply, 64, 0);
+        write_u64(reply, 72, 0);
     }
     let input = read_ticket(request);
     let result = with_worker(|worker| {
@@ -382,8 +402,8 @@ impl VolumeWorker {
             if graph.tick(ctx) == FrameOutcome::DeviceLost {
                 return Err(VolumeRefusal::DeviceLost);
             }
-            let rect = graph
-                .presented_fusion_rect(stamp)
+            let presentation = graph
+                .presented_fusion_facts(stamp)
                 .ok_or(VolumeRefusal::FusionNotPresented)?;
             Ok(AppliedFusion {
                 ticket,
@@ -391,7 +411,7 @@ impl VolumeWorker {
                 row,
                 plane,
                 stamp,
-                rect,
+                presentation,
                 uploads: graph.fusion_sample_uploads(),
                 submissions: graph.submissions(),
             })

@@ -110,6 +110,15 @@ impl FusionViewportTarget {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FusionViewportStamp(pub(crate) u64);
 
+/// Scalar facts for a fusion viewport's matched presentation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FusionPresentation {
+    /// Fitted content rectangle in device pixels, ordered x, y, width, height.
+    pub rect: [f32; 4],
+    /// Absent source samples on the output grid, ordered base then overlay.
+    pub absent: [u64; 2],
+}
+
 /// Why a request could not be staged for the live fusion viewport.
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum FusionViewportError {
@@ -627,6 +636,7 @@ pub(crate) struct FusionGpu {
     /// Bytes of one sample texel, including the zero lanes past `.r`.
     texel_bytes: u32,
     sample_uploads: u64,
+    absent: [u64; 2],
 }
 
 /// Presized copy from the two-pass fusion result into its cell surface.
@@ -769,6 +779,10 @@ impl FusionGpu {
 
     pub(crate) fn sample_uploads(&self) -> u64 {
         self.sample_uploads
+    }
+
+    pub(crate) fn absent(&self) -> [u64; 2] {
+        self.absent
     }
 
     pub(crate) fn matches_extent(&self, plane: &FusionPlane) -> bool {
@@ -1077,6 +1091,7 @@ impl FusionGpu {
             height,
             texel_bytes,
             sample_uploads: 1,
+            absent: planes.absent,
         };
         commit_planes(
             ctx.queue(),
@@ -1128,6 +1143,7 @@ impl FusionGpu {
                 planes,
             );
             self.sample_uploads = self.sample_uploads.saturating_add(1);
+            self.absent = planes.absent;
         }
         if let Some(tables) = tables.as_ref() {
             write_lut(ctx.queue(), &self.pet_lut, &tables.pet);
@@ -1355,6 +1371,7 @@ struct PreparedPlanes {
     pet_presence: Vec<u8>,
     ct_stored: Vec<u8>,
     ct_presence: Vec<u8>,
+    absent: [u64; 2],
 }
 
 fn prepare_plane_samples(
@@ -1368,13 +1385,13 @@ fn prepare_plane_samples(
     let mut pet_mask = filled_plane(count, 0.0)?;
     let mut ct_samples = filled_plane(count, 0.0)?;
     let mut ct_mask = filled_plane(count, 0.0)?;
-    fill_plane(
+    let overlay_absent = fill_plane(
         request.volume_b,
         request.plane,
         &mut pet_samples,
         &mut pet_mask,
     )?;
-    fill_plane(
+    let base_absent = fill_plane(
         request.volume_a,
         request.plane,
         &mut ct_samples,
@@ -1406,6 +1423,7 @@ fn prepare_plane_samples(
         pet_presence: pack_plane(width, height, row_bytes, texel_bytes, &pet_mask)?,
         ct_stored: pack_plane(width, height, row_bytes, texel_bytes, &ct_samples)?,
         ct_presence: pack_plane(width, height, row_bytes, texel_bytes, &ct_mask)?,
+        absent: [base_absent, overlay_absent],
     })
 }
 
@@ -1557,7 +1575,8 @@ fn fill_plane(
     plane: &FusionPlane,
     stored: &mut [f32],
     presence: &mut [f32],
-) -> Result<(), FusionError> {
+) -> Result<u64, FusionError> {
+    let mut absent = 0;
     let mut row = 0_u32;
     while row < plane.height {
         let mut column = 0_u32;
@@ -1566,7 +1585,10 @@ fn fill_plane(
             let index = pixel_index(column, row, plane.width)?;
             let (value, flag) = match volume.sample_world(point) {
                 PlaneSample::Present(value) => (value, 1.0_f32),
-                PlaneSample::Absent => (0.0, 0.0),
+                PlaneSample::Absent => {
+                    absent += 1;
+                    (0.0, 0.0)
+                }
             };
             let Some(slot) = stored.get_mut(index) else {
                 return Err(FusionError::Plane);
@@ -1580,7 +1602,7 @@ fn fill_plane(
         }
         row = row.saturating_add(1);
     }
-    Ok(())
+    Ok(absent)
 }
 
 fn pixel_count(width: u32, height: u32) -> Result<usize, FusionError> {
@@ -1884,6 +1906,124 @@ mod format_decision {
     use super::{FusionError, prepare_tables, sample_format_for};
     use crate::caps::Tier;
     use ocelli_pixel::Rgb;
+
+    #[test]
+    fn fused_plane_absence_counts_match_the_ordered_packed_masks() -> Result<(), FusionError> {
+        use super::{FusionRequest, prepare_plane_samples};
+        use ocelli_core::Pt;
+        use ocelli_pixel::{
+            LutChain, ModalityTransform, PhotometricInterpretation, PresentationLutEvidence,
+            VoiFunction, VoiTransform,
+        };
+        use ocelli_volume::{
+            FrameOfReferenceUid, FusionPlane, Level, SlicePresence, Volume, VoxelKind, VoxelStore,
+        };
+
+        let dims = [2, 2, 2];
+        let spacing = [1.0; 3];
+        let empty = || Volume {
+            dims,
+            spacing,
+            origin: Pt::new(0.0, 0.0, 0.0),
+            direction: glam::DMat3::IDENTITY,
+            voxel: VoxelKind::U8,
+            data: VoxelStore::new(dims, VoxelKind::U8),
+            levels: vec![Level {
+                dims,
+                spacing,
+                offset: 0,
+            }],
+            present: SlicePresence::new(2),
+            order: Vec::new(),
+        };
+        let mut base = empty();
+        base.place(0, &[0, 1, 2, 3])
+            .map_err(|_| FusionError::Plane)?;
+        let overlay = empty();
+        let frame = FrameOfReferenceUid("2.25.254".to_owned());
+        let modality =
+            ModalityTransform::new(None, Some(1.0), Some(0.0)).map_err(|_| FusionError::Plane)?;
+        let voi = VoiTransform::new(
+            None,
+            &[1.0],
+            &[2.0],
+            0,
+            VoiFunction::LinearExact,
+            0.0,
+            255.0,
+        )
+        .map_err(|_| FusionError::Plane)?;
+        let chain = LutChain::new(
+            modality,
+            voi,
+            PhotometricInterpretation::Monochrome2,
+            PresentationLutEvidence::Absent,
+        )
+        .map_err(|_| FusionError::Plane)?;
+        let plane = FusionPlane {
+            origin: Pt::new(0.0, 0.0, 0.0),
+            row_dir: (1.0, 0.0, 0.0),
+            column_dir: (0.0, 1.0, 0.0),
+            column_mm: 1.0,
+            row_mm: 1.0,
+            width: 2,
+            height: 2,
+        };
+        let request = FusionRequest {
+            volume_a: &base,
+            frame_a: &frame,
+            volume_b: &overlay,
+            frame_b: &frame,
+            chain_a: &chain,
+            chain_b: &chain,
+            opacity_a: 1.0,
+            opacity_b: 0.5,
+            colormap_a: None,
+            colormap_b: None,
+            plane: &plane,
+        };
+        let packed = prepare_plane_samples(&request, 2, 2, 4)?;
+        assert_eq!(packed.absent, [0, 4]);
+        // The first stored sample is zero, but its presence lane is one.
+        assert_eq!(
+            packed.ct_stored.get(..4),
+            Some(0.0_f32.to_le_bytes().as_slice())
+        );
+        assert_eq!(
+            packed.ct_presence.get(..4),
+            Some(1.0_f32.to_le_bytes().as_slice())
+        );
+        assert_eq!(
+            packed.pet_presence.get(..4),
+            Some(0.0_f32.to_le_bytes().as_slice())
+        );
+        let swapped = FusionRequest {
+            volume_a: &overlay,
+            volume_b: &base,
+            ..request
+        };
+        assert_eq!(prepare_plane_samples(&swapped, 2, 2, 4)?.absent, [4, 0]);
+
+        let shifted = FusionPlane { width: 3, ..plane };
+        let partial = FusionRequest {
+            plane: &shifted,
+            ..request
+        };
+        assert_eq!(prepare_plane_samples(&partial, 3, 2, 4)?.absent, [2, 6]);
+        let halfway = FusionPlane {
+            origin: Pt::new(0.0, 0.0, 0.5),
+            ..plane
+        };
+        let both_missing = FusionRequest {
+            plane: &halfway,
+            ..request
+        };
+        assert_eq!(
+            prepare_plane_samples(&both_missing, 2, 2, 4)?.absent,
+            [4, 4]
+        );
+        Ok(())
+    }
 
     fn sampleable() -> wgpu::TextureFormatFeatures {
         wgpu::TextureFormatFeatures {
