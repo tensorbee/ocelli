@@ -103,6 +103,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
+import { setTimeout as pause } from "node:timers/promises";
 
 import { ensureViewerBinary, longEl, shortEl, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
@@ -143,7 +144,7 @@ function u32(value) {
  * attributes. `k` is the slice's own index in the series' geometry and
  * the Instance Number is k+1, PS3.3 C.7.6.2.1-1 for the plane elements.
  */
-function mprSlice({ uid, series, number, k, z, windowCenter }) {
+function mprSlice({ uid, series, number, k, z, windowCenter, spacing = "1.0\\1.0" }) {
   const sopClass = "1.2.840.10008.5.1.4.1.1.2";
   const columns = 48;
   const rows = 32;
@@ -185,7 +186,7 @@ function mprSlice({ uid, series, number, k, z, windowCenter }) {
     shortEl(0x0028, 0x0004, "CS", text("MONOCHROME2")),
     shortEl(0x0028, 0x0010, "US", u16(rows)),
     shortEl(0x0028, 0x0011, "US", u16(columns)),
-    shortEl(0x0028, 0x0030, "DS", text("1.0\\1.0")),
+    shortEl(0x0028, 0x0030, "DS", text(spacing)),
     shortEl(0x0028, 0x0100, "US", u16(16)),
     shortEl(0x0028, 0x0101, "US", u16(16)),
     shortEl(0x0028, 0x0102, "US", u16(15)),
@@ -1610,6 +1611,136 @@ async function observeTrap(url, chromium, folder) {
   }
 }
 
+async function pollRemote(check, message) {
+  const deadline = Date.now() + 15000;
+  while (!check() && Date.now() < deadline) await pause(20);
+  assert.ok(check(), message);
+}
+
+async function observeRemoteMpr(binary, chromium, folder) {
+  const upstream = "http://127.0.0.1:8401/dicom-web";
+  const studies = `${upstream}/studies`;
+  const series = `${studies}/${STUDY}/series`;
+  const instances = `${series}/${ASC}/instances`;
+  const membership = [2, 0, 3, 1].map(k => ({
+    uid: `${ASC}.${k + 1}`,
+    part10: mprSlice({ uid: `${ASC}.${k + 1}`, series: ASC, number: "1", k, z: 5 * k,
+      windowCenter: 40, spacing: "2.0\\1.5" }),
+  }));
+  const selected = membership[0].uid;
+  const requested = [];
+  const pending = new Map();
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let hold = true;
+  const browser = await chromium.launch({ args: GPU_ARGS });
+  const server = await startViewer(binary, {
+    OCELLI_VIEWER_STUDIES_SERVICE_URL: upstream,
+    OCELLI_VIEWER_WADO_URI_URL: upstream + "/wado",
+  });
+  const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await page.addInitScript(INSTRUMENT);
+  await page.route(`${upstream}/**`, async (route) => {
+    const url = new URL(route.request().url());
+    const path = url.origin + url.pathname;
+    const cors = { "access-control-allow-origin": new URL(server.url).origin };
+    const json = (rows) => route.fulfill({ headers: cors, contentType: "application/dicom+json", json: rows });
+    const ui = (value) => ({ vr: "UI", Value: [value] });
+    if (path === studies) return json([{ "0020000D": ui(STUDY) }]);
+    if (path === series) return json([{ "0020000D": ui(STUDY), "0020000E": ui(ASC) }]);
+    if (path === instances) {
+      const offset = Number(url.searchParams.get("offset") || 0);
+      return json(membership.slice(offset).map(({ uid }) => ({
+        "0020000D": ui(STUDY), "0020000E": ui(ASC), "00080018": ui(uid),
+      })));
+    }
+    const member = membership.find(({ uid }) => path === `${instances}/${uid}`);
+    if (!member) return route.fulfill({ headers: cors, status: 404 });
+    requested.push(member.uid);
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    try {
+      if (hold && member.uid !== selected) {
+        await new Promise(resolve => pending.set(member.uid, resolve));
+      }
+      const boundary = "ocelli-mpr-fixture";
+      const body = Buffer.concat([
+        Buffer.from(`--${boundary}\r\nContent-Type: application/dicom\r\nContent-Length: ${member.part10.length}\r\n\r\n`),
+        member.part10,
+        Buffer.from(`\r\n--${boundary}--\r\n`),
+      ]);
+      await route.fulfill({
+        headers: cors, contentType: `multipart/related; type="application/dicom"; boundary=${boundary}`, body,
+      });
+    } catch (error) {
+      if (!page.isClosed() && !/aborted|already handled|not found/i.test(String(error))) throw error;
+    } finally {
+      inFlight -= 1;
+    }
+  });
+  try {
+    await page.goto(server.url);
+    await page.locator("#folder").setInputFiles(folder);
+    await page.waitForFunction(() => document.getElementById("status")?.textContent.startsWith("2 series."));
+    await mode(page, 0, "axial");
+    await waitFacts(page, 0);
+    const moduleCount = await page.evaluate(() => window.__volumeFetches);
+    await mode(page, 0, "stack");
+
+    await page.click("#source-dicomweb");
+    await page.locator("#remote-list button", { hasText: STUDY }).click();
+    await page.locator("#remote-list button", { hasText: ASC }).click();
+    await page.locator("#remote-list button", { hasText: selected }).click();
+    await page.locator("#remote-display").click();
+    await page.waitForFunction(() => viewports[0].remoteDisplayed);
+    await mode(page, 0, "acquired");
+    await pollRemote(() => pending.size === 2, "two remote WADO requests were admitted");
+    assert.equal(await page.evaluate(() => viewports[0].dom.remoteWrap.hidden), false, "staging kept the remote stack visible");
+    const [first, second] = [...pending.keys()];
+    pending.get(second)();
+    pending.delete(second);
+    await pollRemote(() => pending.size === 2, "a third request starts only after the second completes");
+    for (const release of pending.values()) release();
+    pending.clear();
+    await waitFacts(page, 0);
+    const acquired = await state(page, 0);
+    assert.equal(acquired.index, 2, "the acquired plane starts at the originally displayed SOP");
+    assert.equal(acquired.facts.columnMm, 1.5);
+    assert.equal(acquired.facts.rowMm, 2);
+    assert.equal(maxInFlight, 2);
+    assert.deepEqual([...requested].sort(), membership.map(member => member.uid).sort());
+    assert.equal(requested.filter(uid => uid === first).length, 1);
+    assert.equal(await page.evaluate(() => window.__volumeFetches), moduleCount, "the local and remote route share one module");
+    assert.equal(await page.evaluate(() => viewports[0].dom.remoteWrap.hidden), true, "the settled plane owns the surface");
+
+    await mode(page, 0, "sagittal");
+    await waitFacts(page, 0);
+    const sagittal = await state(page, 0);
+    assert.deepEqual([sagittal.facts.width, sagittal.facts.height], [32, 4]);
+    assert.deepEqual([sagittal.facts.columnMm, sagittal.facts.rowMm], [2, 5]);
+    await mode(page, 0, "stack");
+    assert.equal(await page.evaluate(() => viewports[0].dom.remoteWrap.hidden), false);
+
+    await mode(page, 0, "coronal");
+    await pollRemote(() => pending.size === 2, "retry requests are in flight");
+    await mode(page, 0, "stack");
+    hold = false;
+    for (const release of pending.values()) release();
+    pending.clear();
+    await mode(page, 0, "coronal");
+    await waitFacts(page, 0);
+    assert.equal(await page.evaluate(() => viewports[0].dom.remoteWrap.hidden), true);
+    assert.equal(requested.filter(uid => uid === selected).length, 1, "cancellation and retry reuse the displayed instance");
+    assert.deepEqual(errors, []);
+  } finally {
+    for (const release of pending.values()) release();
+    await browser.close();
+    await stopByPid(server.pid);
+  }
+}
+
 async function main() {
   ensureVolumeModule();
   const { chromium } = await loadPlaywright();
@@ -1625,6 +1756,8 @@ async function main() {
     assert.equal(unarmed.status, 404, "the unarmed server answers the volume trap route 404");
     assert.equal(unarmed.headers.get("x-ocelli-error"), "test-arming", "the unarmed volume trap route named no test-arming error");
 
+    await observeRemoteMpr(binary, chromium, folder);
+    console.log("AC15: DICOMweb staging, shared worker, spatial facts and retry asserted");
     await observePresetAndLayout(server.url, chromium, folder);
     console.log("AC18, AC9, D9 and the S1 commit row: all asserted");
     await observeRows(server.url, chromium, folder);

@@ -2081,3 +2081,88 @@ it("refuses a pre-aborted searchStudies signal before any state change", async (
   }
 });
 });
+
+describe("remote volume collection", () => {
+  const identities = Array.from({ length: 4 }, (_, index) => ({
+    studyUid: STUDY_UID, seriesUid: SERIES_UID, instanceUid: `2.25.60${index}`,
+  }));
+
+  function response(uid: string) {
+    const boundary = "volume-" + uid;
+    return new Response(`--${boundary}\r\nContent-Type: application/dicom\r\n\r\n${uid}\r\n--${boundary}--\r\n`, {
+      headers: { "Content-Type": `multipart/related; type="application/dicom"; boundary=${boundary}` },
+    });
+  }
+
+  it("holds the two provider admissions until each slice is delivered", async () => {
+    const started: string[] = [];
+    const observed: string[] = [];
+    const fetches = new Map<string, (value: Response) => void>();
+    const deliveries = new Map<string, () => void>();
+    const provider = new DicomwebProvider({
+      studiesServiceUrl: UPSTREAM_URL, wadoUriUrl: WADO_URL,
+      fetch: (input) => {
+        const uid = observedUrl(input).split("/").at(-1) ?? "";
+        started.push(uid);
+        return new Promise((resolve) => fetches.set(uid, resolve));
+      },
+    });
+    const controller = new AbortController();
+    try {
+      const collected = provider.retrieveVolumeSlices(identities, controller.signal, async (slice) => {
+        const uid = slice.identity.instanceUid;
+        expect(slice.boundary).toBe("volume-" + uid);
+        expect(new TextDecoder().decode(slice.body)).toContain(uid);
+        observed.push(uid);
+        await new Promise<void>((resolve) => deliveries.set(uid, resolve));
+      });
+      await vi.waitFor(() => expect(started).toEqual(["2.25.600", "2.25.601"]));
+      fetches.get("2.25.601")?.(response("2.25.601"));
+      await vi.waitFor(() => expect(observed).toEqual(["2.25.601"]));
+      expect(started).toHaveLength(2);
+      deliveries.get("2.25.601")?.();
+      await vi.waitFor(() => expect(started).toEqual(["2.25.600", "2.25.601", "2.25.602"]));
+      fetches.get("2.25.600")?.(response("2.25.600"));
+      fetches.get("2.25.602")?.(response("2.25.602"));
+      await vi.waitFor(() => expect(observed).toHaveLength(3));
+      for (const release of deliveries.values()) release();
+      await vi.waitFor(() => expect(started).toHaveLength(4));
+      fetches.get("2.25.603")?.(response("2.25.603"));
+      await vi.waitFor(() => expect(observed).toHaveLength(4));
+      deliveries.get("2.25.603")?.();
+      await collected;
+    } finally {
+      controller.abort();
+      provider.dispose();
+    }
+  });
+
+  it("cancels the sibling fetch and admits no further slice after a refused stage", async () => {
+    const signals: AbortSignal[] = [];
+    const starts: string[] = [];
+    const provider = new DicomwebProvider({
+      studiesServiceUrl: UPSTREAM_URL, wadoUriUrl: WADO_URL,
+      fetch: async (input, init) => {
+        const uid = observedUrl(input).split("/").at(-1) ?? "";
+        starts.push(uid);
+        const signal = init?.signal;
+        if (!signal) throw new Error("upstream request has no cancellation signal");
+        signals.push(signal);
+        if (uid === "2.25.600") return response(uid);
+        return await new Promise<Response>((_, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      },
+    });
+    const controller = new AbortController();
+    try {
+      await expect(provider.retrieveVolumeSlices(identities, controller.signal, async () => {
+        throw new Error("synthetic stage refusal");
+      })).rejects.toThrow("synthetic stage refusal");
+      expect(starts).toEqual(["2.25.600", "2.25.601"]);
+      expect(signals.every(signal => signal.aborted)).toBe(true);
+    } finally {
+      provider.dispose();
+    }
+  });
+});

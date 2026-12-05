@@ -39,7 +39,10 @@ const constants = new Map(declarations
   .map(node => [node.name.getText(parsed), node.getText(parsed)]));
 
 function page(names: string[], globals: Record<string, unknown> = {}) {
-  const context = createContext({ Error, Number, Map, Set, Array, Object, Promise, JSON, Math, Boolean, String, isNaN, parseInt, parseFloat, ...globals });
+  if (names.some(name => ["volumeConstructCell", "volumeSendPlane", "volumeSendWindow", "volumeSendProbe", "volumeLeaveCell"].includes(name))) {
+    names = [...new Set([...names, "volumeViewportSeries"])];
+  }
+  const context = createContext({ Error, AbortController, Number, Map, Set, Array, Object, Promise, JSON, Math, Boolean, String, isNaN, parseInt, parseFloat, ...globals });
   for (const [name, text] of constants) {
     if (names.includes(name) && name.startsWith("VOLUME_")) runInContext(text, context);
   }
@@ -794,12 +797,13 @@ describe("F203 slice D page halves", () => {
     expect(p.call("volumeProbePixel", null, rect, 1, 1)).toBeNull();
   });
 
-  it("refuses the MPR entry on a remote-owned cell before anything loads", () => {
+  it("admits a held single-frame remote source and refuses a remote cell without one", () => {
     const p = page(["volumeEntryRefusal"]);
     const remote = { remoteDisplayed: true, mprMode: null, seriesKey: "s1" };
     expect(p.call("volumeEntryRefusal", remote)).toBe(
-      "MPR is not available for a DICOMweb series yet.",
+      "MPR requires a single-frame DICOMweb image with a held source.",
     );
+    expect(p.call("volumeEntryRefusal", { ...remote, remoteMprSource: {} })).toBeNull();
     const empty = { remoteDisplayed: false, mprMode: null, seriesKey: "" };
     expect(p.call("volumeEntryRefusal", empty)).toBe(
       "Open a series in the cell before entering an MPR mode.",
@@ -842,7 +846,7 @@ describe("F203 slice D page halves", () => {
     // hidden or shown, learns of the trap and shows its named refusal.
     let prepared = 0;
     const p = page(
-      ["volumeTrap", "mprCell", "clearCursor", "cursorPending", "cursorState",
+      ["volumeTrap", "volumeClearRemoteCohorts", "volumeRemoteCohorts", "mprCell", "clearCursor", "cursorPending", "cursorState",
         "volumeCursorQueued", "cursorFlight",
         "CURSOR_OBLIQUE_WORDS", "CURSOR_EDGE_WORDS"],
       {

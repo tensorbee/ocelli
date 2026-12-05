@@ -207,6 +207,8 @@ const REQUEST_KEYS = {
     "kind", "id", "generation", "series", "viewport",
     "index", "responseKind", "boundary", "buffer",
   ],
+  "remote-bytes": ["kind", "id", "series", "index", "boundary", "buffer", "expected"],
+  "remote-discard": ["kind", "id", "series"],
   construct: ["kind", "id", "generation", "series", "viewport"],
   plane: [
     "kind", "id", "generation", "series", "viewport",
@@ -346,6 +348,8 @@ const REFUSAL_NAMES = new Map([
   [65, "slab-capacity"],
   [66, "slab-incomplete"],
   [67, "slab-probe"],
+  [68, "remote-identity"],
+  [69, "remote-stage-budget"],
 ]);
 
 /** A trap marker thrown by the export guard once the instance is poisoned. */
@@ -508,6 +512,7 @@ function volumeExports() {
     ) => requireExport("volume_stage")(
       ticket, len, series, instance, stack, kind, boundary,
     ),
+    volume_stage_remote: (...args) => requireExport("volume_stage_remote")(...args),
   };
 }
 
@@ -846,7 +851,7 @@ function validateRequest(data) {
   if (keys === undefined) {
     throw invalid(
       "InvalidOptions",
-      "volume worker message kind is not one of stage, bytes, construct, plane, slab, window, resize, probe, cursor, release, status",
+      "volume worker message kind is not a supported volume operation",
     );
   }
   // The window message's file window index is refused by its own name
@@ -902,6 +907,21 @@ function validateRequest(data) {
     }
     request.buffer = data.buffer;
     request.boundary = data.boundary;
+  } else if (data.kind === "remote-bytes") {
+    request.series = u32Field(data.series, "series");
+    request.index = u32Field(data.index, "index");
+    if (typeof data.boundary !== "string" || data.boundary === "" ||
+      !(data.buffer instanceof ArrayBuffer) || !Array.isArray(data.expected) ||
+      data.expected.length !== 3 || data.expected.some(
+        (uid) => typeof uid !== "string" || !/^[0-9.]{1,64}$/.test(uid),
+      )) {
+      throw invalid("InvalidValue", "remote volume slice framing is invalid");
+    }
+    request.boundary = data.boundary;
+    request.buffer = data.buffer;
+    request.expected = data.expected;
+  } else if (data.kind === "remote-discard") {
+    request.series = u32Field(data.series, "series");
   } else if (
     data.kind === "construct" || data.kind === "release"
   ) {
@@ -1123,6 +1143,26 @@ async function runBytes(request) {
     series: request.series, index: request.index,
     generation: cellGeneration(request.viewport),
   });
+}
+
+/** Remote staging is keyed to the shared retrieval cohort, independently of a cell. */
+async function runRemoteBytes(request) {
+  await ensureInstance();
+  try {
+    bulkModule.writeVolumeInstance(volumeExports(), new Uint8Array(request.buffer), {
+      series: request.series, instance: request.index, stack: request.index,
+      kind: 1, boundary: request.boundary, expected: request.expected,
+    });
+  } catch (error) {
+    if (error?.code === "CommitRefused") throw refusalOfLastCode();
+    throw error;
+  }
+  post({ kind: "status", id: request.id, ok: true, series: request.series, index: request.index });
+}
+
+function runRemoteDiscard(request) {
+  const removed = requireExport("volume_discard_remote_stage")(request.series);
+  post({ kind: "status", id: request.id, ok: true, series: request.series, removed });
 }
 
 /** Construct the staged set of one series for one cell's hold. The reply
@@ -1478,6 +1518,10 @@ async function dispatch(data) {
       await runStage(request);
     } else if (request.kind === "bytes") {
       await runBytes(request);
+    } else if (request.kind === "remote-bytes") {
+      await runRemoteBytes(request);
+    } else if (request.kind === "remote-discard") {
+      runRemoteDiscard(request);
     } else if (request.kind === "construct") {
       runConstruct(request);
     } else if (request.kind === "plane") {
