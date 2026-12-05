@@ -1,0 +1,242 @@
+//! Admission and ownership of a staged pair of volume residencies.
+
+use super::{CAPACITY, Residency, VolumeError, VolumeRefusal, VolumeWorker};
+
+#[derive(Clone, Copy)]
+pub(super) struct FusionSource {
+    pub(super) series: u32,
+    // A nonzero handle must name this exact resident lifetime. Zero asks
+    // the worker to construct the staged series or adopt its current volume.
+    pub(super) handle: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FusionTicket {
+    serial: u64,
+    viewport: u32,
+    generation: u32,
+    sources: [u64; 2],
+}
+
+#[derive(Default)]
+pub(super) struct FusionPairs {
+    active: Option<FusionTicket>,
+    pending: Option<FusionTicket>,
+    serial: u64,
+    generations: [Option<u32>; CAPACITY],
+}
+
+impl FusionPairs {
+    pub(super) fn pins(&self, id: u64) -> bool {
+        self.active
+            .iter()
+            .chain(&self.pending)
+            .any(|pair| pair.sources.contains(&id))
+    }
+}
+
+// The browser ABI and surface transaction will call these methods together.
+// Native controls exercise the same transaction before wiring that adapter.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the fusion worker adapter is staged separately")
+)]
+impl VolumeWorker {
+    pub(super) fn prepare_fusion(
+        &mut self,
+        viewport: u32,
+        generation: u32,
+        [base, overlay]: [FusionSource; 2],
+    ) -> Result<FusionTicket, VolumeRefusal> {
+        let index = self.cell_index(viewport)?;
+        let cell = self
+            .cells
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or(VolumeRefusal::NoCell)?;
+        if cell.cpu.is_some() {
+            return Err(VolumeRefusal::TierCUnavailable);
+        }
+        if self
+            .fusion
+            .pending
+            .or(self.fusion.active)
+            .is_some_and(|pair| pair.viewport != viewport)
+        {
+            return Err(VolumeRefusal::FusionActive);
+        }
+        let generation_slot = self
+            .fusion
+            .generations
+            .get(index)
+            .ok_or(VolumeRefusal::NoCell)?;
+        // The page's generation wraps. A cancelled candidate still
+        // establishes the forward half of this viewport's sequence.
+        if generation_slot.is_some_and(|previous| generation.wrapping_sub(previous) >= 1 << 31) {
+            return Err(VolumeRefusal::FusionStale);
+        }
+
+        let held_base = self.fusion_source(base)?;
+        let held_overlay = self.fusion_source(overlay)?;
+        let shared = base.series == overlay.series;
+        let resident = self
+            .residencies
+            .iter()
+            .map(|volume| volume.bytes)
+            .fold(0, u64::saturating_add);
+        let budget = self.residency_budget;
+        let available = budget.checked_sub(resident).ok_or(VolumeRefusal::Volume(
+            VolumeError::ResidencyExceeded {
+                bytes: resident,
+                budget,
+            },
+        ))?;
+
+        let new_base = held_base
+            .is_none()
+            .then(|| self.build_residency(base.series, available))
+            .transpose()?;
+        // Construction already checks the assembled size from headers.
+        // Deduct the first resident allocation before allocating the second.
+        let remaining =
+            available.saturating_sub(new_base.as_ref().map_or(0, |volume| volume.bytes));
+        let new_overlay = (!shared && held_overlay.is_none())
+            .then(|| self.build_residency(overlay.series, remaining))
+            .transpose()?;
+        let back = held_base
+            .or(new_base.as_ref())
+            .ok_or(VolumeRefusal::UnknownResidency)?;
+        let front = if shared {
+            back
+        } else {
+            held_overlay
+                .or(new_overlay.as_ref())
+                .ok_or(VolumeRefusal::UnknownResidency)?
+        };
+        if back.frame_of_reference.0.is_empty()
+            || back.frame_of_reference != front.frame_of_reference
+        {
+            return Err(VolumeRefusal::FusionFrame);
+        }
+        let total = resident
+            .saturating_add(new_base.as_ref().map_or(0, |volume| volume.bytes))
+            .saturating_add(new_overlay.as_ref().map_or(0, |volume| volume.bytes));
+        if total > budget {
+            return Err(VolumeRefusal::Volume(VolumeError::ResidencyExceeded {
+                bytes: total,
+                budget,
+            }));
+        }
+
+        let [base_id, overlay_id] = [back.id, front.id];
+        let stamp = self.next_use_stamp();
+        let base_id = new_base.map_or(base_id, |volume| {
+            self.install_residency(volume, stamp, None)
+        });
+        let overlay_id = if shared {
+            base_id
+        } else {
+            new_overlay.map_or(overlay_id, |volume| {
+                self.install_residency(volume, stamp, None)
+            })
+        };
+        for volume in &mut self.residencies {
+            if volume.id == base_id || volume.id == overlay_id {
+                volume.last_used = stamp;
+            }
+        }
+
+        self.fusion.serial = self.fusion.serial.wrapping_add(1);
+        let ticket = FusionTicket {
+            serial: self.fusion.serial,
+            viewport,
+            generation,
+            sources: [base_id, overlay_id],
+        };
+        if let Some(slot) = self.fusion.generations.get_mut(index) {
+            *slot = Some(generation);
+        }
+        if let Some(replaced) = self.fusion.pending.replace(ticket) {
+            self.release_fusion_sources(replaced);
+        }
+        Ok(ticket)
+    }
+
+    fn fusion_source(&self, source: FusionSource) -> Result<Option<&Residency>, VolumeRefusal> {
+        let resident = self
+            .residencies
+            .iter()
+            .find(|volume| volume.series == source.series);
+        if source.handle == 0
+            || resident.is_some_and(|volume| volume.id == u64::from(source.handle))
+        {
+            return Ok(resident);
+        }
+        Err(VolumeRefusal::WrongResidency)
+    }
+
+    /// Promote exactly the pending draw after the matching surface presents.
+    pub(super) fn commit_fusion(&mut self, ticket: FusionTicket) -> Result<(), VolumeRefusal> {
+        if self.fusion.pending != Some(ticket) {
+            return Err(VolumeRefusal::FusionStale);
+        }
+        self.fusion.pending = None;
+        if let Some(previous) = self.fusion.active.replace(ticket) {
+            self.release_fusion_sources(previous);
+        }
+        Ok(())
+    }
+
+    pub(super) fn cancel_fusion(&mut self, ticket: FusionTicket) -> bool {
+        if self.fusion.pending == Some(ticket) {
+            self.fusion.pending = None;
+        } else if self.fusion.active == Some(ticket) {
+            self.fusion.active = None;
+        } else {
+            return false;
+        }
+        self.release_fusion_sources(ticket);
+        true
+    }
+}
+
+impl VolumeWorker {
+    /// Source replacement and ordinary cell release retire both tickets.
+    pub(super) fn retire_fusion_viewport(&mut self, viewport: u32) {
+        if let Some(ticket) = self
+            .fusion
+            .pending
+            .filter(|ticket| ticket.viewport == viewport)
+        {
+            self.fusion.pending = None;
+            self.release_fusion_sources(ticket);
+        }
+        if let Some(ticket) = self
+            .fusion
+            .active
+            .filter(|ticket| ticket.viewport == viewport)
+        {
+            self.fusion.active = None;
+            self.release_fusion_sources(ticket);
+        }
+    }
+
+    fn release_fusion_sources(&mut self, ticket: FusionTicket) {
+        let [base, overlay] = ticket.sources;
+        self.drop_unheld_residency(base);
+        if overlay != base {
+            self.drop_unheld_residency(overlay);
+        }
+    }
+
+    pub(super) fn drop_unheld_residency(&mut self, id: u64) {
+        if !self.fusion.pins(id)
+            && let Some(index) = self
+                .residencies
+                .iter()
+                .position(|volume| volume.id == id && volume.holds.is_empty())
+        {
+            self.residencies.remove(index);
+        }
+    }
+}

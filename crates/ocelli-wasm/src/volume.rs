@@ -317,6 +317,12 @@ pub enum VolumeRefusal {
     SlabProbe,
     /// A remote part's Study, Series or SOP Instance UID disagrees with the requested member.
     RemoteIdentity,
+    /// Another viewport owns the fused view or its pending pair.
+    FusionActive,
+    /// The two source volumes have no shared Frame of Reference.
+    FusionFrame,
+    /// The requested pair no longer belongs to this viewport generation.
+    FusionStale,
     /// Pending remote bodies would exceed the encoded staging budget.
     RemoteStageBudget,
 }
@@ -426,6 +432,9 @@ impl VolumeRefusal {
             Self::SlabIncomplete => 66,
             Self::SlabProbe => 67,
             Self::RemoteIdentity => 68,
+            Self::FusionActive => 76,
+            Self::FusionFrame => 77,
+            Self::FusionStale => 78,
             Self::RemoteStageBudget => 69,
         }
     }
@@ -514,6 +523,9 @@ impl VolumeRefusal {
             Self::SlabIncomplete => "slab-incomplete",
             Self::SlabProbe => "slab-probe",
             Self::RemoteIdentity => "remote-identity",
+            Self::FusionActive => "fusion-active",
+            Self::FusionFrame => "fusion-frame-mismatch",
+            Self::FusionStale => "fusion-stale",
             Self::RemoteStageBudget => "remote-stage-budget",
         }
     }
@@ -1439,11 +1451,16 @@ pub(crate) fn tier_c_resize_steps(
     steps
 }
 
+mod fusion;
+
+use self::fusion::FusionPairs;
+
 /// The volume worker's state. One worker, one wasm instance, one thread.
 struct VolumeWorker {
     bulk: Option<Bulk>,
     staged: Vec<StagedSeries>,
     residencies: Vec<Residency>,
+    fusion: FusionPairs,
     /// The worker's own per-cell table, `CAPACITY` slots indexed by
     /// viewport, AC23.
     cells: Vec<Option<Cell>>,
@@ -1578,6 +1595,7 @@ impl VolumeWorker {
             bulk: None,
             staged: Vec::new(),
             residencies: Vec::new(),
+            fusion: FusionPairs::default(),
             cells: {
                 let mut cells = Vec::new();
                 cells.resize_with(CAPACITY, || None);
@@ -1948,12 +1966,22 @@ impl VolumeWorker {
             self.link_cell(viewport, id);
             return Ok(u32::try_from(id).unwrap_or(0));
         }
-        let Some(position) = self.staged.iter().position(|set| set.series == series) else {
-            return Err(VolumeRefusal::NotStaged);
-        };
-        let Some(staged) = self.staged.get(position) else {
-            return Err(VolumeRefusal::NotStaged);
-        };
+        let built = self.build_residency(series, self.residency_budget)?;
+        // Choose all victims before dropping any. Refusal keeps the old
+        // residency and the staged bodies available for retry.
+        self.evict_for(built.bytes, viewport)
+            .map_err(VolumeRefusal::Volume)?;
+        let id = self.install_residency(built, stamp, Some(viewport));
+        self.link_cell(viewport, id);
+        Ok(u32::try_from(id).unwrap_or(0))
+    }
+
+    fn build_residency(&self, series: u32, budget: u64) -> Result<Residency, VolumeRefusal> {
+        let staged = self
+            .staged
+            .iter()
+            .find(|set| set.series == series)
+            .ok_or(VolumeRefusal::NotStaged)?;
         // Pass 1, headers only, one instance at a time: parse, project,
         // refuse a multiframe source, refuse a syntax the registry does
         // not register, and extract the plane record. No samples exist
@@ -1984,10 +2012,9 @@ impl VolumeWorker {
         }
         // The header-computed size check runs here, over the plane-only
         // records, and refuses ResidencyExceeded before any decode runs.
-        // It reads the same budget field eviction enforces, so the size
-        // refusal and the eviction agree on what fits.
-        let candidate =
-            group_planes(records, self.residency_budget).map_err(VolumeRefusal::Volume)?;
+        // Ordinary construction allows the full per-series budget here.
+        // A fusion candidate reserves only the room left by its owners.
+        let candidate = group_planes(records, budget).map_err(VolumeRefusal::Volume)?;
         let mut volume =
             Volume::assemble_planes(candidate.clone()).map_err(VolumeRefusal::Volume)?;
         // S3, the lead ruling after slice C2b review pass 3: the staged
@@ -2153,24 +2180,7 @@ impl VolumeWorker {
             volume.place(index, &bytes).map_err(VolumeRefusal::Volume)?;
         }
         let bytes = u64::try_from(volume.data.len()).map_err(|_| VolumeRefusal::Decode)?;
-        // The coordinator ruling on slice C2a review D1: eviction runs
-        // only here, on a successful construct after the last slice is
-        // placed, so a construct refusal still leaves the resident state
-        // untouched and the decode never pays for a volume that a later
-        // refusal would strand. The ruling's own refusal: when even all
-        // the evictable residencies together free too little, the
-        // construct refuses ResidencyExceeded by name and evicts
-        // nothing, keeping the staged set for the retry.
-        self.evict_for(bytes, viewport)
-            .map_err(VolumeRefusal::Volume)?;
-        let id = u64::from(self.next_residency_id);
-        self.next_residency_id = next_nonzero(self.next_residency_id);
-        // The assembled volume's extents, D8's reply.
         let dims = volume.dims;
-        // The plan's ownership ruling: the series' staged slots drop after
-        // its successful construct. A refusal above returned early and kept
-        // them for the retry.
-        self.staged.remove(position);
         // The plane's initial window, PS3.3 C.11.2: sorted slice 0's file
         // window with its VOI LUT Function when present, LINEAR when that
         // element is absent, otherwise the automatic window under
@@ -2197,13 +2207,13 @@ impl VolumeWorker {
                     function: VoiFunction::LinearExact,
                 }),
         };
-        self.residencies.push(Residency {
+        Ok(Residency {
             series,
-            id,
+            id: 0,
             volume,
-            holds: vec![viewport],
+            holds: Vec::new(),
             bytes,
-            last_used: stamp,
+            last_used: 0,
             modality: series_modality,
             photometric: series_photometric,
             initial_window,
@@ -2214,9 +2224,23 @@ impl VolumeWorker {
             frame_of_reference: candidate.frame_of_reference.clone(),
             #[cfg(test)]
             sampled,
-        });
-        self.link_cell(viewport, id);
-        Ok(u32::try_from(id).unwrap_or(0))
+        })
+    }
+
+    fn install_residency(
+        &mut self,
+        mut residency: Residency,
+        stamp: u64,
+        viewport: Option<u32>,
+    ) -> u64 {
+        let id = u64::from(self.next_residency_id);
+        self.next_residency_id = next_nonzero(self.next_residency_id);
+        residency.id = id;
+        residency.last_used = stamp;
+        residency.holds = viewport.map_or_else(Vec::new, |viewport| vec![viewport]);
+        self.staged.retain(|set| set.series != residency.series);
+        self.residencies.push(residency);
+        id
     }
 
     /// Construct, and land a refused event on the ring when the construct
@@ -2285,8 +2309,11 @@ impl VolumeWorker {
         residency.holds.remove(hold);
         let id = residency.id;
         let last = residency.holds.is_empty();
-        if last {
+        if last && !self.fusion.pins(id) {
             self.residencies.remove(position);
+        }
+        if self.cell_residency(viewport) == Some(id) {
+            self.retire_fusion_viewport(viewport);
         }
         self.push_released(viewport, id);
         true
@@ -2372,7 +2399,10 @@ impl VolumeWorker {
             // `all` over an empty `holds` is true, so a residency no
             // viewport holds is a candidate beside one only the
             // constructing viewport holds.
-            .filter(|(_, residency)| residency.holds.iter().all(|held| *held == viewport))
+            .filter(|(_, residency)| {
+                !self.fusion.pins(residency.id)
+                    && residency.holds.iter().all(|held| *held == viewport)
+            })
             .map(|(position, residency)| {
                 (position, residency.id, residency.bytes, residency.last_used)
             })
@@ -2706,6 +2736,9 @@ impl VolumeWorker {
         };
         if index >= CAPACITY {
             return;
+        }
+        if self.cell_residency(viewport).is_some_and(|held| held != id) {
+            self.retire_fusion_viewport(viewport);
         }
         let Some(cell) = self.cells.get_mut(index).and_then(Option::as_mut) else {
             return;
@@ -8626,6 +8659,166 @@ mod tests {
     /// Volume V under the fixture's own Frame of Reference UID.
     fn stage_v(series: u32) {
         stage_v_uid(series, FRAME_OF_REFERENCE);
+    }
+
+    fn fusion_source(series: u32, handle: u32) -> super::fusion::FusionSource {
+        super::fusion::FusionSource { series, handle }
+    }
+
+    #[test]
+    fn fusion_pair_pins_both_sources_without_taking_an_ordinary_cell() -> Result<(), VolumeRefusal>
+    {
+        reset();
+        stage_v(11);
+        stage_v(12);
+        stage_v(13);
+        let base = volume_construct(11, 0);
+        let overlay = volume_construct(12, 1);
+        assert_ne!(base, 0);
+        assert_ne!(overlay, 0);
+
+        with_worker(|worker| -> Result<(), VolumeRefusal> {
+            worker.bind_gpu_cell(0, 640.0, 480.0, 1.0)?;
+            worker.bind_gpu_cell(1, 640.0, 480.0, 1.0)?;
+            // A usual adopt sets the linked cell from that exact resident.
+            worker.construct(11, 0)?;
+            worker.construct(12, 1)?;
+            worker.set_residency_budget(160);
+            let sources = [fusion_source(11, base), fusion_source(12, overlay)];
+            let pending = worker.prepare_fusion(0, 5, sources)?;
+            assert_eq!(worker.cell_residency(0), Some(u64::from(base)));
+            assert_eq!(worker.cell_residency(1), Some(u64::from(overlay)));
+            assert_eq!(
+                worker.prepare_fusion(1, 9, sources),
+                Err(VolumeRefusal::FusionActive)
+            );
+            worker.commit_fusion(pending)?;
+            assert!(worker.release(12, 1));
+            assert_eq!(worker.residency_of_series(12), overlay);
+            assert!(matches!(
+                worker.construct(13, 0),
+                Err(VolumeRefusal::Volume(VolumeError::ResidencyExceeded { .. }))
+            ));
+            assert_eq!(worker.residency_of_series(11), base);
+            assert!(worker.cancel_fusion(pending));
+            assert_eq!(worker.residency_of_series(12), 0);
+            assert_eq!(worker.residency_of_series(11), base);
+            assert!(!worker.cancel_fusion(pending));
+            assert!(worker.construct(13, 0).is_ok());
+            Ok(())
+        })
+        .ok_or(VolumeRefusal::TableBusy)??;
+        Ok(())
+    }
+
+    #[test]
+    fn fusion_detached_replacement_refuses_atomically_and_releases_exact_tickets()
+    -> Result<(), VolumeRefusal> {
+        reset();
+        stage_v(21);
+        stage_v(22);
+        stage_v_uid(23, "2.25.9876");
+        stage_v(24);
+        stage_v(25);
+        with_worker(|worker| -> Result<(), VolumeRefusal> {
+            worker.bind_gpu_cell(0, 640.0, 480.0, 1.0)?;
+            let base = worker.construct(21, 0)?;
+            worker.set_residency_budget(160);
+            let staged = [fusion_source(21, base), fusion_source(22, 0)];
+            let first = worker.prepare_fusion(0, 11, staged)?;
+            worker.commit_fusion(first)?;
+            let overlay = worker.residency_of_series(22);
+
+            assert!(matches!(
+                worker.prepare_fusion(0, 12, [staged[0], fusion_source(23, 0)]),
+                Err(VolumeRefusal::Volume(VolumeError::ResidencyExceeded { .. }))
+            ));
+            assert_eq!(worker.residency_of_series(23), 0);
+            assert_eq!(worker.residency_of_series(22), overlay);
+            assert_eq!(worker.cell_residency(0), Some(u64::from(base)));
+
+            worker.set_residency_budget(400);
+            assert_eq!(
+                worker.prepare_fusion(0, 12, [staged[0], fusion_source(23, 0)]),
+                Err(VolumeRefusal::FusionFrame)
+            );
+            assert_eq!(worker.residency_of_series(23), 0);
+            assert_eq!(
+                worker.prepare_fusion(0, 12, [staged[0], fusion_source(22, base)]),
+                Err(VolumeRefusal::WrongResidency)
+            );
+            let pending = worker.prepare_fusion(0, 12, [staged[0], fusion_source(24, 0)])?;
+            let cancelled = worker.residency_of_series(24);
+            assert_ne!(cancelled, 0);
+            assert_ne!(cancelled, overlay);
+            assert_eq!(worker.commit_fusion(first), Err(VolumeRefusal::FusionStale));
+            assert!(worker.cancel_fusion(pending));
+            assert_eq!(worker.residency_of_series(24), 0);
+            assert_eq!(worker.residency_of_series(22), overlay);
+            assert_eq!(
+                worker.prepare_fusion(0, 11, staged),
+                Err(VolumeRefusal::FusionStale)
+            );
+            assert_eq!(
+                worker.commit_fusion(pending),
+                Err(VolumeRefusal::FusionStale)
+            );
+
+            let replacement = worker.prepare_fusion(0, 12, [staged[0], fusion_source(25, 0)])?;
+            worker.commit_fusion(replacement)?;
+            assert_eq!(worker.residency_of_series(22), 0);
+            assert_ne!(worker.residency_of_series(25), 0);
+            assert!(worker.release(21, 0));
+            assert_eq!(worker.residency_of_series(21), 0);
+            assert_eq!(worker.residency_of_series(25), 0);
+            assert!(!worker.cancel_fusion(replacement));
+            Ok(())
+        })
+        .ok_or(VolumeRefusal::TableBusy)??;
+        Ok(())
+    }
+
+    #[test]
+    fn fusion_pair_budgets_two_detached_sources_and_deduplicates_shared_storage()
+    -> Result<(), VolumeRefusal> {
+        reset();
+        stage_v(31);
+        stage_v(32);
+        stage_v(33);
+        with_worker(|worker| -> Result<(), VolumeRefusal> {
+            worker.bind_gpu_cell(0, 640.0, 480.0, 1.0)?;
+            worker.bind_cpu_cell(1, 640.0, 480.0, 1.0)?;
+            let both = [fusion_source(31, 0), fusion_source(32, 0)];
+            assert_eq!(
+                worker.prepare_fusion(1, 1, both),
+                Err(VolumeRefusal::TierCUnavailable)
+            );
+            worker.set_residency_budget(159);
+            assert!(matches!(
+                worker.prepare_fusion(0, 1, both),
+                Err(VolumeRefusal::Volume(VolumeError::ResidencyExceeded { .. }))
+            ));
+            assert_eq!(worker.residency_of_series(31), 0);
+            assert_eq!(worker.residency_of_series(32), 0);
+            worker.set_residency_budget(160);
+            let exact = worker.prepare_fusion(0, 1, both)?;
+            assert_ne!(worker.residency_of_series(31), 0);
+            assert_ne!(worker.residency_of_series(32), 0);
+            assert_eq!(worker.cell_residency(0), Some(0));
+            assert!(worker.cancel_fusion(exact));
+            assert_eq!(worker.residency_of_series(31), 0);
+            assert_eq!(worker.residency_of_series(32), 0);
+
+            worker.set_residency_budget(80);
+            let shared = worker.prepare_fusion(0, 2, [fusion_source(33, 0); 2])?;
+            worker.commit_fusion(shared)?;
+            assert_ne!(worker.residency_of_series(33), 0);
+            worker.retire_fusion_viewport(0);
+            assert_eq!(worker.residency_of_series(33), 0);
+            Ok(())
+        })
+        .ok_or(VolumeRefusal::TableBusy)??;
+        Ok(())
     }
 
     /// The same volume with the page's stack order reversed: the slice at
@@ -16244,6 +16437,9 @@ mod tests {
             VolumeRefusal::SlabIncomplete => codes.push(VolumeRefusal::SlabIncomplete.code()),
             VolumeRefusal::SlabProbe => codes.push(VolumeRefusal::SlabProbe.code()),
             VolumeRefusal::RemoteIdentity => codes.push(VolumeRefusal::RemoteIdentity.code()),
+            VolumeRefusal::FusionActive => codes.push(VolumeRefusal::FusionActive.code()),
+            VolumeRefusal::FusionFrame => codes.push(VolumeRefusal::FusionFrame.code()),
+            VolumeRefusal::FusionStale => codes.push(VolumeRefusal::FusionStale.code()),
             VolumeRefusal::RemoteStageBudget => codes.push(VolumeRefusal::RemoteStageBudget.code()),
             VolumeRefusal::Volume(_) => {}
         }
@@ -16440,6 +16636,9 @@ mod tests {
             VolumeRefusal::SlabIncomplete,
             VolumeRefusal::SlabProbe,
             VolumeRefusal::RemoteIdentity,
+            VolumeRefusal::FusionActive,
+            VolumeRefusal::FusionFrame,
+            VolumeRefusal::FusionStale,
             VolumeRefusal::RemoteStageBudget,
         ] {
             push_outer_code(&mut codes, &token);
