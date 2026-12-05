@@ -3,7 +3,7 @@
 //! The stream bytes are synthetic. AC2, PS3.5 8.2 and A.4: the stream is the
 //! concatenation of every Fragment after the Basic Offset Table, one Fragment
 //! for a non-fragmentable syntax and any number for a fragmentable `.1` form.
-//! HEVC has no `.1` UID and 2026d 8.2.11 still permits several Fragments, so
+//! HEVC has no `.1` UID and 8.2.10 and 8.2.11 permit several Fragments, so
 //! its extraction is the same concatenation. The Basic Offset Table's own
 //! bytes are never part of the stream, and a populated table is accepted,
 //! A.4 note 2.
@@ -40,7 +40,7 @@ const H264_HIGH: &str = "1.2.840.10008.1.2.4.102";
 /// Fragmentable MPEG-4 AVC/H.264 High Profile / Level 4.1, PS3.5 8.2.7.
 const H264_HIGH_FRAGMENTABLE: &str = "1.2.840.10008.1.2.4.102.1";
 /// HEVC/H.265 Main Profile / Level 5.1, PS3.5 8.2.10. No `.1` form exists,
-/// yet 8.2.11 still permits the stream to arrive in several Fragments.
+/// and 8.2.10 permits the stream to arrive in several Fragments.
 const HEVC_MAIN: &str = "1.2.840.10008.1.2.4.107";
 /// JPEG Baseline, an image syntax.
 const JPEG_BASELINE: &str = "1.2.840.10008.1.2.4.50";
@@ -420,9 +420,9 @@ fn one_fragment_and_three_fragments_give_the_same_bytes() -> TestResult {
     Ok(())
 }
 
-/// AC2, the HEVC split-fragment control. DICOM 2026d PS3.5 8.2.11 permits an
-/// HEVC stream to be segmented into multiple Fragments even though HEVC has
-/// no fragmentable `.1` UID, so the extraction concatenates them exactly as
+/// AC2, the HEVC split-fragment control. DICOM PS3.5 8.2.10 permits an
+/// HEVC Main stream to be segmented into multiple Fragments under its
+/// single UID, so the extraction concatenates them exactly as
 /// it does for a `.1` form. One Fragment and three Fragments of the same
 /// stream give the same bytes, and a dropped fragment cannot hide because
 /// each Fragment's bytes are distinct.

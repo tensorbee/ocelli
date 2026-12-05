@@ -74,7 +74,7 @@ Stage 4 is "Palette / ICC, Display to RGB", implemented once in `ocelli-pixel`. 
 | 1.2.840.10008.1.2.4.107 | HEVC/H.265 Main Profile / Level 5.1 |
 | 1.2.840.10008.1.2.4.108 | HEVC/H.265 Main 10 Profile / Level 5.1 |
 
-Sixteen UIDs. HEVC has no fragmentable form. Table A-1 also lists `1.2.840.10008.1.2.7.1` to `.7.3`, SMPTE ST 2110-20 video and 2110-30 audio, which belong to DICOM Real-Time Video, PS3.22, and are not stored in a Part 10 file. They are out of scope.
+Sixteen UIDs. Both HEVC UIDs permit multiple fragments under PS3.5 8.2.10 and 8.2.11. They have no separate `.1` UID. Table A-1 also lists `1.2.840.10008.1.2.7.1` to `.7.3`, SMPTE ST 2110-20 video and 2110-30 audio, which belong to DICOM Real-Time Video, PS3.22, and are not stored in a Part 10 file. They are out of scope.
 
 ### DICOM PS3.5 2026d, sections 8.2.5 to 8.2.12, read at dicom.nema.org on 2026-11-07
 
@@ -137,7 +137,7 @@ No HLD section mentions video, MPEG, H.264, HEVC or `YBR_PARTIAL_420`. `grep -n 
 ## What the specification does not cover
 
 1. **A stream is not a frame.** HLD 21's `Decoder` decodes one frame from its own bytes and must not allocate. A video frame depends on earlier frames of its group of pictures, so no frame of a video stream can be decoded alone. The registry gains the sixteen UIDs as known syntaxes, and a separate stream interface beside `Decoder`, `VideoStream`, owns the demuxed sample table and a decode session. `Registry::capability` reports a video syntax as available only through that interface, so a caller of `decode_frame` gets a named refusal rather than a wrong frame.
-2. **Extraction.** The stream is the concatenation of every fragment of Pixel Data after the empty Basic Offset Table, one fragment for the non-fragmentable syntaxes and any number for the `.1` forms. `ocelli-dicom` returns the concatenated bytes.
+2. **Extraction.** The stream is the concatenation of every fragment of Pixel Data after the Basic Offset Table item. MPEG-2 and AVC require one fragment for their non-fragmentable UIDs and allow multiple fragments for their `.1` UIDs. The two HEVC UIDs allow multiple fragments. The MPEG-2 encoder must write an empty table. The decoder accepts both populated and empty tables under PS3.5 A.4 note 2 and leaves their item values out of the concatenated bytes.
 3. **Containers.** By PS3.5 8.2.7 an H.264 or HEVC stream is in MP4 or MPEG-TS. By 8.2.5 and 8.2.6 an MPEG-2 stream may be in MPEG-TS, MPEG-PS, MPEG-ES, MPEG-PES or MP4, so this story's demuxer reads an MPEG-2 elementary stream inside MP4, MPEG-TS or a bare elementary stream, and F-242 adds the program stream and a bare PES with its decoder. Real files also carry a bare Annex B elementary stream, which the lead has seen and not measured. A demuxer in Rust, in `ocelli-codec`, reads the MP4 sample table (`moov`, `trak`, `stsd` with `avcC` or `hvcC`, `stts`, `ctts`, `stss`, `stsz`, `stsc`, `stco` or `co64`), the MPEG-TS PAT, PMT and PES timestamps, and an Annex B stream by its start codes and slice types. Its output is one table, a sample per displayed frame with its byte range, its presentation time, its decode order and whether it is a random access point. No container crate is added.
 4. **Which frame is frame N.** Frame N is the N-th sample in presentation order of that table. It is never derived from a time multiplied by a frame rate. Number of Frames `(0028,0008)` that disagrees with the table is reported, and the table wins by PS3.5 8.2.8's precedence sentence.
 5. **Timing.** Cine plays each sample at its own presentation time from the stream. Frame Time, Frame Time Vector and Cine Rate are read through F-192's `read_timing` and compared with the stream, and a disagreement is reported on the page, without changing which frame is shown.
@@ -2227,3 +2227,34 @@ single-track H.264 MP4 to 2 and requires the composition offset box's
 named malformed result. The old version check accepted the file and
 failed the new test. With the refusal restored, all 78 demux tests
 passed. This verifies the composition-offset part of AC20.
+
+## DICOM encoding and WebCodecs review, 2026-12-04
+
+PS3.6 2026e Table A-1 confirms all sixteen listed video UIDs. PS3.5
+2026e 8.2.5 through 8.2.9 define the MPEG-2 and AVC fragment rules.
+Sections 8.2.10 and 8.2.11 permit multiple fragments under both listed
+HEVC UIDs. The existing HEVC Main split-fragment test exercises that
+rule. Annex A.4 calls for the decoder to accept empty and populated
+Basic Offset Tables. The video extraction excludes either table from
+the stream bytes. [PS3.6 Table A-1](https://dicom.nema.org/medical/dicom/current/output/chtml/part06/chapter_A.html)
+[PS3.5 8.2.10](https://dicom.nema.org/medical/dicom/current/output/chtml/part05/sect_8.2.10.html)
+[PS3.5 8.2.11](https://dicom.nema.org/medical/dicom/current/output/chtml/part05/sect_8.2.11.html)
+[PS3.5 Annex A.4](https://dicom.nema.org/medical/dicom/current/output/chtml/part05/sect_A.4.html)
+
+PS3.3 2026e C.7.6.3.1.2 confirms half-resolution chroma in both axes,
+Samples per Pixel 3, Planar Configuration 0 and encapsulated use. Its
+printed conversion matrix applies to 8 Bits Allocated. The same section
+specifies chroma sample siting at the first luma sample in each two by
+two group. Replication from that sample across the group is the
+implementation choice in item 7. [PS3.3 C.7.6.3.1.2](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.7.6.3.html#sect_C.7.6.3.1.2)
+
+The 19 November 2026 W3C WebCodecs Working Draft, section 9.4.6, confirms
+that closing a VideoFrame clears its format and coded dimensions, as
+the AC26 browser test observes. Section 9.9 specifies three separate
+planes and little-endian 16-bit storage for I420P10. Chrome stable
+158.0.8127.108 emitted a 64 by 64 VideoFrame with a null format for each
+Main 10 fixture. Both triggered the named refusal. Explicitly enabling
+Chrome's high-bit-depth WebCodecs flag in a separate diagnostic produced
+the same result. That probe establishes the refusal before copy, and
+the end-to-end Main 10 frame evidence remains open.
+[W3C WebCodecs, 19 November 2026](https://www.w3.org/TR/2026/WD-webcodecs-20261119/)
