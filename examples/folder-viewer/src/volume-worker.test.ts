@@ -906,6 +906,73 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     expect(fixture.calls.slice(-2)).toEqual(["volume_draw_rays", "volume_drain_events"]);
   });
 
+  it("packs the six-plane appearance boundary and publishes only matched surface facts", async () => {
+    const planes = Array.from({ length: 6 }, (_, index) => ({
+      originMm: [10, 20 + index / 2, 30], normal: [0, index % 2 ? -1 : 1, 0],
+    }));
+    const apply = vi.fn((input: DataView, output: DataView) => {
+      expect(input.byteLength).toBe(304);
+      expect(output.byteLength).toBe(360);
+      expect([0, 4, 8, 12].map((at) => input.getUint32(at, true))).toEqual([2, RESIDENCY, 3, 6]);
+      output.setUint32(4, RESIDENCY, true);
+      output.setUint32(8, 1, true);
+      output.setUint32(12, 1, true);
+      output.setFloat32(16, 0.25, true);
+      output.setFloat32(20, 0.75, true);
+      output.setUint32(24, 6, true);
+      output.setFloat64(32, 10.5, true);
+      output.setFloat64(40, 20.5, true);
+      output.setFloat64(48, 30.5, true);
+      output.setBigUint64(56, 5n, true);
+      output.setBigUint64(64, 0x1_0000_0007n, true);
+      for (const [index, plane] of planes.entries()) {
+        for (const [lane, value] of [...plane.originMm, ...plane.normal].entries()) {
+          expect(input.getFloat64(16 + index * 48 + lane * 8, true)).toBe(value);
+          output.setFloat64(72 + index * 48 + lane * 8, value, true);
+        }
+      }
+      return true;
+    });
+    const draw = vi.fn(() => true);
+    const realm = await bindCell(makeGlue({ volume_ray_appearance: apply, volume_draw_rays: draw }));
+    const request = { kind: "rayAppearance", id: 51, viewport: 2, generation: 1, series: SERIES,
+      residencyId: RESIDENCY, change: { kind: "clip", planes } };
+    send(realm, request);
+    expect(await waitReply(51, "rayAppearanceFacts")).toEqual({ kind: "rayAppearanceFacts", id: 51,
+      ok: true, viewport: 2, generation: 1, residencyId: RESIDENCY, opacity: "ramp", colour: "stops",
+      ambient: 0.25, diffuse: 0.75, planes, centre: [10.5, 20.5, 30.5], brickUploads: 5, submissions: 0x1_0000_0007 });
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(draw).not.toHaveBeenCalled();
+    apply.mockImplementationOnce(() => true);
+    send(realm, { ...request, id: 52 });
+    expect(await waitReply(52, "status")).toMatchObject({ ok: false, name: "wrong-residency" });
+  });
+
+  it("rejects stale and malformed appearance commands before native writes and names native refusal", async () => {
+    const apply = vi.fn((_input: DataView, output: DataView) => {
+      output.setUint32(0, 86, true);
+      return true;
+    });
+    const realm = await bindCell(makeGlue({ volume_ray_appearance: apply }));
+    const request = { kind: "rayAppearance", viewport: 2, generation: 1, series: SERIES, residencyId: RESIDENCY };
+    const invalid = [
+      [{ ...request, id: 53, change: { kind: "reset", extra: true } }, "UnknownOption"],
+      [{ ...request, id: 54, generation: 0, change: { kind: "reset" } }, "InvalidValue"],
+      [{ ...request, id: 55, residencyId: RESIDENCY + 1, change: { kind: "reset" } }, "wrong-residency"],
+      [{ ...request, id: 56, change: { kind: "clip", planes: Array(7).fill({}) } }, "ray-clip-count"],
+      [{ ...request, id: 57, change: { kind: "shade", ambient: Infinity, diffuse: 0.5 } }, "ray-appearance"],
+      [{ ...request, id: 58, change: { kind: "clip", planes: [{ originMm: [NaN, 0, 0], normal: [1, 0, 0] }] } }, "ray-clip-not-finite"],
+    ] as const;
+    for (const [message, name] of invalid) {
+      send(realm, message);
+      expect(await waitReply(message.id, "status")).toMatchObject({ ok: false, name });
+    }
+    expect(apply).not.toHaveBeenCalled();
+    send(realm, { ...request, id: 59, change: { kind: "clip", planes: [{ originMm: [1, 2, 3], normal: [0, 0, 0] }] } });
+    expect(await waitReply(59, "status")).toMatchObject({ ok: false, code: 86, name: "ray-clip-zero-normal" });
+    expect(apply).toHaveBeenCalledTimes(1);
+  });
+
   it.each([true, false])("replays the same admitted ray controls after recovery, ready %s", async (ready) => {
     const lost = new Uint8Array(92);
     new DataView(lost.buffer).setUint32(0, 32, true);
