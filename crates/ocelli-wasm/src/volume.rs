@@ -84,6 +84,7 @@ use web_sys::OffscreenCanvas;
 
 #[cfg(target_arch = "wasm32")]
 mod ray;
+mod ray_appearance;
 
 /// The worker's residency budget, in bytes of assembled volume.
 ///
@@ -330,6 +331,14 @@ pub enum VolumeRefusal {
     RayVoxel,
     /// The candidate ray was not acquired and presented.
     RayNotPresented,
+    /// A ray appearance tag, preset or shade weight was refused.
+    RayAppearance,
+    /// More clip planes were supplied than one ray admits.
+    RayClipCount,
+    /// A patient clip point or normal is not representable.
+    RayClipNotFinite,
+    /// A patient clip normal has no direction.
+    RayClipZeroNormal,
 }
 
 impl VolumeRefusal {
@@ -442,6 +451,10 @@ impl VolumeRefusal {
             Self::RayCapacity => 71,
             Self::RayVoxel => 72,
             Self::RayNotPresented => 73,
+            Self::RayAppearance => 83,
+            Self::RayClipCount => 84,
+            Self::RayClipNotFinite => 85,
+            Self::RayClipZeroNormal => 86,
         }
     }
 
@@ -534,6 +547,10 @@ impl VolumeRefusal {
             Self::RayCapacity => "ray-capacity",
             Self::RayVoxel => "ray-voxel",
             Self::RayNotPresented => "ray-not-presented",
+            Self::RayAppearance => "ray-appearance",
+            Self::RayClipCount => "ray-clip-count",
+            Self::RayClipNotFinite => "ray-clip-not-finite",
+            Self::RayClipZeroNormal => "ray-clip-zero-normal",
         }
     }
 }
@@ -1560,6 +1577,8 @@ struct Cell {
     slab: Option<CellSlab>,
     #[cfg(target_arch = "wasm32")]
     ray: Option<ray::AppliedRay>,
+    #[cfg(target_arch = "wasm32")]
+    ray_appearance: ray_appearance::RayAppearance,
     /// The dimensions of the slab stamp the graph still holds for the
     /// cell, ruling D5, `None` until an admitted slab request. A plane
     /// request does not clear it, the same lifetime as the graph's
@@ -2524,6 +2543,8 @@ impl VolumeWorker {
             slab: None,
             #[cfg(target_arch = "wasm32")]
             ray: None,
+            #[cfg(target_arch = "wasm32")]
+            ray_appearance: ray_appearance::RayAppearance::default(),
             slab_stamp: None,
             generation: 0,
             css_width,
@@ -2592,6 +2613,8 @@ impl VolumeWorker {
             slab: None,
             #[cfg(target_arch = "wasm32")]
             ray: None,
+            #[cfg(target_arch = "wasm32")]
+            ray_appearance: ray_appearance::RayAppearance::default(),
             slab_stamp: None,
             generation: 0,
             css_width,
@@ -2790,6 +2813,7 @@ impl VolumeWorker {
             )]
             crate::canvas::volume_release_slab_row(viewport);
             cell.ray = None;
+            cell.ray_appearance = ray_appearance::RayAppearance::default();
             let _ = crate::canvas::volume_release_ray_row(viewport);
         }
     }
@@ -16394,6 +16418,10 @@ mod tests {
             VolumeRefusal::RayCapacity => codes.push(VolumeRefusal::RayCapacity.code()),
             VolumeRefusal::RayVoxel => codes.push(VolumeRefusal::RayVoxel.code()),
             VolumeRefusal::RayNotPresented => codes.push(VolumeRefusal::RayNotPresented.code()),
+            VolumeRefusal::RayAppearance => codes.push(VolumeRefusal::RayAppearance.code()),
+            VolumeRefusal::RayClipCount => codes.push(VolumeRefusal::RayClipCount.code()),
+            VolumeRefusal::RayClipNotFinite => codes.push(VolumeRefusal::RayClipNotFinite.code()),
+            VolumeRefusal::RayClipZeroNormal => codes.push(VolumeRefusal::RayClipZeroNormal.code()),
             VolumeRefusal::Volume(_) => {}
         }
     }
@@ -16594,6 +16622,10 @@ mod tests {
             VolumeRefusal::RayCapacity,
             VolumeRefusal::RayVoxel,
             VolumeRefusal::RayNotPresented,
+            VolumeRefusal::RayAppearance,
+            VolumeRefusal::RayClipCount,
+            VolumeRefusal::RayClipNotFinite,
+            VolumeRefusal::RayClipZeroNormal,
         ] {
             push_outer_code(&mut codes, &token);
         }

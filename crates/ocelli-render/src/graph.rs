@@ -4586,9 +4586,16 @@ impl RenderGraph {
     /// dimensions match.
     #[must_use]
     pub fn volume_ray_surface_settled(&self, id: ViewportId, extent: [u32; 2]) -> bool {
+        self.volume_ray_surface_matches(id, extent)
+            && self.slot_state(id).is_ok_and(|state| !state.dirty.any())
+    }
+
+    /// Check the ray camera and configured surface extent before a write.
+    /// A dirty row can still own the target and be eligible for a retry.
+    #[must_use]
+    pub fn volume_ray_surface_matches(&self, id: ViewportId, extent: [u32; 2]) -> bool {
         let index = usize::try_from(id.0).unwrap_or(usize::MAX);
-        self.slot_state(id)
-            .is_ok_and(|state| state.surface_bound && !state.dirty.any())
+        self.slot_state(id).is_ok_and(|state| state.surface_bound)
             && self
                 .held_volume_ray_camera(id)
                 .is_some_and(|camera| camera.extent == extent)
