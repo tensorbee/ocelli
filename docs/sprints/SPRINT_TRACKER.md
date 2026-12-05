@@ -259,6 +259,9 @@ Otherwise record `not measured` rather than inventing a capacity input.
 | F-253 | MIP, MinIP and average slab controls in the showcase | S49 | 6w | not measured | 2026-12-04 |
 | F-241 | DICOM video in the folder viewer and @ocelli/core | S49 | 12w | not measured | 2026-12-05 |
 | F-295 | Comparative viewer memory investigation and cleanup of retired merged worktrees | S50 | 2w | not measured | 2026-12-05 |
+| F-203 | Orthographic and oblique MPR in the single showcase viewer | S50 | 6w | not measured | 2026-12-05 |
+| F-276 | Pyramid means across differing rescales and padding | S50 | 2w | not measured | 2026-12-05 |
+| F-294 | Product-only README and runnable JavaScript usage in the npm package | S50 | 1w | not measured | 2026-12-05 |
 
 ## S46 acceptance status correction, 2026-11-09
 

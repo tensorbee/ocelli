@@ -7,7 +7,7 @@
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-203 | E38.13 | Orthographic and oblique MPR in the single showcase viewer | All | 6w | in-progress |
+| F-203 | E38.13 | Orthographic and oblique MPR in the single showcase viewer | All | 6w | done |
 | F-242 | E4.12 | MPEG-2 video decoded in Rust | All | 8w | in-progress |
 | F-251 | E38.46 | Labelmap, contour and surface segmentation displays in the showcase | All | 5w | pending |
 | F-254 | E38.49 | Patient-space multi-volume fusion in the showcase | All | 5w | pending |
@@ -21,9 +21,9 @@
 | F-262 | E38.57 | One-viewer feature inventory, parity matrix and standing workflow gate | All | 3w | pending |
 | F-264 | E38.59 | Segmentation editing and DICOM interchange in the showcase | All | 5w | pending |
 | F-273 | E38.64 | Reference scalar normalization for the equipped comparison | All | 3w | pending |
-| F-276 | E30.8 | Pyramid means across differing rescales and padding | Rust | 2w | in-progress |
+| F-276 | E30.8 | Pyramid means across differing rescales and padding | Rust | 2w | done |
 | F-278 | E38.68 | Comparison page states what it is | TS | 1w | pending |
-| F-294 | E19.15 | Product-only README and runnable JavaScript usage in the npm package | Build | 1w | in-progress |
+| F-294 | E19.15 | Product-only README and runnable JavaScript usage in the npm package | Build | 1w | done |
 | F-295 | E38.78 | Comparative viewer memory investigation and cleanup of retired merged worktrees | All | 2w | done |
 
 `grep -c '^| F-[0-9]' docs/sprints/CURRENT_SPRINT.md` counts the sprint stories.

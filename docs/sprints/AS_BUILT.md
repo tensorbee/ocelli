@@ -6892,3 +6892,115 @@ WebGL path were measured on Chromium with Apple Metal.
 
 **User-facing documentation.** The benchmark guide records reproduction
 steps, the observed phase figures and their scope.
+
+## F-203, Orthographic and oblique MPR in the single showcase viewer, completed 2026-12-05
+
+**What was built.** S49 delivered local orthographic and oblique planes.
+S50 adds bounded DICOMweb series retrieval and stages the matching instances
+through the same volume worker, reusing the displayed instance. The
+acquired frame stays visible until a matching plane presents. A refused
+plane or slab leaves the last accepted image and controls available.
+
+**HLD sections implemented.** 13, source and render boundaries, 16,
+patient-space geometry, 20, allocation, and 38.13, showcase MPR.
+
+**Deviations.** D-07 applies to tier availability.
+
+**Crates / packages modified.** `ocelli-wasm`, `@ocelli/core` and the
+folder viewer.
+
+**Tests added.** Provider identity, bounded staging, candidate lifetime
+and stale reply controls. Built browser cases cover the shared module,
+remote and local entry, plane probes, controls and named refusals.
+
+**Fixture provenance.** Synthetic DICOM series follow PS3.3 C.7.6.2.1.1,
+with spacing, orientation and instance ordering checked separately.
+
+**Verification.** AC15 and AC26 passed on the worker on macOS. Chromium
+with Metal exercised the MPR and slab suites, and the rebuilt wasm
+boundary passed 27 cases. The worker's 30 feature-floor gates and corpus
+passed. Independent pass 5 cleared. Integration `01251959` reconciled
+the README against the F-294 product and package documentation.
+
+**Corpus.** The Mac corpus matched all 145 manifest rows. The remote
+browser tests use synthetic fixtures.
+
+**Tier coverage.** Actual remote MPR was exercised on the Metal WebGPU
+path. Local worker controls cover the CPU plane and named tier refusals.
+The physical adapter-loss recovery path remains unobserved, as recorded
+in the historical AC22 evidence.
+
+**LLD updated.** Viewport, cache and feature availability.
+
+**User-facing documentation.** Root README, Use and More cover the
+remote entry and the supported source and rendering paths.
+
+## F-276, Pyramid means across differing rescales and padding, completed 2026-12-05
+
+**What was built.** Each level averages stored level-zero samples and
+excludes integer DICOM padding before weighting. A box that spans different
+slope or intercept values refuses and preserves the prior levels and bricks.
+
+**HLD sections implemented.** 19, volume storage, and 30, pyramid levels.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-volume`.
+
+**Tests added.** The pyramid suite covers raw and padded means,
+mixed-rescale refusal, multi-level brick access, atomicity and retries.
+
+**Fixture provenance.** Hand-computed synthetic examples apply the padding
+and rescale rules of PS3.3 C.7.5.1.1.2 and C.11.1.
+
+**Verification.** The 42 pyramid cases, volume and pixel suites, Clippy
+and the wasm32 compile passed. Independent pass 3 rejected an isolated
+padding mutation and cleared the restored implementation. All 30 floor
+gates and corpus passed on the Mac worker. Integrated in `ecadf796`.
+
+**Corpus.** The Mac corpus matched all 145 manifest rows. Provider acceptance
+uses the hand-computed synthetic fixtures.
+
+**Tier coverage.** The provider has no render-tier branch. Native tests and
+the wasm32 compile cover the changed provider.
+
+**LLD updated.** Volumes.
+
+**User-facing documentation.** No change because the provider has no new
+viewer control or availability change.
+
+## F-294, Product-only README and runnable JavaScript usage in npm packages, completed 2026-12-05
+
+**What was built.** The root README documents Ocelli features and usage.
+The packages include JavaScript examples for the supported entry points,
+including module worker startup and a bounded DICOMweb study query.
+
+**HLD sections implemented.** Package preflight in `docs/RELEASE.md`
+and the approved S50 documentation scope.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `@ocelli/core`, `@ocelli/wasm`,
+`@ocelli/react` and package verification.
+
+**Tests added.** Packed external consumers run the shipped entry points.
+Chromium runs the README startup and the bounded query, including the named
+missing-module failure.
+
+**Fixture provenance.** The README browser proof uses two synthetic
+DICOMweb study rows. No pixel arithmetic.
+
+**Verification.** All 30 floor gates and corpus passed on the Mac worker.
+The three consumers installed the packed tarballs, and the Chromium
+consumer verified both startup outcomes and two returned studies.
+Independent pass 5 cleared. The worker integrated in `e20f49f5`.
+
+**Corpus.** The Mac corpus matched all 145 manifest rows. The README
+consumer tests use synthetic input.
+
+**Tier coverage.** Package resolution and worker startup have no rendering
+tier requirement. The worker bootstrap was exercised in Chromium.
+
+**LLD updated.** Packaging.
+
+**User-facing documentation.** Root README and the three package READMEs.
