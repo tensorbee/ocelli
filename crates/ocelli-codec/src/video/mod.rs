@@ -156,6 +156,137 @@ pub struct CodecConfig {
     pub reorder_frames: Option<u32>,
 }
 
+/// Display crop and code depth directly from a supported 4:2:0 SPS.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlatformVideoLayout {
+    /// Picture dimensions before the bitstream crop.
+    pub coded: FrameSize,
+    /// Visible picture dimensions after the bitstream crop.
+    pub visible: FrameSize,
+    /// Left crop in luma samples.
+    pub left: u32,
+    /// Top crop in luma samples.
+    pub top: u32,
+    /// The common luma and chroma bit depth.
+    pub depth: u32,
+}
+
+/// Read the authoritative layout when every supplied SPS agrees with the
+/// platform's supported progressive 4:2:0 layout.
+///
+/// # Errors
+///
+/// Returns a named SPS parse error for a truncated or malformed NAL unit.
+#[cfg(target_os = "macos")]
+pub fn platform_video_layout(
+    codec: VideoCodec,
+    parameter_sets: &[&[u8]],
+) -> Result<Option<PlatformVideoLayout>, VideoError> {
+    let mut result = None;
+    for unit in parameter_sets {
+        let layout = match codec {
+            VideoCodec::H264 if unit.first().is_some_and(|byte| byte & 31 == 7) => {
+                h264::parse_sps(unit)?.1.platform_layout
+            }
+            VideoCodec::H265 if unit.first().is_some_and(|byte| (byte >> 1) & 63 == 33) => {
+                h265::parse_sps(unit)?.1.platform_layout
+            }
+            _ => continue,
+        };
+        if layout.is_none() || result.is_some_and(|prior| Some(prior) != layout) {
+            return Ok(None);
+        }
+        result = layout;
+    }
+    Ok(result)
+}
+
+#[cfg(target_os = "macos")]
+impl CodecConfig {
+    /// Separate parameter-set NAL units for a platform decode session.
+    ///
+    /// Uses the configuration record when it provides an SPS and the
+    /// initial access unit otherwise, as the demuxer does.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a truncated ISO/IEC 14496-15 configuration record.
+    pub fn platform_parameter_sets<'a>(
+        &'a self,
+        codec: VideoCodec,
+        first_access_unit: &'a [u8],
+    ) -> Result<Vec<&'a [u8]>, VideoError> {
+        if let Some(record) = self
+            .description
+            .as_deref()
+            .filter(|_| self.description_has_sps)
+        {
+            return mp4::parameter_sets(record, codec);
+        }
+        Ok(leading_parameter_sets(
+            first_access_unit,
+            codec,
+            self.sample_format,
+        ))
+    }
+}
+
+/// Whether every in-band parameter set in this access unit is already
+/// represented in the platform session's format description.
+///
+/// H.264 Table 7-1 and H.265 Table 7.1 distinguish these from slices.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn platform_parameter_sets_match(
+    codec: VideoCodec,
+    format: SampleFormat,
+    sample: &[u8],
+    configured: &[&[u8]],
+) -> bool {
+    nal_units(sample, format).all(|nal| {
+        let Some(&first) = nal.first() else {
+            return false;
+        };
+        let parameter_set = match codec {
+            VideoCodec::H264 => matches!(first & 31, 7 | 8),
+            VideoCodec::H265 => matches!((first >> 1) & 63, 32..=34),
+            VideoCodec::Mpeg2 => false,
+        };
+        !parameter_set || configured.contains(&nal)
+    })
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn native_parameter_sets_accept_repetition_and_refuse_a_changed_configuration() {
+    let sequence = [0x67, 0x64];
+    let picture = [0x68, 0x0f];
+    let configured: &[&[u8]] = &[&sequence, &picture];
+    let same = [
+        0, 0, 1, 0x67, 0x64, 0, 0, 1, 0x68, 0x0f, 0, 0, 1, 0x65, 0x10,
+    ];
+    let different = [0, 0, 1, 0x68, 0x0e, 0, 0, 1, 0x65, 0x10];
+    assert!(platform_parameter_sets_match(
+        VideoCodec::H264,
+        SampleFormat::StartCodes,
+        &same,
+        configured
+    ));
+    assert!(!platform_parameter_sets_match(
+        VideoCodec::H264,
+        SampleFormat::StartCodes,
+        &different,
+        configured
+    ));
+}
+
+/// Annex B NAL contents before any following prefix or trailing zero bytes.
+#[cfg(target_os = "macos")]
+pub fn annex_b_nal_units(sample: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bits::units(sample).filter_map(|unit| sample.get(unit.payload..unit.end))
+}
+
 /// One displayed frame.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Sample {
@@ -544,7 +675,7 @@ pub(crate) fn first_vcl_nal(
 /// The parameter set NAL units of one sample that precede its first VCL
 /// one, R19: the in-band sets a decode starting at the sample activates
 /// before its picture. The H.264 set types are Table 7-1's 7 and 8, the
-/// HEVC ones Table 7-1's 33 and 34, and the VCL types are the same ranges
+/// HEVC ones Table 7-1's 32, 33 and 34, and the VCL types are the same ranges
 /// [`first_vcl_nal`] reads.
 pub(crate) fn leading_parameter_sets(
     sample: &[u8],
@@ -571,6 +702,7 @@ pub(crate) fn leading_parameter_sets(
             (codec, kind),
             (VideoCodec::H264, 7)
                 | (VideoCodec::H264, 8)
+                | (VideoCodec::H265, 32)
                 | (VideoCodec::H265, 33)
                 | (VideoCodec::H265, 34)
         ) {

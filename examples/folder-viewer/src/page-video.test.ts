@@ -261,6 +261,45 @@ describe("page timing uses shared stream PTS arithmetic", () => {
       expect(p.call("fileInterval", a, b)).toBeNull(); expect(p.call("stepInterval", a, b)).toBe(100); expect(p.call<string>("cineText", a, b)).toContain("slider");
     }
   });
+  it("plays each video frame on its accumulated stream deadline through timer jitter", async () => {
+    const f = fixture();
+    f.source.pts = ["0", "40", "80", "120"];
+    const images = f.source.pts.map((_, frame) => ({ ...f.image, frame }));
+    const vp = { ...f.owner, viewIndex: 0, paintedImage: images[0] };
+    const presented: number[] = [];
+    const starts: number[] = [];
+    const done = held<void>();
+    let now = 0;
+    const current = () => images[vp.viewIndex];
+    const upcoming = () => images[(vp.viewIndex + 1) % images.length];
+    const p = page(["startPlay", "videoImage", "videoInterval", "sameFileNext", "fileInterval", "stepInterval"], {
+      activeViewport: () => vp, currentImage: current, upcomingImage: upcoming,
+      folderVideoModule: { folderVideoInterval }, useSlider: false, fpsInput: { value: "10" },
+      playing: false, playToken: 0, playLate: false, performance: { now: () => now },
+      ICON_PAUSE: "pause", playButton: { setAttribute: vi.fn(), classList: { add: vi.fn() } },
+      syncCineLine: vi.fn(), stopPlay: vi.fn(),
+      showIndex: async (_viewport: unknown, index: number) => {
+        starts.push(now);
+        vp.viewIndex = index % images.length;
+        vp.paintedImage = current();
+        presented.push(vp.viewIndex);
+        now += 10;
+        return true;
+      },
+      delay: async (ms: number) => {
+        now += ms + 0.9;
+        if (presented.length === 250) {
+          p.context.playing = false;
+          done.resolve();
+        }
+      },
+    });
+    p.call("startPlay");
+    await done.promise;
+    expect(presented).toEqual(Array.from({ length: 250 }, (_, index) => (index + 1) % images.length));
+    expect(starts[249]).toBeCloseTo(249 * 40 + 0.9, 6);
+    expect(p.context.playLate).toBe(false);
+  });
   it("preserves explicit slider choice and ordinary Frame Time/vector/rate behavior", () => {
     const f = fixture(); const p = timing(); const a = { ...f.image, video: null, info: { cine: "frame-time", frameTimeMs: "40" } }, b = { ...a, frame: 2 };
     expect(p.call("fileInterval", a, b)).toBe(40); expect(p.call<string>("cineText", a, b)).toContain("Frame Time 40 ms");

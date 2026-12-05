@@ -271,7 +271,11 @@ pub fn serve() -> std::io::Result<()> {
         crate::dicomweb::viewer_dicomweb_config_from_os(studies.as_deref(), wado.as_deref())?;
     let listener = TcpListener::bind(("127.0.0.1", chosen_port()?))?;
     let addr = listener.local_addr()?;
-    let viewer = Arc::new(Viewer::server(config));
+    #[cfg(target_os = "macos")]
+    let _ = crate::native_video::prime();
+    let mut viewer = Viewer::server(config);
+    viewer.enable_native_platform_video();
+    let viewer = Arc::new(viewer);
     start_census_log(&viewer);
     println!("http://{addr}/");
     std::io::stdout().flush()?;
@@ -4395,7 +4399,7 @@ fn native_video_route(
                 .prepare_video_source_permitted(file, headers.page, &mut || peer_open(stream))?;
             if headers.route == Route::Stream {
                 // An MPEG-2 source is decoded here, so its stream stays here.
-                if source.mpeg2().is_some() {
+                if source.decodes_locally() {
                     return Err(crate::video_source::SourceError::NativeProducer.into());
                 }
                 #[cfg(test)]
@@ -4425,7 +4429,7 @@ fn native_video_route(
                 // want, under a decode permit, and the frame is held before
                 // the reply, so the page draws it as any held video frame.
                 let source = viewer.video_frame_source(want)?;
-                if source.mpeg2().is_some() {
+                if source.decodes_locally() {
                     let counter = viewer.inflight_counter();
                     let decoded = if viewer.schedules() {
                         let permit = viewer
@@ -4442,6 +4446,8 @@ fn native_video_route(
                         viewer.qualify_video_frame(want, &source)?;
                         video_upload::decode_native(source, want, counter)?
                     };
+                    #[cfg(test)]
+                    viewer.video_upload_step(crate::held::UploadStage::Converted);
                     viewer.commit_video_frame(
                         want,
                         &decoded.source,
@@ -4471,7 +4477,7 @@ fn native_video_route(
             let source = viewer.video_frame_source(want)?;
             // F-242 lead ruling S1: a source this process decodes takes no
             // planes from the page, so its frames have one producer.
-            if source.mpeg2().is_some() {
+            if source.decodes_locally() {
                 return Err(crate::video_source::SourceError::NativeProducer.into());
             }
             let mut fixed = [0_u8; video_upload::HEADER_BYTES];
@@ -13108,6 +13114,71 @@ mod video_http_tests {
                 reply_header(&reply, "X-Ocelli-Error"),
                 Some("video-producer")
             );
+            assert_eq!(f.viewer.memory_census().inflight, 0);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires access to macOS VideoToolbox hardware"]
+    fn native_video_cannot_publish_after_a_slot_release_or_file_retirement() -> Result<(), String> {
+        for forget in [false, true] {
+            let mut viewer = Viewer::server(ViewerConfig {
+                cache_bytes: 8 * 1024 * 1024,
+            });
+            viewer.enable_native_platform_video();
+            let viewer = Arc::new(viewer);
+            let page = PageToken::parse(PAGE_TOKEN).ok_or("page")?;
+            let file = viewer
+                .insert_posted(
+                    synthetic_video_instance(MP4, "1.2.840.10008.1.2.4.102", 60)?,
+                    None,
+                    None,
+                    Some(page),
+                )
+                .ok_or("post")?;
+            let f = Fixture { viewer, page, file };
+            let source = ask(&f, "/video-source", "", &[])?;
+            assert_eq!(
+                json(&source)?
+                    .get("producer")
+                    .and_then(serde_json::Value::as_str),
+                Some("native")
+            );
+            assert_eq!(status(&want_sample(&f, 0, 1)?)?, 200);
+
+            let pending = VideoWant {
+                page,
+                file,
+                slot: 0,
+                issue: 2,
+                sample: 3,
+                epoch: 1,
+            };
+            let (reached, resume) = f.viewer.hold_video_upload(UploadStage::Converted);
+            let mut connection = session(&f.viewer)?;
+            connection
+                .client
+                .write_all(headers(&f, "/video-want", 0, &tuple_headers(pending)).as_bytes())
+                .map_err(|err| err.to_string())?;
+            reached.wait();
+            let revoked = if forget {
+                f.viewer.forget(&[file]);
+                Ok(())
+            } else {
+                f.viewer
+                    .release_video_slot(page, 0, 3)
+                    .map_err(|err| format!("{err:?}"))
+            };
+            resume.wait();
+            revoked?;
+            let reply = finish(connection)?;
+            assert_eq!(status(&reply)?, if forget { 410 } else { 409 });
+            assert_eq!(f.viewer.memory_census().frames, if forget { 0 } else { 1 });
+            if !forget {
+                f.viewer.forget(&[file]);
+            }
             assert_eq!(f.viewer.memory_census().inflight, 0);
         }
         Ok(())

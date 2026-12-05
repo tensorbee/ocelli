@@ -15,6 +15,7 @@ import {
   renderVideoSummary,
   videoCornerstoneCineRun,
   VIDEO_ARCHITECTURE,
+  VIDEO_NATIVE_ARCHITECTURE,
   VIDEO_METRIC_IDS,
   VIDEO_METRIC_UNITS,
   VIDEO_NOT_SHOWN,
@@ -189,9 +190,8 @@ test("collectPreparedVideoComparison alternates sides, keeps misses with causes,
     launchSide: async (side) => { launches += 1; openSides.push(side); return actor(side); },
     openClip: async (opened, request) => {
       assert.ok(request.mp4Url.startsWith("http://labelled/"));
-      // The real first-frame helpers return first_frame_ms and the
-      // presented frame's identity, and nothing else stands in for them.
-      return { first_frame_ms: 10, identity: 0 };
+      return { first_frame_ms: 10, identity: 0,
+        producer: opened.side === "ocelli" ? "native" : undefined };
     },
     cine: async () => {
       cineRuns += 1;
@@ -219,6 +219,9 @@ test("collectPreparedVideoComparison alternates sides, keeps misses with causes,
   assert.equal(collected.record.format, "ocelli-video-comparison-1");
   assert.equal(collected.record.input_identity, "c".repeat(64));
   assert.equal(collected.record.hardware_decode_claim, "none");
+  assert.equal(collected.record.architecture, VIDEO_NATIVE_ARCHITECTURE);
+  assert.ok(collected.text.includes(VIDEO_NATIVE_ARCHITECTURE));
+  assert.ok(collected.record.trials.some(row => row.side === "ocelli" && row.producer === "native"));
   assert.equal(collected.record.browser.channel, "chrome");
   // Injected actors report no version, so the record says so rather than
   // inventing one.

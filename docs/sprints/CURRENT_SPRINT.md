@@ -64,6 +64,13 @@ A slice or overlay drawn at the wrong place in the patient, or a video frame qui
 
 A story is done when its last review has no defect or smell, its feature profile passed on the integrated tree, and every numbered acceptance row has its declared evidence. A measurement row that needs the F-216 host or an idle machine is not done by a run on a busy one, which is recorded as an observation, as F-245's AC8 was in S47. F-241 is done only with its viewer part, corpus rows and bench subject, not with the library alone.
 
+## F-241 browser Main 10 evidence
+
+The operator carried only the browser-library HEVC Main 10 portion of
+F-241 AC11 to S50. The macOS folder viewer's Main 10 playback and every
+other F-241 acceptance row stay in S49. The S50 proof requires readable
+10-bit output in the library worker for both approved containers.
+
 ## Carried forward from S49
 
 - **F-203** the operator carried the remote MPR phase to S50 on 2026-12-04. Local orthographic and oblique MPR are integrated. AC15 and AC26 stay open for bounded DICOMweb series retrieval, remote volume staging, the browser coverage and the delivery documentation.

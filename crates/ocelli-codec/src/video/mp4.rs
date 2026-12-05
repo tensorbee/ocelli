@@ -194,45 +194,37 @@ fn seed_avcc_record(
     sps_table: &mut [Option<h264::Sps>],
     pps_table: &mut [Option<h264::Pps>],
 ) -> Result<(), VideoError> {
-    let sps_count = be_u8(record, 5, "avcC record")? & 0x1F;
-    let mut offset = 6_usize;
-    for _ in 0..sps_count {
-        let length = usize::from(be_u16(record, offset, "avcC record")?);
-        offset = offset
-            .checked_add(2)
-            .ok_or_else(|| truncated("avcC record"))?;
-        let end = offset
-            .checked_add(length)
-            .ok_or_else(|| truncated("avcC record"))?;
-        let (id, sps) = record
-            .get(offset..end)
-            .ok_or_else(|| truncated("avcC record"))
-            .and_then(h264::parse_sps)?;
-        if let Some(slot) = sps_table.get_mut(id) {
-            *slot = Some(sps);
+    visit_avcc(record, |kind, unit| {
+        if kind == 7 {
+            let (id, sps) = h264::parse_sps(unit)?;
+            if let Some(slot) = sps_table.get_mut(id) {
+                *slot = Some(sps);
+            }
+        } else {
+            let (id, pps) = h264::parse_pps(unit)?;
+            if let Some(slot) = pps_table.get_mut(id) {
+                *slot = Some(pps);
+            }
         }
-        offset = end;
+        Ok(())
+    })
+}
+
+fn visit_avcc<'a>(
+    record: &'a [u8],
+    mut visit: impl FnMut(u8, &'a [u8]) -> Result<(), VideoError>,
+) -> Result<(), VideoError> {
+    let sps_count = be_u8(record, 5, "avcC record")? & 0x1F;
+    let mut offset = 6;
+    for _ in 0..sps_count {
+        visit(7, config_nal(record, &mut offset, "avcC record")?)?;
     }
     let pps_count = be_u8(record, offset, "avcC record")?;
     offset = offset
         .checked_add(1)
         .ok_or_else(|| truncated("avcC record"))?;
     for _ in 0..pps_count {
-        let length = usize::from(be_u16(record, offset, "avcC record")?);
-        offset = offset
-            .checked_add(2)
-            .ok_or_else(|| truncated("avcC record"))?;
-        let end = offset
-            .checked_add(length)
-            .ok_or_else(|| truncated("avcC record"))?;
-        let (id, pps) = record
-            .get(offset..end)
-            .ok_or_else(|| truncated("avcC record"))
-            .and_then(h264::parse_pps)?;
-        if let Some(slot) = pps_table.get_mut(id) {
-            *slot = Some(pps);
-        }
-        offset = end;
+        visit(8, config_nal(record, &mut offset, "avcC record")?)?;
     }
     Ok(())
 }
@@ -319,38 +311,79 @@ fn seed_hvcc_record(
     sps_table: &mut [Option<h265::Sps>],
     pps_table: &mut [Option<h265::Pps>],
 ) -> Result<(), VideoError> {
+    visit_hvcc(record, |kind, unit| {
+        match kind {
+            33 => {
+                if let Ok((id, sps)) = h265::parse_sps(unit)
+                    && let Some(slot) = sps_table.get_mut(id)
+                {
+                    *slot = Some(sps);
+                }
+            }
+            34 => {
+                if let Ok((id, pps)) = h265::parse_pps(unit)
+                    && let Some(slot) = pps_table.get_mut(id)
+                {
+                    *slot = Some(pps);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    })
+}
+
+fn visit_hvcc<'a>(
+    record: &'a [u8],
+    mut visit: impl FnMut(u8, &'a [u8]) -> Result<(), VideoError>,
+) -> Result<(), VideoError> {
     let arrays = be_u8(record, 22, "hvcC record")?;
-    let mut position = 23usize;
+    let mut position = 23;
     for _ in 0..arrays {
         let kind = be_u8(record, position, "hvcC record")? & 0x3F;
         let count = be_u16(record, position + 1, "hvcC record")?;
         position += 3;
         for _ in 0..count {
-            let length = usize::from(be_u16(record, position, "hvcC record")?);
-            let unit = record
-                .get(position + 2..position + 2 + length)
-                .ok_or_else(|| truncated("hvcC record"))?;
-            match kind {
-                33 => {
-                    if let Ok((id, sps)) = h265::parse_sps(unit)
-                        && let Some(slot) = sps_table.get_mut(id)
-                    {
-                        *slot = Some(sps);
-                    }
-                }
-                34 => {
-                    if let Ok((id, pps)) = h265::parse_pps(unit)
-                        && let Some(slot) = pps_table.get_mut(id)
-                    {
-                        *slot = Some(pps);
-                    }
-                }
-                _ => {}
-            }
-            position += 2 + length;
+            visit(kind, config_nal(record, &mut position, "hvcC record")?)?;
         }
     }
     Ok(())
+}
+
+fn config_nal<'a>(
+    record: &'a [u8],
+    offset: &mut usize,
+    name: &'static str,
+) -> Result<&'a [u8], VideoError> {
+    let length = usize::from(be_u16(record, *offset, name)?);
+    let start = offset.checked_add(2).ok_or_else(|| truncated(name))?;
+    let end = start.checked_add(length).ok_or_else(|| truncated(name))?;
+    let unit = record.get(start..end).ok_or_else(|| truncated(name))?;
+    *offset = end;
+    Ok(unit)
+}
+
+/// The parameter sets a platform video decoder accepts as separate NAL units.
+#[cfg(target_os = "macos")]
+pub(super) fn parameter_sets(record: &[u8], codec: VideoCodec) -> Result<Vec<&[u8]>, VideoError> {
+    let mut sets = Vec::new();
+    let mut add = |unit| {
+        sets.try_reserve(1)
+            .map_err(|_| VideoError::SampleTableTooLarge)?;
+        sets.push(unit);
+        Ok(())
+    };
+    match codec {
+        VideoCodec::H264 => visit_avcc(record, |_, unit| add(unit))?,
+        VideoCodec::H265 => visit_hvcc(record, |kind, unit| {
+            if matches!(kind, 32..=34) {
+                add(unit)?;
+            }
+            Ok(())
+        })?,
+        VideoCodec::Mpeg2 => {}
+    }
+    Ok(sets)
 }
 
 /// Reads the first video track of an MP4 file.

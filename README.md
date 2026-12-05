@@ -342,13 +342,14 @@ families of `ocelli-codec`. It opens the monochrome frames of eighteen of the
 nineteen image transfer syntaxes: the seventeen with a registered decoder and
 Deflated Explicit VR Little Endian, whose whole data set `parse_part10`
 inflates before the raw decoder reads it. The registry also knows the sixteen
-video transfer syntaxes. The F-241 video decoder, integrated in this tree and
-still in progress, plays H.264 and supported HEVC streams in MP4 or MPEG-TS,
-selecting exact samples from the stream table. This does not claim support for every video profile or browser.
-A browser worker's `VideoDecoder` supplies I420, NV12 or I420P10 planes to the
-local process, which converts them through `ocelli-pixel` and serves the
-preview, readout and measurement consumers. Browser decoder availability,
-unsupported output formats and unsupported colour declarations have named
+video transfer syntaxes. The folder viewer plays H.264 and supported HEVC
+streams in MP4 or MPEG-TS. Frame N is the stream table's sample N. The
+macOS viewer can use VideoToolbox hardware decoding, including HEVC Main
+10 on supported hardware, and keeps its decoded planes in the local
+process. The portable viewer route uses a browser worker's
+`VideoDecoder` to supply I420, NV12 or I420P10 planes. Both routes use
+`ocelli-pixel` for conversion, preview, readout and measurements.
+Unsupported decoders, output formats and colour declarations have named
 refusals. A local MPEG-2 file, in MP4, MPEG-TS, a program stream, a bare PES
 or an elementary stream, plays in the folder viewer through F-242's decoder,
 written in Rust from ITU-T H.262 and run in the local process, so no browser

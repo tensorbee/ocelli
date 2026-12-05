@@ -1187,6 +1187,7 @@ pub struct Viewer {
     generation: u64,
     serial: AtomicU64,
     cache_bytes: usize,
+    native_platform_video: bool,
     cache: CacheHandle,
     recycle_tx: Sender<Vec<u8>>,
     permits: PermitPool,
@@ -1303,6 +1304,10 @@ impl Viewer {
         viewer
     }
 
+    pub(crate) fn enable_native_platform_video(&mut self) {
+        self.native_platform_video = true;
+    }
+
     /// A viewer with an explicit connection cap. Zero refuses every connection.
     #[must_use]
     pub fn with_connection_cap(config: ViewerConfig, cap: usize) -> Self {
@@ -1315,6 +1320,7 @@ impl Viewer {
             generation: mix_generation(),
             serial: AtomicU64::new(0),
             cache_bytes: config.cache_bytes,
+            native_platform_video: false,
             cache: CacheHandle {
                 inner: Arc::new(Mutex::new(CacheState {
                     lru: Lru::new(CacheTier::Decoded, config.cache_bytes),
@@ -1714,7 +1720,10 @@ impl Viewer {
         match self.video_source_input(id, page)? {
             VideoSourceInput::Ready(source) => Ok(source),
             VideoSourceInput::Posted(origin) => {
-                let prepared = PreparedFolderVideo::prepare(origin.posted.as_slice())?;
+                let prepared = PreparedFolderVideo::prepare_for_viewer(
+                    origin.posted.as_slice(),
+                    self.native_platform_video,
+                )?;
                 self.install_video_source(origin, prepared)
             }
         }
@@ -1732,11 +1741,14 @@ impl Viewer {
             match self.video_source_input(id, page)? {
                 VideoSourceInput::Ready(source) => Ok(source),
                 VideoSourceInput::Posted(origin) => {
+                    let native_platform_video = self.native_platform_video;
                     let (origin, prepared) = permit
                         .call(move || {
                             #[cfg(test)]
                             let before = crate::preview::decode_ticks();
-                            let prepared = PreparedFolderVideo::prepare(origin.posted.as_slice());
+                            let prepared = PreparedFolderVideo::prepare_for_viewer(
+                                origin.posted.as_slice(), native_platform_video,
+                            );
                             #[cfg(test)]
                             assert_eq!(crate::preview::decode_ticks(), before,
                                 "video source preparation entered the native image decoder on its actual worker");

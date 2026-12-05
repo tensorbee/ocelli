@@ -1,10 +1,9 @@
 //! Native source ownership for F-241, and F-242's MPEG-2 session.
 //!
-//! An H.264 or HEVC source is decoded by the page's worker and its planes
-//! are posted back. An MPEG-2 source is decoded here, in the local process,
-//! by the Rust session F-242 adds, plan item 1, because no browser decodes
-//! it. The session is opened once when the source is prepared and held
-//! behind a lock, so the frames of one source decode one at a time.
+//! Eligible H.264 and HEVC sources use VideoToolbox in the macOS viewer.
+//! The portable route decodes in the page worker and posts the planes back.
+//! The local process decodes MPEG-2 through F-242's Rust session. A local
+//! session belongs to its prepared source and decodes its frames one at a time.
 use std::io::{self, Write};
 use std::sync::Mutex;
 
@@ -51,6 +50,9 @@ pub(crate) enum SourceError {
     /// The source is decoded by this process, so its stream is not served.
     #[error("the video source is decoded by the local process")]
     NativeProducer,
+    #[cfg(target_os = "macos")]
+    #[error("the platform video decoder refused the output")]
+    PlatformOutput,
     #[error("the video sample table was refused: {0}")]
     Demux(&'static str),
     #[error("the video colour declaration is unsupported")]
@@ -83,6 +85,8 @@ pub(crate) struct PreparedFolderVideo {
     /// description, or none for the PS3.3 default the stream's silence
     /// gives. The facts path reads this stored value.
     mpeg2_colour: Option<ColourDescription>,
+    #[cfg(target_os = "macos")]
+    platform: Option<crate::native_video::NativeVideo>,
     charged: usize,
 }
 
@@ -114,7 +118,17 @@ struct Mpeg2State {
 }
 
 impl PreparedFolderVideo {
+    #[cfg(test)]
     pub(crate) fn prepare(input: &[u8]) -> Result<Self, SourceError> {
+        Self::prepare_for_viewer(input, false)
+    }
+
+    pub(crate) fn prepare_for_viewer(
+        input: &[u8],
+        native_platform: bool,
+    ) -> Result<Self, SourceError> {
+        #[cfg(not(target_os = "macos"))]
+        let _ = native_platform;
         if input.len() > SOURCE_BYTE_CAP {
             return Err(SourceError::TooLarge);
         }
@@ -234,6 +248,12 @@ impl PreparedFolderVideo {
         } else {
             None
         };
+        #[cfg(target_os = "macos")]
+        let platform = if native_platform {
+            crate::native_video::NativeVideo::open(&table, &stream, codec, bits_stored)?
+        } else {
+            None
+        };
         let metadata_set =
             ocelli_dicom::project_metadata(&parsed).map_err(|_| SourceError::Metadata)?;
         let source_icc = has_icc_profile(&metadata_set);
@@ -269,6 +289,8 @@ impl PreparedFolderVideo {
             transform,
             mpeg2,
             mpeg2_colour,
+            #[cfg(target_os = "macos")]
+            platform,
             charged: 0,
         };
         source.charged = size_of::<Self>()
@@ -283,7 +305,32 @@ impl PreparedFolderVideo {
             .and_then(|n| n.checked_add(source.transform.heap_bytes()))
             .and_then(|n| n.checked_add(source.mpeg2.as_ref().map_or(0, |native| native.bound)))
             .ok_or(SourceError::TooLarge)?;
+        #[cfg(target_os = "macos")]
+        if let Some(platform) = &source.platform {
+            source.charged = source
+                .charged
+                .checked_add(platform.charged)
+                .ok_or(SourceError::TooLarge)?;
+        }
         Ok(source)
+    }
+
+    pub(crate) fn decodes_locally(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.platform.is_some() {
+            return true;
+        }
+        self.mpeg2.is_some()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn platform(&self) -> Option<&crate::native_video::NativeVideo> {
+        self.platform.as_ref()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn codec(&self) -> Result<VideoCodec, SourceError> {
+        codec_for_transfer_syntax(self.uid).ok_or(SourceError::NotVideo)
     }
 
     /// The MPEG-2 session, when this process decodes the source.

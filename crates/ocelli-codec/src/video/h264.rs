@@ -92,6 +92,8 @@ pub(crate) struct Sps {
     frame_height_in_mbs: u64,
     pub(crate) coded_size: FrameSize,
     pub(crate) visible_size: FrameSize,
+    #[cfg(target_os = "macos")]
+    pub(crate) platform_layout: Option<super::PlatformVideoLayout>,
     /// The VUI video signal type, E.1.1.
     pub(crate) signal: Option<SignalType>,
     /// max_num_reorder_frames, from the VUI's bitstream restriction. None
@@ -164,6 +166,8 @@ pub(crate) fn parse_sps(nal: &[u8]) -> Result<(usize, Sps), VideoError> {
     let mut chroma_format_idc = 1;
     let mut separate_colour_plane = false;
     let mut bit_depth_luma_minus8 = 0;
+    #[cfg(target_os = "macos")]
+    let mut native_chroma_depth = 0;
     if matches!(
         profile_idc,
         100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
@@ -173,7 +177,13 @@ pub(crate) fn parse_sps(nal: &[u8]) -> Result<(usize, Sps), VideoError> {
             separate_colour_plane = bits.flag()?;
         }
         bit_depth_luma_minus8 = bits.ue_max(6, "bit_depth_luma_minus8 over 6")?;
-        bits.ue_max(6, "bit_depth_chroma_minus8 over 6")?;
+        let chroma_depth = bits.ue_max(6, "bit_depth_chroma_minus8 over 6")?;
+        #[cfg(target_os = "macos")]
+        {
+            native_chroma_depth = chroma_depth;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = chroma_depth;
         bits.flag()?; // qpprime_y_zero_transform_bypass_flag
         if bits.flag()? {
             // seq_scaling_matrix_present_flag
@@ -301,6 +311,22 @@ pub(crate) fn parse_sps(nal: &[u8]) -> Result<(usize, Sps), VideoError> {
     // The bound is the stream's own signal. R11: the bridge starts from the
     // sample table's own measured reorder depth and raises it to a signalled
     // VUI or SPS bound only, so E.2.1's inference is no starting value.
+    #[cfg(target_os = "macos")]
+    let platform_layout = if frame_mbs_only
+        && chroma_array_type == 1
+        && bit_depth_luma_minus8 == native_chroma_depth
+        && matches!(bit_depth_luma_minus8, 0 | 2)
+    {
+        Some(super::PlatformVideoLayout {
+            coded: coded_size,
+            visible: visible_size,
+            left: dimension(crop_x * left)?,
+            top: dimension(crop_y * top)?,
+            depth: bit_depth_luma_minus8 + 8,
+        })
+    } else {
+        None
+    };
     let max_num_reorder_frames = signalled_reorder;
     let id = super::bits::to_usize(id, "H.264 sequence parameter set")?;
     Ok((
@@ -320,6 +346,8 @@ pub(crate) fn parse_sps(nal: &[u8]) -> Result<(usize, Sps), VideoError> {
             frame_height_in_mbs,
             coded_size,
             visible_size,
+            #[cfg(target_os = "macos")]
+            platform_layout,
             signal,
             max_num_reorder_frames,
         },
@@ -1175,6 +1203,8 @@ mod tests {
                 width: 16,
                 height: 16,
             },
+            #[cfg(target_os = "macos")]
+            platform_layout: None,
             signal: None,
             max_num_reorder_frames: None,
         }

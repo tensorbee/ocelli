@@ -170,6 +170,7 @@ export function videoFirstFrameSample(opening) {
     first_frame_ms: commit.at - post.at,
     identity: window.__videoReadIdentity(),
     file_posts: state.filePosts.length,
+    producer: typeof activeViewport === "function" ? activeViewport().paintedImage?.video?.source?.producer ?? null : null,
   };
 }
 

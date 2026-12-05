@@ -1301,8 +1301,10 @@ fn play_uses_the_file_frame_time() -> Result<(), String> {
         &page,
         &[
             "function stepInterval(from, to) {\n  const fromFile = fileInterval(from, to);\n  if (fromFile !== null) return fromFile;\n  return 1000 / (Number(fpsInput.value) || 10);\n}",
-            "const interval = stepInterval(currentImage(vp), upcomingImage(vp));",
-            "const remain = interval - spent;",
+            "const current = currentImage(vp);",
+            "const next = upcomingImage(vp);",
+            "const interval = stepInterval(current, next);",
+            "const remain = due - completed;",
             ">Use the slider</button>",
             "This file gives a Frame Time Vector, which this page does not play. The rate is the slider.",
             "This file gives a frame rate and no Frame Time. The rate is the slider.",

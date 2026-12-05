@@ -14558,23 +14558,32 @@ function startPlay() {
   playLate = false;
   syncCineLine();
   const loop = async () => {
+    let timingVideo = null;
+    let deadline = 0;
     while (playing && token === playToken) {
       const started = performance.now();
       const wanted = upcomingImage(vp);
       const accepted = await showIndex(vp, vp.viewIndex + 1);
       if (!playing || token !== playToken) break;
       if (videoImage(wanted) && (accepted !== true || vp.paintedImage !== wanted)) { stopPlay(); break; }
-      // The wait before the next image is the interval to it. A step that
-      // took longer is not skipped, so play can run slower than the file asks,
-      // and no image is dropped to keep the rate.
-      const interval = stepInterval(currentImage(vp), upcomingImage(vp));
-      const spent = performance.now() - started;
-      const late = fileInterval(currentImage(vp), upcomingImage(vp)) !== null && spent > interval;
+      const current = currentImage(vp);
+      const next = upcomingImage(vp);
+      const interval = stepInterval(current, next);
+      const timed = fileInterval(current, next) !== null;
+      const source = timed && videoImage(current) ? current.video : null;
+      // Carry a deadline only across adjacent steps in one stream. Timer
+      // dispatch overhead then cannot extend every interval. A late frame
+      // is still published and its completion anchors the next deadline.
+      const due = (source !== null && source === timingVideo ? deadline : started) + interval;
+      const completed = performance.now();
+      const late = timed && completed > due;
+      timingVideo = source;
+      deadline = Math.max(due, completed);
       if (late !== playLate && token === playToken) {
         playLate = late;
         syncCineLine();
       }
-      const remain = interval - spent;
+      const remain = due - completed;
       if (remain > 0) await delay(remain);
     }
   };

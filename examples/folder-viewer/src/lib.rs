@@ -38,6 +38,17 @@ mod waveform;
 #[cfg(not(target_arch = "wasm32"))]
 mod csp;
 
+#[cfg(target_os = "macos")]
+mod native_video;
+#[cfg(target_os = "macos")]
+mod native_video_abi;
+#[cfg(target_os = "macos")]
+mod native_video_packet;
+#[cfg(target_os = "macos")]
+mod native_video_session;
+#[cfg(target_os = "macos")]
+mod native_video_timeline;
+
 pub use colour::ColourUnavailableReason;
 pub use compare::{CompareError, compare_json};
 pub use corners::{

@@ -416,7 +416,7 @@ export async function openClipFirstFrame(actor, request) {
     catch { return false; }
   }, opening);
   const first = await page.evaluate(videoFirstFrameSample, opening);
-  return { first_frame_ms: first.first_frame_ms, identity: first.identity, open: null };
+  return { first_frame_ms: first.first_frame_ms, identity: first.identity, open: null, producer: first.producer };
 }
 
 /**
@@ -534,6 +534,7 @@ export async function collectPreparedVideoComparison(input, context, definition,
   const sessions = [];
   const misses = [];
   const versions = { ocelli: null, cornerstone: null };
+  const ocelliProducers = new Set();
 
   // The actual browser version one side ran under, from the first actor
   // that reports one. An injected control that reports none stays null,
@@ -620,7 +621,11 @@ export async function collectPreparedVideoComparison(input, context, definition,
                     ...(Number.isSafeInteger(identity) ? { identity } : {}), error: cause });
                   misses.push({ metric: metric.id, workload: label, side, cause });
                 } else {
-                  trials.push({ metric: metric.id, workload: label, side, trial: index + 1, value, identity });
+                  const producer = observation?.producer;
+                  const observedProducer = side === "ocelli" && (producer === "native" || producer === "webcodecs");
+                  if (observedProducer) ocelliProducers.add(producer);
+                  trials.push({ metric: metric.id, workload: label, side, trial: index + 1, value, identity,
+                    ...(observedProducer ? { producer } : {}) });
                 }
               } else if (metric.id === "presented_fps") {
                 let folded;
@@ -704,7 +709,9 @@ export async function collectPreparedVideoComparison(input, context, definition,
     machine: hostClass(os),
     started: context.startedAt ?? new Date().toISOString(),
     input_identity: input.identity,
-    architecture: VIDEO_ARCHITECTURE,
+    architecture: ocelliProducers.has("native")
+      ? ocelliProducers.has("webcodecs") ? VIDEO_NATIVE_ARCHITECTURE + " " + VIDEO_ARCHITECTURE : VIDEO_NATIVE_ARCHITECTURE
+      : VIDEO_ARCHITECTURE,
     not_shown: VIDEO_NOT_SHOWN,
     browser: {
       channel: "chrome",
@@ -738,6 +745,16 @@ export const VIDEO_ARCHITECTURE =
   "sides is the embedded code of the frame the visible canvas shows, never " +
   "a reported index. This is a measurement, not a ranking.";
 
+/** Architecture recorded when an accepted first paint used the macOS producer. */
+export const VIDEO_NATIVE_ARCHITECTURE =
+  "The Ocelli folder viewer admits eligible sources to the macOS VideoToolbox " +
+  "decoder. Its launcher attempts to prime that decoder with an independent " +
+  "synthetic clip before reporting readiness. After the file post, the " +
+  "local process demuxes, decodes and converts the colour once before " +
+  "returning the preview raster. Cornerstone3D plays the matching clip " +
+  "through the VideoViewport HTML video element. Both sides count process " +
+  "memory and read frame identity from the visible canvas.";
+
 /** What the video comparison does not show, fixed, rendered in full. */
 export const VIDEO_NOT_SHOWN = [
   "one machine and one browser build",
@@ -753,7 +770,7 @@ export const VIDEO_NOT_SHOWN = [
 export function renderVideoSummary(record, definition) {
   const lines = [
     "# Video playback comparison, F-241 AC25", "",
-    VIDEO_ARCHITECTURE, "",
+    record.architecture ?? VIDEO_ARCHITECTURE, "",
     "cornerstone3D 5.8.2 is the reference this project learns from and validates against.",
     "Both sides play the same clips from the corpus producer's fixtures. No threshold applies, and a miss is recorded with its cause.", "",
   ];
