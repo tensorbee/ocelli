@@ -1,0 +1,304 @@
+// F-254's settled local pair and its synthetic PS3.3 C.7.6.2.1.1 geometry.
+// Run from the repository with the release volume package and viewer assets.
+// Pass --tier-c for the independent unavailable control.
+/* global requestAnimationFrame */
+import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { isEntryPoint, repoPath } from "../../../../tools/bench/src/paths.mjs";
+import { ensureViewerBinary, longEl, shortEl, startViewer, stopViewer } from "../../../../tools/bench/src/viewer_work.mjs";
+import { loadPlaywright } from "./aspect.mjs";
+import { GPU_ARGS, GPU_COUNT_WRAP, TIER_C_ARGS } from "./gpu_env.mjs";
+import { choosePicker } from "./select-picker.mjs";
+
+const STUDY = "2.25.25400";
+const FRAME = "1.2.3";
+const BASE = { number: 1, modality: "CT", sopClass: "1.2.840.10008.5.1.4.1.1.2",
+  gap: 2, spacing: "0.5\\1.0", centre: "2", values: [[5, 5, 5, 5], [1, 1, 3, 4],
+    [5, 5, 5, 5], [5, 5, 5, 5], [5, 5, 5, 5], [5, 5, 5, 5]] };
+const FRONT = { number: 2, modality: "PT", sopClass: "1.2.840.10008.5.1.4.1.1.128",
+  gap: 4, spacing: "1.0\\2.0", centre: "35", values: [[10, 20, 30, 40],
+    [50, 60, 70, 80], [90, 100, 110, 120]] };
+
+function padded(value, pad = " ") {
+  return Buffer.from(value.length % 2 === 0 ? value : value + pad, "ascii");
+}
+
+function word(value) {
+  const bytes = Buffer.alloc(2);
+  bytes.writeUInt16LE(value);
+  return bytes;
+}
+
+function fusionSlice(series, index) {
+  const seriesUid = `${STUDY}.${series.number}`;
+  const sopUid = `${seriesUid}.${index + 1}`;
+  const ui = (value) => padded(value, "\0");
+  const info = Buffer.concat([
+    longEl(0x0002, 0x0001, "OB", Buffer.from([0, 1])),
+    shortEl(0x0002, 0x0002, "UI", ui(series.sopClass)),
+    shortEl(0x0002, 0x0003, "UI", ui(sopUid)),
+    shortEl(0x0002, 0x0010, "UI", ui("1.2.840.10008.1.2.1")),
+    shortEl(0x0002, 0x0012, "UI", ui("2.25.25401")),
+  ]);
+  const groupLength = Buffer.alloc(4);
+  groupLength.writeUInt32LE(info.length);
+  return Buffer.concat([
+    Buffer.alloc(128), Buffer.from("DICM"), shortEl(0x0002, 0x0000, "UL", groupLength), info,
+    shortEl(0x0008, 0x0016, "UI", ui(series.sopClass)),
+    shortEl(0x0008, 0x0018, "UI", ui(sopUid)),
+    shortEl(0x0008, 0x0060, "CS", padded(series.modality)),
+    shortEl(0x0018, 0x0050, "DS", padded(String(series.gap))),
+    // A deliberate decoy. Projected Image Position sets the slice gap.
+    shortEl(0x0018, 0x0088, "DS", padded("5.0")),
+    shortEl(0x0020, 0x000d, "UI", ui(STUDY)),
+    shortEl(0x0020, 0x000e, "UI", ui(seriesUid)),
+    shortEl(0x0020, 0x0011, "IS", padded(String(series.number))),
+    shortEl(0x0020, 0x0013, "IS", padded(String(index + 1))),
+    shortEl(0x0020, 0x0032, "DS", padded(`0\\0\\${index * series.gap}`)),
+    shortEl(0x0020, 0x0037, "DS", padded("1\\0\\0\\0\\1\\0")),
+    shortEl(0x0020, 0x0052, "UI", ui(FRAME)),
+    shortEl(0x0028, 0x0002, "US", word(1)),
+    shortEl(0x0028, 0x0004, "CS", padded("MONOCHROME2")),
+    shortEl(0x0028, 0x0010, "US", word(2)),
+    shortEl(0x0028, 0x0011, "US", word(2)),
+    shortEl(0x0028, 0x0030, "DS", padded(series.spacing)),
+    shortEl(0x0028, 0x0100, "US", word(8)),
+    shortEl(0x0028, 0x0101, "US", word(8)),
+    shortEl(0x0028, 0x0102, "US", word(7)),
+    shortEl(0x0028, 0x0103, "US", word(0)),
+    shortEl(0x0028, 0x1050, "DS", padded(series.centre)),
+    shortEl(0x0028, 0x1051, "DS", padded("2")),
+    shortEl(0x0028, 0x1052, "DS", padded("0")),
+    shortEl(0x0028, 0x1053, "DS", padded("1")),
+    shortEl(0x0028, 0x1056, "CS", padded("LINEAR")),
+    longEl(0x7fe0, 0x0010, "OB", Buffer.from(series.values[index])),
+  ]);
+}
+
+export function writeFusionFolder(folder) {
+  for (const series of [BASE, FRONT]) {
+    series.values.forEach((_, index) => {
+      writeFileSync(join(folder, `${series.number}-${index}.dcm`), fusionSlice(series, index));
+    });
+  }
+}
+
+const traceVolume = () => {
+  window.__fusionTrace = [];
+  const NativeWorker = window.Worker;
+  window.Worker = class extends NativeWorker {
+    constructor(url, options) {
+      super(url, options);
+      this.volume = String(url).endsWith("/volume-worker.js");
+      if (this.volume) this.addEventListener("message", ({ data }) => window.__fusionTrace.push({ direction: "in", data }));
+    }
+
+    postMessage(message, transfer) {
+      if (this.volume) {
+        const data = { ...message };
+        delete data.buffer;
+        delete data.canvas;
+        window.__fusionTrace.push({ direction: "out", data });
+      }
+      return super.postMessage(message, transfer);
+    }
+  };
+};
+
+const cellAt = (page, cell) => page.locator(`.cell[data-cell="${cell}"]`);
+
+async function selectSeries(page, cell, number) {
+  await cellAt(page, cell).click({ position: { x: 5, y: 5 } });
+  await page.locator("#series-list button", { hasText: `#${number}` }).click();
+  await page.waitForFunction(([index, series]) => Number(viewports[index]?.paintedImage?.info?.seriesNumber) === series,
+    [cell, number]);
+}
+
+async function settleAcquired(page, cell, expectedIndex) {
+  await choosePicker(page, cellAt(page, cell).locator(".mpr-select"), "acquired");
+  const handle = await page.waitForFunction(([index, position]) => {
+    const vp = viewports[index];
+    return vp?.mprFacts && vp.mprWindow && vp.mprResidency && !vp.mprPlaneDirty && !vp.mprResizeDirty &&
+      vp.mprShownSnap?.seq === vp.mprSendSeq && vp.mprShownStamp?.mode === 0 && vp.mprShownStamp.index === position &&
+      { residencyId: vp.mprResidency, generation: vp.mprGeneration, window: vp.mprWindow };
+  }, [cell, expectedIndex]);
+  return handle.jsonValue();
+}
+
+async function waitExchange(page, match) {
+  const handle = await page.waitForFunction((filter) => {
+    const request = window.__fusionTrace.find(({ direction, data }) => direction === "out" &&
+      data.kind === filter.command && data.id > filter.after && (
+        filter.opacity === undefined || data.front.opacity === filter.opacity && data.front.preset === filter.preset
+      ))?.data;
+    const reply = request && window.__fusionTrace.find(({ direction, data }) => direction === "in" &&
+      data.id === request.id && (data.kind === filter.reply || data.kind === "status" && data.ok === false))?.data;
+    return reply && { request, reply };
+  }, match);
+  return handle.jsonValue();
+}
+
+async function checkPixels(page, rect, expected) {
+  await page.waitForFunction(([bounds, wanted]) => {
+    const source = document.querySelector('.cell[data-cell="0"] .mpr-plane');
+    if (!source?.width || !source.height) return false;
+    const [left, top, width, height] = bounds;
+    const copy = document.createElement("canvas");
+    copy.width = copy.height = 2;
+    const context = copy.getContext("2d", { willReadFrequently: true });
+    for (let row = 0; row < 2; row += 1) {
+      for (let column = 0; column < 2; column += 1) {
+        const x = Math.floor(left + (column + 0.5) * width / 2);
+        const y = Math.floor(top + (row + 0.5) * height / 2);
+        if (x < 0 || y < 0 || x >= source.width || y >= source.height) return false;
+        context.drawImage(source, x, y, 1, 1, column, row, 1, 1);
+      }
+    }
+    const actual = context.getImageData(0, 0, 2, 2).data;
+    return wanted.every((grey, pixel) => {
+      const offset = pixel * 4;
+      return actual[offset] === grey && actual[offset + 1] === grey && actual[offset + 2] === grey && actual[offset + 3] === 255;
+    });
+  }, [rect, expected]);
+}
+
+async function capturePlane(page, cell) {
+  return cellAt(page, cell).locator(".mpr-plane").evaluate((source) => {
+    const copy = document.createElement("canvas");
+    copy.width = copy.height = 8;
+    const context = copy.getContext("2d", { willReadFrequently: true });
+    context.drawImage(source, 0, 0, 8, 8);
+    return Array.from(context.getImageData(0, 0, 8, 8).data);
+  });
+}
+
+async function fusedDisplay(browser, url, folder, cpu) {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+  page.setDefaultTimeout(30000);
+  const gpu = [];
+  page.on("console", (message) => {
+    if (message.text().startsWith("[gpucount] ")) gpu.push(message.text());
+  });
+  await page.addInitScript(traceVolume);
+  await page.route("**/volume-worker.js", async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, body: GPU_COUNT_WRAP + await response.text() });
+  });
+  await page.goto(url);
+  await page.locator("#folder").setInputFiles(folder);
+  await page.locator("#series-list button").nth(1).waitFor();
+  await page.locator("#layout").click();
+  await page.getByRole("menuitem", { name: "2 by 1", exact: true }).click();
+  await selectSeries(page, 1, 2);
+  const front = await settleAcquired(page, 1, 0);
+  await selectSeries(page, 0, 1);
+  await page.locator("#scrub").evaluate((input) => {
+    input.valueAsNumber = 1;
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+  await page.waitForFunction(() => viewports[0].viewIndex === 1 && Number(viewports[0].paintedImage?.info?.instanceNumber) === 2);
+  const base = await settleAcquired(page, 0, 1);
+  assert.notEqual(base.residencyId, front.residencyId);
+  assert.deepEqual(base.window, { center: 2, width: 2, fn: "LINEAR" });
+  assert.deepEqual(front.window, { center: 35, width: 2, fn: "LINEAR" });
+  const cell = cellAt(page, 0);
+  const baseBefore = await capturePlane(page, 0);
+  const peerBefore = await capturePlane(page, 1);
+  for (const [index, rgba] of [baseBefore, peerBefore].entries()) {
+    assert.ok(rgba.some((value, offset) => offset % 4 === 0 && value === 255),
+      `acquired cell ${index} displayed white source pixels before admission`);
+  }
+  const expectedGpu = cpu ? 0 : 1;
+  const bound = await page.evaluate((value) => window.__fusionTrace.filter(({ direction, data }) =>
+    direction === "in" && data.kind === "status" && data.ok && data.gpu === value)
+    .map(({ data }) => data.viewport), expectedGpu);
+  assert.ok(bound.includes(0) && bound.includes(1));
+  const cutoff = await page.evaluate(() => window.__fusionTrace.reduce((last, { data }) => Math.max(last, data.id ?? 0), 0));
+  await choosePicker(page, cell.locator(".fusion-overlay"), "1");
+  const prepare = await waitExchange(page, { command: "fusion-prepare", reply: "fusionPrepared", after: cutoff });
+  assert.equal(prepare.request.viewport, 0);
+  assert.equal(prepare.request.generation, base.generation);
+  assert.equal(prepare.request.back.residencyId, base.residencyId);
+  assert.equal(prepare.request.front.residencyId, front.residencyId);
+  const staged = await page.evaluate((after) => window.__fusionTrace.some(({ direction, data }) =>
+    direction === "out" && data.id > after && ["bytes", "construct", "fusion-local-claim"].includes(data.kind)), cutoff);
+  assert.equal(staged, false, "the public picker adopts both settled handles without staging or relinking");
+  if (cpu) {
+    assert.equal(prepare.reply.ok, false);
+    assert.equal(prepare.reply.name, "tier-c-unavailable");
+    assert.ok(gpu.length > 0 && gpu.every((line) => !line.includes("device ok") && !line.endsWith(" resolved")));
+    assert.deepEqual(await capturePlane(page, 0), baseBefore);
+    assert.deepEqual(await capturePlane(page, 1), peerBefore);
+    assert.equal(await page.evaluate(() => window.__fusionTrace.some(({ direction, data }) =>
+      direction === "out" && data.kind === "fusion")), false);
+    console.log("F-254 Tier C refused fusion before a draw and preserved both acquired displays");
+    return;
+  }
+  assert.ok(gpu.some((line) => line.includes("device ok")), JSON.stringify(gpu));
+  assert.equal(prepare.reply.ok, true, prepare.reply.name);
+  const initial = await waitExchange(page, { command: "fusion", reply: "fusionFacts", after: prepare.request.id });
+  assert.equal(initial.reply.ok, true, initial.reply.name);
+  assert.equal(initial.request.mode, 0);
+  assert.equal(initial.request.index, 1);
+  assert.equal(initial.reply.serial, prepare.reply.serial);
+  assert.deepEqual([initial.reply.width, initial.reply.height], [2, 2]);
+  assert.ok(initial.reply.sampleUploads > 0n);
+
+  await choosePicker(page, cell.locator('select[aria-label="Fusion overlay palette"]'), "1");
+  const stops = await waitExchange(page, { command: "fusion", reply: "fusionFacts", after: initial.request.id, opacity: 0.5, preset: 1 });
+  assert.equal(stops.reply.ok, true, stops.reply.name);
+  const opacity = cell.locator('input[aria-label="Fusion overlay opacity"]');
+  const postQuarter = () => opacity.evaluate((input) => {
+    input.valueAsNumber = 0.25;
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+  await postQuarter();
+  const quarter = await waitExchange(page, { command: "fusion", reply: "fusionFacts", after: stops.request.id, opacity: 0.25, preset: 1 });
+  assert.equal(quarter.reply.ok, true, quarter.reply.name);
+  assert.equal(quarter.request.back.opacity, 1);
+  assert.equal(quarter.reply.sampleUploads, stops.reply.sampleUploads, "opacity keeps the exact sampled planes");
+  assert.equal(quarter.reply.submissions, stops.reply.submissions + 1n);
+  assert.equal(quarter.reply.rect[2], 2 * quarter.reply.rect[3], "the device rectangle fits the base's 2:1 physical extent");
+  await checkPixels(page, quarter.reply.rect, [0, 64, 255, 255]);
+  assert.deepEqual(await capturePlane(page, 1), peerBefore);
+
+  await postQuarter();
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const later = await page.evaluate((after) => window.__fusionTrace.filter(({ direction, data }) =>
+    direction === "out" && data.id > after && ["fusion", "fusion-prepare", "bytes", "construct"].includes(data.kind)), quarter.request.id);
+  assert.deepEqual(later, [], "an equal settled opacity does not post another draw or start staging");
+  await checkPixels(page, quarter.reply.rect, [0, 64, 255, 255]);
+  console.log("F-254 Tier A: public local fusion displayed RGBA 0, 64, 255, 255 at the four fitted pixel centers and reused its sampled planes");
+}
+
+async function main() {
+  for (const asset of ["crates/ocelli-wasm/pkg-volume/ocelli_wasm_bg.wasm", "packages/core/dist/bulk.js"]) {
+    if (!existsSync(repoPath(asset))) throw new Error(`build the release viewer assets first (${asset} is missing)`);
+  }
+  const cpu = process.argv.includes("--tier-c");
+  const { chromium } = await loadPlaywright();
+  const binary = await ensureViewerBinary("release", true);
+  const folder = mkdtempSync(join(tmpdir(), "ocelli-f254-fusion-"));
+  try {
+    writeFusionFolder(folder);
+    const server = await startViewer(binary);
+    try {
+      const browser = await chromium.launch({ args: cpu ? TIER_C_ARGS : GPU_ARGS });
+      try {
+        await fusedDisplay(browser, server.url, folder, cpu);
+      } finally {
+        await browser.close();
+      }
+    } finally {
+      await stopViewer(server.child);
+    }
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+}
+
+if (isEntryPoint(import.meta.url)) await main();
