@@ -4,7 +4,9 @@
 // selects the folder overlay. --direct-remote selects a detached DICOMweb
 // overlay in a single cell and also checks the public scalar probe.
 // --terminal-fault selects real destruction in A or WebGL2 loss in B.
-// --all-probes and --absent-overlay select extra detached folder observations.
+// --all-probes, --absent-overlay, --independent-voi and --rotated select
+// extra detached folder observations. --refusals and --lifetime select public
+// two-cell ownership and refusal controls.
 /* global remoteOwner, remoteStagedMeta, requestAnimationFrame */
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
@@ -65,7 +67,7 @@ function fusionSlice(series, index, unexpectedUid, bits = 8) {
     shortEl(0x0020, 0x0011, "IS", padded(String(series.number))),
     shortEl(0x0020, 0x0013, "IS", padded(String(index + 1))),
     shortEl(0x0020, 0x0032, "DS", padded(`0\\0\\${index * series.gap}`)),
-    shortEl(0x0020, 0x0037, "DS", padded("1\\0\\0\\0\\1\\0")),
+    shortEl(0x0020, 0x0037, "DS", padded(series.orientation ?? "1\\0\\0\\0\\1\\0")),
     shortEl(0x0020, 0x0052, "UI", ui(series.frameOfReference ?? FRAME)),
     shortEl(0x0028, 0x0002, "US", word(1)),
     shortEl(0x0028, 0x0004, "CS", padded("MONOCHROME2")),
@@ -85,10 +87,12 @@ function fusionSlice(series, index, unexpectedUid, bits = 8) {
   ]);
 }
 
-export function writeFusionFolder(folder, includeLocalOverlay = true, includeMismatch = false, bits = 8) {
+export function writeFusionFolder(folder, includeLocalOverlay = true, includeMismatch = false, bits = 8, rotated = false) {
   const seriesList = includeLocalOverlay ? [BASE, FRONT] : [BASE];
   if (includeMismatch) seriesList.push({ ...FRONT, number: 3, frameOfReference: "1.2.4" });
-  for (const series of seriesList) {
+  for (const entry of seriesList) {
+    // Rotating both source grids preserves their patient-space overlap.
+    const series = rotated ? { ...entry, orientation: "0\\1\\0\\-1\\0\\0" } : entry;
     series.values.forEach((_, index) => {
       writeFileSync(join(folder, `${series.number}-${index}.dcm`), fusionSlice(series, index, undefined, bits));
     });
@@ -161,7 +165,16 @@ const traceVolume = () => {
     constructor(url, options) {
       super(url, options);
       this.volume = String(url).endsWith("/volume-worker.js");
-      if (this.volume) this.addEventListener("message", ({ data }) => window.__fusionTrace.push({ direction: "in", data }));
+      if (this.volume) this.addEventListener("message", (event) => {
+        const { data } = event;
+        if (window.__holdNextFusionFacts && data.kind === "fusionFacts" && data.ok === true) {
+          window.__holdNextFusionFacts = false;
+          window.__heldFusionFacts = { worker: this, data };
+          event.stopImmediatePropagation();
+          return;
+        }
+        window.__fusionTrace.push({ direction: "in", data });
+      });
     }
 
     postMessage(message, transfer) {
@@ -190,10 +203,14 @@ export async function selectSeries(page, cell, number) {
 
 export async function settleAcquired(page, cell, expectedIndex) {
   await choosePicker(page, cellAt(page, cell).locator(".mpr-select"), "acquired");
-  const handle = await page.waitForFunction(([index, position]) => {
+  return waitSettledPlane(page, cell, 0, expectedIndex);
+}
+
+async function waitSettledPlane(page, cell, mode, expectedIndex) {
+  const handle = await page.waitForFunction(([index, shownMode, position]) => {
     const vp = viewports[index];
     if (!vp?.mprFacts || !vp.mprWindow || !vp.mprResidency || vp.mprPlaneDirty || vp.mprResizeDirty ||
-        vp.mprShownSnap?.seq !== vp.mprSendSeq || vp.mprShownStamp?.mode !== 0 || vp.mprShownStamp.index !== position) {
+        vp.mprShownSnap?.seq !== vp.mprSendSeq || vp.mprShownStamp?.mode !== shownMode || (position !== null && vp.mprShownStamp.index !== position)) {
       return false;
     }
     // The page clears resize-dirty on send. Wait for the worker's exact
@@ -208,7 +225,7 @@ export async function settleAcquired(page, cell, expectedIndex) {
     if (canvas.width !== Math.round(extent.width * extent.dpr) ||
         canvas.height !== Math.round(extent.height * extent.dpr)) return false;
     return { residencyId: vp.mprResidency, generation: vp.mprGeneration, window: vp.mprWindow };
-  }, [cell, expectedIndex]);
+  }, [cell, mode, expectedIndex]);
   return handle.jsonValue();
 }
 
@@ -456,9 +473,10 @@ export async function checkPixels(page, rect, expected) {
       }
     }
     const actual = context.getImageData(0, 0, 2, 2).data;
-    return wanted.every((grey, pixel) => {
+    return wanted.every((colour, pixel) => {
       const offset = pixel * 4;
-      return actual[offset] === grey && actual[offset + 1] === grey && actual[offset + 2] === grey && actual[offset + 3] === 255;
+      const [red, green, blue] = typeof colour === "number" ? [colour, colour, colour] : colour;
+      return actual[offset] === red && actual[offset + 1] === green && actual[offset + 2] === blue && actual[offset + 3] === 255;
     });
   }, [rect, expected]);
 }
@@ -620,6 +638,13 @@ const FUSION_POINTS = [
   { pixel: [1, 1], patient: [1, 0.5, 2], back: 4, front: 45 },
 ];
 
+const ROTATED_POINTS = [
+  { pixel: [0, 0], patient: [-0.5, 0, 2], back: 3, front: 40 },
+  { pixel: [1, 0], patient: [0, 0, 2], back: 1, front: 30 },
+  { pixel: [0, 1], patient: [-0.5, 1, 2], back: 4, front: 45 },
+  { pixel: [1, 1], patient: [0, 1, 2], back: 1, front: 35 },
+];
+
 async function checkFusionProbe(page, applied, after = applied.request.id, expected = FUSION_POINTS[1]) {
   const point = await cellAt(page, 0).locator(".mpr-plane").evaluate((canvas, [rect, pixel]) => {
     const box = canvas.getBoundingClientRect();
@@ -668,7 +693,108 @@ async function checkAbsentOverlay(page, initial) {
   await checkFusionProbe(page, applied, applied.request.id, { pixel: [0, 0], patient: [0, 0, 10], back: 5, front: null });
 }
 
-async function fusedDisplay(browser, url, folder, { tier, direct, detachedRemote, remoteBase, resize, recovery, terminal, allProbes, absentOverlay }) {
+async function checkIndependentVoi(page, start) {
+  const cell = cellAt(page, 0);
+  let applied = start;
+  const observe = async (side, field, label, value, expected) => {
+    const input = cell.getByLabel(label, { exact: true });
+    if (field === "invert") await input.check();
+    else {
+      await input.fill(String(value));
+      await input.press("Tab");
+    }
+    const next = await waitExchange(page, { command: "fusion", reply: "fusionFacts", after: applied.request.id });
+    assert.equal(next.reply.ok, true, next.reply.name);
+    assert.equal(next.reply.serial, start.reply.serial);
+    assert.equal(next.reply.sampleUploads, start.reply.sampleUploads);
+    assert.equal(next.reply.submissions, applied.reply.submissions + 1n);
+    assert.deepEqual(next.request.back, { ...applied.request.back, ...(side === "back" ? { [field]: value } : {}) });
+    assert.deepEqual(next.request.front, { ...applied.request.front, ...(side === "front" ? { [field]: value } : {}) });
+    await checkPixels(page, next.reply.rect, expected);
+    applied = next;
+  };
+  // Stored 35 maps to display 127.5 with LINEAR centre 35.5 and width 2.
+  // Stops index 128 is red. Using the stored index 35 would display black.
+  await observe("front", "centre", "Fusion overlay window level", 35.5, [0, [64, 0, 0], 255, 255]);
+  await checkFusionProbe(page, applied);
+  await observe("front", "centre", "Fusion overlay window level", 35, [0, 64, 255, 255]);
+  // LINEAR centre 5 maps base stored 1, 1, 3, 4 to black.
+  await observe("back", "centre", "Fusion base window level", 5, [0, 64, 64, 64]);
+  // LINEAR centre 50 also maps overlay stored 30, 35, 40, 45 to black.
+  await observe("front", "centre", "Fusion overlay window level", 50, [0, 0, 0, 0]);
+  // With the black quarter-opacity front still present, an inverted white
+  // base contributes 0.75 × 255. Inverting the front adds its own quarter.
+  await observe("back", "invert", "Fusion base invert", 1, [191, 191, 191, 191]);
+  await observe("front", "invert", "Fusion overlay invert", 1, [255, 255, 255, 255]);
+  await checkFusionProbe(page, applied);
+}
+
+async function checkPublicRefusal(page, index, overlayLabel, name) {
+  const before = await capturePlane(page, index);
+  assert.ok(before.hasWhite, "the held ordinary plane is physically visible before refusal");
+  const cutoff = await page.evaluate(() => window.__fusionTrace.length);
+  const picker = cellAt(page, index).locator(".fusion-overlay");
+  await choosePicker(page, picker, { label: overlayLabel });
+  await page.waitForFunction((expected) => document.getElementById("status")?.textContent.includes(expected), name);
+  assert.equal(await picker.inputValue(), "");
+  assert.deepEqual(await capturePlane(page, index), before);
+  const work = await page.evaluate((start) => window.__fusionTrace.slice(start)
+    .filter(({ direction, data }) => direction === "out" && (data.kind.startsWith("fusion") ||
+      ["bytes", "construct", "plane", "resize", "remote-bytes"].includes(data.kind))), cutoff);
+  assert.deepEqual(work, [], "the refusal started no staging, preparation or replacement plane");
+}
+
+async function checkFusionLifetime(page, applied, baseBefore, front) {
+  const cell = cellAt(page, 0);
+  const peer = cellAt(page, 1);
+  await page.evaluate(() => { window.__holdNextFusionFacts = true; });
+  await cell.getByLabel("Fusion overlay opacity", { exact: true }).evaluate((input) => {
+    input.valueAsNumber = 0.75;
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+  const held = await page.waitForFunction((id) => {
+    const data = window.__heldFusionFacts?.data;
+    return data && data.id > id && data;
+  }, applied.request.id).then((handle) => handle.jsonValue());
+  assert.equal(held.serial, applied.reply.serial);
+  assert.deepEqual(held.back, applied.reply.back);
+  assert.deepEqual(held.front, applied.reply.front);
+
+  // The native renderer completed, but the actual page handler still owns
+  // its pending reply. Retire the overlay generation through the public pane
+  // and require the exact ticket release and ordinary base presentation.
+  await choosePicker(page, peer.locator(".mpr-select"), "stack");
+  const released = await waitExchange(page, { command: "fusion-release", reply: "status", after: held.id });
+  assert.equal(released.request.serial, held.serial);
+  assert.equal(released.reply.ok, true, released.reply.name);
+  const returned = await waitExchange(page, { command: "plane", reply: "facts", after: released.request.id });
+  assert.equal(returned.reply.ok, true, returned.reply.name);
+  assert.equal(returned.reply.residencyId, applied.reply.back.residencyId);
+  assert.equal(returned.request.index, 1);
+  await waitSettledPlane(page, 0, 0, 1);
+  assert.deepEqual(await capturePlane(page, 0), baseBefore);
+
+  await page.evaluate(() => {
+    const { worker, data } = window.__heldFusionFacts;
+    worker.onmessage({ data, target: worker });
+    window.__heldFusionFacts = null;
+  });
+  assert.equal(await page.evaluate(() => viewports[0].mprFusion), null);
+  assert.deepEqual(await capturePlane(page, 0), baseBefore);
+  const nextFront = await settleAcquired(page, 1, 0);
+  assert.notEqual(nextFront.generation, front.generation);
+  await choosePicker(page, cell.locator(".fusion-overlay"), "1");
+  const prepared = await waitExchange(page, { command: "fusion-prepare", reply: "fusionPrepared", after: returned.request.id });
+  assert.equal(prepared.reply.ok, true, prepared.reply.name);
+  assert.notEqual(prepared.reply.serial, held.serial);
+  assert.equal(prepared.reply.front.residencyId, nextFront.residencyId);
+  const redrawn = await waitExchange(page, { command: "fusion", reply: "fusionFacts", after: prepared.request.id });
+  assert.equal(redrawn.reply.ok, true, redrawn.reply.name);
+  assert.equal(redrawn.reply.serial, prepared.reply.serial);
+  await checkPixels(page, redrawn.reply.rect, [0, 128, 255, 255]);
+}
+
+async function fusedDisplay(browser, url, folder, { tier, direct, detachedRemote, remoteBase, resize, recovery, terminal, allProbes, absentOverlay, independentVoi, rotated, refusals, lifetime }) {
   const cpu = tier === "C";
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
   page.setDefaultTimeout(30000);
@@ -724,7 +850,22 @@ async function fusedDisplay(browser, url, folder, { tier, direct, detachedRemote
     await page.waitForFunction((index) => viewports[0].viewIndex === index &&
       Number(viewports[0].paintedImage?.info?.instanceNumber) === index + 1, baseIndex);
   }
-  const base = await settleAcquired(page, 0, baseIndex);
+  let base = await settleAcquired(page, 0, baseIndex);
+  if (rotated) {
+    await choosePicker(page, cell.locator(".mpr-select"), "axial");
+    await waitSettledPlane(page, 0, 1, 3);
+    await page.locator("#scrub").evaluate((input, index) => {
+      input.valueAsNumber = index;
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    }, baseIndex);
+    base = await waitSettledPlane(page, 0, 1, baseIndex);
+  }
+  if (refusals) {
+    await choosePicker(page, cell.locator(".mpr-select"), "oblique");
+    await waitSettledPlane(page, 0, 4, null);
+    await checkPublicRefusal(page, 0, "Folder series 2", "fusion-geometry");
+    base = await settleAcquired(page, 0, baseIndex);
+  }
   assert.deepEqual(base.window, { center: 2, width: 2, fn: "LINEAR" });
   if (front) {
     assert.notEqual(base.residencyId, front.residencyId);
@@ -860,7 +1001,7 @@ async function fusedDisplay(browser, url, folder, { tier, direct, detachedRemote
   } else if (direct) await checkDetachedStaging(page, cutoff, prepare);
   const initial = await waitExchange(page, { command: "fusion", reply: "fusionFacts", after: prepare.request.id });
   assert.equal(initial.reply.ok, true, initial.reply.name);
-  assert.equal(initial.request.mode, 0);
+  assert.equal(initial.request.mode, rotated ? 1 : 0);
   assert.equal(initial.request.index, baseIndex);
   assert.equal(initial.request.front.centre, 35);
   assert.equal(initial.request.front.width, 2);
@@ -895,9 +1036,24 @@ async function fusedDisplay(browser, url, folder, { tier, direct, detachedRemote
   assert.deepEqual([quarter.reply.absentBack, quarter.reply.absentFront], [0, 0]);
   assert.equal(quarter.reply.sampleUploads, stops.reply.sampleUploads, "opacity keeps the exact sampled planes");
   assert.equal(quarter.reply.submissions, stops.reply.submissions + 1n);
+  if (rotated) {
+    assert.equal(quarter.reply.rect[3], 2 * quarter.reply.rect[2], "the patient-axial rectangle fits the transposed 1:2 physical extent");
+    await checkPixels(page, quarter.reply.rect, [255, 0, 255, 64]);
+    let after = quarter.request.id;
+    for (const expected of ROTATED_POINTS) after = await checkFusionProbe(page, quarter, after, expected);
+    console.log(`F-254 Tier ${tier}: rotated patient-axial flip and transpose retained the 1:2 fit, four physical pixels and four scalar probes`);
+    return;
+  }
   assert.equal(quarter.reply.rect[2], 2 * quarter.reply.rect[3], "the device rectangle fits the base's 2:1 physical extent");
   await checkPixels(page, quarter.reply.rect, [0, 64, 255, 255]);
   if (peerBefore) assert.deepEqual(await capturePlane(page, 1), peerBefore);
+  if (refusals) {
+    const held = await capturePlane(page, 0);
+    await checkPublicRefusal(page, 1, "Folder series 1", "fusion-active");
+    assert.deepEqual(await capturePlane(page, 0), held);
+    await checkPixels(page, quarter.reply.rect, [0, 64, 255, 255]);
+    console.log(`F-254 Tier ${tier}: named oblique and second-fused-cell refusals kept both physical panes`);
+  }
   if (allProbes) {
     let after = quarter.request.id;
     for (const expected of FUSION_POINTS) after = await checkFusionProbe(page, quarter, after, expected);
@@ -910,6 +1066,15 @@ async function fusedDisplay(browser, url, folder, { tier, direct, detachedRemote
     direction === "out" && data.id > after && ["fusion", "fusion-prepare", "bytes", "construct"].includes(data.kind)), quarter.request.id);
   assert.deepEqual(later, [], "an equal settled opacity does not post another draw or start staging");
   await checkPixels(page, quarter.reply.rect, [0, 64, 255, 255]);
+  if (independentVoi) {
+    await checkIndependentVoi(page, quarter);
+    console.log(`F-254 Tier ${tier}: separate base and overlay windows and inversions changed the exact physical pixels without resampling`);
+  }
+  if (lifetime) {
+    await checkFusionLifetime(page, quarter, baseBefore, front);
+    console.log(`F-254 Tier ${tier}: overlay generation retirement released the held ticket, late actual facts stayed stale and a new pair drew`);
+    return;
+  }
   if (resize) await fusionResize(page, tier, quarter, gpu, peerBefore);
   if (recovery) await fusionDeviceRecovery(page, quarter, gpu, peerBefore, remote);
   if (terminal) await fusionTerminalFault(page, tier, quarter, gpu, peerBefore);
@@ -958,9 +1123,17 @@ async function main() {
   const terminal = process.argv.includes("--terminal-fault");
   const allProbes = process.argv.includes("--all-probes");
   const absentOverlay = process.argv.includes("--absent-overlay");
-  if ((allProbes || absentOverlay) && (!direct || remote || remoteBase || tier === "C" ||
-      resize || recovery || terminal || allProbes && absentOverlay)) {
+  const independentVoi = process.argv.includes("--independent-voi");
+  const rotated = process.argv.includes("--rotated");
+  const refusals = process.argv.includes("--refusals");
+  const lifetime = process.argv.includes("--lifetime");
+  const handControls = [allProbes, absentOverlay, independentVoi, rotated].filter(Boolean).length;
+  if (handControls && (!direct || remote || remoteBase || tier === "C" ||
+      resize || recovery || terminal || handControls > 1)) {
     throw new Error("the hand fixture controls each require the isolated GPU --direct-local route");
+  }
+  if ((refusals || lifetime) && (direct || tier === "C" || resize || recovery || terminal || handControls || refusals && lifetime)) {
+    throw new Error("ownership and refusal controls each require the isolated GPU two-cell route");
   }
   if (resize && (direct || tier === "C")) throw new Error("resize controls require an admitted GPU pair in two cells");
   if (recovery && (resize || tier !== "A")) throw new Error("device recovery control requires Tier A without other injections");
@@ -971,7 +1144,7 @@ async function main() {
   const binary = process.env.F254_VIEWER_BINARY ?? await ensureViewerBinary("release", true);
   const folder = mkdtempSync(join(tmpdir(), "ocelli-f254-fusion-"));
   try {
-    writeFusionFolder(folder, remoteBase || !remote, remoteBase && !remote);
+    writeFusionFolder(folder, remoteBase || !remote, remoteBase && !remote, 8, rotated);
     const server = await startViewer(binary, remoteBase || remote ? {
       OCELLI_VIEWER_STUDIES_SERVICE_URL: REMOTE,
       OCELLI_VIEWER_WADO_URI_URL: `${REMOTE}/wado`,
@@ -979,7 +1152,7 @@ async function main() {
     try {
       const browser = await chromium.launch({ args: { A: GPU_ARGS, B: WEBGL_ARGS, C: TIER_C_ARGS }[tier] });
       try {
-        await fusedDisplay(browser, server.url, folder, { tier, direct, detachedRemote: remote, remoteBase, resize, recovery, terminal, allProbes, absentOverlay });
+        await fusedDisplay(browser, server.url, folder, { tier, direct, detachedRemote: remote, remoteBase, resize, recovery, terminal, allProbes, absentOverlay, independentVoi, rotated, refusals, lifetime });
       } finally {
         await browser.close();
       }

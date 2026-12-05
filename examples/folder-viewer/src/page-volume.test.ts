@@ -2292,6 +2292,27 @@ describe("F254 settled fusion sources", () => {
     expect(messages).toHaveLength(3);
   });
 
+  it("names oblique fusion refusal before staging and preserves the held geometry", () => {
+    const file = { arrayBuffer: vi.fn() };
+    const detached = { key: "folder", images: [{ file }] };
+    const { p, base, messages, refuse, syncFusion, layout } = setup([], {
+      seriesByKey: new Map([["folder", detached]]),
+    });
+    Object.assign(base, { mprMode: "oblique", mprShownStamp: { mode: 4, index: 4 } });
+    const stamp = base.mprShownStamp;
+    const facts = base.mprFacts;
+    p.call("volumeFusionEnter", base, null, "folder");
+    expect(refuse).toHaveBeenCalledExactlyOnceWith({ name: "fusion-geometry" });
+    expect(syncFusion).toHaveBeenCalledExactlyOnceWith(base);
+    expect(messages).toEqual([]);
+    expect(file.arrayBuffer).not.toHaveBeenCalled();
+    expect(layout).not.toHaveBeenCalled();
+    expect(base.mprFusion).toBeNull();
+    expect(base.mprShownStamp).toBe(stamp);
+    expect(base.mprFacts).toBe(facts);
+    expect(base.mprResidency).toBe(11);
+  });
+
   it("adopts both held sources without staging or constructing and waits for exact applied facts", () => {
     const { p, base, overlay, messages, layout, prepared, drawn, serial, pair } = setup();
     p.call("volumeFusionEnter", base, overlay);

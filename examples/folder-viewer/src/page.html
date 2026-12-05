@@ -18734,9 +18734,13 @@ function volumeFusionEnter(vp, overlay, localKey, remote = null) {
   const sameSeries = back?.identity?.seriesUid && back.identity.seriesUid === front?.identity?.seriesUid;
   if (!volumeWorker || !back?.series || !front || back.key === front.key || sameSeries || !vp.mprFacts || !baseWindow ||
       (!local && !remote && (!front.series || !overlay.mprFacts || !overlayWindow)) || !stamp ||
-      !Number.isInteger(stamp.index) || stamp.mode < 0 || stamp.mode > 3 ||
-      vp.mprShownSnap?.slab || vp.mprPlaneDirty || vp.mprResizeDirty || vp.mprShownSnap?.seq !== vp.mprSendSeq) {
+      !Number.isInteger(stamp.index) || vp.mprPlaneDirty || vp.mprResizeDirty || vp.mprShownSnap?.seq !== vp.mprSendSeq) {
     volumeSentence("Settle a base plane and choose a different overlay series or cell.");
+    volumeFusionSync(vp);
+    return;
+  }
+  if (!Number.isInteger(stamp.mode) || stamp.mode < 0 || stamp.mode > 3 || vp.mprShownSnap?.slab) {
+    volumeRefuseSentence({ name: "fusion-geometry" });
     volumeFusionSync(vp);
     return;
   }
