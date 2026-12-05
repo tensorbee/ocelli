@@ -60,6 +60,176 @@ function page(names: string[], globals: Record<string, unknown> = {}) {
   } };
 }
 
+describe("F255 3D volume presentation", () => {
+  it.each(["resolve", "reject"])("a retired file read cannot %s into the replacement stage", async (settle) => {
+    let settleOld!: (bytes: ArrayBuffer) => void;
+    let clearOld!: (error: Error) => void;
+    let settleNew!: (bytes: ArrayBuffer) => void;
+    const oldFile = { arrayBuffer: () => new Promise<ArrayBuffer>((resolve, reject) => {
+      settleOld = resolve;
+      clearOld = reject;
+    }) };
+    const newFile = { arrayBuffer: () => new Promise<ArrayBuffer>((resolve) => { settleNew = resolve; }) };
+    const stages = new Map();
+    const waiters = new Map();
+    const constructed: number[] = [];
+    const notices: string[] = [];
+    const p = page(["volumeStageSeries", "volumeDispose", "mprCell"], {
+      volumeRaf: 0, volumeWorker: null, volumeClearRemoteCohorts: () => undefined, volumePending: new Map(),
+      volumeStagedKeys: stages, volumeStageWaiters: waiters, volumeSeriesIds: new Map(),
+      seriesOf: (vp: { file: unknown }) => ({ images: [{ file: vp.file }] }),
+      volumeStagePlan: () => [{ instance: 0, stack: 0 }], volumeSeriesId: () => 5, volumeNextId: 1,
+      volumeSend: (_message: unknown, _transfer: unknown, reply: (value: unknown) => void) => reply({ ok: true }),
+      volumeConstructCell: (vp: { cell: number }) => constructed.push(vp.cell),
+      volumeSentence: (message: string) => notices.push(message),
+    });
+    const cell = (cell: number, file: unknown, generation: number) => ({ cell, mprGeneration: generation, mprMode: "ray", seriesKey: "same", file });
+    const retired = cell(0, oldFile, 1);
+    p.call("volumeStageSeries", retired, 1);
+    p.call("volumeDispose");
+    retired.mprGeneration += 1;
+    p.call("volumeStageSeries", cell(1, newFile, 3), 3);
+    p.call("volumeStageSeries", cell(2, newFile, 4), 4);
+    if (settle === "resolve") settleOld(new ArrayBuffer(1));
+    else clearOld(new Error("retired read"));
+    await Promise.resolve();
+    expect(waiters.get("same")).toHaveLength(1);
+    expect(notices).toEqual([]);
+    settleNew(new ArrayBuffer(1));
+    await Promise.resolve();
+    expect(constructed).toEqual([1, 2]);
+  });
+
+  it.each(["before bytes", "before acknowledgment"])("a joined ray finishes when the first cell leaves %s", async (when) => {
+    let resolveRead!: (bytes: ArrayBuffer) => void;
+    let acknowledge!: (reply: { ok: boolean }) => void;
+    const file = { arrayBuffer: () => new Promise<ArrayBuffer>((resolve) => { resolveRead = resolve; }) };
+    const sent: { viewport: number; generation: number }[] = [];
+    const constructed: number[] = [];
+    const p = page(["volumeStageSeries", "mprCell"], {
+      volumeStagedKeys: new Map(), volumeStageWaiters: new Map(),
+      seriesOf: () => ({ images: [{ file }] }), volumeStagePlan: () => [{ instance: 0, stack: 0 }],
+      volumeSeriesId: () => 5, volumeNextId: 1,
+      volumeSend: (message: { viewport: number; generation: number }, _bytes: unknown, reply: typeof acknowledge) => {
+        sent.push(message);
+        acknowledge = reply;
+      },
+      volumeConstructCell: (vp: { cell: number }) => constructed.push(vp.cell),
+    });
+    const owner = { cell: 0, mprMode: "ray", seriesKey: "same", mprGeneration: 4 };
+    const joined = { ...owner, cell: 1, mprGeneration: 7 };
+    const leave = () => { owner.mprMode = "stack"; owner.mprGeneration += 1; };
+    p.call("volumeStageSeries", owner, 4);
+    p.call("volumeStageSeries", joined, 7);
+    if (when === "before bytes") leave();
+    resolveRead(new ArrayBuffer(1));
+    await Promise.resolve();
+    expect(sent).toMatchObject([when === "before bytes" ? { viewport: 1, generation: 7 } : { viewport: 0, generation: 4 }]);
+    if (when === "before acknowledgment") leave();
+    acknowledge({ ok: true });
+    expect(constructed).toEqual([1]);
+  });
+
+  it("ignores both messages and errors delivered by a retired worker", () => {
+    const workers: Array<{ onerror?: () => void; onmessage?: (event: unknown) => void; terminate: () => void }> = [];
+    const accepted: unknown[] = [];
+    let traps = 0;
+    const p = page(["volumeEnsure", "volumeDispose"], {
+      volumeWorker: null, volumeSpawn: 0, volumeRaf: 0,
+      volumeSeriesIds: new Map(), volumeStagedKeys: new Map(), volumeStageWaiters: new Map(), volumePending: new Map(),
+      volumeClearRemoteCohorts: () => undefined,
+      volumeTrap: () => { traps += 1; }, volumeReply: (message: unknown) => accepted.push(message),
+      Worker: class {
+        constructor() { workers.push(this); }
+        terminate() { /* the queued test events can still be delivered */ }
+      },
+    });
+    p.call("volumeEnsure");
+    const old = workers.at(0);
+    p.call("volumeDispose");
+    old?.onmessage?.({ data: "disposed" });
+    p.call("volumeEnsure");
+    old?.onerror?.();
+    old?.onmessage?.({ data: "replaced" });
+    workers.at(1)?.onmessage?.({ data: "current" });
+    expect(accepted).toEqual(["current"]);
+    expect(traps).toBe(0);
+  });
+
+  it("queues release behind an unacknowledged local construct", () => {
+    const messages: Record<string, unknown>[] = [];
+    let constructed: ((value: unknown) => void) | undefined;
+    const vp = { cell: 0, seriesKey: "old", mprMode: "ray", mprGeneration: 7, mprResidency: 0, dom: {} };
+    const noop = () => undefined;
+    const p = page(["volumeConstructCell", "volumeLeaveCell", "mprCell"], {
+      drag: null, volumeSeriesId: () => 5, volumeNextId: 1, activeCell: 0,
+      clearCursor: noop, syncStage: noop, paintEdges: noop, paintOverlays: noop,
+      scheduleLink: noop, scheduleHistogram: noop, volumeSchedule: noop, currentImage: () => null,
+      volumeSend: (message: Record<string, unknown>, _transfer: unknown, reply: (value: unknown) => void) => {
+        messages.push(message);
+        if (message.kind === "construct") constructed = reply;
+      },
+    });
+    p.call("volumeConstructCell", vp, 7);
+    p.call("volumeLeaveCell", vp);
+    constructed?.({ ok: true, residencyId: 9 });
+    expect(messages).toMatchObject([{ kind: "construct", series: 5, generation: 7 }, { kind: "release", series: 5, generation: 7 }]);
+    expect(vp.mprResidency).toBe(0);
+  });
+
+  it("clears only the matching ray drag when capture is lost", () => {
+    const held = { id: 3, volumeRay: true };
+    const p = page(["volumeLostPointerCapture"], { drag: held });
+    p.call("volumeLostPointerCapture", { pointerId: 4 });
+    expect(p.context.drag).toBe(held);
+    p.call("volumeLostPointerCapture", { pointerId: 3 });
+    expect(p.context.drag).toBeNull();
+  });
+
+  it("takes the surface only for the latest matching generation, camera and volume", () => {
+    const vp = {
+      mprMode: "ray", mprGeneration: 3, mprSendSeq: 5, mprResidency: 7,
+      mprRemote: { shown: false }, mprShownSnap: null, mprPlaneDirty: false,
+      remoteDisplayed: true, dom: { remoteWrap: { hidden: false } },
+    };
+    let shown = 0;
+    let scheduled = 0;
+    const p = page(["volumeRayReply"], {
+      syncStage: () => { shown += 1; }, volumeSchedule: () => { scheduled += 1; },
+      remoteSyncViewportChrome: () => undefined, volumeLayout: () => undefined,
+      paintEdges: () => undefined, paintOverlays: () => undefined,
+    });
+    const reply = { ok: true, kind: "rayFacts", residencyId: 7, residentBricks: 1, totalBricks: 2 };
+    p.call("volumeRayReply", vp, 2, 5, reply);
+    p.call("volumeRayReply", vp, 3, 4, reply);
+    expect(vp.mprRemote.shown).toBe(false);
+    expect(vp.dom.remoteWrap.hidden).toBe(false);
+    expect(shown).toBe(0);
+    p.call("volumeRayReply", vp, 3, 5, reply);
+    expect(vp.mprRemote.shown).toBe(true);
+    expect(vp.dom.remoteWrap.hidden).toBe(true);
+    expect(vp.mprShownSnap).toMatchObject({ mode: "ray", ray: reply });
+    expect(vp.mprPlaneDirty).toBe(true);
+    expect(scheduled).toBe(1);
+  });
+
+  it("keeps an acquired image outside the 3D surface when the initial ray refuses", () => {
+    const vp = { mprMode: "ray", mprGeneration: 3, mprSendSeq: 5, mprResidency: 7, mprShownSnap: null };
+    const replies: unknown[] = [];
+    let returned = 0;
+    const p = page(["volumeRayReply"], {
+      volumeLeaveCell: () => { returned += 1; },
+      volumeRefuseSentence: (reply: unknown) => replies.push(reply),
+    });
+    const refused = { ok: false, name: "ray-capacity", residencyId: 7 };
+    p.call("volumeRayReply", vp, 3, 4, refused);
+    expect(returned).toBe(0);
+    p.call("volumeRayReply", vp, 3, 5, refused);
+    expect(returned).toBe(1);
+    expect(replies).toEqual([refused]);
+  });
+});
+
 describe("F203 remote MPR admission", () => {
   const identity = { studyUid: "2.25.20301", seriesUid: "2.25.20302", instanceUid: "2.25.203.2" };
 

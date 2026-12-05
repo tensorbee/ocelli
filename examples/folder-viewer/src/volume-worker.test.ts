@@ -830,6 +830,124 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     expect(fixture.calls).toContain("volume_slab_facts:2");
   });
 
+  it("batches two applied ray cameras on the frame boundary", async () => {
+    const record = new Uint8Array(184);
+    const view = new DataView(record.buffer);
+    for (const [offset, azimuth] of [[0, 330], [92, 45]] as const) {
+      view.setBigUint64(offset + 4, BigInt(RESIDENCY), true);
+      [azimuth, 18, 1.5, -3, 2].forEach((value, index) => view.setFloat64(offset + 12 + index * 8, value, true));
+      [600, 400, 1, 4].forEach((value, index) => view.setUint32(offset + 52 + index * 4, value, true));
+      view.setFloat64(offset + 68, 0.5, true);
+      view.setBigUint64(offset + 76, 5n, true);
+      view.setBigUint64(offset + 84, 9n, true);
+    }
+    const calls: number[][] = [];
+    const views: { input: DataView; output: DataView }[] = [];
+    const fixture = makeGlue({ volume_draw_rays: (input: DataView, output: DataView, count: number) => {
+      views.push({ input, output });
+      for (let row = 0; row < count; row += 1) {
+        const at = row * 48;
+        calls.push([
+          input.getUint32(at, true), input.getUint32(at + 4, true),
+          ...Array.from({ length: 5 }, (_, index) => input.getFloat64(at + 8 + index * 8, true)),
+        ]);
+      }
+      new Uint8Array(output.buffer).set(record.subarray(0, count * 92));
+      if (views.length === 2) output.setFloat64(12, input.getFloat64(8, true), true);
+      return true;
+    } });
+    const realm = await bindCell(fixture);
+    send(realm, stageMessage({ id: 12, viewport: 3 }));
+    await waitReply(12, "status");
+    const request = {
+      kind: "ray", id: 21, generation: 1, series: SERIES, viewport: 2,
+      azimuthDeg: -30, elevationDeg: 18, panXmm: 1.5, panYmm: -3, zoom: 2,
+    };
+    send(realm, request);
+    send(realm, { ...request, id: 22, viewport: 3, azimuthDeg: 45 });
+    send(realm, { kind: "status", id: 23 });
+    const first = await waitReply(21, "rayFacts");
+    expect(first).toMatchObject({
+      ok: true, generation: 1, residencyId: RESIDENCY, viewport: 2,
+      azimuthDeg: 330, elevationDeg: 18, panXmm: 1.5, panYmm: -3, zoom: 2,
+      width: 600, height: 400, residentBricks: 1, totalBricks: 4,
+      millimetresPerPixel: 0.5, brickUploads: 5, submissions: 9,
+    });
+    expect(await waitReply(22, "rayFacts")).toMatchObject({ ok: true, viewport: 3, azimuthDeg: 45, submissions: 9 });
+    send(realm, { ...request, id: 25, azimuthDeg: 63 });
+    send(realm, { kind: "status", id: 26 });
+    expect(await waitReply(25, "rayFacts")).toMatchObject({ ok: true, azimuthDeg: 63 });
+    expect(first).toMatchObject({ azimuthDeg: 330 });
+    expect(views[1]?.input).toBe(views[0]?.input);
+    expect(views[1]?.output).toBe(views[0]?.output);
+    send(realm, { ...request, id: 24, generation: 0 });
+    expect(await waitReply(24, "status")).toMatchObject({ ok: false, generation: 1 });
+    expect(calls).toEqual([
+      [RESIDENCY, 2, -30, 18, 1.5, -3, 2], [RESIDENCY, 3, 45, 18, 1.5, -3, 2],
+      [RESIDENCY, 2, 63, 18, 1.5, -3, 2],
+    ]);
+  });
+
+  it("returns the ray's named refusal ahead of any drained ring event", async () => {
+    const fixture = makeGlue({ volume_draw_rays: (_input: DataView, output: DataView) => {
+      fixture.calls.push("volume_draw_rays");
+      output.setUint32(0, 71, true);
+      return true;
+    } });
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "ray", id: 21, generation: 1, series: SERIES, viewport: 2,
+      azimuthDeg: 0, elevationDeg: 0, panXmm: 0, panYmm: 0, zoom: 1,
+    });
+    send(realm, { kind: "status", id: 22 });
+    expect(await waitReply(21, "status")).toMatchObject({
+      ok: false, code: 71, name: "ray-capacity", residencyId: RESIDENCY, generation: 1,
+    });
+    expect(fixture.calls.slice(-2)).toEqual(["volume_draw_rays", "volume_drain_events"]);
+  });
+
+  it.each([true, false])("replays the same admitted ray controls after recovery, ready %s", async (ready) => {
+    const lost = new Uint8Array(92);
+    new DataView(lost.buffer).setUint32(0, 32, true);
+    const drawn = new Uint8Array(92);
+    const data = new DataView(drawn.buffer);
+    data.setBigUint64(4, BigInt(RESIDENCY), true);
+    data.setFloat64(12, 45, true);
+    data.setFloat64(44, 2, true);
+    const frames: number[][] = [];
+    const views: { input: DataView; output: DataView }[] = [];
+    let recoveries = 0;
+    const fixture = makeGlue({
+      volume_draw_rays: (input: DataView, output: DataView, count: number) => {
+        expect(count).toBe(1);
+        views.push({ input, output });
+        frames.push([
+          input.getUint32(0, true), input.getUint32(4, true),
+          ...Array.from({ length: 5 }, (_, index) => input.getFloat64(8 + index * 8, true)),
+        ]);
+        new Uint8Array(output.buffer).set(recoveries && ready ? drawn : lost);
+        return recoveries === 0 || ready;
+      },
+      volumeRecover: async () => { recoveries += 1; return 1; },
+    });
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "ray", id: 21, generation: 1, series: SERIES, viewport: 2,
+      azimuthDeg: 45, elevationDeg: 0, panXmm: 0, panYmm: 0, zoom: 2,
+    });
+    send(realm, { kind: "status", id: 22 });
+    if (ready) {
+      expect(await waitReply(21, "rayFacts")).toMatchObject({ ok: true, azimuthDeg: 45, zoom: 2 });
+    } else {
+      expect(await waitReply(21, "status")).toMatchObject({ ok: false, code: 32 });
+    }
+    expect(recoveries).toBe(1);
+    expect(views[1]?.input).toBe(views[0]?.input);
+    expect(views[1]?.output).not.toBe(views[0]?.output);
+    const expected = [RESIDENCY, 2, 45, 0, 0, 0, 2];
+    expect(frames).toEqual([expected, expected]);
+  });
+
   it("refuses a slab by the code the failed call recorded, carrying the requested frame's maximum", async () => {
     const fixture = makeGlue({
       volume_slab: () => 0,

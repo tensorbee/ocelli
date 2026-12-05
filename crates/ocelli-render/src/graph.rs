@@ -53,6 +53,7 @@ use crate::opacity::{OpacityPreset, OpacityTable};
 use crate::ortho::{self, Background, OrthoError, PlaneStamp};
 use crate::probe::ResolvedAdapter;
 use crate::progressive::{self, ProgressError, ProgressReport};
+use crate::ray_camera::{RayCameraUniform, RayGeometry, VolumeRayCamera};
 use crate::shade::{ShadeWeights, spacing_mm_ok};
 use crate::slab::{self, SlabError};
 use crate::voi::{
@@ -429,10 +430,13 @@ pub enum GraphError {
     /// not draw a subset of the bricks the caller passed.
     #[error("the ready brick count does not fit the sampled-texture limit")]
     SampledTextureLimit,
-    /// The ray has no brick, the flags do not match the axis, or the brick
-    /// format is not an unsigned integer container.
-    #[error("the volume ray has no unsigned brick and matching residency flags")]
+    /// The ray has no brick, the flags do not match the axis, or its format
+    /// or geometry cannot be drawn.
+    #[error("the volume ray has no matching integer bricks and geometry")]
     RayUnavailable,
+    /// The camera does not fit the bound volume and current device extent.
+    #[error("the volume ray camera does not fit the bound volume and target")]
+    RayCameraUnavailable,
     /// More than six clip planes.
     #[error("a volume ray accepts at most six clip planes")]
     ClipCount,
@@ -1018,11 +1022,16 @@ const RAYCAST_WGSL: &str = include_str!("../shaders/raycast.wgsl");
 /// bricks does not fit. The window functions stay the F-041 text. The ray
 /// entry has no compute and no storage buffer.
 pub fn volume_ray_module(slots: u32) -> String {
+    ray_module_for(slots, false)
+}
+
+fn ray_module_for(slots: u32, signed: bool) -> String {
     let array_slots = slots.max(1);
+    let element = if signed { "i32" } else { "u32" };
     let mut bindings = String::new();
     for index in 0..slots {
         bindings.push_str(&format!(
-            "@group(1) @binding({index}) var brick_{index} : texture_3d<u32>;\n"
+            "@group(1) @binding({index}) var brick_{index} : texture_3d<{element}>;\n"
         ));
     }
     let residency = slots;
@@ -1032,7 +1041,7 @@ pub fn volume_ray_module(slots: u32) -> String {
     let mut cases = String::new();
     for index in 0..slots {
         cases.push_str(&format!(
-            "case {index}u: {{ return textureLoad(brick_{index}, coord, 0).r; }}\n        "
+            "case {index}u: {{ return f32(textureLoad(brick_{index}, coord, 0).r); }}\n        "
         ));
     }
     format!("{VOI_WGSL}{TABLE_INDEX_WGSL}{RAYCAST_WGSL}")
@@ -1315,6 +1324,10 @@ fn ray_route_agrees(declared: StoredRoute, format: wgpu::TextureFormat) -> bool 
             first: 0,
             count: 65_536,
         },
+        wgpu::TextureFormat::R16Sint => StoredRoute::Tabled {
+            first: -32_768,
+            count: 65_536,
+        },
         _ => return false,
     };
     derived == declared
@@ -1470,6 +1483,10 @@ struct VolumeRayBinding {
     capacity: u32,
     residency: wgpu::Texture,
     params: wgpu::Buffer,
+    camera: wgpu::Buffer,
+    camera_state: Option<VolumeRayCamera>,
+    geometry: RayGeometry,
+    signed: bool,
     /// 1024 bytes. Created at bind. `set_opacity` writes it and does not
     /// replace it.
     opacity: wgpu::Buffer,
@@ -1608,16 +1625,100 @@ struct CompiledGraph {
     uniform_layout: wgpu::BindGroupLayout,
     source_layout: wgpu::BindGroupLayout,
     volume_uniform_layout: wgpu::BindGroupLayout,
-    volume_source_layout: wgpu::BindGroupLayout,
+    ray_sources: [RayPipeline; 2],
     slab_uniform_layout: wgpu::BindGroupLayout,
     slab_source_layout: wgpu::BindGroupLayout,
     labelmap_layout: wgpu::BindGroupLayout,
     /// `texture_3d` bindings compiled into the volume shader.
     brick_slots: u32,
-    /// 1×1×1 stand-in for a brick slot the ready set does not use.
-    ray_dummy: wgpu::Texture,
     keys: Vec<CompiledKey>,
     pipelines: Vec<wgpu::RenderPipeline>,
+}
+
+struct RayPipeline {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    /// 1×1×1 stand-in for a brick slot the ready set does not use.
+    dummy: wgpu::Texture,
+}
+
+impl RayPipeline {
+    fn compile(
+        device: &wgpu::Device,
+        slots: u32,
+        uniforms: &wgpu::BindGroupLayout,
+        color: wgpu::TextureFormat,
+        signed: bool,
+    ) -> Self {
+        let sample_type = if signed {
+            wgpu::TextureSampleType::Sint
+        } else {
+            wgpu::TextureSampleType::Uint
+        };
+        let texture_binding = |binding, view_dimension, sample_type| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type,
+                view_dimension,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let mut entries: Vec<_> = (0..slots)
+            .map(|binding| texture_binding(binding, wgpu::TextureViewDimension::D3, sample_type))
+            .collect();
+        entries.push(texture_binding(
+            slots,
+            wgpu::TextureViewDimension::D2,
+            wgpu::TextureSampleType::Uint,
+        ));
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ocelli volume ray source"),
+            entries: &entries,
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ocelli volume ray"),
+            bind_group_layouts: &[Some(uniforms), Some(&layout)],
+            immediate_size: 0,
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ocelli volume ray"),
+            source: wgpu::ShaderSource::Wgsl(ray_module_for(slots, signed).into()),
+        });
+        let pipeline = fragment_pipeline(
+            device,
+            &pipeline_layout,
+            &module,
+            color,
+            "ocelli volume ray composite",
+            &[],
+        );
+        let format = if signed {
+            wgpu::TextureFormat::R16Sint
+        } else {
+            wgpu::TextureFormat::R8Uint
+        };
+        let dummy = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ocelli ray empty brick"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        Self {
+            layout,
+            pipeline,
+            dummy,
+        }
+    }
 }
 
 fn fragment_pipeline(
@@ -1712,14 +1813,12 @@ pub struct RenderGraph {
     uniform_layout: wgpu::BindGroupLayout,
     source_layout: wgpu::BindGroupLayout,
     volume_uniform_layout: wgpu::BindGroupLayout,
-    volume_source_layout: wgpu::BindGroupLayout,
+    ray_sources: [RayPipeline; 2],
     slab_uniform_layout: wgpu::BindGroupLayout,
     slab_source_layout: wgpu::BindGroupLayout,
     labelmap_layout: wgpu::BindGroupLayout,
     /// Brick bindings the volume shader was compiled with.
     brick_slots: u32,
-    /// Kept alive so unused brick slots in a bind group stay valid.
-    ray_dummy: wgpu::Texture,
     format: wgpu::TextureFormat,
     tier: Tier,
     submissions: u64,
@@ -1940,6 +2039,28 @@ impl RenderGraph {
         self.bricks.extent_of(key)
     }
 
+    /// Actual capacity of the precompiled ray pipelines for one ready set.
+    #[must_use]
+    pub fn volume_ray_brick_slots(&self) -> u32 {
+        self.brick_slots
+    }
+
+    /// Release a retired source's unbound bricks, including an upload
+    /// whose candidate binding refused. Other rows keep their ready keys.
+    pub fn release_unused_volume_ray_bricks(&mut self, volume: VolumeId) {
+        let gpu = &self.gpu;
+        let keep = |key: &BrickKey| {
+            key.volume != volume
+                || gpu
+                    .iter()
+                    .flatten()
+                    .filter_map(|slot| slot.ray.as_ref())
+                    .any(|ray| ray.keys.contains(key))
+        };
+        self.bricks.retain(keep);
+        self.brick_stamps.retain(|key, _| keep(key));
+    }
+
     /// The colour format the pipelines were compiled for.
     ///
     /// A surface whose first renderable format differs from this is refused
@@ -1965,7 +2086,7 @@ impl RenderGraph {
             return Err(GraphError::TierCUnavailable);
         }
         let compiled = Self::compile(ctx, tier, format);
-        let restored = u32::try_from(compiled.pipelines.len()).unwrap_or(0);
+        let restored = u32::try_from(compiled.pipelines.len()).unwrap_or(0) + 1;
         ctx.register_graph_resources(restored);
         let mut gpu = Vec::new();
         gpu.resize_with(capacity, || None);
@@ -1987,12 +2108,11 @@ impl RenderGraph {
             uniform_layout: compiled.uniform_layout,
             source_layout: compiled.source_layout,
             volume_uniform_layout: compiled.volume_uniform_layout,
-            volume_source_layout: compiled.volume_source_layout,
+            ray_sources: compiled.ray_sources,
             slab_uniform_layout: compiled.slab_uniform_layout,
             slab_source_layout: compiled.slab_source_layout,
             labelmap_layout: compiled.labelmap_layout,
             brick_slots: compiled.brick_slots,
-            ray_dummy: compiled.ray_dummy,
             format,
             tier,
             submissions: 0,
@@ -2018,25 +2138,6 @@ impl RenderGraph {
             source: wgpu::ShaderSource::Wgsl(source.into()),
         });
         let brick_slots = brick_slot_count(&device.limits());
-        let ray_source = volume_ray_module(brick_slots);
-        let ray_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ocelli volume ray"),
-            source: wgpu::ShaderSource::Wgsl(ray_source.into()),
-        });
-        let ray_dummy = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ocelli ray empty brick"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D3,
-            format: wgpu::TextureFormat::R8Uint,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
         let uniform_binding = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -2053,7 +2154,7 @@ impl RenderGraph {
         // keeps the VOI uniform at binding 0, the route at 1, its table at
         // 2, ray params at binding 3, the 256-entry opacity table at
         // binding 4, the shade weights at binding 5 and the clip planes at
-        // binding 6. It does not take the colour table or the camera.
+        // binding 6, then the orthographic ray grid at binding 7.
         //
         // `textureLoad` has no sampler. A non-filterable float binding accepts
         // the stored float formats and `Rgba8Unorm`.
@@ -2088,41 +2189,20 @@ impl RenderGraph {
                     uniform_binding(4),
                     uniform_binding(5),
                     uniform_binding(6),
+                    uniform_binding(7),
                 ],
             });
         let source_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ocelli graph source"),
             entries: &[texture_binding(0), texture_binding(1), texture_binding(2)],
         });
-        let uint_texture = |binding, view_dimension| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Uint,
-                view_dimension,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let mut volume_entries = Vec::new();
-        for binding in 0..brick_slots {
-            volume_entries.push(uint_texture(binding, wgpu::TextureViewDimension::D3));
-        }
-        volume_entries.push(uint_texture(brick_slots, wgpu::TextureViewDimension::D2));
-        let volume_source_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("ocelli volume ray source"),
-                entries: &volume_entries,
-            });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ocelli render graph"),
             bind_group_layouts: &[Some(&uniform_layout), Some(&source_layout)],
             immediate_size: 0,
         });
-        let volume_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ocelli volume ray"),
-            bind_group_layouts: &[Some(&volume_uniform_layout), Some(&volume_source_layout)],
-            immediate_size: 0,
+        let ray_sources = [false, true].map(|signed| {
+            RayPipeline::compile(device, brick_slots, &volume_uniform_layout, format, signed)
         });
         let stack_key = CompiledKey {
             key: PipelineKey {
@@ -2146,14 +2226,6 @@ impl RenderGraph {
             &module,
             format,
             "ocelli render graph composite",
-            &[],
-        );
-        let ray_pipeline = fragment_pipeline(
-            device,
-            &volume_layout,
-            &ray_module,
-            format,
-            "ocelli volume ray composite",
             &[],
         );
         let slab_source = slab::slab_module();
@@ -2196,7 +2268,7 @@ impl RenderGraph {
             immediate_size: 0,
         });
         let mut keys = vec![stack_key, volume_key];
-        let mut pipelines = vec![pipeline, ray_pipeline];
+        let mut pipelines = vec![pipeline, ray_sources[0].pipeline.clone()];
         for (key, code) in slab::slab_compile_list(tier) {
             let label = match key.blend {
                 BlendMode::Composite => "ocelli slab composite",
@@ -2272,12 +2344,11 @@ impl RenderGraph {
             uniform_layout,
             source_layout,
             volume_uniform_layout,
-            volume_source_layout,
+            ray_sources,
             slab_uniform_layout,
             slab_source_layout,
             labelmap_layout,
             brick_slots,
-            ray_dummy,
             keys,
             pipelines,
         }
@@ -2735,6 +2806,20 @@ impl RenderGraph {
             .as_ref()?
             .rect(cell, &self.frame_passes)?;
         Some([rect.x, rect.y, rect.width, rect.height])
+    }
+
+    /// Keep submitted shared-surface rows eligible to draw when copying the
+    /// private frame to the visible canvases failed. A repeated camera must
+    /// publish that frame before it can report success.
+    pub fn retry_volume_publication(&mut self) {
+        if self.volume_surface.is_none() {
+            return;
+        }
+        for (state, &drew) in self.registry.states.iter_mut().zip(&self.frame_passes) {
+            if let Some(state) = state.as_mut().filter(|state| drew && state.surface_bound) {
+                state.dirty.camera = true;
+            }
+        }
     }
 
     /// Reconfigure a bound surface to `extent` and drop its previous texture.
@@ -4028,7 +4113,13 @@ impl RenderGraph {
         } = source;
         let ready_bricks = u32::try_from(bricks.len()).map_err(|_| GraphError::RayUnavailable)?;
         volume_ray_admission(self.tier, ready_bricks, sampled_limit)?;
-        if !spacing_mm_ok(spacing_mm) {
+        if !spacing_mm_ok(spacing_mm)
+            || dims.contains(&0)
+            || dims
+                .into_iter()
+                .try_fold(0i32, |sum, dim| sum.checked_add(i32::try_from(dim).ok()?))
+                .is_none()
+        {
             return Err(GraphError::RayUnavailable);
         }
         let Some(frame) = PatientFrame::try_new(origin_mm, direction) else {
@@ -4093,7 +4184,12 @@ impl RenderGraph {
                 return Err(GraphError::RayUnavailable);
             };
             let format = texture.format();
-            if format != wgpu::TextureFormat::R8Uint && format != wgpu::TextureFormat::R16Uint {
+            if !matches!(
+                format,
+                wgpu::TextureFormat::R8Uint
+                    | wgpu::TextureFormat::R16Uint
+                    | wgpu::TextureFormat::R16Sint
+            ) {
                 return Err(GraphError::RayUnavailable);
             }
             if let Some(held) = brick_format
@@ -4120,6 +4216,19 @@ impl RenderGraph {
         if !ray_route_agrees(declared, brick_format) {
             return Err(GraphError::RayUnavailable);
         }
+        let signed = brick_format == wgpu::TextureFormat::R16Sint;
+        let [unsigned_source, signed_source] = &self.ray_sources;
+        let pipeline = if signed {
+            signed_source
+        } else {
+            unsigned_source
+        };
+        let geometry = RayGeometry {
+            dims,
+            spacing_mm,
+            origin_mm,
+            direction,
+        };
         let needed = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
         let residency_features = adapter
             .wgpu_adapter()
@@ -4190,7 +4299,7 @@ impl RenderGraph {
                 ..Default::default()
             }));
         }
-        let dummy_view = self.ray_dummy.create_view(&wgpu::TextureViewDescriptor {
+        let dummy_view = pipeline.dummy.create_view(&wgpu::TextureViewDescriptor {
             label: Some("ocelli ray empty brick"),
             dimension: Some(wgpu::TextureViewDimension::D3),
             ..Default::default()
@@ -4214,6 +4323,28 @@ impl RenderGraph {
         let params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ocelli ray params"),
             contents: &uniform,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let slot = self
+            .gpu
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or(GraphError::ViewportNotRebound)?;
+        let target = self.ray_target(id, slot);
+        let retained = slot
+            .ray
+            .as_ref()
+            .and_then(|bound| bound.camera_state)
+            .and_then(|camera| {
+                camera
+                    .uniform(geometry, target)
+                    .map(|uniform| (camera, uniform))
+            });
+        let camera_uniform: RayCameraUniform =
+            retained.map_or_else(bytemuck::Zeroable::zeroed, |(_, uniform)| uniform);
+        let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ocelli ray camera"),
+            contents: bytemuck::bytes_of(&camera_uniform),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let opacity_bytes = opacity.uniform_bytes();
@@ -4272,6 +4403,10 @@ impl RenderGraph {
                         binding: 6,
                         resource: clip_buffer.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: camera_buffer.as_entire_binding(),
+                    },
                 ],
             })
         };
@@ -4301,7 +4436,7 @@ impl RenderGraph {
         });
         let bind_source = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ocelli volume ray source"),
-            layout: &self.volume_source_layout,
+            layout: &pipeline.layout,
             entries: &source_entries,
         });
         let slot = self
@@ -4314,6 +4449,10 @@ impl RenderGraph {
             capacity,
             residency,
             params: params_buffer,
+            camera: camera_buffer,
+            camera_state: retained.map(|(camera, _)| camera),
+            geometry,
+            signed,
             opacity: opacity_buffer,
             shade: shade_buffer,
             clip: clip_buffer,
@@ -4338,6 +4477,115 @@ impl RenderGraph {
             state.dirty.data = true;
         }
         Ok(())
+    }
+
+    fn ray_target(&self, id: ViewportId, slot: &GpuSlot) -> [u32; 2] {
+        let shared = self
+            .volume_surface
+            .as_ref()
+            .and_then(|surface| surface.color(id));
+        let attached = self
+            .surfaces
+            .get(usize::try_from(id.0).unwrap_or(usize::MAX))
+            .and_then(Option::as_ref);
+        if let Some(shared) = shared {
+            let size = shared.texture().size();
+            return [size.width, size.height];
+        }
+        if let Some(attached) = attached {
+            return [attached.width, attached.height];
+        }
+        let size = slot.target.texture().size();
+        [size.width, size.height]
+    }
+
+    /// Set the fitted orthographic ray grid for a bound volume.
+    ///
+    /// A valid repeat skips the write and leaves the row clean. An accepted
+    /// change writes only the fixed camera uniform and dirties that row.
+    ///
+    /// # Errors
+    ///
+    /// Returns a named refusal for an unknown viewport, a missing ray,
+    /// or a camera that cannot represent the bound geometry and extent.
+    pub fn set_volume_ray_camera(
+        &mut self,
+        ctx: &GpuContext,
+        id: ViewportId,
+        camera: VolumeRayCamera,
+    ) -> Result<(), GraphError> {
+        let state = self.slot_state(id)?;
+        if !matches!(state.pass, Pass::VolumeRaycast(_)) {
+            return Err(GraphError::RayUnavailable);
+        }
+        let index = usize::try_from(id.0).unwrap_or(usize::MAX);
+        let slot = self
+            .gpu
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or(GraphError::ViewportNotRebound)?;
+        let target = self.ray_target(id, slot);
+        let ray = self
+            .gpu
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .and_then(|slot| slot.ray.as_mut())
+            .ok_or(GraphError::RayUnavailable)?;
+        let uniform = camera
+            .uniform(ray.geometry, target)
+            .ok_or(GraphError::RayCameraUnavailable)?;
+        if ray.camera_state == Some(camera) {
+            return Ok(());
+        }
+        ctx.queue()
+            .write_buffer(&ray.camera, 0, bytemuck::bytes_of(&uniform));
+        ray.camera_state = Some(camera);
+        if let Some(state) = self.registry.state_mut(id) {
+            state.dirty.camera = true;
+        }
+        Ok(())
+    }
+
+    /// Orthographic camera retained by the current ray binding, if present.
+    #[must_use]
+    pub fn held_volume_ray_camera(&self, id: ViewportId) -> Option<VolumeRayCamera> {
+        let index = usize::try_from(id.0).ok()?;
+        self.gpu.get(index)?.as_ref()?.ray.as_ref()?.camera_state
+    }
+
+    /// Is the ray's configured surface already presenting the requested
+    /// extent? A failed copy keeps its row dirty even when the camera and
+    /// dimensions match.
+    #[must_use]
+    pub fn volume_ray_surface_settled(&self, id: ViewportId, extent: [u32; 2]) -> bool {
+        let index = usize::try_from(id.0).unwrap_or(usize::MAX);
+        self.slot_state(id)
+            .is_ok_and(|state| state.surface_bound && !state.dirty.any())
+            && self
+                .held_volume_ray_camera(id)
+                .is_some_and(|camera| camera.extent == extent)
+            && self
+                .gpu
+                .get(index)
+                .and_then(Option::as_ref)
+                .is_some_and(|slot| self.ray_target(id, slot) == extent)
+    }
+
+    /// Test a ray camera against a prospective target before resizing the
+    /// surface. This leaves both the current binding and its camera alone.
+    #[must_use]
+    pub fn volume_ray_camera_fits(
+        &self,
+        id: ViewportId,
+        camera: &VolumeRayCamera,
+        target: [u32; 2],
+    ) -> bool {
+        let index = usize::try_from(id.0).unwrap_or(usize::MAX);
+        self.gpu
+            .get(index)
+            .and_then(Option::as_ref)
+            .and_then(|slot| slot.ray.as_ref())
+            .is_some_and(|ray| camera.uniform(ray.geometry, target).is_some())
     }
 
     /// Write the opacity uniform for a bound volume ray.
@@ -5265,12 +5513,11 @@ impl RenderGraph {
         self.uniform_layout = compiled.uniform_layout;
         self.source_layout = compiled.source_layout;
         self.volume_uniform_layout = compiled.volume_uniform_layout;
-        self.volume_source_layout = compiled.volume_source_layout;
+        self.ray_sources = compiled.ray_sources;
         self.slab_uniform_layout = compiled.slab_uniform_layout;
         self.slab_source_layout = compiled.slab_source_layout;
         self.labelmap_layout = compiled.labelmap_layout;
         self.brick_slots = compiled.brick_slots;
-        self.ray_dummy = compiled.ray_dummy;
         self.keys = compiled.keys;
         self.pipelines = compiled.pipelines;
         // Every per-viewport object was created on the dead device: the
@@ -5563,6 +5810,7 @@ impl RenderGraph {
             frame_passes,
             volume_surface,
             pipelines,
+            ray_sources,
             keys,
             submissions,
             fusion,
@@ -5668,12 +5916,18 @@ impl RenderGraph {
                     ..Default::default()
                 });
                 if !stale {
-                    pass.set_pipeline(pipeline);
-                    if let Some(ray) = slot
+                    let ray = slot
                         .ray
                         .as_ref()
-                        .filter(|_| key.pass == PassKind::VolumeRaycast)
-                    {
+                        .filter(|_| key.pass == PassKind::VolumeRaycast);
+                    let [_, signed] = ray_sources;
+                    let pipeline = if ray.is_some_and(|bound| bound.signed) {
+                        &signed.pipeline
+                    } else {
+                        pipeline
+                    };
+                    pass.set_pipeline(pipeline);
+                    if let Some(ray) = ray {
                         pass.set_bind_group(0, &ray.bind_uniform, &[]);
                         pass.set_bind_group(1, &ray.bind_source, &[]);
                     } else if let Some(slab) =

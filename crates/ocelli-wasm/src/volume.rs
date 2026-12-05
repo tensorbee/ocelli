@@ -82,6 +82,9 @@ use wasm_bindgen::prelude::wasm_bindgen;
 #[cfg(target_arch = "wasm32")]
 use web_sys::OffscreenCanvas;
 
+#[cfg(target_arch = "wasm32")]
+mod ray;
+
 /// The worker's residency budget, in bytes of assembled volume.
 ///
 /// The largest volume-eligible series in the corpus measured 6,242,400
@@ -319,6 +322,14 @@ pub enum VolumeRefusal {
     RemoteIdentity,
     /// Pending remote bodies would exceed the encoded staging budget.
     RemoteStageBudget,
+    /// The volume's fitted camera cannot be represented at the target.
+    RayCamera,
+    /// The complete set exceeds the adapter's brick slots or graph rows.
+    RayCapacity,
+    /// The source has no admitted integer volume representation.
+    RayVoxel,
+    /// The candidate ray was not acquired and presented.
+    RayNotPresented,
 }
 
 impl VolumeRefusal {
@@ -427,6 +438,10 @@ impl VolumeRefusal {
             Self::SlabProbe => 67,
             Self::RemoteIdentity => 68,
             Self::RemoteStageBudget => 69,
+            Self::RayCamera => 70,
+            Self::RayCapacity => 71,
+            Self::RayVoxel => 72,
+            Self::RayNotPresented => 73,
         }
     }
 
@@ -515,6 +530,10 @@ impl VolumeRefusal {
             Self::SlabProbe => "slab-probe",
             Self::RemoteIdentity => "remote-identity",
             Self::RemoteStageBudget => "remote-stage-budget",
+            Self::RayCamera => "ray-camera",
+            Self::RayCapacity => "ray-capacity",
+            Self::RayVoxel => "ray-voxel",
+            Self::RayNotPresented => "ray-not-presented",
         }
     }
 }
@@ -1539,6 +1558,8 @@ struct Cell {
     /// request and cleared by the next plane request, which moves the cell
     /// back to its plane row.
     slab: Option<CellSlab>,
+    #[cfg(target_arch = "wasm32")]
+    ray: Option<ray::AppliedRay>,
     /// The dimensions of the slab stamp the graph still holds for the
     /// cell, ruling D5, `None` until an admitted slab request. A plane
     /// request does not clear it, the same lifetime as the graph's
@@ -2282,8 +2303,21 @@ impl VolumeWorker {
         let Some(hold) = residency.holds.iter().position(|held| *held == viewport) else {
             return false;
         };
-        residency.holds.remove(hold);
         let id = residency.id;
+        #[cfg(target_arch = "wasm32")]
+        if let Some(cell) = self
+            .cells
+            .get_mut(usize::try_from(viewport).unwrap_or(usize::MAX))
+            .and_then(Option::as_mut)
+            && cell.residency == id
+            && cell.ray.is_some()
+        {
+            if crate::canvas::volume_release_ray_row(viewport).is_err() {
+                return false;
+            }
+            cell.ray = None;
+        }
+        residency.holds.remove(hold);
         let last = residency.holds.is_empty();
         if last {
             self.residencies.remove(position);
@@ -2488,6 +2522,8 @@ impl VolumeWorker {
             drawn: None,
             facts: None,
             slab: None,
+            #[cfg(target_arch = "wasm32")]
+            ray: None,
             slab_stamp: None,
             generation: 0,
             css_width,
@@ -2554,6 +2590,8 @@ impl VolumeWorker {
             drawn: None,
             facts: None,
             slab: None,
+            #[cfg(target_arch = "wasm32")]
+            ray: None,
             slab_stamp: None,
             generation: 0,
             css_width,
@@ -2751,6 +2789,8 @@ impl VolumeWorker {
                 reason = "the construct has already replaced the residency, so a busy table's release refusal leaves the state the next slab interaction repairs, and the construct's own answer carries no second error channel"
             )]
             crate::canvas::volume_release_slab_row(viewport);
+            cell.ray = None;
+            let _ = crate::canvas::volume_release_ray_row(viewport);
         }
     }
 
@@ -3064,6 +3104,10 @@ impl VolumeWorker {
             // slab over this plane still charges the clone. The
             // surface handover itself is slice 4's `move_surface`.
             cell.slab = None;
+            #[cfg(target_arch = "wasm32")]
+            if cell.ray.take().is_some() {
+                let _ = crate::canvas::volume_release_ray_row(viewport);
+            }
             if cell.cpu.is_none() {
                 cell.needs_chain = false;
             }
@@ -3267,7 +3311,7 @@ impl VolumeWorker {
                     // closure, D1's lead ruling after slice D review pass
                     // 10, routed through the one push decision every drawn
                     // frame shares, S1's pass 10 ruling.
-                    if drew {
+                    if drew && state.holds() != crate::surface_state::SurfaceRow::Ray {
                         self.report_drawn(viewport, id, Some(cell_index), DrawnFrame::Gpu(report));
                     }
                     // D1's lead ruling after slice 4 review pass 1: while
@@ -3629,6 +3673,10 @@ impl VolumeWorker {
                 row_patient: admission.row_patient,
                 column_patient: admission.column_patient,
             });
+            #[cfg(target_arch = "wasm32")]
+            if cell.ray.take().is_some() {
+                let _ = crate::canvas::volume_release_ray_row(viewport);
+            }
             // The staged stamp's dimensions, what the next admission's
             // clone term reads and what the graph's `slot.slab` now holds,
             // ruling D5.
@@ -7179,6 +7227,66 @@ mod glue {
         error.name().to_owned()
     }
 
+    fn resize_ray_canvas(
+        viewport: u32,
+        canvas: &OffscreenCanvas,
+        [width, height, dpr]: [f64; 3],
+        extent: (u32, u32),
+        handle: u32,
+        request: [f64; 5],
+    ) -> Result<(), String> {
+        if device_lost() {
+            return Err(refusal_string(VolumeRefusal::DeviceLost));
+        }
+        let target = [extent.0, extent.1];
+        let configure = |width, height, dpr| {
+            crate::canvas::resize_offscreen_canvas_checked(viewport, canvas, width, height, dpr)
+                .map_err(resize_surface_refusal)
+        };
+        with_worker(|worker| {
+            let index = worker.cell_index(viewport).map_err(refusal_string)?;
+            let cell = worker
+                .cells
+                .get(index)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| refusal_string(VolumeRefusal::NoCell))?;
+            let (old_width, old_height, old_dpr) = (cell.css_width, cell.css_height, cell.dpr);
+            if worker.gpu_extent(viewport) == Some(extent)
+                && crate::canvas::with_volume_named_row(
+                    viewport,
+                    crate::surface_state::SurfaceRow::Ray,
+                    |graph, _ctx, _adapter, row| Ok(graph.volume_ray_surface_settled(row, target)),
+                )
+                .map_err(refusal_string)?
+            {
+                return worker
+                    .resize_cell(viewport, width, height, dpr)
+                    .map_err(refusal_string);
+            }
+            worker
+                .preflight_ray_resize(viewport, target)
+                .map_err(refusal_string)?;
+            configure(width, height, dpr)?;
+            worker
+                .resize_cell(viewport, width, height, dpr)
+                .map_err(refusal_string)?;
+            let drawn = worker.reshow_ray(viewport, handle, request);
+            if drawn.is_err() {
+                // A valid extent can still fail to acquire or publish. Restore
+                // the old box even on device loss so recovery fits the last
+                // applied camera. A live device can redraw that bitmap now.
+                worker
+                    .resize_cell(viewport, old_width, old_height, old_dpr)
+                    .map_err(refusal_string)?;
+                if !device_lost() && configure(old_width, old_height, old_dpr).is_ok() {
+                    let _ = worker.reshow_ray(viewport, handle, request);
+                }
+            }
+            drawn.map_err(refusal_string)
+        })
+        .ok_or_else(|| "the volume worker is busy".to_owned())?
+    }
+
     /// One recovery step's plane re-show, the Reshow step's own path and
     /// the slab step's fallback, AC18: the entry's plane re-resolves and
     /// draws, and the presented event follows a tick that drew this
@@ -7400,7 +7508,7 @@ mod glue {
             // negative ratio does not borrow the bind's device-open, and
             // neither the worker's cell nor the canvas table's bitmap is
             // moved by a resize that cannot carry its input.
-            ocelli_render::device_extent(css_width, css_height, dpr)
+            let extent = ocelli_render::device_extent(css_width, css_height, dpr)
                 .map_err(resize_scale_refusal)?;
             // D1, review pass 4, and S1, review pass 6: the canvas table's
             // own rejection text, the surface reconfigure's wgpu text among
@@ -7416,6 +7524,18 @@ mod glue {
                 )
                 .map_err(resize_surface_refusal)
             };
+            let ray_request = with_worker(|worker| worker.active_ray_request(viewport)).flatten();
+            if let Some((handle, request)) = ray_request {
+                resize_ray_canvas(
+                    viewport,
+                    &canvas,
+                    [css_width, css_height, dpr],
+                    extent,
+                    handle,
+                    request,
+                )?;
+                return Ok(1);
+            }
             if tier == "B" {
                 // Validate the cell before admitting its shared layout. A
                 // refused layout must also retain the worker's old box.
@@ -7510,6 +7630,7 @@ mod glue {
             ),
             RecoveryAction::Rebuild => {
                 let recovered = crate::canvas::volume_recover_device().await?;
+                let rays = with_worker(|worker| worker.take_active_rays()).unwrap_or_default();
                 let entries = with_worker(|worker| Some(worker.reshow_entries()))
                     .unwrap_or(None)
                     .unwrap_or_default();
@@ -7648,6 +7769,13 @@ mod glue {
                             }
                         }
                     }
+                }
+                for (viewport, handle, request) in rays {
+                    with_worker(|worker| {
+                        if let Err(refusal) = worker.reshow_ray(viewport, handle, request) {
+                            worker.push_refused(viewport, refusal, u64::from(handle));
+                        }
+                    });
                 }
                 Ok(1)
             }
@@ -7802,8 +7930,8 @@ mod glue {
         // through `show_ortho` unchanged. A cell already on its plane row
         // moves nothing, the table's own check, so this is a no-op on the
         // plane path that never held a slab.
-        crate::canvas::volume_move_surface(viewport, false)?;
-        crate::canvas::with_volume_graph(viewport, |graph, ctx, adapter, id| {
+        let plan = crate::canvas::volume_move_surface(viewport, false)?;
+        let drawn = crate::canvas::with_volume_graph(viewport, |graph, ctx, adapter, id| {
             // S1's lead ruling after slice 4 review pass 2: the draw order
             // is the one host-compiled function, here and in the GPU rows.
             draw_plane_order(
@@ -7819,7 +7947,17 @@ mod glue {
                 draw,
                 stamp,
             )
-        })
+        });
+        if plan.refusal_restores() == Some(crate::surface_state::SurfaceRow::Ray)
+            && !matches!(drawn, Ok(true))
+        {
+            let _ = crate::canvas::volume_move_surface_to(
+                viewport,
+                crate::surface_state::SurfaceRow::Ray,
+            );
+            return drawn.and(Err(VolumeRefusal::RayNotPresented));
+        }
+        drawn
     }
 
     /// The tiers A and B window change: the uniform updates through
@@ -7929,6 +8067,13 @@ mod glue {
             )
         });
         match drawn {
+            Ok(false) if plan.refusal_restores() == Some(crate::surface_state::SurfaceRow::Ray) => {
+                let _ = crate::canvas::volume_move_surface_to(
+                    viewport,
+                    crate::surface_state::SurfaceRow::Ray,
+                );
+                Err(VolumeRefusal::RayNotPresented)
+            }
             Ok(presented) => Ok(presented),
             Err(refusal) => {
                 // D3's lead ruling after slice 4 review pass 1: the move
@@ -7939,8 +8084,8 @@ mod glue {
                 // state table's "Refusal keeps the last drawn slab", so
                 // the canvas keeps the drawn slab instead of ticking a
                 // stale plane.
-                if plan.refusal_restores().is_some() {
-                    let _ = crate::canvas::volume_move_surface(viewport, false);
+                if let Some(restore) = plan.refusal_restores() {
+                    let _ = crate::canvas::volume_move_surface_to(viewport, restore);
                 }
                 Err(refusal)
             }
@@ -16245,6 +16390,10 @@ mod tests {
             VolumeRefusal::SlabProbe => codes.push(VolumeRefusal::SlabProbe.code()),
             VolumeRefusal::RemoteIdentity => codes.push(VolumeRefusal::RemoteIdentity.code()),
             VolumeRefusal::RemoteStageBudget => codes.push(VolumeRefusal::RemoteStageBudget.code()),
+            VolumeRefusal::RayCamera => codes.push(VolumeRefusal::RayCamera.code()),
+            VolumeRefusal::RayCapacity => codes.push(VolumeRefusal::RayCapacity.code()),
+            VolumeRefusal::RayVoxel => codes.push(VolumeRefusal::RayVoxel.code()),
+            VolumeRefusal::RayNotPresented => codes.push(VolumeRefusal::RayNotPresented.code()),
             VolumeRefusal::Volume(_) => {}
         }
     }
@@ -16441,6 +16590,10 @@ mod tests {
             VolumeRefusal::SlabProbe,
             VolumeRefusal::RemoteIdentity,
             VolumeRefusal::RemoteStageBudget,
+            VolumeRefusal::RayCamera,
+            VolumeRefusal::RayCapacity,
+            VolumeRefusal::RayVoxel,
+            VolumeRefusal::RayNotPresented,
         ] {
             push_outer_code(&mut codes, &token);
         }

@@ -28,6 +28,8 @@
  *   construct { kind, id, generation, series, viewport }
  *   plane     { kind, id, generation, series, viewport, mode, index,
  *               horizontal, vertical }
+ *   ray       { kind, id, generation, series, viewport, azimuthDeg,
+ *               elevationDeg, panXmm, panYmm, zoom }
  *   window    { kind, id, generation, series, viewport, centre, width,
  *               invert, function }
  *   resize    { kind, id, generation, viewport, width, height, dpr }
@@ -137,6 +139,10 @@
  *                                       the slab reply, parsed from the
  *                                       fixed 96-byte record, F-253
  *                                       slice 3a
+ *   rayFacts   { kind, id, ok, viewport, generation, residencyId,
+ *               azimuthDeg, elevationDeg, panXmm, panYmm, zoom, width,
+ *               height, residentBricks, totalBricks, millimetresPerPixel,
+ *               brickUploads, submissions }
  *   probe      { kind, id, ok, viewport, generation, residencyId, value?,
  *               patientX?, patientY?, patientZ?, refusal? }
  *                                       the probe's own reply
@@ -218,6 +224,10 @@ const REQUEST_KEYS = {
     "kind", "id", "generation", "series", "viewport",
     "mode", "index", "horizontal", "vertical", "thicknessMm", "blend",
   ],
+  ray: [
+    "kind", "id", "generation", "series", "viewport", "azimuthDeg",
+    "elevationDeg", "panXmm", "panYmm", "zoom",
+  ],
   window: [
     "kind", "id", "generation", "series", "viewport",
     "centre", "width", "invert", "function",
@@ -241,6 +251,14 @@ const CURSOR_TARGET_KEYS = ["viewport", "generation", "series"];
 /** The worker's own capacity guard, AC23, the same eight the module's
  * per-cell table holds. The ninth cell refuses before any bind. */
 const CAPACITY = 8;
+const RAY_REQUEST_BYTES = 48;
+const RAY_RECORD_BYTES = 92;
+const queuedRays = Array(CAPACITY).fill(null);
+const rayResidencies = new Uint32Array(CAPACITY);
+const rayRequests = new DataView(new ArrayBuffer(CAPACITY * RAY_REQUEST_BYTES));
+const rayReplies = new DataView(new ArrayBuffer(CAPACITY * RAY_RECORD_BYTES));
+const recoveredRayReplies = new DataView(new ArrayBuffer(CAPACITY * RAY_RECORD_BYTES));
+let queuedRayCount = 0;
 
 const U32_MAX = 0xffff_ffff;
 
@@ -350,6 +368,10 @@ const REFUSAL_NAMES = new Map([
   [67, "slab-probe"],
   [68, "remote-identity"],
   [69, "remote-stage-budget"],
+  [70, "ray-camera"],
+  [71, "ray-capacity"],
+  [72, "ray-voxel"],
+  [73, "ray-not-presented"],
 ]);
 
 /** A trap marker thrown by the export guard once the instance is poisoned. */
@@ -428,6 +450,22 @@ function guarded(name) {
       throw error;
     }
   };
+}
+
+/** The camera drain's fixed-arity call keeps the warm path off the
+ * variadic guard's rest array. Both exports use the same trap policy. */
+function callRayExport(name, first, second, third) {
+  if (poisoned) throw new TrapSignal();
+  const fn = glue?.[name];
+  if (typeof fn !== "function") {
+    throw invalid("ExportUnavailable", `the volume glue has no ${name} export`);
+  }
+  try {
+    return third === undefined ? fn(first) : fn(first, second, third);
+  } catch (error) {
+    if (error instanceof WebAssembly.RuntimeError) takeTrap();
+    throw error;
+  }
 }
 
 /** Await one async canvas export under the same guard. The canvas exports
@@ -632,6 +670,11 @@ function eventKindName(kind) {
  * and this is the ring's only drain. No message drains as a side effect
  * and no timer ever runs. */
 function runStatus() {
+  const recovery = flushRays();
+  return recovery ? recovery.then(drainStatusRing) : drainStatusRing();
+}
+
+function drainStatusRing() {
   try {
     drainRing();
   } catch {
@@ -958,6 +1001,15 @@ function validateRequest(data) {
     }
     request.thicknessMm = data.thicknessMm;
     request.blend = u32Field(data.blend, "blend");
+  } else if (data.kind === "ray") {
+    request.generation = u32Field(data.generation, "generation");
+    request.series = u32Field(data.series, "series");
+    request.viewport = u32Field(data.viewport, "viewport");
+    request.azimuthDeg = finiteField(data.azimuthDeg, "azimuthDeg");
+    request.elevationDeg = finiteField(data.elevationDeg, "elevationDeg");
+    request.panXmm = finiteField(data.panXmm, "panXmm");
+    request.panYmm = finiteField(data.panYmm, "panYmm");
+    request.zoom = finiteField(data.zoom, "zoom");
   } else if (data.kind === "window") {
     request.generation = u32Field(data.generation, "generation");
     request.series = u32Field(data.series, "series");
@@ -1303,6 +1355,136 @@ function runSlab(request) {
   });
 }
 
+/** Queue the cell's latest camera for the page animation frame's drain. */
+function runRay(request) {
+  requireCell(request.viewport);
+  checkedGeneration(request.viewport, request.generation);
+  for (let index = 0; index < queuedRayCount; index += 1) {
+    const previous = queuedRays[index];
+    if (previous.viewport === request.viewport) {
+      replyRefusal(previous.id, named("ray-not-presented", "a newer camera replaced the queued request"), replyContext(previous));
+      queuedRays[index] = request;
+      return;
+    }
+  }
+  if (queuedRayCount === CAPACITY) {
+    throw named("no-cell", "the volume worker's camera queue is full");
+  }
+  queuedRays[queuedRayCount] = request;
+  queuedRayCount += 1;
+}
+
+function flushRays() {
+  let count = 0;
+  for (let index = 0; index < queuedRayCount; index += 1) {
+    const request = queuedRays[index];
+    queuedRays[index] = null;
+    try {
+      requireCell(request.viewport);
+      checkedGeneration(request.viewport, request.generation);
+      const residency = callRayExport("volume_residency", request.series);
+      if (!residency) throw named("unknown-residency", "the volume worker holds no residency for that series");
+      const at = count * RAY_REQUEST_BYTES;
+      rayRequests.setUint32(at, residency, true);
+      rayRequests.setUint32(at + 4, request.viewport, true);
+      rayRequests.setFloat64(at + 8, request.azimuthDeg, true);
+      rayRequests.setFloat64(at + 16, request.elevationDeg, true);
+      rayRequests.setFloat64(at + 24, request.panXmm, true);
+      rayRequests.setFloat64(at + 32, request.panYmm, true);
+      rayRequests.setFloat64(at + 40, request.zoom, true);
+      queuedRays[count] = request;
+      rayResidencies[count] = residency;
+      count += 1;
+    } catch (error) {
+      replyRefusal(request.id, error, replyContext(request));
+    }
+  }
+  queuedRayCount = 0;
+  if (count === 0) return;
+  try {
+    if (!callRayExport("volume_draw_rays", rayRequests, rayReplies, count)) {
+      throw named("ray-not-presented", "the volume worker returned no matching ray facts");
+    }
+    for (let index = 0; index < count; index += 1) {
+      if (rayReplies.getUint32(index * RAY_RECORD_BYTES, true) === 32) return recoverRays(count);
+    }
+  } catch (error) {
+    replyRayBatch(count, null, error);
+    return;
+  }
+  replyRayBatch(count, rayReplies);
+}
+
+/** Recovery only runs after device loss, with the FIFO paused. Keep the
+ * original refusal available until the retry writes a complete frame. */
+async function recoverRays(count) {
+  let rebuilt = 0;
+  try {
+    rebuilt = await guardedAsync("volumeRecover");
+  } catch (error) {
+    if (poisoned || error instanceof TrapSignal) {
+      replyRayBatch(count, null, error);
+      return;
+    }
+  }
+  let records = rayReplies;
+  try {
+    if (rebuilt === 1 && callRayExport("volume_draw_rays", rayRequests, recoveredRayReplies, count)) {
+      records = recoveredRayReplies;
+    }
+  } catch (error) {
+    replyRayBatch(count, null, error);
+    return;
+  }
+  replyRayBatch(count, records);
+}
+
+function replyRayBatch(count, records, error) {
+  for (let index = 0; index < count; index += 1) {
+    const request = queuedRays[index];
+    queuedRays[index] = null;
+    if (records) {
+      replyRay(request, rayResidencies[index], records, index * RAY_RECORD_BYTES);
+    } else {
+      replyRefusal(request.id, error, replyContext(request));
+    }
+  }
+}
+
+function readRayCounter(record, at) {
+  return record.getUint32(at, true) + record.getUint32(at + 4, true) * 4294967296;
+}
+
+function replyRay(request, residency, record, at) {
+  const code = record.getUint32(at, true);
+  if (code !== 0) {
+    replyRefusal(request.id, { refusalName: REFUSAL_NAMES.get(code) ?? "unknown-refusal" }, {
+      residencyId: residency, viewport: request.viewport, generation: cellGeneration(request.viewport),
+    });
+    return;
+  }
+  if (readRayCounter(record, at + 4) !== residency) {
+    replyRefusal(request.id, named("wrong-residency", "the rendered ray belongs to a different residency"), {
+      residencyId: residency, viewport: request.viewport, generation: cellGeneration(request.viewport),
+    });
+    return;
+  }
+  post({
+    kind: "rayFacts", id: request.id, ok: true, residencyId: residency,
+    viewport: request.viewport, generation: cellGeneration(request.viewport),
+    azimuthDeg: record.getFloat64(at + 12, true),
+    elevationDeg: record.getFloat64(at + 20, true),
+    panXmm: record.getFloat64(at + 28, true),
+    panYmm: record.getFloat64(at + 36, true),
+    zoom: record.getFloat64(at + 44, true),
+    width: record.getUint32(at + 52, true), height: record.getUint32(at + 56, true),
+    residentBricks: record.getUint32(at + 60, true), totalBricks: record.getUint32(at + 64, true),
+    millimetresPerPixel: record.getFloat64(at + 68, true),
+    brickUploads: readRayCounter(record, at + 76),
+    submissions: readRayCounter(record, at + 84),
+  });
+}
+
 /** Set one cell's window without a re-reslice. */
 function runWindow(request) {
   requireCell(request.viewport);
@@ -1528,6 +1710,8 @@ async function dispatch(data) {
       runPlane(request);
     } else if (request.kind === "slab") {
       runSlab(request);
+    } else if (request.kind === "ray") {
+      runRay(request);
     } else if (request.kind === "window") {
       runWindow(request);
     } else if (request.kind === "resize") {
@@ -1537,7 +1721,7 @@ async function dispatch(data) {
     } else if (request.kind === "cursor") {
       runCursor(request);
     } else if (request.kind === "status") {
-      runStatus();
+      await runStatus();
     } else {
       await runRelease(request);
     }
