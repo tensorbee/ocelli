@@ -6189,6 +6189,8 @@ function numeric(text) {
 
 async function readFolder(fileList) {
   const generation = ++currentGeneration;
+  // A replacement folder invalidates every retained fusion source.
+  if (viewports.some((vp) => vp.mprFusion)) volumeDispose();
   // The one point where the open folder's mark state starts afresh.
   resetFolderState();
   stopPlay();
@@ -16358,7 +16360,8 @@ function ensureViewport(cell) {
     vp.dom.mprSelect.addEventListener("change", () => volumeSetMode(vp, vp.dom.mprSelect.value));
     vp.dom.fusionOverlay.addEventListener("change", () => {
       const value = vp.dom.fusionOverlay.value;
-      if (value !== "") volumeFusionEnter(vp, viewports[Number(value)]);
+      if (value.startsWith("series:")) volumeFusionEnter(vp, null, value.slice(7));
+      else if (value !== "") volumeFusionEnter(vp, viewports[Number(value)]);
     });
     for (const side of vp.dom.fusionSides) {
       side.addEventListener("input", (event) => volumeFusionControl(vp, side, event));
@@ -18601,8 +18604,8 @@ function volumeFlush() {
   if (volumeWorker) volumeSend({ kind: "status", id: volumeNextId++ }, null, null);
 }
 
-// This entry adopts two settled local residencies. A source's MPR cell
-// keeps its own hold and the prepare call takes separate fusion pins.
+// An existing source keeps its own MPR hold while fusion takes separate pins.
+// A detached folder source uses the independent local lease below.
 function volumeFusionSource(vp) {
   if (!vp || !cellShown(vp) || vp.remoteDisplayed || vp.mprRemote || !vp.mprResidency ||
       vp.mprSeriesKey !== vp.seriesKey || vp.mprSpawn !== volumeSpawn) return null;
@@ -18613,6 +18616,7 @@ function volumeFusionSource(vp) {
 function volumeFusionCurrent(vp, fusion) {
   return vp.mprFusion === fusion && fusion.worker === volumeWorker &&
     [fusion.back, fusion.front].every((source) => {
+      if (source.record) return seriesByKey.get(source.key) === source.record;
       const current = volumeFusionSource(source.vp);
       return current && current.key === source.key && current.generation === source.generation &&
         current.series === source.series && current.residencyId === source.residencyId;
@@ -18627,7 +18631,9 @@ function volumeFusionMatches(vp, fusion, reply, id, kind) {
   return reply?.ok === true && reply.kind === kind && reply.id === id && reply.viewport === vp.cell &&
     reply.generation === fusion.back.generation && typeof reply.serial === "bigint" && reply.serial > 0n &&
     reply.back?.series === fusion.back.series && reply.back.residencyId === fusion.back.residencyId &&
-    reply.front?.series === fusion.front.series && reply.front.residencyId === fusion.front.residencyId;
+    reply.front?.series === fusion.front.series && ((fusion.front.residencyId > 0 && reply.front.residencyId === fusion.front.residencyId) ||
+      (kind === "fusionPrepared" && fusion.front.record && fusion.front.residencyId === 0 &&
+        Number.isInteger(reply.front.residencyId) && reply.front.residencyId > 0 && reply.front.residencyId <= 0xFFFFFFFF));
 }
 
 function volumeFusionRelease(vp, fusion, serial) {
@@ -18640,6 +18646,7 @@ function volumeFusionLeave(vp, redraw) {
   const fusion = vp.mprFusion;
   if (!fusion) return;
   vp.mprFusion = null;
+  if (fusion.front.record) volumeFusionCancelLocal(vp, fusion);
   volumeFusionRelease(vp, fusion, fusion.serial);
   if (redraw && (fusion.applied || fusion.inFlight)) {
     vp.mprPlaneDirty = true;
@@ -18655,18 +18662,21 @@ function volumeFusionSourceLeaving(source) {
   }
 }
 
-function volumeFusionEnter(vp, overlay) {
+function volumeFusionEnter(vp, overlay, localKey) {
   if (vp.mprFusion) return;
   const back = volumeFusionSource(vp);
-  const front = volumeFusionSource(overlay);
+  const local = localKey === undefined ? null : seriesByKey.get(localKey);
+  const front = local ? {
+    record: local, key: localKey, series: 0, residencyId: 0, claim: null,
+  } : volumeFusionSource(overlay);
   const stamp = vp.mprShownStamp;
   const baseWindow = vp.overrideWindow || vp.mprWindow;
   const overlayWindow = overlay?.overrideWindow || overlay?.mprWindow;
-  if (!volumeWorker || !back?.series || !front?.series || back.key === front.key ||
-      !vp.mprFacts || !overlay.mprFacts || !baseWindow || !overlayWindow || !stamp ||
+  if (!volumeWorker || !back?.series || !front || back.key === front.key || !vp.mprFacts || !baseWindow ||
+      (!local && (!front.series || !overlay.mprFacts || !overlayWindow)) || !stamp ||
       !Number.isInteger(stamp.index) || stamp.mode < 0 || stamp.mode > 3 ||
       vp.mprShownSnap?.slab || vp.mprPlaneDirty || vp.mprResizeDirty || vp.mprShownSnap?.seq !== vp.mprSendSeq) {
-    volumeSentence("Open two different local series as settled planes, then choose an overlay cell.");
+    volumeSentence("Settle a local base plane and choose a different overlay series or cell.");
     volumeFusionSync(vp);
     return;
   }
@@ -18675,21 +18685,37 @@ function volumeFusionEnter(vp, overlay) {
     volumeFusionSync(vp);
     return;
   }
+  if (local) {
+    front.series = volumeSeriesId();
+    if (front.series === 0) {
+      volumeRefuseSentence({ name: "fusion-budget" });
+      volumeFusionSync(vp);
+      return;
+    }
+  }
   const fusion = {
     worker: volumeWorker, back, front, mode: stamp.mode, index: stamp.index,
     extent: { width: vp.mprSentWidth, height: vp.mprSentHeight }, serial: null,
     settings: {
       back: { ...volumeWindowMessage(vp, baseWindow), opacity: 1, preset: 0 },
-      front: { ...volumeWindowMessage(overlay, overlayWindow), opacity: 0.5, preset: 0 },
+      front: local ? null : { ...volumeWindowMessage(overlay, overlayWindow), opacity: 0.5, preset: 0 },
     },
     dirty: false, inFlight: false, applied: null,
   };
   vp.mprFusion = fusion;
   syncVolumeBar(vp);
   volumeSentence("Preparing fusion.");
+  if (local) void volumeFusionStageLocal(vp, fusion);
+  else volumeFusionPrepare(vp, fusion);
+}
+
+function volumeFusionPrepare(vp, fusion) {
   const id = volumeNextId++;
+  const { back, front } = fusion;
+  const sides = { back: volumeFusionPair(back), front: volumeFusionPair(front) };
+  if (front.record) sides.front.claim = front.claim;
   const sent = volumeSend({ kind: "fusion-prepare", id, viewport: vp.cell, generation: back.generation,
-    back: volumeFusionPair(back), front: volumeFusionPair(front) }, null, (reply) => {
+    ...sides }, null, (reply) => {
     const matches = volumeFusionMatches(vp, fusion, reply, id, "fusionPrepared");
     if (!volumeFusionCurrent(vp, fusion)) {
       if (matches) volumeFusionRelease(vp, fusion, reply.serial);
@@ -18701,11 +18727,91 @@ function volumeFusionEnter(vp, overlay) {
       volumeRefuseSentence(reply?.ok === false ? reply : { name: "fusion-stale" });
       return;
     }
+    if (front.record) {
+      front.claim = null;
+      front.residencyId = reply.front.residencyId;
+    }
     fusion.serial = reply.serial;
     fusion.dirty = true;
     volumeSchedule();
   });
   if (!sent && vp.mprFusion === fusion) volumeFusionLeave(vp, false);
+}
+
+// The detached lease belongs to the captured worker, cell, generation and
+// unused series key. Cleanup deliberately carries the original generation.
+function volumeFusionCancelLocal(vp, fusion) {
+  const front = fusion.front;
+  if (front.claim === null || fusion.worker !== volumeWorker) return;
+  const claim = front.claim;
+  front.claim = null;
+  volumeSend({ kind: "fusion-local-cancel", id: volumeNextId++, viewport: vp.cell,
+    generation: fusion.back.generation, series: front.series, claim }, null, null);
+}
+
+function volumeFusionLocalPost(vp, fusion, kind, fields = {}, transfer = null) {
+  const id = volumeNextId++;
+  const viewport = vp.cell;
+  const generation = fusion.back.generation;
+  const series = fusion.front.series;
+  return new Promise((resolve, reject) => {
+    const sent = volumeSend({ kind, id, viewport, generation, series, ...fields }, transfer, (reply) => {
+      if (reply?.id === id && reply.ok === false) { reject(reply); return; }
+      const matched = reply?.kind === "status" && reply.ok === true && reply.id === id &&
+        reply.viewport === viewport && reply.generation === generation && reply.series === series &&
+        typeof reply.claim === "bigint" && reply.claim > 0n && reply.claim <= 0xFFFF_FFFF_FFFF_FFFFn &&
+        (fields.claim === undefined || (reply.claim === fields.claim && reply.index === fields.index));
+      if (matched) resolve(reply);
+      else reject({ name: "fusion-stale" });
+    });
+    if (!sent) reject({ name: "fusion-unavailable" });
+  });
+}
+
+function volumeFusionKeepLocal(vp, fusion) {
+  if (volumeFusionCurrent(vp, fusion)) return true;
+  volumeFusionCancelLocal(vp, fusion);
+  if (vp.mprFusion === fusion) volumeFusionLeave(vp, false);
+  return false;
+}
+
+async function volumeFusionStageLocal(vp, fusion) {
+  const { front } = fusion;
+  try {
+    const plan = volumeStagePlan(front.record);
+    if (!plan.length) throw { name: "not-staged" };
+    const reply = await volumeFusionLocalPost(vp, fusion, "fusion-local-claim");
+    front.claim = reply.claim;
+    // Even a late claim on the old generation must be cancelled exactly.
+    if (!volumeFusionKeepLocal(vp, fusion)) return;
+    const image = front.record.images[plan[0].instance];
+    let windowSettings = fileWindowNumbers(image, PLAIN_VIEW);
+    if (!windowSettings && autoEligible(image)) {
+      await ensureSeriesWindow(front.record);
+      if (!volumeFusionKeepLocal(vp, fusion)) return;
+      windowSettings = fileWindowNumbers(image, PLAIN_VIEW);
+    }
+    if (!windowSettings) throw { name: "window" };
+    fusion.settings = { ...fusion.settings,
+      front: { ...volumeWindowMessage(null, windowSettings), opacity: 0.5, preset: 0 } };
+    syncVolumeBar(vp);
+    for (const entry of plan) {
+      if (!volumeFusionKeepLocal(vp, fusion)) return;
+      const file = front.record.images[entry.instance]?.file;
+      if (!file || changedFiles.has(file)) throw { name: "not-staged" };
+      const buffer = await file.arrayBuffer();
+      if (!volumeFusionKeepLocal(vp, fusion)) return;
+      if (changedFiles.has(file)) throw { name: "not-staged" };
+      await volumeFusionLocalPost(vp, fusion, "fusion-local-bytes",
+        { claim: front.claim, index: entry.stack, buffer }, [buffer]);
+    }
+    if (volumeFusionKeepLocal(vp, fusion)) volumeFusionPrepare(vp, fusion);
+  } catch (error) {
+    const current = volumeFusionCurrent(vp, fusion);
+    volumeFusionCancelLocal(vp, fusion);
+    if (vp.mprFusion === fusion) volumeFusionLeave(vp, false);
+    if (current) volumeRefuseSentence(error instanceof Error ? { name: "not-staged" } : error);
+  }
 }
 
 const FUSION_APPEARANCE_FIELDS = ["centre", "width", "opacity", "invert", "function", "preset"];
@@ -18723,6 +18829,7 @@ function volumeFusionSetting(vp, side, field, value) {
   const fusion = vp.mprFusion;
   if (!fusion || (side !== "back" && side !== "front") || !FUSION_APPEARANCE_FIELDS.includes(field)) return;
   const current = fusion.settings[side];
+  if (!current) return;
   const valid = typeof value === "number" && Number.isFinite(Math.fround(value)) && (
     field === "invert" || field === "preset" ? value === 0 || value === 1
       : field === "function" ? value === 0 || value === 1 || value === 2
@@ -18814,23 +18921,32 @@ function volumeFusionFlush(vp) {
 function volumeFusionSync(vp, restore = null) {
   const { fusionBar, fusionOverlay, fusionSides, fusionClose } = vp.dom;
   const fusion = vp.mprFusion;
-  const choices = shownViewports().filter((other) => other !== vp);
-  fusionBar.hidden = !fusion && (!vp.mprMode || vp.remoteDisplayed || vp.mprRemote || choices.length === 0);
+  const count = layout.columns * layout.rows;
+  fusionBar.hidden = !fusion && (!vp.mprMode || vp.remoteDisplayed || vp.mprRemote || (count < 2 && seriesList.length < 2));
   if (fusionBar.hidden) return;
-  const values = ["", ...choices.map((other) => String(other.cell))];
-  if (fusionOverlay.options.length !== values.length ||
-      values.some((value, index) => fusionOverlay.options[index].value !== value)) {
-    fusionOverlay.replaceChildren(new Option("Choose cell", ""),
-      ...choices.map((other) => new Option(`Cell ${other.cell + 1}`, String(other.cell))));
+  const previous = vp.dom.fusionChoices;
+  if (previous?.folder !== seriesList || previous.count !== count || previous.base !== vp.seriesKey) {
+    const choices = [new Option("Choose overlay", "")];
+    for (let cell = 0; cell < count; cell += 1) {
+      if (cell !== vp.cell) choices.push(new Option(`Cell ${cell + 1}`, String(cell)));
+    }
+    for (const [index, series] of seriesList.entries()) {
+      if (series.key !== vp.seriesKey) {
+        choices.push(new Option(`Folder series ${series.number || index + 1}`, `series:${series.key}`));
+      }
+    }
+    fusionOverlay.replaceChildren(...choices);
+    vp.dom.fusionChoices = { folder: seriesList, count, base: vp.seriesKey };
   }
-  setViewerSelect(fusionOverlay, fusion ? String(fusion.front.vp.cell) : "");
+  const selected = fusion ? (fusion.front.record ? `series:${fusion.front.key}` : String(fusion.front.vp.cell)) : "";
+  setViewerSelect(fusionOverlay, selected);
   fusionOverlay.disabled = Boolean(fusion);
   fusionClose.hidden = !fusion;
   for (const side of fusionSides) {
-    side.hidden = !fusion;
-    if (!fusion) continue;
     const name = side.dataset.fusionSide;
-    const appearance = fusion.settings[name];
+    const appearance = fusion?.settings[name];
+    side.hidden = !appearance;
+    if (!appearance) continue;
     for (const control of side.querySelectorAll("[data-fusion-field]")) {
       const field = control.dataset.fusionField;
       const value = appearance[field];

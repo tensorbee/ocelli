@@ -1924,7 +1924,7 @@ describe("F253 slice 5 page halves", () => {
 });
 
 describe("F254 settled local fusion page", () => {
-  function setup() {
+  function setup(files: Array<{ arrayBuffer: () => Promise<ArrayBuffer> }> = []) {
     const makeView = (cell: number, seriesKey: string, residency: number) => ({
       cell, seriesKey, mprSeriesKey: seriesKey, mprSpawn: 2, mprGeneration: 3 + cell,
       mprResidency: residency, mprMode: "axial", mprShownStamp: { mode: 1, index: 4 },
@@ -1936,24 +1936,31 @@ describe("F254 settled local fusion page", () => {
     });
     const base = makeView(0, "base", 11);
     const overlay = makeView(1, "overlay", 13);
-    const messages: Array<{ message: Record<string, unknown>; done: ((reply: unknown) => void) | null }> = [];
+    const messages: Array<{ message: Record<string, unknown>; transfer: unknown; done: ((reply: unknown) => void) | null }> = [];
     const schedule = vi.fn();
     const layout = vi.fn();
     const ordinaryPlane = vi.fn();
     const refuse = vi.fn();
     const syncFusion = vi.fn();
     const worker = {};
+    const folder = { key: "folder", images: files.map((file) => ({ file })) };
+    let nextDetached = 27;
+    const fileWindow = vi.fn(() => ({ center: 35, width: 2, fn: "LINEAR" }));
     const p = page([
       "volumeFusionSource", "volumeFusionCurrent", "volumeFusionPair", "volumeFusionMatches",
-      "volumeFusionRelease", "volumeFusionLeave", "volumeFusionSourceLeaving", "volumeFusionEnter",
+      "volumeFusionRelease", "volumeFusionLeave", "volumeFusionSourceLeaving", "volumeFusionEnter", "volumeFusionPrepare",
+      "volumeFusionStageLocal", "volumeFusionCancelLocal", "volumeFusionKeepLocal", "volumeFusionLocalPost", "volumeStagePlan",
       "volumeFusionControl", "volumeFusionSetting", "volumeFusionAppearanceEquals", "volumeFusionRestoreAppearance",
       "FUSION_APPEARANCE_FIELDS", "volumeFusionFlush", "volumeFlush", "mprCell", "volumeWindowMessage", "volumeWindowFnWire",
     ], {
       volumeWorker: worker, volumeSpawn: 2, volumeNextId: 1,
       volumeSeriesIds: new Map([["base", 5], ["overlay", 7]]),
+      volumeSeriesId: () => nextDetached++, seriesByKey: new Map([["folder", folder]]),
+      PLAIN_VIEW: {}, changedFiles: new Set(),
+      fileWindowNumbers: fileWindow,
       viewports: [base, overlay], shownViewports: () => [base, overlay], cellShown: () => true,
-      volumeSend: (message: Record<string, unknown>, _transfer: unknown, done: ((reply: unknown) => void) | null) => {
-        messages.push({ message, done });
+      volumeSend: (message: Record<string, unknown>, transfer: unknown, done: ((reply: unknown) => void) | null) => {
+        messages.push({ message, transfer, done });
         return true;
       },
       volumeSchedule: schedule, volumeLayout: layout, volumeRefuseSentence: refuse,
@@ -1964,8 +1971,124 @@ describe("F254 settled local fusion page", () => {
     const serial = 0xfedc_ba98_7654_3210n;
     const prepared = { kind: "fusionPrepared", id: 1, viewport: 0, generation: 3, ok: true, serial, ...pair };
     const drawn = { ...prepared, kind: "fusionFacts", id: 2, mode: 1, index: 4 };
-    return { p, base, overlay, messages, layout, refuse, syncFusion, prepared, drawn, serial, pair, ordinaryPlane };
+    return { p, base, overlay, messages, layout, refuse, syncFusion, prepared, drawn, serial, pair, ordinaryPlane, fileWindow };
   }
+
+  it("claims, writes and consumes the exact detached key without relinking the settled base", async () => {
+    const buffers = [new ArrayBuffer(3), new ArrayBuffer(5)];
+    const files = buffers.map((buffer) => ({ arrayBuffer: vi.fn(() => Promise.resolve(buffer)) }));
+    const { p, base, overlay, messages, serial, prepared, drawn } = setup(files);
+    const owner = { viewport: 0, generation: 3, series: 27 };
+    const claim = 0x1234_5678_9abc_def0n;
+    p.call("volumeFusionEnter", base, null, "folder");
+    expect(messages[0]?.message).toEqual({ kind: "fusion-local-claim", id: 1, ...owner });
+    expect(files[0]?.arrayBuffer).not.toHaveBeenCalled();
+    messages[0]?.done?.({ kind: "status", id: 1, ok: true, ...owner, claim });
+    for (const [index, buffer] of buffers.entries()) {
+      const id = index + 2;
+      await vi.waitFor(() => expect(messages[index + 1]?.message).toEqual({
+        kind: "fusion-local-bytes", id, ...owner, claim, index, buffer,
+      }));
+      expect(messages[index + 1]?.transfer).toEqual([buffer]);
+      if (index === 0) expect(files[1]?.arrayBuffer).not.toHaveBeenCalled();
+      messages[index + 1]?.done?.({ kind: "status", id, ok: true, ...owner, claim, index });
+    }
+    await vi.waitFor(() => expect(messages[3]?.message).toEqual({
+      kind: "fusion-prepare", id: 4, viewport: 0, generation: 3,
+      back: { series: 5, residencyId: 11 }, front: { series: 27, residencyId: 0, claim },
+    }));
+    const front = { series: 27, residencyId: 43 };
+    messages[3]?.done?.({ ...prepared, id: 4, front });
+    p.call("volumeFusionFlush", base);
+    expect(messages[4]?.message).toMatchObject({ kind: "fusion", id: 5, serial,
+      front: { ...front, centre: 35, width: 2 }, back: { series: 5, residencyId: 11 } });
+    expect(messages[4]?.message.front).not.toHaveProperty("claim");
+    messages[4]?.done?.({ ...drawn, id: 5, front });
+    expect(base.mprFusion?.applied?.front).toMatchObject({ centre: 35, width: 2 });
+    expect(base.mprResidency).toBe(11);
+    expect(overlay.mprResidency).toBe(13);
+    p.call("volumeFusionLeave", base, true);
+    expect(messages[5]?.message).toEqual({ kind: "fusion-release", id: 6, viewport: 0, generation: 3, serial });
+    expect(messages).toHaveLength(6);
+  });
+
+  it("cancels an old claim received after abandoning the source and advancing the generation", async () => {
+    const file = { arrayBuffer: vi.fn(() => Promise.resolve(new ArrayBuffer(3))) };
+    const { p, base, messages } = setup([file]);
+    p.call("volumeFusionEnter", base, null, "folder");
+    p.call("volumeFusionLeave", base, true);
+    base.mprGeneration = 4;
+    p.call("volumeFusionEnter", base, null, "folder");
+    expect(messages[1]?.message).toEqual({ kind: "fusion-local-claim", id: 2, viewport: 0, generation: 4, series: 28 });
+    messages[0]?.done?.({ kind: "status", id: 1, ok: true, viewport: 0, generation: 3, series: 27, claim: 89n });
+    await vi.waitFor(() => expect(messages[2]?.message).toEqual({
+      kind: "fusion-local-cancel", id: 3, viewport: 0, generation: 3, series: 27, claim: 89n,
+    }));
+    expect(file.arrayBuffer).not.toHaveBeenCalled();
+    expect(base.mprFusion).not.toBeNull();
+  });
+
+  it("cancels a known lease while a file read is in progress and drops its late bytes", async () => {
+    let resolveRead: ((buffer: ArrayBuffer) => void) | undefined;
+    const held = new Promise<ArrayBuffer>((resolve) => { resolveRead = resolve; });
+    const file = { arrayBuffer: vi.fn(() => held) };
+    const { p, base, messages } = setup([file]);
+    p.call("volumeFusionEnter", base, null, "folder");
+    messages[0]?.done?.({ kind: "status", id: 1, ok: true, viewport: 0, generation: 3, series: 27, claim: 89n });
+    await vi.waitFor(() => expect(file.arrayBuffer).toHaveBeenCalledTimes(1));
+    p.call("volumeFusionLeave", base, true);
+    expect(messages[1]?.message).toEqual({ kind: "fusion-local-cancel", id: 2, viewport: 0, generation: 3, series: 27, claim: 89n });
+    resolveRead?.(new ArrayBuffer(3));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(messages).toHaveLength(2);
+  });
+
+  it("releases the exact prepared ticket if cancellation races native claim consumption", async () => {
+    const buffer = new ArrayBuffer(3);
+    const { p, base, messages, prepared, serial } = setup([{ arrayBuffer: () => Promise.resolve(buffer) }]);
+    const owner = { viewport: 0, generation: 3, series: 27 };
+    p.call("volumeFusionEnter", base, null, "folder");
+    messages[0]?.done?.({ kind: "status", id: 1, ok: true, ...owner, claim: 89n });
+    await vi.waitFor(() => expect(messages[1]?.message.kind).toBe("fusion-local-bytes"));
+    messages[1]?.done?.({ kind: "status", id: 2, ok: true, ...owner, claim: 89n, index: 0 });
+    await vi.waitFor(() => expect(messages[2]?.message.kind).toBe("fusion-prepare"));
+    p.call("volumeFusionLeave", base, true);
+    expect(messages[3]?.message).toEqual({ kind: "fusion-local-cancel", id: 4, ...owner, claim: 89n });
+    messages[2]?.done?.({ ...prepared, id: 3, front: { series: 27, residencyId: 43 } });
+    expect(messages[4]?.message).toEqual({ kind: "fusion-release", id: 5, viewport: 0, generation: 3, serial });
+    expect(messages).toHaveLength(5);
+    expect(base.mprFusion).toBeNull();
+  });
+
+  it("handles an unavailable detached claim before reading a file or asking for its window", async () => {
+    const file = { arrayBuffer: vi.fn(() => Promise.resolve(new ArrayBuffer(3))) };
+    const { p, base, messages, fileWindow, refuse } = setup([file]);
+    p.call("volumeFusionEnter", base, null, "folder");
+    const rejection = { kind: "status", id: 1, ok: false, name: "tier-c-unavailable" };
+    messages[0]?.done?.(rejection);
+    await vi.waitFor(() => expect(refuse).toHaveBeenCalledExactlyOnceWith(rejection));
+    expect(fileWindow).not.toHaveBeenCalled();
+    expect(file.arrayBuffer).not.toHaveBeenCalled();
+    expect(messages).toHaveLength(1);
+    expect(base.mprFusion).toBeNull();
+  });
+
+  it("cancels a detached claim on a refused write and keeps the prior ordinary plane", async () => {
+    const buffer = new ArrayBuffer(3);
+    const { p, base, messages, layout, refuse } = setup([{ arrayBuffer: () => Promise.resolve(buffer) }]);
+    const owner = { viewport: 0, generation: 3, series: 27 };
+    p.call("volumeFusionEnter", base, null, "folder");
+    messages[0]?.done?.({ kind: "status", id: 1, ok: true, ...owner, claim: 89n });
+    await vi.waitFor(() => expect(messages[1]?.message.kind).toBe("fusion-local-bytes"));
+    const rejection = { kind: "status", id: 2, ok: false, name: "fusion-budget" };
+    messages[1]?.done?.(rejection);
+    await vi.waitFor(() => expect(messages[2]?.message).toEqual({ kind: "fusion-local-cancel", id: 3, ...owner, claim: 89n }));
+    expect(base.mprFusion).toBeNull();
+    expect(base.mprFacts).toEqual({ width: 32, height: 16 });
+    expect(layout).not.toHaveBeenCalled();
+    expect(refuse).toHaveBeenCalledExactlyOnceWith(rejection);
+    expect(messages).toHaveLength(3);
+  });
 
   it("adopts both held sources without staging or constructing and waits for exact applied facts", () => {
     const { p, base, overlay, messages, layout, prepared, drawn, serial, pair } = setup();
