@@ -12,8 +12,13 @@
 //! times `dims_0 / dims` on each axis.
 
 use ocelli_cache::{BrickCache, BrickKey, BrickSample, Budgeted, VolumeId};
-use ocelli_core::Pt;
-use ocelli_volume::{Level, SlicePresence, Volume, VolumeError, VoxelKind, VoxelStore};
+use ocelli_core::{Pt, Stored};
+use ocelli_pixel::StoredRange;
+use ocelli_volume::PyramidSource::Raw;
+use ocelli_volume::{
+    Level, ModalityLutKind, PyramidError, PyramidSlice, PyramidSource, SlicePresence, Volume,
+    VolumeError, VoxelKind, VoxelStore,
+};
 
 fn bare(dims: [u32; 3], spacing: [f64; 3], kind: VoxelKind) -> Volume {
     let [_dx, _dy, dz] = dims;
@@ -169,10 +174,10 @@ fn assert_u8_constant(bytes: &[u8], value: u8) {
 /// Cell 1 covers x 2..4 and sums `5+5+5+5 = 20` over 8, which is 2.5.
 /// Spacing `[1, 2, 3]` times `[4/2, 2/1, 2/1]` is `[2, 4, 6]`.
 #[test]
-fn fixture_even_box_rounds_ties_away_from_zero() -> Result<(), VolumeError> {
+fn fixture_even_box_rounds_ties_away_from_zero() -> Result<(), PyramidError> {
     let samples = [0_u8, 1, 0, 0, 2, 3, 0, 0, 4, 5, 5, 5, 6, 7, 5, 5];
     let mut volume = filled([4, 2, 2], [1.0, 2.0, 3.0], VoxelKind::U8, &samples)?;
-    let index = volume.downsample_level([2, 1, 1])?;
+    let index = volume.downsample_level([2, 1, 1], Raw)?;
     assert_eq!(index, 1);
     assert_eq!(volume.level_bytes(1)?, &[4, 3]);
     let spacing = volume.level(1)?.spacing;
@@ -183,10 +188,10 @@ fn fixture_even_box_rounds_ties_away_from_zero() -> Result<(), VolumeError> {
 /// AC2. PS3.3 C.7.6.3. Sum `-1-2-3-4-5-6-7+0 = -28`. `-28/8 = -3.5`.
 /// Ties away from zero give `-4`, little-endian `FC FF`.
 #[test]
-fn fixture_signed_tie_rounds_away_from_zero() -> Result<(), VolumeError> {
+fn fixture_signed_tie_rounds_away_from_zero() -> Result<(), PyramidError> {
     let samples = le_i16(&[-1, -2, -3, -4, -5, -6, -7, 0]);
     let mut volume = filled([2, 2, 2], [1.0, 1.0, 1.0], VoxelKind::I16, &samples)?;
-    volume.downsample_level([1, 1, 1])?;
+    volume.downsample_level([1, 1, 1], Raw)?;
     assert_eq!(volume.level_bytes(1)?, &[0xFC, 0xFF]);
     let pair = [
         volume
@@ -210,14 +215,14 @@ fn fixture_signed_tie_rounds_away_from_zero() -> Result<(), VolumeError> {
 /// Child 2 weights 2 and 3: `(2*40 + 3*50) / 5 = 46`.
 /// Spacing x is `1.0 * 5.0 / 3.0` by bits.
 #[test]
-fn fixture_odd_axis_uses_exact_overlap() -> Result<(), VolumeError> {
+fn fixture_odd_axis_uses_exact_overlap() -> Result<(), PyramidError> {
     let mut volume = filled(
         [5, 1, 1],
         [1.0, 1.0, 1.0],
         VoxelKind::U8,
         &[10, 20, 30, 40, 50],
     )?;
-    volume.downsample_level([3, 1, 1])?;
+    volume.downsample_level([3, 1, 1], Raw)?;
     assert_eq!(volume.level_bytes(1)?, &[14, 30, 46]);
     let spacing_x = volume.level(1)?.spacing[0];
     assert_eq!(spacing_x.to_bits(), (1.0_f64 * 5.0 / 3.0).to_bits());
@@ -230,11 +235,11 @@ fn fixture_odd_axis_uses_exact_overlap() -> Result<(), VolumeError> {
 /// `[0, 1, 0, 0]` to `[1, 1, 1]` is `1/4 = 0.25`, which rounds to 0.
 /// Averaging the level 1 pair `(1, 0)` would be 0.5 and would round to 1.
 #[test]
-fn fixture_every_level_is_a_downsample_of_level_zero() -> Result<(), VolumeError> {
+fn fixture_every_level_is_a_downsample_of_level_zero() -> Result<(), PyramidError> {
     let mut volume = filled([4, 1, 1], [1.0, 1.0, 1.0], VoxelKind::U8, &[0, 1, 0, 0])?;
-    volume.downsample_level([2, 1, 1])?;
+    volume.downsample_level([2, 1, 1], Raw)?;
     assert_eq!(volume.level_bytes(1)?, &[1, 0]);
-    volume.downsample_level([1, 1, 1])?;
+    volume.downsample_level([1, 1, 1], Raw)?;
     assert_eq!(volume.level_bytes(2)?, &[0]);
     Ok(())
 }
@@ -243,15 +248,15 @@ fn fixture_every_level_is_a_downsample_of_level_zero() -> Result<(), VolumeError
 /// Eight `u16` samples of 65535 stay 65535. Eight `i16` samples of -32768
 /// stay -32768. PS3.3 C.7.6.3 for the signed minimum.
 #[test]
-fn fixture_extremes_do_not_overflow() -> Result<(), VolumeError> {
+fn fixture_extremes_do_not_overflow() -> Result<(), PyramidError> {
     let unsigned = le_u16(&[0xFFFF; 8]);
     let mut wide = filled([2, 2, 2], [1.0, 1.0, 1.0], VoxelKind::U16, &unsigned)?;
-    wide.downsample_level([1, 1, 1])?;
+    wide.downsample_level([1, 1, 1], Raw)?;
     assert_eq!(wide.level_bytes(1)?, &[0xFF, 0xFF]);
 
     let signed = le_i16(&[-32768; 8]);
     let mut narrow = filled([2, 2, 2], [1.0, 1.0, 1.0], VoxelKind::I16, &signed)?;
-    narrow.downsample_level([1, 1, 1])?;
+    narrow.downsample_level([1, 1, 1], Raw)?;
     assert_eq!(narrow.level_bytes(1)?, &[0x00, 0x80]);
     let pair = [
         narrow
@@ -295,14 +300,14 @@ fn fixture_extremes_do_not_overflow() -> Result<(), VolumeError> {
 /// Rounding the sum to `f32` first is a tie and goes to 41943048.
 /// `41943048 / 3 = 13981016`.
 #[test]
-fn fixture_float_mean() -> Result<(), VolumeError> {
+fn fixture_float_mean() -> Result<(), PyramidError> {
     let mut positive = filled(
         [2, 1, 1],
         [1.0, 1.0, 1.0],
         VoxelKind::F32,
         &le_f32(&[1.0, 4.0]),
     )?;
-    positive.downsample_level([1, 1, 1])?;
+    positive.downsample_level([1, 1, 1], Raw)?;
     assert_eq!(
         read_f32(positive.level_bytes(1)?)?.to_bits(),
         2.5_f32.to_bits()
@@ -314,7 +319,7 @@ fn fixture_float_mean() -> Result<(), VolumeError> {
         VoxelKind::F32,
         &le_f32(&[-3.0, 0.5]),
     )?;
-    mixed.downsample_level([1, 1, 1])?;
+    mixed.downsample_level([1, 1, 1], Raw)?;
     assert_eq!(
         read_f32(mixed.level_bytes(1)?)?.to_bits(),
         (-1.25_f32).to_bits()
@@ -332,7 +337,7 @@ fn fixture_float_mean() -> Result<(), VolumeError> {
         VoxelKind::F32,
         &le_f32(&grid_values),
     )?;
-    grid.downsample_level([1, 2, 2])?;
+    grid.downsample_level([1, 2, 2], Raw)?;
     assert_eq!(read_f32(grid.level_bytes(1)?)?.to_bits(), 6.5_f32.to_bits());
 
     let mut wide_values = Vec::new();
@@ -347,7 +352,7 @@ fn fixture_float_mean() -> Result<(), VolumeError> {
         VoxelKind::F32,
         &le_f32(&wide_values),
     )?;
-    wide.downsample_level([2, 3, 4])?;
+    wide.downsample_level([2, 3, 4], Raw)?;
     assert_eq!(
         read_f32(wide.level_bytes(1)?)?.to_bits(),
         15.5_f32.to_bits()
@@ -359,7 +364,7 @@ fn fixture_float_mean() -> Result<(), VolumeError> {
         VoxelKind::F32,
         &le_f32(&[16_777_216.0, 1.0, 1.0]),
     )?;
-    lost_units.downsample_level([1, 1, 1])?;
+    lost_units.downsample_level([1, 1, 1], Raw)?;
     assert_eq!(
         read_f32(lost_units.level_bytes(1)?)?.to_bits(),
         1_252_698_796
@@ -371,7 +376,7 @@ fn fixture_float_mean() -> Result<(), VolumeError> {
         VoxelKind::F32,
         &le_f32(&[33_554_432.0, 5.0, 8_388_609.0]),
     )?;
-    tie_sum.downsample_level([1, 1, 1])?;
+    tie_sum.downsample_level([1, 1, 1], Raw)?;
     assert_eq!(read_f32(tie_sum.level_bytes(1)?)?.to_bits(), 1_263_883_607);
     Ok(())
 }
@@ -382,7 +387,7 @@ fn fixture_float_mean() -> Result<(), VolumeError> {
 /// The x and y ratios above are both 2, so `[8, 6, 5]` to `[2, 3, 2]` separates them.
 /// `1 * 8/2 = 4`, `1 * 6/3 = 2`, `1 * 5/2 = 2.5`.
 #[test]
-fn fixture_spacing_is_the_dimension_ratio() -> Result<(), VolumeError> {
+fn fixture_spacing_is_the_dimension_ratio() -> Result<(), PyramidError> {
     let voxels = 6 * 4 * 3;
     let mut volume = filled(
         [6, 4, 3],
@@ -390,7 +395,7 @@ fn fixture_spacing_is_the_dimension_ratio() -> Result<(), VolumeError> {
         VoxelKind::U8,
         &repeat_u8(voxels, 0),
     )?;
-    volume.downsample_level([3, 2, 2])?;
+    volume.downsample_level([3, 2, 2], Raw)?;
     let spacing = volume.level(1)?.spacing;
     let expected = [1.0_f64, 1.5, 3.75];
     assert_eq!(spacing.map(f64::to_bits), expected.map(f64::to_bits));
@@ -403,7 +408,7 @@ fn fixture_spacing_is_the_dimension_ratio() -> Result<(), VolumeError> {
         VoxelKind::U8,
         &repeat_u8(8 * 6 * 5, 0),
     )?;
-    axes.downsample_level([2, 3, 2])?;
+    axes.downsample_level([2, 3, 2], Raw)?;
     let distinct = axes.level(1)?.spacing;
     assert_eq!(
         distinct.map(f64::to_bits),
@@ -420,7 +425,7 @@ fn fixture_spacing_is_the_dimension_ratio() -> Result<(), VolumeError> {
 /// U8 `[4, 4, 129]` has grid `[1, 1, 2]`. Level 1 is `[2, 2, 65]`.
 /// `ceil(4 / 2) = 2` and `ceil(129 / 2) = 65`. Floor on z would leave 64.
 #[test]
-fn fixture_pyramid_levels_follow_brick_grid() -> Result<(), VolumeError> {
+fn fixture_pyramid_levels_follow_brick_grid() -> Result<(), PyramidError> {
     let voxels = 130 * 64 * 64;
     let mut wide = filled(
         [130, 64, 64],
@@ -428,7 +433,7 @@ fn fixture_pyramid_levels_follow_brick_grid() -> Result<(), VolumeError> {
         VoxelKind::U16,
         &repeat_u16(voxels, 1000),
     )?;
-    assert_eq!(wide.generate_pyramid()?, 3);
+    assert_eq!(wide.generate_pyramid(Raw)?, 3);
     assert_eq!(wide.level(0)?.dims, [130, 64, 64]);
     assert_eq!(wide.level(1)?.dims, [65, 32, 32]);
     assert_eq!(wide.level(2)?.dims, [33, 16, 16]);
@@ -450,7 +455,7 @@ fn fixture_pyramid_levels_follow_brick_grid() -> Result<(), VolumeError> {
         VoxelKind::U8,
         &repeat_u8(voxels, 7),
     )?;
-    assert_eq!(bytes.generate_pyramid()?, 2);
+    assert_eq!(bytes.generate_pyramid(Raw)?, 2);
     assert_eq!(bytes.brick_grid_at(0)?.edge, 128);
     assert_eq!(bytes.brick_grid_at(1)?.edge, 128);
     assert_eq!(bytes.level(1)?.dims, [65, 32, 32]);
@@ -466,7 +471,7 @@ fn fixture_pyramid_levels_follow_brick_grid() -> Result<(), VolumeError> {
         &repeat_u8(4 * 4 * 129, 3),
     )?;
     assert_eq!(stack.brick_grid_at(0)?.grid, [1, 1, 2]);
-    assert_eq!(stack.generate_pyramid()?, 2);
+    assert_eq!(stack.generate_pyramid(Raw)?, 2);
     assert_eq!(stack.level(1)?.dims, [2, 2, 65]);
     Ok(())
 }
@@ -476,7 +481,7 @@ fn fixture_pyramid_levels_follow_brick_grid() -> Result<(), VolumeError> {
 /// `ceil(3 / 2) = 2`, `ceil(129 / 2) = 65` and `ceil(5 / 2) = 3`.
 /// The one brick has that extent. The next brick on each axis is refused.
 #[test]
-fn fixture_each_axis_keeps_ceil_stop_and_brick_bounds() -> Result<(), VolumeError> {
+fn fixture_each_axis_keeps_ceil_stop_and_brick_bounds() -> Result<(), PyramidError> {
     let mut volume = filled(
         [3, 129, 5],
         [1.0, 1.0, 1.0],
@@ -484,7 +489,7 @@ fn fixture_each_axis_keeps_ceil_stop_and_brick_bounds() -> Result<(), VolumeErro
         &repeat_u8(3 * 129 * 5, 3),
     )?;
     assert_eq!(volume.brick_grid_at(0)?.grid, [1, 2, 1]);
-    assert_eq!(volume.generate_pyramid()?, 2);
+    assert_eq!(volume.generate_pyramid(Raw)?, 2);
     assert_eq!(volume.level(1)?.dims, [2, 65, 3]);
     let brick = volume.cut_level_brick(1, [0, 0, 0])?;
     assert_eq!(brick.extent, [2, 65, 3]);
@@ -505,9 +510,9 @@ fn fixture_each_axis_keeps_ceil_stop_and_brick_bounds() -> Result<(), VolumeErro
 
 /// AC9. A one-brick level 0 gains no coarser level, and a missing index is not level 0.
 #[test]
-fn a_missing_generated_level_is_not_level_zero() -> Result<(), VolumeError> {
+fn a_missing_generated_level_is_not_level_zero() -> Result<(), PyramidError> {
     let mut volume = filled([4, 4, 4], [1.0, 1.0, 1.0], VoxelKind::U8, &repeat_u8(64, 9))?;
-    assert_eq!(volume.generate_pyramid()?, 1);
+    assert_eq!(volume.generate_pyramid(Raw)?, 1);
     assert_eq!(volume.levels.len(), 1);
     let absent = VolumeError::LevelAbsent { index: 1 };
     assert_eq!(volume.level(1), Err(absent));
@@ -523,7 +528,7 @@ fn a_missing_generated_level_is_not_level_zero() -> Result<(), VolumeError> {
 /// AC10. Generation leaves level 0 bytes and the level 0 entry alone.
 /// The budget is the sum of the three level lengths.
 #[test]
-fn generation_keeps_level_zero() -> Result<(), VolumeError> {
+fn generation_keeps_level_zero() -> Result<(), PyramidError> {
     let voxels = 130 * 64 * 64;
     let mut volume = filled(
         [130, 64, 64],
@@ -533,7 +538,7 @@ fn generation_keeps_level_zero() -> Result<(), VolumeError> {
     )?;
     let before = volume.level_bytes(0)?.to_vec();
     let level0 = *volume.level(0)?;
-    volume.generate_pyramid()?;
+    volume.generate_pyramid(Raw)?;
     assert_eq!(volume.level_bytes(0)?, before.as_slice());
     assert_eq!(*volume.level(0)?, level0);
     assert_eq!(volume.bytes(), 1_064_960 + 133_120 + 16_896);
@@ -544,7 +549,7 @@ fn generation_keeps_level_zero() -> Result<(), VolumeError> {
 /// An interior gap and a missing last slice are both refused. The last
 /// slice is `dz - 1`, which an off-by-one completeness loop never visits.
 #[test]
-fn incomplete_level_zero_is_refused() -> Result<(), VolumeError> {
+fn incomplete_level_zero_is_refused() -> Result<(), PyramidError> {
     let mut volume = bare([4, 4, 4], [1.0, 1.0, 1.0], VoxelKind::U8);
     let slice = [1_u8; 16];
     volume.place(0, &slice)?;
@@ -552,12 +557,12 @@ fn incomplete_level_zero_is_refused() -> Result<(), VolumeError> {
     volume.place(3, &slice)?;
     let before = volume.clone();
     assert_eq!(
-        volume.generate_pyramid(),
-        Err(VolumeError::SliceNotPresent { index: 2 })
+        volume.generate_pyramid(Raw),
+        Err(VolumeError::SliceNotPresent { index: 2 }.into())
     );
     assert_eq!(
-        volume.downsample_level([2, 2, 2]),
-        Err(VolumeError::SliceNotPresent { index: 2 })
+        volume.downsample_level([2, 2, 2], Raw),
+        Err(VolumeError::SliceNotPresent { index: 2 }.into())
     );
     assert_eq!(volume.levels.len(), 1);
     assert_eq!(volume.data.len(), 64);
@@ -571,12 +576,12 @@ fn incomplete_level_zero_is_refused() -> Result<(), VolumeError> {
     let last = dz.checked_sub(1).ok_or(VolumeError::LevelShape)?;
     let before_tail = tail.clone();
     assert_eq!(
-        tail.generate_pyramid(),
-        Err(VolumeError::SliceNotPresent { index: last })
+        tail.generate_pyramid(Raw),
+        Err(VolumeError::SliceNotPresent { index: last }.into())
     );
     assert_eq!(
-        tail.downsample_level([2, 2, 2]),
-        Err(VolumeError::SliceNotPresent { index: last })
+        tail.downsample_level([2, 2, 2], Raw),
+        Err(VolumeError::SliceNotPresent { index: last }.into())
     );
     assert_eq!(tail.levels.len(), 1);
     assert_eq!(tail.data.len(), 64);
@@ -591,12 +596,12 @@ fn incomplete_level_zero_is_refused() -> Result<(), VolumeError> {
     caller.append_level([2, 2, 2], &[200_u8; 8])?;
     let before_caller = caller.clone();
     assert_eq!(
-        caller.generate_pyramid(),
-        Err(VolumeError::SliceNotPresent { index: 0 })
+        caller.generate_pyramid(Raw),
+        Err(VolumeError::SliceNotPresent { index: 0 }.into())
     );
     assert_eq!(
-        caller.downsample_level([2, 2, 2]),
-        Err(VolumeError::SliceNotPresent { index: 0 })
+        caller.downsample_level([2, 2, 2], Raw),
+        Err(VolumeError::SliceNotPresent { index: 0 }.into())
     );
     assert_eq!(caller, before_caller);
     Ok(())
@@ -604,50 +609,50 @@ fn incomplete_level_zero_is_refused() -> Result<(), VolumeError> {
 
 /// AC12. A shape that is not strictly coarser leaves the store alone.
 #[test]
-fn a_bad_downsample_shape_leaves_the_store() -> Result<(), VolumeError> {
+fn a_bad_downsample_shape_leaves_the_store() -> Result<(), PyramidError> {
     let mut volume = filled([4, 4, 4], [1.0, 1.0, 1.0], VoxelKind::U8, &repeat_u8(64, 3))?;
     let before = volume.clone();
     assert_eq!(
-        volume.downsample_level([4, 4, 4]),
-        Err(VolumeError::LevelShape)
+        volume.downsample_level([4, 4, 4], Raw),
+        Err(VolumeError::LevelShape.into())
     );
     assert_eq!(
-        volume.downsample_level([0, 2, 2]),
-        Err(VolumeError::LevelShape)
+        volume.downsample_level([0, 2, 2], Raw),
+        Err(VolumeError::LevelShape.into())
     );
     assert_eq!(
-        volume.downsample_level([5, 2, 2]),
-        Err(VolumeError::LevelShape)
+        volume.downsample_level([5, 2, 2], Raw),
+        Err(VolumeError::LevelShape.into())
     );
     assert_eq!(
-        volume.downsample_level([2, 5, 2]),
-        Err(VolumeError::LevelShape)
+        volume.downsample_level([2, 5, 2], Raw),
+        Err(VolumeError::LevelShape.into())
     );
     assert_eq!(
-        volume.downsample_level([2, 2, 5]),
-        Err(VolumeError::LevelShape)
+        volume.downsample_level([2, 2, 5], Raw),
+        Err(VolumeError::LevelShape.into())
     );
     assert_eq!(
-        volume.downsample_level([2, 0, 2]),
-        Err(VolumeError::LevelShape)
+        volume.downsample_level([2, 0, 2], Raw),
+        Err(VolumeError::LevelShape.into())
     );
     assert_eq!(
-        volume.downsample_level([2, 2, 0]),
-        Err(VolumeError::LevelShape)
+        volume.downsample_level([2, 2, 0], Raw),
+        Err(VolumeError::LevelShape.into())
     );
     // `u32::MAX` is past level 0. The shape check returns before the child
     // walk, which would not finish.
     assert_eq!(
-        volume.downsample_level([u32::MAX, 1, 1]),
-        Err(VolumeError::LevelShape)
+        volume.downsample_level([u32::MAX, 1, 1], Raw),
+        Err(VolumeError::LevelShape.into())
     );
     assert_eq!(
-        volume.downsample_level([1, u32::MAX, 1]),
-        Err(VolumeError::LevelShape)
+        volume.downsample_level([1, u32::MAX, 1], Raw),
+        Err(VolumeError::LevelShape.into())
     );
     assert_eq!(
-        volume.downsample_level([1, 1, u32::MAX]),
-        Err(VolumeError::LevelShape)
+        volume.downsample_level([1, 1, u32::MAX], Raw),
+        Err(VolumeError::LevelShape.into())
     );
     assert_eq!(volume, before);
     Ok(())
@@ -655,14 +660,14 @@ fn a_bad_downsample_shape_leaves_the_store() -> Result<(), VolumeError> {
 
 /// One shorter axis is enough. AC3 shortens x. These shorten y and z.
 #[test]
-fn each_axis_can_make_the_level_coarser() -> Result<(), VolumeError> {
+fn each_axis_can_make_the_level_coarser() -> Result<(), PyramidError> {
     let mut y_only = filled([4, 4, 4], [1.0, 1.0, 1.0], VoxelKind::U8, &repeat_u8(64, 3))?;
-    y_only.downsample_level([4, 2, 4])?;
+    y_only.downsample_level([4, 2, 4], Raw)?;
     assert_eq!(y_only.level(1)?.dims, [4, 2, 4]);
     assert_u8_constant(y_only.level_bytes(1)?, 3);
 
     let mut z_only = filled([4, 4, 4], [1.0, 1.0, 1.0], VoxelKind::U8, &repeat_u8(64, 3))?;
-    z_only.downsample_level([4, 4, 2])?;
+    z_only.downsample_level([4, 4, 2], Raw)?;
     assert_eq!(z_only.level(1)?.dims, [4, 4, 2]);
     assert_u8_constant(z_only.level_bytes(1)?, 3);
     Ok(())
@@ -676,20 +681,20 @@ fn each_axis_can_make_the_level_coarser() -> Result<(), VolumeError> {
 /// Child `(0, 0, 0)` sums `6*1 + 4*2 + 3*6 + 2*7 = 46`. `46/15` rounds to 3.
 /// The six children round to `3, 5, 6, 10, 11, 13`.
 #[test]
-fn fixture_y_and_z_overlaps_differ() -> Result<(), VolumeError> {
+fn fixture_y_and_z_overlaps_differ() -> Result<(), PyramidError> {
     let samples = [1_u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
     let mut volume = filled([1, 5, 3], [1.0, 1.0, 1.0], VoxelKind::U8, &samples)?;
-    volume.downsample_level([1, 3, 2])?;
+    volume.downsample_level([1, 3, 2], Raw)?;
     assert_eq!(volume.level_bytes(1)?, &[3, 5, 6, 10, 11, 13]);
     Ok(())
 }
 
 /// AC13. A level 1 brick is cut from that level and shares the one brick cache.
 #[test]
-fn level_bricks_share_one_cache() -> Result<(), VolumeError> {
+fn level_bricks_share_one_cache() -> Result<(), PyramidError> {
     let samples = [0_u8, 1, 0, 0, 2, 3, 0, 0, 4, 5, 5, 5, 6, 7, 5, 5];
     let mut volume = filled([4, 2, 2], [1.0, 2.0, 3.0], VoxelKind::U8, &samples)?;
-    volume.downsample_level([2, 1, 1])?;
+    volume.downsample_level([2, 1, 1], Raw)?;
     let coarse = volume.cut_level_brick(1, [0, 0, 0])?;
     assert_eq!(coarse.extent, [2, 1, 1]);
     assert_eq!(coarse.samples, vec![4, 3]);
@@ -727,7 +732,7 @@ fn level_bricks_share_one_cache() -> Result<(), VolumeError> {
 
 /// AC14. A second generation replaces levels above 0 with the same bytes.
 #[test]
-fn regenerating_is_idempotent() -> Result<(), VolumeError> {
+fn regenerating_is_idempotent() -> Result<(), PyramidError> {
     let voxels = 130 * 64 * 64;
     let mut volume = filled(
         [130, 64, 64],
@@ -735,9 +740,9 @@ fn regenerating_is_idempotent() -> Result<(), VolumeError> {
         VoxelKind::U16,
         &repeat_u16(voxels, 1000),
     )?;
-    assert_eq!(volume.generate_pyramid()?, 3);
+    assert_eq!(volume.generate_pyramid(Raw)?, 3);
     let first = volume.clone();
-    assert_eq!(volume.generate_pyramid()?, 3);
+    assert_eq!(volume.generate_pyramid(Raw)?, 3);
     assert_eq!(volume.levels, first.levels);
     assert_eq!(volume.data, first.data);
     assert_eq!(volume.bytes(), first.bytes());
@@ -751,7 +756,7 @@ fn regenerating_is_idempotent() -> Result<(), VolumeError> {
 /// constant, so level 1 is 7 after generation. Skipping the truncation
 /// would leave the appended 200 in place.
 #[test]
-fn generate_pyramid_replaces_caller_appended_levels() -> Result<(), VolumeError> {
+fn generate_pyramid_replaces_caller_appended_levels() -> Result<(), PyramidError> {
     let voxels = 130 * 64 * 64;
     let mut volume = filled(
         [130, 64, 64],
@@ -763,7 +768,7 @@ fn generate_pyramid_replaces_caller_appended_levels() -> Result<(), VolumeError>
     let index = volume.append_level([65, 32, 32], &repeat_u8(coarse, 200))?;
     assert_eq!(index, 1);
     assert_u8_constant(volume.level_bytes(1)?, 200);
-    assert_eq!(volume.generate_pyramid()?, 2);
+    assert_eq!(volume.generate_pyramid(Raw)?, 2);
     assert_eq!(volume.levels.len(), 2);
     assert_u8_constant(volume.level_bytes(0)?, 7);
     assert_u8_constant(volume.level_bytes(1)?, 7);
@@ -775,10 +780,10 @@ fn generate_pyramid_replaces_caller_appended_levels() -> Result<(), VolumeError>
 /// AC15. A successful place drops levels above 0. A short buffer does not.
 /// An index past the last slice does not either.
 #[test]
-fn placing_level_zero_drops_stale_levels() -> Result<(), VolumeError> {
+fn placing_level_zero_drops_stale_levels() -> Result<(), PyramidError> {
     let samples = [0_u8, 1, 0, 0, 2, 3, 0, 0, 4, 5, 5, 5, 6, 7, 5, 5];
     let mut volume = filled([4, 2, 2], [1.0, 2.0, 3.0], VoxelKind::U8, &samples)?;
-    volume.downsample_level([2, 1, 1])?;
+    volume.downsample_level([2, 1, 1], Raw)?;
     assert_eq!(volume.level_bytes(1)?, &[4, 3]);
     assert_eq!(volume.data.len(), 18);
     let refused = volume.place(0, &[1, 2, 3]);
@@ -815,10 +820,10 @@ fn placing_level_zero_drops_stale_levels() -> Result<(), VolumeError> {
 /// The odd axis puts voxel 2 at `2.5 * 5 / 3 - 0.5`.
 /// Level 0 maps a voxel to itself, including a fractional index.
 #[test]
-fn fixture_level_voxel_centres() -> Result<(), VolumeError> {
+fn fixture_level_voxel_centres() -> Result<(), PyramidError> {
     let samples = [0_u8, 1, 0, 0, 2, 3, 0, 0, 4, 5, 5, 5, 6, 7, 5, 5];
     let mut even = filled([4, 2, 2], [1.0, 2.0, 3.0], VoxelKind::U8, &samples)?;
-    even.downsample_level([2, 1, 1])?;
+    even.downsample_level([2, 1, 1], Raw)?;
     let origin = even.level_voxel_to_level0(1, [0.0, 0.0, 0.0])?;
     assert_eq!(origin.map(f64::to_bits), [0.5, 0.5, 0.5].map(f64::to_bits));
     let next = even.level_voxel_to_level0(1, [1.0, 0.0, 0.0])?;
@@ -843,7 +848,7 @@ fn fixture_level_voxel_centres() -> Result<(), VolumeError> {
         VoxelKind::U8,
         &[10, 20, 30, 40, 50],
     )?;
-    odd.downsample_level([3, 1, 1])?;
+    odd.downsample_level([3, 1, 1], Raw)?;
     let [x, y, z] = odd.level_voxel_to_level0(1, [2.0, 0.0, 0.0])?;
     let expected_x = 2.5 * 5.0 / 3.0 - 0.5;
     assert!((x - expected_x).abs() < 1e-12);
@@ -855,7 +860,7 @@ fn fixture_level_voxel_centres() -> Result<(), VolumeError> {
     // y is `(2.5) * 5 / 3 - 0.5 = 11/3`.
     // z dims match, so 0.25 stays 0.25.
     let mut split = filled([2, 5, 1], [1.0, 1.0, 1.0], VoxelKind::U8, &repeat_u8(10, 0))?;
-    split.downsample_level([1, 3, 1])?;
+    split.downsample_level([1, 3, 1], Raw)?;
     let [sx, sy, sz] = split.level_voxel_to_level0(1, [0.0, 2.0, 0.25])?;
     assert_eq!(sx.to_bits(), 0.5_f64.to_bits());
     let expected_sy = 2.5 * 5.0 / 3.0 - 0.5;
@@ -893,14 +898,14 @@ fn fixture_level_voxel_centres() -> Result<(), VolumeError> {
 ///
 /// F32 `[2, 1, 1]` of `1.0, 3.0` is the mean `2.0`.
 #[test]
-fn coarse_level_brick_keeps_its_sample_kind() -> Result<(), VolumeError> {
+fn coarse_level_brick_keeps_its_sample_kind() -> Result<(), PyramidError> {
     let mut wide = filled(
         [130, 4, 1],
         [1.0, 1.0, 1.0],
         VoxelKind::U16,
         &ramp_u16([130, 4, 1], 300)?,
     )?;
-    assert_eq!(wide.generate_pyramid()?, 3);
+    assert_eq!(wide.generate_pyramid(Raw)?, 3);
     let brick = wide.cut_level_brick(1, [0, 0, 0])?;
     assert_eq!(brick.sample, BrickSample::U16);
     assert_eq!(brick.extent, [64, 2, 1]);
@@ -926,7 +931,7 @@ fn coarse_level_brick_keeps_its_sample_kind() -> Result<(), VolumeError> {
         VoxelKind::I16,
         &le_i16(&[-3, -3]),
     )?;
-    signed.downsample_level([1, 1, 1])?;
+    signed.downsample_level([1, 1, 1], Raw)?;
     let signed_brick = signed.cut_level_brick(1, [0, 0, 0])?;
     assert_eq!(signed_brick.sample, BrickSample::I16);
     assert_eq!(signed_brick.extent, [1, 1, 1]);
@@ -938,7 +943,7 @@ fn coarse_level_brick_keeps_its_sample_kind() -> Result<(), VolumeError> {
         VoxelKind::F32,
         &le_f32(&[1.0, 3.0]),
     )?;
-    floats.downsample_level([1, 1, 1])?;
+    floats.downsample_level([1, 1, 1], Raw)?;
     let float_brick = floats.cut_level_brick(1, [0, 0, 0])?;
     assert_eq!(float_brick.sample, BrickSample::F32);
     assert_eq!(float_brick.extent, [1, 1, 1]);
@@ -1021,19 +1026,19 @@ fn level_zero_cut_forwards_each_brick_coordinate() -> Result<(), VolumeError> {
 
 /// Two gaps. The refusal names the first absent slice, index 0, not index 2.
 #[test]
-fn the_first_absent_slice_is_the_one_named() -> Result<(), VolumeError> {
+fn the_first_absent_slice_is_the_one_named() -> Result<(), PyramidError> {
     let mut volume = bare([4, 4, 4], [1.0, 1.0, 1.0], VoxelKind::U8);
     let slice = [1_u8; 16];
     volume.place(1, &slice)?;
     volume.place(3, &slice)?;
     let before = volume.clone();
     assert_eq!(
-        volume.generate_pyramid(),
-        Err(VolumeError::SliceNotPresent { index: 0 })
+        volume.generate_pyramid(Raw),
+        Err(VolumeError::SliceNotPresent { index: 0 }.into())
     );
     assert_eq!(
-        volume.downsample_level([2, 2, 2]),
-        Err(VolumeError::SliceNotPresent { index: 0 })
+        volume.downsample_level([2, 2, 2], Raw),
+        Err(VolumeError::SliceNotPresent { index: 0 }.into())
     );
     assert_eq!(volume, before);
     Ok(())
@@ -1042,23 +1047,23 @@ fn the_first_absent_slice_is_the_one_named() -> Result<(), VolumeError> {
 /// Completeness is checked before the shape. Both are wrong here, and the
 /// absent slice is the error that comes back. The volume stays as it was.
 #[test]
-fn an_incomplete_volume_reports_the_gap_before_the_shape() -> Result<(), VolumeError> {
+fn an_incomplete_volume_reports_the_gap_before_the_shape() -> Result<(), PyramidError> {
     let mut volume = bare([4, 4, 4], [1.0, 1.0, 1.0], VoxelKind::U8);
     volume.place(0, &[1_u8; 16])?;
     let before = volume.clone();
     assert_eq!(
-        volume.downsample_level([4, 4, 4]),
-        Err(VolumeError::SliceNotPresent { index: 1 })
+        volume.downsample_level([4, 4, 4], Raw),
+        Err(VolumeError::SliceNotPresent { index: 1 }.into())
     );
     assert_eq!(
-        volume.downsample_level([0, 2, 2]),
-        Err(VolumeError::SliceNotPresent { index: 1 })
+        volume.downsample_level([0, 2, 2], Raw),
+        Err(VolumeError::SliceNotPresent { index: 1 }.into())
     );
     // Completeness wins before a child walk. `u32::MAX` is also the wrong
     // shape, and walking it would not finish.
     assert_eq!(
-        volume.downsample_level([u32::MAX, 1, 1]),
-        Err(VolumeError::SliceNotPresent { index: 1 })
+        volume.downsample_level([u32::MAX, 1, 1], Raw),
+        Err(VolumeError::SliceNotPresent { index: 1 }.into())
     );
     assert_eq!(volume, before);
     Ok(())
@@ -1071,7 +1076,7 @@ fn an_incomplete_volume_reports_the_gap_before_the_shape() -> Result<(), VolumeE
 /// The child that follows is longer than the zero axis, and the shape check
 /// refuses it.
 #[test]
-fn a_zero_dimension_returns_level_shape() -> Result<(), VolumeError> {
+fn a_zero_dimension_returns_level_shape() -> Result<(), PyramidError> {
     let shapes = [[0, 4, 4], [4, 0, 4], [4, 4, 0]];
     for dims in shapes {
         let mut volume = bare(dims, [1.0, 1.0, 1.0], VoxelKind::U8);
@@ -1082,7 +1087,10 @@ fn a_zero_dimension_returns_level_shape() -> Result<(), VolumeError> {
             index += 1;
         }
         let before = volume.clone();
-        assert_eq!(volume.generate_pyramid(), Err(VolumeError::LevelShape));
+        assert_eq!(
+            volume.generate_pyramid(Raw),
+            Err(VolumeError::LevelShape.into())
+        );
         assert_eq!(volume.levels.len(), 1);
         assert_eq!(volume, before);
     }
@@ -1093,14 +1101,14 @@ fn a_zero_dimension_returns_level_shape() -> Result<(), VolumeError> {
 /// Both calls ask for level 0 after the completeness check and return
 /// [`VolumeError::LevelAbsent`] with index 0. The volume is unchanged.
 #[test]
-fn an_empty_level_axis_returns_level_absent() -> Result<(), VolumeError> {
+fn an_empty_level_axis_returns_level_absent() -> Result<(), PyramidError> {
     let mut volume = filled([2, 1, 1], [1.0, 1.0, 1.0], VoxelKind::U8, &[1, 2])?;
     volume.levels.clear();
     let before = volume.clone();
     let absent = VolumeError::LevelAbsent { index: 0 };
-    assert_eq!(volume.downsample_level([1, 1, 1]), Err(absent));
+    assert_eq!(volume.downsample_level([1, 1, 1], Raw), Err(absent.into()));
     assert_eq!(volume, before);
-    assert_eq!(volume.generate_pyramid(), Err(absent));
+    assert_eq!(volume.generate_pyramid(Raw), Err(absent.into()));
     assert_eq!(volume, before);
     Ok(())
 }
@@ -1118,7 +1126,7 @@ fn an_empty_level_axis_returns_level_absent() -> Result<(), VolumeError> {
 /// Dividing by the full weight 8 would give 3.5. Propagating the NaN
 /// would write `0x7fc0_0000`.
 #[test]
-fn fixture_one_nan_is_left_out_and_reweighted() -> Result<(), VolumeError> {
+fn fixture_one_nan_is_left_out_and_reweighted() -> Result<(), PyramidError> {
     let mut volume = filled(
         [2, 2, 2],
         [1.0, 1.0, 1.0],
@@ -1134,7 +1142,7 @@ fn fixture_one_nan_is_left_out_and_reweighted() -> Result<(), VolumeError> {
             f32::from_bits(0x7fc0_0001),
         ]),
     )?;
-    volume.downsample_level([1, 1, 1])?;
+    volume.downsample_level([1, 1, 1], Raw)?;
     assert_eq!(read_f32(volume.level_bytes(1)?)?.to_bits(), 0x4080_0000);
     Ok(())
 }
@@ -1152,14 +1160,14 @@ fn fixture_one_nan_is_left_out_and_reweighted() -> Result<(), VolumeError> {
 /// and finite weight 2. `3 / 2 = 1.5`, bits `0x3fc0_0000`.
 /// Keeping either infinity would yield infinity or a NaN.
 #[test]
-fn fixture_infinity_is_left_out_and_reweighted() -> Result<(), VolumeError> {
+fn fixture_infinity_is_left_out_and_reweighted() -> Result<(), PyramidError> {
     let mut pair = filled(
         [2, 1, 1],
         [1.0, 1.0, 1.0],
         VoxelKind::F32,
         &le_f32(&[f32::INFINITY, 1.0]),
     )?;
-    pair.downsample_level([1, 1, 1])?;
+    pair.downsample_level([1, 1, 1], Raw)?;
     assert_eq!(read_f32(pair.level_bytes(1)?)?.to_bits(), 0x3f80_0000);
 
     let mut wide = filled(
@@ -1168,7 +1176,7 @@ fn fixture_infinity_is_left_out_and_reweighted() -> Result<(), VolumeError> {
         VoxelKind::F32,
         &le_f32(&[f32::NEG_INFINITY, -3.0, 6.0, f32::INFINITY]),
     )?;
-    wide.downsample_level([1, 1, 1])?;
+    wide.downsample_level([1, 1, 1], Raw)?;
     assert_eq!(read_f32(wide.level_bytes(1)?)?.to_bits(), 0x3fc0_0000);
     Ok(())
 }
@@ -1185,7 +1193,7 @@ fn fixture_infinity_is_left_out_and_reweighted() -> Result<(), VolumeError> {
 /// and `0x7fff_ffff`. `[2, 1, 1]` of `+inf, +inf`, of `-inf, -inf`, and of
 /// `+inf, -inf` are the same empty box. Each child is `0x7fc0_0000`.
 #[test]
-fn fixture_a_box_with_no_finite_sample_is_canonical_nan() -> Result<(), VolumeError> {
+fn fixture_a_box_with_no_finite_sample_is_canonical_nan() -> Result<(), PyramidError> {
     let mut payloads = filled(
         [2, 2, 1],
         [1.0, 1.0, 1.0],
@@ -1197,7 +1205,7 @@ fn fixture_a_box_with_no_finite_sample_is_canonical_nan() -> Result<(), VolumeEr
             f32::from_bits(0x7fff_ffff),
         ]),
     )?;
-    payloads.downsample_level([1, 1, 1])?;
+    payloads.downsample_level([1, 1, 1], Raw)?;
     assert_eq!(read_f32(payloads.level_bytes(1)?)?.to_bits(), 0x7fc0_0000);
 
     let pairs = [
@@ -1207,7 +1215,7 @@ fn fixture_a_box_with_no_finite_sample_is_canonical_nan() -> Result<(), VolumeEr
     ];
     for pair in pairs {
         let mut volume = filled([2, 1, 1], [1.0, 1.0, 1.0], VoxelKind::F32, &le_f32(&pair))?;
-        volume.downsample_level([1, 1, 1])?;
+        volume.downsample_level([1, 1, 1], Raw)?;
         assert_eq!(read_f32(volume.level_bytes(1)?)?.to_bits(), 0x7fc0_0000);
     }
     Ok(())
@@ -1226,7 +1234,7 @@ fn fixture_a_box_with_no_finite_sample_is_canonical_nan() -> Result<(), VolumeEr
 /// `0x8000_0000`, and the zero-sign rule then writes `0x0000_0000`.
 /// Two copies of `0x8000_0001` have mean `-2^-149`, bits `0x8000_0001`.
 #[test]
-fn fixture_negative_zero_is_written_as_positive_zero() -> Result<(), VolumeError> {
+fn fixture_negative_zero_is_written_as_positive_zero() -> Result<(), PyramidError> {
     let zeros = [
         [f32::from_bits(0x8000_0000), f32::from_bits(0x8000_0000)],
         [f32::from_bits(0x8000_0000), 0.0],
@@ -1235,7 +1243,7 @@ fn fixture_negative_zero_is_written_as_positive_zero() -> Result<(), VolumeError
     ];
     for pair in zeros {
         let mut volume = filled([2, 1, 1], [1.0, 1.0, 1.0], VoxelKind::F32, &le_f32(&pair))?;
-        volume.downsample_level([1, 1, 1])?;
+        volume.downsample_level([1, 1, 1], Raw)?;
         assert_eq!(read_f32(volume.level_bytes(1)?)?.to_bits(), 0x0000_0000);
     }
 
@@ -1245,7 +1253,7 @@ fn fixture_negative_zero_is_written_as_positive_zero() -> Result<(), VolumeError
         VoxelKind::F32,
         &le_f32(&[f32::from_bits(0x8000_0001), f32::from_bits(0x8000_0001)]),
     )?;
-    control.downsample_level([1, 1, 1])?;
+    control.downsample_level([1, 1, 1], Raw)?;
     assert_eq!(read_f32(control.level_bytes(1)?)?.to_bits(), 0x8000_0001);
     Ok(())
 }
@@ -1266,14 +1274,14 @@ fn fixture_negative_zero_is_written_as_positive_zero() -> Result<(), VolumeError
 /// out, so `2 * 40 / 2 = 40.0`, bits `0x4220_0000`.
 /// Dividing by the full weight 5 would give 6, 26 and 16.
 #[test]
-fn fixture_odd_axis_reweights_by_finite_overlap() -> Result<(), VolumeError> {
+fn fixture_odd_axis_reweights_by_finite_overlap() -> Result<(), PyramidError> {
     let mut volume = filled(
         [5, 1, 1],
         [1.0, 1.0, 1.0],
         VoxelKind::F32,
         &le_f32(&[10.0, f32::from_bits(0x7fc0_0001), 30.0, 40.0, f32::INFINITY]),
     )?;
-    volume.downsample_level([3, 1, 1])?;
+    volume.downsample_level([3, 1, 1], Raw)?;
     let level = volume.level_bytes(1)?;
     assert_eq!(f32_bits_at(level, 0)?, 0x4120_0000);
     assert_eq!(f32_bits_at(level, 1)?, 0x4202_0000);
@@ -1295,18 +1303,18 @@ fn fixture_odd_axis_reweights_by_finite_overlap() -> Result<(), VolumeError> {
 /// and the finite weight is 3. `9 / 3 = 3.0`, bits `0x4040_0000`.
 /// Averaging the level 1 pair `(1.0, 4.0)` would give 2.5.
 #[test]
-fn fixture_reweighting_reads_level_zero() -> Result<(), VolumeError> {
+fn fixture_reweighting_reads_level_zero() -> Result<(), PyramidError> {
     let mut volume = filled(
         [4, 1, 1],
         [1.0, 1.0, 1.0],
         VoxelKind::F32,
         &le_f32(&[f32::from_bits(0x7fc0_0001), 1.0, 3.0, 5.0]),
     )?;
-    volume.downsample_level([2, 1, 1])?;
+    volume.downsample_level([2, 1, 1], Raw)?;
     let middle = volume.level_bytes(1)?;
     assert_eq!(f32_bits_at(middle, 0)?, 1.0_f32.to_bits());
     assert_eq!(f32_bits_at(middle, 1)?, 4.0_f32.to_bits());
-    volume.downsample_level([1, 1, 1])?;
+    volume.downsample_level([1, 1, 1], Raw)?;
     assert_eq!(read_f32(volume.level_bytes(2)?)?.to_bits(), 0x4040_0000);
     Ok(())
 }
@@ -1320,7 +1328,7 @@ fn fixture_reweighting_reads_level_zero() -> Result<(), VolumeError> {
 /// A coarser axis returns NaN or the same-signed infinity. The NaN payload
 /// on that coarser axis is not pinned.
 #[test]
-fn non_finite_centres_follow_ieee_arithmetic() -> Result<(), VolumeError> {
+fn non_finite_centres_follow_ieee_arithmetic() -> Result<(), PyramidError> {
     let payload = f64::from_bits(0x7ff8_0000_0000_0001);
     let level0 = bare([4, 1, 1], [1.0, 1.0, 1.0], VoxelKind::U8);
     let same = level0.level_voxel_to_level0(0, [payload, f64::INFINITY, f64::NEG_INFINITY])?;
@@ -1329,10 +1337,242 @@ fn non_finite_centres_follow_ieee_arithmetic() -> Result<(), VolumeError> {
     assert_eq!(same[2].to_bits(), f64::NEG_INFINITY.to_bits());
 
     let mut coarse = filled([2, 2, 2], [1.0, 1.0, 1.0], VoxelKind::U8, &repeat_u8(8, 1))?;
-    coarse.downsample_level([1, 1, 1])?;
+    coarse.downsample_level([1, 1, 1], Raw)?;
     let mapped = coarse.level_voxel_to_level0(1, [payload, f64::INFINITY, f64::NEG_INFINITY])?;
     assert!(mapped[0].is_nan());
     assert!(mapped[1].is_infinite() && mapped[1].is_sign_positive());
     assert!(mapped[2].is_infinite() && mapped[2].is_sign_negative());
+    Ok(())
+}
+
+/// F-276 AC2. PS3.3 C.7.5.1.1.2 excludes stored padding before the
+/// C.11.1 modality transform. For three slices reduced to two, the first
+/// child's parent weights are [2, 1] and the second child's are [1, 2].
+/// Only slice 0 marks -2000 as padding. The first mean is 10 / 1 = 10,
+/// and the second mean is (10 + 2 * 40) / 3 = 30.
+#[test]
+fn dicom_padding_removes_the_stored_value_and_its_overlap_weight() -> Result<(), PyramidError> {
+    let mut volume = filled(
+        [1, 1, 3],
+        [1.0, 1.0, 1.0],
+        VoxelKind::I16,
+        &le_i16(&[-2000, 10, 40]),
+    )?;
+    let slices = [
+        pyramid_slice(1.0, -1024.0, Some((-2000.0, -1999.0))),
+        pyramid_slice(1.0, -1024.0, None),
+        pyramid_slice(1.0, -1024.0, None),
+    ];
+    let index = volume.downsample_level([1, 1, 2], PyramidSource::Dicom(&slices))?;
+    assert_eq!(volume.level_bytes(index)?, le_i16(&[10, 30]));
+    Ok(())
+}
+
+fn pyramid_slice(slope: f32, intercept: f32, padding: Option<(f32, f32)>) -> PyramidSlice {
+    PyramidSlice {
+        modality_lut: ModalityLutKind::Rescale,
+        slope,
+        intercept,
+        padding: padding.map(|(value, limit)| StoredRange {
+            low: Stored(value),
+            high: Stored(limit),
+        }),
+    }
+}
+
+/// F-276 AC1. PS3.3 C.11.1 maps SV to m*SV+b, so the modality mean of
+/// 10 and 20 with slopes 1 and 2 is 25, not the stored mean 15.
+/// Also vary only the intercept to reject an incomplete agreement check.
+#[test]
+fn dicom_affine_disagreement_preserves_an_existing_level() -> Result<(), PyramidError> {
+    let mut volume = filled([1, 1, 2], [1.0; 3], VoxelKind::U8, &[10, 20])?;
+    volume.append_level([1, 1, 1], &[17])?;
+    let before = volume.clone();
+    for second in [pyramid_slice(2.0, 0.0, None), pyramid_slice(1.0, 1.0, None)] {
+        let slices = [pyramid_slice(1.0, 0.0, None), second];
+        assert_eq!(
+            volume.downsample_level([1, 1, 1], PyramidSource::Dicom(&slices)),
+            Err(VolumeError::ModalityDisagreement.into())
+        );
+        assert_eq!(volume, before);
+    }
+    Ok(())
+}
+
+/// F-276 AC3 and AC5. PS3.3 C.7.5.1.1.2 includes both padding endpoints.
+/// Literal signed values -4 and -2 are padding only on the first slice.
+/// In the second slice (-4 + -7) / 2 = -5.5 rounds to -6, and
+/// (-2 + 1) / 2 = -0.5 rounds to -1. The x reduction does not mix
+/// slices, so the incompatible PS3.3 C.11.1 rescales do not conflict.
+#[test]
+fn dicom_padding_is_inclusive_and_scoped_to_its_slice() -> Result<(), PyramidError> {
+    for padding in [(-2.0, -4.0), (-4.0, -2.0)] {
+        let input = le_i16(&[-4, -8, -2, 0, -4, -7, -2, 1]);
+        let mut volume = filled([4, 1, 2], [1.0; 3], VoxelKind::I16, &input)?;
+        let slices = [
+            pyramid_slice(1.0, 0.0, Some(padding)),
+            pyramid_slice(2.0, 3.0, None),
+        ];
+        let index = volume.downsample_level([2, 1, 2], PyramidSource::Dicom(&slices))?;
+        assert_eq!(volume.level_bytes(index)?, le_i16(&[-8, 0, -6, -1]));
+    }
+    Ok(())
+}
+
+/// F-276 AC4 and AC7. C.7.5.1.1.2 applies to level zero's stored values.
+/// Two zero-valued parents offer no integer mean when both are padding.
+/// In the valid two-slice control -1 and 1 yield exactly 0, even when
+/// one source slice reserves 0 for padding.
+#[test]
+fn all_padding_has_no_integer_mean_but_a_derived_padding_code_is_valid() -> Result<(), PyramidError>
+{
+    let mut empty = filled([2, 1, 1], [1.0; 3], VoxelKind::U8, &[0, 0])?;
+    empty.append_level([1, 1, 1], &[23])?;
+    let before = empty.clone();
+    let slices = [pyramid_slice(1.0, 0.0, Some((0.0, 0.0)))];
+    assert_eq!(
+        empty.downsample_level([1, 1, 1], PyramidSource::Dicom(&slices)),
+        Err(PyramidError::AllPadding { voxel: [0, 0, 0] })
+    );
+    assert_eq!(empty, before);
+    let valid = [pyramid_slice(1.0, 0.0, None)];
+    let retry = empty.downsample_level([1, 1, 1], PyramidSource::Dicom(&valid))?;
+    assert_eq!(empty.level_bytes(retry)?, &[0]);
+
+    let mut signed = filled([1, 1, 2], [1.0; 3], VoxelKind::I16, &le_i16(&[-1, 1]))?;
+    let slices = [
+        pyramid_slice(1.0, 0.0, Some((0.0, 0.0))),
+        pyramid_slice(1.0, 0.0, None),
+    ];
+    let index = signed.downsample_level([1, 1, 1], PyramidSource::Dicom(&slices))?;
+    assert_eq!(signed.level_bytes(index)?, &[0, 0]);
+    assert_eq!(
+        signed.cut_level_brick(index, [0, 0, 0])?.samples.as_slice(),
+        &[0, 0]
+    );
+    Ok(())
+}
+
+/// F-276 AC4. On level 1 each child z span meets only equal C.11.1
+/// transforms. On level 2 the only child z span meets both slopes.
+#[test]
+fn a_late_pyramid_refusal_keeps_the_previous_axis_and_its_bricks() -> Result<(), PyramidError> {
+    let mut volume = filled([513, 1, 4], [1.0; 3], VoxelKind::U8, &repeat_u8(513 * 4, 9))?;
+    volume.append_level([3, 1, 1], &[1, 2, 3])?;
+    let old_brick = volume.cut_level_brick(1, [0, 0, 0])?;
+    let before = volume.clone();
+    let first = pyramid_slice(1.0, 0.0, None);
+    let second = pyramid_slice(2.0, 0.0, None);
+    let mixed = [first, first, second, second];
+    assert_eq!(
+        volume.generate_pyramid(PyramidSource::Dicom(&mixed)),
+        Err(VolumeError::ModalityDisagreement.into())
+    );
+    assert_eq!(volume, before);
+    assert_eq!(volume.cut_level_brick(1, [0, 0, 0])?, old_brick);
+
+    let uniform = [first; 4];
+    assert_eq!(volume.generate_pyramid(PyramidSource::Dicom(&uniform))?, 4);
+    assert_u8_constant(volume.level_bytes(1)?, 9);
+    assert_u8_constant(volume.level_bytes(2)?, 9);
+    assert_u8_constant(volume.level_bytes(3)?, 9);
+    Ok(())
+}
+
+/// F-276 AC4. Float padding uses the same stored-range policy. With
+/// [1.5, NaN] there is no finite non-padding overlap. F-222 uses 0x7fc0_0000.
+/// In the next child [-2.5, 4.5], the declared padding leaves only -2.5.
+#[test]
+fn floating_padding_and_nonfinite_samples_share_the_finite_weight() -> Result<(), PyramidError> {
+    let mut volume = filled(
+        [4, 1, 1],
+        [1.0; 3],
+        VoxelKind::F32,
+        &le_f32(&[1.5, f32::NAN, -2.5, 4.5]),
+    )?;
+    let slices = [pyramid_slice(2.0, 1.0, Some((1.5, 4.5)))];
+    let index = volume.downsample_level([2, 1, 1], PyramidSource::Dicom(&slices))?;
+    let bytes = volume.level_bytes(index)?;
+    assert_eq!(f32_bits_at(bytes, 0)?, 0x7fc0_0000);
+    assert_eq!(f32_bits_at(bytes, 1)?, (-2.5_f32).to_bits());
+    Ok(())
+}
+
+#[test]
+fn dicom_pyramid_requires_complete_and_valid_source_descriptors() -> Result<(), PyramidError> {
+    let mut volume = bare([2, 1, 2], [1.0; 3], VoxelKind::U8);
+    assert_eq!(
+        volume.downsample_level([1, 1, 1], PyramidSource::Dicom(&[])),
+        Err(VolumeError::SliceNotPresent { index: 0 }.into())
+    );
+    place_all(&mut volume, &[1, 2, 3, 4])?;
+    let before = volume.clone();
+    let valid = pyramid_slice(1.0, 0.0, None);
+    let sequence = PyramidSlice {
+        modality_lut: ModalityLutKind::Sequence,
+        ..valid
+    };
+    for (invalid, refusal) in [
+        (
+            pyramid_slice(f32::NAN, 0.0, None),
+            PyramidError::InvalidRescale { slice: 1 },
+        ),
+        (
+            pyramid_slice(1.0, f32::INFINITY, None),
+            PyramidError::InvalidRescale { slice: 1 },
+        ),
+        (
+            pyramid_slice(1.0, 0.0, Some((0.0, f32::INFINITY))),
+            PyramidError::InvalidPadding { slice: 1 },
+        ),
+        (
+            pyramid_slice(1.0, 0.0, Some((-1.0, 3.0))),
+            PyramidError::InvalidPadding { slice: 1 },
+        ),
+        (
+            pyramid_slice(1.0, 0.0, Some((0.0, 3.5))),
+            PyramidError::InvalidPadding { slice: 1 },
+        ),
+        (sequence, VolumeError::ModalityLutSequence.into()),
+    ] {
+        assert_eq!(
+            volume.downsample_level([1, 1, 1], PyramidSource::Dicom(&[valid, invalid])),
+            Err(refusal)
+        );
+        assert_eq!(volume, before);
+    }
+    assert_eq!(
+        volume.generate_pyramid(PyramidSource::Dicom(&[valid])),
+        Err(PyramidError::DescriptorCount {
+            expected: 2,
+            actual: 1
+        })
+    );
+    assert_eq!(volume, before);
+    let index = volume.downsample_level([1, 1, 1], PyramidSource::Dicom(&[valid; 2]))?;
+    assert_eq!(volume.level_bytes(index)?, &[3]);
+    Ok(())
+}
+
+#[test]
+fn a_level_zero_offset_cannot_alias_an_old_coarse_suffix() -> Result<(), PyramidError> {
+    let mut volume = filled([2, 1, 1], [1.0; 3], VoxelKind::U8, &[1, 2])?;
+    volume.append_level([1, 1, 1], &[23])?;
+    volume.append_level([1, 1, 1], &[42])?;
+    volume
+        .levels
+        .first_mut()
+        .ok_or(VolumeError::LevelShape)?
+        .offset = 2;
+    let before = volume.clone();
+    assert_eq!(
+        volume.downsample_level([1, 1, 1], Raw),
+        Err(VolumeError::LevelShape.into())
+    );
+    assert_eq!(
+        volume.generate_pyramid(Raw),
+        Err(VolumeError::LevelShape.into())
+    );
+    assert_eq!(volume, before);
     Ok(())
 }

@@ -34,6 +34,7 @@ mod sync;
 
 pub use frames::frame_plane;
 pub use fusion::{FusionPlane, plane_from_ortho, world_on_plane};
+pub use levels::{PyramidError, PyramidSlice, PyramidSource};
 pub use ortho::{
     NamedPlane, ObliquePlane, OrthoImage, OrthoPlane, PlaneName, PlaneSample, named_hold,
     named_plane, oblique_plane,

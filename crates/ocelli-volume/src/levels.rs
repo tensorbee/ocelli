@@ -1,16 +1,76 @@
-//! F-058 and F-119. The multiscale level axis.
+//! The multiscale level axis, F-058, F-119 and F-276.
 //!
-//! Level 0 is the full-resolution prefix. F-119 downsamples that prefix
-//! into coarser levels in the same store. `append_level` still copies
-//! caller bytes and does not downsample. Spacing is written only by
-//! `append_level`.
+//! A generated level downsamples the full-resolution prefix into the
+//! same store. `append_level` copies caller bytes and shares the generated
+//! spacing calculation.
 
 use alloc::vec::Vec;
 
 use ocelli_cache::{Brick, BrickGrid, BrickSample, BrickWidth};
+use ocelli_core::Stored;
+use ocelli_pixel::StoredRange;
 
 use crate::ortho::narrow_f32;
-use crate::{Level, Volume, VolumeError, VoxelKind};
+use crate::{Level, ModalityLutKind, Volume, VolumeError, VoxelKind};
+
+/// The source domain for generated coarse levels.
+#[derive(Clone, Copy, Debug)]
+pub enum PyramidSource<'a> {
+    /// Samples without DICOM modality or padding metadata.
+    Raw,
+    /// One descriptor per level zero slice, in the volume's spatial z order.
+    Dicom(&'a [PyramidSlice]),
+}
+
+/// DICOM facts for one level zero slice.
+///
+/// An identity transform is `ModalityLutKind::Rescale` with slope 1 and
+/// intercept 0.
+#[derive(Clone, Copy, Debug)]
+pub struct PyramidSlice {
+    /// The modality transform form, PS3.3 C.11.1.
+    pub modality_lut: ModalityLutKind,
+    /// Rescale Slope (including 1 for identity).
+    pub slope: f32,
+    /// Rescale Intercept (including 0 for identity).
+    pub intercept: f32,
+    /// Validated inclusive bounds in the source's stored domain.
+    pub padding: Option<StoredRange>,
+}
+
+/// Why a generated coarse level was refused.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum PyramidError {
+    /// Existing volume shape, completeness or modality refusal.
+    #[error(transparent)]
+    Volume(#[from] VolumeError),
+    /// The descriptor array does not cover level zero exactly.
+    #[error("expected {expected} pyramid slice descriptors, got {actual}")]
+    DescriptorCount {
+        /// Number of spatial slices at level zero.
+        expected: u32,
+        /// Number of descriptors supplied.
+        actual: usize,
+    },
+    /// The slope or intercept is not finite.
+    #[error("pyramid slice {slice} has a non-finite rescale coefficient")]
+    InvalidRescale {
+        /// Spatial slice index.
+        slice: usize,
+    },
+    /// The range is non-finite or not representable in the storage container.
+    #[error("pyramid slice {slice} has an invalid stored padding range")]
+    InvalidPadding {
+        /// Spatial slice index.
+        slice: usize,
+    },
+    /// All contributors to an integer child were padding.
+    #[error("integer pyramid voxel {voxel:?} contains only padding")]
+    AllPadding {
+        /// Child voxel coordinate, x then y then z.
+        voxel: [u32; 3],
+    },
+}
 
 impl Volume {
     /// Level `index`, or [`VolumeError::LevelAbsent`].
@@ -87,78 +147,72 @@ impl Volume {
         Ok(grid)
     }
 
-    /// Downsample level 0 to `dims` and append it. Returns the new index.
+    /// Downsample level zero to `dims` and append it. Returns the new index.
     ///
-    /// The exact-overlap box filter of F-119 decision 1, over stored values.
-    /// Spacing comes from `append_level`.
-    /// An F32 mean leaves non-finite samples out, divides by the finite
-    /// weight only, writes the canonical quiet NaN when no sample is finite,
-    /// and stores negative zero as positive zero.
+    /// DICOM requests average non-padding stored values only. Covered slices
+    /// must agree on their affine modality transform, PS3.3 C.11.1.
+    /// F32 means also ignore non-finite samples, use canonical NaN for an
+    /// empty box, and store negative zero as positive zero.
     ///
     /// # Errors
     ///
-    /// [`VolumeError::SliceNotPresent`] when level 0 is incomplete.
-    /// [`VolumeError::LevelShape`] when `dims` is not strictly coarser.
-    /// [`VolumeError::LevelAbsent`] when `levels` is empty.
-    /// The volume is unchanged in each case.
-    pub fn downsample_level(&mut self, dims: [u32; 3]) -> Result<u32, VolumeError> {
-        // Stored container values, PS3.3 C.11.1. Rescale is affine, so the
-        // mean of stored values is the mean of modality values before rounding.
-        // A Modality LUT Sequence is not affine and this volume has no modality
-        // stage to consult, so that case is not refused.
-        ensure_complete(self)?;
-        let level0 = *self.level(0)?;
+    /// An incomplete or incompatible source, a shape error or an
+    /// all-padding integer box returns a [`PyramidError`]. The volume
+    /// remains unchanged.
+    pub fn downsample_level(
+        &mut self,
+        dims: [u32; 3],
+        source: PyramidSource<'_>,
+    ) -> Result<u32, PyramidError> {
+        let (level0, bytes) = pyramid_level0(self)?;
         if !coarser(level0.dims, dims) {
-            return Err(VolumeError::LevelShape);
+            return Err(VolumeError::LevelShape.into());
         }
-        let source_len = byte_len(level0.dims, self.voxel).ok_or(VolumeError::LevelShape)?;
-        let buffer = {
-            let source = self
-                .data
-                .as_bytes()
-                .get(..source_len)
-                .ok_or(VolumeError::LevelShape)?;
-            downsample_stored(source, level0.dims, dims, self.voxel)?
-        };
-        self.append_level(dims, &buffer)
+        let descriptors = validate_source(source, level0.dims[2], self.voxel)?;
+        let child = downsample_stored(bytes, level0.dims, dims, self.voxel, descriptors)?;
+        Ok(self.append_level(dims, &child)?)
     }
 
-    /// Replace every level above 0 with the generated pyramid.
+    /// Replace every level above zero with the generated pyramid.
     ///
-    /// Level `k` has `max(1, ceil(dims_0 / 2^k))` on each axis. Generation
-    /// stops after the first level whose brick grid is one brick. Returns
-    /// `levels.len()` after generation, which is 1 for a one-brick level 0.
-    /// Each generated F32 level leaves non-finite samples out, divides by
-    /// the finite weight only, writes the canonical quiet NaN when no sample
-    /// is finite, and stores negative zero as positive zero.
+    /// Level `k` has `max(1, ceil(dims_0 / 2^k))` on each axis. Every
+    /// coarse level reads level zero using the same rules as
+    /// [`Self::downsample_level`]. The first one-brick level ends generation.
+    /// Returns the number of levels, including level zero.
     ///
     /// # Errors
     ///
-    /// [`VolumeError::SliceNotPresent`] when level 0 is incomplete, with the
-    /// volume unchanged.
-    /// [`VolumeError::LevelShape`] when level 0 has a zero dimension, with
-    /// the volume unchanged.
-    /// [`VolumeError::LevelAbsent`] when `levels` is empty, with the volume
-    /// unchanged.
-    pub fn generate_pyramid(&mut self) -> Result<u32, VolumeError> {
-        ensure_complete(self)?;
-        if self.levels.len() > 1 {
-            self.data.truncate();
-            self.levels.truncate(1);
+    /// An incomplete or incompatible source, a shape error or an
+    /// all-padding integer box returns a [`PyramidError`]. No prior
+    /// level or sample changes, including when a later level refuses.
+    pub fn generate_pyramid(&mut self, source: PyramidSource<'_>) -> Result<u32, PyramidError> {
+        let (level0, base) = pyramid_level0(self)?;
+        let full = level0.dims;
+        let descriptors = validate_source(source, full[2], self.voxel)?;
+        let mut levels = alloc::vec![level0];
+        let mut coarse = Vec::new();
+        let mut dims = full;
+        while BrickGrid::new(dims, BrickWidth::from(self.voxel)).grid != [1, 1, 1] {
+            let level = u32::try_from(levels.len()).map_err(|_| VolumeError::LevelShape)?;
+            dims = pyramid_dims(full, level).ok_or(VolumeError::LevelShape)?;
+            let spacing = scaled(full, level0.spacing, dims).ok_or(VolumeError::LevelShape)?;
+            let offset = base
+                .len()
+                .checked_add(coarse.len())
+                .ok_or(VolumeError::LevelShape)?;
+            let child = downsample_stored(base, full, dims, self.voxel, descriptors)?;
+            coarse.extend_from_slice(&child);
+            levels.push(Level {
+                dims,
+                spacing,
+                offset,
+            });
         }
-        let full = self.level(0)?.dims;
-        loop {
-            let prev = u32::try_from(self.levels.len().saturating_sub(1))
-                .map_err(|_err| VolumeError::LevelShape)?;
-            let grid = self.brick_grid_at(prev)?;
-            if grid.grid == [1, 1, 1] {
-                break;
-            }
-            let level = u32::try_from(self.levels.len()).map_err(|_err| VolumeError::LevelShape)?;
-            let dims = pyramid_dims(full, level).ok_or(VolumeError::LevelShape)?;
-            self.downsample_level(dims)?;
-        }
-        u32::try_from(self.levels.len()).map_err(|_err| VolumeError::LevelShape)
+        let count = u32::try_from(levels.len()).map_err(|_| VolumeError::LevelShape)?;
+        self.data.truncate();
+        self.data.extend_bytes(&coarse);
+        self.levels = levels;
+        Ok(count)
     }
 
     /// Copy one brick of stored level `index`.
@@ -247,6 +301,22 @@ fn scaled(full_dims: [u32; 3], full_spacing: [f64; 3], dims: [u32; 3]) -> Option
     Some(spacing)
 }
 
+fn pyramid_level0(volume: &Volume) -> Result<(Level, &[u8]), VolumeError> {
+    ensure_complete(volume)?;
+    let level = *volume.level(0)?;
+    // The level axis is public. Never sample a coarse suffix masquerading
+    // as the source, or write a new suffix at a different base-store extent.
+    if level.offset != 0
+        || level.dims.contains(&0)
+        || level.dims != volume.dims
+        || level.dims != volume.data.dims
+        || volume.voxel != volume.data.kind
+    {
+        return Err(VolumeError::LevelShape);
+    }
+    Ok((level, volume.level_bytes(0)?))
+}
+
 fn ensure_complete(volume: &Volume) -> Result<(), VolumeError> {
     let [_dx, _dy, count] = volume.dims;
     let mut index = 0u32;
@@ -292,22 +362,106 @@ fn axis_halved(dim: u32, level: u32) -> Option<u32> {
     Some(value.max(1))
 }
 
+fn validate_source(
+    source: PyramidSource<'_>,
+    slices: u32,
+    kind: VoxelKind,
+) -> Result<Option<&[PyramidSlice]>, PyramidError> {
+    let PyramidSource::Dicom(descriptors) = source else {
+        return Ok(None);
+    };
+    if u32::try_from(descriptors.len()).ok() != Some(slices) {
+        return Err(PyramidError::DescriptorCount {
+            expected: slices,
+            actual: descriptors.len(),
+        });
+    }
+    for (slice, descriptor) in descriptors.iter().enumerate() {
+        if descriptor.modality_lut == ModalityLutKind::Sequence {
+            return Err(VolumeError::ModalityLutSequence.into());
+        }
+        if !descriptor.slope.is_finite() || !descriptor.intercept.is_finite() {
+            return Err(PyramidError::InvalidRescale { slice });
+        }
+        if let Some(range) = descriptor.padding
+            && (!valid_padding_bound(range.low.0, kind) || !valid_padding_bound(range.high.0, kind))
+        {
+            return Err(PyramidError::InvalidPadding { slice });
+        }
+    }
+    Ok(Some(descriptors))
+}
+
+fn valid_padding_bound(value: f32, kind: VoxelKind) -> bool {
+    let (low, high) = match kind {
+        VoxelKind::U8 => (0.0, f32::from(u8::MAX)),
+        VoxelKind::I16 => (f32::from(i16::MIN), f32::from(i16::MAX)),
+        VoxelKind::U16 => (0.0, f32::from(u16::MAX)),
+        VoxelKind::F32 => return value.is_finite(),
+    };
+    // Integer storage requires an exact integral bound, including either zero sign.
+    (low..=high).contains(&value) && glam::Vec2::splat(value).fract().x.to_bits() & 0x7fff_ffff == 0
+}
+
+/// A fixed child z spans the same parent slices for every x and y.
+fn check_slab_rescale(
+    descriptors: &[PyramidSlice],
+    z: u32,
+    full: u32,
+    coarse: u32,
+) -> Result<(), VolumeError> {
+    let (first, last) = parent_span(z, full, coarse).ok_or(VolumeError::LevelShape)?;
+    let first = usize::try_from(first).map_err(|_| VolumeError::LevelShape)?;
+    let last = usize::try_from(last).map_err(|_| VolumeError::LevelShape)?;
+    let slab = descriptors
+        .get(first..=last)
+        .ok_or(VolumeError::LevelShape)?;
+    let (first, rest) = slab.split_first().ok_or(VolumeError::LevelShape)?;
+    for slice in rest {
+        if first.slope.to_bits() != slice.slope.to_bits()
+            || first.intercept.to_bits() != slice.intercept.to_bits()
+        {
+            return Err(VolumeError::ModalityDisagreement);
+        }
+    }
+    Ok(())
+}
+
+fn is_padding(descriptors: Option<&[PyramidSlice]>, z: u32, sample: Stored) -> bool {
+    descriptors
+        .and_then(|slices| slices.get(usize::try_from(z).ok()?))
+        .and_then(|slice| slice.padding)
+        .is_some_and(|range| range.contains(sample))
+}
+
 fn downsample_stored(
     source: &[u8],
     full: [u32; 3],
     dims: [u32; 3],
     kind: VoxelKind,
-) -> Result<Vec<u8>, VolumeError> {
+    descriptors: Option<&[PyramidSlice]>,
+) -> Result<Vec<u8>, PyramidError> {
     let count = byte_len(dims, kind).ok_or(VolumeError::LevelShape)?;
     let mut buffer = alloc::vec![0_u8; count];
     let [dx, dy, dz] = dims;
     let mut z = 0u32;
     while z < dz {
+        if let Some(descriptors) = descriptors {
+            check_slab_rescale(descriptors, z, full[2], dz)?;
+        }
         let mut y = 0u32;
         while y < dy {
             let mut x = 0u32;
             while x < dx {
-                write_voxel(&mut buffer, source, full, dims, kind, [x, y, z])?;
+                write_voxel(
+                    &mut buffer,
+                    source,
+                    full,
+                    dims,
+                    kind,
+                    [x, y, z],
+                    descriptors,
+                )?;
                 x += 1;
             }
             y += 1;
@@ -324,31 +478,33 @@ fn write_voxel(
     dims: [u32; 3],
     kind: VoxelKind,
     voxel: [u32; 3],
-) -> Result<(), VolumeError> {
+    descriptors: Option<&[PyramidSlice]>,
+) -> Result<(), PyramidError> {
     let [x, y, z] = voxel;
     let offset =
         stored_offset(dims, x, y, z, kind.bytes_per_voxel()).ok_or(VolumeError::LevelShape)?;
     match kind {
         VoxelKind::F32 => {
-            let mean = mean_f32(source, full, dims, voxel)?;
+            let mean = mean_f32(source, full, dims, voxel, descriptors)?;
             put(buffer, offset, &mean.to_le_bytes())
         }
         VoxelKind::U8 => {
-            let mean = mean_i128(source, full, dims, kind, voxel)?;
+            let mean = mean_i128(source, full, dims, kind, voxel, descriptors)?;
             let narrow = u8::try_from(mean).map_err(|_err| VolumeError::LevelShape)?;
             put(buffer, offset, &[narrow])
         }
         VoxelKind::I16 => {
-            let mean = mean_i128(source, full, dims, kind, voxel)?;
+            let mean = mean_i128(source, full, dims, kind, voxel, descriptors)?;
             let narrow = i16::try_from(mean).map_err(|_err| VolumeError::LevelShape)?;
             put(buffer, offset, &narrow.to_le_bytes())
         }
         VoxelKind::U16 => {
-            let mean = mean_i128(source, full, dims, kind, voxel)?;
+            let mean = mean_i128(source, full, dims, kind, voxel, descriptors)?;
             let narrow = u16::try_from(mean).map_err(|_err| VolumeError::LevelShape)?;
             put(buffer, offset, &narrow.to_le_bytes())
         }
-    }
+    }?;
+    Ok(())
 }
 
 fn put(buffer: &mut [u8], offset: usize, bytes: &[u8]) -> Result<(), VolumeError> {
@@ -366,15 +522,32 @@ fn mean_i128(
     dims: [u32; 3],
     kind: VoxelKind,
     voxel: [u32; 3],
-) -> Result<i128, VolumeError> {
-    let sum = fold_parents(full, dims, voxel, 0_i128, |sum, weights, parent| {
-        let weight = weight_product(weights)?;
-        let factor = i128::try_from(weight).map_err(|_err| VolumeError::LevelShape)?;
-        let sample = read_stored(source, full, parent, kind)?;
-        let term = sample.checked_mul(factor).ok_or(VolumeError::LevelShape)?;
-        sum.checked_add(term).ok_or(VolumeError::LevelShape)
-    })?;
-    round_ties_away(sum, weight_total(full)?)
+    descriptors: Option<&[PyramidSlice]>,
+) -> Result<i128, PyramidError> {
+    let (sum, included) = fold_parents(
+        full,
+        dims,
+        voxel,
+        (0_i128, 0_u128),
+        |(sum, included), weights, parent| {
+            let (value, stored) = read_stored(source, full, parent, kind)?;
+            if is_padding(descriptors, parent[2], stored) {
+                return Ok((sum, included));
+            }
+            let weight = weight_product(weights)?;
+            let factor = i128::try_from(weight).map_err(|_| VolumeError::LevelShape)?;
+            let term = value.checked_mul(factor).ok_or(VolumeError::LevelShape)?;
+            let sum = sum.checked_add(term).ok_or(VolumeError::LevelShape)?;
+            let included = included
+                .checked_add(weight)
+                .ok_or(VolumeError::LevelShape)?;
+            Ok((sum, included))
+        },
+    )?;
+    if included == 0 {
+        return Err(PyramidError::AllPadding { voxel });
+    }
+    Ok(round_ties_away(sum, included)?)
 }
 
 /// Positive quiet NaN, payload only the quiet bit. F-222 decision 4.
@@ -386,6 +559,7 @@ fn mean_f32(
     full: [u32; 3],
     dims: [u32; 3],
     voxel: [u32; 3],
+    descriptors: Option<&[PyramidSlice]>,
 ) -> Result<f32, VolumeError> {
     let (sum, weight, any) = fold_parents(
         full,
@@ -398,7 +572,7 @@ fn mean_f32(
             let factor = weight_f64(wx)? * weight_f64(wy)? * weight_f64(wz)?;
             let sample = read_f32(source, full, parent)?;
             // F-222 decision 1. Finiteness is tested on the stored f32, before widening.
-            if sample.is_finite() {
+            if sample.is_finite() && !is_padding(descriptors, parent[2], Stored(sample)) {
                 Ok((sum + factor * f64::from(sample), weight + factor, true))
             } else {
                 Ok((sum, weight, any))
@@ -502,14 +676,6 @@ fn weight_product(weights: [u64; 3]) -> Result<u128, VolumeError> {
         .ok_or(VolumeError::LevelShape)
 }
 
-fn weight_total(full: [u32; 3]) -> Result<u128, VolumeError> {
-    let [dx, dy, dz] = full;
-    u128::from(dx)
-        .checked_mul(u128::from(dy))
-        .and_then(|value| value.checked_mul(u128::from(dz)))
-        .ok_or(VolumeError::LevelShape)
-}
-
 /// Nearest integer, ties away from zero.
 ///
 /// For `S >= 0` the value is `(2S + W) / (2W)`. For `S < 0` it is
@@ -547,14 +713,22 @@ fn read_stored(
     full: [u32; 3],
     voxel: [u32; 3],
     kind: VoxelKind,
-) -> Result<i128, VolumeError> {
+) -> Result<(i128, Stored), VolumeError> {
     let [x, y, z] = voxel;
     let offset =
         stored_offset(full, x, y, z, kind.bytes_per_voxel()).ok_or(VolumeError::LevelShape)?;
+    // These containers all convert to f32 exactly. Keep the integer
+    // sample for the exact weighted numerator.
     match kind {
-        VoxelKind::U8 => source.get(offset).copied().map(i128::from),
-        VoxelKind::U16 => two_at(source, offset).map(|bytes| i128::from(u16::from_le_bytes(bytes))),
-        VoxelKind::I16 => two_at(source, offset).map(|bytes| i128::from(i16::from_le_bytes(bytes))),
+        VoxelKind::U8 => source
+            .get(offset)
+            .map(|&value| (i128::from(value), Stored(f32::from(value)))),
+        VoxelKind::U16 => two_at(source, offset)
+            .map(u16::from_le_bytes)
+            .map(|value| (i128::from(value), Stored(f32::from(value)))),
+        VoxelKind::I16 => two_at(source, offset)
+            .map(i16::from_le_bytes)
+            .map(|value| (i128::from(value), Stored(f32::from(value)))),
         VoxelKind::F32 => None,
     }
     .ok_or(VolumeError::LevelShape)
