@@ -136,3 +136,25 @@ test("a named prepare refusal remains a refusal without inventing a span", async
   assert.equal(window.__fusionClock.result.durationMs, undefined);
   assert.equal(recordOf({ ...window.__fusionClock.result, tier: "B" }, "B", expected).reason, "fusion-unavailable");
 });
+
+test("issuer rejects an armed or in-flight timing request before sending another", async () => {
+  const { runInNewContext } = await import("node:vm");
+  const { issue } = await import("../src/viewer_fusion_work.mjs");
+  for (const clock of [{ armed: true, pending: null }, { armed: false, pending: {} }]) {
+    const window = { __fusionClock: clock };
+    const stub = { evaluate: async (callback) => runInNewContext(`(${callback.toString()})()`, { window }) };
+    await assert.rejects(issue(stub, () => assert.fail("overlap cannot issue a second draw")),
+      /a fusion timing request is already unresolved/u);
+  }
+});
+
+test("an unqualified acquisition retains its refusals without emitting a scalar", async () => {
+  const { qualifiedFusionResult } = await import("../src/viewer_fusion_work.mjs");
+  const groups = Array.from({ length: pages }, () => [recordOf(draw(), "B", expected)]);
+  const admitted = qualifiedFusionResult(summarize("B", groups, "first"), "123.0", "B");
+  assert.equal(admitted.value, 2);
+  assert.equal(admitted.instrument.tier, "B");
+  groups[1][0] = recordOf(draw(), "A", expected);
+  assert.throws(() => qualifiedFusionResult(summarize("B", groups, "first"), "123.0", "B"),
+    /F-254 unqualified acquisition .*"reason":"wrong-tier"/u);
+});

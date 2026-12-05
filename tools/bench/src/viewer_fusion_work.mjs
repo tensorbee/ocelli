@@ -108,7 +108,7 @@ async function preparePair(page, url, folder) {
   return { viewport: 0, generation: back.generation, back: back.residencyId, front: front.residencyId, extent };
 }
 
-async function issue(page, action) {
+export async function issue(page, action) {
   await page.evaluate(() => {
     const clock = window.__fusionClock;
     if (clock.pending || clock.armed) throw new Error("a fusion timing request is already unresolved");
@@ -203,8 +203,15 @@ async function onePage(browser, url, folder, tier, mode) {
   }
 }
 
-function serialize(value) {
-  return JSON.parse(JSON.stringify(value, (_, member) => typeof member === "bigint" ? member.toString() : member));
+export function qualifiedFusionResult(summary, chromium, tier) {
+  const { value, ...detail } = JSON.parse(JSON.stringify(summary,
+    (_, member) => typeof member === "bigint" ? member.toString() : member));
+  detail.chromium = chromium;
+  detail.profile = "release";
+  if (value === null) {
+    throw new Error("F-254 unqualified acquisition " + JSON.stringify(detail));
+  }
+  return { value, detail, instrument: { chromium, tier } };
 }
 
 export async function runFusion(mode, { build, tier = process.env.OCELLI_F254_TIER || "A" } = {}) {
@@ -223,13 +230,7 @@ export async function runFusion(mode, { build, tier = process.env.OCELLI_F254_TI
       try {
         const group = [];
         for (let index = 0; index < pages; index += 1) group.push(await onePage(browser, server.url, folder, tier, mode));
-        const { value, ...detail } = serialize(summarize(tier, group, mode));
-        detail.chromium = browser.version();
-        detail.profile = "release";
-        if (value === null) {
-          throw new Error("F-254 unqualified acquisition " + JSON.stringify(detail));
-        }
-        return { value, detail, instrument: { chromium: browser.version(), tier } };
+        return qualifiedFusionResult(summarize(tier, group, mode), browser.version(), tier);
       } finally {
         await browser.close();
       }

@@ -185,7 +185,6 @@ volume-worker = [
   "dep:ocelli-pixel",
   "dep:ocelli-codec",
   "ocelli-codec/image",
-  "web-sys/WebGl2RenderingContext",
 ]
 # HLD section 23's panic behaviour cannot be observed from a native test:
 # wasm32-unknown-unknown is `panic = "abort"` in every profile, so nothing
