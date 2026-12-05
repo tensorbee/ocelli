@@ -1942,6 +1942,9 @@ describe("F254 settled local fusion page", () => {
     const ordinaryPlane = vi.fn();
     const refuse = vi.fn();
     const syncFusion = vi.fn();
+    const paintValue = vi.fn();
+    const valueState = { generation: 0, cell: -1, column: -1, row: -1, shown: "", shownColumn: -1, shownRow: -1 };
+    const resetValue = () => { valueState.generation += 1; valueState.shown = ""; };
     const worker = {};
     const folder = { key: "folder", images: files.map((file) => ({ file })) };
     let nextDetached = 27;
@@ -1952,6 +1955,7 @@ describe("F254 settled local fusion page", () => {
       "volumeFusionStageLocal", "volumeFusionCancelLocal", "volumeFusionKeepLocal", "volumeFusionLocalPost", "volumeStagePlan",
       "volumeFusionControl", "volumeFusionSetting", "volumeFusionAppearanceEquals", "volumeFusionRestoreAppearance",
       "FUSION_APPEARANCE_FIELDS", "volumeFusionFlush", "volumeFlush", "mprCell", "volumeWindowMessage", "volumeWindowFnWire",
+      "volumeFusionQueueProbe", "volumeFusionProbeSelected", "volumeFusionSendProbe",
     ], {
       volumeWorker: worker, volumeSpawn: 2, volumeNextId: 1,
       volumeSeriesIds: new Map([["base", 5], ["overlay", 7]]),
@@ -1964,14 +1968,16 @@ describe("F254 settled local fusion page", () => {
         return true;
       },
       volumeSchedule: schedule, volumeLayout: layout, volumeRefuseSentence: refuse,
-      volumeCursorQueued: null, volumeSendPlane: ordinaryPlane,
+      volumeCursorQueued: null, volumeSendPlane: ordinaryPlane, cursorState: { ticket: 0 }, leavePointerFor: vi.fn(),
+      paintValue, valueState, resetValue,
       volumeSentence: vi.fn(), syncVolumeBar: vi.fn(), volumeFusionSync: syncFusion, clearCursor: vi.fn(),
     });
     const pair = { back: { series: 5, residencyId: 11 }, front: { series: 7, residencyId: 13 } };
     const serial = 0xfedc_ba98_7654_3210n;
     const prepared = { kind: "fusionPrepared", id: 1, viewport: 0, generation: 3, ok: true, serial, ...pair };
-    const drawn = { ...prepared, kind: "fusionFacts", id: 2, mode: 1, index: 4 };
-    return { p, base, overlay, messages, layout, refuse, syncFusion, prepared, drawn, serial, pair, ordinaryPlane, fileWindow };
+    const drawn = { ...prepared, kind: "fusionFacts", id: 2, mode: 1, index: 4, width: 2, height: 2, rect: [0, 35, 300, 150] };
+    return { p, base, overlay, messages, layout, refuse, syncFusion, prepared, drawn, serial, pair, ordinaryPlane, fileWindow,
+      paintValue, valueState };
   }
 
   it("claims, writes and consumes the exact detached key without relinking the settled base", async () => {
@@ -2039,7 +2045,7 @@ describe("F254 settled local fusion page", () => {
     p.call("volumeFusionLeave", base, true);
     expect(messages[1]?.message).toEqual({ kind: "fusion-local-cancel", id: 2, viewport: 0, generation: 3, series: 27, claim: 89n });
     resolveRead?.(new ArrayBuffer(3));
-    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
     expect(messages).toHaveLength(2);
   });
 
@@ -2174,6 +2180,75 @@ describe("F254 settled local fusion page", () => {
     expect(messages[3]?.message).toMatchObject({ back: { centre: 8, width: 2 }, front: { invert: 1, preset: 0 } });
     messages[3]?.done?.({ ...drawn, id: 4 });
     expect(base.mprFusion?.applied).toMatchObject({ back: { centre: 8, width: 2 }, front: { invert: 1, preset: 0 } });
+  });
+
+  it("maps the pointer through the fused backing rectangle and excludes its letterbox and linked cursor", () => {
+    const p = page(["volumePoint", "volumeUnturnPoint", "volumeTurnAbout", "cursorSourceKind", "cursorTargetKind"], {
+      cellShown: () => true,
+    });
+    const vp = {
+      cell: 0, rotation: 0, mprFacts: { width: 32, height: 32 },
+      mprCanvas: { width: 400, height: 200, offsetLeft: 10, offsetTop: 10, offsetWidth: 200, offsetHeight: 100 },
+      dom: { cell: { getBoundingClientRect: () => ({ left: 15, top: 20, width: 220, height: 120 }) } },
+      mprFusion: { presentation: { width: 2, height: 2, rect: [100, 50, 200, 100] } },
+    };
+    expect(p.call("volumePoint", vp, { clientX: 150, clientY: 67.5 })).toEqual({ x: 1.5, y: 0.5, width: 2, height: 2 });
+    expect(p.call("volumePoint", vp, { clientX: 74.9, clientY: 67.5 })).toBeNull();
+    expect(p.call("volumePoint", vp, { clientX: 175, clientY: 67.5 })).toBeNull();
+    expect(p.call("cursorSourceKind", vp)).toBeNull();
+    expect(p.call("cursorTargetKind", vp, 1)).toBeNull();
+  });
+
+  it("sends only the latest fusion pixel per frame and formats the exact scalar reply", () => {
+    const { p, base, overlay, messages, prepared, drawn, pair, serial, paintValue, valueState } = setup();
+    p.call("volumeFusionEnter", base, overlay);
+    messages[0]?.done?.(prepared);
+    p.call("volumeFusionFlush", base);
+    messages[1]?.done?.(drawn);
+    p.call("volumeFusionQueueProbe", base, 2, 0);
+    p.call("volumeFusionQueueProbe", base, 0, 0);
+    p.call("volumeFusionQueueProbe", base, 1, 0);
+    expect(messages).toHaveLength(2);
+    p.call("volumeFusionFlush", base);
+    const identity = { viewport: 0, generation: 3, serial, mode: 1, index: 4, column: 1, row: 0, ...pair };
+    expect(messages[2]?.message).toEqual({ kind: "fusion-probe", id: 3, ...identity });
+    messages[2]?.done?.({ kind: "fusionProbe", id: 3, ok: true, ...identity, point: [1, 0, 2], backValue: 1, frontValue: 35 });
+    expect(valueState).toMatchObject({ shown: "Base 1  Overlay 35  (1.00, 0.00, 2.00)", shownColumn: 1, shownRow: 0 });
+    expect(paintValue).toHaveBeenCalledTimes(1);
+    p.call("volumeFusionQueueProbe", base, 1, 0);
+    p.call("volumeFusionFlush", base);
+    expect(messages).toHaveLength(3);
+  });
+
+  it("drops old or mismatched probes and shows named refusals only for the current selection", () => {
+    const { p, base, overlay, messages, prepared, drawn, pair, serial, paintValue, valueState } = setup();
+    p.call("volumeFusionEnter", base, overlay);
+    messages[0]?.done?.(prepared);
+    p.call("volumeFusionFlush", base);
+    messages[1]?.done?.(drawn);
+    const probe = { viewport: 0, generation: 3, serial, mode: 1, index: 4, ...pair,
+      kind: "fusionProbe", ok: true, point: [1, 0, 2], backValue: 1, frontValue: null };
+    p.call("volumeFusionQueueProbe", base, 1, 0);
+    p.call("volumeFusionFlush", base);
+    p.call("volumeFusionQueueProbe", base, 0, 1);
+    p.call("volumeFusionFlush", base);
+    messages[2]?.done?.({ ...probe, id: 3, column: 1, row: 0 });
+    messages[3]?.done?.({ ...probe, id: 4, column: 0, row: 1, front: { ...pair.front, residencyId: 99 } });
+    expect(paintValue).not.toHaveBeenCalled();
+    p.call("volumeFusionQueueProbe", base, 1, 1);
+    p.call("volumeFusionFlush", base);
+    messages[4]?.done?.({ ...probe, id: 5, column: 1, row: 1 });
+    expect(valueState.shown).toBe("Base 1  Overlay absent  (1.00, 0.00, 2.00)");
+    p.call("volumeFusionQueueProbe", base, 0, 0);
+    p.call("volumeFusionFlush", base);
+    messages[5]?.done?.({ kind: "status", id: 6, ok: false, viewport: 0, generation: 3, name: "fusion-not-presented" });
+    expect(valueState).toMatchObject({ shown: "fusion-not-presented", shownColumn: 0, shownRow: 0 });
+    p.call("volumeFusionQueueProbe", base, 0, 1);
+    p.call("volumeFusionFlush", base);
+    overlay.mprGeneration += 1;
+    messages[6]?.done?.({ ...probe, id: 7, column: 0, row: 1 });
+    expect(valueState.shown).toBe("");
+    expect(paintValue).toHaveBeenCalledTimes(2);
   });
 
   it("keeps keyboard navigation on the fusion opacity and invert inputs", () => {

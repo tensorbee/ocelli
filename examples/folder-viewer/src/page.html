@@ -12176,6 +12176,8 @@ function imageToClient(vp, point) {
 // The cross and the magnifier follow the viewport under the pointer.
 function pointReadout(event) {
   const vp = viewportAt(event.clientX, event.clientY);
+  const previousFusion = lastPointer?.fusionCell;
+  if (previousFusion !== undefined && previousFusion !== vp?.cell) leavePointer();
   const waveform = remoteWaveformInput(remoteOwner?.vp);
   if (waveform && vp !== remoteOwner.vp && waveform.readoutPoint) {
     waveform.readoutPoint = null;
@@ -12205,7 +12207,8 @@ function pointReadout(event) {
     mag.hidden = true;
     return;
   }
-  lastPointer = { clientX: event.clientX, clientY: event.clientY, tile };
+  lastPointer = { clientX: event.clientX, clientY: event.clientY, tile,
+    fusionCell: vp.mprFusion?.presentation ? vp.cell : undefined };
   // A point is mapped only through a picture on screen: a tile under the
   // pointer, or the single view while its stage shows. A faulted cell and
   // the strip between tiles give none, so no cross, readout or magnifier.
@@ -12232,8 +12235,8 @@ function pointReadout(event) {
     crossV.style.bottom = (local.bottom - box.bottom) + "px";
     // An MPR cell counts columns and rows on the plane's own grid, the
     // facts reply's extent, not the acquired frame's.
-    const planeWidth = mprCell(vp) && vp.mprFacts ? vp.mprFacts.width : vp.imageWidth;
-    const planeHeight = mprCell(vp) && vp.mprFacts ? vp.mprFacts.height : vp.imageHeight;
+    const planeWidth = mprCell(vp) ? point.width : vp.imageWidth;
+    const planeHeight = mprCell(vp) ? point.height : vp.imageHeight;
     const column = Math.min(planeWidth, Math.max(1, Math.floor(point.x) + 1));
     const row = Math.min(planeHeight, Math.max(1, Math.floor(point.y) + 1));
     const read = document.getElementById("cross-read");
@@ -12244,6 +12247,9 @@ function pointReadout(event) {
     if (gridRegion) valueState.base += "  " + gridRegion;
     requestValue(vp, point, column - 1, row - 1);
     paintValue();
+  } else if (vp.mprFusion?.presentation) {
+    leavePointerFor(vp);
+    hideCross();
   } else hideCross();
   // The magnifier magnifies the acquired frame's buffer, which an MPR cell
   // does not show.
@@ -12296,6 +12302,10 @@ function paintValue() {
 }
 
 function requestValue(vp, point, column, row) {
+  if (vp.mprFusion?.presentation) {
+    volumeFusionQueueProbe(vp, column, row);
+    return;
+  }
   // An MPR cell's value and patient position come from the volume worker's
   // probe, batched one request per animation frame, never from the
   // acquired slice at the plane's pixel position. D1, review pass 1: the
@@ -17448,7 +17458,7 @@ function sendCursor() {
 // A cell that is remote-owned, signal-displayed, in tile mode, empty, or
 // an MPR cell without a residency is no source, and the layers clear.
 function cursorSourceKind(vp) {
-  if (!vp || !cellShown(vp)) return null;
+  if (!vp || !cellShown(vp) || vp.mprFusion?.presentation) return null;
   if ((remoteOwns(vp) && !vp.mprRemote?.shown) || vp.signalDisplayed || vp.tileMode) return null;
   if (mprCell(vp)) return vp.mprResidency && vp.mprFacts ? "mpr" : null;
   return displayedImage(vp) ? "stack" : null;
@@ -17460,7 +17470,7 @@ function cursorSourceKind(vp) {
 // the process lists, or an MPR plane with a residency and facts. It does
 // not depend on any F-209 link state.
 function cursorTargetKind(vp, sourceCell) {
-  if (!vp || vp.cell === sourceCell || !cellShown(vp)) return null;
+  if (!vp || vp.cell === sourceCell || !cellShown(vp) || vp.mprFusion?.presentation) return null;
   if ((remoteOwns(vp) && !vp.mprRemote?.shown) || vp.signalDisplayed || vp.tileMode) return null;
   if (mprCell(vp)) return vp.mprResidency && vp.mprFacts ? "mpr" : null;
   const painted = displayedImage(vp);
@@ -18646,6 +18656,7 @@ function volumeFusionLeave(vp, redraw) {
   const fusion = vp.mprFusion;
   if (!fusion) return;
   vp.mprFusion = null;
+  if (fusion.probe) leavePointerFor(vp);
   if (fusion.front.record) volumeFusionCancelLocal(vp, fusion);
   volumeFusionRelease(vp, fusion, fusion.serial);
   if (redraw && (fusion.applied || fusion.inFlight)) {
@@ -18700,7 +18711,7 @@ function volumeFusionEnter(vp, overlay, localKey) {
       back: { ...volumeWindowMessage(vp, baseWindow), opacity: 1, preset: 0 },
       front: local ? null : { ...volumeWindowMessage(overlay, overlayWindow), opacity: 0.5, preset: 0 },
     },
-    dirty: false, inFlight: false, applied: null,
+    dirty: false, inFlight: false, applied: null, presentation: null, probe: null,
   };
   vp.mprFusion = fusion;
   syncVolumeBar(vp);
@@ -18875,10 +18886,14 @@ function volumeFusionFlush(vp) {
   }
   // The initial frame and control commits share the ordinary MPR rAF.
   // Leave size changes pending while this private surface is adopted.
-  if (fusion.serial === null || fusion.inFlight || !fusion.dirty) return true;
-  fusion.dirty = false;
+  if (fusion.serial === null || fusion.inFlight) return true;
   const appearance = fusion.settings;
-  if (fusion.applied && volumeFusionAppearanceEquals(appearance, fusion.applied)) return true;
+  const dirty = fusion.dirty;
+  fusion.dirty = false;
+  if (!dirty || (fusion.applied && volumeFusionAppearanceEquals(appearance, fusion.applied))) {
+    if (fusion.probe && !fusion.probe.sent) volumeFusionSendProbe(vp, fusion);
+    return true;
+  }
   fusion.inFlight = true;
   const id = volumeNextId++;
   const request = {
@@ -18894,7 +18909,10 @@ function volumeFusionFlush(vp) {
     }
     fusion.inFlight = false;
     const matches = volumeFusionMatches(vp, fusion, reply, id, "fusionFacts") &&
-      reply.serial === request.serial && reply.mode === request.mode && reply.index === request.index;
+      reply.serial === request.serial && reply.mode === request.mode && reply.index === request.index &&
+      Number.isInteger(reply.width) && reply.width > 0 && Number.isInteger(reply.height) && reply.height > 0 &&
+      Array.isArray(reply.rect) && reply.rect.length === 4 && reply.rect.every(Number.isFinite) &&
+      reply.rect[0] >= 0 && reply.rect[1] >= 0 && reply.rect[2] > 0 && reply.rect[3] > 0;
     if (!matches) {
       volumeRefuseSentence(reply?.ok === false ? reply : { name: "fusion-not-presented" });
       if (!fusion.applied) {
@@ -18904,18 +18922,73 @@ function volumeFusionFlush(vp) {
       volumeFusionSync(vp, volumeFusionRestoreAppearance(fusion, appearance));
     } else {
       if (!fusion.applied) {
+        cursorState.ticket += 1;
         clearCursor(vp);
         volumeSentence("Fusion displayed.");
       }
+      leavePointerFor(vp);
+      fusion.probe = null;
       fusion.applied = appearance;
+      fusion.presentation = { width: reply.width, height: reply.height, rect: reply.rect };
       volumeLayout(vp);
     }
     fusion.dirty = !volumeFusionAppearanceEquals(fusion.settings, fusion.applied);
     syncVolumeBar(vp);
-    if (fusion.dirty) volumeSchedule();
+    if (fusion.dirty || (fusion.probe && !fusion.probe.sent)) volumeSchedule();
   });
   if (!sent && vp.mprFusion === fusion) volumeFusionLeave(vp, true);
   return true;
+}
+
+function volumeFusionQueueProbe(vp, column, row) {
+  const fusion = vp.mprFusion;
+  if (!fusion?.presentation || !Number.isInteger(column) || !Number.isInteger(row) ||
+      column < 0 || row < 0 || column >= fusion.presentation.width || row >= fusion.presentation.height) return;
+  if (fusion.probe && volumeFusionProbeSelected(vp, fusion, fusion.probe) &&
+      fusion.probe.column === column && fusion.probe.row === row) return;
+  resetValue();
+  valueState.cell = vp.cell;
+  valueState.column = column;
+  valueState.row = row;
+  fusion.probe = { presentation: fusion.presentation, selection: valueState.generation, column, row, sent: false };
+  volumeSchedule();
+}
+
+function volumeFusionProbeSelected(vp, fusion, probe) {
+  return volumeFusionCurrent(vp, fusion) && fusion.probe === probe && fusion.presentation === probe.presentation &&
+    valueState.generation === probe.selection && valueState.cell === vp.cell &&
+    valueState.column === probe.column && valueState.row === probe.row;
+}
+
+function volumeFusionSendProbe(vp, fusion) {
+  const probe = fusion.probe;
+  if (!volumeFusionProbeSelected(vp, fusion, probe)) { fusion.probe = null; return; }
+  const { column, row } = probe;
+  const id = volumeNextId++;
+  const request = {
+    kind: "fusion-probe", id, viewport: vp.cell, generation: fusion.back.generation,
+    serial: fusion.serial, mode: fusion.mode, index: fusion.index, column, row,
+    back: volumeFusionPair(fusion.back), front: volumeFusionPair(fusion.front),
+  };
+  probe.sent = volumeSend(request, null, (reply) => {
+    if (!volumeFusionProbeSelected(vp, fusion, probe)) return;
+    if (reply?.ok === false && reply.kind === "status" && reply.id === id &&
+        reply.viewport === vp.cell && reply.generation === fusion.back.generation) {
+      valueState.shown = typeof reply.name === "string" ? reply.name : "";
+      fusion.probe = null;
+    } else {
+      if (!volumeFusionMatches(vp, fusion, reply, id, "fusionProbe") || reply.serial !== request.serial ||
+          reply.mode !== request.mode || reply.index !== request.index || reply.column !== column || reply.row !== row ||
+          !Array.isArray(reply.point) || reply.point.length !== 3 || !reply.point.every(Number.isFinite) ||
+          (reply.backValue !== null && !Number.isFinite(reply.backValue)) ||
+          (reply.frontValue !== null && !Number.isFinite(reply.frontValue))) return;
+      const point = reply.point.map((value) => value.toFixed(2)).join(", ");
+      valueState.shown = `Base ${reply.backValue ?? "absent"}  Overlay ${reply.frontValue ?? "absent"}  (${point})`;
+    }
+    valueState.shownColumn = column;
+    valueState.shownRow = row;
+    paintValue();
+  });
 }
 
 function volumeFusionSync(vp, restore = null) {
@@ -19871,7 +19944,7 @@ function volumeProbeWords(reply) {
 // whose offset pair inside the wrap no transform moves.
 function volumePoint(vp, event) {
   const canvas = vp.mprCanvas;
-  if (!canvas || !vp.mprFacts || vp.mprFusion?.applied) return null;
+  if (!canvas || !vp.mprFacts) return null;
   const cellBox = vp.dom.cell.getBoundingClientRect();
   if (!cellBox.width || !cellBox.height || !canvas.offsetWidth || !canvas.offsetHeight) return null;
   const unturned = volumeUnturnPoint(volumeTurnAbout(vp), event.clientX, event.clientY);
@@ -19881,6 +19954,14 @@ function volumePoint(vp, event) {
     width: canvas.offsetWidth,
     height: canvas.offsetHeight,
   };
+  const presented = vp.mprFusion?.presentation;
+  if (presented) {
+    const [left, top, width, height] = presented.rect;
+    const x = ((unturned.x - box.left) * canvas.width / box.width - left) / width;
+    const y = ((unturned.y - box.top) * canvas.height / box.height - top) / height;
+    if (!(x >= 0 && x < 1 && y >= 0 && y < 1)) return null;
+    return { x: x * presented.width, y: y * presented.height, width: presented.width, height: presented.height };
+  }
   const pixel = volumeProbePixel(vp.mprFacts, box, unturned.x, unturned.y);
   if (!pixel) return null;
   return { x: pixel.column + 0.5, y: pixel.row + 0.5, width: vp.mprFacts.width, height: vp.mprFacts.height };
