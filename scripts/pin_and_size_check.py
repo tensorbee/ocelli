@@ -752,6 +752,9 @@ VOLUME_EXPORTS = (
     "volume_fusion_prepare",
     "volume_fusion_draw",
     "volume_fusion_release",
+    "volume_fusion_claim_local",
+    "volume_fusion_stage_local",
+    "volume_fusion_cancel_local",
     "volume_release",
     "volume_drain_events",
     # F-252 slice D's cursor exports: the MPR cell source and the stack

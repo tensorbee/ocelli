@@ -632,6 +632,7 @@ struct StagingFraming<'a> {
     kind: u32,
     boundary: &'a str,
     expected: Option<ExpectedInstanceIdentity>,
+    local_claim: u64,
 }
 
 /// One staged instance's slot: its index key, its position in the page's
@@ -1855,6 +1856,7 @@ impl VolumeWorker {
             kind,
             boundary,
             expected,
+            local_claim,
         } = framing;
         if kind > 1 || (kind == 1 && boundary.is_empty()) {
             return false;
@@ -1871,6 +1873,10 @@ impl VolumeWorker {
             }
         }
         let is_remote = expected.is_some();
+        if let Err(refusal) = self.check_local_fusion_stage(series, instance, len, local_claim) {
+            self.last_refusal = refusal.code();
+            return false;
+        }
         if let Some(set) = self.staged.iter().find(|set| set.series == series)
             && set.is_remote() != is_remote
         {
@@ -1960,6 +1966,9 @@ impl VolumeWorker {
     /// resident beside the volume and the same indices can be staged
     /// again after a release or an eviction.
     fn construct(&mut self, series: u32, viewport: u32) -> Result<u32, VolumeRefusal> {
+        if self.owns_local_fusion_stage(series) {
+            return Err(VolumeRefusal::FusionStale);
+        }
         // A construct is a use of the series' residency, whichever path
         // answers, so the stamp is drawn once here and the eviction reads
         // it least-recently-used first.
@@ -6405,6 +6414,7 @@ pub fn volume_stage(
         kind,
         boundary,
         expected: None,
+        local_claim: 0,
     };
     let staged = with_worker(|worker| worker.stage(ticket, len, series, instance, stack, framing))
         .unwrap_or(false);
@@ -6441,6 +6451,7 @@ pub fn volume_stage_remote(
             kind: 1,
             boundary,
             expected: Some(expected),
+            local_claim: 0,
         };
         // A framing or ticket refusal belongs to this request. Stage can
         // override this default when it checks a cohort or its budget.
@@ -8683,7 +8694,161 @@ mod tests {
     }
 
     fn fusion_source(series: u32, handle: u32) -> super::fusion::FusionSource {
-        super::fusion::FusionSource { series, handle }
+        super::fusion::FusionSource {
+            series,
+            handle,
+            claim: 0,
+        }
+    }
+
+    #[test]
+    fn fusion_local_stage_requires_exact_claim_without_affecting_ordinary_or_remote_bytes()
+    -> Result<(), VolumeRefusal> {
+        use super::fusion::stage::{
+            volume_fusion_cancel_local, volume_fusion_claim_local, volume_fusion_stage_local,
+        };
+
+        reset();
+        stage_v(11);
+        stage_v(12);
+        let remote_len = 5;
+        assert_ne!(volume_alloc(remote_len), 0);
+        let remote_ticket = volume_bulk_ticket();
+        let remote_identity = "2.25.20301\n2.25.20302\n2.25.203.0";
+        assert_eq!(
+            volume_stage_remote(
+                remote_ticket,
+                remote_len,
+                13,
+                0,
+                0,
+                BOUNDARY,
+                remote_identity
+            ),
+            1
+        );
+        with_worker(|worker| {
+            worker.bind_gpu_cell(0, 4.0, 4.0, 1.0)?;
+            worker.bind_gpu_cell(1, 4.0, 4.0, 1.0)
+        })
+        .ok_or(VolumeRefusal::TableBusy)??;
+        let base = volume_construct(11, 0);
+        assert_ne!(base, 0);
+        for used in [0, 11, 12, 13] {
+            assert_eq!(volume_fusion_claim_local(0, 3, used), 0);
+            assert_eq!(volume_refusal_code(), VolumeRefusal::WrongResidency.code());
+        }
+        let claim = volume_fusion_claim_local(0, 3, 14);
+        assert_ne!(claim, 0);
+        assert_eq!(volume_fusion_claim_local(1, 3, 15), 0);
+        assert_eq!(volume_fusion_claim_local(0, 2, 15), 0);
+        for index in 0..3_u32 {
+            let file = slice_file(&SliceSpec {
+                instance: index,
+                ipp: [0.0, 0.0, f64::from(index) * 2.0],
+                ..SliceSpec::default()
+            });
+            let len = u32::try_from(file.len()).unwrap_or(u32::MAX);
+            assert_ne!(volume_alloc(len), 0);
+            let bulk = volume_bulk_ticket();
+            assert!(volume_write_bulk(bulk, &file));
+            assert_eq!(volume_stage(bulk, len, 14, index, index, 0, ""), 0);
+            assert_eq!(
+                volume_stage_remote(bulk, len, 14, index, index, BOUNDARY, remote_identity),
+                0
+            );
+            assert_eq!(
+                volume_fusion_stage_local(bulk, len, 14, index, index, claim + 1),
+                0
+            );
+            assert_eq!(volume_bulk_ticket(), bulk);
+            assert_eq!(
+                volume_fusion_stage_local(bulk, len, 14, index, index, claim),
+                1
+            );
+        }
+        assert_eq!(volume_construct(14, 0), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::FusionStale.code());
+        assert_eq!(volume_discard_remote_stage(14), 0);
+        assert!(!volume_fusion_cancel_local(1, 3, 14, claim));
+        assert!(!volume_fusion_cancel_local(0, 2, 14, claim));
+        let back = fusion_source(11, base);
+        let front = super::fusion::FusionSource {
+            series: 14,
+            handle: 0,
+            claim,
+        };
+        with_worker(|worker| {
+            assert!(matches!(
+                worker.prepare_fusion(0, 3, [back, fusion_source(14, 0)]),
+                Err(VolumeRefusal::FusionStale)
+            ));
+            assert!(matches!(
+                worker.prepare_fusion(0, 2, [back, front]),
+                Err(VolumeRefusal::FusionStale)
+            ));
+            let ticket = worker.prepare_fusion(0, 3, [back, front])?;
+            worker.commit_fusion(ticket)
+        })
+        .ok_or(VolumeRefusal::TableBusy)??;
+        assert_ne!(volume_residency(14), 0);
+        assert!(!volume_fusion_cancel_local(0, 3, 14, claim));
+        let abandoned = volume_fusion_claim_local(0, 3, 15);
+        assert_ne!(abandoned, 0);
+        assert_ne!(volume_alloc(1), 0);
+        assert_eq!(
+            volume_fusion_stage_local(volume_bulk_ticket(), 1, 15, 0, 0, abandoned),
+            1
+        );
+        assert!(volume_fusion_cancel_local(0, 3, 15, abandoned));
+        assert!(!volume_fusion_cancel_local(0, 3, 15, abandoned));
+        assert_eq!(volume_construct(15, 0), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::NotStaged.code());
+        assert_eq!(volume_residency(11), base);
+        assert_ne!(volume_residency(14), 0);
+        assert_ne!(volume_construct(12, 1), 0);
+        assert_eq!(volume_discard_remote_stage(13), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn fusion_local_stage_replacement_refunds_bytes_and_stale_claim_cannot_cancel_retry()
+    -> Result<(), VolumeRefusal> {
+        use super::fusion::stage::{
+            volume_fusion_cancel_local, volume_fusion_claim_local, volume_fusion_stage_local,
+        };
+
+        reset();
+        with_worker(|worker| {
+            worker.residency_budget = 4;
+            worker.bind_gpu_cell(0, 4.0, 4.0, 1.0)
+        })
+        .ok_or(VolumeRefusal::TableBusy)??;
+        let abandoned = volume_fusion_claim_local(0, 1, 20);
+        let peer = volume_fusion_claim_local(0, 1, 21);
+        assert_ne!(abandoned, 0);
+        assert_ne!(peer, 0);
+        assert_ne!(volume_alloc(4), 0);
+        assert_eq!(
+            volume_fusion_stage_local(volume_bulk_ticket(), 4, 20, 0, 0, abandoned),
+            1
+        );
+        assert_ne!(volume_alloc(1), 0);
+        let held_bulk = volume_bulk_ticket();
+        assert_eq!(volume_fusion_stage_local(held_bulk, 1, 21, 0, 0, peer), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::FusionBudget.code());
+        let newer = volume_fusion_claim_local(0, 2, 22);
+        assert_ne!(newer, 0);
+        assert_eq!(volume_fusion_stage_local(held_bulk, 1, 22, 0, 0, newer), 1);
+        let retry = volume_fusion_claim_local(0, 2, 20);
+        assert_ne!(retry, abandoned);
+        assert_ne!(retry, 0);
+        assert!(!volume_fusion_cancel_local(0, 2, 20, abandoned));
+        with_worker(|worker| worker.retire_fusion_viewport(0)).ok_or(VolumeRefusal::TableBusy)?;
+        assert!(!volume_fusion_cancel_local(0, 2, 20, retry));
+        assert_eq!(volume_construct(22, 0), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::NotStaged.code());
+        Ok(())
     }
 
     #[test]

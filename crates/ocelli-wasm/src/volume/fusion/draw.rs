@@ -20,6 +20,7 @@ use super::super::{
 use super::{FusionSource, FusionTicket};
 
 const PREPARE_BYTES: usize = 24;
+const LOCAL_PREPARE_BYTES: usize = 40;
 const TICKET_BYTES: usize = 20;
 const DRAW_BYTES: usize = 80;
 const FACTS_BYTES: usize = 60;
@@ -125,11 +126,14 @@ impl AppliedFusion {
 /// Prepare and pin both exact sources without changing the visible cell.
 ///
 /// Request: viewport, generation, back series and residency, front series
-/// and residency, in that order as little-endian u32 words. Reply: refusal
-/// code or zero, u64 ticket, back and front u32 resident handles.
+/// and residency, in that order as little-endian u32 words. Detached local
+/// preparation appends one little-endian u64 claim per side, zero for a side
+/// without a claim. Reply: refusal code or zero, u64 ticket, back and front
+/// u32 resident handles.
 #[wasm_bindgen(js_name = volume_fusion_prepare)]
 pub fn volume_fusion_prepare(request: &DataView, reply: &DataView) -> bool {
-    if request.byte_length() != PREPARE_BYTES || reply.byte_length() != TICKET_BYTES {
+    let local = request.byte_length() == LOCAL_PREPARE_BYTES;
+    if (!local && request.byte_length() != PREPARE_BYTES) || reply.byte_length() != TICKET_BYTES {
         return false;
     }
     let viewport = request.get_uint32_endian(0, true);
@@ -137,6 +141,7 @@ pub fn volume_fusion_prepare(request: &DataView, reply: &DataView) -> bool {
     let source = |at| FusionSource {
         series: request.get_uint32_endian(at, true),
         handle: request.get_uint32_endian(at + 4, true),
+        claim: if local { read_u64(request, at + 16) } else { 0 },
     };
     match with_worker(|worker| worker.prepare_fusion(viewport, generation, [source(8), source(16)]))
         .unwrap_or(Err(VolumeRefusal::TableBusy))

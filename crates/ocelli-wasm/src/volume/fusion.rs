@@ -4,6 +4,9 @@ use super::{CAPACITY, Residency, VolumeError, VolumeRefusal, VolumeWorker};
 
 #[cfg(target_arch = "wasm32")]
 mod draw;
+pub(super) mod stage;
+
+use stage::LocalStages;
 
 #[derive(Clone, Copy)]
 pub(super) struct FusionSource {
@@ -11,6 +14,7 @@ pub(super) struct FusionSource {
     // A nonzero handle must name this exact resident lifetime. Zero asks
     // the worker to construct the staged series or adopt its current volume.
     pub(super) handle: u32,
+    pub(super) claim: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +31,7 @@ pub(super) struct FusionPairs {
     pending: Option<FusionTicket>,
     serial: u64,
     generations: [Option<u32>; CAPACITY],
+    local_stages: LocalStages,
     #[cfg(target_arch = "wasm32")]
     applied: Option<draw::AppliedFusion>,
 }
@@ -79,6 +84,7 @@ impl VolumeWorker {
             .pending
             .or(self.fusion.active)
             .is_some_and(|pair| pair.viewport != viewport)
+            || self.fusion.local_stages.claimed_by_peer(viewport)
         {
             return Err(VolumeRefusal::FusionActive);
         }
@@ -93,8 +99,8 @@ impl VolumeWorker {
             return Err(VolumeRefusal::FusionStale);
         }
 
-        let held_base = self.fusion_source(base)?;
-        let held_overlay = self.fusion_source(overlay)?;
+        let held_base = self.fusion_source(viewport, generation, base)?;
+        let held_overlay = self.fusion_source(viewport, generation, overlay)?;
         let shared = base.series == overlay.series;
         let resident = self.resident_bytes();
         let budget = self.residency_budget;
@@ -169,13 +175,30 @@ impl VolumeWorker {
         if let Some(slot) = self.fusion.generations.get_mut(index) {
             *slot = Some(generation);
         }
+        self.fusion.local_stages.finish(base.claim);
+        self.fusion.local_stages.finish(overlay.claim);
+        self.retire_local_fusion_stages(viewport, Some(generation));
         if let Some(replaced) = self.fusion.pending.replace(ticket) {
             self.release_fusion_sources(replaced);
         }
         Ok(ticket)
     }
 
-    fn fusion_source(&self, source: FusionSource) -> Result<Option<&Residency>, VolumeRefusal> {
+    fn fusion_source(
+        &self,
+        viewport: u32,
+        generation: u32,
+        source: FusionSource,
+    ) -> Result<Option<&Residency>, VolumeRefusal> {
+        match self.fusion.local_stages.get(source.series) {
+            Some(stage)
+                if stage.matches(viewport, generation, source.claim) && source.handle == 0 =>
+            {
+                self.validate_local_fusion_owner(stage)?;
+            }
+            None if source.claim == 0 => {}
+            _ => return Err(VolumeRefusal::FusionStale),
+        }
         let resident = self
             .residencies
             .iter()
@@ -218,6 +241,7 @@ impl VolumeWorker {
 impl VolumeWorker {
     /// Source replacement and ordinary cell release retire both tickets.
     pub(super) fn retire_fusion_viewport(&mut self, viewport: u32) {
+        self.retire_local_fusion_stages(viewport, None);
         if let Some(ticket) = self
             .fusion
             .pending
