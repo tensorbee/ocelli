@@ -166,7 +166,7 @@
       "tunable": false
     },
     "scripts/pin_and_size_check.py:DECODE_EXPORTS": {
-      "digest": "4ab29b7692471f33",
+      "digest": "95223b5b4ad306b4",
       "guard": "pins",
       "tunable": false
     },
@@ -174,6 +174,11 @@
       "digest": "b98559eaf372548e",
       "guard": "pins",
       "tunable": false
+    },
+    "scripts/pin_and_size_check.py:GZIP_LEVEL": {
+      "digest": "19581e27de7ced00",
+      "guard": "pins",
+      "tunable": true
     },
     "scripts/pin_and_size_check.py:OPENJPH_LICENCE_SHA256": {
       "digest": "b99f5f2bc38f1b12",
@@ -286,7 +291,7 @@
       "tunable": false
     }
   },
-  "constants_count": 57,
+  "constants_count": 58,
   "entry_sites": {
     "advisories": 13,
     "backlog": 10,
@@ -315,11 +320,11 @@
     "bench.video-metrics": 7,
     "bench.video-page": 5,
     "bench.video-page-observe": 9,
-    "bench.video-rss": 7,
+    "bench.video-rss": 10,
     "bench.video-runner": 2,
     "bindgen": 3,
     "bootstrap-importer": 5,
-    "catalogue": 105,
+    "catalogue": 107,
     "census": 35,
     "census-runbook": 3,
     "ci-floor": 27,
@@ -328,7 +333,7 @@
     "corpus": 51,
     "corpus-synth": 25,
     "corpus-tests": 2,
-    "decode-graph": 40,
+    "decode-graph": 49,
     "deviations": 5,
     "device": 4,
     "discover": 0,
@@ -338,7 +343,7 @@
     "hooks.commit-msg": 3,
     "hooks.pre-commit": 1,
     "hooks.pre-push": 1,
-    "licences": 123,
+    "licences": 134,
     "lint-policy": 32,
     "nostd": 8,
     "oracle.comparison-page": 9,
@@ -360,9 +365,9 @@
     "oracle.volume": 31,
     "packages": 51,
     "panic-probe": 1,
-    "pins": 104,
+    "pins": 126,
     "populate-corpus": 10,
-    "probe-runner": 20,
+    "probe-runner": 21,
     "prose": 5,
     "provenance": 7,
     "quirk-mutation-boundaries": 2,

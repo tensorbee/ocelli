@@ -1,7 +1,7 @@
 # Series open
 
-**F-IDs that contributed:** F-192, F-214, F-280
-**Last updated:** 2026-11-23
+**F-IDs that contributed:** F-192, F-214, F-280, F-246
+**Last updated:** 2026-12-04
 
 `assemble_display` orders a bag of already parsed frames into display groups. It does not build a volume and it does not scan a directory.
 
@@ -55,3 +55,7 @@ Preferred Playback Sequencing `(0018,1244)` is US. Value 0 is `Loop` and value 1
 The folder viewer's pooled series window has a declared failure lifetime. Any definite answer from the process is sticky for the open: a 400 window decision, a 400 with any other error code, a 410 after the re-post rounds are used up, and a malformed body. A rejected fetch or a non-busy 5xx retries once inside the shared job and is then sticky. A series never moves from per-image windows to the pooled window mid-open, and a new open or dropping the cache clears the recorded refusal. Every tile paint site carries the series-window wait guard, including the repaint a per-frame window list triggers, so no tile draws at per-image windows while the pooled answer is on its way.
 
 Pixel Data is not copied into the metadata projection. The projection is the one frame open already uses.
+
+The native `/preview` route keeps the source extent and drawn target extent
+separate when a cell requests display interpolation. The request headers
+and reply facts are documented beside the [viewport display route](viewport.md).

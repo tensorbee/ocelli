@@ -27,6 +27,8 @@ __pycache__/
 # wasm-pack output. Built by bin/ocelli.sh wasm, never committed.
 crates/ocelli-wasm/pkg/
 crates/ocelli-wasm/pkg-decode/
+# F-203. The volume worker's pack, built by bin/ocelli.sh wasm-volume.
+crates/ocelli-wasm/pkg-volume/
 crates/ocelli-wasm/target/
 
 # Node

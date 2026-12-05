@@ -170,6 +170,7 @@ export function videoFirstFrameSample(opening) {
     first_frame_ms: commit.at - post.at,
     identity: window.__videoReadIdentity(),
     file_posts: state.filePosts.length,
+    producer: typeof activeViewport === "function" ? activeViewport().paintedImage?.video?.source?.producer ?? null : null,
   };
 }
 
@@ -339,17 +340,17 @@ export function videoDecode30(request) {
     if (client === null || typeof client !== "object" || typeof client.release !== "function") {
       return unavailable("the video cell client offers no cell release");
     }
-    // The watermark of every physical commit so far. Only a commit past it
-    // can satisfy this repetition.
-    const watermark = state.commitSequence;
+    const viewport = activeViewport();
     try {
-      await client.release(0);
+      await client.release(viewport.cell);
     } catch (error) {
       return unavailable(`the cell release refused: ${String(error?.message ?? error)}`);
     }
+    // Setup and any paint it caused finish before the measured seek.
+    const watermark = state.commitSequence;
     const started = performance.now();
     let refusal = null;
-    const turn = Promise.resolve(showIndex(activeViewport(), target)).catch((error) => {
+    const turn = Promise.resolve(showIndex(viewport, target)).catch((error) => {
       refusal = String(error?.message ?? error);
       return null;
     });
@@ -373,8 +374,8 @@ export function videoDecode30(request) {
         let identity = -1;
         let fresh = false;
         try {
-          identity = window.__videoReadIdentity();
           fresh = state.commitSequence > watermark;
+          identity = window.__videoReadIdentity();
         } catch (error) {
           // A released cell may blank the canvas while the fresh producer
           // starts. The poll continues to the bound and the last cause

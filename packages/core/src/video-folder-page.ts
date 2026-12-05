@@ -311,10 +311,17 @@ export class FolderVideoPage {
       if (cell.active !== job) return;
       cell.active = null;
       if (job.signal.aborted && cell.foreground === null && cell.auxiliary.length === 0 && cell.context !== null) {
-        const context = cell.context;
-        try { void this.#nativeRelease(cell).catch(() => {}); }
-        catch { /* Local teardown remains necessary when issues are exhausted. */ }
-        finally { this.#destroy(cell, context, fail(16, "video-superseded")); }
+        const { context, issue } = cell;
+        // A seek can abort this turn before the viewer's promise continuations
+        // enqueue its successor. Recheck in the next task so that seek can
+        // retarget the same worker. The issue also protects a successor that
+        // has already finished by then.
+        setTimeout(() => {
+          if (cell.active !== null || cell.context !== context || cell.issue !== issue) return;
+          try { void this.#nativeRelease(cell).catch(() => {}); }
+          catch { /* Local teardown remains necessary when issues are exhausted. */ }
+          finally { this.#destroy(cell, context, fail(16, "video-superseded")); }
+        }, 0);
       }
       this.#pump(cell);
     });

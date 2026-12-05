@@ -7,9 +7,10 @@
 
 use alloc::vec::Vec;
 
-use glam::DVec3;
+use glam::{DMat3, DQuat, DVec3};
 use ocelli_core::{Pt, World};
 
+use crate::sync::{HeldPlane, PlaneLocation, round_half_up_nonneg};
 use crate::{Volume, VolumeError, VoxelKind};
 
 /// One arbitrary patient plane. PS3.3 C.7.6.2.1.1.
@@ -105,9 +106,7 @@ impl Volume {
             point.y - self.origin.y,
             point.z - self.origin.z,
         );
-        let i = self.direction.col(0).dot(delta) / self.spacing[0];
-        let j = self.direction.col(1).dot(delta) / self.spacing[1];
-        let k = self.direction.col(2).dot(delta) / self.spacing[2];
+        let [i, j, k] = oblique_index(self, delta);
         self.sample_at(i, j, k)
     }
 
@@ -186,10 +185,7 @@ impl Volume {
             let mut column = 0_u32;
             while column < plane.columns {
                 let patient = patient_point(&plane, column, row);
-                let delta = patient - volume_origin;
-                let i = self.direction.col(0).dot(delta) / self.spacing[0];
-                let j = self.direction.col(1).dot(delta) / self.spacing[1];
-                let k = self.direction.col(2).dot(delta) / self.spacing[2];
+                let [i, j, k] = oblique_index(self, patient - volume_origin);
                 let sample = if nearest {
                     self.sample_nearest(i, j, k)
                 } else {
@@ -210,13 +206,13 @@ impl Volume {
     }
 
     fn sample_nearest(&self, i: f64, j: f64, k: f64) -> PlaneSample {
-        let Some(i) = nearest_index(i) else {
+        let Some(i) = voxel_nearest(i) else {
             return PlaneSample::Absent;
         };
-        let Some(j) = nearest_index(j) else {
+        let Some(j) = voxel_nearest(j) else {
             return PlaneSample::Absent;
         };
-        let Some(k) = nearest_index(k) else {
+        let Some(k) = voxel_nearest(k) else {
             return PlaneSample::Absent;
         };
         self.sample_at(i, j, k)
@@ -301,7 +297,584 @@ impl Volume {
     }
 }
 
-fn oblique_pixel_count(volume: &Volume, plane: &ObliquePlane) -> Option<usize> {
+/// Which plane a viewer names.
+///
+/// `Acquired` is the volume's own slice plane. `Axial`, `Sagittal` and
+/// `Coronal` name patient axes, with the view up and view right of
+/// cornerstone3D 5.8.2's `MPR_CAMERA_VALUES` (`mprCameraValues.js`), so
+/// superior is at the top of a sagittal or coronal plane and a coronally
+/// acquired series shows its axial plane correctly under `Axial`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaneName {
+    /// The volume's own slice plane.
+    Acquired,
+    /// Patient axial.
+    Axial,
+    /// Patient sagittal.
+    Sagittal,
+    /// Patient coronal.
+    Coronal,
+}
+
+/// One named plane: the resliced image plus the geometry the plane equation
+/// needs. Pixel `(c, r)` sits at
+/// `origin + c * image.column_mm * row + r * image.row_mm * column`, the
+/// same equation [`ObliquePlane`] states. `row` and `column` are the volume
+/// axes the pixels were sampled along, signed by the display flips, so the
+/// equation names the sampled patient point on an obliquely acquired volume
+/// too and not only on an axis-aligned one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NamedPlane {
+    /// The resliced plane: width, height, the two millimetre steps and one
+    /// sample per pixel, x-fastest.
+    pub image: OrthoImage,
+    /// Patient point of output pixel `(0, 0)`, in millimetres.
+    pub origin: Pt<World>,
+    /// The volume axis the display row steps along, signed so that stepping
+    /// one output column moves this way in patient space.
+    pub row: DVec3,
+    /// The volume axis the display column steps along, signed so that
+    /// stepping one output row moves this way in patient space.
+    pub column: DVec3,
+}
+
+/// The MPR camera values of cornerstone3D 5.8.2, `mprCameraValues.js`. The
+/// view up is screen up, so superior is at the top of a sagittal or coronal
+/// plane.
+const AXIAL_VIEW_UP: DVec3 = DVec3::new(0.0, -1.0, 0.0);
+const AXIAL_VIEW_RIGHT: DVec3 = DVec3::new(1.0, 0.0, 0.0);
+const SAGITTAL_VIEW_UP: DVec3 = DVec3::new(0.0, 0.0, 1.0);
+const SAGITTAL_VIEW_RIGHT: DVec3 = DVec3::new(0.0, 1.0, 0.0);
+const CORONAL_VIEW_UP: DVec3 = DVec3::new(0.0, 0.0, 1.0);
+const CORONAL_VIEW_RIGHT: DVec3 = DVec3::new(1.0, 0.0, 0.0);
+
+/// The volume axis a named plane holds still. The patient axis a name fixes
+/// is the camera normal, view right crossed with view up. `Acquired` keeps
+/// the volume's own slice axis. [`named_plane`] and [`named_hold`] both
+/// resolve through this one helper, so the axis a named cell holds and the
+/// axis it follows cannot disagree.
+fn still_axis(volume: &Volume, name: PlaneName) -> usize {
+    match name {
+        PlaneName::Acquired => 2_usize,
+        PlaneName::Axial => nearest_axis(volume, AXIAL_VIEW_RIGHT.cross(AXIAL_VIEW_UP), None),
+        PlaneName::Sagittal => {
+            nearest_axis(volume, SAGITTAL_VIEW_RIGHT.cross(SAGITTAL_VIEW_UP), None)
+        }
+        PlaneName::Coronal => nearest_axis(volume, CORONAL_VIEW_RIGHT.cross(CORONAL_VIEW_UP), None),
+    }
+}
+
+/// Resolve one named plane of `volume`, DICOM PS3.3 C.7.6.2.1-1 with the
+/// display axes of `MPR_CAMERA_VALUES`.
+///
+/// `Acquired` is the volume's own slice plane, served by [`Volume::reslice`]
+/// with `OrthoPlane::Axial`. Axial, sagittal and coronal name patient axes:
+/// the still axis is the volume axis whose unit direction is nearest the
+/// name's patient axis, held at `index` along that axis, so an obliquely
+/// acquired volume shows its nearest volume plane. The display row runs
+/// along the volume axis nearest the name's view right and the display
+/// column along the volume axis nearest the negated view up, reversed where
+/// the volume axis opposes the display direction. `NamedPlane`'s `row` and
+/// `column` are those volume axes signed by the reversals, so the plane
+/// equation names the patient point each pixel was sampled from, not the
+/// camera vector itself. The output index of each display axis is the exact
+/// index along that volume axis, so no index is recomputed in floating point
+/// and a complete volume has no `Absent` sample on any named plane.
+///
+/// # Errors
+///
+/// [`VolumeError::PlaneOutOfRange`] when `index` is outside `[0, dim - 1]`
+/// on the resolved still axis, or the volume has no slice there, or a
+/// flipped display axis has no extent, which `named_origin_index` refuses
+/// the same way before it subtracts 1 from the extent. `index` is
+/// an integral slice count, so a fractional or non-finite index is not
+/// representable and the image and the origin cannot disagree about the
+/// value they step to.
+pub fn named_plane(
+    volume: &Volume,
+    name: PlaneName,
+    index: u32,
+) -> Result<NamedPlane, VolumeError> {
+    let axes = named_axes(volume, name);
+    let plane = match axes.still {
+        0 => OrthoPlane::Sagittal {
+            column: f64_from_u32(index),
+        },
+        1 => OrthoPlane::Coronal {
+            row: f64_from_u32(index),
+        },
+        _ => OrthoPlane::Axial {
+            slice: f64_from_u32(index),
+        },
+    };
+    let resliced = volume.reslice(plane)?;
+    // The volume axis the reslice image steps along its x direction, per
+    // `voxel_of`. The y axis is the other stepped axis.
+    let image_x_axis = match axes.still {
+        0 => 1_usize,
+        1 => 0_usize,
+        _ => 0_usize,
+    };
+    let width = axes.width;
+    let height = axes.height;
+    let image_width = usize::try_from(resliced.width).unwrap_or(0);
+    let width_usize = usize::try_from(width).unwrap_or(0);
+    let height_usize = usize::try_from(height).unwrap_or(0);
+    let mut samples = Vec::with_capacity(width_usize.saturating_mul(height_usize));
+    let mut row_pixel = 0_u32;
+    while row_pixel < height {
+        let mut column_pixel = 0_u32;
+        while column_pixel < width {
+            let along_row = if axes.flip_along_row {
+                width - 1 - column_pixel
+            } else {
+                column_pixel
+            };
+            let along_column = if axes.flip_along_column {
+                height - 1 - row_pixel
+            } else {
+                row_pixel
+            };
+            // The display axes are the two stepped axes, transposed when the
+            // display row runs along the image's y axis instead of its x.
+            let (image_x, image_y) = if axes.row_axis == image_x_axis {
+                (along_row, along_column)
+            } else {
+                (along_column, along_row)
+            };
+            let index = usize::try_from(image_y)
+                .unwrap_or(0)
+                .saturating_mul(image_width)
+                .saturating_add(usize::try_from(image_x).unwrap_or(0));
+            samples.push(
+                resliced
+                    .samples
+                    .get(index)
+                    .copied()
+                    .unwrap_or(PlaneSample::Absent),
+            );
+            column_pixel = column_pixel.saturating_add(1);
+        }
+        row_pixel = row_pixel.saturating_add(1);
+    }
+    let origin_index = named_origin_index(&axes, index)?;
+    Ok(NamedPlane {
+        image: OrthoImage {
+            width,
+            height,
+            column_mm: axes.column_mm,
+            row_mm: axes.row_mm,
+            samples,
+        },
+        origin: volume.voxel_world(origin_index),
+        row: axes.row_direction,
+        column: axes.column_direction,
+    })
+}
+
+/// The resolved axes of one named plane, the resolution `named_plane`
+/// states in its contract, shared with the slab frame constructors of
+/// `slab.rs` so the axis choice exists once.
+pub(crate) struct NamedAxes {
+    /// The volume axis the plane holds still.
+    pub(crate) still: usize,
+    /// The volume axis the display row steps along.
+    pub(crate) row_axis: usize,
+    /// The volume axis the display column steps along.
+    pub(crate) column_axis: usize,
+    /// Output columns.
+    pub(crate) width: u32,
+    /// Output rows.
+    pub(crate) height: u32,
+    /// Millimetres between output columns.
+    pub(crate) column_mm: f64,
+    /// Millimetres between output rows.
+    pub(crate) row_mm: f64,
+    /// The display row runs against the volume axis.
+    pub(crate) flip_along_row: bool,
+    /// The display column runs against the volume axis.
+    pub(crate) flip_along_column: bool,
+    /// The volume axis the display row steps along, signed so that stepping
+    /// one output column moves this way in patient space.
+    pub(crate) row_direction: DVec3,
+    /// The volume axis the display column steps along, signed so that
+    /// stepping one output row moves this way in patient space.
+    pub(crate) column_direction: DVec3,
+}
+
+/// Resolve the axes of one named plane of `volume`, the display axes of
+/// `MPR_CAMERA_VALUES` signed onto the volume's own axes. The same
+/// resolution `named_plane` has always done, in one place.
+pub(crate) fn named_axes(volume: &Volume, name: PlaneName) -> NamedAxes {
+    let (view_up, view_right) = match name {
+        PlaneName::Acquired => (-volume.direction.col(1), volume.direction.col(0)),
+        PlaneName::Axial => (AXIAL_VIEW_UP, AXIAL_VIEW_RIGHT),
+        PlaneName::Sagittal => (SAGITTAL_VIEW_UP, SAGITTAL_VIEW_RIGHT),
+        PlaneName::Coronal => (CORONAL_VIEW_UP, CORONAL_VIEW_RIGHT),
+    };
+    let still = still_axis(volume, name);
+    let row_axis = nearest_axis(volume, view_right, Some(still));
+    let column_axis = (0_usize..3)
+        .find(|axis| *axis != still && *axis != row_axis)
+        .unwrap_or(0);
+    let width = volume.dims.get(row_axis).copied().unwrap_or(0);
+    let height = volume.dims.get(column_axis).copied().unwrap_or(0);
+    let column_mm = volume.spacing.get(row_axis).copied().unwrap_or(0.0);
+    let row_mm = volume.spacing.get(column_axis).copied().unwrap_or(0.0);
+    // Reversed where the volume axis opposes the display direction.
+    let flip_along_row = volume.direction.col(row_axis).dot(view_right) < 0.0;
+    let flip_along_column = volume.direction.col(column_axis).dot(-view_up) < 0.0;
+    // The plane equation needs the volume axes the pixels were sampled
+    // along, signed by the flips, and not the camera vectors. On an
+    // axis-aligned volume the two agree exactly. On an obliquely acquired
+    // volume only the volume axes name the patient point a pixel shows.
+    let row_direction = volume.direction.col(row_axis) * (if flip_along_row { -1.0 } else { 1.0 });
+    let column_direction =
+        volume.direction.col(column_axis) * (if flip_along_column { -1.0 } else { 1.0 });
+    NamedAxes {
+        still,
+        row_axis,
+        column_axis,
+        width,
+        height,
+        column_mm,
+        row_mm,
+        flip_along_row,
+        flip_along_column,
+        row_direction,
+        column_direction,
+    }
+}
+
+/// The integral index of output pixel `(0, 0)` of a named plane: the still
+/// index, and at each display axis the far end the flip puts pixel `(0, 0)`
+/// at.
+///
+/// # Errors
+///
+/// [`VolumeError::PlaneOutOfRange`] when a flipped display axis has no
+/// extent. The far end the flip names does not exist, and every index on an
+/// axis of extent 0 is outside the empty range `[0, dim - 1]`, the refusal
+/// [`Volume::in_range`] gives. Refused before `width - 1` or `height - 1`
+/// is evaluated, so neither subtraction can underflow.
+pub(crate) fn named_origin_index(axes: &NamedAxes, index: u32) -> Result<[f64; 3], VolumeError> {
+    if axes.flip_along_row && axes.width == 0 {
+        return Err(VolumeError::PlaneOutOfRange {
+            axis: plane_axis_byte(axes.row_axis),
+            index: 0.0,
+        });
+    }
+    if axes.flip_along_column && axes.height == 0 {
+        return Err(VolumeError::PlaneOutOfRange {
+            axis: plane_axis_byte(axes.column_axis),
+            index: 0.0,
+        });
+    }
+    let mut origin_index = [0.0_f64; 3];
+    for axis in 0_usize..3 {
+        let value = if axis == axes.still {
+            f64_from_u32(index)
+        } else if axis == axes.row_axis {
+            f64::from(if axes.flip_along_row {
+                axes.width - 1
+            } else {
+                0
+            })
+        } else {
+            f64::from(if axes.flip_along_column {
+                axes.height - 1
+            } else {
+                0
+            })
+        };
+        if let Some(slot) = origin_index.get_mut(axis) {
+            *slot = value;
+        }
+    }
+    Ok(origin_index)
+}
+
+/// The `u8` axis a [`VolumeError::PlaneOutOfRange`] names. `nearest_axis`
+/// resolves every plane axis inside `0..3`, so the fallthrough is the slice
+/// axis.
+fn plane_axis_byte(axis: usize) -> u8 {
+    match axis {
+        0 => 0_u8,
+        1 => 1,
+        _ => 2,
+    }
+}
+
+/// The still-axis range check `named_plane` reaches through `reslice`,
+/// shared by the slab frame constructors so the refusal stays the same.
+pub(crate) fn named_index_in_range(
+    volume: &Volume,
+    still: usize,
+    index: u32,
+) -> Result<(), VolumeError> {
+    let value = f64_from_u32(index);
+    match still {
+        0 => volume.in_range(value, volume.dims[0], 0),
+        1 => volume.in_range(value, volume.dims[1], 1),
+        _ => volume.in_range(value, volume.dims[2], 2),
+    }
+}
+
+/// The continuous voxel index of a patient delta from the volume origin,
+/// the map `fill_oblique` and [`Volume::sample_world`] apply: axis `i` is
+/// the direction cosine dot the delta over the spacing.
+pub(crate) fn oblique_index(volume: &Volume, delta: DVec3) -> [f64; 3] {
+    [
+        volume.direction.col(0).dot(delta) / volume.spacing[0],
+        volume.direction.col(1).dot(delta) / volume.spacing[1],
+        volume.direction.col(2).dot(delta) / volume.spacing[2],
+    ]
+}
+
+/// The volume axis whose unit direction is nearest `direction`, skipping one
+/// axis. Ties keep the lowest axis.
+fn nearest_axis(volume: &Volume, direction: DVec3, skip: Option<usize>) -> usize {
+    let mut best = 0_usize;
+    let mut best_dot = -1.0_f64;
+    for axis in 0_usize..3 {
+        if Some(axis) == skip {
+            continue;
+        }
+        let dot = volume.direction.col(axis).dot(direction).abs();
+        if dot > best_dot {
+            best_dot = dot;
+            best = axis;
+        }
+    }
+    best
+}
+
+/// Build one user oblique plane over `volume`, from two angles in degrees.
+///
+/// The base plane names the rotation frame, the cell's current named plane,
+/// axial by default. The first rotation turns the base plane's view up about
+/// the base plane's horizontal axis, the view right, by `horizontal_degrees`,
+/// right-handed. The second turns the display row, the view right, about
+/// that rotated view up by `vertical_degrees`. The display column direction
+/// is the negated rotated view up, because the vertical axis is view up,
+/// screen up. The centre is the volume centre whatever the base plane, and
+/// the rotation stays centred there: stepping an oblique plane is not part
+/// of this story. The output spacing is the smallest of the volume's three
+/// spacings. The extent is the projection of the volume's bounding box
+/// corners on the two display directions, and the sample count along each
+/// display axis is that extent over the output spacing plus one, rounded up
+/// to an odd count, so the grid keeps the projected bounding box and its
+/// centre pixel is the volume centre. Samples outside the volume are
+/// `PlaneSample::Absent`.
+///
+/// # Errors
+///
+/// [`VolumeError::ObliquePlane`] when an angle is not finite, or the
+/// volume's dimensions or spacings cannot be sampled.
+pub fn oblique_plane(
+    volume: &Volume,
+    base: PlaneName,
+    horizontal_degrees: f64,
+    vertical_degrees: f64,
+) -> Result<ObliquePlane, VolumeError> {
+    if !horizontal_degrees.is_finite() || !vertical_degrees.is_finite() {
+        return Err(VolumeError::ObliquePlane);
+    }
+    if volume.dims.contains(&0)
+        || !positive_finite(volume.spacing[0])
+        || !positive_finite(volume.spacing[1])
+        || !positive_finite(volume.spacing[2])
+    {
+        return Err(VolumeError::ObliquePlane);
+    }
+    let (view_up, view_right) = match base {
+        PlaneName::Acquired => (-volume.direction.col(1), volume.direction.col(0)),
+        PlaneName::Axial => (AXIAL_VIEW_UP, AXIAL_VIEW_RIGHT),
+        PlaneName::Sagittal => (SAGITTAL_VIEW_UP, SAGITTAL_VIEW_RIGHT),
+        PlaneName::Coronal => (CORONAL_VIEW_UP, CORONAL_VIEW_RIGHT),
+    };
+    let rotated_up = rotate_about(view_right, view_up, radians(horizontal_degrees));
+    let display_row = rotate_about(rotated_up, view_right, radians(vertical_degrees));
+    let display_column = -rotated_up;
+    let centre = volume.voxel_world([
+        f64::from(volume.dims[0] - 1) / 2.0,
+        f64::from(volume.dims[1] - 1) / 2.0,
+        f64::from(volume.dims[2] - 1) / 2.0,
+    ]);
+    let centre = DVec3::new(centre.x, centre.y, centre.z);
+    let ends = [
+        [0_u32, volume.dims[0] - 1],
+        [0, volume.dims[1] - 1],
+        [0, volume.dims[2] - 1],
+    ];
+    let mut half_row = 0.0_f64;
+    let mut half_column = 0.0_f64;
+    for i in ends[0] {
+        for j in ends[1] {
+            for k in ends[2] {
+                let corner = volume.voxel_world([f64::from(i), f64::from(j), f64::from(k)]);
+                let delta = DVec3::new(corner.x, corner.y, corner.z) - centre;
+                half_row = half_row.max(delta.dot(display_row).abs());
+                half_column = half_column.max(delta.dot(display_column).abs());
+            }
+        }
+    }
+    let spacing = volume.spacing[0]
+        .min(volume.spacing[1])
+        .min(volume.spacing[2]);
+    let columns = odd_sample_count(half_row * 2.0, spacing)?;
+    let rows = odd_sample_count(half_column * 2.0, spacing)?;
+    // The grid is symmetric about the centre, so the centre pixel is the
+    // volume centre whatever the rounded-up counts are.
+    let half_extent_row = f64_from_u32(columns - 1) * spacing / 2.0;
+    let half_extent_column = f64_from_u32(rows - 1) * spacing / 2.0;
+    let origin = centre - display_row * half_extent_row - display_column * half_extent_column;
+    Ok(ObliquePlane {
+        origin: Pt::<World>::new(origin.x, origin.y, origin.z),
+        row: display_row,
+        column: display_column,
+        columns,
+        rows,
+        column_mm: spacing,
+        row_mm: spacing,
+    })
+}
+
+/// Right-handed rotation of `vector` about the unit `axis` by `radians`.
+fn rotate_about(axis: DVec3, vector: DVec3, radians: f64) -> DVec3 {
+    DQuat::from_axis_angle(axis, radians) * vector
+}
+
+impl ObliquePlane {
+    /// Patient point of output pixel `(c, r)`, the plane equation itself,
+    /// PS3.3 C.7.6.2.1.1.
+    ///
+    /// `origin + c * column_mm * row + r * row_mm * column`. This is the one
+    /// home of the equation: the volume worker's probe reads it and nothing
+    /// re-derives it across the boundary.
+    #[must_use]
+    pub fn pixel_world(&self, column: u32, row: u32) -> Pt<World> {
+        let point = patient_point(self, column, row);
+        Pt::<World>::new(point.x, point.y, point.z)
+    }
+
+    /// The inverse of [`Self::pixel_world`], PS3.3 C.7.6.2.1.1.
+    ///
+    /// Builds the three columns `row * column_mm`, `column * row_mm` and the
+    /// unit `row x column`, the construction `ImagePlane::index_to_world`
+    /// uses for a stack plane, and applies the inverse of that three-by-three
+    /// matrix to `point - origin`. The first two components are `column` and
+    /// `row`. `distance_mm` is `unit_normal . (point - origin)`, the signed
+    /// distance a threshold filter compares. `pixel_world` stays the one
+    /// forward equation and is not rewritten.
+    ///
+    /// [`None`] when the determinant is zero or not finite or any result is
+    /// not finite.
+    #[must_use]
+    pub fn locate(&self, point: Pt<World>) -> Option<PlaneLocation> {
+        let delta = DVec3::new(
+            point.x - self.origin.x,
+            point.y - self.origin.y,
+            point.z - self.origin.z,
+        );
+        if !delta.x.is_finite() || !delta.y.is_finite() || !delta.z.is_finite() {
+            return None;
+        }
+        let cross = self.row.cross(self.column);
+        let length = cross.length();
+        if !length.is_finite() || length <= 0.0 {
+            return None;
+        }
+        let normal = cross / length;
+        let columns =
+            DMat3::from_cols(self.row * self.column_mm, self.column * self.row_mm, normal);
+        let determinant = columns.determinant();
+        if !determinant.is_finite() || is_zero(determinant) {
+            return None;
+        }
+        let solved = columns.inverse() * delta;
+        if !solved.x.is_finite() || !solved.y.is_finite() || !solved.z.is_finite() {
+            return None;
+        }
+        let distance = normal.dot(delta);
+        if !distance.is_finite() {
+            return None;
+        }
+        Some(PlaneLocation {
+            column: solved.x,
+            row: solved.y,
+            distance_mm: distance,
+        })
+    }
+}
+
+/// The held still plane of one named plane, and that axis's extent.
+///
+/// The still axis resolves through the same resolver [`named_plane`] uses,
+/// so the axis a named cell holds and the axis it follows cannot disagree.
+/// The hold's anchor is `volume.voxel_world` of still index 0, its normal
+/// `volume.direction.col(still)`, its spacing `volume.spacing[still]` and
+/// its index the held index. The extent is `volume.dims[still]`. The
+/// direction columns are the orientation's row and column and the unit
+/// slice normal, so the normal is unit length.
+///
+/// # Errors
+///
+/// [`VolumeError::PlaneOutOfRange`] when `index` is outside `[0, dim - 1]`
+/// on the resolved still axis, the same range authority [`named_plane`]
+/// applies, so a hold and a reslice of the same named cell accept the same
+/// indexes.
+pub fn named_hold(
+    volume: &Volume,
+    name: PlaneName,
+    index: u32,
+) -> Result<(HeldPlane, u32), VolumeError> {
+    let still = still_axis(volume, name);
+    let extent = volume.dims.get(still).copied().unwrap_or(0);
+    let axis = match still {
+        0 => 0_u8,
+        1 => 1,
+        _ => 2,
+    };
+    volume.in_range(f64_from_u32(index), extent, axis)?;
+    let spacing = volume.spacing.get(still).copied().unwrap_or(0.0);
+    let normal = volume.direction.col(still);
+    let held = HeldPlane {
+        anchor: volume.voxel_world([0.0, 0.0, 0.0]),
+        normal,
+        spacing_mm: spacing,
+        index: f64_from_u32(index),
+    };
+    Ok((held, extent))
+}
+
+fn radians(degrees: f64) -> f64 {
+    degrees * core::f64::consts::PI / 180.0
+}
+
+/// Sample count along one display axis: the extent over the spacing plus
+/// one, rounded up to an odd count.
+fn odd_sample_count(extent_mm: f64, spacing: f64) -> Result<u32, VolumeError> {
+    let raw = extent_mm / spacing + 1.0;
+    if !raw.is_finite() {
+        return Err(VolumeError::ObliquePlane);
+    }
+    let base = floor_nonneg(raw);
+    // Already an integer, or the next one up. `is_zero` compares the bits,
+    // the crate's exact comparison.
+    let fraction = raw - base;
+    let ceiling = if is_zero(fraction) { raw } else { base + 1.0 };
+    let Some(count) = u32_from_nonneg_floor(ceiling) else {
+        return Err(VolumeError::ObliquePlane);
+    };
+    if count % 2 == 0 {
+        count.checked_add(1).ok_or(VolumeError::ObliquePlane)
+    } else {
+        Ok(count)
+    }
+}
+
+pub(crate) fn oblique_pixel_count(volume: &Volume, plane: &ObliquePlane) -> Option<usize> {
     if volume.dims[0] == 0 || volume.dims[1] == 0 || volume.dims[2] == 0 {
         return None;
     }
@@ -369,7 +942,9 @@ fn is_zero(weight: f64) -> bool {
 }
 
 /// Nearest integer for a voxel index. Positive halves move away from zero.
-fn nearest_index(index: f64) -> Option<f64> {
+/// The interior step is the crate's one rounding helper, the cursor's
+/// `nearest_index` in `sync.rs` shares it.
+fn voxel_nearest(index: f64) -> Option<f64> {
     if !index.is_finite() {
         return None;
     }
@@ -379,17 +954,11 @@ fn nearest_index(index: f64) -> Option<f64> {
         }
         return None;
     }
-    let base = floor_nonneg(index);
-    let fraction = index - base;
-    if fraction >= 0.5 {
-        Some(base + 1.0)
-    } else {
-        Some(base)
-    }
+    Some(round_half_up_nonneg(index))
 }
 
 /// Floor of a non-negative finite value. `f64::floor` is not in `no_std`.
-fn floor_nonneg(index: f64) -> f64 {
+pub(crate) fn floor_nonneg(index: f64) -> f64 {
     let bits = index.to_bits();
     let exponent = u32::try_from((bits >> 52) & 0x7ff).unwrap_or(0);
     if exponent < 1023 {
@@ -519,10 +1088,36 @@ fn decode_one(chunk: &[u8], kind: VoxelKind) -> Option<f32> {
 
 #[cfg(test)]
 mod tests {
-    use super::PlaneSample;
+    use super::{ObliquePlane, PlaneSample};
     use crate::{Level, SlicePresence, Volume, VoxelKind, VoxelStore};
-    use glam::DMat3;
+    use glam::{DMat3, DVec3};
     use ocelli_core::{Pt, World};
+
+    #[test]
+    fn pixel_world_is_the_plane_equation_the_readout_probes() {
+        // The AC2 first plane's equation, ortho.rs 15-20: pixel (c, r) sits
+        // at `origin + c * column_mm * row + r * row_mm * column`. PS3.3
+        // C.7.6.2.1.1. Pixel (2, 1) of the plan's hand-computed plane is the
+        // patient point (3.2, 0, 10.0).
+        let plane = ObliquePlane {
+            origin: Pt::<World>::new(0.0, 0.0, 0.0),
+            row: DVec3::new(1.0, 0.0, 0.0),
+            column: DVec3::new(0.0, 0.0, 1.0),
+            columns: 4,
+            rows: 3,
+            column_mm: 1.6,
+            row_mm: 10.0,
+        };
+        let point = plane.pixel_world(2, 1);
+        assert!((point.x - 3.2).abs() < 1e-12);
+        assert!(point.y.abs() < 1e-12);
+        assert!((point.z - 10.0).abs() < 1e-12);
+        // Pixel (0, 0) is the origin itself.
+        let first = plane.pixel_world(0, 0);
+        assert!(first.x.abs() < 1e-12);
+        assert!(first.y.abs() < 1e-12);
+        assert!(first.z.abs() < 1e-12);
+    }
 
     #[test]
     fn a_fractional_sagittal_sample_does_not_blend_an_absent_slice() {

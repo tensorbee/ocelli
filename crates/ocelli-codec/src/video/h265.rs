@@ -126,6 +126,8 @@ pub(crate) struct Sps {
     log2_max_poc_lsb: u8,
     coded_size: FrameSize,
     visible_size: FrameSize,
+    #[cfg(target_os = "macos")]
+    pub(crate) platform_layout: Option<super::PlatformVideoLayout>,
     signal: Option<SignalType>,
     field_seq: bool,
     /// sps_max_num_reorder_pics of the highest sub-layer, 7.4.3.2.1.
@@ -482,6 +484,22 @@ pub(crate) fn parse_sps(nal: &[u8]) -> Result<(usize, Sps), VideoError> {
         width: cropped(coded_size.width, sub_width * (left + right))?,
         height: cropped(coded_size.height, sub_height * (top + bottom))?,
     };
+    #[cfg(target_os = "macos")]
+    let platform_layout = if !field_seq
+        && chroma_format_idc == 1
+        && bit_depth_luma == bit_depth_chroma
+        && matches!(bit_depth_luma, 8 | 10)
+    {
+        Some(super::PlatformVideoLayout {
+            coded: coded_size,
+            visible: visible_size,
+            left: dimension(sub_width * left)?,
+            top: dimension(sub_height * top)?,
+            depth: bit_depth_luma,
+        })
+    } else {
+        None
+    };
     Ok((
         to_usize(id, "HEVC sequence parameter set")?,
         Sps {
@@ -491,6 +509,8 @@ pub(crate) fn parse_sps(nal: &[u8]) -> Result<(usize, Sps), VideoError> {
                 .map_err(|_| bits.malformed("a bit width over 255"))?,
             coded_size,
             visible_size,
+            #[cfg(target_os = "macos")]
+            platform_layout,
             signal,
             field_seq,
             max_num_reorder_pics,

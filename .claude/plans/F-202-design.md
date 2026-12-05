@@ -1202,7 +1202,9 @@ unaligned access.
 32  u32 invert        1 when the file's presentation inverts,
                         MONOCHROME1
 36  u32 window_source 0 explicit file window, 1 the ocelli_pixel
-                        automatic window
+                        automatic window, 2 the image's own window
+                        refused, the local route's window refusal with
+                        the no-window disposition
 40  u32 window_index  the selected Window Center and Width pair,
                         0xffff_ffff when automatic
 44  u32 icc           0 absent, 1 applied, 2 present and not applied
@@ -1215,16 +1217,37 @@ unaligned access.
 68  u32 parse_count   bounded parses run for this staged instance,
                         1 from the stage-time parse; a higher number
                         after a frame step is a re-parse
-72  u32 reserved      zero
+72  u32 reserved      F-247's closed presentation notice code, 0 when
+                         nothing is wrong, which keeps F-202's original
+                         zero rule as the no-notice code (amended by the
+                         F-247 lead ruling of 2026-11-25: the reserved
+                         word carries one closed code of the shutter-state
+                         notice the page's sentences consume, not the
+                         overlay bit count and shutter state, and the
+                         record's length is unchanged)
 ```
 
 The window fields carry the frame's own window: its position-paired slot
-and function, or the automatic window. Because the record is written per
-decode, per-frame windows ride the record and the page re-sends the frame's
-window from the record on each step, so no separate re-request exists and
-R8's requirement is met by the record. The `window_fn` codes are the tree's
-boundary constants, and the parity claim against cornerstone is by the
-value string, not the index, for the reason transcribed above.
+and function, or the automatic window. `window_source` 2 records the
+refused automatic window, the local route's window refusal when the
+padding attributes cannot be read or the pool refuses the computation:
+the frame still decodes and the samples still transfer. What the code
+does today: both worker validations refuse the code
+(`decode-worker.js:561` checks `windowSource > 1`, `render-worker.js:1110`
+refuses a source that is neither 0 nor 1), so nothing is published and
+the page shows its existing refusal sentence, `The remote frame could
+not be decoded. Code attribute.` (`page.html:3030`, through
+`remoteDecodeRefusal`), the same sentence the pre-record decode refusal
+produced. The page half of the ruling, applying a series or request
+window to a `window_source` 2 record the way the local route allows, and
+without one refusing `window` by name, lands with the F-202 browser slice
+that wires the decode worker's record into the page, owned by AC36.
+Because the record is written per decode, per-frame windows ride the
+record and the page re-sends the frame's window from the record on each
+step, so no separate re-request exists and R8's requirement is met by the
+record. The `window_fn` codes are the tree's boundary constants, and the
+parity claim against cornerstone is by the value string, not the index,
+for the reason transcribed above.
 
 ### 2. The two worker scripts
 
@@ -1793,6 +1816,7 @@ AC8 and is exercised before and after settlement.
 | AC33 | Every frame step that changes the shown frame produces a facts record, including a resident hit (D5). On AC32's instance the case shows frame 0, steps to frame 1, and steps back to 0. The return answers from the cache with no second decode request for frame 0, the decode worker's kept per-frame facts are published as the stored record, the page's settle batch carries frame 0's own window 40 and 400 before the publish, and the drawn byte at AC32's position is 87. An implementation that published the resident hit without a record would leave frame 1's window 2000 and 400 applied, under which frame 0's modality -24 is at or below the lower edge and draws 0 | Browser `worker.mjs` stepping 0, 1, 0 over the AC32 instance, reading the decode counter, the published record and the canvas byte, plus a Rust fixture asserting `decode_staged` writes each frame's own window into its record, which is what the kept table stores | A resident path that publishes with no record and so keeps the previous frame's window, drawing 0 instead of 87, a kept table keyed on anything but the frame index of the staged instance, or a second decode of frame 0 | Implementation, then integrated browser |
 | AC34 | The remote canvas is visible whatever the local layout did (D7, D6). The remote canvas lives in its own wrapper element, a direct child of `.cell`, a sibling of `.frame` and `.tiles`, opaque and stacked above `.frame`, `.tiles`, `.fault` and `.cell-empty`, so each of these three cases leaves it with a non-zero visible bounding box: tile mode, an empty local cell with no local frame loaded, and the local route after a fault. The case arms each in turn over a drawn remote frame and asserts `getBoundingClientRect()` has width above 0 and height above 0 and the element visible in all three | Browser `worker.mjs` measuring the wrapper's box in the three cases, plus the canvas byte read each time | A canvas placed inside `.stage`, which the local layout hides in tile mode, for an empty cell or on a fault, and so hides the remote frame with it, a wrapper the local route's writes can remove or paint under, or a wrapper beneath `.fault` or `.cell-empty` | Integrated browser |
 | AC35 | The one-to-one seam holds (D10). On a local image with F-204's one-to-one mode held, displaying the remote frame in that cell drops the mode: the activation function `showRemoteFrame(vp)` calls `fitView(vp)` (`page.html:3865`), so the record reads fit with the fit percent label and no `Zoom 1:1` is displayed over the remote canvas. The one-to-one control and its `\` key refuse with the sentence "1:1 is not available on the remote frame." written to `#remote-state` (`:753`), whose panel `section#remote` (`:751`) is forced visible while `vp.remoteDisplayed` is true, and never to the corner line, which the early returns leave unwritten. "Show local" releases: the wrapper is hidden, the field cleared, `layoutViewport(vp)` runs and the painters repaint, and the local series is shown as it was, its selection and images untouched and no re-open issued. After release the `\` key enters the mode again | Browser `worker.mjs`: hold the mode on the local image, display the remote frame, assert the corner carries no `Zoom 1:1` and the label is the fit percent, press `\` and assert the refusal on `#remote-state` with the panel visible and nothing written to the corners, release with "Show local", assert the local image at fit with the fit label and the layout applied, and press `\` again and assert the mode enters. The series structures are compared before and after the release | A held `Zoom 1:1` after display, a refusal reason written to the hidden corner, a release without the `layoutViewport` call, the key refused after release, or a release that re-opens the local series | Integrated browser |
+| AC36 | The page half of the `window_source` 2 ruling. On the padding-unreadable instance the remote route's samples transfer with the record carrying `window_source` 2 (the record half is AC28's cross-route work), and both worker validations admit the code first: `decode-worker.js:561` accepts `windowSource` 2 and `render-worker.js:1110` accepts it in its facts check. With a series or request window the page applies it to the transferred samples the way the local route allows and the frame draws at the same window as the local route, through the remote route's own quantizer, the measured divergence of the lead ruling after the browser slice's review pass 2. Without one the page refuses with the code `window`, the local route's name for it, and the panel shows `The remote frame was refused: window.`, or today's `The remote frame could not be decoded. Code window.` if the browser slice keeps the existing status line | Browser `worker.mjs` over the padding-unreadable instance twice, once with a request window reading the drawn bytes and once with none reading the refusal sentence and code, plus the two worker validation tests asserting the code is admitted. The browser slice builds the status line `The remote frame was refused: window.`, or asserts today's sentence `The remote frame could not be decoded. Code window.` in its place, so the assertion matches what the page writes | A page that still refuses a `window_source` 2 record as `attribute`, so a series window can never draw an unreadable-padding instance on the remote route while the local route draws it, or a refusal named anything but `window` | Integrated browser |
 
 Rows AC1, AC2, AC15, AC18, AC19, AC20, AC21, AC22 and AC32 name their
 fixtures as written first. The fixture values are derived from section 18.2's
@@ -2371,11 +2395,11 @@ well, because it never resolves an adapter, which AC14 counts.
 
 | Category | What it proves | Where |
 |----------|----------------|-------|
-| fixture | AC1, AC2, AC15, AC16, AC18, AC19, AC20, AC21, AC22 and AC32's hand-computed window, rescale, colour, palette, inversion, ICC and per-frame rows through the whole decode route, citing HLD 18.1, 18.2, 18.3, PS3.3 C.11, C.7.6.16.2.9 and C.7.6.16.2.10, written before the code and mutation-killed | `crates/ocelli-wasm/tests/remote_decode.rs` and `crates/ocelli-dicom/tests/frame_presentation.rs`, native, run with `--features decode-worker`, run again with `--no-default-features --features decode-worker` for the decode-only slots, and by the `wasm` gate |
-| fixture | AC28, the two routes agree on u8 display bytes and window choice for the same synthetic instance, with the colour and ICC fixtures of S4 | `examples/folder-viewer/tests/remote_route.rs` |
+| fixture | AC1, AC2, AC15, AC16, AC18, AC19, AC20, AC21, AC22 and AC32's hand-computed window, rescale, colour, palette, inversion, ICC and per-frame rows through the whole decode route, citing HLD 18.1, 18.2, 18.3, PS3.3 C.11, C.7.6.16.2.9 and C.7.6.16.2.10, mutation-killed. The decode route in `remote.rs` was written before its fixture file, while each fixture's expected values were prepared before the implementation and independently of its output, hand-computed in the fixture's comment | `crates/ocelli-wasm/tests/remote_independent.rs` and `crates/ocelli-wasm/tests/remote_native_endian.rs`, and the drawn halves of AC1, AC2, AC18 and AC20 with AC18's whole Rust evidence in `examples/folder-viewer/tests/remote_route.rs`, and the per-frame resolvers' rows in `crates/ocelli-dicom/tests/frame_presentation.rs`. The ocelli-wasm rows run with `--features decode-worker`, the feature both fixture files are gated on, and again with `--no-default-features --features decode-worker` for the decode-only slots, and the `wasm` gate builds them |
+| fixture | AC28, the two routes agree on u8 display bytes and window choice for the same synthetic instance, with the colour and ICC fixtures of S4, citing PS3.3 C.7.5.1.1.2 and C.11.2.1.3.2 for the padding rows, C.11.2.1.2 and C.9.2 for the window and mask rows, and ICC.1:2022 Tables 18 and 19 with 7.2.7 for the refused-profile kinds, and the measured one-code divergence of the lead ruling after the browser slice's review pass 2 | `examples/folder-viewer/tests/remote_route.rs` |
 | unit | The decode refusals, wrong UID before decode, unsupported `1.2.840.10008.1.2.4.111`, VOI LUT Sequence, Modality LUT Sequence, too large, the 76-byte record layout, the slot staging and release rules, the ICC kind codes, the parse count incremented in the single parse helper and read 1 across three `decode_staged` calls, and the decode worker's kept per-frame facts | `crates/ocelli-wasm/src/remote.rs` `#[cfg(test)]` and the fixture file |
-| behavioural browser contract | The worker scripts refuse unknown message fields, hold one owner for the remote window choice, follow the one routing path, keep the page's outbound transfers to the exact set of AC12, publish a stored record on a resident hit, run every local paint entry's early return while `vp.remoteDisplayed` is true, so no local-derived overlay, cross or magnifier is written, dispatch and refuse the controls exactly as Scope item 5's routing table says, keep the remote wrapper visible as a direct child of `.cell` in tile mode, for an empty cell and after a local fault, and record the lazy fetch. Executed against the real workers, not string scans over embedded literals | `examples/folder-viewer/tests/browser/worker.mjs` |
-| browser | AC1 to AC9, AC12 to AC35 through the real page, the real workers and the real built modules, with the synthetic upstream of `dicomweb.mjs` extended to serve the staged bodies the provider accepts | `examples/folder-viewer/tests/browser/worker.mjs`, registered in `bin/ocelli.sh` under `viewer-browser` before `launcher.mjs` |
+| behavioural browser contract | The worker scripts refuse unknown message fields, hold one owner for the remote window choice, follow the one routing path, keep the page's outbound transfers to the exact set of AC12, publish a stored record on a resident hit, run every local paint entry's early return while `vp.remoteDisplayed` is true, so no local-derived overlay, cross or magnifier is written, dispatch and refuse the controls exactly as Scope item 5's routing table says, keep the remote wrapper visible as a direct child of `.cell` in tile mode, for an empty cell and after a local fault, and record the lazy fetch. Executed against the real workers, not string scans over embedded literals | `examples/folder-viewer/tests/browser/worker.mjs` and `examples/folder-viewer/tests/browser/remote-display.mjs` |
+| browser | AC1 to AC9, AC12 to AC35 through the real page, the real workers and the real built modules, with the synthetic upstream of `dicomweb.mjs` extended to serve the staged bodies the provider accepts | `examples/folder-viewer/tests/browser/worker.mjs` and `examples/folder-viewer/tests/browser/remote-display.mjs`, both registered in `bin/ocelli.sh` under `viewer-browser` before `launcher.mjs` |
 | guard and probe | AC10 and AC27, the worker policy shape, the page policy's unchanged minimality, the reconciled React standalone and intentional combined codec graphs, the positive codec-bearing decode guard case and retained GPU refusals, the decode-in-worker CSP case, the four allowlist and fast-path probes, the banned needles still banned | `examples/viewer-react/src/csp-policy.test.ts`, `examples/viewer-react/csp-probe.mjs`, `examples/folder-viewer/csp-probe.mjs`, `scripts/decode_graph_check.py` |
 | budget | AC11, the decode module size re-measured raw and gzip and recorded with its cause through the accept path, the render module proven unchanged | `ci/wasm-decode-size.json`, `bin/ocelli.sh wasm-decode`, `scripts/pin_and_size_check.py`, `bin/ocelli.sh gate wasm` |
 
@@ -3038,7 +3062,7 @@ The concrete existing providers and consumers are:
 - `examples/folder-viewer/src/preview.rs:2410`, `frame_facts`, and :2580, `spacing_pair`: Pixel Measures Sequence (0028,9110)/Pixel Spacing (0028,0030), then top-level Imager Pixel Spacing (0018,1164) only when Pixel Spacing is absent. A present unusable Pixel Spacing does not fall through. `page.html`'s `greyAspect` uses positive row/column values for display and otherwise square fallback. This path does not currently consume Pixel Aspect Ratio.
 - `crates/ocelli-dicom/src/frame_geometry.rs:243`, `FrameGeometry::derive`: the same resolver plus `PixelSpacing::new`, but also requires position/orientation and creates patient-plane calibration evidence. Do not require or invent those extra patient-plane attributes for 2D display.
 - `crates/ocelli-wasm/src/remote.rs:539`, `stage_body`: already parses once, projects metadata and constructs MultiframeMetadata. Its `PresentationCache` at :274 and `cache_presentations` at :320 hold one common record plus records backed by actual per-frame items. The staged ParsedDicom remains live. This is the efficient place to resolve additional small display metadata, rather than parsing bytes or projecting the whole object again per decode.
-- `remote.rs:1475`, `write_facts`, and decode-worker's `parseFactsRecord` preserve the fixed76-byte record, including RESERVED0. No spacing exists there.
+- `remote.rs:1475`, `write_facts`, and decode-worker's `parseFactsRecord` preserve the fixed76-byte record, including RESERVED0. No spacing exists there. (F-247 lead amendment of 2026-11-25: the reserved word now carries the closed presentation notice code, nonzero when the frame's notice is due, so RESERVED0 is no longer always zero. See the amended record table above, under "1. The decode route in `ocelli-wasm`".)
 - `render-worker.js` `commitHeld` installs stack keys, commits samples and keeps facts by frame. `runShow` restores cached samples and relays that frame's kept facts. Neither route supplies spacing.
 - `crates/ocelli-wasm/src/session.rs` `commit_cached_frame`, `show_resident` and selected stack epoch/content/extent checks are the concrete native admission seams. `crates/ocelli-viewport/src/view.rs:164` supplies spacing to View, and :184 Fit uses it for rotated physical bounds. `placement.rs:57` is an existing patient-plane caller of set_spacing, not a remote caller. Do not fabricate ImagePlane values or index shifts to invoke it.
 
@@ -3070,7 +3094,7 @@ Extend the existing common/per-frame presentation cache into a clearly named cac
 
 Before reserving, checked-multiply the actual item count by the combined metadata record size, enforce the existing MAX_STAGED_BYTES limit as an upper bound on this combined metadata allocation, use fallible reservation, and verify actual capacity charges. This does not raise a source/sample ceiling or assert an RSS bound. Use the existing TooLarge refusal on capacity failure. The type remains fixed-size, with no retained arbitrary strings or additional full metadata projection. Release/replacement drops the cache with the source. Failed staging publishes no cache. Decoding reads one cached result without per-frame source parsing or new proportional allocation.
 
-Expose a private decode-build `frame_display_aspect(frame)` metadata reader through the existing staged owner. It refuses unstaged/out-of-range access and returns one bounded static-shape result, not a source-wide table. The worker reads it for the exact successfully decoded frame in its serialized decode operation. The76-byte native facts record remains byte-identical, its reserved field remains0 and no appended tail is accepted.
+Expose a private decode-build `frame_display_aspect(frame)` metadata reader through the existing staged owner. It refuses unstaged/out-of-range access and returns one bounded static-shape result, not a source-wide table. The worker reads it for the exact successfully decoded frame in its serialized decode operation. The76-byte native facts record remains byte-identical, its reserved field remains0 and no appended tail is accepted. (F-247 lead amendment of 2026-11-25: the record's length is unchanged, but the reserved word now carries the closed presentation notice code, nonzero when the frame's notice is due, so it is no longer always 0. See the amended record table above, under "1. The decode route in `ocelli-wasm`".)
 
 ## Worker transport and resident metadata
 
@@ -3173,6 +3197,11 @@ failure, replacement and release invalidate the ready flag, so the pointer
 export returns0 until another successful getter. Preallocate this small owner
 once with the existing facts owner, not during decode. Fixed76facts and its
 RESERVED0 bytes remain unchanged. No appended facts tail is accepted.
+(F-247 lead amendment of 2026-11-25: the record's length is unchanged, but
+the reserved word now carries the closed presentation notice code, nonzero
+when the frame's notice is due, so the RESERVED0 bytes are no longer always
+zero. See the amended record table above, under "1. The decode route in
+`ocelli-wasm`".)
 
 Little-endian layout:
 
@@ -3302,3 +3331,78 @@ decode module's size record has no accept path, gzip ceiling or history
 chain, which AC11 asks for. The remote display applies no display shutter or
 overlay plane, and every remote frame says so on screen until F-247's remote
 half lands.
+
+## Coordinator finding, decode module licence notices, 2026-11-24
+
+F-270's S49 integration review pass 2 (finding E1) found that
+`scripts/licence_check.py`'s `_rust_shipped` builds the shipped licence
+closure from the default render module and `ocelli-native` only, so
+`THIRD_PARTY_LICENSES` omits the third-party packages F-202's
+`decode-worker` features link into the decode module that
+`packages/wasm/scripts/stage.mjs` ships as `@ocelli/wasm/decode`. The review
+counted 55, among them `alloc-stdlib`, which ships no licence file and has
+no pinned text in `ci/notices/sources.toml`, the `jxl-*` crates,
+`jpeg-decoder`, `brotli-decompressor` and every `dicom-*` crate. The
+`licence_check.py rust notices` gate passes regardless.
+
+This is an open F-202 row in S49, blocking its completion: the licence
+closure includes every shipped wasm module's resolve, `alloc-stdlib` gains
+its pinned text, the notices file is regenerated, and a regression test
+removes the decode resolve and sees the gate go red.
+
+## Coordinator finding, Pixel Padding Value on the remote automatic window, 2026-11-24
+
+F-277's product review pass 2 found that the remote route computes its
+per-image automatic window in `crates/ocelli-wasm/src/remote.rs` with no
+padding (`None`), while the local route leaves the Pixel Padding Value range
+out, as PS3.3 C.7.5.1.1.2 requires. A padded file that stores no window
+therefore shows a different automatic window on the two routes for the same
+bytes. It dates from S48. This is an open F-202 row in S49, blocking its
+completion: the remote route passes the instance's padding to the automatic
+window exactly as the local route does, with a hand-computed fixture citing
+C.7.5.1.1.2 and a cross-route case asserting equal windows for one padded
+instance.
+
+## Lead rulings after the browser slice's review pass 1, 2026-11-27
+
+- **S1, the remote request window.** The remote route's request window is
+  chosen by the same rule the local route's request uses, so an active
+  preset is a request window on both routes, and a preset-chosen cell draws
+  a padding-unreadable instance remotely exactly as it draws it locally.
+  The page computes the choice once, in one function both routes call, not
+  in a second copy of the local rule. Series window pooling stays
+  local-only, as this plan already states, so AC36's "series or request
+  window" is satisfied on the remote route by the request window alone,
+  and the More row says so.
+- **S2, the kind table.** The page keeps its own table of the 15 ICC kind
+  names, because the page cannot import Rust, and a test pins all 15
+  entries in order against the Rust table in
+  `crates/ocelli-pixel/src/colour.rs`, read from that source file, so a
+  drift in any entry goes red.
+
+## Lead rulings after the browser slice's review pass 2, 2026-11-27
+
+- **D1, the two quantizers, correcting the pass 1 ruling.** The pass 1
+  ruling said a preset-chosen cell draws a padding-unreadable instance
+  remotely "exactly as it draws it locally". That overstated what the two
+  routes can do. The remote route draws through `ocelli-render`, whose
+  linear grey preset quantizes through the reference's 1024-wide ramp
+  (`reference_ramp_index`, `crates/ocelli-render/src/colour.rs`), so the
+  remote frame follows cornerstone3D 5.8.2. The local preview route
+  quantizes through `display_index`, nearest with ties up. The two differ
+  by one code at some values, which `tests/remote_route.rs` already names.
+  Decision D14 applies: the claim is the measured divergence, never
+  equality. So the request window is still chosen by one rule on both
+  routes, and the bytes are each route's own: the browser case asserts the
+  remote ramp's bytes and says they are the remote route's, and a Rust twin
+  in `tests/remote_route.rs` runs the local `preview_frame` with the preset
+  over every stored value of `padding_unreadable_instance` and the remote
+  route over the same transferred samples, and asserts the measured
+  maximum difference and the count of differing values, both measured by
+  the implementer and written into the test and the More row. The override
+  case's claim is corrected the same way where its points agree only by
+  coincidence. Unifying the two quantizers is not this story's scope.
+- **S1, the kind codes.** A Rust test pins every code in
+  `crates/ocelli-wasm/src/remote.rs` `icc_kinds`, 1 to 15 in order,
+  against the kind order in `examples/folder-viewer/src/colour.rs`, so a
+  swapped pair goes red.

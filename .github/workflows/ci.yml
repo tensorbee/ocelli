@@ -369,6 +369,8 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          version: v0.15.0
       - run: npm ci
       # F-218. High and critical advisories in the published npm runtime.
       # The audit asks the registry, so a new advisory can turn this red
@@ -396,6 +398,8 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          version: v0.15.0
 
       # Story E1.2's note is "CI fails if the module exceeds the agreed
       # budget", and a wasm-pack build needs no GPU. Release profile only:
@@ -426,18 +430,24 @@ jobs:
       CARGO_BUILD_JOBS: "1"
       BINARYEN_CORES: "1"
       OCELLI_VIEWER_BINARY: ${{ github.workspace }}/target/release/ocelli-folder-viewer
-      OCELLI_VIDEO_CORPUS: ${{ runner.temp }}/ocelli-video-corpus
-      OCELLI_VIDEO_NEGATIVE_FIXTURES: ${{ runner.temp }}/ocelli-video-negative
-      OCELLI_VIDEO_LIBRARY_FIXTURES: ${{ runner.temp }}/ocelli-video-library
-      OCELLI_VIDEO_BROWSER_REPORT: ${{ runner.temp }}/ocelli-video-reports/folder.json
-      OCELLI_VIDEO_COLOUR_REPORT: ${{ runner.temp }}/ocelli-video-reports/colour.json
     steps:
       - uses: actions/checkout@v5
+      - name: Set video fixture and report paths
+        run: |
+          printf '%s\n' \
+            "OCELLI_VIDEO_CORPUS=$RUNNER_TEMP/ocelli-video-corpus" \
+            "OCELLI_VIDEO_NEGATIVE_FIXTURES=$RUNNER_TEMP/ocelli-video-negative" \
+            "OCELLI_VIDEO_LIBRARY_FIXTURES=$RUNNER_TEMP/ocelli-video-library" \
+            "OCELLI_VIDEO_BROWSER_REPORT=$RUNNER_TEMP/ocelli-video-reports/folder.json" \
+            "OCELLI_VIDEO_COLOUR_REPORT=$RUNNER_TEMP/ocelli-video-reports/colour.json" \
+            >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@1.97.1
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          version: v0.15.0
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -517,6 +527,9 @@ jobs:
         working-directory: tools/bench
       - run: npx playwright install --with-deps chromium
         working-directory: tools/bench
+      # F-202 AC25 and AC26. The two panic-probe trap builds are built by
+      # this step's gate invocation, inside the viewer-browser arm, before
+      # any suite runs.
       - run: bin/ocelli.sh gate viewer-browser
 
 # The `guards-deep` JOB used to sit here, gated to push-to-main and

@@ -96,7 +96,7 @@
 // fails by name when it cannot be built.
 // `bin/ocelli.sh gate viewer-browser` runs it before launcher.mjs.
 
-/* global displayedImage, headerRows, getComputedStyle, Navigator, HTMLCanvasElement, navigator, closeModal, setLayout, loadSeries, setActive, activeCell, headerToken, remoteHeaders, remoteRelease, remotePairs, remoteOwner, remoteEpoch */
+/* global displayedImage, headerRows, getComputedStyle, Navigator, HTMLCanvasElement, navigator, closeModal, setLayout, loadSeries, setActive, headerToken, remoteHeaders, remoteRelease, remotePairs, remoteOwner, remoteEpoch */
 
 import { Buffer } from "node:buffer";
 import { spawnSync } from "node:child_process";
@@ -1380,7 +1380,12 @@ export async function observeRemote(binary, chromium, folder) {
       if (trapped !== UNREAD) problems.push(`AC10: a trap while pending reads "${trapped}"`);
       await remoteState(tp, FAILED);
       const trapReply = await tp.evaluate(() => window.__meta.replies.find((reply) => reply.kind === "trap"));
-      if (!trapReply || JSON.stringify(trapReply.keys) !== '["kind","code"]') problems.push(`AC10: the trap reply is ${JSON.stringify(trapReply)}`);
+      // The armed reply carries what only a read record holds: the panic
+      // record's own location line, posted as `recorded`. The fallback
+      // reply, posted when the worker read no record, is the same code with
+      // nothing read, so this field is the read-record evidence.
+      if (!trapReply || JSON.stringify(trapReply.keys) !== '["kind","code","recorded"]'
+        || !/lib\.rs:\d+:\d+$/.test(trapReply.recorded ?? "")) problems.push(`AC10: the trap reply is ${JSON.stringify(trapReply)}`);
       if ((await tp.evaluate(() => window.__meta.replies.some((reply) => reply.kind === "metadata")))) problems.push("AC10: a trapped walk answered rows");
       const trapPosts = await posts(tp);
       // The trap released the remote cell. Local cell B still asks for and
@@ -1425,7 +1430,9 @@ export async function observeRemote(binary, chromium, folder) {
       await remoteState(tp, FAILED);
       await tp.waitForFunction((count) => window.__meta.replies.filter((reply) => reply.kind === "trap").length > count, trapsBefore).catch(() => {});
       const lateTrap = await tp.evaluate((count) => window.__meta.replies.filter((reply) => reply.kind === "trap")[count], trapsBefore);
-      if (!lateTrap || JSON.stringify(lateTrap.keys) !== '["kind","code"]') problems.push(`AC10: the trap after the rows painted replied ${JSON.stringify(lateTrap)}`);
+      // The same read-record evidence as the first trap reply above.
+      if (!lateTrap || JSON.stringify(lateTrap.keys) !== '["kind","code","recorded"]'
+        || !/lib\.rs:\d+:\d+$/.test(lateTrap.recorded ?? "")) problems.push(`AC10: the trap after the rows painted replied ${JSON.stringify(lateTrap)}`);
       const replaced = await sheetMessage(tp, UNREAD);
       if (replaced !== UNREAD) problems.push(`AC10: a trap after the rows painted reads "${replaced}"`);
       const returned = await tp.waitForFunction((expected) => document.getElementById("checks-message").textContent === expected, localChecks).then(() => true, () => false);

@@ -17,6 +17,7 @@ const CONTENT_TYPES = {
   ".mjs": "text/javascript; charset=utf-8",
   ".wasm": "application/wasm",
   ".json": "application/json; charset=utf-8",
+  ".mp4": "video/mp4",
 };
 
 /**
@@ -48,6 +49,20 @@ export function resolveServedPath(base, pathname) {
   return candidate;
 }
 
+// A browser's media loader seeks only after a partial response establishes
+// the source length. Honour a single byte range on the synthetic MP4 assets.
+function mediaRange(header, size) {
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header ?? "");
+  if (!match || (!match[1] && !match[2])) return undefined;
+  const suffix = match[1] === "";
+  const first = Number(match[1]);
+  const last = match[2] === "" ? size - 1 : Number(match[2]);
+  if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last)) return null;
+  const start = suffix ? Math.max(size - last, 0) : first;
+  const end = suffix ? size - 1 : Math.min(last, size - 1);
+  return start <= end ? { start, end } : null;
+}
+
 /**
  * Serve `root` on 127.0.0.1.
  *
@@ -69,13 +84,34 @@ export async function serveDirectory(root) {
           response.writeHead(404).end("not a file");
           return;
         }
-        response.writeHead(200, {
-          "content-type":
-            CONTENT_TYPES[extname(candidate)] ?? "application/octet-stream",
+        const extension = extname(candidate);
+        const headers = {
+          "content-type": CONTENT_TYPES[extension] ?? "application/octet-stream",
           "content-length": info.size,
           "cache-control": "no-store",
-        });
-        createReadStream(candidate).pipe(response);
+        };
+        let range;
+        if (extension === ".mp4") {
+          headers["accept-ranges"] = "bytes";
+          range = mediaRange(request.headers.range, info.size);
+        }
+        if (range === null) {
+          response.writeHead(416, {
+            "content-range": `bytes */${info.size}`,
+            "accept-ranges": "bytes",
+          }).end();
+          return;
+        }
+        if (range) {
+          headers["content-range"] = `bytes ${range.start}-${range.end}/${info.size}`;
+          headers["content-length"] = range.end - range.start + 1;
+        }
+        response.writeHead(range ? 206 : 200, headers);
+        if (request.method === "HEAD") {
+          response.end();
+        } else {
+          createReadStream(candidate, range).pipe(response);
+        }
       })
       .catch(() => {
         response.writeHead(404).end("not found");

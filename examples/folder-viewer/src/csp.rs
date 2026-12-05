@@ -55,8 +55,9 @@ pub(crate) fn configured_main_policy(page: &str, origins: &[String]) -> String {
     policy
 }
 
-/// The policy for the two worker script responses, `/render-worker.js` and
-/// `/decode-worker.js`, served on those two responses only.
+/// The policy for the three worker script responses, `/render-worker.js`,
+/// `/decode-worker.js` and `/volume-worker.js`, served on those three
+/// responses only.
 ///
 /// `'wasm-unsafe-eval'` is needed by the worker response alone, per F-228's
 /// measured evidence in `examples/viewer-react/csp-probe.mjs` that the

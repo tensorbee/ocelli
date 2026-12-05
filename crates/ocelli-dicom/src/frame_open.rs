@@ -762,7 +762,8 @@ impl SyntaxRoute {
 }
 
 /// The video transfer syntaxes of PS3.6 Table A-1, read at dicom.nema.org on
-/// 2026-11-07. HEVC has no fragmentable form. `YBR_PARTIAL_420` is accepted
+/// 2026-11-07. Both HEVC UIDs permit multiple fragments without a `.1` UID
+/// (PS3.5 8.2.10 and 8.2.11). `YBR_PARTIAL_420` is accepted
 /// only on these, and the codec registry reports the same sixteen as
 /// `Capability::Stream`, which the unit test beside the gate keeps true.
 const VIDEO_TRANSFER_SYNTAXES: [&str; 16] = [
@@ -987,8 +988,9 @@ fn presentation_of(metadata: &MetadataSet) -> Result<PresentationLutEvidence, Fr
 /// A.4.
 ///
 /// The stream is every Fragment Item Value after the Basic Offset Table,
-/// concatenated in order: one Fragment for a non-fragmentable syntax and any
-/// number for a fragmentable `.1` form. The Basic Offset Table's own bytes
+/// concatenated in order. MPEG-2 and AVC define separate fragmentable
+/// `.1` UIDs. Both HEVC UIDs allow multiple Fragments under 8.2.10 and
+/// 8.2.11. The Basic Offset Table's own bytes
 /// are never part of the stream, and a populated table is accepted, A.4 note
 /// 2. The frame-to-fragment indexing of [`crate::EncapsulatedFrameIndex`]
 /// does not apply, because the frames of a video are inside the stream

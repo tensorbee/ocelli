@@ -15,6 +15,7 @@ import {
   renderVideoSummary,
   videoCornerstoneCineRun,
   VIDEO_ARCHITECTURE,
+  VIDEO_NATIVE_ARCHITECTURE,
   VIDEO_METRIC_IDS,
   VIDEO_METRIC_UNITS,
   VIDEO_NOT_SHOWN,
@@ -189,9 +190,8 @@ test("collectPreparedVideoComparison alternates sides, keeps misses with causes,
     launchSide: async (side) => { launches += 1; openSides.push(side); return actor(side); },
     openClip: async (opened, request) => {
       assert.ok(request.mp4Url.startsWith("http://labelled/"));
-      // The real first-frame helpers return first_frame_ms and the
-      // presented frame's identity, and nothing else stands in for them.
-      return { first_frame_ms: 10, identity: 0 };
+      return { first_frame_ms: 10, identity: 0,
+        producer: opened.side === "ocelli" ? "native" : undefined };
     },
     cine: async () => {
       cineRuns += 1;
@@ -219,6 +219,9 @@ test("collectPreparedVideoComparison alternates sides, keeps misses with causes,
   assert.equal(collected.record.format, "ocelli-video-comparison-1");
   assert.equal(collected.record.input_identity, "c".repeat(64));
   assert.equal(collected.record.hardware_decode_claim, "none");
+  assert.equal(collected.record.architecture, VIDEO_NATIVE_ARCHITECTURE);
+  assert.ok(collected.text.includes(VIDEO_NATIVE_ARCHITECTURE));
+  assert.ok(collected.record.trials.some(row => row.side === "ocelli" && row.producer === "native"));
   assert.equal(collected.record.browser.channel, "chrome");
   // Injected actors report no version, so the record says so rather than
   // inventing one.
@@ -556,7 +559,7 @@ const REFERENCE_PAGE_SOURCE = (await readFile(
   new URL("../page/video-cornerstone.mjs", import.meta.url), "utf8",
 )).replace(/^import .*$/m, "");
 
-function referenceRealm() {
+function referenceRealm({ animate = true } = {}) {
   let clock = 0, frameValue = 0;
   const pixels = new Uint8Array(64 * 64 * 4);
   const paint = (grey) => {
@@ -607,8 +610,10 @@ function referenceRealm() {
     CanvasRenderingContext2D: class { drawImage() {} },
     requestAnimationFrame: (cb) => {
       clock += 2500;
-      frameValue = (frameValue + 85) % 256;
-      paint(frameValue);
+      if (animate) {
+        frameValue = (frameValue + 85) % 256;
+        paint(frameValue);
+      }
       Promise.resolve().then(cb);
       return 0;
     },
@@ -655,6 +660,34 @@ test("CPU the actual reference driver and page satisfy one play/pause contract",
   assert.ok(identities.size >= 2, "physical frame changes, not redraws, are what the samples carry");
   const fold = foldVideoCine(result.samples, result.startedAt, result.endedAt, 30);
   assert.ok(fold.presented_changes >= 1);
+});
+
+test("CPU a newly painted wrong seek is an observed miss while an undrawn seek waits", async () => {
+  for (const draw of [false, true]) {
+    const realm = referenceRealm({ animate: false });
+    installAcceptedReader(realm.sandbox);
+    const media = Object.assign(new globalThis.EventTarget(), { paused: true, readyState: 2 });
+    realm.viewport.videoElement = media;
+    const bench = realm.sandbox.window.__videoBench;
+    await bench.open("http://labelled/hd.mp4", 30, 300);
+    const context = new realm.sandbox.CanvasRenderingContext2D();
+    context.canvas = realm.viewport.canvas;
+    realm.viewport.setFrameNumber = async (frame) => {
+      realm.calls.frameNumbers.push(frame);
+      if (!draw) context.drawImage(media);
+      media.dispatchEvent(new globalThis.Event("seeked"));
+      if (draw) context.drawImage(media);
+    };
+
+    const result = await bench.seek(17, 30000);
+    assert.deepEqual(realm.calls.frameNumbers, [1, 18]);
+    if (draw) {
+      assert.equal(result.observed, 0, "the newly drawn marker is the actual wrong frame");
+      assert.equal(result.elapsed_ms, 0, "the fresh canvas is a decisive miss");
+    } else {
+      assert.equal(result.elapsed_ms, 30000, "a paint before seeked cannot establish the result");
+    }
+  }
 });
 
 test("CPU a page play whose video element never starts fails the window instead of timing out", async () => {

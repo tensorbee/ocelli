@@ -69,12 +69,15 @@ first measurement would be either meaningless or immediately wrong.
 Usage:
   python3 scripts/pin_and_size_check.py                 # pin only
   python3 scripts/pin_and_size_check.py --with-size     # pin + size
-  python3 scripts/pin_and_size_check.py --accept-size   # re-baseline
+  python3 scripts/pin_and_size_check.py --accept-size   # re-baseline render
+  python3 scripts/pin_and_size_check.py --accept-decode-size --cause "..."
+                                                        # re-baseline decode
 """
 
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -92,9 +95,18 @@ BUDGET = ROOT / "ci" / "wasm-size-budget.json"
 PKG = ROOT / "crates" / "ocelli-wasm" / "pkg"
 DECODE_BUDGET = ROOT / "ci" / "wasm-decode-size.json"
 DECODE_PKG = ROOT / "crates" / "ocelli-wasm" / "pkg-decode"
+# F-203. The volume worker's pack and its record, beside the decode ones.
+# The record is written only by --accept-volume after
+# `bin/ocelli.sh wasm-volume` has built pkg-volume, and is never edited
+# by hand.
+VOLUME_BUDGET = ROOT / "ci" / "wasm-volume-size.json"
+VOLUME_PKG = ROOT / "crates" / "ocelli-wasm" / "pkg-volume"
 # The decode bindings. Canvas exports belong to the render worker. F-249
 # adds the Headers sheet's three: the walk over the staged instance, the row
-# JSON's address and its release after the worker's copy out.
+# JSON's address and its release after the worker's copy out. F-247 adds the
+# presentation mask's two: the wire buffer's address, reserved at the
+# first masked decode of the staged instance, and the last decode's wire
+# length, 0 for an unmasked frame.
 DECODE_EXPORTS = (
     "install_panic_hook",
     "ocelli_version",
@@ -103,6 +115,8 @@ DECODE_EXPORTS = (
     "metadata",
     "metadata_ptr",
     "release_metadata",
+    "mask_ptr",
+    "mask_len",
 )
 DECODE_ABSENT = ("attachOffscreenCanvas",)
 RITK_VENDOR = ROOT / "vendor" / "ritk-codecs-0.6.0"
@@ -119,18 +133,41 @@ RITK_INVENTORY_SHA256 = "066d80ffd6b74bd9410df63f1d694c209431be8e3efde37b7c427f7
 # The reviewed patch record, rewritten when a patch changes. F-239 added the
 # three-component colour decode to the published decoder, F-243 the
 # JPEG-LS run-mode, end-of-scan and default-threshold patch, and F-269 a
-# comment-only audit whose corrections landed in four jpeg_ls files.
-RITK_PROVENANCE_SHA256 = "9b67630ae9ebd39f7617bbd613a53ccdf911f7c66c0162b11e32b8a45e579b8c"
+# comment-only audit whose corrections landed in four jpeg_ls files. On
+# 2026-11-24 the F-270 patch's hunks were rustfmt-formatted, which moved the
+# digests of eight jpeg_2000 files and of this record beside them.
+RITK_PROVENANCE_SHA256 = "0d94d97e1120d050a028a64ae0029148438bea78a9a1703b727fa041e4afa5c3"
 # Every published source file this repository has patched, with the exact
 # bytes of the reviewed patch. Anything else must stay byte-identical to the
 # archive.
 RITK_PATCHED_HASHES = {
     # F-239 and D-31. The colour decode: three-component LRCP packet walking,
     # the inverse component transform before the level shift, and the exports.
-    "src/jpeg_2000/image.rs": "8c7a1c8b1147369c60b11fdd3132339cf798b2f4c40327ac00ffd34ca3f30e44",
+    "src/jpeg_2000/image.rs": "56a1d7c05e2a26ea94e3aa80061e8bf722df1fe7733624c00f7cfc144c1577b6",
     "src/jpeg_2000/mod.rs": "a3e14bca44ec66090df7a1d3a69da08e74f01f2b8cbcd769c9073c300bf7d52a",
-    "src/jpeg_2000/packet/reader.rs": "2ed1bf22d0607915048fcb807f6ccaa599c05eb29057a2b19c95ef73e611efc1",
+    "src/jpeg_2000/packet/reader.rs": "f95bea0f5d64ab501896d1a3f92ddd8d34be920560ac7dfea808b4f5c02e9d54",
     "src/lib.rs": "accfac2f2cfe750a0b8df2f3409e00a46c98ed2eeeef338469a84ad997ed7def",
+    # F-270 and D-31. The dequantisation and geometry patch: per-coefficient
+    # reconstruction bit-planes, the reversible E-8 midpoint, the E-5 pair
+    # expansion, the stored-range clamp for both signednesses, the F.3.3,
+    # F.3.6, B-14, B-15 and B.7 origin parity, the origin-aware code-block
+    # partition, the named default-precinct boundary refusal, and the
+    # synthesized-marker heuristic's removal with its counter, under the
+    # operator's option (a) of 2026-11-14. The three published
+    # TileCodingParams constructors, the rewritten marker-count test and the
+    # restore_clamped_sample rename in image.rs's test are edits to published
+    # tests under D-20, recorded in PATCH-PROVENANCE.md.
+    "src/jpeg_2000/codestream.rs": "f514a13d20f9bc6c2d6d8cdb07e0f755fc7acccc7c518c0c5d9900150839be62",
+    "src/jpeg_2000/ebcot/decoder.rs": "05ab735cecc8c47b7132c197ae88a087797925cf5cf2f08e87254e9857aceb41",
+    "src/jpeg_2000/ebcot/tests.rs": "6ec77773fe7a2aae92caad202dd345ab62b1ec6a64f393bb9131f115c7f9a644",
+    "src/jpeg_2000/mq_coder/decoder.rs": "da7d6a2d3c97d2812e1d017b5fab498fef2be0adf3a143624b879cac4d941c8f",
+    "src/jpeg_2000/packet/mod.rs": "3bc397cd35755295ee916f595e2a46cae848c9890bf36e04556d8638f0b71e21",
+    "src/jpeg_2000/packet/tests.rs": "73301a9add2bf7b56f3190cd8ba68af48cf014fabc1097adc2e8b89a17879a9c",
+    "src/jpeg_2000/quantization.rs": "5055ba9957ec31cb0928f604d64e7dacefddae275311fa7f0865e5caf1d01e46",
+    "src/jpeg_2000/subband.rs": "bd73ae46c1739a404138c8d0e788442ad629642b2700a15eee356c16feffb527",
+    "src/jpeg_2000/tests_codestream.rs": "a6031ae4dd03b507761e7e146cc0b4cf278411aae9057800d1cad1d1dd954d1d",
+    "src/jpeg_2000/wavelet.rs": "7d16e6f4dae6c64cc01571fd681b25e393e3e3dbd6901513c1282d580161f226",
+    "src/jpeg_2000/wavelet_9_7.rs": "55eef664b82c76bfb17345383bce39a84d9e789315ff0078997f2c75a5690978",
     # F-243 and D-20. ITU-T T.87 A.7.1 run mode, the context RESET, the end of
     # scan held to CharLS 2.4.4 and C.2.4.1.1.1 default thresholds, with the
     # encoder's code segment A.16 mirror and one published test edited by the
@@ -247,6 +284,14 @@ EXACT_PINNED = {
 # Growth tolerated before the gate fails, as a fraction of the baseline.
 # A binary that grows 5% in one story is a story that should say why.
 TOLERANCE = 0.05
+
+# AC11, D9. The decode record's gzip figure is measured at this
+# compression level, and its ceiling is the recorded gzip times
+# 1 + TOLERANCE, the same rule as the raw bytes. A figure measured at a
+# lower level is larger, so a ceiling computed from it would license
+# growth the level 9 figure never measured: the level is part of the
+# measurement, not a detail.
+GZIP_LEVEL = 9
 
 # An exact pin: `=`, optional whitespace Cargo allows after the operator, then
 # all three of major, minor and patch, then the optional pre-release and build
@@ -554,13 +599,31 @@ def check_dicom_object_vendor(
     return problems
 
 
-def wasm_bytes(pkg: Path = PKG) -> int | None:
+def wasm_module(pkg: Path = PKG) -> Path | None:
+    """The largest .wasm in a built package, or None without a build.
+
+    Raw bytes and gzip are both measured from this one module, so a stray
+    second module cannot make a record's byte count and its gzip figure
+    describe different artefacts.
+    """
     if not pkg.is_dir():
         return None
     modules = sorted(pkg.glob("*.wasm"))
     if not modules:
         return None
-    return max(m.stat().st_size for m in modules)
+    return max(modules, key=lambda m: m.stat().st_size)
+
+
+def wasm_bytes(pkg: Path = PKG) -> int | None:
+    module = wasm_module(pkg)
+    if module is None:
+        return None
+    return module.stat().st_size
+
+
+def gzip_size(module: Path) -> int:
+    """The module's gzip size at GZIP_LEVEL. AC11's D9 measurement."""
+    return len(gzip.compress(module.read_bytes(), GZIP_LEVEL))
 
 
 def check_decode_exports(pkg: Path) -> list[str]:
@@ -586,9 +649,14 @@ def check_decode_size() -> list[str]:
 
     The render budget stays the shipping module. This file is the other
     artefact. A missing record is a failure, not an invitation to write one.
+
+    AC11: the gate applies two ceilings and nothing else, raw and gzip,
+    each the recorded figure times 1 + TOLERANCE (D9). A stale record, the
+    recorded raw bytes no longer equal to the built module's size, is
+    refused only at accept time, never here.
     """
-    size = wasm_bytes(DECODE_PKG)
-    if size is None:
+    module = wasm_module(DECODE_PKG)
+    if module is None:
         return [f"no .wasm found under {DECODE_PKG.relative_to(ROOT)}. "
                 f"Run `bin/ocelli.sh wasm-decode` first."]
     if not DECODE_BUDGET.exists():
@@ -599,6 +667,7 @@ def check_decode_size() -> list[str]:
     tolerance = recorded["tolerance"]
     if tolerance != TOLERANCE:
         return [f"decode size tolerance is {tolerance}, not {TOLERANCE}."]
+    size = module.stat().st_size
     ceiling = int(baseline * (1 + tolerance))
     print(f"  decode wasm size {size:,} bytes, baseline {baseline:,}, "
           f"ceiling {ceiling:,}")
@@ -607,9 +676,391 @@ def check_decode_size() -> list[str]:
         problems.append(
             f"decode wasm module is {size:,} bytes, over the "
             f"{ceiling:,} byte ceiling ({tolerance:.0%} above the "
-            f"{baseline:,} byte baseline).")
+            f"{baseline:,} byte baseline). Either reduce it or "
+            f"re-baseline the decode module with --accept-decode-size "
+            f"and record why in the design plan. The render budget is a "
+            f"different record and a decode overrun never writes it.")
+    # D9. The gzip ceiling is the recorded gzip times 1 + TOLERANCE, the
+    # same rule as the raw bytes, so a rebuild whose gzip exceeds that
+    # ceiling fails and a smaller one passes. A record without a gzip
+    # figure, or with one not measured at GZIP_LEVEL, is refused rather
+    # than judged against a figure that was never taken.
+    gzip_recorded = recorded.get("gzip_bytes")
+    gzip_recorded_level = recorded.get("gzip_level")
+    if gzip_recorded is None:
+        problems.append(
+            "decode size record carries no gzip figure. The gate applies "
+            "a gzip ceiling beside the raw one, and an unmeasured figure "
+            "is never invented. Re-record the measured decode module "
+            "with --accept-decode-size.")
+    elif gzip_recorded_level != GZIP_LEVEL:
+        problems.append(
+            f"decode size record's gzip level is {gzip_recorded_level}, "
+            f"not {GZIP_LEVEL}. A figure measured below level "
+            f"{GZIP_LEVEL} overstates the ceiling it licenses. Re-record "
+            f"the measured decode module with --accept-decode-size.")
+    else:
+        built_gzip = gzip_size(module)
+        gzip_ceiling = int(gzip_recorded * (1 + tolerance))
+        print(f"  decode wasm gzip {built_gzip:,} bytes at level "
+              f"{GZIP_LEVEL}, recorded {gzip_recorded:,}, ceiling "
+              f"{gzip_ceiling:,}")
+        if built_gzip > gzip_ceiling:
+            problems.append(
+                f"decode wasm module is {built_gzip:,} bytes gzip at "
+                f"level {GZIP_LEVEL}, over the {gzip_ceiling:,} byte "
+                f"gzip ceiling ({tolerance:.0%} above the "
+                f"{gzip_recorded:,} byte recorded figure). Either reduce "
+                f"it or re-baseline the decode module with "
+                f"--accept-decode-size and record why.")
     problems.extend(check_decode_exports(DECODE_PKG))
     return problems
+
+
+# Slice C1 review S3, coordinator ruling. The cpu_resize module is compiled
+# out of the volume build by the `not(feature = "volume-worker")` cfg arm in
+# crates/ocelli-wasm/src/lib.rs, so the volume pack must never carry its
+# render-only binding. The full export list is the VOLUME_EXPORTS check
+# below.
+VOLUME_RENDER_ONLY_EXPORT = "previewCpuCanvasResize"
+
+# The volume bindings' declared surface, AC14: the volume surface of slice
+# C2b, the canvas binds the volume submodule adds, the canvas and CPU
+# canvas exports render-worker implies, the session surface render-worker
+# compiles, and the panic surface every worker carries. The check refuses
+# any `export function` name outside this tuple, so a pixel-getter export
+# or any other readback cannot enter unnoticed.
+VOLUME_EXPORTS = (
+    # The volume surface. volume_plane, volume_window and volume_probe are
+    # slice C2b's plane path; volume_facts is the facts reply's record,
+    # which the message layer copies out beside the probe's. F-253 adds
+    # volume_slab, the thick-slab request's admission and linear-memory
+    # grid, and volume_slab_facts, the slabFacts reply's record.
+    "volume_alloc",
+    "volume_bulk_ticket",
+    "volume_release_bulk",
+    "volume_stage",
+    "volume_construct",
+    "volume_plane",
+    "volume_slab",
+    "volume_window",
+    "volume_probe",
+    "volume_facts",
+    "volume_slab_facts",
+    "volume_release",
+    "volume_drain_events",
+    # F-252 slice D's cursor exports: the MPR cell source and the stack
+    # point source, the fixed per-target record's two halves. No record
+    # carries a pixel.
+    "volume_cursor_cell",
+    "volume_cursor_point",
+    # F-203 slice D's own exports on the volume surface: the staged set's
+    # extents record, the residency id a reply echoes, and the last
+    # refusal's vocabulary code.
+    "volume_extents",
+    "volume_residency",
+    "volume_refusal_code",
+    # D1 and S1's lead ruling after slice 3b review pass 6: the last slab
+    # refusal's own maximum, the value the refusal reply carries in its
+    # own field, never written into the cell.
+    "volume_refusal_max",
+    # The canvas binds the volume submodule adds: the one canvas bind per
+    # cell, resolved per tier, and the recovery driver's entry.
+    "attachVolumeCanvas",
+    "resizeVolumeCanvas",
+    "volumeRecover",
+    # The canvas exports render-worker implies.
+    "attachOffscreenCanvas",
+    "resizeOffscreenCanvas",
+    "resolvedTier",
+    "bindCpuCanvas",
+    "resizeCpuCanvas",
+    "publishCpuCanvas",
+    "publishCpuColor",
+    "publishCpuInteraction",
+    # F-246's interpolation setter, which the volume worker never calls,
+    # because tier C refuses a linear raster as SecondInterpolant.
+    "setCpuInterpolation",
+    # The session surface render-worker implies.
+    "alloc",
+    "bulk_ticket",
+    "apply_commands",
+    "apply_frame_commands_with_aspect",
+    "commit_frame",
+    "release_bulk",
+    "copy_state",
+    "configure_stack",
+    "commit_selected_frame",
+    "set_frame_budget",
+    "commit_cached_frame",
+    "frame_resident",
+    "show_resident",
+    "release_series",
+    "request_frame_pressure",
+    "content_id",
+    "drain_events",
+    "ring_capacity",
+    "snapshot",
+    "snapshot_error",
+    "restore_snapshot",
+    # F-247's presentation-mask accept, which the volume build compiles
+    # because the session surface is render-worker implies and the volume
+    # feature does not name video-worker.
+    "accept_presentation_mask",
+    # The panic surface every worker carries.
+    "install_panic_hook",
+    "ocelli_version",
+    "panic_record_len",
+    "panic_record_ptr",
+    # wasm-bindgen's own initialiser, emitted beside the exports in the
+    # web target's bindings.
+    "initSync",
+)
+
+# The two web readback APIs a pixel getter would mirror, AC14. The
+# exact-set check above already refuses any undeclared export; this list
+# names the refusal so a readback export is reported for what it is.
+VOLUME_PIXEL_GETTERS = ("getImageData", "readPixels")
+
+
+def check_volume_exports(pkg: Path = VOLUME_PKG) -> list[str]:
+    """The volume bindings export exactly the declared surface, AC14.
+
+    The d.ts must name every export VOLUME_EXPORTS declares, nothing else,
+    and no pixel getter: the volume module's bindings expose no pixel
+    readback, so a `getImageData`- or `readPixels`-shaped export, or any
+    function outside the declared tuple, is refused by name. The glue is
+    scanned beside the d.ts for the render-only cpu_resize export the
+    `not(feature = "volume-worker")` cfg arm keeps out of the build.
+    """
+    dts = pkg / "ocelli_wasm.d.ts"
+    if not dts.is_file():
+        return [f"{dts} is absent. The volume pack did not emit bindings."]
+    text = dts.read_text()
+    problems = []
+    for name in VOLUME_EXPORTS:
+        # The opening parenthesis ends the name, so `volume_alloc` is not
+        # found inside `volume_alloc`'s neighbours.
+        if f"export function {name}(" not in text:
+            problems.append(f"volume bindings do not export {name}")
+    declared = {f"export function {name}(" for name in VOLUME_EXPORTS}
+    for match in re.finditer(r"export function ([A-Za-z_0-9]+)\(", text):
+        name = match.group(1)
+        if f"export function {name}(" not in declared:
+            problems.append(
+                f"volume bindings export {name}, which the volume module "
+                f"does not declare")
+    for name in VOLUME_PIXEL_GETTERS:
+        if f"export function {name}(" in text:
+            problems.append(
+                f"volume bindings export the pixel getter {name}. The "
+                f"volume module's bindings expose no pixel readback: "
+                f"bytes go in through the bulk channel and planes go out "
+                f"onto canvases.")
+    problems.extend(_volume_render_only_in(pkg))
+    return problems
+
+
+def _volume_render_only_in(pkg: Path) -> list[str]:
+    """The render-only cpu_resize binding the volume pack must never carry.
+
+    The cfg arm on the cpu_resize module is the only thing keeping
+    `previewCpuCanvasResize` out of the volume build. A binding in either
+    emitted file means the cfg arm was edited away and the volume module
+    silently acquired the render surface's resize path.
+    """
+    problems = []
+    for name in ("ocelli_wasm.d.ts", "ocelli_wasm.js"):
+        emitted = pkg / name
+        if not emitted.is_file():
+            problems.append(
+                f"{emitted.relative_to(ROOT)} is absent. The volume pack "
+                f"did not emit bindings.")
+            continue
+        if VOLUME_RENDER_ONLY_EXPORT in emitted.read_text():
+            problems.append(
+                f"volume bindings export the render-only "
+                f"{VOLUME_RENDER_ONLY_EXPORT} in {name}. The cpu_resize "
+                f"module is compiled out of the volume build and its "
+                f"binding must not reappear.")
+    return problems
+
+
+def check_volume_size() -> list[str]:
+    """F-203's fifth module, the volume worker, measured, not guessed.
+
+    The render budget stays the shipping module. This record is the
+    volume artefact's own. A missing record is a failure, not an
+    invitation to write one: the coordinator runs --accept-volume once
+    at integration, after `bin/ocelli.sh wasm-volume`.
+    """
+    # Slice C1 review pass 4 N1. The bindings refusal runs before the
+    # no-.wasm return too, so a pack that never built still names its
+    # leaking bindings instead of answering with the build sentence alone.
+    # The bindings refusal runs before every record check and joins each
+    # early return in one expression, so a missing, unmeasured or
+    # mistoleranced record cannot hide a leaking module.
+    # Slice C1 review D2: main() runs this same bindings check before an
+    # --accept-volume write, so the accept path is never the only answer a
+    # leaking pack gets either.
+    bindings = check_volume_exports(VOLUME_PKG)
+    size = wasm_bytes(VOLUME_PKG)
+    if size is None:
+        return [f"no .wasm found under {VOLUME_PKG.relative_to(ROOT)}. "
+                f"Run `bin/ocelli.sh wasm-volume` first."] + bindings
+    if not VOLUME_BUDGET.exists():
+        return ["ci/wasm-volume-size.json is absent. Record the measured "
+                "volume module with `python3 scripts/pin_and_size_check.py "
+                "--accept-volume` after `bin/ocelli.sh wasm-volume`. "
+                "Do not invent the byte count."] + bindings
+    # Slice C1 review N1, the mpeg2 guard. A record that lost its bytes
+    # key is unmeasured state, refused by name, not a KeyError traceback
+    # out of the checker.
+    recorded = json.loads(VOLUME_BUDGET.read_text())
+    if recorded.get("unmeasured") or "bytes" not in recorded:
+        return ["ci/wasm-volume-size.json is unmeasured. Record the "
+                "measured volume module with `python3 "
+                "scripts/pin_and_size_check.py --accept-volume` after "
+                "`bin/ocelli.sh wasm-volume`. Do not invent the byte "
+                "count."] + bindings
+    baseline = recorded["bytes"]
+    tolerance = recorded["tolerance"]
+    if tolerance != TOLERANCE:
+        return [f"volume size tolerance is {tolerance}, not {TOLERANCE}."] \
+            + bindings
+    ceiling = int(baseline * (1 + tolerance))
+    print(f"  volume wasm size {size:,} bytes, baseline {baseline:,}, "
+          f"ceiling {ceiling:,}")
+    problems = []
+    if size > ceiling:
+        problems.append(
+            f"volume wasm module is {size:,} bytes, over the "
+            f"{ceiling:,} byte ceiling ({tolerance:.0%} above the "
+            f"{baseline:,} byte baseline). Either reduce it or "
+            f"re-baseline the volume module with --accept-volume and "
+            f"record why in the design plan. The render budget is a "
+            f"different record and is never re-baselined for a volume "
+            f"overrun.")
+    # Slice C1 review S4, the video check's S48 review S1 refusal carried
+    # to the volume record. ceiling_bytes is a derived copy of this same
+    # computation, not an authority, so a record whose stored copy
+    # disagrees is refused instead of drifting silently beside the
+    # ceiling this function computes.
+    recorded_ceiling = recorded.get("ceiling_bytes")
+    if recorded_ceiling is not None and recorded_ceiling != ceiling:
+        problems.append(
+            f"volume size record's ceiling_bytes is {recorded_ceiling:,}, "
+            f"not the computed ceiling {ceiling:,} ({tolerance:.0%} above "
+            f"the {baseline:,} byte baseline). Re-record with "
+            f"--accept-volume.")
+    problems.extend(bindings)
+    return problems
+
+
+def accept_decode_size(cause: str) -> list[str]:
+    """AC11's explicit decode accept path, in the shape of --accept-video.
+
+    The only writer of ci/wasm-decode-size.json. It measures the built
+    pkg-decode module raw and gzip at compression level 9 (D9), records
+    the cause the operator passes with --cause, and keeps the
+    rebaselined-history chain: the newest re-baseline sits under
+    `rebaselined` with from, to, delta, delta_fraction and cause. On the
+    first accept over an existing record the whole outgoing record nests
+    under the entry's `previous`. On a later accept only the outgoing
+    record's own `rebaselined` entry nests, so the chain keeps entries
+    rather than whole records. That is close to the chain
+    ci/wasm-size-budget.json keeps but not the same shape: the render
+    entries also carry a `story` name, and this path has no flag a story
+    name could arrive on.
+
+    The path refuses a missing build, refuses a module whose bindings do
+    not declare the decode surface, because a decode module built with
+    the render feature set exports the canvas name, and refuses the
+    no-op where the built raw bytes still equal the recorded ones and
+    the record already carries its gzip figure measured at GZIP_LEVEL.
+    A record without that figure is incomplete rather than unmoved, so
+    an accept whose raw bytes equal the recorded ones completes it: the
+    raw bytes are kept, the measured figure and its level are written,
+    and the history entry names the completion beside the operator's
+    cause. Staleness is what makes an accept legitimate, so it is never
+    refused here, and the gate never refuses it either.
+
+    Nothing else is written. The render, video and mpeg2 budgets are
+    different records and are never touched.
+    """
+    module = wasm_module(DECODE_PKG)
+    if module is None:
+        return [f"no .wasm found under {DECODE_PKG.relative_to(ROOT)}. "
+                f"Run `bin/ocelli.sh wasm-decode` first."]
+    export_problems = check_decode_exports(DECODE_PKG)
+    if export_problems:
+        return export_problems
+    size = module.stat().st_size
+    previous = None
+    incomplete = False
+    if DECODE_BUDGET.exists():
+        previous = json.loads(DECODE_BUDGET.read_text())
+        # The coordinator ruling on H1. A record that carries no gzip
+        # figure measured at GZIP_LEVEL is incomplete, not unmoved: the
+        # gate refuses it for the missing figure, so the accept that
+        # should clear it completes it rather than refusing a no-op. The
+        # no-op refusal is for a record that is complete and unmoved.
+        incomplete = (previous.get("gzip_bytes") is None
+                      or previous.get("gzip_level") != GZIP_LEVEL)
+        if previous.get("bytes") == size and not incomplete:
+            return [f"decode wasm module is {size:,} bytes, the recorded "
+                    f"bytes. Nothing moved to re-baseline, so the accept "
+                    f"refuses the no-op. Rebuild with `bin/ocelli.sh "
+                    f"wasm-decode` and measure the module the record is "
+                    f"for."]
+    measured_gzip = gzip_size(module)
+    # The cause is recorded verbatim, so a cause that already ends in a
+    # full stop is not given a second one beside it.
+    cause_text = cause.rstrip()
+    cause_stop = "" if cause_text.endswith((".", "!", "?")) else "."
+    record = {
+        "bytes": size,
+        "gzip_bytes": measured_gzip,
+        "gzip_level": GZIP_LEVEL,
+        "tolerance": TOLERANCE,
+        "note": "Recorded measurement, not a guess. Re-baselined with "
+                "--accept-decode-size, which writes this file and nothing "
+                "else. Cause: " + cause_text + cause_stop + " The gzip "
+                "figure is measured "
+                f"at compression level {GZIP_LEVEL} and both ceilings are "
+                "the recorded figure times 1 + tolerance. The record is "
+                "stale when a rebuilt pkg-decode module's raw bytes no "
+                "longer equal the recorded bytes. The gate never refuses "
+                "a stale record, and this accept path is the record's "
+                "only writer.",
+        "artifact_sha256": file_sha256(module),
+    }
+    if previous is not None and "bytes" in previous:
+        old = previous["bytes"]
+        delta = size - old
+        entry = {
+            "from": old,
+            "to": size,
+            "delta": delta,
+            "delta_fraction": round(delta / old, 4) if old else 0.0,
+            "cause": cause,
+        }
+        if incomplete:
+            entry["completion"] = (
+                "the outgoing record carried no gzip figure measured at "
+                f"compression level {GZIP_LEVEL}, so this accept completed "
+                "it: the measured figure and its level are recorded beside "
+                "the raw bytes")
+        if "rebaselined" in previous:
+            entry["previous"] = previous["rebaselined"]
+        else:
+            entry["previous"] = previous
+        record["rebaselined"] = entry
+    DECODE_BUDGET.parent.mkdir(parents=True, exist_ok=True)
+    DECODE_BUDGET.write_text(json.dumps(record, indent=2) + "\n")
+    print(f"  decode wasm re-baselined at {size:,} bytes (gzip "
+          f"{measured_gzip:,} at compression level {GZIP_LEVEL})")
+    return []
 
 
 def check_package_licences(pkg: Path = PKG,
@@ -708,8 +1159,11 @@ def check_wasm_paths(*, wasm_dir: Path | None = None,
     # present directory must carry its module. The release stage builds
     # only the render and decode packs and the size jobs build what their
     # step names, so the requirement rides presence rather than the tree.
+    # F-203's pkg-volume joins the same rule: the showcase serves it, so
+    # a present directory that carries no .wasm is refused by name.
     for name, command in (("pkg-video", "wasm-video"),
-                          ("pkg-mpeg2", "wasm-mpeg2")):
+                          ("pkg-mpeg2", "wasm-mpeg2"),
+                          ("pkg-volume", "wasm-volume")):
         required = wasm_dir / name
         if required.is_dir() and required not in packages:
             problems.append(f"no .wasm found under {_pkg_label(required)}. "
@@ -775,9 +1229,10 @@ def check_size(accept: bool) -> list[str]:
         print(f"  wasm size {verb} at {size:,} bytes "
               f"({size / 1_048_576:.2f} MiB)")
         # The first baseline and the render re-baseline both still judge the
-        # decode, video and mpeg2 modules against their own unedited
-        # records, N4.
-        return check_decode_size() + check_video_size() + check_mpeg2_size()
+        # decode, video, mpeg2 and volume modules against their own
+        # unedited records, N4.
+        return (check_decode_size() + check_video_size()
+                + check_mpeg2_size() + check_volume_size())
 
     baseline = json.loads(BUDGET.read_text())["bytes"]
     ceiling = int(baseline * (1 + TOLERANCE))
@@ -794,6 +1249,7 @@ def check_size(accept: bool) -> list[str]:
         problems.extend(check_decode_size())
         problems.extend(check_video_size())
         problems.extend(check_mpeg2_size())
+        problems.extend(check_volume_size())
     return problems
 
 
@@ -841,20 +1297,28 @@ def check_video_size() -> list[str]:
     The budget is the recorded measurement in ci/wasm-video-size.json,
     re-baselined only by --accept-video.
     """
+    # Slice C1 review pass 4 N1, the volume check's ordering carried one
+    # return further: the bindings refusal runs before the no-.wasm return
+    # too, so a pack that never built still names its missing bindings.
+    # The bindings refusal runs before every record check and joins each
+    # early return, so a missing record cannot hide a pack whose bindings
+    # were never emitted.
+    bindings = check_video_exports(VIDEO_PKG)
     size = wasm_bytes(VIDEO_PKG)
     if size is None:
         return [f"no .wasm found under {VIDEO_PKG.relative_to(ROOT)}. "
-                f"Run `bin/ocelli.sh wasm-video` first."]
+                f"Run `bin/ocelli.sh wasm-video` first."] + bindings
     if not VIDEO_BUDGET.exists():
         return ["ci/wasm-video-size.json is absent. Record the measured "
                 "video module with `python3 scripts/pin_and_size_check.py "
                 "--accept-video` after `bin/ocelli.sh wasm-video`. "
-                "Do not invent the byte count."]
+                "Do not invent the byte count."] + bindings
     recorded = json.loads(VIDEO_BUDGET.read_text())
     baseline = recorded["bytes"]
     tolerance = recorded["tolerance"]
     if tolerance != TOLERANCE:
-        return [f"video size tolerance is {tolerance}, not {TOLERANCE}."]
+        return [f"video size tolerance is {tolerance}, not {TOLERANCE}."] \
+            + bindings
     ceiling = int(baseline * (1 + tolerance))
     print(f"  video wasm size {size:,} bytes, baseline {baseline:,}, "
           f"ceiling {ceiling:,}")
@@ -878,7 +1342,7 @@ def check_video_size() -> list[str]:
             f"not the computed ceiling {ceiling:,} ({tolerance:.0%} above "
             f"the {baseline:,} byte baseline). Re-record with "
             f"--accept-video.")
-    problems.extend(check_video_exports(VIDEO_PKG))
+    problems.extend(bindings)
     return problems
 
 
@@ -953,6 +1417,64 @@ def accept_video_budget() -> list[str]:
     return []
 
 
+def accept_volume_budget() -> list[str]:
+    """Re-baseline the volume module from its own measured artefact.
+
+    D7's accept path, in the video accept's shape: the volume record is
+    written from `pkg-volume` and nothing else is touched. The render,
+    decode, video and mpeg2 budgets are different records and are never
+    written here. The prior record is carried into `previous_record` in
+    full, only `measured_history` joins the new record beside the new
+    measurement, and `artifact_sha256` is the digest of the new module,
+    so every top-level key describes the new artefact.
+    `ceiling_bytes` is recomputed from the new measurement so it cannot
+    disagree with the ceiling `check_volume_size` computes.
+    """
+    size = wasm_bytes(VOLUME_PKG)
+    if size is None:
+        return [f"no .wasm found under {VOLUME_PKG.relative_to(ROOT)}. "
+                f"Run `bin/ocelli.sh wasm-volume` first."]
+    # The digest is taken from the same module `wasm_bytes` measured: the
+    # largest .wasm in the package, so a stray second module cannot make
+    # the record's hash and its byte count disagree.
+    modules = sorted(VOLUME_PKG.glob("*.wasm"))
+    module = max(modules, key=lambda m: m.stat().st_size)
+    history: list = []
+    previous = None
+    if VOLUME_BUDGET.exists():
+        previous = json.loads(VOLUME_BUDGET.read_text())
+        history = list(previous.get("measured_history", []))
+        if "bytes" in previous:
+            outgoing: dict = {"bytes": previous["bytes"]}
+            if "artifact_sha256" in previous:
+                outgoing["sha256"] = previous["artifact_sha256"]
+            # The append is skipped when the last entry already holds the
+            # outgoing bytes and sha256, so the current measurement is
+            # not listed twice.
+            last = history[-1] if history else None
+            if (last is None
+                    or last.get("bytes") != outgoing["bytes"]
+                    or last.get("sha256") != outgoing.get("sha256")):
+                history.append(outgoing)
+    VOLUME_BUDGET.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "bytes": size,
+        "tolerance": TOLERANCE,
+        "ceiling_bytes": int(size * (1 + TOLERANCE)),
+        "note": "Recorded measurement, not a guess. Re-baselined with "
+                "--accept-volume, which writes this file and nothing else.",
+        "artifact_sha256": file_sha256(module),
+    }
+    if history:
+        record["measured_history"] = history
+    if previous is not None:
+        record["previous_record"] = previous
+    VOLUME_BUDGET.write_text(json.dumps(record, indent=2) + "\n")
+    print(f"  volume wasm re-baselined at {size:,} bytes "
+          f"({size / 1_048_576:.2f} MiB)")
+    return []
+
+
 MPEG2_BUDGET = ROOT / "ci" / "wasm-mpeg2-size.json"
 MPEG2_PKG = ROOT / "crates" / "ocelli-wasm" / "pkg-mpeg2"
 # F-242. The export surface is identical because mpeg2-worker implies
@@ -967,25 +1489,34 @@ def check_mpeg2_size() -> list[str]:
     The budget is the first measurement of the mpeg2 worker, recorded when
     the module first built. It is never edited by hand.
     """
+    # F-203 slice C1 fix round 4, the review's outside-this-slice finding:
+    # the volume and video checks run the bindings refusal before every
+    # record check and join it onto each early return, so a missing,
+    # unmeasured or mistoleranced record cannot hide a pack whose
+    # bindings were never emitted. This check had the pass 3 D1 shape on
+    # F-242's module and now joins the same way.
+    bindings = check_video_exports(MPEG2_PKG, "mpeg2", MPEG2_EXPORTS)
     size = wasm_bytes(MPEG2_PKG)
     if size is None:
         return [f"no .wasm found under {MPEG2_PKG.relative_to(ROOT)}. "
-                f"Run `bin/ocelli.sh wasm-mpeg2` first."]
+                f"Run `bin/ocelli.sh wasm-mpeg2` first."] + bindings
     if not MPEG2_BUDGET.exists():
         return ["ci/wasm-mpeg2-size.json is absent. Record the measured "
                 "mpeg2 module with `python3 scripts/pin_and_size_check.py "
                 "--accept-mpeg2` after `bin/ocelli.sh wasm-mpeg2`. "
-                "Do not invent the byte count."]
+                "Do not invent the byte count."] + bindings
     recorded = json.loads(MPEG2_BUDGET.read_text())
     if recorded.get("unmeasured") or "bytes" not in recorded:
         return ["ci/wasm-mpeg2-size.json is unmeasured. Record the "
                 "measured mpeg2 module with `python3 "
                 "scripts/pin_and_size_check.py --accept-mpeg2` after "
-                "`bin/ocelli.sh wasm-mpeg2`. Do not invent the byte count."]
+                "`bin/ocelli.sh wasm-mpeg2`. Do not invent the byte count."] \
+            + bindings
     baseline = recorded["bytes"]
     tolerance = recorded["tolerance"]
     if tolerance != TOLERANCE:
-        return [f"mpeg2 size tolerance is {tolerance}, not {TOLERANCE}."]
+        return [f"mpeg2 size tolerance is {tolerance}, not {TOLERANCE}."] \
+            + bindings
     ceiling = int(baseline * (1 + tolerance))
     print(f"  mpeg2 wasm size {size:,} bytes, baseline {baseline:,}, "
           f"ceiling {ceiling:,}")
@@ -998,7 +1529,11 @@ def check_mpeg2_size() -> list[str]:
             f"re-baseline the mpeg2 module with --accept-mpeg2 and record "
             f"why in the design plan. The video budget is a different "
             f"record and is never re-baselined for an mpeg2 overrun.")
-    problems.extend(check_video_exports(MPEG2_PKG, "mpeg2", MPEG2_EXPORTS))
+    # Slice C1 pass 6 N2. The success path joins the bindings computed at
+    # the top, as check_volume_size and check_video_size end, instead of
+    # reading the d.ts and js a second time: two copies of one answer could
+    # drift if one call's arguments changed.
+    problems.extend(bindings)
     return problems
 
 
@@ -1172,10 +1707,32 @@ def main(argv: list[str] | None = None) -> int:
              "ci/wasm-mpeg2-size.json and nothing else. The render, "
              "decode and video budgets are never touched.")
     parser.add_argument(
+        "--accept-volume", action="store_true",
+        help="re-baseline the volume module from pkg-volume, writing "
+             "ci/wasm-volume-size.json and nothing else. The render, "
+             "decode, video and mpeg2 budgets are never touched.")
+    parser.add_argument(
+        "--accept-decode-size", action="store_true",
+        help="re-baseline the decode module from pkg-decode, measuring "
+             "raw and gzip at compression level 9 and writing "
+             "ci/wasm-decode-size.json and nothing else. Requires "
+             "--cause. The render budget is never touched.")
+    parser.add_argument(
+        "--cause", action="store",
+        help="the recorded cause of a --accept-decode-size re-baseline")
+    parser.add_argument(
         "--require-redistribution", action="store_true",
         help="refuse a vendored package whose licence notice is absent. "
              "/release passes this. No development profile does.")
     args = parser.parse_args(argv)
+
+    # AC11. The accept records the cause beside the measurement, so a
+    # cause-less accept is refused before anything is scanned or written.
+    if args.accept_decode_size and not args.cause:
+        print("FAIL: pin or size gate")
+        print("  --accept-decode-size requires --cause: the accept records "
+              "the cause of the re-baseline beside the measurement.")
+        return 1
 
     if args.scan_wasm_paths:
         problems = check_wasm_paths()
@@ -1191,26 +1748,53 @@ def main(argv: list[str] | None = None) -> int:
     problems.extend(check_openjph_vendor())
     if args.require_redistribution:
         problems.extend(check_openjph_redistribution())
-    # F-281's pre-write refusal guards every budget write, the video and
-    # mpeg2 accept paths included. One scan runs before any write:
-    # --accept-video or --accept-mpeg2 alone proves the packages clean
-    # before it touches its record, and an accept flag combined with
-    # --with-size skips the write instead of writing first and failing
-    # after. --scan-wasm-paths above stays the read-only early exit and
-    # never writes a budget.
+    # F-281's pre-write refusal guards every budget write, the video,
+    # mpeg2, volume and decode accept paths included. One scan runs before
+    # any write: an accept flag alone proves the packages clean before it
+    # touches its record, and an accept flag combined with --with-size
+    # skips the write instead of writing first and failing after.
+    # --scan-wasm-paths above stays the read-only early exit and never
+    # writes a budget.
+    # Slice C1 review D2: the bindings check runs beside that scan and
+    # before the video and volume accept writes, so a pack whose bindings
+    # leak or were never emitted is refused before its record certifies
+    # the leaking module's bytes. Slice C1 review pass 4, the mpeg2
+    # accept joins them: it is F-242's module and the pass 3 D2 shape.
     path_problems: list[str] | None = None
-    if (args.accept_video or args.accept_mpeg2 or args.with_size
-            or args.accept_size):
+    if (args.accept_video or args.accept_mpeg2 or args.accept_volume
+            or args.with_size or args.accept_size or args.accept_decode_size):
         path_problems = check_wasm_paths()
         problems.extend(path_problems)
-    if args.accept_video and not path_problems:
+    export_problems: list[str] | None = None
+    if args.accept_video or args.accept_volume or args.accept_mpeg2:
+        export_problems = []
+        if args.accept_video:
+            export_problems.extend(check_video_exports(VIDEO_PKG))
+        if args.accept_volume:
+            export_problems.extend(check_volume_exports(VOLUME_PKG))
+        if args.accept_mpeg2:
+            export_problems.extend(
+                check_video_exports(MPEG2_PKG, "mpeg2", MPEG2_EXPORTS))
+        problems.extend(export_problems)
+    if args.accept_video and not path_problems and not export_problems:
         problems += accept_video_budget()
-    if args.accept_mpeg2 and not path_problems:
+    if args.accept_mpeg2 and not path_problems and not export_problems:
         problems += accept_mpeg2_budget()
+    if (args.accept_volume and not path_problems and not export_problems):
+        problems += accept_volume_budget()
+    if args.accept_decode_size and not path_problems:
+        problems += accept_decode_size(args.cause)
     if args.with_size or args.accept_size:
         if not (args.accept_size and path_problems):
             problems += check_size(args.accept_size)
         problems += check_package_licences()
+
+    # Slice C1 review pass 4 N2. --accept-volume --with-size reads the
+    # same emitted bindings twice, once for the accept's export check and
+    # once for the size check's join, and the same sentence printed twice
+    # read as two findings. The gate still fails on any problem, so the
+    # de-duplication only stops one finding being counted twice.
+    problems = list(dict.fromkeys(problems))
 
     if problems:
         print("FAIL: pin or size gate")

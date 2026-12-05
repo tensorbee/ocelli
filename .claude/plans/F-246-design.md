@@ -5,6 +5,19 @@
 **Sprint**: S48
 **Estimate**: 3w, provisional scheduling estimate, re-estimate if the bounded display path exceeds it.
 
+## Operator ruling on measurement order, 2026-11-23
+
+In the S49 design round the operator ruled that every release measurement
+runs in one batch on an idle F-216-class host near the end of the sprint.
+This supersedes the ordering in Approach step 1 and in the S48 carry, which
+had the six-measurement baseline taken first. The baseline is now taken in
+that batch from a worktree at the S49 base commit `410a747f`, which holds no
+F-246 code, with the same six subjects, the same harness and the same release
+build as the after measurement on the tip. Implementation may proceed before
+the batch. The baseline stays an open acceptance input until the batch runs,
+and nothing else in this plan changes: no subject, workload, tolerance or
+threshold.
+
 ## Lead amendment after the design re-review, 2026-11-20
 
 The independent re-review of both staged plans returned verdict F-246 D1 S2
@@ -167,6 +180,21 @@ Exact rational and independently stepped IEEE32 checks are at
 changes no tolerance or feature policy. Independent arithmetic review is
 required before implementing either affected fixture. No native sampling,
 browser acceptance or deferred performance observation is claimed here.
+
+## Coordinator fixture correction, 2026-11-24, slice A review pass 1
+
+AC12's invert control does not discriminate. LINEAR_EXACT centre 64 width
+255 maps stored 0 to 63.5 in exact arithmetic, but `LutChain::apply`'s
+binary32 operation order, (0 - 64) / 255 + 0.5 then times 255, gives
+63.499996. Legacy Nearest then draws floor(63.999996) = 63 and inverts to
+192, which is also what Linear draws, so the row cannot tell the two orders
+apart. The control is replaced by stored 100 at LINEAR_EXACT centre 100
+width 255 (PS3.3 C.11.2.1.3.2): (100 - 100) / 255 + 0.5 = 0.5 and 0.5 * 255
+= 127.5, both exact in binary32. Legacy Nearest rounds 127.5 to the byte 128
+and inverts to 127. Linear inverts the float to 127.5 and rounds once to
+128. The mask sub-row of AC12, 160 against 159, is unchanged, and so is the
+identity fixture and F-247's AC21, which uses only the identity case. This
+correction changes no tolerance or feature policy.
 
 ## Normative source, transcribed
 
@@ -599,3 +627,77 @@ No operator choice remains open. The design review and repairs are recorded
 in F-246-design-codex-pass-2.md. Performance and memory evidence still
 require implementation-stage execution, including the unchanged observation
 prerequisite before CPU sampling changes.
+
+## Lead rulings after slice C review pass 1, 2026-11-27
+
+- **D3, the lens under Linear.** F-283's lens samples the page's grey at
+  source coordinates, and under Linear the page holds the target raster,
+  not the source, so the lens would draw wrong pixels. Until a Rust
+  provider serves the lens region in the cell's mode, which is not this
+  story, the lens refuses in a Linear cell with F-283's named
+  linear-unavailable sentence, and a placed lens hides with that sentence
+  when its cell switches to Linear and shows again when the cell returns to
+  Nearest. It never draws from the target raster. F-283's browser trip
+  wire, which waits for an interpolation control to exist, becomes the
+  assertion of that sentence.
+- **D2, a new series.** A new series in a cell starts Nearest with no
+  trial, as the state transitions section states.
+- **D4, the size cap.** A Linear request over the capacity limit refuses
+  before any geometry changes: the zoom that would exceed it is not
+  applied, the cell keeps its last usable frame, and the named refusal is
+  shown. README, Use and More describe that behaviour.
+
+## Lead ruling after slice C review pass 4, 2026-11-28
+
+- **One chokepoint for the cap.** Every Linear display request reaches the
+  server through `requestGrey`, the prefetch included, so the capacity
+  check runs there, once, and refuses before any request is built. The
+  path guards stay only where a path must show the named sentence before
+  it changes any geometry, and they call the same check. A scroll made
+  while a refusal holds is owed a draw: when the refusal clears, the cell
+  draws the image it now names.
+
+## Lead rulings after slice C review pass 5
+
+- **D1.** A draw is owed for any change to the painted key made while a refusal holds, not only a change of image. An invert, an overlay toggle, a window change and a scroll each mark it, and `honourOwedDraw` compares the painted key, never the extent alone, so a cleared refusal draws what the controls now name even when the extent matches. Rows: invert on the drawn image while the refusal holds, then clear it, and assert the drawn bytes are inverted. The same row for the overlay toggle.
+- **D2.** The corner always names the window of the drawn grey, numbers and name together. A window commit the cap refuses repaints the corner to the window still drawn, with that window's own name, and a cleared refusal that draws a new window repaints the corner with it. Rows compare the corner with the window the draw reports it used, never with an earlier corner reading, in both the refused state and the cleared state.
+- **N1.** README, Use and More say that while a refusal holds each target pixel shows as a square of device pixels whose side is the new ratio over the ratio the kept frame was drawn at.
+
+## Lead rulings after slice C review pass 6
+
+- **D1.** The painted key is the key the request was built under, stored with the request at the send: the draft window as the override when a drag drew it, and the extent and ratio at the send. `adoptGrey` records that stored key, never one rebuilt from the viewport when the reply lands. A drag that ends while a refusal holds therefore leaves a draw owed, and the cleared refusal draws the committed window. The cleared-state row asserts the drawn grey's window and the corner's numbers and name against the committed window, 256 and 128 under Window 1, read from the draw's report and not from the functions `paintOverlays` reads.
+- **S1.** Each owed and overlay assertion is made against a state where it can fail on its own: the owed flag is read false before the press where the refusal does not already owe a draw, or the assertion names the drawn bytes instead, and the overlay row runs on its own without the invert before it, so removing the toggle's re-ask goes red at a named overlay assertion. The refused `chooseWindow` mark is either proven needed by a row that goes red without it, or removed.
+- **N1.** The layout derives the display request once.
+
+## Lead rulings after slice C review pass 7
+
+- **D1.** The visible draw is sent before any prefetch. `showIndex` schedules the neighbour prefetch only after the visible request has been sent, so a server that answers in order serves the image the reader is looking at first. A browser row at a Linear zoom records the order the server receives requests after a change and asserts that the visible draw is first and is answered before any neighbour.
+- **S1.** With D1 in place, the new waits are re-measured on this host and bounded with the margin the suite already uses for its other display waits, and their comments drop the flood as expected behaviour.
+- **N1.** The video commit key's comment says it is re-derived at the reply and reads the page-wide overlay flag. **N2.** The wait comment at interpolation.mjs around 1517 names what that draw does wait behind.
+
+## Lead rulings after slice C review pass 8
+
+- **D1.** Pass 7's ruling asked only for the visible draw to go first. The other two changes are undone. `schedulePrefetch` aborts the previous schedule again. Prefetch jobs stay out of `inflight`, so a draw never waits on a neighbour and the viewport's `superseded` guard never throws away a reply the reader asked for. A neighbour whose grey cannot fit in the cache budget is not prefetched, and a reply under a stale key is not remembered. A row makes two changes with no drain between them, invert twice and invert then scroll, and asserts each paints within the time of one render after it is asked, measured against the tree before this round.
+- **S1.** The comment that justified removing the abort goes with it. No comment claims a hold or an ordering the code does not show.
+- **N1.** The cleared drag wait uses the suite's display-wait margin, as its siblings do.
+
+## Lead rulings after slice C review pass 9
+
+- **D1.** The prefetch's budget check sizes the drawn side from the visible draw's own display request, the extent and ratio it was built under, never from whether the drawn grey is in the cache. A neighbour whose grey would not fit beside the visible one is not prefetched, so a neighbour reply never evicts the image the reader is looking at. A row zooms in from fit to the large Linear extent and asserts that no neighbour at that extent is sent, the visible draw is served first, and after an invert then a scroll the drawn grey is still cached.
+- **S1.** The abort, the exclusion from `inflight` and the stale-reply guard are each pinned by a vitest unit row over the scheduling functions, red when that one behaviour is removed. The browser row's comments say only what that row proves.
+- **N1.** `waitBacking` logs the canvas size, the wanted size, `mainBusy` and `owedDraw` when it times out.
+
+## Lead rulings after slice C review pass 10
+
+- **D1.** The prefetch's budget check keeps a running total that starts at the visible draw's size and adds each neighbour sent, so no set of neighbours together with the visible grey exceeds the cache budget, at any extent. A unit row with a budget that holds two greys but not four asserts that exactly one neighbour is sent, and a browser row at an extent near 4800 square asserts that the drawn grey is still cached after invert then scroll.
+- **S1.** The inflight exclusion row is built from the non-video images with a request that never settles, so restoring the old `inflight.set` turns that row red on its own.
+
+## Lead ruling after slice C review pass 11
+
+- **D1.** The neighbour prefetch is scheduled only once the visible draw's reply has arrived with a status other than 410, never in the same task as the visible `fetch` (page.html around 5103), so the server admits the visible draw before any neighbour. A browser row with no route interception, observing requests through `page.on("request")` and `requestfinished`, near 4800 square, makes at least six changes and asserts that the visible request finishes before any neighbour on every one. The existing dispatch-order assertions stay, and their comments say they read the page's dispatch order, not the server's admission order.
+
+## Lead rulings after slice C review pass 12
+
+- **D1.** The prefetch scheduled from the visible reply runs only if the viewport has not moved since that request was sent: `sent: () => { if (!moved()) schedulePrefetch(vp); }` in pumpMain, so a stale reply after a second zoom schedules nothing. A row zooms twice inside one render near 4400 then 4800 square and asserts the new visible draw finishes before any neighbour.
+- **S1.** The ordering is pinned deterministically. A page-video.test.ts unit row stubs `sendPreview` with a promise the test resolves, and asserts `sent` is not called before the resolve, is called once after a 200, and is not called after a repeated 410, a rejection, or a reply for a moved viewport. Each case is red under the old ordering on every run. The probabilistic browser row stays as corroboration, with a comment saying the unit row carries the weight.
+- **N1.** The comments at page.html around 6727, 6848 to 6851 and 7953 describe the reply-time schedule.

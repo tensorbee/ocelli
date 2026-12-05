@@ -204,15 +204,15 @@ export function startFolderUpload(
   }, FOLDER_VIDEO_UPLOAD_TIMEOUT_MS);
   let response: Promise<Response>;
   try {
-    // Fetch consumes this request shape synchronously. No continuation below
-    // captures the plane buffer, while the browser may own an ignored request.
+    // Blob snapshots the complete validated envelope inside this worker.
+    // Dispatch submits the immutable body and captures no plane buffer.
     response = Promise.resolve(fetcher("/video-frame", {
       method: "POST",
       headers: { "Content-Type": "application/octet-stream", "X-Ocelli-File": tuple.file,
         "X-Ocelli-Page": tuple.page, "X-Ocelli-Video-Slot": String(tuple.slot),
         "X-Ocelli-Video-Issue": String(tuple.issue), "X-Ocelli-Frame": String(tuple.sample),
         "X-Ocelli-Video-Epoch": String(tuple.epoch) },
-      body: buffer,
+      body: new Blob([buffer]),
       signal: controller.signal,
     }));
   } catch {

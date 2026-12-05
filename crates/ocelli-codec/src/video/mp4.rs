@@ -1,13 +1,10 @@
 //! The MP4 sample table.
 //!
-//! ISO/IEC 14496-12 was not available to read, because its free copy sits
-//! behind a licence agreement this work did not accept. The box layouts here
-//! are from Apple's QuickTime File Format, the documentation's "Atoms" page
-//! and its pages for each sample table atom, which that document says are
-//! functionally identical to the ISO boxes. The `colr` box of type `nclx`,
-//! the avcC and hvcC records of ISO/IEC 14496-15 and the esds descriptors of
-//! ISO/IEC 14496-1 were not available either, and each is marked where it is
-//! read.
+//! The first implementation followed Apple's QuickTime File Format and its
+//! sample table atoms. The subsequent ISO/IEC 14496-12:2012 review checked
+//! the media header, sample table layout, timing and colour information.
+//! The avcC and hvcC records of ISO/IEC 14496-15 and the esds descriptors of
+//! ISO/IEC 14496-1 are marked where they are read.
 
 use std::ops::Range;
 
@@ -52,12 +49,15 @@ impl Mp4Box {
 /// 0 meaning the box runs to the end of its parent. A `uuid` box carries a
 /// 16-byte extended type after that.
 ///
-/// `top_level` admits PS3.5 A.4's pad byte: the stream of an odd-length
-/// video carries exactly one trailing zero byte after its last complete
-/// box, so the byte after the last box of the whole stream is that pad and
-/// the top-level call ends its walk there. A nested list that runs one zero
-/// byte past its last child is a truncated child instead, and any other
-/// remainder too short for a box header is a truncated one everywhere.
+/// PS3.5 A.4 requires even-length items and lets the last fragment be
+/// padded, but it does not give the pad value for an MPEG-2 stream. This
+/// decoder's reading, which `top_level` admits: the stream of an
+/// odd-length video carries exactly one trailing zero byte after its last
+/// complete box, so the byte after the last box of the whole stream is
+/// that pad and the top-level call ends its walk there. A nested list
+/// that runs one zero byte past its last child is a truncated child
+/// instead, and any other remainder too short for a box header is a
+/// truncated one everywhere.
 fn children(data: &[u8], range: Range<usize>, top_level: bool) -> Result<Vec<Mp4Box>, VideoError> {
     let mut found = Vec::new();
     let mut position = range.start;
@@ -194,45 +194,37 @@ fn seed_avcc_record(
     sps_table: &mut [Option<h264::Sps>],
     pps_table: &mut [Option<h264::Pps>],
 ) -> Result<(), VideoError> {
-    let sps_count = be_u8(record, 5, "avcC record")? & 0x1F;
-    let mut offset = 6_usize;
-    for _ in 0..sps_count {
-        let length = usize::from(be_u16(record, offset, "avcC record")?);
-        offset = offset
-            .checked_add(2)
-            .ok_or_else(|| truncated("avcC record"))?;
-        let end = offset
-            .checked_add(length)
-            .ok_or_else(|| truncated("avcC record"))?;
-        let (id, sps) = record
-            .get(offset..end)
-            .ok_or_else(|| truncated("avcC record"))
-            .and_then(h264::parse_sps)?;
-        if let Some(slot) = sps_table.get_mut(id) {
-            *slot = Some(sps);
+    visit_avcc(record, |kind, unit| {
+        if kind == 7 {
+            let (id, sps) = h264::parse_sps(unit)?;
+            if let Some(slot) = sps_table.get_mut(id) {
+                *slot = Some(sps);
+            }
+        } else {
+            let (id, pps) = h264::parse_pps(unit)?;
+            if let Some(slot) = pps_table.get_mut(id) {
+                *slot = Some(pps);
+            }
         }
-        offset = end;
+        Ok(())
+    })
+}
+
+fn visit_avcc<'a>(
+    record: &'a [u8],
+    mut visit: impl FnMut(u8, &'a [u8]) -> Result<(), VideoError>,
+) -> Result<(), VideoError> {
+    let sps_count = be_u8(record, 5, "avcC record")? & 0x1F;
+    let mut offset = 6;
+    for _ in 0..sps_count {
+        visit(7, config_nal(record, &mut offset, "avcC record")?)?;
     }
     let pps_count = be_u8(record, offset, "avcC record")?;
     offset = offset
         .checked_add(1)
         .ok_or_else(|| truncated("avcC record"))?;
     for _ in 0..pps_count {
-        let length = usize::from(be_u16(record, offset, "avcC record")?);
-        offset = offset
-            .checked_add(2)
-            .ok_or_else(|| truncated("avcC record"))?;
-        let end = offset
-            .checked_add(length)
-            .ok_or_else(|| truncated("avcC record"))?;
-        let (id, pps) = record
-            .get(offset..end)
-            .ok_or_else(|| truncated("avcC record"))
-            .and_then(h264::parse_pps)?;
-        if let Some(slot) = pps_table.get_mut(id) {
-            *slot = Some(pps);
-        }
-        offset = end;
+        visit(8, config_nal(record, &mut offset, "avcC record")?)?;
     }
     Ok(())
 }
@@ -319,38 +311,79 @@ fn seed_hvcc_record(
     sps_table: &mut [Option<h265::Sps>],
     pps_table: &mut [Option<h265::Pps>],
 ) -> Result<(), VideoError> {
+    visit_hvcc(record, |kind, unit| {
+        match kind {
+            33 => {
+                if let Ok((id, sps)) = h265::parse_sps(unit)
+                    && let Some(slot) = sps_table.get_mut(id)
+                {
+                    *slot = Some(sps);
+                }
+            }
+            34 => {
+                if let Ok((id, pps)) = h265::parse_pps(unit)
+                    && let Some(slot) = pps_table.get_mut(id)
+                {
+                    *slot = Some(pps);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    })
+}
+
+fn visit_hvcc<'a>(
+    record: &'a [u8],
+    mut visit: impl FnMut(u8, &'a [u8]) -> Result<(), VideoError>,
+) -> Result<(), VideoError> {
     let arrays = be_u8(record, 22, "hvcC record")?;
-    let mut position = 23usize;
+    let mut position = 23;
     for _ in 0..arrays {
         let kind = be_u8(record, position, "hvcC record")? & 0x3F;
         let count = be_u16(record, position + 1, "hvcC record")?;
         position += 3;
         for _ in 0..count {
-            let length = usize::from(be_u16(record, position, "hvcC record")?);
-            let unit = record
-                .get(position + 2..position + 2 + length)
-                .ok_or_else(|| truncated("hvcC record"))?;
-            match kind {
-                33 => {
-                    if let Ok((id, sps)) = h265::parse_sps(unit)
-                        && let Some(slot) = sps_table.get_mut(id)
-                    {
-                        *slot = Some(sps);
-                    }
-                }
-                34 => {
-                    if let Ok((id, pps)) = h265::parse_pps(unit)
-                        && let Some(slot) = pps_table.get_mut(id)
-                    {
-                        *slot = Some(pps);
-                    }
-                }
-                _ => {}
-            }
-            position += 2 + length;
+            visit(kind, config_nal(record, &mut position, "hvcC record")?)?;
         }
     }
     Ok(())
+}
+
+fn config_nal<'a>(
+    record: &'a [u8],
+    offset: &mut usize,
+    name: &'static str,
+) -> Result<&'a [u8], VideoError> {
+    let length = usize::from(be_u16(record, *offset, name)?);
+    let start = offset.checked_add(2).ok_or_else(|| truncated(name))?;
+    let end = start.checked_add(length).ok_or_else(|| truncated(name))?;
+    let unit = record.get(start..end).ok_or_else(|| truncated(name))?;
+    *offset = end;
+    Ok(unit)
+}
+
+/// The parameter sets a platform video decoder accepts as separate NAL units.
+#[cfg(target_os = "macos")]
+pub(super) fn parameter_sets(record: &[u8], codec: VideoCodec) -> Result<Vec<&[u8]>, VideoError> {
+    let mut sets = Vec::new();
+    let mut add = |unit| {
+        sets.try_reserve(1)
+            .map_err(|_| VideoError::SampleTableTooLarge)?;
+        sets.push(unit);
+        Ok(())
+    };
+    match codec {
+        VideoCodec::H264 => visit_avcc(record, |_, unit| add(unit))?,
+        VideoCodec::H265 => visit_hvcc(record, |kind, unit| {
+            if matches!(kind, 32..=34) {
+                add(unit)?;
+            }
+            Ok(())
+        })?,
+        VideoCodec::Mpeg2 => {}
+    }
+    Ok(sets)
 }
 
 /// Reads the first video track of an MP4 file.
@@ -512,10 +545,8 @@ fn fragmented() -> VideoError {
     }
 }
 
-/// "Media header atom": version and flags, then two 32-bit times before the
-/// 32-bit time scale, the only version that document gives. Version 1, with
-/// the two times widened to 64 bits, is the ISO/IEC 14496-12 form, which was
-/// not available to read.
+/// ISO/IEC 14496-12:2012 8.4.2.2. The 32-bit timescale follows two 32-bit
+/// timestamps in version 0 and two 64-bit timestamps in version 1.
 fn media_timescale(data: &[u8], mdhd: &Mp4Box) -> Result<std::num::NonZeroU32, VideoError> {
     let offset = match be_u8(mdhd.bytes(data), 0, "MP4 media header")? {
         0 => FULL_BOX + 8,
@@ -831,10 +862,9 @@ fn descriptor(body: &[u8], position: usize) -> Result<(u8, usize), VideoError> {
     ))
 }
 
-/// The `colr` box. Type `nclc`, "Color parameter atom", holds three 16-bit
-/// indexes. Type `nclx`, ISO/IEC 14496-12 12.1.5, not available to read, holds
-/// the same three Rec. ITU-T H.273 code points and then a byte whose top bit
-/// is full_range_flag. Any other type, an ICC profile, carries no code points.
+/// ISO/IEC 14496-12:2012 8.5.2.2 places the range flag after the three 16-bit
+/// `nclx` colour code points. QuickTime's `nclc` carries the three indexes
+/// without the range byte. ICC profile types carry no colour code points.
 fn colr_box(data: &[u8], colr: &Mp4Box) -> Result<Option<ColourDescription>, VideoError> {
     let kind = be::<4>(colr.bytes(data), 0, "colr box")?;
     let full_range = match &kind {
@@ -909,18 +939,25 @@ fn sample_table(data: &[u8], stbl: &Mp4Box) -> Result<Vec<Decoded>, VideoError> 
         ));
     }
 
-    // "Composition offset atom": runs of a sample count and an offset with
-    // CT(n) = DT(n) + CTTS(n). That document allows a negative offset in any
-    // version. Here version 1 is signed, the ISO/IEC 14496-12 rule, which was
-    // not available to read. A version 0 offset with its top bit set is
-    // refused, because the two documents read it differently.
+    // ISO/IEC 14496-12:2012 8.6.1.3 defines unsigned version 0 offsets
+    // and signed version 1 offsets.
     if let Some(ctts) = child(b"ctts") {
-        let signed = be_u8(ctts.bytes(data), 0, "MP4 composition offset box")? == 1;
+        let signed = match be_u8(ctts.bytes(data), 0, "MP4 composition offset box")? {
+            0 => false,
+            1 => true,
+            _ => {
+                return Err(malformed(
+                    "MP4 composition offset box",
+                    "a version other than 0 or 1",
+                ));
+            }
+        };
         let mut samples = decoded.iter_mut();
         for (run_count, raw) in runs(data, &ctts, "MP4 composition offset box")? {
             let offset = if signed {
                 i64::from(i32::from_be_bytes(raw.to_be_bytes()))
             } else if raw > 0x7FFF_FFFF {
+                // QuickTime would interpret this version 0 value as negative.
                 return Err(malformed(
                     "MP4 composition offset box",
                     "a version 0 offset of 2^31 or more, which QuickTime reads as negative",

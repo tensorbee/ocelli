@@ -58,9 +58,12 @@ test("serverRssBound matches the stated slack for the named radiograph", () => {
   // 4 * 17400516 = 69602064
   // 2 * 17400516 + 5 * 8700000 = 34801032 + 43500000 = 78301032
   // 2 * 78301032 = 156602064
-  // F-227's pool term, P * 4 MiB = 2 * 4194304 = 8388608
-  // 24 MiB = 25165824, the constant the operator lowered from 32 MiB
-  // 69602064 + 156602064 + 8388608 + 25165824 = 259758560
+  // F-277's pool term, series rounds and per-image decodes each hold one
+  // pool, at most 2 * P of them at once: 2 * 2 * 4194304 = 16777216
+  // 16 MiB = 16777216, the constant the operator lowered from 24 MiB when
+  // the per-image decodes joined the pool term, so the widened term and the
+  // dropped constant cancel and the total keeps F-227's figure
+  // 69602064 + 156602064 + 16777216 + 16777216 = 259758560
   assert.equal(serverRssBound(0, 17400516, 8700000), 259758560);
 });
 

@@ -528,6 +528,37 @@ describe("TID 1500 measurement groups", () => {
     expect(readTid1500Groups(bytes)?.groups).toEqual([withMeaning]);
   });
 
+  it("writes a unit's CodingSchemeVersion when the tree gives one", () => {
+    // PS3.3 8.2: Coding Scheme Version (0008,0103) may be used on a code
+    // sequence item when needed to resolve ambiguity in the code value, the
+    // Measurement Units Code Sequence included. The Cobb angle's degree unit
+    // carries UCUM 1.4, which dcmjs's own Cobb writer writes, and a unit
+    // without a version writes none, so a document already written keeps
+    // its shape and still loads.
+    const group = everyType();
+    const withVersion: ContentItem = {
+      ...group,
+      children: group.children.map((item) =>
+        item.valueType === "NUM" ? { ...item, unitVersion: "1.4" } : item,
+      ),
+    };
+    const bytes = bytesOf([withVersion]);
+    const measurements = list(natural(bytes).ContentSequence).find(
+      (item) => first(item.ConceptNameCodeSequence).CodeValue === "126010",
+    );
+    const num = list(first(measurements?.ContentSequence).ContentSequence)[3];
+    const unit = first(first(num?.MeasuredValueSequence).MeasurementUnitsCodeSequence);
+    expect([unit.CodeValue, unit.CodingSchemeVersion]).toEqual(["mm", "1.4"]);
+    expect(readTid1500Groups(bytes)?.groups).toEqual([withVersion]);
+    const bare = bytesOf([group]);
+    const bareMeasurements = list(natural(bare).ContentSequence).find(
+      (item) => first(item.ConceptNameCodeSequence).CodeValue === "126010",
+    );
+    const bareNum = list(first(bareMeasurements?.ContentSequence).ContentSequence)[3];
+    const bareUnit = first(first(bareNum?.MeasuredValueSequence).MeasurementUnitsCodeSequence);
+    expect(bareUnit.CodingSchemeVersion).toBeUndefined();
+  });
+
 });
 
 // Review pass 2, D1. Another writer's character set. The bytes are changed

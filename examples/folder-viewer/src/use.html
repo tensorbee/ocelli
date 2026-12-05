@@ -3,12 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="/lib/viewer-theme.js"></script>
+<link rel="stylesheet" href="/lib/viewer-theme.css">
 <title>Ocelli, Use</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%22-6 -6 112 112%22 fill=%22%23e6e6e6%22%3E %3Cg transform=%22translate(50 50)%22%3E%3Cpath d=%22M-46.64762 -18 A50 50 0 0 1 46.64762 -18 L20.12461 -18 A27 27 0 0 0 -20.12461 -18 Z%22/%3E%3Cpath d=%22M-46.64762 -18 A50 50 0 0 1 46.64762 -18 L20.12461 -18 A27 27 0 0 0 -20.12461 -18 Z%22 transform=%22scale(1 -1)%22/%3E%3Cpath d=%22M48.28043 -13 A50 50 0 0 1 48.28043 13 L23.66432 13 A27 27 0 0 0 23.66432 -13 Z%22/%3E%3Cpath d=%22M48.28043 -13 A50 50 0 0 1 48.28043 13 L23.66432 13 A27 27 0 0 0 23.66432 -13 Z%22 transform=%22scale(-1 1)%22/%3E%3C/g%3E %3C/svg%3E">
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
-  html, body { margin: 0; background: #141414; color: #e6e6e6; }
+  html, body { margin: 0; background: var(--ground, #141414); color: var(--ink, #e6e6e6); }
   html { scroll-padding-top: 16px; }
   body {
     font: 15px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Liberation Sans", Arial, sans-serif;
@@ -21,12 +23,12 @@
     align-items: center;
     gap: 16px;
     padding: 0 14px;
-    background: #1c1c1c;
-    border-bottom: 1px solid #2e2e2e;
+    background: var(--panel, #1c1c1c);
+    border-bottom: 1px solid var(--line, #2e2e2e);
   }
   header.top nav { margin-left: auto; display: flex; gap: 14px; }
-  header.top nav a { color: #999999; text-decoration: none; }
-  header.top nav a[aria-current="page"] { color: #e6e6e6; }
+  header.top nav a { color: var(--muted, #999999); text-decoration: none; }
+  header.top nav a[aria-current="page"] { color: var(--ink, #e6e6e6); }
 
   .book {
     max-width: 1120px;
@@ -42,23 +44,23 @@
 
   details.toc {
     align-self: start;
-    background: #1c1c1c;
-    border: 1px solid #2e2e2e;
+    background: var(--panel, #1c1c1c);
+    border: 1px solid var(--line, #2e2e2e);
     padding: 10px 14px;
     font-size: 14px;
   }
   details.toc summary {
     cursor: pointer;
-    color: #bdbdbd;
+    color: var(--muted, #bdbdbd);
     font-weight: 600;
     list-style-position: inside;
   }
   details.toc ol { margin: 8px 0 4px; padding-left: 22px; }
   details.toc ol ol { margin: 2px 0 6px; padding-left: 16px; list-style: none; }
   details.toc li { margin: 2px 0; }
-  details.toc a { color: #bdbdbd; text-decoration: none; }
-  details.toc a:hover { color: #ffffff; }
-  details.toc ol ol a { color: #999999; font-size: 13px; }
+  details.toc a { color: var(--muted, #bdbdbd); text-decoration: none; }
+  details.toc a:hover { color: var(--ink, #ffffff); }
+  details.toc ol ol a { color: var(--muted, #999999); font-size: 13px; }
   @media (min-width: 960px) {
     details.toc {
       position: sticky;
@@ -67,7 +69,7 @@
       overflow-y: auto;
       background: transparent;
       border: 0;
-      border-right: 1px solid #2e2e2e;
+      border-right: 1px solid var(--line, #2e2e2e);
       padding: 0 16px 0 0;
     }
     details.toc summary { pointer-events: none; list-style: none; margin-bottom: 4px; }
@@ -75,29 +77,29 @@
   }
 
   main { min-width: 0; max-width: 72ch; }
-  .lede { color: #bdbdbd; font-size: 16px; }
+  .lede { color: var(--muted, #bdbdbd); font-size: 16px; }
   h1 { font-size: 26px; line-height: 1.25; font-weight: 600; margin: 0 0 12px; letter-spacing: -0.01em; }
   h2 { font-size: 20px; line-height: 1.3; font-weight: 600; margin: 0 0 10px; }
-  h3 { font-size: 16px; line-height: 1.35; font-weight: 600; margin: 28px 0 8px; color: #e6e6e6; }
-  h2 .num, h3 .num { color: #808080; font-weight: 500; margin-right: 8px; font-variant-numeric: tabular-nums; }
+  h3 { font-size: 16px; line-height: 1.35; font-weight: 600; margin: 28px 0 8px; color: var(--ink, #e6e6e6); }
+  h2 .num, h3 .num { color: var(--faint, #808080); font-weight: 500; margin-right: 8px; font-variant-numeric: tabular-nums; }
   p { margin: 0 0 14px; }
   ul, ol { margin: 0 0 14px; padding-left: 22px; }
   li { margin: 4px 0; }
-  main a { color: #e6e6e6; text-decoration: underline; text-decoration-color: #808080; text-underline-offset: 2px; }
-  main a:hover { text-decoration-color: #e6e6e6; }
-  section.chapter { border-top: 1px solid #2e2e2e; padding-top: 22px; margin-top: 40px; }
+  main a { color: var(--ink, #e6e6e6); text-decoration: underline; text-decoration-color: var(--faint, #808080); text-underline-offset: 2px; }
+  main a:hover { text-decoration-color: var(--ink, #e6e6e6); }
+  section.chapter { border-top: 1px solid var(--line, #2e2e2e); padding-top: 22px; margin-top: 40px; }
   strong { font-weight: 600; }
   code {
     font-family: ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
     font-size: 0.88em;
-    background: #1c1c1c;
-    border: 1px solid #2a2a2a;
+    background: var(--panel, #1c1c1c);
+    border: 1px solid var(--line, #2a2a2a);
     padding: 0 4px;
     overflow-wrap: anywhere;
   }
   pre {
-    background: #1c1c1c;
-    border: 1px solid #2e2e2e;
+    background: var(--panel, #1c1c1c);
+    border: 1px solid var(--line, #2e2e2e);
     padding: 12px 14px;
     margin: 0 0 16px;
     overflow: auto;
@@ -106,24 +108,24 @@
     tab-size: 4;
   }
   pre code { background: none; border: 0; padding: 0; font-size: inherit; overflow-wrap: normal; }
-  .file { display: block; color: #808080; font-size: 12px; margin: 0 0 4px; font-family: ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace; overflow-wrap: anywhere; }
+  .file { display: block; color: var(--faint, #808080); font-size: 12px; margin: 0 0 4px; font-family: ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace; overflow-wrap: anywhere; }
   .note {
-    border-left: 3px solid #808080;
-    background: #1a1a1a;
+    border-left: 3px solid var(--faint, #808080);
+    background: var(--raised, #1a1a1a);
     padding: 10px 14px;
     margin: 0 0 16px;
-    color: #cfcfcf;
+    color: var(--ink, #cfcfcf);
   }
   .note p:last-child { margin-bottom: 0; }
-  .table-wrap { overflow-x: auto; margin: 0 0 16px; border: 1px solid #2e2e2e; }
+  .table-wrap { overflow-x: auto; margin: 0 0 16px; border: 1px solid var(--line, #2e2e2e); }
   table { border-collapse: collapse; width: 100%; font-size: 14px; }
-  th, td { text-align: left; vertical-align: top; padding: 7px 10px; border-bottom: 1px solid #2e2e2e; }
-  th { color: #bdbdbd; font-weight: 600; background: #1c1c1c; }
+  th, td { text-align: left; vertical-align: top; padding: 7px 10px; border-bottom: 1px solid var(--line, #2e2e2e); }
+  th { color: var(--muted, #bdbdbd); font-weight: 600; background: var(--panel, #1c1c1c); }
   tr:last-child td { border-bottom: 0; }
   td:first-child code { white-space: nowrap; overflow-wrap: normal; }
-  .muted { color: #999999; }
-  a:focus-visible, summary:focus-visible { outline: 2px solid #ffffff; outline-offset: 2px; }
-  .brand { display: flex; align-items: center; color: #e6e6e6; text-decoration: none; }
+  .muted { color: var(--muted, #999999); }
+  a:focus-visible, summary:focus-visible { outline: 2px solid var(--ui-focus, #ffffff); outline-offset: 2px; }
+  .brand { display: flex; align-items: center; color: var(--ink, #e6e6e6); text-decoration: none; }
   .brand .logo { display: block; height: 20px; width: auto; }
 </style>
 </head>
@@ -265,7 +267,9 @@ bin/ocelli.sh gate --floor      # what CI runs: no GPU, no corpus</code></pre>
 bin/ocelli.sh test  ocelli-pixel     # cargo test -p ocelli-pixel
 bin/ocelli.sh clippy ocelli-pixel</code></pre>
     <p>The wasm module is built by <code>wasm-pack</code> with <code>--target web</code> into <code>crates/ocelli-wasm/pkg</code>. The published module is <code>@ocelli/wasm</code>, staged from that build at pack time. <code>bin/ocelli.sh gate wasm</code> checks the module graph, builds the render, decode, video and mpeg2 packs, lints the video and mpeg2 wasm targets and checks their recorded size budgets.</p>
+    <p>Displaying a fetched DICOMweb instance needs a second build beside the render module: <code>bin/ocelli.sh wasm-decode</code> builds the decode module into <code>crates/ocelli-wasm/pkg-decode</code> with <code>--no-default-features --features decode-worker</code>. The folder viewer serves the render module under <code>/lib/ocelli-wasm/</code> and the decode module under <code>/lib/ocelli-wasm-decode/</code>, and a build that is not on disk answers the worker's request with <code>X-Ocelli-Error: wasm</code> and the build command that provides it.</p>
 <pre><code>bin/ocelli.sh wasm             # release wasm-pack build, no size check
+bin/ocelli.sh wasm-decode      # the decode module, for the DICOMweb remote path
 bin/ocelli.sh gate wasm        # the build plus the decode split and the size budget
 bin/ocelli.sh wasm --release
 npm run build                  # each workspace's build script, tsc for the packages and vite for viewer-react
@@ -274,8 +278,9 @@ npm run dev                    # the folder viewer, the showcase, through bin/fo
 <pre><code>cargo run --release -p ocelli-folder-viewer   # prints one URL on 127.0.0.1</code></pre>
     <p><code>OCELLI_CACHE_MIB</code> sets the folder viewer's cache. Beside it, a multiframe in which any frame's window comes from a per-frame functional group keeps every frame's inspect reply, up to 16 MiB across every file and outside that cache, so a frame's window list is asked for by file id after the file's bytes are dropped. <code>GET /held</code> reports that pool as <code>kept</code>.</p>
     <p>Wait for a selected image to finish loading before drawing a region window. If another image loads during the drag, draw a fresh rectangle after it appears.</p>
+    <p><code>npm ci</code> builds the viewer's styled dropdowns. After editing them, rebuild with <code>npm run build -w @ocelli/folder-viewer</code>.</p>
     <p>Its region window loads the built <code>packages/core/dist</code> from the local process, which serves it under <code>/lib/</code>, so run <code>npm run build -w @ocelli/core</code> before starting the folder viewer. Without that build the region window reads unavailable and says so. Save marks and Load marks need the same build, and say so when it is missing.</p>
-    <p>The folder viewer keeps at most four request bodies at once, which is the coefficient of <code>S_max</code> in the resident set bound, and ordinary image decoding runs on two threads, which is <code>P</code> in that bound. Ordinary image previews decode there, one that carries the file's bytes included, and a decode permit ends with its decode, so a client that stops reading holds no permit. A request body is freed on the thread that allocated it. A decoded frame's sample buffer that leaves the cache is parked on a free list keyed by its exact byte length when cached bytes plus free bytes still fit the budget, and is freed otherwise. That list is inside the same 256 MiB budget, and the cache evicts to make room for a frame or for a free buffer. A decode takes a parked buffer of its length when there is one. When no free buffer has the length and a held file's frame does not fit beside the cached and free bytes, its decode takes the samples of the least recently used cached frame of that length only when no reply is still reading that frame, and allocates otherwise. A preview that carries the file's bytes never evicts and never takes a cached frame's samples, because its frame is not stored. At most two automatic series windows are computed at once, each holding up to 4 MiB outside <code>OCELLI_CACHE_MIB</code> while it runs, which is the bound's term <code>P * 4 MiB</code>, and a third waits for one of them to finish. Every grey byte the folder viewer holds counts against one fixed cap of 17,400,000 bytes, which is the bound's grey term <code>P * N_max</code>, with <code>N_max</code> the 3000 by 2900 frame the bound is stated for. A reply's grey counts from the moment its render is admitted until it is written. Each decode thread keeps at most one written grey to render into next, and that grey counts for as long as it is kept. A decode thread frees the grey it kept while any preview waits for room, and before it renders a grey less than half that size. A frame of more than 17,400,000 pixels, whose grey alone is over the cap, draws alone. Its grey is admitted only when no other grey is held, and while it is held no other grey is admitted, so grey bytes stay within the larger of the cap and that one frame. Its decode thread frees that grey after the write and does not keep it. Previews that wait for room are served in the order they first waited. A waiting preview is admitted only when every preview that waited before it has been admitted or has stopped waiting, and only when its grey fits. A preview that fits is admitted at once only when no preview waits, so it cannot pass one that waited first. No frame is refused for its size below the preview library's limit of 67,108,864 pixels. The resident bound is stated for frames within the design size. A frame over the design size can raise resident memory above that bound. Measured on the release binary with a synthetic 4740 by 5928 frame, the preview answered 200 with 28,098,720 grey bytes in 49.8 ms decoded and 25.5 ms cached. A smaller preview waited while that grey was held and was served 3.8 ms after it was released. Two such previews read together peaked at 28,098,720 grey bytes, one frame. With two clients previewing two such frames in a loop and reading every reply, twenty 512 by 512 previews sent among them all answered 200, the slowest in 42.0 ms. A preview whose grey does not fit waits for room for up to the 60 second write timeout, and answers 503 busy if none comes. A whole reply must be written within that timeout. <code>GET /held</code> reports <code>grey</code>, every grey byte under the cap, and <code>grey_replies</code>, the part held by replies not yet written. A page that abandons a request closes its connection, which releases its grey at once, within a millisecond when measured. A client that keeps a connection open without reading holds its grey until the write timeout, measured at 60.0 seconds. When such clients fill the cap, other previews wait up to the write timeout and then answer 503 busy. Measured with twenty such clients, five of six later previews answered 503 busy at 60.0 seconds and one was served at 58.95 seconds, when a stalled write timed out. While body-form previews wait, a file post can wait as long, because each of up to four waiting previews keeps its request body slot. Measured with four waiting, a file post waited 58.99 seconds. The folder viewer binary uses mimalloc as its global allocator. The pin is exact in the workspace manifest. No other crate does.</p>
+    <p>The folder viewer keeps at most four request bodies at once, which is the coefficient of <code>S_max</code> in the resident set bound, and ordinary image decoding runs on two threads, which is <code>P</code> in that bound. Ordinary image previews decode there, one that carries the file's bytes included, and a decode permit ends with its decode, so a client that stops reading holds no permit. A request body is freed on the thread that allocated it. A decoded frame's sample buffer that leaves the cache is parked on a free list keyed by its exact byte length when cached bytes plus free bytes still fit the budget, and is freed otherwise. That list is inside the same 256 MiB budget, and the cache evicts to make room for a frame or for a free buffer. A decode takes a parked buffer of its length when there is one. When no free buffer has the length and a held file's frame does not fit beside the cached and free bytes, its decode takes the samples of the least recently used cached frame of that length only when no reply is still reading that frame, and allocates otherwise. A preview that carries the file's bytes never evicts and never takes a cached frame's samples, because its frame is not stored. At most two automatic series windows are computed at once, each holding up to 4 MiB outside <code>OCELLI_CACHE_MIB</code> while it runs, and a monochrome image that stores no window computes its own automatic window in one pool of up to 4 MiB on a decode thread, so series rounds and per-image decodes hold at most four pools at once, which is the bound's term <code>2 * P * 4 MiB</code>, and a third series window waits for one of them to finish. Every grey byte the folder viewer holds counts against one fixed cap of 17,400,000 bytes, which is the bound's grey term <code>P * N_max</code>, with <code>N_max</code> the 3000 by 2900 frame the bound is stated for. A reply's grey counts from the moment its render is admitted until it is written. Each decode thread keeps at most one written grey to render into next, and that grey counts for as long as it is kept. A decode thread frees the grey it kept while any preview waits for room, and before it renders a grey less than half that size. A frame of more than 17,400,000 pixels, whose grey alone is over the cap, draws alone. Its grey is admitted only when no other grey is held, and while it is held no other grey is admitted, so grey bytes stay within the larger of the cap and that one frame. Its decode thread frees that grey after the write and does not keep it. Previews that wait for room are served in the order they first waited. A waiting preview is admitted only when every preview that waited before it has been admitted or has stopped waiting, and only when its grey fits. A preview that fits is admitted at once only when no preview waits, so it cannot pass one that waited first. No frame is refused for its size below the preview library's limit of 67,108,864 pixels. The resident bound is stated for frames within the design size. A frame over the design size can raise resident memory above that bound. Measured on the release binary with a synthetic 4740 by 5928 frame, the preview answered 200 with 28,098,720 grey bytes in 49.8 ms decoded and 25.5 ms cached. A smaller preview waited while that grey was held and was served 3.8 ms after it was released. Two such previews read together peaked at 28,098,720 grey bytes, one frame. With two clients previewing two such frames in a loop and reading every reply, twenty 512 by 512 previews sent among them all answered 200, the slowest in 42.0 ms. A preview whose grey does not fit waits for room for up to the 60 second write timeout, and answers 503 busy if none comes. A whole reply must be written within that timeout. <code>GET /held</code> reports <code>grey</code>, every grey byte under the cap, and <code>grey_replies</code>, the part held by replies not yet written. A page that abandons a request closes its connection, which releases its grey at once, within a millisecond when measured. A client that keeps a connection open without reading holds its grey until the write timeout, measured at 60.0 seconds. When such clients fill the cap, other previews wait up to the write timeout and then answer 503 busy. Measured with twenty such clients, five of six later previews answered 503 busy at 60.0 seconds and one was served at 58.95 seconds, when a stalled write timed out. While body-form previews wait, a file post can wait as long, because each of up to four waiting previews keeps its request body slot. Measured with four waiting, a file post waited 58.99 seconds. The folder viewer binary uses mimalloc as its global allocator. The pin is exact in the workspace manifest. No other crate does.</p>
     <p>Two other gate profiles exist. <code>bin/ocelli.sh gate --sprint</code> runs every gate with no exception, and <code>bin/ocelli.sh gate --all</code> adds the GPU and corpus tiers. <code>bin/ocelli.sh gate --list</code> prints what each gate covers.</p>
   </section>
 
@@ -289,9 +294,11 @@ npm run dev                    # the folder viewer, the showcase, through bin/fo
 <pre>
 Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'
 </pre>
-    <p>The worker's own response controls its wasm compilation. Construct workers from URLs. A blob worker inherits its creator's policy. Add a remote DICOMweb origin to <code>connect-src</code>, and a CDN serving the wasm glue also needs its origin in <code>script-src</code>. This local folder viewer decodes ordinary images in its process and uses page hashes without <code>'wasm-unsafe-eval'</code>. Its video worker loads the separate video wasm module under the worker response's own policy.</p>
+    <p>The worker's own response controls its wasm compilation. Construct workers from URLs. A blob worker inherits its creator's policy. Add a remote DICOMweb origin to <code>connect-src</code>, and a CDN serving the wasm glue also needs its origin in <code>script-src</code>. This local folder viewer decodes its local folder images in its process and draws a fetched DICOMweb instance through its browser decode and render workers, and uses page hashes without <code>'wasm-unsafe-eval'</code>. Its video worker loads the separate video wasm module under the worker response's own policy.</p>
 
-    <p>A local MPEG-2 file never reaches that worker: the folder viewer decodes it natively in its own process. Preparing the source opens <code>Mpeg2Session</code> over the demuxed stream, and each frame request decodes one sample through <code>decode_to</code>, crops it with <code>mpeg2::output::visible_i420</code> and converts it through <code>ColorTransform::map_video_planes</code>, with the colour chosen once at prepare by <code>mpeg2::colour::stream_colour</code>. The five containers are MP4, MPEG-TS, a program stream, a bare PES and an elementary stream. An MP4 whose container colour box contradicts its MPEG-2 stream, and a colour file of an odd visible size, are refused by name at <code>/video-source</code>. A MONOCHROME2 MPEG-2 file does not yet display in the folder viewer: the page refuses a one-channel video reply and the cell says the video preview grid did not match its source.</p>
+    <p>The folder viewer's remote path runs two workers of its own, one decode worker that owns the decode module and one render worker that owns the render session. The page spawns both from URLs and creates one <code>MessageChannel</code> for each pair. One channel port travels to each worker with that worker's first message, and the <code>OffscreenCanvas</code>, taken with <code>transferControlToOffscreen</code>, travels to the render worker beside its port. Per displayed instance the page posts one <code>ArrayBuffer</code>, the staged body, to the decode worker, which stages it once and parses it once. Per animation frame the page posts one <code>ArrayBuffer</code> of packed commands to the render worker, never one message per event. A decoded frame travels from the decode worker to the render worker through the channel's ports, and the frame's facts record travels beside it as a plain object. No <code>ArrayBuffer</code> travels from either worker back to the page, and no pixel does either. The two wasm modules are served under <code>/lib/</code>: the render module from <code>/lib/ocelli-wasm/</code> and the decode module from <code>/lib/ocelli-wasm-decode/</code>. A module worker receives no import map, so the workers import the leaf <code>@ocelli/core</code> modules directly and never <code>index.js</code>, whose bare <code>dcmjs</code> import only the page's import map resolves: the decode worker imports <code>bulk.js</code>, <code>panic.js</code>, <code>load.js</code>, <code>options.js</code> and <code>ocelli-error.js</code> from <code>/lib/ocelli-core/</code>, and the render worker imports its own leaf set beside them.</p>
+
+    <p>A local MPEG-2 file never reaches that worker: the folder viewer decodes it natively in its own process. Preparing the source opens <code>Mpeg2Session</code> over the demuxed stream, and each frame request decodes one sample through <code>decode_to</code>, crops it with <code>mpeg2::output::visible_i420</code>, or <code>mpeg2::output::visible_luma</code> for a MONOCHROME2 file, and converts a colour frame through <code>ColorTransform::map_video_planes</code>, with the colour chosen once at prepare by <code>mpeg2::colour::stream_colour</code>. The five containers are MP4, MPEG-TS, a program stream, a bare PES and an elementary stream. An MP4 whose container colour box contradicts its MPEG-2 stream, and a colour file of an odd visible size, are refused by name at <code>/video-source</code>. A MONOCHROME2 MPEG-2 file displays in the folder viewer: the page adopts its one-channel reply and draws the Y plane through the monochrome chain.</p>
 
     <p><code>loadCore</code> runs your initialiser once per realm. The module the initialiser loads is the <code>@ocelli/wasm</code> package. Built from source, <code>bin/ocelli.sh wasm</code> writes the same module to <code>crates/ocelli-wasm/pkg</code>. <code>loadCore</code> resolves <code>true</code> only after the initialiser returns, and <code>coreAvailable()</code> stays <code>false</code> until then. A thrown initialiser rejects with <code>OcelliError</code> code <code>CoreLoadFailed</code>. <code>error.cause</code> is the value the initialiser threw, and the flag stays false.</p>
 <pre><span class="file">worker.js</span><code>import init, * as wasm from "@ocelli/wasm";
@@ -532,7 +539,14 @@ await postWadoInstance({
   },
 });</code></pre>
 
+    <h4 id="js-remote-display">Display of a fetched instance</h4>
+    <p>The folder viewer's remote panel adds a Display action over the staged instance. Display takes the staged body once, transfers it to the page's decode worker and draws the instance in the active cell through the browser decode and render workers. The local study, its marks and its documents stay as they are, and the local source cannot change while a remote frame is shown.</p>
+    <p>The decode route resolves the frame's own window per frame, from the frame's own group, its shared functional group or the top level. A frame that carries a VOI LUT Sequence, or a Modality LUT Sequence, in its own functional group's Pixel Value Transformation Sequence, in the shared functional group's, or on its own at the top level of the data set, is refused before any window is resolved, with the code named in the panel's sentence. A monochrome frame that stores no usable window pair is drawn at its automatic window, computed over the frame's own samples with the LINEAR_EXACT function, PS3.3 C.11.2.1.3.2. Only when that automatic window is refused does the page apply the displaying cell's request window, its chosen override or preset, and refuse with the code window when the cell holds none. Window controls are refused on a colour frame, and a window outside its function's domain is refused by name. A decode refusal reads "The remote frame could not be decoded. Code <em>code</em>." on the panel's status line, and the previously drawn frame stays. A stage refusal reads "The remote instance could not be staged. <em>code</em>." on the panel's status line, with the code the decode route refused at the stage, and the previously drawn frame stays. The JPEG XL JPEG Recompression refusal is a stage refusal, so it reads "The remote instance could not be staged. unsupported-syntax."</p>
+    <p>The decode side applies an ICC profile inside the ICC.1:2022 matrix and tone-curve subset. A profile outside that subset draws device RGB, and the panel names the kind with the same sentence the local route uses: "This image's <em>kind</em> ICC profile was not applied." An applied profile writes no notice.</p>
+    <p>The staged body is taken once and transferred once. After the take, Display is disabled until a genuine refetch of the remembered triple, which is a deliberate later action. If a Display attempt finds the staged body already gone, the panel reads "The staged remote instance is no longer held. Fetch the instance again." Choosing a local source releases the staged body and returns the panel to its idle line, "The DICOMweb panel is idle." A worker trap releases the body and poisons the pair, and the next Display spawns a fresh one. The trap's panel line is the refetch trap sentence, "The remote workers failed. Fetch the instance and display it again."</p>
+
     <h4 id="js-video">Video candidate</h4>
+    <p>Local H.264 and supported HEVC files can use VideoToolbox in the macOS folder viewer. That route keeps the decoded planes and colour conversion in the local process. The portable folder viewer and the library use WebCodecs. Browser Main 10 playback requires readable 10-bit planes from the browser decoder.</p>
     <p>The F-241 video module, integrated in this tree and still in progress, exports <code>loadVideo</code> and <code>VideoSource</code>. <code>loadVideo</code> takes a canvas, the separate video module's URL and exactly one of an extracted <code>stream</code>, Part 10 <code>instance</code> bytes or a <code>dicomweb</code> request. An MPEG-2 stream starts the worker with the separate MPEG-2 module named by the <code>mpeg2ModuleUrl</code> option, built by <code>bin/ocelli.sh wasm-mpeg2</code> into <code>pkg-mpeg2</code>, and refuses by name before the canvas transfers when that option is absent. The DICOMweb request selects WADO-URI or WADO-RS instance retrieval, with caller-supplied endpoints and fetch. It reads the bulk instance rather than a server's rendered video URL. The worker decodes H.264 and supported HEVC streams in MP4 or MPEG-TS, and, when it runs the MPEG-2 module, MPEG-2 streams in MP4, MPEG-TS, a program stream, a bare PES or an elementary stream, converting their supported planes through <code>ocelli-pixel</code> and publishing to the transferred canvas.</p>
     <p><code>VideoSource</code> provides <code>play</code>, <code>pause</code>, <code>setPlaybackRate</code>, <code>setLoop</code>, <code>setFrameRange</code> and <code>setFrame</code>. Frames are selected from the stream's sample table. <code>setPresentation</code> applies a numeric LINEAR window and explicit invert. <code>readValue</code> and <code>regionStatistics</code> observe raw converted RGB before windowing, with area in index-pixel units. <code>close</code> releases the source. Browser decoder availability, unsupported output formats and unsupported colour declarations produce named refusals. MPEG-2 decoding runs in the separate MPEG-2 module built by <code>bin/ocelli.sh wasm-mpeg2</code>. An MPEG-2 stream names it by the <code>mpeg2ModuleUrl</code> option, and an MPEG-2 instance or DICOMweb input is opened with it as the <code>moduleUrl</code> option. The decoder's own refusals are named too: a profile other than Main, a level identification above High, 4:2:2 or 4:4:4 chroma, a sequence_scalable_extension, a size above its level's bound, and a corrupt slice, which is refused with the last good frame kept. A MONOCHROME2 MPEG-2 instance plays in <code>@ocelli/core</code>, and its <code>readValue</code> and <code>regionStatistics</code> queries are refused as unavailable. A raw stream open has no instance declarations, so it is treated as YBR_PARTIAL_420 and its photometric reads so. Open a MONOCHROME2 file as an instance to draw its Y plane. Safari runtime and video timing and memory acceptance remain unperformed. These APIs do not imply support for all sixteen known video transfer syntaxes.</p>
 
@@ -730,6 +744,7 @@ registry.decode(transfer_syntax_uid, encoded, &amp;desc, &amp;mut out)?;</code><
     </table></div>
     <p>Stage 1 uses a Modality LUT Sequence when present and otherwise Rescale Slope and Intercept. Stage 2 uses a VOI LUT Sequence when present and otherwise one selected window pair with a <code>VoiFunction</code> of <code>Linear</code> (C.11.2.1.2), <code>LinearExact</code> (C.11.2.1.3.2) or <code>Sigmoid</code> (C.11.2.1.3.1). Stage 3 resolves inversion exactly once. An explicit Presentation LUT Shape decides alone, and <code>MONOCHROME1</code> supplies the default only when no shape is declared, so the two sources can never invert twice.</p>
     <p>After the whole chain, the four stages and the inversion included, the viewer applies the file's overlay planes and display shutter, PS3.3 C.9.2 and C.7.6.11, through one toolbar toggle. A set overlay pixel draws at the viewer's chosen display maximum and a shuttered pixel at the file's own display value, so neither passes through the chain again and the invert toggle never flips either. The toolbar control is described in More, under Overlay planes and display shutters.</p>
+    <p>The sampling between stored pixels is its own per-viewport choice, made in the selector under each viewport's image. Nearest is the default and shows stored texels. Linear blends the display chain's own values: the page selects the mode and names a whole unrotated target extent in device pixels on the same preview request as its window, the backend blends at that extent, and the reply's source width and height stay separate from the drawn target, so the viewport's image dimensions and the annotation viewBox keep the frame's own extent while the canvas lays out at the target's exact device-size extent and the browser adds no second filter. While a ratio refusal holds, the kept frame keeps the device-size extent it was drawn at, so each target pixel shows as a square of device pixels whose side is the new ratio over the ratio the kept frame was drawn at, until the refusal clears and the exact layout returns. Choosing Linear is a trial that commits mode and pixels together at the drawn reply, Reset keeps the mode, and the window drag, scrolling, tiles, fit, zoom, rotation, flip and resize all draw through the committed or trialled state. The choice is per viewport and the window and zoom links never copy it. A waveform or a video frame refuses with its named sentence, an undrawable source refuses, and a Linear target that would exceed the 8192 by 8192 device pixel cap refuses with its named sentence before any geometry changes, at the choice, the zoom gesture, a linked zoom, one to one, a window drag or window choice and a device pixel ratio change alike, each keeping the committed mode and the last usable frame: a refused window keeps the drawn window the corner names, the ratio change keeps the kept frame laid out at the zoom its label names, the sentence leaves the status line when the refusal no longer holds, and a supported image retries without reopening the source. While Linear is selected the magnify lens refuses with its own sentence, because its sampling is nearest only, and shows again on the return to Nearest. Over a remote frame the same selector commits the mode to the render worker, which applies it and publishes once through its own canvas. The selector hides in an MPR mode, because the volume worker draws the cell's plane, and Stack shows it again with the cell's committed mode. More describes the selector under Interpolation.</p>
     <p>The usual path is <code>open_frame</code> into <code>LutChain::new</code>. Nothing is invented when the file has no window.</p>
 <pre><code>use ocelli_core::{Display, Stored};
 use ocelli_dicom::{open_frame, parse_part10, WindowInput};
@@ -855,6 +870,7 @@ if same_frame_of_reference(Some(&amp;source_uid), Some(&amp;target_uid)) {
     }
 }</code></pre>
     <p>PS3.3 10.7.1.1 says a Pixel Spacing that has not been calibrated for geometric magnification has the same values as the Imager Pixel Spacing, so an equal pair takes the imager path. The pair is equal when both halves agree within <code>ocelli_core::SPACING_EQUALITY_MM</code>, the same rule <code>ImagerAgrees</code> uses. With a magnification factor the source is <code>"imager-spacing"</code>. With none it is <code>"detector"</code>, the imager spacing at the detector plane and not a patient spacing. A factor that is present but not finite, or not strictly positive, is refused, as it is without Pixel Spacing. A Pixel Spacing that differs decides on its own.</p>
+    <p>The patient point is also what the viewer's Linked cursor toggle shares. While the pointer moves over one viewport, the page posts <code>POST /cursor</code> with the pointer's page point in the source image and one target line per other shown stack viewport that can take the point, a stack viewport whose series is short enough to list, while remote-owned, signal-displayed and tile-mode cells get no line and an MPR plane gets no target line at all, because it takes the point through the volume worker's cursor message instead. The local process answers each stack target with the slice that holds the patient point, through <code>point_on_plane</code>, <code>nearest_slice_to_point</code> and <code>locate_on_plane</code>, and with the page point to draw the cursor at. The target scrolls to the named slice and draws the two full-span lines and the point the reply carries, placed through the layout transform the marks already use. A stack target that refuses the draw, because the point sits past the display threshold or past the target image's edge, names no words in the cell and still scrolls to the slice the refusal names. A refusal that echoes the shown index instead, the frame-of-reference, no-plane and degenerate ones, does not scroll and only clears. An MPR plane answers through the volume worker's cursor, which the page forwards to the same route as a patient point, and draws through the plane's own canvas box and the cell's display turn. An MPR plane switched to oblique names "This oblique plane does not follow the cursor yet." and does not follow the cursor yet, and a point beyond the volume names "The cursor is beyond this volume.", both drawing the cursor at its located point only where the distance and the extent admit a draw and drawing nothing past them. The toggle starts off at every page open.</p>
   </section>
 
   <section class="chapter" id="measure">
@@ -872,7 +888,8 @@ let stats = roi_statistics(&amp;samples, area_mm2)?;   // count, mean, sd, min, 
     <p>Which samples a region holds is <code>region_contains</code> and <code>region_bounds</code>, over a <code>RegionShape</code> of a rectangle, an axis-aligned ellipse or a polygon in index space. A sample belongs to a region when its pixel centre, the index point <code>(c, r)</code>, is inside the shape or on its boundary, and the polygon rule is the same even-odd and on-edge rule <code>ocelli-seg</code> paints a contour with. <code>polygon_crosses_itself</code> says whether a ring crosses or touches itself anywhere but at the shared vertex of two neighbouring edges.</p>
     <p>The closed spline ring is <code>closed_spline_ring</code> over a <code>SplineType</code> of CatmullRom, Linear, BSpline or Cardinal with a settable scale, scale 0.5 being Catmull-Rom. A non-Linear ring carries 21 chords per curve segment, so a four point square evaluates to 84 vertices, and its shoelace areas are 136.55335654039897, 67.71481247239805 and 166.51549508692366 at Catmull-Rom, B-spline and Cardinal scale 1.0, against the exact 410/3, 610/9 and 500/3. Linear's ring is the control polygon itself, exempt from the chord rule.</p>
     <p>The reference livewire cost is <code>livewire_costs</code> and <code>livewire_search</code>: the gradient term <code>1 &minus; g/gmax</code> against the frame's own maximum, the 5 by 5 Laplace kernel threshold flag against 0.33, the crossed unit gradient direction term, and the total <code>0.43 gradient + 0.43 laplace + 0.11 direction</code>, searched 8 connected over a padded window with an indexed heap. One search keeps at most 62 bytes per search cell plus the grey apron inside 128 MiB, so the largest square window is 1470 by 1470 search cells. <code>livewire_path</code> keeps its own 4-connected contract.</p>
-    <p>The height is the row span between its two points, in millimetres from the spacing or pixels when the file gives none, never the distance the length answers. The circle answers the world radius between the millimetre points, the area and the perimeter of that true circle, and the statistics over the index-space ellipse the spacing gives, which on an anisotropic pair holds more sample centres than the pixel circle of the same radius. The viewer's six new controls, the circle, height, spline, livewire, ETDRS grid and drag probe, have no key yet.</p>
+    <p>The height is the row span between its two points, in millimetres from the spacing or pixels when the file gives none, never the distance the length answers. The circle answers the world radius between the millimetre points, the area and the perimeter of that true circle, and the statistics over the index-space ellipse the spacing gives, which on an anisotropic pair holds more sample centres than the pixel circle of the same radius. The viewer's ten new controls are the circle, height, spline, livewire, ETDRS grid, drag probe, eraser and sculptor, which have no key yet, and the Undo and Redo buttons, which ride Ctrl+Z and Ctrl+Shift+Z. The eraser removes every mark on the image whose drawn geometry comes within ten screen pixels of the click, in one undo step, and the sculptor pushes a freehand or spline mark to the edge of the cursor circle, the circle sized from the view and the distance to the contour, and the mark is measured again. A sculpt drag that starts with no freehand or spline mark within the cursor circle does nothing, a deliberate difference from cornerstone3D 5.8.2, whose sculptor takes the nearest freehand mark at any distance, so a stray drag across empty image would reshape a distant contour, the quietly wrong edit this project avoids. Every pushed point is clamped to the image extent, so a push cannot move a freehand contour outside the picture and the label measures the image for a freehand contour, while for a spline the pushed control points stay inside the picture and the curve between them may leave it. All four, the eraser, the sculptor and Undo and Redo, need the built <code>packages/core/dist</code> like the region window, and say so when it is missing.</p>
+    <p>The library functions the eraser and the sculptor ride are TypeScript exports of <code>@ocelli/core</code> over the drawn points in client pixels, which the page maps before it calls them. <code>markNearGeometry(points, kind, x, y, radius, chains)</code> answers whether the click sits within <code>radius</code> of a mark's drawn geometry, <code>kind</code> one name per drawn mark type from <code>probe</code> through <code>etdrs</code>, with <code>chains</code> the ETDRS grid's drawn rings and spokes for that kind and <code>null</code> for a refusal. <code>sculptExternal(points, x, y)</code> answers whether the press sits outside the closed ring, taken once at the press and kept for the whole drag. <code>sculptPush(points, x, y, radius, minSpacing, external, extent)</code> pushes the ring to the cursor circle and returns the pushed points, or <code>null</code> when nothing changed and no history entry is committed, the pushed points clamped to <code>extent</code>, the image extent in client pixels.</p>
     <p><code>livewire_path</code>, <code>livewire_mask</code> and <code>redact_rect</code> live here too.</p>
   </section>
 
@@ -954,7 +971,7 @@ match resolution.caps.tier {
 let compute = ocelli_render::compute_available(&amp;resolution.caps);</code></pre>
     <p><code>resolve</code> never fails. A failure of detection is a resolved tier with a recorded reason in <code>resolution.evidence</code>. A measured fill rate decides first, then the adapter type, then the renderer string, and a software rasteriser resolves tier C rather than pretending to be tier B. Natively the override comes from <code>OCELLI_TIER</code>. In a browser the shell passes it, because reading a query parameter is DOM work.</p>
     <p><strong>A feature that cannot run on the resolved tier reports unavailable.</strong> It never quietly produces a different result. In Rust that is <code>ComputeError::Unavailable { required, resolved }</code> or a feature's own <code>TierCUnavailable</code> variant. Across the boundary it is <code>ErrorCode::Unavailable</code>, stable number 700. In TypeScript a tier answer is <code>"available"</code>, <code>"degraded"</code> or <code>"unavailable"</code> from <code>TIER_AVAILABILITY</code>.</p>
-    <p>On tier C, stack drawing is <code>CpuRaster</code>. Fusion, volume ray casting and the segmentation overlays return unavailable there before reading a sample, and the CPU MPR path is <code>present_cpu_plane</code>.</p>
+    <p>On tier C, stack drawing is <code>CpuRaster</code>. Fusion, volume ray casting and the segmentation overlays return unavailable there before reading a sample, and the CPU MPR path is <code>present_cpu_plane</code>: the volume worker draws each MPR cell through <code>present_cpu_plane</code> into that cell's own slot and publishes the presented bytes into the cell's canvas. The folder viewer's planar rotate on an MPR cell is a display turn of that canvas through the cell's own transform, so the page holds no turned copy and no re-reslice happens: entering an MPR mode starts the plane unturned, whatever rotation the stack view held, a plane change inside a mode starts the new plane unturned the same way, and Stack returns the cell to its acquired-frame view with the stack view's own rotation. The turn is fitted through the turned extents the stack route fits its own turned picture with, so a quarter turn of a non-square plane stays whole in its cell. The MPR cell's slab controls, the Thickness input and the Blend select, ride the same route: on tier C a thickness above 0 refuses by name, because there is no CPU reducer, and thickness 0 draws the plane through <code>present_cpu_plane</code>, so the controls stay available and never quietly produce a CPU reduction. The refusal restores the whole drawn state: tier C holds no slab, so every refusal returns the Thickness control to 0 and the still position to the shown plane, the drawn plane keeping its place on the canvas.</p>
   </section>
 
   <section class="chapter" id="sr">
@@ -974,16 +991,30 @@ const length = contentTree({
   ],
 });
 if (length === null) throw new Error("the tree was refused");</code></pre>
-    <p>Annotation state is immutable. Each call returns a new state or <code>null</code> for a refusal, and undo and redo are stacks on that state.</p>
+    <p>Annotation state is immutable. Each call returns a new state or <code>null</code> for a refusal, and undo and redo are stacks on that state. Unchanged records are shared by identity, so one put copies one record, and the history holds at most fifty entries, the oldest dropped, the exported constant <code>ANNOTATION_HISTORY_CAP</code>. Beside the single <code>putAnnotation(state, id, frameOfReference, tree)</code>, <code>putAnnotations(state, puts, removedIds)</code> commits many record puts and record removals as one history entry, <code>removeAnnotation(state, id)</code> drops the record named by <code>id</code> in one history entry, and <code>refreshAnnotations(state, puts)</code> replaces records by id and leaves undo and redo untouched, Save marks' non-history refresh.</p>
+    <p>The folder viewer's Undo and Redo buttons ride those stacks over the open folder's marks, the same as Ctrl+Z and Ctrl+Shift+Z, and each button is disabled while its stack is empty. The buttons need the built <code>packages/core/dist</code> and say so when it is missing, like the eraser and the sculptor. The page awaits the build before a folder opens, so the history never starts before its builder is loaded.</p>
 <pre><code>import {
-  annotationsForFrame, createAnnotationState, putAnnotation, redoAnnotation, undoAnnotation,
+  ANNOTATION_HISTORY_CAP, annotationsForFrame, createAnnotationState, putAnnotation,
+  putAnnotations, redoAnnotation, refreshAnnotations, removeAnnotation, undoAnnotation,
 } from "@ocelli/core";
 
 let state = createAnnotationState();
 state = putAnnotation(state, "m1", frameOfReferenceUid, length) ?? state;
 const onThisFrame = annotationsForFrame(state, frameOfReferenceUid);
+
+// many puts and removals committed as one history entry, a Load marks commit,
+// every removal id naming a record that is already there
+state = putAnnotations(state, [recordA, recordB], ["m1"]) ?? state;
+
+// replaces the named records by id, undo and redo untouched
+state = refreshAnnotations(state, [editedA]) ?? state;
+
+// drops one record, one history entry
+state = removeAnnotation(state, recordB.id) ?? state;
+
 state = undoAnnotation(state) ?? state;
-state = redoAnnotation(state) ?? state;</code></pre>
+state = redoAnnotation(state) ?? state;
+// state.undo.length never exceeds ANNOTATION_HISTORY_CAP, the oldest entry dropped</code></pre>
     <p>A tree saves two ways. <code>persistMeasurements(items)</code> returns a JSON string and <code>loadMeasurements(text)</code> reads it back. <code>writeTid1500(items, source)</code> writes a TID 1500 Comprehensive 3D SR, SOP class <code>1.2.840.10008.5.1.4.1.1.88.34</code>, through <code>dcmjs</code>, and <code>readTid1500(bytes)</code> reads it.</p>
 <pre><code>import { readTid1500, writeTid1500 } from "@ocelli/core";
 
@@ -1023,7 +1054,7 @@ const back = bytes === null ? null : readTid1500(bytes);</code></pre>
       <li><code>waveform-record</code>, the record the page received does not parse. A framing, header or length failure in the bounded record refuses here, and on the local route so does a body that is not a Part 10 file at all.</li>
     </ul>
     <p>The record bound is 4,194,304 samples over all channels, <code>WAVEFORM_MAX_SAMPLES</code>. A 12-channel 200 Hz recording longer than 1747.625 s, which is 349,525 samples per channel, is refused as <code>waveform-too-large</code>.</p>
-    <p>While a waveform is shown, the image controls refuse. Each writes the one sentence "Not available on a waveform." on the status line: Invert, Rotate 90, Flip horizontal and Flip vertical, Fit, One to one and Reset, the zoom controls, Four images, Play, the drawing and measure tools, the region window, the marks controls, Key image and Save marks, and a window preset or row. The keys <code>1</code> to <code>9</code> refuse with the same sentence, because a waveform gives the window list no row to choose, and key <code>0</code>, the Fit shortcut, refuses with it as one of the image controls. The list itself offers no row over a waveform, and its note carries exactly "Not available on a waveform." Over a waveform shown from the DICOMweb source the same ECG controls drive the remote view, and the image view controls there read "Image view controls are unavailable on the remote waveform. Show local for local ECG controls." A tool chosen over the remote waveform, a drawing, measure, region window or window level tool, writes a different sentence, "Image tools are unavailable on the remote waveform." Three more remote sentences stand apart from the waveform ones: One to one writes "1:1 is not available on the remote frame.", Play writes "Cine play is not available on the remote frame.", and Four images, the marks controls, Key image and Save marks write "Show local before using the local image controls."</p>
+    <p>While a waveform is shown, the image controls refuse. Each writes the one sentence "Not available on a waveform." on the status line: Invert, Rotate 90, Flip horizontal and Flip vertical, Fit, One to one and Reset, the zoom controls, Four images, Play, the drawing and measure tools, the region window, the marks controls, Key image and Save marks, slice intersection, the overlay grid, the magnify lens and the planar rotate tool, and a window preset or row. The keys <code>1</code> to <code>9</code> refuse with the same sentence, because a waveform gives the window list no row to choose, and key <code>0</code>, the Fit shortcut, refuses with it as one of the image controls. The list itself offers no row over a waveform, and its note carries exactly "Not available on a waveform." Over a waveform shown from the DICOMweb source the same ECG controls drive the remote view, and the image view controls there read "Image view controls are unavailable on the remote waveform. Show local for local ECG controls." A tool chosen over the remote waveform, a drawing, measure, region window, window level or planar rotate tool, writes a different sentence, "Image tools are unavailable on the remote waveform." Three more remote sentences stand apart from the waveform ones: One to one writes "1:1 is not available on the remote frame.", Play writes "Cine play is not available on the remote frame.", and Four images, the marks controls, Key image and Save marks write "Show local before using the local image controls."</p>
     <p>The ECG controls sit beside the viewport: one checkbox per channel named by the channel's label, a Grid checkbox, a Width stepper, a Caliper toggle, and Amplitude −, Amplitude + and Amplitude reset. A channel checkbox shows or hides that channel, and the visible channels compact in header order into equal-height lanes. Amplitude − halves the amplitude scale and Amplitude + doubles it, and Amplitude reset returns the scale to 1 and the offset to 0, so an amplitude change never moves the zero line. Dragging pans time and amplitude together. The plain wheel zooms time and amplitude at once, Control plus wheel zooms time only, and Shift plus wheel scales amplitude only. The Width applies to the traces only, in device pixels, and the lane baselines stay 2 and the grid lines 1. The Grid checkbox turns the amplitude paper grid and the time grid on and off together, and the 8 device pixel floor works two ways: a voltage group's paper grid and the time grid drop a pitch that would fall below the floor, and every other group's grid doubles its pitch until it clears the floor.</p>
     <p>Each lane labels itself at the top with the channel's label and, when the channel is calibrated, its UCUM unit in parentheses, and with the channel status in parentheses when it carries INVALID, DISCONNECTED or UNCALIBRATED. A padding sample is a gap: the trace breaks at the last finite sample and starts again at the next one.</p>
     <p>The pointer readout names the channel, the absolute time in seconds including that channel's own offset, and the calibrated value with its UCUM code, in the form <code>II: 0.525 s, 0.5 uV</code>. The value is the signal sample nearest the pointer's time, not the pointer's own height, which is a named departure from cornerstone3D's probe. A channel carried raw has no unit, and its readout value is the stored sample value. At a padding sample the readout says <code>no sample</code>.</p>

@@ -47,6 +47,7 @@ import { fileURLToPath } from "node:url";
 
 import { ensureViewerBinary, longEl, shortEl, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
+import { armPassthroughRoute } from "./window.mjs";
 
 /** The sentence decision 10 shows in place of a changed file's image. */
 export const CHANGED_SENTENCE = "This file changed or was removed on disk after the folder was opened. Open the folder again to see it.";
@@ -497,6 +498,10 @@ function countReads() {
   };
   const state = { names: [], reads: 0, bytes: 0, inFlight: 0, peak: 0, first: 0, last: 0 };
   window.__f224Reads = state;
+  function settled() {
+    state.inFlight -= 1;
+    state.last = window.performance.now();
+  }
   window.Blob.prototype.arrayBuffer = function countedArrayBuffer() {
     state.names.push(names.get(this) || "");
     state.reads += 1;
@@ -504,10 +509,16 @@ function countReads() {
     state.inFlight += 1;
     if (state.inFlight > state.peak) state.peak = state.inFlight;
     if (!state.first) state.first = window.performance.now();
-    return original.call(this).finally(() => {
-      state.inFlight -= 1;
-      state.last = window.performance.now();
-    });
+    return original.call(this).then(
+      (bytes) => {
+        settled();
+        return bytes;
+      },
+      (error) => {
+        settled();
+        throw error;
+      },
+    );
   };
 }
 
@@ -548,6 +559,7 @@ export async function observeChanged(url, chromium, set) {
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.addInitScript(countReads);
     const sink = [];
     collectIds(page, sink);
@@ -588,6 +600,7 @@ export async function observeRestored(url, chromium, set) {
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.addInitScript(countReads);
     const sink = [];
     collectIds(page, sink);
@@ -613,6 +626,7 @@ export async function observeRestored(url, chromium, set) {
   }
 }
 
+// The timing rows below use the normal request path.
 export async function observeProbe(url, chromium, set) {
   const browser = await chromium.launch({ headless: true });
   try {
@@ -628,7 +642,10 @@ export async function observeProbe(url, chromium, set) {
     await quiet(page);
     await resetReads(page);
     await page.locator("#series-list button").first().click();
-    await until(async () => (await readCounts(page)).reads >= set.paths.length, "the probe's reads", 10000).catch(() => {});
+    // Poll the scalar in the page at the existing interval. Read the file
+    // names after the sweep instead of copying them during measurement.
+    await page.waitForFunction((count) => window.__f224Reads.reads >= count,
+      set.paths.length, { polling: 50, timeout: 10000 }).catch(() => {});
     await quiet(page);
     const state = await readCounts(page);
     return {
@@ -738,6 +755,7 @@ export async function observeProbePriority(url, chromium) {
         ? writeTwoSeries(root, name, "2.25.2249.8", "2.25.2249.9", SMALL_FILES)
         : writeFolder(root, name, `2.25.2249.${index + 1}`, SMALL_FILES);
       const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+      await armPassthroughRoute(page);
       const held = [];
       let holding = name.startsWith("held");
       try {
@@ -883,6 +901,7 @@ export async function observeLate(url, chromium, set) {
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.addInitScript(countReads);
     const sink = [];
     collectIds(page, sink);
@@ -925,6 +944,7 @@ export async function observeThumb(url, chromium, set) {
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.addInitScript(countReads);
     const sink = [];
     collectIds(page, sink);
@@ -952,6 +972,7 @@ export async function observeTiles(url, chromium, set) {
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.addInitScript(countReads);
     const sink = [];
     collectIds(page, sink);
@@ -992,6 +1013,7 @@ export async function observeCells(url, chromium, set) {
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.addInitScript(countReads);
     const sink = [];
     collectIds(page, sink);

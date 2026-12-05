@@ -50,6 +50,9 @@ video = []
 
 [dev-dependencies]
 sha2.workspace = true
+# The corpus gold is JSON, so the AC7 table reads its recorded frame codes
+# from the published `<clip>.gold.json` rather than a second copy.
+serde_json.workspace = true
 
 # F-241's phase 2 pass 2 nitpick. Every example and every test suite below
 # names an image decoder, so each requires the `image` feature, and a build

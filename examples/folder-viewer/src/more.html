@@ -3,12 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="/lib/viewer-theme.js"></script>
+<link rel="stylesheet" href="/lib/viewer-theme.css">
 <title>Ocelli, More</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%22-6 -6 112 112%22 fill=%22%23e6e6e6%22%3E %3Cg transform=%22translate(50 50)%22%3E%3Cpath d=%22M-46.64762 -18 A50 50 0 0 1 46.64762 -18 L20.12461 -18 A27 27 0 0 0 -20.12461 -18 Z%22/%3E%3Cpath d=%22M-46.64762 -18 A50 50 0 0 1 46.64762 -18 L20.12461 -18 A27 27 0 0 0 -20.12461 -18 Z%22 transform=%22scale(1 -1)%22/%3E%3Cpath d=%22M48.28043 -13 A50 50 0 0 1 48.28043 13 L23.66432 13 A27 27 0 0 0 23.66432 -13 Z%22/%3E%3Cpath d=%22M48.28043 -13 A50 50 0 0 1 48.28043 13 L23.66432 13 A27 27 0 0 0 23.66432 -13 Z%22 transform=%22scale(-1 1)%22/%3E%3C/g%3E %3C/svg%3E">
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
-  html, body { margin: 0; background: #141414; color: #e6e6e6; }
+  html, body { margin: 0; background: var(--ground, #141414); color: var(--ink, #e6e6e6); }
   html { scroll-padding-top: 16px; }
   body {
     font: 15px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Liberation Sans", Arial, sans-serif;
@@ -21,24 +23,24 @@
     align-items: center;
     gap: 16px;
     padding: 0 14px;
-    background: #1c1c1c;
-    border-bottom: 1px solid #2e2e2e;
+    background: var(--panel, #1c1c1c);
+    border-bottom: 1px solid var(--line, #2e2e2e);
   }
   header.top nav { margin-left: auto; display: flex; gap: 14px; }
-  header.top nav a { color: #999999; text-decoration: none; }
-  header.top nav a[aria-current="page"] { color: #e6e6e6; }
+  header.top nav a { color: var(--muted, #999999); text-decoration: none; }
+  header.top nav a[aria-current="page"] { color: var(--ink, #e6e6e6); }
 
   main { max-width: 1100px; margin: 0 auto; padding: 28px 20px 96px; }
   main > * { max-width: 72ch; }
   h1 { font-size: 26px; line-height: 1.25; font-weight: 600; margin: 0 0 12px; letter-spacing: -0.01em; }
   h2 { font-size: 20px; line-height: 1.3; font-weight: 600; margin: 0 0 6px; }
-  h3 { font-size: 13px; font-weight: 600; margin: 18px 0 6px; color: #999999; text-transform: uppercase; letter-spacing: 0.06em; }
+  h3 { font-size: 13px; font-weight: 600; margin: 18px 0 6px; color: var(--muted, #999999); text-transform: uppercase; letter-spacing: 0.06em; }
   p { margin: 0 0 14px; }
   ul { margin: 0 0 14px; padding-left: 22px; }
   li { margin: 4px 0; }
-  .lede { color: #bdbdbd; font-size: 16px; }
-  main a { color: #e6e6e6; text-decoration: underline; text-decoration-color: #808080; text-underline-offset: 2px; }
-  main a:hover { text-decoration-color: #e6e6e6; }
+  .lede { color: var(--muted, #bdbdbd); font-size: 16px; }
+  main a { color: var(--ink, #e6e6e6); text-decoration: underline; text-decoration-color: var(--faint, #808080); text-underline-offset: 2px; }
+  main a:hover { text-decoration-color: var(--ink, #e6e6e6); }
   strong { font-weight: 600; }
 
   .index {
@@ -48,42 +50,42 @@
     padding: 12px 14px;
     margin: 0 0 8px;
     list-style: none;
-    background: #1c1c1c;
-    border: 1px solid #2e2e2e;
+    background: var(--panel, #1c1c1c);
+    border: 1px solid var(--line, #2e2e2e);
     font-size: 14px;
   }
   .index li { margin: 2px 0; display: flex; justify-content: space-between; gap: 8px; }
-  .index a { color: #bdbdbd; text-decoration: none; }
-  .index a:hover { color: #ffffff; }
-  .index .mark { color: #808080; font-size: 12px; white-space: nowrap; }
+  .index a { color: var(--muted, #bdbdbd); text-decoration: none; }
+  .index a:hover { color: var(--ink, #ffffff); }
+  .index .mark { color: var(--faint, #808080); font-size: 12px; white-space: nowrap; }
 
-  section.feature { border-top: 1px solid #2e2e2e; padding-top: 22px; margin-top: 36px; }
+  section.feature { border-top: 1px solid var(--line, #2e2e2e); padding-top: 22px; margin-top: 36px; }
   .status {
     display: inline-block;
     font-size: 12px;
     line-height: 1.4;
     padding: 2px 8px;
     margin: 0 0 12px;
-    border: 1px solid #808080;
-    color: #e6e6e6;
+    border: 1px solid var(--faint, #808080);
+    color: var(--ink, #e6e6e6);
   }
-  .status.done { border-style: solid; border-color: #bdbdbd; }
-  .status.part { border-style: dashed; color: #cfcfcf; }
-  .status.none { border-style: dotted; color: #999999; }
-  .where { color: #bdbdbd; }
-  .tiers { font-size: 14px; color: #bdbdbd; }
+  .status.done { border-style: solid; border-color: var(--muted, #bdbdbd); }
+  .status.part { border-style: dashed; color: var(--ink, #cfcfcf); }
+  .status.none { border-style: dotted; color: var(--muted, #999999); }
+  .where { color: var(--muted, #bdbdbd); }
+  .tiers { font-size: 14px; color: var(--muted, #bdbdbd); }
 
   code {
     font-family: ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
     font-size: 0.88em;
-    background: #1c1c1c;
-    border: 1px solid #2a2a2a;
+    background: var(--panel, #1c1c1c);
+    border: 1px solid var(--line, #2a2a2a);
     padding: 0 4px;
     overflow-wrap: anywhere;
   }
   pre {
-    background: #1c1c1c;
-    border: 1px solid #2e2e2e;
+    background: var(--panel, #1c1c1c);
+    border: 1px solid var(--line, #2e2e2e);
     padding: 12px 14px;
     margin: 0 0 16px;
     overflow: auto;
@@ -93,32 +95,32 @@
   }
   pre code { background: none; border: 0; padding: 0; font-size: inherit; overflow-wrap: normal; }
   .note {
-    border-left: 3px solid #808080;
-    background: #1a1a1a;
+    border-left: 3px solid var(--faint, #808080);
+    background: var(--raised, #1a1a1a);
     padding: 10px 14px;
     margin: 0 0 16px;
-    color: #cfcfcf;
+    color: var(--ink, #cfcfcf);
   }
   .note p:last-child { margin-bottom: 0; }
-  a:focus-visible, button:focus-visible { outline: 2px solid #ffffff; outline-offset: 2px; }
-  .brand { display: flex; align-items: center; color: #e6e6e6; text-decoration: none; }
+  a:focus-visible, button:focus-visible { outline: 2px solid var(--ui-focus, #ffffff); outline-offset: 2px; }
+  .brand { display: flex; align-items: center; color: var(--ink, #e6e6e6); text-decoration: none; }
   .brand .logo { display: block; height: 20px; width: auto; }
 .use-guide { margin-top: 40px; }
 
-  .comparison-wrap { max-width: none; overflow-x: auto; margin: 20px 0 28px; border: 1px solid #3a3a3a; }
+  .comparison-wrap { max-width: none; overflow-x: auto; margin: 20px 0 28px; border: 1px solid var(--edge, #3a3a3a); }
   .comparison { width: 100%; min-width: 760px; border-collapse: collapse; font-size: 13px; line-height: 1.5; }
-  .comparison caption { text-align: left; padding: 12px; color: #bdbdbd; }
-  .comparison th, .comparison td { text-align: left; vertical-align: top; padding: 10px 12px; border-top: 1px solid #333333; }
-  .comparison thead th { background: #222222; }
+  .comparison caption { text-align: left; padding: 12px; color: var(--muted, #bdbdbd); }
+  .comparison th, .comparison td { text-align: left; vertical-align: top; padding: 10px 12px; border-top: 1px solid var(--line, #333333); }
+  .comparison thead th { background: var(--raised, #222222); }
   .comparison th[scope="row"] { width: 20%; font-weight: 500; }
-  .comparison .group th { background: #202020; color: #bdbdbd; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
+  .comparison .group th { background: var(--raised, #202020); color: var(--muted, #bdbdbd); font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
   .viewer-state { display: block; font-weight: 600; margin-bottom: 3px; }
-  .viewer-state.done { color: #b8e0c2; }
-  .viewer-state.part { color: #e6d6ad; }
-  .viewer-state.none { color: #aaaaaa; }
+  .viewer-state.done { color: var(--guide-done, #b8e0c2); }
+  .viewer-state.part { color: var(--guide-part, #e6d6ad); }
+  .viewer-state.none { color: var(--faint, #aaaaaa); }
   .feature { margin-left: auto; margin-right: auto; }
   .api-details { margin: 12px 0 16px; }
-  .api-details summary { cursor: pointer; color: #bdbdbd; margin-bottom: 8px; }
+  .api-details summary { cursor: pointer; color: var(--muted, #bdbdbd); margin-bottom: 8px; }
 </style>
 </head>
 <body>
@@ -152,19 +154,19 @@
     <tr><th scope="row">Stack viewing, zoom, pan, rotate, flip and presets</th><td>Supported</td><td>Built</td><td><span class="viewer-state done">Implemented</span>Available on Images</td><td class="delivery">S46 preview</td></tr>
     <tr><th scope="row">Several series and linked scroll, window and zoom</th><td>Supported APIs and synchronizers</td><td>Built</td><td><span class="viewer-state part">Partial</span>Available on Images</td><td class="delivery">S46 preview</td></tr>
     <tr><th scope="row">RGB, YBR and palette colour</th><td>Supported, format-dependent</td><td>Built</td><td><span class="viewer-state done">Implemented</span>Supported colour shapes draw in the S46 preview</td><td class="delivery">S46 preview</td></tr>
-    <tr data-features="F-263"><th scope="row">Measurements and ROI statistics</th><td>Tools supported</td><td>Built</td><td><span class="viewer-state part">Partial</span>Circle ROI, height, spline, livewire contour, the ETDRS grid and the drag probe are controls, and the circle, height, Cobb, bidirectional, arrow, probe, spline and livewire kinds save. The angle save is refused until a cited plain angle code exists, and the ETDRS grid and the drag probe are not saved. Rotation, the placed lens, the slice intersection, the overlay grid, the eraser, the sculptor and visible undo still need controls</td><td class="delivery">S48: F-263</td></tr>
+    <tr data-features="F-263"><th scope="row">Measurements and ROI statistics</th><td>Tools supported</td><td>Built</td><td><span class="viewer-state part">Partial</span>Circle ROI, height, spline, livewire contour, the ETDRS grid and the drag probe are controls, and the circle, height, Cobb, bidirectional, arrow, probe, spline and livewire kinds save. The angle save is refused until a cited plain angle code exists, and the ETDRS grid and the drag probe are not saved. The slice intersection and overlay grid toggles, planar rotate and the placed lens are controls now. The eraser, the sculptor and the undo and redo buttons are controls over the page's mark history, and the history holds fifty entries per open folder. The four need the built packages/core/dist and say so when it is missing. A sculpt drag that starts with no freehand or spline mark within the cursor circle does nothing, a deliberate difference from cornerstone3D 5.8.2, whose sculptor takes the nearest freehand mark at any distance, so a stray drag across empty image would reshape a distant contour, the quietly wrong edit this project avoids. Every pushed point is clamped to the image extent, so the area label measures the image for a freehand contour, while for a spline the pushed control points stay inside the picture and the curve between them may leave it.</td><td class="delivery">S48: F-263<br>S49: F-283, F-284</td></tr>
     <tr data-features="F-204"><th scope="row">One stored pixel to one device pixel</th><td>Display-area scale API</td><td>Zoom building blocks</td><td><span class="viewer-state done">Implemented</span>Local images on Images. The core factor stays explicit</td><td class="delivery">S47: F-204</td></tr>
-    <tr data-features="F-246"><th scope="row">Nearest and linear interpolation selector</th><td>Supported</td><td>Built on A, B and C</td><td><span class="viewer-state part">Partial</span>Nearest display works. No mode selector</td><td class="delivery">S48: F-246</td></tr>
+    <tr data-features="F-246"><th scope="row">Nearest and linear interpolation selector</th><td>Supported</td><td>Built on A, B and C</td><td><span class="viewer-state done">Implemented</span>Each viewport draws with its own mode from the selector under the image. Nearest is the default and shows stored texels, Reset keeps the mode, and the window drag, scroll, tiles, fit, rotation, flip, linked zoom and a cell resize all draw through the committed or trialled mode. The drawn target extent is separate from the source extent, which stays in the image dimensions and the annotation viewBox, and the canvas lays out at the target's exact device-size extent so the browser adds no second filter. While a ratio refusal holds, the kept frame keeps the device-size extent it was drawn at, so each target pixel shows as a square of device pixels whose side is the new ratio over the ratio the kept frame was drawn at, until the refusal clears and the exact layout returns. One to one keeps its aligned placement and the native chosen sampler supplies the column resampling, so a selected Linear is never silently substituted. A waveform or a video frame refuses by name, a source the build cannot draw refuses, and a Linear target that would exceed the 8192 by 8192 device pixel cap refuses with its named sentence before any geometry changes, at the choice, the zoom gesture, a linked zoom, one to one, a window drag or window choice and a device pixel ratio change alike, each keeping the last usable frame: a refused window keeps the drawn window the corner names, the ratio change keeps the kept frame laid out at the zoom its label names, and the sentence leaves the status line when the refusal no longer holds, and a supported image retries without reopening the source. Over a remote frame the same selector commits the mode to the render worker at batch dispatch, which applies it and publishes once through its own canvas, an identical repeat republishes nothing, and the next frame draws with the committed mode. The choice is per viewport and the window and zoom links never copy it. The selector hides in an MPR mode, because the volume worker draws the cell's plane, and Stack shows it again with the cell's committed mode</td><td class="delivery">S49: F-246</td></tr>
     <tr data-features="F-261"><th scope="row">Between-slice stack blending</th><td>Volume resampling exists. Separate stack mode not verified</td><td>Volume resampling built</td><td><span class="viewer-state none">Not yet</span>A distinct stack-blend workflow is planned</td><td class="delivery">S49: F-261</td></tr>
-    <tr data-features="F-247"><th scope="row">DICOM overlay planes and shutters</th><td>cornerstone3D 5.8.2 parses the overlay plane module as metadata and draws neither overlays nor shutters, so drawing is a named divergence, not a parity claim</td><td>Reader and drawing built</td><td><span class="viewer-state done">Implemented</span>Overlay planes and display shutters draw on the local route behind one toolbar toggle, under every zoom, pan, rotate, flip and device pixel ratio. The shutter presentation value is never invented when absent, and a reader refusal names its reason in the corner. A top-level overlay on a multi-frame image draws on every frame, per C.9.2.1.4. The remote display does not yet apply display shutters or overlay planes, and a remote frame says so on screen</td><td class="delivery">S48: F-247</td></tr>
-    <tr data-features="F-252"><th scope="row">Patient-point cursor across viewports</th><td>Crosshairs and reference-cursor tools</td><td>Geometry built</td><td><span class="viewer-state part">Partial</span>Reference lines work. Shared cursor is missing</td><td class="delivery">S49: F-252</td></tr>
+    <tr data-features="F-247"><th scope="row">DICOM overlay planes and shutters</th><td>cornerstone3D 5.8.2 parses the overlay plane module as metadata and draws neither overlays nor shutters, so drawing is a named divergence, not a parity claim</td><td>Reader and drawing built</td><td><span class="viewer-state done">Implemented</span>Overlay planes and display shutters draw on the local route and on the remote display behind one toolbar toggle, under every zoom, pan, rotate, flip and device pixel ratio. The shutter presentation value is never invented when absent, and a reader refusal or a refused mask names its reason in the corner. A top-level overlay on a multi-frame image draws on every frame, per C.9.2.1.4</td><td class="delivery">S48: F-247 local<br>S49: F-247 remote half</td></tr>
+    <tr data-features="F-252"><th scope="row">Patient-point cursor across viewports</th><td>Crosshairs and reference-cursor tools</td><td>Built</td><td><span class="viewer-state done">Implemented</span>The toolbar's Linked cursor toggle, off at every page open, shares the pointer's patient point with every other shown cell that can take it. A local stack viewport scrolls to the slice holding the point through the local process's /cursor route and draws the two full-span lines and the point the reply carries. A named MPR plane steps to the point through the volume worker's cursor message and draws on the cell's cursor layer, placed through the plane's canvas box and the cell's display turn. A stack answer past the 5 mm display threshold or past the target image's edge still scrolls to the slice it names and draws nothing, and a frame-of-reference, no-plane or degenerate refusal does not scroll and only clears. An oblique plane draws the cursor where the distance and the extent admit a draw and names that it does not follow, and does not follow: the oblique cell following the cursor is F-293's, a non-goal here, the gap against cornerstone3D 5.8.2's crosshairs named as such. The drawn glyph is the library's full-span pair of lines with the point, not cornerstone3D 5.8.2's four-arm cross, a style difference and not a capability loss. A remote cell is neither a cursor source nor a target, the OQ1 cut named as such.</td><td class="delivery">S49: F-252</td></tr>
     <tr data-features="F-248"><th scope="row">Histogram</th><td>Statistics APIs. Histogram UI is application work</td><td>Calculation built</td><td><span class="viewer-state done">Implemented</span>Monochrome frames from local sources. Remote frames and colour frames unavailable. The sample walk stops at 4096 by 4096</td><td class="delivery">S48: F-248</td></tr>
-    <tr data-features="F-265"><th scope="row">ECG and waveform viewing</th><td>ECG viewports and waveform metadata provider. Configured loading not measured</td><td>Waveform reader, record and signal draw built</td><td><span class="viewer-state part">Partial</span>The five admitted ECG storage classes, exactly one multiplex group, drawn locally and from DICOMweb. Named refusals cover class, group, sample form, counts, data length, frequency, calibration, skew, bits, word order and the record framing. The grid floor is 8 device pixels and the sample cap is 4,194,304 total samples. Both skews absent is zero skew. No waveform timing is published. The caliper gives absolute time and value differences in the lane's calibrated unit, both axes at once. cornerstone3D 5.8.2 draws only the first group of a multi-group instance, raw with a fixed 0.001 calibration module, and truncates the rest silently. The measured cornerstone comparison for this feature is pending, and the fake volume getImageData still sits below the floor</td><td class="delivery">S48: F-265</td></tr>
+    <tr data-features="F-265"><th scope="row">ECG and waveform viewing</th><td>ECG viewports and waveform metadata provider. Configured loading not measured</td><td>Waveform reader, record and signal draw built</td><td><span class="viewer-state part">Partial</span>The five admitted ECG storage classes, exactly one multiplex group, drawn locally and from DICOMweb. Named refusals cover class, group, sample form, counts, data length, frequency, calibration, skew, bits, word order and the record framing. The grid floor is 8 device pixels and the sample cap is 4,194,304 total samples. Both skews absent is zero skew. No waveform timing is published. The caliper gives absolute time and value differences in the lane's calibrated unit, both axes at once. cornerstone3D 5.8.2 draws only the first group of a multi-group instance, raw with a fixed 0.001 calibration module, and truncates the rest silently. Measured on 5.8.2's ECGViewport against the same synthetic records, with ECG_NEXT confirmed on the trace record: the first group draws with no surfaced refusal, the drawn values are the raw stored words, the CALIBRATION module is fixed at physicalDeltaY 0.001 with physicalDeltaX one over the sampling frequency, whatever the file's own sensitivity and baseline say, data two bytes short loses only channel III's last word and two bytes over are ignored, a nonzero Channel Time Skew and both skew forms present each draw unchanged in the measured row bands and the plateau's first column, no storage-class check exists on the setEcg entry so the respiratory and 32-bit ECG classes draw, and Channel Label (003A,0203) is unread so the lanes are named Channel 1 to 3. The unsupported 32-bit sample form draws nothing silently with no refusal. The fake volume getImageData reports dimensions 501 by 65536 by 3, with an empty Int16Array payload on ECG_NEXT and no scalarData field at all on the legacy class, and stays below the floor</td><td class="delivery">S48: F-265<br>S49: F-288</td></tr>
   </tbody>
   <tbody>
     <tr class="group"><th colspan="5" scope="rowgroup">Volumes and segmentation</th></tr>
-    <tr data-features="F-203"><th scope="row">Orthographic and oblique MPR</th><td>Supported volume viewports</td><td>Built, CPU MPR included</td><td><span class="viewer-state none">Not yet</span>No MPR viewport on Images</td><td class="delivery">S49: F-203</td></tr>
-    <tr data-features="F-253"><th scope="row">MIP, MinIP and average slabs</th><td>Supported GPU blend modes</td><td>GPU reductions built</td><td><span class="viewer-state none">Not yet</span>No thickness or reduction controls</td><td class="delivery">S49: F-253</td></tr>
+    <tr data-features="F-203"><th scope="row">Orthographic and oblique MPR</th><td>Supported volume viewports</td><td>Built, CPU MPR included</td><td><span class="viewer-state part">Partial</span>MPR preset and per-cell plane modes on Images over a local series, with the browser evidence case examples/folder-viewer/tests/browser/mpr.mjs. On the local route the series is held twice, the worker's resident volume and the native held cache's slices beside it. The DICOMweb remote route is phase 2</td><td class="delivery">S49: F-203</td></tr>
+    <tr data-features="F-253"><th scope="row">MIP, MinIP and average slabs</th><td>Supported GPU blend modes</td><td>GPU reductions built</td><td><span class="viewer-state part">Partial</span>Thickness and Blend controls in every MPR mode over a local series, drawn by the volume worker through the slab pass, with the browser evidence case examples/folder-viewer/tests/browser/slab.mjs. The DICOMweb remote route is phase 2, so a slab draws over a local series only, the same restriction the MPR row carries. Tiers A and B draw every blend, tier C refuses by name above 0 mm thickness, and labelmap edge projection is not one of the four slab blends here</td><td class="delivery">S49: F-253</td></tr>
     <tr data-features="F-254"><th scope="row">PET/CT and multi-volume fusion</th><td>Supported</td><td>GPU fusion built</td><td><span class="viewer-state none">Not yet</span>No paired-volume workflow</td><td class="delivery">S49: F-254</td></tr>
     <tr data-features="F-255"><th scope="row">3D volume rendering</th><td>Supported</td><td>GPU ray rendering built</td><td><span class="viewer-state none">Not yet</span>No 3D viewport</td><td class="delivery">S50: F-255</td></tr>
     <tr data-features="F-256"><th scope="row">Volume opacity, shading and clipping</th><td>Supported APIs</td><td>Built</td><td><span class="viewer-state none">Not yet</span>No volume controls</td><td class="delivery">S50: F-256</td></tr>
@@ -174,21 +176,21 @@
   <tbody>
     <tr class="group"><th colspan="5" scope="rowgroup">Study workflows and interoperability</th></tr>
     <tr data-features="F-257"><th scope="row">Prior studies and hanging layouts</th><td>Host application workflow</td><td>Source and layout foundations</td><td><span class="viewer-state none">Not yet</span>Prior-study selection is missing</td><td class="delivery">S50: F-257</td></tr>
-    <tr data-features="F-245"><th scope="row">DICOMweb sources</th><td>Loaders and metadata APIs</td><td>Client APIs built</td><td><span class="viewer-state part">Partial</span>The viewer searches studies, series and instances over DICOMweb and fetches one instance the native backend validates, Display shows the fetched instance in the active cell through the browser workers, and local folders open as before</td><td class="delivery">S47: F-245, AC8 in S48</td></tr>
+    <tr data-features="F-245"><th scope="row">DICOMweb sources</th><td>Loaders and metadata APIs</td><td>Client APIs built</td><td><span class="viewer-state part">Partial</span>The viewer searches studies, series and instances over DICOMweb and fetches one instance the native backend validates, Display shows the fetched instance in the active cell through the browser workers, and local folders open as before</td><td class="delivery">S47: F-245, AC8 in S49</td></tr>
     <tr data-features="F-249"><th scope="row">Metadata browser</th><td>Metadata APIs. Browser UI belongs to the host</td><td>Typed metadata and row walk built</td><td><span class="viewer-state done">Implemented</span>The Headers sheet of a local file or of a displayed DICOMweb instance lists every element, sequence items indented by depth, with a VM column, private creators, character set notices and visible caps, and its filter walks each match. A DICOMweb instance's rows come from the parse the decode worker kept when it staged the instance, so nothing is fetched again, and its Checks section says conformance checks run on local files</td><td class="delivery">S48: F-249</td></tr>
     <tr data-features="F-250"><th scope="row">Metadata compare and copy</th><td>Host application workflow</td><td>Metadata foundations built</td><td><span class="viewer-state done">Implemented</span>Two local instances compare row by row, and Copy tag, Copy A value, Copy B value and Copy comparison put the results on the clipboard. Copy deliberately places patient attributes on the system clipboard, readable by other applications, only on user click. A copy from Copy tag, Copy A value or Copy B value is the text the table shows: a long value is clipped at 1024 characters with " [truncated]", and bulk data shows as a byte count, so a copy is not the full stored value, and Copy comparison carries the same shown values. Copy comparison writes a backslash as two backslashes and a tab, carriage return or line feed as <code>\t</code>, <code>\r</code> or <code>\n</code>, so every value keeps its own column. Either side with a notice row, a row cap, a depth cap or an out-of-order stream, including a prepared video source, is refused as incomplete, file meta is not compared, Pixel Data is never compared, a remote frame is refused by name, and DS and IS values compare as text, not as numbers</td><td class="delivery">S48: F-250</td></tr>
     <tr data-features="F-205"><th scope="row">Preferences</th><td>Configurable APIs. Persistence belongs to the host</td><td>No preference API. The folder viewer keeps five validated choices, with named refusals</td><td><span class="viewer-state part">Partial</span>Per-key tool bindings and hanging layouts remain</td><td class="delivery">S47: F-205</td></tr>
     <tr><th scope="row">SR measurements and key images</th><td>Adapters and host workflow</td><td>Read and write built</td><td><span class="viewer-state done">Implemented</span>Save marks and reopen SR/KOS in the viewer</td><td class="delivery">S46 preview</td></tr>
     <tr data-features="F-258"><th scope="row">Rendered capture and further document exports</th><td>Adapters and host workflow, format-dependent</td><td>Document APIs built</td><td><span class="viewer-state part">Partial</span>SR/KOS work. Other export actions remain</td><td class="delivery">S50: F-258</td></tr>
-    <tr data-features="F-202"><th scope="row">Browser worker decode and render</th><td>DICOM worker decode supported</td><td>Fetch, hand-off and pool built</td><td><span class="viewer-state part">Partial</span>Display draws a fetched DICOMweb instance in the active cell through the browser decode and render workers. Local folders decode in the local process. Video uses the separate hybrid route below. Its remote route tests, its AC25 trap arming and its deferred measurements are still open</td><td class="delivery">S48: F-202</td></tr>
-    <tr data-features="F-241 F-242"><th scope="row">DICOM video</th><td>Video viewport with browser codec limits</td><td>F-241 video decoder, integrated in this tree and still in progress: worker decode, conversion and exact sample API</td><td><span class="viewer-state part">Partial</span>H.264 and supported HEVC MP4/MPEG-TS playback and exact samples are implemented. Browser and output-format limits are named. A local MPEG-2 file plays in the folder viewer through the Rust MPEG-2 decoder in the local process, in MP4, MPEG-TS, a program stream, a bare PES or an elementary stream. A MONOCHROME2 MPEG-2 file does not yet display in the folder viewer, the page refuses its one-channel reply. An MP4 whose container colour box contradicts its MPEG-2 stream, and a colour MPEG-2 file of odd visible size, are refused by name. The decoder's own refusals are named too: a profile other than Main, a level identification above High, 4:2:2 or 4:4:4 chroma, a sequence_scalable_extension, a size above its level's bound, and a corrupt slice, which is refused with the last good frame kept. MPEG-2 in @ocelli/core decodes through the separate MPEG-2 module built by bin/ocelli.sh wasm-mpeg2. An MPEG-2 stream names it by the mpeg2ModuleUrl option, and an MPEG-2 instance or DICOMweb input is opened with it as the moduleUrl option. A MONOCHROME2 MPEG-2 instance plays in @ocelli/core, and its readValue and regionStatistics queries are refused as unavailable. A raw stream open has no instance declarations, so it is treated as YBR_PARTIAL_420 and its photometric reads so. Open a MONOCHROME2 file as an instance to draw its Y plane. Safari runtime and timing/memory acceptance remain unperformed</td><td class="delivery">S48: F-241<br>S48: F-242</td></tr>
+    <tr data-features="F-202"><th scope="row">Browser worker decode and render</th><td>DICOM worker decode supported</td><td>Fetch, hand-off and pool built</td><td><span class="viewer-state part">Partial</span>Display draws a fetched DICOMweb instance in the active cell through the browser decode and render workers. Local folders decode in the local process. Video uses the separate hybrid route below. Against the reference's DICOM worker decode this route runs one decode worker where the reference pools hardwareConcurrency / 2 decode workers (carried from the earlier read, not re-verified), holds one staged instance at a time where the reference streams instances, prefetches nothing worker-side, rasterizes on the CPU with no GPU path, bounds its resolved-kind sample buffer at 64 MiB, offers no readout, measurement, links or annotations on the remote frame, and refuses window controls on a colour frame. Window functions are compared by their value strings, never by enum index. The decode side applies an ICC profile inside the ICC.1:2022 matrix and tone-curve subset, a profile outside it draws device RGB while the panel names the kind with the local route's sentence, and a frame whose own window was refused draws at the displaying cell's request window, its chosen override or preset, or is refused with the code window when the cell holds none. The preset's pair draws through each route's own quantizer, the remote route's 1024-wide ramp and the local route's nearest rounding, which over the preset twin's 150 stored values differ by at most one code, on 13 of them. The remote route has no series window pooling</td><td class="delivery">S49: F-202</td></tr>
+    <tr data-features="F-241 F-242"><th scope="row">DICOM video</th><td>Video viewport with browser codec limits</td><td>F-241 video decoder, integrated in this tree and still in progress: worker decode, conversion and exact sample API</td><td><span class="viewer-state part">Partial</span>H.264 and supported HEVC MP4/MPEG-TS playback and exact samples are implemented. The macOS viewer can use VideoToolbox for H.264 and HEVC, including Main 10 on supported hardware. Browser and output-format limits are named. A local MPEG-2 file plays in the folder viewer through the Rust MPEG-2 decoder in the local process, in MP4, MPEG-TS, a program stream, a bare PES or an elementary stream. A MONOCHROME2 MPEG-2 file displays in the folder viewer, the page adopts its one-channel reply and draws the Y plane through the monochrome chain. An MP4 whose container colour box contradicts its MPEG-2 stream, and a colour MPEG-2 file of odd visible size, are refused by name. The decoder's own refusals are named too: a profile other than Main, a level identification above High, 4:2:2 or 4:4:4 chroma, a sequence_scalable_extension, a size above its level's bound, and a corrupt slice, which is refused with the last good frame kept. MPEG-2 in @ocelli/core decodes through the separate MPEG-2 module built by bin/ocelli.sh wasm-mpeg2. An MPEG-2 stream names it by the mpeg2ModuleUrl option, and an MPEG-2 instance or DICOMweb input is opened with it as the moduleUrl option. A MONOCHROME2 MPEG-2 instance plays in @ocelli/core, and its readValue and regionStatistics queries are refused as unavailable. A raw stream open has no instance declarations, so it is treated as YBR_PARTIAL_420 and its photometric reads so. Open a MONOCHROME2 file as an instance to draw its Y plane. Browser-library Main 10 remains subject to readable 10-bit output</td><td class="delivery">S49: F-241<br>S49: F-242</td></tr>
   </tbody>
   <tbody>
     <tr class="group"><th colspan="5" scope="rowgroup">Additional Ocelli capabilities</th></tr>
     <tr><th scope="row">Labelled series-percentile automatic window</th><td>Per-image range default in the tested baseline</td><td>Pooled percentile window built</td><td><span class="viewer-state done">Implemented</span>Shared series window with a labelled per-image fallback</td><td class="delivery">S46 preview</td></tr>
     <tr data-features="F-274"><th scope="row">Window link sends the numeric window</th><td>Synchronizers supported, numeric copy not compared</td><td>Numeric window link built</td><td><span class="viewer-state done">Implemented</span>Window link copies the source's centre and width as numbers and the VOI function as a name, so linked series with different window lists show the same values</td><td class="delivery">S48: F-274</td></tr>
     <tr data-features="F-275"><th scope="row">Pooled series window after a file changes</th><td>Per-image range default in the tested baseline</td><td>Pooled series window built</td><td><span class="viewer-state done">Implemented</span>A series with no stored window draws at one pooled automatic window, a file found changed never recomputes the window the series was drawn at and never contributes to it</td><td class="delivery">S48: F-275</td></tr>
-    <tr data-features="F-277"><th scope="row">Per-image auto window memory bounded</th><td>Not measured against the tested baseline</td><td>Instrument only</td><td><span class="viewer-state none">Not yet</span>The bounded viewer workflow is absent, and the story's baseline acquisition is deferred by the operator</td><td class="delivery">S48: F-277</td></tr>
+    <tr data-features="F-277"><th scope="row">Per-image auto window memory bounded</th><td>Not measured against the tested baseline</td><td>Bounded per-image sampling</td><td><span class="viewer-state done">Implemented</span>The local viewer reads its per-image automatic window samples directly from the decoded frame with a pool of at most 4 MiB</td><td class="delivery">S49: F-277</td></tr>
     <tr data-features="F-280"><th scope="row">Viewer window has one owner</th><td>Not measured against the tested baseline</td><td>Single window owner built</td><td><span class="viewer-state part">Partial</span>A window choice keeps with the viewport that owns it across image moves on a local cell, and a remote cell draws each frame at that frame's own window, so a window drag there lasts until the next frame step</td><td class="delivery">S48: F-280</td></tr>
     <tr data-features="F-260"><th scope="row">DICOM VR, VM and Type-rule findings</th><td>No corresponding report in the tested baseline</td><td>Scoped conformance report built</td><td><span class="viewer-state done">Implemented</span>Local checks badge and findings, with no file values in findings</td><td class="delivery">S46 preview<br>S50: F-260 browser-only</td></tr>
     <tr><th scope="row">ICC matrix and tone-curve profiles</th><td>Ignored by the tested baseline</td><td>Supported subset built</td><td><span class="viewer-state done">Implemented</span>Applied profiles or a named unsupported-profile notice</td><td class="delivery">S46 preview</td></tr>
@@ -216,8 +218,8 @@
   <div class="comparison-wrap" role="region" aria-label="Scheduled showcase delivery" tabindex="0">
   <table class="comparison"><caption>Ordered implementation waves. Estimates express relative engineering effort and are not calendar deadlines.</caption><thead><tr><th scope="col">Sprint</th><th scope="col">Outcome</th><th scope="col">Scheduled work</th></tr></thead><tbody>
   <tr><th scope="row">S47</th><td>One viewer and browser execution</td><td>Closed. One-to-one display, shared preferences, GPU modality stage, the built viewer, enhanced image corners and maintenance follow-ups were delivered, and the local and DICOMweb sources were integrated with their performance measurement carried to S48.<br><small>F-204, F-205, F-235, F-266, F-267, F-268, F-269, F-272</small></td></tr>
-  <tr><th scope="row">S48</th><td>Complete stack workflows</td><td>Interpolation, overlays and shutters, histograms, recursive metadata, compare and copy, remaining measurement tools, ECG waveforms and MPEG-2 decoding, the worker decode, video, DICOMweb performance and comparison work carried from S47, plus codec accuracy, ICC validation, the numeric window link and S46 review follow-ups.<br><small>F-202, F-241, F-242, F-245, F-246, F-247, F-248, F-249, F-250, F-263, F-265, F-270, F-271, F-273, F-274, F-275, F-277, F-278, F-279, F-280, F-281, F-282</small></td></tr>
-  <tr><th scope="row">S49</th><td>MPR, fusion and segmentation</td><td>Orthographic and oblique MPR, linked patient cursor, slabs, fusion, between-slice sampling, segmentation display, editing and interchange.<br><small>F-203, F-251, F-252, F-253, F-254, F-261, F-264</small></td></tr>
+  <tr><th scope="row">S48</th><td>Complete stack workflows</td><td>Closed. The metadata browser with compare and copy, image and region histograms, the phase 1 ROI and measurement-document tools, ECG waveforms, the ICC measurement, the numeric window link, the pooled series window after a file changes, the single window owner and the review, build and render-target hygiene follow-ups were delivered, and the worker decode, video, MPEG-2, DICOMweb performance, interpolation and the overlay remote half was carried to S49.<br><small>F-248, F-249, F-250, F-263, F-265, F-271, F-274, F-275, F-279, F-280, F-281, F-282</small></td></tr>
+  <tr><th scope="row">S49</th><td>MPR, fusion and segmentation</td><td>Orthographic and oblique MPR, linked patient cursor, slabs, fusion, between-slice sampling, segmentation display, editing and interchange, plus the worker decode, video, MPEG-2, DICOMweb performance, interpolation and overlay work carried from S48, the codec accuracy and auto-window branch work, the held reference normalization and comparison page, and the rotation, magnify, eraser and undo controls with the measured ECG comparison.<br><small>F-202, F-203, F-241, F-242, F-245, F-246, F-247, F-251, F-252, F-253, F-254, F-261, F-264, F-270, F-273, F-277, F-278, F-283, F-284, F-288</small></td></tr>
   <tr><th scope="row">S50</th><td>Volume and study workflows</td><td>3D volume and controls, prior studies, rendered exports and GSPS read/apply, safe JPEG XL recompression, browser conformance, and the complete viewer coverage gate, plus pyramid means across rescales before streaming.<br><small>F-255, F-256, F-257, F-258, F-259, F-260, F-262, F-276</small></td></tr>
   </tbody></table></div>
   <!-- SHOWCASE_SCHEDULE:END -->
@@ -225,12 +227,12 @@
 
   <details class="api-details"><summary>Feature details and library examples</summary>
   <ul class="index">
-    <li><a href="#overlay">Overlay and shutter</a><span class="mark">not yet</span></li>
-    <li><a href="#interpolation">Interpolation</a><span class="mark">partial</span></li>
-    <li><a href="#reference">Reference lines and cursor</a><span class="mark">partial</span></li>
+    <li><a href="#overlay">Overlay and shutter</a><span class="mark">implemented</span></li>
+    <li><a href="#interpolation">Interpolation</a><span class="mark">implemented</span></li>
+    <li><a href="#reference">Reference lines and cursor</a><span class="mark">implemented</span></li>
     <li><a href="#series">Several series</a><span class="mark">partial</span></li>
-    <li><a href="#mpr">MPR</a><span class="mark">not yet</span></li>
-    <li><a href="#slab">Slab</a><span class="mark">not yet</span></li>
+    <li><a href="#mpr">MPR</a><span class="mark">partial</span></li>
+    <li><a href="#slab">Slab</a><span class="mark">partial</span></li>
     <li><a href="#volume">Volume rendering</a><span class="mark">not yet</span></li>
     <li><a href="#fusion">Fusion</a><span class="mark">not yet</span></li>
     <li><a href="#histogram">Histogram</a><span class="mark">implemented</span></li>
@@ -240,7 +242,7 @@
     <li><a href="#one">One to one</a><span class="mark">implemented</span></li>
     <li><a href="#preferences">Preferences</a><span class="mark">partial</span></li>
     <li><a href="#jpegxl">JPEG XL</a><span class="mark">partial</span></li>
-    <li><a href="#worker">Browser worker decode</a><span class="mark">not yet</span></li>
+    <li><a href="#worker">Browser worker decode</a><span class="mark">partial</span></li>
     <li><a href="#documents">Documents and exports</a><span class="mark">partial</span></li>
   </ul>
   </details>
@@ -279,13 +281,15 @@ if let Some(shutter) = set.shutter() {
 let grey = set.presentation_value();             // Shutter Presentation Value, when present
 let lab = set.presentation_color();              // (0018,1624), raw, when present</code></pre>
 </details>
-    <p class="tiers">Tiers A, B and C draw the mask through the same CPU raster and the same preview post-pass, so the answer is identical on all three. The remote display does not yet apply display shutters or overlay planes, and a remote frame says so on screen. The reader does not decode Pixel Data. The boundary demo posts a synthetic object and prints whether one pixel is set and whether the shutter hides it.</p>
+    <p class="tiers">Tiers A, B and C draw the mask through the same CPU raster and the same preview post-pass, so the answer is identical on all three. The remote display draws it through the same decision the local route calls, and a remote frame names a refused mask or an absent shutter value on screen. The reader does not decode Pixel Data. The boundary demo posts a synthetic object and prints whether one pixel is set and whether the shutter hides it.</p>
   </section>
 
   <section class="feature" id="interpolation">
     <h2>Interpolation between pixels and between slices</h2>
-    <span class="status part">Partial. The viewer uses nearest sampling. The library also supports linear, but the viewer has no interpolation selector.</span>
-    <p>When an image is zoomed, each screen pixel falls between stored pixels. Nearest shows the closest stored value, which keeps edges hard. Linear blends the four neighbours, which looks smoother but is no longer a stored value. A reader should know which one is on.</p>
+    <span class="status done">Implemented. The viewer offers the per-cell selector on drawable image frames, local and remote, with Nearest as the default.</span>
+    <p>When an image is zoomed, each screen pixel falls between stored pixels. Nearest shows the closest stored value, which keeps edges hard. Linear blends the four neighbours, which looks smoother but is no longer a stored value. A reader should know which one is on, and the selector under each viewport's image shows it: Nearest is the default, choosing Linear draws a trial that commits mode and pixels together at the display reply, Reset keeps the mode, and the selector always shows the committed state. The choice is per viewport, and the window and zoom links never copy it.</p>
+    <p>The committed or trialled mode rides every drawing path: a live window drag, scrolling, the tile grid, fit and free zoom, rotation, a flip, a linked zoom and a cell resize. A Linear draw asks the backend for the whole unrotated image at a target extent in device pixels, the reply is drawn on a canvas laid out at that extent's exact device-size CSS extent, so the browser adds no second filter, and the source width and height stay in the viewport's image dimensions and the annotation viewBox. The target extent follows the drawn picture extent and the device pixel ratio, so a resize or a ratio change re-derives it. One to one keeps its aligned device placement: the native chosen sampler supplies the column resampling the pixel spacing asks for, so a selected Linear is never silently substituted by nearest.</p>
+    <p>A waveform or a video frame refuses with its named sentence, a source the build cannot draw refuses, and a Linear target that would exceed the 8192 by 8192 device pixel cap refuses with its named sentence before any geometry changes, at the choice, the zoom gesture, a linked zoom, one to one, a window drag or window choice and a device pixel ratio change alike. A refusal keeps the committed mode and the last usable frame: a refused window keeps the drawn window the corner names, the ratio change keeps the kept frame laid out at the zoom its label names, and the sentence leaves the status line when the refusal no longer holds, and a supported image retries without reopening the source. While Linear is selected the magnify lens refuses with its own sentence, because its sampling is nearest only, and shows again on the return to Nearest. Over a remote frame the same selector commits the mode to the render worker at batch dispatch: the worker applies it, redraws and publishes once through its own canvas, an identical repeat republishes nothing, and the next frame draws with the committed mode. A terminal worker refusal restores the selector only when the failed trial is still the newest intent.</p>
     <p class="where">Lives in <code>ocelli-render</code>, <code>crates/ocelli-render/src/interpolation.rs</code>. <code>Interpolation</code> is <code>Nearest</code> or <code>Linear</code>, and <code>available(mode, tier)</code> answers before a draw.</p>
 <details class="api-details"><summary>Library API details</summary>
 <pre><code>use ocelli_render::{available, Interpolation, Tier};
@@ -302,8 +306,9 @@ raster.set_interpolation(mode.mode())?;                       // tier C, CpuRast
 
   <section class="feature" id="reference">
     <h2>Reference line and reference cursor</h2>
-    <span class="status part">Partial. Reference lines work in the viewer. A shared patient-point cursor is not yet exposed.</span>
-    <p>A reference line shows where the slice in one viewport cuts the image in another, so a reader can tell which axial level a coronal line is at. A reference cursor marks the same patient point in every viewport.</p>
+    <span class="status done">Implemented. Reference lines draw in the viewer. The linked cursor is the toolbar's toggle that shares the pointer's patient point across the other viewports, stack viewports through the local process and MPR planes through the volume worker.</span>
+    <p>A reference line shows where the slice in one viewport cuts the image in another, so a reader can tell which axial level a coronal line is at. A reference cursor marks the same patient point in every viewport. The cursor's toggle starts off at every page open, and an oblique plane does not follow the cursor, the oblique cell following it being F-293's, a non-goal here. A remote cell is neither a cursor source nor a target. The crosshair is the library's full-span pair of lines with the point, not cornerstone3D 5.8.2's four-arm cross, a style difference and not a capability loss.</p>
+    <p>Two toolbar toggles beside Reference lines act on the outlined viewport. Slice intersection draws the plane cut of every other shown viewport's displayed image in the outlined one, one cut line per cutting viewport, and a viewport that is the only one holding the toggle sends no cut of its own. The overlay grid draws where each image of the other shown viewports' series cuts the outlined one, one line per image, and a study whose images would ask for more source lines than one link request carries leaves the grid's lines out of that request, with the count named, while the reference lines and linked scroll of the same request still send. Both toggles compute in the local process and refuse by name on a remote frame, on a waveform, and in an MPR mode, because the volume worker draws that cell's plane. A pair whose planes are parallel draws nothing and the reply names the reason beside the toggled viewport's notices, and so does a source the page never sends: a cell a remote frame owns, or a cell in an MPR mode whose plane the volume worker draws. When every candidate source of a request is excluded, the request sends nothing and the exclusions still name themselves beside the toggled viewport's notices. The count sentence for a grid past one body's source lines goes to the status line and clears when the grid's lines are no longer left out, including when no further request is built. Not built against the reference viewer: slab thickness, dragging a cut line to scroll its source, jumping to the cutting frame on a double click, the equal-division grid, rotatable cut lines, and the intermediate and boundary lines of the reference tool.</p>
     <p class="where">The line where one image plane cuts another lives in <code>ocelli-viewport</code> as <code>link::reference_segment</code>, which the image page of this folder viewer draws its reference lines with through the local process. A crosshair or a reference cursor lives in <code>@ocelli/core</code>, <code>packages/core/src/crosshair.ts</code> and <code>packages/core/src/intersection.ts</code>, where <code>overlayGrid</code> lives. Those functions take a point already projected into viewport pixels and return segments for the SVG layer.</p>
 <details class="api-details"><summary>Library API details</summary>
 <pre><code>import { crosshairLines, overlayGrid, referenceCursor, referenceLines } from "@ocelli/core";
@@ -353,8 +358,10 @@ for change in scene.set_point(1, point)? {
 
   <section class="feature" id="mpr">
     <h2>MPR</h2>
-    <span class="status none">Not yet in the viewer. Orthographic and oblique MPR are built in the library.</span>
+    <span class="status part">Partial. The Images page has an MPR preset and a per-cell Plane control, with a Thickness input and a Blend select beside it in every MPR mode, over a local folder's series, drawn by the volume worker into each cell's own canvas, with the browser evidence cases examples/folder-viewer/tests/browser/mpr.mjs and slab.mjs. The DICOMweb remote route is phase 2.</span>
     <p>Multiplanar reformation rebuilds sagittal, coronal or any oblique plane from a stack of axial slices, so anatomy can be seen in the plane that shows it best. It depends on correct spacing and orientation, which is why a sheared stack is refused rather than straightened.</p>
+    <p>In the viewer, the toolbar's MPR preset sets the 3 by 1 layout and shows the outlined cell's series as its three orthogonal planes, axial, sagittal and coronal, three cells over one volume. Each cell carries a Plane control with Stack, Acquired, Axial, Sagittal, Coronal and Oblique, where Oblique shows two angle inputs. Beside it, a Thickness number input in millimetres and a Blend select with Composite, MIP, MinIP and Average, shown in every MPR mode and hidden in Stack: a thickness above 0 draws a slab of that thickness through the slab pass, 0 draws the plane, the blend commits on change and switches the held slab without recomputing or restaging it, and the input's maximum names the largest thickness the cell's next request admits. In an MPR mode the cell's scroll moves the plane's still position along the plane's own axis, the W/L tool windows the plane, a window preset applies to the plane, the pointer readout names the value and patient position under the pointer from the worker's probe, which a cell drawing a slab refuses by name while the slab is drawn, the readout naming the refusal, and the Rotate planar tool turns the drawn plane in display, through the cell's transform and without a re-reslice, while the other per-frame tools refuse by name and keep the plane, whether the tool was chosen in the mode or before it. Entering an MPR mode starts the plane unturned, whatever rotation the stack view held, a plane change inside a mode starts the new plane unturned the same way, and Stack returns the cell to its acquired-frame view with the stack view's own rotation. The turn is fitted through the turned extents the stack route fits its own turned picture with, so a quarter turn of a non-square plane stays whole in its cell. Slice intersection or the overlay grid held before the entry does not follow the cell in: the held toggles clear with their named sentence, because the volume worker draws the cell's plane. The interpolation selector hides in an MPR mode, because the volume worker draws the plane, and Stack shows it again with the cell's committed mode. A series a DICOMweb frame owns refuses MPR, because the remote route is phase 2.</p>
+    <p>On the local route a series in an MPR cell is held twice: the worker holds the resident volume and the native held cache beside it holds the volume's slices, so a window change or a resize re-presents the plane without a re-reslice. The page holds no copy: it transfers each slice's bytes to the worker when it stages them. A tilted stack, one whose slices tilt against each other, is refused as a volume source rather than drawn straightened, the same refusal a sheared stack answers.</p>
     <p class="where">Lives in <code>ocelli-volume</code>, <code>crates/ocelli-volume/src/ortho.rs</code>, with presentation in <code>ocelli-render</code>, <code>crates/ocelli-render/src/ortho.rs</code>.</p>
 <details class="api-details"><summary>Library API details</summary>
 <pre><code>use ocelli_volume::{ObliquePlane, OrthoPlane, PlaneSample, Volume};
@@ -379,30 +386,36 @@ for sample in &amp;axial.samples {
 }</code></pre>
 </details>
 <details class="api-details"><summary>Library API details</summary>
-<pre><code>use ocelli_render::{present_cpu_plane, present_plane};
+<pre><code>use ocelli_render::{Background, StoredRoute, present_cpu_plane, present_plane};
 
-present_plane(tier, &amp;axial, |samples| upload(samples))?;                      // tiers A and B
-present_cpu_plane(&amp;mut raster, &amp;view, &amp;presentation, &amp;axial, quality, &amp;mut out)?; // tier C</code></pre>
+present_plane(tier, &amp;axial, Background::Refuse, StoredRoute::PreApplied, |samples, mask| upload(samples, mask))?;   // tiers A and B
+present_cpu_plane(&amp;mut raster, &amp;view, &amp;presentation, &amp;axial, Background::Refuse, quality, &amp;mut out)?; // tier C, a named plane
+present_cpu_plane(&amp;mut raster, &amp;view, &amp;presentation, &amp;oblique, Background::Mask, quality, &amp;mut out)?; // tier C, an oblique plane</code></pre>
 </details>
-    <p class="tiers">Tiers A and B present through <code>present_plane</code> and <code>RenderGraph::show_ortho</code>. Tier C presents through <code>present_cpu_plane</code> into <code>CpuRaster</code>. An absent sample or a raster refusal writes nothing.</p>
+    <p class="tiers">Tiers A and B present through <code>present_plane</code> and <code>RenderGraph::show_ortho</code>. Tier C presents through <code>present_cpu_plane</code> into <code>CpuRaster</code>. Under <code>Background::Refuse</code> an absent sample or a raster refusal writes nothing. Under <code>Background::Mask</code> an absent texel carries a placeholder value and a presence mask. On tiers A and B the plane shader draws display byte 0 at that texel after the LUT, under any window and under invert. On tier C the background pass after <code>raster_into</code> draws it, through the raster's own source-to-device mapping.</p>
   </section>
 
   <section class="feature" id="slab">
     <h2>Slab</h2>
-    <span class="status none">Not yet in the viewer. The library draws slabs on GPU tiers A and B. CPU reduction is unavailable.</span>
+    <span class="status part">Partial. The Images page's MPR cells carry a Thickness input and a Blend select over a local folder's series, drawn by the volume worker through the slab pass, with the browser evidence case examples/folder-viewer/tests/browser/slab.mjs. The DICOMweb remote route is phase 2, so a slab draws over a local series only, the same restriction the MPR section carries.</span>
     <p>A slab collapses a thick block of slices into one image. Maximum intensity projection makes contrast filled vessels or lung nodules stand out, minimum intensity projection shows airways, and an average reduces noise.</p>
-    <p class="where">The plane and samples live in <code>ocelli-volume</code>, <code>crates/ocelli-volume/src/slab.rs</code>. The reduction is a shader in <code>ocelli-render</code>, chosen by <code>BlendMode</code>, and it reduces modality values, because stage 1 is applied before the block is staged.</p>
+    <p>In the viewer, a thickness above 0 in an MPR cell's Thickness input draws the block that thickness spans through the slab pass and 0 draws the plane, so thickness 0 never reaches the slab path. The Blend select switches Composite, MIP, MinIP and Average on the held slab as a uniform update, and a window change is one too, so neither recomputes or restages the slab. The Thickness input's maximum is computed by the worker on every read, never a stored value, and the cell keeps the latest accepted reply's number beside its facts: it is the largest thickness the cell's next request would admit, and it is never below the thickness the cell already holds, because an equal request is admitted. The worker's host budget holds three full-thickness slabs of the largest corpus series, so a full slab re-request on a cell when three are already held may refuse. A refusal names its reason, never a bare number, and when the requested frame resolved and a slab is held it carries the frame's own maximum beside the cell's drawn record. A refusal restores the whole drawn state and leaves the held picture and its geometry alone: a refused slab and a refused plane alike keep the last usable view, and the Thickness input, the Blend select and the still position go back to the drawn slab's values, or to thickness 0 and the shown plane when no slab is held, so typing 60 over a held 10 mm slab puts 10 back in the field. A refusal also shows the drawn picture at the planar turn it was displayed at, so a mode switch's reset of the turn is undone and a turn the reader gave the shown picture is kept, even one given while the switch was pending, and in Acquired the stack image the plane showed comes back. A refusal of a request the cell has already replaced with a newer one restores nothing, because the newer request's reply sets the state when it lands, so 60 and then 20 committed before either reply leave 20 in the field when the worker refuses 60 and draws 20. The linked cursor works on a slab cell and answers at the plane the slab is centred on, moving with an admitted slab draw and staying on the held geometry after a refusal. The probe refuses on a slab cell while the slab is drawn, with its own slab-probe refusal the readout names, and at thickness 0 the probe is the plane's. cornerstone3D 5.8.2 answers a probe on a slab viewport at its centre, so this refusal is a named gap against the reference viewer, not a parity claim.</p>
+    <p class="where">The plane and samples live in <code>ocelli-volume</code>, <code>crates/ocelli-volume/src/slab.rs</code>, with the frame constructors <code>named_slab_frame</code> and <code>oblique_slab_frame</code>, the in-volume reach <code>named_slab_reach</code>, and the count, step and inverse conversions <code>slab_sample_count</code>, <code>slab_step_mm</code> and <code>slab_thickness_for</code>. The reduction is a shader in <code>ocelli-render</code>, chosen by <code>BlendMode</code>, and it reduces modality values, after the rescale, and then applies the one VOI stage.</p>
 <details class="api-details"><summary>Library API details</summary>
 <pre><code>use ocelli_render::BlendMode;
-use ocelli_volume::OrthoPlane;
+use ocelli_volume::{OrthoPlane, PlaneName, named_slab_reach};
 
 let frame = volume.slab_plane(OrthoPlane::Axial { slice: 40.0 })?;
-let image = volume.slab_samples(frame, 10.0)?;            // thickness in mm
+let reach = named_slab_reach(&amp;volume, PlaneName::Axial, 40)?;  // in-volume step ceiling
+let step_mm = volume.slab_step_mm(frame)?;                     // the projected step
+let count = volume.slab_sample_count(frame, 10.0)?;            // thickness to count
+let image = volume.slab_samples(frame, 10.0)?;                 // thickness in mm
 
-graph.show_slab(&amp;ctx, &amp;adapter, viewport, &amp;image, BlendMode::Mip)?;
+graph.show_slab(&amp;ctx, &amp;adapter, viewport, &amp;image, BlendMode::Mip, None)?;
+graph.set_slab_blend(viewport, BlendMode::Average)?;  // a uniform update, no restage
 // BlendMode::MinIp and BlendMode::Average are the other two reductions.</code></pre>
 </details>
-    <p class="tiers">MIP, MinIP and average reduce stored samples and then apply the one existing VOI stage. Tiers A and B draw it. Tier C returns unavailable, because there is no CPU reducer.</p>
+    <p class="tiers">MIP, MinIP and average reduce modality values, after the rescale, and then apply the one VOI stage. Tiers A and B draw every blend within the adapter's reported 3D texture limit, a plane wider or taller than it refusing at every thickness above 0 with the maximum reported as 0. Tier C refuses by name above 0 mm, because there is no CPU reducer, and draws the plane at thickness 0. Composite on the slab pass is the centre sample, where cornerstone3D 5.8.2's generic planar path maps COMPOSITE to a mean over its projected samples, a named divergence, not yet measured by the oracle, and thickness 0 here is the plane, with no 0.05 mm floor.</p>
   </section>
 
   <section class="feature" id="volume">
@@ -474,15 +487,16 @@ let stats = roi_statistics(&amp;region, area_mm2)?;   // count, mean, sd, min, m
     <h2>Automatic window</h2>
     <span class="status done">Implemented in the viewer for a series that stores no window.</span>
     <p>An image can store no Window Center, no Window Width and no VOI LUT Sequence. DICOM leaves the window to the viewer then, and <code>open_frame</code> still invents nothing. The automatic window is a labelled choice: the 1st to the 99th nearest-rank percentile of the modality values, PS3.3 C.11.1, each frame through its own rescale, with stored zero and that frame's Pixel Padding Value range, PS3.3 C.7.5.1.1.2, left out, drawn as <code>LINEAR_EXACT</code>, PS3.3 C.11.2.1.3.2. A frame of one value is drawn mid grey. A frame of padding and zero only is drawn at the output minimum, which is black on <code>MONOCHROME2</code> and white on <code>MONOCHROME1</code>, PS3.3 C.7.6.3.1.2.</p>
-    <p class="where">Lives in <code>ocelli-pixel</code>, <code>crates/ocelli-pixel/src/auto_window.rs</code>. <code>series_sample(n)</code> picks up to 16 images spread through a series, first and last included. <code>AutoWindowPool</code> pools them under a cap of 2^20 samples split equally between them, and <code>auto_window</code> is a pool of one image.</p>
+    <p class="where">Lives in <code>ocelli-pixel</code>, <code>crates/ocelli-pixel/src/auto_window.rs</code>. <code>series_sample(n)</code> picks up to 16 images spread through a series, first and last included. <code>AutoWindowPool</code> pools them under a cap of 2^20 samples split equally between them, <code>auto_window</code> is a pool of one image over unpacked samples, and <code>auto_window_frame</code> is that pool of one reading the strided samples straight from the frame's bytes, refusing a source that is not one described frame with <code>AutoWindowError::FrameRead</code>.</p>
 <details class="api-details"><summary>Library API details</summary>
-<pre><code>use ocelli_pixel::{AutoWindowPool, auto_window, series_sample};
+<pre><code>use ocelli_pixel::{AutoWindowPool, auto_window, auto_window_frame, series_sample};
 
 let picked = series_sample(images)?;            // up to 16 indices
 let mut pool = AutoWindowPool::new(picked.len())?;
 pool.add_frame(&amp;stored, &amp;modality, padding)?; // once per picked image
 let window = pool.finish()?;                    // centre, width, basis, counted
-let one = auto_window(&amp;stored, &amp;modality, padding)?;</code></pre>
+let one = auto_window(&amp;stored, &amp;modality, padding)?;
+let per_image = auto_window_frame(&amp;bytes, &amp;description, order, &amp;modality, padding)?;</code></pre>
 </details>
     <p>The image page draws every image of such a series at one window from its sampled images, so scrolling keeps relative brightness between slices, and the corner says Auto window. A thumbnail, and a series whose window the local process refuses, are drawn at each image's own automatic window, and the corner then says Auto window, this image. A window in the file is always used as it is. cornerstone3D 5.8.2 takes each image's own minimum and maximum instead, so this is a viewer policy and not a parity row, and the oracle keeps its own declared default. A file found changed after the folder was opened never recomputes the window the series was drawn at and never contributes to it, a reply that would carry its old bytes is thrown away and the window is asked again without it, and the window reflects the files as read during this open, so it may differ from a reopen, where opening the folder again computes it again from the files as they are then.</p>
     <p class="tiers">The window is computed once on the host. Tier C draws it with the one CPU <code>LutChain</code>. Tiers A and B take the same centre and width through <code>AutoWindow::transform</code> and <code>VoiParams::from_chain</code>, and no GPU consumer calls the pool yet.</p>
@@ -546,7 +560,8 @@ let json = report.to_json();               // read by readConformanceReport</cod
     <h2>One to one</h2>
     <span class="status done">Implemented on Images.</span>
     <p>One to one shows each stored pixel on one device pixel, so on a frame with square pixels nothing is resampled and fine texture is seen as acquired. On a frame whose pixels are not square the rows are one device row each and the columns are resampled, which the corner line says. It covers the local images the page draws from files and folders.</p>
-    <p class="where">The factor is computed in the page from the device pixel ratio. In the mode the canvas is a whole CSS pixel box sized up past its cell, the smallest whole multiple of the ratio's whole CSS pixel step that covers the cell plus one step for the alignment shift, so its size times the ratio is whole, its backing has that many device pixels, and the stored pixels are written into the backing one to one, as cornerstone3D 5.8.2 sizes its backing at the device resolution. The cell's own clipping cuts the box's excess, so no part of the cell inside the frame is left unpainted. A <code>Zoom</code> command in <code>@ocelli/core</code> keeps taking an explicit factor and no core command names the device grid. The mode is entered with the toolbar button beside Fit or the <code>\</code> key, and the corner line reads Zoom 1:1. On a frame whose pixels are not square the rows are one device row each and the columns are resampled by nearest sampling, and the corner line reads Zoom 1:1 rows. Pan keeps the mode, and the wheel, the zoom keys and a zoom drag reach the scale and leave it like any other. On a frame wider than its cell, zooming out from one to one goes below it. A stored frame smaller than the device pixel ratio keeps its view, and the corner line shows the reason while that holds. Opening another series and Reset return to fit.</p>
+    <p>Planar rotate is a navigation tool: press and drag turns the outlined viewport's picture to any angle, the image following the pointer, and its wheel turns the viewport under the pointer 10 degrees a step with scroll down adding 10 instead of scrolling it. The turned picture and the marks keep their labels, and the corner letters hide for any non-zero rotation. One to one needs the rotation at a multiple of 90 degrees, so the mode refuses entry at a general angle with the sentence "1:1 needs the rotation at a multiple of 90 degrees", and a held mode exits to Fit with the same sentence in the corner while the angle stays general, until the button re-enters the mode at a quadrant. The magnify lens is the button beside the magnifier with its factor list of eight values from 1.5 to 5: pressing it arms the lens, the next click in the picture places one lens of radius 125 canvas pixels centred at the clicked image point and consumes the arming while the button stays pressed with the lens on screen, and the lens re-renders its disc from the image's own grey bytes at the chosen factor, nearest only, and drags by its disc and resizes at its rim. Pressing the button again removes the lens. The lens refuses by name on a remote frame, on a waveform and in tile mode, and a placed lens is removed with a named sentence when its cell enters tile mode. While the cell's interpolation selector has Linear selected the lens refuses with its own sentence, because its sampling is nearest only: the arming press refuses in a Linear cell, a placed lens hides with that sentence when the cell switches to Linear and shows again when the cell returns to Nearest, and the lens never draws from the drawn target raster.</p>
+    <p class="where">The factor is computed in the page from the device pixel ratio. In the mode the canvas is a whole CSS pixel box sized up past its cell, the smallest whole multiple of the ratio's whole CSS pixel step that covers the cell plus one step for the alignment shift, so its size times the ratio is whole, its backing has that many device pixels, and the stored pixels are written into the backing one to one, as cornerstone3D 5.8.2 sizes its backing at the device resolution. The cell's own clipping cuts the box's excess, so no part of the cell inside the frame is left unpainted. A <code>Zoom</code> command in <code>@ocelli/core</code> keeps taking an explicit factor and no core command names the device grid. The mode is entered with the toolbar button beside Fit or the <code>\</code> key, and the corner line reads Zoom 1:1. On a frame whose pixels are not square the rows are one device row each and the columns are resampled by the viewport's chosen interpolation, nearest by default and linear when the selector commits it, and the corner line reads Zoom 1:1 rows. Pan keeps the mode, and the wheel, the zoom keys and a zoom drag reach the scale and leave it like any other. On a frame wider than its cell, zooming out from one to one goes below it. A stored frame smaller than the device pixel ratio keeps its view, and the corner line shows the reason while that holds. Opening another series and Reset return to fit.</p>
 <details class="api-details"><summary>Library API details</summary>
 <pre><code>import { packCommands, viewportId } from "@ocelli/core";
 
@@ -583,7 +598,7 @@ const parsed = parseSnapshot(session.snapshot());</code></pre>
     <h2>Worker decode and the wasm path</h2>
     <p>An embedding page uses <code>default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'</code> on every response, the worker script included. See <a href="/use#js-load">Load the core in a worker</a>. This folder viewer's page uses hashes for its inline scripts and styles without <code>'wasm-unsafe-eval'</code>. Images from a local folder decode in the local process, and Display draws a fetched DICOMweb instance through the browser decode and render workers. Its video worker loads wasm under the worker's own response policy.</p>
     <span class="status part">Partial. Display draws a fetched DICOMweb instance through the browser decode and render workers, and local folders decode in the local process. The integrated video decoder, still in progress, decodes in a worker and uploads planes to the local process.</span>
-    <p>In the browser path, the DICOM bytes go to a worker that owns the wasm core, and decoded pixels stay there. The main thread keeps the DOM responsive. This folder viewer posts each file once while the local process holds it, and posts it again after eviction or a restart. Opening another folder tells that process to forget the previous folder's files and frames through <code>POST /forget</code>. Leaving the page sends one short beacon naming the page, and the process forgets every file that page posted. A file of the active series rewritten on disk after the folder was opened is forgotten too, once the browser refuses to read it at the next focus, return to the page, series selection or change of active viewport, and a rewrite that keeps the modification time is not detected. Local folder images still use native decoding. For H.264 and HEVC video, the worker supplies I420, NV12 or I420P10 planes and the local process owns conversion, windowing and preview output, and MPEG-2 decodes in Rust in the local process. Unsupported browser decoders, formats and colour declarations are named refusals. The public library video route instead converts and publishes to a transferred canvas in its worker. The library's decoded tier, <code>ImageCache</code>, answers a lookup only for the bytes, description and plane a frame was decoded from, and the ordinary image worker route still holds no frame cache. <code>postWadoInstance</code> passes its optional <code>cache</code> to <code>DicomwebClient</code>, whose default is <code>"no-cache"</code>.</p>
+    <p>In the browser path, the DICOM bytes go to a worker that owns the wasm core, and decoded pixels stay there. The main thread keeps the DOM responsive. Against the reference's DICOM worker decode this viewer's route runs one decode worker where the reference pools <code>hardwareConcurrency / 2</code> decode workers (carried from the earlier read, not re-verified), holds one staged instance at a time where the reference streams instances, prefetches nothing worker-side, rasterizes on the CPU with no GPU path, bounds its resolved-kind sample buffer at 64 MiB, offers no readout, measurement, links or annotations on the remote frame, and refuses window controls on a colour frame, with window functions compared by their value strings, never by enum index. The decode side applies an ICC profile inside the ICC.1:2022 matrix and tone-curve subset, a profile outside it draws device RGB while the panel names the kind with the local route's sentence, and a frame whose own window was refused draws at the displaying cell's request window, its chosen override or preset, or is refused with the code window when the cell holds none. The preset's pair draws through each route's own quantizer, the remote route's 1024-wide ramp and the local route's nearest rounding, which over the preset twin's 150 stored values differ by at most one code, on 13 of them. The remote route has no series window pooling. This folder viewer posts each file once while the local process holds it, and posts it again after eviction or a restart. Opening another folder tells that process to forget the previous folder's files and frames through <code>POST /forget</code>. Leaving the page sends one short beacon naming the page, and the process forgets every file that page posted. A file of the active series rewritten on disk after the folder was opened is forgotten too, once the browser refuses to read it at the next focus, return to the page, series selection or change of active viewport, and a rewrite that keeps the modification time is not detected. Local folder images still use native decoding. The macOS folder viewer can decode H.264 and HEVC through VideoToolbox. On the portable route the worker supplies I420, NV12 or I420P10 planes. The local process owns conversion, windowing and preview output on both routes. MPEG-2 decodes in Rust in the local process. Unsupported browser decoders, formats and colour declarations are named refusals. The public library video route instead converts and publishes to a transferred canvas in its worker. The library's decoded tier, <code>ImageCache</code>, answers a lookup only for the bytes, description and plane a frame was decoded from, and the ordinary image worker route still holds no frame cache. <code>postWadoInstance</code> passes its optional <code>cache</code> to <code>DicomwebClient</code>, whose default is <code>"no-cache"</code>.</p>
     <p class="where">Lives in <code>@ocelli/core</code>: <code>postWadoInstance</code> in <code>instance-bytes.ts</code>, <code>holdSessionBytes</code> in <code>bulk.ts</code>, and <code>openDecodePool</code> in <code>pool.ts</code>.</p>
 <details class="api-details"><summary>Library API details</summary>
 <pre><code>import {
@@ -606,7 +621,7 @@ ticket = holdSessionBytes(wasm, new Uint8Array(message.bytes), ticket);
 const pool = openDecodePool(owner, DEFAULT_DECODE_WORKERS, (index) =&gt; new Worker(url));
 pool?.close();</code></pre>
 </details>
-    <p class="tiers">Built: the bounded fetch, the hand-off, the bulk slot, a pool of one to <code>MAX_DECODE_WORKERS</code> workers with <code>threadingEscalation()</code> fixed at <code>"stable"</code>, and the render session's own frame cache. Not built: decoding that envelope in the worker and a render of that frame. The decode workers own their instances and no session cache of their own. The example worker publishes one stored sample to prove the path. The session's <code>releaseSeries</code> releases a series from that cache and reports it as <code>cache.released</code>.</p>
+    <p class="tiers">Built: the bounded fetch, the hand-off, the bulk slot, a pool of one to <code>MAX_DECODE_WORKERS</code> workers with <code>threadingEscalation()</code> fixed at <code>"stable"</code>, and the render session's own frame cache. The showcase folder viewer's own workers decode the staged envelope and render the frame through them, one staged instance at a time. The decode workers own their instances and no session cache of their own. The library's example worker publishes one stored sample to prove the path. The session's <code>releaseSeries</code> releases a series from that cache and reports it as <code>cache.released</code>.</p>
   </section>
 
   <section class="feature" id="documents">
@@ -629,8 +644,9 @@ const read = report === null ? null : readTid1500Groups(report);   // groups, pr
     <h3>Save, load, undo</h3>
 <details class="api-details"><summary>Library API details</summary>
 <pre><code>import {
-  createAnnotationState, loadMeasurements, persistMeasurements,
-  putAnnotation, redoAnnotation, undoAnnotation,
+  ANNOTATION_HISTORY_CAP, createAnnotationState, loadMeasurements, persistMeasurements,
+  putAnnotation, putAnnotations, redoAnnotation, refreshAnnotations, removeAnnotation,
+  undoAnnotation,
 } from "@ocelli/core";
 
 const text = persistMeasurements(items);            // JSON string, or null
@@ -638,8 +654,20 @@ const loaded = text === null ? null : loadMeasurements(text);
 
 let state = createAnnotationState();
 state = putAnnotation(state, "m1", frameOfReferenceUid, tree) ?? state;
+
+// many puts and removals committed as one history entry, a Load marks commit,
+// every removal id naming a record that is already there
+state = putAnnotations(state, [recordA, recordB], ["m1"]) ?? state;
+
+// replaces the named records by id, undo and redo untouched
+state = refreshAnnotations(state, [editedA]) ?? state;
+
+// drops one record, one history entry
+state = removeAnnotation(state, recordB.id) ?? state;
+
 state = undoAnnotation(state) ?? state;
-state = redoAnnotation(state) ?? state;</code></pre>
+state = redoAnnotation(state) ?? state;
+// state.undo.length never exceeds ANNOTATION_HISTORY_CAP, the oldest entry dropped</code></pre>
 </details>
     <h3>Key Object Selection</h3>
 <details class="api-details"><summary>Library API details</summary>

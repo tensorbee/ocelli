@@ -12,7 +12,10 @@
 mod colour;
 mod compare;
 mod corners;
+mod cursor;
 mod dicomweb;
+#[cfg(not(target_arch = "wasm32"))]
+mod display;
 mod link;
 mod measure;
 mod preview;
@@ -35,13 +38,25 @@ mod waveform;
 #[cfg(not(target_arch = "wasm32"))]
 mod csp;
 
+#[cfg(target_os = "macos")]
+mod native_video;
+#[cfg(target_os = "macos")]
+mod native_video_abi;
+#[cfg(target_os = "macos")]
+mod native_video_packet;
+#[cfg(target_os = "macos")]
+mod native_video_session;
+#[cfg(target_os = "macos")]
+mod native_video_timeline;
+
 pub use colour::ColourUnavailableReason;
 pub use compare::{CompareError, compare_json};
 pub use corners::{
     age_text, dicom_date_text, dicom_time_text, exposure_mas, fd_text, patient_orientation_letters,
     person_name_text,
 };
-pub use link::plane_from_token;
+pub use cursor::CURSOR_NUMBER_CHARS;
+pub use link::{LINK_SOURCES, plane_from_token};
 pub use measure::{
     FREEFORM_POINT_CAP, HistogramRefusal, LivewireBody, LivewireFunction, LivewireRefusal,
     MeasureShape, RegionExtent, SplineBody, histogram_frame, histogram_region_frame,
@@ -58,6 +73,8 @@ pub use synthetic::{SLICES, slice};
 pub use value::{ImagePoint, value_frame};
 
 #[cfg(not(target_arch = "wasm32"))]
+pub use display::{DisplayPreview, DisplayRequest, DisplayRequestError, preview_display_frame};
+#[cfg(not(target_arch = "wasm32"))]
 pub use held::{Viewer, ViewerConfig};
 #[cfg(not(target_arch = "wasm32"))]
-pub use serve::{handle_connection, handle_connection_with, serve, serve_on};
+pub use serve::{CURSOR_BODY_CAP, handle_connection, handle_connection_with, serve, serve_on};

@@ -99,10 +99,37 @@ window.__videoBench = {
     return { videoWidth: viewport.videoWidth, videoHeight: viewport.videoHeight };
   },
   /** One seeded seek. cornerstone3D's frame numbers are 1-based. */
-  async seek(zeroBased) {
-    const started = performance.now();
-    await STATE.viewport.setFrameNumber(zeroBased + 1);
-    return { started };
+  async seek(zeroBased, timeoutMs) {
+    const viewport = STATE.viewport;
+    const video = viewport.videoElement;
+    let drawsAtSeeked = null;
+    const markSeeked = () => { drawsAtSeeked = STATE.draws; };
+    // Our listener runs before VideoViewport installs its draw listener.
+    video.addEventListener("seeked", markSeeked, { once: true });
+    try {
+      await viewport.setFrameNumber(zeroBased + 1);
+      const started = performance.now();
+      for (;;) {
+        const elapsed = performance.now() - started;
+        const painted = drawsAtSeeked !== null && STATE.draws > drawsAtSeeked;
+        let observed;
+        try {
+          observed = this.presentedIdentity();
+        } catch (error) {
+          if (elapsed >= timeoutMs) throw error;
+          await new Promise((done) => raf(done));
+          continue;
+        }
+        // VideoViewport redraws its paused canvas in the seeked event.
+        // A newly drawn wrong frame is already a witnessed identity miss.
+        if (observed === zeroBased || painted || elapsed >= timeoutMs) {
+          return { observed, elapsed_ms: elapsed };
+        }
+        await new Promise((done) => raf(done));
+      }
+    } finally {
+      video.removeEventListener("seeked", markSeeked);
+    }
   },
   /**
    * play starts the viewport's actual playback and fails when the video
@@ -160,25 +187,6 @@ window.__videoBench = {
       return [box.data[at], box.data[at + 1], box.data[at + 2], box.data[at + 3]];
     };
     return window.__videoIdentity(sample);
-  },
-  waitIdentity(wanted, timeoutMs) {
-    return (async () => {
-      const started = performance.now();
-      for (;;) {
-        let observed;
-        try {
-          observed = this.presentedIdentity();
-        } catch (error) {
-          if (performance.now() - started >= timeoutMs) throw error;
-          await new Promise((done) => raf(done));
-          continue;
-        }
-        if (observed === wanted || performance.now() - started >= timeoutMs) {
-          return { observed, elapsed_ms: performance.now() - started };
-        }
-        await new Promise((done) => raf(done));
-      }
-    })();
   },
 };
 

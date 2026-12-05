@@ -905,3 +905,1806 @@ fn common_aspect_fallback_is_source_owned_and_failed_stage_keeps_none() {
         Ok(DisplayAspectStatus::AssumedSquare)
     );
 }
+
+// The four builders below are flat single-frame Part 10 instances, explicit
+// VR little endian, the same encoding every fixture above uses. Each test
+// citing one computes its expected values from PS3.3 in its comments.
+
+/// The shared Part 10 wrapper: the 128-byte preamble, DICM, the file meta
+/// group and the dataset elements.
+fn flat_instance(dataset: &[u8]) -> Vec<u8> {
+    let meta = [
+        el(2, 1, "OB", vec![0, 1]),
+        text(2, 2, "UI", SOP),
+        text(2, 3, "UI", INSTANCE),
+        text(2, 0x10, "UI", "1.2.840.10008.1.2.1"),
+        text(2, 0x12, "UI", "2.25.202099"),
+    ]
+    .concat();
+    let mut file = vec![0; 128];
+    file.extend(b"DICM");
+    file.extend(el(
+        2,
+        0,
+        "UL",
+        u32::try_from(meta.len())
+            .unwrap_or_else(|_| unreachable!("tiny meta"))
+            .to_le_bytes()
+            .to_vec(),
+    ));
+    file.extend(meta);
+    file.extend_from_slice(dataset);
+    file
+}
+
+fn us_words(element: u16, words: &[u16]) -> Vec<u8> {
+    el(
+        0x28,
+        element,
+        "US",
+        words.iter().copied().flat_map(u16::to_le_bytes).collect(),
+    )
+}
+
+/// AC16. A monochrome instance with no Window Center, no Window Width and
+/// no VOI LUT Sequence, so the decode carries the automatic window. It
+/// stores 0 to 99 over 10 by 10 pixels, rescale slope 1 and intercept 0,
+/// both exact in f32, so stage 1 is the identity and the stored values are
+/// the modality values.
+fn auto_window_fixture() -> Vec<u8> {
+    let stored = (0_u16..100).flat_map(u16::to_le_bytes).collect();
+    flat_instance(
+        &[
+            text(8, 0x16, "UI", SOP),
+            text(8, 0x18, "UI", INSTANCE),
+            text(0x20, 0x0d, "UI", STUDY),
+            text(0x20, 0x0e, "UI", SERIES),
+            us(2, 1),
+            text(0x28, 4, "CS", "MONOCHROME2"),
+            text(0x28, 8, "IS", "1"),
+            us(0x10, 10),
+            us(0x11, 10),
+            us(0x100, 16),
+            us(0x101, 16),
+            us(0x102, 15),
+            us(0x103, 0),
+            text(0x28, 0x1052, "DS", "0"),
+            text(0x28, 0x1053, "DS", "1"),
+            el(0x7fe0, 0x10, "OW", stored),
+        ]
+        .concat(),
+    )
+}
+
+/// AC19. A monochrome instance whose file window is centre 40, width 400,
+/// VOI LUT Function SIGMOID, PS3.3 C.11.2.1.3.1. The pixels are signed
+/// 16-bit words, Pixel Representation 1, so the stored values are the four
+/// Hounsfield inputs the plan's section 18.3 table names: -160, 40, 240 and
+/// -60. Rescale slope 1 and intercept 0 leave them unchanged through stage 1.
+fn sigmoid_fixture() -> Vec<u8> {
+    let stored = [-160_i16, 40, 240, -60]
+        .into_iter()
+        .flat_map(i16::to_le_bytes)
+        .collect();
+    flat_instance(
+        &[
+            text(8, 0x16, "UI", SOP),
+            text(8, 0x18, "UI", INSTANCE),
+            text(0x20, 0x0d, "UI", STUDY),
+            text(0x20, 0x0e, "UI", SERIES),
+            us(2, 1),
+            text(0x28, 4, "CS", "MONOCHROME2"),
+            text(0x28, 8, "IS", "1"),
+            us(0x10, 2),
+            us(0x11, 2),
+            us(0x100, 16),
+            us(0x101, 16),
+            us(0x102, 15),
+            us(0x103, 1),
+            text(0x28, 0x1050, "DS", "40"),
+            text(0x28, 0x1051, "DS", "400"),
+            text(0x28, 0x1052, "DS", "0"),
+            text(0x28, 0x1053, "DS", "1"),
+            text(0x28, 0x1056, "CS", "SIGMOID"),
+            el(0x7fe0, 0x10, "OW", stored),
+        ]
+        .concat(),
+    )
+}
+
+/// AC21. A palette colour instance with 8-bit indices and 8-bit entries,
+/// twelve entries, first mapped input 0, PS3.3 C.7.6.3.1.5's descriptor
+/// rule. Entry 2 is red 200, green 100, blue 0 and entry 5 is red 0,
+/// green 50, blue 250. Every other entry is 0, including entries 4 and 10,
+/// so the decoy the row names is real: Rescale Slope 2 is present, and a
+/// palette indexed by a modality value would read entry 4 or entry 10,
+/// which are black.
+fn palette_fixture() -> Vec<u8> {
+    let red = [0_u8, 0, 200, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let green = [0_u8, 0, 100, 0, 0, 50, 0, 0, 0, 0, 0, 0];
+    let blue = [0_u8, 0, 0, 0, 0, 250, 0, 0, 0, 0, 0, 0];
+    flat_instance(
+        &[
+            text(8, 0x16, "UI", SOP),
+            text(8, 0x18, "UI", INSTANCE),
+            text(0x20, 0x0d, "UI", STUDY),
+            text(0x20, 0x0e, "UI", SERIES),
+            us(2, 1),
+            text(0x28, 4, "CS", "PALETTE COLOR"),
+            text(0x28, 8, "IS", "1"),
+            us(0x10, 1),
+            us(0x11, 2),
+            us(0x100, 8),
+            us(0x101, 8),
+            us(0x102, 7),
+            us(0x103, 0),
+            text(0x28, 0x1052, "DS", "0"),
+            text(0x28, 0x1053, "DS", "2"),
+            us_words(0x1101, &[12, 0, 8]),
+            us_words(0x1102, &[12, 0, 8]),
+            us_words(0x1103, &[12, 0, 8]),
+            // The data dictionary gives the Palette LUT Data elements VR
+            // OW. The bytes stay one per 8-bit entry, because the
+            // descriptors declare 8-bit entries, C.7.6.3.1.5's "equivalent
+            // to 8 bits allocated". The packing is deliberate, so a later
+            // reader does not word-widen it.
+            el(0x28, 0x1201, "OW", red.to_vec()),
+            el(0x28, 0x1202, "OW", green.to_vec()),
+            el(0x28, 0x1203, "OW", blue.to_vec()),
+            el(0x7fe0, 0x10, "OB", vec![2, 5]),
+        ]
+        .concat(),
+    )
+}
+
+/// The padding row. A monochrome instance with no window and a declared
+/// padding range, PS3.3 C.7.5.1.1.2: Pixel Padding Value 100 and Pixel
+/// Padding Range Limit 149. It stores 0 to 149 over 15 by 10 pixels,
+/// rescale slope 1 and intercept 0.
+fn padded_instance() -> Vec<u8> {
+    let stored = (0_u16..150).flat_map(u16::to_le_bytes).collect();
+    flat_instance(
+        &[
+            text(8, 0x16, "UI", SOP),
+            text(8, 0x18, "UI", INSTANCE),
+            text(0x20, 0x0d, "UI", STUDY),
+            text(0x20, 0x0e, "UI", SERIES),
+            us(2, 1),
+            text(0x28, 4, "CS", "MONOCHROME2"),
+            text(0x28, 8, "IS", "1"),
+            us(0x10, 15),
+            us(0x11, 10),
+            us(0x100, 16),
+            us(0x101, 16),
+            us(0x102, 15),
+            us(0x103, 0),
+            us(0x120, 100),
+            us(0x121, 149),
+            text(0x28, 0x1052, "DS", "0"),
+            text(0x28, 0x1053, "DS", "1"),
+            el(0x7fe0, 0x10, "OW", stored),
+        ]
+        .concat(),
+    )
+}
+
+/// A windowless monochrome instance whose Pixel Padding Range Limit has no
+/// Pixel Padding Value, PS3.3 C.7.5.1.1.2. A limit alone cannot name a
+/// range, so the padding attributes cannot be read. It stores 0 to 149
+/// over 15 by 10 pixels, rescale slope 1 and intercept 0.
+fn padding_limit_without_value_instance() -> Vec<u8> {
+    let stored = (0_u16..150).flat_map(u16::to_le_bytes).collect();
+    flat_instance(
+        &[
+            text(8, 0x16, "UI", SOP),
+            text(8, 0x18, "UI", INSTANCE),
+            text(0x20, 0x0d, "UI", STUDY),
+            text(0x20, 0x0e, "UI", SERIES),
+            us(2, 1),
+            text(0x28, 4, "CS", "MONOCHROME2"),
+            text(0x28, 8, "IS", "1"),
+            us(0x10, 15),
+            us(0x11, 10),
+            us(0x100, 16),
+            us(0x101, 16),
+            us(0x102, 15),
+            us(0x103, 0),
+            us(0x121, 149),
+            text(0x28, 0x1052, "DS", "0"),
+            text(0x28, 0x1053, "DS", "1"),
+            el(0x7fe0, 0x10, "OW", stored),
+        ]
+        .concat(),
+    )
+}
+
+/// A windowless monochrome instance whose padding range is in the wrong
+/// order for MONOCHROME2, PS3.3 C.7.5.1.1.2: Pixel Padding Value 149 and
+/// Pixel Padding Range Limit 100, so the value sits above the limit where
+/// this photometric interpretation requires it at or below. It stores 0 to
+/// 149 over 15 by 10 pixels, rescale slope 1 and intercept 0.
+fn misordered_padding_instance() -> Vec<u8> {
+    let stored = (0_u16..150).flat_map(u16::to_le_bytes).collect();
+    flat_instance(
+        &[
+            text(8, 0x16, "UI", SOP),
+            text(8, 0x18, "UI", INSTANCE),
+            text(0x20, 0x0d, "UI", STUDY),
+            text(0x20, 0x0e, "UI", SERIES),
+            us(2, 1),
+            text(0x28, 4, "CS", "MONOCHROME2"),
+            text(0x28, 8, "IS", "1"),
+            us(0x10, 15),
+            us(0x11, 10),
+            us(0x100, 16),
+            us(0x101, 16),
+            us(0x102, 15),
+            us(0x103, 0),
+            us(0x120, 149),
+            us(0x121, 100),
+            text(0x28, 0x1052, "DS", "0"),
+            text(0x28, 0x1053, "DS", "1"),
+            el(0x7fe0, 0x10, "OW", stored),
+        ]
+        .concat(),
+    )
+}
+
+/// A monochrome instance declared at 32 stored bits, PS3.3 C.7.5.1.1.2
+/// with the route's 24-bit exactness bound. The padding range 100 to 149
+/// is readable, but the stored values 0 to 149 are u32 words, so the
+/// padding comparison in f32 above 24 stored bits could be inexact and
+/// the range is refused. With `with_window` the file also stores Window
+/// Center 64 and Window Width 128, the stored window that must still
+/// apply when the padding is refused.
+fn wide_padded_instance(with_window: bool) -> Vec<u8> {
+    let stored = (0_u32..150).flat_map(u32::to_le_bytes).collect();
+    let mut elements = vec![
+        text(8, 0x16, "UI", SOP),
+        text(8, 0x18, "UI", INSTANCE),
+        text(0x20, 0x0d, "UI", STUDY),
+        text(0x20, 0x0e, "UI", SERIES),
+        us(2, 1),
+        text(0x28, 4, "CS", "MONOCHROME2"),
+        text(0x28, 8, "IS", "1"),
+        us(0x10, 15),
+        us(0x11, 10),
+        us(0x100, 32),
+        us(0x101, 32),
+        us(0x102, 31),
+        us(0x103, 0),
+        us(0x120, 100),
+        us(0x121, 149),
+        text(0x28, 0x1052, "DS", "0"),
+        text(0x28, 0x1053, "DS", "1"),
+    ];
+    if with_window {
+        // DS Window Center and Window Width, the pair the route's window
+        // slots read, PS3.3 C.11.2.1.2.
+        elements.push(text(0x28, 0x1050, "DS", "64"));
+        elements.push(text(0x28, 0x1051, "DS", "128"));
+    }
+    elements.push(el(0x7fe0, 0x10, "OW", stored));
+    flat_instance(&elements.concat())
+}
+
+fn u32_at(record: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(
+        record
+            .get(at..at + 4)
+            .and_then(|slot| slot.try_into().ok())
+            .unwrap_or_else(|| unreachable!("record offset {at}")),
+    )
+}
+
+fn f32_at(record: &[u8], at: usize) -> f32 {
+    f32::from_bits(u32_at(record, at))
+}
+
+/// AC16. The record's window is `ocelli_pixel`'s automatic window over the
+/// fixture's own samples, PS3.3 C.11.2.1.3.2. The pool leaves the stored
+/// zero out, so 99 values are counted. The nearest-rank ranks are
+/// 99.div_ceil(100) = 1 and (99 * 99).div_ceil(100) = 99, so the percentiles
+/// are 1 and 99. The 16 f32 step margin moves them one next_up or next_down
+/// at a time to 1.0000019073486328 (0x3f800010) and 98.9998779296875
+/// (0x42c5fff0), both exact. The first width tried is their difference,
+/// which rounds onto 97.9998779296875 (0x42c3fff0), and the centre,
+/// low_moved + width / 2, rounds half to even onto 49.99993896484375
+/// (0x4247fff0). The four-point check passes at that first width, so the
+/// search returns it. Counting the stored zero would read the percentiles
+/// 0 and 98 and a different centre, so the assertion pins the counted set.
+#[test]
+fn a_windowless_monochrome_frame_carries_the_automatic_window() {
+    use ocelli_wasm::remote::AUTO_WINDOW_INDEX;
+    let mut route = StagedDecode::new();
+    stage_preset_fixture(&mut route, &multipart(auto_window_fixture()));
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(400));
+    // The transferred samples are all 100 stored values, 0 to 99 as f32.
+    for (pixel, slot) in route.samples().chunks_exact(4).enumerate() {
+        let expected =
+            f32::from(u16::try_from(pixel).unwrap_or_else(|_| unreachable!("100 pixels")));
+        assert_eq!(slot, expected.to_le_bytes().as_slice(), "pixel {pixel}");
+    }
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    assert_eq!(
+        f32_at(facts, 20).to_bits(),
+        0x4247_FFF0,
+        "window center 49.99993896484375"
+    );
+    assert_eq!(
+        f32_at(facts, 24).to_bits(),
+        0x42C3_FFF0,
+        "window width 97.9998779296875"
+    );
+    assert_eq!(u32_at(facts, 28), 1, "window_fn LINEAR_EXACT");
+    assert_eq!(u32_at(facts, 32), 0, "not inverted");
+    assert_eq!(u32_at(facts, 36), 1, "window_source automatic");
+    assert_eq!(u32_at(facts, 40), AUTO_WINDOW_INDEX, "no stored pair");
+    assert_eq!(route.parse_count(), 1);
+}
+
+/// AC19. The record names SIGMOID and the pair that draws the SIGMOID
+/// bytes, PS3.3 C.11.2.1.3.1. The formula at centre 40 and width 400 over
+/// the output range 0 to 255 is y = 255 / (1 + exp(-4 * (x - 40) / 400)).
+/// The four inputs are 18.3's, the same rows the LINEAR and LINEAR_EXACT
+/// columns draw:
+///
+/// - x = -160: exp(2) = 7.389056, y is about 30.40, and the largest code
+///   not past 30.90 is 30.
+/// - x = 40: exp(0) = 1, y = 127.5 exactly, and the largest code not past
+///   128.0 is 128, the tie going up.
+/// - x = 240: exp(-2) = 0.135335, y is about 224.60, and the largest code
+///   not past 225.10 is 225.
+/// - x = -60: exp(1) = 2.718282, y is about 68.58, and the largest code
+///   not past 69.08 is 69.
+///
+/// The quantizer is `display_index`'s largest-code-not-past-half rule, so
+/// SIGMOID draws 30, 128, 225, 69 at these inputs. The scan below is that
+/// rule re-derived in the test, not a call of
+/// `ocelli_render::colour::display_index`: the render crate is an
+/// optional dependency this build does not enable, the decode-worker
+/// build keeps it out of its graph on purpose, and calling it from here
+/// would add a dev-dependency edge this slice does not take. A change to
+/// `display_index` therefore does not turn this fixture red on its own,
+/// and the browser pixel read of the row names, the F-202 browser step
+/// that is still to do, is what covers it. At the same four inputs
+/// in ascending order, -160, -60, 40, 240, the LINEAR bytes are 0, 64,
+/// 128, 255 and the LINEAR_EXACT bytes are 0, 64, 128, 255, both distinct
+/// from the SIGMOID bytes, and the 1024-wide ramp reads neither function.
+#[test]
+fn a_sigmoid_window_record_names_sigmoid_and_draws_the_sigmoid_bytes() {
+    use ocelli_core::Modality;
+    use ocelli_pixel::{VoiFunction, VoiTransform};
+    let mut route = StagedDecode::new();
+    stage_preset_fixture(&mut route, &multipart(sigmoid_fixture()));
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(16));
+    // The transferred samples are the four modality values, exact in f32.
+    let expected = [-160.0_f32, 40.0, 240.0, -60.0];
+    for (pixel, slot) in route.samples().chunks_exact(4).enumerate() {
+        let value = expected
+            .get(pixel)
+            .unwrap_or_else(|| unreachable!("four pixels"));
+        assert_eq!(slot, value.to_le_bytes().as_slice(), "pixel {pixel}");
+    }
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    assert_eq!(f32_at(facts, 20).to_bits(), 0x4220_0000, "window center 40");
+    assert_eq!(f32_at(facts, 24).to_bits(), 0x43C8_0000, "window width 400");
+    assert_eq!(u32_at(facts, 28), 2, "window_fn SIGMOID, not a ramp");
+    assert_eq!(u32_at(facts, 36), 0, "window_source file pair");
+    assert_eq!(u32_at(facts, 40), 0, "the file's first pair");
+    // The record's window, applied through the one VOI implementation, draws
+    // the row's bytes. `display_index` takes the largest code at or below
+    // display + 0.5 in f32, so the scan below is that rule.
+    let voi = VoiTransform::new(None, &[40.0], &[400.0], 0, VoiFunction::Sigmoid, 0.0, 255.0)
+        .unwrap_or_else(|error| unreachable!("the sigmoid window was refused: {error:?}"));
+    for (value, byte) in [(-160.0_f32, 30_u32), (40.0, 128), (240.0, 225), (-60.0, 69)] {
+        let display = voi.apply(Modality(value)).0;
+        let rounded = display + 0.5;
+        let mut drawn = 0_u32;
+        for code in 0..=255_u32 {
+            let level = f32::from(u16::try_from(code).unwrap_or_else(|_| unreachable!("code")));
+            if level <= rounded {
+                drawn = code;
+            }
+        }
+        assert_eq!(drawn, byte, "stored {value}");
+    }
+    assert_eq!(route.parse_count(), 1);
+}
+
+/// AC21. The palette decode side maps the STORED index through the palette,
+/// per D-23, PS3.3 C.7.6.3.1.5's descriptor rule. The descriptors declare
+/// twelve entries, first mapped input 0 and 8-bit entries, so the LUT Data
+/// bytes are the entry values themselves. Stored index 2 reads entry 2,
+/// red 200, green 100, blue 0, and stored index 5 reads entry 5, red 0,
+/// green 50, blue 250. The rescale slope 2 decoy would send a modality
+/// index to entry 4 or entry 10, which are black, and a second palette
+/// application in a render session would darken them again.
+#[test]
+fn a_palette_colour_frame_maps_the_stored_index_through_the_palette() {
+    let mut route = StagedDecode::new();
+    stage_preset_fixture(&mut route, &multipart(palette_fixture()));
+    // Three f32 display values per pixel, two pixels.
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(24));
+    // Entry 2 is (200, 100, 0) and entry 5 is (0, 50, 250), each value exact
+    // in f32 and left there by the 8-bit identity scale.
+    let expected: [f32; 6] = [200.0, 100.0, 0.0, 0.0, 50.0, 250.0];
+    for (channel, slot) in route.samples().chunks_exact(4).enumerate() {
+        let value = expected
+            .get(channel)
+            .unwrap_or_else(|| unreachable!("six channels"));
+        assert_eq!(slot, value.to_le_bytes().as_slice(), "channel {channel}");
+    }
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    assert_eq!(u32_at(facts, 0), 1, "kind colour");
+    assert_eq!(
+        f32_at(facts, 20).to_bits(),
+        0,
+        "colour carries no window centre"
+    );
+    assert_eq!(
+        f32_at(facts, 24).to_bits(),
+        0,
+        "colour carries no window width"
+    );
+    assert_eq!(u32_at(facts, 36), 1, "the colour no-window form");
+    assert_eq!(route.parse_count(), 1);
+}
+
+/// The padding row. The remote automatic window leaves the padding range
+/// out, PS3.3 C.7.5.1.1.2, exactly as the local route leaves it out. The
+/// counted set is the stored values 1 to 99: the stored zero is left out,
+/// and the padding range 100 to 149 is left out, so 99 values are counted.
+/// The ranks are AC16's, 99.div_ceil(100) = 1 and (99 * 99).div_ceil(100) =
+/// 99, so the percentiles are 1 and 99 and the window is AC16's, centre
+/// 49.99993896484375 and width 97.9998779296875. A window computed with no
+/// padding would count 1 to 149, so the low rank is 149.div_ceil(100) = 2
+/// and the high rank is 148, giving centre 74.9998779296875 and width
+/// 145.999755859375.
+#[test]
+fn the_automatic_window_leaves_the_padding_range_out() {
+    let mut route = StagedDecode::new();
+    stage_preset_fixture(&mut route, &multipart(padded_instance()));
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(600));
+    // The padding leaves samples in the transfer and out of the window. All
+    // 150 stored values are transferred, 0 to 149 as f32.
+    for (pixel, slot) in route.samples().chunks_exact(4).enumerate() {
+        let expected =
+            f32::from(u16::try_from(pixel).unwrap_or_else(|_| unreachable!("150 pixels")));
+        assert_eq!(slot, expected.to_le_bytes().as_slice(), "pixel {pixel}");
+    }
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    assert_eq!(
+        f32_at(facts, 20).to_bits(),
+        0x4247_FFF0,
+        "window center 49.99993896484375"
+    );
+    assert_eq!(
+        f32_at(facts, 24).to_bits(),
+        0x42C3_FFF0,
+        "window width 97.9998779296875"
+    );
+    assert_eq!(u32_at(facts, 28), 1, "window_fn LINEAR_EXACT");
+    assert_eq!(u32_at(facts, 36), 1, "window_source automatic");
+    assert_eq!(route.parse_count(), 1);
+}
+
+/// The padding row's limit without a value, PS3.3 C.7.5.1.1.2. A Pixel
+/// Padding Range Limit with no Pixel Padding Value cannot name a range, so
+/// the padding attributes cannot be read and the image's own automatic
+/// window refuses, the local route's window refusal, carried by the
+/// record's `window_source` 2. The frame still decodes and the samples
+/// still transfer, so a series or request window the page sends can draw
+/// it. The record carries the no-window disposition, centre 0, width 0,
+/// `window_fn` LINEAR and the automatic index, the same shape the colour
+/// no-window row records.
+#[test]
+fn a_padding_limit_without_a_value_refuses_only_the_automatic_window() {
+    use ocelli_wasm::remote::{AUTO_WINDOW_INDEX, REFUSED_AUTO_WINDOW_SOURCE};
+    let mut route = StagedDecode::new();
+    stage_preset_fixture(
+        &mut route,
+        &multipart(padding_limit_without_value_instance()),
+    );
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(600));
+    // The refusal names the window, not the frame: all 150 stored values
+    // are transferred, 0 to 149 as f32.
+    for (pixel, slot) in route.samples().chunks_exact(4).enumerate() {
+        let expected =
+            f32::from(u16::try_from(pixel).unwrap_or_else(|_| unreachable!("150 pixels")));
+        assert_eq!(slot, expected.to_le_bytes().as_slice(), "pixel {pixel}");
+    }
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    assert_eq!(f32_at(facts, 20).to_bits(), 0, "no window centre to apply");
+    assert_eq!(f32_at(facts, 24).to_bits(), 0, "no window width to apply");
+    assert_eq!(u32_at(facts, 28), 0, "window_fn LINEAR, the no-window form");
+    assert_eq!(
+        u32_at(facts, 36),
+        REFUSED_AUTO_WINDOW_SOURCE,
+        "the image's own window refused"
+    );
+    assert_eq!(u32_at(facts, 40), AUTO_WINDOW_INDEX, "no stored pair");
+    assert_eq!(route.parse_count(), 1);
+}
+
+/// The padding row's wrong order, PS3.3 C.7.5.1.1.2. For MONOCHROME2 the
+/// padding value sits at or below the limit, so Pixel Padding Value 149
+/// with Pixel Padding Range Limit 100 cannot be read as a range and the
+/// image's own automatic window refuses, the local route's window
+/// refusal, carried by the record's `window_source` 2. The samples still
+/// transfer.
+#[test]
+fn a_padding_range_in_the_wrong_order_refuses_only_the_automatic_window() {
+    use ocelli_wasm::remote::{AUTO_WINDOW_INDEX, REFUSED_AUTO_WINDOW_SOURCE};
+    let mut route = StagedDecode::new();
+    stage_preset_fixture(&mut route, &multipart(misordered_padding_instance()));
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(600));
+    for (pixel, slot) in route.samples().chunks_exact(4).enumerate() {
+        let expected =
+            f32::from(u16::try_from(pixel).unwrap_or_else(|_| unreachable!("150 pixels")));
+        assert_eq!(slot, expected.to_le_bytes().as_slice(), "pixel {pixel}");
+    }
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    assert_eq!(f32_at(facts, 20).to_bits(), 0, "no window centre to apply");
+    assert_eq!(f32_at(facts, 24).to_bits(), 0, "no window width to apply");
+    assert_eq!(
+        u32_at(facts, 36),
+        REFUSED_AUTO_WINDOW_SOURCE,
+        "the image's own window refused"
+    );
+    assert_eq!(u32_at(facts, 40), AUTO_WINDOW_INDEX, "no stored pair");
+    assert_eq!(route.parse_count(), 1);
+}
+
+/// The padding row's 24-bit bound. A range on an instance declared at 32
+/// stored bits is refused, because the padding comparison in f32 above 24
+/// stored bits could be inexact, so the image's own automatic window
+/// refuses with the record's `window_source` 2 and the samples still
+/// transfer. A loosened bound would compute the padding-excluded window
+/// over the counted values 1 to 99, centre 49.99993896484375, which is
+/// the mutation this fixture kills.
+#[test]
+fn a_padding_range_above_the_stored_bit_bound_refuses_only_the_automatic_window() {
+    use ocelli_wasm::remote::{AUTO_WINDOW_INDEX, REFUSED_AUTO_WINDOW_SOURCE};
+    let mut route = StagedDecode::new();
+    stage_preset_fixture(&mut route, &multipart(wide_padded_instance(false)));
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(600));
+    for (pixel, slot) in route.samples().chunks_exact(4).enumerate() {
+        let expected =
+            f32::from(u16::try_from(pixel).unwrap_or_else(|_| unreachable!("150 pixels")));
+        assert_eq!(slot, expected.to_le_bytes().as_slice(), "pixel {pixel}");
+    }
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    assert_eq!(f32_at(facts, 20).to_bits(), 0, "no window centre to apply");
+    assert_eq!(f32_at(facts, 24).to_bits(), 0, "no window width to apply");
+    assert_eq!(
+        u32_at(facts, 36),
+        REFUSED_AUTO_WINDOW_SOURCE,
+        "the image's own window refused"
+    );
+    assert_eq!(u32_at(facts, 40), AUTO_WINDOW_INDEX, "no stored pair");
+    assert_eq!(route.parse_count(), 1);
+}
+
+/// The padding row's stored window, PS3.3 C.11.2.1.2. The same 32-bit
+/// padded instance with Window Center 64 and Window Width 128 stored
+/// decodes at that pair with `window_source` 0, because a stored window
+/// never reads the padding, the local route's explicit-window path. The
+/// samples still transfer, so the page draws the same bytes the local
+/// route draws at the same pair.
+#[test]
+fn a_stored_window_still_applies_when_the_padding_is_refused() {
+    let mut route = StagedDecode::new();
+    stage_preset_fixture(&mut route, &multipart(wide_padded_instance(true)));
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(600));
+    for (pixel, slot) in route.samples().chunks_exact(4).enumerate() {
+        let expected =
+            f32::from(u16::try_from(pixel).unwrap_or_else(|_| unreachable!("150 pixels")));
+        assert_eq!(slot, expected.to_le_bytes().as_slice(), "pixel {pixel}");
+    }
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    assert_eq!(f32_at(facts, 20).to_bits(), 0x4280_0000, "window center 64");
+    assert_eq!(f32_at(facts, 24).to_bits(), 0x4300_0000, "window width 128");
+    assert_eq!(u32_at(facts, 28), 0, "window_fn LINEAR");
+    assert_eq!(u32_at(facts, 36), 0, "window_source file pair");
+    assert_eq!(u32_at(facts, 40), 0, "the file's first pair");
+    assert_eq!(route.parse_count(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Slice R2. The F-240 ICC subset on the decode route, PS3.3 C.7.6.3.1.6, and
+// the JPEG XL JPEG Recompression refusal, PS3.5 Annex A. The applied
+// profile is the committed F-240 gamma-1.0 fixture the icc.rs rows run
+// against, and the refused shapes are built with the minimal-profile shape
+// of crates/ocelli-pixel/tests/icc.rs:134.
+// ---------------------------------------------------------------------------
+
+/// The tier C byte rule, `docs/lld/render-graph.md`, the same rule
+/// `crates/ocelli-pixel/tests/icc.rs:80` implements: a value at or below 0
+/// stores 0, a value at or above 255 stores 255, and otherwise the nearest
+/// code stores with a tie to the even code.
+fn byte(value: f32) -> u8 {
+    use ocelli_core::exact_f32_integer;
+    if !value.is_finite() || value <= 0.0 {
+        return 0;
+    }
+    if value >= 255.0 {
+        return 255;
+    }
+    let floor = value.floor();
+    let Ok(exact) = exact_f32_integer(floor) else {
+        return 0;
+    };
+    let frac = value - floor;
+    let floor_is_even = exact.magnitude % 2 == 0;
+    let tie = frac.to_bits() == 0.5_f32.to_bits();
+    let up = frac > 0.5 || (tie && !floor_is_even);
+    let code = exact.magnitude + u64::from(up);
+    u8::try_from(code).unwrap_or(255)
+}
+
+/// A colour instance carrying an ICC Profile element, PS3.3 C.7.6.3.1.6's
+/// `(0028,2000)`. Five 8-bit RGB pixels store the device codes 5, 64, 128,
+/// 192 and 255, one code per pixel, interleaved, so the ICC rows of
+/// `crates/ocelli-pixel/tests/icc.rs:322` to `:344` read directly off the
+/// samples. The device code 5 row is the knee row: reading the transfer
+/// function's knee as the decode threshold would answer about 64.6 there
+/// instead of 38, `icc.rs:315` to `:320`. `icc` is the profile bytes, or
+/// None for the twin without a profile.
+fn icc_rgb_instance(icc: Option<&[u8]>) -> Vec<u8> {
+    let mut pixels = Vec::new();
+    for value in [5_u8, 64, 128, 192, 255] {
+        pixels.extend([value, value, value]);
+    }
+    // PS3.5 6.2: an OB value pads to even length. The pad adds no profile
+    // byte, because every ICC.1 tag is padded to four bytes.
+    pixels.push(0);
+    let mut dataset = [
+        text(8, 0x16, "UI", SOP),
+        text(8, 0x18, "UI", INSTANCE),
+        text(0x20, 0x0d, "UI", STUDY),
+        text(0x20, 0x0e, "UI", SERIES),
+        us(2, 3),
+        us(6, 0),
+        text(0x28, 4, "CS", "RGB"),
+        text(0x28, 8, "IS", "1"),
+        us(0x10, 5),
+        us(0x11, 1),
+        us(0x100, 8),
+        us(0x101, 8),
+        us(0x102, 7),
+        us(0x103, 0),
+    ]
+    .concat();
+    if let Some(profile) = icc {
+        dataset.extend(el(0x28, 0x2000, "OB", profile.to_vec()));
+    }
+    dataset.extend(el(0x7fe0, 0x10, "OB", pixels));
+    flat_instance(&dataset)
+}
+
+/// One tag's signature and its payload bytes, `icc.rs`'s own shape.
+type IccTag = ([u8; 4], Vec<u8>);
+
+/// Assemble a refused profile with the minimal-profile shape of
+/// `crates/ocelli-pixel/tests/icc.rs:134`: the ICC.1:2022 7.2 header over
+/// the 7.3 tag table, each tag padded to its four-byte boundary, and the
+/// size field written last. The header carries 7.2.4's version 4.4.0.0,
+/// 7.2.9's signature and 7.2.16's D50 illuminant.
+fn refused_profile(class: &[u8; 4], space: &[u8; 4], pcs: &[u8; 4], tags: &[IccTag]) -> Vec<u8> {
+    let mut out = vec![0_u8; 128];
+    out.get_mut(8..12)
+        .unwrap_or_default()
+        .copy_from_slice(&[0x04, 0x40, 0x00, 0x00]);
+    out.get_mut(12..16)
+        .unwrap_or_default()
+        .copy_from_slice(class);
+    out.get_mut(16..20)
+        .unwrap_or_default()
+        .copy_from_slice(space);
+    out.get_mut(20..24).unwrap_or_default().copy_from_slice(pcs);
+    out.get_mut(36..40)
+        .unwrap_or_default()
+        .copy_from_slice(b"acsp");
+    out.get_mut(68..80).unwrap_or_default().copy_from_slice(&[
+        0x00, 0x00, 0xF6, 0xD6, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0xD3, 0x2D,
+    ]);
+    let mut entries = Vec::new();
+    entries.extend_from_slice(&u32::try_from(tags.len()).unwrap_or(0).to_be_bytes());
+    let mut offset = 128 + 4 + tags.len() * 12;
+    for (signature, payload) in tags {
+        entries.extend_from_slice(signature);
+        entries.extend_from_slice(&u32::try_from(offset).unwrap_or(u32::MAX).to_be_bytes());
+        entries.extend_from_slice(
+            &u32::try_from(payload.len())
+                .unwrap_or(u32::MAX)
+                .to_be_bytes(),
+        );
+        offset += payload.len();
+        offset = offset.div_ceil(4) * 4;
+    }
+    out.extend_from_slice(&entries);
+    for (_signature, payload) in tags {
+        out.extend_from_slice(payload);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+    }
+    let size = u32::try_from(out.len()).unwrap_or(u32::MAX);
+    out.get_mut(0..4)
+        .unwrap_or_default()
+        .copy_from_slice(&size.to_be_bytes());
+    out
+}
+
+/// AC22. The committed F-240 gamma-1.0 sRGB matrix profile,
+/// `crates/ocelli-pixel/tests/fixtures/icc/gamma1.icc`, the exact bytes the
+/// fixture rows of `crates/ocelli-pixel/tests/icc.rs` run against and the
+/// same published colourants its hand computation derives, ICC.1:2022
+/// Table 7 and the sRGB characterisation note. Its TRC is the
+/// u8Fixed8Number 1.0, so the linear value is the device code over 255 and
+/// the IEC 61966-2-1 encoding gives, per channel, about 38.25, 137.2066,
+/// 187.845, 224.9999 and 255, hand-computed at `icc.rs:309` to `:344`. The
+/// decode route applies the profile once, at stage 4, so the transferred
+/// samples carry the transform, the record marks `icc` 1, and the u8
+/// replies are the hand rows 38, 137, 188, 225 and 255.
+#[test]
+fn an_icc_profile_in_the_f240_subset_is_applied_decode_side() {
+    use ocelli_core::Stored;
+    use ocelli_pixel::{
+        ColorTransform, DecodedLayout, DecodedPhotometric, IccProfile, IccTransform,
+        PhotometricInterpretation, PixelDataEncoding, PlanarConfiguration, Rgb, SampleLayout,
+    };
+    // icc.rs's one tolerance, its module comment: the s15Fixed16 colourant
+    // quantisation reaches at most 0.0029 of 255 on these rows, and the
+    // smallest wrong implementation moves a row by about 0.31.
+    const TOLERANCE: f32 = 0.05;
+    let profile: &[u8] = include_bytes!("../../ocelli-pixel/tests/fixtures/icc/gamma1.icc");
+    // The independent expected route: the pixel crate's own transform over
+    // the fixture samples, the route icc.rs proves by hand, built here from
+    // the published constants and never from the decode route's output.
+    let layout = SampleLayout::new(
+        3,
+        PhotometricInterpretation::Rgb,
+        Some(PlanarConfiguration::Interleaved),
+    )
+    .unwrap_or_else(|error| unreachable!("an interleaved RGB layout: {error:?}"));
+    let transform = ColorTransform::resolve(
+        layout,
+        PixelDataEncoding::Native,
+        DecodedPhotometric::Preserved,
+        DecodedLayout::Preserved,
+        None,
+    )
+    .unwrap_or_else(|error| unreachable!("an RGB route: {error:?}"))
+    .with_icc(IccTransform::from(
+        IccProfile::parse(profile)
+            .unwrap_or_else(|error| unreachable!("the F-240 profile parses: {error:?}")),
+    ));
+    let stored: Vec<Stored> = [5.0_f32, 64.0, 128.0, 192.0, 255.0]
+        .into_iter()
+        .flat_map(|value| [value, value, value])
+        .map(Stored)
+        .collect();
+    let mut expected = vec![Rgb::BLACK; 5];
+    transform
+        .map_into(&stored, &mut expected, 5)
+        .unwrap_or_else(|error| unreachable!("the expected route maps: {error:?}"));
+
+    let mut route = StagedDecode::new();
+    stage_preset_fixture(&mut route, &multipart(icc_rgb_instance(Some(profile))));
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(60));
+    let samples = route.samples();
+    assert_eq!(samples.len(), 60, "five pixels, three f32 channels each");
+    let mut replies = [0_u8; 5];
+    for (pixel, want) in expected.iter().enumerate() {
+        let at = pixel * 12;
+        let channel = |start: usize| {
+            f32::from_le_bytes(
+                samples
+                    .get(start..start + 4)
+                    .and_then(|slot| slot.try_into().ok())
+                    .unwrap_or_else(|| unreachable!("sample at {start}")),
+            )
+        };
+        let (red, green, blue) = (channel(at), channel(at + 4), channel(at + 8));
+        assert!(
+            (red - want.r).abs() < TOLERANCE
+                && (green - want.g).abs() < TOLERANCE
+                && (blue - want.b).abs() < TOLERANCE,
+            "pixel {pixel} was ({red}, {green}, {blue}), wanted ({}, {}, {})",
+            want.r,
+            want.g,
+            want.b
+        );
+        let reply = byte(red);
+        assert_eq!(byte(green), reply, "a neutral pixel stays neutral");
+        assert_eq!(byte(blue), reply, "a neutral pixel stays neutral");
+        *replies
+            .get_mut(pixel)
+            .unwrap_or_else(|| unreachable!("five rows")) = reply;
+    }
+    assert_eq!(
+        replies,
+        [38, 137, 188, 225, 255],
+        "the hand rows of icc.rs:339 to :343"
+    );
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    assert_eq!(u32_at(facts, 44), 1, "the profile is applied");
+    assert_eq!(u32_at(facts, 48), 0, "an applied profile names no kind");
+    assert_eq!(route.parse_count(), 1);
+}
+
+/// AC22's twin. The same frame without the profile draws the device codes
+/// unchanged, exact in f32 through the 8-bit identity scale, so the applied
+/// profile's samples differ from these by the profile's transform. A route
+/// that drops the profile quietly would transfer these bytes for both
+/// frames.
+#[test]
+fn the_same_frame_without_the_profile_keeps_the_device_codes() {
+    let mut route = StagedDecode::new();
+    stage_preset_fixture(&mut route, &multipart(icc_rgb_instance(None)));
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(60));
+    // Three interleaved f32 channels per pixel, so flat channel i carries
+    // device code i / 3.
+    for (channel, slot) in route.samples().chunks_exact(4).enumerate() {
+        let wanted = [5.0_f32, 64.0, 128.0, 192.0, 255.0]
+            .get(channel / 3)
+            .unwrap_or_else(|| unreachable!("fifteen channels"));
+        assert_eq!(slot, wanted.to_le_bytes().as_slice(), "channel {channel}");
+    }
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    assert_eq!(u32_at(facts, 44), 0, "no profile present");
+    assert_eq!(u32_at(facts, 48), 0, "no kind");
+    assert_eq!(route.parse_count(), 1);
+}
+
+/// AC23. The three refused profile kinds the record names, PS3.3
+/// C.7.6.3.1.6 with D-30's named notice. Each frame still draws in device
+/// RGB, the samples unchanged, and the record marks `icc` 2 with `icc_kind`
+/// 1, 9 and 10, the folder viewer's `read_profile` order restated in the
+/// route's `icc_kinds` table. A silent device-RGB draw with no notice would
+/// carry `icc` 0, a refusal that left the frame undrawn would decode
+/// nothing, and a kind list that is not the 15 of `colour.rs:89` to `:109`
+/// would renumber these.
+#[test]
+fn refused_icc_profiles_keep_device_rgb_and_name_their_kind() {
+    // Kind 1, a lookup-table profile. ICC.1:2022 8.10: one A2B0 tag asks
+    // for the lookup-table answer.
+    let lut = refused_profile(b"mntr", b"RGB ", b"XYZ ", &[(*b"A2B0", vec![0; 4])]);
+    // Kind 9, an unsupported data colour space, ICC.1:2022 Table 19.
+    let cmyk = refused_profile(b"mntr", b"CMYK", b"XYZ ", &[]);
+    // Kind 10, a Lab PCS, ICC.1:2022 7.2.7.
+    let lab = refused_profile(b"mntr", b"RGB ", b"Lab ", &[]);
+    for (profile, kind) in [(lut, 1_u32), (cmyk, 9), (lab, 10)] {
+        let mut route = StagedDecode::new();
+        stage_preset_fixture(&mut route, &multipart(icc_rgb_instance(Some(&profile))));
+        assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(60));
+        // Three interleaved f32 channels per pixel, so flat channel i
+        // carries device code i / 3.
+        for (channel, slot) in route.samples().chunks_exact(4).enumerate() {
+            let wanted = [5.0_f32, 64.0, 128.0, 192.0, 255.0]
+                .get(channel / 3)
+                .unwrap_or_else(|| unreachable!("fifteen channels"));
+            assert_eq!(slot, wanted.to_le_bytes().as_slice(), "channel {channel}");
+        }
+        let facts = route.facts();
+        assert_eq!(facts.len(), 76);
+        assert_eq!(u32_at(facts, 44), 2, "present and not applied");
+        assert_eq!(u32_at(facts, 48), kind, "the record's kind code");
+        assert_eq!(route.parse_count(), 1);
+    }
+}
+
+/// AC8. A staged instance whose transfer syntax is JPEG XL JPEG
+/// Recompression, PS3.5 Annex A's `1.2.840.10008.1.2.4.111`, is known to
+/// the registry (`crates/ocelli-codec/src/registry.rs:38`'s
+/// `KNOWN_TRANSFER_SYNTAXES`) and unregistered in this build, so the stage
+/// refuses by name with `unsupported-syntax` and changes nothing. The
+/// worker stays usable: the same route stages and decodes a following
+/// valid instance, both before any draw and again after a settled one, so
+/// a refusal poisons nothing.
+#[test]
+fn a_jpeg_xl_jpeg_recompression_stage_refuses_by_name_and_the_worker_stays_usable() {
+    const JPEG_XL_JPEG_RECOMPRESSION: &str = "1.2.840.10008.1.2.4.111";
+    assert!(
+        ocelli_codec::KNOWN_TRANSFER_SYNTAXES.contains(&JPEG_XL_JPEG_RECOMPRESSION),
+        "the syntax is known to the registry"
+    );
+    let mut route = StagedDecode::new();
+    // Before any draw: a fresh route refuses by name.
+    let mut staged = stage_preset_fixture_result(&mut route, &multipart(jpeg_xl_instance()));
+    assert_eq!(
+        staged.err().as_deref(),
+        Some("unsupported-syntax"),
+        "the refusal is named, not a generic decode error"
+    );
+    // The refusal leaves a staged body or an admitted slot held, which the
+    // release's 1 shows.
+    assert_eq!(route.release_body(), 1);
+    // A following valid instance stages and decodes. AC16's fixture is ten
+    // by ten, so one hundred f32 modality values, 400 bytes.
+    stage_preset_fixture(&mut route, &multipart(auto_window_fixture()));
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(400));
+    assert_eq!(route.facts().len(), 76);
+    // After a settled draw: the refusal again, then recovery on the same
+    // route.
+    assert_eq!(route.release_body(), 1);
+    staged = stage_preset_fixture_result(&mut route, &multipart(jpeg_xl_instance()));
+    assert_eq!(staged.err().as_deref(), Some("unsupported-syntax"));
+    assert_eq!(route.release_body(), 1);
+    stage_preset_fixture(&mut route, &multipart(auto_window_fixture()));
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(400));
+    assert_eq!(route.facts().len(), 76);
+    assert_eq!(route.parse_count(), 1);
+}
+
+/// `stage_preset_fixture`'s Result form, for a staged body that is expected
+/// to refuse: the body is admitted and written exactly the same way, and
+/// the stage outcome returns to the caller.
+fn stage_preset_fixture_result(route: &mut StagedDecode, body: &[u8]) -> Result<String, String> {
+    let len = u32::try_from(body.len()).unwrap_or_default();
+    let address = route.alloc(len);
+    assert_ne!(address, 0);
+    let ticket = route.bulk_ticket();
+    route
+        .bulk_mut(address)
+        .unwrap_or_else(|| unreachable!("admitted synthetic slot"))
+        .copy_from_slice(body);
+    route
+        .stage_body(ticket, len, BOUNDARY, STUDY, SERIES, INSTANCE)
+        .map(|frames| format!("{frames}"))
+        .map_err(|error| error.code().to_owned())
+}
+
+/// AC8. A monochrome instance whose transfer syntax is JPEG XL JPEG
+/// Recompression. PS3.5 A.4: an encapsulated transfer syntax carries Pixel
+/// Data as an undefined-length OB holding an empty Basic Offset Table item
+/// and one fragment, the shape the bounded parse requires before the
+/// stage-time registry lookup refuses the syntax.
+fn jpeg_xl_instance() -> Vec<u8> {
+    let meta = [
+        el(2, 1, "OB", vec![0, 1]),
+        text(2, 2, "UI", SOP),
+        text(2, 3, "UI", INSTANCE),
+        text(2, 0x10, "UI", "1.2.840.10008.1.2.4.111"),
+        text(2, 0x12, "UI", "2.25.202099"),
+    ]
+    .concat();
+    let mut file = vec![0; 128];
+    file.extend(b"DICM");
+    file.extend(el(
+        2,
+        0,
+        "UL",
+        u32::try_from(meta.len())
+            .unwrap_or_else(|_| unreachable!("tiny meta"))
+            .to_le_bytes()
+            .to_vec(),
+    ));
+    file.extend(meta);
+    // The encapsulated Pixel Data element, PS3.5 A.4 and 7.5: OB with an
+    // undefined length, an empty Basic Offset Table item, one fragment and
+    // the sequence end. The fragment bytes are never read: the refusal
+    // happens at the stage-time registry lookup, before any frame decode.
+    let mut pixel = vec![0xe0, 0x7f, 0x10, 0x00];
+    pixel.extend(b"OB");
+    pixel.extend([0, 0]);
+    pixel.extend(0xffff_ffff_u32.to_le_bytes());
+    pixel.extend(item(Vec::new()));
+    pixel.extend(item(vec![0; 16]));
+    pixel.extend(0xfffe_u16.to_le_bytes());
+    pixel.extend(0xe0dd_u16.to_le_bytes());
+    pixel.extend(0_u32.to_le_bytes());
+    file.extend(
+        [
+            text(8, 0x16, "UI", SOP),
+            text(8, 0x18, "UI", INSTANCE),
+            text(0x20, 0x0d, "UI", STUDY),
+            text(0x20, 0x0e, "UI", SERIES),
+            us(2, 1),
+            text(0x28, 4, "CS", "MONOCHROME2"),
+            text(0x28, 8, "IS", "1"),
+            us(0x10, 15),
+            us(0x11, 10),
+            us(0x100, 16),
+            us(0x101, 16),
+            us(0x102, 15),
+            us(0x103, 0),
+            text(0x28, 0x1052, "DS", "0"),
+            text(0x28, 0x1053, "DS", "1"),
+            pixel,
+        ]
+        .concat(),
+    );
+    file
+}
+
+/// A no-window 2 by 2 16-bit MONOCHROME2 file, rescale 1 and 0, so the
+/// decode takes the automatic window over this frame's own samples. The
+/// frame's bytes are the four stored samples 100, 200, 300 and 400, which
+/// the identity rescale leaves as they are.
+fn no_window_auto_fixture() -> Vec<u8> {
+    let meta = [
+        el(2, 1, "OB", vec![0, 1]),
+        text(2, 2, "UI", SOP),
+        text(2, 3, "UI", INSTANCE),
+        text(2, 0x10, "UI", "1.2.840.10008.1.2.1"),
+        text(2, 0x12, "UI", "2.25.202099"),
+    ]
+    .concat();
+    let mut file = vec![0; 128];
+    file.extend(b"DICM");
+    file.extend(el(
+        2,
+        0,
+        "UL",
+        u32::try_from(meta.len())
+            .unwrap_or_else(|_| unreachable!("tiny fixture"))
+            .to_le_bytes()
+            .to_vec(),
+    ));
+    file.extend(meta);
+    let pixels: Vec<u8> = [100_u16, 200, 300, 400]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    file.extend(
+        [
+            text(8, 0x16, "UI", SOP),
+            text(8, 0x18, "UI", INSTANCE),
+            text(8, 0x60, "CS", "CT"),
+            text(0x20, 0x0d, "UI", STUDY),
+            text(0x20, 0x0e, "UI", SERIES),
+            us(2, 1),
+            text(0x28, 4, "CS", "MONOCHROME2"),
+            us(0x10, 2),
+            us(0x11, 2),
+            us(0x100, 16),
+            us(0x101, 16),
+            us(0x102, 15),
+            us(0x103, 0),
+            text(0x28, 0x1052, "DS", "0"),
+            text(0x28, 0x1053, "DS", "1"),
+            el(0x7fe0, 0x10, "OW", pixels),
+        ]
+        .concat(),
+    );
+    multipart(file)
+}
+
+/// F-277 fix round 2. The no-window monochrome decode records the
+/// library's automatic window, PS3.3 C.11.2.1.3.2, and the library's
+/// window over these samples matches the hand derivation below.
+/// The percentiles are the nearest-rank rule's, `ceil(n / 100)` and
+/// `ceil(99 n / 100)` over the counted values: four counted values of
+/// 100, 200, 300 and 400, none stored zero and no padding, give low 100
+/// and high 400, a Percentile window. The record's centre and width are
+/// the library's own window over those same four values, compared by
+/// bits, and window_fn, window_source and window_index are LINEAR_EXACT,
+/// 1 and the automatic index.
+#[test]
+fn independent_no_window_records_the_library_window_hand_checked() {
+    use ocelli_pixel::{
+        AutoWindowBasis, ByteOrder, ImageDimensions, ModalityTransform, PhotometricInterpretation,
+        PixelRepresentation, SampleLayout, StoredBits, StoredPixelDescription, auto_window_frame,
+    };
+
+    let body = no_window_auto_fixture();
+    let len = u32::try_from(body.len()).unwrap_or_else(|_| unreachable!("tiny fixture"));
+    let mut route = StagedDecode::new();
+    let address = route.alloc(len);
+    assert_ne!(address, 0, "admit a small synthetic body before any write");
+    let ticket = route.bulk_ticket();
+    route
+        .bulk_mut(address)
+        .unwrap_or_else(|| unreachable!("admitted slot"))
+        .copy_from_slice(&body);
+    let staged = route
+        .stage_body(ticket, len, BOUNDARY, STUDY, SERIES, INSTANCE)
+        .map_err(|error| error.code());
+    assert!(
+        staged.is_ok(),
+        "no-window fixture staging failed: {staged:?}"
+    );
+    let pixels: Vec<u8> = [100_u16, 200, 300, 400]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let sample_len = route
+        .decode_staged(0, STUDY, SERIES, INSTANCE)
+        .map_err(|error| error.code());
+    assert_eq!(sample_len, Ok(16), "four identity-rescaled f32 samples");
+    // 100.0, 200.0, 300.0 and 400.0 as binary32, little endian, the
+    // identity rescale's own values.
+    assert_eq!(
+        route.samples(),
+        &[0, 0, 200, 66, 0, 0, 72, 67, 0, 0, 150, 67, 0, 0, 200, 67]
+    );
+
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    let read_u32 = |at: usize| {
+        u32::from_le_bytes(
+            facts
+                .get(at..at + 4)
+                .unwrap_or_else(|| unreachable!("76-byte record"))
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("four bytes")),
+        )
+    };
+    assert_eq!(read_u32(28), 1, "window_fn LINEAR_EXACT");
+    assert_eq!(read_u32(36), 1, "window_source, the automatic window");
+    assert_eq!(read_u32(40), 0xffff_ffff, "window_index AUTO_WINDOW_INDEX");
+
+    let dimensions = ImageDimensions::new(2, 2)
+        .unwrap_or_else(|error| unreachable!("the dimensions were refused: {error:?}"));
+    let layout = SampleLayout::new(1, PhotometricInterpretation::Monochrome2, None)
+        .unwrap_or_else(|error| unreachable!("the layout was refused: {error:?}"));
+    let bits = StoredBits::new(16, 16, 15, PixelRepresentation::Unsigned)
+        .unwrap_or_else(|error| unreachable!("the bits were refused: {error:?}"));
+    let description = StoredPixelDescription::new(dimensions, layout, bits);
+    let modality = ModalityTransform::new(None, Some(1.0), Some(0.0))
+        .unwrap_or_else(|error| unreachable!("the rescale was refused: {error:?}"));
+    let provider = auto_window_frame(
+        &pixels,
+        &description,
+        ByteOrder::LittleEndian,
+        &modality,
+        None,
+    )
+    .unwrap_or_else(|error| unreachable!("the described frame reads: {error:?}"));
+    assert_eq!(provider.basis, AutoWindowBasis::Percentile);
+    assert_eq!(provider.counted, 4);
+    // The identity rescale moves nothing, so the percentiles are the stored
+    // samples' own binary32 values, compared by bits.
+    assert_eq!(provider.low.to_bits(), 100.0_f32.to_bits());
+    assert_eq!(provider.high.to_bits(), 400.0_f32.to_bits());
+    assert!(
+        provider.center > 100.0 && provider.center < 400.0 && provider.width > 0.0,
+        "a Percentile window spans its percentiles"
+    );
+    assert_eq!(
+        read_u32(20),
+        provider.center.to_bits(),
+        "the recorded centre is the library's window for these samples"
+    );
+    assert_eq!(
+        read_u32(24),
+        provider.width.to_bits(),
+        "the recorded width is the library's window for these samples"
+    );
+    let _released = route.release_body();
+}
+
+// ---------------------------------------------------------------------------
+// F-202 slice V1. The AC1, AC2, AC17 and AC20 record rows and the D1
+// refusal pins. The drawn-byte halves of AC1, AC2, AC18 and AC20 live in
+// examples/folder-viewer/tests/remote_route.rs, where the render session is
+// a dependency this crate's decode-only build keeps out of its graph.
+// ---------------------------------------------------------------------------
+
+/// The 4 by 1 signed monochrome body the AC1 and AC20 rows share, HLD 18.2
+/// and 18.3, PS3.3 C.11.1 and C.11.2.1.2. Columns 4, Rows 1, 16-bit words,
+/// Pixel Representation 1, rescale slope 1 and intercept 0, so the stored
+/// values -160, -60, 40 and 240 are themselves the modality values. The
+/// window is centre 40, width 400, and the VOI LUT Function element is left
+/// out, so C.11.2.1.2.2's LINEAR default stands. `photometric` picks
+/// MONOCHROME2 for AC1 and MONOCHROME1 for AC20.
+fn windowed_monochrome_instance(photometric: &str) -> Vec<u8> {
+    let stored = [-160_i16, -60, 40, 240]
+        .into_iter()
+        .flat_map(i16::to_le_bytes)
+        .collect();
+    flat_instance(
+        &[
+            text(8, 0x16, "UI", SOP),
+            text(8, 0x18, "UI", INSTANCE),
+            text(0x20, 0x0d, "UI", STUDY),
+            text(0x20, 0x0e, "UI", SERIES),
+            us(2, 1),
+            text(0x28, 4, "CS", photometric),
+            text(0x28, 8, "IS", "1"),
+            us(0x10, 1),
+            us(0x11, 4),
+            us(0x100, 16),
+            us(0x101, 16),
+            us(0x102, 15),
+            us(0x103, 1),
+            text(0x28, 0x1050, "DS", "40"),
+            text(0x28, 0x1051, "DS", "400"),
+            text(0x28, 0x1052, "DS", "0"),
+            text(0x28, 0x1053, "DS", "1"),
+            el(0x7fe0, 0x10, "OW", stored),
+        ]
+        .concat(),
+    )
+}
+
+/// AC1. The decode route transfers the file window as the record, never
+/// applied to the samples, PS3.3 C.11.1 and C.11.2.1.2.1 over HLD 18.3's
+/// four rows. Rescale slope 1 and intercept 0 are exact in f32, so the
+/// transferred samples are the stored values themselves: -160.0, -60.0,
+/// 40.0 and 240.0, each exact in binary32. The LINEAR displays, hand-computed
+/// through C.11.2.1.2.1 at centre 40, width 400, output 0 to 255, where
+/// c - 0.5 is 39.5 and (w - 1) / 2 is 199.5:
+///
+/// - x = -160: the lower bound c - 0.5 - (w - 1) / 2 is -160 exactly and
+///   the comparison is <=, so the display is ymin, 0.000.
+/// - x = -60: ((-60 - 39.5) / 399 + 0.5) * 255 = 0.2506265... * 255 =
+///   63.9098, HLD 18.3's 63.910.
+/// - x = 40: ((40 - 39.5) / 399 + 0.5) * 255 = 0.5012531... * 255 =
+///   127.8196, HLD 18.3's 127.819.
+/// - x = 240: the upper bound c - 0.5 + (w - 1) / 2 is 239 and 240 is above
+///   it, so the display is ymax, 255.000.
+///
+/// The session draw of these same samples reads the device bytes 0, 64,
+/// 128 and 255 through the 1024-wide ramp, the drawn half pinned in
+/// remote_route.rs. A decode route that also applied the file window would
+/// transfer the display values instead and the sample assertion below
+/// would read them red, and a JavaScript LUT beside the Rust one would
+/// double-apply the window, which this sample assertion and the session's
+/// single application both reject.
+#[test]
+fn independent_linear_record_keeps_the_modality_samples_unwindowed() {
+    let mut route = StagedDecode::new();
+    stage_preset_fixture(
+        &mut route,
+        &multipart(windowed_monochrome_instance("MONOCHROME2")),
+    );
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(16));
+    // The transferred samples are the four modality values, exact in f32.
+    let expected = [-160.0_f32, -60.0, 40.0, 240.0];
+    for (pixel, slot) in route.samples().chunks_exact(4).enumerate() {
+        let value = expected
+            .get(pixel)
+            .unwrap_or_else(|| unreachable!("four pixels"));
+        assert_eq!(slot, value.to_le_bytes().as_slice(), "pixel {pixel}");
+    }
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    assert_eq!(f32_at(facts, 20).to_bits(), 0x4220_0000, "window center 40");
+    assert_eq!(f32_at(facts, 24).to_bits(), 0x43C8_0000, "window width 400");
+    assert_eq!(u32_at(facts, 28), 0, "window_fn LINEAR, the absent default");
+    assert_eq!(u32_at(facts, 32), 0, "MONOCHROME2 is not inverted");
+    assert_eq!(u32_at(facts, 36), 0, "window_source file pair");
+    assert_eq!(u32_at(facts, 40), 0, "the file's first pair");
+    assert_eq!(route.parse_count(), 1);
+}
+
+/// AC2. Rescale slope 2 reaches the transferred samples, PS3.3 C.11.1 and
+/// C.11.2.1.2.1. A 2 by 1 unsigned instance stores 20 and 40, rescale
+/// slope 2 and intercept 0, so the modality values are 2 * 20 = 40 and
+/// 2 * 40 = 80, both exact in f32. The window is the same centre 40,
+/// width 400 LINEAR pair. The LINEAR displays, hand-computed through
+/// C.11.2.1.2.1 as in AC1:
+///
+/// - x = 40: ((40 - 39.5) / 399 + 0.5) * 255 = 127.819, which the 1024-wide
+///   ramp draws as 128.
+/// - x = 80: ((80 - 39.5) / 399 + 0.5) * 255 = 153.383, which the ramp
+///   draws as 153.
+///
+/// The session draw of these samples reads 128 and 153, pinned in
+/// remote_route.rs. Each decoy the row names is distinct at the same
+/// positions and the exact sample assertion rejects all three: skipping
+/// the rescale transfers 20 and 40, which draw 115 and 128, a slope of
+/// 0.5 transfers 10 and 20, which draw 109 and 115, and an inverted slope
+/// of -2 transfers -40 and -80, which draw 77 and 51.
+#[test]
+fn independent_rescale_slope_reaches_the_modality_samples() {
+    let stored = [20_u16, 40]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mut route = StagedDecode::new();
+    stage_preset_fixture(
+        &mut route,
+        &multipart(flat_instance(
+            &[
+                text(8, 0x16, "UI", SOP),
+                text(8, 0x18, "UI", INSTANCE),
+                text(0x20, 0x0d, "UI", STUDY),
+                text(0x20, 0x0e, "UI", SERIES),
+                us(2, 1),
+                text(0x28, 4, "CS", "MONOCHROME2"),
+                text(0x28, 8, "IS", "1"),
+                us(0x10, 1),
+                us(0x11, 2),
+                us(0x100, 16),
+                us(0x101, 16),
+                us(0x102, 15),
+                us(0x103, 0),
+                text(0x28, 0x1050, "DS", "40"),
+                text(0x28, 0x1051, "DS", "400"),
+                text(0x28, 0x1052, "DS", "0"),
+                text(0x28, 0x1053, "DS", "2"),
+                el(0x7fe0, 0x10, "OW", stored),
+            ]
+            .concat(),
+        )),
+    );
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(8));
+    // The transferred samples are the two modality values, exact in f32.
+    let expected = [40.0_f32, 80.0];
+    for (pixel, slot) in route.samples().chunks_exact(4).enumerate() {
+        let value = expected
+            .get(pixel)
+            .unwrap_or_else(|| unreachable!("two pixels"));
+        assert_eq!(slot, value.to_le_bytes().as_slice(), "pixel {pixel}");
+    }
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    assert_eq!(f32_at(facts, 20).to_bits(), 0x4220_0000, "window center 40");
+    assert_eq!(f32_at(facts, 24).to_bits(), 0x43C8_0000, "window width 400");
+    assert_eq!(u32_at(facts, 28), 0, "window_fn LINEAR, the absent default");
+    assert_eq!(u32_at(facts, 36), 0, "window_source file pair");
+    assert_eq!(route.parse_count(), 1);
+}
+
+/// AC3's declared Rust half, slice V4. `stage_body`'s identity triple check
+/// refuses a wrong expected instance UID before any decode, the identity
+/// rules `ocelli-dicom`'s triple check cites, PS3.5 6.2 and 9.1. The body
+/// is a valid bounded Part 10 RLE Lossless instance whose codestream cannot
+/// decode: its one fragment is 28 bytes, shorter than the 64-byte RLE
+/// header PS3.5 G.5 defines, so the header read refuses it before any
+/// segment count is read, and an implementation that decoded first would
+/// answer `decode`, never
+/// `wrong-uid`. The positive control stages the same body under the correct
+/// identity and then fails the frame decode with `decode`, which proves the
+/// refusal the row names is the identity check's and not the codestream's.
+/// The expected mismatch is injected in the stage arguments alone, the
+/// page's `ocelli-test-wrong-uid` shape, so the body itself is never
+/// touched.
+#[test]
+fn stage_body_refuses_a_wrong_expected_uid_before_any_decode() {
+    let body = multipart(broken_rle_instance());
+    let len = u32::try_from(body.len()).unwrap_or_else(|_| unreachable!("tiny body"));
+    // The positive control: the correct identity stages the body, and the
+    // codestream itself is what fails the frame decode.
+    {
+        let mut route = StagedDecode::new();
+        let address = route.alloc(len);
+        assert_ne!(address, 0, "admit a small synthetic body before any write");
+        let ticket = route.bulk_ticket();
+        route
+            .bulk_mut(address)
+            .unwrap_or_else(|| unreachable!("admitted slot"))
+            .copy_from_slice(&body);
+        assert_eq!(
+            route
+                .stage_body(ticket, len, BOUNDARY, STUDY, SERIES, INSTANCE)
+                .map_err(|error| error.code()),
+            Ok(1),
+            "the correct identity stages the RLE body whose codestream cannot decode"
+        );
+        assert_eq!(
+            route
+                .decode_staged(0, STUDY, SERIES, INSTANCE)
+                .map_err(|error| error.code()),
+            Err("decode"),
+            "the fragment shorter than the RLE header is what refuses the frame decode"
+        );
+    }
+    // The row: the expected instance UID in the stage arguments alone is a
+    // different, well-formed UID, so the served body is never touched.
+    let mut route = StagedDecode::new();
+    let address = route.alloc(len);
+    assert_ne!(address, 0, "admit a small synthetic body before any write");
+    let ticket = route.bulk_ticket();
+    route
+        .bulk_mut(address)
+        .unwrap_or_else(|| unreachable!("admitted slot"))
+        .copy_from_slice(&body);
+    let wrong = "2.25.2029999";
+    assert_ne!(wrong, INSTANCE, "the expected UID must actually differ");
+    assert_eq!(
+        route
+            .stage_body(ticket, len, BOUNDARY, STUDY, SERIES, wrong)
+            .map_err(|error| error.code()),
+        Err("wrong-uid"),
+        "the identity triple check refuses the wrong expected UID before any decode"
+    );
+}
+
+/// A 1 by 2 8-bit MONOCHROME2 Part 10 file under RLE Lossless, PS3.5 Annex
+/// A's 1.2.840.10008.1.2.5, whose codestream cannot decode: the one
+/// fragment is 28 bytes, shorter than PS3.5 G.5's 64-byte RLE header, so
+/// the header read refuses it. The bounded parse and the stage's registry lookup both accept
+/// the file, so only the frame decode reads the codestream.
+fn broken_rle_instance() -> Vec<u8> {
+    let meta = [
+        el(2, 1, "OB", vec![0, 1]),
+        text(2, 2, "UI", SOP),
+        text(2, 3, "UI", INSTANCE),
+        text(2, 0x10, "UI", "1.2.840.10008.1.2.5"),
+        text(2, 0x12, "UI", "2.25.202099"),
+    ]
+    .concat();
+    let mut file = vec![0; 128];
+    file.extend(b"DICM");
+    file.extend(el(
+        2,
+        0,
+        "UL",
+        u32::try_from(meta.len())
+            .unwrap_or_else(|_| unreachable!("tiny meta"))
+            .to_le_bytes()
+            .to_vec(),
+    ));
+    file.extend(meta);
+    // The encapsulated Pixel Data element, PS3.5 A.4 and 7.5: OB with an
+    // undefined length, an empty Basic Offset Table item, one fragment and
+    // the sequence end. The fragment is 28 bytes, shorter than the 64-byte
+    // RLE header, so the header read refuses it.
+    let mut fragment = Vec::new();
+    fragment.extend(7_u32.to_le_bytes());
+    fragment.extend([0; 24]);
+    let mut pixel = vec![0xe0, 0x7f, 0x10, 0x00];
+    pixel.extend(b"OB");
+    pixel.extend([0, 0]);
+    pixel.extend(0xffff_ffff_u32.to_le_bytes());
+    pixel.extend(item(Vec::new()));
+    pixel.extend(item(fragment));
+    pixel.extend(0xfffe_u16.to_le_bytes());
+    pixel.extend(0xe0dd_u16.to_le_bytes());
+    pixel.extend(0_u32.to_le_bytes());
+    file.extend(
+        [
+            text(8, 0x16, "UI", SOP),
+            text(8, 0x18, "UI", INSTANCE),
+            text(0x20, 0x0d, "UI", STUDY),
+            text(0x20, 0x0e, "UI", SERIES),
+            us(2, 1),
+            text(0x28, 4, "CS", "MONOCHROME2"),
+            text(0x28, 8, "IS", "1"),
+            us(0x10, 1),
+            us(0x11, 2),
+            us(0x100, 8),
+            us(0x101, 8),
+            us(0x102, 7),
+            us(0x103, 0),
+            text(0x28, 0x1050, "DS", "10"),
+            text(0x28, 0x1051, "DS", "20"),
+            text(0x28, 0x1052, "DS", "0"),
+            text(0x28, 0x1053, "DS", "1"),
+            text(0x28, 0x1056, "CS", "LINEAR_EXACT"),
+            pixel,
+        ]
+        .concat(),
+    );
+    file
+}
+
+/// AC17. The record's `window_index` names the first slot holding both a
+/// centre and a width, PS3.3 C.11.2.1.2.2 and C.7.6.16.2.10. Both window
+/// attributes are multi-valued, and the split is asymmetric: centres
+/// [Some(10), Some(40)] and widths [None, Some(400)], so slot 0 holds a
+/// centre and no width. The local route's default is the first usable
+/// slot, so the record carries centre 40, width 400, the file source and
+/// index 1. A rule that stopped at the first slot holding a centre would
+/// pair centre 10 with width None, leave no usable pair and let the
+/// record fall to the automatic window, source 1 and the automatic
+/// index, and taking the first slot regardless of an empty value leaves
+/// the same fall. Pairing the centres and widths by position after an
+/// empty slot, rather than by slot, would pair a centre with another
+/// slot's width. Every decoy reads a record distinct from this one.
+#[test]
+fn independent_window_index_names_the_first_slot_holding_both() {
+    let mut route = StagedDecode::new();
+    stage_preset_fixture(
+        &mut route,
+        &multipart(flat_instance(
+            &[
+                text(8, 0x16, "UI", SOP),
+                text(8, 0x18, "UI", INSTANCE),
+                text(0x20, 0x0d, "UI", STUDY),
+                text(0x20, 0x0e, "UI", SERIES),
+                us(2, 1),
+                text(0x28, 4, "CS", "MONOCHROME2"),
+                text(0x28, 8, "IS", "1"),
+                us(0x10, 1),
+                us(0x11, 1),
+                us(0x100, 16),
+                us(0x101, 16),
+                us(0x102, 15),
+                us(0x103, 0),
+                // DS "10\\40": two centres, and DS "\\400": one width,
+                // so slot 0 holds a centre and no width.
+                text(0x28, 0x1050, "DS", "10\\40"),
+                text(0x28, 0x1051, "DS", "\\400"),
+                text(0x28, 0x1052, "DS", "0"),
+                text(0x28, 0x1053, "DS", "1"),
+                el(0x7fe0, 0x10, "OW", vec![0, 0]),
+            ]
+            .concat(),
+        )),
+    );
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(4));
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    assert_eq!(f32_at(facts, 20).to_bits(), 0x4220_0000, "window center 40");
+    assert_eq!(f32_at(facts, 24).to_bits(), 0x43C8_0000, "window width 400");
+    assert_eq!(u32_at(facts, 28), 0, "window_fn LINEAR, the absent default");
+    assert_eq!(u32_at(facts, 36), 0, "window_source file pair");
+    assert_eq!(u32_at(facts, 40), 1, "window_index, the second slot");
+    assert_eq!(route.parse_count(), 1);
+}
+
+/// AC20. A MONOCHROME1 instance with no Presentation LUT Sequence records
+/// the inversion, PS3.3 C.11.6 and C.7.6.3.1.2. The instance is AC1's with
+/// the photometric interpretation changed, so the modality samples are the
+/// same four values: the inversion is the presentation stage's, never a
+/// decode-side manual flip, and the transferred samples here prove none
+/// was applied. The record's `invert` is 1, so the page's first settle
+/// batch carries KIND_SET_INVERT(true) before the first publish. The drawn
+/// bytes are the inverse of AC1's LINEAR displays through
+/// ymin + ymax - display, hand-computed:
+///
+/// - x = -160: 255 - 0.000 = 255, which the ramp draws as 255.
+/// - x = -60: 255 - 63.910 = 191.090, which the ramp draws as 191.
+/// - x = 40: 255 - 127.819 = 127.181, which the ramp draws as 127.
+/// - x = 240: 255 - 255.000 = 0, which the ramp draws as 0.
+///
+/// The toggle states are pinned in remote_route.rs: toggle-off draws 0,
+/// 64, 128, 255 and toggle-on draws 255, 191, 127, 0, one inverse in the
+/// chain each time.
+#[test]
+fn independent_monochrome1_record_carries_the_inversion() {
+    let mut route = StagedDecode::new();
+    stage_preset_fixture(
+        &mut route,
+        &multipart(windowed_monochrome_instance("MONOCHROME1")),
+    );
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(16));
+    // The transferred samples are the four modality values, exact in f32.
+    // A decode-side manual inversion would transfer their complements.
+    let expected = [-160.0_f32, -60.0, 40.0, 240.0];
+    for (pixel, slot) in route.samples().chunks_exact(4).enumerate() {
+        let value = expected
+            .get(pixel)
+            .unwrap_or_else(|| unreachable!("four pixels"));
+        assert_eq!(slot, value.to_le_bytes().as_slice(), "pixel {pixel}");
+    }
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    assert_eq!(f32_at(facts, 20).to_bits(), 0x4220_0000, "window center 40");
+    assert_eq!(f32_at(facts, 24).to_bits(), 0x43C8_0000, "window width 400");
+    assert_eq!(u32_at(facts, 28), 0, "window_fn LINEAR, the absent default");
+    assert_eq!(u32_at(facts, 32), 1, "MONOCHROME1 inverts");
+    assert_eq!(u32_at(facts, 36), 0, "window_source file pair");
+    assert_eq!(route.parse_count(), 1);
+}
+
+/// D1. A VOI LUT Sequence (0028,3010) refuses the frame `voi-lut` before
+/// any window is resolved and before any decode, PS3.3 C.11.2.1.2.2. The
+/// instance carries, beside the sequence, a Window Center with two values
+/// and a Window Width with one, so the window resolver refuses the pair
+/// under its own name `attribute` (C.11.2.1.2, where the multi-valued
+/// pair is read by position), and 4 bytes of Pixel Data against the
+/// declared frame of 4 pixels at 16 allocated bits, 8 bytes by hand
+/// arithmetic 4 * 2 = 8, so the native frame index refuses the value
+/// under its own name `decode` (PS3.5 8.1.1, the Value is shorter than
+/// the declared frame; PS3.3 C.7.6.3).
+/// A route that resolved the window first would answer `attribute` and a
+/// route that decoded first would answer `decode`, so the `voi-lut`
+/// answer pins the sequence refusal ahead of both. The staging defers
+/// the sequence refusal into the frame's cached metadata and the decode
+/// names it before the window is read. An implementation that let the
+/// branch stand as a no-op would draw the instance through its linear
+/// window and nobody would be told, which is the quietly-wrong-pixel
+/// class.
+#[test]
+fn a_voi_lut_sequence_refuses_by_name_before_any_window_is_resolved() {
+    use ocelli_wasm::remote::RemoteError;
+    let voi_item = item(
+        [
+            us_words(0x3002, &[0, 0, 16]),
+            text(0x28, 0x3003, "LO", "synthetic"),
+            us_words(0x3006, &[0, 0]),
+        ]
+        .concat(),
+    );
+    let mut route = StagedDecode::new();
+    stage_preset_fixture(
+        &mut route,
+        &multipart(flat_instance(
+            &[
+                text(8, 0x16, "UI", SOP),
+                text(8, 0x18, "UI", INSTANCE),
+                text(0x20, 0x0d, "UI", STUDY),
+                text(0x20, 0x0e, "UI", SERIES),
+                us(2, 1),
+                text(0x28, 4, "CS", "MONOCHROME2"),
+                text(0x28, 8, "IS", "1"),
+                us(0x10, 1),
+                us(0x11, 4),
+                us(0x100, 16),
+                us(0x101, 16),
+                us(0x102, 15),
+                us(0x103, 1),
+                text(0x28, 0x1050, "DS", "40\\80"),
+                text(0x28, 0x1051, "DS", "400"),
+                text(0x28, 0x1052, "DS", "0"),
+                text(0x28, 0x1053, "DS", "1"),
+                text(0x28, 0x1056, "CS", "LINEAR"),
+                el(0x28, 0x3010, "SQ", voi_item),
+                el(0x7fe0, 0x10, "OW", vec![0, 0, 0, 0]),
+            ]
+            .concat(),
+        )),
+    );
+    // The stage defers the sequence refusal and keeps the body.
+    assert_eq!(route.stage_kind(), Ok(0));
+    assert_eq!(
+        route.decode_staged(0, STUDY, SERIES, INSTANCE),
+        Err(RemoteError::VoiLut)
+    );
+    assert_eq!(RemoteError::VoiLut.code(), "voi-lut");
+    // Nothing was decoded: the record was never written, so the frame's
+    // kind and sample length are still the stage-time zeroes and the
+    // window the instance carries was never resolved into either.
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    assert_eq!(u32_at(facts, 0), 0, "no record kind was written");
+    assert_eq!(u32_at(facts, 16), 0, "no sample length was written");
+}
+
+/// D1. A Modality LUT Sequence (0028,3000) refuses the frame
+/// `modality-lut` before any window is resolved and before any decode,
+/// PS3.3 C.11.1. The sequence replaces rescale, so identity slope beside
+/// it is wrong, and the route refuses instead of guessing. The instance
+/// carries, beside the sequence, a Window Center with two values and a
+/// Window Width with one, so the window resolver refuses the pair under
+/// its own name `attribute` (C.11.2.1.2, where the multi-valued pair is
+/// read by position), and 4 bytes of Pixel Data against the declared frame
+/// of 4 pixels at 16 allocated bits, 8 bytes by hand arithmetic 4 * 2 = 8,
+/// so the native frame index refuses the value under its own name
+/// `decode` (PS3.5 8.1.1, the Value is shorter than the declared frame;
+/// PS3.3 C.7.6.3). A route that
+/// resolved the window first would answer `attribute` and a route that
+/// decoded first would answer `decode`, so the `modality-lut` answer
+/// pins the sequence refusal ahead of both.
+#[test]
+fn a_modality_lut_sequence_refuses_by_name_before_any_window_is_resolved() {
+    use ocelli_wasm::remote::RemoteError;
+    let modality_item = item(
+        [
+            us_words(0x3002, &[0, 0, 16]),
+            text(0x28, 0x3003, "LO", "synthetic"),
+            us_words(0x3006, &[0, 0]),
+        ]
+        .concat(),
+    );
+    let mut route = StagedDecode::new();
+    stage_preset_fixture(
+        &mut route,
+        &multipart(flat_instance(
+            &[
+                text(8, 0x16, "UI", SOP),
+                text(8, 0x18, "UI", INSTANCE),
+                text(0x20, 0x0d, "UI", STUDY),
+                text(0x20, 0x0e, "UI", SERIES),
+                us(2, 1),
+                text(0x28, 4, "CS", "MONOCHROME2"),
+                text(0x28, 8, "IS", "1"),
+                us(0x10, 1),
+                us(0x11, 4),
+                us(0x100, 16),
+                us(0x101, 16),
+                us(0x102, 15),
+                us(0x103, 1),
+                el(0x28, 0x3000, "SQ", modality_item),
+                text(0x28, 0x1050, "DS", "40\\80"),
+                text(0x28, 0x1051, "DS", "400"),
+                text(0x28, 0x1052, "DS", "0"),
+                text(0x28, 0x1053, "DS", "1"),
+                el(0x7fe0, 0x10, "OW", vec![0, 0, 0, 0]),
+            ]
+            .concat(),
+        )),
+    );
+    assert_eq!(route.stage_kind(), Ok(0));
+    assert_eq!(
+        route.decode_staged(0, STUDY, SERIES, INSTANCE),
+        Err(RemoteError::ModalityLut)
+    );
+    assert_eq!(RemoteError::ModalityLut.code(), "modality-lut");
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    assert_eq!(u32_at(facts, 0), 0, "no record kind was written");
+    assert_eq!(u32_at(facts, 16), 0, "no sample length was written");
+}
+
+/// D1. The resolved-kind sample buffer bound refuses `too-large`. The
+/// module's own documented case: a 2560 by 3328 colour frame pre-sizes
+/// 8,519,680 pixels at 12 interleaved f32 bytes each, 102,236,160 bytes,
+/// above the 67,108,864-byte cap, while the same frame monochrome
+/// pre-sizes 34,078,720 bytes and is admitted. Hand arithmetic: 2560 *
+/// 3328 = 8,519,680, 8,519,680 * 12 = 102,236,160, 8,519,680 * 4 =
+/// 34,078,720, and the cap is 64 * 1024 * 1024 = 67,108,864. The bound is
+/// computed from the declared image shape before any sample is read, so
+/// the pixel data value here is two bytes.
+#[test]
+fn a_colour_sample_buffer_past_the_cap_refuses_too_large() {
+    use ocelli_wasm::remote::RemoteError;
+
+    /// The 2560 by 3328 declared shape as a body, `photometric` picking
+    /// the colour arm and the monochrome twin.
+    fn declared_shape(
+        samples: u16,
+        photometric: &str,
+        bits_allocated: u16,
+        pixel: Vec<u8>,
+    ) -> Vec<u8> {
+        flat_instance(
+            &[
+                text(8, 0x16, "UI", SOP),
+                text(8, 0x18, "UI", INSTANCE),
+                text(0x20, 0x0d, "UI", STUDY),
+                text(0x20, 0x0e, "UI", SERIES),
+                us(2, samples),
+                text(0x28, 4, "CS", photometric),
+                text(0x28, 8, "IS", "1"),
+                us(0x06, 0),
+                us(0x10, 2560),
+                us(0x11, 3328),
+                us(0x100, bits_allocated),
+                us(0x101, bits_allocated),
+                us(0x102, bits_allocated - 1),
+                us(0x103, 0),
+                text(0x28, 0x1052, "DS", "0"),
+                text(0x28, 0x1053, "DS", "1"),
+                el(0x7fe0, 0x10, "OW", pixel),
+            ]
+            .concat(),
+        )
+    }
+
+    // The monochrome twin of the same declared shape is admitted.
+    let mono = multipart(declared_shape(1, "MONOCHROME2", 16, vec![0, 0]));
+    let mut route = StagedDecode::new();
+    let len = u32::try_from(mono.len()).unwrap_or_else(|_| unreachable!("tiny fixture"));
+    let address = route.alloc(len);
+    assert_ne!(address, 0);
+    let ticket = route.bulk_ticket();
+    route
+        .bulk_mut(address)
+        .unwrap_or_else(|| unreachable!("admitted slot"))
+        .copy_from_slice(&mono);
+    assert_eq!(
+        route.stage_body(ticket, len, BOUNDARY, STUDY, SERIES, INSTANCE),
+        Ok(1)
+    );
+    assert_eq!(route.stage_kind(), Ok(0));
+
+    let colour = multipart(declared_shape(3, "RGB", 8, vec![0, 0]));
+    let mut route = StagedDecode::new();
+    let len = u32::try_from(colour.len()).unwrap_or_else(|_| unreachable!("tiny fixture"));
+    let address = route.alloc(len);
+    assert_ne!(address, 0, "the encoded body itself is under the cap");
+    let ticket = route.bulk_ticket();
+    route
+        .bulk_mut(address)
+        .unwrap_or_else(|| unreachable!("admitted slot"))
+        .copy_from_slice(&colour);
+    let refusal = route.stage_body(ticket, len, BOUNDARY, STUDY, SERIES, INSTANCE);
+    assert_eq!(refusal, Err(RemoteError::TooLarge));
+    assert_eq!(RemoteError::TooLarge.code(), "too-large");
+    // Nothing was staged and the refusal is stable, not one-shot: a
+    // second stage over the same slot refuses the cap again, under the
+    // same name, and the slot still holds no staged instance.
+    let again = route.stage_body(ticket, len, BOUNDARY, STUDY, SERIES, INSTANCE);
+    assert_eq!(again, Err(RemoteError::TooLarge));
+    assert_eq!(RemoteError::TooLarge.code(), "too-large");
+    assert_eq!(route.stage_kind(), Err(RemoteError::Staged));
+}

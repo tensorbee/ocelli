@@ -44,6 +44,7 @@ that matters.
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import os
@@ -126,6 +127,12 @@ class Probe:
     mutate: Callable[[Sandbox], None] | None
     invoke: Invoke
     expect: str
+    # A sentence that must be ABSENT from a red run. Some probes aim at a
+    # refusal that must happen WITHOUT a side effect beside it: an accept
+    # path that refuses a leaking pack must not also rewrite the record it
+    # refuses to certify, and the rewritten run still exits 1 with the
+    # expected sentence. The absence assertion is what sees that.
+    expect_absent: str = ""
     needs: str = "none"
     profile: str = "floor"
     level: int = 3
@@ -1152,6 +1159,193 @@ def _widen_mpeg2_tolerance(box: Sandbox) -> None:
                    '"tolerance": 0.05', '"tolerance": 0.5')
 
 
+def _healthy_volume_package(box: Sandbox, *, volume_bytes: int = 1000,
+                            bindings: str | None = None) -> None:
+    """A volume module under its recorded ceiling with its own record.
+
+    F-203's fifth module is checked beside the others at `--with-size`.
+    The record does not exist in the tree until the coordinator's first
+    `--accept-volume` after integration, so this helper writes its own
+    measured record for the planted module, the way
+    _healthy_mpeg2_package writes its own record beside the placeholder.
+    Slice C1 review S3: the size check refuses the render-only
+    previewCpuCanvasResize binding in the emitted bindings, so a clean
+    package plants a d.ts and a glue file that carry none.
+    Slice C2b: the exact-set check refuses any name outside the declared
+    surface, so a clean package plants the whole declared surface and a
+    probed one plants it beside the leak.
+    """
+    _healthy_decode_package(box)
+    box.write("crates/ocelli-wasm/pkg-volume/ocelli_wasm_bg.wasm",
+              b"\x00" * volume_bytes)
+    if bindings is None:
+        import pin_and_size_check as pins
+        bindings = "".join(
+            f"export function {name}(): void;\n" for name in pins.VOLUME_EXPORTS)
+    box.write("crates/ocelli-wasm/pkg-volume/ocelli_wasm.d.ts", bindings)
+    box.write("crates/ocelli-wasm/pkg-volume/ocelli_wasm.js",
+              "export function ocelli_version() {\n}\n")
+    box.write("ci/wasm-volume-size.json",
+              '{"bytes": 1000, "tolerance": 0.05}\n')
+
+
+def _disagree_volume_ceiling(box: Sandbox) -> None:
+    _healthy_volume_package(box)
+    # Read from the record rather than written here, the way
+    # _disagree_video_ceiling does: the tracked bytes are the measured
+    # ones and change at every re-baseline, so a hard-coded stored
+    # ceiling would stop disagreeing after the next one. One byte below
+    # the ceiling the checker itself computes makes the stored copy the
+    # only refusal in the output, because the module is far under it.
+    record = json.loads(box.read("ci/wasm-volume-size.json"))
+    ceiling = int(record["bytes"] * (1 + record["tolerance"]))
+    record["ceiling_bytes"] = ceiling - 1
+    box.write("ci/wasm-volume-size.json",
+              json.dumps(record, indent=2) + "\n")
+
+
+def _leave_volume_unmeasured(box: Sandbox) -> None:
+    _healthy_volume_package(box)
+    # The record carries a byte count beside the marker, so the refusal
+    # this probe drives is the marker check alone and not the
+    # missing-bytes check a bytes-less record would trip first.
+    box.write("ci/wasm-volume-size.json",
+              '{"bytes": 1000, "unmeasured": true, "tolerance": 0.05}\n')
+
+
+def _volume_carries_render_only_export(box: Sandbox) -> None:
+    import pin_and_size_check as pins
+    # The binding the cpu_resize module exports under the render feature,
+    # planted in both emitted files so the probe drives the refusal the
+    # check produces for either.
+    binding = (f"export function {pins.VOLUME_RENDER_ONLY_EXPORT}"
+               f"(): void;\n")
+    _healthy_volume_package(box, bindings=binding)
+    box.write("crates/ocelli-wasm/pkg-volume/ocelli_wasm.js", binding)
+
+
+def _volume_drops_a_volume_export(box: Sandbox) -> None:
+    # Slice C2b, AC14. The volume pack's d.ts lost the plane export, so
+    # the exact-set check refuses it by name: a binding the page's bulk
+    # channel or message layer needs cannot disappear quietly.
+    _healthy_volume_package(box, bindings="export function ocelli_version(): string;\n")
+
+
+def _oversize_volume_wasm(box: Sandbox) -> None:
+    _healthy_volume_package(box, volume_bytes=100_000_000)
+
+
+def _drop_volume_budget(box: Sandbox) -> None:
+    _healthy_volume_package(box)
+    box.delete("ci/wasm-volume-size.json")
+
+
+def _widen_volume_tolerance(box: Sandbox) -> None:
+    _healthy_volume_package(box)
+    box.substitute("ci/wasm-volume-size.json",
+                   '"tolerance": 0.05', '"tolerance": 0.5')
+
+
+def _drop_volume_wasm(box: Sandbox) -> None:
+    _healthy_volume_package(box)
+    box.delete("crates/ocelli-wasm/pkg-volume/ocelli_wasm_bg.wasm")
+
+
+def _drop_volume_bindings(box: Sandbox) -> None:
+    _healthy_volume_package(box)
+    # Slice C1 review pass 2 S1. The glue file is the one removed, so the
+    # refusal names a missing emitted file in a pack whose module and
+    # record are otherwise healthy.
+    box.delete("crates/ocelli-wasm/pkg-volume/ocelli_wasm.js")
+
+
+def _leaking_volume_bindings_with_unmeasured_record(box: Sandbox) -> None:
+    # Slice C1 review D1. The unmeasured return joins the bindings
+    # problems in one expression, so the expected sentence is the bindings
+    # one, which the unmeasured record state cannot hide. The plant alone
+    # and the record alone each have their own probe, so this one only
+    # proves the join.
+    _volume_carries_render_only_export(box)
+    box.write("ci/wasm-volume-size.json",
+              '{"bytes": 1000, "unmeasured": true, "tolerance": 0.05}\n')
+
+
+def _leaking_volume_bindings_with_wrong_tolerance(box: Sandbox) -> None:
+    # Slice C1 review D1, the tolerance return. The widened tolerance
+    # record alone has its own probe, the bindings plant alone has its
+    # own, and this one proves the join the fix added.
+    _volume_carries_render_only_export(box)
+    box.substitute("ci/wasm-volume-size.json",
+                   '"tolerance": 0.05', '"tolerance": 0.5')
+
+
+def _missing_video_bindings_with_wrong_tolerance(box: Sandbox) -> None:
+    # Slice C1 review D1, the video tolerance return, which had the same
+    # single-sentence shape. The dropped d.ts is the only video bindings
+    # refusal a sandbox can produce, and the widened tolerance alone has
+    # its own probe, so the expected sentence proves the join.
+    _healthy_decode_package(box)
+    _healthy_video_package(box)
+    box.delete("crates/ocelli-wasm/pkg-video/ocelli_wasm.d.ts")
+    box.substitute("ci/wasm-video-size.json",
+                   '"tolerance": 0.05', '"tolerance": 0.5')
+
+
+def _accept_leaking_volume_bindings(box: Sandbox) -> None:
+    # Slice C1 review D2. The same leaking pack the render-only probe
+    # plants, but the invoke is the accept path: the record write must be
+    # refused, so the record never certifies the leaking module's bytes.
+    _volume_carries_render_only_export(box)
+
+
+def _accept_missing_video_bindings(box: Sandbox) -> None:
+    # Slice C1 review D2, the video accept path: the dropped bindings are
+    # refused before the record write, not after it.
+    _healthy_decode_package(box)
+    _healthy_video_package(box)
+    box.delete("crates/ocelli-wasm/pkg-video/ocelli_wasm.d.ts")
+
+
+def _leaking_volume_bindings_without_module(box: Sandbox) -> None:
+    # Slice C1 review pass 4 N1. The no-.wasm return joins the bindings
+    # problems too, so a pack that never built still names its leaking
+    # bindings instead of answering with the build sentence alone.
+    _volume_carries_render_only_export(box)
+    box.delete("crates/ocelli-wasm/pkg-volume/ocelli_wasm_bg.wasm")
+
+
+def _missing_video_bindings_without_module(box: Sandbox) -> None:
+    # Slice C1 review pass 4 N1, the video check's same ordering: the
+    # dropped d.ts is named beside the absent module instead of the build
+    # sentence alone.
+    _healthy_decode_package(box)
+    _healthy_video_package(box)
+    box.delete("crates/ocelli-wasm/pkg-video/ocelli_wasm.d.ts")
+    box.delete("crates/ocelli-wasm/pkg-video/ocelli_wasm_bg.wasm")
+
+
+def _missing_mpeg2_bindings_without_module(box: Sandbox) -> None:
+    # F-203 slice C1 fix round 4, the mpeg2 check's same ordering: the
+    # dropped d.ts is named beside the absent module instead of the build
+    # sentence alone.
+    _healthy_decode_package(box)
+    _healthy_mpeg2_package(box)
+    box.delete("crates/ocelli-wasm/pkg-mpeg2/ocelli_wasm.d.ts")
+    box.delete("crates/ocelli-wasm/pkg-mpeg2/ocelli_wasm_bg.wasm")
+
+
+def _accept_missing_mpeg2_bindings(box: Sandbox) -> None:
+    # Slice C1 review pass 4, the mpeg2 accept: the dropped bindings are
+    # refused before the record write, in the shape the video and volume
+    # accepts already use. The decode package rides along because the
+    # path scan refuses a tree without every pack the pins name, and a
+    # path refusal would block the accept write before the export gate
+    # this probe exists to watch could act.
+    _healthy_decode_package(box)
+    _healthy_mpeg2_package(box)
+    box.delete("crates/ocelli-wasm/pkg-mpeg2/ocelli_wasm.d.ts")
+
+
 def _drop_decode_wasm(box: Sandbox) -> None:
     _healthy_decode_package(box)
     box.delete("crates/ocelli-wasm/pkg-decode/ocelli_wasm_bg.wasm")
@@ -1166,6 +1360,78 @@ def _widen_decode_tolerance(box: Sandbox) -> None:
     _healthy_decode_package(box)
     box.substitute("ci/wasm-decode-size.json",
                    '"tolerance": 0.05', '"tolerance": 0.5')
+
+
+def _oversize_decode_gzip(box: Sandbox) -> None:
+    """A complete record whose gzip ceiling the planted module is over.
+
+    AC11, D9. The raw bytes stay at the planted module's own size, so the
+    only refusal this state can produce is the gzip one. The recorded
+    figure is a quarter of the level 9 measurement of the planted module,
+    a figure no measurement of those bytes could produce, so the built
+    gzip sits over the ceiling the recorded figure licenses.
+    """
+    import pin_and_size_check as pins
+    _healthy_decode_package(box)
+    module = box.path / "crates/ocelli-wasm/pkg-decode/ocelli_wasm_bg.wasm"
+    measured = len(gzip.compress(module.read_bytes(), pins.GZIP_LEVEL))
+    box.write("ci/wasm-decode-size.json", json.dumps({
+        "bytes": 1000,
+        "tolerance": 0.05,
+        "gzip_bytes": measured // 4,
+        "gzip_level": pins.GZIP_LEVEL,
+    }) + "\n")
+
+
+def _drop_decode_gzip_figure(box: Sandbox) -> None:
+    """A record that certifies raw bytes and carries no gzip figure.
+
+    AC11, plan D8. The gate applies a gzip ceiling beside the raw one, so
+    a record without the figure is refused rather than judged against a
+    ceiling that was never measured. The record here is otherwise sound:
+    its raw bytes are the planted module's own.
+    """
+    _healthy_decode_package(box)
+    box.write("ci/wasm-decode-size.json",
+              '{"bytes": 1000, "tolerance": 0.05}\n')
+
+
+def _mislevel_decode_gzip(box: Sandbox) -> None:
+    """A gzip figure measured below level 9.
+
+    AC11, D9. The level is part of the measurement, so the record names
+    it and the gate refuses one taken at a lower level. The figure here
+    is genuinely measured at level 6 of the planted module, which is the
+    state the refusal exists for.
+    """
+    import pin_and_size_check as pins
+    _healthy_decode_package(box)
+    module = box.path / "crates/ocelli-wasm/pkg-decode/ocelli_wasm_bg.wasm"
+    box.write("ci/wasm-decode-size.json", json.dumps({
+        "bytes": 1000,
+        "tolerance": 0.05,
+        "gzip_bytes": len(gzip.compress(module.read_bytes(), 6)),
+        "gzip_level": 6,
+    }) + "\n")
+
+
+def _complete_decode_record(box: Sandbox) -> None:
+    """A record that already certifies the planted module in full.
+
+    AC11. The raw bytes equal the built module's and the gzip figure is
+    the module's own level 9 measurement, which is the state the accept
+    path refuses as a no-op: there is nothing moved to re-baseline and
+    nothing missing to complete.
+    """
+    import pin_and_size_check as pins
+    _healthy_decode_package(box)
+    module = box.path / "crates/ocelli-wasm/pkg-decode/ocelli_wasm_bg.wasm"
+    box.write("ci/wasm-decode-size.json", json.dumps({
+        "bytes": 1000,
+        "tolerance": 0.05,
+        "gzip_bytes": len(gzip.compress(module.read_bytes(), pins.GZIP_LEVEL)),
+        "gzip_level": pins.GZIP_LEVEL,
+    }) + "\n")
 
 
 def _write_packaged_licences(box: Sandbox, *, omit: str = "") -> None:
@@ -1217,6 +1483,51 @@ def _decode_frame_accepts_absent_binary(box: Sandbox) -> None:
         "tools/bench/src/runners/decode_frame.mjs",
         "    await access(binary);",
         "    return;",
+    )
+
+
+def _auto_window_peak_accepts(box: Sandbox, condition: str) -> None:
+    box.substitute(
+        "tools/bench/src/runners/viewer_auto_window_peak.mjs",
+        condition,
+        "if (false) {",
+    )
+
+
+def _auto_window_peak_accepts_a_stderr_without_the_line(box: Sandbox) -> None:
+    _auto_window_peak_accepts(
+        box,
+        "  if (lines.length !== 1) {",
+    )
+
+
+def _auto_window_peak_accepts_a_digitless_line(box: Sandbox) -> None:
+    _auto_window_peak_accepts(
+        box,
+        "  if (match === null) {",
+    )
+
+
+def _auto_window_peak_accepts_two_base_differences(box: Sandbox) -> None:
+    _auto_window_peak_accepts(
+        box,
+        "  if (!Array.isArray(differences) || differences.length !== 3) {",
+    )
+
+
+def _auto_window_peak_accepts_two_changed_differences(
+        box: Sandbox) -> None:
+    _auto_window_peak_accepts(
+        box,
+        "  if (!Array.isArray(changedDifferences) || "
+        "changedDifferences.length !== 3) {",
+    )
+
+
+def _auto_window_peak_accepts_an_invalid_case(box: Sandbox) -> None:
+    _auto_window_peak_accepts(
+        box,
+        "  if (failures.length > 0) {",
     )
 
 
@@ -1453,6 +1764,8 @@ def _drop_the_frontend_wasm_pack_step(box: Sandbox) -> None:
     box.substitute(
         ".github/workflows/ci.yml",
         "      - uses: jetli/wasm-pack-action@v0.4.0\n"
+        "        with:\n"
+        "          version: v0.15.0\n"
         "      - run: npm ci",
         "      - run: npm ci")
 
@@ -9650,6 +9963,38 @@ _RUN_VIDEO_HEALTHY = script(
     "throw new Error('labelled control parsed the video mode wrong');\n")
 
 
+# The healthy state behind the ECG record-set probe. The record-set module is
+# side-effect free and imports only node:buffer and the tracked record
+# builders, so the builder call the driver makes before the browser starts is
+# runnable in the sandbox with no npm install.
+_ECG_RECORDS_NEUTRAL = script(
+    "node", "--input-type=module", "-e",
+    "const { recordsByName } = await import("
+    "'./tools/oracle/src/ecg-records.mjs');\n"
+    "const records = recordsByName();\n"
+    "const ids = records.map((record) => record.id);\n"
+    "if (records.length !== 13 || new Set(ids).size !== ids.length) "
+    "throw new Error('labelled control built the wrong record set');\n")
+
+
+def _a_duplicated_ecg_record_id(box: Sandbox) -> None:
+    """Rewrite R2's record id to R1's in the sandbox copy of the module.
+
+    The probe input is the refusal's meaning, a duplicated record id, taken
+    from the F-288 plan's state table, which says a duplicate id across
+    records would alias two instances in the metadata store. Not from the
+    module's own code, which is why the mutation names the record entries the
+    plan names and nothing else.
+    """
+    text = box.read("tools/oracle/src/ecg-records.mjs")
+    duplicated = text.replace('id: "R2",', 'id: "R1",', 1)
+    if duplicated == text:
+        raise SandboxError(
+            "the record-set module carries no R2 id to duplicate, so this "
+            "probe would mutate nothing")
+    box.write("tools/oracle/src/ecg-records.mjs", duplicated)
+
+
 # ---------------------------------------------------------------------------
 # The catalogue
 # ---------------------------------------------------------------------------
@@ -10691,7 +11036,11 @@ GUARDS: tuple[Guard, ...] = (
                 "the exact patch provenance record, a patched source file "
                 "whose bytes differ from its reviewed record, "
                 "incorrect provenance, or Rayon in either target graph, "
-                "a decode module over its recorded ceiling, a decode size "
+                "a decode module over its recorded raw ceiling or whose "
+                "gzip figure is over its own, a decode size record that "
+                "carries no gzip figure or one measured below compression "
+                "level 9, a no-op decode accept and a decode accept with no "
+                "recorded cause, a decode size "
                 "record whose tolerance is not the shared 5 percent, and a "
                 "decode binding file that drops a panic export or names the "
                 "canvas, and, for F-241's third module, a video module over "
@@ -10700,6 +11049,19 @@ GUARDS: tuple[Guard, ...] = (
                 "stored ceiling_bytes disagrees with its own bytes and "
                 "tolerance, an absent video record, or a "
                 "video binding file that drops a bridge export. "
+                "For F-203's fifth module: a volume module over its "
+                "recorded ceiling, a volume size record whose tolerance is "
+                "not the shared 5 percent, a volume size record whose "
+                "stored ceiling_bytes disagrees with its own bytes and "
+                "tolerance, a volume record in unmeasured state, an absent "
+                "volume record, a volume pack whose bindings carry the "
+                "render-only previewCpuCanvasResize binding, a volume pack "
+                "that never emitted its bindings, a bindings refusal that "
+                "joins every volume and video record refusal, an accept "
+                "path that refuses before its record write when the "
+                "bindings leak or are absent, or a tree "
+                "whose volume module was never built, the last of these on "
+                "the size path and on the accept path alike. "
                 "For openjph-core under D-22 and D-31: a changed, absent or "
                 "unrecorded published file outside the two recorded patch "
                 "files, a changed inventory or its immutable digest, a wrong "
@@ -10918,9 +11280,15 @@ GUARDS: tuple[Guard, ...] = (
             Probe("pins.decode-size-ceiling", _oversize_decode_wasm,
                   script("python3", "scripts/pin_and_size_check.py",
                          "--with-size"),
-                  "decode wasm module is",
+                  "byte baseline). Either reduce it or re-baseline the "
+                  "decode module",
                   note="F-110. The render module stays under its own ceiling. "
-                       "Only the decode artefact is over the recorded one."),
+                       "Only the decode artefact is over the recorded one. "
+                       "The fragment names the raw ceiling's tail, which "
+                       "only the decode refusal carries: the render, video "
+                       "and mpeg2 raw refusals share its opening words but "
+                       "re-baseline their own modules, and the gzip "
+                       "ceiling has its own probe beside this one."),
             Probe("pins.video-size-ceiling", _oversize_video_wasm,
                   script("python3", "scripts/pin_and_size_check.py",
                          "--with-size"),
@@ -11003,6 +11371,191 @@ GUARDS: tuple[Guard, ...] = (
                        "5 percent like the other three records, so a "
                        "widened mpeg2 tolerance alone is a failure and not "
                        "a quiet raise of one budget."),
+            Probe("pins.volume-size-ceiling", _oversize_volume_wasm,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "volume wasm module is",
+                  note="F-203. The volume worker's own recorded ceiling, "
+                       "beside the render, decode, video and mpeg2 ones."),
+            Probe("pins.volume-budget-absent", _drop_volume_budget,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "wasm-volume-size.json is absent",
+                  note="F-203. A missing volume record is a failure. The "
+                       "check does not write one, and the coordinator's "
+                       "--accept-volume at integration is the only writer."),
+            Probe("pins.volume-tolerance", _widen_volume_tolerance,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "volume size tolerance is 0.5",
+                  note="F-203. The volume record's tolerance is the shared "
+                       "5 percent like the other four records, so a "
+                       "widened volume tolerance alone is a failure and "
+                       "not a quiet raise of one budget."),
+            Probe("pins.volume-module-absent", _drop_volume_wasm,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "no .wasm found under crates/ocelli-wasm/pkg-volume",
+                  note="F-203. The size check refuses a tree whose volume "
+                       "module was never built, and names the build "
+                       "command that produces it."),
+            Probe("pins.volume-accept-module-absent", _drop_volume_wasm,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--accept-volume"),
+                  "no .wasm found under crates/ocelli-wasm/pkg-volume",
+                  note="F-203. The accept path refuses the same absent "
+                       "module without writing its record, so no "
+                       "measurement is invented from nothing."),
+            Probe("pins.volume-ceiling-copy", _disagree_volume_ceiling,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "volume size record's ceiling_bytes is",
+                  note="F-203 slice C1 review S4, the video check's S48 "
+                       "review S1 refusal carried over: the stored "
+                       "ceiling_bytes is a derived copy, and a record "
+                       "whose copy disagrees with the computed ceiling is "
+                       "refused instead of drifting silently."),
+            Probe("pins.volume-budget-unmeasured", _leave_volume_unmeasured,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "wasm-volume-size.json is unmeasured",
+                  note="F-203 slice C1 review N1, the mpeg2 guard carried "
+                       "over. The probe plants a byte count beside the "
+                       "unmeasured marker, so it drives the marker check "
+                       "alone. The missing-bytes half of the same refusal "
+                       "is the unit test "
+                       "test_volume_record_without_bytes_refuses_by_name."),
+            Probe("pins.volume-render-only-export",
+                  _volume_carries_render_only_export,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "volume bindings export the render-only "
+                  "previewCpuCanvasResize",
+                  note="F-203 slice C1 review S3, coordinator ruling. The "
+                       "cfg arm on the cpu_resize module is the only thing "
+                       "keeping previewCpuCanvasResize out of the volume "
+                       "build, so the emitted bindings carrying it is "
+                       "refused by name until slice C2's full "
+                       "VOLUME_EXPORTS check replaces it."),
+            Probe("pins.volume-bindings-absent", _drop_volume_bindings,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "volume pack did not emit bindings",
+                  note="F-203 slice C1 review pass 2 S1. A volume pack "
+                       "whose glue was never emitted is refused by that "
+                       "sentence instead of a FileNotFoundError out of the "
+                       "bindings reader, or a silent pass if the refusal "
+                       "were dropped. The match is the volume sentence "
+                       "alone, not the shared substring the video and "
+                       "mpeg2 checks also emit."),
+            Probe("pins.volume-unmeasured-bindings",
+                  _leaking_volume_bindings_with_unmeasured_record,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "volume bindings export the render-only "
+                  "previewCpuCanvasResize",
+                  note="F-203 slice C1 review D1. The unmeasured return "
+                       "joins the bindings problems in one expression, so "
+                       "the unmeasured record cannot hide a leaking "
+                       "module. The dead statement after the return left "
+                       "the leak out of the answer entirely."),
+            Probe("pins.volume-tolerance-bindings",
+                  _leaking_volume_bindings_with_wrong_tolerance,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "volume bindings export the render-only "
+                  "previewCpuCanvasResize",
+                  note="F-203 slice C1 review D1. The tolerance return "
+                       "joins the bindings problems too, so a "
+                       "mistoleranced record cannot hide a leaking "
+                       "module either."),
+            Probe("pins.video-tolerance-bindings",
+                  _missing_video_bindings_with_wrong_tolerance,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "video pack did not emit bindings",
+                  note="F-203 slice C1 review D1, the video tolerance "
+                       "return, which had the same single-sentence shape: "
+                       "a pack whose bindings were never emitted is named "
+                       "beside the tolerance refusal."),
+            Probe("pins.volume-accept-bindings",
+                  _accept_leaking_volume_bindings,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--accept-volume"),
+                  "volume bindings export the render-only "
+                  "previewCpuCanvasResize",
+                  expect_absent="re-baselined",
+                  note="F-203 slice C1 review D2. The accept path runs the "
+                       "bindings check before its write, so the record's "
+                       "artifact_sha256 never certifies a module whose "
+                       "bindings carry the render-only export. Pass 6 N1: "
+                       "the run must never print re-baselined, so a write "
+                       "gate dropped beside the refusal is red here and not "
+                       "only in the unit test."),
+            Probe("pins.video-accept-bindings",
+                  _accept_missing_video_bindings,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--accept-video"),
+                  "video pack did not emit bindings",
+                  expect_absent="re-baselined",
+                  note="F-203 slice C1 review D2, the video accept path: "
+                       "the write is skipped when the bindings check "
+                       "refuses, in the shape the path scan already uses. "
+                       "Pass 6 N1: the run must never print re-baselined, "
+                       "so a write gate dropped beside the refusal is red "
+                       "here and not only in the unit test."),
+            Probe("pins.volume-module-absent-bindings",
+                  _leaking_volume_bindings_without_module,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "volume bindings export the render-only "
+                  "previewCpuCanvasResize",
+                  note="F-203 slice C1 review pass 4 N1. The no-.wasm "
+                       "return joins the bindings problems, so a pack "
+                       "that never built names its leaking bindings "
+                       "instead of the build sentence alone."),
+            Probe("pins.volume-drops-a-volume-export",
+                  _volume_drops_a_volume_export,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "volume bindings do not export volume_plane",
+                  note="F-203 slice C2b, AC14. The volume bindings export "
+                       "exactly the declared surface, so a d.ts that lost "
+                       "one volume export is refused by name and no "
+                       "binding the page's bulk channel or message layer "
+                       "needs can disappear quietly."),
+            Probe("pins.video-module-absent-bindings",
+                  _missing_video_bindings_without_module,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "video pack did not emit bindings",
+                  note="F-203 slice C1 review pass 4 N1, the video "
+                       "check's same ordering: the missing bindings are "
+                       "named beside the absent module."),
+            Probe("pins.mpeg2-module-absent-bindings",
+                  _missing_mpeg2_bindings_without_module,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "mpeg2 pack did not emit bindings",
+                  note="F-203 slice C1 fix round 4, the review's "
+                       "outside-this-slice finding: check_mpeg2_size's "
+                       "no-.wasm return joins the bindings problems, the "
+                       "pass 4 N1 shape on F-242's module, so a pack that "
+                       "never built names its missing bindings instead of "
+                       "the build sentence alone."),
+            Probe("pins.mpeg2-accept-bindings",
+                  _accept_missing_mpeg2_bindings,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--accept-mpeg2"),
+                  "mpeg2 pack did not emit bindings",
+                  expect_absent="re-baselined",
+                  note="F-203 slice C1 review pass 4, the mpeg2 accept "
+                       "runs the bindings check before its write, the "
+                       "pass 3 D2 shape on F-242's module, so a leaking "
+                       "pack is refused and no record is written. Pass 5 "
+                       "N1: the run must never print re-baselined, so a "
+                       "write gate dropped beside the refusal is red here "
+                       "and not only in the unit test."),
             Probe("pins.decode-export-missing", _decode_drops_version,
                   script("python3", "scripts/pin_and_size_check.py",
                          "--with-size"),
@@ -11038,6 +11591,58 @@ GUARDS: tuple[Guard, ...] = (
                   "did not emit bindings",
                   note="F-110. A decode wasm with no bindings file is not a "
                        "measured module."),
+            Probe("pins.decode-gzip-ceiling", _oversize_decode_gzip,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "bytes gzip at level",
+                  note="F-202 AC11, plan D8 and D9. The gzip ceiling is the "
+                       "recorded gzip times 1 + TOLERANCE, the same rule as "
+                       "the raw bytes. The fragment names the gzip refusal "
+                       "because the raw refusal starts with the same words "
+                       "and has its own probe beside this one."),
+            Probe("pins.decode-gzip-absent", _drop_decode_gzip_figure,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "carries no gzip figure",
+                  note="F-202 AC11, plan D8. An unmeasured figure is never "
+                       "invented, so a record without the gzip field is "
+                       "refused rather than judged against a ceiling nobody "
+                       "took. The raw bytes in the record are sound, so the "
+                       "missing figure is the only refusal."),
+            Probe("pins.decode-gzip-level", _mislevel_decode_gzip,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "gzip level is 6, not 9",
+                  note="F-202 AC11, plan D8 and D9. The level is part of the "
+                       "measurement: a figure taken below level 9 is larger "
+                       "and would license growth the level 9 figure never "
+                       "measured. The probe measures the planted module at "
+                       "level 6 rather than editing a level field alone."),
+            Probe("pins.decode-accept-noop", _complete_decode_record,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--accept-decode-size", "--cause", "a probe cause"),
+                  "Nothing moved to re-baseline",
+                  note="F-202 AC11, plan D8. The accept is the record's only "
+                       "writer, and a record that already certifies the "
+                       "built module raw and gzip is refused rather than "
+                       "rewritten. The control is the same command over a "
+                       "stale record, which the accept takes, so the probe "
+                       "proves the no-op refusal and not a broken accept."),
+            Probe("pins.decode-accept-cause-absent", None,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--accept-decode-size"),
+                  "requires --cause",
+                  control=script("python3", "scripts/pin_and_size_check.py",
+                                 "--accept-decode-size", "--cause",
+                                 "a probe cause"),
+                  note="F-202 AC11, plan D8. The accept records the cause of "
+                       "the re-baseline beside the measurement, so a "
+                       "cause-less accept is refused before anything is "
+                       "scanned or written. The probe plants nothing because "
+                       "the refusal precedes every scan. The control is the "
+                       "same accept with a cause over a stale record, which "
+                       "is a legitimate accept, so the probe proves the "
+                       "refusal discriminates on the flag alone."),
         ),
     ),
 
@@ -11138,7 +11743,13 @@ GUARDS: tuple[Guard, ...] = (
                 "ocelli-dicom in any direct, strong or weak form, a video "
                 "graph that loses the renderer or the demuxer or names a "
                 "package outside the render graph and the pinned parser "
-                "additions, a wasm32 wgpu feature set other than the D-27 "
+                "additions, a volume-worker feature set that is not "
+                "exactly render-worker, ocelli-volume, ocelli-dicom, "
+                "ocelli-codec, ocelli-pixel and ocelli-codec/image, a "
+                "volume graph that loses the renderer, the parser or "
+                "ocelli-volume or names a package outside the render "
+                "graph, the pinned decode additions and ocelli-volume, a "
+                "wasm32 wgpu feature set other than the D-27 "
                 "set, a native table that drops a default backend, a shipped "
                 "native table on ocelli-render or ocelli-compute that drops "
                 "a backend the shipped set keeps, a manifest whose `metal` "
@@ -11235,6 +11846,257 @@ GUARDS: tuple[Guard, ...] = (
                      "unit test: a manifest that loses the mpeg2-worker "
                      "feature entirely is refused by name here, beside the "
                      "widened set the sibling probe drives."),
+            Probe(
+                "decode-graph.volume-worker-exact-set", None,
+                python_snippet(
+                    "decode_graph_check.check_features, volume set without ocelli-volume",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "manifest = d.load(d.WASM_CRATE)\n"
+                    "manifest['features']['volume-worker'] = [\n"
+                    "    f for f in manifest['features']['volume-worker']\n"
+                    "    if f != 'dep:ocelli-volume']\n"
+                    "bad = d.check_features(manifest)\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "volume-worker must enable exactly the F-203 volume edges "
+                "render-worker, ocelli-volume, ocelli-dicom, ocelli-codec, "
+                "ocelli-pixel and ocelli-codec/image, and nothing else",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.check_features, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.check_features(d.load(d.WASM_CRATE))\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-203. The mutation copies the real manifest and "
+                     "removes only the volume edge, so the refusal it "
+                     "drives red is exactly the missing ocelli-volume "
+                     "requirement. The control is the manifest in the "
+                     "tree."),
+            Probe(
+                "decode-graph.volume-worker-absent", None,
+                python_snippet(
+                    "decode_graph_check.check_features, volume feature deleted",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "manifest = d.load(d.WASM_CRATE)\n"
+                    "del manifest['features']['volume-worker']\n"
+                    "bad = d.check_features(manifest)\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "volume-worker is not a feature",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.check_features, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.check_features(d.load(d.WASM_CRATE))\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-203. A manifest that loses the volume-worker "
+                     "feature entirely is refused by name, in the "
+                     "mpeg2-feature-absent probe's pattern."),
+            Probe(
+                "decode-graph.volume-graph-unpinned-crate", None,
+                python_snippet(
+                    "decode_graph_check.classify_volume_graph, unpinned crate",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1\\nocelli-dicom v0.1.0\\n"
+                    "ocelli-volume v0.1.0\\nsome-future-decoder v1.0.0', "
+                    "0, 'ocelli-wasm v0.1.0\\nwgpu v30.0.1', 0, "
+                    "'ocelli-wasm v0.1.0\\nocelli-volume v0.1.0')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "the volume graph links crates outside the reviewed route: "
+                "some-future-decoder",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.classify_volume_graph, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1\\nocelli-dicom v0.1.0\\n"
+                    "ocelli-volume v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1', 0, 'ocelli-wasm v0.1.0\\n"
+                    "ocelli-volume v0.1.0')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-203. The volume walk is bounded by the render walk, "
+                     "the pinned DECODE_ALLOWED set and ocelli-volume "
+                     "itself, so a dependency added anywhere the volume "
+                     "build reaches turns the guard red. The depth-1 walk "
+                     "argument is healthy here so the probe drives exactly "
+                     "the unpinned-crate refusal."),
+            Probe(
+                "decode-graph.volume-graph-indirect-crate", None,
+                python_snippet(
+                    "decode_graph_check.classify_volume_graph, indirect volume crate",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1\\nocelli-render v0.1.0\\n"
+                    "ocelli-volume v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1\\nocelli-render v0.1.0', 0, "
+                    "'ocelli-wasm v0.1.0\\nwgpu v30.0.1')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "the volume build does not name ocelli-volume as a direct "
+                "dependency",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.classify_volume_graph, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1\\nocelli-render v0.1.0\\n"
+                    "ocelli-dicom v0.1.0\\nocelli-volume v0.1.0', 0, "
+                    "'ocelli-wasm v0.1.0\\nwgpu v30.0.1"
+                    "\\nocelli-render v0.1.0', 0, "
+                    "'ocelli-wasm v0.1.0\\nocelli-volume v0.1.0')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-203 slice C1 review S2. The full tree still names "
+                     "ocelli-volume when the render graph links it through "
+                     "ocelli-render and ocelli-viewport, so only the "
+                     "depth-1 walk of the volume build sees a dropped "
+                     "`dep:ocelli-volume`: the direct edge is what the "
+                     "volume-worker feature adds, and this probe deletes "
+                     "it from that walk alone."),
+            Probe(
+                "decode-graph.volume-graph-direct-walk-unresolved", None,
+                python_snippet(
+                    "decode_graph_check.classify_volume_graph, unresolved direct walk",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1\\nocelli-dicom v0.1.0\\n"
+                    "ocelli-volume v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1', 1, '')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "the volume build's direct walk did not resolve",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.classify_volume_graph, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1\\nocelli-dicom v0.1.0\\n"
+                    "ocelli-volume v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1', 0, 'ocelli-wasm v0.1.0\\n"
+                    "ocelli-volume v0.1.0')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-203 slice C1 review S2. A depth-1 walk that itself "
+                     "fails to resolve is refused by name, because an "
+                     "unreadable direct walk would otherwise assert "
+                     "nothing."),
+            Probe(
+                "decode-graph.volume-graph-loss-renderer", None,
+                python_snippet(
+                    "decode_graph_check.classify_volume_graph, renderer loss",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
+                    "ocelli-dicom v0.1.0\\nocelli-volume v0.1.0', 0, "
+                    "'ocelli-wasm v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
+                    "ocelli-volume v0.1.0')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "the volume graph does not link wgpu",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.classify_volume_graph, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1\\nocelli-dicom v0.1.0\\n"
+                    "ocelli-volume v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1', 0, 'ocelli-wasm v0.1.0\\n"
+                    "ocelli-volume v0.1.0')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-203, slice C1 review N3. One probe per loss, so "
+                     "deleting one refusal cannot leave its neighbours "
+                     "carrying it: this one loses wgpu alone and matches "
+                     "the wgpu refusal's full sentence."),
+            Probe(
+                "decode-graph.volume-graph-loss-parser", None,
+                python_snippet(
+                    "decode_graph_check.classify_volume_graph, parser loss",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1\\nocelli-volume v0.1.0', 0, "
+                    "'ocelli-wasm v0.1.0\\nwgpu v30.0.1', 0, "
+                    "'ocelli-wasm v0.1.0\\nocelli-volume v0.1.0')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "the volume graph does not link the parser",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.classify_volume_graph, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1\\nocelli-dicom v0.1.0\\n"
+                    "ocelli-volume v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1', 0, 'ocelli-wasm v0.1.0\\n"
+                    "ocelli-volume v0.1.0')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-203, slice C1 review N3. The parser loss alone, "
+                     "with wgpu and ocelli-volume still present so only "
+                     "the parser refusal fires."),
+            Probe(
+                "decode-graph.volume-graph-loss-volume-crate", None,
+                python_snippet(
+                    "decode_graph_check.classify_volume_graph, volume crate loss",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1\\nocelli-dicom v0.1.0', 0, "
+                    "'ocelli-wasm v0.1.0\\nwgpu v30.0.1', 0, "
+                    "'ocelli-wasm v0.1.0\\nocelli-volume v0.1.0')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "the volume graph does not link ocelli-volume",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.classify_volume_graph, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1\\nocelli-dicom v0.1.0\\n"
+                    "ocelli-volume v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1', 0, 'ocelli-wasm v0.1.0\\n"
+                    "ocelli-volume v0.1.0')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-203, slice C1 review N3. The volume crate loss "
+                     "alone. The depth-1 walk still names it, so this "
+                     "probe drives exactly the full-tree refusal and the "
+                     "direct-edge probe beside it covers the walk's own."),
             Probe(
                 "decode-graph.decode-worker-unpinned-crate", None,
                 python_snippet(
@@ -11522,6 +12384,58 @@ GUARDS: tuple[Guard, ...] = (
                      "outside both routes, so it is refused at the "
                      "manifest. The mutated manifest is the tree's own with "
                      "one feature added, and the control is the tree's."),
+            Probe(
+                "decode-graph.extras-names-volume-worker", None,
+                python_snippet(
+                    "decode_graph_check.check_features, extras names volume-worker",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "manifest = d.load(d.WASM_CRATE)\n"
+                    "manifest['features']['extras'] = ['volume-worker']\n"
+                    "bad = d.check_features(manifest)\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "feature extras enables volume-worker from outside its route",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.check_features, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.check_features(d.load(d.WASM_CRATE))\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-203 slice C1 review S1. The volume worker's feature "
+                     "re-links the codec and parser edges plus ocelli-volume "
+                     "from outside its route, so naming it is refused at the "
+                     "manifest in the nested-worker-feature probe's pattern."),
+            Probe(
+                "decode-graph.extras-names-mpeg2-worker", None,
+                python_snippet(
+                    "decode_graph_check.check_features, extras names mpeg2-worker",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "manifest = d.load(d.WASM_CRATE)\n"
+                    "manifest['features']['extras'] = ['mpeg2-worker']\n"
+                    "bad = d.check_features(manifest)\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "feature extras enables mpeg2-worker from outside its route",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.check_features, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.check_features(d.load(d.WASM_CRATE))\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-242's mpeg2-worker had the same gap from before the "
+                     "refused tuple carried every worker name: naming it "
+                     "implies video-worker and re-links the demuxer's edges "
+                     "from outside its route."),
             Probe(
                 "decode-graph.foreign-feature-codec-edge", None,
                 python_snippet(
@@ -17514,8 +18428,9 @@ GUARDS: tuple[Guard, ...] = (
         spec="`.claude/plans/F-X009-design.md` section 4, the recursion",
         refuses="A probe whose guard exited 0, a guard that failed its "
                 "unmutated control, an unknown `--only` id, a run in which "
-                "zero probes executed, and a harness that left residue in the "
-                "developer's repository.",
+                "zero probes executed, a probe whose red run also carries "
+                "the sentence its `expect_absent` declares absent, and a "
+                "harness that left residue in the developer's repository.",
         claims=("*",),
         probes=(
             Probe("probe-runner.self-test", None,
@@ -17826,6 +18741,33 @@ GUARDS: tuple[Guard, ...] = (
                 "nothing reading as success.",
         claims=("*",),
         covered_by=("tools/oracle/tests/faults.mjs",),
+    ),
+    Guard(
+        id="oracle.ecg-records",
+        file="tools/oracle/src/ecg-records.mjs",
+        gate="-",
+        spec="`.claude/plans/F-288-design.md`, state transitions: a duplicate "
+             "id across records would alias two instances, so the driver "
+             "asserts id uniqueness before the run",
+        reason="No gate row runs the ECG comparison driver. The F-288 story "
+               "runs `node tools/oracle/src/ecg.mjs` itself, and that driver "
+               "imports this record-set module, so the uniqueness check is "
+               "evaluated on every run of the comparison and the refusal "
+               "fires on a duplicate id.",
+        refuses="A record set whose record ids are not unique, which would "
+                "alias two instances in the metadata store.",
+        claims=("record ids are not unique",),
+        probes=(
+            Probe("ecg-records.duplicate-id",
+                  _a_duplicated_ecg_record_id,
+                  _ECG_RECORDS_NEUTRAL,
+                  "record ids are not unique",
+                  note="The invoke is the builder call the driver makes "
+                       "before the browser starts, run against the mutated "
+                       "sandbox copy of the module. The control is the same "
+                       "invoke unmutated, whose own assertion is the "
+                       "thirteen-record unique set."),
+        ),
     ),
 
     # -- the benchmark harness ----------------------------------------------
@@ -18187,6 +19129,308 @@ GUARDS: tuple[Guard, ...] = (
             r"/preview carried a body \$ times while the file was held",
         ),
         covered_by=("tools/bench/tests/viewer_work_test.mjs",),
+    ),
+    Guard(
+        id="bench.viewer-mpr-work",
+        file="tools/bench/src/viewer_mpr_work.mjs",
+        gate="bench",
+        spec="F-203's lead amendment to Approach step 8 after slice E review "
+             "pass 1, and the slice E review's D1 and D2: a workload that can "
+             "reach a plane, and the route's real events. The pass 2 lead "
+             "rulings add the resolved tier, the budget refusal and the "
+             "waits that end a sample at once. F-253 slice 6 adds the slab "
+             "step subject, which rides the same workload, hooks and step "
+             "machinery at the held thickness. The slice 6 fix round adds "
+             "the core-module precondition, the worker-trap early ends, the "
+             "slab wait's stale early end, the named tier C self-test "
+             "outcome and the per-sample tier rows",
+        refuses="A geometric slice without its stack index or without one "
+                "256 by 256 16-bit pixel block, a page that does not expose "
+                "the volume route's functions, a page with no plane control, "
+                "no thickness control or no volume worker to ask its tier, a "
+                "volume route that refused the first plane or the first slab "
+                "at the committed thickness, a stale first slab the page "
+                "discarded, a worker trap during the first plane's wait or "
+                "the slab thickness commit's, a step whose sample is invalid "
+                "or whose reply never arrived, an early end of the first "
+                "plane, of the first slab or of a step whose cause and "
+                "counts the pure failure builders name, a sample set that is "
+                "not exactly the expected count or carries an invalid "
+                "sample, a missing volume module build, a missing core "
+                "module the volume worker imports, a page whose recorded "
+                "step samples do not match the issued steps or whose plane "
+                "or slab posts fall outside a serial step, a self test "
+                "whose first plane never completed or whose steps do not "
+                "match the issued three, and a workload series the "
+                "residency budget cannot hold.",
+        claims=(
+            "a geometric slice needs its stack index",
+            "a geometric slice needs one 256 by 256 16-bit pixel block",
+            "the page did not expose the volume route's functions",
+            "the page has no plane control",
+            "the page has no thickness control",
+            "the page has no volume worker to ask its tier",
+            r"\$ took \$ samples, expected \$",
+            r"\$ has \$ invalid samples: \$",
+            "the volume module build is not on disk. Run bin/ocelli.sh "
+            "wasm-volume in the repository",
+            r"the volume worker's core module \$ is not on disk\. Run npm "
+            "run build --workspace @ocelli/core in the repository",
+            "the first plane never completed: the volume worker trapped "
+            "before any reply, the cell shows the worker trap fault",
+            "the first slab never completed: the volume worker trapped "
+            "before any reply, the cell shows the worker trap fault",
+            r"the workload's \$ assembled bytes exceed the residency budget "
+            r"of \$",
+            r"the first plane never completed: \$",
+            r"the step's sample is invalid: \$",
+            r"the page recorded \$ step samples, issued \$",
+            r"the page recorded \$ plane posts outside a serial step",
+            r"the page recorded \$ slab posts outside a serial step",
+            r"the self test recorded \$ step samples, issued 3",
+            r"the self test recorded an invalid step sample: \$",
+            # The three waits throw the pure failure builders' messages, so
+            # the throw sites carry no words this scan can read and take the
+            # fallback identity. The ordinals are per file and sorted by
+            # line, so #1 is the first plane's wait, #2 the slab thickness
+            # commit's wait and #3 the step's. A fourth unclaimed throw in
+            # this file shifts them and the census fails loudly here rather
+            # than passing quietly.
+            r"viewer_mpr_work\.mjs: refusal with no message of its own, "
+            r"js-throw #1",
+            r"viewer_mpr_work\.mjs: refusal with no message of its own, "
+            r"js-throw #2",
+            r"viewer_mpr_work\.mjs: refusal with no message of its own, "
+            r"js-throw #3",
+        ),
+        covered_by=("tools/bench/tests/viewer_mpr_work_test.mjs",),
+        limit="The figures and their waits need a browser, so the unit "
+              "test drives only the pure half: the workload's size and its "
+              "budget refusal, the generator's refusals, the sample "
+              "classifiers and early-end messages, the run-tier classifier, "
+              "the tier C self-test outcome, the recorded runs' detail "
+              "builders over valid samples, the core-module precondition's "
+              "source shape, and the hook functions and the waits against a "
+              "stand-in window. The three runners' self tests, which record "
+              "no figure, reach only the accepting path, and the recorded "
+              "runs' browser half is reached by nothing else but the "
+              "end-of-sprint batch. Each wait's rows prove their own "
+              "branches: the first plane's refusal and stale branches are "
+              "the two stubs its stub-page row drives, each red with its branch removed, "
+              "its trap branch is its stub-page row, and its pure rows "
+              "prove only the failure builders those ends throw, the "
+              "slab thickness commit's wait carries stub-page rows over "
+              "its branches, the accepted pairing, the refusal, "
+              "the stale discard, the trap and the ok check that keeps an "
+              "unaccepted reply from ending it as success, and the step "
+              "wait's row pins the ending event's hand-off to the failure "
+              "builder over a stub page.",
+    ),
+    Guard(
+        id="bench.viewer-cursor-work",
+        file="tools/bench/src/viewer_cursor_work.mjs",
+        gate="bench",
+        spec="F-252 slice F, AC23's instrument only: two registered "
+             "subjects, one per configuration, whose runners follow the "
+             "F-203 MPR runners' pattern, reusing their workload maker, "
+             "budget refusal, tier rule and figure rule, and measuring the "
+             "cursor exchange once per subject over the plan's two "
+             "configurations, one scalar figure per subject over its own "
+             "samples and no pooled median across the two. No figure is "
+             "recorded by this story",
+        refuses="A geometric slice without its stack index or without one "
+                "256 by 256 16-bit pixel block, a page that does not expose "
+                "the cursor route's functions, a workload folder whose "
+                "series the page's list cannot name by its image count, a "
+                "source or axial cell that maps no client point for an "
+                "exchange, a page whose recorded exchange samples do not "
+                "match the issued exchanges or carry an invalid sample, an "
+                "early end of an exchange whose cause and counts the pure "
+                "failure builder names, a stack pair page whose painted "
+                "cells draw through no 2d raster to read the stack route's "
+                "own tier from, and a run whose configuration does not "
+                "take exactly the expected sample count.",
+        claims=(
+            "a geometric slice needs its stack index",
+            "a geometric slice needs one 256 by 256 16-bit pixel block",
+            "the page did not expose the cursor route's functions",
+            r"the workload has no series of \$ images in the page's list",
+            "the source cell mapped no client point for the exchange",
+            r"the stack pair's page recorded \$ exchange samples, took \$",
+            r"the stack pair's page recorded an invalid exchange sample: \$",
+            "the axial cell mapped no client point for the exchange",
+            r"the MPR preset's page recorded \$ exchange samples, took \$",
+            r"the MPR preset's page recorded an invalid exchange sample: \$",
+            r"the MPR preset took \$ samples, expected \$",
+            r"the stack pair took \$ samples, expected \$",
+            "the stack pair's page draws through no 2d raster to read its "
+            "tier from",
+        ),
+        covered_by=("tools/bench/tests/viewer_cursor_work_test.mjs",),
+        limit="The figures' browser half needs a browser, so the unit test "
+              "drives only the pure half: the workload's series and its "
+              "budget refusal and cleanup, the generator's refusals, the "
+              "exchange sample classifier with its refused and dropped "
+              "branches and the movedIndex finiteness check, the falsy "
+              "flight's kept marking and the classifier's skip of it, the "
+              "wait's flight pairing of draws with the exchange whose "
+              "ticket they answer, by flight only with a ticket-less draw "
+              "ending its sample invalid by name, the hook half of the "
+              "same pairing, the layer's ticket stamp and the drawn event "
+              "carrying it, the exchange wait's early ends and "
+              "drawn-completeness poll over stub pages, the hook "
+              "functions' async exchange recording and cursor-layer draw "
+              "recording against a stand-in window, the per-page tier "
+              "mapping, each configuration's own tier classification, the "
+              "sample-count and validity refusals and each subject's "
+              "scalar figure, the recorded detail builder, the two "
+              "subjects' registry rows, and the two runners' thin "
+              "wrappers. The record rows drive the record run.mjs builds, "
+              "each subject's outcome through the shared builder both "
+              "runCursor functions return through, assembled with the "
+              "registry's resolved rows and the record-level instrument "
+              "that carries no tier, through `acceptRecord` and through "
+              "`scripts/bench_check.py`'s baseline check for both "
+              "subjects, with the tier asserted in the recorded detail, "
+              "which accepts the scalar entries and refuses the keyed "
+              "object the one-subject shape recorded, and the tier read's "
+              "row drives `observeStackTier` against a stand-in page, "
+              "which refuses a context that is not the page's 2d raster. "
+              "The two runners' self tests, which record no figure, reach "
+              "only the accepting path of the browser half, the MPR "
+              "page's series selection by image count with the paint wait "
+              "tied to the series it selected, each configuration's own "
+              "tier read on the live page, the stack route's 2d context "
+              "check included, and the hooks' behavior on the live page, "
+              "and that half is reached by nothing else but the "
+              "end-of-sprint batch.",
+    ),
+    Guard(
+        id="bench.auto-window-peak",
+        file="tools/bench/src/runners/viewer_auto_window_peak.mjs",
+        gate="bench",
+        spec="F-277's approved plan, rounds 4 and 5, and HLD section 26",
+        refuses="A viewer.auto_window_peak pair whose stderr does not carry "
+                "exactly one parsable high-water-mark line, whose base or "
+                "changed tree does not carry the plan's exactly three "
+                "differences, whose recorded case fails any validity "
+                "criterion of the measurement sequence, whose viewer "
+                "children survive the runner's signal, whose pgrep -P count "
+                "is not one, or whose two case files differ in byte length "
+                "or lose the pinned trailing padding element.",
+        claims=(
+            r"expected exactly one maximum resident set size line, found \$",
+            "no integer on the high-water-mark line",
+            "the base tree's diagnosis needs exactly three differences",
+            "the changed tree's verdict needs exactly three differences",
+            r"the \$ case failed its validity criteria",
+            r"the viewer children \$ did not end",
+            r"pgrep -P returned \$ pids for the time child",
+            "the case files' byte lengths differ",
+            "the no-window file's trailing padding element does not have "
+            "the pinned shape",
+        ),
+        probes=(
+            Probe(
+                "bench.auto-window-peak.hwm-line-count",
+                _auto_window_peak_accepts_a_stderr_without_the_line,
+                script(
+                    "node", "--input-type=module", "-e",
+                    "import { parseHighWaterMark as parse } from "
+                    "'./tools/bench/src/runners/viewer_auto_window_peak.mjs';\n"
+                    "try { parse('123 maximum resident set size\\n"
+                    "456 maximum resident set size'); } catch (error) { "
+                    "if (String(error).includes('expected exactly one "
+                    "maximum resident set size line')) process.exit(0); "
+                    "throw error; }\n"
+                    "console.error('the high-water-mark guard accepted a "
+                    "stderr with two high-water-mark lines'); "
+                    "process.exit(1);",
+                ),
+                "the high-water-mark guard accepted a stderr with two "
+                "high-water-mark lines",
+                level=1,
+            ),
+            Probe(
+                "bench.auto-window-peak.hwm-integer",
+                _auto_window_peak_accepts_a_digitless_line,
+                script(
+                    "node", "--input-type=module", "-e",
+                    "import { parseHighWaterMark as parse } from "
+                    "'./tools/bench/src/runners/viewer_auto_window_peak.mjs';\n"
+                    "try { parse('maximum resident set size'); } catch "
+                    "(error) { if (String(error).includes('no integer on "
+                    "the high-water-mark line')) process.exit(0); }\n"
+                    "console.error('the high-water-mark guard accepted a "
+                    "line without a figure'); process.exit(1);",
+                ),
+                "the high-water-mark guard accepted a line without a figure",
+                level=1,
+            ),
+            Probe(
+                "bench.auto-window-peak.base-differences",
+                _auto_window_peak_accepts_two_base_differences,
+                script(
+                    "node", "--input-type=module", "-e",
+                    "import { baseDiagnosis as diagnose } from "
+                    "'./tools/bench/src/runners/viewer_auto_window_peak.mjs';\n"
+                    "try { diagnose([1, 2]); } catch (error) { "
+                    "if (String(error).includes('exactly three "
+                    "differences')) process.exit(0); throw error; }\n"
+                    "console.error('the base diagnosis accepted a tree "
+                    "without three differences'); process.exit(1);",
+                ),
+                "the base diagnosis accepted a tree without three "
+                "differences",
+                level=1,
+            ),
+            Probe(
+                "bench.auto-window-peak.changed-differences",
+                _auto_window_peak_accepts_two_changed_differences,
+                script(
+                    "node", "--input-type=module", "-e",
+                    "import { changedTreeVerdict as verdict } from "
+                    "'./tools/bench/src/runners/viewer_auto_window_peak.mjs';\n"
+                    "try { verdict([1, 2, 3], [1, 2]); } catch (error) { "
+                    "if (String(error).includes('exactly three "
+                    "differences')) process.exit(0); throw error; }\n"
+                    "console.error('the changed verdict accepted a tree "
+                    "without three differences'); process.exit(1);",
+                ),
+                "the changed verdict accepted a tree without three "
+                "differences",
+                level=1,
+            ),
+            Probe(
+                "bench.auto-window-peak.case-validity",
+                _auto_window_peak_accepts_an_invalid_case,
+                script(
+                    "node", "--input-type=module", "-e",
+                    "import { assertCaseValidity as assertCase } from "
+                    "'./tools/bench/src/runners/viewer_auto_window_peak.mjs';\n"
+                    "try { assertCase({ name: 'probe' }); } catch (error) "
+                    "{ if (String(error).includes('failed its validity "
+                    "criteria')) process.exit(0); throw error; }\n"
+                    "console.error('the validity guard accepted a case "
+                    "record with nothing in it'); process.exit(1);",
+                ),
+                "the validity guard accepted a case record with nothing "
+                "in it",
+                level=1,
+            ),
+        ),
+        limit="Four claims have no probe: the did-not-end throw at runner "
+              "line 422, the pgrep count throw at line 658, the byte-length "
+              "throw at line 748 and the padding throw at line 767. The "
+              "covered_by test never drives them. Its vm harness fakes "
+              "`http.request`, `spawn` and `execFile`, so the line 658 and "
+              "line 422 throws are reachable through `measureCase` and "
+              "`signalAllChildrenAndConfirmGone` with those fakes, and no "
+              "probe drives them yet. The line 748 and line 767 throws run "
+              "before the first `measureCase`, inside `run`, which the "
+              "harness does not expose because `run` starts with "
+              "`ensureViewerBinary`.",
+        covered_by=("tools/bench/tests/viewer_auto_window_peak_test.mjs",),
     ),
     Guard(
         id="viewer-browser.aspect",
@@ -19553,11 +20797,12 @@ GUARDS: tuple[Guard, ...] = (
         gate="bench",
         spec="F-241 AC23, the ps RSS instrument over the owned process "
              "family",
-        refuses="A ps reading whose rows are not pid and rss pairs, name an "
-                "unowned or repeated process, or carry a non-positive byte "
-                "count, a sample that omits an owned process, and a sampler "
-                "whose owned-process inventory, byte total or sample clock "
-                "is invalid, or that stopped without observing a process.",
+        refuses="Malformed, unowned or repeated ps rows, a missing or "
+                "zero reading for an owned process without a browser root, "
+                "and a missing or zero reading for either owner when the "
+                "root is known. Also refuses an invalid root PID, process "
+                "inventory, byte total or sample clock, or a stop without "
+                "a sample.",
         claims=("*",),
         probes=(
             Probe("bench.video-rss.row",
@@ -19604,7 +20849,7 @@ GUARDS: tuple[Guard, ...] = (
                   "video RSS collection failed",
                   control=_VIDEO_RSS_SAMPLER_HEALTHY,
                   level=1,
-                  note="The loop's three internal refusals collapse into the "
+                  note="The loop's internal refusals collapse into the "
                        "one collected failure, so each probe isolates one "
                        "through an input that fails that check alone. This "
                        "one is an inventory carrying a non-positive pid. "
@@ -19612,6 +20857,59 @@ GUARDS: tuple[Guard, ...] = (
                        "0 is accepted, one sample lands, and the "
                        "macrotask wait lets the probe stop the sampler, so "
                        "it reports acceptance instead of spinning."),
+            Probe("bench.video-rss.root-pid",
+                  None,
+                  _node_guard_call(
+                      "sampler with a zero root PID",
+                      "const { startVideoRss: start } = await import("
+                      "'./tools/bench/src/video_playback_rss.mjs');\n",
+                      "let inventoried = false;\n"
+                      "const sampler = start({}, null, { rootPid: 0, "
+                      "clock: () => 0, inventory: async () => { "
+                      "inventoried = true; return new Set([101]); }, "
+                      "read: async () => '101 10\\n', "
+                      + _VIDEO_RSS_PROBE_WAIT + " });\n"
+                      "await new Promise((done) => setImmediate(done));\n"
+                      "await sampler.stop().catch((error) => { "
+                      "if (!inventoried) throw error; });",
+                      "video RSS collection failed"),
+                  "video RSS collection failed",
+                  control=_VIDEO_RSS_SAMPLER_HEALTHY,
+                  level=1,
+                  note="Require refusal before inventory. With the root PID "
+                       "check deleted, the later missing-root refusal alone "
+                       "cannot satisfy this probe."),
+            Probe("bench.video-rss.missing-root",
+                  None,
+                  _node_guard_call(
+                      "rss sample with a live child and a missing root",
+                      "const { parseVideoRss: parse } = await import("
+                      "'./tools/bench/src/video_playback_rss.mjs');\n",
+                      "parse('102 10\\n', new Set([101, 102]), 101)",
+                      "the root browser process is missing from the RSS sample"),
+                  "the root browser process is missing from the RSS sample",
+                  control=_VIDEO_RSS_HEALTHY,
+                  level=1,
+                  note="A surviving child does not qualify a sample after "
+                       "the root disappeared."),
+            Probe("bench.video-rss.missing-viewer",
+                  None,
+                  _node_guard_call(
+                      "rss sampler with a live root and a missing viewer",
+                      "const { startVideoRss: start } = await import("
+                      "'./tools/bench/src/video_playback_rss.mjs');\n",
+                      "const sampler = start({}, 102, { rootPid: 101, "
+                      "clock: () => 0, inventory: async () => "
+                      "new Set([101, 102]), read: async () => '101 10\\n', "
+                      + _VIDEO_RSS_PROBE_WAIT + " });\n"
+                      "await new Promise((done) => setImmediate(done));\n"
+                      "await sampler.stop()",
+                      "video RSS collection failed"),
+                  "video RSS collection failed",
+                  control=_VIDEO_RSS_SAMPLER_HEALTHY,
+                  level=1,
+                  note="The root qualifies browser child churn, but the "
+                       "separate native viewer must still be present."),
             Probe("bench.video-rss.byte-total",
                   None,
                   _node_guard_call(
@@ -19683,20 +20981,11 @@ GUARDS: tuple[Guard, ...] = (
         ),
         covered_by=("tools/bench/tests/video_playback_rss_test.mjs "
                     "(run by the `bench` gate)",),
-        limit="The sampler loop's three internal refusals, an invalid "
-              "owned-process inventory, an invalid byte total and an "
-              "invalid sample clock, all collapse into the one collected "
-              "failure, so the message cannot tell them apart. The input "
-              "can: the `sampler-loop`, `byte-total` and `sample-clock` "
-              "probes each fail one of the three checks alone and pass the "
-              "other two, so deleting any one of them turns its probe "
-              "green. `no-sample` drives the stop that observed no process "
-              "sample. All four run through injected inventory, read, "
-              "clock and wait services, which is the module's own "
-              "contract. `video_playback_rss_test.mjs` drives the "
-              "collected failure through a malformed reading, and the "
-              "parser's invalid-value and omitted-process refusals "
-              "directly. The "
+        limit="Sampler refusals collapse into one collected failure. Each "
+              "probe isolates its own check through injected inventory, "
+              "read, clock and wait services. The root PID probe also "
+              "requires refusal before inventory. The parser probes reach "
+              "malformed, omitted and missing-root rows directly. The "
               "default services, ps and F-223's process inventory, run "
               "only in an authorized acquisition.",
     ),
@@ -20234,6 +21523,12 @@ CONSTANTS: tuple[Constant, ...] = (
              why="Growth tolerated before the size gate fails. A story that "
                  "grows the module 5% should say why, and raising this is "
                  "one of the things it might say."),
+    Constant("pins", "scripts/pin_and_size_check.py", "GZIP_LEVEL",
+             r"^GZIP_LEVEL = (.*?)$", tunable=True,
+             why="The compression level every decode gzip figure is "
+                 "measured at. Lowering it changes what every recorded "
+                 "figure and every gzip ceiling means, so the change "
+                 "belongs in a diff beside its recorded value."),
     Constant("pins", "scripts/pin_and_size_check.py", "DECODE_EXPORTS",
              r"^DECODE_EXPORTS = (\(.*?^)\)",
              why="The decode module's panic surface. Dropping a name would "

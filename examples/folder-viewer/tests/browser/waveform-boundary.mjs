@@ -1,4 +1,4 @@
-/* global remoteOwner, remotePairs, requestAnimationFrame, WheelEvent, MessageChannel, MessagePort, self, structuredClone, navigator */
+/* global remoteOwner, remotePairs, requestAnimationFrame, WheelEvent, MessageChannel, self, structuredClone, navigator */
 // F-265 AC23. The remote ECG route holds the boundary. Observational only:
 // the page's real workers are wrapped, never replaced, and no reply is
 // injected. No measurement, security or trap work. The AC14 arming positive
@@ -13,6 +13,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:net';
 import { Buffer } from 'node:buffer';
 import { pathToFileURL, fileURLToPath } from 'node:url';
+import { installPagePortObserver } from './page-port-observer.mjs';
 const root = process.env.F265_REPO || fileURLToPath(new URL('../../../../', import.meta.url));
 const { longEl, shortEl, startViewer, stopViewer } = await import(pathToFileURL(root + '/tools/bench/src/viewer_work.mjs'));
 const { loadPlaywright } = await import(pathToFileURL(root + '/examples/folder-viewer/tests/browser/aspect.mjs'));
@@ -87,7 +88,9 @@ async function lanes(page) {
     });
   });
 }
-async function record(page) { return page.evaluate(() => structuredClone(window.__f265Boundary)); }
+async function record(page) {
+  return page.evaluate(() => ({ ...structuredClone(window.__f265Boundary), portPosts: window.__ocelliPagePortPosts() }));
+}
 const kinds = (list, role) => list.filter(p => p.role === role).map(p => p.kind);
 const outbound = (posts, role) => posts.filter(p => p.role === role).map(p => [p.kind, p.transfer.join('+')]);
 async function displayRemote(page) {
@@ -133,8 +136,8 @@ async function main() {
       }).then(async result => ({ ...result, renderRepliesBeforeInstall: await page.evaluate(() => window.__f265Boundary.inbound.filter(m => m.role === 'render').length) }),
       error => ({ error: String(error) })));
     });
-    await page.addInitScript(() => {
-      const b = window.__f265Boundary = { posts: [], portPosts: 0, inbound: [], rafNow: null, inRaf: false };
+    const installBoundaryObserver = () => {
+      const b = window.__f265Boundary = { posts: [], inbound: [], rafNow: null, inRaf: false };
       // Recursive walk over a structured-clone payload with a plain-object
       // allowlist: only null, primitives, plain objects and arrays pass
       // silently. Anything else, a buffer, a typed view, a DataView, a port,
@@ -183,8 +186,6 @@ async function main() {
           return Reflect.apply(OriginalWorker.prototype.postMessage, this, args);
         }
       };
-      const portPost = MessagePort.prototype.postMessage;
-      MessagePort.prototype.postMessage = function (...args) { b.portPosts += 1; return Reflect.apply(portPost, this, args); };
       // Tag every animation-frame callback with its timestamp, so two batch
       // posts inside one frame share rafNow and are caught as one frame. The
       // handle returned to the page is the browser's own, so cancellation
@@ -194,7 +195,8 @@ async function main() {
         b.rafNow = timestamp; b.inRaf = true;
         try { return callback(timestamp); } finally { b.inRaf = false; }
       });
-    });
+    };
+    await page.addInitScript(`(${installPagePortObserver})(); (${installBoundaryObserver})();`);
     await page.goto(viewer.url);
     // Detector liveness: the walk names a nested buffer, a typed view, a
     // DataView, a port, a Map value and a class instance, so an empty result
@@ -231,7 +233,7 @@ async function main() {
     // buffer exists on the ECG route. F-202 AC12's set, restricted to it.
     assert.deepEqual(outbound(first.posts, 'decode'), [['stage', 'ArrayBuffer+MessagePort'], ['decode', '']]);
     assert.deepEqual(outbound(first.posts, 'render'), [['stage', 'OffscreenCanvas+MessagePort'], ['show', ''], ['ecg-view', '']]);
-    assert.equal(first.portPosts, 0, 'the page never posts on a port, both ends were transferred');
+    assert.equal(first.portPosts, 0, 'the page sent a port payload or posted on a worker port');
     assert.deepEqual(first.posts.filter(p => p.kind !== 'stage').flatMap(p => p.binaries.map(x => p.role + '/' + p.kind + x)), [], 'only the stage payloads carry binaries, and those are the transferred ones');
     assert.deepEqual(first.posts.find(p => p.role === 'decode' && p.kind === 'stage').binaries, ['$.body:ArrayBuffer', '$.port:MessagePort']);
     assert.deepEqual(first.posts.find(p => p.role === 'render' && p.kind === 'stage').binaries, ['$.canvas:OffscreenCanvas', '$.port:MessagePort']);

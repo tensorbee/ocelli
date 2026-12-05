@@ -180,20 +180,25 @@ pub fn quantize(coeff: f32, delta: f32) -> i32 {
 /// §E.1.1.2).
 ///
 /// `q` carries only the bit-planes that were decoded; its low `lowest_bitplane`
-/// bits are zero. The reconstruction bias depends on the source of the
-/// coefficient:
+/// bits are zero. The reconstruction parameter r of T.800 E-6 is "arbitrarily
+/// chosen by the decoder"; this decoder chooses r = 0 when the coefficient is
+/// a fully decoded exact integer and r = 1/2 otherwise, so the bias depends on
+/// the source of the coefficient:
 ///
 /// * `continuous` (a transformed subband, `num_decomp_levels ≥ 1`): the wavelet
 ///   coefficient is a continuous value floor-quantized into `[qΔ, (q+2^p)Δ)`
 ///   where `p = lowest_bitplane`, so even a fully decoded index retains sub-step
-///   uncertainty. The interval centre is the optimal reconstruction:
+///   uncertainty. The interval centre is the reconstruction:
 ///   `ŷ = sign(q)·(|q| + 0.5·2^p)·Δ` — which is the standard half-step `0.5·Δ`
 ///   when fully decoded (`p = 0`).
 /// * exact integers (`!continuous`, the zero-level / no-transform LL band whose
 ///   coefficients are the original integer samples captured losslessly at
 ///   `Δ = 1`): a fully decoded index is exact, so no bias is added and the
-///   sample is recovered exactly — matching the OpenJPEG reference. A truncated
-///   exact block (`p ≥ 1`) still reconstructs at the undecoded-interval centre.
+///   sample is recovered exactly. Measured on the tracked `m16_n1_full`
+///   fixture with r = 0: the decode equals the source on every sample, while
+///   `opj_decompress` 2.5.4, reconstructing at the midpoint, differs from the
+///   source on 2010 of 4096 samples by one code. A truncated exact block
+///   (`p ≥ 1`) still reconstructs at the undecoded-interval centre.
 #[inline]
 pub fn dequantize(q: i32, delta: f32, lowest_bitplane: u32, continuous: bool) -> f32 {
     if q == 0 {
@@ -273,6 +278,36 @@ mod tests {
             // 1 undecoded plane → +0.5·2 = +1 index unit.
             assert_eq!(dequantize(8, delta, 1, continuous), 9.0);
         }
+    }
+
+    #[test]
+    fn dequantize_e6_per_coefficient_ladder() {
+        // T.800 E-6 with E-3's Delta_b = 2^(R_b - eps_b) * (1 + mu_b/2^11).
+        // R_b = 16, eps_b = 17, mu_b = 36: Delta = 2^(16-17) * (1 + 36/2048)
+        // = 521/1024. The reconstruction bias is r * 2^p with r = 1/2 for a
+        // continuous coefficient, so each value below is an exact binary
+        // fraction asserted on exact f32 equality.
+        let delta = step_size(16, 17, 36);
+        assert_eq!(delta, 521.0 / 1024.0);
+        // q = 3, p = 0: (3 + 1/2) * 521/1024 = 3647/2048.
+        assert_eq!(dequantize(3, delta, 0, true), 3647.0 / 2048.0);
+        // q = 4, p = 1: (4 + 1) * 521/1024 = 2605/1024.
+        assert_eq!(dequantize(4, delta, 1, true), 2605.0 / 1024.0);
+        // q = 4, p = 2: (4 + 2) * 521/1024 = 1563/512.
+        assert_eq!(dequantize(4, delta, 2, true), 1563.0 / 512.0);
+        // The sign follows q, not the bias.
+        assert_eq!(dequantize(-4, delta, 2, true), -1563.0 / 512.0);
+        // q = 0 reconstructs to zero at every plane.
+        assert_eq!(dequantize(0, delta, 3, true), 0.0);
+    }
+
+    #[test]
+    fn dequantize_exact_integer_ladder() {
+        // D4's r-per-class rule: a fully decoded exact integer (p = 0) takes
+        // r = 0 and recovers the index exactly at Delta = 1; a truncated one
+        // (p >= 1) takes r = 1/2 and sits at the undecoded-interval centre.
+        assert_eq!(dequantize(5, 1.0, 0, false), 5.0);
+        assert_eq!(dequantize(6, 1.0, 1, false), 7.0);
     }
 
     #[test]

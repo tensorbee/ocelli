@@ -1,7 +1,7 @@
 # Codec registry
 
-**F-IDs that contributed:** F-023, F-024, F-025, F-026, F-027, F-028, F-030, F-X021, F-217, F-229, F-239, F-243, F-241, F-242
-**Last updated:** 2026-11-23
+**F-IDs that contributed:** F-023, F-024, F-025, F-026, F-027, F-028, F-030, F-X021, F-217, F-229, F-239, F-243, F-241, F-242, F-270, F-202
+**Last updated:** 2026-12-05
 
 `ocelli-codec` owns decoder capability, registration, and exact Transfer
 Syntax UID dispatch. Concrete adapters cover native Implicit and Explicit VR
@@ -16,8 +16,9 @@ implementation.
 focused `cargo check -p ocelli-codec --all-targets --target
 wasm32-unknown-unknown` isolates the codec half of that proof. This is compile
 evidence. Adapter fixtures execute natively. `bin/ocelli.sh wasm` builds
-`ocelli-wasm`, which does not depend on `ocelli-codec`, and no browser runner
-executes the JPEG adapter in F-024.
+`ocelli-wasm`'s default render module, which does not depend on
+`ocelli-codec`. The worker features enable it as an optional dependency, and
+no browser runner executes the JPEG adapter in F-024.
 
 ## Ownership and extension point
 
@@ -88,6 +89,285 @@ LRCP is the vendored reader's own refusal. A `PALETTE COLOR` codestream under
 `.90` stays refused: the palette
 belongs to the colour stage's descriptor path and no row needs it.
 
+### F-270, measured JPEG 2000 reconstruction
+
+The named final-source numerical record and marker catalogue have passed
+independent review. Quiet AC12 remains unacquired. The record below establishes
+fixture behavior, not a generic pixel tolerance or completed feature claim.
+
+Reconstruction keeps each coefficient's own decoded magnitude-plane count,
+`N_b(u,v)`, rather than one last pass plane for the entire block. T.800 E-2
+sets `M_b = G + eps_b - 1`. E-3 sets the step to
+`2^(R_b - eps_b) * (1 + mu_b / 2048)`. Scalar-derived QCD expands both
+members by E-5, `(eps_o - N_L + n_b, mu_o)`, for every band. With
+`p = M_b - N_b(u,v)`, the nonzero E-6 reconstruction adds the signed
+`r * 2^p` bias before multiplying by the step. The selected `r` is zero for
+a fully decoded exact integer and one half otherwise. Zero stays zero.
+E-7 preserves fully decoded reversible integers. E-8 applies the same
+interval reconstruction to truncated reversible coefficients with step one.
+The existing 9/7 coefficients are unchanged.
+
+Tile-component origins reach the subband and wavelet geometry. B-14 and
+B-15 define the reduced domains and B.7 anchors code-block partitions.
+F.3.3 and F.3.6 select lifting parity from the actual origin. A zero-width
+or zero-height reduced resolution has no precinct and consumes no packet
+header. An empty precinct that exists still consumes its header. Singleton
+axis controls distinguish these cases, including x-only and y-only origins.
+A tile resolution crossing a default precinct boundary remains unsupported
+and receives the named refusal. OpenJPEG decodes that pinned case, so it
+is an explicit interoperability gap. Decomposition levels above T.800
+Table A.15's maximum 32 refuse before geometry. Target-width-safe ceiling
+division also covers the maximum legal level on wasm32. Positive-pass
+code blocks support at most 31 magnitude bit planes, whose largest magnitude
+is 2^31 - 1. Larger positive-pass budgets refuse atomically as an unsupported
+domain before shifts or signed conversion. The zero-pass all-zero shortcut
+is not rejected merely for a larger nominal budget. This is a conservative
+capability limit, not a claim that every larger header budget is invalid syntax.
+
+The reconstructed samples are clamped to the descriptor's stored range for
+signed and unsigned output, including truncated reversible reconstruction.
+The adapter still requires a complete, finite, integral output of exact
+length, builds canonical little-endian bytes separately, and commits only
+after all validation succeeds. The caller's buffer remains unchanged on a
+refusal. The corpus row's earlier one-code agreement covers that one pinned
+codestream. It is not a bound for every JPEG 2000 codestream.
+
+The synthetic matrix uses the committed generator and its provenance record.
+Before is commit `bcb40b67de72f7682c7499105e0a81e369389726`.
+After is actual staged decoder tree
+`a9787d5411018fd15e029174aa01444bd9d3be71`. The final replay used a separate
+probe and target directory and recorded every refusal as a refusal.
+OpenJPEG 2.5.4 binaries have SHA-256
+`faaaf7fb212b40f07989ff12c5a9e8a6a30b917b7a54c3603dad0be36d9f98f9`
+for compression and
+`29f46b837c299a9001d73ec07ec39f157d80c3fa482c3b91121189302ce0282a`
+for decompression. No OpenJPEG source was read. The generator SHA-256 is
+`299c11574fac4af28b33d1bc0653cd85cef8256228b6352c2a1f48c1a85c7b96` and its record SHA-256 is `6cc0fa7e36baa6c13662976c87cc21a2197ce2cbd0f488084a38dc4fb5eb2e16`.
+The maximum final difference against OpenJPEG in this matrix is three stored
+codes. This is a decision D14 observation, not a new HLD 25.1 tolerance or
+a claim of bit-exact decode. The three comparisons separate the decoder's
+residual from lossy encoding and the reference decoder's own reconstruction.
+For example, the untruncated zero-level monochrome rows equal their synthetic
+sources, while OpenJPEG differs by one code on some samples. Neither
+reference agreement nor disagreement alone establishes source accuracy.
+
+Each triple is `different samples / maximum absolute difference / signed sum`, computed per channel in stored integer codes. Colour cells list `[R, G, B]`. All channels have 4096 samples except `odd65_rev_n3`, which has 4095. Each arrow is **pre -> final post**. The OpenJPEG-versus-source column is identical pre/post because its pinned operands do not change. Refusals have no decoded pixel metrics and remain explicit.
+
+Cases: 16 decoded and 26 refused before, 41 decoded and 1 refused after. All 12 input-source hashes and 42 encoded/reference pairs match the approved record. All 41 final decoded outputs also match the earlier frozen post output hashes, established only after the actual final replay.
+
+| Case | Ours versus OpenJPEG, pre -> post | Ours versus source, pre -> post | OpenJPEG versus source, pre = post |
+|---|---|---|---|
+| `m8_n1_full` | `2017/1/21` -> `2017/1/21` | `0/0/0` -> `0/0/0` | `2017/1/-21` |
+| `m8_n1_r8` | refused UnsupportedPixelFormat -> `0/0/0` | refused UnsupportedPixelFormat -> `3925/26/-803` | `3925/26/-803` |
+| `m8_n1_r4` | refused UnsupportedPixelFormat -> `0/0/0` | refused UnsupportedPixelFormat -> `3808/10/217` | `3808/10/217` |
+| `m12_n1_full` | `1994/1/34` -> `1994/1/34` | `0/0/0` -> `0/0/0` | `1994/1/-34` |
+| `m12_n1_r8` | refused UnsupportedPixelFormat -> `0/0/0` | refused UnsupportedPixelFormat -> `4076/163/-7016` | `4076/163/-7016` |
+| `m12_n1_r4` | refused UnsupportedPixelFormat -> `0/0/0` | refused UnsupportedPixelFormat -> `4060/64/-2344` | `4060/64/-2344` |
+| `m16_n1_full` | `2010/1/30` -> `2010/1/30` | `0/0/0` -> `0/0/0` | `2010/1/-30` |
+| `m16_n1_r8` | refused UnsupportedPixelFormat -> `0/0/0` | refused UnsupportedPixelFormat -> `4095/2621/-139374` | `4095/2621/-139374` |
+| `m16_n1_r4` | refused UnsupportedPixelFormat -> `0/0/0` | refused UnsupportedPixelFormat -> `4085/256/-15086` | `4085/256/-15086` |
+| `c8_n1_full` | `[2649/2/479, 2398/1/-574, 1890/2/899]` -> `[0/0/0, 0/0/0, 0/0/0]` | `[2424/2/1247, 2424/2/-477, 2794/2/952]` -> `[2540/1/768, 173/1/97, 2547/1/53]` | `[2540/1/768, 173/1/97, 2547/1/53]` |
+| `c8_n1_r8` | `[3530/2/567, 3565/2/478, 3530/2/592]` -> `[0/0/0, 0/0/0, 0/0/0]` | `[3543/8/5369, 3317/7/-1693, 3739/11/5475]` -> `[3604/6/4802, 3715/5/-2171, 3569/9/4883]` | `[3604/6/4802, 3715/5/-2171, 3569/9/4883]` |
+| `c8_n1_r4` | `[3767/1/283, 3770/1/284, 3802/1/194]` -> `[0/0/0, 0/0/0, 0/0/0]` | `[3605/4/1112, 2600/3/280, 3250/4/1190]` -> `[2666/3/829, 3217/2/-4, 2980/3/996]` | `[2666/3/829, 3217/2/-4, 2980/3/996]` |
+| `c12_n1_full` | `[1756/2/853, 2440/2/-470, 2094/2/497]` -> `[0/0/0, 0/0/0, 0/0/0]` | `[2418/2/962, 2645/2/-809, 3503/3/1516]` -> `[1219/1/109, 457/1/-339, 2827/1/1019]` | `[1219/1/109, 457/1/-339, 2827/1/1019]` |
+| `c12_n1_r8` | `[3780/16/3826, 3841/16/3043, 3819/16/2574]` -> `[0/0/0, 0/0/0, 0/0/0]` | `[4018/87/137669, 4082/74/-57592, 4057/76/60381]` -> `[4027/72/133843, 3956/58/-60635, 4014/60/57807]` | `[4027/72/133843, 3956/58/-60635, 4014/60/57807]` |
+| `c12_n1_r4` | `[4030/2/418, 4031/2/390, 4020/2/442]` -> `[0/0/0, 0/0/0, 0/0/0]` | `[3703/11/917, 3627/9/-2620, 3867/13/12595]` -> `[3588/9/499, 3547/7/-3010, 3779/11/12153]` | `[3588/9/499, 3547/7/-3010, 3779/11/12153]` |
+| `c16_n1_full` | `[2034/2/449, 2411/2/-617, 2118/2/479]` -> `[1/1/-1, 0/0/0, 0/0/0]` | `[2158/2/-175, 2822/2/-1465, 3962/3/1836]` -> `[2615/1/-625, 956/1/-848, 3469/2/1357]` | `[2614/1/-624, 956/1/-848, 3469/2/1357]` |
+| `c16_n1_r8` | `[3947/128/28428, 3967/128/26255, 3945/128/28523]` -> `[0/0/0, 0/0/0, 0/0/0]` | `[4060/549/312695, 4079/486/-314464, 4067/600/586252]` -> `[4047/454/284267, 4070/369/-340719, 4060/473/557729]` | `[4047/454/284267, 4070/369/-340719, 4060/473/557729]` |
+| `c16_n1_r4` | `[0/0/0, 0/0/0, 0/0/0]` -> `[0/0/0, 0/0/0, 0/0/0]` | `[3994/46/-43373, 3929/29/9164, 4018/42/55433]` -> `[3994/46/-43373, 3929/29/9164, 4018/42/55433]` | `[3994/46/-43373, 3929/29/9164, 4018/42/55433]` |
+| `c16_n1_mct0_r8` | `[3582/1024/-2048, 3837/512/-3584, 3837/512/-1536]` -> `[0/0/0, 0/0/0, 0/0/0]` | `[4093/3071/-143029, 4091/1535/-70088, 4091/1535/-67919]` -> `[4094/2621/-140981, 4092/1024/-66504, 4092/1024/-66383]` | `[4094/2621/-140981, 4092/1024/-66504, 4092/1024/-66383]` |
+| `m16_n2_full` | refused UnsupportedPixelFormat -> `6/1/2` | refused UnsupportedPixelFormat -> `202/1/-6` | `204/1/-8` |
+| `m16_n2_r8` | refused UnsupportedPixelFormat -> `12/1/4` | refused UnsupportedPixelFormat -> `4021/188/1157` | `4021/188/1153` |
+| `m16_n6_full` | refused UnsupportedPixelFormat -> `771/1/469` | refused UnsupportedPixelFormat -> `238/1/-44` | `880/2/-513` |
+| `rev16_n1_full` | `0/0/0` -> `0/0/0` | `0/0/0` -> `0/0/0` | `0/0/0` |
+| `rev16_n1_r8` | `3835/2048/2048` -> `0/0/0` | `4094/4095/-137326` -> `4095/2621/-139374` | `4095/2621/-139374` |
+| `style1_n2_r8` | `956/35/-41` -> `16/1/6` | `4068/498/-1080` -> `4069/463/-1033` | `4069/463/-1039` |
+| `style1_n6_full` | refused DecoderFailure -> `714/1/394` | refused DecoderFailure -> `4017/1041/134709` | `4016/1041/134315` |
+| `ct12_n1_r8` | refused UnsupportedPixelFormat -> `0/0/0` | refused UnsupportedPixelFormat -> `1259/253/-26315` | `1259/253/-26315` |
+| `ct12_n4_r30` | refused UnsupportedPixelFormat -> `47/1/19` | refused UnsupportedPixelFormat -> `1877/2954/74595` | `1877/2954/74576` |
+| `ct16_n4_r30` | refused UnsupportedPixelFormat -> `905/2/34` | refused UnsupportedPixelFormat -> `1849/50086/276488` | `1849/50085/276454` |
+| `sc16_n1_r8` | refused UnsupportedPixelFormat -> `[0/0/0, 0/0/0, 0/0/0]` | refused UnsupportedPixelFormat -> `[1264/307/114419, 1260/212/-92966, 1264/288/65570]` | `[1264/307/114419, 1260/212/-92966, 1264/288/65570]` |
+| `ct16c32_n4_r30` | refused DecoderFailure -> `929/3/32` | refused DecoderFailure -> `1837/45878/712014` | `1837/45878/711982` |
+| `ct16c32_n4_r20` | refused DecoderFailure -> `953/3/26` | refused DecoderFailure -> `1822/34387/791023` | `1822/34388/790997` |
+| `ct16c32u_n4_r30` | refused DecoderFailure -> `929/3/32` | refused DecoderFailure -> `1837/45878/712014` | `1837/45878/711982` |
+| `odd_rev_n3` | refused UnsupportedPixelFormat -> `0/0/0` | refused UnsupportedPixelFormat -> `0/0/0` | `0/0/0` |
+| `odd_irv_n3` | refused UnsupportedPixelFormat -> `18/1/4` | refused UnsupportedPixelFormat -> `226/1/16` | `220/1/12` |
+| `tileodd_rev_n3` | refused UnsupportedPixelFormat -> `0/0/0` | refused UnsupportedPixelFormat -> `0/0/0` | `0/0/0` |
+| `odd_irv_n1_r8` | refused DecoderFailure -> `0/0/0` | refused DecoderFailure -> `4031/2621/-7342` | `4031/2621/-7342` |
+| `odd65_rev_n3` | refused DecoderFailure -> `0/0/0` | refused DecoderFailure -> `0/0/0` | `0/0/0` |
+| `odd_rev_n3_d32` | refused UnsupportedPixelFormat -> `0/0/0` | refused UnsupportedPixelFormat -> `0/0/0` | `0/0/0` |
+| `odd_irv_n3_d32` | refused UnsupportedPixelFormat -> `10/1/2` | refused UnsupportedPixelFormat -> `218/1/42` | `222/1/40` |
+| `mtile_rev_n3` | refused DecoderFailure -> `0/0/0` | refused DecoderFailure -> `0/0/0` | `0/0/0` |
+| `prec_rev_n3` | refused DecoderFailure -> refused DecoderFailure | refused DecoderFailure -> refused DecoderFailure | `0/0/0` |
+
+#### Final output digests
+
+| Case | Final disposition | Final decoded output SHA-256 |
+|---|---|---|
+| `m8_n1_full` | decoded | `c5a5a760c50b661fefe3fed71068260e5d5b926c31516a304a31fb37239e03f6` |
+| `m8_n1_r8` | decoded | `c8650a8f9bd954ce3532b42145ec6f50d87e69ab8a850188a7c4175775be047c` |
+| `m8_n1_r4` | decoded | `07de63a2bf36dc96718ee00565536a307661f037fe36fec4ddde2d4f462f8872` |
+| `m12_n1_full` | decoded | `ed278a84dc5c20ae6182e4d1be4f16e0581965fabe96ab8c0971b0ce006d836f` |
+| `m12_n1_r8` | decoded | `dba325c176506f7c114a2f599cc61dcf81644b2fb390914e329afcb65176e7c9` |
+| `m12_n1_r4` | decoded | `7fd0196a549271ad4e82b42fa8a99108a28d5c5e811a41cc0431fc0759eadcc6` |
+| `m16_n1_full` | decoded | `a7dfd4f27a7ae215ea99eee7539e253543950804cdb99e7f2d9a7cf0a2454a3c` |
+| `m16_n1_r8` | decoded | `9d2bc2cd56c23a8e397b32076b44324f8bee160552f143452518229106f308f5` |
+| `m16_n1_r4` | decoded | `24561d41684aed7753262ebc81edbafe144f28fcabb2bc0c6dcc54af380522c8` |
+| `c8_n1_full` | decoded | `1fdc49e2139574b2f164a74d4bf488496659c31affea1c94bd4b74bf80702458` |
+| `c8_n1_r8` | decoded | `d9d79f3fada222fdc13406fcf0944b02e110fb3c30328ee79152ac8d85256021` |
+| `c8_n1_r4` | decoded | `cf9ce4c0d3492a130baf6133024ecd7ffa8b2e6e73ec554a28f2b01cc6322526` |
+| `c12_n1_full` | decoded | `ed0a87378c258bbac63a43f3e2374055aa5cee45e2f64804982e35966edf1fc0` |
+| `c12_n1_r8` | decoded | `29bc878dbe980f35a49f1814fdec7969818d1d72eaa9247d4a14eb8fd5f9cce9` |
+| `c12_n1_r4` | decoded | `0e4011772ed24384550eb5cd905c87cfdad3b830277bd2c1fee8d0e482025251` |
+| `c16_n1_full` | decoded | `ce0753cd1ce9144658abc03d8c73e13424d28c1acf483ac46aa61bb0ed20854a` |
+| `c16_n1_r8` | decoded | `02f27845287896f0d6294822a2e181988488094e2155d53288e703aa6a99181a` |
+| `c16_n1_r4` | decoded | `27b31b3eff9aa9bf8629fefadf396f4177eea3004c7379ccdeba22f084341173` |
+| `c16_n1_mct0_r8` | decoded | `9bc94ef9d19e69608a629e7b15eec391a2dfcf91d89340a718a6ceabed1a6828` |
+| `m16_n2_full` | decoded | `50ab80aeef172f5914a569c9bc4473d1151867f0fea19c8f335d61066fa94c12` |
+| `m16_n2_r8` | decoded | `08dcd4eb557385efdbc9d53bb441ca60b214521bcd311b7ccde16c92b34b615a` |
+| `m16_n6_full` | decoded | `edafd4067cfb94abb8f901cbf5800fc7a70b364bab7b0f4d031db6d9119ae101` |
+| `rev16_n1_full` | decoded | `a7dfd4f27a7ae215ea99eee7539e253543950804cdb99e7f2d9a7cf0a2454a3c` |
+| `rev16_n1_r8` | decoded | `9d2bc2cd56c23a8e397b32076b44324f8bee160552f143452518229106f308f5` |
+| `style1_n2_r8` | decoded | `3774fd5dac3678ae61df48c69eaae6ae9f86e65fbfab03b88b18dfb79fc0ddda` |
+| `style1_n6_full` | decoded | `29637bee4b986b1d23cb8c70038b5fc87d83e2985be8a3def7d66653223df346` |
+| `ct12_n1_r8` | decoded | `9e0728e37f3a1f3497fb8fdbd4fcf07533034d93e218873edf465e04c2a55ee7` |
+| `ct12_n4_r30` | decoded | `465792b2b7dedc1c2b57288eec0b5eff4252cb16aa54290730c7de0e5a600038` |
+| `ct16_n4_r30` | decoded | `4e8e45a3021081532247e0bcdd00edea451bc3227c0897d65fa0b76b16b3351e` |
+| `sc16_n1_r8` | decoded | `70c86db053ee4b3178c0b7406db119d2b5b8e35396341a4b702d3fc6f7dbfa22` |
+| `ct16c32_n4_r30` | decoded | `c1327b620926756e34dfa102b721c6ed2150308ec3c11fd5dac4ba3f95a58f21` |
+| `ct16c32_n4_r20` | decoded | `4917fdba9b6f578da2985361126496fffd183eba99bf4191cbb1430598e72b5a` |
+| `ct16c32u_n4_r30` | decoded | `b02d8d348a8e18a786533549fcf9beff47d1dcf7da211c8ebf27fa90df88348a` |
+| `odd_rev_n3` | decoded | `a7dfd4f27a7ae215ea99eee7539e253543950804cdb99e7f2d9a7cf0a2454a3c` |
+| `odd_irv_n3` | decoded | `276319d2010c320c3594301a9361babcd89afc99e4abf2332b1db3c4477fd5d8` |
+| `tileodd_rev_n3` | decoded | `a7dfd4f27a7ae215ea99eee7539e253543950804cdb99e7f2d9a7cf0a2454a3c` |
+| `odd_irv_n1_r8` | decoded | `e761d568c3a65d041524292fcadc6faabef7572850f13385d944f8c70dadfdc1` |
+| `odd65_rev_n3` | decoded | `c271456fa8b2c771fbc00320e2324be7f9ff532321df804d6cfb31a98eca5874` |
+| `odd_rev_n3_d32` | decoded | `a7dfd4f27a7ae215ea99eee7539e253543950804cdb99e7f2d9a7cf0a2454a3c` |
+| `odd_irv_n3_d32` | decoded | `415e71cfbf0a79bba3a3c195e24e19a61b7bea34578cd379cf0663d34055b2b3` |
+| `mtile_rev_n3` | decoded | `a7dfd4f27a7ae215ea99eee7539e253543950804cdb99e7f2d9a7cf0a2454a3c` |
+| `prec_rev_n3` | refused | No decoded output |
+
+#### Qualified interpretation
+
+The remaining `prec_rev_n3` refusal is the named unsupported default multi-precinct domain. It is not counted as pixel agreement. The 25 newly decoded cases were refusals at the public adapter before the patch, even where lower-level exploratory decodes had numeric observations. Such lower-level observations are not substituted for pre-adapter pixels in this table.
+
+The exact-integer reconstruction choice remains visible on the untruncated zero-level monochrome rows: Ocelli equals the source while OpenJPEG differs. The other residuals retain their exact measured figures and output hashes under D14. These data describe named fixtures, not a new generic decoder tolerance or a proof of a single cause for every difference.
+
+The separate unqualified varied 65 by 63 edge-tile source assertion is not one of these pinned matrix source/reference comparisons. No failed strip or endian setup is used as gold. The marker-only damage catalogue is independently reviewed. AC12 timing, full feature verification and integration remain separately open.
+
+
+The following SHA-256 values pin the measured outputs. A refusal has no output digest.
+
+| Case | Codestream | OpenJPEG output | Before output | Final output |
+|---|---|---|---|---|
+| `m8_n1_full` | `3cae2c1d41823e95175024651a6f11b7022ec0abfe0798f8676d22ae64888919` | `fe35db241ad63c518049d7b43a659f22398fce68904ef232e90757ed26df59ec` | `c5a5a760c50b661fefe3fed71068260e5d5b926c31516a304a31fb37239e03f6` | `c5a5a760c50b661fefe3fed71068260e5d5b926c31516a304a31fb37239e03f6` |
+| `m8_n1_r8` | `35cccf814a446ef31be0beeb07a84147d1222588d61b0960518b772bca47a70d` | `c8650a8f9bd954ce3532b42145ec6f50d87e69ab8a850188a7c4175775be047c` | `None` | `c8650a8f9bd954ce3532b42145ec6f50d87e69ab8a850188a7c4175775be047c` |
+| `m8_n1_r4` | `18beac389fc781aa63d639f0c897a0c4b6e4cd198a69d90315bc5228a4011ee2` | `07de63a2bf36dc96718ee00565536a307661f037fe36fec4ddde2d4f462f8872` | `None` | `07de63a2bf36dc96718ee00565536a307661f037fe36fec4ddde2d4f462f8872` |
+| `m12_n1_full` | `5b6707fbf91c627defd343d729ee77267e0792f0485df63ab1dddd2dafb6b115` | `eb807371839158d06da82509dfcef72a9655d9976dc64a0400088fbc787b2816` | `ed278a84dc5c20ae6182e4d1be4f16e0581965fabe96ab8c0971b0ce006d836f` | `ed278a84dc5c20ae6182e4d1be4f16e0581965fabe96ab8c0971b0ce006d836f` |
+| `m12_n1_r8` | `ee0028aa8efd91a91be28bd41393d4c9ceddae9e35b3398aaa25d2bdc442899d` | `dba325c176506f7c114a2f599cc61dcf81644b2fb390914e329afcb65176e7c9` | `None` | `dba325c176506f7c114a2f599cc61dcf81644b2fb390914e329afcb65176e7c9` |
+| `m12_n1_r4` | `cb075ce517f70cfcefe970bdd6faa6bd643a910efaf375736401fdc73a30a0de` | `7fd0196a549271ad4e82b42fa8a99108a28d5c5e811a41cc0431fc0759eadcc6` | `None` | `7fd0196a549271ad4e82b42fa8a99108a28d5c5e811a41cc0431fc0759eadcc6` |
+| `m16_n1_full` | `e5827e91cf382a41cc8817cc5151ff3d7f481965d2f0cf886b81675dbab37ecb` | `80b46f86731eb3892b9d1a026d838bd362b67cb6262beede5d699ad03b478769` | `a7dfd4f27a7ae215ea99eee7539e253543950804cdb99e7f2d9a7cf0a2454a3c` | `a7dfd4f27a7ae215ea99eee7539e253543950804cdb99e7f2d9a7cf0a2454a3c` |
+| `m16_n1_r8` | `129e3480809bb64102c2d7a17fdce25d5be1fbcee4b0e3a28aea692cadd66c30` | `9d2bc2cd56c23a8e397b32076b44324f8bee160552f143452518229106f308f5` | `None` | `9d2bc2cd56c23a8e397b32076b44324f8bee160552f143452518229106f308f5` |
+| `m16_n1_r4` | `fe02fcc9144cb51a4261420c36cee97bd6d4e6fcc86808b8dbef100f67375c10` | `24561d41684aed7753262ebc81edbafe144f28fcabb2bc0c6dcc54af380522c8` | `None` | `24561d41684aed7753262ebc81edbafe144f28fcabb2bc0c6dcc54af380522c8` |
+| `c8_n1_full` | `45db8c71d151df3337f93a0a70ce2ed935f06503c18d633739539283c3fb31db` | `1fdc49e2139574b2f164a74d4bf488496659c31affea1c94bd4b74bf80702458` | `7946d7837c3b0d8964a95e856fac242a5778c02e967b1b70c9c84144acaa011c` | `1fdc49e2139574b2f164a74d4bf488496659c31affea1c94bd4b74bf80702458` |
+| `c8_n1_r8` | `8ea53ff3965258bb6b2da3eb4d6c52ff2d41a9bd42671e7003c0039f00545784` | `d9d79f3fada222fdc13406fcf0944b02e110fb3c30328ee79152ac8d85256021` | `111e03272aa78af466502d2733f4bcc00cea4e460d1c1d22d3b4c71f3aed1ccf` | `d9d79f3fada222fdc13406fcf0944b02e110fb3c30328ee79152ac8d85256021` |
+| `c8_n1_r4` | `a50e00f89fb211a561e7ef9c8eb12e2f82a72f876bff74790a326c3a953c768d` | `cf9ce4c0d3492a130baf6133024ecd7ffa8b2e6e73ec554a28f2b01cc6322526` | `20372254e9298384cd9e6ab53af643d77b2a424fd7343d2bf9be89ae71866a3c` | `cf9ce4c0d3492a130baf6133024ecd7ffa8b2e6e73ec554a28f2b01cc6322526` |
+| `c12_n1_full` | `4f7a3288fa96beb75ce229c9b7617aaae320e23385e24d75a57e9fa50fd72343` | `ed0a87378c258bbac63a43f3e2374055aa5cee45e2f64804982e35966edf1fc0` | `730b62b95291401a993e0f37134ee49bc3dc47305106b64582d976a94dc48fda` | `ed0a87378c258bbac63a43f3e2374055aa5cee45e2f64804982e35966edf1fc0` |
+| `c12_n1_r8` | `aa679b94858cba9659766ac439c8dda6805befaa9d363c07c50953e7f18d8359` | `29bc878dbe980f35a49f1814fdec7969818d1d72eaa9247d4a14eb8fd5f9cce9` | `8347fac2cc48298404d32b467c95812212d2757a1fcb5956ed4d6b6c99671272` | `29bc878dbe980f35a49f1814fdec7969818d1d72eaa9247d4a14eb8fd5f9cce9` |
+| `c12_n1_r4` | `16b1933baae4c3e8efdf70e7e4cc3f8f612e8d9a2fb5f0ac79ec64b8662615ad` | `0e4011772ed24384550eb5cd905c87cfdad3b830277bd2c1fee8d0e482025251` | `2c481ca31bfcb8082dc5e02844876564ed6c9cc398104b61e0fd74a14748fcac` | `0e4011772ed24384550eb5cd905c87cfdad3b830277bd2c1fee8d0e482025251` |
+| `c16_n1_full` | `f1418c9783bd98158b7d88374b36d192bcca4335dc67b43cb08711dfe20966ed` | `f2a9d6c0eea9ff5992bf9c894f4f9b4769da9a332051f4c890336e97610850c2` | `a5e0938afcc84fa6a070a66610d3d9da0b7f7b7e76416d3608b76cf63d131e6d` | `ce0753cd1ce9144658abc03d8c73e13424d28c1acf483ac46aa61bb0ed20854a` |
+| `c16_n1_r8` | `345113ab393c902b24d9a7f926a8eded80d2881b47bbe836041a90165562151f` | `02f27845287896f0d6294822a2e181988488094e2155d53288e703aa6a99181a` | `ef353173336e25b55b4394a5d23dc1bfcec5c164aafe58cb896abac22c0b163b` | `02f27845287896f0d6294822a2e181988488094e2155d53288e703aa6a99181a` |
+| `c16_n1_r4` | `03a539e140904bb4d74fda0adc26bbc165b1de885d141a58d20b220b7efe34bb` | `27b31b3eff9aa9bf8629fefadf396f4177eea3004c7379ccdeba22f084341173` | `27b31b3eff9aa9bf8629fefadf396f4177eea3004c7379ccdeba22f084341173` | `27b31b3eff9aa9bf8629fefadf396f4177eea3004c7379ccdeba22f084341173` |
+| `c16_n1_mct0_r8` | `fa19d17286521ea8d4b6bc6f309ccd1d2534ca1080fb8928d5a443e4bd03cc8a` | `9bc94ef9d19e69608a629e7b15eec391a2dfcf91d89340a718a6ceabed1a6828` | `0a60b8c5c24fc458b941285dd0d13cbc622073d700c6d3577a8de65a384b24de` | `9bc94ef9d19e69608a629e7b15eec391a2dfcf91d89340a718a6ceabed1a6828` |
+| `m16_n2_full` | `08ced814450dc30b89524ba2fda468e30d3cc685b4a4964fbf47b18c0ef78bcb` | `0147803b2e3d9123c92f9576dd4110338371e65d94c28fd6e8b59e3422963165` | `None` | `50ab80aeef172f5914a569c9bc4473d1151867f0fea19c8f335d61066fa94c12` |
+| `m16_n2_r8` | `2c35744a027693ce5e8b696cc46a9f50f105f2c5b9fe43a9c95d7e378550b753` | `03bbe303ec4dd8147eae91c1bec3570ecf1e613c1428e4df35d1eeee56735c7a` | `None` | `08dcd4eb557385efdbc9d53bb441ca60b214521bcd311b7ccde16c92b34b615a` |
+| `m16_n6_full` | `ebecb68fc5c558cccf3f57f7f1ea2b9dc6b5bcecc7f3102d1555d9d69a870d3c` | `a7c7f9f09eb9a7855c62a9722b02d9042208f1091b21349183e9080ecf7eb1fa` | `None` | `edafd4067cfb94abb8f901cbf5800fc7a70b364bab7b0f4d031db6d9119ae101` |
+| `rev16_n1_full` | `0fe861af7fb297ee6fb5abf0988e58af261a07d45fc4acf090cfcba55ac22967` | `a7dfd4f27a7ae215ea99eee7539e253543950804cdb99e7f2d9a7cf0a2454a3c` | `a7dfd4f27a7ae215ea99eee7539e253543950804cdb99e7f2d9a7cf0a2454a3c` | `a7dfd4f27a7ae215ea99eee7539e253543950804cdb99e7f2d9a7cf0a2454a3c` |
+| `rev16_n1_r8` | `b868bb6ef373dee938e7e86ddc0663b8024792d523b37838415bba0f145ec09b` | `9d2bc2cd56c23a8e397b32076b44324f8bee160552f143452518229106f308f5` | `000aa725fab17590fc2f6d83759605672024260f476124afe16cf73d2d681c2b` | `9d2bc2cd56c23a8e397b32076b44324f8bee160552f143452518229106f308f5` |
+| `style1_n2_r8` | `31ebaedc79cefa1dd082a5e1af904b8a1eb18431803dc8dda462b68fb04bb951` | `f1a0349856e3a5b455bd0a490cbd140f0e46089b98a021fbc20370d230f7a700` | `0f0e0a10f20a079a824368c2a794dbb3d0a270da5c36a33b3948fddfbbd41388` | `3774fd5dac3678ae61df48c69eaae6ae9f86e65fbfab03b88b18dfb79fc0ddda` |
+| `style1_n6_full` | `293db4a4f3089f14068c7b8fb3358db97445a72083815a9a83630fee09b2e072` | `9aa4d789530410fc431e27970c1d31b8fb1fc9da1d802e3b1eaa5dc6bf5f6e7c` | `None` | `29637bee4b986b1d23cb8c70038b5fc87d83e2985be8a3def7d66653223df346` |
+| `ct12_n1_r8` | `7c768243eaa4f5f1c0f146a3243ff935286b15d75e06cbdc9e70528dc89732d5` | `9e0728e37f3a1f3497fb8fdbd4fcf07533034d93e218873edf465e04c2a55ee7` | `None` | `9e0728e37f3a1f3497fb8fdbd4fcf07533034d93e218873edf465e04c2a55ee7` |
+| `ct12_n4_r30` | `e7645e5b112ba435890882d072c42bd419229190bfe46e6a313aa72c4bb98ddf` | `e064636e2673010eb0a6068c3f085ab57eafc544eb1f4aaaae650fa286e80949` | `None` | `465792b2b7dedc1c2b57288eec0b5eff4252cb16aa54290730c7de0e5a600038` |
+| `ct16_n4_r30` | `99e2d6e887df3765863ef89eac46faac2b0f47c488ea0f2430d1fcf0e0bf7d7a` | `5e1e190681d4737e2eb672eafbf3708d26c714c9c2cc042cecb1268edc685cc0` | `None` | `4e8e45a3021081532247e0bcdd00edea451bc3227c0897d65fa0b76b16b3351e` |
+| `sc16_n1_r8` | `84100d6fb88fc9cc5dd361d8eb3220ceafcf714b1f2b9f581088d1182451bf80` | `70c86db053ee4b3178c0b7406db119d2b5b8e35396341a4b702d3fc6f7dbfa22` | `None` | `70c86db053ee4b3178c0b7406db119d2b5b8e35396341a4b702d3fc6f7dbfa22` |
+| `ct16c32_n4_r30` | `6cc39100a307f90af6af60c603d354df4c212a56d6b7edc2fa280e80b5bdea19` | `b5abf0d88adb3779326ebdc8c1738d52df263caba1d9076870e209f2fddbf400` | `None` | `c1327b620926756e34dfa102b721c6ed2150308ec3c11fd5dac4ba3f95a58f21` |
+| `ct16c32_n4_r20` | `0857779f6922a425e746f27cf7fbfbb78675e901b07bc3b3fe80a2719e30f300` | `fdbf0416bd8015052d3a6268c78205dba90e7a94cc8bf68bae525c8bf76c2835` | `None` | `4917fdba9b6f578da2985361126496fffd183eba99bf4191cbb1430598e72b5a` |
+| `ct16c32u_n4_r30` | `0c078f9f944c0dd6c3c010dc6728583fe71e3087e4cd3e8245707a42a034703b` | `9858047c31131d47bc69f702f6324dcf429dc24cdc4152945a1b05571ded869b` | `None` | `b02d8d348a8e18a786533549fcf9beff47d1dcf7da211c8ebf27fa90df88348a` |
+| `odd_rev_n3` | `cb568baa3c1b796fa14c89f99922fca55d4f015877e343b77f59fe6c08232af6` | `a7dfd4f27a7ae215ea99eee7539e253543950804cdb99e7f2d9a7cf0a2454a3c` | `None` | `a7dfd4f27a7ae215ea99eee7539e253543950804cdb99e7f2d9a7cf0a2454a3c` |
+| `odd_irv_n3` | `f0c49243fedd35c2cbcf5dc639868ba9693464ce443e49c49e06d3f6861f3c40` | `f1fc7a0ff6df10d467109647e36460328f0f3a9d579addec86613ac3d9bbc266` | `None` | `276319d2010c320c3594301a9361babcd89afc99e4abf2332b1db3c4477fd5d8` |
+| `tileodd_rev_n3` | `b73c81b0a16a86d2d7b8cb3b48a567e0b1df3bd1c576b4d1c8790c088194d725` | `a7dfd4f27a7ae215ea99eee7539e253543950804cdb99e7f2d9a7cf0a2454a3c` | `None` | `a7dfd4f27a7ae215ea99eee7539e253543950804cdb99e7f2d9a7cf0a2454a3c` |
+| `odd_irv_n1_r8` | `f3100372f09521fdcccfedf1d65c74f957d5fa647e76b57e48b26a08c3c3ae6a` | `e761d568c3a65d041524292fcadc6faabef7572850f13385d944f8c70dadfdc1` | `None` | `e761d568c3a65d041524292fcadc6faabef7572850f13385d944f8c70dadfdc1` |
+| `odd65_rev_n3` | `31f0d28560d35a74121b3761abffd2ae0a98e964bd0b842cdfdd2054972b6239` | `c271456fa8b2c771fbc00320e2324be7f9ff532321df804d6cfb31a98eca5874` | `None` | `c271456fa8b2c771fbc00320e2324be7f9ff532321df804d6cfb31a98eca5874` |
+| `odd_rev_n3_d32` | `f2ef9239341768e9caab9873249656328cb7302a061a3c398f446e523e54138f` | `a7dfd4f27a7ae215ea99eee7539e253543950804cdb99e7f2d9a7cf0a2454a3c` | `None` | `a7dfd4f27a7ae215ea99eee7539e253543950804cdb99e7f2d9a7cf0a2454a3c` |
+| `odd_irv_n3_d32` | `d4cd02f64af604069769d19f468bfdcc88850e0d70038c63f41725fb65dcc939` | `0f9f0a1cf20c8009ed64c6a6d0c5db2f8b3f458b25b7a5ac683b95f27830e271` | `None` | `415e71cfbf0a79bba3a3c195e24e19a61b7bea34578cd379cf0663d34055b2b3` |
+| `mtile_rev_n3` | `55ea2b6d8e0fdf24336ba4c3a36c464f73d7665d56cfce040f25fcddde02fb3d` | `a7dfd4f27a7ae215ea99eee7539e253543950804cdb99e7f2d9a7cf0a2454a3c` | `None` | `a7dfd4f27a7ae215ea99eee7539e253543950804cdb99e7f2d9a7cf0a2454a3c` |
+| `prec_rev_n3` | `e2265864dff49540285cbeac8c18493b082ce431fc88dfb265cce2c5205e586f` | `a7dfd4f27a7ae215ea99eee7539e253543950804cdb99e7f2d9a7cf0a2454a3c` | `None` | `None` |
+
+#### Marker-only damage catalogue
+
+Production removes the synthesized-marker re-read counter and its rejection
+heuristic under the operator's selected option (a). T.800 D.4.1 requires fill
+to continue until the declared symbols have been decoded. Under C.3.4, BYTEIN
+feeds 1-bits after the marker without consuming further bytes. Counting those
+reads cannot distinguish legal rate-truncated segments from corrupted data.
+The prior approved design records 29 of 360 legal test encodes refused by the
+heuristic. That prior legal-encode survey is not reexecuted by the ten-fixture
+catalogue below. Structural validation remains, including the 3P-2 pass bound,
+empty-body refusal and positive-pass plane checks. Removing this partial
+detector makes no claim that every damaged codestream is refused.
+
+Changed and Identical below compare each decoder's damaged output with that
+decoder's own pristine output for the same fixture. They are not comparisons
+against the source image or against the other decoder. A successful damaged
+decode is not a correctness result.
+
+Two isolated copies of the final decoder source carry identical restored MQ
+counter and diagnostic trace instrumentation. Their sole functional difference
+is the restored marker check. The actual public adapter and full pristine
+frame descriptions are used on every input, including empty truncations. The
+source and binary isolation proof is retained separately from the measurement
+records. The extra untruncated parent ct16c32_n4_full is outside the 42-case
+matrix and has SHA-256
+bf5decfd34efbff5a1485a3f21f59ddc67d1602d1c12c7db9bab868f0069ee8b.
+
+| Population | XOR cases | Marker refusals | OFF successes within marker cases | Changed | Identical | Further OFF refusals |
+|------------|-----------|-----------------|-----------------------------------|---------|-----------|----------------------|
+| Historical six-fixture population, measured on final source | 6251 | 2671 | 2669 | 2667 | 2 | 2 |
+| All ten fixtures, measured on final source | 9706 | 4857 | 4855 | 4841 | 14 | 2 |
+
+The six-fixture set is ct16_n4_r30, ct12_n4_r30, ct12_n1_r8, m16_n2_r8,
+m8_n1_r8 and ct16c32_n4_full. Its check-on decoder refuses 2695 XOR cases
+in total. OpenJPEG decodes 6239, split into 6225 changed and 14 identical,
+and refuses 12. Across all ten fixtures, check-on refuses 4897. OpenJPEG
+decodes 9679, split into 9650 changed and 29 identical, and refuses 27.
+Exactly three pristine rate-truncated reproducers are refused by check-on.
+The untruncated parent is accepted.
+
+The prior design record distinguishes round 5's status-only catalogue from
+round 6's independent pixel comparison. Round 6 records 2669 changed decodes
+among 2671 marker cases on the six-fixture population. This is a prior
+recorded claim, separately preserved from the current 2667 changed plus
+2 identical successes and 2 further refusals. No controlled study of the
+cause of this historical difference was performed here.
+
+All 11036 physical truncation lengths have retained joint per-length statuses
+and digests. Both decoder copies refuse them. Actual caller execution and
+independent replay establish the descriptor and sentinel guarantees. The
+records do not retain a raw error, trace or named refusing guard for every
+truncation. The signed-colour fixture's corrected full descriptor admits
+2921 XOR cases, including 1687 marker cases whose OFF outputs split into
+1685 changed and 2 identical. The earlier zero-count setup is rejected.
+
+Current per-case classifications and count conservation for both decoders
+are independently checked before historical common population and refusal
+comparisons. Clean and restored data exit 0. Isolated summary changed+1,
+OpenJPEG changed+1 and marker+1 each exit 1 against unchanged raw records.
+The publication repair changes no raw data, product code or tolerance.
+Independent publication review pass 4 reports 0 defects, 0 smells and 0 nits.
+
+
+AC12 benchmark: pending the required quiet host observation.
+
 A deterministic fixture generator rewrites the tracked reversible fixture's
 expounded QCD segment into a legal scalar-derived segment and asks OpenJPEG
 2.5.4 for the independent reference bytes. The resulting `.91` fixture proves
@@ -116,10 +396,12 @@ from `syntax/reference_rgb8_saturated.dcm`, whose first four pixels are pure
 red, pure green, pure blue and the plan's worked `200 100 50` triple, so the
 component transform's edge cases are in the decoded bytes. Both lossless rows
 reproduce that reference byte for byte, and they agree with each other byte
-for byte: two independent encoders' decodes, one anchor. The `.91` lossy row
-differs from OpenJPEG's own decode of the same codestream by at most one code
-per channel, measured at 43 of 18,432 samples, and the `.203` lossy row
-agrees with OpenJPEG byte for byte. With the inverse left out the same
+for byte: two independent encoders' decodes, one anchor. The F-239 qualification recorded the `.91` lossy row against OpenJPEG's
+own decode of that codestream at at most one code per channel, differing
+at 43 of 18,432 samples, and the `.203` lossy row agreeing byte for byte.
+That named-codestream observation is not a generic JPEG 2000 bound. F-270's
+separate final-source matrix above reports its own input population and
+per-channel residuals. With the inverse left out the same
 comparison differs at 18,345 of 18,432 samples on the `.91` row and 18,353 on
 the `.203` row, by up to 255 codes per channel. That comparison is a
 recorded bound and not a coefficient pin: the coefficients are pinned at
@@ -596,18 +878,21 @@ it parses a header that declares them, constant bounded by the format's own
 limits. Extra channels refuse in the pre-check after that parse, so the
 refusal stops the `try_init` reparse, not the growth.
 
-### The forward wasm cost, which no shipped module pays today
+### The forward wasm cost, which the decode module pays
 
 A wasm32 `cdylib` that reads a JPEG XL image and renders frame 0 through
 `jxl-oxide` 0.12.6, built with the workspace release profile and no
 wasm-opt, measured 940,335 bytes on 2026-11-05, against 75 bytes for an empty
-`cdylib` at the same profile. That is what a decode worker pays when a later
-story links `ocelli-codec` into a wasm module. Neither `ocelli-wasm` nor
-`ocelli-native` reaches `ocelli-codec`, so both shipped size budgets are
-unchanged by this family. If that link happens, `alloc-stdlib` enters the
-closure and ships no licence file, so F-220's generator would need a pinned
-text in `ci/notices/sources.toml`. Every other crate that closure adds carries
-a licence file or an allow-listed declaration.
+`cdylib` at the same profile. F-202 linked `ocelli-codec` into the decode
+module through the `decode-worker` features, so that module carries
+`jxl-oxide`, `ritk-codecs` and `alloc-stdlib`, each named in
+`scripts/decode_graph_check.py`'s pinned package set. The render module and
+`ocelli-native` still do not reach `ocelli-codec`. `alloc-stdlib` ships no
+licence file, so `ci/notices/sources.toml` pins one for it from its
+repository, and the licence closure covers the decode module beside the
+render module and the native tree: `scripts/licence_check.py` walks the
+decode tree at the feature set `wasm-decode` builds with and ships its
+packages in the same document.
 
 ## Known does not mean available
 
@@ -851,6 +1136,15 @@ touch the GPU, so rendering tiers A, B, and C do not select different registry
 behavior. `ocelli-codec` imports neither `wgpu` nor `wasm-bindgen`, and it uses
 no unsafe code.
 
+The browser's decode route reaches the registry from the folder viewer's
+decode worker. F-202's `StagedDecode` in `crates/ocelli-wasm/src/remote.rs`,
+compiled into the decode module by the `decode-worker` feature, stages the
+transferred body, runs the bounded parse once at stage time and decodes each
+requested frame through a registry built from the same six registrations the
+native preview builds, so a
+transfer syntax the decode module's graph does not carry is refused with the
+route's own `unsupported-syntax` code.
+
 JPEG 2000, JPEG-LS, HTJ2K and JPEG XL are registered, the last with `.111`
 left known and unavailable. The sections above are their contracts. A known
 UID with no adapter remains `KnownUnavailable`. The folder viewer's
@@ -893,6 +1187,86 @@ construction, and caller output allocation are excluded. Allocation performed
 inside `Decoder::decode` remains included because removing it would move the
 specified boundary.
 
+## Video streams, F-241
+
+The sixteen video transfer syntaxes are the registry's `Capability::Stream`
+partition. `codec_for_transfer_syntax` in `crates/ocelli-codec/src/video/mod.rs`
+maps the four MPEG-2 UIDs, `.100`, `.100.1`, `.101` and `.101.1`, to
+`VideoCodec::Mpeg2`, the ten H.264 UIDs, `.102` through `.106` each with its
+`.1` variant, to `VideoCodec::H264`, and `.107` and `.108` to
+`VideoCodec::H265`. Anything else is `None`. The mapping is exact, like the
+frame registry's, and never falls back to a related UID.
+
+`demux(input, codec)` turns one video stream into a `SampleTable`. It detects
+the container from the bytes alone: an MP4 first box among `ftyp`, `moov`,
+`mdat`, `free`, `skip`, `wide`, `pdin`, `styp` and `uuid`, a transport stream
+by the 0x47 sync byte on the first two packets, a program stream by the
+H.222.0 start codes 0xBA and 0xBB, bare PES by the stream_id range from 0xBC,
+and a stream that opens with 0xB9, the `MPEG_program_end_code`, refused as
+`Malformed`. A 0xB3 sequence header is the bare MPEG-2 elementary stream,
+`Mpeg2Es`, for an MPEG-2 codec and `CodecMismatch` otherwise. An Annex B
+start-code stream needs a NAL header whose `forbidden_zero_bit` is 0 and a
+non-MPEG-2 codec, and anything else is `UnknownContainer`. Annex B and
+MPEG-2 ES share `annexb::demux`, and each of the other containers has its own
+demuxer in the same `video` module, and a stream the container rules refuse
+is refused by name, with a `VideoError` naming the structure, before
+any sample is built. The `SampleTable` answers `container`, `samples`,
+`timescale`, `codec_config` and `sample_data`. Every MP4 box body is read
+from its own range, so no table reads past its box end. A transport stream's
+samples are read from the elementary stream reassembled from its packets, and
+every other container's are read from the input bytes.
+`sample_head` reads one sample's own NAL
+units and answers `starts_decode`, an H.264 IDR, nal_unit_type 5, or an HEVC
+IRAP picture, 16 to 23, as the stream's own fact beside the container's
+`stss`, and seek uses `starts_decode`, never `stss`.
+
+Decode is split by codec and consumer. F-242's `Mpeg2Session` handles
+MPEG-2. The macOS folder viewer uses hardware VideoToolbox for eligible
+H.264 and HEVC. Its prepared source owns the decoder, the decode-order
+index and a bounded queue of retained surfaces. The source checks the
+coded and visible dimensions against the stream and checks the output
+timestamp before copying a surface. The browser library and the folder
+viewer's portable route use WebCodecs `VideoDecoder` in a worker. The
+same Rust demuxer and `ColorTransform::map_video_planes` serve both routes.
+The bridge and the Wasm 4:2:0 conversion entry live in the `video-worker`
+module. Its budget and the shipped decoder graphs are in
+`docs/lld/build-targets.md`.
+
+The decoded planes' comparison against an independent decoder is
+`packages/core/browser/video.mjs`, the library video consumer in a real
+Chrome. It runs the identity fixtures beside the demux tests, whose gold
+`crates/ocelli-codec/tests/fixtures/video/identity/identity_gold.json` is
+generated by `generate_identity.py` from ffmpeg's decode, and compares the
+worker's decoded planes against the gold's per-frame digests byte for byte,
+hashed in the worker where the pixels are. The suite's own reader is written
+from the generator's paragraph, never from the production demuxer or
+converter. H.264 and HEVC define decoder output exactly, so a conforming
+decoder has no tolerance: a mismatch is investigated, never tolerated. The
+suite needs Chrome stable through Playwright's `channel: 'chrome'`, because
+the repository's bundled Chromium has no H.264, and it fails loudly when the
+built module or the browser is missing rather than reading as skipped.
+
+### H.264 and HEVC playback observations
+
+On 2026-12-04, Safari 27.0.1 (22625.1.29.11.28) ran the release folder
+viewer from `81a797b0` on the F-216 Mac. The 60-frame synthetic HEVC Main
+MP4 displayed a frame, advanced during playback and displayed frame 32
+after pausing and seeking. The HEVC Main MPEG-TS displayed frame 33 after
+seeking. These are manual playback and seek observations.
+
+That portable viewer refused both Main 10 inputs after the decoder returned
+8-bit output for Bits Stored 10. The macOS route subsequently displayed all
+60 shuffled Main 10 identities in each container and retained independent
+frames in two cells. Native P010 preserves the ten significant bits through
+conversion. S50 still needs to verify Main 10 frame identity in the browser library.
+Browsers on the measured host supplied no readable ten-bit planes.
+
+On Chrome 158.0.8127.108, the browser library matched all 240 AVC and HEVC
+Main frames from the MP4 and TS fixtures to the independent FFmpeg Y, Cb
+and Cr plane digests. Its worker-owned canvas also presented all 240
+shuffled sample identities. The wrong-frame and changed-plane controls
+both failed as intended.
+
 ## MPEG-2 video, normative preparation (F-242)
 
 This section is preparation, recorded on 2026-11-19, before any decoder code
@@ -908,22 +1282,54 @@ against the same primary sources and freshly worked arithmetic.
 
 ### Editions read
 
-Both in-force editions are payment-only at ITU, so the verification is against
-the freely served superseded editions, and the page numbers are those editions'.
-The clause numbers, which are the load-bearing part for AC14, are quoted with
-them.
+Both in-force editions are payment-only at ITU, so the verification began
+against the freely served superseded editions, and the page numbers are those
+editions'. The clause numbers, which are the load-bearing part for AC14, are
+quoted with them.
 
 | Source | Edition read | In force | URL read |
 |--------|-------------|----------|----------|
 | ITU-T H.262 | 02/2000, superseded | 02/2012 with Amd.1 (2013), payment-only | `https://www.itu.int/rec/dologin_pub.asp?lang=e&id=T-REC-H.262-200002-S!!PDF-E&type=items` |
+| ITU-T H.262 | 02/2012, Amd.4 prepublished text, which carries the full consolidated third edition | 02/2012 with Amd.1 (2013), payment-only | `https://www.itu.int/rec/dologin_pub.asp?lang=e&id=T-REC-H.262-201202-T!Amd4!PDF-E&type=items` |
 | ITU-T H.222.0 | 08/2023, v9, superseded | 04/25, payment-only | `https://www.itu.int/rec/dologin_pub.asp?lang=e&id=T-REC-H.222.0-202308-S!!PDF-E&type=items` |
 
-Both PDFs were downloaded 2026-11-19 and read with `pdftotext`. No implementation
+Both superseded PDFs were downloaded 2026-11-19 and read with `pdftotext`, and
+the H.262 Amd.4 (02/2012) prepublished PDF, which is served free and carries
+the consolidated in-force third edition text, was read on 2026-11-24 by
+F-242 AC14's independent reviewer, `.claude/reviews/F-242-AC14-review.md`.
+No implementation
 source was opened, and libmpeg2 and FFmpeg's decoder source stay read-blocked per
-`docs/SOURCE-POLICY.md`. Whether the 02/2012 H.262 edition renumbers anything the
-clauses below rely on is an open AC14 item for whoever obtains that PDF. In
-H.262 (02/2000) the printed page is the PDF page minus 13, in H.222.0 (08/2023)
-it is the PDF page minus 22.
+`docs/SOURCE-POLICY.md`. That review closed the 02/2012 reconciliation: no
+clause, table or figure the clauses below rely on is renumbered between the
+two H.262 editions. The content differences that touch what this decoder
+reads are five, and every verdict below stands against 02/2000 with the
+02/2012 text now checked beside it:
+
+1. Annex A. 02/2000 has the saturated integer IDCT and requirements 1 to 5,
+   requirement 2 being conformance to IEEE Std 1180-1990. 02/2012 keeps the
+   real-number and integer-number IDCT definitions, drops the saturated form
+   and requirements 1 to 5, and requires instead that the IDCT conform to
+   all requirements specified in ISO/IEC 23002-1 and its Annexes A and B.
+   Nobody on the project has read that payment-only ISO standard, so
+   conformance to it is open evidence, recorded in the IDCT section below.
+2. Table 8-3 names `0010` HighP, which 02/2000 reserved. Tables 8-8, 8-11
+   and 8-12 gain a HighP column.
+3. Tables 6-7, 6-8 and 6-9 gain code points and revised informative names,
+   Table 6-9 value 1 is now 0.2126, 0.7152, 0.0722, and value 8 is now
+   YCgCo, which 02/2000 reserved. The Y, Cb, Cr formulae gain a clamp to 0
+   to 255. The 6.3.6 sentence that an absent sequence display extension
+   leaves the matrix "implicitly defined by the application" is unchanged.
+4. The picture header loop payload is now `content_description_data()`, 8
+   bits per round with every ninth bit 1, where 02/2000 had
+   `extra_information_picture`. The bit layout is unchanged.
+5. The 7.6.3.1 sentence that the [low:high] restriction does not apply to
+   the scaled dual-prime vectors is present in both editions.
+
+The printed page numbers below are 02/2000 pages and do not hold in 02/2012.
+The one in-force component still unread is H.262 Amd.1 (03/2013), and the
+in-force H.222.0 (04/2025) was not read either, both payment-only at ITU. In
+H.262 (02/2000) the printed page is the PDF page minus 13, in H.222.0
+(08/2023) it is the PDF page minus 22.
 
 ### Clause numbering, the plan's recall against H.262 (02/2000)
 
@@ -2055,12 +2461,23 @@ Annex A is normative. The mathematical real-number IDCT is
 u and v, with C = 1/sqrt(2) at index 0 and 1 otherwise. At N = 8 the whole scale
 is one quarter, and the transform is separable. The integer form rounds to
 nearest with halves away from zero and no clamping, and the saturated form
-clamps to [-256, 255]. A decoder's `f[y][x]` may be any approximation that
-meets four requirements: output always within [-256, 255], conformance to
-IEEE Std 1180-1990, the bounded-input rule (when all rounded outputs sit in
+clamps to [-256, 255]. In H.262 (02/2000), the edition the statistics below
+come from, a decoder's `f[y][x]` may be any approximation that meets four
+requirements: output always within [-256, 255], conformance to IEEE Std
+1180-1990, the bounded-input rule (when all rounded outputs sit in
 [-384, 383], outputs above 256 become 255, below -257 become -256, and inside
 [-257, 256] the error against the saturated form stays at most 2), and the
-4096-block DC test with peak error at most 1.
+4096-block DC test with peak error at most 1. The statistics are those of
+H.262 (02/2000) Annex A, the IEEE 1180 accuracy test, and AC5 is met against
+that edition. The in-force H.262 (02/2012) edition keeps the real-number and
+integer IDCT definitions, drops the saturated form, and replaces Annex A's
+requirements by a reference to ISO/IEC 23002-1 and its Annexes A and B,
+which is a payment-only standard nobody on the project has read, so
+conformance to ISO/IEC 23002-1 is open evidence for that reason, never a
+pass. The dropped
+saturation cannot change a pixel, because 7.6.8 clamps `p + f` to 0 to 255
+with `p` in 0 to 255, so any `f` above 255 or below -256 lands on the same
+bound either way.
 
 The operator decision in the plan, an `f64` separable IDCT written from this
 definition and rounded once, rounds each output value once after both one-dimensional
@@ -2080,6 +2497,49 @@ are helper-only, never post-reconstruction decoder blocks.
 | DC only, F(0,0) = 4096, a raw helper stress input outside the decoder coefficient range, taken before any mismatch control | Rounded value 512, output 255. F(0,0) = -4096 gives -256 | Clamping at ±256, an output range of [-255, 255] |
 | DC only, F(0,0) = 2047 and -2048, raw transform-helper inputs within the reconstructed coefficient range, before mismatch control | 2047/8 = 255.875, rounds to 256, saturates to 255. -2048/8 = -256, stays -256 | Leaving the rounded 256 unsaturated, an output range of [-255, 255] |
 | Annex A requirement 4 | The 4096 blocks, DC = i - 2048 for i in 0..4096 and F[7][7] = 1 on even DC, peak error at most 1 against the saturated form | A peak-error limit quoted from IEEE 1180's statistics rather than this block set |
+
+### The IEEE 1180 statistics, H.262 (02/2000) Annex A requirement 2, S49 slice C
+
+The statistics come from H.262 (02/2000), whose requirement 2 incorporates
+IEEE Std 1180-1990 by name. The in-force H.262 (02/2012) edition keeps the
+IDCT definition and replaces Annex A's requirements by a reference to
+ISO/IEC 23002-1 and its Annexes A and B, which is a payment-only standard
+nobody on the project has read, so conformance to ISO/IEC 23002-1 is open
+evidence for that reason, never a pass, as the IDCT section above records.
+The limits and the measured values stand unchanged. The statistics are
+IEEE 1180's own conformance test, measured by `tests/mpeg2_idct.rs`'s
+`the_ieee_1180_statistics_meet_their_limits` and recorded here beside
+their limits. The six conditions are the three pseudo-random input ranges
+of 10,000 blocks each that IEEE 1180 names, (L, H) of (-256, 255), (-5, 5)
+and (-300, 300), and each range's negated form, the six-pass shape the
+standard's public-domain test harness completes. The blocks come from IEEE
+1180's deterministic generator, `x(n) = x(n-1) * 1103515245 + 12345` over
+32-bit wrapping arithmetic seeded at 1, the bits under the mask
+`0x7ffffffe` divided by `2^31 - 1`, scaled by the range width and
+truncated, one integer uniform over the range. Each generated pixel block
+passes through a separable orthogonal FDCT in double precision whose
+coefficients are rounded to integers and clipped to 7.4.3's
+reconstructed-coefficient range of -2048 through 2047, and those clipped
+coefficients feed both the implementation under test and a
+double-precision reference IDCT whose outputs are rounded and clipped to
+requirement 1's -256 through 255. The all-zero input case runs once, one
+input that every condition shares, and the test asserts all 64 of its
+outputs are 0.
+
+| Condition | Peak error, limit 1 | Peak mean square error, limit 0.06 | Overall mean square error, limit 0.02 | Peak mean error, limit 0.015 | Overall mean error, limit 0.0015 |
+|---|---|---|---|---|---|
+| -256 to 255, sign +1 | 0 | 0.000000 | 0.000000 | 0.000000 | 0.000000 |
+| -5 to 5, sign +1 | 0 | 0.000000 | 0.000000 | 0.000000 | 0.000000 |
+| -300 to 300, sign +1 | 0 | 0.000000 | 0.000000 | 0.000000 | 0.000000 |
+| -256 to 255, sign -1 | 0 | 0.000000 | 0.000000 | 0.000000 | 0.000000 |
+| -5 to 5, sign -1 | 0 | 0.000000 | 0.000000 | 0.000000 | 0.000000 |
+| -300 to 300, sign -1 | 0 | 0.000000 | 0.000000 | 0.000000 | 0.000000 |
+
+Every measured value is zero because the operator decision's `f64` IDCT
+rounds once, after both passes, and so agrees with the double-precision
+reference at every sample the six conditions generate. The test goes red
+under a rounding-per-pass mutation of the implementation, which measured a
+peak error of 2 against the same limit.
 
 ### Half-sample prediction, H.262 7.6.4
 
@@ -2362,12 +2822,18 @@ intra_dc_precision 8, 9 or 10 bits, and the restricted slice structure of
 4:2:0, with at most two macroblocks in each horizontal row exceeding it.
 
 The level constraints, Table 8-8 printed p. 112, for frame pictures:
-f_code[0][0] and f_code[1][0] in 1 to 8 at Main and 1 to 9 at High, and
-f_code[0][1] and f_code[1][1] in 1 to 5 at both, with the vertical vector
-range -128 to 127.5. For field pictures the vertical f_codes are 1 to 4 at
-both and the vertical vector range -64 to 63.5. frame_rate_code is 1 to 5 at
-Main and 1 to 8 at High. For Simple profile bitstreams without B-pictures the
-backward f_codes shall be 15.
+f_code[0][0] and f_code[1][0] in 1 to 7 at Low, 1 to 8 at Main and 1 to 9 at
+High-1440 and High, and f_code[0][1] and f_code[1][1] in 1 to 4 at Low and
+1 to 5 at Main, High-1440 and High, with the vertical vector range of
+7.6.3.1 and Table 7-8, -64 to 63.5 at Low and -128 to 127.5 at Main,
+High-1440 and High. For field pictures the vertical f_codes are 1 to 3 at
+Low and 1 to 4 at Main, High-1440 and High, and the vertical vector range
+-32 to 31.5 at Low and -64 to 63.5 at Main, High-1440 and High.
+frame_rate_code is 1 to 5 at Main and 1 to 8 at High. For Simple profile
+bitstreams without B-pictures the backward f_codes shall be 15. The four
+levels' f_code bounds are the transcription of H.262 (02/2012) Table 8-8
+that `.claude/reviews/F-242-AC14-review.md` checked against the standard's
+text.
 
 Table 8-11, printed p. 114, bounds the sampling density: at Main level 720
 samples per line, 576 lines per frame and 30 frames per second, and at High
@@ -2907,18 +3373,117 @@ stream with the MPEG-2 module".
   BT.709 and BT.601 forward equations and 6.3.6's quantisation. Table 6-9
   prints its chroma rows to three decimals and the build's matrices are
   H.273's and PS3.3's, so the two differ by at most 0.1814 of 255 there,
-  measured under D14. AC7's native frame-code check over the six MPEG-2
-  corpus clips is still open.
+  measured under D14. AC7's native frame-code check over the five colour MPEG-2
+  corpus clips landed in S49 slice B and is recorded below.
+
+### AC7 and AC9 measured natively, S49 slice B
+
+AC7's native frame-code check is
+`crates/ocelli-codec/tests/mpeg2_corpus_identity.rs`. It decodes the five
+colour clips' published corpus streams through `Mpeg2Session` in a
+fixed-seed shuffled order, the browser suite's shuffle algorithm with its
+fixed seed, and reads frame
+`n`'s embedded code from its pixels by the fixture generator's paragraph,
+the gold's code, all 60 of 60 for every clip. The interlaced clips' field
+bands are held at the source's two levels below the marker block, luma row
+64 and chroma row 32, 100 on even rows and 156 on odd rows within 12, so a
+decoder that swaps the fields or line-doubles one refuses. Before any
+decode is believed, the suite also checks each clip's Part 10 wrapper
+against the gold's recorded `part10_sha256`, reading the `.dcm` path from
+the row of `corpus/manifest.tsv` whose file name is the gold's `case.name`.
+
+The sixth MPEG-2 row, `video_mpeg2_es_mono2.dcm`, embeds the progressive
+clip's own stream under the MONOCHROME2 wrapper, so a second native
+session decode of that stream proves nothing about the monochrome chain,
+and the slice's first cut carried such a test until the pass 1 review
+struck it as defect D2. AC7's MONOCHROME2 clause
+is pinned through the real page by
+`examples/folder-viewer/tests/browser/video.mjs`'s mono row
+(`monochrome2Case`, slice A), which checks that the page marks the row
+monochrome, adopts the local monochrome chain, and paints its reply, and
+natively, on a still MONOCHROME2 frame, by `examples/folder-viewer/tests/preview.rs`'s
+`colour_server_channels_and_held_window_survive_a_refusal`, which holds
+the preview server's one-channel `X-Ocelli-Channels` reply to a
+MONOCHROME2 frame.
+
+The suite's one test carries
+`#[ignore = "requires the verified local corpus through bin/ocelli.sh gate corpus"]`,
+the convention of `crates/ocelli-dicom/tests/corpus.rs`'s corpus test, so
+an absent corpus reports `ignored` with its reason instead of an `ok` that
+swallows it, and when the suite is run with `--ignored` an absent corpus
+fails outright. `bin/ocelli.sh gate corpus` runs the suite with `--ignored`
+beside the `ocelli-dicom` corpus test.
+
+AC9's divergence from ffmpeg is measured, never claimed absent, because
+Annex A does not define one IDCT. The harness is the `mpeg2_divergence`
+example in `ocelli-codec`, recorded under D14:
+
+```
+CARGO_TARGET_DIR=<target> cargo run --release -p ocelli-codec --example mpeg2_divergence -- corpus
+```
+
+It decodes all six clips through `Mpeg2Session`, checks each stream's
+SHA-256 against its gold's `clip_sha256` before decoding, runs the host
+ffmpeg over the same streams to raw planes, prints one row per frame with
+the frame code read back from both decodes and each plane's largest and
+mean absolute difference, and prints a per-plane summary per clip with
+each plane's worst per-frame largest and worst per-frame mean. It exits
+nonzero naming the first frame and side if any frame's code does not read
+back as its index from both decodes. The recorded run was made on
+2026-11-24 with ffmpeg's first version line
+`ffmpeg version 9.0.2 Copyright (c) 2000-2026 the FFmpeg developers` and
+the corpus gold's own decoder command for every clip, the MONOCHROME2 clip
+included:
+
+```
+ffmpeg -hide_banner -loglevel error -threads 1 -i corpus/data/video_streams/<clip>.bin -map 0:v:0 -an -pix_fmt yuv420p -fps_mode passthrough -threads 1 -f rawvideo pipe:1
+```
+
+Per clip and plane, largest and mean absolute difference over all 60
+frames of every frame, with the worst per-frame figures:
+
+| clip | plane | largest | mean | worst largest | at frame | worst mean | at frame |
+|---|---|---|---|---|---|---|---|
+| video_mpeg2_es | y | 0 | 0.0000 | 0 | 0 | 0.0000 | 0 |
+| video_mpeg2_es | cb | 0 | 0.0000 | 0 | 0 | 0.0000 | 0 |
+| video_mpeg2_es | cr | 0 | 0.0000 | 0 | 0 | 0.0000 | 0 |
+| video_mpeg2_ts | y | 0 | 0.0000 | 0 | 0 | 0.0000 | 0 |
+| video_mpeg2_ts | cb | 0 | 0.0000 | 0 | 0 | 0.0000 | 0 |
+| video_mpeg2_ts | cr | 0 | 0.0000 | 0 | 0 | 0.0000 | 0 |
+| video_mpeg2_es_interlaced | y | 0 | 0.0000 | 0 | 0 | 0.0000 | 0 |
+| video_mpeg2_es_interlaced | cb | 0 | 0.0000 | 0 | 0 | 0.0000 | 0 |
+| video_mpeg2_es_interlaced | cr | 0 | 0.0000 | 0 | 0 | 0.0000 | 0 |
+| video_mpeg2_es_fields | y | 0 | 0.0000 | 0 | 0 | 0.0000 | 0 |
+| video_mpeg2_es_fields | cb | 0 | 0.0000 | 0 | 0 | 0.0000 | 0 |
+| video_mpeg2_es_fields | cr | 0 | 0.0000 | 0 | 0 | 0.0000 | 0 |
+| video_mpeg2_ps | y | 0 | 0.0000 | 0 | 0 | 0.0000 | 0 |
+| video_mpeg2_ps | cb | 0 | 0.0000 | 0 | 0 | 0.0000 | 0 |
+| video_mpeg2_ps | cr | 0 | 0.0000 | 0 | 0 | 0.0000 | 0 |
+| video_mpeg2_es_mono2 | y | 0 | 0.0000 | 0 | 0 | 0.0000 | 0 |
+| video_mpeg2_es_mono2 | cb | 0 | 0.0000 | 0 | 0 | 0.0000 | 0 |
+| video_mpeg2_es_mono2 | cr | 0 | 0.0000 | 0 | 0 | 0.0000 | 0 |
+
+Every frame's code read back from both decodes equals its index, 60 of 60,
+on every clip. The mono clip's row is ffmpeg's yuv420p output for that
+clip's own stream, the gold's `decoder_argv` command unchanged, compared
+plane for plane with the session's decode, so its figures are a decoder
+measurement and not a conversion baseline. These figures are measured
+divergence for these clips and this ffmpeg build, never equality, and they
+are no decoder tolerance: a different ffmpeg build can differ, because
+Annex A does not define one IDCT.
 
 ### What the reviewer still owes AC14
 
 The clause numbers above are verified against H.262 (02/2000) and H.222.0
 (08/2023). The plan's remaining AC14 items are the PS3.5, PS3.6 and PS3.3
-transcriptions, which F-241's plan already transcribes, and a page-number
-re-check against the in-force 02/2012 and 04/25 editions if they are obtained.
-The 02/2012 H.262 edition stays unreachable without an ITU account, so the
-edition reconciliation for every clause and table this section transcribes,
-the groundwork's and this slice's alike, remains open and is recorded in the
-editions table above. The fixture values above are commitments the
-implementation's tests must assert, not measurements, and none of them has been
-run anywhere.
+transcriptions, which F-241's plan already transcribes. The 02/2012 edition
+reconciliation is closed, not open: F-242 AC14's independent reviewer read
+the Amd.4 (02/2012) prepublished PDF, which carries the consolidated
+in-force third edition text, found no cited clause, table or figure
+renumbered, and recorded the five content differences in the editions table
+above. Not read, all payment-only or otherwise unobtained: H.262 Amd.1
+(03/2013), the in-force H.222.0 (04/2025), ISO/IEC 23002-1 and IEEE Std
+1180-1990. A page-number re-check against the in-force 04/2025 H.222.0
+edition, if it is obtained, stays owed. The fixture values above are
+commitments the implementation's tests must assert, not measurements, and
+none of them has been run anywhere.

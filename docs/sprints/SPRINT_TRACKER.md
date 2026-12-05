@@ -246,6 +246,18 @@ Otherwise record `not measured` rather than inventing a capacity input.
 | F-275 | Pooled series window after a file changes | S48 | 1w | not measured | 2026-11-23 |
 | F-279 | S46 review hygiene | S48 | 1w | not measured | 2026-11-23 |
 | F-280 | Viewer window has one owner | S48 | 1w | not measured | 2026-11-23 |
+| F-288 | Measured cornerstone comparison of ECG waveform viewing in the showcase | S49 | 1w | not measured | 2026-11-24 |
+| F-202 | Worker decode and owned frame render in the single showcase viewer | S49 | 6w | not measured | 2026-11-28 |
+| F-284 | Annotation eraser, sculptor and visible undo and redo in the showcase | S49 | 3w | not measured | 2026-11-29 |
+| F-247 | DICOM overlay planes and display shutters in the showcase | S49 | 4w | not measured | 2026-12-04 |
+| F-270 | JPEG 2000 irreversible decode within a measured bound of OpenJPEG | S49 | 3w | not measured | 2026-12-04 |
+| F-277 | Per-image auto window memory bounded | S49 | 1w | not measured | 2026-12-04 |
+| F-246 | Nearest and linear display interpolation controls in the showcase | S49 | 3w | not measured | 2026-12-04 |
+| F-252 | Patient-space linked cursor in the showcase | S49 | 4w | not measured | 2026-12-04 |
+| F-245 | One showcase viewer for local, DICOMweb and future user-facing workflows | S49 | 4w | not measured | 2026-12-04 |
+| F-283 | Rotation, advanced magnify, slice intersection and overlay grid controls in the showcase | S49 | 5w | not measured | 2026-12-04 |
+| F-253 | MIP, MinIP and average slab controls in the showcase | S49 | 6w | not measured | 2026-12-04 |
+| F-241 | DICOM video in the folder viewer and @ocelli/core | S49 | 12w | not measured | 2026-12-05 |
 
 ## S46 acceptance status correction, 2026-11-09
 

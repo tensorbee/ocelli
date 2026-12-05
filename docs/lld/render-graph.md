@@ -1,7 +1,7 @@
 # Render graph
 
-**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282
-**Last updated:** 2026-11-15
+**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253
+**Last updated:** 2026-12-04
 
 HLD section 22's graph and scheduler, made into `crates/ocelli-render::graph`.
 
@@ -205,7 +205,15 @@ extent and the colour table bytes, so nothing but GPU objects is rebuilt.
 The kept camera is the CSS matrix and the device pixel ratio. `rebind`
 writes those into a new 80-byte `DeviceCamera` uniform.
 
-**A bound surface is the colour attachment for that tick.** `bind_surface`
+A browser WebGL2 volume worker uses one private surface for all of its
+cells. Every dirty plane or slab renders at its own origin into an RGBA8
+unorm target. A render pass composites those targets into the shared
+surface in the same encoder. After the single submit and present, the
+worker copies the drawn rectangles to its cell canvases within the same
+task. The graph tracks the rectangle and active row by logical cell
+through a plane-to-slab handover.
+
+**An individually bound surface is the colour attachment for that tick.** `bind_surface`
 records the surface and its extent, sets the camera flag and marks the slot
 surface-bound for the stale grouping. It does not call
 `rebind` and it does not increment `uploads`. `tick` calls
@@ -346,7 +354,7 @@ This story does not return a CPU vector of ray colours. F-X005 owns that path.
 
 **One submit per frame still holds.** The ray bind group is encoded only
 when the viewport has been bound. `set_voi` writes the same thirty-two bytes
-for a volume viewport. `set_view` stays stack-only.
+for a volume viewport. The ray pass does not accept `set_view`.
 
 ## Thick slab
 
@@ -362,18 +370,26 @@ buffer and no compute entry. Labelmap edge on
 this pass is uncompiled. `show_slab` returns `BlendUnavailable` and does
 not bind composite.
 
-The colour attachment uses `LoadOp::Load`. An absent pixel discards before
-a value load, so the previous colour stays. The value texture is one
-`write_texture` of the full width, height and sample count. Each row is
+An absent pixel discards before a value load. A bound surface clears to
+black. An unbound pass retains previous colour at an absent pixel when
+the attachment loads, as a later pass on a shared target does. The value
+texture is one `write_texture` of the full width, height and sample count. Each row is
 padded to the copy alignment once. An absent column is zero in that
 texture and zero in the mask. A dimension of zero, or a
 dimension above the device `max_tex_3d`, returns `ExtentUnavailable` and
 does not upload a smaller image. Tier C returns `TierCUnavailable` before
 the image is read.
 
-`uploads` does not increase. Equal slab bytes and the same blend do not
-allocate again. A blend change keeps the textures and marks data dirty.
-One tick of a dirty slab and a dirty stack still submits once.
+`set_view` accepts a camera matrix on the slab row, and the slab pass uses
+that camera to place the plane on the target. `set_slab_blend` changes the
+blend, keeps the textures and marks data dirty. `held_slab` reports the tag
+of the staged image. `slab_stagings` counts texture staging separately
+from stack `uploads`.
+
+`move_surface` transfers the binding between the plane row and the slab
+row, clears the old row's frame texture and marks the destination camera
+dirty. A cell reuses its slab row across thickness changes. A dirty slab
+and a dirty stack still share one submit per tick.
 
 ## Fusion
 
@@ -475,6 +491,55 @@ tie rule the hardware states. No tier C path is the counterpart of that store,
 because tier C always draws monochrome through a table, and no colour route on
 any tier reaches it. By the lead's ruling R3 the store is recorded as measured
 and not changed.
+
+## The CPU raster's interpolation mode, F-246
+
+`Interpolation` in `crates/ocelli-render/src/interpolation.rs` declares the
+two modes a stack display samples with: `Nearest` is `0` and `Linear` is `1`.
+`Interpolation::from_mode` refuses any other value with
+`InterpolationError::Unavailable`, so an undeclared mode is refused before
+anything changes.
+
+`CpuRaster::set_interpolation(mode: u32)` is a trial: it changes the next
+draw and marks the frame dirty only when the mode actually changes, so an
+identical repeat invalidates nothing. A mode that is not one of the two
+declared ones is refused `RasterError::Unavailable` before the raster's state
+moves, so a refusal preserves the mode and every drawn byte. Both modes are
+available on tier C. The declared table's tier B linear capability is the
+caller's fact through `available_when`, whose `tier_b_linear: false` is the
+test double: a draw that must refuse linear on tier B refuses it and does not
+return the nearest texel in its place.
+
+The CPU raster reserves RGB scratch for a larger source before replacing its
+current scratch. A failed allocation returns `RasterError::ScratchAllocation`
+and preserves the raster generation, interpolation and allocation count.
+A subsequent valid reservation can reuse or replace the current scratch.
+
+The two modes sample at different geometric points. Nearest forwards the same
+numbers to `texel_of`, which reads a corner-origin image coordinate. Linear
+treats `0` as the centre of texel `(0, 0)` and blends the four texels around
+the coordinate, weighted by the fractions, through `blend_points` and
+`blend_display`. The raster passes an index to linear and `index + 0.5` to
+`texel_of`, so the two modes are never one geometric point. A linear
+footprint that leaves the image is `InterpolationError::Outside` and is not
+clamped, so the destination stays unchanged. The native preview route's
+display draw uses the same `blend_points` weights and the same Nearest texel
+rule for its target-extent sampling, subtracting 0.5 on both axes before it
+blends.
+
+F-246 changed nothing on the GPU route. That route has taken a mode since
+F-194: `RenderGraph::set_stack_interpolation` writes it into the camera
+uniform's spare lane `scale.y`, the stack shader blends four `textureLoad`s
+for Linear, and a mode the tier does not offer, or Linear on an orthographic
+plane, is refused with `GraphError::InterpolationUnavailable` or
+`SecondInterpolant`. The folder viewer's display route does not drive the GPU
+setter: its mode travels to the CPU raster alone.
+
+On wasm the raster's setter is reached through `setCpuInterpolation`, the
+`ocelli-wasm` canvas export that maps the session's own setter onto it, and
+the folder viewer's render worker applies the mode it receives beside the
+frame in F-202's one-command batch. `wasm-bindgen` stays in `ocelli-wasm`
+alone and no pixel crosses that boundary: the mode travels as one integer.
 
 ## Tiers
 

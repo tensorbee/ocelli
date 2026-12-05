@@ -165,9 +165,12 @@ const PUBLISHED: readonly string[] = [
   // ./crop.js, F-092
   "cropDrag",
   "cropPlanes",
-  // ./sculpt.js, F-093
+  // ./sculpt.js, F-093, F-284 slice A2a and F-284 slice A2b
   "eraseNearest",
+  "markNearGeometry",
   "mipIndex",
+  "sculptExternal",
+  "sculptPush",
   "sculptVertex",
   // ./sr.js, F-094
   "contentTree",
@@ -178,6 +181,11 @@ const PUBLISHED: readonly string[] = [
   "putAnnotation",
   "redoAnnotation",
   "undoAnnotation",
+  // ./annotation-state.js, F-284 slice A1
+  "ANNOTATION_HISTORY_CAP",
+  "putAnnotations",
+  "refreshAnnotations",
+  "removeAnnotation",
   // ./measurement-persist.js, F-096
   "loadMeasurements",
   "persistMeasurements",

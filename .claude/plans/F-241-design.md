@@ -74,7 +74,7 @@ Stage 4 is "Palette / ICC, Display to RGB", implemented once in `ocelli-pixel`. 
 | 1.2.840.10008.1.2.4.107 | HEVC/H.265 Main Profile / Level 5.1 |
 | 1.2.840.10008.1.2.4.108 | HEVC/H.265 Main 10 Profile / Level 5.1 |
 
-Sixteen UIDs. HEVC has no fragmentable form. Table A-1 also lists `1.2.840.10008.1.2.7.1` to `.7.3`, SMPTE ST 2110-20 video and 2110-30 audio, which belong to DICOM Real-Time Video, PS3.22, and are not stored in a Part 10 file. They are out of scope.
+Sixteen UIDs. Both HEVC UIDs permit multiple fragments under PS3.5 8.2.10 and 8.2.11. They have no separate `.1` UID. Table A-1 also lists `1.2.840.10008.1.2.7.1` to `.7.3`, SMPTE ST 2110-20 video and 2110-30 audio, which belong to DICOM Real-Time Video, PS3.22, and are not stored in a Part 10 file. They are out of scope.
 
 ### DICOM PS3.5 2026d, sections 8.2.5 to 8.2.12, read at dicom.nema.org on 2026-11-07
 
@@ -137,17 +137,17 @@ No HLD section mentions video, MPEG, H.264, HEVC or `YBR_PARTIAL_420`. `grep -n 
 ## What the specification does not cover
 
 1. **A stream is not a frame.** HLD 21's `Decoder` decodes one frame from its own bytes and must not allocate. A video frame depends on earlier frames of its group of pictures, so no frame of a video stream can be decoded alone. The registry gains the sixteen UIDs as known syntaxes, and a separate stream interface beside `Decoder`, `VideoStream`, owns the demuxed sample table and a decode session. `Registry::capability` reports a video syntax as available only through that interface, so a caller of `decode_frame` gets a named refusal rather than a wrong frame.
-2. **Extraction.** The stream is the concatenation of every fragment of Pixel Data after the empty Basic Offset Table, one fragment for the non-fragmentable syntaxes and any number for the `.1` forms. `ocelli-dicom` returns the concatenated bytes.
+2. **Extraction.** The stream is the concatenation of every fragment of Pixel Data after the Basic Offset Table item. MPEG-2 and AVC require one fragment for their non-fragmentable UIDs and allow multiple fragments for their `.1` UIDs. The two HEVC UIDs allow multiple fragments. The MPEG-2 encoder must write an empty table. The decoder accepts both populated and empty tables under PS3.5 A.4 note 2 and leaves their item values out of the concatenated bytes.
 3. **Containers.** By PS3.5 8.2.7 an H.264 or HEVC stream is in MP4 or MPEG-TS. By 8.2.5 and 8.2.6 an MPEG-2 stream may be in MPEG-TS, MPEG-PS, MPEG-ES, MPEG-PES or MP4, so this story's demuxer reads an MPEG-2 elementary stream inside MP4, MPEG-TS or a bare elementary stream, and F-242 adds the program stream and a bare PES with its decoder. Real files also carry a bare Annex B elementary stream, which the lead has seen and not measured. A demuxer in Rust, in `ocelli-codec`, reads the MP4 sample table (`moov`, `trak`, `stsd` with `avcC` or `hvcC`, `stts`, `ctts`, `stss`, `stsz`, `stsc`, `stco` or `co64`), the MPEG-TS PAT, PMT and PES timestamps, and an Annex B stream by its start codes and slice types. Its output is one table, a sample per displayed frame with its byte range, its presentation time, its decode order and whether it is a random access point. No container crate is added.
 4. **Which frame is frame N.** Frame N is the N-th sample in presentation order of that table. It is never derived from a time multiplied by a frame rate. Number of Frames `(0028,0008)` that disagrees with the table is reported, and the table wins by PS3.5 8.2.8's precedence sentence.
 5. **Timing.** Cine plays each sample at its own presentation time from the stream. Frame Time, Frame Time Vector and Cine Rate are read through F-192's `read_timing` and compared with the stream, and a disagreement is reported on the page, without changing which frame is shown.
 6. **Colour.** PS3.3 C.7.6.3.1.2 gives one studio-range matrix, the BT.601 form of the `YBR_PARTIAL_422` equations. An HD H.264 stream usually signals BT.709 matrix coefficients in its VUI, and PS3.5 8.2.8 says the stream's characteristics should control decompression. These give different pixels for the same file, and neither choice is visible in a screenshot. **Decided by the operator, question 5:** the stream's signalled colour description when present, PS3.3's BT.601 equations otherwise, shown in the inspector, per PS3.5 8.2.8. Applied by the lead as follows. The description read is the H.264 or HEVC VUI `matrix_coefficients` and `video_full_range_flag`, or the MP4 `colr` box of type `nclx` when the VUI has none. `matrix_coefficients` 1 selects BT.709, 5 and 6 select BT.601, and 2, unspecified, or an absent description selects PS3.3's equations. A full-range flag of 1 selects the full-range form of the signalled matrix. Any other value, BT.2020 among them, is refused by name with the value in the sentence rather than drawn through a matrix it does not signal. The inspector names the matrix, the range and where each came from.
 7. **Chroma upsampling.** PS3.3 says only that chroma is sampled at half rate in both directions. The conversion replicates each chroma sample across its 2 by 2 block, as F-030 replicates 4:2:2 chroma across its pair, so the arithmetic is exact and hand-computable. A browser's `<video>` path filters chroma, and the difference is measured, AC16, and recorded under D14, never scored.
-8. **Bit depth.** HEVC Main 10 gives 10-bit samples in 16-bit words. The studio-range offsets and excursions at `n` bits are the 8-bit ones multiplied by `2^(n - 8)`, Y black at `16 * 4 = 64` and chroma zero at `128 * 4 = 512` for `n = 10`, the quantisation rule of ITU-R BT.709 Part 4 and BT.601, which AC20 checks against the text. The conversion runs at the stream's bit depth with those offsets, and F-239's display scaling rule, shift by `n - 8` with `n` Bits Stored, applies after it, so a 10-bit frame is scaled by 10. The draft applied the 8-bit equations to 10-bit samples, which would put black at code 64 of 1023.
+8. **Bit depth.** HEVC Main 10 gives 10-bit samples in 16-bit words. The studio-range offsets and excursions at `n` bits are the 8-bit ones multiplied by `2^(n - 8)`, Y black at `16 * 4 = 64` and chroma zero at `128 * 4 = 512` for `n = 10`, the quantisation rule of ITU-R BT.709 Part 4 and BT.601, which AC20 checks against the text. The conversion runs at the stream's bit depth with those offsets, and F-239's display scaling rule, shift by `n - 8` with `n` Bits Stored, applies after it, so a 10-bit sample is shifted right by two bits. The draft applied the 8-bit equations to 10-bit samples, which would put black at code 64 of 1023.
 9. **Stereo and 3D syntaxes.** `.105` carries frame-packed 3D in a 2D frame, which is drawn as stored with a sentence saying it is frame-packed. `.106` carries a base view any High Profile decoder decodes and a second view it does not, so the base view is drawn with a sentence naming the missing view.
 10. **Audio.** PS3.5 8.2.12 lets a stream carry audio. Audio is not played, and the page says the file has an audio track. cornerstone3D 5.8.2 mutes by default and has no other audio handling.
 11. **Interlace.** An interlaced H.264 stream at 1080 lines is decoded to frames as the decoder outputs them, and the page names it interlaced. No deinterlacing is applied.
-12. **Memory.** A decoded 1920 by 1080 4:2:0 8-bit frame is 3,110,400 bytes, so a two-minute clip at 30 frames per second is about 11 GB decoded. Decoded frames are held in F-216's bounded cache and F-231's session cache under their budgets, keyed by F-224's content id with the sample index. A frame evicted is decoded again from the nearest random access point before it, so seek cost is bounded by the group of pictures length, which AC24 measures.
+12. **Memory.** A decoded 1920 by 1080 4:2:0 8-bit frame is 3,110,400 bytes, so a two-minute clip at 30 frames per second is about 11 GB decoded. Decoded frames are held in F-216's bounded cache and F-231's session cache under their budgets, keyed by F-224's content id with the sample index. A frame evicted is decoded again from the nearest random access point before it, so the cold reference measures one group of pictures with its production reorder drain, as AC24 specifies.
 13. **Patents.** `docs/SOURCE-POLICY.md` governed copyright only until this story's approving change. **Decided by the operator, question 3:** that change adds the section "Patents, and the video decoders a shipped artefact may contain", which says no shipped artefact contains a software H.264 or HEVC decoder and that those codecs are decoded through the browser's or the platform's decoder. This story ships none, AC21's `cargo tree` listing and AC27 check that no decoder crate entered either graph. The section records that the operator may take counsel and that it is not legal advice. MPEG-2 is F-242's, whose plan carries the patent assessment the policy section points to.
 
 ## Problem and reproducer
@@ -261,7 +261,7 @@ Hand-computed values use PS3.3 C.7.6.3.1.2's forward equations inverted in `f64`
 | AC21 | Wasm size. `bin/ocelli.sh gate wasm` passes on the tip with `ci/wasm-size-budget.json` and `ci/wasm-decode-size.json` not edited and `--accept-size` never run. Both modules are measured on base and tip with `bin/ocelli.sh wasm` and `bin/ocelli.sh wasm-decode`, and both deltas are recorded with `twiggy top` or an equivalent listing by symbol. The bridge and demuxer live in the render-worker module only, the decode-worker module gains nothing, and `cargo tree -p ocelli-wasm -e normal --target wasm32-unknown-unknown --prefix none` on the tip names the one new edge, to `ocelli-codec`'s `video` module. The 5% tolerance of the render budget is about 107,560 bytes of 2,151,196. **Decided by the operator, question 7: measure first.** If the measured render-module delta exceeds that tolerance, the bridge, the demuxer and the 4:2:0 conversion's wasm entry move to a third wasm module loaded only when a video is opened, built by a new `bin/ocelli.sh wasm-video` step with its own budget file `ci/wasm-video-size.json` recorded from its first measurement, and the render and decode modules are then measured again and must each be within their unedited budgets. A delta within tolerance keeps video in the render module. Neither branch raises an existing budget | Recorded in `docs/lld/build-targets.md` | A budget raised to make room, or video in the decode module | implementation |
 | AC22 | No regression. `bin/ocelli.sh bench viewer.open viewer.first_image viewer.window_step viewer.scroll_rate viewer.resident_memory viewer.colour_frame` on the F-216 host, base and tip, every subject within F-216's thresholds and F-239's recorded noise, both medians recorded side by side | Recorded in `docs/lld/benchmarks.md` | A video check on every image frame | external, sprint verification |
 | AC23 | Video measured. A new `tools/bench` subject `viewer.video_playback`, registered in `tools/bench/subjects.json` with no threshold, runs on the F-216 host with the release build on a 1920 by 1080 H.264 High 4.1 clip of 300 frames at 30 per second with a group of 30, and a 720 by 576 clip at 25 per second. It records time to the first frame from the file post, sustained presented frames per second during 10 seconds of cine against the stream's rate, late frames, the median and 95th percentile of 50 random `setFrame` calls, and peak `ps -o rss=` sampled every 20 ms as `viewer.resident_memory` does | Recorded in `docs/lld/benchmarks.md` | A video path measured against nothing | external, sprint verification |
-| AC24 | Seek bound. The 95th percentile of AC23's random seek is no worse than decoding one group of pictures from its random access point, measured on the same host as the median time to decode 30 frames | same | A seek that decodes from frame 0 | external, sprint verification |
+| AC24 | Seek bound. For each AC23 clip, the 95th percentile of random seek is no worse than the median production cold seek from its random access point to physical frame 29 on the same host. Over five fresh pages, the cold seek proves the 30 group inputs, the next key frame used to drain reordered output and the 30 group outputs | same | A reference trial served by a cached native frame, or a cold seek that consumes another group | external, sprint verification |
 | AC25 | Better than cornerstone3D, measured. F-223's harness, `bin/ocelli.sh bench --compare-cornerstone --pseudo <dir>`, gains a video mode in which its bare cornerstone3D page plays the same clips through `VideoViewport` from a `/rendered` URL the harness serves, on the same host and Chrome. Recorded for both: time to first frame, sustained frames per second, peak memory, and frame identity as AC10 counts it, cornerstone's from the embedded code of the frame its canvas shows after `setFrameNumber(n)`. The target is that Ocelli is not slower to the first frame, sustains the stream's rate where cornerstone does, and shows the right frame where cornerstone does not. A miss is recorded with its cause rather than passed | Recorded in `docs/lld/benchmarks.md` | A claim of better with no cornerstone number beside it | external, sprint verification, needs F-223 |
 
 | AC26 | D-32's bound. In the worker bridge, every `VideoFrame` the output callback receives is closed in the same task, after `copyTo` resolves and also when it rejects or throws, observed by the frame reading as closed as the WebCodecs specification defines it (`format` null and coded size zero) before the callback's task ends, over a clip of 60 frames and a planted `copyTo` failure. On the main thread, a probe installed before the worker starts records every message event and transfer list, and over AC10's and AC11's runs records no `VideoFrame` instance and no `ImageBitmap` or canvas built from one | `tests/browser/video.mjs`, the `packages/core` browser test | A frame closed only on success, closed on the next callback, or posted to the page for display | integrated, Chrome |
@@ -1552,8 +1552,9 @@ after VideoFrame has closed and before wasm land_frame conversion, the Folder
 branch posts the owned tight planes directly from the worker. For Folder
 only, allocate48 plus allocationSize once and give copyTo a Uint8Array view
 of the payload range at offset48. After closing the frame, fill the fixed
-header and fetch the whole owned buffer. No Blob, concatenation or second
-full planes vector is used to prepend the header. Library keeps its existing
+header in that buffer. The worker takes an immutable Blob snapshot only
+after validating the complete prefixed envelope and sends it as the raw
+HTTP body. The header is filled in place. Library keeps its existing
 offset0 ArrayBuffer copy and landing. The copied-frame representation records
 the payload offset and length explicitly, never treats the prefix as a plane.
 A private upload callback stays in the worker and receives no wasm view. It does not
@@ -2131,3 +2132,463 @@ The operator closed S48 with the ready set and carried F-241. DICOM video
 is integrated in the folder viewer and `@ocelli/core`. The S48 whole-sprint
 review found AC18, AC22, AC24 and AC27 open, beside partial rows, the Safari
 evidence and the deferred measurements. F-242 depends on this story.
+
+## Operator ruling on the AC24 reference, 2026-12-03
+
+Use the production cold seek including its reorder drain. The AC23 clips
+carry reordered frames, and the production planner feeds the following IDR
+to emit the last frame of the group. AC24 keeps the random seek p95 against
+the same-host cold median. Use a fresh page and its new held file ID for
+each repetition, then release its opening producer before timing the
+request for frame 29. Verify one initial configure and one cold reset
+configure, key identities 0 and 30, all group inputs 0 through 29 and all
+group outputs 0 through 29. The reference requires a physical commit
+after its setup watermark. No benchmark tolerance or gate changes.
+
+## Operator-approved AC22 colour reference, 2026-12-04
+
+Use the registered `viewer.colour_frame` subject on the F-216 host with
+the same instrument and four synthetic workloads at both release builds.
+Freeze the maximum absolute paired difference across three base-only
+pairs before any tip observation. A fourth base pair must fall within that
+reference. Then measure four base and tip pairs, alternating the order.
+Use each run's untagged RGB8 held-window median and express the paired
+difference as tip minus base divided by their mean. Compare each paired
+increase with the frozen reference. The five F-216 subjects retain their
+standing bands and thresholds.
+
+The comparison of `bcb40b67` and `85cfb7a5` froze 1.013 percent. The
+holdout measured 0.436 percent. All four tip pairs exceeded the colour
+reference, with a 7.82 percent median paired slowdown. AC22 stays open.
+The five F-216 observations and all four pairs are in
+`docs/lld/benchmarks.md`. The measured reference was approved for this
+acquisition, and the standing benchmark and gates keep their existing rules.
+
+## Controlled AC25 comparison, 2026-12-04
+
+The complete release comparison ran on the F-216 host at `dc32b08e`.
+Both sides used stable Chrome 158.0.8127.108 with the same synthetic clips.
+Ocelli showed all 300 requested frames in the seek batteries. The reference
+canvas showed the previous frame in 63 of 150 HD requests and 12 of 150 SD requests. Ocelli
+exceeded the reference first-frame time for both clips and missed the HD
+playback rate target. The figures and session RSS are in
+`docs/lld/benchmarks.md`. AC25 remains open on performance.
+
+## Folder transport performance investigation, 2026-12-04
+
+A synthetic Chrome diagnostic measured median worker upload dispatch to
+response headers at 113 ms for the ArrayBuffer body and 9 ms for the Blob
+snapshot of the same envelope. The worker posts the same bytes, content
+type and reservation tuple to the same route. The copy remains worker
+local and no plane enters a worker message. The snapshot can use temporary
+browser-owned storage for one request body.
+
+The native preview's default colour window quantizes the immutable cached
+RGB directly after the existing extent, scratch and finiteness admission.
+The shared quantizer rounds ties to even, clips the rounded value to a byte
+and preserves the nonfinite refusal or zero policy of each caller. Other
+windows draw from a scratch copy through the existing window provider.
+
+The combined diagnostic measured 29.67 frames per second in the synthetic
+HD workload and 118 ms to first visible frame, with the Blob upload and
+native preview changes.
+
+## Controlled follow-up at `81a797b0`, 2026-12-04
+
+AC23 completed on both clips and AC24 met the approved seek bound. All 100
+random seeks returned the requested frame. Each of five cold trials per
+clip exercised the next key frame to drain the 30 group outputs. HD random
+seek p95 was 50.8 ms against a cold median of 67.3 ms. SD p95 was 17.3 ms
+against 39.0 ms.
+
+The balanced AC25 comparison measured HD cine at 29.59 fps and SD cine at
+24.59 fps. Ocelli again returned all 300 requested frames. Its median first
+physical frame was 116.1 ms for HD and 94.3 ms for SD, against 57.6 ms and
+56.0 ms in cornerstone3D. The complete comparison, including RSS, is in
+`docs/lld/benchmarks.md`. AC25 remains open on startup and cine rate.
+
+The AC22 held-out pre-video pair differed by 3.218%, exceeding the frozen
+1.013% reference. The approved method left the candidate colour comparison
+inconclusive. The five standard viewer subjects met their functional floors.
+Window step was again faster than its existing range.
+
+## Composition offset versions, 2026-12-04
+
+ISO/IEC 14496-12:2012 section 8.6.1.3 defines unsigned offsets for
+`ctts` version 0 and signed offsets for version 1. The MP4 demuxer now
+refuses undefined versions before applying any composition offsets. It
+still refuses version 0 offsets with the high bit set because the
+QuickTime File Format interprets those offsets as negative. Sections
+8.4.2.2 and 8.5.2.2 also confirm the media header timescale and the
+`nclx` colour and range fields. [ISO/IEC 14496-12:2012, corrected fourth edition](https://ossrs.net/lts/zh-cn/assets/files/ISO_IEC_14496-12-base-format-2012-b70dd5f101daecd072700609842c9649.pdf)
+
+The new synthetic fixture test changes the version byte of the existing
+single-track H.264 MP4 to 2 and requires the composition offset box's
+named malformed result. The old version check accepted the file and
+failed the new test. With the refusal restored, all 78 demux tests
+passed. This verifies the composition-offset part of AC20.
+
+## DICOM encoding and WebCodecs review, 2026-12-04
+
+PS3.6 2026e Table A-1 confirms all sixteen listed video UIDs. PS3.5
+2026e 8.2.5 through 8.2.9 define the MPEG-2 and AVC fragment rules.
+Sections 8.2.10 and 8.2.11 permit multiple fragments under both listed
+HEVC UIDs. The existing HEVC Main split-fragment test exercises that
+rule. Annex A.4 calls for the decoder to accept empty and populated
+Basic Offset Tables. The video extraction excludes either table from
+the stream bytes. [PS3.6 Table A-1](https://dicom.nema.org/medical/dicom/current/output/chtml/part06/chapter_A.html)
+[PS3.5 8.2.10](https://dicom.nema.org/medical/dicom/current/output/chtml/part05/sect_8.2.10.html)
+[PS3.5 8.2.11](https://dicom.nema.org/medical/dicom/current/output/chtml/part05/sect_8.2.11.html)
+[PS3.5 Annex A.4](https://dicom.nema.org/medical/dicom/current/output/chtml/part05/sect_A.4.html)
+
+PS3.3 2026e C.7.6.3.1.2 confirms half-resolution chroma in both axes,
+Samples per Pixel 3, Planar Configuration 0 and encapsulated use. Its
+printed conversion matrix applies to 8 Bits Allocated. The same section
+specifies chroma sample siting at the first luma sample in each two by
+two group. Replication from that sample across the group is the
+implementation choice in item 7. [PS3.3 C.7.6.3.1.2](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.7.6.3.html#sect_C.7.6.3.1.2)
+
+The 19 November 2026 W3C WebCodecs Working Draft, section 9.4.6, confirms
+that closing a VideoFrame clears its format and coded dimensions, as
+the AC26 browser test observes. Section 9.9 specifies three separate
+planes and little-endian 16-bit storage for I420P10. Chrome stable
+158.0.8127.108 emitted a 64 by 64 VideoFrame with a null format for each
+Main 10 fixture. Both triggered the named refusal. Explicitly enabling
+Chrome's high-bit-depth WebCodecs flag in a separate diagnostic produced
+the same result. That probe establishes the refusal before copy, and
+the end-to-end Main 10 frame evidence remains open.
+[W3C WebCodecs, 19 November 2026](https://www.w3.org/TR/2026/WD-webcodecs-20261119/)
+
+## Container, bitstream and colour specification review, 2026-12-05
+
+ISO/IEC 14496-12:2012, corrected fourth edition, defines the MP4 box
+hierarchy and timescale in 8.2 through 8.4, the sample description and
+colour box in 8.5.2, the decoding time, composition offset and sync sample
+tables in 8.6, and the size, chunk mapping and offset tables in 8.7. The
+earlier composition-offset repair follows the unsigned version 0 and
+signed version 1 rule in 8.6.1.3. ISO/IEC 14496-15:2024, seventh edition,
+5.3.2.1 and 8.3.2.1 confirm the AVC and HEVC parameter set counts and
+lengths and the NAL length-field encodings used by the MP4 reader.
+[ISO/IEC 14496-12:2012](https://www.iso.org/standard/61988.html)
+[ISO/IEC 14496-15:2024](https://webstore.iec.ch/en/publication/102880)
+
+Rec. ITU-T H.222.0 V9 (08/2023), equivalent to ISO/IEC 13818-1:2023,
+2.4.3.2 through 2.4.3.7 and 2.4.4 confirm the packet size and sync byte,
+PID and programme association, PES timestamps and the PAT and PMT
+forms. Tables 2-3, 2-31 and 2-34 give the PID, table and stream type
+assignments the demultiplexer uses. The container timestamps use a
+90 kHz clock with 33-bit wrap.
+[ITU-T H.222.0 V9](https://www.itu.int/rec/T-REC-H.222.0-202308-S/en)
+
+Rec. ITU-T H.264 V15 (08/2024) B.1 and B.2 and H.265 V10 (07/2024) B.2
+and B.3 confirm the Annex B prefix and the preceding zero byte required
+for parameter sets and the first NAL unit of an access unit.
+Their Table 7-1 and access-unit and coded-picture clauses, H.264
+7.4.1.2.3 and 7.4.1.2.4 and H.265 7.4.2.4, distinguish the NAL and
+picture-boundary fields used by the demultiplexer. H.264 E.1.1 and E.2.1
+and H.265 E.2.1 and E.3.1 confirm the VUI presence flags, limited-range
+default and unspecified matrix code 2. The code records an absent
+signal separately so it can apply the plan's MP4 container precedence
+before a display default.
+[ITU-T H.264 V15](https://www.itu.int/rec/T-REC-H.264-202408-S/en)
+[ITU-T H.265 V10](https://www.itu.int/rec/T-REC-H.265-202407-S/en)
+
+ITU-T H.273 V4 (07/2024), Table 4 and 8.3, establishes the matrix code
+points and the separate full-range and narrow-range quantization.
+ITU-R BT.601-7 (03/2011), 2.5.2 and 2.5.3, gives the 8-bit studio
+offsets of 16 and 128 and excursions of 219 and 224, with a factor of
+four for 10-bit signals. ITU-R BT.709-6 (06/2015), table items 3.2 to
+3.4, gives the BT.709 coefficients and the same bit-depth scaling.
+These agree with item 8's offsets and excursions and AC9's matrix
+assignments.
+[ITU-T H.273 V4](https://www.itu.int/rec/T-REC-H.273-202407-I/en)
+[ITU-R BT.601-7](https://www.itu.int/rec/R-REC-BT.601-7-201103-I/en)
+[ITU-R BT.709-6](https://www.itu.int/rec/R-REC-BT.709-6-201506-I/en)
+
+## macOS folder viewer VideoToolbox design, 2026-12-05
+
+The operator approved preparing this design after the isolated viewer
+experiment. The platform route belongs to the macOS native folder viewer.
+The `@ocelli/core` library, its DICOMweb video API and its WebCodecs worker
+continue to use the browser decoder. Other native folder viewer builds keep
+the current producer. No H.264 or HEVC software decoder enters any shipped
+graph. The choice follows the platform decoder allowance in
+`docs/SOURCE-POLICY.md`.
+
+### Why this route
+
+Stable Chrome 158.0.8127.108 returned a VideoFrame with no readable format
+for both HEVC Main 10 fixtures. Safari 27.0.1 returned 8-bit planes. On the Apple
+M4 Max, the isolated VideoToolbox route supplied two native 10-bit planes
+for both formats. All 120 displayed frame identities and all 360 independent
+plane digests matched. The same route matched the WebCodecs viewer's RGBA
+for the 8-bit controls and the chromatic fixture. A timestamp mutation
+failed physical identity. A Cb and Cr swap failed the chromatic comparison.
+Firefox Developer Edition 162.0 on this host refused both Main 10
+configurations under each hardware preference. Its AVC control produced
+12 frames per preference in BGRX. This does not provide a browser
+source of exact Main 10 planes.
+
+The registered Cornerstone instrument ran on the isolated retained-session
+viewer with 96 qualified host observations. Median first paint was
+49.9 versus 58.2 ms for HD and 23.3 versus 55.4 ms for SD. Median cine was
+29.87 versus 29.97 fps for HD and 24.59 versus 25.06 fps for SD. Ocelli had
+zero wrong identities in 300 requests. The reference had 63 HD and 12 SD
+misses. Median sampled product RSS was 1,875,525,632 versus 842,448,896 bytes.
+The comparison text's standard architecture paragraph still describes the
+WebCodecs control. The isolated binary actually selected VideoToolbox and
+the observer checked the native producer. The diagnostic uses independent
+H.264 hardware priming at viewer startup before the input file is posted.
+Priming cost about 54 to 57 ms in the isolated subtest. These results
+motivate the production design. The production build has its own admission
+path and must earn fresh results. AC25 remains open.
+
+A second isolated candidate copied directly into the Rust destination and
+accumulated video-only presentation deadlines. Its registered-measurement
+startup was 46.9 versus 57.6 ms for HD and 23.5 versus 56.2 ms for SD. Cine
+was 29.974 versus 30.058 fps for HD and 25.068 versus 25.067 fps for SD.
+Ocelli had zero wrong identities and the reference had 75. Median sampled
+product RSS was 1,860,075,520 versus 840,810,496 bytes.
+
+### Ownership and build
+
+1. Use the existing Part 10 preparation, demux and Rust presentation table.
+   On macOS, admission of a platform source makes one producer responsible
+   for that source. Select the platform route only for a codec, layout and
+   fixed configuration the installed VideoToolbox can admit. Sources that
+   lack platform hardware capability, readable range-preserving planes,
+   or an available SDK entry point may select WebCodecs before the first
+   publication. Require the hardware-accelerated decoder specification
+   and confirm the active session reports hardware decoding. Return the
+   existing named refusal for malformed input and video-busy for
+   exhausted capacity. A failure after platform admission
+   retains the last accepted frame and does not change producers.
+2. Keep the actual decoder state with the existing charged native source
+   lease. Use the existing two native decode permits and the file, page,
+   slot, issue and epoch qualification for every requested output. Keep a
+   bounded queue of native surfaces for decoded frames that are ahead in
+   presentation order. The stream's reorder bound and the existing cache
+   accounting govern admission. Reserve space for the next queued output
+   before submitting its compressed packet. The admitted adapter layout
+   must provide a checked upper bound on the allocation including stride
+   and padding. Reject native admission when the bound is unavailable.
+   Reconcile the reservation downward against the actual buffer allocation
+   before retaining the buffer. If the actual allocation exceeds the
+   bound, release that output and retire the decoder with
+   video-platform-output. With no capacity for the reservation, return
+   video-busy through the native request and stop packet submission.
+   Keep all queued frames and the last accepted frame. Account for
+   retained pixel buffers using their measured bytes, including stride and
+   plane padding. Use the IOSurface allocation size when present. A
+   non-IOSurface buffer needs an available contiguous allocation size.
+   A surface releases its charge when consumed or retired.
+   Eviction, source retirement and process shutdown close the decoder and
+   release every surface. Reopening an evicted source creates a fresh
+   session and incurs session creation again. The experimental
+   process-global two-source cache and JSON
+   packet copy are not production interfaces.
+3. Submit compressed packets in Rust's decode order, from the nearest
+   eligible random access point when a reset is required. Require exact
+   acknowledgement of the requested presentation time and frame identity.
+   Ocelli's demux already refuses duplicate presentation times. A missing
+   or invalid target callback returns video-platform-output and discards
+   the suspect decoder. Keep the current state on compatible forward
+   requests. Recreate it for incompatible parameter sets or sequence
+   discontinuities. Preserve AVC IDR and the HEVC IDR, BLA, CRA, RASL and
+   RADL rules from the existing table. Keep the existing named refusals.
+4. Accept only the expected range-preserving 8-bit NV12 or 10-bit P010
+   pixel buffer for the source. Validate plane count, format, dimensions,
+   the visible crop and strides before copying. Use the authoritative
+   stream conformance window and the adapter's visible-plane geometry,
+   reject inconsistent rectangles and copy each visible row using its
+   source stride. P010 stores each code in the upper ten bits of a
+   little-endian word. Deinterleave Cb and Cr and shift each word right
+   by six into the existing planar I420P10 layout. The adapter keeps the
+   CVPixelBuffer retained and locked while filling the Rust-owned
+   destination. It unlocks and releases on every exit. Use the original
+   source colour decision, Rust `ColorTransform` and held-frame
+   publication. A buffer that fails validation is video-platform-output:
+   retain the last published frame and discard the suspect session.
+   Planes stay inside the native viewer.
+5. Retain the Rust folder viewer CLI and the npm and CI launch paths as
+   normal entry points. Link a macOS-only adapter against the platform
+   SDK. The isolated Swift executable proves the API and binary
+   boundary. Use the tested small C adapter and
+   a generated C interface so the Rust launcher remains the executable
+   entry point. Compile it only for macOS using the existing native
+   compiler dependency. Keep the adapter out of the portable
+   `ocelli-native`, WebAssembly and npm library artifacts. Use the
+   prototype's `safer-ffi` 0.1.13 generated ABI to expose registration
+   from Rust to the adapter. The macOS-only bootstrap registers a typed
+   callback table before the native Rust launcher accepts requests. Give
+   Rust owned numeric session handles and synchronous calls for open,
+   submit, copy and close. The C adapter keeps the corresponding platform
+   handles and references. The decode permit calls the adapter with
+   asynchronous and temporal callback flags clear. The platform header
+   guarantees completion before submission returns and makes no promise
+   about callback thread identity. The callback retains its buffer and
+   deposits status, timestamp and the retained reference in a synchronized
+   adapter-owned per-submission slot. The submitting permit holder
+   consumes that slot after return. Only that holder touches the session
+   queue and the Rust destination. The callback never accesses Rust
+   borrows. Rust has
+   no handwritten unsafe. Generated ABI code lives in the versioned
+   binding dependency's expansion. The bridge owns no colour conversion.
+   Review the exact Cargo.lock diff, generator version, generated
+   declaration, deployment-target linking and all affected cargo tree
+   edges before integration.
+6. Measure both fresh process startup and the file-post first frame
+   after application-level decoder priming. The proposed production build
+   primes once with a small independent H.264 synthetic stream of
+   reviewed provenance. Bounded initialization runs before a user input
+   is supplied. Record its time and memory separately in delivery
+   evidence. A failure to prime leaves normal source admission available.
+   An unavailable adapter preserves the portable launcher.
+7. On playback that follows stream timestamps, schedule the next frame
+   against the accumulated presentation deadline. An on-time request
+   keeps the existing deadline sequence and does not accumulate timer
+   dispatch overhead. A step that overruns the deadline advances the
+   sequence from the actual completion. An on-time sequence accumulates
+   each PTS interval from the preceding deadline, including the defined
+   wrap interval when the same source loops. Stop and source changes
+   invalidate the previous sequence. Preserve every frame and the
+   existing late notice, and leave slider and still-frame timing unchanged.
+
+### Verification and completion
+
+- Exercise an eligible AVC source and both HEVC Main 10 containers in
+  the ordinary macOS native entry point. A 10-bit chromatic fixture must
+  verify byte-exact normalized plane values against the independent
+  oracle, including channel order, active depth, bit justification, range and visible crop.
+  Also verify displayed identities in shuffled order in two viewports,
+  cancellation and retirement while a request is pending, an induced
+  hardware refusal, and portable WebCodecs selection. Prove the boundary cases
+  reject the corresponding mutations.
+- Verify deadlines with a controlled clock independently of decoder
+  timings. Sub-frame timer overruns may not accumulate across an on-time
+  sequence. A genuinely late step keeps the indicated late state and
+  every frame. Verify regular sequence order, loop transitions, stop,
+  restart and explicit slider timing.
+- Re-run AC23, AC24 and AC25 on the final release candidate. AC24's
+  current WebCodecs reference requires observed reorder drain through the
+  next key frame. The platform's synchronous callback can expose the
+  selected sample before a browser would drain it. Use the existing
+  WebCodecs route to confirm its established reference separately. The
+  selected native route needs its own traced production cold seek with
+  the target, actual coded inputs, decoded outputs and reset witnessed
+  from independent fresh pages. Draft native AC24 addition for review:
+  the existing p95 versus cold median comparison and five fresh pages
+  apply to the selected native producer. In each trial identify the
+  random access point and record the actual coded submissions and decoded
+  outputs through publication of frame 29. In both fixtures that frame
+  is at decode index 28, while presentation frame 28 is at decode index
+  29. A native session may need only the first 29 coded submissions.
+  The trace, including the exact target timestamp, decides. Record
+  any decode work genuinely needed to drain or flush the session. The
+  WebCodecs reference still witnesses the next key frame as agreed.
+  Observe decoded output at the adapter mailbox and accepted output at
+  exact target publication. The F-241 reviewer must review the AC24
+  amendment as a separate item before scoring it, against the existing
+  WebCodecs reference and AC25 trial structure. AC25 keeps its own fixed
+  trial counts. No latency limit changes.
+- Before measuring the release candidate, correct AC25's explanatory
+  architecture metadata to name the observed producer and any
+  application-level priming. Keep trial counts, endpoints, fixture
+  inputs, reference and metrics fixed. The prototype report remains
+  linked as a diagnostic.
+- Keep AC11's library coverage and named refusals visible. This native
+  producer does not supply an `@ocelli/core` Main 10 result on a browser
+  without readable planes. Leave that row open unless the reviewed
+  delivery record gives explicit scope for the browser capability gap.
+- Update D-32's description of the folder viewer before production
+  integration. Preserve its worker boundary and library WebCodecs
+  obligations.
+- Run the approved AC22 acquisition on the exact candidate after the
+  native changes settle, without changing the margin or any budget.
+  Finish AC20's remaining normative review and F-241's feature review.
+  The whole-sprint gates and close preflight remain in their normal order.
+
+### Design review and isolated entry-point proof
+
+The third independent local GLM design pass found no blocking defects in
+the revised ownership, platform isolation or versioned ABI. The follow-up
+AC24 method review found no defects in recording each producer's actual
+cold work. Its release-candidate evidence is still due.
+
+A standalone release proof linked an Apple C adapter into a normal
+Rust executable through `cc` and a whole-archive link. Its loader-time
+constructor registered a generated safe ABI export before the Rust
+entry point. The typed registration worked under Rust's
+`forbid(unsafe_code)` lint. The host admitted the AVC hardware route and
+refused an invalid codec. This exercises registration and linkage.
+The isolated C adapter selected hardware and decoded all 60 Main 10 MP4
+packets through its synchronized output slot. Every output timestamp and
+all 180 normalized plane digests matched the checked fixture. Separate
+IOSurface controls passed both ranges at 8 and 10 bits, padded strides,
+an odd-sized crop, and invalid geometry and lengths. The timestamp and
+chroma-swap mutants failed their respective assertions.
+Separate isolated AVC cold probes observed exact frame 29 on coded
+submission 29 for both clips and confirmed its three plane digests. These
+are decoder diagnostics. The production five-page measurement is still
+due, and WebCodecs retains the agreed next-key drain reference.
+The normal folder viewer still needs its full adapter implementation.
+
+### Isolated Rust viewer route
+
+The regular folder-viewer executable now selects the eligible macOS
+producer before publication. The existing local want route qualifies
+and commits its frames under the same permits and held-frame contract
+as MPEG-2. The platform session and its reorder queue belong to one
+prepared source. The existing cache charges that source for its maximum
+queue and one additional output before admission. The in-flight charge
+for each platform surface starts before submission, falls to the actual
+allocation, and lives until the reference is released.
+
+The initial native producer admits streams whose in-band parameter sets
+are already represented by its format description. A stream with a
+changing configuration selects WebCodecs at open. This preserves the
+portable route while native reconfiguration remains separate work.
+The source's first-frame colour, named refusals and detected depth
+continue to use existing Rust conversion and metadata paths.
+
+The executable primes the hardware route with the existing independent
+64-by-64 H.264 fixture, whose generator and digest are recorded beside it.
+The real Chrome folder page painted all 60 shuffled physical identities
+in each of the Main 10 MP4 and MPEG-TS fixtures. Two cells retained frames
+47 and 17 without a video worker. HD and SD AVC matched the portable
+route's full RGBA bytes on fourteen requests. Seven chromatic sample
+comparisons also matched. The controlled page-clock test and the
+parameter-set compatibility test failed under their target mutations
+and passed restored. Formal timing, cancellation, platform refusal,
+portable fallback, and library Main 10 acceptance are still open.
+
+### S49 delivery ruling on browser Main 10
+
+The operator carried only the browser-library Main 10 acceptance
+evidence for AC11 to S50. The macOS folder viewer's Main 10 playback
+stays in S49 under AC10. The other browser frame-identity, refusal and
+boundary evidence stays in S49.
+
+The portable library continues to accept exact 10-bit planes when its
+browser exposes them. Stable Chrome, Safari, Firefox Developer Edition,
+Edge, Safari Technology Preview 257 and Chrome Beta 160 did not expose
+readable 10-bit HEVC planes on the test host. The browser route keeps the
+existing refusal for an unavailable decoder or output format. The S50
+evidence must show both synthetic Main 10 containers, exact frame
+identity and retained 10-bit output through the actual library worker.
+
+## Final S49 acceptance
+
+The local feature checkpoint `777f5d09` retains a healthy VideoToolbox
+session across AVC seeks at a stream-verified IDR. H.264 (08/2024) 3.69
+and 8.2.5.2 define the restart boundary. The source's admitted parameter
+sets remain fixed. It discards pending outputs before the seek, checks
+the new timestamp before publication and resets the decoder after a
+platform submission refusal. HEVC continues to reopen on a seek restart.
+
+The exact release observations, including the earlier mixed seek timings
+and the revised repeated seek bounds, are in `docs/lld/benchmarks.md`.
+The separately traced matching source proves the submissions and
+timestamps. The released portable path retains the WebCodecs next-key
+reorder drain. The browser library's Main 10 frame-identity check is the
+only F-241 acceptance carried to S50.

@@ -1,7 +1,7 @@
 # Volumes
 
-**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222
-**Last updated:** 2026-11-05
+**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253
+**Last updated:** 2026-12-04
 
 HLD section 19's volume, made into `crates/ocelli-volume`. Spacing comes from
 `ImagePositionPatient` projected on the slice normal, DICOM PS3.3
@@ -24,6 +24,14 @@ C.7.6.2.1.1. `SpacingBetweenSlices`, `SliceThickness`, `SliceLocation`,
 | `VolumeKey` | The series id a cached volume is stored under |
 | `VolumeCache` | Its own `Lru` on `CacheTier::Decoded`, with its own budget |
 | `HeldPlane` | One plane held at an index. The anchor is the world point of index 0. `Volume` does not store this plane or the UID |
+| `PlaneLocation` | Where a patient point sits against one plane: the fractional column and row, first pixel centre 0, and the signed distance along the plane's unit normal |
+| `Follow` | What a follow asks of a held plane: `Kept`, or `Moved(u32)`, the whole index the plane moves to |
+| `FollowRefusal` | Why a follow cannot name an index: `Edge`, the point beyond either face of the extent, or `Unavailable`, inputs that cannot define one |
+| `PlaneRecord` | One slice's header-only evidence: frame of reference, `ImagePlane`, `StoredPixelDescription`, Rescale Slope, Rescale Intercept and Modality LUT form |
+| `ModalityLutKind` | `Rescale` or `Sequence`, the form of one instance's Modality LUT |
+| `PlaneCandidate` | The one grouped set of plane records, ready for `Volume::assemble_planes` |
+| `PlaneName` | `Acquired`, `Axial`, `Sagittal` or `Coronal` |
+| `NamedPlane` | One named plane's `OrthoImage` plus the origin, display row cosine and display column cosine of the plane equation |
 
 ## How a series becomes a volume
 
@@ -223,29 +231,183 @@ that is not strictly positive is `VolumeError::ObliquePlane`. Nothing is
 allocated. `PlaneOutOfRange` stays the fixed-index error for `OrthoPlane`.
 Axial, sagittal and coronal stay `OrthoPlane`. `reslice` is unchanged.
 
-Display on tier A and tier B reuses `show_ortho`. That path adds no shader
-and no second upload. `present_plane` still returns `TierCUnavailable`
-before a sample is read.
+`ObliquePlane::locate(point)` is the inverse of `pixel_world`, PS3.3
+C.7.6.2.1.1. It builds the three columns `row * column_mm`,
+`column * row_mm` and the unit `row x column`, the construction
+`ImagePlane::index_to_world` uses for a stack plane, and applies the inverse
+of that three-by-three matrix to `point - origin`. The first two components
+are `column` and `row`, and the third is `distance_mm`, the signed distance
+`unit_normal . (point - origin)` a display threshold compares. It is `None`
+for a non-finite point, a zero or non-finite `row x column`, a determinant
+that is zero or not finite, or any result that is not finite.
+`pixel_world` stays the one forward equation and is not rewritten, so a
+patient point crosses between a held plane and a reslice through one pair of
+functions.
+
+Display on tier A and tier B reuses `show_ortho`. That path adds no second
+upload, but the plane now carries a presence mask beside its texture,
+written in the same upload and applied after the LUT in the shared stack
+fragment shader. A named plane passes `Background::Refuse`, so an absent
+sample is still `PlaneIncomplete` and the previous texture stays. An
+oblique plane passes `Background::Mask`, so the absent texels are uploaded
+with the route's placeholder value and mask byte 0, and the shader draws
+display byte 0 there under any window and under invert. The placeholder is
+a value inside the route's accepted range, because the stack's content
+decision checks every sample the plane hands it, placeholder included: a
+declared `Tabled` route takes its own `first` container value and every
+other route takes 0.0. A non-orthographic upload binds an all-present mask,
+and rewrites it only when the slot's mask is not already all-present.
+`present_plane` still returns
+`TierCUnavailable` before a sample is read.
 
 Tier C MPR is `present_cpu_plane`. It copies each `PlaneSample::Present`
 value from `Volume::reslice` or `Volume::reslice_oblique` into `Stored`
-and draws that slice with `CpuRaster`. It does not resample. An absent
-sample or a raster refusal writes nothing. There is no CPU volume ray.
+and draws that slice with `CpuRaster`. It does not resample. Under
+`Background::Refuse` an absent sample or a raster refusal writes nothing.
+Under `Background::Mask` the absent texels enter the raster as the
+placeholder value, and the background is applied after `raster_into` from
+the raster's own source-to-device mapping, so each mapped absent texel
+draws display byte 0. The pass builds the raster's Canvas-to-Index map once
+and skips the pass when no texel is absent. Measured in release on the fix
+round's host, a 512 by 512 plane into a 1024 by 1024 canvas,
+`RasterQuality::Interacting`, mean of five draws per row: Refuse 31.3 ms
+and Mask 62.9 ms per draw. There is no CPU volume ray.
 SIMD timing is not measured on a host whose `SimdSupport` is
 `NotApplicable`. The scalar copy is the sample lock.
 
+## Header-only planes and the plane-only path
+
+`frame_plane` builds one `ImagePlane` from already-extracted header values,
+DICOM PS3.3 C.7.6.2.1-1. It takes the three Image Position (Patient)
+numbers, the six Image Orientation (Patient) numbers, the two PixelSpacing
+numbers in DICOM's row-then-column order, Table C.7-10, Rows, Columns, the
+Frame of Reference UID string and the `StoredPixelDescription`, and it
+parses no DICOM, because `ocelli-volume` links no `ocelli-dicom` edge. Rows
+and Columns must agree with the description's own dimensions, because both
+are extracted from the same header and a disagreement means the extraction
+is broken. A non-finite position, orientation or spacing, or a
+zero spacing on a non-singleton dimension, is
+`VolumeError::FrameAttributes` carrying the named pixel refusal. An empty
+Frame of Reference UID is `VolumeError::MissingFrameOfReference`. Disagreeing
+Rows and Columns are `VolumeError::DescriptionMismatch`.
+
+`group_planes(inputs: Vec<PlaneRecord>, budget_bytes: u64)` groups the
+records into one `PlaneCandidate`. Every record must share one
+`FrameOfReferenceUID` and one `ImageOrientationPatient`, because the result
+is one candidate and a split set is not one volume, so a split set is
+`NotOneVolume`. A record carrying a Modality LUT Sequence refuses
+`ModalityLutSequence`, and records disagreeing on Rescale Slope or Rescale
+Intercept refuse `ModalityDisagreement`, compared bit-exactly, because
+interpolating stored units through one slice's transform would be a quietly
+wrong value. The assembled byte size Rows * Columns * slice count * bytes
+per voxel is computed from the records alone and refuses
+`VolumeError::ResidencyExceeded { bytes, budget }` before any decode runs.
+A description whose kind `VoxelKind` cannot name skips that size check and
+is refused by `Volume::assemble_planes` instead.
+
+`Volume::assemble_planes(candidate: PlaneCandidate)` assembles the grouped
+candidate into a cleared volume over the same `prepare`, now generic over
+each slice's plane and stored pixel description, so `Volume::assemble`,
+`Volume::construct`, `VolumeCandidate` and the `Volume` struct are unchanged
+and both paths refuse by the same names. Slices decode one at a time after
+it returns and are placed through `Volume::place` in the public `order`, so
+the decoded series is never held whole.
+
+## Named planes
+
+`named_plane(volume, name, index)` resolves a `PlaneName` and returns a
+`NamedPlane`, the `OrthoImage` plus the origin and the two cosines of the
+plane equation, so pixel `(c, r)` sits at
+`origin + c * image.column_mm * row + r * image.row_mm * column`, the same
+equation `ObliquePlane` states. `row` and `column` are the volume axes the
+pixels were sampled along, signed by the display flips, and not the camera
+vectors themselves, so the equation names the sampled patient point on an
+obliquely acquired volume too. On an axis-aligned volume the two agree
+exactly.
+
+`Acquired` is the volume's own slice plane, served by `Volume::reslice` with
+`OrthoPlane::Axial`. Axial, sagittal and coronal name patient axes, with the
+view up and view right of cornerstone3D 5.8.2's
+`MPR_CAMERA_VALUES` (`mprCameraValues.js`), so superior is at the top of a
+sagittal or coronal plane and a coronally acquired series shows its axial
+plane correctly under `Axial`. The still axis is the volume axis whose unit
+direction is nearest the name's patient axis, held at `index` along that
+axis, so an obliquely acquired volume shows its nearest volume plane. The
+display row runs along the volume axis nearest view right and the display
+column along the volume axis nearest the negated view up, reversed where the
+volume axis opposes the display direction. The output index of each display
+axis is the exact index along that volume axis and no index is recomputed in
+floating point, so a complete volume has no `Absent` sample on any named
+plane. A volume-axis plane served under a patient name reads a transposed or
+flipped voxel and cannot pass the coronal-acquisition fixture. An `index`
+outside the resolved still axis, or a zero dimension there, is
+`VolumeError::PlaneOutOfRange`. The index is a `u32`, so a negative, fractional
+or non-finite index cannot reach this function.
+
+The plane equation is public as `ObliquePlane::pixel_world(column, row)` in
+`crates/ocelli-volume/src/ortho.rs`, the patient point of output pixel
+`(c, r)`, PS3.3 C.7.6.2.1.1. It is the one home of the equation: the volume
+worker's probe reads it for the pointer readout's patient position, and
+nothing re-derives the equation across the wasm boundary.
+
+`named_hold(volume, name, index)` is the held still plane of one named plane
+and that axis's extent, the cursor's hold on an MPR cell. The still axis
+resolves through the same resolver `named_plane` uses, so the axis a named
+cell holds and the axis it follows cannot disagree. The hold's anchor is
+`volume.voxel_world` of still index 0, its normal
+`volume.direction.col(still)`, its spacing `volume.spacing[still]` and its
+index the held index, and the extent is `volume.dims[still]`. The direction
+columns are the orientation's row and column and the unit slice normal, so
+the hold's normal is unit length. An `index` outside `[0, dim - 1]` on the
+resolved still axis, or a zero dimension there, is
+`VolumeError::PlaneOutOfRange`, the same range authority `named_plane`
+applies, so a hold and a reslice of the same named cell accept the same
+indexes.
+
+## The user oblique
+
+`oblique_plane(volume, base, horizontal_degrees, vertical_degrees)`
+builds one `ObliquePlane` from two angles in degrees. The base plane names
+the rotation frame, the cell's current named plane, axial by default. The
+first rotation turns the base plane's view up about the base plane's
+horizontal axis, the view right, by `horizontal_degrees`, right-handed. The
+second turns the display row, the view right, about that rotated view up by
+`vertical_degrees`. The display column direction is the negated rotated view
+up, because the vertical axis is view up, screen up. The centre is the
+volume centre whatever the base plane, and the rotation stays centred
+there: stepping an oblique plane is not part of this story. The output
+spacing is the smallest of the volume's three spacings. The extent is the
+projection of the volume's bounding box corners on the two display
+directions, and the sample count along each display axis is that extent
+over the output spacing plus one, rounded up to an odd count, so the grid
+keeps the projected bounding box and its centre pixel is the volume centre.
+Samples outside the volume are `PlaneSample::Absent`. A non-finite angle, a
+zero dimension, or a spacing that is not strictly positive is
+`VolumeError::ObliquePlane`.
+
 ## Thick slab
 
-`Volume::slab_plane` builds the same axis frame as `reslice`.
-`Volume::slab_samples` then walks along the patient normal. `M` is the
-matrix whose column `i` is `spacing[i] * direction.col(i)`. `d` is the
-inverse of `M` times the unit normal. The step in millimetres is
-`1 / length(d)`. The index step is `d / length(d)`. It is not
-`SpacingBetweenSlices` and it is not `SliceThickness`.
+`named_slab_frame` shares the named plane's still axis, display axes and
+flips. It puts the origin at the integral index of output pixel (0, 0)
+and signs the still-axis direction to agree with the patient row crossed
+with the column. `oblique_slab_frame` maps the oblique plane's origin and
+spaced display axes into volume indices and keeps its output grid.
+
+`Volume::slab_samples` walks along the patient normal. A normal that matches
+a signed volume axis bit for bit uses its spacing times the direction's
+length and a signed unit index step. For other normals, `M` has columns
+`spacing[i] * direction.col(i)`, and `d` is the inverse of `M` times the unit normal. The step in
+millimetres is `1 / length(d)`, and the index step is `d / length(d)`.
 
 Integer `t` is included when `abs(t * step_mm)` is within half the
-thickness. `t = 0` is the centre. Thickness 0 is that one sample. A
-non-finite or negative thickness, or a sample count that does not fit in
+thickness. `t = 0` is the centre. Thickness 0 is that one sample.
+`Volume::slab_sample_count` uses the same inclusion rule before reading
+any voxel. `Volume::slab_thickness_for` gives twice the step count on one
+side times the step in millimetres. For a named slab, `named_slab_reach`
+is the lesser of the distances in index steps from the still index to
+either end. The worker refuses a named slab that exceeds that reach.
+
+A non-finite or negative thickness, or a sample count that does not fit in
 `u32`, is `VolumeError::SlabThickness` and allocates nothing. A zero
 normal, a non-finite normal, a non-positive spacing, or a singular `M` is
 `VolumeError::SlabNormal`.
@@ -254,10 +416,10 @@ Each included index is one `sample_at` call. A pixel with any absent
 sample is `PlaneSample::Absent` in every slot of its column. It is not
 stored zero and it is not a reduction of the samples that did land.
 
-Composite display is the centre sample. MIP, MinIP and average reduce the
-stored samples and then apply the existing VOI once. That window is
-`LutChain` in `ocelli-pixel`. This crate does not keep a second copy.
-Display of the column is `RenderGraph::show_slab`.
+Composite display loads the centre sample. MIP, MinIP and average reduce
+modality values after the graph stages them, then apply the existing VOI
+once. `RenderGraph::show_slab` draws the column and uses the same LUT chain
+as the other image passes.
 
 ## One patient point on a held plane
 
@@ -281,6 +443,53 @@ point is `PlaneSyncError::Unavailable`. A non-finite result is the same
 error. There is no tolerance on the length. The same index is the result
 on tier A, tier B and tier C. The function has no tier argument and creates
 no device.
+
+F-252's follow rule sits beside it. `HeldPlane::offset_from_plane` is the
+signed millimetre offset of `point` from the plane's current origin, the
+anchor plus the stored index times spacing along the normal, and
+`index_through_point`, `follow` and the volume worker's draw distance all
+call it, so they cannot disagree about where the plane sits or how far the
+point is from it.
+
+`HeldPlane::follow(point, extent)` names what the plane does for `point`, in
+this order: the signed offset, then the dead zone, then the rounding. The
+dead zone compares the offset itself, not a product rebuilt from an index.
+An offset whose absolute value is below `DEAD_ZONE_MM`, 0.5 mm, is
+`Follow::Kept`. Outside the dead zone the fractional index is
+`index + offset / spacing_mm`, exactly what `index_through_point` returns,
+rounded by `nearest_index` over `extent`. A rounded index equal to the held
+index is `Follow::Kept`, otherwise `Follow::Moved(index)`. A
+`FollowRefusal::Edge` refusal keeps the plane where it is, so the caller
+reads it as "stay". `FollowRefusal::Unavailable` covers the same inputs
+`index_through_point` refuses. The follow does not write the plane and does
+not read a voxel or a UID, like `index_through_point`.
+
+`nearest_index(fractional, extent)` is the rounding rule. The edges are
+symmetric: a fractional index from `-0.5` to `extent - 0.5` inclusive maps
+to the nearest whole index inside `0` to `extent - 1`, an interior tie goes
+to the higher index, and a tie at either edge resolves inward, so `f = -0.5`
+names 0 and `f = extent - 0.5` names `extent - 1`. A fractional index below
+`-0.5` or above `extent - 0.5` is `FollowRefusal::Edge`, a non-finite
+fractional index or a zero extent `FollowRefusal::Unavailable`. It is not
+`(f + 0.5).floor()`, which maps `0.49999999999999994` to 1, and not
+`f64::round`, which maps `-0.5` to `-1`. Its interior step is
+`round_half_up_nonneg`, the one rounding step of the crate, shared with the
+reslice sampler's `voxel_nearest`, so the cursor and the nearest-neighbour
+reslice cannot round differently. `f - floor` is exact for every finite
+non-negative `f64`, so the comparison with 0.5 is exact.
+
+The display threshold and the page-pixel convention are the same module's
+plain functions and constants, re-exported through `ocelli_viewport::link`
+beside `HeldPlane`, so the rule exists once and no caller restates it:
+`DISPLAY_THRESHOLD_MM`, 5.0 mm, cornerstone3D 5.8.2's `ReferenceCursors`
+`displayThreshold`, with `within_display_threshold` its one comparison, which
+is strict, `distance_mm.abs() < DISPLAY_THRESHOLD_MM`, so a point exactly 5 mm
+from the plane is hidden,
+`PAGE_PIXEL_CENTRE` with `page_from_index` and `index_from_page`, page pixel
+`c` covering `[c, c + 1)` with its centre at `c + 0.5`, and `page_inside`,
+`0 <= x <= width` and `0 <= y <= height`, edges included, a non-finite
+coordinate outside. The arithmetic is `f64` CPU arithmetic, so tiers A, B
+and C give the same answers, and none of it allocates.
 
 ## Two volumes on one patient plane
 
@@ -333,8 +542,9 @@ slice is left out, because uploading it would invent zeros.
 `brick_is_ready` is true for its brick. A voxel outside the dimensions is
 false. The check does not build the ready list and does not read a coarser
 level. This crate still creates no texture. `RenderGraph::sync_volume` in
-`ocelli-render` uploads a ready brick. `RenderGraph::show_ortho` uploads one complete
-orthographic plane. `RenderGraph::show_slab` uploads one thick slab from
+`ocelli-render` uploads a ready brick. `RenderGraph::show_ortho` uploads one
+orthographic plane, complete under `Background::Refuse` and carrying absent
+texels under `Background::Mask`. `RenderGraph::show_slab` uploads one thick slab from
 `slab_samples`. `RenderGraph::show_fusion` samples both volumes through
 `sample_world` and does not publish a fused CPU image. Pixels stay in the
 store and do not cross the worker boundary.

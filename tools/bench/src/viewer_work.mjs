@@ -113,18 +113,21 @@ export const SERVER_PERMITS = 2;
 export const SERIES_POOL_BYTES = 4 * MIB;
 
 /**
- * RSS_peak <= B + 4 * S_max + P * (2 * S_max + 5 * N_max) + P * 4 MiB + 24 MiB.
+ * RSS_peak <= B + 4 * S_max + P * (2 * S_max + 5 * N_max) + 2 * P * 4 MiB + 16 MiB.
  * The terms are the design's, stated before the measurement.
  * An upload is held only while it is read and decoded, and those bytes
  * are the upload term 4 * S_max. A decode copy is in flight until the
- * frame is in the cache. F-227 adds the named pool term P * 4 MiB: at most
- * P series window rounds run at once, each reserving one pool. The
- * operator kept F-216's total of 528,194,192 bytes at its named budget, so
- * the fixed constant for the binary, thread stacks and allocator slack drops
- * from 32 MiB to 24 MiB to absorb the pool term.
+ * frame is in the cache. F-227 added the named pool term: at most P series
+ * window rounds run at once, each reserving one pool. F-277 widens the
+ * term to 2 * P * 4 MiB, series rounds and per-image decodes each holding
+ * one auto window pool of at most 4 MiB, at most 2 * P of them at once,
+ * and the operator kept F-216's total of 528,194,192 bytes at its named
+ * budget, so the fixed constant for the binary, thread stacks and allocator
+ * slack drops from 24 MiB to 16 MiB and the widened term and the dropped
+ * constant cancel at the named radiograph.
  */
 export function serverRssBound(budget, sMax, nMax, permits = SERVER_PERMITS) {
-  return budget + 4 * sMax + permits * (2 * sMax + 5 * nMax) + permits * SERIES_POOL_BYTES + 24 * MIB;
+  return budget + 4 * sMax + permits * (2 * sMax + 5 * nMax) + 2 * permits * SERIES_POOL_BYTES + 16 * MIB;
 }
 
 /** Two retained-heap readings within this gap count as the same reading. */
@@ -541,7 +544,7 @@ export async function ensureWorkloads(outDir) {
   return { ctDir, dxDir, petDir };
 }
 
-async function launchBrowser() {
+export async function launchBrowser() {
   const { chromium } = await import("playwright");
   const browser = await chromium.launch({
     headless: true,
@@ -550,7 +553,7 @@ async function launchBrowser() {
   return { browser, chromium: browser.version() };
 }
 
-async function openPage(browser, url) {
+export async function openPage(browser, url) {
   const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
   page.setDefaultTimeout(180000);
   await page.addInitScript(() => {
@@ -633,7 +636,7 @@ function watchPreviewBodies(page) {
   return lengths;
 }
 
-async function openFolder(page, dir) {
+export async function openFolder(page, dir) {
   await page.evaluate(() => {
     window.__listAt = null;
     window.__firstDrawAt = null;

@@ -170,6 +170,7 @@ form as the table above, with the date it was decided.
 | jxl-oxide 0.12.6 and its twelve jxl-* subcrates | MIT OR Apache-2.0 in each package's registry metadata, packaged licence files in every one | yes | yes | 2026-11-05 |
 | brotli-decompressor 5.0.3 | BSD-3-Clause/MIT in registry metadata (the legacy `/` separator), packaged licence file | yes | yes | 2026-11-05 |
 | alloc-no-stdlib 2.0.4 and alloc-stdlib 0.2.4 | BSD-3-Clause in registry metadata, alloc-stdlib ships no licence file | yes | yes, not shippable | 2026-11-05 |
+| alloc-stdlib 0.2.4, notice obtained | BSD-3-Clause, upstream LICENSE at commit ae42d220 of dropbox/rust-alloc-no-stdlib | yes | yes | 2026-11-24 |
 | libmpeg2 | GPL-2.0 | **NO** | no | 2026-11-07 |
 | FFmpeg MPEG-2 decoder source | LGPL-2.1-or-later | **NO** | no, ffmpeg runs only as a host tool | 2026-11-07 |
 | ISO/IEC 13818-4 video conformance bitstreams | ISO and IEC copyright, no open licence | not assessed | **NO** | 2026-11-21 |
@@ -217,7 +218,20 @@ F-220 copies licence texts into `ci/notices/` and names each source in
    commit recorded for jni-sys-macros. rust-mobile/ndk has `LICENSE-MIT` at
    the commit recorded for ndk-sys. aclysma/profiling has `LICENSE-MIT` at
    the commit recorded for profiling. gfx-rs/rspirv has `LICENSE` at the
-   commit recorded for spirv. spdx/license-list-data tag v3.29.0 has no
+   commit recorded for spirv. creativecommons.org publishes
+   `https://creativecommons.org/publicdomain/zero/1.0/legalcode.txt`. The
+   CC0-1.0 pin is that text. dropbox/rust-alloc-no-stdlib has `LICENSE` at
+   commit `ae42d22078b98549e987d2f03d12df7b984fde47`, which is the published
+   commit of alloc-stdlib 0.2.4. The pin for alloc-stdlib is that file.
+   Enet4/dicom-rs tag `v0.10.0` has `LICENSE-MIT` at the repository root.
+   The published commits of dicom-core, dicom-dictionary-std, dicom-encoding,
+   dicom-parser and dicom-transfer-syntax-registry 0.10.0 are unreachable
+   upstream, so the pin for each of the five is that file at that tag, and
+   each row records the unreachability and names the tag. The encoding-index
+   crates and `encoding_index_tests` predate the `.cargo_vcs_info.json`
+   convention, carry no licence file and record no published commit, so
+   their notices are the standard text of the licence each declares, with
+   the reason recorded per crate. spdx/license-list-data tag v3.29.0 has no
    `LICENSE`, `LICENCE`, `COPYING` or `NOTICE` at the repository root.
 2. **Does the hosting platform's metadata report a licence?** GitHub reports
    MIT for the source code of github/choosealicense.com. The README of that
@@ -228,7 +242,13 @@ F-220 copies licence texts into `ci/notices/` and names each source in
    apache.org is the Apache Software Foundation's published text and is not a
    GitHub repository. rust-docs is a rustup component. The HTML it installs
    says the standard library is dual-licensed under Apache 2.0 and MIT terms.
-   GitHub reports no licence for spdx/license-list-data.
+   GitHub reports no licence for spdx/license-list-data. creativecommons.org
+   publishes the CC0-1.0 legalcode text itself and is not a GitHub
+   repository. The registry metadata of alloc-stdlib 0.2.4 declares
+   BSD-3-Clause and names dropbox/rust-alloc-no-stdlib as its repository.
+   The five dicom-* 0.10.0 packages declare
+   `MIT OR Apache-2.0` in their registry metadata. The encoding-index crates
+   and `encoding_index_tests` declare CC0-1.0 in their registry metadata.
 3. **Does the licence permit the use?** The use is copying a licence text
    into the shipped notice. For the choosealicense content the use is copying
    `_licenses/mit.txt` and replacing the copyright line with one marker.
@@ -241,7 +261,15 @@ F-220 copies licence texts into `ci/notices/` and names each source in
    the notices for those crates. `LICENSE.md` from madsmtm/objc2 is the
    repository's statement at the published commit and is reproduced with the
    elected template. spdx/license-list-data has no licence file and GitHub
-   reports no licence, so nothing from it was copied.
+   reports no licence, so nothing from it was copied. The CC0-1.0 pin is
+   the dedication's text copied as published, and the encoding-index
+   notices are the standard text of the CC0-1.0 licence each crate
+   declares. The alloc-stdlib pin is the upstream BSD-3-Clause text, which
+   permits redistribution with the notice kept, and that pinned file is
+   the notice. The dicom-rs pin is the upstream MIT text at the v0.10.0
+   release tag the five crates correspond to, which permits
+   redistribution with the notice kept, and that pinned file is the
+   notice.
 
 ### S08 codec dependencies
 

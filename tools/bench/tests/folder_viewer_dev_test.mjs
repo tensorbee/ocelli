@@ -204,7 +204,7 @@ for (const sig of SIGNALS) {
       assert.ok(alive(launcherPid), 'launcher still running before signal')
 
       const npmArgs = JSON.parse(fs.readFileSync(fx.npmLog, 'utf8'))
-      assert.deepEqual(npmArgs, ['run', 'build', '-w', '@ocelli/core'])
+      assert.deepEqual(npmArgs, ['run', 'build', '-w', '@ocelli/core', '-w', '@ocelli/folder-viewer'])
       const cargo = JSON.parse(fs.readFileSync(fx.cargoLog, 'utf8'))
       assert.deepEqual([...cargo.argv].sort(), ['--message-format=json', '-p', 'ocelli-folder-viewer', 'build'].sort())
       assert.equal(cargo.dir, fx.target)

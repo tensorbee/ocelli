@@ -14,8 +14,8 @@ use ocelli_pixel::{
     VoiTransform,
 };
 use ocelli_render::{
-    BlendMode, FrameOutcome, GraphError, Interpolation, OrthoError, Pass, RenderGraph, StackPass,
-    StoredRoute, Tier, VoiParams, present_plane,
+    Background, BlendMode, FrameOutcome, GraphError, Interpolation, OrthoError, Pass, RenderGraph,
+    StackPass, StoredRoute, Tier, VoiParams, present_plane,
 };
 use ocelli_volume::{
     Level, OrthoImage, OrthoPlane, PlaneSample, SlicePresence, Volume, VoxelKind, VoxelStore,
@@ -28,17 +28,29 @@ const TWO_ULP_AT_255: f32 = 1e-4;
 fn ortho_viewport_is_unavailable_on_tier_c() {
     let image = row(&[PlaneSample::Present(1.0), PlaneSample::Present(2.0)]);
     let mut calls = 0_u32;
-    let refused = present_plane(Tier::Cpu, &image, |_| {
-        calls = calls.saturating_add(1);
-        Ok(())
-    });
+    let refused = present_plane(
+        Tier::Cpu,
+        &image,
+        Background::Refuse,
+        StoredRoute::PreApplied,
+        |_, _| {
+            calls = calls.saturating_add(1);
+            Ok(())
+        },
+    );
     assert!(matches!(refused, Err(OrthoError::TierCUnavailable)));
     assert_eq!(calls, 0);
     let missing = row(&[PlaneSample::Absent]);
-    let refused = present_plane(Tier::Cpu, &missing, |_| {
-        calls = calls.saturating_add(1);
-        Ok(())
-    });
+    let refused = present_plane(
+        Tier::Cpu,
+        &missing,
+        Background::Refuse,
+        StoredRoute::PreApplied,
+        |_, _| {
+            calls = calls.saturating_add(1);
+            Ok(())
+        },
+    );
     assert!(matches!(refused, Err(OrthoError::TierCUnavailable)));
     assert_eq!(calls, 0);
 }
@@ -51,10 +63,16 @@ fn an_absent_sample_is_not_uploaded() {
         PlaneSample::Present(11.0),
     ]);
     let mut calls = 0_u32;
-    let refused = present_plane(Tier::A, &image, |_| {
-        calls = calls.saturating_add(1);
-        Ok(())
-    });
+    let refused = present_plane(
+        Tier::A,
+        &image,
+        Background::Refuse,
+        StoredRoute::PreApplied,
+        |_, _| {
+            calls = calls.saturating_add(1);
+            Ok(())
+        },
+    );
     assert!(matches!(refused, Err(OrthoError::PlaneIncomplete)));
     assert_eq!(calls, 0);
 }
@@ -68,14 +86,75 @@ fn a_complete_plane_hands_stored_values_to_the_upload() {
         PlaneSample::Present(11.0),
     ]);
     let mut seen = Vec::new();
-    let uploaded = present_plane(Tier::A, &image, |samples| {
-        seen = samples.to_vec();
-        Ok(())
-    });
+    let uploaded = present_plane(
+        Tier::A,
+        &image,
+        Background::Refuse,
+        StoredRoute::PreApplied,
+        |samples, _| {
+            seen = samples.to_vec();
+            Ok(())
+        },
+    );
     assert!(uploaded.is_ok());
     assert_eq!(
         seen.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
         [0.0_f32, 1.0, 10.0, 11.0].map(f32::to_bits)
+    );
+}
+
+#[test]
+fn mask_uploads_the_route_placeholder_at_absent_texels() {
+    // PS3.3 C.7.6.2.1.1 places the texels. The container is the route's own
+    // declaration, `first` 100 and `count` 50, so the present sample 120.0
+    // is a whole integer inside [100, 149] and the placeholder at an absent
+    // texel is the container's own `first`, 100.0, which the stack's range
+    // check accepts by construction. A pre-applied route accepts any finite
+    // value, so its placeholder is 0.0. The mask is one `u8` per texel,
+    // `255` present and `0` absent, row major.
+    let image = row(&[
+        PlaneSample::Absent,
+        PlaneSample::Present(120.0),
+        PlaneSample::Absent,
+    ]);
+    let mut seen = Vec::new();
+    let mut mask = Vec::new();
+    let uploaded = present_plane(
+        Tier::A,
+        &image,
+        Background::Mask,
+        StoredRoute::Tabled {
+            first: 100,
+            count: 50,
+        },
+        |samples, present| {
+            seen = samples.to_vec();
+            mask = present.to_vec();
+            Ok(())
+        },
+    );
+    assert!(uploaded.is_ok());
+    assert_eq!(
+        seen.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+        [100.0_f32, 120.0, 100.0].map(f32::to_bits)
+    );
+    assert_eq!(mask, [0_u8, 255, 0]);
+
+    let mut seen = Vec::new();
+    let uploaded = present_plane(
+        Tier::A,
+        &image,
+        Background::Mask,
+        StoredRoute::PreApplied,
+        |samples, _| {
+            seen = samples.to_vec();
+            Ok(())
+        },
+    );
+    assert!(uploaded.is_ok());
+    assert_eq!(
+        seen.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+        [0.0_f32, 120.0, 0.0].map(f32::to_bits)
     );
 }
 
@@ -313,7 +392,14 @@ fn axial_upload_matches_the_lut_chain() {
     assert_eq!(graph.uploads(), 0);
     assert!(
         graph
-            .show_ortho(&context, &adapter, viewport, &axial)
+            .show_ortho(
+                &context,
+                &adapter,
+                viewport,
+                &axial,
+                Background::Refuse,
+                None
+            )
             .is_ok()
     );
     assert_eq!(graph.uploads(), 1);
@@ -331,7 +417,14 @@ fn axial_upload_matches_the_lut_chain() {
     let Ok(sagittal) = sagittal else { return };
     assert!(
         graph
-            .show_ortho(&context, &adapter, viewport, &sagittal)
+            .show_ortho(
+                &context,
+                &adapter,
+                viewport,
+                &sagittal,
+                Background::Refuse,
+                None
+            )
             .is_ok()
     );
     assert_eq!(graph.uploads(), 2);
@@ -380,7 +473,14 @@ fn an_absent_plane_does_not_replace_the_texture() {
     let Ok(axial) = axial else { return };
     assert!(
         graph
-            .show_ortho(&context, &adapter, viewport, &axial)
+            .show_ortho(
+                &context,
+                &adapter,
+                viewport,
+                &axial,
+                Background::Refuse,
+                None
+            )
             .is_ok()
     );
     assert_eq!(graph.uploads(), 1);
@@ -396,7 +496,14 @@ fn an_absent_plane_does_not_replace_the_texture() {
     let missing = volume.reslice(OrthoPlane::Axial { slice: 1.0 });
     let Ok(missing) = missing else { return };
     assert!(matches!(
-        graph.show_ortho(&context, &adapter, viewport, &missing),
+        graph.show_ortho(
+            &context,
+            &adapter,
+            viewport,
+            &missing,
+            Background::Refuse,
+            None
+        ),
         Err(OrthoError::PlaneIncomplete)
     ));
     assert_eq!(graph.uploads(), 1);
@@ -440,7 +547,14 @@ fn a_linear_stack_refuses_the_orthographic_plane() {
     let selected = graph.set_stack_interpolation(&context, viewport, Interpolation::Linear);
     assert!(selected.is_ok());
     assert_eq!(graph.uploads(), 0);
-    let refused = graph.show_ortho(&context, &adapter, viewport, &axial);
+    let refused = graph.show_ortho(
+        &context,
+        &adapter,
+        viewport,
+        &axial,
+        Background::Refuse,
+        None,
+    );
     assert!(matches!(refused, Err(OrthoError::SecondInterpolant)));
     assert_eq!(graph.uploads(), 0);
 }
@@ -479,7 +593,14 @@ fn a_linear_selection_after_an_orthographic_upload_is_refused() {
     let Ok(axial) = axial else { return };
     assert!(
         graph
-            .show_ortho(&context, &adapter, viewport, &axial)
+            .show_ortho(
+                &context,
+                &adapter,
+                viewport,
+                &axial,
+                Background::Refuse,
+                None
+            )
             .is_ok()
     );
     assert_eq!(graph.uploads(), 1);
@@ -489,7 +610,14 @@ fn a_linear_selection_after_an_orthographic_upload_is_refused() {
     // A linear mode would refuse this second plane before another upload.
     assert!(
         graph
-            .show_ortho(&context, &adapter, viewport, &axial)
+            .show_ortho(
+                &context,
+                &adapter,
+                viewport,
+                &axial,
+                Background::Refuse,
+                None
+            )
             .is_ok()
     );
     assert_eq!(graph.uploads(), 2);

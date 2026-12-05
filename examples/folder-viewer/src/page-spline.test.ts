@@ -36,6 +36,9 @@ function harness(notes: Record<string, unknown>[], click: { x: number; y: number
     flatToPoints: null as unknown as () => { x: number; y: number }[],
     markStudyChanged: vi.fn(),
     renderInkAll: vi.fn(),
+    // The store commit is a page function the sandbox does not load, so the
+    // stub answers null and the direct `remeasure` fallback runs.
+    commitMarks: vi.fn(() => null),
     remeasure: vi.fn(),
     paintMarks: vi.fn()
   });

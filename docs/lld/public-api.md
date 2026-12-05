@@ -1,7 +1,7 @@
 # Public API
 
-**F-IDs that contributed:** F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-068, F-069, F-072, F-071, F-073, F-074, F-075, F-076, F-077, F-078, F-079, F-080, F-084, F-081, F-082, F-083, F-085, F-086, F-087, F-088, F-090, F-091, F-089, F-092, F-093, F-094, F-095, F-098, F-099, F-096, F-097, F-196, F-105, F-108, F-106, F-107, F-109, F-112, F-114, F-111, F-115, F-116, F-117, F-118, F-199, F-200, F-201, F-230, F-231, F-236, F-225, F-215, F-245, F-205, F-279, F-247, F-248, F-249, F-263, F-265
-**Last updated:** 2026-11-23
+**F-IDs that contributed:** F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-068, F-069, F-072, F-071, F-073, F-074, F-075, F-076, F-077, F-078, F-079, F-080, F-084, F-081, F-082, F-083, F-085, F-086, F-087, F-088, F-090, F-091, F-089, F-092, F-093, F-094, F-095, F-098, F-099, F-096, F-097, F-196, F-105, F-108, F-106, F-107, F-109, F-112, F-114, F-111, F-115, F-116, F-117, F-118, F-199, F-200, F-201, F-230, F-231, F-236, F-225, F-215, F-245, F-205, F-279, F-247, F-248, F-249, F-263, F-265, F-284, F-202, F-252, F-283, F-241
+**Last updated:** 2026-12-05
 
 The viewport, scene and tool surface. It is a new API, HLD section 2.1.
 F-101 built the wire. F-104 moved every boundary number into one Rust table
@@ -119,10 +119,13 @@ means refining. `readViewportState` reads a 96-byte copy into plain numbers.
 `ocelli-dicom` exports `has_presentation_mask` and `presentation_mask`
 beside `read_overlays`, and `ocelli-render` exports `mask_display_bytes`
 beside `display_index`. These are Rust-side exports for the two drawing
-consumers. `@ocelli/core` gains nothing: the mask never crosses the
-wasm boundary, no new command kind, ring kind or TypeScript declaration
-exists for it, and the page sees only the toggle, the two reply headers and
-the notice text.
+consumers. `@ocelli/core` gains nothing: no `@ocelli/core` export, command
+kind, ring kind or TypeScript declaration exists for the mask. On the remote
+route the mask bits do cross a wasm boundary without ever being pixels: the
+decode module's `mask_ptr` and `mask_len` exports hand the wire form to the
+page's worker relay, and the render module's `accept_presentation_mask`
+accepts it beside the frame commit, so the library surface still sees only
+the page's toggle, the two reply headers and the notice text.
 
 ## Options and refusals
 
@@ -191,6 +194,45 @@ key like every other entry point. The legacy `DicomwebClient` surface, its
 option keys, its `Promise<void>` returns and `postWadoInstance` are
 unchanged. The envelope, receipt and staging contract are recorded in
 `docs/lld/dicomweb.md`.
+
+F-202 adds no export to `@ocelli/core` and none to any other package. The
+remote display's worker protocol, the message kinds the page exchanges with
+its decode worker and render worker and the frame hop between them, is the
+folder viewer example's own, written in `examples/folder-viewer/src` and
+served by that viewer, and the library's surface is unchanged by it. The
+pieces the example reuses, `holdSessionBytes` and `exportDecodedFrame` in
+`packages/core/src/bulk.ts`, already shipped.
+
+## The video source, F-241
+
+The browser package uses its video worker and the host browser's
+WebCodecs implementation. The folder viewer's macOS hardware decoder is
+local to that application and exposes no package option. Verifying
+Main 10 frame identity in the browser library remains S50 work. That
+check requires readable ten-bit planes.
+
+F-241 adds the library video surface, `packages/core/src/video.ts`, exported
+from the package index: the `VideoSource` class, `loadVideo`, `readMetadata`,
+`VideoError` and `VideoControlRefused`, the `VIDEO_ERROR_CODES` worker codes,
+and the value and protocol types beside them, `VideoStream`, `VideoMetadata`,
+`VideoSourceOptions`, `VideoPresentationState` and
+`VideoModuleExports` among them. A `VideoSource` owns one worker built on
+`packages/core/src/video.worker.ts` and binds one presentation canvas whose
+control transfers to it, so the element must not already have been
+transferred. The inputs are mutually exclusive and typed as never together: a
+`stream`, an `instance` or a `dicomweb` request. `VideoSourceOptions` has a
+declared key list, `VIDEO_SOURCE_OPTION_KEYS` in `options.ts`, whose
+completeness against the type is a compile-time check, and `moduleUrl`
+names the built video module's `ocelli_wasm.js` while `mpeg2ModuleUrl` names
+F-242's MPEG-2 module, required for an MPEG-2 stream and refused when present
+and not a non-empty string. The stream bytes cross by structured clone, not
+by transfer, so a refused open leaves the caller's stream intact for its
+retry, and the presentation is a worker-side fence: an obsolete response
+cannot settle, refuse or publish a newer show. `readMetadata` parses the
+worker's metadata JSON into a `VideoMetadata` on the main thread, and
+`VIDEO_ERROR_CODES` is the one numeric code vocabulary both sides share, so
+a refusal crosses the worker boundary as a code and a message, never as a
+pixel.
 
 ## Scene and stack viewport
 
@@ -338,6 +380,43 @@ contract do not change. `packages/core` gains
 spokes move from axis offsets to the reference's 45, 135, 225 and 315
 degree diagonals from the 0.5 mm circle to the 3 mm circle.
 
+F-284's record builder in `examples/folder-viewer/src/mark-documents.mjs`
+turns page marks into the F-094 content trees the history store persists and
+back, so an undo or redo rebuilds a mark from the tree rather than from
+JavaScript objects that a put has already replaced. `markToRecordGroup(mark)`
+builds one measurement group CONTAINER for one mark, or null: a kind the page
+does not draw, `dragprobe` included, a non-finite point, a spline with fewer
+than three control points, a livewire with fewer than two points, a non-finite
+anchor, or an ETDRS grid without exactly one centre point and a positive
+finite row spacing refuse. Every kind's own path is written in drawn order:
+the probe and the text mark a POINT, the length, arrow, height, rect, ellipse
+and circle one POLYLINE of their two endpoints, the angle one POLYLINE of
+three, the Cobb one POLYLINE of four, the bidirectional two POLYLINEs, long
+axis then short, the contour a POLYLINE of three or more, the spline a
+POLYLINE of its control points, the livewire a POLYLINE plus the anchors while
+they stand, and the ETDRS grid a POINT plus the stored `ETDRS ROW SPACING`
+`99OCELLI` NUM in mm, from which the rebuild recomputes the rings through
+`etdrsMarks` and never from the displayed image's facts. The full doubles ride
+the SCOORD points with no rounding. The measurement result is never written,
+because the rebuild re-measures, and the saved report's SOP Instance UID rides
+a private UIDREF so a rebuild restores the page's own report. `marksToRecord(marks, img)` is the root CONTAINER of one group per mark in drawn order,
+PS3.16 TID 1410 row 1's root, each group's IMAGE child omitted when either
+SOP Class UID or SOP Instance UID is empty, and one refused mark refuses the
+whole record so a commit writes nothing partial. `markToRecord(mark, img)` is
+its single-mark form, the whole record tree for one mark, the same refusal.
+`recordGroupToMark(group)`
+is the rebuild: the kind comes from the tracking text, the geometry from the
+group's own SCOORD items at full doubles, the colour, size, spline type token,
+livewire anchors, ETDRS row spacing and saved report from the private items,
+and it needs no image reference and no SOP Instance UID, so a mark on an image
+without either still round-trips, returning `{ mark }` or `{ reason }`.
+`groupTrackingUid(group)` reads the tracking UID one group carries, or an
+empty string when it names none. `changedGroups(previousTree, nextTree)`
+matches groups by that tracking UID and compares them structurally, not by
+identity, returning the changed and kept UID lists, a group without a tracking
+UID always changed and a null previous tree changing every group, so after any
+put, undo or redo only the groups that really changed rebuild their notes.
+
 F-078 adds `arrowMark`, `labelMark`, `keyImageMark`, `etdrsRegion` and `etdrsMarks` in `packages/core`. They return display-list marks for the F-071 layer. The arrow head is at most 12 pixels and at most a quarter of the shaft. A key image stores the text `KEY`. ETDRS radii are 0.5, 1.5 and 3 mm, and a boundary belongs to the outer side. The spokes were exact axis offsets, which the F-263 paragraph above moves to the reference's diagonals. The SR content tree remains F-094.
 
 F-079 adds `ultrasound_direction` and `redact_rect` in `ocelli-geom`. The angle is the image plane and the length includes `z`. A missed rectangle sets `applied` false and leaves the buffer unchanged. A non-finite sample in the intersection writes nothing. `distance` stays the F-070 function. There is no TypeScript copy.
@@ -360,6 +439,8 @@ F-087 adds `windowDrag`, `windowRegion`, `stackDrag` and `MANIPULATION_TOOLS` in
 
 F-088 adds `crosshairLines`, `referenceLines` and `referenceCursor` in `packages/core`. The horizontal segment spans the viewport width at the projected y. The vertical segment spans the viewport height at the projected x. The edges are inside. A point outside, a non-finite coordinate, or a non-positive side returns nothing. `referenceLines` is `crosshairLines`. The functions do not project and do not read a frame of reference.
 
+F-252 adds the linked cursor's geometry. `ocelli_viewport::link` adds `point_on_plane`, the patient point of an index point on an `ImagePlane`, PS3.3 C.7.6.2.1.1, refused when either spacing is zero, because `index_to_world` substitutes 1.0 there, `locate_on_plane`, the inverse projection as a `PlaneLocation` of fractional column, fractional row, first pixel centre 0, and the signed distance along `slice_normal`, and `nearest_slice_to_point`, the index into a stack of `Option<ImagePlane>` whose plane is nearest the point, each slice measured against its own `slice_normal`, ties to the highest index, a `None` entry skipped. `ocelli-volume` adds `HeldPlane::follow`, `HeldPlane::offset_from_plane`, `nearest_index`, `within_display_threshold`, `page_from_index`, `index_from_page`, `page_inside`, `named_hold` and `ObliquePlane::locate`, described beside their sections in `docs/lld/volumes.md`, and `ocelli_viewport::link` re-exports the threshold, dead-zone, page-pixel and plane-location rules with `HeldPlane` beside `FrameOfReferenceUid`, so the folder viewer reaches every rule through one crate and no rule has a second copy. `volume_cursor_cell` and `volume_cursor_point` in `ocelli-wasm`'s volume module are the MPR exports the volume worker calls, and neither returns a pixel. The behaviour is cornerstone3D 5.8.2's `ReferenceCursors` with two deliberate departures: `nearest_slice_to_point` is the scan over the whole stack, not `getClosestStackImageIndexForPoint`'s walk from the shown index, which breaks on the first increase and assumes spatial order a page list need not have, and the cursor draws F-088's full-span lines in place of the four-arm cursor, a style difference and not a capability loss. The threshold, the dead zone, the rounding and the page-pixel convention live in the Rust side, which the `/cursor` route and the volume worker call rather than restate.
+
 F-090 adds `rotationDrag`, `orientationQuadrant` and `ROTATION_TOOLS` in `packages/core`. The drag is the F-069 delta. It adds the horizontal pixel delta divided by 256 to the caller radians. TrackballRotate, VolumeRotate and PlanarRotate bind to Rotate. The quadrant truncates the angle divided by a quarter turn toward zero, then wraps into 0, 1, 2 or 3. A negative quarter turn is 3. OrientationController is that function and is not a registry tool. The module does not write a camera.
 
 F-091 adds `magnifyCircle`, `scaleLength` and `orientationMarker` in `packages/core`. A null scale is stored as 1. An advanced scale is finite and greater than 1. A radius that is not greater than 0 is refused. A non-finite centre is refused. The scale overlay is the product of the caller millimetres and the caller pixels per millimetre. A pixels-per-millimetre that is not greater than 0 is refused. Quadrant 0 keeps the four letters. Each later quadrant moves the first letter to the end. Quadrant 4 is refused and does not wrap. The annotation layer is unchanged. These functions do not read pixels.
@@ -374,6 +455,53 @@ F-094 adds `contentTree` and `provenanceItems` in `packages/core`. The annotatio
 
 F-095 adds `createAnnotationState`, `putAnnotation`, `annotationsForFrame`, `undoAnnotation` and `redoAnnotation` in `packages/core`. A record holds an id, a frame-of-reference UID and a content tree that has already passed `contentTree`. A blank id, a blank UID, or a refused tree returns nothing and does not write the previous state. Records for one UID come back in insertion order. Undo moves one successful put back. The first state has no undo. Redo restores that put. A new put drops the redo states. The module does not measure.
 
+F-284 slice A1 reworks the F-095 store and adds `ANNOTATION_HISTORY_CAP`, `removeAnnotation`, `putAnnotations` and `refreshAnnotations` in `packages/core`. The caller's contract, which the store does not check, is one record per image whose tree is a container of one group per mark. Every stored record, its whole tree, and every record list and history list is frozen, so a write to a record read off the state's records or history throws, while a record `annotationsForFrame` returns is a fresh unfrozen copy, and a put copies only the tree it names. Unchanged records and earlier history entries are shared by identity. The history holds at most `ANNOTATION_HISTORY_CAP` entries, 50, and every push past the cap drops the oldest entry, whether the push is a put, a remove, a batch put, an undo or a redo. `removeAnnotation` drops one record as one history entry and refuses a blank id or an id with no record. `putAnnotations` commits several record puts and record removals as one history entry, applies the removals first and the puts after, so an id in both is re-put, and refuses the whole batch when a put tree is refused, an id or UID is blank, a removal names no record, or both lists are empty. `refreshAnnotations` replaces the named records by id through the same `contentTree` validation and leaves undo and redo untouched, and refuses an empty list, a blank id or UID, a refused tree, or an id with no record. The structural-sharing bound this sharing carries is measured beside the store in `packages/core/src/annotation-state.ts`. The module does not measure.
+
+F-284 slice A2a adds `markNearGeometry` and the `MarkNearKind` kind strings in `packages/core`, the eraser's per-kind near test. The points are the mark's client CSS px geometry the page already mapped through `imageToClient`, so the function converts nothing. A probe mark tests the nearest point, PS3.3 C.18.6.1.2 POINT. A text mark is three points, the anchor then two opposite corners of the drawn label box the page measures, and is near at the anchor within the radius or anywhere inside the box, edges included. Length and arrow test the segments of consecutive pairs, the arrow's shaft only, PS3.3 C.18.6.1.2 POLYLINE. A height mark is the bracket's four drawn points, start, mid column at the start's row, mid column at the end's row, end, tested as an open chain of the three segments the page draws. The page builds that bracket in image space and maps its four points through `imageToClient` to client px before passing them, so under a rotated view the chain keeps the drawn leg order instead of running along the other axis first. An angle tests the two arms of its three points. A bidirectional mark and a Cobb test the two segments of two pairs each, and no segment joins the pairs. A rect tests its four edges from its corners in cyclic order, and contour, spline and livewire test the drawn polygon path closed back to the first point. A circle takes the ellipse rule with its drawn semi-axes in client px, because the page draws a circle as an SVG ellipse and an index-space circle under a display aspect is a client ellipse. A circle or an ellipse is four points, the first pair the endpoints of one drawn axis and the second the endpoints of the other, in either order, the ellipse's major first per PS3.3 C.18.6.1.2 ELLIPSE, and the near distance is the shortest distance to the outline, the closest point on the curve, computed in the ellipse's own rotated frame by bisection on the closest-point parameter. An ETDRS grid is the centre point plus the drawn polylines in an extra `chains` argument, each chain the open polyline given, and is near within the radius of any drawn ring or spoke, or within 10 px of the centre. An equal distance is near. Non-finite input, a non-positive radius, a wrong point count for the kind, an unknown kind, a zero ellipse axis, an ETDRS grid without chains, an ETDRS chain with fewer than two points, and chains on a kind that takes none refuse with null. The function does not remove a mark, does not project, and does not read a pixel.
+
+F-284 slice A2b adds `sculptPush` in `packages/core`, the sculptor push the page calls on a drag of the sculptor tool over a freeform, contour, spline or livewire mark, and with it `sculptExternal` and the `SculptExtent` type. The points are the mark's closed ring in client CSS px the page already mapped through `imageToClient`, and `x`, `y` and `radius` are the cursor circle's client centre and radius, so the function converts nothing, and no pixel crosses the boundary. `external` is the press's own external or internal side and `extent` is the image extent in client px, and both are required, the lead ruling after review pass 4, S1: the page reads the side once at the press through `sculptExternal` and keeps the answer for the whole drag, the lead ruling after review pass 3, D1, so a caller driving a drag cannot fall back to a per-move containment decision, and it passes the image extent captured with the press, so no push runs unclamped. `sculptExternal` answers whether the press's cursor centre sits outside the closed ring by the even-odd ray cast, which tests the closing edge the reference's `containsPoint` call never tests, true external, false internal, and refuses a non-finite press, a non-finite or missing ring point or a ring of fewer than three points with null. `SculptExtent` is the image extent in the rule's own client px, the bounds the pushed points are clamped to, Columns (0028,0011) and Rows (0028,0010) of PS3.3 C.7.6.3, the page mapping the image rectangle's four corners through `imageToClient` and passing their bounds. The push ports the reference walk of the pinned `@cornerstonejs/tools` 5.8.2 `SculptorTool.js` with the edge angles of `CircleSculptCursor.js`: the vertices inside the circle are removed and replaced by arc samples on the cursor circle between the crossing segments' midpoint angles, at most 0.25 rad apart with both arc ends as samples. Departures the plan states: the ring is normalised clockwise by signed area before the walk and the result is reversed back to the note's drawn order, an entry and exit angle whose gap, measured modulo 2 pi, is at most 1e-5 rad is a no-op that commits nothing, a departure, the reference comparing the angles exactly, an every-selection-skipped push commits nothing, and any point in the pushed ring closer than the caller's `minSpacing` client px to the last kept point is dropped on the clockwise working copy, the later point of the pair going, the ring's first point compared with nothing. The clamp runs before the spacing drop, the lead ruling after review pass 3, D1: every pushed point is clamped to the extent first, so a boundary pushed past the image edge clamps onto it before the drop and no two returned points sit under the spacing floor. Returns the pushed ring, or null when nothing changed and no history entry is committed, which covers a push whose ring never crosses the cursor circle, with no vertex within the radius or with every vertex within it, the equal-angle no-op, the every-selection-skipped no-op, a push whose result would keep fewer than three points, a stated departure the reference does not make, non-finite input, a non-positive radius, a non-finite `minSpacing`, a ring of fewer than three points, and an extent whose bounds are not finite or crossed. The caller list is not written. `sculptApplySelections` and `SculptIntersection` stay internal to `packages/core/src/sculpt.ts`.
+
+The F-284 exports, with their signatures as `packages/core/src` has them:
+
+```
+export const ANNOTATION_HISTORY_CAP = 50;
+
+export function putAnnotations(
+  state: AnnotationState,
+  puts: readonly AnnotationRecord[],
+  removedIds: readonly string[],
+): AnnotationState | null;
+
+export function removeAnnotation(
+  state: AnnotationState,
+  id: string,
+): AnnotationState | null;
+
+export function refreshAnnotations(
+  state: AnnotationState,
+  puts: readonly AnnotationRecord[],
+): AnnotationState | null;
+
+export function markNearGeometry(
+  points: readonly Point[],
+  kind: MarkNearKind,
+  x: number,
+  y: number,
+  radius: number,
+  chains?: readonly (readonly Point[])[],
+): boolean | null;
+
+export function sculptPush(
+  points: readonly { x: number; y: number }[],
+  x: number,
+  y: number,
+  radius: number,
+  minSpacing: number,
+  external: boolean,
+  extent: SculptExtent,
+): readonly { x: number; y: number }[] | null;
+```
+
 F-098 adds `encode_seg` and `decode_seg` in `ocelli-seg`. Frames stay in caller order. Each frame keeps its referenced SOP instance UID. Two frames may name the same UID. A sample is a whole number of at least 0, and 0 is background. One bad frame refuses the whole call. Decode does not sort. The shell does not export the round trip. `present_labelmap` is unchanged. There is no TypeScript copy.
 
 F-099 adds `import_rtstruct_contour` in `ocelli-seg`. A closed planar contour needs at least three patient points. Each z must lie within half the slice spacing of the caller slice. The stored z is the caller z. Segment 0 is refused. A non-finite point is refused. The shell does not export the import. `present_contour` is unchanged.
@@ -384,7 +512,7 @@ F-097 adds `writeTid1500` and `readTid1500` in `packages/core`. dcmjs 0.52.2 wri
 
 F-196 adds `writeKeyObject`, `readKeyObject`, `writeSecondaryCapture` and `readSecondaryCapture` in `packages/core`. The key object is TID 2010 with one description and one composite reference. The secondary capture is 8-bit MONOCHROME2. The detail is `docs/lld/key-object.md`. There is no Rust twin.
 
-F-215 adds `writeTid1500Groups`, `readTid1500Groups`, `writeKeyObjects` and `readKeyObjects` in `packages/core`, and exports the `ContentItem`, `Concept`, `GraphicType` and `Relationship` types of `sr.ts`. `GraphicType` gains `ELLIPSE`, which takes exactly four points, and an `IMAGE` item gains an optional `frame`, a Referenced Frame Number of at least 1. `writeTid1500Groups` writes one Comprehensive 3D SR whose TID 1500 row 6 container holds one TID 1410 group per root, each a `(125007, DCM)` container of any value type, with the relationship written with a space. A `ReportSource` carries the patient and study attributes, Content Date and Content Time, the evidence and the predecessors. An empty group list is written only when the source names a predecessor, as a report whose row 6 container is empty. `readTid1500Groups` returns the groups, the Predecessor Documents Sequence instances and a count of groups it could not read, and decodes every string of the content tree as the file's Specific Character Set says. The set is read from the file's own (0008,0005) bytes, because dcmjs rewrites the parsed value to ISO_IR 192. Each nested string is turned back into its bytes by inverting the windows-1252 or Latin-1 decode dcmjs used, which is exact for all 256 byte values, and decoded with the set's label. The sets read are those of PS3.3 C.12.1.1.2 without code extensions: the default repertoire, written as no value or as ISO_IR 6, ISO_IR 100, 101, 109, 110, 144, 127, 126, 138, 148, 203 and 166, ISO_IR 192, GB18030 and GBK. ISO_IR 13 is not. In a single-byte set a C1 byte, 0x80 to 0x9F, makes the string unreadable. Under ISO_IR 166 byte A0 is NO-BREAK SPACE, and a byte of DB to DE or FC to FF, the positions ISO-IR 166 says shall not be used, also makes it unreadable. The walk reads Implicit and Explicit VR Little Endian and Explicit VR Big Endian. A file it cannot walk, such as a deflated one, is read as the default repertoire when it has no Specific Character Set, and has every group counted unread when it has one. The parse is always retried past dcmjs's refusal of a set, so such a file is still read rather than skipped. A UT split on a backslash is joined back whole. A file whose set uses code extensions or is not one of those is read, and every group in it is counted unread rather than shown with guessed text. A NUM may carry `unitMeaning`, the UCUM meaning. `writeKeyObjects` writes one Key Object Selection whose references named in the evidence are IMAGE items for an image storage class, WAVEFORM items for a waveform class, and COMPOSITE items otherwise. `readKeyObjects` returns the references, Content Date, Content Time, Instance Number and Manufacturer. `writeKeyObject` follows the same rule, and `readKeyObject` reads all three. Every UID these writers make is a `2.25` value of 128 random bits, and every file carries the PS3.10 Table 7.1-1 file meta, File Meta Information Version and Implementation Class UID included. The detail is `docs/lld/key-object.md`. There is no Rust twin.
+F-215 adds `writeTid1500Groups`, `readTid1500Groups`, `writeKeyObjects` and `readKeyObjects` in `packages/core`, and exports the `ContentItem`, `Concept`, `GraphicType` and `Relationship` types of `sr.ts`. `GraphicType` gains `ELLIPSE`, which takes exactly four points, and an `IMAGE` item gains an optional `frame`, a Referenced Frame Number of at least 1. `writeTid1500Groups` writes one Comprehensive 3D SR whose TID 1500 row 6 container holds one TID 1410 group per root, each a `(125007, DCM)` container of any value type, with the relationship written with a space. A `ReportSource` carries the patient and study attributes, Content Date and Content Time, the evidence and the predecessors. An empty group list is written only when the source names a predecessor, as a report whose row 6 container is empty. `readTid1500Groups` returns the groups, the Predecessor Documents Sequence instances and a count of groups it could not read, and decodes every string of the content tree as the file's Specific Character Set says. The set is read from the file's own (0008,0005) bytes, because dcmjs rewrites the parsed value to ISO_IR 192. Each nested string is turned back into its bytes by inverting the windows-1252 or Latin-1 decode dcmjs used, which is exact for all 256 byte values, and decoded with the set's label. The sets read are those of PS3.3 C.12.1.1.2 without code extensions: the default repertoire, written as no value or as ISO_IR 6, ISO_IR 100, 101, 109, 110, 144, 127, 126, 138, 148, 203 and 166, ISO_IR 192, GB18030 and GBK. ISO_IR 13 is not. In a single-byte set a C1 byte, 0x80 to 0x9F, makes the string unreadable. Under ISO_IR 166 byte A0 is NO-BREAK SPACE, and a byte of DB to DE or FC to FF, the positions ISO-IR 166 says shall not be used, also makes it unreadable. The walk reads Implicit and Explicit VR Little Endian and Explicit VR Big Endian. A file it cannot walk, such as a deflated one, is read as the default repertoire when it has no Specific Character Set, and has every group counted unread when it has one. The parse is always retried past dcmjs's refusal of a set, so such a file is still read rather than skipped. A UT split on a backslash is joined back whole. A file whose set uses code extensions or is not one of those is read, and every group in it is counted unread rather than shown with guessed text. A NUM may carry `unitMeaning`, the UCUM meaning, and the optional `unitVersion`, a string written as the Measurement Units Code Sequence item's Coding Scheme Version (0008,0103), PS3.3 8.2, only when present, so only a NUM that carries it is written with the version and a document already written keeps its shape and loads unchanged. `writeKeyObjects` writes one Key Object Selection whose references named in the evidence are IMAGE items for an image storage class, WAVEFORM items for a waveform class, and COMPOSITE items otherwise. `readKeyObjects` returns the references, Content Date, Content Time, Instance Number and Manufacturer. `writeKeyObject` follows the same rule, and `readKeyObject` reads all three. Every UID these writers make is a `2.25` value of 128 random bits, and every file carries the PS3.10 Table 7.1-1 file meta, File Meta Information Version and Implementation Class UID included. The detail is `docs/lld/key-object.md`. There is no Rust twin.
 
 F-105 adds `enableElement`, `disableElement` and `dispatchOnElement` in `packages/core`. One element has one registration. The event type is the Ocelli name. The detail is the caller object. A second enable returns nothing. Disable removes the registration and then sends `viewport.unmounted`. The React host div uses the same functions. Tiers A, B and C are n/a.
 

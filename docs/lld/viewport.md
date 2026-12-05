@@ -1,7 +1,7 @@
 # Viewport
 
-**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280
-**Last updated:** 2026-11-23
+**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253
+**Last updated:** 2026-12-04
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
 `RenderGraph::set_view` uploads the CSS matrix `View::camera_matrix` returns
@@ -183,6 +183,34 @@ F-202's own per-batch `choice` stays the retirement identity of the dispatch
 mechanics beside it and compares no window state. Invert is not a window
 choice: it bumps no epoch and travels with no copy.
 
+## Interpolation mode ownership in the folder viewer shell
+
+The folder viewer page owns the display interpolation mode per viewport,
+F-246. The committed mode is `0` Nearest and `1` Linear, with the trial
+choice a successful current draw commits beside it. A remote owner carries
+the mode through F-202's batch as an `interpolation` and
+`interpolationGeneration` pair: the page increments a per-owner interpolation
+generation, the trial waits to ride a batch, and the batch records the trial
+it actually sent, so a terminal worker refusal restores the selector from the
+failed generation alone and never rolls back a newer intent. The render
+worker applies the mode through the CPU raster's interpolation setter and
+publishes once through its owned canvas. The mode joins the page's grey
+cache key as its tail word, the mode and the unrotated target extent, so a
+mode change cannot serve the other mode's reply. The selector hides on an
+F-203 MPR cell whose plane the volume worker draws and returns on Stack with
+the committed mode. A Linear target above the preview's own cap, 8192 by 8192
+device pixels, refuses before the geometry changes: the zoom that would
+exceed the cap is not applied, the cell keeps its last usable frame, and the
+named refusal is shown. A view that derives no display request, a Nearest
+among them, is never refused by that cap. On the native route the mode rides
+the `/preview` request's three optional display headers, all three present or
+all three absent, and the display reply reports the target extent beside the
+source extent, which `FrameFacts` never overwrites. F-246 changed nothing on
+the GPU route: the stack pass takes its mode from F-194's
+`RenderGraph::set_stack_interpolation`, written into the camera uniform's
+spare lane `scale.y`, and the folder viewer's display route does not drive
+that setter.
+
 Two rules beside the commit block complete the record. The tile rule stated
 beside the page's AC15 skip paints a settled tile once: a tile whose drawn
 key already names the state it would draw is left alone, and that invariant
@@ -278,17 +306,42 @@ open a device and does not upload a texture.
 or `Volume::reslice_oblique`. It does not sample the volume. `present_plane`
 walks the samples. Tier C
 returns `OrthoError::TierCUnavailable` before that walk and before a buffer
-is allocated. An `Absent` sample returns `PlaneIncomplete`, and
-`upload_stored` is not called, so `uploads` and the previous texture stay.
-A complete plane uploads the `Present` `f32` values through the existing
-stack pass. Windowing stays `VoiParams` and the existing VOI shader.
-`show_ortho` adds no pass variant and no sampler in WGSL.
+is allocated. Under `Background::Refuse` an `Absent` sample returns
+`PlaneIncomplete`, and `upload_stored` is not called, so `uploads` and the
+previous texture stay. Under `Background::Mask` every texel is uploaded,
+the absent ones with the route's placeholder value, a value inside the
+route's accepted range, and a presence mask of one
+byte per texel rides the same upload, at group 1 binding 2 beside the
+stored texture and the colour table. The shared stack fragment shader
+applies the mask after the LUT, so an absent texel draws display byte 0
+under any window and under invert. A non-orthographic upload binds an
+all-present mask. A complete plane uploads its `Present` `f32` values
+through the existing stack pass. Windowing stays `VoiParams` and the
+existing VOI shader. `show_ortho` adds no pass variant and no sampler in
+WGSL, and the mask is read with `textureLoad`.
 
 Tier A and tier B share that upload. The stored format stays the existing
 choice. `show_ortho` does not draw a plane on tier C. `present_cpu_plane`
 copies the same `reslice` and `reslice_oblique` samples into `CpuRaster`.
-It does not upload and it does not resample. This file does not add a
-second GPU upload.
+It does not upload and it does not resample. Under `Background::Refuse` an
+absent sample or a raster refusal writes nothing. Under `Background::Mask`
+the absent texels enter the raster as the placeholder value, and the
+background is applied after `raster_into` from the raster's own
+source-to-device mapping. The mask is not a second GPU upload.
+
+The showcase consumer is the folder viewer's Images page. Its volume worker
+owns each MPR cell's canvas. On the GPU tier a cell's plane and slab rows
+take turns binding that same canvas as the reader changes thickness. For a
+plane request the GPU arm uploads and draws through
+`show_ortho` on tier A and tier B, with the plane fitted to its cell from its
+first draw through the plane camera the cell's facts aspect names, and the
+tier C arm draws `present_cpu_plane` into the cell's own slot and publishes
+the presented bytes into the cell's canvas. The worker's module loads lazily
+at the first MPR mode. On wasm32 the device opens on a fresh adapter the
+browser answers with at bind time, refused by name unless the fresh adapter's
+facts, full limits and full feature set match the resolved candidate's, and
+the tier resolves once per worker, the adapter `resolvedTier` kept stored for
+the open, so a GPU bind never runs a second detection.
 
 ## Thick slab
 
@@ -300,10 +353,15 @@ does not draw composite. A dimension above the device 3D limit returns
 `ExtentUnavailable` and does not upload a clipped image.
 
 A present pixel is drawn by one of the four slab pipelines. An absent
-pixel discards. The pass loads the colour target, so the previous pixel
-stays. `uploads` does not change. Tier A and tier B share that shader.
-Tier C does not draw a slab. The sample grid remains available on the host.
-F-X004 does not present a slab.
+pixel discards. A bound surface clears to black. An unbound pass keeps
+the previous colour at an absent pixel when it loads the attachment, as a
+later pass on a shared target does. Tier A and tier B share that
+shader, and slab staging leaves the stack upload counter alone.
+
+The showcase offers MIP, MinIP and average at a nonzero thickness. At
+zero it draws the ordinary MPR plane. Tier C refuses a slab by name and
+keeps the last drawn plane. The page restores the drawn snapshot and its
+planar turn when the newest plane or slab request is refused.
 
 ## Slice sync
 
@@ -332,7 +390,11 @@ device.
 
 `link` holds the geometry of linked scroll and reference lines over a list of
 planes that need not be uniformly spaced, which `SyncScene`'s `HeldPlane`
-cannot describe. F-209 added it. It is `no_std` with `alloc`, holds no state
+cannot describe, and the stack cursor a patient point drives: its projection
+`point_on_plane` into patient space, its inverse projection `locate_on_plane`
+back onto a plane, and the nearest-slice scan `nearest_slice_to_point` that
+picks the slice the point names. F-209 added the link geometry and F-252
+added the cursor. The module is `no_std` with `alloc`, holds no state
 and creates no device.
 
 The folder viewer copies the source's numeric window pair and resolved VOI
@@ -366,6 +428,47 @@ keep their window.
   above `1 - PLANE_EPSILON`, and `LinkError::Degenerate` for a non-finite
   point or for a target with a zero spacing, which PS3.3 10.7.1.3 allows only
   on a single row or column and where `index_to_world` puts a unit extension.
+- `point_on_plane(plane, index)` is the patient point of an index point on
+  `plane`, PS3.3 C.7.6.2.1.1. It is `LinkError::Degenerate` when either
+  spacing is zero, the same singleton-axis case, because `index_to_world`
+  substitutes 1.0 there and the point would be wrong, or when the answer is
+  not finite. It is where a stack cursor source turns its page point into
+  patient space.
+- `locate_on_plane(point, plane)` is the inverse projection: a `PlaneLocation`
+  whose `column` and `row` are the fractional index of `point` on `plane`
+  through `index_to_world().inverse()`, first pixel centre 0, and whose
+  `distance_mm` is the signed millimetres `slice_normal . (point - IPP)`.
+  That signed distance is read through one private helper shared with
+  `nearest_slice_to_point`, so the plane distance has one home. It is
+  `LinkError::Degenerate` for a non-finite point or projection and, before
+  projecting, for a zero spacing on either axis, for the same reason
+  `point_on_plane` refuses one. No decision here reads the sign of
+  `distance_mm`: the display threshold and the nearest-slice scan both take
+  its absolute value.
+- `nearest_slice_to_point(point, stack)` is the index into `stack` whose
+  plane is nearest `point`, each slice measured against its own
+  `slice_normal`, ties to the highest index. The entries are
+  `Option<ImagePlane>` because a page list can carry an image without plane
+  metadata, and a `None` entry is skipped. This is the scan, not
+  cornerstone3D 5.8.2's `getClosestStackImageIndexForPoint` walk from the
+  shown index, which breaks on the first increase and so assumes spatial
+  order that a page list need not have, and the tie rule is the walk's own
+  replacement rule, which over an ascending scan keeps the highest index of a
+  tie. It is `LinkError::Degenerate` when no entry has a finite distance, an
+  empty list included. Its tie rule deliberately differs from
+  `closest_coplanar`'s, which keeps the lower index, because that function
+  answers a different question, IPP-to-IPP distance from a source plane.
+
+The cursor's threshold, dead-zone and page-pixel rules live in `ocelli-volume`
+and are re-exported here, beside the `FrameOfReferenceUid` and `HeldPlane`
+re-exports, so a caller of this module needs no dependency on `ocelli-volume`
+and no second copy of any rule exists here: `DISPLAY_THRESHOLD_MM`, 5.0 mm,
+`DEAD_ZONE_MM`, 0.5 mm, `PAGE_PIXEL_CENTRE`, `PlaneLocation`,
+`within_display_threshold`, `page_from_index`, `index_from_page` and
+`page_inside`. `within_display_threshold` is strict, its comparison
+`abs(distance_mm) < DISPLAY_THRESHOLD_MM`, so a point exactly 5 mm from the
+plane is hidden. The rules themselves are described in `docs/lld/volumes.md`
+beside `HeldPlane::index_through_point`.
 
 `COPLANAR_DOT` is cornerstone3D 5.8.2's `areViewportsCoplanar` threshold and
 `PLANE_EPSILON` its `EPSILON`, used by `isParallel` and `isPerpendicular` in
@@ -382,11 +485,57 @@ product. The index is `index_to_world().inverse()`, the pattern
 `placement::frame_shift` uses. The arithmetic is `f64` CPU arithmetic, so
 tiers A, B and C give the same answer.
 
-The folder viewer's `POST /link` is the one caller of the geometry functions
-today, and `SyncScene` also calls `same_frame_of_reference`. It sends each plane
-as a token of thirteen numbers written by the local process and rebuilds it
-through the `ocelli-pixel` constructors, and the page draws the returned line
-in image pixel units, one half pixel from index space.
+The folder viewer's `POST /link` and `POST /cursor` are the callers of the
+geometry functions today, and `SyncScene` also calls
+`same_frame_of_reference`. `POST /cursor`, F-252's
+`examples/folder-viewer/src/cursor.rs`, projects the source page point into
+patient space with `point_on_plane`, picks the slice with
+`nearest_slice_to_point`, reads the projection back with `locate_on_plane`
+and filters with `within_display_threshold` and `page_inside`, and computes
+no normal, distance or intersection of its own. Both routes send each plane
+as a token of thirteen numbers written by the local process and rebuild it
+through the `ocelli-pixel` constructors. The page draws the `/link` route's
+returned line in image pixel units, one half pixel from index space. The
+`/cursor` route converts its answer to page coordinates with
+`ImagePoint::from_index` over the re-exported `PAGE_PIXEL_CENTRE` rule
+inside `cursor.rs` itself, and the page places that point through
+`imageToClient` without shifting it.
+
+The body grew from one `source` line to one or more
+`source <cell> <purpose> <uid> <token>` lines followed by the
+`target <cell> <shown> <scroll> (<uid> <token>)*` lines as they were. The
+purpose is `ref` for the outlined viewport's displayed image, the one pair the
+page draws the reference line from and the only pair whose answer moves a
+target, `cut` for the displayed image of a viewport that cuts a toggled one,
+and `grid` for an overlay-grid source image. A body carries at most one `ref`
+source line and at most `LINK_SOURCES`, 65536, source lines. A target whose
+cell equals a source's is not refused: the self pair is skipped, so the
+outlined cell can be a target when it holds a toggle. The reply is
+`{"sources":[{"cell":..,"purpose":"..","uid":"..","targets":[..]}]}` with one
+entry per source line in body order, each target entry carrying the cell,
+index, line and reason the one-source reply carried. The process builds each
+target's plane stack and its single Frame of Reference once per body and
+checks each source against that one UID, and `answer` computes an index only
+when the target's scroll field holds and the source's purpose is `ref`, so a
+`cut` or `grid` entry always answers a null index. A body over
+`LINK_BODY_CAP`, `LINK_SOURCES * 385 + 9 * 23724049` bytes, is refused from
+its declared length before any of it is read.
+
+On the page the two toggles are per-viewport state outside `TOOLS`. Slice
+intersection sends one `cut`-marked source line per shown viewport, each
+cutting viewport once however many viewports hold the toggle, a viewport that
+is the only one holding the toggle is not a source, and the page draws a `cut`
+entry only on a target whose toggle holds. The overlay grid sends one
+`grid`-marked source line per image of the other shown viewports' series and
+refuses its lines past `LINK_SOURCES` with the count named, while the `ref`
+and `cut` sources of the same body still send. A `ref` entry draws only while
+the reference lines hold and the target does not hold slice intersection, so
+no entry draws in a viewport that did not ask for its kind. The cut and grid
+nodes are new pairs on the `.ref-lines` layer each cell already owns, and
+`drawLine` and `clearLine` set the display of the reference pair only, the
+layer's own display holding while any cut, grid or reference node in it is
+visible. A cell in an MPR mode and a remote-owned cell are excluded as
+sources, both refusing the toggles by name.
 
 ## What this file does not own
 

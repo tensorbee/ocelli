@@ -32,6 +32,10 @@
 // patient attributes, and are removed afterwards. `bin/ocelli.sh gate
 // viewer-browser` runs it.
 
+/* global getComputedStyle */
+
+import { choosePicker } from "./select-picker.mjs";
+import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { createServer } from "node:net";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
@@ -342,10 +346,10 @@ async function observeExactDocument(url, browser, folders) {
   return withPage(browser, async (page) => {
     await plant(page, { "ocelli.prefs": documentJSON({ ...PLAIN_DOC, defaultPreset: "bone", extra: "/secret/studies" }) });
     await page.goto(url);
-    await page.locator("#mouse-profile").selectOption("scroll-left");
+    await choosePicker(page, page.locator("#mouse-profile"), "scroll-left");
     await setRate(page, 12);
     await page.click("#toggle-series");
-    await page.locator("#default-preset").selectOption("bone");
+    await choosePicker(page, page.locator("#default-preset"), "bone");
     await openFolder(page, folders.two, "Window 1");
     return stored(page);
   });
@@ -467,9 +471,9 @@ async function observeRefusedShapes(url, browser) {
         rate: await page.evaluate(() => document.getElementById("fps").value),
         noSeries: await page.evaluate(() => document.body.classList.contains("no-series")),
       };
-      await page.locator("#mouse-profile").selectOption("window-left");
+      await choosePicker(page, page.locator("#mouse-profile"), "window-left");
       const after = await stored(page);
-      await page.locator("#default-preset").selectOption("lung");
+      await choosePicker(page, page.locator("#default-preset"), "lung");
       const presetNote = await noteLines(page);
       const presetSaved = await page.evaluate(() => document.defaultView.localStorage.getItem("ocelli.prefs"));
       return { name, before, after, presetNote, presetSaved };
@@ -612,7 +616,7 @@ async function observeWriteFailures(url, browser) {
       };
     });
     await page.goto(url);
-    await page.locator("#mouse-profile").selectOption("window-left");
+    await choosePicker(page, page.locator("#mouse-profile"), "window-left");
     const profile = {
       note: await noteLines(page),
       unsaved: await page.evaluate(() => !document.getElementById("mouse-unsaved").hidden),
@@ -621,6 +625,8 @@ async function observeWriteFailures(url, browser) {
     };
     await setRate(page, 20);
     const rate = { note: await noteLines(page), rate: await page.evaluate(() => document.getElementById("fps").value) };
+    await choosePicker(page, page.locator("#default-preset"), "bone");
+    const preset = { note: await noteLines(page), value: await page.evaluate(() => document.getElementById("default-preset").value) };
     await page.click("#toggle-inspector");
     const inspector = {
       note: await noteLines(page),
@@ -637,8 +643,6 @@ async function observeWriteFailures(url, browser) {
     };
     await page.click("#toggle-series");
     const series = { note: await noteLines(page), hidden: await page.evaluate(() => document.body.classList.contains("no-series")) };
-    await page.locator("#default-preset").selectOption("bone");
-    const preset = { note: await noteLines(page), value: await page.evaluate(() => document.getElementById("default-preset").value) };
     return { profile, rate, inspector, series, preset };
   });
 }
@@ -708,7 +712,7 @@ async function observePartialWrites(url, browser) {
       };
     }, "ocelli.mouse");
     await page.goto(url);
-    await page.locator("#mouse-profile").selectOption("window-left");
+    await choosePicker(page, page.locator("#mouse-profile"), "window-left");
     return {
       name: "mouse key",
       note: await noteLines(page),
@@ -754,7 +758,7 @@ async function observeUntouchedInEffect(url, browser, folders) {
       };
     });
     await page.goto(url);
-    await page.locator("#default-preset").selectOption("bone");
+    await choosePicker(page, page.locator("#default-preset"), "bone");
     await setRate(page, 20);
     const note = await noteLines(page);
     await openFolder(page, folders.two, "Bone");
@@ -784,7 +788,7 @@ async function observeCrossTab(url, browser, folders) {
     const b = await browserContext.newPage();
     await a.goto(url);
     await b.goto(url);
-    await a.locator("#mouse-profile").selectOption("scroll-left");
+    await choosePicker(a, a.locator("#mouse-profile"), "scroll-left");
     await setRate(b, 7);
     const fresh = await (async () => {
       const page = await browserContext.newPage();
@@ -810,7 +814,7 @@ async function observeCrossTab(url, browser, folders) {
       });
       await page.goto(url);
       await other.goto(url);
-      await page.locator("#mouse-profile").selectOption("scroll-left");
+      await choosePicker(page, page.locator("#mouse-profile"), "scroll-left");
       await setRate(other, 7);
       const third = await context2.newPage();
       await third.goto(url);
@@ -846,7 +850,7 @@ async function observeCrossTab(url, browser, folders) {
         await a.keyboard.press("l");
         await a.click("#play");
         await a.waitForTimeout(500);
-        await b.locator("#mouse-profile").selectOption("window-left");
+        await choosePicker(b, b.locator("#mouse-profile"), "window-left");
         await setRate(b, 25);
         await a.waitForTimeout(700);
         const after = await a.evaluate(() => ({
@@ -930,9 +934,9 @@ async function observeListenerClearsUnsaved(url, browser) {
     const other = await context.newPage();
     await page.goto(url);
     await other.goto(url);
-    await page.locator("#mouse-profile").selectOption("scroll-left");
+    await choosePicker(page, page.locator("#mouse-profile"), "scroll-left");
     const shown = await page.evaluate(() => !document.getElementById("mouse-unsaved").hidden);
-    await other.locator("#mouse-profile").selectOption("window-left");
+    await choosePicker(other, other.locator("#mouse-profile"), "window-left");
     await page.waitForTimeout(300);
     const after = {
       unsaved: await page.evaluate(() => !document.getElementById("mouse-unsaved").hidden),
@@ -977,7 +981,7 @@ async function observeListenerKeepsFailedField(url, browser) {
     await setRate(page, 20);
     const shown = await noteLines(page);
     const rate = await page.evaluate(() => document.getElementById("fps").value);
-    await other.locator("#mouse-profile").selectOption("window-left");
+    await choosePicker(other, other.locator("#mouse-profile"), "window-left");
     await page.waitForTimeout(300);
     const afterOtherField = {
       note: await noteLines(page),
@@ -1062,7 +1066,7 @@ async function observeListenerAfterOwnKeptWrite(url, browser) {
     await page.evaluate(() => { window.__refusePrefsDocument = true; });
     await setRate(page, 25);
     const before = { note: await noteLines(page), rate: await page.evaluate(() => document.getElementById("fps").value) };
-    await other.locator("#mouse-profile").selectOption("window-left");
+    await choosePicker(other, other.locator("#mouse-profile"), "window-left");
     await page.waitForTimeout(300);
     const after = { note: await noteLines(page), rate: await page.evaluate(() => document.getElementById("fps").value) };
     await context.close();
@@ -1100,7 +1104,7 @@ async function observeListenerAfterOwnKeptWrite(url, browser) {
     await page.evaluate(() => { window.__refuseLegacyFps = true; });
     await setRate(page, 25);
     const before = { note: await noteLines(page), rate: await page.evaluate(() => document.getElementById("fps").value) };
-    await other.locator("#mouse-profile").selectOption("window-left");
+    await choosePicker(other, other.locator("#mouse-profile"), "window-left");
     await page.waitForTimeout(300);
     const after = { note: await noteLines(page), rate: await page.evaluate(() => document.getElementById("fps").value) };
     await context.close();
@@ -1129,9 +1133,9 @@ async function observeListenerAfterOwnKeptWrite(url, browser) {
     const other = await context.newPage();
     await page.goto(url);
     await other.goto(url);
-    await page.locator("#mouse-profile").selectOption("scroll-left");
+    await choosePicker(page, page.locator("#mouse-profile"), "scroll-left");
     await page.evaluate(() => { window.__refusePrefsDocument = true; });
-    await page.locator("#mouse-profile").selectOption("window-left");
+    await choosePicker(page, page.locator("#mouse-profile"), "window-left");
     const before = {
       unsaved: await page.evaluate(() => !document.getElementById("mouse-unsaved").hidden),
       profile: await page.evaluate(() => document.getElementById("mouse-profile").value),
@@ -1154,10 +1158,10 @@ async function observeListenerAfterOwnKeptWrite(url, browser) {
     const other = await context.newPage();
     await page.goto(url);
     await other.goto(url);
-    await page.locator("#mouse-profile").selectOption("scroll-left");
+    await choosePicker(page, page.locator("#mouse-profile"), "scroll-left");
     await page.evaluate(() => { window.__refusePrefsDocument = true; });
-    await page.locator("#mouse-profile").selectOption("window-left");
-    await other.locator("#mouse-profile").selectOption("ocelli");
+    await choosePicker(page, page.locator("#mouse-profile"), "window-left");
+    await choosePicker(other, other.locator("#mouse-profile"), "ocelli");
     await page.waitForTimeout(300);
     const after = {
       unsaved: await page.evaluate(() => !document.getElementById("mouse-unsaved").hidden),
@@ -1308,7 +1312,7 @@ async function observeStoredDefault(url, browser, folders) {
     await settle(page, "Window 1");
     await page.keyboard.press("ArrowDown");
     await settle(page, "Window 1");
-    await page.locator("#default-preset").selectOption("lung");
+    await choosePicker(page, page.locator("#default-preset"), "lung");
     let release;
     const gate = new Promise((resolve) => { release = resolve; });
     let armed = true;
@@ -1398,7 +1402,7 @@ async function observeStoredDefault(url, browser, folders) {
     await openFolder(page, folders.four, "Window 1");
     await page.keyboard.press("Shift+G");
     await page.waitForTimeout(300);
-    await page.locator("#default-preset").selectOption("lung");
+    await choosePicker(page, page.locator("#default-preset"), "lung");
     // The tile pass of the first open has settled before the baseline is
     // read, so a paint counted after the click can only be the load's.
     await page.waitForFunction(() => {
@@ -1457,7 +1461,7 @@ async function observeStoredDefault(url, browser, folders) {
     await page.keyboard.press("Shift+G");
     await page.waitForFunction(() => Array.from(document.querySelectorAll(".cell.active .tile-label"))
       .every((node) => (node.textContent || "").includes("Bone")), null, { timeout: 8000 }).catch(() => {});
-    await page.locator("#default-preset").selectOption("lung");
+    await choosePicker(page, page.locator("#default-preset"), "lung");
     armPreview = true;
     await page.locator("#series-list button").first().click();
     await page.waitForTimeout(700);
@@ -1900,11 +1904,12 @@ async function observeWholeOrigin(url, browser, folders, study) {
   });
   const swept = await withPage(browser, async (page) => {
     await page.goto(url);
-    await page.locator("#mouse-profile").selectOption("window-left");
+    await choosePicker(page, page.locator("#mouse-profile"), "window-left");
     await setRate(page, 15);
     await page.click("#toggle-series");
     await page.click("#toggle-series");
-    await page.locator("#default-preset").selectOption("lung");
+    await page.getByRole("switch", { name: "Light theme" }).click();
+    await choosePicker(page, page.locator("#default-preset"), "lung");
     await openFolder(page, folders.two, "Window 1");
     await page.locator("#source-dicomweb").click();
     await page.locator("#remote-list button", { hasText: study }).first().click();
@@ -1927,6 +1932,72 @@ async function observeWholeOrigin(url, browser, folders, study) {
     return stored(page);
   });
   return { beforeLibrary, swept, planted };
+}
+
+async function verifyTheme(url, browser, folders) {
+  await withPage(browser, async (page, context) => {
+    await page.goto(url);
+    const toggle = page.getByRole("switch", { name: "Light theme" });
+    const colourScheme = (target) => target.locator("html").evaluate((html) => getComputedStyle(html).colorScheme);
+    assert.equal(await toggle.getAttribute("aria-checked"), "false");
+    assert.equal(await colourScheme(page), "dark");
+    await openFolder(page, folders.two, "Window 1");
+    const canvas = page.locator(".cell.active canvas.view");
+    const raster = () => canvas.evaluate((node) => ({
+      background: getComputedStyle(node).backgroundColor,
+      pixels: Array.from(node.getContext("2d").getImageData(8, 16, 17, 1).data),
+    }));
+    const darkRaster = await raster();
+    await toggle.press("Space");
+    assert.equal(await toggle.getAttribute("aria-checked"), "true");
+    assert.equal(await colourScheme(page), "light");
+    assert.deepEqual(await raster(), darkRaster, "theme changes must preserve the displayed raster and its surround");
+    assert.equal(JSON.parse((await stored(page)).document).theme, "light", "the theme must be stored in the preferences document");
+
+    const other = await context.newPage();
+    await other.goto(url);
+    await setRate(other, 17);
+    assert.equal(JSON.parse((await stored(other)).document).theme, "light", "editing another preference must preserve the theme");
+    await page.reload();
+    assert.equal(await toggle.getAttribute("aria-checked"), "true");
+    assert.equal(await colourScheme(page), "light");
+    const more = await context.newPage();
+    const use = await context.newPage();
+    await more.goto(new URL("/more", url).href);
+    await use.goto(new URL("/use", url).href);
+    assert.equal(await colourScheme(more), "light");
+    assert.equal(await colourScheme(use), "light");
+
+    await toggle.click();
+    await other.waitForFunction(() => document.documentElement.dataset.viewerTheme === "dark");
+    await more.waitForFunction(() => document.documentElement.dataset.viewerTheme === "dark");
+    await use.waitForFunction(() => document.documentElement.dataset.viewerTheme === "dark");
+    assert.equal((await stored(page)).document, documentJSON({ ...PLAIN_DOC, cineFps: 17 }));
+  });
+
+  await withPage(browser, async (page) => {
+    await page.goto(url);
+    const toggle = page.getByRole("switch", { name: "Light theme" });
+    assert.equal(await toggle.getAttribute("aria-checked"), "false");
+    assert.deepEqual((await noteLines(page)).lines, [
+      "The saved theme is not one this viewer knows, so the dark theme is used.",
+    ]);
+  }, { "ocelli.prefs": documentJSON(PLAIN_DOC).replace(/}$/, ',"theme":"unsupported"}') });
+
+  await withPage(browser, async (page) => {
+    await page.addInitScript(() => {
+      Storage.prototype.setItem = () => { throw new Error("storage denied"); };
+    });
+    await page.goto(url);
+    const toggle = page.getByRole("switch", { name: "Light theme" });
+    await toggle.click();
+    assert.equal(await toggle.getAttribute("aria-checked"), "true");
+    assert.deepEqual((await noteLines(page)).lines, [
+      "This browser did not keep the theme. It applies until you reload.",
+    ]);
+    await page.reload();
+    assert.equal(await toggle.getAttribute("aria-checked"), "false");
+  });
 }
 
 function wholeOriginProblems(seen) {
@@ -1986,10 +2057,10 @@ async function observePersistence(chromium, binary, folders, upstream) {
     const context = await chromium.launchPersistentContext(userData, { headless: true, viewport: { width: 1400, height: 900 } });
     const page = await context.newPage();
     await page.goto(origin);
-    await page.locator("#mouse-profile").selectOption("window-left");
+    await choosePicker(page, page.locator("#mouse-profile"), "window-left");
     await setRate(page, 7);
+    await choosePicker(page, page.locator("#default-preset"), "bone");
     await page.click("#toggle-inspector");
-    await page.locator("#default-preset").selectOption("bone");
     const kept = await page.evaluate(() => document.defaultView.localStorage.getItem("ocelli.prefs"));
     await page.close();
     await stopByPid(server.pid);
@@ -2138,6 +2209,9 @@ async function main() {
     const whole = await observeWholeOrigin(origin, browser, folders, study);
     problems.push(...wholeOriginProblems(whole));
     console.log("AC9: the origin holds only the five allowed keys beside dcmjs's loglevel, and the page writes no loglevel of its own");
+
+    await verifyTheme(origin, browser, folders);
+    console.log("The Light/Dark switch preserves the image, persists per origin and refreshes other tabs");
 
     problems.push(...(await observePersistence(chromium, binary, folders, upstream)));
     console.log("AC7 and AC8: the choices survive a restart and a relaunch, the second origin does not");

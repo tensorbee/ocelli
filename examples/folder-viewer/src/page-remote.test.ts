@@ -29,16 +29,23 @@ const FACTS = {
 
 // The lifecycle functions plus the painters showRemoteFrame and
 // remoteRelease reach for, all extracted as the page's actual source.
-const LIFECYCLE = ["remoteWaveformView", "remoteLayoutWaveform", "remoteSendWaveformResize", "remoteCanvasFault", "remoteWaveformRefusalCode", "remoteWaveformInput", "remoteWaveformPoint", "remoteClearWaveformPoints", "remoteClearWaveformInput", "remoteQueueWaveform", "remoteWaveformResult", "remoteWaveformText", "remoteWaveformScale", "remoteWaveformWheel", "remoteWaveformReadout", "remoteWaveformDown", "remoteWaveformMove", "remoteWaveformUp","pixelDelta","remoteWaveformKeys", "remoteWaveformMetadata", "remoteWaveformRelay", "remoteWaveformRefused", "remoteSendWaveformView","positionRemotePanel", "remoteOwns", "remoteLocalAction", "remotePrepareActivation", "remoteSyncViewportChrome", "remoteDeferred", "remoteNextRpcId", "remoteSyncActions",
+const LIFECYCLE = ["remoteTestTrapArm", "remoteWaveformView", "remoteLayoutWaveform", "remoteSendWaveformResize", "remoteCanvasFault", "remoteWaveformRefusalCode", "remoteImageRefusalCode", "remoteWaveformInput", "remoteWaveformPoint", "remoteClearWaveformPoints", "remoteClearWaveformInput", "remoteQueueWaveform", "remoteWaveformResult", "remoteWaveformText", "remoteWaveformScale", "remoteWaveformWheel", "remoteWaveformReadout", "remoteWaveformDown", "remoteWaveformMove", "remoteWaveformUp","pixelDelta","remoteWaveformKeys", "remoteWaveformMetadata", "remoteWaveformRelay", "remoteWaveformRefused", "remoteSendWaveformView","positionRemotePanel", "remoteOwns", "remoteLocalAction", "remotePrepareActivation", "remoteSyncViewportChrome", "remoteDeferred", "remoteNextRpcId", "remoteSyncActions",
   "remotePairEnsure", "remotePost", "remotePairWire", "remoteStillOwner", "remoteFailOwner", "remoteDisplay",
   "remoteParsePresets", "remoteCatalogue", "remoteSyncPresets", "remoteChoosePreset", "remoteNormalizeWindow", "remoteWindowCandidate", "chooseRow", "typingTarget", "oneToOneView", "togglePlay", "remoteStageReply", "remoteStageRender", "remoteRenderStageReply", "remoteSelectFrame", "remoteStepFrame", "remoteScheduleBatch", "remoteFrameCurrent", "remoteRecoverIntent", "remoteShowFrame", "remoteShowReply",
-  "remoteDecodeRefusal", "remoteFactsRelay", "remoteWindowFromFacts", "remoteInitialPresentation", "remoteReplayView", "remoteViewAction", "remoteViewReady",
+  "remoteDecodeRefusal", "remoteFactsRelay", "remoteWindowFromFacts", "requestWindowChoice", "remoteRequestWindow", "remoteIccNotice", "remoteIccKindName", "remoteInitialPresentation", "remoteReplayView", "remoteViewAction", "remoteViewReady",
   "remoteEndGesture", "remoteLostPointerCapture", "remoteVisibilityChanged", "remotePointerCurrent", "remotePointerPoint", "remoteZoomAt", "remotePointerDown", "remotePointerMove", "onPointerDown", "onPointerMove", "onPointerUp", "pointerMode", "setTool", "viewportAt", "pointReadout",
-  "remoteNextChoice", "remoteQueueBatch", "remoteFlushBatch", "remoteSettle", "remoteSettleReply", "showRemoteFrame", "fitView", "resetView", "zoomCentre",
+  "remoteNextChoice", "remoteQueueBatch", "remoteQueueMaskFlag", "remoteFlushBatch", "remoteSettle", "remoteSettleReply", "showRemoteFrame", "fitView", "resetView", "zoomCentre",
+  // F-246. The selector's remote trial path and its refusal handling.
+  "remoteChooseInterpolation",
   "remoteReleaseDecodeAt", "remoteReleaseDecode", "remoteReleaseRenderAt", "remoteReleaseRender",
   "remoteShutdownOwner", "remotePairPoisoned", "remotePairDisposeAll", "remoteDecodeReply",
-  "remoteRenderReply", "remoteRelease", "remoteFetchInstance", "onWheel", "onKey",
+  "remoteRenderReply", "remoteRelease", "remoteFetchInstance", "onWheel", "onKey", "viewerPickerTarget",
   "assignText", "assignEdge", "paintOverlays", "presentationNotice", "paintScale", "paintEdges", "renderInk", "clearLine",
+  // F-252. paintOverlays checks the deferred cursor entries beside the
+  // paint, and onPointerMove schedules the cursor beside the readout.
+  "cursorPendingPaint", "scheduleCursor", "clearCursor",
+  "clearImageLines", "syncRefLayer", "hideLineNodes", "mprCell", "countLinkSources", "clearLinkCapSentence",
+  "remotePresentationNotice",
   "chooseWindow", "remoteChooseWindow", "honourOwedDraw"];
 
 interface FakeNode {
@@ -242,8 +249,12 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
     showCorners: true,
     showLetters: true,
     showReference: true,
+    // F-247. The page's own default for the presentation mask flag, which
+    // remoteStageRender reads (review pass 2, D1).
+    showPresentationMask: true,
     viewports: [],
-    draft: null, move: null, grip: null, drag: null,
+    draft: null, move: null, grip: null, drag: null, sculpt: null, sculptEnd: () => {},
+    MAC_PLATFORM: false,
     wheelCell: null, wheelFrame: 0, wheelAcc: 0, wheelSign: 0, wheelIdle: 0, pendingDelta: 0,
     playing: false, selected: null, noteInput: fakeNode(),
     wrap: {
@@ -311,9 +322,15 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
   runInContext(scaleSizes.getText(parsed), context);
   for (const node of parsed.statements) {
     if (ts.isVariableStatement(node) && node.declarationList.declarations.some(d => ts.isIdentifier(d.name)
-      && ["DRAW", "NAV", "TOOLS", "PROFILES", "REMOTE_MASK_UNAPPLIED"].includes(d.name.text))) runInContext(node.getText(parsed), context);
+      && ["DRAW", "NAV", "TOOLS", "PROFILES", "remoteMaskPending",
+        // F-252. The cursor's own state, the pending entries and the two
+        // follow-refusal words the painters read.
+        "cursorPending", "cursorState", "cursorFrame",
+        "CURSOR_OBLIQUE_WORDS", "CURSOR_EDGE_WORDS"].includes(d.name.text))) runInContext(node.getText(parsed), context);
   }
-  for (const name of new Set(["remoteSyncPresets", "remoteCatalogue", "positionRemotePanel", "remoteOwns", "remoteState", "remoteError", "blankViewport", "fileSerial", "drawable", "autoWords", "iccWarning", "turnedOrFlipped", ...names])) {
+  for (const name of new Set(["remoteSyncPresets", "remoteCatalogue", "positionRemotePanel", "remoteOwns", "remoteState", "remoteError", "blankViewport", "fileSerial", "drawable", "autoWords", "iccWarning", "turnedOrFlipped",
+    // F-246. The selector state paintOverlays and the lifecycle resync.
+    "updateInterpControl", "setViewerSelect", ...names])) {
     const text = functions.get(name);
     if (!text) throw new Error("missing actual page function " + name);
     runInContext(text, context);
@@ -430,6 +447,25 @@ async function published(overrides: Record<string, unknown> = {}) {
   expect(vp.remoteDisplayed).toBe(true);
   return { h, vp, provider, pair, showId, settleId, oddId };
 }
+
+describe("the one-shot test arming flags", () => {
+  it("arms once, then disarms every later stage, and stays absent on an unarmed page", () => {
+    const armed = page(["remoteTestTrapArm"], {
+      window: { devicePixelRatio: 1, innerHeight: 800,
+        __ocelliTestArming: true, __ocelliTestFlags: ["ocelli-test-trap-decode", "ocelli-test-trap-render"] },
+    });
+    expect(armed.call("remoteTestTrapArm", "ocelli-test-trap-decode")).toBe(true);
+    // The flag is consumed: the next stage of the same page disarms.
+    expect(armed.call("remoteTestTrapArm", "ocelli-test-trap-decode")).toBe(false);
+    expect(armed.call("remoteTestTrapArm", "ocelli-test-trap-render")).toBe(true);
+    expect(armed.call("remoteTestTrapArm", "ocelli-test-trap-render")).toBe(false);
+    expect(armed.call("remoteTestTrapArm", "ocelli-test-trap-render")).toBe(false);
+    // A name the query never carried disarms without consuming anything.
+    expect(armed.call("remoteTestTrapArm", "ocelli-test-probe-adapter")).toBe(false);
+    const unarmed = page(["remoteTestTrapArm"], { window: { devicePixelRatio: 1, innerHeight: 800 } });
+    expect(unarmed.call("remoteTestTrapArm", "ocelli-test-trap-decode")).toBeUndefined();
+  });
+});
 
 describe("the normal remote page lifecycle's staging and ownership", () => {
   it("takes the staged body exactly once and stages it with one port per spawn", async () => {
@@ -792,14 +828,15 @@ describe("local writer isolation while a remote frame owns the cell", () => {
   });
 
   it("clears the corner, scale and edge writers over the remote canvas", () => {
-    const { h, vp } = ownedHarness(["assignText", "assignEdge", "remoteOwns", "paintOverlays", "paintScale", "paintEdges"]);
+    const { h, vp } = ownedHarness(["assignText", "assignEdge", "remoteOwns", "mprCell", "paintOverlays", "paintScale", "paintEdges", "remotePresentationNotice"]);
     h.call("paintOverlays", vp);
     const dom = domOf(vp);
     expect(dom.corners.tl.textContent).toBe("");
     expect(dom.corners.tr.textContent).toBe("");
     expect(dom.corners.bl.textContent).toBe("");
-    // The remote image frame's own notice holds the bottom right corner.
-    expect(dom.corners.br.textContent).toBe("This instance's shutter or overlay is not applied to the remote display.");
+    // The remote image frame's own notice holds the bottom right corner,
+    // and this harness's owner carries no facts token, so it is empty.
+    expect(dom.corners.br.textContent).toBe("");
     expect(dom.corners.tl.hidden && dom.corners.tr.hidden && dom.corners.bl.hidden).toBe(true);
     expect(dom.corners.br.hidden).toBe(false);
     expect(dom.scale.hidden).toBe(true);
@@ -833,9 +870,10 @@ describe("local writer isolation while a remote frame owns the cell", () => {
 
   it("refuses local navigation and propagation for an owned cell", async () => {
     const layoutViewport = vi.fn();
-    const { h, vp } = ownedHarness(["remoteOwns", "showIndex", "copyWindow", "copyZoom", "linkRequest"], {
+    const { h, vp } = ownedHarness(["remoteOwns", "showIndex", "copyWindow", "copyZoom", "linkRequest", "mprCell", "countLinkSources", "clearLinkCapSentence", "syncRefLayer", "hideLineNodes"], {
+      status: { dataset: {}, textContent: "" },
       links: { window: true, zoom: true }, layoutViewport, currentImage: () => ({ file: {}, info: { colour: false } }),
-      shownViewports: () => [vp], FRAME_LIST_CAP: 100, fitScale: () => 1, currentWindowText: () => ""
+      shownViewports: () => [vp], FRAME_LIST_CAP: 100, LINK_SOURCES: 100, fitScale: () => 1, currentWindowText: () => ""
     });
     expect(await h.call<Promise<boolean>>("showIndex", vp, 1)).toBe(false);
     h.call("copyWindow", vp);
@@ -846,10 +884,11 @@ describe("local writer isolation while a remote frame owns the cell", () => {
     const layoutViewport2 = vi.fn();
     const source = fixtureViewport({ imageWidth: 10, imageHeight: 10, scale: 1 });
     const target = fixtureViewport({ cell: 1, remoteDisplayed: true });
-    const h2 = page(["remoteOwns", "linkRequest", "copyZoom"], {
+    const h2 = page(["remoteOwns", "linkRequest", "copyZoom", "mprCell", "countLinkSources", "clearLinkCapSentence", "syncRefLayer", "hideLineNodes"], {
+      status: { dataset: {}, textContent: "" },
       viewports: [source, target], activeViewport: () => source, activeCell: 0,
       links: { window: true, zoom: true }, shownViewports: () => [source, target],
-      FRAME_LIST_CAP: 100, frameUid: () => "uid", planeToken: () => "plane",
+      FRAME_LIST_CAP: 100, LINK_SOURCES: 100, frameUid: () => "uid", planeToken: () => "plane",
       seriesByKey: new Map([["s", { images: [{}] }]]), linkList: () => "", fitScale: () => 1,
       currentImage: () => ({ file: {}, info: { colour: false } }), layoutViewport: layoutViewport2
     });
@@ -888,7 +927,7 @@ describe("local writer isolation while a remote frame owns the cell", () => {
     const dom = vp.dom as Record<string, never> & { remoteWrap: FakeNode };
     dom.remoteWrap.hidden = false;
     dom.remoteWrap.children = [dom.canvas];
-    const h = page(["resetViewports", "remoteOwns"], {
+    const h = page(["resetViewports", "remoteOwns", "clearImageLines", "syncRefLayer", "hideLineNodes"], {
       viewports: [vp],
       resetValue: vi.fn(), cancelDraft: vi.fn(), cancelNote: vi.fn(),
       linkState: { ticket: 0, want: false }, releaseVideoCell: vi.fn(),
@@ -1031,7 +1070,9 @@ describe("local asynchronous work across remote activation and release", () => {
     let finishGrey: (value: unknown) => void = () => {};
     const fetchGrey = vi.fn(() => new Promise(resolve => { finishGrey = resolve; }));
     const showIndex = vi.fn(), copyWindow = vi.fn();
-    Object.assign(run.h.context, { fetchGrey, showIndex, copyWindow, setWindowNotice: vi.fn(), windowNotice: "" });
+    // F-246 review pass 3. chooseWindow now asks the cap refusal beside its
+    // trial, and this harness's image derives no display request.
+    Object.assign(run.h.context, { fetchGrey, showIndex, copyWindow, setWindowNotice: vi.fn(), windowNotice: "", displayTargetRefusal: () => "" });
     runInContext(functions.get("videoImage")!, run.h.context);
     runInContext(functions.get("chooseWindow")!, run.h.context);
     const original = { center: 40, width: 400, fn: "LINEAR" };
@@ -1503,6 +1544,101 @@ describe("single-use facts authority and presentation publication barrier", () =
   });
 });
 
+// F-246, the D5 rows the lead amendment assigns here: the page's
+// interpolation generation paired with the remote source generation, the
+// generation-tagged error restore, the old failure racing a newer intent,
+// and the retryable refusal that is retried rather than failing the owner.
+describe("the interpolation selector's remote trial and its refusals", () => {
+  /** Dispatches one selector choice through the real queue and RAF flush. */
+  function chooseAndFlush(run: Awaited<ReturnType<typeof published>>, mode: number) {
+    run.h.call("remoteChooseInterpolation", run.vp, mode);
+    for (const callback of run.h.raf.splice(0)) callback();
+    return lastRemoteMessage(run.pair.render, "commands");
+  }
+
+  it("commits the dispatched trial at send and keeps the selector over the prior pixels", async () => {
+    const run = await published();
+    expect((run.vp as Record<string, unknown>).interpolation).toBe(0);
+    const trial = chooseAndFlush(run, 1);
+    expect(trial.interpolation).toBe(1);
+    expect(trial.interpolationGeneration).toBe(1);
+    expect((run.h.context.remoteOwner as Record<string, unknown>).interpSent)
+      .toEqual({ mode: 1, generation: 1 });
+    expect((run.h.context.remoteOwner as Record<string, unknown>).interpPending).toBeNull();
+    // The send commits the intent: the committed mode is the dispatched one
+    // while the worker still shows the prior pixels, and the owner is not
+    // failed, so the state line keeps the shown sentence.
+    expect((run.vp as Record<string, unknown>).interpolation).toBe(1);
+    expect(run.h.state.textContent).toBe("Showing the remote frame. Local tools are unavailable on it. Show local returns the local image.");
+  });
+
+  it("restores the selector from a terminal refusal only while that trial is the newest intent", async () => {
+    const run = await published();
+    const trial = chooseAndFlush(run, 1);
+    expect((run.vp as Record<string, unknown>).interpolation).toBe(1);
+    run.pair.render.deliver({ kind: "status", id: trial.id, ok: false, code: "cpu raster refused",
+      interpolationGeneration: 1, previousInterpolation: 0 });
+    // The failed generation is still the newest intent, so the page
+    // restores the worker's own previous mode and cancels the trial.
+    expect((run.vp as Record<string, unknown>).interpolation).toBe(0);
+    expect((run.h.context.remoteOwner as Record<string, unknown>).interpSent).toBeNull();
+    expect((run.h.context.remoteOwner as Record<string, unknown>).interpPending).toBeNull();
+    expect(run.h.state.textContent).toBe("The remote presentation could not be applied.");
+  });
+
+  it("never rolls the selector back to an old failure's mode after a newer intent", async () => {
+    const run = await published();
+    const first = chooseAndFlush(run, 1);
+    const newer = chooseAndFlush(run, 1);
+    expect(newer.interpolationGeneration).toBe(2);
+    expect((run.h.context.remoteOwner as Record<string, unknown>).interpSent)
+      .toEqual({ mode: 1, generation: 2 });
+    // The first batch's terminal refusal names the old trial's generation.
+    // The newer choice's epoch already deleted the old batch's pending
+    // entry, so the failure never reaches the restore handler, and the
+    // generation comparison beside the restore is defence. The page
+    // restores nothing and the newer trial's mode stays committed.
+    run.pair.render.deliver({ kind: "status", id: first.id, ok: false, code: "cpu raster refused",
+      interpolationGeneration: 1, previousInterpolation: 0 });
+    expect((run.vp as Record<string, unknown>).interpolation).toBe(1);
+    expect((run.h.context.remoteOwner as Record<string, unknown>).interpSent)
+      .toEqual({ mode: 1, generation: 2 });
+  });
+
+  it("retries a retryable refusal with the same trial instead of failing the owner", async () => {
+    const run = await published();
+    const trial = chooseAndFlush(run, 1);
+    const settled = run.pair.render.kinds().filter(kind => kind === "settle").length;
+    run.pair.render.deliver({ kind: "status", id: trial.id, ok: false, code: "canvas blit failed",
+      interpolationGeneration: 1 });
+    // The retryable refusal names the generation alone: the worker kept the
+    // trial and the prior pixels, so the page keeps the committed intent
+    // and re-queues that same trial, and the owner is not failed.
+    expect((run.vp as Record<string, unknown>).interpolation).toBe(1);
+    expect((run.h.context.remoteOwner as Record<string, unknown>).interpSent).toBeNull();
+    expect((run.h.context.remoteOwner as Record<string, unknown>).interpPending)
+      .toEqual({ mode: 1, generation: 1 });
+    expect((run.h.context.remoteOwner as Record<string, unknown>).frameFailed).toBe(false);
+    expect(run.h.state.textContent)
+      .toBe("Showing the remote frame. Local tools are unavailable on it. Show local returns the local image.");
+    for (const callback of run.h.raf.splice(0)) callback();
+    const retry = lastRemoteMessage(run.pair.render, "commands");
+    expect(retry.interpolation).toBe(1);
+    expect(retry.interpolationGeneration).toBe(1);
+    expect((run.h.context.remoteOwner as Record<string, unknown>).interpSent)
+      .toEqual({ mode: 1, generation: 1 });
+    // The successful retry publishes: the qualified status proceeds through
+    // the existing settle, and the canvas and selected intent agree.
+    run.pair.render.deliver({ kind: "status", id: retry.id, ok: true,
+      generation: retry.generation, intent: retry.intent });
+    run.pair.render.deliver({ kind: "status", id: lastRemoteMessage(run.pair.render, "settle")!.id,
+      ok: true, published: 0, generation: retry.generation, intent: retry.intent });
+    expect((run.h.context.remoteOwner as Record<string, unknown>).publishedFrame).toBe(0);
+    expect(run.pair.render.kinds().filter(kind => kind === "settle").length).toBe(settled + 1);
+    expect(run.h.state.textContent).toBe("Showing the remote frame. Local tools are unavailable on it. Show local returns the local image.");
+  });
+});
+
 // Review D1. The remote route draws no overlay plane and no shutter, and
 // nothing on the remote route produces the presentation mask facts yet, so
 // the page cannot tell a masked frame from an unmasked one. Every remote
@@ -1510,55 +1646,122 @@ describe("single-use facts authority and presentation publication barrier", () =
 // same .overlay.br element and assignText mechanism the drawn frame's
 // refused-mask corner notice uses, with a mask declared or without one.
 // The status line stays F-202's own sentence, by exact equality.
-describe("the unapplied remote shutter or overlay notice", () => {
-  const NOTICE = "This instance's shutter or overlay is not applied to the remote display.";
+describe("the remote frame's presentation notice", () => {
+  const REFUSED = "The overlay and shutter could not be read: mask.";
+  const ABSENT = "The shutter presentation value is absent.";
   const SHOWN = "Showing the remote frame. Local tools are unavailable on it. Show local returns the local image.";
 
-  it("names the gap on the corner notice when the drawn frame's facts carry a shutter", async () => {
-    const run = await published({
-      fixtureFacts: { presentation: { overlayBits: 0, shutter: "applied" } }
-    });
-    expect(domOf(run.vp).corners.br.textContent).toBe(NOTICE);
+  it("shows no notice when the drawn frame's mask applied with nothing wrong", async () => {
+    const run = await published({ fixtureFacts: { presentation: "none" } });
+    expect(domOf(run.vp).corners.br.textContent).toBe("");
+    expect(run.h.state.textContent).toBe(SHOWN);
+  });
+
+  it("names a refused mask on the corner notice", async () => {
+    const run = await published({ fixtureFacts: { presentation: "refused-mask" } });
+    expect(domOf(run.vp).corners.br.textContent).toBe(REFUSED);
     expect(domOf(run.vp).corners.br.hidden).toBe(false);
     expect(run.h.state.textContent).toBe(SHOWN);
   });
 
-  it("names the gap on the corner notice when the drawn frame's facts carry no mask at all", async () => {
+  it("names the absent shutter presentation value on the corner notice", async () => {
+    const run = await published({ fixtureFacts: { presentation: "absent-value" } });
+    expect(domOf(run.vp).corners.br.textContent).toBe(ABSENT);
+    expect(domOf(run.vp).corners.br.hidden).toBe(false);
+    expect(run.h.state.textContent).toBe(SHOWN);
+  });
+
+  it("names the reader's unnamed refusal with its own token and sentence", async () => {
+    // Review pass 1, S4. Code 8 is the reader's refusal with a reason the
+    // vocabulary does not name, its own token, never the session's refused
+    // wire token.
+    const run = await published({ fixtureFacts: { presentation: "refused-reader" } });
+    expect(domOf(run.vp).corners.br.textContent)
+      .toBe("The overlay and shutter could not be read: reader.");
+  });
+
+  it("names a stale mask accept with its own sentence", async () => {
+    // Review pass 1, S4. A stale accept is not a mask refusal, so it names
+    // its own token and its own sentence.
+    const run = await published({ fixtureFacts: { presentation: "stale-mask" } });
+    expect(domOf(run.vp).corners.br.textContent)
+      .toBe("The frame changed before its mask was accepted.");
+    expect(domOf(run.vp).corners.br.hidden).toBe(false);
+    expect(run.h.state.textContent).toBe(SHOWN);
+  });
+
+  it("names a length refusal with its own sentence", async () => {
+    // Review pass 2, N4. A length mismatch is not a stale accept, so it
+    // names its own token and its own sentence, never the stale one.
+    const run = await published({ fixtureFacts: { presentation: "wrong-length" } });
+    expect(domOf(run.vp).corners.br.textContent)
+      .toBe("The overlay mask was not the length the session expected.");
+    expect(domOf(run.vp).corners.br.hidden).toBe(false);
+    expect(run.h.state.textContent).toBe(SHOWN);
+  });
+
+  it("shows no notice when the facts carry no token at all", async () => {
     const run = await published({});
-    expect(domOf(run.vp).corners.br.textContent).toBe(NOTICE);
-    expect(domOf(run.vp).corners.br.hidden).toBe(false);
-    expect(run.h.state.textContent).toBe(SHOWN);
-  });
-
-  it("names the gap for an overlay plane without a shutter", async () => {
-    const run = await published({
-      fixtureFacts: { presentation: { overlayBits: 12, shutter: "none" } }
-    });
-    expect(domOf(run.vp).corners.br.textContent).toBe(NOTICE);
-    expect(domOf(run.vp).corners.br.hidden).toBe(false);
-    expect(run.h.state.textContent).toBe(SHOWN);
+    expect(domOf(run.vp).corners.br.textContent).toBe("");
   });
 
   it("clears the notice when the cell returns to local", async () => {
-    const run = await published({});
-    expect(domOf(run.vp).corners.br.textContent).toBe(NOTICE);
+    const run = await published({ fixtureFacts: { presentation: "refused-mask" } });
+    expect(domOf(run.vp).corners.br.textContent).toBe(REFUSED);
     run.h.call("remoteRelease");
     expect(run.vp.remoteDisplayed).toBe(false);
     // The local corner writer owns the corner again, so the released text
     // is whatever the local image's own corner line says, never the notice.
-    expect(domOf(run.vp).corners.br.textContent).not.toContain(NOTICE);
+    expect(domOf(run.vp).corners.br.textContent).not.toBe(REFUSED);
     expect(domOf(run.vp).corners.br.hidden).toBe(false);
     expect(run.h.state.textContent).toBe("The DICOMweb panel is idle.");
   });
 
-  it("restates the notice on the corner notice and sets no status line when the overlay toggle is pressed", async () => {
-    const run = await published({});
+  it("queues the flag-only mask batch and repaints the corner when the overlay toggle is pressed", async () => {
+    const run = await published({ fixtureFacts: { presentation: "refused-mask" } });
+    const owner = run.h.context.remoteOwner as Record<string, unknown>;
     run.h.context.showPresentationMask = true;
-    run.h.state.textContent = SHOWN;
     click(run, "toggle-overlays");
     expect(run.h.context.showPresentationMask).toBe(false);
+    for (const callback of run.h.raf.splice(0)) callback();
+    // The flag-only form: an empty command buffer with the mask flag
+    // beside it, on the frame the owner shows, and no status line.
+    const batch = lastRemoteMessage(run.pair.render, "commands") as Record<string, unknown>;
+    expect(batch.mask).toBe(0);
+    expect((batch.buffer as ArrayBuffer).byteLength).toBe(0);
+    expect(batch.frame).toBe(owner.frame);
     expect(run.h.state.textContent).toBe(SHOWN);
-    expect(domOf(run.vp).corners.br.textContent).toBe(NOTICE);
+    // The corner repaints from the facts' own token, not from the toggle.
+    expect(domOf(run.vp).corners.br.textContent).toBe(REFUSED);
+  });
+});
+
+// The page cannot import Rust, so remoteIccKindName keeps its own table of
+// the fifteen ICC kind names, keyed by the record's icc_kind column. The
+// normative table is read_profile's IccError match in the folder viewer's
+// own Rust source, examples/folder-viewer/src/colour.rs, whose kinds the
+// decode side restates as the icc_kinds codes in
+// crates/ocelli-wasm/src/remote.rs. The browser case reads three kinds
+// only, so this test reads the Rust table from its source file and pins
+// the page's table entry by entry, in order, so a drift in any of the
+// fifteen goes red.
+describe("the remote ICC kind table against the Rust classification", () => {
+  it("names all fifteen kinds in read_profile's order, entry by entry", () => {
+    const rust = readFileSync(new URL("./colour.rs", import.meta.url), "utf8");
+    const from = rust.indexOf("let kind = match error {");
+    const to = rust.indexOf("(IccStatus::NotApplied(kind), None)");
+    expect(from).toBeGreaterThan(0);
+    expect(to).toBeGreaterThan(from);
+    const names = [...rust.slice(from, to).matchAll(/=>\s*"([^"]+)"/g)].map(match => match[1]);
+    expect(names).toHaveLength(15);
+    const h = page(["remoteIccKindName"]);
+    expect(h.call("remoteIccKindName", 0)).toBe("");
+    names.forEach((name, index) => {
+      expect(h.call("remoteIccKindName", index + 1)).toBe(name);
+    });
+    // Outside the table the function reads undefined, and the local
+    // sentence's own fallback names that unsupported.
+    expect(h.call("remoteIccKindName", 16)).toBeUndefined();
   });
 });
 
@@ -1754,6 +1957,134 @@ function click(run: Pick<Awaited<ReturnType<typeof published>>, "h">, id: string
   const document = run.h.context.document as { getElementById(id: string): FakeNode };
   document.getElementById(id).click();
 }
+
+// Review pass 1, D3. The overlay toggle's queued batch must keep the
+// owner's remote window, must not be dropped during a frame step, and must
+// not overwrite a pending camera replay.
+describe("the overlay toggle's queued batch", () => {
+  it("keeps the owner's remote window through the toggle's flush", async () => {
+    const run = await published({});
+    const owner = run.h.context.remoteOwner as Record<string, unknown>;
+    expect(owner.remoteWindow).toEqual({ center: 40, width: 400, fn: "linear" });
+    run.h.context.showPresentationMask = true;
+    click(run, "toggle-overlays");
+    for (const callback of run.h.raf.splice(0)) callback();
+    // The toggle batch is not a full replay, so its flush must write the
+    // window the drag would use, never a null that a later W/L drag
+    // refuses.
+    expect(owner.remoteWindow).toEqual({ center: 40, width: 400, fn: "linear" });
+  });
+
+  it("rides the frame step's own replay instead of being dropped", async () => {
+    const run = await published({ fixtureFrames: 3 });
+    run.h.context.showPresentationMask = true;
+    // A frame step is mid flight: the selection is queued, not yet ACKed.
+    run.h.call("remoteSelectFrame", run.vp, 1);
+    const during = run.pair.render.messages.length;
+    click(run, "toggle-overlays");
+    // A press during a frame step queues nothing of its own.
+    expect(run.pair.render.messages.length).toBe(during);
+    for (const callback of run.h.raf.splice(0)) callback();
+    const selection = lastRemoteMessage(run.pair.render, "commands");
+    expect(selection.mask).toBeUndefined();
+    run.pair.render.deliver({ kind: "status", id: selection.id, ok: true, generation: 7, intent: 5 });
+    const show = lastRemoteMessage(run.pair.render, "show");
+    run.pair.render.deliver({ kind: "status", id: show.id, ok: true, resident: false,
+      frame: 1, intent: 6, generation: 7 });
+    run.pair.render.deliver({ kind: "facts", id: show.id, frame: 1, generation: 7, intent: 6,
+      facts: { ...FACTS, frames: 3 }, via: "decode" });
+    for (const callback of run.h.raf.splice(0)) callback();
+    const replay = lastRemoteMessage(run.pair.render, "commands");
+    expect(replay.frame).toBe(1);
+    expect((replay.buffer as ArrayBuffer).byteLength).toBeGreaterThan(0);
+    // The pressed flag reaches the worker on the step's own replay, so the
+    // page and the session never disagree.
+    expect(replay.mask).toBe(0);
+  });
+
+  it("folds the flag into a pending camera replay instead of replacing it", async () => {
+    const run = await published({});
+    const owner = run.h.context.remoteOwner as Record<string, unknown>;
+    run.h.context.showPresentationMask = true;
+    run.h.call("remoteViewAction", run.vp, "rotate");
+    const replay = run.pair.batch as Record<string, unknown> | null;
+    expect(replay).not.toBeNull();
+    const replayWindow = replay!.remoteWindow;
+    click(run, "toggle-overlays");
+    // The same batch object survives, now carrying the flag beside its
+    // camera commands.
+    expect(run.pair.batch).toBe(replay);
+    expect(replay!.mask).toBe(0);
+    const before = run.pair.render.messages.length;
+    for (const callback of run.h.raf.splice(0)) callback();
+    const posted = run.pair.render.messages.slice(before)
+      .filter((m) => (m as Record<string, unknown>).kind === "commands") as Array<Record<string, unknown>>;
+    expect(posted).toHaveLength(1);
+    expect(posted[0]!.mask).toBe(0);
+    expect(((posted[0] as Record<string, unknown>).buffer as ArrayBuffer).byteLength)
+      .toBeGreaterThan(0);
+    expect(owner.remoteWindow).toEqual(replayWindow);
+  });
+});
+
+// Review pass 2, D1. The page's flag must reach the render worker even
+// when no toggle press is pending: on the activating stage, and on every
+// remote frame's first replay. Otherwise a session whose owner pressed
+// the toggle before Display starts with the worker's default and draws
+// the opposite mask state from the toolbar.
+describe("the page's mask flag reaches the worker without a press", () => {
+  it("carries the flag on the stage message and the first replay after a local toggle-off", async () => {
+    // Toggle off locally, then Display: the fresh pair's stage and the
+    // first frame's initial presentation replay both carry mask 0, so the
+    // remote frame draws unmasked while the toolbar reads off.
+    const run = await published({ showPresentationMask: false });
+    const stage = run.pair.render.messages[0] as Record<string, unknown>;
+    expect(stage.kind).toBe("stage");
+    expect(stage.mask).toBe(0);
+    const replay = run.pair.render.messages[3] as Record<string, unknown>;
+    expect(replay.kind).toBe("commands");
+    expect(replay.frame).toBe(0);
+    expect(replay.mask).toBe(0);
+  });
+
+  it("keeps the flag through a Show local round trip on the reused pair", async () => {
+    // The remote cell shows with the flag off, Show local, then toggle on
+    // while the local study owns the cell: nothing is sent to the idle
+    // pair. Display again on the reused pair: its stage and first replay
+    // carry the page's on flag, so the remote frame draws the mask the
+    // toolbar reads.
+    const first = await published({ showPresentationMask: false });
+    first.h.call("remoteRelease");
+    click(first, "toggle-overlays");
+    expect(first.h.context.showPresentationMask).toBe(true);
+    first.h.context.remoteStagedMeta = META;
+    first.h.context.loadLibrary = async () => ({ packCommands });
+    const work = first.h.call<Promise<boolean>>("remoteDisplay");
+    await vi.waitFor(() => { if (!first.h.context.remoteOwner) throw new Error("no owner yet"); });
+    const pair = first.h.pair();
+    expect(pair).toBe(first.pair);
+    const stage = pair.decode.messages[pair.decode.messages.length - 1] as Record<string, unknown>;
+    pair.decode.deliver({ kind: "status", id: stage.id, ok: true, staged: true, sourceKind: 0, presets: [], frames: 1, poisoned: false, generation: 4 });
+    await vi.waitFor(() => expect(pair.render.kinds().filter((kind) => kind === "stage")).toHaveLength(2));
+    const renderStage = pair.render.messages[pair.render.messages.length - 1] as Record<string, unknown>;
+    expect(renderStage.kind).toBe("stage");
+    expect(renderStage.mask).toBe(1);
+    pair.render.deliver({ kind: "status", id: renderStage.id, ok: true, bound: true, staged: true, poisoned: false, generation: 8, intent: 2, dropped: 0 });
+    selectBeforeShow(first.h, pair);
+    await vi.waitFor(() => expect(pair.render.kinds().filter((kind) => kind === "show")).toHaveLength(2));
+    const show = pair.render.messages[pair.render.messages.length - 1] as Record<string, unknown>;
+    pair.render.deliver({ kind: "status", id: show.id, ok: true, resident: false, frame: 0, intent: 6, generation: 8, dropped: 0 });
+    await vi.waitFor(() => expect(pair.decode.messages.filter((m) => (m as Record<string, unknown>).kind === "decode")).toHaveLength(2));
+    const decode = pair.decode.messages[pair.decode.messages.length - 1] as Record<string, unknown>;
+    pair.render.deliver({ kind: "facts", id: show.id, frame: 0, facts: { ...FACTS }, intent: 6, generation: 8, via: "decode" });
+    void decode;
+    for (const callback of first.h.raf.splice(0)) callback();
+    const replay = lastRemoteMessage(pair.render, "commands") as Record<string, unknown>;
+    expect(replay.frame).toBe(0);
+    expect(replay.mask).toBe(1);
+    void work;
+  });
+});
 
 describe("desired native camera toolbar replay", () => {
   it("preserves the last Fit angle during actual toolbar/key redraw and batches five events once", async () => {
@@ -2634,6 +2965,45 @@ describe("native RGB no-window facts admission", () => {
   });
 });
 
+// The lead ruling after the browser slice's review pass 1: the remote
+// route's request window is chosen by the same rule the local request
+// uses, so an active preset is a request window on both routes and a
+// preset-chosen cell applies the same window on both routes. Each route
+// quantizes through its own path, the measured divergence of the ruling
+// after review pass 2. The catalogue rows carry the preset's own pair,
+// the same rows the DICOMweb panel offers.
+describe("the remote request window's preset choice", () => {
+  const NO_WINDOW = { windowSource: 2, windowCenter: 0, windowWidth: 0, windowIndex: 0xffffffff };
+
+  function deliverNoWindowFacts(run: Awaited<ReturnType<typeof decoding>>) {
+    run.pair.render.deliver({ kind: "facts", id: run.showId, frame: 0,
+      facts: { ...FACTS, ...NO_WINDOW }, generation: 7, intent: 5, via: "decode" });
+  }
+
+  it("applies a preset-chosen cell's preset window to a refused own window", async () => {
+    const run = await decoding({ fixturePresets: RELAY_PRESETS });
+    run.vp.activePreset = "lung";
+    deliverNoWindowFacts(run);
+    const owner = run.h.context.remoteOwner as Record<string, unknown>;
+    expect(owner.remoteWindow).toEqual({ center: -333, width: 777, fn: "linear" });
+    expect(flushCamera(run)).toEqual(replayGold({ centre: -333, width: 777 }));
+    acknowledgePresentation(run);
+    const settle = lastRemoteMessage(run.pair.render, "settle");
+    run.pair.render.deliver({ kind: "status", id: settle.id, ok: true, published: 0, generation: 7, intent: 5 });
+    expect(await run.work).toBe(true);
+    expect(run.vp.remoteDisplayed).toBe(true);
+  });
+
+  it("refuses the code window when the cell's preset names no catalogue row", async () => {
+    const run = await decoding({});
+    run.vp.activePreset = "lung";
+    deliverNoWindowFacts(run);
+    expect(await run.work).toBe(false);
+    expect(run.vp.remoteDisplayed).toBe(false);
+    expect(run.h.state.textContent).toContain("Code window");
+  });
+});
+
 describe("remote waveform draw reply discriminant", () => {
   it("does not treat a status-shaped success as a draw acknowledgement", async () => {
     const run = await waveformMiss(); waveformReady(run);
@@ -3180,5 +3550,57 @@ describe("remote ECG unsent resize source retirement",()=>{
     expect(run.pair.render.kinds().filter(k=>k==="resize")).toEqual([]);
     expect(run.pair).toMatchObject({boundWidth:400,boundHeight:300,boundDpr:1});
     expect(run.h.context.remoteOwner).toBeNull();expect(run.vp.remoteDisplayed).toBe(false);
+  });
+});
+
+// F-283 N1. The actual LINK_REASON_WORDS and linkReasonWords, so a deleted
+// key or a changed sentence turns red. The reply tokens are the refused
+// literals link.rs writes (frame-of-reference, no-plane, degenerate) and
+// the words reason_of maps LinkError to (not-coplanar, parallel,
+// degenerate), plus the page's own remote and mpr exclusion reasons. The
+// sentences are written here, not read back from the page, so the test
+// derives from what link.rs refuses and not from the implementation's
+// output. An unmapped token names itself in the note, and the Rust pin
+// the_page_sentences_every_reason_token_the_link_process_emits holds the
+// same inventory against link.rs itself, so a new token there without a
+// page sentence goes red before a reply could carry it.
+describe("F-283 N1 the actual link reason sentences",()=>{
+  const mapStatement=parsed.statements.find((node):node is ts.VariableStatement=>
+    ts.isVariableStatement(node)&&node.declarationList.declarations.some(d=>d.name.getText(parsed)==="LINK_REASON_WORDS"));
+  const context=createContext({Map});
+  runInContext(mapStatement?.getText(parsed)??"",context);
+  runInContext(functions.get("linkReasonWords")!,context);
+  const words=(cell:number,reason:string):string=>
+    runInContext(`linkReasonWords(${cell}, ${JSON.stringify(reason)})`,context) as string;
+  // not-coplanar cannot reach a note today: link.rs gives it only on a ref
+  // answer (closest_coplanar runs only for the ref purpose) and applyLink
+  // records reasons only from cut and grid answers. Its sentence is
+  // asserted anyway, worded as the orientation link.rs tests, so the map
+  // keeps describing every token the reply can carry.
+  const REPLY_REASONS:Array<[string,string]>=[
+    ["frame-of-reference","the two series do not share a frame of reference"],
+    ["no-plane","an image of the pair carries no plane"],
+    ["degenerate","the drawn image's geometry is degenerate, so no line is computed"],
+    ["parallel","the planes are parallel"],
+    ["not-coplanar","the shown image's plane is not aligned with the source's"],
+  ];
+  const PAGE_REASONS:Array<[string,string]>=[
+    ["remote","a remote frame owns it, so no local geometry is computed from it"],
+    ["mpr","an MPR mode draws its plane in the volume worker, so no local geometry is computed from it"],
+  ];
+  it.each(REPLY_REASONS)("answers the reply token %s with its sentence",(token,sentence)=>{
+    expect(words(2,token)).toBe("Cell 2 draws no line: "+sentence+".");
+  });
+  it.each(PAGE_REASONS)("answers the page's own %s exclusion with its sentence",(token,sentence)=>{
+    expect(words(4,token)).toBe("Cell 4 draws no line: "+sentence+".");
+  });
+  it("names an unmapped token in the note",()=>{
+    expect(words(3,"some-future-reason")).toBe("Cell 3 draws no line: some-future-reason.");
+  });
+  it("carries a sentence for exactly the reply tokens and the page's own two",()=>{
+    // A top-level const is a global lexical binding, not a context
+    // property, so the map is read in the context, not off it.
+    const keys=runInContext("Object.keys(LINK_REASON_WORDS)",context) as string[];
+    expect(keys.sort()).toEqual(["degenerate","frame-of-reference","mpr","no-plane","not-coplanar","parallel","remote"]);
   });
 });

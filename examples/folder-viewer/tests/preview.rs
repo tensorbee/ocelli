@@ -1,6 +1,7 @@
 //! Synthetic Part 10 frames. The expected grey bytes are computed from
 //! PS3.3 C.11.2.1.3.2, not from a previous run of this preview.
 
+use std::cmp::Ordering;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -9,13 +10,14 @@ use std::time::Duration;
 use ocelli_core::{Index, Pt};
 use ocelli_dicom::{FrameGeometry, MetadataSet, MultiframeMetadata, parse_part10};
 use ocelli_folder_viewer::{
-    AutoSource, FRAME_LIST_CAP, FrameRequest, ImagePoint, MeasureShape, Preview, PreviewError,
-    SLICES, ShutterState, Viewer, ViewerConfig, age_text, dicom_date_text, dicom_time_text,
-    exposure_mas, handle_connection, headers_json, inspect_json, measure_frame,
-    patient_orientation_letters, person_name_text, plane_from_token, plane_token,
-    preview_first_frame, preview_frame, serve_on, slice,
+    AutoSource, CURSOR_BODY_CAP, CURSOR_NUMBER_CHARS, FRAME_LIST_CAP, FrameRequest, ImagePoint,
+    LINK_SOURCES, MeasureShape, Preview, PreviewError, SLICES, ShutterState, Viewer, ViewerConfig,
+    age_text, dicom_date_text, dicom_time_text, exposure_mas, handle_connection, headers_json,
+    inspect_json, measure_frame, patient_orientation_letters, person_name_text, plane_from_token,
+    plane_token, preview_first_frame, preview_frame, serve_on, slice,
 };
 use ocelli_pixel::VoiFunction;
+use ocelli_viewport::link::reference_segment;
 use ocelli_viewport::presentation::WindowPreset;
 
 #[test]
@@ -346,6 +348,12 @@ fn the_page_offers_a_folder_picker() -> Result<(), String> {
         "\"tool-bidirectional\": \"Drag the long axis. A short axis is placed across its middle at half its length. The local process reports both lengths as drawn. Save marks writes it as TID 1500.\"",
         "\"tool-arrow\": \"Drag from the tail to the head, then type an optional note and press Enter. It has no number. Save marks writes it as TID 1500.\"",
         "\"tool-probe\": \"Click a pixel. The local process reports its modality value with its unit. Save marks writes it as TID 1500.\"",
+        // F-284 slice B. The eraser, the sculptor and the undo and redo
+        // buttons name their sentences, the plan's compatibility row.
+        "\"tool-eraser\": \"Click. Every mark on this image whose drawn geometry comes within 10 screen pixels of the click is removed in one undo step, and Undo brings it back. The ETDRS grid answers near its rings, spokes or centre, and a text mark near its anchor or its label box.\"",
+        "\"tool-sculpt\": \"Press inside the cursor circle on a freehand or spline mark and drag. The contour moves to the circle's edge and the mark is measured again. Undo brings the drawn contour back.\"",
+        "\"undo-button\": \"Take the last mark change in the open folder back, the same as Ctrl+Z, or Cmd+Z on a Mac.\"",
+        "\"redo-button\": \"Apply the last undone mark change again, the same as Ctrl+Shift+Z, or Cmd+Shift+Z on a Mac.\"",
         "\"key-image\": \"Marks this image in the series list. Save marks writes the key images as a Key Object Selection.\"",
     ] {
         if !page.contains(sentence) {
@@ -389,7 +397,7 @@ fn the_page_offers_a_folder_picker() -> Result<(), String> {
     for used in [
         "const pictureW = Math.max(1, imageWidth * scale * aspectX);",
         "const pictureH = Math.max(1, imageHeight * scale * aspectY);",
-        "node.dataset.aspect = String(aspect.y / aspect.x);",
+        "node.dataset.aspect = grey.sourceWidth ? \"1\" : String(aspect.y / aspect.x);",
     ] {
         if !page.contains(used) {
             return Err(format!(
@@ -439,7 +447,7 @@ fn the_page_offers_a_folder_picker() -> Result<(), String> {
         "const SCALE_SIZES = [16000, 8000, 4000, 2000, 1000, 500, 250, 100, 50, 25, 10, 5, 2];",
         "SCALE_SIZES.find((mm) => mm < viewMm * 0.6 && mm > viewMm * 0.2)",
         "if (facts.calibrationSource === \"detector\") label += \" at the detector\";",
-        "const perMm = show ? vp.scale * vp.aspectX / column : 0;",
+        "const perMm = show ? vp.cssScaleX / column : 0;",
     ] {
         if !page.contains(used) {
             return Err(format!("the scale bar lacks {used}"));
@@ -702,11 +710,15 @@ fn the_page_has_viewport_cells() -> Result<(), String> {
             ));
         }
     }
-    // In the whole page, `setLayout(`, `openLayoutPicker(` and
-    // `toggleTileMode` each appear exactly 3 times, which is their
-    // definition and their two uses today.
+    // In the whole page, `setLayout(` and `openLayoutPicker(` appear
+    // exactly 4 and 3 times and `toggleTileMode` 3, which is each one's
+    // definition and its uses today: setLayout's uses are the layout
+    // picker, the boot's restore and the MPR preset's three by one,
+    // openLayoutPicker's are the picker button and the keyboard's G with
+    // its definition, and toggleTileMode's are the tile button and the
+    // keyboard's Shift G with its definition.
     for (token, expected) in [
-        ("setLayout(", 3),
+        ("setLayout(", 4),
         ("openLayoutPicker(", 3),
         ("toggleTileMode", 3),
     ] {
@@ -1036,8 +1048,8 @@ fn the_page_stores_the_validated_preference_document() -> Result<(), String> {
         &[
             "const PREFS_KEY = \"ocelli.prefs\";",
             "const PREFS_VERSION = 1;",
-            "const PREFS_FIELDS = [\"mouseProfile\", \"cineFps\", \"hideSeries\", \"hideInspector\", \"defaultPreset\"];",
-            "const PREFS_DEFAULTS = Object.freeze({ mouseProfile: \"ocelli\", cineFps: 10, hideSeries: false, hideInspector: false, defaultPreset: \"none\" });",
+            "const PREFS_FIELDS = [\"mouseProfile\", \"cineFps\", \"hideSeries\", \"hideInspector\", \"defaultPreset\", \"theme\"];",
+            "const PREFS_DEFAULTS = Object.freeze({ mouseProfile: \"ocelli\", cineFps: 10, hideSeries: false, hideInspector: false, defaultPreset: \"none\", theme: \"dark\" });",
             "const PREFS_LEGACY_KEYS = Object.freeze({ mouseProfile: MOUSE_KEY, cineFps: FPS_KEY, hideSeries: \"ocelli.no-series\", hideInspector: \"ocelli.no-inspector\" });",
             "const DEFAULT_PRESETS = Object.freeze([\"none\", \"soft_tissue\", \"lung\", \"bone\"]);",
             "<p id=\"prefs-note\" class=\"note-text\" hidden></p>",
@@ -1082,8 +1094,8 @@ fn the_page_stores_the_validated_preference_document() -> Result<(), String> {
             return Err(format!("the closed sets lack {needle}"));
         }
     }
-    // The document as stored carries the version and exactly the five fields
-    // in order, so an unknown field cannot survive a write.
+    // The document carries the required fields in order, so an unknown
+    // field cannot survive a write.
     let stored = function_body(&page, "prefsDocumentJSON")?;
     for needle in [
         "version: PREFS_VERSION,",
@@ -1289,8 +1301,10 @@ fn play_uses_the_file_frame_time() -> Result<(), String> {
         &page,
         &[
             "function stepInterval(from, to) {\n  const fromFile = fileInterval(from, to);\n  if (fromFile !== null) return fromFile;\n  return 1000 / (Number(fpsInput.value) || 10);\n}",
-            "const interval = stepInterval(currentImage(vp), upcomingImage(vp));",
-            "const remain = interval - spent;",
+            "const current = currentImage(vp);",
+            "const next = upcomingImage(vp);",
+            "const interval = stepInterval(current, next);",
+            "const remain = due - completed;",
             ">Use the slider</button>",
             "This file gives a Frame Time Vector, which this page does not play. The rate is the slider.",
             "This file gives a frame rate and no Frame Time. The rate is the slider.",
@@ -2275,6 +2289,36 @@ fn inspect_reports_the_stored_study_time() -> Result<(), String> {
     let json = inspect_json(&bare, 0).map_err(|_| "inspect refused the file".to_owned())?;
     if !json.contains("\"studyTimeValue\":\"\"") {
         return Err(format!("an absent Study Time is not empty: {json}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn inspect_reports_the_image_laterality() -> Result<(), String> {
+    // PS3.3 C.7.6.1: Image Laterality (0020,0062) names the image's lateral
+    // side and is read first. PS3.3 C.7.3.1: Laterality (0020,0060) names
+    // the lateral side of the series and is read only when (0020,0062) is
+    // absent. With neither present the field is empty, as every other
+    // absent inspect text reads.
+    let image_left = short_le((0x0020, 0x0062), *b"CS", &text_pad("L"))?;
+    let series_right = short_le((0x0020, 0x0060), *b"CS", &text_pad("R"))?;
+    let image_blank = short_le((0x0020, 0x0062), *b"CS", &text_pad("  "))?;
+    for (extra, want) in [
+        (vec![image_left.clone()], "\"laterality\":\"L\""),
+        (vec![series_right.clone()], "\"laterality\":\"R\""),
+        (
+            vec![image_left, series_right.clone()],
+            "\"laterality\":\"L\"",
+        ),
+        (vec![image_blank, series_right], "\"laterality\":\"R\""),
+        (Vec::new(), "\"laterality\":\"\""),
+    ] {
+        let file = tagged_frame_with(1, &50_u16.to_le_bytes(), &extra)?;
+        let json =
+            inspect_json(&file, 0).map_err(|_| "inspect_json refused the file".to_owned())?;
+        if !json.contains(want) {
+            return Err(format!("inspect did not give {want}: {json}"));
+        }
     }
     Ok(())
 }
@@ -4657,19 +4701,25 @@ fn link_route_draws_the_axial_level() -> Result<(), String> {
     if source != axial_token("5e0") {
         return Err(format!("slice 2 is {source}"));
     }
-    let body = format!("source 2.25.44000 {source}\ntarget 1 0 1 2.25.44000 {CORONAL}");
-    let want = r#"{"targets":[{"cell":1,"index":null,"line":[0.5,10.5,127.5,10.5],"reason":"not-coplanar"}]}"#;
+    let body = format!("source 0 ref 2.25.44000 {source}\ntarget 1 0 1 2.25.44000 {CORONAL}");
+    let want = concat!(
+        r#"{"sources":[{"cell":0,"purpose":"ref","uid":"2.25.44000","targets":"#,
+        r#"[{"cell":1,"index":null,"line":[0.5,10.5,127.5,10.5],"reason":"not-coplanar"}]}]}"#
+    );
     for (name, addr) in link_viewers()? {
         expect_link(addr, name, &body, want)?;
         // An identical repeat is the same answer.
         expect_link(addr, name, &body, want)?;
         // With scroll off the line is drawn and no reason is given.
-        let off = format!("source 2.25.44000 {source}\ntarget 1 0 0 2.25.44000 {CORONAL}\n");
+        let off = format!("source 0 ref 2.25.44000 {source}\ntarget 1 0 0 2.25.44000 {CORONAL}\n");
         expect_link(
             addr,
             name,
             &off,
-            r#"{"targets":[{"cell":1,"index":null,"line":[0.5,10.5,127.5,10.5],"reason":""}]}"#,
+            concat!(
+                r#"{"sources":[{"cell":0,"purpose":"ref","uid":"2.25.44000","targets":"#,
+                r#"[{"cell":1,"index":null,"line":[0.5,10.5,127.5,10.5],"reason":""}]}]}"#
+            ),
         )?;
     }
     Ok(())
@@ -4683,7 +4733,7 @@ fn link_route_scrolls_to_the_nearest_position() -> Result<(), String> {
     let source = axial_token("5e0");
     let stack = [axial_token("0e0"), axial_token("2.5e0"), axial_token("5e0")];
     let body = format!(
-        "source 2.25.44000 {source}\ntarget 4 0 1 2.25.44000 {} 2.25.44000 {} 2.25.44000 {}",
+        "source 4 ref 2.25.44000 {source}\ntarget 5 0 1 2.25.44000 {} 2.25.44000 {} 2.25.44000 {}",
         stack[0], stack[1], stack[2]
     );
     for (name, addr) in link_viewers()? {
@@ -4691,15 +4741,21 @@ fn link_route_scrolls_to_the_nearest_position() -> Result<(), String> {
             addr,
             name,
             &body,
-            r#"{"targets":[{"cell":4,"index":2,"line":null,"reason":"parallel"}]}"#,
+            concat!(
+                r#"{"sources":[{"cell":4,"purpose":"ref","uid":"2.25.44000","targets":"#,
+                r#"[{"cell":5,"index":2,"line":null,"reason":"parallel"}]}]}"#
+            ),
         )?;
         // Already on the nearest image: it does not move.
-        let still = body.replacen("target 4 0 1", "target 4 2 1", 1);
+        let still = body.replacen("target 5 0 1", "target 5 2 1", 1);
         expect_link(
             addr,
             name,
             &still,
-            r#"{"targets":[{"cell":4,"index":null,"line":null,"reason":"parallel"}]}"#,
+            concat!(
+                r#"{"sources":[{"cell":4,"purpose":"ref","uid":"2.25.44000","targets":"#,
+                r#"[{"cell":5,"index":null,"line":null,"reason":"parallel"}]}]}"#
+            ),
         )?;
     }
     Ok(())
@@ -4711,15 +4767,25 @@ fn link_route_refuses_another_frame() -> Result<(), String> {
     // C.7.4.1.1.1, and no registration is done. A missing source UID links
     // nothing either.
     let source = axial_token("5e0");
-    let want = r#"{"targets":[{"cell":1,"index":null,"line":null,"reason":"frame-of-reference"}]}"#;
+    let want = concat!(
+        r#"{"sources":[{"cell":0,"purpose":"ref","uid":"2.25.44000","targets":"#,
+        r#"[{"cell":1,"index":null,"line":null,"reason":"frame-of-reference"}]}]}"#
+    );
     for (name, addr) in link_viewers()? {
-        let other = format!("source 2.25.44000 {source}\ntarget 1 0 1 2.25.44001 {CORONAL}");
+        let other = format!("source 0 ref 2.25.44000 {source}\ntarget 1 0 1 2.25.44001 {CORONAL}");
         expect_link(addr, name, &other, want)?;
-        let missing = format!("source - {source}\ntarget 1 0 1 2.25.44000 {CORONAL}");
-        expect_link(addr, name, &missing, want)?;
+        // A source with no UID links nothing either, and the reply carries
+        // the `-` the body sent.
+        let missing = format!("source 0 ref - {source}\ntarget 1 0 1 2.25.44000 {CORONAL}");
+        expect_link(
+            addr,
+            name,
+            &missing,
+            r#"{"sources":[{"cell":0,"purpose":"ref","uid":"-","targets":[{"cell":1,"index":null,"line":null,"reason":"frame-of-reference"}]}]}"#,
+        )?;
         // One listed image in another frame refuses the whole target.
         let mixed = format!(
-            "source 2.25.44000 {source}\ntarget 1 0 1 2.25.44000 {CORONAL} 2.25.44001 {CORONAL}"
+            "source 0 ref 2.25.44000 {source}\ntarget 1 0 1 2.25.44000 {CORONAL} 2.25.44001 {CORONAL}"
         );
         expect_link(addr, name, &mixed, want)?;
     }
@@ -4733,15 +4799,30 @@ fn link_route_refuses_a_missing_plane() -> Result<(), String> {
     // skipping the gap would move it on a list it cannot place.
     let source = axial_token("5e0");
     let body = format!(
-        "source 2.25.44000 {source}\ntarget 1 0 1 2.25.44000 {} 2.25.44000 - 2.25.44000 {}",
+        "source 0 ref 2.25.44000 {source}\ntarget 1 0 1 2.25.44000 {} 2.25.44000 - 2.25.44000 {}",
         axial_token("0e0"),
         axial_token("5e0")
     );
-    let want = r#"{"targets":[{"cell":1,"index":null,"line":null,"reason":"no-plane"}]}"#;
     for (name, addr) in link_viewers()? {
-        expect_link(addr, name, &body, want)?;
-        let sourceless = format!("source 2.25.44000 -\ntarget 1 0 1 2.25.44000 {CORONAL}");
-        expect_link(addr, name, &sourceless, want)?;
+        expect_link(
+            addr,
+            name,
+            &body,
+            concat!(
+                r#"{"sources":[{"cell":0,"purpose":"ref","uid":"2.25.44000","targets":"#,
+                r#"[{"cell":1,"index":null,"line":null,"reason":"no-plane"}]}]}"#
+            ),
+        )?;
+        let sourceless = format!("source 0 ref 2.25.44000 -\ntarget 1 0 1 2.25.44000 {CORONAL}");
+        expect_link(
+            addr,
+            name,
+            &sourceless,
+            concat!(
+                r#"{"sources":[{"cell":0,"purpose":"ref","uid":"2.25.44000","targets":"#,
+                r#"[{"cell":1,"index":null,"line":null,"reason":"no-plane"}]}]}"#
+            ),
+        )?;
     }
     Ok(())
 }
@@ -4751,21 +4832,29 @@ fn link_route_answers_each_target() -> Result<(), String> {
     // Two targets in one body: cell 2 another frame, cell 5 `C`.
     let source = axial_token("5e0");
     let body = format!(
-        "source 2.25.44000 {source}\ntarget 2 0 0 2.25.1 {CORONAL}\ntarget 5 0 0 2.25.44000 {CORONAL}"
+        "source 0 ref 2.25.44000 {source}\ntarget 2 0 0 2.25.1 {CORONAL}\ntarget 5 0 0 2.25.44000 {CORONAL}"
     );
     let want = concat!(
-        r#"{"targets":[{"cell":2,"index":null,"line":null,"reason":"frame-of-reference"},"#,
-        r#"{"cell":5,"index":null,"line":[0.5,10.5,127.5,10.5],"reason":""}]}"#
+        r#"{"sources":[{"cell":0,"purpose":"ref","uid":"2.25.44000","targets":"#,
+        r#"[{"cell":2,"index":null,"line":null,"reason":"frame-of-reference"},"#,
+        r#"{"cell":5,"index":null,"line":[0.5,10.5,127.5,10.5],"reason":""}]}]}"#
     );
     for (name, addr) in link_viewers()? {
         expect_link(addr, name, &body, want)?;
-        // A source with no target is an empty answer.
+        // A source with no target is an empty answer, and the one-source
+        // form without a cell and a purpose is refused.
         expect_link(
             addr,
             name,
-            &format!("source - {source}"),
-            r#"{"targets":[]}"#,
+            &format!("source 0 ref - {source}"),
+            r#"{"sources":[{"cell":0,"purpose":"ref","uid":"-","targets":[]}]}"#,
         )?;
+        let (header, _) = post_link(addr, format!("source - {source}").as_bytes())?;
+        if !header.starts_with("HTTP/1.1 400 ") {
+            return Err(format!(
+                "{name}: the one-source form was accepted: {header}"
+            ));
+        }
     }
     Ok(())
 }
@@ -4775,7 +4864,7 @@ fn link_route_refuses_a_malformed_body() -> Result<(), String> {
     // AC13. The page sends only text this process wrote, so anything else
     // is 400 `link` and links nothing.
     let source = axial_token("5e0");
-    let good = format!("source 2.25.44000 {source}\ntarget 1 0 1 2.25.44000 {CORONAL}");
+    let good = format!("source 0 ref 2.25.44000 {source}\ntarget 1 0 1 2.25.44000 {CORONAL}");
     let non_unit = "0e0,0e0,0e0,2e0,0e0,0e0,0e0,1e0,0e0,7e-1,5e-1,96,128";
     let wide_field = format!(
         "{},0e0,0e0,1e0,0e0,0e0,0e0,1e0,0e0,7e-1,5e-1,96,128",
@@ -4784,23 +4873,38 @@ fn link_route_refuses_a_malformed_body() -> Result<(), String> {
     let cases: Vec<(&str, String)> = vec![
         ("empty", String::new()),
         ("no source", format!("target 1 0 1 2.25.44000 {CORONAL}")),
+        // Two source lines are well formed, so the refusal is the one-ref
+        // rule, and a body of one ref and one cut is the control below.
         (
-            "two sources",
-            format!("source - {source}\nsource - {source}"),
+            "two ref sources",
+            format!("source 0 ref - {source}\nsource 0 ref - {source}"),
         ),
         (
             "an unknown word",
             format!("{good}\nmove 1 0 1 2.25.44000 {CORONAL}"),
         ),
         (
-            "a source field more",
-            format!("source 2.25.44000 {source} 1\ntarget 1 0 1 - -"),
+            "a source word after a target line",
+            format!("{good}\nsource 2 cut - {source}"),
         ),
-        ("a source field less", "source 2.25.44000".to_owned()),
+        (
+            "a source field more",
+            format!("source 0 ref 2.25.44000 {source} 1\ntarget 1 0 1 - -"),
+        ),
+        ("a source field less", "source 0 ref 2.25.44000".to_owned()),
+        ("a source without a cell", format!("source - {source}")),
+        (
+            "a source cell past 8",
+            format!("source 9 ref - {source}\ntarget 1 0 1 - -"),
+        ),
+        (
+            "an unknown purpose",
+            format!("source 0 link - {source}\ntarget 1 0 1 - -"),
+        ),
         ("a double space", good.replacen("target 1", "target  1", 1)),
         (
             "a blank line",
-            format!("source - {source}\n\ntarget 1 0 1 - -"),
+            format!("source 0 ref - {source}\n\ntarget 1 0 1 - -"),
         ),
         ("two trailing newlines", format!("{good}\n\n")),
         ("a carriage return", good.replace('\n', "\r\n")),
@@ -4832,9 +4936,9 @@ fn link_route_refuses_a_malformed_body() -> Result<(), String> {
         ),
         (
             "a uid without a plane",
-            format!("source - {source}\ntarget 1 0 1 2.25.44000"),
+            format!("source 0 ref - {source}\ntarget 1 0 1 2.25.44000"),
         ),
-        ("no image", format!("source - {source}\ntarget 1 0 1")),
+        ("no image", format!("source 0 ref - {source}\ntarget 1 0 1")),
         (
             "shown out of range",
             good.replacen("target 1 0 1", "target 1 1 1", 1),
@@ -4868,6 +4972,13 @@ fn link_route_refuses_a_malformed_body() -> Result<(), String> {
         if !header.starts_with("HTTP/1.1 200 ") {
             return Err(format!("{name}: the good body was refused: {header}"));
         }
+        // Two source lines that differ in purpose are one body, not a
+        // refusal: the one-ref rule refuses two ref lines only.
+        let two = format!("source 0 ref - {source}\nsource 0 cut - {source}");
+        let (header, _) = post_link(addr, two.as_bytes())?;
+        if !header.starts_with("HTTP/1.1 200 ") {
+            return Err(format!("{name}: a ref and a cut were refused: {header}"));
+        }
     }
     Ok(())
 }
@@ -4882,12 +4993,16 @@ fn widest(digit: char, exponent: &str) -> String {
 #[test]
 fn link_body_cap_admits_the_largest_body() -> Result<(), String> {
     // AC13, the declared-length cap. The largest body the page can send:
-    // a 64 character UID on every line, PS3.5 Table 6.2-1, a token whose
-    // eleven `f64` fields are 24 characters and whose two `u32` fields are
-    // 10, eight targets, which is MAX_SIDE 3 squared less the source, each
-    // listing FRAME_LIST_CAP images and showing the last, and a newline after
-    // every line. It is accepted whole, and one byte more is refused from
-    // the declared length before any body is sent.
+    // 65536 source lines, which is LINK_SOURCES, each of the longest 385
+    // characters the grammar admits, a count field of ten digits so a
+    // leading-zero cell, the four character `grid` purpose, a 64 character
+    // UID on every line, PS3.5 Table 6.2-1, and a token whose eleven `f64`
+    // fields are 24 characters and whose two `u32` fields are 10, and nine
+    // targets, which is MAX_SIDE 3 squared now a target line's cell may
+    // equal a source cell, each listing FRAME_LIST_CAP images and showing
+    // the last, and a newline after every line. It is accepted whole, and
+    // one byte more is refused from the declared length before any body is
+    // sent.
     let uid = format!("2.25.{}", "1".repeat(59));
     let zero = widest('0', "0");
     let one = widest('1', "0");
@@ -4916,8 +5031,18 @@ fn link_body_cap_admits_the_largest_body() -> Result<(), String> {
     }
     let image = format!(" {uid} {token}");
     let shown = FRAME_LIST_CAP - 1;
-    let mut body = format!("source {uid} {token}\n");
-    for cell in 1..=8 {
+    let mut body = String::new();
+    for _ in 0..LINK_SOURCES {
+        let line = format!("source 0000000001 grid {uid} {token}\n");
+        if line.len() != 385 {
+            return Err(format!(
+                "the largest source line is {} characters",
+                line.len()
+            ));
+        }
+        body.push_str(&line);
+    }
+    for cell in 0..9 {
         body.push_str(&format!("target {cell} {shown} 1"));
         for _ in 0..FRAME_LIST_CAP {
             body.push_str(&image);
@@ -4933,12 +5058,15 @@ fn link_body_cap_admits_the_largest_body() -> Result<(), String> {
         request.extend_from_slice(body.as_bytes());
         let response = long_exchange(addr, &request)?;
         let (header, reply) = split_http(&response)?;
-        // Every image is at the same position, so each target moves to the
-        // first, index 0, and the axial planes are parallel.
+        // Every image is at the same position, so each pair's line is
+        // refused as parallel, and a grid pair answers a null index
+        // however the scroll field is set.
         let reply = std::str::from_utf8(reply).map_err(|_| "the reply is not text".to_owned())?;
+        let prefix =
+            format!(r#"{{"sources":[{{"cell":1,"purpose":"grid","uid":"{uid}","targets":"#);
         if !header.starts_with("HTTP/1.1 200 ")
-            || !reply
-                .starts_with(r#"{"targets":[{"cell":1,"index":0,"line":null,"reason":"parallel"}"#)
+            || !reply.starts_with(&prefix)
+            || !reply.contains(r#"{"cell":0,"index":null,"line":null,"reason":"parallel"}"#)
         {
             return Err(format!("{name}: the largest body was refused: {header}"));
         }
@@ -4975,6 +5103,1135 @@ fn long_exchange(addr: SocketAddr, request: &[u8]) -> Result<Vec<u8>, String> {
         .read_to_end(&mut response)
         .map_err(|error| error.to_string())?;
     Ok(response)
+}
+
+// F-252 slice C, `POST /cursor`. The fixtures are the crate fixture's own,
+// hand-computed from PS3.3 C.7.6.2.1.1 and PS3.3 10.7.1.3 in
+// `crates/ocelli-viewport/tests/cursor.rs`: source S has IPP (0, 0, 4),
+// row cosine X (1, 0, 0), column cosine Y (0, 1, 0), Pixel Spacing row 0.5
+// then column 2.0, 3 rows and 4 columns, and target T1 has IPP (6, 0, 8),
+// row cosine (0, 1, 0), column cosine (0, 0, -1), the same spacings, 20
+// rows and 8 columns, whose unit normal is (0,1,0) x (0,0,-1) = (-1, 0, 0).
+// All spacings are powers of two, so every value below is exact in binary
+// `f64`.
+
+/// Source S as a plane token.
+const CURSOR_SOURCE: &str = "0e0,0e0,4e0,1e0,0e0,0e0,0e0,1e0,0e0,5e-1,2e0,3,4";
+/// Source S0, S with Rows 1 and Pixel Spacing `0\2`, the zero row spacing
+/// PS3.3 10.7.1.3 allows on a single row.
+const CURSOR_SOURCE_ZERO_ROW: &str = "0e0,0e0,4e0,1e0,0e0,0e0,0e0,1e0,0e0,0e0,2e0,1,4";
+/// Target T1 as a plane token.
+const CURSOR_TARGET: &str = "6e0,0e0,8e0,0e0,1e0,0e0,0e0,0e0,-1e0,5e-1,2e0,20,8";
+/// Target T2, T1 with IPP (6, 0, 7.75) and Rows 8.
+const CURSOR_TARGET_SHORT: &str = "6e0,0e0,7.75e0,0e0,1e0,0e0,0e0,0e0,-1e0,5e-1,2e0,8,8";
+/// Target T3, T1 with Rows 8.
+const CURSOR_TARGET_EIGHT_ROWS: &str = "6e0,0e0,8e0,0e0,1e0,0e0,0e0,0e0,-1e0,5e-1,2e0,8,8";
+/// A plane shaped like T1 at IPP (10, 0, 8), 6 mm from the AC1 point, and
+/// one at IPP (16, 0, 8), 12 mm away, for a target the cursor refuses
+/// wherever it shows.
+const CURSOR_TARGET_SIX_MM: &str = "1e1,0e0,8e0,0e0,1e0,0e0,0e0,0e0,-1e0,5e-1,2e0,20,8";
+const CURSOR_TARGET_TWELVE_MM: &str = "1.6e1,0e0,8e0,0e0,1e0,0e0,0e0,0e0,-1e0,5e-1,2e0,20,8";
+
+fn post_cursor(addr: SocketAddr, body: &[u8]) -> Result<(String, String), String> {
+    let response = exchange(addr, &http_post_to("/cursor", "", body))?;
+    let (header, body) = split_http(&response)?;
+    Ok((
+        header.to_owned(),
+        String::from_utf8_lossy(body).into_owned(),
+    ))
+}
+
+fn expect_cursor(addr: SocketAddr, name: &str, body: &str, want: &str) -> Result<(), String> {
+    let (header, reply) = post_cursor(addr, body.as_bytes())?;
+    if !header.starts_with("HTTP/1.1 200 ") || reply != want {
+        return Err(format!("{name}: {header} {reply}"));
+    }
+    Ok(())
+}
+
+/// The three numbers of the one `"point"` array in a reply, read back for
+/// the round-trip row.
+fn point_numbers(reply: &str) -> Result<[f64; 3], String> {
+    let mark = r#""point":["#;
+    let at = reply
+        .find(mark)
+        .ok_or_else(|| "the reply carries no point".to_owned())?
+        + mark.len();
+    let end = reply[at..]
+        .find(']')
+        .ok_or_else(|| "the point does not close".to_owned())?
+        + at;
+    let mut numbers = [0.0; 3];
+    for (slot, field) in reply[at..end].split(',').enumerate() {
+        *numbers
+            .get_mut(slot)
+            .ok_or_else(|| "the point carries more than three numbers".to_owned())? = field
+            .parse()
+            .map_err(|_| format!("{field} is not a number"))?;
+    }
+    Ok(numbers)
+}
+
+#[test]
+fn cursor_route_draws_the_hand_computed_projection() -> Result<(), String> {
+    // AC1. The page point (2.5, 1.5) is the index (2, 1) by the half-pixel
+    // convention, and PS3.3 C.7.6.2.1.1's Equation C.7.6.2.1-1,
+    // Pxyz = Sxyz + Xxyz * Δi * i + Yxyz * Δj * j, with PS3.3 10.7.1.3's
+    // order, Δi the column spacing 2.0 and Δj the row spacing 0.5, gives
+    // (0,0,4) + (1,0,0) * 2.0 * 2 + (0,1,0) * 0.5 * 1 = (4, 0.5, 4). On T1,
+    // p - IPP = (-2, 0.5, -4), whose distance along the normal (-1, 0, 0)
+    // is 2, and the projection reads i = 0.5 / 2.0 = 0.25 and
+    // j = 4 / 0.5 = 8. The page point is (0.75, 8.5), inside 8 by 20 with
+    // the edges included, and 2 mm is below the 5 mm display threshold, so
+    // the cursor is drawn.
+    let body = format!(
+        "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 0 2.25.44000 {CURSOR_TARGET}"
+    );
+    let want = concat!(
+        r#"{"point":[4,0.5,4],"targets":"#,
+        r#"[{"cell":1,"shown":0,"x":0.75,"y":8.5}]}"#
+    );
+    for (name, addr) in link_viewers()? {
+        expect_cursor(addr, name, &body, want)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_route_refuses_at_the_threshold() -> Result<(), String> {
+    // AC4, ReferenceCursors.js:275: the cursor is drawn only while the
+    // distance is below the 5 mm display threshold. The page point
+    // (1.125, 1.5) is the index (0.625, 1), whose world x is
+    // 0.625 * 2.0 = 1.25 by C.7.6.2.1.1, so the distance to T1's plane
+    // x = 6 is 6 - 1.25 = 4.75, drawn. Page x 1.0 is the index 0.5, world
+    // x 1.0, distance exactly 5.0, refused. Page x 0.5 is the index 0,
+    // world x 0, distance 6, refused. Every drawn projection reads
+    // (0.75, 8.5), the same i = 0.25 and j = 8 as AC1.
+    let body = |x: &str| {
+        format!(
+            "source 0 2.25.44000 {CURSOR_SOURCE} {x} 1.5\ntarget 1 0 2.25.44000 {CURSOR_TARGET}"
+        )
+    };
+    for (name, addr) in link_viewers()? {
+        expect_cursor(
+            addr,
+            name,
+            &body("1.125"),
+            concat!(
+                r#"{"point":[1.25,0.5,4],"targets":"#,
+                r#"[{"cell":1,"shown":0,"x":0.75,"y":8.5}]}"#
+            ),
+        )?;
+        expect_cursor(
+            addr,
+            name,
+            &body("1.0"),
+            concat!(
+                r#"{"point":[1,0.5,4],"targets":"#,
+                r#"[{"cell":1,"shown":0,"refused":"threshold"}]}"#
+            ),
+        )?;
+        expect_cursor(
+            addr,
+            name,
+            &body("0.5"),
+            concat!(
+                r#"{"point":[0,0.5,4],"targets":"#,
+                r#"[{"cell":1,"shown":0,"refused":"threshold"}]}"#
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_route_answers_each_target_size() -> Result<(), String> {
+    // AC5. T2 is T1 with IPP (6, 0, 7.75) and Rows 8: the AC1 point gives
+    // p - IPP = (-2, 0.5, -3.75), distance 2 along the normal, and the
+    // projection reads i = 0.5 / 2.0 = 0.25 and j = 3.75 / 0.5 = 7.5, so
+    // the page point is (0.75, 8.0), inside Rows 8 by the edge rule, drawn.
+    // T3 is T1 with Rows 8: j = 4 / 0.5 = 8, so the page point
+    // (0.75, 8.5) is past Rows 8, and the cursor is refused as outside
+    // while the shown slice it names still stands.
+    let short = format!(
+        "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 0 2.25.44000 {CURSOR_TARGET_SHORT}"
+    );
+    let eight = format!(
+        "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 0 2.25.44000 {CURSOR_TARGET_EIGHT_ROWS}"
+    );
+    for (name, addr) in link_viewers()? {
+        expect_cursor(
+            addr,
+            name,
+            &short,
+            concat!(
+                r#"{"point":[4,0.5,4],"targets":"#,
+                r#"[{"cell":1,"shown":0,"x":0.75,"y":8}]}"#
+            ),
+        )?;
+        expect_cursor(
+            addr,
+            name,
+            &eight,
+            concat!(
+                r#"{"point":[4,0.5,4],"targets":"#,
+                r#"[{"cell":1,"shown":0,"refused":"outside"}]}"#
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_route_refuses_a_zero_spacing_source() -> Result<(), String> {
+    // AC5. S0 is S with Rows 1 and Pixel Spacing `0\2`, the zero row
+    // spacing PS3.3 10.7.1.3 allows on a single row. C.7.6.2.1.1's Δj = 0
+    // cannot scale j, and `index_to_world` would substitute 1.0 and read
+    // millimetres as an index, so `point_on_plane` refuses the projection
+    // and the route writes no point and answers every target degenerate.
+    // The page point (2.5, 0.75) is the index (2, 0.25).
+    let body = format!(
+        "source 0 2.25.44000 {CURSOR_SOURCE_ZERO_ROW} 2.5 0.75\ntarget 1 0 2.25.44000 {CURSOR_TARGET}"
+    );
+    let want = r#"{"targets":[{"cell":1,"shown":0,"refused":"degenerate"}]}"#;
+    for (name, addr) in link_viewers()? {
+        expect_cursor(addr, name, &body, want)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_route_answers_a_missing_plane() -> Result<(), String> {
+    // A source whose plane is `-` has no patient point to project, so the
+    // route writes no point and answers every target no-plane. A target
+    // whose only image has no plane is skipped by the nearest-slice scan,
+    // which then has no answer, and is refused degenerate before a slice
+    // is chosen. A body with no target line at all is one drawn point and
+    // an empty list.
+    let dash = format!("source 0 2.25.44000 - 2.5 1.5\ntarget 1 0 2.25.44000 {CURSOR_TARGET}");
+    let no_image_plane =
+        format!("source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 0 2.25.44000 -");
+    let alone = format!("source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5");
+    for (name, addr) in link_viewers()? {
+        expect_cursor(
+            addr,
+            name,
+            &dash,
+            r#"{"targets":[{"cell":1,"shown":0,"refused":"no-plane"}]}"#,
+        )?;
+        expect_cursor(
+            addr,
+            name,
+            &no_image_plane,
+            concat!(
+                r#"{"point":[4,0.5,4],"targets":"#,
+                r#"[{"cell":1,"shown":0,"refused":"degenerate"}]}"#
+            ),
+        )?;
+        expect_cursor(addr, name, &alone, r#"{"point":[4,0.5,4],"targets":[]}"#)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_route_answers_an_mpr_point() -> Result<(), String> {
+    // AC6. A point line is an MPR source: the patient point the volume
+    // worker answered and the source residency's Frame of Reference UID,
+    // both forwarded unread by the page. The reply carries no point field,
+    // and the projection is the one AC1 draws from the page point:
+    // (4, 0.5, 4) on T1 is (0.75, 8.5). Signed zero is the same value:
+    // String(-0) writes "0", so a point the page re-sends reads back as
+    // 0.0 either way, and every rule here compares values, never bits.
+    // Both x spellings measure 6 - 0 = 6 mm to T1 and are refused.
+    let point = "point 2.25.44000 4 0.5 4\ntarget 1 0 2.25.44000 ";
+    let body = format!("{point}{CURSOR_TARGET}");
+    let zero =
+        |x: &str| format!("point 2.25.44000 {x} 0.5 4\ntarget 1 0 2.25.44000 {CURSOR_TARGET}");
+    let refused = r#"{"targets":[{"cell":1,"shown":0,"refused":"threshold"}]}"#;
+    for (name, addr) in link_viewers()? {
+        expect_cursor(
+            addr,
+            name,
+            &body,
+            r#"{"targets":[{"cell":1,"shown":0,"x":0.75,"y":8.5}]}"#,
+        )?;
+        expect_cursor(addr, name, &zero("-0"), refused)?;
+        expect_cursor(addr, name, &zero("0"), refused)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_route_refuses_another_frame() -> Result<(), String> {
+    // AC6. A target whose UID differs from the source's, or that names no
+    // UID, is a different or unidentified Frame of Reference, PS3.3
+    // C.7.4.1.1.1, and links nothing. A source that names no UID links
+    // nothing either. Every refusal echoes the request's shown, so nothing
+    // moves across frames, and the source's own projection is still
+    // written.
+    let other = format!(
+        "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 0 2.25.44001 {CURSOR_TARGET}"
+    );
+    let unnamed =
+        format!("source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 0 - {CURSOR_TARGET}");
+    let sourceless =
+        format!("source 0 - {CURSOR_SOURCE} 2.5 1.5\ntarget 1 0 2.25.44000 {CURSOR_TARGET}");
+    let want = concat!(
+        r#"{"point":[4,0.5,4],"targets":"#,
+        r#"[{"cell":1,"shown":0,"refused":"frame-of-reference"}]}"#
+    );
+    for (name, addr) in link_viewers()? {
+        expect_cursor(addr, name, &other, want)?;
+        expect_cursor(addr, name, &unnamed, want)?;
+        expect_cursor(addr, name, &sourceless, want)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_route_carries_the_moved_shown() -> Result<(), String> {
+    // The target lists two planes 6 mm and 12 mm from the AC1 point and
+    // shows the second. The nearest slice is the first, so the shown moves
+    // from 1 to 0, and 6 mm is not below the 5 mm display threshold
+    // (ReferenceCursors.js:275), so the cursor is refused. The refusal
+    // still carries the new shown, so the target scrolls even where the
+    // cursor is not drawn, as cornerstone syncs before it filters
+    // (ReferenceCursors.js:135-137 before :275).
+    let body = format!(
+        "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 1 2.25.44000 {CURSOR_TARGET_SIX_MM} 2.25.44000 {CURSOR_TARGET_TWELVE_MM}"
+    );
+    let want = concat!(
+        r#"{"point":[4,0.5,4],"targets":"#,
+        r#"[{"cell":1,"shown":0,"refused":"threshold"}]}"#
+    );
+    for (name, addr) in link_viewers()? {
+        expect_cursor(addr, name, &body, want)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_route_carries_the_moved_shown_when_drawn() -> Result<(), String> {
+    // The target lists T1 and the 12 mm plane and shows the second. The
+    // nearest slice is the first: PS3.3 C.7.6.2.1.1 puts the AC1 source
+    // page (2.5, 1.5) at the world point (4, 0.5, 4), which lies 2 mm from
+    // T1's plane at x 6 and 12 mm from the plane at x 16, so the shown
+    // moves from 1 to 0. 2 mm is below the 5 mm display threshold
+    // (ReferenceCursors.js:275), so the cursor is drawn at AC1's page point
+    // (0.75, 8.5). The drawn answer still carries the new shown, so the
+    // page scrolls the target under the cursor in the primary case, where
+    // the nearest slice is drawable.
+    let body = format!(
+        "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 1 2.25.44000 {CURSOR_TARGET} 2.25.44000 {CURSOR_TARGET_TWELVE_MM}"
+    );
+    let want = concat!(
+        r#"{"point":[4,0.5,4],"targets":"#,
+        r#"[{"cell":1,"shown":0,"x":0.75,"y":8.5}]}"#
+    );
+    for (name, addr) in link_viewers()? {
+        expect_cursor(addr, name, &body, want)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_route_carries_the_moved_shown_outside() -> Result<(), String> {
+    // The target lists T3, Rows 8, and the 12 mm plane and shows the
+    // second. The nearest slice is the first, 2 mm from the AC1 point
+    // against 12 mm, so the shown moves from 1 to 0. AC5's projection puts
+    // the cursor at j = 4 / 0.5 = 8 on T1's geometry, page y 8.5, past
+    // T3's 8 rows (PS3.3 C.7.6.2.1.1 and 10.7.1.3), so the answer is
+    // refused `outside`. The refusal still carries the new shown.
+    let body = format!(
+        "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 1 2.25.44000 {CURSOR_TARGET_EIGHT_ROWS} 2.25.44000 {CURSOR_TARGET_TWELVE_MM}"
+    );
+    let want = concat!(
+        r#"{"point":[4,0.5,4],"targets":"#,
+        r#"[{"cell":1,"shown":0,"refused":"outside"}]}"#
+    );
+    for (name, addr) in link_viewers()? {
+        expect_cursor(addr, name, &body, want)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_route_round_trips_the_point() -> Result<(), String> {
+    // AC6. Page y 2.0001 on S has no short decimal world form: the index is
+    // 2.0001 - 0.5 = 1.5001000000000002 (the subtraction is exact in f64),
+    // whose world y is 1.5001000000000002 * 0.5 = 0.7500500000000001 by
+    // C.7.6.2.1.1, the halving exact. The reply writes it with Rust's `{}`,
+    // the shortest text that parses back to the same value, which
+    // JSON.parse and String both round-trip, so the point the page reads
+    // back is the value Rust computed. The row reads the three numbers
+    // back, re-sends them on a point line written with this file's own
+    // js_string, the model of String(number), and the route answers the
+    // same projection drawn: the point lies 2 mm from T1's plane, below the
+    // 5 mm threshold (ReferenceCursors.js:275), at the page point
+    // 0.7500500000000001 / 2.0 + 0.5 = 0.875025, y (8 - 4) / 0.5 + 0.5 =
+    // 8.5 (C.7.6.2.1.1), inside 8 by 20. The drawn answer pins the
+    // re-sent value: the last written digit of the y text picks between
+    // three neighbouring f64 values, and each writes a different page x,
+    // 0.8750249999999999, 0.875025 and 0.8750250000000002, so a text that
+    // parses to a different value is red.
+    let body = format!(
+        "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 2.0001\ntarget 1 0 2.25.44000 {CURSOR_TARGET}"
+    );
+    let want = concat!(
+        r#"{"point":[4,0.7500500000000001,4],"targets":"#,
+        r#"[{"cell":1,"shown":0,"x":0.875025,"y":8.5}]}"#
+    );
+    let round = r#"{"targets":[{"cell":1,"shown":0,"x":0.875025,"y":8.5}]}"#;
+    for (name, addr) in link_viewers()? {
+        let (header, reply) = post_cursor(addr, body.as_bytes())?;
+        if !header.starts_with("HTTP/1.1 200 ") || reply != want {
+            return Err(format!("{name}: {header} {reply}"));
+        }
+        let [x, y, z] = point_numbers(&reply)?;
+        let sent = format!(
+            "point 2.25.44000 {} {} {}\ntarget 1 0 2.25.44000 {CURSOR_TARGET}",
+            js_string(x)?,
+            js_string(y)?,
+            js_string(z)?
+        );
+        expect_cursor(addr, name, &sent, round)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_route_refuses_a_malformed_body() -> Result<(), String> {
+    // AC6. The page sends only text this process wrote, so anything else
+    // is 400 `cursor` and moves nothing. Every number field is parsed as
+    // `f64` and must be finite, because Rust's parse accepts NaN and inf,
+    // and no number field may be longer than the measured String(number)
+    // bound. The two target-cap rows' bodies stay far under the body cap,
+    // so the parse is the only guard against them.
+    let good = format!(
+        "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 0 2.25.44000 {CURSOR_TARGET}"
+    );
+    let long_field = "0".repeat(26);
+    let wide_cosine = "0e0,0e0,0e0,2e0,0e0,0e0,0e0,1e0,0e0,5e-1,2e0,3,4";
+    let cases: Vec<(&str, String)> = vec![
+        ("empty", String::new()),
+        (
+            "a target first",
+            format!("target 1 0 2.25.44000 {CURSOR_TARGET}"),
+        ),
+        (
+            "a second source line",
+            format!("{good}\nsource 2 2.25.44000 {CURSOR_SOURCE} 1 1"),
+        ),
+        (
+            "a point line after a source",
+            format!("{good}\npoint 2.25.44000 1 2 3"),
+        ),
+        (
+            "a source line after a point",
+            format!("point 2.25.44000 1 2 3\nsource 0 2.25.44000 {CURSOR_SOURCE} 1 1"),
+        ),
+        (
+            "an unknown word",
+            format!("{good}\nmove 1 0 2.25.44000 {CURSOR_TARGET}"),
+        ),
+        (
+            "a target naming the source cell",
+            format!(
+                "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 0 0 2.25.44000 {CURSOR_TARGET}"
+            ),
+        ),
+        (
+            "a repeated target cell",
+            format!("{good}\ntarget 1 0 2.25.44000 {CURSOR_TARGET}"),
+        ),
+        (
+            "a source cell past 8",
+            format!(
+                "source 9 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 0 2.25.44000 {CURSOR_TARGET}"
+            ),
+        ),
+        (
+            "a target cell past 8",
+            format!(
+                "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 9 0 2.25.44000 {CURSOR_TARGET}"
+            ),
+        ),
+        (
+            "a target with one image too many",
+            format!(
+                "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 0{}",
+                " - -".repeat(FRAME_LIST_CAP + 1)
+            ),
+        ),
+        (
+            "a source field more",
+            format!(
+                "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5 0\ntarget 1 0 2.25.44000 {CURSOR_TARGET}"
+            ),
+        ),
+        (
+            "a source field less",
+            format!("source 0 2.25.44000 {CURSOR_SOURCE} 2.5"),
+        ),
+        ("a point field less", "point 2.25.44000 4 0.5".to_owned()),
+        (
+            "a point field more",
+            format!("point 2.25.44000 4 0.5 4 0\ntarget 1 0 2.25.44000 {CURSOR_TARGET}"),
+        ),
+        (
+            "a target without an image",
+            format!("source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 0"),
+        ),
+        (
+            "a shown past the list",
+            format!(
+                "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 1 2.25.44000 {CURSOR_TARGET}"
+            ),
+        ),
+        ("a negative cell", good.replacen("source 0", "source -1", 1)),
+        ("a double space", good.replacen("target 1", "target  1", 1)),
+        (
+            "a blank line",
+            format!(
+                "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\n\ntarget 1 0 2.25.44000 {CURSOR_TARGET}"
+            ),
+        ),
+        ("two trailing newlines", format!("{good}\n\n")),
+        ("a carriage return", good.replace('\n', "\r\n")),
+        (
+            "a non-ASCII byte",
+            good.replacen("2.25.44000", "2.25.4400\u{00e9}", 1),
+        ),
+        (
+            "a UID with a letter",
+            good.replacen("2.25.44000", "2.25.4400a", 1),
+        ),
+        (
+            "a 65 character UID",
+            good.replacen("2.25.44000", &"1".repeat(65), 1),
+        ),
+        (
+            "a non-unit cosine",
+            good.replacen(CURSOR_SOURCE, wide_cosine, 1),
+        ),
+        (
+            "a 26 character number",
+            good.replacen(" 2.5 1.5", &format!(" 2.5 {long_field}"), 1),
+        ),
+        ("not a number", good.replacen(" 2.5 1.5", " x 1.5", 1)),
+        ("infinity", good.replacen(" 2.5 1.5", " inf 1.5", 1)),
+        (
+            "negative infinity",
+            good.replacen(" 2.5 1.5", " 2.5 -inf", 1),
+        ),
+        ("NaN", good.replacen(" 2.5 1.5", " 2.5 NaN", 1)),
+        ("a NaN point", "point 2.25.44000 NaN 0.5 4".to_owned()),
+        ("an inf point z", "point 2.25.44000 4 0.5 inf".to_owned()),
+        (
+            "a file",
+            String::from_utf8_lossy(&slice(2).unwrap_or_default()).into_owned(),
+        ),
+    ];
+    for (name, addr) in link_viewers()? {
+        for (case, body) in &cases {
+            let (header, _) = post_cursor(addr, body.as_bytes())?;
+            if !header.starts_with("HTTP/1.1 400 ")
+                || header_line(&header, "X-Ocelli-Error") != Some("cursor")
+            {
+                return Err(format!("{name} {case}: {header}"));
+            }
+        }
+        // The control: the well-formed body, with one trailing newline.
+        let (header, _) = post_cursor(addr, format!("{good}\n").as_bytes())?;
+        if !header.starts_with("HTTP/1.1 200 ") {
+            return Err(format!("{name}: the good body was refused: {header}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_number_field_measures_javascript_string() -> Result<(), String> {
+    // The number fields the page writes are String(number) texts, so the
+    // field bound and the body cap are measured over the extremes, never
+    // guessed. The measurement runs on js_string below, a Rust model of
+    // ECMA-262 Number::toString(10), not on JavaScript itself, and node
+    // cross-checks the model on the two pinned extreme texts. The longest
+    // fixed-notation form sits at the boundary where
+    // the decimal exponent leaves fixed notation: a sign, `0.`, five zeros
+    // and seventeen significant digits, `-0.0000010000000000000002`, 25
+    // characters. The longest exponential form is the negative extreme,
+    // `-1.7976931348623157e+308`, 24. Seventeen significant digits are the
+    // most a shortest round-trip form ever needs, so no finite `f64`
+    // writes longer.
+    let extremes = [
+        f64::MAX,
+        -f64::MAX,
+        f64::MIN_POSITIVE,
+        -f64::MIN_POSITIVE,
+        f64::MIN_POSITIVE * f64::EPSILON,
+        -(f64::MIN_POSITIVE * f64::EPSILON),
+        f64::EPSILON,
+        -f64::EPSILON,
+        9007199254740991.0,
+        -9007199254740991.0,
+        1e20,
+        -1e20,
+        1e21,
+        -1e21,
+        1e-6,
+        -1e-6,
+        1e-7,
+        -1e-7,
+        0.1,
+        -0.1,
+        1.0 / 3.0,
+        -(1.0 / 3.0),
+        1.0000000000000002e-6,
+        -1.0000000000000002e-6,
+        1.0000000000000002e-7,
+        -1.0000000000000002e-7,
+        1.0000000000000002e20,
+        -1.0000000000000002e20,
+    ];
+    // The seventeen-digit shortest forms live just above each decimal
+    // binade's bottom, so the neighbours of every power of ten from 1e-6,
+    // where fixed notation ends, to 1e20, where it ends above, are
+    // measured too.
+    let bases: [f64; 27] = [
+        1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10,
+        1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20,
+    ];
+    let mut values = Vec::from(extremes.as_slice());
+    for base in bases {
+        let mut up = base;
+        let mut down = base;
+        for _ in 0..64 {
+            up = f64::from_bits(up.to_bits() + 1);
+            down = f64::from_bits(down.to_bits() - 1);
+            values.extend_from_slice(&[up, -up, down, -down]);
+        }
+    }
+    let mut longest = 0_usize;
+    let mut longest_text = String::new();
+    for value in &values {
+        let text = js_string(*value)?;
+        // String(number) always reads back to the value it names, signed
+        // zero included, where String(-0) is "0" and -0.0 == 0.0. The
+        // comparison is exact: a shortest round-trip form that parsed to
+        // any other value would break the round-trip row.
+        let read = text
+            .parse::<f64>()
+            .map_err(|_| format!("{text} does not parse"))?;
+        if read.partial_cmp(value) != Some(Ordering::Equal) {
+            return Err(format!("{text} reads back {read}, not {value}"));
+        }
+        if text.len() > longest {
+            longest = text.len();
+            longest_text = text;
+        }
+    }
+    if longest != CURSOR_NUMBER_CHARS {
+        return Err(format!(
+            "the longest String(number) is {longest} characters: {longest_text}"
+        ));
+    }
+    if js_string(-f64::MAX)? != "-1.7976931348623157e+308" {
+        return Err("the negative extreme is not its 24 character text".to_owned());
+    }
+    if js_string(-1.0000000000000002e-6)? != "-0.0000010000000000000002" {
+        return Err("the fixed-notation extreme is not its 25 character text".to_owned());
+    }
+    Ok(())
+}
+
+/// The text JavaScript's `String(number)` writes for a finite `f64`, made
+/// from Rust's `{:e}`, which carries the same shortest round-trip digits:
+/// fixed notation for decimal exponents -6 to 20 and exponential with an
+/// explicit sign otherwise, an integer with no point when the digits end
+/// before the exponent does, and `0` for either zero.
+fn js_string(value: f64) -> Result<String, String> {
+    if value == 0.0 {
+        return Ok("0".to_owned());
+    }
+    let text = format!("{:e}", value);
+    let (mantissa, exponent) = text
+        .split_once('e')
+        .ok_or_else(|| format!("{text} carries no exponent"))?;
+    let exponent: i32 = exponent
+        .parse()
+        .map_err(|_| format!("{text} carries a bad exponent"))?;
+    // The magnitudes the repeats need, without a sign-losing cast.
+    let magnitude = usize::try_from(exponent.unsigned_abs())
+        .map_err(|_| format!("{text} carries a huge exponent"))?;
+    if !(-6..21).contains(&exponent) {
+        let mark = if exponent < 0 { "-" } else { "+" };
+        return Ok(format!("{mantissa}e{mark}{}", exponent.abs()));
+    }
+    let sign = if mantissa.starts_with('-') { "-" } else { "" };
+    let digits: String = mantissa
+        .chars()
+        .filter(|glyph| glyph.is_ascii_digit())
+        .collect();
+    if exponent < 0 {
+        // The exponent is below 0, so the magnitude is above it by one
+        // leading zero at least.
+        return Ok(format!("{sign}0.{}{digits}", "0".repeat(magnitude - 1)));
+    }
+    let split = (magnitude + 1).min(digits.len());
+    let (head, tail) = digits.split_at(split);
+    let zeros = "0".repeat((magnitude + 1).saturating_sub(digits.len()));
+    if tail.is_empty() {
+        Ok(format!("{sign}{head}{zeros}"))
+    } else {
+        Ok(format!("{sign}{head}.{tail}"))
+    }
+}
+
+#[test]
+fn cursor_body_cap_admits_the_largest_body() -> Result<(), String> {
+    // AC6, the declared-length cap. The largest body the page can send: a
+    // point line, which leaves every cell free for targets, of the longest
+    // 149 characters the grammar admits, a 64 character UID, PS3.5 Table
+    // 6.2-1, and three numbers at the measured 25 character String(number)
+    // bound, and nine targets, which is MAX_SIDE 3 squared and every cell
+    // there is, each showing the last of FRAME_LIST_CAP images, each image
+    // a space, a 64 character UID and the widest 296 character token, and
+    // a newline after every line. It is accepted whole, and one byte more
+    // is refused from the declared length before any body is sent.
+    let uid = format!("2.25.{}", "1".repeat(59));
+    let zero = widest('0', "0");
+    let one = widest('1', "0");
+    let token = [
+        zero.clone(),
+        zero.clone(),
+        zero.clone(),
+        one.clone(),
+        zero.clone(),
+        zero.clone(),
+        zero.clone(),
+        one,
+        zero,
+        widest('7', "-1"),
+        widest('5', "-1"),
+        "4294967295".to_owned(),
+        "4294967295".to_owned(),
+    ]
+    .join(",");
+    let number = "-0.0000010000000000000002".to_owned();
+    if uid.len() != 64
+        || number.len() != CURSOR_NUMBER_CHARS
+        || token
+            .split(',')
+            .any(|field| field.len() != 24 && field.len() != 10)
+    {
+        return Err("the largest fields are not their longest".to_owned());
+    }
+    let head = format!("point {uid} {number} {number} {number}\n");
+    if head.len() != 149 {
+        return Err(format!(
+            "the largest point line is {} characters",
+            head.len()
+        ));
+    }
+    let image = format!(" {uid} {token}");
+    let mut body = head;
+    for cell in 0..9 {
+        body.push_str(&format!("target {cell} 65535"));
+        for _ in 0..FRAME_LIST_CAP {
+            body.push_str(&image);
+        }
+        body.push('\n');
+    }
+    if body.len() != CURSOR_BODY_CAP {
+        return Err(format!(
+            "the largest body is {} bytes and the cap is {CURSOR_BODY_CAP}",
+            body.len()
+        ));
+    }
+    for (name, addr) in link_viewers()? {
+        let mut request = format!(
+            "POST /cursor HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {len}\r\n\r\n",
+            len = body.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(body.as_bytes());
+        let response = long_exchange(addr, &request)?;
+        let (header, reply) = split_http(&response)?;
+        let reply = std::str::from_utf8(reply).map_err(|_| "the reply is not text".to_owned())?;
+        // Every image sits on one plane through the origin, so every
+        // distance ties and the nearest-slice scan keeps the highest index
+        // of a tie, the last image the target already shows, and each
+        // target is drawn at the fractional page point of that slice. An
+        // MPR point writes no point field.
+        if !header.starts_with("HTTP/1.1 200 ")
+            || !reply.starts_with("{\"targets\":[{\"cell\":0,\"shown\":65535,\"x\":")
+            || !reply.contains("\"cell\":8")
+            || reply.contains("\"point\"")
+        {
+            return Err(format!(
+                "{name}: the largest body was refused: {header} {reply}"
+            ));
+        }
+        let over = format!(
+            "POST /cursor HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {len}\r\n\r\n",
+            len = body.len() + 1
+        );
+        let response = exchange(addr, over.as_bytes())?;
+        let (header, reply) = split_http(&response)?;
+        if !header.starts_with("HTTP/1.1 400 ")
+            || header_line(header, "X-Ocelli-Error") != Some("cursor")
+            || reply != b"the cursor request is too large"
+        {
+            return Err(format!("{name}: one byte over was not refused: {header}"));
+        }
+    }
+    Ok(())
+}
+
+/// The four numbers of the one `"line"` array in a reply, read back for a
+/// comparison against hand-computed values.
+fn line_numbers(reply: &str) -> Result<[f64; 4], String> {
+    let mark = r#""line":["#;
+    let at = reply
+        .find(mark)
+        .ok_or_else(|| "the reply carries no line".to_owned())?
+        + mark.len();
+    let end = reply[at..]
+        .find(']')
+        .ok_or_else(|| "the line does not close".to_owned())?
+        + at;
+    let mut numbers = [0.0; 4];
+    for (slot, field) in reply[at..end].split(',').enumerate() {
+        *numbers
+            .get_mut(slot)
+            .ok_or_else(|| "the line carries more than four numbers".to_owned())? =
+            field
+                .parse()
+                .map_err(|_| format!("{field} is not a number"))?;
+    }
+    Ok(numbers)
+}
+
+/// The four numbers of a hand-computed segment, asserted within 1e-9.
+fn within(nines: &str, got: [f64; 4], want: [f64; 4]) -> Result<(), String> {
+    for (at, (got, want)) in got.iter().zip(want).enumerate() {
+        if (got - want).abs() > 1e-9 {
+            return Err(format!("{nines}: number {at} is {got}, not {want}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn link_route_carries_the_hand_computed_cut() -> Result<(), String> {
+    // AC3, the hand-computed geometry fixture. The target is the synthetic
+    // axial geometry at IPP 0\0\0: 128 columns of 0.5 mm along x and 96
+    // rows of 0.7 mm along y, plane z = 0, PS3.3 C.7.6.2.1.1. The source is
+    // sagittal at x = 32: IPP 32\0\50, the row cosine 0\1\0 carrying 96
+    // columns of 0.5 mm and the column cosine 0\0\-1 carrying 128 rows of
+    // 0.7 mm, so its plane is x = 32 and its corners span y 0 to 47.5. Its
+    // left and right edges cut the target plane at (32, 0, 0) and
+    // (32, 47.5, 0), which in the target's index space, PS3.3 10.7.1.3 with
+    // Pixel Spacing element 1 dividing x and element 0 dividing y, is
+    // (64, 0) to (64, 67.857142857142857). A direct `reference_segment`
+    // call returns that, and the reply writes `ImagePoint::from_index` of
+    // it, which adds the page's pixel centre 0.5, so the page segment is
+    // (64.5, 0.5) to (64.5, 68.357142857142857).
+    let source = "3.2e1,0e0,5e1,0e0,1e0,0e0,0e0,0e0,-1e0,7e-1,5e-1,128,96";
+    let target = axial_token("0e0");
+    let source_plane = plane_from_token(source).ok_or("the sagittal token was refused")?;
+    let target_plane = plane_from_token(&target).ok_or("the axial token was refused")?;
+    let (start, end) =
+        reference_segment(&source_plane, &target_plane).map_err(|error| format!("{error:?}"))?;
+    within(
+        "the direct index segment",
+        [start.x, start.y, end.x, end.y],
+        // 47.5 / 0.7, PS3.3 10.7.1.3.
+        [64.0, 0.0, 64.0, 67.857_142_857_142_86],
+    )?;
+    let body = format!("source 0 ref 2.25.44000 {source}\ntarget 1 0 0 2.25.44000 {target}");
+    for (name, addr) in link_viewers()? {
+        let (header, reply) = post_link(addr, body.as_bytes())?;
+        if !header.starts_with("HTTP/1.1 200 ") {
+            return Err(format!("{name}: {header}"));
+        }
+        within(
+            "the reply page segment",
+            line_numbers(&reply)?,
+            // from_index adds the page's pixel centre 0.5 to each.
+            [64.5, 0.5, 64.5, 68.357_142_857_142_86],
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn link_route_attributes_each_result_to_its_source() -> Result<(), String> {
+    // Two source lines in one body, answered in body order: the ref source
+    // shares the target's frame and draws the axial level, the cut source
+    // carries another frame and is refused, so each entry carries its own
+    // result and none is lost or swapped.
+    let source = axial_token("5e0");
+    let body = format!(
+        "source 0 ref 2.25.44000 {source}\nsource 1 cut 2.25.44001 {source}\ntarget 2 0 0 2.25.44000 {CORONAL}"
+    );
+    let want = concat!(
+        r#"{"sources":[{"cell":0,"purpose":"ref","uid":"2.25.44000","targets":"#,
+        r#"[{"cell":2,"index":null,"line":[0.5,10.5,127.5,10.5],"reason":""}]},"#,
+        r#"{"cell":1,"purpose":"cut","uid":"2.25.44001","targets":"#,
+        r#"[{"cell":2,"index":null,"line":null,"reason":"frame-of-reference"}]}]}"#
+    );
+    for (name, addr) in link_viewers()? {
+        expect_link(addr, name, &body, want)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn link_route_answers_no_index_on_a_grid_pair() -> Result<(), String> {
+    // The same stack, the same shown image and the same scroll field
+    // against two sources that differ only in purpose: the ref source
+    // moves the target to the nearest position, the grid source answers a
+    // null index, because the index moves a target only from the outlined
+    // viewport's displayed image.
+    let stack = [axial_token("0e0"), axial_token("2.5e0"), axial_token("5e0")];
+    let at = axial_token("2.5e0");
+    let body = format!(
+        "source 0 grid 2.25.44000 {at}\nsource 1 ref 2.25.44000 {at}\ntarget 2 0 1 2.25.44000 {} 2.25.44000 {} 2.25.44000 {}",
+        stack[0], stack[1], stack[2]
+    );
+    let want = concat!(
+        r#"{"sources":[{"cell":0,"purpose":"grid","uid":"2.25.44000","targets":"#,
+        r#"[{"cell":2,"index":null,"line":null,"reason":"parallel"}]},"#,
+        r#"{"cell":1,"purpose":"ref","uid":"2.25.44000","targets":"#,
+        r#"[{"cell":2,"index":1,"line":null,"reason":"parallel"}]}]}"#
+    );
+    for (name, addr) in link_viewers()? {
+        expect_link(addr, name, &body, want)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn link_route_skips_the_self_pair() -> Result<(), String> {
+    // The outlined cell holds a toggle, so the body names it as both a
+    // source and a target: the self pair is skipped, not refused, and the
+    // other target is still answered.
+    let source = axial_token("5e0");
+    let body = format!(
+        "source 0 ref 2.25.44000 {source}\ntarget 0 0 0 2.25.44000 {CORONAL}\ntarget 1 0 0 2.25.44000 {CORONAL}"
+    );
+    let want = concat!(
+        r#"{"sources":[{"cell":0,"purpose":"ref","uid":"2.25.44000","targets":"#,
+        r#"[{"cell":1,"index":null,"line":[0.5,10.5,127.5,10.5],"reason":""}]}]}"#
+    );
+    for (name, addr) in link_viewers()? {
+        expect_link(addr, name, &body, want)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn link_route_refuses_past_the_source_cap() -> Result<(), String> {
+    // A body carries at most LINK_SOURCES source lines, the same bound a
+    // target line's image list takes. One more is refused whole, and the
+    // cap itself is answered.
+    let line = "source 1 cut - -\n";
+    let at_cap = line.repeat(LINK_SOURCES);
+    let over = format!("{at_cap}{line}");
+    for (name, addr) in link_viewers()? {
+        let (header, reply) = post_link(addr, at_cap.as_bytes())?;
+        let prefix = r#"{"sources":[{"cell":1,"purpose":"cut","uid":"-","targets":[]}"#;
+        if !header.starts_with("HTTP/1.1 200 ") || !reply.starts_with(prefix) {
+            return Err(format!(
+                "{name}: LINK_SOURCES sources were refused: {header}"
+            ));
+        }
+        let (header, _) = post_link(addr, over.as_bytes())?;
+        if !header.starts_with("HTTP/1.1 400 ")
+            || header_line(&header, "X-Ocelli-Error") != Some("link")
+        {
+            return Err(format!(
+                "{name}: one source past the cap was read: {header}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_page_counts_its_link_sources_against_the_process_bound() -> Result<(), String> {
+    // The page refuses its grid sources past the process's LINK_SOURCES
+    // before sending, so the page constant and the Rust one must stay one
+    // value, read from the served page and the crate, never copied.
+    let response = one_exchange(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?;
+    let (header, body) = split_http(&response)?;
+    if !header.contains("200") {
+        return Err("the page response was not 200".to_owned());
+    }
+    let page = std::str::from_utf8(body).map_err(|_| "the page is not utf-8".to_owned())?;
+    let mark = "const LINK_SOURCES = ";
+    let at = page
+        .find(mark)
+        .ok_or_else(|| "the page declares no LINK_SOURCES".to_owned())?
+        + mark.len();
+    let end = page[at..]
+        .find(';')
+        .ok_or_else(|| "LINK_SOURCES does not close".to_owned())?
+        + at;
+    let value: usize = page[at..end]
+        .trim()
+        .parse()
+        .map_err(|_| "LINK_SOURCES is not a number".to_owned())?;
+    if value != LINK_SOURCES {
+        return Err(format!(
+            "the page counts {value}, the process {LINK_SOURCES}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_page_pins_the_navigation_row_and_the_new_control_ids() -> Result<(), String> {
+    // F-283 slice B, plan Compatibility and the Tests table's Pin row. The
+    // planar rotate tool joins NAV, so one pin holds over NAV's length and
+    // the new button ids and their help sentences in the same change that
+    // adds the buttons. The array is read whole from the served page, never
+    // copied, so a tool dropped from NAV, a new entry, or a control without
+    // its sentence turns red here.
+    let response = one_exchange(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?;
+    let (header, body) = split_http(&response)?;
+    if !header.contains("200") {
+        return Err("the page response was not 200".to_owned());
+    }
+    let page = std::str::from_utf8(body).map_err(|_| "the page is not utf-8".to_owned())?;
+    let mark = "const NAV = ";
+    let at = page
+        .find(mark)
+        .ok_or_else(|| "the page declares no NAV".to_owned())?
+        + mark.len();
+    let end = page[at..]
+        .find(']')
+        .ok_or_else(|| "NAV does not close".to_owned())?
+        + at;
+    let nav = &page[at..=end];
+    let count = nav.matches('"').count() / 2;
+    if count != 6 {
+        return Err(format!(
+            "NAV carries {count} tools, not the six up to rotate-planar"
+        ));
+    }
+    for tool in ["scroll", "pan", "zoom", "wl", "wlregion", "rotate-planar"] {
+        if !nav.contains(&format!("\"{tool}\"")) {
+            return Err(format!("NAV does not name {tool}"));
+        }
+    }
+    require(
+        page,
+        &[
+            "<button type=\"button\" class=\"icon\" id=\"tool-rotate-planar\" aria-label=\"Rotate planar\">",
+            "<button type=\"button\" class=\"icon\" id=\"toggle-lens\" aria-label=\"Magnify lens\" aria-pressed=\"false\">",
+            "<select id=\"lens-factor\" aria-label=\"Lens factor\">",
+            "Press, then click the image to place one lens that re-renders its disc from the grey bytes at any angle.",
+            "Press and drag to turn the picture to any angle, and the wheel turns in steps of ten degrees.",
+        ],
+        "F-283 slice B, the new controls and their sentences",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn the_page_sentences_every_reason_token_the_link_process_emits() -> Result<(), String> {
+    // The page answers every reason token the link process can write with a
+    // sentence beside the toggled viewport's notice, and an unmapped token
+    // names itself. A new refused literal or reason_of arm in link.rs
+    // without a page sentence must turn red here, not reach a note unnamed.
+    // Both inventories are read from their sources, never copied: the
+    // tokens from the link source, the keys from the served page. The
+    // page's own remote and mpr exclusion reasons are the only keys the
+    // process does not emit, refused before any request is sent.
+    let response = one_exchange(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?;
+    let (header, body) = split_http(&response)?;
+    if !header.contains("200") {
+        return Err("the page response was not 200".to_owned());
+    }
+    let page = std::str::from_utf8(body).map_err(|_| "the page is not utf-8".to_owned())?;
+    let mark = "const LINK_REASON_WORDS = {";
+    let at = page
+        .find(mark)
+        .ok_or_else(|| "the page declares no LINK_REASON_WORDS".to_owned())?
+        + mark.len();
+    let end = page[at..]
+        .find("\n};")
+        .ok_or_else(|| "LINK_REASON_WORDS does not close".to_owned())?
+        + at;
+    let mut page_keys: Vec<String> = page[at..end]
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .map(|(key, _)| key.trim().trim_matches('"').to_owned())
+        .collect();
+    page_keys.sort();
+    page_keys.dedup();
+    if page_keys.is_empty() {
+        return Err("LINK_REASON_WORDS declares no key".to_owned());
+    }
+    let link = include_str!("../src/link.rs");
+    let mut tokens: Vec<String> = Vec::new();
+    let mut rest = link;
+    while let Some(at) = rest.find("refused(\"") {
+        rest = &rest[at + "refused(\"".len()..];
+        let end = rest
+            .find('"')
+            .ok_or_else(|| "a refused literal does not close".to_owned())?;
+        tokens.push(rest[..end].to_owned());
+    }
+    let at = link
+        .find("fn reason_of")
+        .ok_or_else(|| "link.rs has no reason_of".to_owned())?;
+    let body = link[at..]
+        .find("\n}")
+        .map(|end| &link[at..at + end])
+        .ok_or_else(|| "reason_of does not close".to_owned())?;
+    let mut rest = body;
+    while let Some(at) = rest.find("=> \"") {
+        rest = &rest[at + "=> \"".len()..];
+        let end = rest
+            .find('"')
+            .ok_or_else(|| "a reason_of arm does not close".to_owned())?;
+        tokens.push(rest[..end].to_owned());
+    }
+    if tokens.is_empty() {
+        return Err("link.rs emits no reason token".to_owned());
+    }
+    tokens.sort();
+    tokens.dedup();
+    for token in &tokens {
+        if !page_keys.contains(token) {
+            return Err(format!(
+                "the link process can emit {token}, and the page writes it no sentence"
+            ));
+        }
+    }
+    for own in ["mpr", "remote"] {
+        if !page_keys.iter().any(|key| key == own) {
+            return Err(format!(
+                "the page writes its own {own} exclusion no sentence"
+            ));
+        }
+    }
+    let extra: Vec<&str> = page_keys
+        .iter()
+        .map(String::as_str)
+        .filter(|key| *key != "mpr" && *key != "remote" && !tokens.iter().any(|token| token == key))
+        .collect();
+    if !extra.is_empty() {
+        return Err(format!(
+            "the page sentences tokens the link process cannot emit: {}",
+            extra.join(", ")
+        ));
+    }
+    Ok(())
 }
 
 /// The text of `function <name>(` up to the first line that is `}`.
@@ -5085,7 +6342,7 @@ fn link_route_draws_the_line_on_the_moved_image() -> Result<(), String> {
     // 17.857142..., so a line left on image 0 would be at 18.357....
     let source = axial_token("5e0");
     let body = format!(
-        "source 2.25.44000 {source}\ntarget 1 0 1 2.25.44000 {} 2.25.44000 {} 2.25.44000 {}",
+        "source 0 ref 2.25.44000 {source}\ntarget 1 0 1 2.25.44000 {} 2.25.44000 {} 2.25.44000 {}",
         tilted_token("0e0"),
         tilted_token("5e0"),
         tilted_token("1e1")
@@ -5095,7 +6352,10 @@ fn link_route_draws_the_line_on_the_moved_image() -> Result<(), String> {
             addr,
             name,
             &body,
-            r#"{"targets":[{"cell":1,"index":1,"line":[0.5,0.5,64,0.5],"reason":""}]}"#,
+            concat!(
+                r#"{"sources":[{"cell":0,"purpose":"ref","uid":"2.25.44000","targets":"#,
+                r#"[{"cell":1,"index":1,"line":[0.5,0.5,64,0.5],"reason":""}]}]}"#
+            ),
         )?;
     }
     Ok(())
@@ -5108,13 +6368,16 @@ fn link_route_names_the_scroll_refusal_first() -> Result<(), String> {
     // The scroll refusal is named.
     let source = axial_token("5e0");
     let flat = "0e0,2e1,3e1,1e0,0e0,0e0,0e0,0e0,-1e0,0e0,5e-1,1,128";
-    let body = format!("source 2.25.44000 {source}\ntarget 1 0 1 2.25.44000 {flat}");
+    let body = format!("source 0 ref 2.25.44000 {source}\ntarget 1 0 1 2.25.44000 {flat}");
     for (name, addr) in link_viewers()? {
         expect_link(
             addr,
             name,
             &body,
-            r#"{"targets":[{"cell":1,"index":null,"line":null,"reason":"not-coplanar"}]}"#,
+            concat!(
+                r#"{"sources":[{"cell":0,"purpose":"ref","uid":"2.25.44000","targets":"#,
+                r#"[{"cell":1,"index":null,"line":null,"reason":"not-coplanar"}]}]}"#
+            ),
         )?;
     }
     Ok(())
@@ -5126,7 +6389,7 @@ fn link_route_refuses_a_target_past_the_frame_list() -> Result<(), String> {
     // more is refused whole, although it is far inside LINK_BODY_CAP.
     let source = axial_token("5e0");
     let at_cap = format!(
-        "source - {source}\ntarget 1 0 0{}",
+        "source 0 ref - {source}\ntarget 1 0 0{}",
         " - -".repeat(FRAME_LIST_CAP)
     );
     let over = format!("{at_cap} - -");
@@ -9767,6 +11030,32 @@ fn overlay_hit_elements() -> Result<Vec<u8>, String> {
     ]))
 }
 
+/// A 2x1 RGB frame, 8-bit, carrying the AC3 shutter geometry with
+/// presentation `0xFFFF`, PS3.3 C.7.6.11. The shuttered area is outside
+/// columns 2 to 4 and rows 1 to 4, one-based, so on this frame source
+/// pixel (0, 0) alone is hidden and draws the replicated mask byte 255,
+/// 255, 255.
+fn colour_2x1_with_shutter() -> Result<Vec<u8>, String> {
+    let mut data = Vec::new();
+    data.extend(short_le(
+        (0x0008, 0x0016),
+        *b"UI",
+        &ui(b"1.2.840.10008.5.1.4.1.1.7"),
+    )?);
+    data.extend(short_le((0x0028, 0x0002), *b"US", &3_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0006), *b"US", &0_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0004), *b"CS", &text_pad("RGB"))?);
+    data.extend(short_le((0x0028, 0x0010), *b"US", &1_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0011), *b"US", &2_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0100), *b"US", &8_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0101), *b"US", &8_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0102), *b"US", &7_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0103), *b"US", &0_u16.to_le_bytes())?);
+    data.extend(shutter_elements(0xFFFF)?);
+    data.extend(long_le((0x7FE0, 0x0010), *b"OB", &[0, 0, 0, 1, 1, 1])?);
+    part10(data)
+}
+
 /// AC3 on the local route. The chain bytes for stored -160, -60, 40, 240
 /// are 0, 64, 128, 255, from HLD 18.3's rows 0.000, 63.910, 127.819 and
 /// 255.000. Column 1 is the only hidden column, because column 1 is below
@@ -10043,22 +11332,32 @@ fn the_window_fields_are_written_only_by_the_entry_point_and_the_declared_resets
         ("onPointerUp", function_body(page, "onPointerUp")?),
         ("setLayout", function_body(page, "setLayout")?),
         ("setActive", function_body(page, "setActive")?),
+        // F-203 slice D, fix round 2. The MPR window state's own writers:
+        // the entry clears the stack view's reader override, D9's ruling
+        // that the worker's applied window rules the plane at entry, the
+        // leave dies with the mode, and the trap reset clears the cell's
+        // whole window record with the residency.
+        ("volumeEnterCell", function_body(page, "volumeEnterCell")?),
+        ("volumeLeaveCell", function_body(page, "volumeLeaveCell")?),
+        ("volumeTrap", function_body(page, "volumeTrap")?),
     ];
     // S3, review pass 1. The census is the plan's "exactly", not set
     // membership: each declared writer carries its own expected count, so
     // a new write inside a declared body moves a number here as surely as
     // one outside them. The commit block carries one of each field,
-    // loadSeries's reset and showIndex's kind clear and its
-    // preset-not-offered clear and resetView's undrawable clear carry the
-    // rest, and the retired drafts (the activation clear and the
-    // hidden-cell, drag, pointer-up, layout and focus clears) are one
-    // draft write each, exactly as D9 declares them.
+    // chooseWindow's MPR branch carries three more of each, S6's preset
+    // and the auto row's restore beside the numeric window, loadSeries's
+    // reset and showIndex's kind clear and its preset-not-offered clear
+    // and resetView's undrawable clear carry the rest, and the retired
+    // drafts (the activation clear and the hidden-cell, drag, pointer-up,
+    // layout and focus clears) are one draft write each, exactly as D9
+    // declares them.
     let expected: &[(&str, &str, usize)] = &[
-        ("chooseWindow", ".overrideWindow =", 1),
+        ("chooseWindow", ".overrideWindow =", 4),
         ("loadSeries", ".overrideWindow =", 1),
         ("showIndex", ".overrideWindow =", 1),
         ("resetView", ".overrideWindow =", 1),
-        ("chooseWindow", ".draftWindow =", 1),
+        ("chooseWindow", ".draftWindow =", 4),
         ("loadSeries", ".draftWindow =", 1),
         ("showIndex", ".draftWindow =", 1),
         ("resetView", ".draftWindow =", 1),
@@ -10067,7 +11366,7 @@ fn the_window_fields_are_written_only_by_the_entry_point_and_the_declared_resets
         ("onPointerUp", ".draftWindow =", 1),
         ("setLayout", ".draftWindow =", 1),
         ("setActive", ".draftWindow =", 1),
-        ("chooseWindow", ".activePreset =", 1),
+        ("chooseWindow", ".activePreset =", 4),
         ("loadSeries", ".activePreset =", 1),
         ("showIndex", ".activePreset =", 2),
         ("resetView", ".activePreset =", 1),
@@ -10075,6 +11374,15 @@ fn the_window_fields_are_written_only_by_the_entry_point_and_the_declared_resets
         ("loadSeries", ".windowIndex =", 1),
         ("showIndex", ".windowIndex =", 1),
         ("resetView", ".windowIndex =", 1),
+        ("volumeEnterCell", ".overrideWindow =", 1),
+        ("volumeLeaveCell", ".overrideWindow =", 1),
+        ("volumeTrap", ".overrideWindow =", 1),
+        ("volumeEnterCell", ".draftWindow =", 1),
+        ("volumeLeaveCell", ".draftWindow =", 1),
+        ("volumeTrap", ".draftWindow =", 1),
+        ("volumeEnterCell", ".activePreset =", 1),
+        ("volumeLeaveCell", ".activePreset =", 1),
+        ("volumeTrap", ".activePreset =", 1),
     ];
     for (writer, token, want) in expected {
         let body = declared
@@ -10255,6 +11563,621 @@ fn the_local_headers_sheet_resolves_no_tier_and_paints_text_by_kind() -> Result<
         if folded.contains(refused) {
             return Err(format!("a Headers sheet function names {refused}"));
         }
+    }
+    Ok(())
+}
+
+// F-246 slice A. The display request on the `/preview` route, and the
+// display replies' target extent beside their source extent. Every expected
+// grey byte below is computed from PS3.3 C.11.2.1.3.2 or C.11.2.1.2 in the
+// fixture's comment, never from a previous run.
+
+/// A MONOCHROME2 2x2 CT frame, 16-bit unsigned, rescale 1 and 0, no window
+/// of its own, storing `values` row major.
+fn two_by_two(values: [u16; 4]) -> Result<Vec<u8>, String> {
+    let mut data = Vec::new();
+    data.extend(short_le(
+        (0x0008, 0x0016),
+        *b"UI",
+        &ui(b"1.2.840.10008.5.1.4.1.1.2"),
+    )?);
+    data.extend(short_le((0x0028, 0x0002), *b"US", &1_u16.to_le_bytes())?);
+    data.extend(short_le(
+        (0x0028, 0x0004),
+        *b"CS",
+        &text_pad("MONOCHROME2"),
+    )?);
+    data.extend(short_le((0x0028, 0x0010), *b"US", &2_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0011), *b"US", &2_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0100), *b"US", &16_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0101), *b"US", &16_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0102), *b"US", &15_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0103), *b"US", &0_u16.to_le_bytes())?);
+    data.extend(rescale_one()?);
+    let mut pixels = Vec::new();
+    for value in values {
+        pixels.extend_from_slice(&value.to_le_bytes());
+    }
+    data.extend(long_le((0x7FE0, 0x0010), *b"OW", &pixels)?);
+    part10(data)
+}
+
+/// The AC1 window as `/preview` headers: PS3.3 C.11.2.1.3.2, centre 127.5
+/// width 255 over rescale 1/0 is the identity on stored values.
+fn ac1_window_headers() -> &'static str {
+    "X-Ocelli-Window-Center: 127.5\r\nX-Ocelli-Window-Width: 255\r\nX-Ocelli-Window-Function: LINEAR_EXACT\r\n"
+}
+
+/// A direct and a scheduled viewer, so both `/preview` draw paths see the
+/// same display requests.
+fn display_viewers() -> Result<[(&'static str, SocketAddr); 2], String> {
+    let start = |viewer: Viewer| -> Result<SocketAddr, String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+        let addr = listener.local_addr().map_err(|error| error.to_string())?;
+        let viewer = Arc::new(viewer);
+        std::thread::spawn(move || {
+            let _ = serve_on(listener, viewer);
+        });
+        Ok(addr)
+    };
+    let config = || ViewerConfig {
+        cache_bytes: 8 * 1024 * 1024,
+    };
+    Ok([
+        ("direct", start(Viewer::new(config()))?),
+        ("server", start(Viewer::server(config()))?),
+    ])
+}
+
+fn display_headers(mode: &str, width: &str, height: &str) -> String {
+    format!(
+        "X-Ocelli-Interpolation: {mode}\r\nX-Ocelli-Display-Width: {width}\r\nX-Ocelli-Display-Height: {height}\r\n"
+    )
+}
+
+#[test]
+fn a_display_request_draws_the_target_extent_and_names_the_source() -> Result<(), String> {
+    // PS3.3 C.11.2.1.3.2. Stored [[0,100],[200,255]], rescale 1/0, the
+    // identity window, so the four display floats are the stored values.
+    // A 1x1 target's corner-origin coordinate is (1.0, 1.0). Linear reads
+    // the centre-origin point (0.5, 0.5) and blends
+    // 0.25 * (0 + 100 + 200 + 255) = 138.75, which quantizes once to 139.
+    // Nearest reads texel (1, 1), stored 255.
+    for (name, addr) in display_viewers()? {
+        let file = two_by_two([0, 100, 200, 255])?;
+        let posted = exchange(addr, &http_post_to("/file", "", &file))?;
+        let (header, _) = split_http(&posted)?;
+        let id = header_line(header, "X-Ocelli-File")
+            .ok_or_else(|| "the file id was missing".to_owned())?;
+        let extra = format!("{}{}", ac1_window_headers(), display_headers("1", "1", "1"));
+        let reply = exchange(addr, &preview_id(id, &extra))?;
+        let (head, body) = split_http(&reply)?;
+        if !head.starts_with("HTTP/1.1 200 ") {
+            return Err(format!(
+                "{name}: the display reply was {}",
+                head.lines().next().unwrap_or("")
+            ));
+        }
+        for (want, got) in [
+            ("X-Ocelli-Width: 1", "width"),
+            ("X-Ocelli-Height: 1", "height"),
+            ("X-Ocelli-Source-Width: 2", "source width"),
+            ("X-Ocelli-Source-Height: 2", "source height"),
+            ("X-Ocelli-Channels: 1", "channels"),
+        ] {
+            if !head.contains(want) {
+                return Err(format!("{name}: the reply missed its {got}: {head}"));
+            }
+        }
+        if body != [139] {
+            return Err(format!("{name}: the linear display drew {body:?}, not 139"));
+        }
+        let nearest = exchange(
+            addr,
+            &preview_id(
+                id,
+                &format!("{}{}", ac1_window_headers(), display_headers("0", "1", "1")),
+            ),
+        )?;
+        let (_, near_body) = split_http(&nearest)?;
+        if near_body != [255] {
+            return Err(format!(
+                "{name}: the nearest display drew {near_body:?}, not 255"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_display_reply_keeps_the_source_facts_and_the_source_size_reply_stays_plain()
+-> Result<(), String> {
+    // The display reply's facts stay the source frame's, and a request with
+    // no display headers keeps the source-size reply: source extent, source
+    // grey, and no source-width header at all.
+    let addr = viewer_on(8 * 1024 * 1024)?;
+    let file = two_by_two([0, 100, 200, 255])?;
+    let posted = exchange(addr, &http_post_to("/file", "", &file))?;
+    let (header, _) = split_http(&posted)?;
+    let id =
+        header_line(header, "X-Ocelli-File").ok_or_else(|| "the file id was missing".to_owned())?;
+    // PS3.3 C.11.2.1.3.2's identity window maps each stored value to
+    // itself, so the source-size grey is 0, 100, 200, 255.
+    let plain = exchange(addr, &preview_id(id, ac1_window_headers()))?;
+    let (plain_header, plain_body) = split_http(&plain)?;
+    if !plain_header.contains("X-Ocelli-Width: 2") || plain_body != [0, 100, 200, 255] {
+        return Err(format!("the source-size reply changed: {plain_header}"));
+    }
+    if plain_header.contains("X-Ocelli-Source-Width") {
+        return Err("a source-size reply carried a source-width header".to_owned());
+    }
+    let extra = format!("{}{}", ac1_window_headers(), display_headers("1", "2", "2"));
+    let display = exchange(addr, &preview_id(id, &extra))?;
+    let (display_header, display_body) = split_http(&display)?;
+    if !display_header.contains("X-Ocelli-Width: 2")
+        || !display_header.contains("X-Ocelli-Source-Width: 2")
+        || display_body.len() != 4
+    {
+        return Err(format!("the display reply was wrong: {display_header}"));
+    }
+    // The 2x2 target's corner-origin coordinates are (0.5, 0.5), (1.5,
+    // 0.5), (0.5, 1.5) and (1.5, 1.5). PS3.3 C.11.2.1.3.2's identity maps
+    // each read texel to itself, so Nearest draws the four stored values.
+    let nearest = exchange(
+        addr,
+        &preview_id(
+            id,
+            &format!("{}{}", ac1_window_headers(), display_headers("0", "2", "2")),
+        ),
+    )?;
+    let (_, nearest_body) = split_http(&nearest)?;
+    if nearest_body != [0, 100, 200, 255] {
+        return Err(format!("the 2x2 nearest display drew {nearest_body:?}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_display_reply_reports_the_mask_outcome_the_source_size_reply_reports() -> Result<(), String> {
+    // F-246 slice A review pass 3, D1. PS3.3 C.7.6.11 and C.9.2: a reply
+    // names only the outcome of a mask it actually drew, so when
+    // `X-Ocelli-Overlays: 0` hides the mask both display arms report the
+    // same defaults the source-size path reports for that request, `(0,
+    // none)`, never the outcome of the mask they skipped. The four
+    // fixtures carry an applied shutter, one set overlay bit, a refused
+    // per-frame overlay group and a colour shutter, each with its
+    // spec-derived outcome beside it. Every display reply must equal the
+    // source-size reply's `X-Ocelli-Overlay-Bits` and `X-Ocelli-Shutter`
+    // for the same request, on Nearest and Linear, with the mask shown and
+    // hidden.
+    let addr = viewer_on(8 * 1024 * 1024)?;
+    let fixtures = [
+        (
+            "shutter",
+            mono_signed_4x1("MONOCHROME2", &[shutter_elements(0xFFFF)?])?,
+            ("4", "1"),
+            ("0", "applied"),
+            ("0", "none"),
+        ),
+        (
+            "overlay",
+            mono_4x4_with_overlay()?,
+            ("4", "4"),
+            ("1", "none"),
+            ("0", "none"),
+        ),
+        (
+            "refused",
+            enhanced_with_per_frame_overlay(true)?,
+            ("1", "1"),
+            ("0", "refused-frame-overlay-unsupported"),
+            ("0", "none"),
+        ),
+        (
+            "colour shutter",
+            colour_2x1_with_shutter()?,
+            ("2", "1"),
+            ("0", "applied"),
+            ("0", "none"),
+        ),
+    ];
+    for (name, file, (width, height), shown, hidden) in fixtures {
+        let posted = exchange(addr, &http_post_to("/file", "", &file))?;
+        let (header, _) = split_http(&posted)?;
+        let id = header_line(header, "X-Ocelli-File")
+            .ok_or_else(|| format!("{name}: the file id was missing"))?;
+        for (hide, (want_bits, want_shutter)) in [("1", shown), ("0", hidden)] {
+            let plain = exchange(
+                addr,
+                &preview_id(id, &format!("X-Ocelli-Overlays: {hide}\r\n")),
+            )?;
+            let (plain_head, _) = split_http(&plain)?;
+            for (header_name, want) in [
+                ("X-Ocelli-Overlay-Bits", want_bits),
+                ("X-Ocelli-Shutter", want_shutter),
+            ] {
+                let got = header_line(plain_head, header_name)
+                    .ok_or_else(|| format!("{name}: the source-size reply missed {header_name}"))?;
+                if got != want {
+                    return Err(format!(
+                        "{name}: the source-size reply named {header_name} {got}, not {want}"
+                    ));
+                }
+            }
+            for mode in ["0", "1"] {
+                let extra = format!(
+                    "X-Ocelli-Overlays: {hide}\r\n{}",
+                    display_headers(mode, width, height)
+                );
+                let reply = exchange(addr, &preview_id(id, &extra))?;
+                let (head, _) = split_http(&reply)?;
+                if !head.starts_with("HTTP/1.1 200 ") {
+                    return Err(format!(
+                        "{name}: mode {mode} with overlays {hide} was refused: {}",
+                        head.lines().next().unwrap_or("")
+                    ));
+                }
+                for header_name in ["X-Ocelli-Overlay-Bits", "X-Ocelli-Shutter"] {
+                    let want = header_line(plain_head, header_name).ok_or_else(|| {
+                        format!("{name}: the source-size reply missed {header_name}")
+                    })?;
+                    let got = header_line(head, header_name)
+                        .ok_or_else(|| format!("{name}: the display reply missed {header_name}"))?;
+                    if want != got {
+                        return Err(format!(
+                            "{name}: mode {mode} with overlays {hide} named {header_name} {got}, not the source-size reply's {want}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_cached_frame_still_names_its_source_extent() -> Result<(), String> {
+    // The second display request for the same id is served from the held
+    // frame, not a decode, on the scheduled viewer through the pooled Hit
+    // path and on the direct viewer through the held Hit path. It must still
+    // carry both source headers beside the target headers: a cached reply
+    // without them would let the page take the target extent for the stored
+    // dimensions, the confusion the display geometry contract forbids.
+    for (name, addr) in display_viewers()? {
+        let file = two_by_two([0, 100, 200, 255])?;
+        let posted = exchange(addr, &http_post_to("/file", "", &file))?;
+        let (header, _) = split_http(&posted)?;
+        let id = header_line(header, "X-Ocelli-File")
+            .ok_or_else(|| "the file id was missing".to_owned())?;
+        let extra = format!("{}{}", ac1_window_headers(), display_headers("1", "1", "1"));
+        for round in 0..2 {
+            let reply = exchange(addr, &preview_id(id, &extra))?;
+            let (head, body) = split_http(&reply)?;
+            if !head.starts_with("HTTP/1.1 200 ") {
+                return Err(format!(
+                    "{name}: round {round} was refused: {}",
+                    head.lines().next().unwrap_or("")
+                ));
+            }
+            for want in [
+                "X-Ocelli-Width: 1",
+                "X-Ocelli-Height: 1",
+                "X-Ocelli-Source-Width: 2",
+                "X-Ocelli-Source-Height: 2",
+                "X-Ocelli-Channels: 1",
+            ] {
+                if !head.contains(want) {
+                    return Err(format!("{name}: round {round} missed {want}: {head}"));
+                }
+            }
+            // PS3.3 C.11.2.1.3.2's identity blend 138.75, byte 139.
+            if body != [139] {
+                return Err(format!("{name}: round {round} drew {body:?}, not 139"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_display_request_follows_the_weights_not_the_axes() -> Result<(), String> {
+    // PS3.3 C.11.2.1.3.2 with F-194's weights. Target 4x4, pixel (1, 2):
+    // the centre-origin point is (0.25, 0.75), weights 0.1875, 0.0625,
+    // 0.5625, 0.1875, and the identity window gives
+    // 0.1875 * 0 + 0.0625 * 100 + 0.5625 * 200 + 0.1875 * 255 = 166.5625,
+    // quantized once to 167. The transposed source gives 116.5625, 117.
+    for (name, addr) in display_viewers()? {
+        let file = two_by_two([0, 100, 200, 255])?;
+        let posted = exchange(addr, &http_post_to("/file", "", &file))?;
+        let (header, _) = split_http(&posted)?;
+        let id = header_line(header, "X-Ocelli-File")
+            .ok_or_else(|| "the file id was missing".to_owned())?;
+        let extra = format!("{}{}", ac1_window_headers(), display_headers("1", "4", "4"));
+        let reply = exchange(addr, &preview_id(id, &extra))?;
+        let (_, body) = split_http(&reply)?;
+        if body.len() != 16 {
+            return Err(format!("{name}: the 4x4 reply was {} bytes", body.len()));
+        }
+        if body.get(2 * 4 + 1).copied() != Some(167) {
+            return Err(format!(
+                "{name}: pixel (1, 2) drew {:?}, not 167",
+                body.get(2 * 4 + 1)
+            ));
+        }
+        let transposed = two_by_two([0, 200, 100, 255])?;
+        let posted = exchange(addr, &http_post_to("/file", "", &transposed))?;
+        let (header, _) = split_http(&posted)?;
+        let other = header_line(header, "X-Ocelli-File")
+            .ok_or_else(|| "the transposed id was missing".to_owned())?;
+        let reply = exchange(addr, &preview_id(other, &extra))?;
+        let (_, body) = split_http(&reply)?;
+        if body.get(2 * 4 + 1).copied() != Some(117) {
+            return Err(format!(
+                "{name}: the transposed pixel drew {:?}, not 117",
+                body.get(2 * 4 + 1)
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_route_pins_the_window_before_the_blend() -> Result<(), String> {
+    // PS3.3 C.11.2.1.2. Stored [[0,3],[2,4]], rescale 1/0, LINEAR centre
+    // 2.75 width 4. c' = 2.25, w' = 3, so the corner display floats are 0,
+    // 191.25, 106.25 and 255. At target 4x4 pixel (1, 2) the weights give
+    // 0.0625 * 191.25 + 0.5625 * 106.25 + 0.1875 * 255 = 119.53125, byte
+    // 120. Blending rounded corners first would draw 119, and blending the
+    // stored values first would draw 112. Nearest selects stored 2, byte
+    // 106.
+    let addr = viewer_on(8 * 1024 * 1024)?;
+    let file = two_by_two([0, 3, 2, 4])?;
+    let posted = exchange(addr, &http_post_to("/file", "", &file))?;
+    let (header, _) = split_http(&posted)?;
+    let id =
+        header_line(header, "X-Ocelli-File").ok_or_else(|| "the file id was missing".to_owned())?;
+    let window = "X-Ocelli-Window-Center: 2.75\r\nX-Ocelli-Window-Width: 4\r\nX-Ocelli-Window-Function: LINEAR\r\n";
+    let extra = format!("{window}{}", display_headers("1", "4", "4"));
+    let reply = exchange(addr, &preview_id(id, &extra))?;
+    let (_, body) = split_http(&reply)?;
+    if body.get(2 * 4 + 1).copied() != Some(120) {
+        return Err(format!(
+            "the correct-order pixel drew {:?}, not 120",
+            body.get(2 * 4 + 1)
+        ));
+    }
+    let nearest = exchange(
+        addr,
+        &preview_id(id, &format!("{window}{}", display_headers("0", "4", "4"))),
+    )?;
+    let (_, body) = split_http(&nearest)?;
+    if body.get(2 * 4 + 1).copied() != Some(106) {
+        return Err(format!(
+            "the nearest pixel drew {:?}, not 106",
+            body.get(2 * 4 + 1)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_display_request_refuses_before_it_draws_and_retries_valid() -> Result<(), String> {
+    // AC3. Unknown mode, partial sets, duplicates, non-integers and an
+    // overlarge target refuse 400 before any output. A valid request after
+    // every refusal still draws, so no refusal remembers a bad mode.
+    for (name, addr) in display_viewers()? {
+        let file = two_by_two([0, 100, 200, 255])?;
+        let posted = exchange(addr, &http_post_to("/file", "", &file))?;
+        let (header, _) = split_http(&posted)?;
+        let id = header_line(header, "X-Ocelli-File")
+            .ok_or_else(|| "the file id was missing".to_owned())?;
+        let refusals: [(&str, &str); 9] = [
+            (
+                // An unknown mode.
+                &display_headers("2", "4", "4"),
+                "interpolation",
+            ),
+            (
+                // A partial set: mode without its extent.
+                "X-Ocelli-Interpolation: 1\r\n",
+                "interpolation",
+            ),
+            (
+                // A duplicate mode header.
+                &format!(
+                    "{}{}",
+                    display_headers("1", "4", "4"),
+                    "X-Ocelli-Interpolation: 0\r\n"
+                ),
+                "interpolation",
+            ),
+            (
+                // A duplicate width header.
+                &format!(
+                    "{}{}",
+                    display_headers("1", "4", "4"),
+                    "X-Ocelli-Display-Width: 8\r\n"
+                ),
+                "interpolation",
+            ),
+            (
+                // A duplicate height header.
+                &format!(
+                    "{}{}",
+                    display_headers("1", "4", "4"),
+                    "X-Ocelli-Display-Height: 8\r\n"
+                ),
+                "interpolation",
+            ),
+            (
+                // A leading plus is not a digit, so the extent is not the
+                // positive u32 the plan's display request names.
+                &display_headers("1", "+4", "4"),
+                "interpolation",
+            ),
+            (
+                // A non-integer extent.
+                &display_headers("1", "2.5", "4"),
+                "interpolation",
+            ),
+            (
+                // One target above MAX_PIXELS, 8192 x 8193.
+                &display_headers("1", "8192", "8193"),
+                "too-large",
+            ),
+            (
+                // A product no u32 reply can carry.
+                &display_headers("1", "4294967295", "2"),
+                "interpolation",
+            ),
+        ];
+        for (extra, code) in &refusals {
+            let extra = format!("{extra}{}", ac1_window_headers());
+            let reply = exchange(addr, &preview_id(id, &extra))?;
+            let (head, _) = split_http(&reply)?;
+            if !head.starts_with("HTTP/1.1 400 ")
+                || !head.contains(&format!("X-Ocelli-Error: {code}"))
+            {
+                return Err(format!(
+                    "{name}: the refusal was not {code}: {}",
+                    head.lines().next().unwrap_or("")
+                ));
+            }
+        }
+        // The valid retry after every refusal still draws, PS3.3
+        // C.11.2.1.3.2's identity blend 138.75, byte 139.
+        let extra = format!("{}{}", ac1_window_headers(), display_headers("1", "1", "1"));
+        let reply = exchange(addr, &preview_id(id, &extra))?;
+        let (head, body) = split_http(&reply)?;
+        if !head.starts_with("HTTP/1.1 200 ") || body != [139] {
+            return Err(format!("{name}: the valid retry did not draw 139"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_gone_file_with_an_overlarge_display_target_answers_gone() -> Result<(), String> {
+    // The plan's Scope resolves the display request on the preview route,
+    // after the same held-file, frame and window validation. A gone file
+    // with an overlarge display target must therefore answer the held-file
+    // refusal, 410 file-gone, which the page's re-post recovery runs, and
+    // never the target's 400 too-large.
+    for (name, addr) in display_viewers()? {
+        let file = two_by_two([0, 100, 200, 255])?;
+        let posted = exchange(addr, &http_post_to("/file", "", &file))?;
+        let (header, _) = split_http(&posted)?;
+        let id = header_line(header, "X-Ocelli-File")
+            .ok_or_else(|| "the file id was missing".to_owned())?;
+        let body = id.to_owned();
+        let (forgotten, _) = forget_exchange(addr, "", body.as_bytes())?;
+        if !forgotten.starts_with("HTTP/1.1 200 ") {
+            return Err(format!("{name}: the forget was refused: {forgotten}"));
+        }
+        let extra = format!(
+            "{}{}",
+            ac1_window_headers(),
+            display_headers("1", "8192", "8193")
+        );
+        let reply = exchange(addr, &preview_id(id, &extra))?;
+        let (head, _) = split_http(&reply)?;
+        if !head.starts_with("HTTP/1.1 410 ") || !head.contains("X-Ocelli-Error: file-gone") {
+            return Err(format!(
+                "{name}: the gone file answered {} instead of 410 file-gone",
+                head.lines().next().unwrap_or("")
+            ));
+        }
+        // The same request on a file the process still holds refuses the
+        // target by its own name, so the ordering is the gone check's place
+        // and not a lost refusal.
+        let posted = exchange(addr, &http_post_to("/file", "", &file))?;
+        let (header, _) = split_http(&posted)?;
+        let id = header_line(header, "X-Ocelli-File")
+            .ok_or_else(|| "the second file id was missing".to_owned())?;
+        let reply = exchange(addr, &preview_id(id, &extra))?;
+        let (head, _) = split_http(&reply)?;
+        if !head.starts_with("HTTP/1.1 400 ") || !head.contains("X-Ocelli-Error: too-large") {
+            return Err(format!(
+                "{name}: the held file answered {} instead of 400 too-large",
+                head.lines().next().unwrap_or("")
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_body_form_display_request_draws_and_refuses_the_same_way() -> Result<(), String> {
+    // The posted body decodes and draws at the target extent in one path,
+    // with no source-size preview allocated first. A partial display set on
+    // a body refuses the same interpolation error.
+    let file = two_by_two([0, 100, 200, 255])?;
+    let request = format!(
+        "POST /preview HTTP/1.1\r\nHost: 127.0.0.1\r\n{}{}Content-Length: {}\r\n\r\n",
+        ac1_window_headers(),
+        display_headers("1", "1", "1"),
+        file.len()
+    );
+    let mut posted = request.into_bytes();
+    posted.extend_from_slice(&file);
+    let reply = one_exchange(&posted)?;
+    let (head, body) = split_http(&reply)?;
+    if !head.starts_with("HTTP/1.1 200 ")
+        || !head.contains("X-Ocelli-Source-Width: 2")
+        || body != [139]
+    {
+        return Err(format!("the body display reply was wrong: {head}"));
+    }
+    let partial = format!(
+        "POST /preview HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Ocelli-Interpolation: 1\r\n{}Content-Length: {}\r\n\r\n",
+        ac1_window_headers(),
+        file.len()
+    );
+    let mut partial_post = partial.into_bytes();
+    partial_post.extend_from_slice(&file);
+    let reply = one_exchange(&partial_post)?;
+    let (head, _) = split_http(&reply)?;
+    if !head.starts_with("HTTP/1.1 400 ") || !head.contains("X-Ocelli-Error: interpolation") {
+        return Err(format!("the partial body set was not refused: {head}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_colour_display_reply_carries_three_channels_and_its_source_extent() -> Result<(), String> {
+    // PS3.3 C.7.6.3.1.3 with D-29's window, the same hand-computed mapping
+    // the display fixture pins: the 2x1 RGB source's LINEAR centre 128
+    // width 100 blend at the 1x1 target's centre-origin point draws 28, 0,
+    // 128, and the reply names the 2x1 source beside the 1x1 target.
+    let file = colour_server_frame(1, 2, "RGB", 0, &[100, 30, 200, 10, 20, 30])?;
+    let addr = viewer_on(8 * 1024 * 1024)?;
+    let posted = exchange(addr, &http_post_to("/file", "", &file))?;
+    let (header, _) = split_http(&posted)?;
+    let id =
+        header_line(header, "X-Ocelli-File").ok_or_else(|| "the file id was missing".to_owned())?;
+    let extra = format!(
+        "X-Ocelli-Window-Center: 128\r\nX-Ocelli-Window-Width: 100\r\n{}",
+        display_headers("1", "1", "1")
+    );
+    let reply = exchange(addr, &preview_id(id, &extra))?;
+    let (head, body) = split_http(&reply)?;
+    if !head.starts_with("HTTP/1.1 200 ") {
+        return Err(format!("the colour display was refused: {head}"));
+    }
+    for want in [
+        "X-Ocelli-Width: 1",
+        "X-Ocelli-Height: 1",
+        "X-Ocelli-Source-Width: 2",
+        "X-Ocelli-Source-Height: 1",
+        "X-Ocelli-Channels: 3",
+        "X-Ocelli-ICC: 0",
+    ] {
+        if !head.contains(want) {
+            return Err(format!("the colour display reply missed {want}: {head}"));
+        }
+    }
+    if body != [28, 0, 128] {
+        return Err(format!("the colour display drew {body:?}, not 28, 0, 128"));
     }
     Ok(())
 }

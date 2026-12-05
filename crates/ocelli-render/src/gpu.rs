@@ -39,6 +39,22 @@ pub enum DeviceError {
     #[error("the adapter did not open a device: {0}")]
     Refused(String),
 
+    /// The fresh adapter the browser answered with does not match the
+    /// resolved candidate's facts, full limits and full feature set, so it
+    /// may not open the session's device, the lead ruling after slice D
+    /// review pass 3, widened to limits and features by pass 4's S2. The
+    /// tier was decided on the candidate's facts and must never change
+    /// silently, D-07. The text names both adapters' own facts, which is
+    /// stable diagnostic text, not the raw exception text
+    /// [`DeviceError::Refused`] carries.
+    #[error("the fresh adapter is not the resolved candidate: {candidate} then {fresh}")]
+    FreshAdapterMismatch {
+        /// The resolved candidate's backend and name.
+        candidate: String,
+        /// The fresh adapter's backend and name.
+        fresh: String,
+    },
+
     /// Recovery was requested on a device that has not been lost.
     ///
     /// A separate arm from [`DeviceError::Unrecoverable`] on purpose. "There
@@ -347,6 +363,37 @@ impl GpuContext {
         adapter: &ResolvedAdapter,
         extent: (u32, u32),
     ) -> Result<wgpu::TextureFormat, SurfaceError> {
+        self.configure_surface(surface, adapter, extent, None)
+    }
+
+    /// Configure the browser volume surface for already windowed display bytes.
+    /// The worker copies those bytes into an sRGB canvas in the same task.
+    ///
+    /// # Errors
+    ///
+    /// A configuration error from [`Self::configure_viewport`], or
+    /// [`SurfaceError::NoRenderAttachment`] if RGBA8 unorm is unavailable.
+    pub fn configure_volume_surface(
+        &self,
+        surface: &wgpu::Surface<'_>,
+        adapter: &ResolvedAdapter,
+        extent: (u32, u32),
+    ) -> Result<wgpu::TextureFormat, SurfaceError> {
+        self.configure_surface(
+            surface,
+            adapter,
+            extent,
+            Some(wgpu::TextureFormat::Rgba8Unorm),
+        )
+    }
+
+    fn configure_surface(
+        &self,
+        surface: &wgpu::Surface<'_>,
+        adapter: &ResolvedAdapter,
+        extent: (u32, u32),
+        required: Option<wgpu::TextureFormat>,
+    ) -> Result<wgpu::TextureFormat, SurfaceError> {
         let (width, height) = extent;
         if width == 0 || height == 0 {
             return Err(SurfaceError::EmptyExtent);
@@ -357,6 +404,9 @@ impl GpuContext {
         }
         let capabilities = surface.get_capabilities(adapter.wgpu_adapter());
         let format = first_render_attachment(&capabilities.formats, |format| {
+            if required.is_some_and(|required| format != required) {
+                return wgpu::TextureUsages::empty();
+            }
             adapter
                 .wgpu_adapter()
                 .get_texture_format_features(format)

@@ -1,0 +1,1661 @@
+// F-203 slice D, fix round 2. The MPR browser case, Approach step 7, one
+// row per defect the slice D review pass 2 saw in a real browser, plus the
+// tier row the pass 2 ruling ordered and the ring rows S1 names.
+//
+//   D1  the construct reply's extents reach the page as a plain array of
+//       three numbers, so a named plane opens at its axis centre and the
+//       wheel moves it. D8's ruling: a named plane's still index runs over
+//       that plane's own axis, the page learns each extent from the
+//       construct reply, never by computing it.
+//   D2  a mode change between MPR planes sends one plane message of the
+//       new mode and the cell draws that plane under the new label.
+//   D3  the edge letters, the corner text and the scale bar repaint from
+//       the facts reply on entry, on each facts reply and on each mode
+//       change, so a coronal cell's edges read R, L, H, F.
+//   D4  the corner window text is the window the worker applied, the
+//       facts reply's window, never the stack's last shown window.
+//   D5  Probe is a mark tool here and refuses at the pointer on an MPR
+//       cell like the other mark tools, adding no mark.
+//   D6  the acquired plane opens on the volume slice that holds the
+//       cell's current stack image, mapped from the stack position to the
+//       spatial slice, never sent as the stack position. The fixture
+//       series whose Instance Number ascends while z descends separates
+//       the two orders, PS3.3 C.7.6.2.1-1 for the geometry.
+//   D7  a series replace in an MPR cell keeps the new series' remembered
+//       position and opens the acquired plane on its current image.
+//   D8  after an armed volume worker trap, a mode change respawns the
+//       worker and the fault text clears on every redrawn cell, hidden
+//       ones too, through the arming the F-202 AC25 and AC26 rows use.
+//   D9  the plane box follows the cell, so a layout change and a window
+//       resize send the resize message and the plane fills the cell at
+//       the facts aspect, AC24.
+//   S1  the frame drain rows: a presented event reaches the page through
+//       the frame's one drain, at most one drain per animation frame,
+//       and a window commit's presented event is not held to the next
+//       scheduled frame.
+//   T   the tier row, the pass 3 ruling: with WebGPU enabled on this host
+//       the bind answers a GPU tier, the facts arrive, and the plane's
+//       pixels match the hand-computed values, fitted to the cell, so a
+//       bind that refuses is a red row and not an untested tier. The
+//       worker realm's GPU calls are counted, so the row also asserts one
+//       detection per worker, the lead ruling. The tier C branch keys on
+//       the counted adapter results, the pass 5 ruling, never on the bind
+//       reply it is testing, and on the counter's own marker line, the
+//       pass 6 N1 ruling: a worker with no [gpucount] line at all is red
+//       here, not read as an adapter that answered null. A host whose
+//       worker resolves no adapter ends on tier C and says so.
+//   S3  the first-draw camera row, the pass 4 ruling: with the page's
+//       resize sender held over one coronal to oblique switch, the plane
+//       redraw stands under the camera show_plane installs, and the three
+//       hand-computed bands around and inside the fitted rect match, so a
+//       removed first-draw set_view is red here and not only behind the
+//       resize refit. The release is watched by the bitmap extent and the
+//       resize count, the pass 5 S2 ruling.
+//   A   the oblique angle row, the pass 5 D2 ruling, the pass 6 D1
+//       ruling and pass 8's own: the two .mpr-angle labels and their
+//       inputs are visible in the oblique mode, a typed angle, real key
+//       events on a clicked field committed by Tab and by Enter, sends its
+//       own plane message, the worker answers a new plane's facts, the
+//       redrawn bitmap left the 0-degree draw, and the draw tick's report
+//       naming the committed angle. The pass 8 D1 ruling: each key proves
+//       it reached the field by what it does to the field's own value,
+//       and that no shortcut ran by the shortcut's own observable, the N2
+//       refusal line for the delete keys, the window message for the
+//       digits, and the field's commit for the ArrowUp, with one mark
+//       drawn and left selected first so the N2 refusal is live.
+//   FM  the focus and marks row, pass 7's N1 and N2 rulings: Enter
+//       commits the angle and returns focus to the cell, so ArrowDown
+//       steps the slice again, and Backspace and Delete on the MPR cell
+//       delete nothing the cell does not draw.
+//
+// The fixtures are two synthetic CT series of 20 axial slices, 48 columns
+// by 32 rows, built in this script with shortEl and longEl the way
+// window.mjs builds its fixtures, PS3.3 C.7.6.2.1-1 for the planes:
+//
+//   series 1, the ascending series. IOP `1\0\0\0\1\0`, PixelSpacing
+//     `1.0\1.0`, SliceThickness 5, IPP of slice k `(0, 0, 5k)`, Instance
+//     Number k+1, so the stack order and the spatial order agree.
+//   series 2, the reversed series. The same grid with IPP of slice k
+//     `(0, 0, (19-k)*5)` and Instance Number k+1, so the stack position
+//     p holds the spatial slice 19-p. Each slice carries Window Center
+//     `40+k` and Width 400, so sorted slice 0, the slice with the lowest
+//     z at k=19, holds the plane's initial window, PS3.3 C.11.2.
+//
+// Both series store the modality value 10*column + 20*k with intercept
+// -1024 and slope 1, so a probe at column 0 names its slice k with the
+// value 20k, and the probe's patient z names it again, 5k on series 1
+// and (19-k)*5 on series 2. The files carry no patient attributes and
+// live in a temporary folder removed at exit. The viewer starts with
+// OCELLI_PORT=0, the URL it prints is read, and it stops by its PID.
+
+// Browser globals inside page.evaluate callbacks. The names the lint
+// config already grants the browser suites, viewports, showIndex,
+// chooseWindow, currentImage and notes among them, are not repeated here.
+/* global setTool, setLayout, windowInfo, positions, volumeWorker,
+   volumeProbePixel, volumeRequestProbe, volumeSendResize, volumeSchedule,
+   OffscreenCanvas, requestAnimationFrame, PerformanceObserver */
+
+import { choosePicker } from "./select-picker.mjs";
+import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
+import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
+
+import { ensureViewerBinary, longEl, shortEl, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
+import { loadPlaywright, stopByPid } from "./aspect.mjs";
+// The launch args and the worker-realm adapter counter are the shared
+// module's, review N1 of F-253 slice 5 pass 1, so the two suites' values
+// cannot drift.
+import { GPU_ARGS, GPU_COUNT_WRAP } from "./gpu_env.mjs";
+
+const REPO = fileURLToPath(new URL("../../../../", import.meta.url));
+const STUDY = "2.25.2031100";
+const ASC = "2.25.2031101";
+const REV = "2.25.2031102";
+const SLICES = 20;
+
+const CORONAL_LETTERS = ["R", "L", "H", "F"];
+const SAGITTAL_LETTERS = ["A", "P", "H", "F"];
+const ASPECT = 48 / 32;
+const ASPECT_TOLERANCE = 0.02;
+
+function text(value) {
+  // PS3.5 6.2. The string VRs pad with a space, which the staged parse
+  // trims, the same builder remote-display.mjs's fixture stages.
+  return Buffer.from(value.length % 2 ? value + " " : value, "ascii");
+}
+function u16(value) {
+  const bytes = Buffer.alloc(2);
+  bytes.writeUInt16LE(value);
+  return bytes;
+}
+function u32(value) {
+  const bytes = Buffer.alloc(4);
+  bytes.writeUInt32LE(value);
+  return bytes;
+}
+
+/**
+ * One 48 by 32 mono16 CT slice, explicit VR little endian, no patient
+ * attributes. `k` is the slice's own index in the series' geometry and
+ * the Instance Number is k+1, PS3.3 C.7.6.2.1-1 for the plane elements.
+ */
+function mprSlice({ uid, series, number, k, z, windowCenter }) {
+  const sopClass = "1.2.840.10008.5.1.4.1.1.2";
+  const columns = 48;
+  const rows = 32;
+  const meta = Buffer.concat([
+    longEl(0x0002, 0x0001, "OB", Buffer.from([0, 1])),
+    shortEl(0x0002, 0x0002, "UI", text(sopClass)),
+    shortEl(0x0002, 0x0003, "UI", text(uid)),
+    shortEl(0x0002, 0x0010, "UI", text("1.2.840.10008.1.2.1")),
+    shortEl(0x0002, 0x0012, "UI", text("2.25.203")),
+  ]);
+  const groupLength = Buffer.alloc(4);
+  groupLength.writeUInt32LE(meta.length);
+  // Stored = modality + 1024: the modality value 10*column + 20*k behind
+  // the Rescale intercept -1024 and slope 1, PS3.3 C.7.6.2.1-1.
+  const pixels = Buffer.alloc(columns * rows * 2);
+  for (let at = 0; at < columns * rows; at += 1) {
+    const column = at % columns;
+    pixels.writeUInt16LE(1024 + 10 * column + 20 * k, at * 2);
+  }
+  return Buffer.concat([
+    Buffer.alloc(128),
+    Buffer.from("DICM"),
+    shortEl(0x0002, 0x0000, "UL", u32(meta.length)),
+    meta,
+    shortEl(0x0008, 0x0016, "UI", text(sopClass)),
+    shortEl(0x0008, 0x0018, "UI", text(uid)),
+    shortEl(0x0008, 0x0060, "CS", text("CT")),
+    shortEl(0x0020, 0x000d, "UI", text(STUDY)),
+    shortEl(0x0020, 0x000e, "UI", text(series)),
+    shortEl(0x0020, 0x0011, "IS", text(number)),
+    shortEl(0x0020, 0x0013, "IS", text(String(k + 1))),
+    // PS3.3 C.7.6.2.1-1: the slices of one volume share one Frame of
+    // Reference UID, which the volume route refuses without.
+    shortEl(0x0020, 0x0052, "UI", text("2.25.2031103")),
+    shortEl(0x0018, 0x0050, "DS", text("5")),
+    shortEl(0x0020, 0x0032, "DS", text(`0\\0\\${z}`)),
+    shortEl(0x0020, 0x0037, "DS", text("1\\0\\0\\0\\1\\0")),
+    shortEl(0x0028, 0x0002, "US", u16(1)),
+    shortEl(0x0028, 0x0004, "CS", text("MONOCHROME2")),
+    shortEl(0x0028, 0x0010, "US", u16(rows)),
+    shortEl(0x0028, 0x0011, "US", u16(columns)),
+    shortEl(0x0028, 0x0030, "DS", text("1.0\\1.0")),
+    shortEl(0x0028, 0x0100, "US", u16(16)),
+    shortEl(0x0028, 0x0101, "US", u16(16)),
+    shortEl(0x0028, 0x0102, "US", u16(15)),
+    shortEl(0x0028, 0x0103, "US", u16(0)),
+    shortEl(0x0028, 0x1050, "DS", text(String(windowCenter))),
+    shortEl(0x0028, 0x1051, "DS", text("400")),
+    shortEl(0x0028, 0x1056, "CS", text("LINEAR")),
+    shortEl(0x0028, 0x1052, "DS", text("-1024")),
+    shortEl(0x0028, 0x1053, "DS", text("1")),
+    longEl(0x7fe0, 0x0010, "OW", pixels),
+  ]);
+}
+
+/** The two series, one file per slice, named so the list order is stable. */
+function writeFolder(folder) {
+  for (let k = 0; k < SLICES; k += 1) {
+    // Series 1, ascending: z rises with the Instance Number.
+    writeFileSync(join(folder, `a-${String(k).padStart(2, "0")}.dcm`),
+      mprSlice({ uid: `${ASC}.${k + 1}`, series: ASC, number: "1", k, z: 5 * k, windowCenter: 40 }));
+    // Series 2, reversed: the Instance Number ascends while z descends,
+    // and each slice carries its own file window centre 40+k.
+    writeFileSync(join(folder, `b-${String(k).padStart(2, "0")}.dcm`),
+      mprSlice({ uid: `${REV}.${k + 1}`, series: REV, number: "2", k, z: (SLICES - 1 - k) * 5, windowCenter: 40 + k }));
+  }
+}
+
+function ensureVolumeModule() {
+  const volume = join(REPO, "crates/ocelli-wasm/pkg-volume");
+  if (!existsSync(join(volume, "ocelli_wasm.js")) || !existsSync(join(volume, "ocelli_wasm_bg.wasm"))) {
+    throw new Error("the volume module build is not on disk. Run bin/ocelli.sh wasm-volume in the repository");
+  }
+  if (!existsSync(join(REPO, "packages/core/dist/bulk.js"))) {
+    throw new Error("the core library build is not on disk. Run npm run build -w @ocelli/core in the repository");
+  }
+}
+
+const VOLUME_TRAP_BUILD = {
+  dir: "crates/ocelli-wasm/target/volume-trap-probe",
+  args: ["build", "crates/ocelli-wasm", "--target", "web", "--out-dir", "target/volume-trap-probe",
+    "--", "--no-default-features", "--features", "volume-worker,panic-probe"],
+};
+
+// The newest mtime under the wasm crate's sources and its Cargo.toml, the
+// worker.mjs trap builds' staleness rule.
+function wasmSourcesMtime() {
+  const crate = join(REPO, "crates/ocelli-wasm");
+  let newest = statSync(join(crate, "Cargo.toml")).mtimeMs;
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else newest = Math.max(newest, statSync(path).mtimeMs);
+    }
+  };
+  walk(join(crate, "src"));
+  return newest;
+}
+
+function ensureVolumeTrapProbe() {
+  const wasm = join(REPO, VOLUME_TRAP_BUILD.dir, "ocelli_wasm_bg.wasm");
+  const glue = join(REPO, VOLUME_TRAP_BUILD.dir, "ocelli_wasm.js");
+  const stale = !existsSync(wasm) || !existsSync(glue)
+    || statSync(wasm).mtimeMs < wasmSourcesMtime();
+  if (!stale) return;
+  const built = spawnSync("wasm-pack", VOLUME_TRAP_BUILD.args, { cwd: REPO, stdio: "inherit" });
+  if (built.status !== 0 || !existsSync(wasm) || !existsSync(glue)) {
+    throw new Error(`the volume trap probe module could not be built: wasm-pack ${VOLUME_TRAP_BUILD.args.join(" ")}`);
+  }
+}
+
+// Records the volume worker's messages both ways without buffers, the
+// frame counter the drain rows read, and the volume module fetches.
+const INSTRUMENT = () => {
+  window.__log = [];
+  window.__frames = 0;
+  window.__volumeFetches = 0;
+  const summarize = (data) => {
+    if (!data || typeof data !== "object") return data;
+    const out = {};
+    for (const [k, v] of Object.entries(data)) {
+      if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) out[k] = `[bytes ${v.byteLength}]`;
+      else if (typeof OffscreenCanvas !== "undefined" && v instanceof OffscreenCanvas) out[k] = "[canvas]";
+      else out[k] = v;
+    }
+    return out;
+  };
+  const tick = () => {
+    window.__frames += 1;
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+  const Native = window.Worker;
+  window.Worker = class extends Native {
+    constructor(url, opts) {
+      super(url, opts);
+      this.__url = String(url);
+      if (this.__url.includes("volume")) {
+        this.addEventListener("message", (e) => window.__log.push({ dir: "in", f: window.__frames, m: summarize(e.data) }));
+      }
+    }
+    postMessage(m, t) {
+      if (this.__url.includes("volume")) window.__log.push({ dir: "out", f: window.__frames, m: summarize(m) });
+      return super.postMessage(m, t);
+    }
+  };
+  const observer = new PerformanceObserver((list) => {
+    for (const entry of list.getEntries()) {
+      if (entry.name.includes("ocelli-volume") || entry.name.endsWith("/volume-worker.js")) {
+        window.__volumeFetches += 1;
+      }
+    }
+  });
+  observer.observe({ type: "resource", buffered: true });
+};
+
+async function openPage(browser, url, options = {}) {
+  const page = await browser.newPage({ viewport: { width: 1400, height: 900 }, deviceScaleFactor: options.dpr || 1 });
+  page.setDefaultTimeout(30000);
+  page.on("pageerror", (e) => console.log("pageerror", String(e)));
+  await page.addInitScript(INSTRUMENT);
+  await page.goto(options.query ? url + options.query : url);
+  await page.locator("#folder").setInputFiles(options.folder);
+  await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
+  await page.waitForTimeout(800);
+  return page;
+}
+
+const sel = (cell) => `.cell[data-cell="${cell}"] .mpr-select`;
+async function mode(page, cell, m) {
+  await choosePicker(page, page.locator(sel(cell)), m);
+}
+async function pickSeries(page, cell, n) {
+  const box = await page.locator(`.cell[data-cell="${cell}"]`).boundingBox();
+  await page.mouse.click(box.x + 5, box.y + 5);
+  await page.locator("#series-list button", { hasText: `#${n}` }).first().click();
+  await page.waitForTimeout(800);
+}
+async function waitFacts(page, cell, timeout = 30000) {
+  await page.waitForFunction((c) => {
+    const vp = viewports[c];
+    return Boolean(vp && vp.mprFacts && vp.mprWindow && vp.mprResidency > 0);
+  }, cell, { timeout });
+  await page.waitForTimeout(500);
+}
+const log = (page) => page.evaluate(() => window.__log);
+const clearLog = (page) => page.evaluate(() => { window.__log.length = 0; });
+const statusText = (page) => page.evaluate(() => document.getElementById("status").textContent);
+const state = (page, cell) => page.evaluate((c) => {
+  const vp = viewports[c];
+  return { mode: vp.mprMode, index: vp.mprIndex, extents: vp.mprExtents, facts: vp.mprFacts,
+    win: vp.mprWindow, residency: vp.mprResidency, seriesKey: vp.seriesKey };
+}, cell);
+const edges = (page, cell) => page.evaluate((c) => Array.from(document.querySelectorAll(`.cell[data-cell="${c}"] .edge`))
+  .map((node) => (node.hidden ? "-" : node.textContent)), cell);
+const corners = (page, cell) => page.evaluate((c) => {
+  const dom = viewports[c].dom.corners;
+  return { tl: dom.tl.hidden ? "-" : dom.tl.textContent, tr: dom.tr.hidden ? "-" : dom.tr.textContent,
+    bl: dom.bl.hidden ? "-" : dom.bl.textContent, br: dom.br.hidden ? "-" : dom.br.textContent,
+    scaleHidden: viewports[c].dom.scale.hidden };
+}, cell);
+const noteCount = (page) => page.evaluate(() => {
+  let n = 0;
+  for (const value of notes.values()) n += Array.isArray(value) ? value.length : 1;
+  return n;
+});
+const planeMessages = async (page) => (await log(page))
+  .filter((entry) => entry.dir === "out" && entry.m.kind === "plane")
+  .map((entry) => ({ mode: entry.m.mode, index: entry.m.index }));
+const presentedEvents = async (page) => (await log(page))
+  .filter((entry) => entry.dir === "in" && entry.m.kind === "events")
+  .flatMap((entry) => entry.m.events.filter((event) => event.kind === "presented"));
+const planeBox = (page, cell) => page.evaluate((c) => {
+  const canvas = viewports[c].mprCanvas.getBoundingClientRect();
+  const cellBox = viewports[c].dom.cell.getBoundingClientRect();
+  return { canvas: [canvas.width, canvas.height], cell: [cellBox.width, cellBox.height] };
+}, cell);
+
+/** A probe request at a fractional position of the plane canvas. */
+async function probeAt(page, cell, fx, fy) {
+  await page.evaluate(([c, x, y]) => {
+    const rect = viewports[c].mprCanvas.getBoundingClientRect();
+    const clientX = rect.left + rect.width * x;
+    const clientY = rect.top + rect.height * y;
+    const pixel = volumeProbePixel(viewports[c].mprFacts, rect, clientX, clientY);
+    volumeRequestProbe(viewports[c], pixel.column, pixel.row);
+  }, [cell, fx, fy]);
+  await page.waitForTimeout(700);
+  const replies = await log(page);
+  const mine = replies.filter((entry) => entry.dir === "in" && entry.m.kind === "probe" && entry.m.ok === true);
+  return mine.length ? mine[mine.length - 1].m : null;
+}
+
+/** Distinct display bytes sampled from the plane canvas, the canvas read
+ * remote-display.mjs's transferred-canvas observation uses. */
+const planePixels = (page, cell) => page.evaluate((c) => {
+  const canvas = viewports[c].mprCanvas;
+  const copy = document.createElement("canvas");
+  copy.width = canvas.width;
+  copy.height = canvas.height;
+  const ctx = copy.getContext("2d");
+  ctx.drawImage(canvas, 0, 0);
+  const data = ctx.getImageData(0, 0, copy.width, copy.height).data;
+  const distinct = new Set();
+  const stride = Math.max(4, Math.floor(data.length / 4 / 64) * 4);
+  for (let at = 0; at < data.length; at += stride) distinct.add(data[at]);
+  return { width: canvas.width, height: canvas.height, distinct: distinct.size };
+}, cell);
+
+/** The plane canvas's whole bitmap fingerprint, an FNV-1a over the copied
+ * draw's red bytes with the bitmap extent in front. S2's lead ruling after
+ * review pass 6: the angle row compares the redrawn bitmap with the
+ * 0-degree one, beside the facts grid. Pass 7's D2 ruling narrows what it
+ * watches: a new angle changes the facts grid and the page resizes the
+ * cell, so the resize alone changes the fingerprint, and the row's report
+ * assertion, the draw tick's plane report naming the committed angle, is
+ * what watches the skipped `show_ortho` or the skipped tick. The canvas
+ * read is planePixels' copied draw. */
+const planeFingerprint = (page, cell) => page.evaluate((c) => {
+  const canvas = viewports[c].mprCanvas;
+  const copy = document.createElement("canvas");
+  copy.width = canvas.width;
+  copy.height = canvas.height;
+  const ctx = copy.getContext("2d");
+  ctx.drawImage(canvas, 0, 0);
+  const data = ctx.getImageData(0, 0, copy.width, copy.height).data;
+  let hash = 2166136261;
+  for (let at = 0; at < data.length; at += 4) {
+    hash ^= data[at];
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${canvas.width}x${canvas.height}:${(hash >>> 0).toString(16)}`;
+}, cell);
+
+/** The red display byte at device coordinates of the plane canvas, the
+ * tier row's hand-value read. The coordinates are computed in the test
+ * from the facts reply and the canvas extent, never in the page. */
+const planeBytesAt = (page, cell, points) => page.evaluate(([c, pts]) => {
+  const canvas = viewports[c].mprCanvas;
+  const copy = document.createElement("canvas");
+  copy.width = canvas.width;
+  copy.height = canvas.height;
+  const ctx = copy.getContext("2d");
+  ctx.drawImage(canvas, 0, 0);
+  const data = ctx.getImageData(0, 0, copy.width, copy.height).data;
+  return pts.map(([x, y]) => data[(y * copy.width + x) * 4]);
+}, [cell, points]);
+
+const canvasCenter = (page, cell) => page.evaluate((c) => {
+  const rect = viewports[c].mprCanvas.getBoundingClientRect();
+  return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+}, cell);
+
+/**
+ * The AC18 preset row, the D9 layout row and the S1 window commit row on
+ * one fresh page, where the preset is the first MPR action and the staged
+ * set posts once.
+ */
+async function observePresetAndLayout(url, chromium, folder) {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await openPage(browser, url, { folder });
+    let fetches = await page.evaluate(() => window.__volumeFetches);
+    assert.equal(fetches, 0, "the volume module loaded before any MPR mode, AC9");
+
+    await pickSeries(page, 0, 1);
+    await clearLog(page);
+    await page.locator("#mpr-preset").click();
+    await page.waitForFunction(() => [0, 1, 2].every((c) => viewports[c].mprFacts && viewports[c].mprResidency > 0),
+      null, { timeout: 30000 });
+    await page.waitForTimeout(800);
+    fetches = await page.evaluate(() => window.__volumeFetches);
+    assert.ok(fetches > 0, "the first MPR mode fetched the volume module, AC9");
+    const presetLog = await log(page);
+    const presetBytes = presetLog.filter((entry) => entry.dir === "out" && entry.m.kind === "bytes").length;
+    const presetConstructs = presetLog.filter((entry) => entry.dir === "out" && entry.m.kind === "construct").length;
+    assert.equal(presetBytes, SLICES, `the preset posted the ${SLICES} staged slices once, S1`);
+    assert.equal(presetConstructs, 3, "the preset sent one construct per cell");
+    const presetLayout = await page.evaluate(() => document.getElementById("wrap").style.getPropertyValue("--columns"));
+    assert.equal(presetLayout, "3", "the preset set the 3 by 1 layout, AC18");
+    const presetResidencies = await page.evaluate(() => [0, 1, 2].map((c) => viewports[c].mprResidency));
+    assert.ok(presetResidencies.every((id) => id > 0 && id === presetResidencies[0]),
+      "the three cells hold one residency");
+    assert.deepEqual(await edges(page, 1), SAGITTAL_LETTERS, "preset cell 1's sagittal edges read A, P, H, F, D3");
+    assert.deepEqual(await edges(page, 2), CORONAL_LETTERS, "preset cell 2's coronal edges read R, L, H, F, D3");
+
+    // D9. The plane box follows the cell: a layout change to 1 by 1 and a
+    // window resize each send the resize message and the plane fills the
+    // cell at the facts aspect, AC24.
+    await page.evaluate(() => setLayout(2, 1));
+    await page.waitForTimeout(800);
+    const in2x1 = await planeBox(page, 0);
+    assert.ok(Math.abs(in2x1.canvas[0] / in2x1.canvas[1] - ASPECT) < ASPECT_TOLERANCE,
+      `the axial plane holds the facts aspect in 2 by 1, got ${in2x1.canvas}`);
+    await clearLog(page);
+    await page.evaluate(() => setLayout(1, 1));
+    await page.waitForTimeout(1200);
+    const in1x1 = await planeBox(page, 0);
+    assert.ok(in1x1.canvas[0] > in2x1.canvas[0] || in1x1.canvas[1] > in2x1.canvas[1],
+      `the plane box followed the cell from ${in2x1.canvas} to ${in1x1.canvas}, D9`);
+    let resizes = (await log(page)).filter((entry) => entry.dir === "out" && entry.m.kind === "resize");
+    assert.ok(resizes.length >= 1, "the layout change sent the resize message, D9");
+    assert.ok(Math.abs(in1x1.canvas[0] / in1x1.canvas[1] - ASPECT) < ASPECT_TOLERANCE,
+      `the plane keeps the facts aspect after the layout change, got ${in1x1.canvas}`);
+    await clearLog(page);
+    await page.setViewportSize({ width: 1000, height: 800 });
+    await page.waitForTimeout(1200);
+    const afterResize = await planeBox(page, 0);
+    assert.ok(afterResize.canvas[1] <= afterResize.cell[1] && afterResize.canvas[0] <= afterResize.cell[0],
+      `the plane box fits the cell ${afterResize.cell} after the window resize at ${afterResize.canvas}, D9`);
+    resizes = (await log(page)).filter((entry) => entry.dir === "out" && entry.m.kind === "resize");
+    assert.ok(resizes.length >= 1, "the window resize sent the resize message, D9");
+
+    // S1, the window commit half. A preset commit on the MPR cell is not
+    // held to the next scheduled frame: its presented event arrives with
+    // no further interaction.
+    await clearLog(page);
+    const presetToken = await page.evaluate(() => windowInfo(currentImage(viewports[0])).presets[0]?.token ?? null);
+    assert.ok(presetToken, "the fixture series offers a window preset");
+    const commitFrame = await page.evaluate(() => window.__frames);
+    const committed = await page.evaluate((token) => chooseWindow(viewports[0], { preset: token }), presetToken);
+    assert.equal(committed, true, "the preset committed on the MPR cell");
+    let commitPresented = false;
+    for (let waited = 0; waited < 24 && !commitPresented; waited += 1) {
+      await page.waitForTimeout(120);
+      commitPresented = await page.evaluate((frame) => window.__log
+        .some((entry) => entry.dir === "in" && entry.m.kind === "events"
+          && entry.f >= frame && entry.m.events.some((event) => event.kind === "presented")), commitFrame);
+    }
+    assert.ok(commitPresented, "the window commit's presented event arrived through the frame drain, not held, S1");
+
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+}
+
+/**
+ * The defect rows D1 to D7 on one page over both fixture series. Every
+ * assertion names the defect row it proves.
+ */
+async function observeRows(url, chromium, folder) {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await openPage(browser, url, { folder });
+    await pickSeries(page, 0, 1);
+
+    // D1 and D3, the coronal entry. The extents are the construct reply's
+    // plain array, the plane opens at the coronal axis centre
+    // floor(32 / 2) = 16, and the edges are the plane's own letters.
+    await mode(page, 0, "coronal");
+    await waitFacts(page, 0);
+    const entered = await state(page, 0);
+    assert.deepEqual(entered.extents, [48, 32, 20], "the construct reply's extents are the plain array [48, 32, 20], D1");
+    assert.equal(entered.index, 16, "the coronal plane opens at floor(32 / 2) = 16, its own axis centre, D1");
+    assert.equal(entered.facts.width, 48, "the coronal plane is 48 columns wide");
+    assert.equal(entered.facts.height, 20, "the coronal plane is 20 slices tall");
+
+    // D3. The coronal letters read left R, right L, top H, bottom F, the
+    // corner window line is the plane's own and the scale bar hides.
+    assert.deepEqual(await edges(page, 0), CORONAL_LETTERS, "the coronal cell's edges read R, L, H, F from the facts reply, D3");
+    let corner = await corners(page, 0);
+    assert.equal(corner.bl, "", "the bottom left corner names no acquired frame, D3");
+    assert.equal(corner.br, "WW 400  WL 40", "the corner window line is the plane's applied window 40 and 400, D3 and D4");
+    assert.equal(corner.scaleHidden, true, "the acquired frame's scale bar hides on the plane, D3");
+
+    // D1, the wheel moves the plane. One wheel step moves index 16 to 17.
+    let centre = await canvasCenter(page, 0);
+    await page.mouse.move(centre.x, centre.y);
+    await page.mouse.wheel(0, 120);
+    await page.waitForTimeout(800);
+    let stepped = await state(page, 0);
+    assert.equal(stepped.index, 17, "one wheel step moves the coronal index 16 to 17, D1");
+    let planes = await planeMessages(page);
+    assert.ok(planes.some((m) => m.mode === 3 && m.index === 17), "the wheel sent plane mode 3 index 17, D1");
+    assert.deepEqual(await edges(page, 0), CORONAL_LETTERS, "the edges repaint from the facts reply after the wheel, D3");
+
+    // D1, the index runs over the plane's own axis and wraps against its
+    // extent 32, never the slice count 20.
+    await page.evaluate(() => showIndex(viewports[0], 30));
+    await page.waitForTimeout(500);
+    stepped = await state(page, 0);
+    assert.equal(stepped.index, 30, "showIndex 30 sends the coronal axis index 30, D1");
+    await page.evaluate(() => showIndex(viewports[0], 50));
+    await page.waitForTimeout(500);
+    stepped = await state(page, 0);
+    assert.equal(stepped.index, 18, "showIndex 50 wraps against the coronal axis extent 32 to 18, D1");
+
+    // D2. Coronal to Sagittal sends one plane message of the new mode and
+    // the cell draws the sagittal plane under the Sagittal label.
+    await clearLog(page);
+    await mode(page, 0, "sagittal");
+    await waitFacts(page, 0);
+    planes = await planeMessages(page);
+    assert.equal(planes.length, 1, "the mode change sent exactly one plane message, D2");
+    assert.equal(planes[0].mode, 2, "the mode change's plane message is mode 2, sagittal, D2");
+    assert.equal(planes[0].index, 24, "the sagittal plane opens at floor(48 / 2) = 24, its own axis centre, D2");
+    const sagittal = await state(page, 0);
+    assert.equal(sagittal.facts.width, 32, "the sagittal plane is 32 rows wide, not the coronal 48, D2");
+    assert.equal(sagittal.facts.height, 20, "the sagittal plane is 20 slices tall, D2");
+    assert.equal(await page.locator(sel(0)).inputValue(), "sagittal", "the cell's label says Sagittal, D2");
+    assert.deepEqual(await edges(page, 0), SAGITTAL_LETTERS, "the sagittal cell's edges read A, P, H, F from the facts reply, D3");
+
+    // S1, the drain rows. The presented event reaches the page through the
+    // frame's one drain, and the frames carry at most one drain each.
+    const presented = await presentedEvents(page);
+    assert.ok(presented.some((event) => event.viewport === 0 && event.residency === sagittal.residency),
+      "a presented event for the cell reached the page through the frame's drain, S1");
+    const drainsByFrame = await page.evaluate(() => {
+      const byFrame = new Map();
+      for (const entry of window.__log) {
+        if (entry.dir === "out" && entry.m.kind === "status") {
+          byFrame.set(entry.f, (byFrame.get(entry.f) || 0) + 1);
+        }
+      }
+      return Math.max(0, ...byFrame.values());
+    });
+    assert.ok(drainsByFrame <= 1, `a frame carried ${drainsByFrame} drains, the one drain per animation frame, S1`);
+
+    // D5. Probe chosen in stack mode, then coronal, one click on the plane
+    // adds no mark and the refusal names the tool at the pointer.
+    await mode(page, 0, "stack");
+    await page.waitForTimeout(600);
+    await page.evaluate(() => setTool("probe"));
+    await mode(page, 0, "coronal");
+    await waitFacts(page, 0);
+    const marksBefore = await noteCount(page);
+    centre = await canvasCenter(page, 0);
+    await page.mouse.click(centre.x, centre.y);
+    await page.waitForTimeout(400);
+    assert.equal(await noteCount(page), marksBefore, "a Probe click on the plane added no mark, D5");
+    assert.match(await statusText(page), /The probe tool is not available in an MPR mode/,
+      "the Probe refusal names the tool at the pointer, D5");
+
+    // The setTool refusal, review pass 2 S3's M9: a tool that cannot run
+    // refuses by name and keeps the plane.
+    await page.evaluate(() => setTool("length"));
+    assert.match(await statusText(page), /The length tool is not available in an MPR mode/,
+      "the length tool refuses by name on an MPR cell, M9");
+    await page.mouse.click(centre.x, centre.y);
+    await page.waitForTimeout(400);
+    assert.equal(await noteCount(page), marksBefore, "the refused tool added no mark either, M9");
+    await page.evaluate(() => setTool("scroll"));
+
+    // D6. On the reversed series the acquired plane opens on the volume
+    // slice that holds the cell's current stack image. Stack position 3
+    // holds k=3, whose probe at column 0 reads 60 at patient z 80.
+    await pickSeries(page, 0, 2);
+    await mode(page, 0, "stack");
+    await page.waitForTimeout(600);
+    await page.evaluate(() => showIndex(viewports[0], 3));
+    await page.waitForTimeout(600);
+    await mode(page, 0, "acquired");
+    await waitFacts(page, 0);
+    planes = await planeMessages(page);
+    assert.equal(planes[planes.length - 1].mode, 0, "the acquired entry sent plane mode 0, D6");
+    assert.equal(planes[planes.length - 1].index, 3, "the acquired entry sent the staged stack position 3, D6");
+    let probed = await probeAt(page, 0, 0.02, 0.5);
+    assert.ok(Math.abs(probed.value - 60) < 1e-4,
+      `the acquired plane shows the stack image's slice, probe ${probed.value} at k=3's 60, D6`);
+    assert.ok(Math.abs(probed.patientZ - 80) < 1e-6,
+      `the probe's patient z ${probed.patientZ} is k=3's 80, not another slice, D6`);
+    await page.evaluate(() => showIndex(viewports[0], 4));
+    await page.waitForTimeout(700);
+    probed = await probeAt(page, 0, 0.02, 0.5);
+    assert.ok(Math.abs(probed.value - 80) < 1e-4, `one scroll steps k to 4, probe ${probed.value}, D6`);
+    assert.ok(Math.abs(probed.patientZ - 75) < 1e-6,
+      `the patient z follows the stack's direction, ${probed.patientZ} at k=4's 75, D6`);
+
+    // D7. A series replace in the acquired cell keeps the new series'
+    // remembered position and opens on its current image. The reader last
+    // left series 2 at 9 and series 1 at 4.
+    await page.evaluate(() => showIndex(viewports[0], 9));
+    await page.waitForTimeout(600);
+    await pickSeries(page, 0, 1);
+    await page.evaluate(() => showIndex(viewports[0], 4));
+    await page.waitForTimeout(600);
+    const rememberedA = await page.evaluate(() => positions.get(viewports[0].seriesKey));
+    assert.equal(rememberedA, 4, "series 1 was remembered at 4, D7");
+    probed = await probeAt(page, 0, 0.02, 0.5);
+    assert.ok(Math.abs(probed.value - 80) < 1e-4, `series 1's image 4 shows probe ${probed.value}, D7`);
+    assert.ok(Math.abs(probed.patientZ - 20) < 1e-6,
+      `the probe's patient z ${probed.patientZ} is series 1 k=4's 20, D7`);
+    await pickSeries(page, 0, 2);
+    await page.waitForFunction(() => viewports[0].mprResidency > 0 && viewports[0].mprFacts, null, { timeout: 30000 });
+    await page.waitForTimeout(800);
+    planes = await planeMessages(page);
+    assert.equal(planes[planes.length - 1].mode, 0, "the replace kept the acquired mode, D7");
+    assert.equal(planes[planes.length - 1].index, 9, "the replace opened the acquired plane on series 2's image 9, D7");
+    probed = await probeAt(page, 0, 0.02, 0.5);
+    assert.ok(Math.abs(probed.value - 180) < 1e-4,
+      `the replaced acquired plane shows series 2's image 9, probe ${probed.value}, D7`);
+    assert.ok(Math.abs(probed.patientZ - 50) < 1e-6,
+      `the probe's patient z ${probed.patientZ} is series 2 k=9's 50, D7`);
+    const rememberedB = await page.evaluate(() => positions.get(viewports[0].seriesKey));
+    assert.equal(rememberedB, 9, "the replace kept series 2's remembered position 9, not the old series' index, D7");
+
+    // D4. The corner window text is the drawn window. The stack override
+    // 300 and 100 is the reader's own, the plane's entry window is sorted
+    // slice 0's file window, centre 59 on series 2, PS3.3 C.11.2.
+    await mode(page, 0, "stack");
+    await page.waitForTimeout(600);
+    await page.evaluate(() => chooseWindow(viewports[0], { override: { center: 300, width: 100, fn: "LINEAR", from: "manual" } }));
+    await page.waitForTimeout(400);
+    corner = await corners(page, 0);
+    assert.ok(String(corner.br).includes("WL 300"), "the stack cell shows the reader's own window, D4");
+    await mode(page, 0, "coronal");
+    await waitFacts(page, 0);
+    const entry = await state(page, 0);
+    assert.equal(entry.win.center, 59, "the facts reply's applied window centre is sorted slice 0's 59, D4");
+    assert.equal(entry.win.width, 400, "the facts reply's applied window width is 400, D4");
+    corner = await corners(page, 0);
+    assert.equal(corner.br, "WW 400  WL 59",
+      `the corner shows the drawn window, not the stack's override, got ${corner.br}, D4`);
+    // The drag origin half of D4, review pass 2 S3's M4b: a W/L drag on
+    // the plane starts from the window the worker applied, the facts
+    // reply's 59 and 400, never the stack's override.
+    await page.evaluate(() => setTool("wl"));
+    centre = await canvasCenter(page, 0);
+    await page.mouse.move(centre.x, centre.y);
+    await page.mouse.down();
+    await page.mouse.move(centre.x + 1, centre.y, { steps: 1 });
+    await page.waitForTimeout(150);
+    const origin = await page.evaluate(() => drag && [drag.originCenter, drag.originWidth]);
+    await page.mouse.up();
+    await page.waitForTimeout(600);
+    assert.deepEqual(origin, [59, 400], `the W/L drag starts from the drawn window, got ${origin}, D4`);
+    await page.evaluate(() => setTool("scroll"));
+    // The preset half: the commit shows the reader's own numbers at once,
+    // and the next facts reply confirms the applied window, D9's ruling.
+    const tokens = await page.evaluate(() => windowInfo(currentImage(viewports[0])).presets
+      .map((row) => [row.token, row.center, row.width]));
+    assert.ok(tokens.length > 0, "the preset list is offered, D4");
+    await page.evaluate((token) => chooseWindow(viewports[0], { preset: token }), tokens[0][0]);
+    await page.waitForTimeout(400);
+    corner = await corners(page, 0);
+    assert.ok(String(corner.br).startsWith(`WW ${tokens[0][2]}  WL ${tokens[0][1]}`),
+      `the corner shows the preset commit's own numbers at once, got ${corner.br}, D4`);
+    await page.evaluate(() => showIndex(viewports[0], viewports[0].viewIndex + 1));
+    await page.waitForTimeout(900);
+    const afterPreset = await state(page, 0);
+    corner = await corners(page, 0);
+    assert.ok(String(corner.br).startsWith(`WW ${afterPreset.win.width}  WL ${afterPreset.win.center}`),
+      `the corner repaints from the applied window the facts reply confirmed, got ${corner.br}, D4`);
+
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+}
+
+/**
+ * The tier row, the pass 3 ruling: with WebGPU enabled on this host the
+ * bind answers a GPU tier, the facts arrive, and the plane's pixels match
+ * the hand-computed values, fitted to the cell, so a bind that refuses is
+ * a red row and not an untested tier. The worker realm's GPU calls are
+ * counted by the route prefix, so the row also asserts one detection per
+ * worker, the lead ruling: three adapter requests, wgpu's own WebGPU
+ * availability request, the detection's enumeration and the session's
+ * fresh-adapter open, two device opens, the detection's probe and the
+ * session's, and no failure. The tier C branch keys on the counted
+ * adapter results themselves, D1's lead ruling after review pass 5, never
+ * on the bind reply the row is testing. A host whose worker resolves no
+ * adapter ends on tier C and says so.
+ */
+async function observeTier(url, chromium, folder) {
+  // This row measures WebGPU detection and its CPU fallback. The slab suite
+  // exercises WebGL2 on its own, with WebGPU unavailable.
+  const browser = await chromium.launch({ headless: true, args: [...GPU_ARGS, "--disable-webgl"] });
+  try {
+    const page = await openPage(browser, url, { folder });
+    const gpuLines = [];
+    page.on("console", (message) => {
+      const text = message.text();
+      if (text.startsWith("[gpucount]")) gpuLines.push(text.slice("[gpucount] ".length));
+    });
+    await page.route("**/volume-worker.js", async (route) => {
+      const response = await route.fetch();
+      const body = await response.text();
+      await route.fulfill({ response, body: GPU_COUNT_WRAP + body });
+    });
+    await pickSeries(page, 0, 1);
+    await mode(page, 0, "coronal");
+    let bound = null;
+    let refused = null;
+    for (let waited = 0; waited < 90 && bound === null && refused === null; waited += 1) {
+      await page.waitForTimeout(500);
+      const entries = await log(page);
+      bound = entries.find((entry) => entry.dir === "in" && entry.m.kind === "status" && "gpu" in entry.m) ?? null;
+      refused = entries.find((entry) => entry.dir === "in" && entry.m.kind === "status"
+        && entry.m.ok === false && entry.m.viewport === 0) ?? null;
+    }
+    // D1, the lead ruling after slice D review pass 5: the tier C branch
+    // keys on the worker realm's own requestAdapter results, the
+    // [gpucount] lines the route prefix collects, never on the bind reply
+    // the branch is testing. A resolved adapter in the worker demands a
+    // GPU tier, and only requests that all answered null may take the tier
+    // C branch. With --enable-unsafe-webgpu the page's navigator.gpu
+    // object is present even when requestAdapter() answers null, a
+    // blocklisted GPU among them, and that host ends on tier C here rather
+    // than going red as an untested GPU host.
+    // N1, the lead ruling after slice D review pass 6: the branch also
+    // demands the prefix's own marker line, `installed` or `absent`. A
+    // realm with no [gpucount] line at all, a route prefix that stopped
+    // applying or a worker script that changed underneath it, is red here,
+    // not silently read as an adapter that answered null.
+    await page.waitForTimeout(500);
+    const marker = gpuLines.find((line) => line === "installed" || line === "absent");
+    assert.ok(marker !== undefined,
+      `the worker realm's GPU counter printed its marker line, installed or absent, N1: `
+      + `a worker with no [gpucount] line at all is uninstrumented and is red here, `
+      + `got ${JSON.stringify(gpuLines)}`);
+    const adapterLines = gpuLines.filter((line) => line.startsWith("adapter "));
+    const resolvedAdapters = adapterLines.filter((line) => line.endsWith(" resolved"));
+    const everyAdapterNull = adapterLines.length > 0 && resolvedAdapters.length === 0;
+    if (marker === "absent" || everyAdapterNull) {
+      assert.ok(bound !== null && bound.m.ok === true && bound.m.gpu === 0,
+        `a host whose worker resolved no WebGPU adapter ends on tier C, the tier row`
+        + `${bound === null ? ", the bind never answered" : `, got ${JSON.stringify(bound.m).slice(0, 220)}`}`);
+      console.log("tier row: the worker resolved no WebGPU adapter, the cell ended on tier C "
+        + "and drew through the CPU raster");
+      await page.close();
+      return;
+    }
+    assert.ok(bound !== null,
+      `the bind answers a GPU tier with WebGPU enabled, a refusal is a red row and not `
+      + `an untested tier, the tier row${refused ? `, got refusal ${JSON.stringify(refused.m).slice(0, 220)}` : ""}`);
+    assert.equal(bound.m.gpu, 1, "the bind answers a GPU tier, tiers A or B, the tier row");
+    await waitFacts(page, 0, 45000);
+    const shown = await state(page, 0);
+    assert.equal(shown.facts.width, 48, "the coronal plane is 48 columns wide, the tier row");
+    assert.equal(shown.facts.height, 20, "the coronal plane is 20 slices tall, the tier row");
+    assert.equal(shown.facts.columnMm, 1,
+      "the plane's columns step 1 mm, the fixture's PixelSpacing, PS3.3 C.7.6.2.1-1");
+    assert.equal(shown.facts.rowMm, 5,
+      "the plane's rows step 5 mm, the fixture's slice step, PS3.3 C.7.6.2.1-1");
+    const dpr = await page.evaluate(() => window.devicePixelRatio);
+    assert.equal(dpr, 1, "the tier row's hand computation runs at the page's dpr 1");
+    const drawn = await planePixels(page, 0);
+    // The fit, hand-computed from the facts the worker answered: the
+    // coronal plane is 48 columns at 1 mm and 20 rows at 5 mm, so its
+    // physical box is 48 by 100 mm, and the fit scale into the W by H
+    // device cell is min(W / 48, H / 100). The plane centres on the cell,
+    // image x 0 and 48 land on the canvas's left and right edges, and
+    // image y 0 and 20 on the letterbox edges, which on this cell are
+    // nearly the canvas's own edges because the plane's 48 to 100 aspect
+    // is nearly the cell's. Grid column c of plane row r centres at
+    // device x W / 2 + scale * (c + 0.5 - 24) and device y
+    // H / 2 + scale * 5 * (r + 0.5 - 10).
+    const scale = Math.min(drawn.width / 48, drawn.height / 100);
+    const at = (c, row) => [
+      Math.round(drawn.width / 2 + scale * (c + 0.5 - 24)),
+      Math.round(drawn.height / 2 + scale * 5 * (row + 0.5 - 10)),
+    ];
+    // Plane row r holds spatial slice k = 19 - r, feet F at the bottom,
+    // whose modality values are 10 * column + 20 * k, PS3.3 C.7.6.2.1-1.
+    // Under the plane's entry window 40 / 400 LINEAR the display byte is
+    // ((value - (40 - 0.5)) / (400 - 1) + 0.5) * 255 clamped and
+    // byte-rounded, PS3.3 C.11.2.1.2: the bottom row k=0 reads 102 at
+    // column 0 (value 0), 205 at column 16 (160, 204.51 rounded) and
+    // saturates at 255 from column 32 (320) to the right edge (470). The
+    // middle row k=9 reads 217 at column 0 (180) and the top row k=19
+    // saturates at column 0 (380), head H at the top. A plane that drew
+    // at its grid size in the corner, or stretched by another rule, lands
+    // these fitted positions on other texels or on the background.
+    const bytes = await planeBytesAt(page, 0, [
+      at(0, 19), at(16, 19), at(32, 19), at(47, 19), at(0, 10), at(0, 0),
+    ]);
+    assert.equal(bytes[0], 102,
+      "grid column 0 of the bottom plane row reads 102 under 40/400 LINEAR, PS3.3 C.11.2.1.2");
+    assert.equal(bytes[1], 205,
+      "grid column 16 of the bottom plane row reads 205, modality 160, PS3.3 C.11.2.1.2");
+    assert.equal(bytes[2], 255,
+      "grid column 32 of the bottom plane row saturates at 255, modality 320, PS3.3 C.11.2.1.2");
+    assert.equal(bytes[3], 255,
+      "the bottom plane row still saturates at its last grid column, modality 470, so the "
+      + "plane spans the full canvas width, fitted to the cell, D4");
+    assert.equal(bytes[4], 217,
+      "the middle plane row k=9 reads 217 at column 0, modality 180, PS3.3 C.11.2.1.2");
+    assert.equal(bytes[5], 255,
+      "the top plane row is k=19 with column 0 at 380, head H at the top, PS3.3 C.7.6.2.1-1");
+    const events = await presentedEvents(page);
+    assert.ok(events.length > 0, "the presented event rode the ring's drain, the tier row");
+    // One detection per worker, the lead ruling after slice D review pass
+    // 3: the tier probe opens exactly once, so a second detection is red
+    // here. The adapter requests are three, measured: wgpu's own WebGPU
+    // availability request inside the instance's detection setup, the
+    // detection's enumeration, and the session's fresh-adapter open. A
+    // failed open, the browser's consumed-adapter refusal, is red too.
+    const adapters = gpuLines.filter((line) => line.startsWith("adapter ")).length;
+    const devices = gpuLines.filter((line) => line.startsWith("device ok")).length;
+    const probes = gpuLines.filter((line) => line.startsWith("device ok ocelli tier probe")).length;
+    const failed = gpuLines.filter((line) => line.startsWith("device FAILED"));
+    assert.equal(probes, 1,
+      `one detection per worker: the tier probe opened once, got ${gpuLines.join(" | ")}`);
+    assert.equal(devices, 2,
+      "the detection's probe device and the session device are the only device opens");
+    assert.equal(adapters, 3,
+      "three adapter requests: wgpu's availability probe, the detection's enumeration "
+      + `and the session's fresh-adapter open, got ${gpuLines.join(" | ")}`);
+    assert.equal(failed.length, 0,
+      `no requestDevice failed, the consumed-adapter refusal is fixed, got ${failed.join(" | ")}`);
+    assert.equal(resolvedAdapters.length, adapters,
+      `every adapter request in the worker resolved, the tier C branch may not take a `
+      + `GPU host, got ${gpuLines.join(" | ")}`);
+    console.log(`tier row: the bind answered a GPU tier, gpu ${bound.m.gpu}, the facts arrived, `
+      + `the plane's pixels matched the hand values fitted to the cell, and the worker ran `
+      + `one detection with ${adapters} adapter requests and ${devices} device opens`);
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+}
+
+/**
+ * The S3 row, the lead ruling after slice D review pass 4: show_plane's
+ * first-draw set_view is watched by nothing, because the facts-aspect
+ * resize's refit re-fits every plane change that moves the canvas box, and
+ * the box-keeping oblique angle steps keep the grid and the millimetre
+ * steps too, so their own camera is unchanged. The row holds the page's
+ * resize sender across one plane change, coronal to the 0-degree oblique,
+ * so the first-draw camera stands: the plane redraws at the held canvas
+ * extent under the camera show_plane installs and no refit follows.
+ *
+ * The held draw is hand-computed from the reslice's own geometry and the
+ * fixture, PS3.3 C.7.6.2.1-1 for the plane elements and C.11.2.1.2 for the
+ * window bytes. The 0-degree oblique over the coronal base keeps the
+ * coronal view right and up, so its display row is patient +x and its
+ * display column is -z; the grid is symmetric about the volume centre
+ * (23.5, 15.5, 47.5) with 49 columns and 97 rows at 1 mm, so pixel (c, r)
+ * sits at patient (c - 0.5, 15.5, 95.5 - r), the plane equation PS3.3
+ * C.7.6.2.1.1 names. The trilinear read at i = c - 0.5 and
+ * k = (95.5 - r) / 5 gives the modality value 10c + 377 - 4r. Row 0 reads
+ * k 19.1, whose stencil touches slice 20 outside the 20-slice volume, and
+ * row 96 reads k -0.1 below it, and columns 0 and 48 read outside the
+ * 48-column grid, so the absent census is 49 + 49 + 95 + 95 = 288, the
+ * facts reply's own number. The held extent is the coronal box 340 by 709
+ * at dpr 1, so the fit scale is min(340 / 49, 709 / 97) = 6.939 device px
+ * per mm and the plane rect is 340 by 673 with its top edge at y 18. The
+ * rows above the rect and below its bottom edge are the clear byte 0, and
+ * image rows 1 to 33 read 387 - 4r or more, past the 239 saturation of the
+ * cell's 40 / 400 LINEAR window, so that band is display byte 255 beside
+ * the absent columns' 0. A stale camera, the mutation this row exists for,
+ * maps the oblique grid through the coronal camera's 5 mm rows and cannot
+ * keep all three bands at once. The row then releases the sender, dirties
+ * the resize flag and schedules, and asserts the refit through the bitmap
+ * extent and the resize count the release moved, S2's lead ruling after
+ * review pass 5, beside the facts box, pass 3 D4's watched path.
+ */
+async function observePlaneCamera(url, chromium, folder) {
+  const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
+  try {
+    const page = await openPage(browser, url, { folder });
+    await pickSeries(page, 0, 1);
+    await mode(page, 0, "coronal");
+    await waitFacts(page, 0, 45000);
+    assert.equal(await page.evaluate(() => window.devicePixelRatio), 1,
+      "the first-draw row's hand computation runs at the page's dpr 1");
+    assert.deepEqual((await state(page, 0)).win, { center: 40, width: 400, fn: "LINEAR" },
+      "the cell's window is the fixture's 40 / 400 LINEAR, PS3.3 C.11.2");
+    const held = await page.evaluate((c) => {
+      const canvas = viewports[c].mprCanvas;
+      return { w: canvas.width, h: canvas.height };
+    }, 0);
+    assert.deepEqual([held.w, held.h], [340, 709],
+      "the coronal plane settled at its fitted 340 by 709 bitmap before the switch");
+
+    // The hold: the resize sender is the page's one resize path, so a
+    // no-op holds the refit while the first draw stands. The row restores
+    // it before it returns.
+    await page.evaluate(() => {
+      window.__realVolumeSendResize = volumeSendResize;
+      window.volumeSendResize = () => {};
+    });
+    await mode(page, 0, "oblique");
+    await waitFacts(page, 0, 45000);
+    const facts = (await state(page, 0)).facts;
+    assert.deepEqual(
+      [facts.width, facts.height, facts.columnMm, facts.rowMm], [49, 97, 1, 1],
+      "the 0-degree oblique over the coronal base is 49 by 97 at 1 mm, the odd "
+      + "sample counts 48 and 96 over the 47 and 95 mm projected extents at "
+      + "the smallest spacing");
+    assert.equal(facts.absent, 288,
+      "the absent census is 49 + 49 + 95 + 95 = 288, rows 0 and 96 and "
+      + "columns 0 and 48 outside the grid");
+    const scale = Math.min(held.w / facts.width, held.h / facts.height);
+    const top = (held.h - facts.height * scale) / 2;
+    const bottom = top + facts.height * scale;
+    const bands = await page.evaluate(([cell, topEdge, bottomEdge, step, height]) => {
+      const canvas = viewports[cell].mprCanvas;
+      const copy = document.createElement("canvas");
+      copy.width = canvas.width;
+      copy.height = canvas.height;
+      const ctx = copy.getContext("2d");
+      ctx.drawImage(canvas, 0, 0);
+      const data = ctx.getImageData(0, 0, copy.width, copy.height).data;
+      const rowBytes = (y) => {
+        const set = new Set();
+        for (let x = 0; x < copy.width; x += 1) set.add(data[(y * copy.width + x) * 4]);
+        return set;
+      };
+      const allZero = (from, to) => {
+        for (let y = from; y <= to; y += 1) {
+          for (const b of rowBytes(y)) if (b !== 0) return false;
+        }
+        return true;
+      };
+      const has = (from, to, byte) => {
+        for (let y = from; y <= to; y += 1) {
+          if (rowBytes(y).has(byte)) return true;
+        }
+        return false;
+      };
+      const headFrom = Math.ceil(topEdge + step);
+      const headTo = Math.floor(topEdge + 2 * step);
+      return {
+        topClear: allZero(2, Math.floor(topEdge) - 2),
+        bottomClear: allZero(Math.ceil(bottomEdge) + 2, height - 3),
+        head255: has(headFrom, headTo, 255),
+        head0: has(headFrom, headTo, 0),
+      };
+    }, [0, top, bottom, scale, held.h]);
+    assert.ok(bands.topClear,
+      "the rows above the held plane rect are the clear byte 0, the first-draw "
+      + "camera letterboxed the 49 by 97 mm plane into the 340 by 709 bitmap");
+    assert.ok(bands.bottomClear,
+      "the rows below the held plane rect are the clear byte 0, the rect's "
+      + "bottom edge at y 691");
+    assert.ok(bands.head255 && bands.head0,
+      "the first image rows' band is display byte 255 at the saturated "
+      + "387 - 4r values beside the absent columns' 0, PS3.3 C.11.2.1.2");
+
+    // S2, the lead ruling after slice D review pass 5: the release only
+    // restores the sender. The held switch's facts reply already laid the
+    // canvas CSS box and recorded the sent extent, so restoring alone
+    // sends nothing and the last assertion would pass on the CSS box
+    // alone, hold.mjs measured that. The row dirties the resize flag and
+    // schedules after the restore, so the refit the page's one resize
+    // path owes actually runs, then reads the resize count and the bitmap
+    // extent, which a restore without a release cannot move.
+    const resizesBefore = (await log(page))
+      .filter((entry) => entry.dir === "out" && entry.m.kind === "resize").length;
+    await page.evaluate(() => { window.volumeSendResize = window.__realVolumeSendResize; });
+    await page.evaluate((c) => {
+      viewports[c].mprResizeDirty = true;
+      volumeSchedule();
+    }, 0);
+    const cellBox = await page.evaluate((c) => {
+      const box = viewports[c].dom.cell.getBoundingClientRect();
+      return { w: box.width, h: box.height };
+    }, 0);
+    const fit = Math.min(cellBox.w / facts.width, cellBox.h / facts.height);
+    const want = [Math.max(1, Math.floor(facts.width * fit)), Math.max(1, Math.floor(facts.height * fit))];
+    let refit = null;
+    for (let waited = 0; waited < 60 && refit === null; waited += 1) {
+      await page.waitForTimeout(500);
+      refit = await page.evaluate(([w, h]) => {
+        const canvas = viewports[0].mprCanvas;
+        return canvas.width === w && canvas.height === h ? [canvas.width, canvas.height] : null;
+      }, want);
+    }
+    assert.ok(refit !== null,
+      "the released resize refit redraws the plane at the facts box's own bitmap "
+      + `extent, the D9 fit the resize path owns, wanted ${want[0]} by ${want[1]}`);
+    const resizesAfter = (await log(page))
+      .filter((entry) => entry.dir === "out" && entry.m.kind === "resize").length;
+    assert.ok(resizesAfter > resizesBefore,
+      `the release sent a resize message the held sender could not, ${resizesBefore} `
+      + `before the release and ${resizesAfter} after, S2`);
+    assert.deepEqual((await planeBox(page, 0)).canvas, want,
+      "the released resize refit lands at the facts box, the D9 fit the resize "
+      + `path owns, ${want[0]} by ${want[1]}`);
+    console.log("S3: the first-draw camera stood over the held coronal to oblique "
+      + "switch, the three hand bands matched, and the released refit landed at the facts box");
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+}
+
+/**
+ * The drawn plane's report, D2's pass 7 ruling and pass 9's own: the
+ * worker's draw tick names the plane the graph holds, the identity the
+ * graph's `held_plane` accessor answers for the texture it uploaded, so the
+ * row waits for a presented event naming exactly the fields the committed
+ * plane message carried. The angles travel as f32, N1's pass 8 ruling, so
+ * the comparison rounds the message's f64 angle with Math.fround before it
+ * compares.
+ */
+const waitPlaneReport = (page, want) => page.waitForFunction((expected) => window.__log
+  .some((entry) => entry.dir === "in" && entry.m.kind === "events"
+    && (entry.m.events || []).some((event) => event.kind === "presented"
+      && event.viewport === 0
+      && event.mode === expected.mode
+      && event.index === expected.index
+      && event.horizontal === Math.fround(expected.horizontal)
+      && event.vertical === Math.fround(expected.vertical))),
+want, { timeout: 30000 });
+
+/**
+ * The oblique angle row, D1's lead ruling after slice D review pass 6 and
+ * pass 8's own: scope item 2 puts an oblique angle input among the per-cell
+ * controls, and the data-flow row "MPR cell, oblique requested" takes its
+ * two angles from it. The row enters the oblique mode over the coronal
+ * base, asserts the two .mpr-angle labels and their inputs are visible with
+ * a nonzero box, then clicks the horizontal field and types the angle with
+ * real key events, the way a reader edits it, and commits once by Tab and
+ * once by Enter, one field each. Playwright's fill sends no key events, so
+ * the pass 5 row could not see the page's shortcuts eat every digit typed
+ * into a type="number" field. The pass 8 D1 ruling: each key proves it
+ * reached the field by what it does to the field's own value, and that no
+ * shortcut ran by the shortcut's own observable, because an MPR cell gives
+ * the page's shortcuts nothing else to move, the stage is hidden to zoom
+ * and the oblique still index has no axis. Backspace and Delete edit the
+ * field's value and the N2 refusal line never appears, a leading "-" lands
+ * in the field and no window message goes out, ArrowUp steps the field's
+ * value and no plane message goes out before its commit, and the digits
+ * leave the window message count at zero. The row draws one rectangle mark
+ * on the stack image and leaves it selected first, because the selection
+ * is what makes the N2 refusal the delete keys' own observable. D2's pass
+ * 7 ruling and pass 9's own: the worker's draw tick names the plane the
+ * graph holds, and the row asserts that the report names the committed
+ * angle, so a skipped `show_ortho` with the tick kept leaves the graph's
+ * previous upload's identity standing, and the committed angle's report
+ * never comes. The fingerprint check
+ * stays beside it. S2's lead ruling after slice D review pass 11: after
+ * the committed angle has reported, the row resizes the page and commits a
+ * window preset, and after each reads the plane report against the
+ * committed plane, never the last presented event, so a planeless resize
+ * or window redraw on the GPU tier goes red.
+ */
+async function observeObliqueAngles(url, chromium, folder) {
+  const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
+  try {
+    const page = await openPage(browser, url, { folder });
+    await pickSeries(page, 0, 1);
+    // D1's pass 7 ruling, kept for pass 8's own: one rectangle mark on the
+    // stack image, left selected, before the row enters the MPR modes. The
+    // selection is what makes the N2 refusal the delete keys' own shortcut
+    // observable: a delete key that reached the page's shortcut on an MPR
+    // cell would answer the named refusal, so the row asserts it never
+    // appears.
+    await page.waitForFunction(() => Boolean(viewports[0] && viewports[0].scale),
+      null, { timeout: 30000 });
+    await page.locator("#tool-rect").click();
+    const stackBox = await page.locator('.cell[data-cell="0"]').boundingBox();
+    await page.mouse.move(stackBox.x + stackBox.width / 3, stackBox.y + stackBox.height / 3);
+    await page.mouse.down();
+    await page.mouse.move(stackBox.x + (2 * stackBox.width) / 3, stackBox.y + (2 * stackBox.height) / 3,
+      { steps: 6 });
+    await page.mouse.up();
+    const marksBefore = await noteCount(page);
+    assert.equal(marksBefore, 1, "the stack image holds the one rectangle mark, D1");
+    const selectedBefore = await page.evaluate(() => selected);
+    assert.ok(selectedBefore !== null, "the drawn mark is selected, D1");
+    await mode(page, 0, "coronal");
+    await waitFacts(page, 0, 45000);
+    await mode(page, 0, "oblique");
+    await waitFacts(page, 0, 45000);
+    const zeroDegree = (await state(page, 0)).facts;
+    assert.deepEqual(
+      [zeroDegree.width, zeroDegree.height, zeroDegree.columnMm, zeroDegree.rowMm],
+      [49, 97, 1, 1],
+      "the oblique row's 0-degree baseline is the S3 row's 49 by 97 at 1 mm grid");
+    const shown = await page.evaluate(() => {
+      const visible = (node) => {
+        const rect = node.getBoundingClientRect();
+        return Boolean(node.checkVisibility()) && rect.width > 0 && rect.height > 0;
+      };
+      const cell = document.querySelector('.cell[data-cell="0"]');
+      return {
+        labels: Array.from(cell.querySelectorAll(".mpr-angle")).map(visible),
+        inputs: Array.from(cell.querySelectorAll(".mpr-angle-x, .mpr-angle-y")).map(visible),
+      };
+    });
+    assert.deepEqual(shown.labels, [true, true],
+      "the two oblique angle labels are visible in the oblique mode, D2: the "
+      + "label carries the hidden attribute, so toggling the inputs alone "
+      + "leaves the angles unreachable");
+    assert.deepEqual(shown.inputs, [true, true],
+      "the two oblique angle inputs are visible in the oblique mode, D2");
+    // The window row is the baseline the digits' own shortcut would move:
+    // chooseRow would send a window message and move the window row, so
+    // the row reads mprWindow fresh before the keys fall, D1.
+    const before = await page.evaluate((c) => ({ win: viewports[c].mprWindow }), 0);
+    const zeroBits = await planeFingerprint(page, 0);
+    await clearLog(page);
+    // A real reader's edit: the click that focuses the field, then the
+    // keys D1's pass 8 ruling names, Backspace and Delete with the mark
+    // selected, a leading "-" and the digits, then the commit. The
+    // keyboard events are the point, D1: fill inserts text with no key
+    // events, so onKey never ran and the pass 5 row passed beside a page
+    // whose shortcuts ate every digit.
+    const angleInput = page.locator('.cell[data-cell="0"] .mpr-angle-x');
+    await angleInput.click();
+    // S2, the pass 9 ruling: the delete keys' only observable is the N2
+    // refusal line, which the page writes only while the mark is still
+    // selected, so the row asserts the selection here, in the MPR mode,
+    // before the keys fall. A page that cleared the selection on entering
+    // an MPR mode would leave both delete bypass mutations silent, so the
+    // precondition is the row's own assertion, not the stack image's.
+    const selectedAtKeys = await page.evaluate(() => selected);
+    assert.equal(selectedAtKeys, selectedBefore,
+      "the mark is still selected in the MPR mode before the delete keys, "
+      + "the N2 refusal's own precondition, S2");
+    // Backspace edits the field's own value, and the N2 refusal line never
+    // appears: with the mark selected, the key on the page would reach the
+    // delete shortcut and answer the named refusal, D1.
+    await page.keyboard.press("Backspace");
+    assert.equal(await angleInput.inputValue(), "",
+      "the Backspace edited the field's own value away from 0, the key "
+      + "reached the field, D1");
+    assert.doesNotMatch(await statusText(page), /not deleted in an MPR mode/,
+      "the N2 refusal line never appeared after the Backspace, the delete "
+      + "shortcut did not run, D1");
+    // Delete's own edit is the empty field the Backspace left, so its
+    // observable is the N2 refusal line alone, D1.
+    await page.keyboard.press("Delete");
+    assert.doesNotMatch(await statusText(page), /not deleted in an MPR mode/,
+      "the N2 refusal line never appeared after the Delete, the delete "
+      + "shortcut did not run, D1");
+    // A leading "-" lands in the field, the type=number field's own
+    // badInput, and the digits then type -30: "-" would zoom and "3" would
+    // choose window row 3, were they not the field's, and the window
+    // message count below is the digits' own observable.
+    await page.keyboard.type("-");
+    assert.equal(await angleInput.evaluate((node) => node.validity.badInput), true,
+      "the leading - landed in the field, the type=number field's own "
+      + "badInput, D1");
+    await page.keyboard.type("30");
+    const windows = (await log(page))
+      .filter((entry) => entry.dir === "out" && entry.m.kind === "window");
+    assert.equal(windows.length, 0,
+      "no window message went out while the angle was typed, the keys never "
+      + "reached the page's shortcuts, D1");
+    await page.keyboard.press("Tab");
+    let commitX = null;
+    for (let waited = 0; waited < 60 && commitX === null; waited += 1) {
+      await page.waitForTimeout(500);
+      const entries = await log(page);
+      const mine = entries.find((entry) => entry.dir === "out" && entry.m.kind === "plane"
+        && entry.m.mode === 4 && entry.m.horizontal === -30);
+      if (mine) commitX = mine.m;
+    }
+    assert.ok(commitX !== null,
+      "the -30 typed into the horizontal field sent the oblique plane "
+      + "message carrying the angle, D1");
+    const answered = await page.waitForFunction((id) => window.__log.some((entry) => entry.dir === "in"
+      && entry.m.kind === "facts" && entry.m.ok === true && entry.m.id === id),
+    commitX.id, { timeout: 30000 });
+    assert.ok(answered, "the angle's plane request was answered by a facts reply, D1");
+    // The typed value reached the cell's own state, and the digits' own
+    // shortcut moved nothing: the window message count above is zero and
+    // the window row below is the one read before the keys fell, D1.
+    const afterX = await page.evaluate((c) => viewports[c].mprHorizontal, 0);
+    assert.equal(afterX, -30, "the typed -30 reached the cell's mprHorizontal, D1");
+    assert.deepEqual((await page.evaluate((c) => viewports[c].mprWindow, 0)), before.win,
+      "the window row is unchanged while the angle was typed, D1");
+    // D2's pass 7 ruling and pass 9's own: the worker's draw tick names
+    // the plane the graph holds, the identity `show_ortho` stored with the
+    // texture it uploaded, and the report carries the committed plane
+    // message's own mode, index and two angles. A skipped `show_ortho`
+    // with the tick kept leaves the graph's previous upload's identity
+    // standing, and the committed angle's report never comes.
+    await waitPlaneReport(page, commitX);
+    // S2, the lead ruling after slice D review pass 11: the GPU tier's
+    // resize redraw and the window preset's redraw each report the plane
+    // the graph holds, so each report is read against the committed plane
+    // itself, never the last presented event, which a layout resize's own
+    // planeless redraw can agree with. The committed -30 angle tells a
+    // stale plane apart from the held one, and each wait times out on a
+    // no-plane or stale report.
+    await clearLog(page);
+    await page.setViewportSize({ width: 1000, height: 800 });
+    await waitPlaneReport(page, commitX);
+    await clearLog(page);
+    const presetToken = await page.evaluate(() =>
+      windowInfo(currentImage(viewports[0])).presets[0]?.token ?? null);
+    assert.ok(presetToken, "a window preset is offered in the oblique mode, S2");
+    const presetCommitted = await page.evaluate(
+      (token) => chooseWindow(viewports[0], { preset: token }), presetToken);
+    assert.equal(presetCommitted, true, "the window preset committed, S2");
+    await waitPlaneReport(page, commitX);
+    // One ArrowUp in the field steps the angle by the field's own step of
+    // one degree, page.html's step="1", and the step commits its own
+    // angle. The field's value and its commit are the key's own
+    // observables, D1: an arrow that reached the page's shortcut would be
+    // preventDefaulted, the field would keep -30, and no plane message
+    // would go out before the commit. The Tab commit left the focus on the
+    // vertical field, so the horizontal field is clicked again first.
+    await angleInput.click();
+    const logBefore = (await log(page)).length;
+    await page.keyboard.press("ArrowUp");
+    let commitUp = null;
+    for (let waited = 0; waited < 60 && commitUp === null; waited += 1) {
+      await page.waitForTimeout(500);
+      const entries = await log(page);
+      const mine = entries.find((entry) => entry.dir === "out" && entry.m.kind === "plane"
+        && entry.m.mode === 4 && entry.m.horizontal === -29);
+      if (mine) commitUp = mine.m;
+    }
+    assert.ok(commitUp !== null,
+      "the ArrowUp stepped the field to -29 and its change sent the oblique "
+      + "plane message carrying the stepped angle, D1");
+    // No plane message went out before the commit: the key's window holds
+    // the step's own message alone, D1.
+    const since = (await log(page)).slice(logBefore);
+    const planes = since.filter((entry) => entry.dir === "out" && entry.m.kind === "plane");
+    assert.equal(planes.length, 1,
+      "no plane message went out before the ArrowUp's own commit, D1");
+    assert.deepEqual(planes[0].m, commitUp,
+      "the one plane message is the ArrowUp's own commit, D1");
+    const afterUp = await page.evaluate((c) => viewports[c].mprHorizontal, 0);
+    assert.equal(afterUp, -29,
+      "the ArrowUp stepped the field's angle to -29, the step=\"1\" field's "
+      + "own step, D1");
+    await waitPlaneReport(page, commitUp);
+    // S2, the pass 6 ruling: the row reads the redrawn bitmap and asserts
+    // that it changed, beside the facts grid and beside D2's report of the
+    // drawn plane, so a defect that answers new facts and leaves the
+    // canvas on the 0-degree draw is red here in its fingerprint too.
+    const rotated = (await state(page, 0)).facts;
+    assert.ok(rotated.width !== zeroDegree.width || rotated.height !== zeroDegree.height,
+      `the 29 degree oblique drew a new plane, its facts grid ${rotated.width} by `
+      + `${rotated.height} left the 0-degree 49 by 97, D2`);
+    const rotatedBits = await planeFingerprint(page, 0);
+    assert.notEqual(rotatedBits, zeroBits,
+      `the 29 degree oblique redrew the bitmap, its fingerprint ${rotatedBits} `
+      + `left the 0-degree ${zeroBits}, S2`);
+    // The vertical field commits by Enter, the keyboard's other way a
+    // reader commits the field, D1. Its Backspace answers the same N2
+    // observable, the refusal line never appearing.
+    const angleY = page.locator('.cell[data-cell="0"] .mpr-angle-y');
+    await angleY.click();
+    // S2, the pass 9 ruling, again before the vertical field's Backspace:
+    // the same precondition, asserted where the key falls.
+    const selectedAtVerticalKeys = await page.evaluate(() => selected);
+    assert.equal(selectedAtVerticalKeys, selectedBefore,
+      "the mark is still selected in the MPR mode before the vertical "
+      + "field's Backspace, the N2 refusal's own precondition, S2");
+    await page.keyboard.press("Backspace");
+    assert.doesNotMatch(await statusText(page), /not deleted in an MPR mode/,
+      "the N2 refusal line never appeared after the vertical field's "
+      + "Backspace, the delete shortcut did not run, D1");
+    await page.keyboard.type("15");
+    await page.keyboard.press("Enter");
+    let commitY = null;
+    for (let waited = 0; waited < 60 && commitY === null; waited += 1) {
+      await page.waitForTimeout(500);
+      const entries = await log(page);
+      const mine = entries.find((entry) => entry.dir === "out" && entry.m.kind === "plane"
+        && entry.m.mode === 4 && entry.m.vertical === 15);
+      if (mine) commitY = mine.m;
+    }
+    assert.ok(commitY !== null,
+      "the 15 degrees typed into the vertical field sent the oblique plane "
+      + "message carrying the angle, committed by Enter, D1");
+    const answeredY = await page.waitForFunction((id) => window.__log.some((entry) => entry.dir === "in"
+      && entry.m.kind === "facts" && entry.m.ok === true && entry.m.id === id),
+    commitY.id, { timeout: 30000 });
+    assert.ok(answeredY, "the vertical angle's plane request was answered by a facts reply, D1");
+    const afterY = await page.evaluate((c) => viewports[c].mprVertical, 0);
+    assert.equal(afterY, 15, "the typed 15 reached the cell's mprVertical, D1");
+    await waitPlaneReport(page, commitY);
+    const finalBits = await planeFingerprint(page, 0);
+    assert.notEqual(finalBits, zeroBits,
+      "the vertical angle's commit redrew the bitmap away from the 0-degree "
+      + `draw, its fingerprint ${finalBits}, S2`);
+    console.log("D1: the typed angles commit by Tab and by Enter, reach mprHorizontal and "
+      + "mprVertical, and each key's field edit and shortcut observable held, and D2: "
+      + "the draw tick's report names the committed angle, and S2: the redrawn bitmap "
+      + "left the 0-degree draw, and the resize and window redraws reported the "
+      + "committed plane");
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+}
+
+/**
+ * The focus and marks row, N1's and N2's lead rulings after slice D review
+ * pass 7. N1: Enter commits the angle and returns focus to the cell, so
+ * the arrows step slices again after the commit instead of stepping the
+ * committed angle, and each step sends the slice's own plane. The oblique
+ * plane's own still index has no axis to step, the page's extent table
+ * names extents for the named modes only, so the row also steps the named
+ * plane's slice, coronal, the arrows actually move. N2: Backspace
+ * and Delete in an MPR cell delete nothing the cell does not draw, the
+ * pointer down refusing every mark tool there by name, so the delete
+ * refuses there too with the status the tools give and the selected mark
+ * the stack image keeps survives.
+ */
+async function observeFocusAndMarks(url, chromium, folder) {
+  const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
+  try {
+    const page = await openPage(browser, url, { folder });
+    await pickSeries(page, 0, 1);
+    await page.waitForFunction(() => Boolean(viewports[0] && viewports[0].scale),
+      null, { timeout: 30000 });
+    // The mark the MPR cell does not draw, N2: one rectangle on the stack
+    // image, left selected.
+    await page.locator("#tool-rect").click();
+    const stackBox = await page.locator('.cell[data-cell="0"]').boundingBox();
+    await page.mouse.move(stackBox.x + stackBox.width / 3, stackBox.y + stackBox.height / 3);
+    await page.mouse.down();
+    await page.mouse.move(stackBox.x + (2 * stackBox.width) / 3, stackBox.y + (2 * stackBox.height) / 3,
+      { steps: 6 });
+    await page.mouse.up();
+    const marksBefore = await noteCount(page);
+    assert.equal(marksBefore, 1, "the stack image holds the one rectangle mark, N2");
+    const selectedBefore = await page.evaluate(() => selected);
+    assert.ok(selectedBefore !== null, "the drawn mark is selected, N2");
+    await mode(page, 0, "oblique");
+    await waitFacts(page, 0, 45000);
+    assert.equal(await page.evaluate(() => selected), selectedBefore,
+      "the mark is still selected in the oblique mode, N2");
+    // N1: the angle commits by Enter, real key events, and the commit
+    // returns focus to the cell.
+    const angleInput = page.locator('.cell[data-cell="0"] .mpr-angle-x');
+    await angleInput.click();
+    await clearLog(page);
+    await page.keyboard.press("Backspace");
+    await page.keyboard.type("15");
+    await page.keyboard.press("Enter");
+    let commit = null;
+    for (let waited = 0; waited < 60 && commit === null; waited += 1) {
+      await page.waitForTimeout(500);
+      const entries = await log(page);
+      const mine = entries.find((entry) => entry.dir === "out" && entry.m.kind === "plane"
+        && entry.m.mode === 4 && entry.m.horizontal === 15);
+      if (mine) commit = mine.m;
+    }
+    assert.ok(commit !== null,
+      "the 15 degrees typed into the horizontal field sent the oblique plane "
+      + "message carrying the angle, committed by Enter, N1");
+    const answered = await page.waitForFunction((id) => window.__log.some((entry) => entry.dir === "in"
+      && entry.m.kind === "facts" && entry.m.ok === true && entry.m.id === id),
+    commit.id, { timeout: 30000 });
+    assert.ok(answered, "the committed angle's plane request was answered by a facts reply, N1");
+    assert.equal(await page.evaluate(() => document.activeElement === document.body), true,
+      "Enter commits the angle and returns focus to the cell, N1");
+    // The arrow reached the page's shortcuts, not the field: the committed
+    // angle did not move, where a field that kept the focus would have
+    // stepped it to 14.
+    await page.keyboard.press("ArrowDown");
+    await page.waitForTimeout(800);
+    assert.equal(await page.evaluate((c) => viewports[c].mprHorizontal, 0), 15,
+      "ArrowDown after the Enter commit reached the page's shortcuts, the "
+      + "committed angle did not move, N1");
+    // The arrows step slices again. The oblique plane's still index has no
+    // axis to step, the page's extent table names extents for the named
+    // modes only, so the slice the arrows step is the named plane's: the
+    // cell goes back to coronal, the mode the fixture's rows step, and one
+    // ArrowDown steps the slice and sends the slice's own plane.
+    await mode(page, 0, "coronal");
+    await waitFacts(page, 0, 45000);
+    const indexBefore = (await state(page, 0)).index;
+    await page.locator("#tool-scroll").focus();
+    await page.keyboard.press("ArrowDown");
+    await page.waitForFunction((index) => viewports[0].mprIndex === index + 1,
+      indexBefore, { timeout: 30000 });
+    assert.equal((await state(page, 0)).index, indexBefore + 1,
+      "ArrowDown after the Enter commit steps the slice, N1");
+    await page.waitForFunction((index) => window.__log.some((entry) => entry.dir === "out"
+      && entry.m.kind === "plane" && entry.m.index === index),
+    indexBefore + 1, { timeout: 30000 });
+    const stepPlanes = (await log(page))
+      .filter((entry) => entry.dir === "out" && entry.m.kind === "plane"
+        && entry.m.index === indexBefore + 1);
+    assert.ok(stepPlanes.length > 0,
+      "the slice step sent its own plane message, N1");
+    // N2: Backspace and Delete on the cell, focus off the field and the
+    // mark still selected, delete nothing the cell does not draw, and the
+    // refusal names itself the way the mark tools' does.
+    await page.keyboard.press("Backspace");
+    assert.equal(await noteCount(page), marksBefore,
+      "Backspace on the MPR cell deleted nothing the cell does not draw, N2");
+    assert.match(await statusText(page), /not deleted in an MPR mode/,
+      "the Backspace refusal names the MPR mode, N2");
+    assert.equal(await page.evaluate(() => selected), selectedBefore,
+      "the mark keeps its selection through the refused Backspace, N2");
+    await page.keyboard.press("Delete");
+    assert.equal(await noteCount(page), marksBefore,
+      "Delete on the MPR cell deleted nothing the cell does not draw, N2");
+    assert.equal(await page.evaluate(() => selected), selectedBefore,
+      "the mark keeps its selection through the refused Delete, N2");
+    console.log("N1: Enter commits the angle and returns focus to the cell, so ArrowDown "
+      + "steps the slice, and N2: Backspace and Delete on the MPR cell delete nothing the "
+      + "cell does not draw");
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+}
+
+/**
+ * The F-246 integration pass 1 S1 row. The interpolation selector is a
+ * stack-route control, so it hides on an MPR cell, whose plane the volume
+ * worker draws, and shows again on Stack with the cell's committed mode.
+ * The row commits Linear on a stack cell with the selector visible, enters
+ * Axial, reads the selector hidden with the committed mode unchanged and
+ * no /preview request sent since the commit, returns to Stack, and reads
+ * the selector shown again with the committed mode.
+ */
+async function observeInterpHide(url, chromium, folder) {
+  const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
+  try {
+    const page = await openPage(browser, url, { folder });
+    let previews = 0;
+    page.on("request", (request) => {
+      if (new URL(request.url()).pathname === "/preview") previews += 1;
+    });
+    await pickSeries(page, 0, 1);
+    // The committed Linear. The commit is waited for by its own observables,
+    // the mode committed, no trial standing, the select at the committed
+    // value and the selector visible.
+    await choosePicker(page, page.locator('.cell[data-cell="0"] .interp-select'), "1");
+    await page.waitForFunction(() => viewports[0].interpolation === 1
+      && !viewports[0].interpTrial && viewports[0].dom.interpSelect.value === "1"
+      && !viewports[0].dom.interp.hidden, null, { timeout: 30000 });
+    await page.waitForTimeout(800);
+    const before = await page.evaluate(() => ({
+      hidden: viewports[0].dom.interp.hidden,
+      select: viewports[0].dom.interpSelect.value,
+      mode: viewports[0].interpolation,
+    }));
+    assert.equal(before.hidden, false, "the selector is visible on the stack cell before the entry");
+    // The mark the request count is read against: everything from here to
+    // the Stack return, the entry included, must send no preview request.
+    const mark = previews;
+    await mode(page, 0, "axial");
+    await waitFacts(page, 0, 45000);
+    await page.waitForTimeout(800);
+    const entered = await page.evaluate(() => ({
+      hidden: viewports[0].dom.interp.hidden,
+      select: viewports[0].dom.interpSelect.value,
+      mode: viewports[0].interpolation,
+      trial: viewports[0].interpTrial ? viewports[0].interpTrial.mode : null,
+    }));
+    assert.equal(entered.hidden, true, "the interpolation selector hides on the MPR cell");
+    assert.equal(entered.select, "1", "the select keeps the committed Linear on the MPR cell");
+    assert.equal(entered.mode, 1, "the committed mode is unchanged on the MPR cell");
+    assert.equal(entered.trial, null, "no trial stands on the MPR cell");
+    await mode(page, 0, "stack");
+    await page.waitForFunction(() => viewports[0].mprMode === null, null, { timeout: 30000 });
+    await page.waitForTimeout(1000);
+    const back = await page.evaluate(() => ({
+      hidden: viewports[0].dom.interp.hidden,
+      select: viewports[0].dom.interpSelect.value,
+      mode: viewports[0].interpolation,
+    }));
+    assert.equal(back.hidden, false, "the selector shows again on Stack");
+    assert.equal(back.select, "1", "the selector shows the committed mode again on Stack");
+    assert.equal(back.mode, 1, "the committed mode survived the return to Stack");
+    assert.equal(previews, mark,
+      "no /preview request was sent between the committed Linear and the Stack return");
+    console.log("F-246: the selector committed Linear visible, hid on the Axial entry with the committed mode unchanged and no preview request, and returned visible on Stack with the committed mode");
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+}
+
+/**
+ * The D8 trap row over the armed viewer, the F-202 AC25 and AC26 arming:
+ * OCELLI_TEST_ARMING=1 serves the volume panic-probe build and the page's
+ * one-shot query flag ocelli-test-trap-volume arms the volume spawn's
+ * trap point. The MPR preset puts three cells in MPR modes, the armed
+ * bind traps, every cell shows the named fault, and a mode change
+ * respawns the worker and redraws, clearing the fault on the redrawn
+ * cell, the hidden one included.
+ */
+async function observeTrap(url, chromium, folder) {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await openPage(browser, url, { folder, query: "?ocelli-test-trap-volume" });
+    await pickSeries(page, 0, 1);
+    await page.locator("#mpr-preset").click();
+    await page.waitForFunction(() => volumeWorker === null
+      && [0, 1, 2].every((c) => !viewports[c].dom.fault.hidden), null, { timeout: 30000 });
+    assert.match(await statusText(page), /The volume worker hit a trap/,
+      "the trap names itself in the status line, D8");
+    const faults = await page.evaluate(() => [0, 1, 2].map((c) => viewports[c].dom.fault.textContent));
+    assert.ok(faults.every((line) => line.includes("volume worker hit a trap")),
+      "every MPR cell learned of the trap, D8");
+
+    // The mode change is the next use, driven straight after the trap with
+    // no layout change or scroll before it, D3's pass 3 fix: a layout
+    // change runs showIndex on every shown cell, whose prepare clause
+    // respawns the worker first, and the mode change would then find a
+    // live worker and prove nothing. The worker respawns, the plane
+    // redraws and the fault clears.
+    await mode(page, 0, "sagittal");
+    // N1, review pass 4: the respawn itself is waited for and asserted by
+    // name before the facts wait, so a removed prepare fails this row with
+    // the D8 sentence and not with a 40 second waitFacts timeout.
+    await page.waitForFunction(() => volumeWorker !== null, null, { timeout: 40000 })
+      .catch(() => {});
+    assert.ok(await page.evaluate(() => volumeWorker !== null),
+      "the mode change respawned the volume worker, D8");
+    await waitFacts(page, 0, 40000);
+    const after = await page.evaluate(() => ({
+      worker: volumeWorker !== null, residency: viewports[0].mprResidency,
+      fault: viewports[0].dom.fault.hidden,
+    }));
+    assert.ok(after.residency > 0, "the respawned worker reconstructed the residency, D8");
+    assert.equal(after.fault, true, "the fault cleared on the redrawn cell, D8");
+    assert.deepEqual(await edges(page, 0), SAGITTAL_LETTERS, "the redrawn cell's edges are the new plane's own, D8");
+
+    // The hidden cell's fault clears when its plane is drawn again too.
+    await page.evaluate(() => setLayout(2, 1));
+    await page.waitForFunction(() => viewports[1].dom.fault.hidden
+      && viewports[1].mprFacts !== null && viewports[1].mprResidency > 0, null, { timeout: 40000 });
+    const hidden = await page.evaluate(() => ({
+      fault: viewports[1].dom.fault.hidden, residency: viewports[1].mprResidency,
+    }));
+    assert.ok(hidden.residency > 0, "the shown-again cell reconstructed its residency, D8");
+    assert.equal(hidden.fault, true, "the hidden cell's fault cleared when its plane was drawn again, D8");
+    console.log("D8: the armed trap respawned on the mode change and cleared the fault on the redrawn cell, hidden one included");
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+}
+
+async function main() {
+  ensureVolumeModule();
+  const { chromium } = await loadPlaywright();
+  const binary = await ensureViewerBinary("release", true);
+  const folder = mkdtempSync(join(tmpdir(), "ocelli-f203-mpr-"));
+  const server = await startViewer(binary);
+  console.log(`viewer ${server.url} pid ${server.pid}`);
+  try {
+    writeFolder(folder);
+    // The unarmed server answers the volume trap route 404 with the
+    // test-arming error, the F-202 trap routes' fail-closed rule.
+    const unarmed = await fetch(`${server.url}lib/volume-trap-probe/ocelli_wasm.js`);
+    assert.equal(unarmed.status, 404, "the unarmed server answers the volume trap route 404");
+    assert.equal(unarmed.headers.get("x-ocelli-error"), "test-arming", "the unarmed volume trap route named no test-arming error");
+
+    await observePresetAndLayout(server.url, chromium, folder);
+    console.log("AC18, AC9, D9 and the S1 commit row: all asserted");
+    await observeRows(server.url, chromium, folder);
+    console.log("D1, D2, D3, D4, D5, D6, D7 and the S1 drain rows: all asserted");
+    await observeTier(server.url, chromium, folder);
+    await observePlaneCamera(server.url, chromium, folder);
+    await observeObliqueAngles(server.url, chromium, folder);
+    console.log("the angle row: all asserted");
+    await observeFocusAndMarks(server.url, chromium, folder);
+    console.log("the focus and marks row: all asserted");
+    await observeInterpHide(server.url, chromium, folder);
+    console.log("the F-246 interpolation hide row: all asserted");
+    ensureVolumeTrapProbe();
+    const armed = await startViewer(binary, { OCELLI_TEST_ARMING: "1" });
+    console.log(`armed viewer ${armed.url} pid ${armed.pid}`);
+    try {
+      const armedGlue = await (await fetch(`${armed.url}lib/ocelli-volume/ocelli_wasm.js`)).text();
+      assert.ok(armedGlue.includes("panic_probe_trigger"), "the armed volume module route serves the trap probe build");
+      await observeTrap(armed.url, chromium, folder);
+    } finally {
+      await stopByPid(armed.pid);
+    }
+  } finally {
+    await stopByPid(server.pid);
+    rmSync(folder, { recursive: true, force: true });
+  }
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  main().catch((error) => {
+    console.error(error instanceof Error ? error.stack : String(error));
+    process.exitCode = 1;
+  });
+}

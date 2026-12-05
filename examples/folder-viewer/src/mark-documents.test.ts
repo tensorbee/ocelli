@@ -2,14 +2,19 @@ import { describe, expect, it } from "vitest";
 
 import dcmjs from "dcmjs";
 
-import { readKeyObjects, readTid1500Groups, type ContentItem, type DocumentReference } from "@ocelli/core";
+import { contentTree, readKeyObjects, readTid1500Groups, type ContentItem, type DocumentReference } from "@ocelli/core";
 
 import {
   SAVED_KINDS,
   buildDocuments,
+  changedGroups,
   froundPoints,
   groupToMark,
   markToGroup,
+  markToRecord,
+  markToRecordGroup,
+  marksToRecord,
+  recordGroupToMark,
   notePartialReports,
   rememberReport,
   stableTracking,
@@ -513,6 +518,21 @@ function datasetOf(bytes: Uint8Array): Record<string, unknown> {
   const copy = new ArrayBuffer(bytes.byteLength);
   new Uint8Array(copy).set(bytes);
   return dcmjs.data.DicomMetaDictionary.naturalizeDataset(dcmjs.data.DicomMessage.readFile(copy).dict);
+}
+
+function first(value: unknown): Record<string, unknown> {
+  const item: unknown = Array.isArray(value) ? value[0] : value;
+  if (item === null || typeof item !== "object") {
+    throw new Error("expected an item");
+  }
+  return item as Record<string, unknown>;
+}
+
+function list(value: unknown): Record<string, unknown>[] {
+  if (Array.isArray(value)) {
+    return value as Record<string, unknown>[];
+  }
+  return value === undefined ? [] : [value as Record<string, unknown>];
 }
 
 describe("review pass 1", () => {
@@ -1453,6 +1473,49 @@ describe("the phase 1 saved kinds", () => {
     expect("mark" in arrowRead ? arrowRead.mark.type : "").toBe("arrow");
   });
 
+  it("cobb_saves_the_unit_scheme_version_and_a_length_saves_none", () => {
+    // P1-AC8. dcmjs 0.52.2's Cobb writer, `CobbAngle$1` at 22147 to 22188 of
+    // `build/dcmjs.es.js`, writes CodingSchemeVersion
+    // 1.4 on the Measurement Units Code Sequence item of the degree unit,
+    // Coding Scheme Version (0008,0103) being PS3.3 8.2's optional attribute
+    // of a code sequence item. The version is optional per item, so a length
+    // NUM writes none and no other mark's output changes, and the saved Cobb
+    // round trips through load, the version riding the unit code.
+    const built = report([
+      mark("cobb", [{ x: 10, y: 10 }, { x: 20, y: 10 }, { x: 10, y: 20 }, { x: 20, y: 26 }], {
+        result: {
+          shape: "cobb",
+          calibration: { source: "pixel-spacing", row_mm: 0.5, column_mm: 1 },
+          angle: { value: 30, unit: "°", text: "30.0°" },
+        },
+      }),
+      mark("length", [{ x: 0, y: 0 }, { x: 9, y: 9 }], { result: lengthReply("pixel-spacing", Math.hypot(9 * 2, 9 * 1), "mm") }),
+    ]);
+    const dataset = datasetOf(onlyBytes(built, "sr"));
+    const measurements = list(dataset.ContentSequence).find(
+      (item) => first(item.ConceptNameCodeSequence).CodeValue === "126010",
+    );
+    const groups = list(measurements?.ContentSequence);
+    const cobbGroup = groups[0];
+    const lengthGroup = groups[1];
+    if (cobbGroup === undefined || lengthGroup === undefined) {
+      throw new Error("expected a cobb group and a length group");
+    }
+    const unitOf = (group: Record<string, unknown>): Record<string, unknown> => {
+      const num = list(group.ContentSequence).find((item) => item.ValueType === "NUM");
+      return first(first(num?.MeasuredValueSequence).MeasurementUnitsCodeSequence);
+    };
+    expect(unitOf(cobbGroup)).toMatchObject({ CodeValue: "deg", CodingSchemeVersion: "1.4" });
+    expect(unitOf(lengthGroup).CodingSchemeVersion).toBeUndefined();
+    const read = readTid1500Groups(onlyBytes(built, "sr"));
+    const cobbNum = item(read?.groups[0] ?? null, "NUM");
+    if (cobbNum.valueType !== "NUM") throw new Error("expected a NUM");
+    expect(cobbNum.unitVersion).toBe("1.4");
+    const placed = load([built], [ct]);
+    const kinds = placed.marks.map((one: { mark: Mark }) => one.mark.type);
+    expect(kinds.filter((kind: string) => kind === "cobb")).toEqual(["cobb"]);
+  });
+
   it("bidirectional_is_one_group_of_two_nums_without_a_group_region", () => {
     // P1-AC8. dcmjs 17380 to 17428: two NUMs, Long Axis 103339001 then
     // Short Axis 103340004, each with an INFERRED FROM POLYLINE of its
@@ -1698,5 +1761,411 @@ describe("the phase 1 saved kinds", () => {
     if (!("mark" in circle)) throw new Error("expected a mark");
     expect(circle.mark.type).toBe("circle");
     expect(circle.mark.points).toEqual([{ x: 100, y: 50 }, { x: 103, y: 50 }]);
+  });
+});
+
+// F-284 slice B. The page's per-image annotation record, the tree one
+// AnnotationState record holds. PS3.16 2026d TID 1410 and TID 1501 are both
+// Type Extensible, so a record group may carry CONTAINS items beyond the
+// template rows, and the record builder writes the page's own items under
+// the private coding scheme 99OCELLI. Every geometry number below is hand
+// written at full double precision, which the record keeps: the record is
+// not Graphic Data, so PS3.6's FL rule does not touch it and no value is
+// passed through Math.fround. The builder's own path keeps the drawn order,
+// so a rect stored lower right first comes back lower right first, not the
+// document's normalised corners.
+describe("F284 the page's annotation record", () => {
+  it("round_trips_a_length_at_full_double_precision_in_drawn_order", () => {
+    // Hand values at full double precision, PS3.16 TID 1410 Type
+    // Extensible for the private items beside the template rows.
+    const points = [{ x: 10.25, y: 20.5 }, { x: 30.75, y: 40.125 }];
+    const group = markToRecordGroup(mark("length", points, { color: "#00d1ff" }));
+    if (!group) throw new Error("expected a record group");
+    expect(group.relationship).toBe("CONTAINS");
+    expect(group.valueType).toBe("CONTAINER");
+    // The group's own geometry is one POLYLINE of the two drawn points.
+    expect(group.children.find((child) => child.valueType === "SCOORD")).toMatchObject({
+      relationship: "CONTAINS",
+      valueType: "SCOORD",
+      graphic: "POLYLINE",
+      points: [[10.25, 20.5], [30.75, 40.125]],
+    });
+    const back = recordGroupToMark(group);
+    if (!("mark" in back)) throw new Error("expected a mark, got " + JSON.stringify(back));
+    expect(back.mark.type).toBe("length");
+    expect(back.mark.points).toEqual(points);
+    expect(back.mark.tracking).toBe("2.25.900");
+    expect(back.mark.color).toBe("#00d1ff");
+  });
+
+  it("keeps_a_rect_stored_lower_right_first_exactly_as_drawn", () => {
+    // The document path normalises a rect to min and max corners. The
+    // record path writes the stored points in the drawn order at full
+    // doubles, so the rebuild restores the drawn mark exactly.
+    const points = [{ x: 40.5, y: 50.25 }, { x: 10.25, y: 20.75 }];
+    const group = markToRecordGroup(mark("rect", points));
+    if (!group) throw new Error("expected a record group");
+    const own = group.children.find((child) => child.valueType === "SCOORD");
+    expect(own).toMatchObject({
+      valueType: "SCOORD",
+      graphic: "POLYLINE",
+      points: [[40.5, 50.25], [10.25, 20.75]],
+    });
+    const back = recordGroupToMark(group);
+    if (!("mark" in back)) throw new Error("expected a mark");
+    expect(back.mark.points).toEqual(points);
+  });
+
+  it("carries_an_angle_as_three_points_and_no_num", () => {
+    // The angle's record is complete without a measurement number, the
+    // plan's answer while F-263's OQ1 stays open.
+    const points = [{ x: 1, y: 2 }, { x: 3.5, y: 4.5 }, { x: 6.25, y: 8.125 }];
+    const group = markToRecordGroup(mark("angle", points));
+    if (!group) throw new Error("expected a record group");
+    expect(group.children.find((child) => child.valueType === "SCOORD")).toMatchObject({
+      graphic: "POLYLINE",
+      points: [[1, 2], [3.5, 4.5], [6.25, 8.125]],
+    });
+    expect(group.children.find((child) => child.valueType === "NUM")).toBeUndefined();
+    const back = recordGroupToMark(group);
+    if (!("mark" in back)) throw new Error("expected a mark");
+    expect(back.mark.points).toEqual(points);
+  });
+
+  it("carries_the_spline_control_points_type_and_scale", () => {
+    // The spline's record geometry is its control points, the note's own
+    // points, under the private item (99OCELLI, SPLINE CONTROL POINTS),
+    // with the stored type token and its scale beside it. The Cardinal
+    // form carries the scale in the token string, so the rebuild reads
+    // both from the token and the NUM rides for readers of the tree.
+    const points = [{ x: 1.1, y: 2.2 }, { x: 3.3, y: 4.4 }, { x: 5.5, y: 6.6 }, { x: 7.7, y: 8.8 }];
+    const group = markToRecordGroup(mark("spline", points, { splineType: "cardinal:0.7" }));
+    if (!group) throw new Error("expected a record group");
+    const controls = group.children.find((child) =>
+      child.valueType === "SCOORD" && child.concept.value === "SPLINE CONTROL POINTS",
+    );
+    expect(controls).toMatchObject({
+      relationship: "CONTAINS",
+      valueType: "SCOORD",
+      graphic: "POLYLINE",
+      points: [[1.1, 2.2], [3.3, 4.4], [5.5, 6.6], [7.7, 8.8]],
+    });
+    const type = group.children.find((child) =>
+      child.valueType === "CODE" && child.concept.value === "SPLINE TYPE",
+    );
+    expect(type).toMatchObject({
+      valueType: "CODE",
+      concept: { scheme: "99OCELLI", value: "SPLINE TYPE" },
+      code: { scheme: "99OCELLI", value: "cardinal:0.7" },
+    });
+    const scale = group.children.find((child) =>
+      child.valueType === "NUM" && child.concept.value === "SPLINE SCALE",
+    );
+    expect(scale).toMatchObject({ valueType: "NUM", number: 0.7, unit: "1" });
+    const back = recordGroupToMark(group);
+    if (!("mark" in back)) throw new Error("expected a mark");
+    expect(back.mark.points).toEqual(points);
+    expect(back.mark.splineType).toBe("cardinal:0.7");
+  });
+
+  it("carries_the_livewire_path_and_its_anchors", () => {
+    const points = [{ x: 1, y: 1 }, { x: 4, y: 5 }, { x: 9, y: 2.5 }];
+    const anchors = [{ x: 1, y: 1 }, { x: 9, y: 2.5 }];
+    const group = markToRecordGroup(mark("livewire", points, { anchors }));
+    if (!group) throw new Error("expected a record group");
+    expect(group.children.find((child) => child.valueType === "SCOORD")).toMatchObject({
+      graphic: "POLYLINE",
+      points: [[1, 1], [4, 5], [9, 2.5]],
+    });
+    const held = group.children.find((child) =>
+      child.valueType === "SCOORD" && child.concept.value === "LIVEWIRE ANCHORS",
+    );
+    expect(held).toMatchObject({
+      valueType: "SCOORD",
+      graphic: "POLYLINE",
+      points: [[1, 1], [9, 2.5]],
+    });
+    const back = recordGroupToMark(group);
+    if (!("mark" in back)) throw new Error("expected a mark");
+    expect(back.mark.points).toEqual(points);
+    expect(back.mark.anchors).toEqual(anchors);
+  });
+
+  it("carries_the_bidirectional_axes_in_long_then_short_order", () => {
+    const points = [{ x: 10, y: 20 }, { x: 30, y: 20 }, { x: 20, y: 15 }, { x: 20, y: 25 }];
+    const group = markToRecordGroup(mark("bidirectional", points));
+    if (!group) throw new Error("expected a record group");
+    const lines = group.children.filter((child) => child.valueType === "SCOORD");
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatchObject({ graphic: "POLYLINE", points: [[10, 20], [30, 20]] });
+    expect(lines[1]).toMatchObject({ graphic: "POLYLINE", points: [[20, 15], [20, 25]] });
+    const back = recordGroupToMark(group);
+    if (!("mark" in back)) throw new Error("expected a mark");
+    expect(back.mark.points).toEqual(points);
+  });
+
+  it("carries_the_text_its_size_and_colour", () => {
+    const group = markToRecordGroup(mark("text", [{ x: 5.5, y: 6.5 }], { text: "liver", size: 21, color: "#fff04d" }));
+    if (!group) throw new Error("expected a record group");
+    expect(group.children.find((child) =>
+      child.valueType === "TEXT" && child.concept.value === "121106",
+    )).toMatchObject({ valueType: "TEXT", text: "liver" });
+    expect(group.children.find((child) =>
+      child.valueType === "NUM" && child.concept.value === "TEXT SIZE",
+    )).toMatchObject({ valueType: "NUM", number: 21, unit: "1" });
+    expect(group.children.find((child) =>
+      child.valueType === "TEXT" && child.concept.value === "COLOUR",
+    )).toMatchObject({ valueType: "TEXT", text: "#fff04d" });
+    const back = recordGroupToMark(group);
+    if (!("mark" in back)) throw new Error("expected a mark");
+    expect(back.mark.type).toBe("text");
+    expect(back.mark.text).toBe("liver");
+    expect(back.mark.size).toBe(21);
+    expect(back.mark.color).toBe("#fff04d");
+  });
+
+  it("carries_the_etdrs_centre_and_the_placements_row_spacing", () => {
+    // The grid's rings are the constants 0.5, 1.5 and 3 mm at
+    // packages/core/src/marks.ts, so the record needs the centre and the
+    // row spacing the placement read, and the rebuild recomputes the
+    // marks from those two, never from the displayed image's facts.
+    const group = markToRecordGroup(mark("etdrs", [{ x: 64, y: 48 }], { rowSpacing: 0.7 }));
+    if (!group) throw new Error("expected a record group");
+    expect(group.children.find((child) => child.valueType === "SCOORD")).toMatchObject({
+      graphic: "POINT",
+      points: [[64, 48]],
+    });
+    expect(group.children.find((child) =>
+      child.valueType === "NUM" && child.concept.value === "ETDRS ROW SPACING",
+    )).toMatchObject({ valueType: "NUM", number: 0.7, unit: "mm" });
+    const back = recordGroupToMark(group);
+    if (!("mark" in back)) throw new Error("expected a mark");
+    expect(back.mark.type).toBe("etdrs");
+    expect(back.mark.points).toEqual([{ x: 64, y: 48 }]);
+    expect(back.mark.rowSpacing).toBe(0.7);
+  });
+
+  it("writes_the_image_child_only_when_both_uids_are_present", () => {
+    // The builder omits the IMAGE child when either UID is empty, because
+    // the content tree refuses an IMAGE item whose SOP Class UID or whose
+    // SOP Instance UID is empty, PS3.3 C.18.6.1 through the store's own
+    // validation. The whole record tree is one CONTAINER root holding one
+    // group per mark, TID 1410's Measurement Group as the root's child.
+    const withUids = markToRecord(mark("length", [{ x: 1, y: 2 }, { x: 3, y: 4 }]), ct);
+    if (!withUids) throw new Error("expected a record tree");
+    expect(contentTree(withUids)).not.toBeNull();
+    const rootChild = withUids.children[0];
+    if (!rootChild) throw new Error("expected a group under the root");
+    const inside = rootChild.children.find((child) => child.valueType === "IMAGE");
+    expect(inside).toMatchObject({
+      relationship: "SELECTED_FROM",
+      sopClass: CT,
+      sopInstance: "1.2.3.4.7",
+    });
+    const withoutUids = markToRecord(
+      mark("length", [{ x: 1, y: 2 }, { x: 3, y: 4 }]),
+      image("", { sopClass: "" }),
+    );
+    if (!withoutUids) throw new Error("expected a record tree");
+    expect(contentTree(withoutUids)).not.toBeNull();
+    const bareChild = withoutUids.children[0];
+    if (!bareChild) throw new Error("expected a group under the root");
+    expect(bareChild.children.find((child) => child.valueType === "IMAGE")).toBeUndefined();
+    const back = recordGroupToMark(bareChild);
+    if (!("mark" in back)) throw new Error("expected a mark without an image reference");
+    expect(back.mark.type).toBe("length");
+  });
+
+  it("refuses_the_drag_probe_and_a_non_container", () => {
+    expect(markToRecordGroup(mark("dragprobe", [{ x: 1, y: 2 }]))).toBeNull();
+    expect(recordGroupToMark(null)).toEqual({ reason: "geometry" });
+    const group = markToRecordGroup(mark("probe", [{ x: 1, y: 2 }]));
+    if (!group) throw new Error("expected a record group");
+    const stripped = { ...group, valueType: "TEXT" as const, text: "x" };
+    const read = recordGroupToMark(stripped);
+    if (!("reason" in read)) throw new Error("expected a refusal");
+    expect(read.reason).toBeTruthy();
+  });
+
+  it("carries_the_saved_report_on_a_spline_and_a_livewire", () => {
+    // F-284 review pass 1, D3. The REPORT item is the saved document's
+    // SOP Instance UID, PS3.16 TID 1410 Type Extensible for the private
+    // 99OCELLI item beside the template rows. Spline and livewire return
+    // from their own branches, so the round trip keeps the report the
+    // same way a contour's does, and Load marks' replacement filter
+    // recognises the mark after a rebuild.
+    const spline = mark("spline", [{ x: 1.1, y: 2.2 }, { x: 3.3, y: 4.4 }, { x: 5.5, y: 6.6 }], { splineType: "cardinal:0.7", report: "2.25.700" });
+    const splineGroup = markToRecordGroup(spline);
+    if (!splineGroup) throw new Error("expected a record group");
+    expect(splineGroup.children.find((child) =>
+      child.valueType === "UIDREF" && child.concept.value === "REPORT",
+    )).toMatchObject({ valueType: "UIDREF", uid: "2.25.700" });
+    const splineBack = recordGroupToMark(splineGroup);
+    if (!("mark" in splineBack)) throw new Error("expected a mark");
+    expect(splineBack.mark.report).toBe("2.25.700");
+    expect(splineBack.mark.splineType).toBe("cardinal:0.7");
+    const livewire = mark("livewire", [{ x: 1, y: 1 }, { x: 4, y: 5 }], { report: "2.25.701" });
+    const livewireGroup = markToRecordGroup(livewire);
+    if (!livewireGroup) throw new Error("expected a record group");
+    expect(livewireGroup.children.find((child) =>
+      child.valueType === "UIDREF" && child.concept.value === "REPORT",
+    )).toMatchObject({ valueType: "UIDREF", uid: "2.25.701" });
+    const livewireBack = recordGroupToMark(livewireGroup);
+    if (!("mark" in livewireBack)) throw new Error("expected a mark");
+    expect(livewireBack.mark.report).toBe("2.25.701");
+    // A mark with no saved report carries no REPORT item, either kind.
+    const bareSpline = markToRecordGroup(mark("spline", [{ x: 1, y: 2 }, { x: 3, y: 4 }, { x: 5, y: 6 }]));
+    if (!bareSpline) throw new Error("expected a record group");
+    expect(bareSpline.children.find((child) => child.concept.value === "REPORT")).toBeUndefined();
+    const bareLivewire = markToRecordGroup(mark("livewire", [{ x: 1, y: 2 }, { x: 3, y: 4 }]));
+    if (!bareLivewire) throw new Error("expected a record group");
+    expect(bareLivewire.children.find((child) => child.concept.value === "REPORT")).toBeUndefined();
+  });
+});
+
+describe("F284 review pass 2, the record's remaining kinds", () => {
+  it("round_trips_a_contour_ring_in_drawn_order", () => {
+    // AC5's contour kind: a closed freeform ring, full doubles, in drawn
+    // order, PS3.16 TID 1410's group-level Image Region POLYLINE.
+    const points = [
+      { x: 1.5, y: 2.5 }, { x: 3.5, y: 2.25 }, { x: 4.75, y: 5.5 }, { x: 2.25, y: 6.5 }, { x: 1.5, y: 2.5 },
+    ];
+    const group = markToRecordGroup(mark("contour", points));
+    if (!group) throw new Error("expected a record group");
+    expect(group.children.find((child) => child.valueType === "SCOORD")).toMatchObject({
+      graphic: "POLYLINE",
+      points: [[1.5, 2.5], [3.5, 2.25], [4.75, 5.5], [2.25, 6.5], [1.5, 2.5]],
+    });
+    const back = recordGroupToMark(group);
+    if (!("mark" in back)) throw new Error("expected a mark");
+    expect(back.mark.type).toBe("contour");
+    expect(back.mark.points).toEqual(points);
+  });
+
+  it("round_trips_an_ellipse_as_its_two_drawn_points", () => {
+    const points = [{ x: 10.25, y: 20.5 }, { x: 30.75, y: 40.125 }];
+    const group = markToRecordGroup(mark("ellipse", points, { color: "#3ee06a" }));
+    if (!group) throw new Error("expected a record group");
+    expect(group.children.find((child) => child.valueType === "SCOORD")).toMatchObject({
+      graphic: "POLYLINE",
+      points: [[10.25, 20.5], [30.75, 40.125]],
+    });
+    const back = recordGroupToMark(group);
+    if (!("mark" in back)) throw new Error("expected a mark");
+    expect(back.mark.type).toBe("ellipse");
+    expect(back.mark.points).toEqual(points);
+    expect(back.mark.color).toBe("#3ee06a");
+  });
+
+  it("round_trips_a_circle_as_its_centre_and_rim", () => {
+    // PS3.3 C.18.6.1.2 reads the circle as the centre then a rim pixel,
+    // the page's own two drawn points, whatever the record's POLYLINE
+    // graphic type is.
+    const points = [{ x: 64.5, y: 48.25 }, { x: 70.5, y: 48.25 }];
+    const group = markToRecordGroup(mark("circle", points));
+    if (!group) throw new Error("expected a record group");
+    expect(group.children.find((child) => child.valueType === "SCOORD")).toMatchObject({
+      graphic: "POLYLINE",
+      points: [[64.5, 48.25], [70.5, 48.25]],
+    });
+    const back = recordGroupToMark(group);
+    if (!("mark" in back)) throw new Error("expected a mark");
+    expect(back.mark.type).toBe("circle");
+    expect(back.mark.points).toEqual(points);
+  });
+
+  it("round_trips_a_cobb_in_line_order", () => {
+    const points = [{ x: 1.5, y: 8.5 }, { x: 9.5, y: 8.5 }, { x: 7.25, y: 2.25 }, { x: 3.75, y: 2.75 }];
+    const group = markToRecordGroup(mark("cobb", points));
+    if (!group) throw new Error("expected a record group");
+    expect(group.children.find((child) => child.valueType === "SCOORD")).toMatchObject({
+      graphic: "POLYLINE",
+      points: [[1.5, 8.5], [9.5, 8.5], [7.25, 2.25], [3.75, 2.75]],
+    });
+    const back = recordGroupToMark(group);
+    if (!("mark" in back)) throw new Error("expected a mark");
+    expect(back.mark.type).toBe("cobb");
+    expect(back.mark.points).toEqual(points);
+  });
+
+  it("round_trips_an_arrow_with_its_label", () => {
+    // The page's arrow carries an editable label, page.html's edit-text
+    // handler takes an arrow, and the builder writes the COMMENT for an
+    // arrow the same way it does for a text mark, so the rebuild restores
+    // it and the round trip loses nothing.
+    const points = [{ x: 2.5, y: 3.5 }, { x: 8.25, y: 9.75 }];
+    const group = markToRecordGroup(mark("arrow", points, { text: "to lesion" }));
+    if (!group) throw new Error("expected a record group");
+    expect(group.children.find((child) => child.valueType === "SCOORD")).toMatchObject({
+      graphic: "POLYLINE",
+      points: [[2.5, 3.5], [8.25, 9.75]],
+    });
+    expect(group.children.find((child) =>
+      child.valueType === "TEXT" && child.concept.value === "121106",
+    )).toMatchObject({ valueType: "TEXT", text: "to lesion" });
+    const back = recordGroupToMark(group);
+    if (!("mark" in back)) throw new Error("expected a mark");
+    expect(back.mark.type).toBe("arrow");
+    expect(back.mark.points).toEqual(points);
+    expect(back.mark.text).toBe("to lesion");
+  });
+
+  it("round_trips_a_height_as_its_two_points", () => {
+    const points = [{ x: 12.5, y: 4.5 }, { x: 12.5, y: 19.75 }];
+    const group = markToRecordGroup(mark("height", points));
+    if (!group) throw new Error("expected a record group");
+    expect(group.children.find((child) => child.valueType === "SCOORD")).toMatchObject({
+      graphic: "POLYLINE",
+      points: [[12.5, 4.5], [12.5, 19.75]],
+    });
+    const back = recordGroupToMark(group);
+    if (!("mark" in back)) throw new Error("expected a mark");
+    expect(back.mark.type).toBe("height");
+    expect(back.mark.points).toEqual(points);
+  });
+
+  it("round_trips_a_probe_as_its_point_without_a_measurement", () => {
+    // The probe's record is its POINT alone; the live modality value is
+    // not written, the page's own probe shape per dcmjs's Point writer.
+    const points = [{ x: 33.25, y: 44.5 }];
+    const group = markToRecordGroup(mark("probe", points));
+    if (!group) throw new Error("expected a record group");
+    expect(group.children.find((child) => child.valueType === "SCOORD")).toMatchObject({
+      graphic: "POINT",
+      points: [[33.25, 44.5]],
+    });
+    const back = recordGroupToMark(group);
+    if (!("mark" in back)) throw new Error("expected a mark");
+    expect(back.mark.type).toBe("probe");
+    expect(back.mark.points).toEqual(points);
+  });
+});
+
+describe("F284 the rebuild's tracking UID baseline", () => {
+  it("rebuilds_a_structurally_changed_group_and_keeps_an_unchanged_one", () => {
+    // Two structurally equal groups that are different objects compare
+    // equal, which every put's `contentTree` copy produces, and a moved
+    // point changes only its own group, matched by the tracking UID each
+    // group carries.
+    const first = mark("length", [{ x: 1, y: 2 }, { x: 3, y: 4 }], { tracking: "2.25.901" });
+    const second = mark("circle", [{ x: 10, y: 10 }, { x: 13, y: 10 }], { tracking: "2.25.902" });
+    const tree = marksToRecord([first, second], ct);
+    if (!tree) throw new Error("expected a record tree");
+    const moved = mark("length", [{ x: 1, y: 2 }, { x: 3, y: 4.5 }], { tracking: first.tracking });
+    const changed = marksToRecord([moved, second], ct);
+    if (!changed) throw new Error("expected a record tree");
+    const sameTrees = marksToRecord([first, second], ct);
+    if (!sameTrees) throw new Error("expected a record tree");
+    const diff = changedGroups(tree, changed);
+    expect(diff.changed).toEqual([first.tracking]);
+    expect(diff.kept).toEqual([second.tracking]);
+    // The identical record, rebuilt objects, keeps both.
+    const untouched = changedGroups(tree, sameTrees);
+    expect(untouched.changed).toEqual([]);
+    expect(untouched.kept).toEqual([first.tracking, second.tracking]);
+    // A null baseline, a record that did not exist, changes every group.
+    const fresh = changedGroups(null, changed);
+    expect(fresh.changed).toEqual([first.tracking, second.tracking]);
+    expect(fresh.kept).toEqual([]);
   });
 });

@@ -1,7 +1,7 @@
 # The golden corpus
 
 **F-IDs that contributed:** F-009, F-013, F-014, F-016, F-026, F-030, F-X006, F-X007, F-X012, F-X013, F-217, F-229, F-239, F-244, F-243, F-240, F-241, F-242
-**Last updated:** 2026-11-23
+**Last updated:** 2026-12-05
 
 The corpus is the input every later correctness claim is measured on. It lives
 outside git under ignored `corpus/data` behind `corpus/manifest.tsv`, which is
@@ -259,6 +259,10 @@ census review, the unchanged named oracle gate passed on staged tree
 mutations. The unmeasured qualifiers remain part of that passing result.
 
 ## Synthetic video cases
+
+The H.264 and HEVC Main MP4 and TS cases supply the independent
+eight-bit FFmpeg plane and shuffled canvas checks. The two Main 10
+cases supply the macOS viewer's ten-bit canvas checks.
 
 Twelve rows under `synthetic/`, defined in `scripts/video_corpus_cases.json`
 and written by `case_video` in `scripts/corpus_synth.py` through

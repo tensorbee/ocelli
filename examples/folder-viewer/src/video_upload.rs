@@ -95,6 +95,13 @@ impl From<SourceError> for Refusal {
                 matrix: None,
                 reason: Some(structure),
             },
+            #[cfg(target_os = "macos")]
+            SourceError::PlatformOutput => Self {
+                status: 422,
+                code: "video-platform-output",
+                matrix: None,
+                reason: None,
+            },
             SourceError::NativeProducer => Self {
                 status: 400,
                 code: "video-producer",
@@ -512,10 +519,44 @@ pub(crate) fn decode_native(
 ) -> Result<ConvertedUpload, Refusal> {
     #[cfg(test)]
     let image_decodes_before = crate::preview::decode_ticks();
-    let native = source.mpeg2().ok_or(INVALID)?;
+
     let visible = source.table().codec_config().visible_size;
     let columns = usize::try_from(visible.width).map_err(|_| LARGE)?;
     let rows = usize::try_from(visible.height).map_err(|_| LARGE)?;
+    #[cfg(target_os = "macos")]
+    if let Some(native) = source.platform() {
+        let format = if source.bits_stored() == 10 {
+            VideoPlaneFormat::I420P10
+        } else {
+            VideoPlaneFormat::Nv12
+        };
+        let payload = video_plane_layout(format, columns, rows)
+            .map_err(|_| INVALID)?
+            .required_bytes();
+        let mut planes = OwnedBuffer::new(payload, Arc::clone(&counter))?;
+        planes.value.resize(payload, 0);
+        native.decode(
+            source.table(),
+            source.stream(),
+            source.codec()?,
+            usize::try_from(want.sample).map_err(|_| LARGE)?,
+            &mut planes.value,
+            &counter,
+        )?;
+        return convert(
+            source,
+            want,
+            Envelope {
+                format,
+                columns,
+                rows,
+                payload,
+            },
+            planes,
+            counter,
+        );
+    }
+    let native = source.mpeg2().ok_or(INVALID)?;
     let frames = u32::try_from(source.table().samples().len()).map_err(|_| LARGE)?;
     let converted = match native.photometric() {
         Mpeg2Photometric::YbrPartial420 => {
@@ -602,7 +643,7 @@ pub(crate) fn source_json(
         "container": format!("{:?}", table.container()), "codec": config.codec_string,
         "audio": config.has_audio, "interlaced": config.interlaced, "colour": colour,
         "sourceIcc": source.source_icc(), "bitsStored": source.bits_stored(),
-        "producer": if source.mpeg2().is_some() { "native" } else { "webcodecs" },
+        "producer": if source.decodes_locally() { "native" } else { "webcodecs" },
         "photometric": match source.mpeg2().map(crate::video_source::Mpeg2Native::photometric) {
             Some(Mpeg2Photometric::Monochrome2) => "MONOCHROME2",
             _ => "YBR_PARTIAL_420",

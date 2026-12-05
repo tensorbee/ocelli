@@ -32,7 +32,7 @@
 use ocelli_codec::video::VideoError;
 use ocelli_codec::video::mpeg2::motion::{ChromaFormat, FieldParity, PictureStructure};
 use ocelli_codec::video::mpeg2::picture::{
-    FieldOutcome, FirstField, Frame, QuantMatrices, SequenceParams, decode_field_picture,
+    FieldOutcome, FirstField, Frame, Level, QuantMatrices, SequenceParams, decode_field_picture,
     decode_picture, picture_structure,
 };
 use ocelli_codec::video::mpeg2::vlc::PictureCodingType;
@@ -47,6 +47,10 @@ fn sequence(horizontal_size: u32, vertical_size: u32, progressive: bool) -> Sequ
         chroma_format: ChromaFormat::Chroma420,
         progressive,
         scalable: false,
+        // The High level, whose Table 8-8 f_code bounds are the loosest
+        // this slice admits, so a refusal here is the picture layer's and
+        // not the level's.
+        level: Level::High,
     }
 }
 
@@ -1015,15 +1019,17 @@ fn an_interlaced_frame_takes_the_frame_mb_height() -> Result<(), VideoError> {
 
 /// The variable length fields of the headers that decoding discards still
 /// set the position of everything after them: extra_information_picture,
-/// 8 bits per extra_bit_picture of 1, 6.2.3, the 20 bits of the composite
+/// 02/2000's name for the 8 bits per extra_bit_picture of 1 that 02/2012
+/// calls content_description_data(), 6.2.3, the 20 bits of the composite
 /// display fields, 6.2.3.1, and extra_information_slice, 8 bits per
 /// extra_bit_slice of 1, 6.2.4.
 ///
 /// Picture header bits after its start code: temporal_reference 10 zero
 /// bits, picture_coding_type 001, vbv_delay 16 zero bits, extra_bit_picture
-/// 1, extra_information_picture 00000001, extra_bit_picture 0, 39 bits and
-/// one zero bit to five bytes. A reader of 7 payload bits would take the
-/// payload's last 1 as another extra_bit_picture.
+/// 1, the eight content_description_data() bits 00000001,
+/// extra_bit_picture 0, 39 bits and one zero bit to five bytes. A reader
+/// of 7 payload bits would take the payload's last 1 as another
+/// extra_bit_picture.
 ///
 /// The coding extension sets composite_display_flag 1 and codes v_axis 1,
 /// field_sequence 101, sub_carrier 1, burst_amplitude 1010101 and

@@ -53,6 +53,7 @@
 
 /* global Response, allImages, probeActive, changedFiles, displayedImage, compareState, setActive, setLayout, loadSeries, remoteRelease, closeModal, headerRows, Clipboard, Navigator, HTMLCanvasElement, navigator, compareChoiceList, compareSourceKey, compareSame, compareChoice, fillCompareSelect, fillComparePickers, retireCompare, compareStatus, openCompare, closeCompare, resetCompare, compareSourceChanged, compareSelectionChanged, sendCompare, compareIds, compareRefusal, fetchCompare, compareResultText, compareCell, paintCompareRows, selectCompareRow, syncCopyControls, compareTsv, copyCompare */
 
+import { choosePicker } from "./select-picker.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
@@ -63,6 +64,7 @@ import { fileURLToPath } from "node:url";
 
 import { ensureViewerBinary, longEl, shortEl, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
+import { armPassthroughRoute } from "./window.mjs";
 import { startSyntheticDicomweb } from "./dicomweb.mjs";
 
 const CT = "1.2.840.10008.5.1.4.1.1.2";
@@ -280,6 +282,7 @@ function clipboardProbe() {
 
 async function openFolder(context, url, folder, { setup, wait = "1 series." } = {}) {
   const page = await context.newPage();
+  await armPassthroughRoute(page);
   page.setDefaultTimeout(20000);
   const surfaces = [];
   page.on("pageerror", (error) => surfaces.push(`pageerror ${String(error)}`));
@@ -324,7 +327,7 @@ async function choose(page, side, label) {
     const held = await page.evaluate(() => allImages().map((image) => `${image.file.webkitRelativePath || image.file.name}:${image.frame}`));
     throw new Error(`#compare-${side} offers ${JSON.stringify(listed)}, not ${JSON.stringify(label)}, over ${JSON.stringify(held)}, A ${JSON.stringify(await options(page, "a"))}`);
   }
-  await page.locator(`#compare-${side}`).selectOption(label === "" ? { value: "" } : { label });
+  await choosePicker(page, page.locator(`#compare-${side}`), label === "" ? { value: "" } : { label });
 }
 
 const options = (page, side) => page.evaluate((id) => Array.from(document.getElementById(id).options).map((option) => option.textContent), `compare-${side}`);

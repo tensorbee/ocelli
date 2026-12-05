@@ -1,0 +1,1578 @@
+/**
+ * The volume worker's protocol contract, exercised in a mocked worker realm.
+ *
+ * F-203 slice D. The actual worker module is imported for its side effects:
+ * it binds `self.onmessage` in this stubbed realm, exactly as a real worker
+ * realm binds it. The five leaf library URLs the worker imports are aliased
+ * to the real `@ocelli/core` sources through `vi.importActual`, so
+ * `writeVolumeInstance`, `readPanicRecord`, `loadCore`,
+ * `refuseUnknownOptions` and `OcelliError` are the landed implementations,
+ * not test doubles. The volume glue is a namespace this test owns, shaped
+ * like the wasm-pack web glue: a default initialiser returning the instance
+ * exports and the named wrapper exports beside it. The mocked native surface
+ * carries no real wasm and no `WebAssembly.Memory` views built in this file.
+ *
+ * The expected calls, messages and byte sequences below are transcribed from
+ * the approved contract before the implementation was written: the message
+ * contract of `volume-worker.js` with its per-kind own-key allowlists, the
+ * volume session's ticketed bulk exports (`volume_alloc`,
+ * `volume_bulk_ticket`, `volume_release_bulk`, `volume_stage`), the 56-byte
+ * facts record, the 36-byte probe record and the 32-byte refused probe
+ * record of `crates/ocelli-wasm/src/volume.rs`, and the section 17.3 ring
+ * copy with its 16-byte header and 48-byte stride. The record fixtures in
+ * this file are hand-built from those layouts, never produced by the worker
+ * under test. The residency id 7, the series key 3, the viewport ids and
+ * every patient-space number are synthetic.
+ *
+ * The refusal vocabulary the ring's codes name is pinned against the table
+ * `VolumeRefusal::code` and `VolumeRefusal::name` state in
+ * `crates/ocelli-wasm/src/volume.rs`, the one table both vocabularies live
+ * in: 8 too-few-slices, 22 residency-exceeded, 31 wrong-residency, 34
+ * capacity, 37 plane-incomplete, 38 oversize-plane, 40 second-interpolant,
+ * 59 cursor-uid-too-long, and F-253's slab rows 60 to 67.
+ *
+ * A thrown `WebAssembly.RuntimeError` from a mocked export is unit evidence
+ * for the trap path only. The unit mocks are not real worker or browser
+ * proof, and the browser halves are the mpr.mjs browser case's, slice E.
+ */
+
+/// <reference lib="webworker" />
+
+import { readFileSync } from "node:fs";
+import { describe, expect, it, vi } from "vitest";
+
+/** The exact leaf URLs the worker imports, and the glue URL it lazy-loads. */
+const BULK_URL = "/lib/ocelli-core/bulk.js";
+const PANIC_URL = "/lib/ocelli-core/panic.js";
+const LOAD_URL = "/lib/ocelli-core/load.js";
+const OPTIONS_URL = "/lib/ocelli-core/options.js";
+const ERROR_URL = "/lib/ocelli-core/ocelli-error.js";
+const GLUE_URL = "/lib/ocelli-volume/ocelli_wasm.js";
+
+/** The worker module, imported through a plain string variable so the raw
+ * JavaScript file needs no declaration stub in this slice. */
+const WORKER_URL: string = "./volume-worker.js";
+
+/** Fixture identities and contract constants. All are synthetic. */
+const MEMORY_BYTES = 65536;
+const SLOT_PTR = 1024;
+const PANIC_PTR = 16384;
+const PANIC_RECORD_BYTES = 528;
+const RESIDENCY = 7;
+const SERIES = 3;
+const CAPACITY = 8;
+/** `ERROR_CODE.Panicked` in `errors.ts`, the fallback trap code. */
+const PANIC_FALLBACK = 1;
+
+interface WorkerRealm {
+  onmessage: ((event: MessageEvent) => void) | null;
+  postMessage: (message: unknown, transfer?: Transferable[]) => void;
+  __ocelliVolumeProbe?: () => {
+    capacity: number;
+    refusalNames: ReadonlyMap<number, string>;
+    cells: number;
+  };
+}
+
+interface SelfPost {
+  message: Record<string, unknown>;
+  transfer?: Transferable[];
+}
+
+/** The 64-byte facts record, hand-built from `PlaneFacts::encode`: the
+ * residency id u64 at 0..8, the viewport u32 at 8..12, width and height
+ * u32 at 12..20, the two millimetre steps f64 at 20..36, the absent count
+ * u32 at 36..40, the four letters at 40..44 in left, right, top, bottom
+ * order, D9's applied window: the centre f32 at 44..48, the width f32
+ * at 48..52, the VOI LUT Function wire code u8 at 52 and three zero bytes,
+ * and F-253's trailing maximum: the thickness a slab over the plane admits
+ * as an f64 at 56..64. The letters spell L, R, H, F. */
+function factsRecord(viewport = 2, maxThicknessMm = 6.4): Uint8Array {
+  const bytes = new Uint8Array(64);
+  const view = new DataView(bytes.buffer);
+  view.setBigUint64(0, BigInt(RESIDENCY), true);
+  view.setUint32(8, viewport, true);
+  view.setUint32(12, 4, true);
+  view.setUint32(16, 3, true);
+  view.setFloat64(20, 1.5, true);
+  view.setFloat64(28, 0.75, true);
+  view.setUint32(36, 0, true);
+  bytes.set([76, 82, 72, 70], 40);
+  view.setFloat32(44, -823, true);
+  view.setFloat32(48, 400, true);
+  view.setUint8(52, 0);
+  view.setFloat64(56, maxThicknessMm, true);
+  return bytes;
+}
+
+/** The 96-byte slab facts record, hand-built from `SlabFacts::encode`: the
+ * 64-byte facts record's fields, then the sample count u32 at 64..68, the
+ * blend wire code u32 at 68..72, the step f64 at 72..80, the thickness f64
+ * at 80..88 and the drawn still index f64 at 88..96. */
+function slabFactsRecord(viewport = 2): Uint8Array {
+  const bytes = new Uint8Array(96);
+  bytes.set(factsRecord(viewport, 3.2));
+  const view = new DataView(bytes.buffer);
+  view.setUint32(64, 5, true);
+  view.setUint32(68, 2, true);
+  view.setFloat64(72, 1.6, true);
+  view.setFloat64(80, 4.8, true);
+  view.setFloat64(88, 2, true);
+  return bytes;
+}
+
+/** The 36-byte probe record: the residency id u64 at 0..8, the modality
+ * value f32 at 8..12 and the patient point as three f64 at 12..36. */
+function probeRecord(value = -800): Uint8Array {
+  const bytes = new Uint8Array(36);
+  const view = new DataView(bytes.buffer);
+  view.setBigUint64(0, BigInt(RESIDENCY), true);
+  view.setFloat32(8, value, true);
+  view.setFloat64(12, 10, true);
+  view.setFloat64(20, 20, true);
+  view.setFloat64(28, 30, true);
+  return bytes;
+}
+
+/** The 32-byte refused probe record: the handle u64 at 0..8, the refusal's
+ * code u32 at 8..12 and the name NUL-padded to 20 bytes at 12..32. */
+function probeRefusalRecord(code = 31, name = "wrong-residency"): Uint8Array {
+  const bytes = new Uint8Array(32);
+  const view = new DataView(bytes.buffer);
+  view.setBigUint64(0, BigInt(RESIDENCY), true);
+  view.setUint32(8, code, true);
+  bytes.set([...name].map((char) => char.charCodeAt(0)), 12);
+  return bytes;
+}
+
+/** The cursor reply's fixed record, hand-built from the pinned layout of
+ * `crates/ocelli-wasm/src/volume.rs`: one 88-byte header, the point as
+ * three f64 at 0..24 and the source UID NUL-padded to 64 bytes at 24..88,
+ * then one 68-byte record per target: the residency id u64 at 0..8, the
+ * held plane's stamp mode u32 at 8..12, the stamp's still index f64 at
+ * 12..20, the two oblique angles f32 at 20..28, the status u32 at 28..32,
+ * the moved index f64 at 32..40, the signed distance f64 at 40..48, the
+ * page point as two f64 at 48..64, the threshold flag u8 at 64 and the
+ * outside flag u8 at 65, little-endian throughout. The fixture target
+ * record names an axial stamp at index 2 with status moved to index 4,
+ * distance 1 mm, page (1.5, 3.5), and echoes the fixture residency the
+ * message's target series resolves to, the echo the export's own record
+ * carries. */
+function cursorRecord(
+  targets: number,
+  overrides: {
+    point?: [number, number, number];
+    frame?: string;
+    residencyId?: number;
+    status?: number;
+  } = {},
+): Uint8Array {
+  const bytes = new Uint8Array(88 + targets * 68);
+  const view = new DataView(bytes.buffer);
+  const [px, py, pz] = overrides.point ?? [10, 20, 30];
+  view.setFloat64(0, px, true);
+  view.setFloat64(8, py, true);
+  view.setFloat64(16, pz, true);
+  bytes.set([...(overrides.frame ?? "2.25.203")].map((char) => char.charCodeAt(0)), 24);
+  for (let index = 0; index < targets; index += 1) {
+    const start = 88 + index * 68;
+    view.setBigUint64(start, BigInt(overrides.residencyId ?? RESIDENCY), true);
+    view.setUint32(start + 8, 1, true);
+    view.setFloat64(start + 12, 2, true);
+    view.setUint32(start + 28, overrides.status ?? 1, true);
+    view.setFloat64(start + 32, 4, true);
+    view.setFloat64(start + 40, 1, true);
+    view.setFloat64(start + 48, 1.5, true);
+    view.setFloat64(start + 56, 3.5, true);
+    view.setUint8(start + 64, 0);
+    view.setUint8(start + 65, 0);
+  }
+  return bytes;
+}
+
+/** One section 17.3 ring copy: the 16-byte header, then `events` records of
+ * the 48-byte stride. `payload` is the event's 32-byte payload. */
+function ringBytes(events: Array<{ kind: number; viewport: number; payload: Uint8Array }>): Uint8Array {
+  const bytes = new Uint8Array(16 + events.length * 48);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(0, events.length, true);
+  view.setUint32(4, 0, true);
+  view.setUint32(8, 256, true);
+  view.setUint32(12, 0, true);
+  events.forEach((event, index) => {
+    const start = 16 + index * 48;
+    view.setUint32(start, event.kind, true);
+    view.setUint32(start + 4, event.viewport, true);
+    view.setBigUint64(start + 8, BigInt(index + 1), true);
+    bytes.set(event.payload, start + 16);
+  });
+  return bytes;
+}
+
+/** A refused ring event's payload: the residency id at 0..8 and the
+ * refusal's code at 8..12, the layout `push_refused` writes. */
+function refusedPayload(residency: number, code: number): Uint8Array {
+  const payload = new Uint8Array(32);
+  const view = new DataView(payload.buffer);
+  view.setBigUint64(0, BigInt(residency), true);
+  view.setUint32(8, code, true);
+  return payload;
+}
+
+interface GlueFixture {
+  glue: Record<string, unknown>;
+  backing: ArrayBuffer;
+  calls: string[];
+  inits: () => number;
+  nextRing: (bytes: Uint8Array) => void;
+  /** The code `volume_refusal_code` answers, the record the worker names a
+   * construct, plane or window refusal from, S3. */
+  setRefusal: (code: number) => void;
+  /** The maximum `volume_refusal_max` answers, the refusal record's own
+   * field, D1 and S1's lead ruling after slice 3b review pass 6. */
+  setRefusalMax: (max?: number) => void;
+}
+
+function makeGlue(overrides: Record<string, unknown> = {}): GlueFixture {
+  const backing = new ArrayBuffer(MEMORY_BYTES);
+  const memory = { buffer: backing };
+  const calls: string[] = [];
+  let inits = 0;
+  const ticket = 77;
+  let lastRefusal = 0;
+  let lastRefusalMax: number | undefined = undefined;
+  let nextRingBytes: Uint8Array = new Uint8Array(16);
+  const glue: Record<string, unknown> = {
+    default: async () => {
+      inits += 1;
+      return { memory };
+    },
+    install_panic_hook: () => {
+      calls.push("install_panic_hook");
+    },
+    panic_record_ptr: () => {
+      calls.push("panic_record_ptr");
+      return PANIC_PTR;
+    },
+    panic_record_len: () => {
+      calls.push("panic_record_len");
+      return PANIC_RECORD_BYTES;
+    },
+    volume_alloc: (len: number) => {
+      calls.push(`volume_alloc:${len}`);
+      return SLOT_PTR;
+    },
+    volume_bulk_ticket: () => {
+      calls.push("volume_bulk_ticket");
+      return ticket;
+    },
+    volume_release_bulk: (captured: number) => {
+      calls.push(`volume_release_bulk:${captured}`);
+      return 1;
+    },
+    volume_stage: (
+      captured: number, len: number, series: number, instance: number,
+      stack: number, kind: number, boundary: string,
+    ) => {
+      calls.push(`volume_stage:${captured}:${len}:${series}:${instance}:${stack}:${kind}:${boundary}`);
+      return 1;
+    },
+    volume_construct: (series: number, viewport: number) => {
+      calls.push(`volume_construct:${series}:${viewport}`);
+      return RESIDENCY;
+    },
+    volume_plane: (
+      handle: number, viewport: number, mode: number,
+      index: number, horizontal: number, vertical: number,
+    ) => {
+      calls.push(`volume_plane:${handle}:${viewport}:${mode}:${index}:${horizontal}:${vertical}`);
+      return 1;
+    },
+    volume_window: (
+      handle: number, viewport: number, centre: number,
+      width: number, invert: number, fn: number,
+    ) => {
+      calls.push(`volume_window:${handle}:${viewport}:${centre}:${width}:${invert}:${fn}`);
+      return 1;
+    },
+    volume_probe: (handle: number, viewport: number, column: number, row: number) => {
+      calls.push(`volume_probe:${handle}:${viewport}:${column}:${row}`);
+      return probeRecord();
+    },
+    volume_cursor_cell: (
+      handle: number, viewport: number, column: number, row: number,
+      targets: number[],
+    ) => {
+      calls.push(
+        `volume_cursor_cell:${handle}:${viewport}:${column}:${row}:${targets.join(",")}`,
+      );
+      return cursorRecord(1);
+    },
+    volume_cursor_point: (x: number, y: number, z: number, frame: string, targets: number[]) => {
+      calls.push(`volume_cursor_point:${x}:${y}:${z}:${frame}:${targets.join(",")}`);
+      return cursorRecord(1);
+    },
+    volume_facts: (viewport: number) => {
+      calls.push(`volume_facts:${viewport}`);
+      return factsRecord(viewport);
+    },
+    volume_slab: (
+      handle: number, viewport: number, mode: number,
+      index: number, horizontal: number, vertical: number,
+      thicknessMm: number, blend: number,
+    ) => {
+      calls.push(
+        `volume_slab:${handle}:${viewport}:${mode}:${index}:${horizontal}:${vertical}:${thicknessMm}:${blend}`,
+      );
+      return 1;
+    },
+    volume_slab_facts: (viewport: number) => {
+      calls.push(`volume_slab_facts:${viewport}`);
+      return slabFactsRecord(viewport);
+    },
+    volume_release: (series: number, viewport: number) => {
+      calls.push(`volume_release:${series}:${viewport}`);
+      return 1;
+    },
+    volume_residency: (series: number) => {
+      calls.push(`volume_residency:${series}`);
+      return series === SERIES ? RESIDENCY : 0;
+    },
+    volume_extents: (handle: number) => {
+      calls.push(`volume_extents:${handle}`);
+      // D1: the wasm-bindgen export answers a typed array, the shape the
+      // page never adopts as plain data, so the stub answers the export's
+      // own shape and the reply's conversion is what the rows assert.
+      return handle === RESIDENCY ? new Uint32Array([4, 3, 3]) : new Uint32Array(0);
+    },
+    volume_refusal_code: () => lastRefusal,
+    volume_refusal_max: () => lastRefusalMax,
+    volume_drain_events: () => {
+      calls.push("volume_drain_events");
+      const drained = nextRingBytes;
+      nextRingBytes = new Uint8Array(16);
+      return drained;
+    },
+    attachVolumeCanvas: async (
+      viewport: number, _canvas: OffscreenCanvas,
+      width: number, height: number, dpr: number,
+    ) => {
+      calls.push(`attachVolumeCanvas:${viewport}:${width}:${height}:${dpr}`);
+      return 1;
+    },
+    resizeVolumeCanvas: async (
+      viewport: number, _canvas: OffscreenCanvas,
+      width: number, height: number, dpr: number,
+    ) => {
+      calls.push(`resizeVolumeCanvas:${viewport}:${width}:${height}:${dpr}`);
+      return 1;
+    },
+    ...overrides,
+  };
+  return {
+    glue,
+    backing,
+    calls,
+    inits: () => inits,
+    nextRing: (bytes: Uint8Array) => {
+      nextRingBytes = bytes;
+    },
+    setRefusal: (code: number) => {
+      lastRefusal = code;
+    },
+    setRefusalMax: (max?: number) => {
+      lastRefusalMax = max;
+    },
+  };
+}
+
+class StubOffscreenCanvas {
+  constructor(
+    public width: number,
+    public height: number,
+  ) {}
+  getContext(kind: string): unknown {
+    return { kind };
+  }
+}
+
+const timerCallbacks: Array<() => void> = [];
+const timerRequests: number[] = [];
+let nextTimerHandle = 500;
+
+const realSetTimeout = globalThis.setTimeout.bind(globalThis);
+const realSleep = (ms: number) =>
+  new Promise((resolve) => {
+    realSetTimeout(resolve, ms);
+  });
+
+async function boot(fixture: GlueFixture): Promise<WorkerRealm> {
+  vi.resetModules();
+  const posts: SelfPost[] = [];
+  selfPosts = posts;
+  vi.doMock(BULK_URL, async () => await vi.importActual("../../../packages/core/src/bulk.js"));
+  vi.doMock(PANIC_URL, async () => await vi.importActual("../../../packages/core/src/panic.js"));
+  vi.doMock(LOAD_URL, async () => await vi.importActual("../../../packages/core/src/load.js"));
+  vi.doMock(OPTIONS_URL, async () => await vi.importActual("../../../packages/core/src/options.js"));
+  vi.doMock(ERROR_URL, async () => await vi.importActual("../../../packages/core/src/ocelli-error.js"));
+  vi.doMock(GLUE_URL, () => fixture.glue);
+  timerCallbacks.length = 0;
+  timerRequests.length = 0;
+  vi.stubGlobal("self", {
+    onmessage: null,
+    postMessage: (message: unknown, transfer?: Transferable[]) => {
+      posts.push({ message: message as Record<string, unknown>, transfer: transfer ?? [] });
+    },
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+  });
+  class RealmCanvas extends StubOffscreenCanvas {}
+  vi.stubGlobal("OffscreenCanvas", RealmCanvas);
+  vi.stubGlobal("setTimeout", (fn: unknown, ms: number) => {
+    timerCallbacks.push(fn as () => void);
+    timerRequests.push(ms);
+    const handle = nextTimerHandle++;
+    return handle;
+  });
+  vi.stubGlobal("clearTimeout", () => undefined);
+  await import(WORKER_URL);
+  const realm = self as unknown as WorkerRealm;
+  expect(realm.onmessage).toBeTypeOf("function");
+  return realm;
+}
+
+// Each boot gets its own log, and each realm's postMessage closes over the
+// log of the boot that made it, so a reply a previous test's worker posts
+// late, under load, lands in that test's log and never in the next one's.
+let selfPosts: SelfPost[] = [];
+
+function send(realm: WorkerRealm, data: unknown): void {
+  realm.onmessage?.(new MessageEvent("message", { data }));
+}
+
+async function until<T>(probe: () => T | undefined, what: string): Promise<T> {
+  for (let attempt = 0; attempt < 500; attempt += 1) {
+    const found = probe();
+    if (found !== undefined) {
+      return found;
+    }
+    await realSleep(2);
+  }
+  throw new Error(`timed out waiting for ${what}`);
+}
+
+function latestEntry(
+  matches: (message: Record<string, unknown>) => boolean,
+): SelfPost | undefined {
+  for (let index = selfPosts.length - 1; index >= 0; index -= 1) {
+    const entry = selfPosts[index]!;
+    if (matches(entry.message)) {
+      return entry;
+    }
+  }
+  return undefined;
+}
+
+function latestReply(id: number, kind: string): Record<string, unknown> | undefined {
+  return latestEntry((message) => message.kind === kind && message.id === id)?.message;
+}
+
+async function waitReply(id: number, kind: string): Promise<Record<string, unknown>> {
+  return until(() => latestReply(id, kind), `a ${kind} reply for id ${id}`);
+}
+
+/** The stage message that binds a cell's dedicated canvas. The page owns
+ * the generation, so the bind carries the page's value for the cell. */
+function stageMessage(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    kind: "stage",
+    id: 1,
+    viewport: 2,
+    canvas: new OffscreenCanvas(8, 4),
+    width: 8,
+    height: 4,
+    dpr: 1,
+    generation: 1,
+    ...overrides,
+  };
+}
+
+/** Bind one cell and wait for its ok reply, returning the realm. */
+async function bindCell(
+  fixture: GlueFixture,
+  viewport = 2,
+  id = 1,
+  overrides: Record<string, unknown> = {},
+): Promise<WorkerRealm> {
+  const realm = await boot(fixture);
+  send(realm, stageMessage({ id, viewport, ...overrides }));
+  const reply = await waitReply(id, "status");
+  expect(reply.ok).toBe(true);
+  return realm;
+}
+
+describe("the volume worker's message contract, F-203 slice D", () => {
+  it("refuses an unknown own key the F-230 way and an unknown kind by name", async () => {
+    const fixture = makeGlue();
+    const realm = await boot(fixture);
+    send(realm, { kind: "stage", id: 3, viewport: 2, canvas: new OffscreenCanvas(1, 1), width: 1, height: 1, dpr: 1, generation: 1, extra: 1 });
+    const unknown = await waitReply(3, "status");
+    expect(unknown.ok).toBe(false);
+    expect(unknown.code).toBe("UnknownOption");
+    send(realm, { kind: "reslice", id: 4 });
+    const kind = await waitReply(4, "status");
+    expect(kind.ok).toBe(false);
+    expect(kind.code).toBe("InvalidOptions");
+    expect(fixture.calls).toEqual([]);
+  });
+
+  it("binds the cell's canvas once through one lazy instance and replies the surface", async () => {
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    const reply = await waitReply(1, "status");
+    expect(reply).toMatchObject({ ok: true, viewport: 2, generation: 1, gpu: 1 });
+    expect(fixture.inits()).toBe(1);
+    expect(fixture.calls).toEqual([
+      "install_panic_hook",
+      "panic_record_ptr",
+      "panic_record_len",
+      "attachVolumeCanvas:2:8:4:1",
+    ]);
+    send(realm, stageMessage({ id: 5, viewport: 2 }));
+    const again = await waitReply(5, "status");
+    expect(again.ok).toBe(false);
+    expect(again.code).toBe("InvalidOptions");
+    expect(fixture.calls.filter((call) => call.startsWith("attachVolumeCanvas"))).toHaveLength(1);
+  });
+
+  it("refuses the ninth cell by name before any bind", async () => {
+    const fixture = makeGlue();
+    const realm = await boot(fixture);
+    for (let viewport = 0; viewport < CAPACITY; viewport += 1) {
+      send(realm, stageMessage({ id: viewport + 1, viewport }));
+      const reply = await waitReply(viewport + 1, "status");
+      expect(reply.ok).toBe(true);
+    }
+    expect(fixture.calls.filter((call) => call.startsWith("attachVolumeCanvas"))).toHaveLength(CAPACITY);
+    send(realm, stageMessage({ id: 40, viewport: CAPACITY }));
+    const ninth = await waitReply(40, "status");
+    expect(ninth.ok).toBe(false);
+    expect(ninth.name).toBe("capacity");
+    expect(fixture.calls.filter((call) => call.startsWith("attachVolumeCanvas"))).toHaveLength(CAPACITY);
+  });
+
+  it("stages bytes through the landed writeVolumeInstance over the volume exports", async () => {
+    const fixture = makeGlue();
+    const realm = await boot(fixture);
+    send(realm, stageMessage({ id: 1, viewport: 2 }));
+    await waitReply(1, "status");
+    const buffer = new Uint8Array([11, 22, 33, 44]).buffer;
+    send(realm, {
+      kind: "bytes", id: 6, generation: 1, series: SERIES, viewport: 2,
+      index: 5, responseKind: 0, buffer,
+    });
+    const reply = await waitReply(6, "status");
+    expect(reply).toMatchObject({ ok: true, series: SERIES, index: 5, generation: 1 });
+    expect(fixture.calls).toContain(`volume_alloc:4`);
+    expect(fixture.calls).toContain("volume_bulk_ticket");
+    expect(fixture.calls).toContain(`volume_stage:77:4:${SERIES}:5:5:0:`);
+    expect(fixture.calls).not.toContain("volume_release_bulk:77");
+    const written = Array.from(new Uint8Array(fixture.backing, SLOT_PTR, 4));
+    expect(written).toEqual([11, 22, 33, 44]);
+  });
+
+  it("checks the sending cell's generation on bytes before the call", async () => {
+    // S2: the bytes message's generation is its sending cell's, validated
+    // for that cell before the call and never for the series' other cells.
+    const fixture = makeGlue();
+    const realm = await boot(fixture);
+    send(realm, stageMessage({ id: 1, viewport: 2 }));
+    await waitReply(1, "status");
+    const buffer = new Uint8Array([1, 2]).buffer;
+    send(realm, {
+      kind: "bytes", id: 30, generation: 99, series: SERIES, viewport: 2,
+      index: 0, responseKind: 0, buffer,
+    });
+    const stale = await waitReply(30, "status");
+    expect(stale.ok).toBe(false);
+    expect(stale.code).toBe("InvalidValue");
+    expect(fixture.calls.filter((call) => call.startsWith("volume_stage"))).toHaveLength(0);
+  });
+
+  it("stages a multipart body with its boundary", async () => {
+    const fixture = makeGlue();
+    const realm = await boot(fixture);
+    const buffer = new Uint8Array([1, 2]).buffer;
+    send(realm, stageMessage({ id: 1, viewport: 2 }));
+    await waitReply(1, "status");
+    send(realm, {
+      kind: "bytes", id: 7, generation: 1, series: SERIES, viewport: 2,
+      index: 0, responseKind: 1, boundary: "sep", buffer,
+    });
+    const reply = await waitReply(7, "status");
+    expect(reply.ok).toBe(true);
+    expect(fixture.calls).toContain(`volume_stage:77:2:${SERIES}:0:0:1:sep`);
+  });
+
+  it("answers a refused stage by its code and releases the captured ticket", async () => {
+    const fixture = makeGlue({
+      volume_stage: () => 0,
+    });
+    const realm = await boot(fixture);
+    send(realm, stageMessage({ id: 1, viewport: 2 }));
+    await waitReply(1, "status");
+    const buffer = new Uint8Array([1, 2]).buffer;
+    send(realm, {
+      kind: "bytes", id: 8, generation: 1, series: SERIES, viewport: 2,
+      index: 0, responseKind: 0, buffer,
+    });
+    const refused = await waitReply(8, "status");
+    expect(refused.code).toBe("CommitRefused");
+    expect(fixture.calls).toContain("volume_release_bulk:77");
+  });
+
+  it("constructs one series' residency and answers the residency id, extents and generation", async () => {
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    send(realm, { kind: "construct", id: 9, generation: 1, series: SERIES, viewport: 2 });
+    const reply = await waitReply(9, "status");
+    expect(reply).toMatchObject({
+      ok: true, series: SERIES, viewport: 2, residencyId: RESIDENCY,
+      extents: [4, 3, 3], generation: 1,
+    });
+    expect(fixture.calls).toContain(`volume_construct:${SERIES}:2`);
+  });
+
+  it("answers a refused construct by the code the failed call recorded", async () => {
+    const fixture = makeGlue({
+      volume_construct: () => 0,
+    });
+    fixture.setRefusal(8);
+    fixture.nextRing(ringBytes([
+      { kind: 3, viewport: 2, payload: refusedPayload(0, 8) },
+    ]));
+    const realm = await bindCell(fixture);
+    send(realm, { kind: "construct", id: 10, generation: 1, series: SERIES, viewport: 2 });
+    const refused = await waitReply(10, "status");
+    expect(refused).toMatchObject({ ok: false, code: 8, name: "too-few-slices", residencyId: 0, viewport: 2 });
+    // The refused event rides the frame's one drain, S3, not the reply.
+    send(realm, { kind: "status", id: 31 });
+    const events = await until(
+      () => latestEntry((message) => message.kind === "events")?.message,
+      "the forwarded ring events",
+    );
+    const list = events.events as Array<Record<string, unknown>>;
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ kind: "refused", viewport: 2, seq: 1, residency: 0, code: 8 });
+  });
+
+  it("forwards a presented event's drawn plane, D2", async () => {
+    const fixture = makeGlue();
+    // The payload `push_presented` writes, D2's lead ruling after slice D
+    // review pass 7: the residency id at 0..8, the mode at 8..12, the
+    // still index as an f64 at 12..20 and the two oblique angles as f32s
+    // at 20..24 and 24..28, all little endian. F-253 slice 3b adds the
+    // drawn slab's thickness as an f32 at 28..32, the staged span, never
+    // the requested thickness, and 0.0 when the draw names no slab. The
+    // stamp is the angle row's own commit, the oblique plane at index 16
+    // turned 30 degrees against horizontal and 15 against vertical, and
+    // the slab it staged spans 4.0 mm.
+    const payload = new Uint8Array(32);
+    const view = new DataView(payload.buffer);
+    view.setBigUint64(0, BigInt(RESIDENCY), true);
+    view.setUint32(8, 4, true);
+    view.setFloat64(12, 16, true);
+    view.setFloat32(20, -30, true);
+    view.setFloat32(24, 15, true);
+    view.setFloat32(28, 4, true);
+    fixture.nextRing(ringBytes([{ kind: 6, viewport: 2, payload }]));
+    const realm = await bindCell(fixture);
+    send(realm, { kind: "status", id: 31 });
+    const events = await until(
+      () => latestEntry((message) => message.kind === "events")?.message,
+      "the forwarded ring events",
+    );
+    const list = events.events as Array<Record<string, unknown>>;
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({
+      kind: "presented", viewport: 2, residency: RESIDENCY,
+      mode: 4, index: 16, horizontal: -30, vertical: 15,
+      slabThickness: 4,
+    });
+  });
+
+  it("forwards no plane fields for a presented event that names no plane, D2", async () => {
+    const fixture = makeGlue();
+    // The no-plane mode `push_presented` writes when the worker cannot
+    // name the plane it presented, the window tick's present before any
+    // plane drew. No plane request carries it, the modes are 0 to 4. The
+    // thickness still forwards, the payload's zero writing 0.0, a draw
+    // that names no slab.
+    const payload = new Uint8Array(32);
+    const view = new DataView(payload.buffer);
+    view.setBigUint64(0, BigInt(RESIDENCY), true);
+    view.setUint32(8, 0xffffffff, true);
+    fixture.nextRing(ringBytes([{ kind: 6, viewport: 2, payload }]));
+    const realm = await bindCell(fixture);
+    send(realm, { kind: "status", id: 32 });
+    const events = await until(
+      () => latestEntry((message) => message.kind === "events")?.message,
+      "the forwarded ring events",
+    );
+    const list = events.events as Array<Record<string, unknown>>;
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ kind: "presented", viewport: 2, residency: RESIDENCY, slabThickness: 0 });
+    expect(list[0]).not.toHaveProperty("mode");
+    expect(list[0]).not.toHaveProperty("index");
+    expect(list[0]).not.toHaveProperty("horizontal");
+    expect(list[0]).not.toHaveProperty("vertical");
+  });
+
+  it("answers a plane with the flattened facts and the residency id", async () => {
+    const fixture = makeGlue();
+    fixture.nextRing(ringBytes([
+      { kind: 6, viewport: 2, payload: refusedPayload(RESIDENCY, 0) },
+    ]));
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "plane", id: 11, generation: 1, series: SERIES, viewport: 2,
+      mode: 1, index: 0, horizontal: 0, vertical: 0,
+    });
+    const reply = await waitReply(11, "facts");
+    expect(reply).toMatchObject({
+      ok: true, residencyId: RESIDENCY, viewport: 2, generation: 1,
+      width: 4, height: 3, columnMm: 1.5, rowMm: 0.75, absent: 0,
+      letters: ["L", "R", "H", "F"],
+      windowCentre: -823, windowWidth: 400, windowFunction: 0,
+      maxThicknessMm: 6.4,
+    });
+    expect(fixture.calls).toContain(`volume_plane:${RESIDENCY}:2:1:0:0:0`);
+    expect(fixture.calls).toContain("volume_facts:2");
+    // S3: no message drains the ring as a side effect. The drain is the
+    // frame's `status` message and nothing else.
+    expect(fixture.calls).not.toContain("volume_drain_events");
+    send(realm, { kind: "status", id: 40 });
+    await until(
+      () => latestEntry((message) => message.kind === "events")?.message,
+      "the frame's drained events",
+    );
+    expect(fixture.calls.filter((call) => call === "volume_drain_events")).toHaveLength(1);
+  });
+
+  it("answers a refused plane by the code the failed call recorded", async () => {
+    const fixture = makeGlue({
+      volume_plane: () => 0,
+    });
+    fixture.setRefusal(37);
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "plane", id: 12, generation: 1, series: SERIES, viewport: 2,
+      mode: 1, index: 0, horizontal: 0, vertical: 0,
+    });
+    const refused = await waitReply(12, "status");
+    expect(refused).toMatchObject({ ok: false, code: 37, name: "plane-incomplete", residencyId: RESIDENCY, viewport: 2 });
+    expect(fixture.calls).not.toContain("volume_facts:2");
+  });
+
+  it("answers a slab with the flattened slab facts and the residency id", async () => {
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "slab", id: 21, generation: 1, series: SERIES, viewport: 2,
+      mode: 1, index: 2, horizontal: 0, vertical: 0, thicknessMm: 4.8, blend: 2,
+    });
+    const reply = await waitReply(21, "slabFacts");
+    expect(reply).toMatchObject({
+      ok: true, residencyId: RESIDENCY, viewport: 2, generation: 1,
+      width: 4, height: 3, columnMm: 1.5, rowMm: 0.75, absent: 0,
+      letters: ["L", "R", "H", "F"],
+      windowCentre: -823, windowWidth: 400, windowFunction: 0,
+      maxThicknessMm: 3.2, sampleCount: 5, blend: 2, stepMm: 1.6,
+      thicknessMm: 4.8, index: 2,
+    });
+    expect(fixture.calls).toContain(
+      `volume_slab:${RESIDENCY}:2:1:2:0:0:4.8:2`,
+    );
+    expect(fixture.calls).toContain("volume_slab_facts:2");
+  });
+
+  it("refuses a slab by the code the failed call recorded, carrying the requested frame's maximum", async () => {
+    const fixture = makeGlue({
+      volume_slab: () => 0,
+      // The cell's drawn record, which the reply keeps only when the
+      // refusal field carries none, D1 and S1's lead ruling after slice
+      // 3b review pass 6.
+      volume_facts: () => factsRecord(2, 3.2),
+      // No held slab on this cell, so the drawn record is empty and the
+      // refusal carries the requested frame's maximum from the refusal
+      // record alone, AC21's shape. The stub logs the call, so the row
+      // asserts the worker's own read of the held record, which the
+      // worker does ask for on this path.
+      volume_slab_facts: (viewport: number) => {
+        fixture.calls.push(`volume_slab_facts:${viewport}`);
+        return new Uint8Array(0);
+      },
+    });
+    fixture.setRefusal(66);
+    // The refusal record's own maximum rides the reply in its own field,
+    // ruling D2 and D1 and S1's lead ruling after slice 3b review pass 6,
+    // never read out of the cell.
+    fixture.setRefusalMax(3.2);
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "slab", id: 22, generation: 1, series: SERIES, viewport: 2,
+      mode: 2, index: 2, horizontal: 0, vertical: 0, thicknessMm: 6.4, blend: 0,
+    });
+    const refused = await waitReply(22, "status");
+    expect(refused).toMatchObject({
+      ok: false, code: 66, name: "slab-incomplete",
+      residencyId: RESIDENCY, viewport: 2, generation: 1,
+      maxThicknessMm: 3.2,
+    });
+    expect(fixture.calls).toContain("volume_slab_facts:2");
+  });
+
+  it("refuses a thickness-0 slab message by name, AC14's worker row", async () => {
+    // D1's ruling: a slab message at thickness 0, or negative zero,
+    // refuses slab-thickness and never draws the plane. Q1's
+    // thickness-0 rule is the page's own, which sends plane at 0 and
+    // never slab. The stub answers the refusal the worker recorded.
+    const fixture = makeGlue({
+      volume_slab: (
+        handle: number, viewport: number, mode: number,
+        index: number, horizontal: number, vertical: number,
+        thicknessMm: number, blend: number,
+      ) => {
+        fixture.calls.push(
+          `volume_slab:${handle}:${viewport}:${mode}:${index}:${horizontal}:${vertical}:${thicknessMm}:${blend}`,
+        );
+        return 0;
+      },
+      volume_facts: () => factsRecord(2, 0),
+      volume_slab_facts: () => new Uint8Array(0),
+    });
+    fixture.setRefusal(60);
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "slab", id: 26, generation: 1, series: SERIES, viewport: 2,
+      mode: 1, index: 0, horizontal: 0, vertical: 0, thicknessMm: 0, blend: 0,
+    });
+    const refused = await waitReply(26, "status");
+    expect(refused).toMatchObject({
+      ok: false, code: 60, name: "slab-thickness",
+      residencyId: RESIDENCY, viewport: 2, generation: 1,
+    });
+    send(realm, {
+      kind: "slab", id: 27, generation: 1, series: SERIES, viewport: 2,
+      mode: 1, index: 0, horizontal: 0, vertical: 0, thicknessMm: -0, blend: 0,
+    });
+    const negativeZero = await waitReply(27, "status");
+    expect(negativeZero).toMatchObject({
+      ok: false, code: 60, name: "slab-thickness",
+    });
+    // Both sends reached the export: the worker never routes a 0 or -0
+    // thickness to the plane path. The template spells -0 as 0, the
+    // number the export receives, so the first send alone satisfies a
+    // `toContain` and the row counts both calls.
+    expect(
+      fixture.calls.filter(
+        (call) => call === `volume_slab:${RESIDENCY}:2:1:0:0:0:0:0`,
+      ).length,
+    ).toBe(2);
+  });
+
+  it("answers a drawn thickness-0 slab like any slab, no JS special case", async () => {
+    // D1's ruling, the worker's own half: the reply kind follows the
+    // export's outcome, never the thickness. The Rust admission refuses
+    // 0 by name, and when the export answers drawn the worker replies
+    // the slab facts, so a JavaScript thickness-0 branch has nothing to
+    // answer. The stub draws, which the real export never does at 0, to
+    // pin the absence of the special case.
+    const fixture = makeGlue({
+      volume_slab: (
+        handle: number, viewport: number, mode: number,
+        index: number, horizontal: number, vertical: number,
+        thicknessMm: number, blend: number,
+      ) => {
+        fixture.calls.push(
+          `volume_slab:${handle}:${viewport}:${mode}:${index}:${horizontal}:${vertical}:${thicknessMm}:${blend}`,
+        );
+        return 1;
+      },
+    });
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "slab", id: 29, generation: 1, series: SERIES, viewport: 2,
+      mode: 1, index: 0, horizontal: 0, vertical: 0, thicknessMm: 0, blend: 0,
+    });
+    const reply = await waitReply(29, "slabFacts");
+    expect(reply).toMatchObject({
+      ok: true, residencyId: RESIDENCY, viewport: 2, generation: 1,
+    });
+  });
+
+  it("keeps the requested maximum beside the drawn record on a refusal, ruling S5", async () => {
+    const fixture = makeGlue({
+      volume_slab: () => 0,
+      // The cell's drawn record, whose own maximum the reply must never
+      // offer for the requested frame.
+      volume_facts: () => factsRecord(2, 6.4),
+      // A held slab whose own record names a different maximum, 3.2.
+      volume_slab_facts: () => slabFactsRecord(2),
+    });
+    fixture.setRefusal(63);
+    // The refusal record's own maximum, which the reply carries in its
+    // own field, ruling D2 and D1 and S1's lead ruling after slice 3b
+    // review pass 6, never written into the cell.
+    fixture.setRefusalMax(6.4);
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "slab", id: 28, generation: 1, series: SERIES, viewport: 2,
+      mode: 2, index: 2, horizontal: 0, vertical: 0, thicknessMm: 6.4, blend: 0,
+    });
+    const refused = await waitReply(28, "status");
+    expect(refused).toMatchObject({
+      ok: false, code: 63, name: "slab-budget",
+      residencyId: RESIDENCY, viewport: 2, generation: 1,
+      maxThicknessMm: 6.4,
+    });
+    expect(refused.drawn).toMatchObject({
+      width: 4, height: 3, maxThicknessMm: 3.2,
+      sampleCount: 5, blend: 2, stepMm: 1.6, thicknessMm: 4.8, index: 2,
+    });
+  });
+
+  it("leaves the maximum absent when the refusal carries none, N1", async () => {
+    // N1's lead ruling after slice 3b review pass 7: a refusal whose frame
+    // did not resolve carries no maximum, and the reply's top-level
+    // `maxThicknessMm` is absent, never the held frame's value, which the
+    // drawn record under `drawn` already carries.
+    const fixture = makeGlue({
+      volume_slab: () => 0,
+      volume_slab_facts: () => new Uint8Array(0),
+    });
+    fixture.setRefusal(60);
+    fixture.setRefusalMax(undefined);
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "slab", id: 30, generation: 1, series: SERIES, viewport: 2,
+      mode: 2, index: 9, horizontal: 0, vertical: 0, thicknessMm: 4.8, blend: 0,
+    });
+    const refused = await waitReply(30, "status");
+    expect(refused).toMatchObject({
+      ok: false, code: 60, name: "slab-thickness",
+      residencyId: RESIDENCY, viewport: 2, generation: 1,
+    });
+    expect("maxThicknessMm" in refused).toBe(false);
+  });
+
+  it("refuses a slab message's unknown own key the F-230 way", async () => {
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "slab", id: 23, generation: 1, series: SERIES, viewport: 2,
+      mode: 1, index: 0, horizontal: 0, vertical: 0, thicknessMm: 4.8,
+      blend: 0, extra: 1,
+    });
+    const extra = await waitReply(23, "status");
+    expect(extra.ok).toBe(false);
+    expect(extra.code).toBe("UnknownOption");
+    send(realm, {
+      kind: "slab", id: 24, generation: 1, series: SERIES, viewport: 2,
+      mode: 1, index: 0, horizontal: 0, vertical: 0,
+    });
+    const missing = await waitReply(24, "status");
+    expect(missing.ok).toBe(false);
+    expect(missing.code).toBe("InvalidValue");
+    expect(
+      fixture.calls.filter((call) => call.startsWith("volume_slab")),
+    ).toHaveLength(0);
+  });
+
+  it("refuses a facts record at the old 56-byte length, AC29's parse at its pinned offset", async () => {
+    const fixture = makeGlue({
+      volume_facts: () => new Uint8Array(56),
+    });
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "plane", id: 25, generation: 1, series: SERIES, viewport: 2,
+      mode: 1, index: 0, horizontal: 0, vertical: 0,
+    });
+    const refused = await waitReply(25, "status");
+    expect(refused.ok).toBe(false);
+    expect(refused.code).toBe("ExportUnavailable");
+  });
+
+  it("checks the generation on every cell message and echoes the current one", async () => {
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "plane", id: 13, generation: 99, series: SERIES, viewport: 2,
+      mode: 1, index: 0, horizontal: 0, vertical: 0,
+    });
+    const stale = await waitReply(13, "status");
+    expect(stale.ok).toBe(false);
+    expect(stale.code).toBe("InvalidValue");
+    expect(fixture.calls.filter((call) => call.startsWith("volume_plane"))).toHaveLength(0);
+    send(realm, stageMessage({ id: 14, viewport: 2, generation: 2, canvas: undefined }));
+    const replaced = await waitReply(14, "status");
+    expect(replaced).toMatchObject({ ok: true, generation: 2 });
+    send(realm, {
+      kind: "plane", id: 15, generation: 1, series: SERIES, viewport: 2,
+      mode: 1, index: 0, horizontal: 0, vertical: 0,
+    });
+    const staleAfter = await waitReply(15, "status");
+    expect(staleAfter.code).toBe("InvalidValue");
+    expect(staleAfter.generation).toBe(2);
+  });
+
+  it("refuses a stale generation on construct, window, probe and bytes, each before its call", async () => {
+    // S5's W4, W5, W6 rows: the generation check on every kind is its own
+    // test, so removing one check goes red here and not only on plane.
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    send(realm, { kind: "construct", id: 50, generation: 99, series: SERIES, viewport: 2 });
+    const construct = await waitReply(50, "status");
+    expect(construct.ok).toBe(false);
+    expect(construct.code).toBe("InvalidValue");
+    expect(fixture.calls.filter((call) => call.startsWith("volume_construct"))).toHaveLength(0);
+    send(realm, {
+      kind: "window", id: 51, generation: 99, series: SERIES, viewport: 2,
+      centre: 40, width: 400, invert: 0, function: 0,
+    });
+    const window = await waitReply(51, "status");
+    expect(window.ok).toBe(false);
+    expect(window.code).toBe("InvalidValue");
+    expect(fixture.calls.filter((call) => call.startsWith("volume_window"))).toHaveLength(0);
+    send(realm, {
+      kind: "probe", id: 52, generation: 99, series: SERIES, viewport: 2, column: 1, row: 1,
+    });
+    const probe = await waitReply(52, "status");
+    expect(probe.ok).toBe(false);
+    expect(probe.code).toBe("InvalidValue");
+    expect(fixture.calls.filter((call) => call.startsWith("volume_probe"))).toHaveLength(0);
+    const buffer = new Uint8Array([1]).buffer;
+    send(realm, {
+      kind: "bytes", id: 53, generation: 99, series: SERIES, viewport: 2,
+      index: 0, responseKind: 0, buffer,
+    });
+    const bytes = await waitReply(53, "status");
+    expect(bytes.ok).toBe(false);
+    expect(bytes.code).toBe("InvalidValue");
+    expect(fixture.calls.filter((call) => call.startsWith("volume_stage"))).toHaveLength(0);
+  });
+
+  it("refuses a window message's file window index by its own name", async () => {
+    // S2: the file window index is refused by name, a plane has no file
+    // window, and the generic unknown-option answer names no key. S4's
+    // ruling: the refusal carries its own nonzero code in the vocabulary
+    // table, never 0.
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "window", id: 54, generation: 1, series: SERIES, viewport: 2,
+      centre: 40, width: 400, invert: 0, function: 0, fileWindowIndex: 2,
+    });
+    const refused = await waitReply(54, "status");
+    expect(refused.ok).toBe(false);
+    expect(refused.name).toBe("file-window-index");
+    expect(refused.code).toBe(44);
+    expect(fixture.calls.filter((call) => call.startsWith("volume_window"))).toHaveLength(0);
+  });
+
+  it("names a canvas bind's own refusal, never decode", async () => {
+    // S2: the canvas exports reject with the refusal's own name string,
+    // and the bind reply carries that name with its vocabulary code, so a
+    // bind that cannot complete never answers the generic decode.
+    const fixture = makeGlue({
+      attachVolumeCanvas: async (viewport: number) => {
+        if (viewport !== 2) throw "raster-refused";
+        return 1;
+      },
+    });
+    const realm = await bindCell(fixture);
+    const canvas = new OffscreenCanvas(8, 8);
+    send(realm, {
+      kind: "stage", id: 60, viewport: 3, generation: 1,
+      canvas, width: 8, height: 8, dpr: 1,
+    });
+    const refused = await waitReply(60, "status");
+    expect(refused.ok).toBe(false);
+    expect(refused.name).toBe("raster-refused");
+    expect(refused.code).toBe(39);
+    expect(refused.name).not.toBe("decode");
+  });
+
+  it("answers a bind rejection the vocabulary does not name with device-open", async () => {
+    // D2, review pass 3: the canvas table's own rejection text, the
+    // browser's consumed-adapter error among it, never reaches the page as
+    // a name or as code 0. The bind answers the fixed device-open refusal
+    // with its own nonzero code, and no input text crosses anywhere in
+    // the reply.
+    const raw = 'the adapter did not open a device: JsValue(OperationError: ' +
+      'Failed to execute \'requestDevice\' on \'GPUAdapter\': adapter is "consumed"';
+    const fixture = makeGlue({
+      attachVolumeCanvas: async (viewport: number) => {
+        if (viewport !== 2) throw raw;
+        return 1;
+      },
+    });
+    const realm = await bindCell(fixture);
+    const canvas = new OffscreenCanvas(8, 8);
+    send(realm, {
+      kind: "stage", id: 61, viewport: 3, generation: 1,
+      canvas, width: 8, height: 8, dpr: 1,
+    });
+    const refused = await waitReply(61, "status");
+    expect(refused.ok).toBe(false);
+    expect(refused.name).toBe("device-open");
+    expect(refused.code).toBe(45);
+    expect(JSON.stringify(refused)).not.toContain("requestDevice");
+    expect(JSON.stringify(refused)).not.toContain("consumed");
+  });
+
+  it("answers a resize rejection the vocabulary does not name with device-open", async () => {
+    // D1, review pass 4: the resize is the next message on the same canvas
+    // the bind drew through, so the canvas table's own rejection text, the
+    // surface reconfigure's wgpu text among it, never reaches the page as
+    // a name or as code 0. The resize answers the fixed device-open
+    // refusal with its own nonzero code, and no input text crosses
+    // anywhere in the reply.
+    const raw = "viewport table is busy: wgpu surface reconfigure failed: " +
+      "the surface is outdated";
+    const fixture = makeGlue({
+      resizeVolumeCanvas: async (viewport: number) => {
+        if (viewport === 2) throw raw;
+        return 1;
+      },
+    });
+    const realm = await bindCell(fixture);
+    send(realm, { kind: "resize", id: 62, generation: 1, viewport: 2, width: 16, height: 8, dpr: 2 });
+    const refused = await waitReply(62, "status");
+    expect(refused.ok).toBe(false);
+    expect(refused.name).toBe("device-open");
+    expect(refused.code).toBe(45);
+    expect(JSON.stringify(refused)).not.toContain("wgpu");
+    expect(JSON.stringify(refused)).not.toContain("outdated");
+  });
+
+  it("keeps a resize rejection the vocabulary names with its own code", async () => {
+    // S1, review pass 5 and the pass 6 lead ruling: the resize's canvas-table
+    // rejection answers each cause's own name and code, not the bind's
+    // device-open, and a named rejection crosses to the reply unchanged, the
+    // same pass-through the bind's named refusals take. Every name the
+    // vocabulary gains stands in this row, so a name the worker drops or
+    // spells differently is red here and not only in the vocabulary pin.
+    const names = [
+      ["viewport-out-of-range", 49],
+      ["table-busy", 50],
+      ["no-surface", 51],
+      ["tier-c-no-device", 52],
+      ["empty-extent", 53],
+      ["no-render-attachment", 54],
+      ["no-present-mode", 55],
+      ["no-alpha-mode", 56],
+      ["surface-format", 57],
+      ["surface-create", 58],
+    ];
+    for (const [index, [name, code]] of names.entries()) {
+      const fixture = makeGlue({
+        resizeVolumeCanvas: async (viewport: number) => {
+          if (viewport === 2) throw name;
+          return 1;
+        },
+      });
+      const realm = await bindCell(fixture);
+      send(realm, { kind: "resize", id: 63 + index, generation: 1, viewport: 2, width: 16, height: 8, dpr: 2 });
+      const refused = await waitReply(63 + index, "status");
+      expect(refused.ok).toBe(false);
+      expect(refused.name).toBe(name);
+      expect(refused.code).toBe(code);
+      expect(refused.name).not.toBe("device-open");
+    }
+    // The oversize surface keeps its own pass 5 name and code beside them.
+    const fixture = makeGlue({
+      resizeVolumeCanvas: async (viewport: number) => {
+        if (viewport === 2) throw "oversize-surface";
+        return 1;
+      },
+    });
+    const realm = await bindCell(fixture);
+    send(realm, { kind: "resize", id: 99, generation: 1, viewport: 2, width: 16, height: 8, dpr: 2 });
+    const refused = await waitReply(99, "status");
+    expect(refused.ok).toBe(false);
+    expect(refused.name).toBe("oversize-surface");
+    expect(refused.code).toBe(46);
+    expect(refused.name).not.toBe("device-open");
+  });
+
+  it("refuses a probe message's unknown own key the F-230 way", async () => {
+    // S5's W1 row: the probe kind's allowlist is its own test, so adding
+    // an own key to the probe allowlist goes red here and not only on
+    // stage.
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "probe", id: 55, generation: 1, series: SERIES, viewport: 2,
+      column: 1, row: 1, extra: 1,
+    });
+    const refused = await waitReply(55, "status");
+    expect(refused.code).toBe("UnknownOption");
+    expect(fixture.calls.filter((call) => call.startsWith("volume_probe"))).toHaveLength(0);
+  });
+
+  it("windows the cell without a re-reslice and echoes the residency id", async () => {
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "window", id: 16, generation: 1, series: SERIES, viewport: 2,
+      centre: -823, width: 4, invert: 0, function: 0,
+    });
+    const reply = await waitReply(16, "status");
+    expect(reply).toMatchObject({ ok: true, residencyId: RESIDENCY, viewport: 2, generation: 1 });
+    expect(fixture.calls).toContain(`volume_window:${RESIDENCY}:2:-823:4:0:0`);
+    expect(fixture.calls.filter((call) => call.startsWith("volume_plane"))).toHaveLength(0);
+  });
+
+  it("probes the value and patient point and drains no ring for a probe", async () => {
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "probe", id: 17, generation: 1, series: SERIES, viewport: 2, column: 2, row: 1,
+    });
+    const reply = await waitReply(17, "probe");
+    expect(reply).toMatchObject({
+      ok: true, residencyId: RESIDENCY, viewport: 2, value: -800,
+      patientX: 10, patientY: 20, patientZ: 30,
+    });
+    expect(fixture.calls).toContain(`volume_probe:${RESIDENCY}:2:2:1`);
+    expect(fixture.calls).not.toContain("volume_drain_events");
+  });
+
+  it("answers a refused probe in its own reply, naming the refusal", async () => {
+    const fixture = makeGlue({
+      volume_probe: () => probeRefusalRecord(),
+    });
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "probe", id: 18, generation: 1, series: SERIES, viewport: 2, column: 2, row: 1,
+    });
+    const reply = await waitReply(18, "probe");
+    expect(reply.ok).toBe(false);
+    expect(reply.refusal).toMatchObject({ code: 31, name: "wrong-residency" });
+    expect(reply.residencyId).toBe(RESIDENCY);
+  });
+
+  it("refuses a cursor message's unknown keys on the message, source and targets the F-230 way", async () => {
+    // AC11. Each nested object is checked against its own exact key
+    // list, refused like every message, and a refused cursor calls no
+    // export.
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    const source = { kind: "cell", viewport: 2, generation: 1, series: SERIES, column: 1, row: 3 };
+    const targets = [{ viewport: 2, generation: 1, series: SERIES }];
+    send(realm, { kind: "cursor", id: 60, source, targets, extra: 1 });
+    const message = await waitReply(60, "status");
+    expect(message.ok).toBe(false);
+    expect(message.code).toBe("UnknownOption");
+    send(realm, { kind: "cursor", id: 61, source: { ...source, extra: 1 }, targets });
+    const refusedSource = await waitReply(61, "status");
+    expect(refusedSource.ok).toBe(false);
+    expect(refusedSource.code).toBe("UnknownOption");
+    send(realm, {
+      kind: "cursor", id: 62, source,
+      targets: [{ ...targets[0]!, extra: 1 }],
+    });
+    const refusedTarget = await waitReply(62, "status");
+    expect(refusedTarget.ok).toBe(false);
+    expect(refusedTarget.code).toBe("UnknownOption");
+    send(realm, { kind: "cursor", id: 63, source: { ...source, kind: "angle" }, targets });
+    const kind = await waitReply(63, "status");
+    expect(kind.ok).toBe(false);
+    expect(kind.code).toBe("InvalidOptions");
+    expect(fixture.calls.filter((call) => call.startsWith("volume_cursor"))).toHaveLength(0);
+  });
+
+  it("refuses a stale generation on the cursor's source cell and on each target", async () => {
+    // AC11. The generation check runs on the source cell and on every
+    // target, each before its call.
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "cursor", id: 64,
+      source: { kind: "cell", viewport: 2, generation: 99, series: SERIES, column: 1, row: 3 },
+      targets: [{ viewport: 2, generation: 1, series: SERIES }],
+    });
+    const staleSource = await waitReply(64, "status");
+    expect(staleSource.ok).toBe(false);
+    expect(staleSource.code).toBe("InvalidValue");
+    expect(fixture.calls.filter((call) => call.startsWith("volume_cursor"))).toHaveLength(0);
+    send(realm, {
+      kind: "cursor", id: 65,
+      source: { kind: "point", x: 1, y: 2, z: 3, frame: "-" },
+      targets: [{ viewport: 2, generation: 99, series: SERIES }],
+    });
+    const staleTarget = await waitReply(65, "status");
+    expect(staleTarget.ok).toBe(false);
+    expect(staleTarget.code).toBe("InvalidValue");
+    expect(fixture.calls.filter((call) => call.startsWith("volume_cursor"))).toHaveLength(0);
+  });
+
+  it("cursors from a cell and forwards the point and frame with the parsed targets", async () => {
+    // AC11. The reply carries the point and frame a cell source names,
+    // for the page to forward to /cursor, and each target's fixed
+    // record parsed by exact length. A cursor drains no ring, like a
+    // refused probe: a pointer's batched moves would flood the ring.
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "cursor", id: 66,
+      source: { kind: "cell", viewport: 2, generation: 1, series: SERIES, column: 1, row: 3 },
+      targets: [{ viewport: 2, generation: 1, series: SERIES }],
+    });
+    const reply = await waitReply(66, "cursor");
+    expect(reply).toMatchObject({
+      ok: true, residencyId: RESIDENCY, generation: 1,
+      point: [10, 20, 30], frame: "2.25.203",
+      targets: [{
+        residencyId: RESIDENCY, mode: 1, index: 2, horizontal: 0, vertical: 0,
+        status: "moved", movedIndex: 4, distanceMm: 1,
+        pageX: 1.5, pageY: 3.5, threshold: false, outside: false,
+      }],
+    });
+    expect(fixture.calls).toContain(`volume_cursor_cell:${RESIDENCY}:2:1:3:2`);
+    expect(fixture.calls).not.toContain("volume_drain_events");
+  });
+
+  it("cursors from a patient point and carries no point or frame of its own", async () => {
+    // AC11. The page already holds a point source's point and frame, so
+    // the reply carries the targets alone.
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "cursor", id: 67,
+      source: { kind: "point", x: 0.5, y: 1.5, z: 4, frame: "2.25.777" },
+      targets: [{ viewport: 2, generation: 1, series: SERIES }],
+    });
+    const reply = await waitReply(67, "cursor");
+    expect(reply.ok).toBe(true);
+    expect(reply.point).toBeUndefined();
+    expect(reply.frame).toBeUndefined();
+    expect(reply.targets).toHaveLength(1);
+    expect(fixture.calls).toContain("volume_cursor_point:0.5:1.5:4:2.25.777:2");
+  });
+
+  it("answers a refused cursor call in its own reply, naming the refusal", async () => {
+    // AC11. The 32-byte refusal record is the probe refusal's own
+    // shape, told apart by length.
+    const fixture = makeGlue({
+      volume_cursor_cell: () => probeRefusalRecord(),
+    });
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "cursor", id: 68,
+      source: { kind: "cell", viewport: 2, generation: 1, series: SERIES, column: 1, row: 3 },
+      targets: [{ viewport: 2, generation: 1, series: SERIES }],
+    });
+    const reply = await waitReply(68, "cursor");
+    expect(reply.ok).toBe(false);
+    expect(reply.refusal).toMatchObject({ code: 31, name: "wrong-residency" });
+    expect(reply.targets).toEqual([]);
+  });
+
+  it("parses the cursor record by exact length", async () => {
+    // AC11. A record that is neither the fixed refusal nor the fixed
+    // header plus one fixed record per target is refused, so a record
+    // that grows silently cannot parse. The 89-byte record is one byte
+    // short of one target's 156 and the 157-byte record one byte over it,
+    // so a floor that only refuses shorter records fails the second.
+    const fixture = makeGlue({
+      volume_cursor_point: () => new Uint8Array(89),
+    });
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "cursor", id: 69,
+      source: { kind: "point", x: 1, y: 2, z: 3, frame: "-" },
+      targets: [{ viewport: 2, generation: 1, series: SERIES }],
+    });
+    const refused = await waitReply(69, "status");
+    expect(refused.ok).toBe(false);
+    expect(refused.code).toBe("ExportUnavailable");
+    const grown = makeGlue({
+      // One byte longer than the fixed 156, cut from the fixture's own
+      // two-target record so the header and the whole first target are
+      // valid and only the length rule can refuse it.
+      volume_cursor_point: () => cursorRecord(2).slice(0, 157),
+    });
+    const grownRealm = await bindCell(grown);
+    send(grownRealm, {
+      kind: "cursor", id: 70,
+      source: { kind: "point", x: 1, y: 2, z: 3, frame: "-" },
+      targets: [{ viewport: 2, generation: 1, series: SERIES }],
+    });
+    const over = await waitReply(70, "status");
+    expect(over.ok).toBe(false);
+    expect(over.code).toBe("ExportUnavailable");
+  });
+
+  it("refuses a cursor record whose residency echo does not name the target's residency", async () => {
+    // S3, the lead ruling after slice D review pass 1. Each target's
+    // series resolves to a residency before the export runs, and the
+    // export's record echoes the residency the cell actually holds. A
+    // cell that adopted another series would otherwise answer for that
+    // series with the page's echo check the only guard, so the worker
+    // refuses the mismatch by name.
+    const fixture = makeGlue({
+      volume_cursor_cell: () => cursorRecord(1, { residencyId: 999 }),
+    });
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "cursor", id: 71,
+      source: { kind: "cell", viewport: 2, generation: 1, series: SERIES, column: 1, row: 3 },
+      targets: [{ viewport: 2, generation: 1, series: SERIES }],
+    });
+    const refused = await waitReply(71, "status");
+    expect(refused.ok).toBe(false);
+    expect(refused.code).toBe("ExportUnavailable");
+  });
+
+  it("refuses a point source whose frame is longer than the 64 characters a UI carries", async () => {
+    // N2, the lead ruling after slice D review pass 1. PS3.5 Table 6.2-1
+    // bounds UI at 64 characters, so a longer frame text is not a UID and
+    // the message is refused before any export runs.
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "cursor", id: 72,
+      source: { kind: "point", x: 1, y: 2, z: 3, frame: `2.25.777.${"1".repeat(56)}` },
+      targets: [{ viewport: 2, generation: 1, series: SERIES }],
+    });
+    const refused = await waitReply(72, "status");
+    expect(refused.ok).toBe(false);
+    expect(refused.code).toBe("InvalidValue");
+    expect(fixture.calls.filter((call) => call.startsWith("volume_cursor"))).toHaveLength(0);
+  });
+
+  it("resizes the cell's canvas through the per-tier resize export", async () => {
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    send(realm, { kind: "resize", id: 19, generation: 1, viewport: 2, width: 16, height: 8, dpr: 2 });
+    const reply = await waitReply(19, "status");
+    expect(reply).toMatchObject({ ok: true, viewport: 2, generation: 1, gpu: 1 });
+    expect(fixture.calls).toContain("resizeVolumeCanvas:2:16:8:2");
+    send(realm, { kind: "resize", id: 20, generation: 1, viewport: 5, width: 16, height: 8, dpr: 2 });
+    const unknown = await waitReply(20, "status");
+    expect(unknown.ok).toBe(false);
+    expect(unknown.name).toBe("no-cell");
+  });
+
+  it("releases the viewport's hold and forwards the released event on the frame's drain", async () => {
+    const fixture = makeGlue();
+    fixture.nextRing(ringBytes([
+      { kind: 7, viewport: 2, payload: refusedPayload(RESIDENCY, 0) },
+    ]));
+    const realm = await bindCell(fixture);
+    send(realm, { kind: "release", id: 21, generation: 1, series: SERIES, viewport: 2 });
+    const reply = await waitReply(21, "status");
+    expect(reply).toMatchObject({ ok: true, series: SERIES, viewport: 2, released: 1, generation: 1 });
+    // S3: the release drains nothing itself. The frame's `status` message
+    // is the one drain trigger.
+    expect(fixture.calls).not.toContain("volume_drain_events");
+    send(realm, { kind: "status", id: 41 });
+    const events = await until(
+      () => latestEntry((message) => message.kind === "events")?.message,
+      "the forwarded released event",
+    );
+    const list = events.events as Array<Record<string, unknown>>;
+    expect(list[0]).toMatchObject({ kind: "released", viewport: 2, residency: RESIDENCY });
+  });
+
+  it("pins the refusal vocabulary the ring's codes name", async () => {
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    const probe = realm.__ocelliVolumeProbe!();
+    expect(probe.capacity).toBe(CAPACITY);
+    const names = probe.refusalNames;
+    expect(names.get(8)).toBe("too-few-slices");
+    expect(names.get(22)).toBe("residency-exceeded");
+    expect(names.get(31)).toBe("wrong-residency");
+    expect(names.get(34)).toBe("capacity");
+    expect(names.get(37)).toBe("plane-incomplete");
+    expect(names.get(38)).toBe("oversize-plane");
+    expect(names.get(40)).toBe("second-interpolant");
+    expect(names.get(44)).toBe("file-window-index");
+    // N2, review pass 4: 45 is pinned beside the Rust table's own pin, so
+    // a renumber on either side goes red here.
+    expect(names.get(45)).toBe("device-open");
+    // S1, review pass 5: the resize's own refusals stand in the same
+    // table, each with its own nonzero code, distinct from the bind's
+    // device-open. The pass 6 ruling names every canvas-table rejection
+    // the resize can raise, so the table lists every name.
+    expect(names.get(46)).toBe("oversize-surface");
+    expect(names.get(47)).toBe("device-scale");
+    expect(names.get(48)).toBe("tier-c-extent");
+    expect(names.get(49)).toBe("viewport-out-of-range");
+    expect(names.get(50)).toBe("table-busy");
+    expect(names.get(51)).toBe("no-surface");
+    expect(names.get(52)).toBe("tier-c-no-device");
+    expect(names.get(53)).toBe("empty-extent");
+    expect(names.get(54)).toBe("no-render-attachment");
+    expect(names.get(55)).toBe("no-present-mode");
+    expect(names.get(56)).toBe("no-alpha-mode");
+    expect(names.get(57)).toBe("surface-format");
+    expect(names.get(58)).toBe("surface-create");
+    // N2, review pass 1: the cursor point source's UID over 64 bytes,
+    // beside the Rust table's own pin and the 20-byte refusal name field.
+    expect(names.get(59)).toBe("cursor-uid-too-long");
+    // F-253's slab refusals, each with its own code from 60, after F-252's
+    // cursor code 59, AC23's vocabulary row: the thickness and normal leave
+    // the level lump's 28 for their own codes, and every admission refusal
+    // answers for itself.
+    expect(names.get(60)).toBe("slab-thickness");
+    expect(names.get(61)).toBe("slab-normal");
+    expect(names.get(62)).toBe("slab-extent");
+    expect(names.get(63)).toBe("slab-budget");
+    expect(names.get(64)).toBe("slab-blend");
+    expect(names.get(65)).toBe("slab-capacity");
+    expect(names.get(66)).toBe("slab-incomplete");
+    expect(names.get(67)).toBe("slab-probe");
+  });
+
+  it("answers every code in REFUSAL_NAMES exactly once", async () => {
+    // A Map literal swallows a duplicated code key, so the live map cannot
+    // fail this check. The row reads the table's own entries out of the
+    // worker source instead, the parse-based scan, so two features
+    // claiming one code go red here rather than answering a mixed
+    // vocabulary to whichever reader arrives second.
+    const source = readFileSync(new URL("./volume-worker.js", import.meta.url), "utf8");
+    const table = source.slice(
+      source.indexOf("const REFUSAL_NAMES = new Map(["),
+      source.indexOf("]);", source.indexOf("const REFUSAL_NAMES = new Map([")),
+    );
+    const codes = [...table.matchAll(/\[(\d+), "/g)].map((match) => match[1]);
+    expect(codes.length).toBeGreaterThan(0);
+    expect(new Set(codes).size).toBe(codes.length);
+  });
+
+  it("answers a wasm trap with the numeric code and poisons the worker", async () => {
+    const fixture = makeGlue({
+      volume_construct: () => {
+        throw new WebAssembly.RuntimeError("synthetic trap");
+      },
+    });
+    const realm = await bindCell(fixture);
+    send(realm, { kind: "construct", id: 22, generation: 1, series: SERIES, viewport: 2 });
+    const trap = await until(
+      () => latestEntry((message) => message.kind === "trap")?.message,
+      "the trap reply",
+    );
+    expect(trap.code).toBe(PANIC_FALLBACK);
+    const before = fixture.calls.length;
+    send(realm, { kind: "construct", id: 23, generation: 1, series: SERIES, viewport: 2 });
+    await until(
+      () => selfPosts.filter((entry) => entry.message.kind === "trap").length === 2,
+      "the second trap reply",
+    );
+    expect(fixture.calls.length).toBe(before);
+  });
+});

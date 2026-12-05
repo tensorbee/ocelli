@@ -9,44 +9,16 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 const root = process.env.F265_REPO || fileURLToPath(new URL('../../../../', import.meta.url));
-const {longEl, shortEl, startViewer, stopViewer} = await import(pathToFileURL(root + '/tools/bench/src/viewer_work.mjs'));
+const { startViewer, stopViewer } = await import(pathToFileURL(root + '/tools/bench/src/viewer_work.mjs'));
 const {loadPlaywright} = await import(pathToFileURL(root + '/examples/folder-viewer/tests/browser/aspect.mjs'));
 const {startSyntheticDicomweb} = await import(pathToFileURL(root + '/examples/folder-viewer/tests/browser/dicomweb.mjs'));
+import { file, traceWaveform, u16, u32, el, sequence, longEl } from './waveform-records.mjs';
 async function freePort() {
   const server = createServer();
   await new Promise((resolve, reject) => {server.once('error', reject); server.listen(0, '127.0.0.1', resolve);});
   const port = server.address().port;
   await new Promise(resolve => server.close(resolve));
   return port;
-}
-function text(value, nul = false) { return Buffer.from(value.length % 2 ? value + (nul ? '\0' : ' ') : value, 'ascii'); }
-function u16(n) { const b = Buffer.alloc(2); b.writeUInt16LE(n); return b; }
-function u32(n) { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; }
-function el(g, e, vr, value) { return shortEl(g, e, vr, typeof value === 'string' ? text(value, vr === 'UI') : value); }
-function sequence(g, e, items) {
-  return longEl(g, e, 'SQ', Buffer.concat(items.map(bytes => {
-    const h = Buffer.alloc(8); h.writeUInt16LE(0xfffe); h.writeUInt16LE(0xe000, 2); h.writeUInt32LE(bytes.length, 4);
-    return Buffer.concat([h, bytes]);
-  })));
-}
-function file(sop, uid, fields) {
-  const meta = Buffer.concat([longEl(2, 1, 'OB', Buffer.from([0, 1])), el(2, 2, 'UI', sop), el(2, 3, 'UI', uid), el(2, 0x10, 'UI', '1.2.840.10008.1.2.1'), el(2, 0x12, 'UI', '2.25.265')]);
-  return Buffer.concat([Buffer.alloc(128), Buffer.from('DICM'), el(2, 0, 'UL', u32(meta.length)), meta, el(8, 0x16, 'UI', sop), el(8, 0x18, 'UI', uid), el(0x20, 0xd, 'UI', '2.25.265001'), ...fields]);
-}
-function waveform(caliper = false) {
-  const channels = ['I', 'II', 'III'].map(label => Buffer.concat([
-    el(0x3a, 0x203, 'SH', label), el(0x3a, 0x21a, 'US', u16(16)),
-    el(0x3a, 0x210, 'DS', caliper ? '0.002' : '0.001'), el(0x3a, 0x212, 'DS', '1'), el(0x3a, 0x213, 'DS', caliper ? '-1.5' : '0'),
-    sequence(0x3a, 0x211, [el(8, 0x100, 'SH', 'mV')])
-  ]));
-  // Approved C.10.9 interpretation: stored * sensitivity * correction + baseline.
-  // Stored0/500/1000 ->0/.5/1 mV, or0/500/1000 uV on the shared lane scale.
-  // With lane height h, group range1000, baseline at lane bottom and
-  // h/(1000*1.25) px/uV, the .5mV plateau is at laneTop + .6h.
-  const data = Buffer.alloc(501 * 3 * 2);
-  for (let i = 0; i < 501; i++) for (let c = 0; c < 3; c++) data.writeInt16LE(caliper ? (i === 0 ? 1000 : 0) : (i === 0 ? 0 : i === 500 ? 1000 : 500), (i * 3 + c) * 2);
-  const group = Buffer.concat([el(0x3a, 5, 'US', u16(3)), el(0x3a, 0x10, 'UL', u32(501)), el(0x3a, 0x1a, 'DS', '500'), el(0x3a, 0x20, 'SH', 'synthetic'), sequence(0x3a, 0x200, channels), el(0x5400, 0x1004, 'US', u16(16)), el(0x5400, 0x1006, 'CS', 'SS'), longEl(0x5400, 0x1010, 'OW', data)]);
-  return file('1.2.840.10008.5.1.4.1.1.9.1.2', caliper ? '2.25.265004' : '2.25.265003', [el(8, 0x60, 'CS', 'ECG'), el(8, 0x103e, 'LO', caliper ? 'Caliper synthetic' : 'Trace synthetic'), el(0x20, 0xe, 'UI', caliper ? '2.25.265005' : '2.25.265002'), sequence(0x5400, 0x100, [group])]);
 }
 function image(index) {
   const data = Buffer.alloc(32); for (let i = 0; i < 32; i += 2) data.writeUInt16LE(128, i);
@@ -58,8 +30,8 @@ async function main() {
   let viewer, browser, directory, upstream;
   try {
     directory = await mkdtemp(join(tmpdir(), 'ocelli-f265-synthetic-'));
-    await writeFile(join(directory, 'synthetic-ecg.dcm'), waveform());
-    await writeFile(join(directory, 'synthetic-caliper.dcm'), waveform(true));
+    await writeFile(join(directory, 'synthetic-ecg.dcm'), traceWaveform());
+    await writeFile(join(directory, 'synthetic-caliper.dcm'), traceWaveform(true));
     for (const index of [1, 2]) await writeFile(join(directory, 'synthetic-image-' + index + '.dcm'), image(index));
     const port = await freePort();
     upstream = await startSyntheticDicomweb({origin: 'http://127.0.0.1:' + port,

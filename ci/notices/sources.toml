@@ -2,8 +2,12 @@
 # python3 scripts/licence_check.py binaries checks every sha256 in this file.
 # Gate time reads these files. It does not fetch.
 # python3 scripts/licence_check.py verify-upstream re-fetches every crate pin
-# and every earlier pin from its recorded URL at its recorded commit. It does
-# not re-fetch the MIT, Apache-2.0, Zlib or rust-std rows. It is not a gate.
+# and every earlier pin from its recorded URL, at its recorded commit where
+# the URL names one and at its recorded tag where a crate row names one. It
+# also asks the GitHub commits endpoint for the published commit of every
+# tag row, and the commit object must be absent. It does
+# not re-fetch the MIT, Apache-2.0, Zlib, CC0-1.0 or rust-std rows. It is not
+# a gate.
 #
 # SPDX license-list-data was assessed on 2026-11-05 at tag v3.29.0 and not
 # used. The tag root has no LICENSE, LICENCE, COPYING or NOTICE file. GitHub
@@ -28,6 +32,11 @@
 # omits that project's copyright line and sign-off, and carries one marker.
 # The sha256 is of this template.
 #
+# CC0-1.0. Creative Commons publishes
+# https://creativecommons.org/publicdomain/zero/1.0/legalcode.txt
+# This file is that text. It names no copyright holder to fill, so the
+# generator returns it unchanged, the way it returns Apache-2.0 unchanged.
+#
 # Rust standard library. The rust-docs component for the recorded toolchain
 # installs share/doc/rust/COPYRIGHT-library.html.
 #
@@ -35,9 +44,23 @@
 # The path is a file from that crate's repository at the package's
 # published commit. The url is that file at that commit. The sha256 is
 # of the pinned bytes. A url commit that differs from the package's
-# published commit is a refusal. The published commit is the sha1 in
-# .cargo_vcs_info.json in the registry cache. The check reads that file
-# and does not use the network.
+# published commit is a refusal. The one exception is a crate row that
+# names a release tag and sets published_commit_unreachable, which
+# records that the published commit is unreachable upstream, so no file
+# can be pinned at it. The exception is exact, and every part of it is
+# an equality. The url must equal
+# https://raw.githubusercontent.com/{owner}/{repo}/{tag}/{path} exactly,
+# with no surrounding whitespace, where {owner}/{repo} is the
+# repository field of the crate's registry Cargo.toml, {tag} is
+# v{version} or {version} exactly, and {path} has no empty, . or ..
+# segment and only A-Za-z0-9._- characters in each segment. No row key
+# may start with _. Crate origin is carried outside the row, so an
+# earlier row never takes the exception, because it records no
+# published commit. Any tag row without that
+# record, without a published commit to record, or outside that shape,
+# is a refusal. The published
+# commit is the sha1 in .cargo_vcs_info.json in the registry cache. The
+# check reads that file and does not use the network.
 #
 # madsmtm/objc2. At the published commit of each locked crate the
 # repository holds LICENSE.md and no licence text. LICENSE.md states the
@@ -68,11 +91,29 @@ url = "https://raw.githubusercontent.com/madler/zlib/v1.3.1/LICENSE"
 sha256 = "bedef11e360220d2185862255ec946883362da75bb093168a30524165483bb1e"
 
 [[file]]
+identifier = "CC0-1.0"
+path = "ci/notices/spdx/CC0-1.0.txt"
+url = "https://creativecommons.org/publicdomain/zero/1.0/legalcode.txt"
+sha256 = "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499"
+
+[[file]]
 identifier = "rust-std"
 path = "ci/notices/rust-std/COPYRIGHT-library.html"
 url = "rust-docs share/doc/rust/COPYRIGHT-library.html"
 toolchain = "1.97.1"
 sha256 = "0a65bb747c49c7bb816cbc7188319bd6e4e8d08091c1190b8a3c0971c47968ed"
+
+# dropbox/rust-alloc-no-stdlib. At the published commit of alloc-stdlib
+# 0.2.4 the published package carries no licence file and the repository
+# root carries LICENSE, the full BSD-3-Clause text naming Copyright (c)
+# 2016 Dropbox, Inc. This row pins that file from that commit.
+
+[[crate]]
+name = "alloc-stdlib"
+version = "0.2.4"
+path = "ci/notices/crates/alloc-stdlib-0.2.4/LICENSE"
+url = "https://raw.githubusercontent.com/dropbox/rust-alloc-no-stdlib/ae42d22078b98549e987d2f03d12df7b984fde47/LICENSE"
+sha256 = "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae"
 
 [[crate]]
 name = "block2"
@@ -195,6 +236,98 @@ reason = "The published package carries no licence file. The repository at the p
 name = "dispatch2"
 version = "0.3.1"
 reason = "The published package carries no licence file. The repository at the published commit carries LICENSE.md and no licence text."
+
+# Enet4/dicom-rs. At the published commit of each 0.10.0 crate the published
+# package carries no licence file, and the commit the package's
+# .cargo_vcs_info.json records is unreachable in the upstream repository and
+# its archive, so no licence file can be pinned at the published commit.
+# The five 0.10.0 crates correspond to the upstream v0.10.0 release tag,
+# whose crate manifests are version 0.10.0 and whose root carries
+# LICENSE-APACHE and LICENSE-MIT. Each row below pins the upstream text of
+# LICENSE-MIT from that tag, because the packaged commit is not reachable,
+# and records both facts. The pinned text
+# names Copyright (c) 2016 Eduardo Pinho and is the same text the vendored
+# dicom-object 0.10.0 package ships, accepted for the same reason in
+# vendor/dicom-object-0.10.0/PATCH-PROVENANCE.md.
+
+[[crate]]
+name = "dicom-core"
+version = "0.10.0"
+path = "ci/notices/crates/dicom-rs-v0.10.0/LICENSE-MIT"
+url = "https://raw.githubusercontent.com/Enet4/dicom-rs/v0.10.0/LICENSE-MIT"
+tag = "v0.10.0"
+published_commit_unreachable = true
+sha256 = "77fbf925c55b05c210868fa639de038b4f01d9a19b9309f7db46f32ce0d5661f"
+
+[[crate]]
+name = "dicom-dictionary-std"
+version = "0.10.0"
+path = "ci/notices/crates/dicom-rs-v0.10.0/LICENSE-MIT"
+url = "https://raw.githubusercontent.com/Enet4/dicom-rs/v0.10.0/LICENSE-MIT"
+tag = "v0.10.0"
+published_commit_unreachable = true
+sha256 = "77fbf925c55b05c210868fa639de038b4f01d9a19b9309f7db46f32ce0d5661f"
+
+[[crate]]
+name = "dicom-encoding"
+version = "0.10.0"
+path = "ci/notices/crates/dicom-rs-v0.10.0/LICENSE-MIT"
+url = "https://raw.githubusercontent.com/Enet4/dicom-rs/v0.10.0/LICENSE-MIT"
+tag = "v0.10.0"
+published_commit_unreachable = true
+sha256 = "77fbf925c55b05c210868fa639de038b4f01d9a19b9309f7db46f32ce0d5661f"
+
+[[crate]]
+name = "dicom-parser"
+version = "0.10.0"
+path = "ci/notices/crates/dicom-rs-v0.10.0/LICENSE-MIT"
+url = "https://raw.githubusercontent.com/Enet4/dicom-rs/v0.10.0/LICENSE-MIT"
+tag = "v0.10.0"
+published_commit_unreachable = true
+sha256 = "77fbf925c55b05c210868fa639de038b4f01d9a19b9309f7db46f32ce0d5661f"
+
+[[crate]]
+name = "dicom-transfer-syntax-registry"
+version = "0.10.0"
+path = "ci/notices/crates/dicom-rs-v0.10.0/LICENSE-MIT"
+url = "https://raw.githubusercontent.com/Enet4/dicom-rs/v0.10.0/LICENSE-MIT"
+tag = "v0.10.0"
+published_commit_unreachable = true
+sha256 = "77fbf925c55b05c210868fa639de038b4f01d9a19b9309f7db46f32ce0d5661f"
+
+# The encoding-index crates predate the .cargo_vcs_info.json convention. The
+# published packages carry no licence file and record no published commit,
+# so no licence file can be pinned at the published commit.
+
+[[fallback]]
+name = "encoding_index_tests"
+version = "0.1.4"
+reason = "The published package carries no licence file and records no published commit, so no licence file can be pinned at the published commit."
+
+[[fallback]]
+name = "encoding-index-japanese"
+version = "1.20141219.5"
+reason = "The published package carries no licence file and records no published commit, so no licence file can be pinned at the published commit."
+
+[[fallback]]
+name = "encoding-index-korean"
+version = "1.20141219.5"
+reason = "The published package carries no licence file and records no published commit, so no licence file can be pinned at the published commit."
+
+[[fallback]]
+name = "encoding-index-simpchinese"
+version = "1.20141219.5"
+reason = "The published package carries no licence file and records no published commit, so no licence file can be pinned at the published commit."
+
+[[fallback]]
+name = "encoding-index-singlebyte"
+version = "1.20141219.5"
+reason = "The published package carries no licence file and records no published commit, so no licence file can be pinned at the published commit."
+
+[[fallback]]
+name = "encoding-index-tradchinese"
+version = "1.20141219.5"
+reason = "The published package carries no licence file and records no published commit, so no licence file can be pinned at the published commit."
 
 [[fallback]]
 name = "objc2"

@@ -1,7 +1,7 @@
 # Cache
 
-**F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227, F-248, F-275, F-279
-**Last updated:** 2026-11-23
+**F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227, F-246, F-248, F-275, F-279, F-203, F-277
+**Last updated:** 2026-12-04
 
 One budget, three tiers, explicit eviction. HLD section 8's sentence, and HLD
 section 20's `Budgeted` trait and `Lru<K, V>`, made into `crates/ocelli-cache`.
@@ -191,6 +191,19 @@ budget limits. The posted bytes share that budget until the viewer removes
 them with `Lru::remove`. They are not a second cache and they are not
 `CacheTier::Encoded`. No production cache in this crate uses that tier.
 
+F-203's volume worker is the second external consumer, and it lives in the
+browser rather than in this process. Its residency budget is 256 MiB of
+assembled volume, `VOLUME_RESIDENCY_BYTES` in
+`crates/ocelli-wasm/src/volume.rs`, held in the worker's own wasm linear
+memory outside the `Lru` budget above and not reported by `GET /held`. An MPR
+series on the local route is therefore held twice, the volume's slices in
+this `Lru` and the assembled volume in the worker's linear memory. The worker
+refuses a series whose grouped planes exceed that budget before any decode
+runs, `VolumeError::ResidencyExceeded`, and when a new construct would pass
+the budget's sum it evicts only the residencies no other viewport holds,
+least recently used first, and refuses with the table untouched when even
+all of them together free too little.
+
 An upload is held only while it is read and decoded. The folder viewer keeps
 at most four request bodies at once. That four is the coefficient of `S_max`
 in the resident set formula. Decode runs on two threads. That two is `P` in
@@ -213,17 +226,29 @@ buffer handed out is owned by that decode. Its old bytes are overwritten
 before they are read. `GET /held` reports `free`, the bytes of sample buffers
 on the free list, beside `used`.
 
-F-227's series window pools are a named term of the same bound, `P * 4 MiB`.
-Each `/series-window` round reserves one `AutoWindowPool` of at most 2^20
+F-227's series window pools are a named term of the same bound. Each
+`/series-window` round reserves one `AutoWindowPool` of at most 2^20
 `f32` values, 4 MiB, when it starts and holds it until it ends, outside
 `OCELLI_CACHE_MIB` and not reported by `GET /held`. At most `P` rounds run at
 once through `Viewer::acquire_round`, and a round beyond them waits for one to
 end. Four rounds asked for at once held 8,388,608 bytes of pool, measured.
-The resident bound is therefore `B + 4 S_max + P (2 S_max + 5 N_max) +
-P * 4 MiB + 24 MiB`. The operator kept F-216's total, 528,194,192 bytes at its
-named budget, on 2026-11-07, so the fixed constant for the binary, thread
-stacks and allocator slack is 24 MiB rather than F-216's 32 MiB, and the pool
-term fits inside the same total. `viewer.resident_memory` opens the
+F-277 adds the per-image decodes to the term. A monochrome file that stores no
+Window Center and Width computes its own automatic window in one pool of at
+most 4 MiB too, one per decode, and a decode runs on one of the `P` workers,
+so series rounds and per-image decodes together hold at most `2 * P` pools of
+at most 4 MiB at once. The resident bound is therefore `B + 4 S_max +
+P (2 S_max + 5 N_max) + 2 * P * 4 MiB + 16 MiB`. The operator kept F-216's
+total, 528,194,192 bytes at its named budget, on 2026-11-07, and answered
+F-277's open question on 2026-11-14 by keeping the total and widening the pool
+term. The calculation uses 16 MiB for the binary, thread stacks and
+allocator slack, down from 24 MiB in F-227. AC10 checks the total over
+the named workload. The F-247 controlled after run, reused for AC10,
+measured 473,415,680 bytes against the unchanged 528,194,192-byte resident
+bound on the F-216 host class. [Benchmarks](benchmarks.md) records the
+workload and the bound calculation. At the named
+radiograph the widening and the dropped constant cancel, so the bound's figure
+stays 259,758,560 bytes.
+`viewer.resident_memory` opens the
 `pet_no_window` workload, so the run includes three series window rounds.
 
 One more pool sits outside the budget. A multiframe in which any frame's
@@ -284,6 +309,19 @@ is given at most 16 KiB and only the time left, because a send that keeps
 moving bytes keeps its own socket timeout alive. `GET /held` reports `grey`,
 every grey byte under the cap, and `grey_replies`, the part held by replies
 not yet written.
+
+F-246's display requests are admitted through this same gate by the drawn
+target's byte length, not the source's, and the native process keeps no cache
+of display replies. The page's reply identity is its `cacheKey`: the file's
+serial, the frame, the window word, which takes the chosen override window
+first, else the active preset, else `colour` for a colour image, and the
+file's window key and series header otherwise, the invert flag, the
+presentation-mask toggle, and, for
+a view that derives one display request, the committed or trialled
+interpolation mode and the unrotated target extent as `mode@WxH`. A
+source-size reply, a waveform, a video and a remote cell derive no display
+request and keep the empty tail word, so those keys are unchanged from their
+pre-F-246 shape.
 
 A page that abandons a request closes its connection, which releases its grey
 at once, within a millisecond when measured. A client that keeps a connection

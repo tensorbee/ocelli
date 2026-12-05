@@ -1109,6 +1109,23 @@ impl ColorTransform {
     ) -> Result<(), PixelError> {
         let pixels = destination.len();
         self.accept_source(source, pixels, columns)?;
+        if self.space == ColorSpace::Rgb
+            && self.planar == PlanarConfiguration::Interleaved
+            && self.sample_scale == DisplayScale::IDENTITY
+            && self.icc.is_none()
+        {
+            // PS3.3 C.7.6.3.1.3. Interleaved RGB stores one full pixel per
+            // triple. Admission already checks the exact triple count.
+            let (triples, _) = source.as_chunks::<3>();
+            for ([Stored(r), Stored(g), Stored(b)], output) in triples.iter().zip(destination) {
+                *output = Rgb {
+                    r: *r,
+                    g: *g,
+                    b: *b,
+                };
+            }
+            return Ok(());
+        }
         for (index, output) in destination.iter_mut().enumerate() {
             *output = self.pixel(source, index, pixels);
         }

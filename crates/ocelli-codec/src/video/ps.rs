@@ -49,10 +49,12 @@ fn walk(data: &[u8]) -> Result<(Vec<u8>, bool), VideoError> {
     let mut position = 0usize;
     while position < data.len() {
         let rest = data.get(position..).unwrap_or_default();
-        // PS3.5 A.4's pad byte: the stream of an odd-length video carries
-        // exactly one trailing zero byte after its last complete packet, so
-        // a one byte remainder of zero is dropped. Any other remainder is a
-        // truncated packet.
+        // PS3.5 A.4 requires even-length items and lets the last fragment
+        // be padded, but it does not give the pad value for an MPEG-2
+        // stream. This decoder's reading: the stream of an odd-length video
+        // carries exactly one trailing zero byte after its last complete
+        // packet, so a one byte remainder of zero is dropped. Any other
+        // remainder is a truncated packet.
         if rest.len() == 1 && rest.first() == Some(&0) {
             break;
         }

@@ -1,0 +1,58 @@
+:root[data-viewer-theme="light"] {
+  color-scheme: light;
+  --ground: #f4f6f8;
+  --panel: #ffffff;
+  --raised: #edf1f5;
+  --hover: #e2e9f0;
+  --line: #d4dce5;
+  --edge: #a8b4c2;
+  --ink: #202b38;
+  --muted: #475669;
+  --faint: #566578;
+  --on: #254e72;
+  --on-ink: #ffffff;
+  --ui-contrast: #253c54;
+  --ui-focus: #1767ab;
+  --ui-disabled: #6c778a;
+  --ui-fault: #9c2b22;
+  --ui-warning: #824904;
+  --ui-tip: #edf1f5;
+  --ui-tip-key: #e2e9f0;
+  --ui-tip-border: #a8b4c2;
+  --guide-done: #215f3a;
+  --guide-part: #765019;
+}
+
+.theme-switch {
+  height: 30px;
+  min-width: 32px;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 8px;
+  border: 1px solid var(--edge, #3d3d3d);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted, #bdbdbd);
+  cursor: pointer;
+  font: 600 12px/1 system-ui, sans-serif;
+}
+
+.theme-switch[hidden] { display: none; }
+.theme-switch:hover { background: var(--hover, #2c2c2c); color: var(--ink, #e6e6e6); }
+.theme-switch:focus-visible { outline: 2px solid var(--ui-focus, #ffffff); outline-offset: 2px; }
+
+.theme-switch-icon {
+  width: 13px;
+  height: 13px;
+  border: 1.5px solid currentColor;
+  border-radius: 50%;
+  background: linear-gradient(90deg, currentColor 50%, transparent 50%);
+}
+
+@media (max-width: 660px) {
+  .theme-switch { padding: 0; width: 32px; }
+  .theme-switch [data-theme-label] { display: none; }
+}

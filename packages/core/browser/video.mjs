@@ -1595,10 +1595,12 @@ var lastShow = null;
       // request: its id, index and epoch, captured at hold time while
       // that show is the only one pending.
       heldOrigin = lastShow === null ? null : { showId: lastShow.id, showIndex: lastShow.index, showEpoch: lastShow.epoch };
+      const visible = frame.visibleRect;
       nativePost({ op: "b2held", nonce: copyHolds,
         format: typeof frame.format === "string" ? frame.format : null,
         codedWidth: typeof frame.codedWidth === "number" ? frame.codedWidth : null,
         codedHeight: typeof frame.codedHeight === "number" ? frame.codedHeight : null,
+        visibleRect: visible && { x: visible.x, y: visible.y, width: visible.width, height: visible.height },
         timestamp: typeof frame.timestamp === "number" ? frame.timestamp : null,
         ...(heldOrigin ?? {}) });
     }));
@@ -2584,6 +2586,12 @@ async function main() {
       const source = await loadVideo({
         canvas,
         moduleUrl: "/wasm/ocelli_wasm.js",
+        // A distinct mpeg2ModuleUrl makes this source's module fact plain,
+        // so D2's MPEG-2 replacement refuses at the shell by lead ruling
+        // S4. A load with no mpeg2ModuleUrl leaves the fact unknown and
+        // posts the open for the worker's code 3 (S48 review S1), which
+        // video.test.ts pins.
+        mpeg2ModuleUrl: "/mpeg2/ocelli_wasm.js",
         stream: { uid: "${STREAM_UID}", bitsStored: 8, bytes: stream },
         worker: () => (window.__videoWorker = new Worker("/d2.mjs", { type: "module" })),
       });
@@ -3016,9 +3024,10 @@ const readCodeSource = (elementId) => `(() => {
         }
         return { refusedAt, refused, samples: source.samples, stillShown: source.shownIndex };
       })()`);
-      // Lead ruling S4: an MPEG-2 stream on a source the plain worker runs
-      // refuses at the shell, before the post, as a VideoControlRefused
-      // naming mpeg2ModuleUrl, not as the worker's own code 3.
+      // Lead ruling S4: an MPEG-2 stream on a source known to run the plain
+      // module, the load above, refuses at the shell before the post as a
+      // VideoControlRefused naming mpeg2ModuleUrl, not as the worker's own
+      // code 3.
       assert.equal(outcome.refused?.name, "VideoControlRefused", `the replacement refused: ${JSON.stringify(outcome)}`);
       assert.equal(outcome.refused?.control, "mpeg2ModuleUrl", `the replacement's control: ${JSON.stringify(outcome)}`);
       assert.equal(
@@ -10703,8 +10712,12 @@ const readCodeSource = (elementId) => `(() => {
         assert.equal(armed.notice.showIndex, 5, `the held notice's show index: ${JSON.stringify(armed.notice)}`);
         assert.equal(armed.notice.showEpoch, seedEpoch, `the held notice's show epoch: ${JSON.stringify(armed.notice)}`);
         assert.equal(typeof armed.notice.format, "string", `the held frame's format: ${JSON.stringify(armed.notice)}`);
-        assert.equal(armed.notice.codedWidth, GOLD.pattern.size, `the held frame's coded width: ${JSON.stringify(armed.notice)}`);
-        assert.equal(armed.notice.codedHeight, GOLD.pattern.size, `the held frame's coded height: ${JSON.stringify(armed.notice)}`);
+        // Decoder storage can have padding outside the fixture's visible rectangle.
+        assert.deepEqual(armed.notice.visibleRect,
+          { x: 0, y: 0, width: GOLD.pattern.size, height: GOLD.pattern.size },
+          `the held frame's visible rectangle: ${JSON.stringify(armed.notice)}`);
+        assert.ok(armed.notice.codedWidth >= GOLD.pattern.size && armed.notice.codedHeight >= GOLD.pattern.size,
+          `the held frame's coded extent must contain its visible rectangle: ${JSON.stringify(armed.notice)}`);
         assert.equal(typeof armed.notice.timestamp, "number", `the held frame's timestamp: ${JSON.stringify(armed.notice)}`);
         // The exact held frame is live and closed zero times while the
         // show is pending.

@@ -2,7 +2,7 @@
 // Run against an explicitly built matched viewer. Synthetic inputs only.
 /* global seriesList, openHeaders, modal, stepInterval, cineText, displayedImage,
   askMeasure, requestValue, valueState, setLayout, loadSeries, resetViewports,
-  folderVideoClosed, dropFileGrey */
+  folderVideoClosed, dropFileGrey, requestGrey */
 import assert from "node:assert/strict";
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
@@ -234,7 +234,14 @@ async function codecCase(browser, url, folder, name, codec, depth) {
       assert.notEqual(codec, "mpeg2", "an MPEG-2 corpus row plays natively and must paint");
       assert.equal(codec, "hevc", "H.264 is required on the selected Chrome host");
       const refusals = initial.workers.flatMap(worker => worker.replies).filter(reply => reply.ok === false);
-      assert.ok(refusals.some(reply => [3, 7].includes(reply.code)), "refusal is not codec support or pixel format");
+      const refusalFacts = {
+        name, notice: initial.notice, errors,
+        replies: initial.workers.flatMap(worker => worker.replies),
+        nativeError: initial.error,
+      };
+      // The video refusal protocol pins Format to 7 and Unsupported to 8.
+      assert.ok(refusals.some(reply => [7, 8].includes(reply.code)),
+        `refusal is not codec support or pixel format: ${JSON.stringify(refusalFacts)}`);
       assert.match(initial.notice, /support|format|decode/i);
       checkNoPixelMessages(initial); assert.deepEqual(errors, []);
       return { name, depth, disposition: "named-refusal", framesChecked: 0, notice: initial.notice };
@@ -260,6 +267,73 @@ async function codecCase(browser, url, folder, name, codec, depth) {
     await page.evaluate(() => { modal.hidden = true; });
     const final = await state(page); checkNoPixelMessages(final); assert.deepEqual(errors, []);
     return { name, depth, disposition: "all-samples-painted", framesChecked: order.length, order };
+  } finally { await page.close(); }
+}
+
+// The corpus MONOCHROME2 MPEG-2 clip plays through the native luma route:
+// the page marks the row monochrome and not colour, adopts the local
+// process's one-channel reply, and paints the Y plane through the
+// monochrome chain, so the painted cell is the reply's own windowing of
+// the stored samples. At the identity window, LINEAR with center 128 and
+// width 256, which PS3.3 C.11.2.1.2.1 maps to the stored value itself,
+// the reply's bytes must hash to the corpus gold's stored Y plane, and
+// the header sheet must name the chroma the stream carried and the page
+// never drew.
+async function monochrome2Case(browser, url, folder, goldFrames) {
+  const { page, errors } = await newCase(browser, url, folder);
+  const identityWindow = { center: 128, width: 256, fn: "LINEAR" };
+  try {
+    const size = { width: 720, height: 576 };
+    const shown = [];
+    for (const frame of [0, 7, 31]) {
+      if (frame !== 0) {
+        const accepted = await page.evaluate(async frame => await showIndex(viewports[0], frame), frame);
+        assert.equal(accepted, true, "the actual page did not acknowledge publication");
+        await page.waitForFunction(frame => viewports[0]?.paintedImage?.frame === frame, frame, { timeout: DEADLINE });
+      }
+      const row = await page.evaluate(async wanted => {
+        const vp = viewports[0], image = currentImage(vp);
+        const canvas = vp.dom.canvas;
+        const pixels = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
+        const luma = new Uint8Array(pixels.length / 4);
+        let grey = true;
+        for (let at = 0; at < luma.length; at += 1) {
+          luma[at] = pixels[at * 4];
+          if (pixels[at * 4] !== pixels[at * 4 + 1] || pixels[at * 4] !== pixels[at * 4 + 2] ||
+              pixels[at * 4 + 3] !== 255) grey = false;
+        }
+        const hex = async bytes => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)))
+          .map(value => value.toString(16).padStart(2, "0")).join("");
+        const reply = await requestGrey(image, { view: vp });
+        let canvasIsReply = reply.channels === 1 && reply.bytes.length === luma.length;
+        if (canvasIsReply) for (let at = 0; at < luma.length; at += 1) if (luma[at] !== reply.bytes[at]) { canvasIsReply = false; break; }
+        const identity = await requestGrey(image, { view: vp, window: wanted });
+        return { frame: vp.paintedImage?.frame, monochrome: image.info.monochrome === true && image.info.colour === false,
+          photometric: image.video?.source?.photometric ?? null, canvas: [canvas.width, canvas.height], grey,
+          canvasIsReply, replyChannels: reply.channels, replyFn: reply.fn,
+          identityChannels: identity.channels, identityFn: identity.fn, identityCenter: identity.center,
+          identityWidthText: identity.widthText, identitySha: await hex(identity.bytes) };
+      }, identityWindow);
+      assert.equal(row.frame, frame);
+      assert.equal(row.monochrome, true, "the row is not the page's monochrome video row");
+      assert.equal(row.photometric, "MONOCHROME2");
+      assert.deepEqual(row.canvas, [size.width, size.height]);
+      assert.equal(row.grey, true, "a one-channel reply did not paint grey");
+      assert.equal(row.replyChannels, 1, "the adopted reply is not one channel");
+      assert.equal(row.canvasIsReply, true, "the painted cell is not the adopted reply");
+      assert.equal(row.identityChannels, 1);
+      assert.equal(row.identityFn, "LINEAR"); assert.equal(row.identityCenter, "128");
+      assert.equal(row.identityWidthText, "256");
+      assert.equal(row.identitySha, goldFrames[frame].y,
+        `frame ${frame}'s identity-window reply is not the corpus gold's stored Y plane`);
+      shown.push(frame);
+    }
+    await page.evaluate(() => openHeaders());
+    const facts = await page.locator("#video-source-facts").textContent();
+    assert.match(facts, /60 samples/);
+    assert.match(facts, /MONOCHROME2: the Y plane is drawn through the monochrome chain, and the stream's chroma was decoded and not drawn/);
+    checkNoPixelMessages(await state(page)); assert.deepEqual(errors, []);
+    return { name: "video_mpeg2_es_mono2", disposition: "monochrome2-painted", framesChecked: shown.length, shown, facts };
   } finally { await page.close(); }
 }
 
@@ -565,6 +639,13 @@ export async function runVideoControls({ url, binary, corpus, negative, output }
     const declaredFolder = join(scratch, "video_declared_1"); await mkdir(declaredFolder);
     await copyFile(declaredSource, join(declaredFolder, "video_declared_1.dcm"));
     inputs.push({ name: "video_declared_1", folder: declaredFolder, sha256: digest(declaredBytes) });
+    const monoName = "video_mpeg2_es_mono2", monoSource = join(corpus, "synthetic", monoName + ".dcm");
+    const monoBytes = await readFile(monoSource);
+    const monoGold = JSON.parse(await readFile(join(corpus, "video_streams", monoName + ".gold.json"), "utf8"));
+    assert.equal(digest(monoBytes), monoGold.part10_sha256, "the mono gold does not describe this clip");
+    const monoFolder = join(scratch, monoName); await mkdir(monoFolder);
+    await copyFile(monoSource, join(monoFolder, monoName + ".dcm"));
+    inputs.push({ name: monoName, folder: monoFolder, sha256: digest(monoBytes) });
     if (!url) { server = await startViewer(binary); url = server.url; }
     const { chromium } = await loadPlaywright();
     browser = await chromium.launch({ channel: "chrome", headless: true });
@@ -576,6 +657,8 @@ export async function runVideoControls({ url, binary, corpus, negative, output }
       result.cases.push(row); console.log(`${name}: ${row.disposition}, ${row.framesChecked}/60 physical identities`);
     }
     for (const matrix of [9, 65535]) result.cases.push(await negativeCase(browser, url, inputs.find(input => input.name === `video_matrix_${matrix}`).folder, matrix));
+    result.cases.push(await monochrome2Case(browser, url, inputs.find(input => input.name === "video_mpeg2_es_mono2").folder, monoGold.decoded_frames));
+    console.log("video_mpeg2_es_mono2: monochrome2-painted, one-channel replies at frames 0, 7 and 31");
     const folder = inputs.find(input => input.name === "video_h264_mp4").folder;
     result.controls.declarations = await declarationsCase(browser, url, declaredFolder);
     result.controls.colour = await colourConsumers(browser, url, folder);

@@ -85,8 +85,8 @@ pub use nifti::{
     NiftiSForm, NiftiScaling, NiftiSpatialUnits, ParsedNifti, parse_nifti,
 };
 pub use overlay::{
-    OverlayError, OverlayPlane, OverlayReason, OverlaySet, OverlayType, Shutter, ShutterShape,
-    has_presentation_mask, presentation_mask, read_overlays,
+    FrameMaskOutcome, OverlayError, OverlayPlane, OverlayReason, OverlaySet, OverlayType, Shutter,
+    ShutterShape, frame_presentation_mask, has_presentation_mask, presentation_mask, read_overlays,
 };
 pub use parse::{
     DispatchPath, MAX_SEQUENCE_DEPTH, ParseError, ParseLimits, ParsedDicom, PixelDataEdit,

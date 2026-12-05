@@ -31,5 +31,22 @@ thiserror = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 mimalloc = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+safer-ffi = { version = "=0.1.13", features = ["proc_macros"] }
+
+[build-dependencies]
+cc = "=1.4.5"
+
 [dev-dependencies]
 flate2 = { workspace = true }
+# F-202 slice R1 and slice R2's fix round. The padding row's cross-route
+# case decodes the same synthetic instance through the decode worker's
+# remote route beside the local preview route, and the colour cross-route
+# cases commit the decode route's transferred samples into a host-side
+# render session and draw them through `draw_committed_rgb`, the route's
+# real draw, which needs `render-worker` for `Session`. The named user is
+# tests/remote_route.rs.
+ocelli-wasm = { path = "../../crates/ocelli-wasm", default-features = false, features = [
+  "decode-worker",
+  "render-worker",
+] }

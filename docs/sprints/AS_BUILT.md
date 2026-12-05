@@ -6501,3 +6501,349 @@ The shader's fused rescale on Apple GPUs is F-235's, and the comparative benchma
 **Deviations from the design plan.** The plan's lead amendment after implementation records what the reviews found the page gained beyond the plan: the trial fetches under its own AbortController that nothing aborts, so every trial runs to completion and the cancellation earlier callers relied on is gone, with the commit right kept by still(). AC7 and AC13 are RED on the old source and GREEN after that change, superseding the plan's GREEN-on-both claims in five named places. OQ4 is ruled from AC15's row as a paintedKey skip in paintTiles with its three clearing sites. The remote fold writes no local window field.
 
 **Notes for future sessions.** The plan's Lead amendment on the remote cell's window, dated 2026-11-23, declares the exception explicitly. The one-owner rule applies to local cells. On a remote cell each frame draws at that frame's own window on every frame step, so a window drag lasts only until the next frame step, and the remote cell's window belongs to F-202 until its remote route carries a window the reader set. AC19's remote batch control is a regression pin on the F-202 landing base with no worker receipt, and no acknowledgement may be added outside F-202's protocol.
+
+## F-288, Measured cornerstone comparison of ECG waveform viewing in the showcase, completed 2026-11-24
+
+**What was built.** The cornerstone3D 5.8.2 comparison F-265 AC26 carried to its own story. The oracle gains a fourth page, `tools/oracle/page/ecg.html` with `ecg.mjs`, and a driver, `node tools/oracle/src/ecg.mjs`, that loads the F-265 synthetic waveform records into cornerstone's legacy ECG viewport and one ECG_NEXT pass through the `@cornerstonejs/metadata` `ecgFromInstance.js` path, then checks each row's named observable against the plan's hand derivation and writes the gitignored `tools/oracle/out/ecg-comparison.json`. The record builders moved into a side-effect-free shared module, `examples/folder-viewer/tests/browser/waveform-records.mjs`, which both waveform suites and the driver import, and `tools/oracle/src/ecg-records.mjs` composes the two cornerstone-only records R3b and R11 with a composer asserted byte-equal to R0. AC1 runs first as the positive control. The More page's F-265 row now names the measured differences only.
+
+**HLD sections implemented.** None. The comparison is validation tooling under HLD section 11 and decision D7, and records measured divergence under decision D14.
+
+**Deviations.** None.
+
+**Crates / packages modified.** tools/oracle/build-page.mjs, tools/oracle/page/ecg.html, tools/oracle/page/ecg.mjs, tools/oracle/src/ecg.mjs, tools/oracle/src/ecg-records.mjs, examples/folder-viewer/tests/browser/waveform-records.mjs, waveform.mjs and waveform-refusals.mjs, scripts/guards/catalogue.py, ci/guard-probe-budget.json, docs/runbooks/guard-verification.md (regenerated), examples/folder-viewer/src/more.html, docs/lld/oracle.md, docs/lld/feature-availability.md.
+
+**Tests added.** The driver's 25 checks over 13 records, AC1 to AC14 of the plan, with AC1 as the gating positive control. The guard catalogue entry `ecg-records.duplicate-id` with its probe. The nine waveform browser suites run unchanged as the regression guard for the moved builders.
+
+**Fixture provenance.** No pixel arithmetic. Every expected value is the plan's hand derivation from DICOM PS3.3 C.10.9 and the cited cornerstone 5.8.2 source lines, recomputed by the design reviewers and, for the module values, run against the pinned `@cornerstonejs/metadata` in design pass 2.
+
+**Verification.** Feature profile on the final staged completion tree, recorded in the commit's verification trailer. Implementation review passes 1 to 6 end with zero defects and zero smells (.claude/reviews/F-288-impl-pass-6.md), and design passes 1 to 4 approved the plan.
+
+**Corpus.** Not applicable. The records are synthetic and carry no patient attributes.
+
+**Tier coverage.** Tier A (WebGPU): not applicable, the comparison draws no Ocelli pixels. Tier B (WebGL2): not applicable, same reason. Tier C (CPU): not applicable, same reason. The oracle page runs cornerstone under the oracle's headless Chromium.
+
+**LLD updated.** docs/lld/oracle.md, the "ECG waveform comparison, F-288" section naming the page, the driver, the record set and the regenerating command. docs/lld/feature-availability.md, the F-265 waveform paragraph points at the measured differences.
+
+**User-facing documentation.** examples/folder-viewer/src/more.html line 162, the F-265 row's pending sentence replaced by the measured named differences. README.md and use.html: no change, because they describe the showcase's own behaviour, which this story does not move.
+
+**Deviations from the design plan.** The console capture claims were narrowed in implementation passes 3 to 6: a message emitted before a record's settle wait is that record's, and one deferred past it is outside what AC8 observes.
+
+**Notes for future sessions.** `tools/oracle/node_modules` must be a real copy, never a symlink, in any worktree that runs `cargo test -p ocelli-oracle`, because the oracle guard test refuses a symlink under `tools/oracle`. The driver is not in any gate arm: re-run `node tools/oracle/src/ecg.mjs` after any cornerstone pin change.
+
+## F-202, Worker decode and owned frame render in the single showcase viewer, completed 2026-11-28
+
+**What was built.** The folder viewer's DICOMweb source gains a Display action that draws a fetched remote instance in the active cell through two browser workers under HLD section 24's shape. The decode worker loads the decode-worker build of `ocelli-wasm`, stages the encoded body once per displayed instance, runs the bounded parse once at stage time, keeps the parsed attributes and decodes by frame index afterwards, releasing the body at replacement, at leaving the remote source and at a trap respawn. The decoded frame goes through the one `ocelli-pixel` LUT chain inside the worker, with the instance's own window, a refused window resolved to the displaying cell's request window, override or preset, rescale, palette, inversion and the F-240 ICC subset, and leaves as a 76-byte record plus samples copied out through `exportDecodedFrame`. The render worker draws the record into the cell's canvas on the CPU route. The remote frame carries its refusals, the ICC notice and the trap recovery as named sentences, and the local study, its marks, documents and checks stay as they are. `ocelli-dicom` gains shared `frame_presentation` resolvers so both routes choose the same window and padding. The decode module's size is recorded with its cause through an accept path, raw and gzip, and its dependency graph and the video graph are held to recorded allowlists.
+
+**HLD sections implemented.** Section 24's decode and render worker protocol for the remote route, under D-34. Section 8's transient encoded bytes. Sections 18.1 to 18.3, applied once in the decode worker through `ocelli-pixel` rather than reimplemented. Section 7's tier rule, the remote route declaring and reporting its CPU answer.
+
+**Deviations.** D-34, the body staged once per displayed instance rather than sent on every decode request. D-35, the decode-worker feature's dependency edges and the per-module allowlists in `scripts/decode_graph_check.py`.
+
+**Crates / packages modified.** crates/ocelli-wasm (Cargo.toml, src/remote.rs, tests/remote_independent.rs), crates/ocelli-dicom/tests/frame_presentation.rs, examples/folder-viewer (Cargo.toml, src/page.html, src/decode-worker.js, src/render-worker.js, src/serve.rs, src/use.html, src/more.html, the decode-worker, render-worker, page-remote, page-video and page-waveform vitest files, tests/remote_route.rs, csp-probe.mjs, and tests/browser/dicomweb.mjs, metadata.mjs, worker.mjs, remote-display.mjs and trap-probe.mjs), examples/viewer-react (csp-probe.mjs, probe-decode-worker.mjs, src/csp-policy.test.ts), bin/ocelli.sh, .github/workflows/ci.yml, ci/wasm-decode-size.json, ci/guard-probe-budget.json, ci/notices, THIRD_PARTY_LICENSES, scripts (guard_probe.py, guards/catalogue.py, licence_check.py, pin_and_size_check.py and their tests), eslint.config.js, Cargo.lock, README.md, docs/SOURCE-POLICY.md, docs/runbooks/guard-verification.md (regenerated) and the LLD files below.
+
+**Tests added.** Hand-computed fixtures in `crates/ocelli-wasm/tests/remote_independent.rs` for the window, rescale, colour, palette, inversion, ICC and per-frame rows through the whole decode route. `examples/folder-viewer/tests/remote_route.rs` for the two routes agreeing on display bytes and window choice. Unit tests in `remote.rs` for the decode refusals, the record layout, slot staging and release, the ICC kind codes and the single parse. Worker and page vitest contracts. The `worker.mjs` and `remote-display.mjs` browser suites in the `viewer-browser` gate, sharing `trap-probe.mjs`. CSP probe cases for the worker policy and decode in a worker, guard catalogue entries with probes, and the size and licence script tests.
+
+**Fixture provenance.** Every expected value was hand-computed in the fixture's comment before the implementation and independently of its output, citing HLD 18.1 to 18.3 and DICOM PS3.3 C.11, C.11.2.1.2, C.11.2.1.3.2, C.7.5.1.1.2, C.7.6.16.2.9, C.7.6.16.2.10 and C.9.2, ICC.1:2022 Tables 18 and 19 with 7.2.7 for the refused profile kinds, and PS3.5 6.2, 9.1 and G.5 for the identity and RLE rows. The two routes' quantizers differ by a measured divergence of at most one code on 13 of the preset twin's 150 stored values, under decision D14 and the lead ruling after the browser slice's review pass 2. F-289 is filed to give both routes one grey quantizer.
+
+**Verification.** Feature profile on the final staged completion tree, recorded in the commit's verification trailer. Completion pass 4 has zero defects and zero smells (.claude/reviews/F-202-completion-pass-4.md), with every gate green. Its two comment nitpicks were left so that the AC10 record names the reviewed tree. The AC10 record, verbatim from that report:
+
+```text
+AC10 probe evidence, F-202 final tree.
+Source: commit 04991fffc852ef7ae17ec7d2cef2fd67ca392d51 (branch work/f-202-glm-s49, completion audit 3 fixes over the sprint/s49 merge 913b5f1a), tree 74a439b3587677a19b94aae2341bb840457e5eec, clean apart from untracked dependency directories.
+Builds served: bin/ocelli.sh wasm and bin/ocelli.sh wasm-decode, exit 0.
+  crates/ocelli-wasm/pkg/ocelli_wasm_bg.wasm 2223929 bytes, sha256 49de157648de7763...
+  crates/ocelli-wasm/pkg-decode/ocelli_wasm_bg.wasm 2429812 bytes, sha256 f67ad69894f14788..., equal to ci/wasm-decode-size.json artifact_sha256
+  (also built, not served by the probes: pkg-video 3090445 bytes, sha256 12984c0c7d1ff388...; pkg-mpeg2 3182385 bytes, sha256 ae5ce266d8e656d3...)
+  npm run build -w @ocelli/core and npm run build -w @ocelli/example-viewer, exit 0.
+  The folder probe's release viewer came from ensureViewerBinary("release", true), cargo build --release -p ocelli-folder-viewer.
+Host: macOS 27.0.1 (26A434), Apple Silicon (arm64), probe-pinned Chromium 151.0.7922.34, 2026-11-28.
+node examples/folder-viewer/csp-probe.mjs: exit 0, 7 PASS (pages, worker-policy, tampered, compressed 7 rows, region, save, no-wasm-unsafe-eval).
+node examples/viewer-react/csp-probe.mjs: exit 0, 15 passed, 0 failed, 0 not run. decode-in-worker PASS: samples 4 (one f32 modality sample), parse_count 1, page without 'wasm-unsafe-eval', worker and module with it, 9 requests, no render module, no violation.
+```
+
+The digests above are prefixes as the report records them. The full decode digest is `ci/wasm-decode-size.json`'s `artifact_sha256`.
+
+**Corpus.** The feature profile's corpus run. The remote fixtures and the browser upstream are synthetic and carry no patient attributes.
+
+**Tier coverage.** Tier A (WebGPU): the remote route does not use the device. It rasterizes on the CPU in the render worker and reports that route. Tier B (WebGL2): the same CPU route, reported. Tier C (CPU): the CPU route, the declared answer. No tier draws a different result, and a GPU remote path is not built.
+
+**LLD updated.** docs/lld/feature-availability.md, docs/lld/dicomweb.md, docs/lld/build-targets.md, docs/lld/frame-open.md, docs/lld/typescript-packaging.md, docs/lld/public-api.md, docs/lld/codecs.md and docs/lld/README.md, the plan's LLD impact list, updated by slice V3 and reviewed in its passes. docs/lld/release-policy.md for the decode module in the shipped licence closure.
+
+**User-facing documentation.** README.md, the example viewer's worker decode sentence and the two wasm builds for the remote path. examples/folder-viewer/src/use.html, section 4's remote prerequisites, section 5.1's two-worker example and section 5.6's Display action with its refusals, the ICC notice and the trap sentence. examples/folder-viewer/src/more.html, the browser worker decode and render row as Partial with its gaps against cornerstone3D 5.8.2 named, and the worker decode section.
+
+**Deviations from the design plan.** The coordinator amendments recorded in the plan after design round 5: the selected video-module base, the provider base, test placement, command and response ownership, the decode release bridge, presentation publication and the source catalogue controls. The plan's D14 claim was narrowed to the measured one-code divergence.
+
+**Notes for future sessions.** The story ran from S47 to S49. Rebuild all four wasm modules before any integration floor, because a stale `pkg-video` measured the wrong size in S49. Video was re-baselined at 3,092,466 bytes with no source change, and F-290 is filed for the drift mechanism. Use `npx tsc --build --force` in worktrees, because the shared `node_modules/.cache/ocelli-tsc` gives false greens. The remote route has no series window pooling, readout, measurement or annotations, as the More row says.
+
+## F-284, Annotation eraser, sculptor and visible undo and redo in the showcase, completed 2026-11-29
+
+**What was built.** Phase 3 of F-263, split out by the operator on 2026-11-14. The folder viewer gains an eraser, a sculptor and visible Undo and Redo over the page's mark history. The eraser removes every mark on the image whose drawn geometry comes within ten screen pixels of the click, in one history entry. The sculptor pushes a freehand or spline mark to the edge of its cursor circle, sized from the view and the distance to the contour, clamped to the image extent before spacing, with the inside or outside push fixed at the press. A drag that starts with no freehand or spline mark inside the circle does nothing. While a sculpt is held it owns the pointer: one document capture listener refuses every other pointer's press and the click it would produce until that pointer lifts, the page's controls take no pointer input until the sculpt ends, and the keyboard, wheel, grips and cell changes are refused. Undo and Redo walk a fifty-entry history per open folder, on buttons beside Save marks and on Ctrl+Z and Ctrl+Shift+Z, disabled while their stack is empty. Each history entry is a DICOM SR TID 1500 record group, so an undo restores what Save marks would write. `@ocelli/core` gains `putAnnotations`, `removeAnnotation`, `refreshAnnotations`, `ANNOTATION_HISTORY_CAP`, `markNearGeometry`, `sculptPush` and `sculptExternal`. A grid rebuilt from the history reads its side from its own image, through one laterality helper shared with F-283's placement.
+
+**HLD sections implemented.** None by name. The HLD names none of the three controls. The history keeps decision D13, the annotation as a DICOM SR content tree, for every entry.
+
+**Deviations.** None.
+
+**Crates / packages modified.** packages/core (annotation-state.ts, sculpt.ts, index.ts and their tests), examples/folder-viewer (page.html, mark-documents.mjs and .d.mts, use.html, more.html, the mark-documents, page-remote, page-spline, page-video, page-volume and page-waveform vitest files, tests/preview.rs, and tests/browser marks-history.mjs, marks.mjs, conformance.mjs, auto.mjs, metadata.mjs, window-link.mjs and dicomweb.mjs), bin/ocelli.sh, eslint.config.js, README.md, docs/lld/feature-availability.md, docs/lld/public-api.md.
+
+**Tests added.** The `annotation-state.test.ts` and `sculpt.test.ts` unit rows, including the fifty-entry cap, the refused put and batch leaving undo unchanged, the sculpt clamp before spacing, the measured notch and spacing bounds, and the extent refusal. The new `marks-history.mjs` browser suite in the `viewer-browser` gate: the eraser, the sculptor, undo and redo, the cap, the kind round trip through save, load and recolour, the ETDRS history and its rebuilt side, the in-flight /measure replies, one entry each for Delete, Remove, a text size change and a spline control point add and delete, a multi-image Load marks as one entry, the key-image list after undoing a load, the modal, note input and handle-move guards, and the held-sculpt rows for the keyboard, wheel, grips, second pointers, lost capture and the page lock.
+
+**Fixture provenance.** No pixel arithmetic. The geometry rows are hand-computed from the fixtures' Pixel Spacing, PS3.3 C.7.6.3: 0.7\0.5 mm gives the 35.00 mm² rectangle, 10.5 mm over 15 rows, the 10.8 mm moved length and 2.5 mm over five columns, and the 0.5 mm ETDRS fixture puts 4 px at 2.0 mm in the outer ring, named temporal for an L image. The sculptor's notch and spacing bounds are measured on the named drag and say so.
+
+**Verification.** Feature profile on the final staged completion tree, recorded in the commit's verification trailer. Slice B review passes 1 to 13, completion audits 1 and 2, and closing pass 1 over every change after pass 13, which ends with zero defects and zero smells (.claude/reviews/F-284-closing-pass-1.md).
+
+**Corpus.** The feature profile's corpus run. The browser fixtures are synthetic and carry no patient attributes.
+
+**Tier coverage.** Tier A (WebGPU): not applicable, the marks are SVG over the drawn frame and draw no pixels. Tier B (WebGL2): not applicable, same reason. Tier C (CPU): not applicable, same reason. Every control behaves the same on every tier.
+
+**LLD updated.** docs/lld/feature-availability.md, the eraser, sculptor and undo and redo availability and the store returning new records. docs/lld/public-api.md, the record builders in mark-documents.mjs and the seven new `@ocelli/core` exports with their signatures.
+
+**User-facing documentation.** README.md, the toolbar list and the marks paragraph describing the eraser, the sculptor and Undo and Redo. examples/folder-viewer/src/use.html and more.html, the controls and the API samples naming the new exports. The More F-263 row names each control once.
+
+**Deviations from the design plan.** The lead rulings after slice A2 and after slice B review passes 1 to 12, recorded in the plan. The sculptor's radius follows the plan's rule over cornerstone3D 5.8.2's. A sculpt drag with no mark in its circle does nothing, where cornerstone takes the nearest freehand mark at any distance. The hold design moved from one guard per handler to one document capture listener after review pass 9, and the page-lock fix after pass 11 ties the inert class to the held sculpt alone.
+
+**Notes for future sessions.** AC6's measured history footprint is 58,131,048 bytes against its bound of 120,000,000, recorded with its workload in annotation-state.ts. The F-283 merge exposed a laterality defect, a grid rebuilt by undo losing its side, fixed in dd1f9a1a and pinned by a row that rebuilds while the other eye is displayed. marks-history.mjs once leaked a folder viewer per run through `stopViewer(server)`, fixed in 550e2dcf. The SH4 "More snapshot check" names no instrument in the tree, as for F-263 and F-283. F-292 (arrow labels through Save and Load marks) is filed from slice B review pass 2, and F-264 depends on F-284.
+
+## F-247, DICOM overlay planes and display shutters, completed 2026-12-04
+
+**What was built.** The showcase draws graphic and region overlay planes and display shutters on local and remote frames under one toolbar toggle. Both routes use `frame_presentation_mask` to build the mask. The local preview applies it after the display chain. The remote decode worker sends the mask to the render worker, which keeps it with the committed frame and restores it on a resident hit. The page receives the presentation notice. The pointer readout reports the underlying image value through a shutter.
+
+**HLD sections implemented.** The tier rule in section 7, the display chain in section 18, and the owned worker boundary in section 24.
+
+**Deviations.** None added. The remote mask uses F-202's worker-to-worker channel under D-34.
+
+**Crates / packages modified.** `ocelli-dicom`, `ocelli-pixel`, `ocelli-render`, `ocelli-wasm` and the folder viewer. The existing decode and render size checks cover the module changes.
+
+**Tests added.** Overlay packing and shutter shapes, display values and colour, presentation mask wire format, refusal and retention, and matching local and remote bytes. The browser cases drive the toggle, readout and multi-frame masks, cover remote resident return and retry, and check the worker transfer boundary.
+
+**Fixture provenance.** The fixtures use synthetic Part 10 objects and independently computed display values. The bit positions and frame coverage follow DICOM PS3.3 C.9.2 and PS3.5 8.1.2. The shutter shapes and presentation values follow PS3.3 C.7.6.11, C.7.6.15 and C.10.7.1.1. The palette and interpolation rows compute their expected final display values from the plan.
+
+**Verification.** Independent local pass 3 and remote pass 4 each found zero defects and zero smells. The remote palette and inversion browser cases passed, with one rejected mutation each and a clean bounded GLM follow-up. The integrated feature profile includes the render and decode size checks. The 2026-12-04 controlled release pair recorded all six AC19 measurements in `docs/lld/benchmarks.md`. Window step on the after tree measured 0.70 ms and moved below its existing band. Colour frame rose from 2,714.14 ms to 2,935.86 ms across the two revisions, with no registered comparison band.
+
+**Corpus.** The feature profile's corpus run. The named overlay and shutter fixtures are synthetic.
+
+**Tier coverage.** Tiers A, B and C use the same local preview post-pass and remote CPU raster for the mask. The viewer's comparison row records that cornerstone3D 5.8.2 parses the overlay metadata and draws neither overlays nor shutters.
+
+**LLD updated.** `docs/lld/overlays.md`, `pixel-pipeline.md`, `feature-availability.md`, `build-targets.md`, `public-api.md` and `README.md`. `docs/lld/benchmarks.md` records AC19.
+
+**User-facing documentation.** `README.md` describes the toggle and the readout through a shutter. The Use book covers mask placement in the LUT chain and filled region planes. The More page describes both routes, the tier answers and the divergence from cornerstone3D 5.8.2.
+
+**Deviations from the design plan.** The approved remote amendments keep the mask exports out of the video module, carry a closed presentation notice code inside the existing facts record and put the notice in the affected cell's corner.
+
+## F-270, JPEG 2000 irreversible decode within a measured bound of OpenJPEG, completed 2026-12-04
+
+**What was built.** The JPEG 2000 adapter carries each coefficient's reconstructed bit plane through dequantisation. The vendored patch corrects scalar-derived quantisation, reversible truncation and the 9/7 origin parity, and clamps reconstructed samples to the declared signed or unsigned stored range. The marker-count heuristic is removed under the design ruling and the remaining corruption refusals retain their caller-buffer contract.
+
+**HLD sections implemented.** The JPEG 2000 registry and reference comparison contract in section 21 and the measured decoder subject in section 26.
+
+**Deviations.** D-31 records the approved extension to the vendored patch. D-20 and D-22 continue to cover the patch and source provenance.
+
+**Crates / packages modified.** `vendor/ritk-codecs-0.6.0`, `ocelli-codec` and the vendor source pins and licence records.
+
+**Tests added.** Hand-derived dequantisation and reconstruction cases, independent OpenJPEG fixture comparisons, representative rate-truncated and odd-origin inputs, and named refusal and mutation checks. The JPEG 2000 codec suite, vendored published suite and source pins run in the standing gates.
+
+**Fixture provenance.** The hand cases derive from ITU-T T.800 Annexes B, E and F. The synthetic codestreams, OpenJPEG version and output digests are recorded alongside the measured matrix in `docs/lld/codecs.md`.
+
+**Verification.** Integration pass 3 found zero defects and zero smells. The controlled F-216-class AC12 runs both exited 0, with medians of 0.8092 ms at `410a747f` and 0.7115 ms for the shipping codec at `60854fe5`. The builds decoded the same input with checksum 1563934 and kept 31 samples of four decodes each. AC12 is an observation with no threshold.
+
+**Corpus.** The feature profile corpus run and tracked JPEG 2000 fixture comparisons. The differential fixtures are synthetic.
+
+**Tier coverage.** The codec executes through the same library boundary across render tiers. The stand-alone speed figure comes from the native release decoder.
+
+**LLD updated.** `docs/lld/codecs.md` records the decoder matrix and `docs/lld/benchmarks.md` records the timing.
+
+**User-facing documentation.** No change. The three user-facing documents name JPEG 2000 as a supported family and the repair adds no command or viewer control.
+
+## F-277, Per-image auto window memory bounded, completed 2026-12-04
+
+**What was built.** The local viewer computes each fallback automatic window from strided samples read directly from the decoded frame. A single decode reserves at most one 4 MiB sample pool. Series-window rounds share the existing work limits, so the two routes together hold at most `2 * P` pools. The remote decode worker computes its per-image window from its own unpacked frame buffer.
+
+**HLD sections implemented.** The viewer cache and allocation bound in section 20 and the benchmark evidence in section 26.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-pixel`, `ocelli-wasm`, the folder viewer and `tools/bench`.
+
+**Tests added.** Hand-computed stored samples and stride edges, the sample cap and fallback window bases, error mapping and the remote decode worker's existing unpacked provider. The release benchmark compares fresh process peaks with and without window tags and exercises its preconditions and comparison through permanent instrument tests.
+
+**Fixture provenance.** The stored-value fixtures cite DICOM PS3.3 C.7.6.3 and cover 8, 16 and 32-bit containers, both byte orders, High Bit masking and sign extension. The fresh HTTP comparison used one synthetic no-window PET image from the benchmark workload.
+
+**Verification.** Product pass 4 found zero defects and zero smells. Three changed-tree peak differences of 4,177,920 B stayed below the fixed 4,243,456 B bound, and the named mutant exceeded it. Fresh release previews before `524534a9` and on shipping code `df3940be` returned identical 16,384 bytes and the per-image auto window label. The controlled shipping release recorded 473,415,680 B resident memory against 528,194,192 B. See `docs/lld/benchmarks.md` for the host and workload details.
+
+**Corpus.** The feature profile's corpus run. The performance and comparison workload inputs are synthetic.
+
+**Tier coverage.** The window is computed on the host and consumed by the existing render paths. The local decode reservation is independent of the render tier.
+
+**LLD updated.** `docs/lld/cache.md`, `docs/lld/pixel-pipeline.md` and `docs/lld/benchmarks.md`.
+
+**User-facing documentation.** `README.md` and the Use book name the per-image memory reservation. The More page documents the frame provider and the delivered window policy.
+
+**Deviations from the design plan.** The coordinator correction keeps the remote decode worker on its existing unpacked provider, where it already needs that frame buffer.
+
+## F-246, Nearest and linear display interpolation controls in the showcase, completed 2026-12-04
+
+**What was built.** The folder viewer stores the display interpolation mode per cell. Nearest remains the default. Linear blends the four unrounded display values after the source recipe and before quantization. The remote CPU raster uses the same interpolation rules and keeps its last committed pixels and configuration when a display request refuses. The RGB scratch reservation returns a typed allocation refusal and permits a smaller retry in the same raster.
+
+**HLD sections implemented.** 18, display pipeline, and 23, bounded work on the display path.
+
+**Deviations.** None added by this story.
+
+**Crates / packages modified.** `ocelli-render`, `ocelli-wasm`, `@ocelli/core` and the folder viewer. The selection and decoded frame remain with their existing owners.
+
+**Tests added.** The native and remote interpolation cases check target extents, asymmetric samples, window and invert operations, masks, refusal, late response, independent per-cell choice and canvas retention. The separate bounded Wasm example checks an actual RGB scratch allocation refusal, state retention and a valid retry. Its unrestricted control accepts the larger reservation and reuses the scratch.
+
+**Fixture provenance.** Synthetic monochrome, RGB, palette and mask samples with independently calculated display values, using PS3.3 C.11.2.1.2 and C.11.2.1.2.1 as recorded in the design plan. The bounded allocation fixture uses synthetic extents and computes no pixel values.
+
+**Verification.** Integration pass 2 and the AC10 repair review found zero defects and zero smells. The bounded original renderer failed the acceptance fixture, and the repaired bounded and ordinary Wasm builds passed it. The controlled six release comparisons are recorded in `docs/lld/benchmarks.md`. The integrated local viewer-browser suite passed the interpolation cases on the staged test tree, including local and remote real-canvas draws, the per-cell state and named refusals.
+
+**Corpus.** Feature-profile corpus gate. All browser fixtures added for the story are synthetic.
+
+**Tier coverage.** Local and remote showcase interpolation use the CPU raster, including a controlled tier C first-frame comparison. The existing GPU interpolation path retains its declared tier behaviour.
+
+**LLD updated.** `docs/lld/viewport.md`, `docs/lld/render-graph.md`, `docs/lld/series-open.md`, `docs/lld/cache.md` and `docs/lld/benchmarks.md`.
+
+**User-facing documentation.** `README.md`, the Use book and the More page describe the per-cell selection and the mode refusals.
+
+## F-252, Patient-space linked cursor in the showcase, completed 2026-12-04
+
+**What was built.** The Linked cursor control locates a pointer in patient space and shows its projected position in other eligible cells. Stack cells choose their nearest plane, named and oblique MPR cells use the held volume geometry, and the viewer keeps the cursor transient. The route and the volume worker share the geometry and refusal rules. Slab and remote cells show their declared availability.
+
+**HLD sections implemented.** 13, viewport responsibilities, and 16, coordinate spaces.
+
+**Deviations.** None added by this story.
+
+**Crates / packages modified.** `ocelli-volume`, `ocelli-viewport`, `ocelli-wasm`, the folder viewer and its benchmark workload.
+
+**Tests added.** Native plane location and nearest slice, named and oblique volume geometry, cursor route and worker ownership, and real browser tests for projection, layout changes, refusals, replay and clearing. Two separate benchmark subjects measure the stack pair and MPR preset.
+
+**Fixture provenance.** Synthetic plane and volume fixtures. Spacing and orientation follow PS3.3 C.7.6.2.1.1 and PS3.3 10.7.1.3. The cursor adds no patient pixel data or pixel arithmetic.
+
+**Verification.** The idle-host release batch measured the stack pair at 3.35 ms on tier C and MPR at 21.45 ms on tier A, with zero refused, dropped or unclosed exchanges. The same batch measured scroll and MPR plane step. The full integrated local viewer-browser gate passed, including the cursor and its link, window-link and MPR regressions. The volume-worker host run passed 247 tests across its three executing groups.
+
+**Corpus.** Feature-profile corpus gate. The cursor regression and performance inputs are synthetic.
+
+**Tier coverage.** Stack cursor on the tier C raster and MPR preset on tier A were measured. Cursor geometry and SVG presentation follow the shared path.
+
+**LLD updated.** `docs/lld/viewport.md`, `docs/lld/volumes.md`, `docs/lld/feature-availability.md`, `docs/lld/public-api.md` and the volume worker message contract.
+
+**User-facing documentation.** `README.md`, Use and More describe the linked cursor and where it is available.
+
+## F-245, One showcase viewer for local, DICOMweb and future user-facing workflows, completed 2026-12-04
+
+**What was built.** The native folder viewer is the canonical showcase for local folders and configured DICOMweb sources. The npm launcher starts the same viewer and builds its assets. The source chooser queries studies, series and instances through QIDO-RS, and stages a validated WADO-RS instance with its identity, bounded payload and digest. Discovery and staging preserve the local study, marks, documents and checks. F-202 owns the subsequent remote decode and display.
+
+**HLD sections implemented.** 8, ownership of transient encoded bytes, and 27.2, verification of synthetic fixtures. No render path or parity row is added.
+
+**Deviations.** None added by this story.
+
+**Crates / packages modified.** `ocelli-dicom`, `@ocelli/core`, the folder viewer, and the npm launcher.
+
+**Tests added.** The suites cover the typed QIDO and Part 10 inputs, WADO identity and digest mismatch, bounded parsing, generation and source changes, immutable receipts, a take-once staged body, the live source chooser, local state preservation and launcher ownership.
+
+**Fixture provenance.** Synthetic QIDO and Part 10 fixtures use PS3.18 for the DICOMweb envelopes and PS3.10 for the file format. Independent digest controls distinguish same-length bodies. The workflow adds no pixel arithmetic.
+
+**Verification.** Independent review pass 7 found zero defects and zero smells. All ten S46 browser suites and `dicomweb.mjs` passed in Linux viewer-browser job [145276942929](https://github.com/tensorbee/ocelli/actions/runs/47400393619/job/145276942929) at `cdfe57ca`. A subsequent MPR suite failed on that job's CPU adapter. Both AC8 release runs passed all five existing bands under the controlled acquisition in `docs/lld/benchmarks.md`.
+
+**Corpus.** Feature-profile corpus gate. The browser workflow uses synthetic files.
+
+**Tier coverage.** QIDO, bounded native parsing and WADO-RS staging use the same route on tiers A, B and C. Remote rendering belongs to F-202.
+
+**LLD updated.** `docs/lld/dicomweb.md`, `docs/lld/dicom-ingest.md`, `docs/lld/public-api.md`, `docs/lld/feature-availability.md`, `docs/lld/build-targets.md`, `docs/lld/benchmarks.md` and the LLD index.
+
+**User-facing documentation.** `README.md`, Use and More describe the canonical launcher, source chooser and the capabilities of the DICOMweb source.
+
+## F-283, Rotation, advanced magnify, slice intersection and overlay grid controls in the showcase, completed 2026-12-04
+
+**What was built.** The folder viewer adds planar rotation, a persistent magnifying lens, slice intersections and overlay grids. A shared link request carries typed reference, cut and grid sources. The viewer keeps each overlay's visibility independent and names the controls unavailable in remote, waveform, tiled or MPR views. ETDRS placement uses the image laterality and calibrated spacing rules. Saved Cobb measurements carry the unit's coding scheme version.
+
+**HLD sections implemented.** 16, coordinate spaces for plane geometry, and 27.2, verification of synthetic fixtures. The manipulation and utility surface gains the four delivered controls described by the plan.
+
+**Deviations.** None added by this story.
+
+**Crates / packages modified.** The folder viewer and `@ocelli/core`.
+
+**Tests added.** Browser cases exercise the rotation, sampled lens, named refusals, cut and grid attribution, independent hide paths, inherited marks and the shared drawings on the integrated local and remote routes. Rust and TypeScript fixtures pin the link grammar and geometry, ETDRS placement and its refusal conditions, and Cobb document round trips.
+
+**Fixture provenance.** Synthetic image spacing, orientation and laterality use PS3.3 10.7.1.3, C.7.6.2.1.1, C.7.6.1 and C.7.3.1 as recorded in the design plan. The browser cases compare the hand-computed cut endpoints and the lens samples specified there.
+
+**Verification.** The final AC14 and AC15 implementation review found zero defects and zero smells. The integrated macOS viewer-browser gate exited 0 and covered the new controls, layer retention, remote refusals and the S46 regressions. Its advanced view suite exercised AC2 under Linear and AC14 to AC16 on MPR and tiled cells. In a separate run, Linux viewer-browser job [145276942929](https://github.com/tensorbee/ocelli/actions/runs/47400393619/job/145276942929) at `cdfe57ca` passed the spline deletion case with Ctrl-click and the off-handle control. The corresponding macOS case uses Cmd-click. Windows remains an open external observation under AC13.
+
+**Corpus.** Feature-profile corpus gate. The geometry, lens and browser fixtures are synthetic.
+
+**Tier coverage.** The four controls share the page's geometry and overlay path. Planar rotation on an eligible MPR cell was observed on tier A. Local stack lens and overlays use the same page controls with the native CPU raster. The controls request no adapter of their own.
+
+**LLD updated.** `docs/lld/viewport.md`, `docs/lld/feature-availability.md` and `docs/lld/public-api.md`.
+
+**User-facing documentation.** `README.md`, Use, More and the page help describe the four controls and the availability rules. README records the two observed spline deletion chords.
+
+## F-253, MIP, MinIP and average slab controls in the showcase, completed 2026-12-04
+
+**What was built.** The folder viewer offers slab thickness and four blend modes in local MPR cells. The volume worker samples in patient space, checks extent and memory before staging and keeps the last accepted view on a refusal. Zero thickness uses the existing plane path. On WebGL2, one worker-owned context composes the affected cells into a shared surface and publishes their rectangles to the corresponding worker-owned canvases.
+
+**HLD sections implemented.** 13, viewport responsibilities, 16, coordinate spaces, 23, rendering performance, and 27.2, synthetic fixture verification.
+
+**Deviations.** None added by this story.
+
+**Crates / packages modified.** `ocelli-volume`, `ocelli-render`, `ocelli-wasm`, and the folder viewer and its benchmark workload.
+
+**Tests added.** Native and browser fixtures cover sample count, projected step, patient-space geometry, the four reductions, cell and surface ownership, admitted and refused extents, retained draws, resumption after a worker trap and the slab probe refusal. The Tier B browser fixture checks independent cells, surface handover, resize and exact blend bytes. The overlap, oversize and wrong-crop mutations triggered their intended assertions. The restored checks passed.
+
+**Fixture provenance.** Synthetic planes and volumes use PS3.3 C.7.6.2.1.1 for geometry and C.11.2.1.2.1 for the four hand-computed display values.
+
+**Verification.** The integrated floor, corpus, GPU and viewer-browser gates passed. The browser checks exercised the actual Tier B ANGLE path. Release render and volume Wasm measured 2,237,656 and 4,428,433 bytes after the follow-up, up from 2,229,286 and 4,408,713 bytes respectively, both inside the standing ceilings. The controlled Tier A and memory observations are in `docs/lld/benchmarks.md`.
+
+**Corpus.** Feature-profile corpus gate. Browser and performance inputs for the slab rows are synthetic.
+
+**Tier coverage.** Automated Tier A and Tier B hardware draws passed. Tier C keeps the plane and names unsupported positive thickness. Hardware WebGL2 device loss was outside the run. Remote slab availability follows the outstanding remote MPR phase.
+
+**LLD updated.** `docs/lld/volumes.md`, `docs/lld/viewport.md`, `docs/lld/render-graph.md`, `docs/lld/feature-availability.md`, the volume worker message contract and `docs/lld/benchmarks.md`.
+
+**User-facing documentation.** Use and More describe thickness and blend, hardware requirements, remote availability and the slab probe refusal.
+
+## F-241, DICOM video in the folder viewer and @ocelli/core, completed 2026-12-05
+
+**What was built.** The registry recognises the DICOM video syntaxes, the
+Rust demuxer builds a sample table, and the viewer shows each chosen sample
+with the shared pixel conversion, window and readout. The browser library
+and portable folder route use WebCodecs. Eligible macOS folder sources
+use VideoToolbox and keep their own bounded decode state. F-242 supplies
+MPEG-2 decode.
+
+**HLD sections implemented.** Video source ownership in 13, codec
+registration in 21, performance in 23 and the measured acceptance in 26
+and 27.2.
+
+**Deviations.** D-32 records the WebCodecs frame lifetime and the macOS
+folder viewer's local decoder boundary.
+
+**Crates / packages modified.** `ocelli-codec`, `ocelli-dicom`,
+`ocelli-pixel`, `ocelli-wasm`, `@ocelli/core`, the folder viewer
+and the benchmark runner.
+
+**Tests added.** Synthetic stream unit tests cover transfer syntax,
+container structure, sample order and exact colour. Browser tests
+verify sample identity, independent decoded planes and frame retirement.
+Hardware runs exercise P010, seek, colour, two cells and refusal
+recovery. The review records the independent plane and identity mutations
+and the status-preservation control.
+
+**Fixture provenance.** DICOM PS3.3 C.7.6.3.1.2, PS3.5 8.2, and the
+cited MP4, MPEG-TS, H.264 and HEVC specifications define the synthetic
+cases in the plan. Independent FFmpeg planes verify decoder output.
+
+**Verification.** The integrated feature floor and corpus passed on the
+release source `777f5d09`. The filed F-241 review and
+`docs/lld/benchmarks.md` record the equipped acceptance results,
+including the twelve-pair colour comparison and the video evidence.
+
+**Corpus.** The corpus gate passed. All playback and performance fixtures
+in the F-241 measurements were synthetic.
+
+**Tier coverage.** The same CPU colour conversion serves the three tiers.
+The library's browser codec availability depends on readable WebCodecs
+output. The macOS route played Main 10. The operator carried only the
+outstanding browser library Main 10 identity verification to S50.
+
+**LLD updated.** Codecs, frame-open, pixel-pipeline, public-api,
+feature-availability, corpus, build-targets and benchmarks.
+
+**User-facing documentation.** README, Use and More describe the actual
+producer, the supported paths and the named refusals.

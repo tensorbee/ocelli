@@ -1,5 +1,21 @@
-// F-228 AC13 to AC16. Run explicitly after building @ocelli/core.
+// F-228 AC13 to AC16, and F-202 AC10's worker-policy case. Run explicitly
+// after building @ocelli/core.
 // This uses the release viewer, the pinned Chromium and synthetic corpus rows.
+//
+// Probe runs observed while F-202's AC10 was closed. These lines are a
+// convenience: AC10's evidence of record, with the source tree and the
+// builds served, is F-202's AS_BUILT entry.
+//   2026-11-28, development host (macOS, Apple Silicon, Chromium
+//   151.0.7922.34), node examples/folder-viewer/csp-probe.mjs:
+//   PASS pages: six exact headers and static DOM hygiene, three pages loaded
+//   PASS worker-policy: render and decode worker responses carry
+//   script-src 'self' 'wasm-unsafe-eval' and connect-src 'self'
+//   PASS tampered: changed inline script blocked under original header
+//   PASS compressed: 7 lossless rows equal native backing-canvas RGBA
+//   PASS region: import-map library set a region window
+//   PASS save: actual TID1500 download loaded back with matching rectangle
+//   PASS no-wasm-unsafe-eval: all positive cases used the exact folder policy
+//   Chromium 151.0.7922.34
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -43,16 +59,30 @@ async function inspectHTML(page, html) {
   }, html);
 }
 
-export function assertPolicy(header, elements) {
-  assert(header, "HTML response has no Content-Security-Policy header");
+/** Parse a Content-Security-Policy header into sorted directive sources. */
+function parsePolicy(header, label) {
+  assert(header, `${label}: response has no Content-Security-Policy header`);
   const parsed = new Map();
   for (const directive of header.split(";")) {
     const [name, ...sources] = directive.trim().split(/\s+/);
     if (!name) continue;
-    assert(!parsed.has(name), `duplicate policy directive ${name}`);
-    assert.equal(new Set(sources).size, sources.length, `duplicate source in ${name}`);
+    assert(!parsed.has(name), `${label}: duplicate policy directive ${name}`);
+    assert.equal(new Set(sources).size, sources.length, `${label}: duplicate source in ${name}`);
     parsed.set(name, sources.sort());
   }
+  return parsed;
+}
+
+/** Assert the parsed directive set equals the expected one exactly. */
+function assertDirectives(label, parsed, expected) {
+  assert.deepEqual([...parsed.keys()].sort(), [...expected.keys()].sort(), `${label}: policy directive set`);
+  for (const [name, sources] of expected) {
+    assert.deepEqual(parsed.get(name), [...new Set(sources)].sort(), `${label}: ${name}`);
+  }
+}
+
+export function assertPolicy(header, elements) {
+  const parsed = parsePolicy(header, "page");
   const expected = new Map([
     ["default-src", ["'none'"]],
     ["script-src", ["'self'", ...elements.scripts.map(hash)]],
@@ -63,9 +93,34 @@ export function assertPolicy(header, elements) {
     ["form-action", ["'none'"]],
     ["frame-ancestors", ["'none'"]],
   ]);
-  assert.deepEqual([...parsed.keys()].sort(), [...expected.keys()].sort(), "policy directive set");
-  for (const [name, sources] of expected) assert.deepEqual(parsed.get(name), [...new Set(sources)].sort(), name);
+  assertDirectives("page", parsed, expected);
   assert(!header.includes("wasm-unsafe-eval"), "folder policy allows wasm compilation");
+}
+
+/** F-202 AC10. The worker policy csp.rs's worker_policy serves on the two
+ * worker script responses, and the page must not weaken it. */
+const WORKER_POLICY = new Map([
+  ["default-src", ["'none'"]],
+  ["script-src", ["'self'", "'wasm-unsafe-eval'"]],
+  ["connect-src", ["'self'"]],
+]);
+
+/** F-202 AC10. The worker-policy case: fetch both worker script responses
+ * and pin their policy to worker_policy's exact directive set, the
+ * 'wasm-unsafe-eval' source included, with no weaker source and no
+ * directive the worker policy does not name. The page policy's half of
+ * AC10, no 'wasm-unsafe-eval' and no weaker source, is assertPolicy's. */
+async function assertWorkerPolicy(url) {
+  for (const route of ["/render-worker.js", "/decode-worker.js"]) {
+    const response = await fetch(new URL(route, url));
+    assert.equal(response.status, 200, `${route}: status`);
+    const parsed = parsePolicy(response.headers.get("content-security-policy"), route);
+    assertDirectives(route, parsed, WORKER_POLICY);
+    assert(
+      response.headers.get("content-type")?.includes("javascript"),
+      `${route}: content type is not JavaScript`,
+    );
+  }
 }
 
 async function monitoredPage(browser) {
@@ -165,6 +220,12 @@ export async function probe(url, chromium, scratch) {
       } finally { await observed.page.close(); }
     }
     passed.push("pages: six exact headers and static DOM hygiene, three pages loaded");
+
+    // F-202 AC10, beside the page-policy case above. The two worker
+    // responses carry the worker policy with 'wasm-unsafe-eval', the page
+    // policy pins none.
+    await assertWorkerPolicy(url);
+    passed.push("worker-policy: render and decode worker responses carry script-src 'self' 'wasm-unsafe-eval' and connect-src 'self'");
 
     const tampered = await browser.newPage();
     try {

@@ -1,0 +1,19 @@
+{
+  "name": "@ocelli/folder-viewer",
+  "version": "0.0.0",
+  "private": true,
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "postinstall": "vite build"
+  },
+  "dependencies": {
+    "@radix-ui/react-select": "2.4.1",
+    "react": "19.2.8",
+    "react-dom": "19.2.8"
+  },
+  "devDependencies": {
+    "vite": "^7.3.7"
+  }
+}

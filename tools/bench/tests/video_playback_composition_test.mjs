@@ -81,6 +81,7 @@ async function subjectCase(body) {
       reportedBuild: async () => "release",
       launchBrowser: async () => ({ browser: { newPage: async () => new LabelledPage(), close: async () => { calls.browser += 1; } }, version: "labelled", channel: "chrome" }),
       sampler: () => ({ stop: async () => ({ sampled_peak_bytes: 1, samples: [] }) }),
+      browserRootPid: async () => 4245,
       probe: () => ({ countsByScope: async () => ({ scopes: [], failures: [] }), dispose() {} }),
       setFolderInput: async (page) => page.locator().setInputFiles(),
     };

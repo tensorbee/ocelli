@@ -9,9 +9,9 @@ use ocelli_pixel::{
     VoiTransform,
 };
 use ocelli_render::{
-    BlendMode, FrameOutcome, Pass, PassKind, PipelineFamily, PipelineKey, RenderGraph, SegPass,
-    SlabError, SlabPass, StackPass, StoredRoute, Tier, VOI_WGSL, ViewportId, VoiParams,
-    fragment_keys_for, present_slab, slab_blend_code, slab_compile_list, slab_module,
+    BlendMode, FrameOutcome, Pass, PassKind, PipelineFamily, PipelineKey, PlaneStamp, RenderGraph,
+    SegPass, SlabError, SlabPass, SlabTag, StackPass, StoredRoute, Tier, VOI_WGSL, ViewportId,
+    VoiParams, fragment_keys_for, present_slab, slab_blend_code, slab_compile_list, slab_module,
 };
 use ocelli_seg::{LabelColourLut, LabelGrid, LabelStyle, Representation, Rgba8};
 use ocelli_volume::{PlaneSample, SlabImage};
@@ -456,6 +456,7 @@ fn one_submit_for_a_slab_and_a_stack() {
                 slab,
                 &one_sample(PlaneSample::Present(200.0)),
                 BlendMode::Mip,
+                None,
             )
             .is_ok()
     );
@@ -539,6 +540,7 @@ fn an_absent_slab_pixel_is_not_painted_zero() {
                 slab,
                 &one_sample(PlaneSample::Absent),
                 BlendMode::Composite,
+                None,
             )
             .is_ok()
     );
@@ -605,7 +607,7 @@ fn slab_blend_readback_follows_one_voi_after_the_stored_reduction() {
     let mut draw = |blend, expected: f32| {
         assert!(
             graph
-                .show_slab(&context, &adapter, slab, &image, blend)
+                .show_slab(&context, &adapter, slab, &image, blend, None)
                 .is_ok()
         );
         assert_eq!(
@@ -649,6 +651,493 @@ fn within_two_ulp(got: f32, expected: f32) -> bool {
         return false;
     }
     got.to_bits().abs_diff(expected.to_bits()) <= 2
+}
+
+/// A wide private target, one row tall, for the fitted-camera readbacks.
+fn row_target(device: &wgpu::Device, width: u32) -> (wgpu::TextureView, wgpu::Texture) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("slab row target"),
+        size: wgpu::Extent3d {
+            width,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (view, texture)
+}
+
+/// A chain with the LINEAR window of PS3.3 C.11.2.1.2, not LINEAR_EXACT.
+fn linear_chain(slope: f32, intercept: f32, center: f32, width: f32) -> LutChain {
+    let modality = ModalityTransform::new(None, Some(slope), Some(intercept));
+    let voi = VoiTransform::new(
+        None,
+        &[center],
+        &[width],
+        0,
+        VoiFunction::Linear,
+        0.0,
+        255.0,
+    );
+    assert!(modality.is_ok() && voi.is_ok());
+    let (Ok(modality), Ok(voi)) = (modality, voi) else {
+        unreachable!("asserted immediately above")
+    };
+    let built = LutChain::new(
+        modality,
+        voi,
+        PhotometricInterpretation::Monochrome2,
+        PresentationLutEvidence::Absent,
+    );
+    assert!(built.is_ok());
+    match built {
+        Ok(chain) => chain,
+        Err(_) => unreachable!("asserted immediately above"),
+    }
+}
+
+/// The fitted camera for a 2 by 1 texel slab row in a 4 by 1 css cell.
+///
+/// The fit rule is the plane's own: the row draws at its own spacing,
+/// letterboxed into the cell. The row is 2 texels at 1 mm, so its bounds are
+/// 2 by 1 mm. The cell is 4 by 1 css px, so the fit scale is min(4 / 2, 1 / 1)
+/// = 1 css px per mm and the drawn row spans css x 1 to 3, centred on the
+/// cell centre 2.0. Inverting canvas = translate + scale * spacing * (image -
+/// centre) with translate (2.0, 0.5) gives image_x = css_x - 1 and image_y =
+/// css_y, so the column-major matrix is the identity with x translation -1.
+/// At dpr 1 the device fragment x centres 0.5, 1.5, 2.5 and 3.5 map to image
+/// x -0.5, 0.5, 1.5 and 2.5: pixel 0 is rejected negative, pixels 1 and 2
+/// select texels 0 and 1, and pixel 3 is outside the 2 texel row. Without the
+/// camera multiply the fragment coordinate is used unchanged, and pixels 0
+/// and 2 swap between drawn and discarded, which is the red this fixture
+/// holds.
+fn fitted_camera() -> [f32; 16] {
+    let mut camera = [0.0_f32; 16];
+    camera[0] = 1.0;
+    camera[5] = 1.0;
+    camera[10] = 1.0;
+    camera[12] = -1.0;
+    camera[15] = 1.0;
+    camera
+}
+
+/// The fitted camera panned one css pixel to the right.
+///
+/// The fit rule is the plane's own, as for `fitted_camera`: the row is
+/// 2 texels at 1 mm in a 4 by 1 css cell, so the scale stays 1 css px per mm
+/// and the draw spans css x 2 to 4 when the translate moves to (3.0, 0.5).
+/// Inverting canvas = translate + scale * spacing * (image - centre) gives
+/// image_x = css_x - 2, so the column-major matrix is the identity with x
+/// translation -2. At dpr 1 the device fragment x centres 0.5, 1.5, 2.5 and
+/// 3.5 map to image x -1.5, -0.5, 0.5 and 1.5: pixels 0 and 1 are rejected
+/// negative, pixel 2 selects texel 0 and pixel 3 selects texel 1. The drawn
+/// footprint moves from pixels 1 and 2 to pixels 2 and 3, so pixel 1 is a
+/// pixel the previous frame drew and this frame does not.
+fn panned_camera() -> [f32; 16] {
+    let mut camera = fitted_camera();
+    camera[12] = -2.0;
+    camera
+}
+
+/// **AC3, the positive slope reduction through the fitted camera.**
+///
+/// Texel 0 holds the stored column 0, 30 and 300 with slope 1 and intercept
+/// 0, so the staged modality values are the stored values. The window is
+/// LINEAR centre 150 width 400, output 0 to 255, which PS3.3 C.11.2.1.2.1
+/// computes with c' = c - 0.5 = 149.5 and w' = w - 1 = 399 as
+/// ((x - 149.5) / 399 + 0.5) * 255. Composite takes the centre sample 30 and
+/// draws 51.1278. MIP takes the column maximum 300 and draws 223.6842. MinIP
+/// takes the column minimum 0 and draws 31.9549. The average of 0, 30 and
+/// 300 is 110 and draws 102.2556. Normalized over 255 the expected reds are
+/// 0.2005013, 0.8771930, 0.1253133 and 0.4010025, asserted within 0.0001,
+/// the file's existing tolerance for this shape, because the f32 window then
+/// the divide by 255 moves a colour by far less than that.
+///
+/// Texel 1 holds a different column, 30, 30 and 30, so a mirrored texel
+/// index cannot pass while the discard pattern holds. Every reduction of 30,
+/// 30 and 30 is 30, and PS3.3 C.11.2.1.2.1 computes
+/// ((30 - 149.5) / 399 + 0.5) * 255 = 51.1278 for it under all four blends,
+/// normalized 0.2005013. Pixel 1 selects texel 0 and asserts the AC values,
+/// pixel 2 selects texel 1 and asserts that constant.
+///
+/// This fixture rejects a slab drawn without the camera. The window-then-
+/// average and integer-mean rejections live in the neighbouring rows:
+/// `slab_blend_readback_follows_one_voi_after_the_stored_reduction` rejects
+/// a window of each sample, and AC10,
+/// `the_slab_average_reduces_pre_applied_modality_values`, rejects a
+/// non-integral mean.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn the_fitted_camera_carries_the_positive_slope_reduction() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let mut graph = match RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba32Float) {
+        Ok(graph) => graph,
+        Err(_) => return,
+    };
+    let chain = linear_chain(1.0, 0.0, 150.0, 400.0);
+    let (view, texture) = row_target(context.device(), 4);
+    let slab = match graph.register(
+        &context,
+        view,
+        dummy_source(context.device(), context.queue()),
+        Pass::Slab(SlabPass {
+            blend: BlendMode::Composite,
+            voi: params(&chain),
+        }),
+        StoredRoute::PreApplied,
+    ) {
+        Ok(id) => id,
+        Err(_) => unreachable!("the slab viewport fits"),
+    };
+    // Texel 0 holds AC3's stored column and texel 1 holds a different
+    // column, 30, 30 and 30, so the readback can tell which texel a drawn
+    // pixel selected.
+    let image = SlabImage {
+        width: 2,
+        height: 1,
+        step_mm: 2.5,
+        index_step: [0.0, 0.0, 1.0],
+        sample_count: 3,
+        samples: vec![
+            PlaneSample::Present(0.0),
+            PlaneSample::Present(30.0),
+            PlaneSample::Present(300.0),
+            PlaneSample::Present(30.0),
+            PlaneSample::Present(30.0),
+            PlaneSample::Present(30.0),
+        ],
+    };
+    assert!(graph.set_view(&context, slab, fitted_camera(), 1.0).is_ok());
+    let expected = [
+        (BlendMode::Composite, 0.200_501_25_f32),
+        (BlendMode::Mip, 0.877_193_f32),
+        (BlendMode::MinIp, 0.125_313_28_f32),
+        (BlendMode::Average, 0.401_002_5_f32),
+    ];
+    // Every reduction of the constant column 30, 30 and 30 is 30, which
+    // draws 51.1278, normalized 0.2005013, under all four blends.
+    let constant = 0.200_501_25_f32;
+    for (blend, wanted) in expected {
+        assert!(
+            graph
+                .show_slab(&context, &adapter, slab, &image, blend, None)
+                .is_ok()
+        );
+        assert_eq!(
+            graph.tick(&context),
+            FrameOutcome::Submitted {
+                viewports: 1,
+                passes: 1
+            }
+        );
+        let row = read_row(&context, &texture, 4);
+        // Pixel 0 maps to image x -0.5 and pixel 3 to image x 2.5, both
+        // outside the row, so both keep the untouched target's zero.
+        for discarded in [0, 3] {
+            let pixel = row_pixel(&row, discarded);
+            assert_eq!(
+                pixel[0].to_bits(),
+                0,
+                "pixel {discarded} drew under {blend:?}"
+            );
+            assert_eq!(pixel[1].to_bits(), 0);
+            assert_eq!(pixel[2].to_bits(), 0);
+        }
+        // Pixel 1 selects texel 0, the AC column.
+        let pixel = row_pixel(&row, 1);
+        let gap = (pixel[0] - wanted).abs();
+        assert!(
+            gap < 1.0e-4,
+            "{blend:?} red {got} is not within 0.0001 of {wanted}",
+            got = pixel[0]
+        );
+        assert_eq!(pixel[3].to_bits(), 1.0_f32.to_bits());
+        // Pixel 2 selects texel 1, the constant column.
+        let pixel = row_pixel(&row, 2);
+        let gap = (pixel[0] - constant).abs();
+        assert!(
+            gap < 1.0e-4,
+            "{blend:?} red {got} is not within 0.0001 of {constant}",
+            got = pixel[0]
+        );
+        assert_eq!(pixel[3].to_bits(), 1.0_f32.to_bits());
+    }
+}
+
+/// **AC4, the negative slope swap through the fitted camera.**
+///
+/// Texel 0 holds the stored column 0, 30 and 300 of raw samples. The pass's
+/// rescale is slope -1 and intercept 1000, so the graph's CPU stage 1 stages
+/// the modality column 1000, 970 and 700 (PS3.3 C.11.1, m * SV + b applied
+/// as multiply then add). The window is LINEAR centre 860 width 400, which
+/// PS3.3 C.11.2.1.2.1 computes with c' = 859.5 and w' = 399 as
+/// ((x - 859.5) / 399 + 0.5) * 255. Composite takes the centre modality
+/// sample 970 and draws 198.1203. MIP takes the staged maximum 1000 and
+/// draws 217.2932. MinIP takes the staged minimum 700 and draws 25.5639. The
+/// staged average 890 draws 146.9925. A reduce-then-rescale implementation
+/// would reduce the raw column first, select 300 for MIP, rescale it to 700
+/// and draw 25.5639, which the MIP row rejects explicitly below. Normalized
+/// over 255 the expected reds are 0.7769424, 0.8521303, 0.1002506 and
+/// 0.5764411, asserted within the file's 0.0001 tolerance.
+///
+/// Texel 1 holds a different raw column, 30, 30 and 30, so a mirrored texel
+/// index cannot pass while the discard pattern holds. Stage 1 maps each raw
+/// sample to -1 * 30 + 1000 = 970 (PS3.3 C.11.1), so every reduction of the
+/// staged column 970, 970 and 970 is 970, and PS3.3 C.11.2.1.2.1 computes
+/// ((970 - 859.5) / 399 + 0.5) * 255 = 198.1203 for it under all four
+/// blends, normalized 0.7769424. Pixel 1 selects texel 0 and asserts the AC
+/// values, pixel 2 selects texel 1 and asserts that constant.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn the_fitted_camera_carries_the_negative_slope_swap() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let mut graph = match RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba32Float) {
+        Ok(graph) => graph,
+        Err(_) => return,
+    };
+    let chain = linear_chain(-1.0, 1000.0, 860.0, 400.0);
+    let (view, texture) = row_target(context.device(), 4);
+    let slab = match graph.register(
+        &context,
+        view,
+        dummy_source(context.device(), context.queue()),
+        Pass::Slab(SlabPass {
+            blend: BlendMode::Composite,
+            voi: params(&chain),
+        }),
+        StoredRoute::PreApplied,
+    ) {
+        Ok(id) => id,
+        Err(_) => unreachable!("the slab viewport fits"),
+    };
+    // Texel 0 holds AC4's stored raw column and texel 1 holds a different
+    // raw column, 30, 30 and 30, so the readback can tell which texel a
+    // drawn pixel selected.
+    let image = SlabImage {
+        width: 2,
+        height: 1,
+        step_mm: 2.5,
+        index_step: [0.0, 0.0, 1.0],
+        sample_count: 3,
+        samples: vec![
+            PlaneSample::Present(0.0),
+            PlaneSample::Present(30.0),
+            PlaneSample::Present(300.0),
+            PlaneSample::Present(30.0),
+            PlaneSample::Present(30.0),
+            PlaneSample::Present(30.0),
+        ],
+    };
+    assert!(graph.set_view(&context, slab, fitted_camera(), 1.0).is_ok());
+    let expected = [
+        (BlendMode::Composite, 0.776_942_4_f32),
+        (BlendMode::Mip, 0.852_130_33_f32),
+        (BlendMode::MinIp, 0.100_250_63_f32),
+        (BlendMode::Average, 0.576_441_1_f32),
+    ];
+    // Every reduction of the staged constant column 970, 970 and 970 is
+    // 970, which draws 198.1203, normalized 0.7769424, under all four
+    // blends.
+    let constant = 0.776_942_4_f32;
+    for (blend, wanted) in expected {
+        assert!(
+            graph
+                .show_slab(&context, &adapter, slab, &image, blend, None)
+                .is_ok()
+        );
+        assert_eq!(
+            graph.tick(&context),
+            FrameOutcome::Submitted {
+                viewports: 1,
+                passes: 1
+            }
+        );
+        let row = read_row(&context, &texture, 4);
+        for discarded in [0, 3] {
+            let pixel = row_pixel(&row, discarded);
+            assert_eq!(
+                pixel[0].to_bits(),
+                0,
+                "pixel {discarded} drew under {blend:?}"
+            );
+            assert_eq!(pixel[1].to_bits(), 0);
+            assert_eq!(pixel[2].to_bits(), 0);
+        }
+        // Pixel 1 selects texel 0, the AC column.
+        let pixel = row_pixel(&row, 1);
+        let gap = (pixel[0] - wanted).abs();
+        assert!(
+            gap < 1.0e-4,
+            "{blend:?} red {got} is not within 0.0001 of {wanted}",
+            got = pixel[0]
+        );
+        assert_eq!(pixel[3].to_bits(), 1.0_f32.to_bits());
+        // The reduce-then-rescale MIP draws 25.5639, more than 0.75 away
+        // from the staged MIP's 217.2932 over 255.
+        if matches!(blend, BlendMode::Mip) {
+            let wrong = 0.100_250_63_f32;
+            assert!(
+                (pixel[0] - wrong).abs() > 1.0e-2,
+                "MIP red {got} matches a reduce-then-rescale draw",
+                got = pixel[0]
+            );
+        }
+        // Pixel 2 selects texel 1, the constant column.
+        let pixel = row_pixel(&row, 2);
+        let gap = (pixel[0] - constant).abs();
+        assert!(
+            gap < 1.0e-4,
+            "{blend:?} red {got} is not within 0.0001 of {constant}",
+            got = pixel[0]
+        );
+        assert_eq!(pixel[3].to_bits(), 1.0_f32.to_bits());
+    }
+}
+
+/// **A slab row on an unbound target clears before it draws.**
+///
+/// The lead ruling after the slice 2a review pass 1: a slab whose camera
+/// pans on a target nothing else renders into must not load, or the pixels
+/// its footprint left hold the previous frame's grey. The row draws with
+/// `fitted_camera`, whose footprint is pixels 1 and 2, then pans one css
+/// pixel with `panned_camera`, whose footprint is pixels 2 and 3, and reads
+/// pixel 1 back. The load op for an unbound, ungrouped, unstale target is
+/// `frame_load_op`'s own fallthrough, so the row dies if that fallthrough
+/// loads again.
+///
+/// The stored column is 0, 30 and 300 in both texels with slope 1 and
+/// intercept 0, and the window is LINEAR centre 150 width 400, so composite
+/// takes the centre sample 30 and PS3.3 C.11.2.1.2.1 computes with
+/// c' = 149.5 and w' = 399 as ((30 - 149.5) / 399 + 0.5) * 255 = 51.1278,
+/// which normalized over 255 is 0.2005013, asserted within the file's
+/// 0.0001 tolerance. The clear colour is `wgpu::Color::BLACK`, which
+/// wgpu-types 30.0.1 defines as rgb 0 with alpha 1, so the uncovered pixel
+/// is asserted bit-equal to zero on red, green and blue and bit-equal to
+/// 1.0 on alpha. A stale grey would read 0.2005013 on red instead.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn a_panned_slab_on_an_unbound_target_reads_the_clear_colour() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let mut graph = match RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba32Float) {
+        Ok(graph) => graph,
+        Err(_) => return,
+    };
+    let chain = linear_chain(1.0, 0.0, 150.0, 400.0);
+    let (view, texture) = row_target(context.device(), 4);
+    let slab = match graph.register(
+        &context,
+        view,
+        dummy_source(context.device(), context.queue()),
+        Pass::Slab(SlabPass {
+            blend: BlendMode::Composite,
+            voi: params(&chain),
+        }),
+        StoredRoute::PreApplied,
+    ) {
+        Ok(id) => id,
+        Err(_) => unreachable!("the slab viewport fits"),
+    };
+    let image = SlabImage {
+        width: 2,
+        height: 1,
+        step_mm: 2.5,
+        index_step: [0.0, 0.0, 1.0],
+        sample_count: 3,
+        samples: vec![
+            PlaneSample::Present(0.0),
+            PlaneSample::Present(30.0),
+            PlaneSample::Present(300.0),
+            PlaneSample::Present(0.0),
+            PlaneSample::Present(30.0),
+            PlaneSample::Present(300.0),
+        ],
+    };
+    assert!(graph.set_view(&context, slab, fitted_camera(), 1.0).is_ok());
+    assert!(
+        graph
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Composite, None)
+            .is_ok()
+    );
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+    let wanted = 0.200_501_25_f32;
+    let row = read_row(&context, &texture, 4);
+    for drawn in [1, 2] {
+        let pixel = row_pixel(&row, drawn);
+        let gap = (pixel[0] - wanted).abs();
+        assert!(
+            gap < 1.0e-4,
+            "first draw red {got} is not within 0.0001 of {wanted}",
+            got = pixel[0]
+        );
+        assert_eq!(pixel[3].to_bits(), 1.0_f32.to_bits());
+    }
+    for untouched in [0, 3] {
+        let pixel = row_pixel(&row, untouched);
+        assert_eq!(
+            pixel[0].to_bits(),
+            0,
+            "pixel {untouched} drew in the first frame"
+        );
+    }
+    assert!(graph.set_view(&context, slab, panned_camera(), 1.0).is_ok());
+    assert!(
+        graph
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Composite, None)
+            .is_ok()
+    );
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+    let row = read_row(&context, &texture, 4);
+    // Pixel 1 left the footprint when the camera panned. The pass cleared
+    // its target before it drew, so the pixel reads the clear colour and
+    // not the grey the first frame left there.
+    let uncovered = row_pixel(&row, 1);
+    assert_eq!(
+        uncovered[0].to_bits(),
+        0,
+        "the uncovered pixel kept a stale draw"
+    );
+    assert_eq!(uncovered[1].to_bits(), 0);
+    assert_eq!(uncovered[2].to_bits(), 0);
+    assert_eq!(uncovered[3].to_bits(), 1.0_f32.to_bits());
+    for drawn in [2, 3] {
+        let pixel = row_pixel(&row, drawn);
+        let gap = (pixel[0] - wanted).abs();
+        assert!(
+            gap < 1.0e-4,
+            "panned red {got} is not within 0.0001 of {wanted}",
+            got = pixel[0]
+        );
+        assert_eq!(pixel[3].to_bits(), 1.0_f32.to_bits());
+    }
+    let untouched = row_pixel(&row, 0);
+    assert_eq!(untouched[0].to_bits(), 0, "pixel 0 drew after the pan");
 }
 
 fn single_target(device: &wgpu::Device) -> (wgpu::TextureView, wgpu::Texture) {
@@ -764,7 +1253,7 @@ fn the_slab_average_reduces_pre_applied_modality_values() {
     };
     assert!(
         graph
-            .show_slab(&context, &adapter, slab, &image, BlendMode::Average)
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Average, None)
             .is_ok()
     );
     assert_eq!(
@@ -832,7 +1321,7 @@ fn the_stale_slab_clears_and_recovers_on_a_restage() {
     };
     assert!(
         graph
-            .show_slab(&context, &adapter, slab, &image, BlendMode::Average)
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Average, None)
             .is_ok()
     );
     assert_eq!(
@@ -874,7 +1363,7 @@ fn the_stale_slab_clears_and_recovers_on_a_restage() {
     // 130.61279296875 under pair B's window, the red channel 0x3F032000.
     assert!(
         graph
-            .show_slab(&context, &adapter, slab, &image, BlendMode::Average)
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Average, None)
             .is_ok()
     );
     assert_eq!(
@@ -936,7 +1425,7 @@ fn a_return_to_the_staged_pair_is_not_stale() {
     };
     assert!(
         graph
-            .show_slab(&context, &adapter, slab, &image, BlendMode::Average)
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Average, None)
             .is_ok()
     );
     assert_eq!(
@@ -963,7 +1452,7 @@ fn a_return_to_the_staged_pair_is_not_stale() {
     assert!(graph.set_voi(&context, slab, &back).is_ok());
     assert!(
         graph
-            .show_slab(&context, &adapter, slab, &image, BlendMode::Average)
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Average, None)
             .is_ok()
     );
     assert_eq!(
@@ -1045,7 +1534,7 @@ fn a_stale_slab_leaves_the_base_layer_in_the_shared_target_intact() {
     };
     assert!(
         graph
-            .show_slab(&context, &adapter, slab, &image, BlendMode::Average)
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Average, None)
             .is_ok()
     );
     assert_eq!(
@@ -1093,7 +1582,7 @@ fn a_stale_slab_leaves_the_base_layer_in_the_shared_target_intact() {
     // redraws over the stack's fresh grey.
     assert!(
         graph
-            .show_slab(&context, &adapter, slab, &image, BlendMode::Average)
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Average, None)
             .is_ok()
     );
     assert_eq!(
@@ -1186,7 +1675,7 @@ fn a_stale_stack_clears_for_a_fresh_slab_on_the_shared_target() {
     };
     assert!(
         graph
-            .show_slab(&context, &adapter, slab, &image, BlendMode::Average)
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Average, None)
             .is_ok()
     );
     assert_eq!(
@@ -1308,12 +1797,26 @@ fn two_slabs_on_one_target_keep_only_the_fresh_pixels_when_one_is_stale() {
     };
     assert!(
         graph
-            .show_slab(&context, &adapter, stale, &stale_image, BlendMode::Average)
+            .show_slab(
+                &context,
+                &adapter,
+                stale,
+                &stale_image,
+                BlendMode::Average,
+                None
+            )
             .is_ok()
     );
     assert!(
         graph
-            .show_slab(&context, &adapter, fresh, &fresh_image, BlendMode::Average)
+            .show_slab(
+                &context,
+                &adapter,
+                fresh,
+                &fresh_image,
+                BlendMode::Average,
+                None
+            )
             .is_ok()
     );
     assert_eq!(
@@ -1490,4 +1993,950 @@ fn a_stale_stack_clears_after_an_overlay_stops_encoding_on_the_shared_target() {
     assert_eq!(cleared[1].to_bits(), 0.0_f32.to_bits());
     assert_eq!(cleared[2].to_bits(), 0.0_f32.to_bits());
     assert_eq!(cleared[3].to_bits(), 1.0_f32.to_bits());
+}
+
+/// **AC16, a blend change and a window change on a slab row stage nothing.**
+///
+/// `slab_stagings` counts successful stagings. The row stages once, then
+/// changes the blend through `set_slab_blend` and the window through
+/// `set_voi`, and the counter names neither: a control that recomputes or
+/// restages on a blend or window change would move it. The window change
+/// moves the staged rescale pair, so the next `show_slab` of the same
+/// image re-stages and the counter moves to two, which proves the counter
+/// was live across both changes. Each change still draws one frame. The
+/// two blend frames are read. The frame the window change draws is
+/// counted, not read: the window change makes the slab stale, so that
+/// frame is a clear-only pass in the clear colour, which
+/// `the_stale_slab_clears_and_recovers_on_a_restage` pins with the same
+/// pair B, and this row asserts only that the frame submitted.
+///
+/// The blend change's pixels are hand-computed. Pair A's stage 1 maps the
+/// raw samples 2100.0 and 2372.5 to the staged values `0x44E7C30B` and
+/// `0x44E7C30E`. AC8's window is LINEAR_EXACT, centre `0x44E7C333` and
+/// width `0x3C23D70A` over the output 0 to 255, whose formula PS3.3
+/// C.11.2.1.3.2 gives as `((x - c) / w + 0.5) * (ymax - ymin) + ymin`. One
+/// ULP at these values' exponent is `2^-13 = 0.0001220703125`. MIP draws
+/// the maximum staged value `0x44E7C30E`, whose centre distance is 37 ULP
+/// `= 0.0045166015625`, and the f32 division by the pinned width rounds to
+/// `-0.45166015625`, so the display is
+/// `(-0.45166015625 + 0.5) * 255 = 12.32666015625` and the red channel is
+/// `12.32666015625 / 255 = 0.04833984375`. The average the shader reduces
+/// first, `(0 + a1 + a2) / 2`, is `0x44E7C30C` exactly, whose centre
+/// distance is 39 ULP `= 0.0047607421875`, dividing to the f32
+/// `-0.47607421875`, display `6.10107421875`, red `0.02392578125`. The two
+/// are distinct, so a regression that marks dirt but leaves the pass blend
+/// drawing Average is a red row and not an average labelled MIP.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn a_blend_or_window_change_on_a_slab_row_stages_nothing() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let mut graph = match RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba32Float) {
+        Ok(graph) => graph,
+        Err(_) => return,
+    };
+    let pair_a = pair_chain(SLOPE_A, INTERCEPT_A, AC8_WINDOW.0, AC8_WINDOW.1);
+    let (view, texture) = single_target(context.device());
+    let source = dummy_source(context.device(), context.queue());
+    let slab = match graph.register(
+        &context,
+        view,
+        source,
+        Pass::Slab(SlabPass {
+            blend: BlendMode::Average,
+            voi: params(&pair_a),
+        }),
+        StoredRoute::PreApplied,
+    ) {
+        Ok(id) => id,
+        Err(_) => unreachable!("the slab viewport fits"),
+    };
+    let image = SlabImage {
+        width: 1,
+        height: 1,
+        step_mm: 2.5,
+        index_step: [0.0, 0.0, 1.0],
+        sample_count: 2,
+        samples: vec![PlaneSample::Present(2100.0), PlaneSample::Present(2372.5)],
+    };
+    assert!(
+        graph
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Average, None)
+            .is_ok()
+    );
+    assert_eq!(graph.slab_stagings(), 1);
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+    let average_red = 0.023_925_781_f32;
+    let pixel = read_pixel(&context, &texture);
+    assert!(
+        within_two_ulp(pixel[0], average_red),
+        "the average red {got} is not the hand-computed {average_red}",
+        got = pixel[0]
+    );
+    assert_eq!(pixel[3].to_bits(), 1.0_f32.to_bits());
+
+    assert!(graph.set_slab_blend(slab, BlendMode::Mip).is_ok());
+    assert_eq!(graph.slab_stagings(), 1, "a blend change restaged the slab");
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+    let mip_red = 0.048_339_844_f32;
+    let pixel = read_pixel(&context, &texture);
+    assert!(
+        within_two_ulp(pixel[0], mip_red),
+        "the MIP red {got} is not the hand-computed {mip_red}, so the pass drew the old blend",
+        got = pixel[0]
+    );
+    assert_eq!(pixel[3].to_bits(), 1.0_f32.to_bits());
+    assert_ne!(
+        pixel[0].to_bits(),
+        average_red.to_bits(),
+        "the MIP frame repeated the average value"
+    );
+
+    // Pair B's chain: rescale `0x3D47EF8C` / `0xC52D91AC`, window centre
+    // `0xC5265588` width 2.0. The staged pair differs, so the next equal
+    // image re-stages.
+    let pair_b = pair_chain(SLOPE_B, INTERCEPT_B, 0xC526_5588, 0x4000_0000);
+    assert_eq!(graph.set_voi(&context, slab, &pair_b), Ok(()));
+    assert_eq!(
+        graph.slab_stagings(),
+        1,
+        "a window change restaged the slab"
+    );
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        },
+        "a window change on a slab row drew no frame"
+    );
+
+    assert!(
+        graph
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Mip, None)
+            .is_ok()
+    );
+    assert_eq!(graph.slab_stagings(), 2);
+}
+
+/// **AC17, an equal slab request stages nothing.**
+///
+/// The lifecycle row's graph half: a second `show_slab` of the same image
+/// and blend takes the equal branch, which re-stages nothing, so
+/// `slab_stagings` stays at one. A lifecycle that adopted a duplicate
+/// texture on the late equal reply would move it.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn an_equal_slab_request_leaves_the_staging_counter_alone() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let mut graph = match RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba32Float) {
+        Ok(graph) => graph,
+        Err(_) => return,
+    };
+    let pair_a = pair_chain(SLOPE_A, INTERCEPT_A, AC8_WINDOW.0, AC8_WINDOW.1);
+    let (view, _texture) = single_target(context.device());
+    let source = dummy_source(context.device(), context.queue());
+    let slab = match graph.register(
+        &context,
+        view,
+        source,
+        Pass::Slab(SlabPass {
+            blend: BlendMode::Average,
+            voi: params(&pair_a),
+        }),
+        StoredRoute::PreApplied,
+    ) {
+        Ok(id) => id,
+        Err(_) => unreachable!("the slab viewport fits"),
+    };
+    let image = SlabImage {
+        width: 1,
+        height: 1,
+        step_mm: 2.5,
+        index_step: [0.0, 0.0, 1.0],
+        sample_count: 2,
+        samples: vec![PlaneSample::Present(2371.5), PlaneSample::Present(2372.5)],
+    };
+    assert!(
+        graph
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Average, None)
+            .is_ok()
+    );
+    assert_eq!(graph.slab_stagings(), 1);
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+
+    assert!(
+        graph
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Average, None)
+            .is_ok()
+    );
+    assert_eq!(
+        graph.slab_stagings(),
+        1,
+        "an equal slab request re-staged the slab"
+    );
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+}
+
+/// The slab identity the graph holds, the pattern F-203's ruling D2 gave
+/// `show_ortho` and `held_plane`: `held_slab` answers what the graph
+/// staged and never the request a skipped stage left unanswered, and
+/// `None` names no slab.
+///
+/// The thickness is hand-computed from a count the volume path produces.
+/// PS3.3 C.7.6.2 gives the step along the slab normal, and
+/// `ocelli-volume`'s `included_count` admits samples at `t * step_mm` for
+/// `t` in `-S..=S`, which is `2S + 1` samples. Three samples is `S = 1`,
+/// the first and last centres sit `2 * 1 * 2.5 mm = 5.0 mm` apart, and
+/// that is the span `Volume::slab_thickness_for(plane, 1)` returns. The
+/// bits are the literal's. The graph does accept an even count, which the
+/// AC16 row stages, but no `S` produces one, so this row pins the identity
+/// only on a count the window returns.
+///
+/// The row also pins the two agreements the review pass 1 found unpinned:
+/// the tag follows a same-pixels blend change, and the stamp
+/// `set_slab_blend` updates keeps a later equal `show_slab` drawing the
+/// blend the tag names. And the lead ruling on equal-pixels requests: a
+/// request whose pixels are staged but whose plane differs rewrites the
+/// held plane, on the equal branch and on the same-pixels branch, because
+/// the pixels on screen are what that request asked for.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn the_held_slab_names_what_the_graph_staged() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let mut graph = match RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba32Float) {
+        Ok(graph) => graph,
+        Err(_) => return,
+    };
+    let pair_a = pair_chain(SLOPE_A, INTERCEPT_A, AC8_WINDOW.0, AC8_WINDOW.1);
+    let (view, _texture) = single_target(context.device());
+    let source = dummy_source(context.device(), context.queue());
+    let slab = match graph.register(
+        &context,
+        view,
+        source,
+        Pass::Slab(SlabPass {
+            blend: BlendMode::Average,
+            voi: params(&pair_a),
+        }),
+        StoredRoute::PreApplied,
+    ) {
+        Ok(id) => id,
+        Err(_) => unreachable!("the slab viewport fits"),
+    };
+    let image = SlabImage {
+        width: 1,
+        height: 1,
+        step_mm: 2.5,
+        index_step: [0.0, 0.0, 1.0],
+        sample_count: 3,
+        samples: vec![
+            PlaneSample::Present(2371.5),
+            PlaneSample::Present(2372.5),
+            PlaneSample::Present(2373.5),
+        ],
+    };
+    assert_eq!(graph.held_slab(slab), None, "an unstaged row holds no slab");
+
+    let stamp = PlaneStamp::new(0, 2.0, 0.0, 0.0);
+    assert!(
+        graph
+            .show_slab(
+                &context,
+                &adapter,
+                slab,
+                &image,
+                BlendMode::Average,
+                Some(stamp)
+            )
+            .is_ok()
+    );
+    let Some(tag) = graph.held_slab(slab) else {
+        unreachable!("a staged slab holds the identity its caller named")
+    };
+    assert_eq!(tag.plane(), stamp);
+    // The samples span 2 * 1 * 2.5 mm = 5.0 mm exactly, so the bits are
+    // the literal's.
+    assert_eq!(tag.thickness_mm().to_bits(), 5.0_f32.to_bits());
+    assert_eq!(tag.blend(), BlendMode::Average);
+    assert_eq!(tag.width(), 1);
+    assert_eq!(tag.height(), 1);
+    assert_eq!(tag.sample_count(), 3);
+
+    // A blend change keeps the held blend in step and the plane standing.
+    assert!(graph.set_slab_blend(slab, BlendMode::Mip).is_ok());
+    let Some(held) = graph.held_slab(slab) else {
+        unreachable!("a held slab survives a blend change")
+    };
+    assert_eq!(held.blend(), BlendMode::Mip);
+    assert_eq!(held.plane(), stamp);
+
+    // An equal request stages nothing and leaves the identity standing.
+    assert!(
+        graph
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Mip, None)
+            .is_ok()
+    );
+    assert_eq!(graph.held_slab(slab).map(SlabTag::plane), Some(stamp));
+
+    // The same pixels offered under Average again take the same-pixels
+    // branch, and the tag's blend follows it: a tag left at Mip would name
+    // a blend the pass no longer draws.
+    assert!(
+        graph
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Average, None)
+            .is_ok()
+    );
+    assert_eq!(graph.slab_stagings(), 1, "a same-pixels change restaged");
+    assert_eq!(
+        graph.held_slab(slab).map(SlabTag::blend),
+        Some(BlendMode::Average),
+        "the tag did not follow the same-pixels blend change"
+    );
+
+    // The stamp `set_slab_blend` updates is what makes the next request an
+    // equal one: with the stamp left at Average, this `show_slab` of the
+    // same image under Average would take the equal branch against the
+    // stale stamp, draw Average, and leave the tag saying Mip.
+    assert!(graph.set_slab_blend(slab, BlendMode::Mip).is_ok());
+    assert!(
+        graph
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Average, None)
+            .is_ok()
+    );
+    assert_eq!(graph.slab_stagings(), 1, "a blend round trip restaged");
+    assert_eq!(
+        graph.held_slab(slab).map(SlabTag::blend),
+        Some(BlendMode::Average),
+        "the tag names a blend the pass does not draw"
+    );
+
+    // An equal-pixels request that names a different plane rewrites the
+    // held plane: the pixels on screen are what that request asked for.
+    let stamp_b = PlaneStamp::new(0, 4.0, 0.0, 0.0);
+    assert!(
+        graph
+            .show_slab(
+                &context,
+                &adapter,
+                slab,
+                &image,
+                BlendMode::Average,
+                Some(stamp_b)
+            )
+            .is_ok()
+    );
+    assert_eq!(graph.slab_stagings(), 1, "an equal request restaged");
+    assert_eq!(
+        graph.held_slab(slab).map(SlabTag::plane),
+        Some(stamp_b),
+        "the equal request kept the earlier plane"
+    );
+
+    // The same-pixels branch rewrites the held plane the same way.
+    let stamp_c = PlaneStamp::new(0, 6.0, 0.0, 0.0);
+    assert!(
+        graph
+            .show_slab(
+                &context,
+                &adapter,
+                slab,
+                &image,
+                BlendMode::Mip,
+                Some(stamp_c)
+            )
+            .is_ok()
+    );
+    assert_eq!(graph.slab_stagings(), 1, "a same-pixels change restaged");
+    let Some(held) = graph.held_slab(slab) else {
+        unreachable!("a held slab survives a same-pixels change")
+    };
+    assert_eq!(
+        held.plane(),
+        stamp_c,
+        "the same-pixels request kept the earlier plane"
+    );
+    assert_eq!(held.blend(), BlendMode::Mip);
+
+    // A re-stage with no identity answers None: None names no slab.
+    let changed = SlabImage {
+        samples: vec![
+            PlaneSample::Present(2374.5),
+            PlaneSample::Present(2375.5),
+            PlaneSample::Present(2376.5),
+        ],
+        ..image
+    };
+    assert!(
+        graph
+            .show_slab(&context, &adapter, slab, &changed, BlendMode::Mip, None)
+            .is_ok()
+    );
+    assert_eq!(graph.slab_stagings(), 2);
+    assert_eq!(graph.held_slab(slab), None, "None names no slab");
+}
+
+/// **The `set_slab_blend` refusals change nothing.**
+///
+/// Each row offers `set_slab_blend` one refusal the plan names and asserts
+/// the refusal, an unchanged counter, an unchanged identity and a tick
+/// that submits nothing, because a refusal that marked dirt or moved a
+/// fact would not be a refusal.
+///
+/// The tier C refusal is reachable natively: `RenderGraph::new` refuses a
+/// tier C context, but [`RenderGraph::install_recovered`] sets the graph's
+/// tier from `Recovered.caps`, whose fields are public, so a tier A graph
+/// whose recovery reports tier C reaches `set_slab_blend`'s own tier C
+/// check. The row below pins it. The admission half of the tier C refusal
+/// stays covered by `present_slab`'s tier C row above, which pins the same
+/// [`SlabError::TierCUnavailable`] the blend change returns.
+///
+/// **The uncompiled blend.** A staged slab row offered
+/// `BlendMode::LabelmapEdgeProjection`, which `slab_blend_code` maps to no
+/// pipeline, refuses [`SlabError::BlendUnavailable`] and does not bind
+/// composite.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn a_set_slab_blend_for_an_uncompiled_blend_refuses_and_changes_nothing() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let mut graph = match RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba32Float) {
+        Ok(graph) => graph,
+        Err(_) => return,
+    };
+    let pair_a = pair_chain(SLOPE_A, INTERCEPT_A, AC8_WINDOW.0, AC8_WINDOW.1);
+    let (view, _texture) = single_target(context.device());
+    let source = dummy_source(context.device(), context.queue());
+    let slab = match graph.register(
+        &context,
+        view,
+        source,
+        Pass::Slab(SlabPass {
+            blend: BlendMode::Average,
+            voi: params(&pair_a),
+        }),
+        StoredRoute::PreApplied,
+    ) {
+        Ok(id) => id,
+        Err(_) => unreachable!("the slab viewport fits"),
+    };
+    let image = one_sample(PlaneSample::Present(2371.5));
+    let stamp = PlaneStamp::new(0, 2.0, 0.0, 0.0);
+    assert!(
+        graph
+            .show_slab(
+                &context,
+                &adapter,
+                slab,
+                &image,
+                BlendMode::Average,
+                Some(stamp)
+            )
+            .is_ok()
+    );
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+
+    assert!(matches!(
+        graph.set_slab_blend(slab, BlendMode::LabelmapEdgeProjection),
+        Err(SlabError::BlendUnavailable)
+    ));
+    assert_eq!(graph.slab_stagings(), 1, "a refusal restaged the slab");
+    let Some(held) = graph.held_slab(slab) else {
+        unreachable!("a staged slab holds the identity its caller named")
+    };
+    assert_eq!(held.plane(), stamp, "a refusal moved the held plane");
+    assert_eq!(
+        held.blend(),
+        BlendMode::Average,
+        "a refusal moved the held blend"
+    );
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Noop,
+        "a refusal left dirt behind"
+    );
+}
+
+/// **The `set_slab_blend` refusals change nothing: a slab row with no
+/// binding.** A registered slab row before any `show_slab` holds no slab
+/// binding, so there is no blend to change. The row is unencodable for
+/// want of that binding, so its tick reports `Unavailable` for the same
+/// viewport before the refusal and after it: the refusal neither cleared
+/// the retained dirt nor made the row encodable, and it staged nothing and
+/// named no slab.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn a_set_slab_blend_before_a_slab_binding_refuses_and_changes_nothing() {
+    let Some((_adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let mut graph = match RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba32Float) {
+        Ok(graph) => graph,
+        Err(_) => return,
+    };
+    let pair_a = pair_chain(SLOPE_A, INTERCEPT_A, AC8_WINDOW.0, AC8_WINDOW.1);
+    let (view, _texture) = single_target(context.device());
+    let source = dummy_source(context.device(), context.queue());
+    let slab = match graph.register(
+        &context,
+        view,
+        source,
+        Pass::Slab(SlabPass {
+            blend: BlendMode::Average,
+            voi: params(&pair_a),
+        }),
+        StoredRoute::PreApplied,
+    ) {
+        Ok(id) => id,
+        Err(_) => unreachable!("the slab viewport fits"),
+    };
+    assert_eq!(graph.held_slab(slab), None);
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Unavailable { viewport: slab },
+        "a slab row with no binding is unencodable"
+    );
+
+    assert!(matches!(
+        graph.set_slab_blend(slab, BlendMode::Mip),
+        Err(SlabError::BlendUnavailable)
+    ));
+    assert_eq!(graph.slab_stagings(), 0, "a refusal staged the slab");
+    assert_eq!(graph.held_slab(slab), None, "a refusal named a slab");
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Unavailable { viewport: slab },
+        "a refusal changed the row's encodability"
+    );
+}
+
+/// **The `set_slab_blend` refusals change nothing: a stack row.** A stack
+/// row is not a slab pass and holds no slab binding, so the refusal names
+/// the blend, not the viewport, and the stack draws nothing new.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn a_set_slab_blend_on_a_stack_row_refuses_and_changes_nothing() {
+    let Some((_adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let mut graph = match RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba32Float) {
+        Ok(graph) => graph,
+        Err(_) => return,
+    };
+    let pair_a = pair_chain(SLOPE_A, INTERCEPT_A, AC8_WINDOW.0, AC8_WINDOW.1);
+    let (view, _texture) = single_target(context.device());
+    let source = dummy_source(context.device(), context.queue());
+    let stack = match graph.register(
+        &context,
+        view,
+        source,
+        Pass::Stack(StackPass {
+            voi: params(&pair_a),
+            blend: BlendMode::Composite,
+        }),
+        StoredRoute::PreApplied,
+    ) {
+        Ok(id) => id,
+        Err(_) => unreachable!("the stack viewport fits"),
+    };
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+
+    assert!(matches!(
+        graph.set_slab_blend(stack, BlendMode::Mip),
+        Err(SlabError::BlendUnavailable)
+    ));
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Noop,
+        "a refusal left dirt behind"
+    );
+}
+
+/// **The `set_slab_blend` tier C refusal is reachable through a recovery.**
+///
+/// `RenderGraph::new` refuses a tier C context, but
+/// [`RenderGraph::install_recovered`] sets the graph's tier from
+/// `Recovered.caps`, whose fields are public, so a tier A graph whose
+/// recovery reports tier C reaches `set_slab_blend`'s own tier C check,
+/// which no admission row reaches: `present_slab`'s tier C row never calls
+/// `set_slab_blend`. The row stages a slab on tier A, installs a recovery
+/// whose caps are the context's own with the tier alone rewritten to C,
+/// and the blend change refuses [`SlabError::TierCUnavailable`] and moves
+/// no staging: a refusal that marked dirt or staged would not be a
+/// refusal.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn a_set_slab_blend_after_a_tier_c_recovery_refuses_and_stages_nothing() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let mut graph = match RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba32Float) {
+        Ok(graph) => graph,
+        Err(_) => return,
+    };
+    let pair_a = pair_chain(SLOPE_A, INTERCEPT_A, AC8_WINDOW.0, AC8_WINDOW.1);
+    let (view, _texture) = single_target(context.device());
+    let source = dummy_source(context.device(), context.queue());
+    let slab = match graph.register(
+        &context,
+        view,
+        source,
+        Pass::Slab(SlabPass {
+            blend: BlendMode::Average,
+            voi: params(&pair_a),
+        }),
+        StoredRoute::PreApplied,
+    ) {
+        Ok(id) => id,
+        Err(_) => unreachable!("the slab viewport fits"),
+    };
+    let image = one_sample(PlaneSample::Present(2371.5));
+    let stamp = PlaneStamp::new(0, 2.0, 0.0, 0.0);
+    assert!(
+        graph
+            .show_slab(
+                &context,
+                &adapter,
+                slab,
+                &image,
+                BlendMode::Average,
+                Some(stamp)
+            )
+            .is_ok()
+    );
+    assert_eq!(graph.slab_stagings(), 1);
+
+    let recovered = ocelli_render::Recovered {
+        caps: ocelli_render::Caps {
+            tier: Tier::Cpu,
+            ..*context.caps()
+        },
+        graph: None,
+    };
+    graph.install_recovered(&context, &recovered);
+    assert!(
+        matches!(
+            graph.set_slab_blend(slab, BlendMode::Mip),
+            Err(SlabError::TierCUnavailable)
+        ),
+        "a graph whose recovery reported tier C accepted a blend change"
+    );
+    assert_eq!(graph.slab_stagings(), 1, "a refusal restaged the slab");
+}
+
+/// **An unknown viewport id refuses as `show_slab` refuses.** An id this
+/// graph never issued is [`SlabError::Upload`] with
+/// [`ocelli_render::UploadError::UnknownViewport`], the refusal
+/// `show_slab` names for the same id, and not
+/// [`SlabError::BlendUnavailable`], whose doc describes a blend question
+/// and not a missing viewport. A stale blend change for a released slab
+/// row records the cause the worker can act on.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn a_set_slab_blend_for_an_unknown_viewport_refuses_as_show_slab_does() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let mut graph = match RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba32Float) {
+        Ok(graph) => graph,
+        Err(_) => return,
+    };
+    let pair_a = pair_chain(SLOPE_A, INTERCEPT_A, AC8_WINDOW.0, AC8_WINDOW.1);
+    let (view, _texture) = single_target(context.device());
+    let source = dummy_source(context.device(), context.queue());
+    let slab = match graph.register(
+        &context,
+        view,
+        source,
+        Pass::Slab(SlabPass {
+            blend: BlendMode::Average,
+            voi: params(&pair_a),
+        }),
+        StoredRoute::PreApplied,
+    ) {
+        Ok(id) => id,
+        Err(_) => unreachable!("the slab viewport fits"),
+    };
+    let image = one_sample(PlaneSample::Present(2371.5));
+    let stamp = PlaneStamp::new(0, 2.0, 0.0, 0.0);
+    assert!(
+        graph
+            .show_slab(
+                &context,
+                &adapter,
+                slab,
+                &image,
+                BlendMode::Average,
+                Some(stamp)
+            )
+            .is_ok()
+    );
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+
+    // Capacity 1, so id 4242 was never issued.
+    assert!(matches!(
+        graph.set_slab_blend(ViewportId(4242), BlendMode::Mip),
+        Err(SlabError::Upload(
+            ocelli_render::UploadError::UnknownViewport
+        ))
+    ));
+    assert_eq!(graph.slab_stagings(), 1, "a refusal restaged the slab");
+    let Some(held) = graph.held_slab(slab) else {
+        unreachable!("a staged slab holds the identity its caller named")
+    };
+    assert_eq!(held.plane(), stamp, "a refusal moved the held plane");
+    assert_eq!(
+        held.blend(),
+        BlendMode::Average,
+        "a refusal moved the held blend"
+    );
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Noop,
+        "a refusal left dirt behind"
+    );
+}
+
+/// **`held_slab` clears when a rebind recreates the slot.** After a device
+/// loss the slab bindings are gone, and a tag that survived would report a
+/// thickness and a blend for a slab the rebuilt device never staged, while
+/// the cell shows the plane fallback a refused re-show prescribes. The
+/// rebind is the caller's half of the recovery, and the identity clears
+/// with the slot it named.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn held_slab_clears_when_a_rebind_recreates_the_slot() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let mut graph = match RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba32Float) {
+        Ok(graph) => graph,
+        Err(_) => return,
+    };
+    let pair_a = pair_chain(SLOPE_A, INTERCEPT_A, AC8_WINDOW.0, AC8_WINDOW.1);
+    let (view, _texture) = single_target(context.device());
+    let source = dummy_source(context.device(), context.queue());
+    let slab = match graph.register(
+        &context,
+        view,
+        source,
+        Pass::Slab(SlabPass {
+            blend: BlendMode::Average,
+            voi: params(&pair_a),
+        }),
+        StoredRoute::PreApplied,
+    ) {
+        Ok(id) => id,
+        Err(_) => unreachable!("the slab viewport fits"),
+    };
+    let image = one_sample(PlaneSample::Present(2371.5));
+    let stamp = PlaneStamp::new(0, 2.0, 0.0, 0.0);
+    assert!(
+        graph
+            .show_slab(
+                &context,
+                &adapter,
+                slab,
+                &image,
+                BlendMode::Average,
+                Some(stamp)
+            )
+            .is_ok()
+    );
+    assert_eq!(graph.held_slab(slab).map(SlabTag::plane), Some(stamp));
+
+    let (rebound_view, _rebound_texture) = single_target(context.device());
+    let rebound_source = dummy_source(context.device(), context.queue());
+    assert_eq!(
+        graph.rebind(&context, slab, rebound_view, rebound_source),
+        Ok(())
+    );
+    assert_eq!(
+        graph.held_slab(slab),
+        None,
+        "a rebind kept the identity of a binding it dropped"
+    );
+}
+
+/// **`held_slab` clears when `rebind_stored` recreates the slot.** A slab
+/// row can be registered with an owned texture through `register_stored`,
+/// and its recovery half is `rebind_stored`, not `rebind`: the owned
+/// texture was created on the dead device, so the caller recreates it and
+/// the slot with it. The recreated slot holds no slab binding, and the
+/// identity clears with it: a surviving tag would name a thickness and a
+/// blend for a slab the rebuilt slot never staged.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn held_slab_clears_when_a_rebind_stored_recreates_the_slot() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let mut graph = match RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba32Float) {
+        Ok(graph) => graph,
+        Err(_) => return,
+    };
+    let pair_a = pair_chain(SLOPE_A, INTERCEPT_A, AC8_WINDOW.0, AC8_WINDOW.1);
+    let (view, _texture) = single_target(context.device());
+    let slab = match graph.register_stored(
+        &context,
+        &adapter,
+        view,
+        1,
+        1,
+        Pass::Slab(SlabPass {
+            blend: BlendMode::Average,
+            voi: params(&pair_a),
+        }),
+        StoredRoute::PreApplied,
+    ) {
+        Ok(id) => id,
+        Err(_) => unreachable!("the stored slab viewport fits"),
+    };
+    let image = one_sample(PlaneSample::Present(2371.5));
+    let stamp = PlaneStamp::new(0, 2.0, 0.0, 0.0);
+    assert!(
+        graph
+            .show_slab(
+                &context,
+                &adapter,
+                slab,
+                &image,
+                BlendMode::Average,
+                Some(stamp)
+            )
+            .is_ok()
+    );
+    assert_eq!(graph.held_slab(slab).map(SlabTag::plane), Some(stamp));
+
+    let (rebound_view, _rebound_texture) = single_target(context.device());
+    assert_eq!(
+        graph.rebind_stored(&context, &adapter, slab, rebound_view),
+        Ok(())
+    );
+    assert_eq!(
+        graph.held_slab(slab),
+        None,
+        "a rebind_stored kept the identity of a binding it dropped"
+    );
+}
+
+/// **`held_slab` clears when a recovery installs.** `install_recovered`
+/// drops every per-viewport object the dead device owned, the slab
+/// bindings with them, and the identity clears too: slice 3b reads the
+/// presented thickness from `held_slab` after the tick, and a surviving
+/// tag would name a slab the rebuilt device never staged.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn held_slab_clears_when_a_recovery_installs() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let mut graph = match RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba32Float) {
+        Ok(graph) => graph,
+        Err(_) => return,
+    };
+    let pair_a = pair_chain(SLOPE_A, INTERCEPT_A, AC8_WINDOW.0, AC8_WINDOW.1);
+    let (view, _texture) = single_target(context.device());
+    let source = dummy_source(context.device(), context.queue());
+    let slab = match graph.register(
+        &context,
+        view,
+        source,
+        Pass::Slab(SlabPass {
+            blend: BlendMode::Average,
+            voi: params(&pair_a),
+        }),
+        StoredRoute::PreApplied,
+    ) {
+        Ok(id) => id,
+        Err(_) => unreachable!("the slab viewport fits"),
+    };
+    let image = one_sample(PlaneSample::Present(2371.5));
+    let stamp = PlaneStamp::new(0, 2.0, 0.0, 0.0);
+    assert!(
+        graph
+            .show_slab(
+                &context,
+                &adapter,
+                slab,
+                &image,
+                BlendMode::Average,
+                Some(stamp)
+            )
+            .is_ok()
+    );
+    assert_eq!(graph.held_slab(slab).map(SlabTag::plane), Some(stamp));
+
+    let recovered = ocelli_render::Recovered {
+        caps: *context.caps(),
+        graph: Some(ocelli_render::GraphResources {
+            pipelines_restored: 1,
+            cache_generation: 2,
+        }),
+    };
+    graph.install_recovered(&context, &recovered);
+    assert_eq!(
+        graph.held_slab(slab),
+        None,
+        "a recovery kept the identity of a binding it dropped"
+    );
 }

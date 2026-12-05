@@ -55,6 +55,13 @@ Their SHA-256 digests are:
 - `src/jpeg_2000/packet/reader.rs`: `2ed1bf22d0607915048fcb807f6ccaa599c05eb29057a2b19c95ef73e611efc1`
 - `src/lib.rs`: `accfac2f2cfe750a0b8df2f3409e00a46c98ed2eeeef338469a84ad997ed7def`
 
+Two of the digests above are historical. The F-270 patch below edited
+`image.rs` and `packet/reader.rs` again, and the 2026-11-24 formatting below
+reformatted them, so the F-270 section's digests for those two files
+supersede the ones above. The `mod.rs` and `lib.rs` digests above remain
+current, since neither F-270 nor the 2026-11-24 formatting touched those
+files.
+
 Every other published file is byte-identical to the archive, and the pins
 gate refuses any unrecorded byte. F-239's patch adds one test of its own to
 `reader.rs`, and the suite keeps the published refusal of a three-component
@@ -447,3 +454,154 @@ pass enumerated every comment block in every `src/jpeg_ls/` file
 mechanically and corrected the two false comments the first pass had
 left standing, the encoder's line-filling-hit note and the 2x2 test's
 hit-bit count. No factual comment is left doubtful under this audit.
+
+## F-270, the dequantisation and geometry patch, deviation D-31
+
+Twelve published source files and two published test files of the
+`jpeg_2000` module carry the recorded F-270 patch, approved by the plan at
+`.claude/plans/F-270-design.md` with its six amendment rounds and the
+operator's option (a) choice of 2026-11-14. The patch: per-coefficient
+reconstruction bit-planes (T.800 D.2.1, E-6's per-coefficient N_b), the
+reversible E-8 midpoint through the same `dequantize`, the E-5 pair
+expansion `QcdMarker::expanded_pairs` with the Table F.1 ladder and named
+underflow and count refusals, the stored-range clamp
+`restore_clamped_sample` for both signednesses on both paths, the
+origin-parity geometry per F.3.3, F.3.6, B-14, B-15 and B.7 behind
+origin-zero wrappers, the origin-aware code-block partition, the named
+default-precinct boundary refusal, the exact-integer class excluding the
+inverse multiple component transform's fractional outputs (T.800 G.3), and,
+under option (a), the removal of
+the synthesized-marker check at `ebcot/decoder.rs` and its counter and
+accessor at `mq_coder/decoder.rs`, while the 3P-2 pass maximum, the
+empty-body refusal and the zero-bit-plane refusal stay. The patch adds no
+`unsafe` and no dependency.
+
+Edits to published tests under D-20, on the F-243 precedent, each with its
+reason:
+
+- `src/jpeg_2000/packet/tests.rs`, the three `TileCodingParams`
+  constructors: each passes the per-band pairs `(precision + gain, 0)` its
+  removed `unwrap_or` fallback used to supply, per the round-2 S4 ruling.
+- `src/jpeg_2000/ebcot/tests.rs`, `ebcot_rejects_body_exhaustion_before_declared_passes`
+  rewritten as `ebcot_d41_fill_completes_declared_passes_identically` to
+  the S4 equality triple, per the operator's option (a) and the round-5
+  DEF2 and S4 rulings.
+- `src/jpeg_2000/image.rs`, the published test
+  `unsigned_dc_restoration_covers_complete_32_bit_range` calls the renamed
+  `restore_clamped_sample` with identical assertions, because the two
+  restore functions it exercised are replaced by the one clamp.
+
+The measured post-fix record, its pinned triples and digests, and the
+damage catalogue's pixel classification are recorded in
+`docs/lld/codecs.md` under decision D14 after the coordinator's pin
+ruling; the proposal lives outside the repository at
+`/private/tmp/S48-F270-postfix-measurements.md`.
+
+### The two checkpoint repairs, 2026-11-15
+
+The independent decoder checkpoint pass 1 and its two approved plan
+amendments add two bounded repairs, recorded here under the same F-270
+patch and D-31.
+
+- `src/jpeg_2000/ebcot/decoder.rs`: `decode_code_block` takes its
+  positive-pass budget as `u32`, and a positive-pass budget above
+  `MAX_MAGNITUDE_BIT_PLANES` (31) refuses with a named unsupported-domain
+  error before any magnitude shift or signed conversion. The bound follows
+  from the representation: with at most 31 magnitude planes the largest
+  possible magnitude is `2^31 - 1`, so every `1 << bp` shift and both sign
+  conversions fit the declared `u32` and `i32` types. The zero-pass
+  all-zero shortcut stays accepted for any nominal budget because it
+  performs neither operation. The reader's former `num_bit_planes as u8`
+  cast is deleted rather than guarded, so a hostile-but-representable
+  quantizer field cannot silently truncate its budget.
+- `src/jpeg_2000/packet/reader.rs` with `src/jpeg_2000/subband.rs`: the
+  LRCP loop applies T.800 B-16's piecewise zero case before reading any
+  packet header or checking its byte availability. A resolution whose
+  B-14 reduced tile-component domain has zero extent on either axis
+  carries no precincts and no packets; an existing precinct whose bands
+  contribute no code-blocks still requires its empty packet header, so
+  band or code-block emptiness never decides packet presence.
+  `subband.rs`'s `b14_span` becomes `pub(crate)` so the reader and the
+  layout share one B-14 implementation. The default-precinct boundary
+  refusal and the resolution ordering are unchanged.
+
+Edits to published tests under D-20 for these repairs, with their reason:
+the `decode_code_block` call sites in `src/jpeg_2000/ebcot/tests.rs` and
+`src/jpeg_2000/packet/tests.rs` wrap their plane-count arguments in
+`u32::from`, because the parameter widened from `u8` to `u32` to carry the
+full-width budget to the single refusal site; and `src/jpeg_2000/ebcot/tests.rs`
+gains the 31-plane boundary, refusal and zero-pass controls the
+coefficient-domain amendment requires. The permanent adapter controls live
+in `crates/ocelli-codec/tests/jpeg2000.rs` with their generator
+`generate_jpeg2000_zero_domain.py`.
+
+### The checkpoint pass-2 repairs, 2026-11-15
+
+The independent decoder checkpoint pass 2 and its approved geometry
+amendment close three further findings, recorded here under the same
+F-270 patch and D-31.
+
+- `src/jpeg_2000/codestream.rs`: `parse_cod` refuses a COD
+  decomposition-level field above 32, the T.800 (06/2019) Table A.15
+  field maximum, with a named bounded refusal before any subband
+  layout, precinct or wavelet geometry derives a power of two from it.
+  The level bound is what makes the signed offsets in `subband.rs` and
+  the per-level transform loops range-safe; the refusal precedes every
+  calculation whose proof relies on it.
+- `src/jpeg_2000/wavelet.rs`: `ceil_div_pow2` is total for every
+  `usize` input and exponent. Zero maps to zero; a nonzero value with
+  an exponent at least the integer's bit width maps to one without
+  forming the power or shifting by the width; smaller exponents ceiling
+  by division, which cannot overflow the former `n + 2^k - 1` numerator
+  at `n` near `usize::MAX`. The legal maximum of 32 stays safe on
+  wasm32, where the former form trapped at `(66, 32)` and at
+  `(u32::MAX, 1)`.
+- `src/jpeg_2000/subband.rs`: `ceil_div_i64` and `b15_domain_start`
+  carry the level-range proof in their documentation. With the field
+  bounded at 32, the signed offset power is at most `2^31` and the
+  divisor at most `2^32`, both inside `i64`; the reference-grid
+  coordinates originate in SIZ's `u32` fields.
+- `src/jpeg_2000/packet/reader.rs`: the resolution-presence test
+  comments now state each control's actual role. The even-origin 1x1
+  geometry is a positive control that the B-16 skip consumes nothing
+  on; it does not discriminate the skip-empty-bands shortcut, because
+  the tile carries no high-band data. The varied even-origin 1x2
+  fixture is that shortcut's discriminator.
+
+The permanent controls: vendored `ceil_div_pow2` totality and semantics
+tests at the width boundary and beyond, the vendored named field-refusal
+test, and the public-adapter level 32/33/64/255 control with sentinel
+preservation and a valid retry. The reviewer's wasm32 public-adapter
+harness replayed in Node against the repaired source returns a defined
+refused result with sentinel and retry for levels 30, 31, 32, 33, 64 and
+255, where the pre-repair module trapped at 32, 64 and 255.
+
+Files patched by F-270, at their final digests:
+
+- `src/jpeg_2000/codestream.rs`: SHA-256 `f514a13d20f9bc6c2d6d8cdb07e0f755fc7acccc7c518c0c5d9900150839be62`
+- `src/jpeg_2000/ebcot/decoder.rs`: SHA-256 `05ab735cecc8c47b7132c197ae88a087797925cf5cf2f08e87254e9857aceb41`
+- `src/jpeg_2000/ebcot/tests.rs`: SHA-256 `6ec77773fe7a2aae92caad202dd345ab62b1ec6a64f393bb9131f115c7f9a644`
+- `src/jpeg_2000/image.rs`: SHA-256 `56a1d7c05e2a26ea94e3aa80061e8bf722df1fe7733624c00f7cfc144c1577b6`
+- `src/jpeg_2000/mq_coder/decoder.rs`: SHA-256 `da7d6a2d3c97d2812e1d017b5fab498fef2be0adf3a143624b879cac4d941c8f`
+- `src/jpeg_2000/packet/mod.rs`: SHA-256 `3bc397cd35755295ee916f595e2a46cae848c9890bf36e04556d8638f0b71e21`
+- `src/jpeg_2000/packet/reader.rs`: SHA-256 `f95bea0f5d64ab501896d1a3f92ddd8d34be920560ac7dfea808b4f5c02e9d54`
+- `src/jpeg_2000/packet/tests.rs`: SHA-256 `73301a9add2bf7b56f3190cd8ba68af48cf014fabc1097adc2e8b89a17879a9c`
+- `src/jpeg_2000/quantization.rs`: SHA-256 `5055ba9957ec31cb0928f604d64e7dacefddae275311fa7f0865e5caf1d01e46`
+- `src/jpeg_2000/subband.rs`: SHA-256 `bd73ae46c1739a404138c8d0e788442ad629642b2700a15eee356c16feffb527`
+- `src/jpeg_2000/tests_codestream.rs`: SHA-256 `a6031ae4dd03b507761e7e146cc0b4cf278411aae9057800d1cad1d1dd954d1d`
+- `src/jpeg_2000/wavelet.rs`: SHA-256 `7d16e6f4dae6c64cc01571fd681b25e393e3e3dbd6901513c1282d580161f226`
+- `src/jpeg_2000/wavelet_9_7.rs`: SHA-256 `55eef664b82c76bfb17345383bce39a84d9e789315ff0078997f2c75a5690978`
+
+`image.rs` and `packet/reader.rs` were already patched under F-239 and take
+new digests; the other eleven enter the patched-file map for the first
+time. `src/jpeg_2000/mod.rs` and `src/lib.rs` are unchanged by F-270 and
+keep their F-239 digests. Every other published file is byte-identical to
+the archive, and the pins gate refuses any unrecorded byte.
+
+On 2026-11-24 eight of the patched `jpeg_2000` files were rustfmt-formatted
+whole, not hunk by hunk, with
+`cargo fmt --manifest-path vendor/ritk-codecs-0.6.0/Cargo.toml`, which
+changed whitespace, line breaks and rustfmt's own trailing-comma placement,
+reordered two imports in `src/jpeg_2000/packet/reader.rs` lines 7-8, where
+`tag_tree::TagTree` now precedes `wavelet::ceil_div_pow2`, and changed
+nothing else, and the digests above are the formatted bytes.

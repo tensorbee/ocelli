@@ -3,14 +3,95 @@ use anyhow::{bail, Context, Result};
 use crate::dimensions::checked_pixel_count;
 use crate::jpeg_2000::ebcot::decode_code_block;
 use crate::jpeg_2000::quantization::{dequantize, step_size};
-use crate::jpeg_2000::subband::{resolution_band_range, subband_layout, Subband};
+use crate::jpeg_2000::subband::{b14_span, resolution_band_range, subband_layout_at, Subband};
 use crate::jpeg_2000::tag_tree::TagTree;
-use crate::jpeg_2000::wavelet::inverse_dwt_5_3;
-use crate::jpeg_2000::wavelet_9_7::inverse_dwt_9_7;
+use crate::jpeg_2000::wavelet::ceil_div_pow2;
+use crate::jpeg_2000::wavelet::inverse_dwt_5_3_at;
+use crate::jpeg_2000::wavelet_9_7::inverse_dwt_9_7_at;
 
 use super::{
     band_cblks, cblk_grid, lblock_extra_bits, total_bit_planes, CblkRef, WaveletTransform,
 };
+
+/// The default precinct cell edge of T.800 Table A.13's Scod bit-0 value:
+/// PPx = PPy = 15, the only precinct sizes this decoder accepts.
+const PRECINCT_CELL_LOG: u32 = 15;
+
+/// Refuse when any resolution's tile-component domain spans more than one
+/// default 2^15 precinct cell on either axis (T.800 B.6 with Table A.13).
+///
+/// The reader walks one packet per resolution, which holds only while every
+/// resolution's tile-component domain lies inside a single 2^15 cell anchored
+/// at (0, 0); a domain crossing a cell boundary carries two precincts even
+/// with the default sizes. The check runs before any packet is parsed, so the
+/// refusal is fail-closed and atomic.
+fn refuse_multi_precinct_resolutions(
+    width: usize,
+    height: usize,
+    num_decomp_levels: u8,
+    origin_x: usize,
+    origin_y: usize,
+) -> Result<()> {
+    let levels = u32::from(num_decomp_levels);
+    for r in 0..=levels {
+        // B-14: the resolution-r domain of the tile-component, per axis the
+        // coordinates [ceil(tc0/2^k), ceil((tc0+size)/2^k)) at k = levels - r.
+        let k = levels - r;
+        let x0 = ceil_div_pow2(origin_x, k);
+        let x1 = ceil_div_pow2(origin_x.saturating_add(width), k);
+        let y0 = ceil_div_pow2(origin_y, k);
+        let y1 = ceil_div_pow2(origin_y.saturating_add(height), k);
+        if spans_multiple_cells(x0, x1 - x0, PRECINCT_CELL_LOG) {
+            bail!(
+                "J2K: resolution {r} spans more than one default 2^{PRECINCT_CELL_LOG} precinct cell on the x axis; multi-precinct resolutions are unsupported"
+            );
+        }
+        if spans_multiple_cells(y0, y1 - y0, PRECINCT_CELL_LOG) {
+            bail!(
+                "J2K: resolution {r} spans more than one default 2^{PRECINCT_CELL_LOG} precinct cell on the y axis; multi-precinct resolutions are unsupported"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Whether the domain `[tc0, tc0 + size)` intersects more than one cell of
+/// size 2^`cell_log` anchored at 0 (B.6): its first and last coordinates fall
+/// in different cells.
+fn spans_multiple_cells(tc0: usize, size: usize, cell_log: u32) -> bool {
+    if size == 0 {
+        return false;
+    }
+    let cell = 1usize << cell_log;
+    let last = tc0.saturating_add(size).saturating_sub(1);
+    tc0 / cell != last / cell
+}
+
+/// Whether resolution `r` of the tile-component spanning
+/// `[origin_x, origin_x + width) × [origin_y, origin_y + height)` has any
+/// precinct, and therefore any packet (T.800 B-14 with B-16's piecewise
+/// zero case). B-14's reduced domain per axis is
+/// `[ceil(tc0/2^k), ceil((tc0+size)/2^k))` at `k = num_decomp_levels − r`,
+/// and B-16 makes the precinct count zero when either reduced axis has
+/// equal endpoints. With the decoder's only accepted sampling
+/// (XRsiz = YRsiz = 1, refused at `image.rs`), every component shares the
+/// tile's reference-grid domain, so the test is per-resolution.
+///
+/// `r` must satisfy `r <= num_decomp_levels`, which the caller's resolution
+/// loop guarantees; an out-of-contract `r` resolves to the finest
+/// exponent, erring toward consuming headers rather than skipping them.
+fn resolution_has_packets(
+    width: usize,
+    height: usize,
+    num_decomp_levels: u8,
+    origin_x: usize,
+    origin_y: usize,
+    r: usize,
+) -> bool {
+    let levels = u32::from(num_decomp_levels);
+    let k = levels - u32::try_from(r).unwrap_or(levels);
+    b14_span(origin_x, width, k) != 0 && b14_span(origin_y, height, k) != 0
+}
 
 /// Read individual bits (MSB first) from a borrowed §B.10.1 bit-stuffed
 /// header: after a 0xFF byte, the following byte contributes only its low
@@ -131,7 +212,7 @@ fn band_trees(bands: &[Subband]) -> Vec<Option<BandTrees>> {
             if b.w == 0 || b.h == 0 {
                 None
             } else {
-                let (gw, gh) = cblk_grid(b.w, b.h);
+                let (gw, gh) = cblk_grid(b);
                 Some(BandTrees {
                     incl: TagTree::new(gw, gh),
                     msbs: TagTree::new(gw, gh),
@@ -160,13 +241,11 @@ pub struct TileCodingParams<'a> {
     pub num_decomp_levels: u8,
     /// Quality layers from COD; must be ≥ 1.
     pub num_layers: u16,
-    /// Per-subband quantizer exponents ε_b from QCD in codestream subband
-    /// order; when empty (or too short) the reversible default
-    /// `precision + gain_b` is used.
-    pub exponents: &'a [u32],
-    /// Per-subband quantizer mantissas μ_b from QCD (scalar style only); empty
-    /// for the no-quantization style, where μ_b = 0.
-    pub mantissas: &'a [u32],
+    /// Per-subband (ε_b, μ_b) pairs from the QCD in codestream subband
+    /// order, one per subband: a scalar-expounded or no-quantization QCD
+    /// carries its own per-band entries and a scalar-derived QCD is expanded
+    /// through E-5 before the decode (T.800 E.5, Table F.1).
+    pub pairs: &'a [(u32, u32)],
     /// Wavelet transform family (from COD); selects the inverse DWT and whether
     /// coefficients are dequantized.
     pub transform: WaveletTransform,
@@ -176,7 +255,8 @@ pub struct TileCodingParams<'a> {
 ///
 /// Supports the LRCP progression with one precinct per resolution/band,
 /// 64×64 nominal code-blocks, any number of 5/3 decomposition levels, and
-/// multiple quality layers (per-code-block pass accumulation).
+/// multiple quality layers (per-code-block pass accumulation). The
+/// tile-component origin is zero.
 ///
 /// # Errors
 /// Returns an error when the tile dimensions exceed the shared decode bound,
@@ -189,7 +269,26 @@ pub fn decode_tile_part(
     height: usize,
     coding: TileCodingParams<'_>,
 ) -> Result<TileComponentSamples> {
-    let mut planes = decode_tile_planes(tile_data, width, height, coding, 1, false)?;
+    decode_tile_part_at(tile_data, width, height, coding, 0, 0)
+}
+
+/// Decode the tile-part body of the tile-component spanning
+/// `[origin_x, origin_x + width) × [origin_y, origin_y + height)` on the
+/// reference grid.
+///
+/// # Errors
+/// Returns the same errors as [`decode_tile_part`].
+pub fn decode_tile_part_at(
+    tile_data: &[u8],
+    width: usize,
+    height: usize,
+    coding: TileCodingParams<'_>,
+    origin_x: usize,
+    origin_y: usize,
+) -> Result<TileComponentSamples> {
+    let mut planes = decode_tile_planes_at(
+        tile_data, width, height, coding, 1, false, origin_x, origin_y,
+    )?;
     let samples = planes
         .pop()
         .context("J2K: the single component's decode is missing")?;
@@ -201,7 +300,7 @@ pub fn decode_tile_part(
 }
 
 /// Decode `num_components` components of one tile-part body, returning each
-/// component's level-shifted samples.
+/// component's level-shifted samples. The tile-component origin is zero.
 ///
 /// When `multiple_component_transform` is set and three components are
 /// decoded, the inverse transform runs here rather than in the caller:
@@ -221,9 +320,41 @@ pub(crate) fn decode_tile_planes(
     num_components: usize,
     multiple_component_transform: bool,
 ) -> Result<Vec<Vec<i32>>> {
+    decode_tile_planes_at(
+        tile_data,
+        width,
+        height,
+        coding,
+        num_components,
+        multiple_component_transform,
+        0,
+        0,
+    )
+}
+
+/// Decode `num_components` components of the tile-part body of the
+/// tile-component spanning
+/// `[origin_x, origin_x + width) × [origin_y, origin_y + height)` on the
+/// reference grid.
+///
+/// # Errors
+/// Returns an error under the same conditions as [`decode_tile_planes`], and
+/// when any resolution's tile-component domain spans more than one default
+/// 2^15 precinct cell, per B.6 with Table A.13's default-precinct sizes.
+pub(crate) fn decode_tile_planes_at(
+    tile_data: &[u8],
+    width: usize,
+    height: usize,
+    coding: TileCodingParams<'_>,
+    num_components: usize,
+    multiple_component_transform: bool,
+    origin_x: usize,
+    origin_y: usize,
+) -> Result<Vec<Vec<i32>>> {
     let sample_count =
         checked_pixel_count(width, height).context("J2K tile-component dimensions")?;
-    let bands = subband_layout(width, height, coding.num_decomp_levels);
+    let bands = subband_layout_at(width, height, coding.num_decomp_levels, origin_x, origin_y);
+    refuse_multi_precinct_resolutions(width, height, coding.num_decomp_levels, origin_x, origin_y)?;
     let cblks: Vec<CblkRef> = bands
         .iter()
         .enumerate()
@@ -249,7 +380,7 @@ pub(crate) fn decode_tile_planes(
         let n = if b.w == 0 || b.h == 0 {
             0
         } else {
-            let (gw, gh) = cblk_grid(b.w, b.h);
+            let (gw, gh) = cblk_grid(b);
             gw * gh
         };
         band_ranges.push(start..start + n);
@@ -259,6 +390,24 @@ pub(crate) fn decode_tile_planes(
     let mut pos = 0usize;
     for layer in 0..u32::from(coding.num_layers.max(1)) {
         for r in 0..=usize::from(coding.num_decomp_levels) {
+            // T.800 B-16's piecewise zero case, applied before any packet
+            // header is read or its byte availability is checked: a
+            // resolution whose B-14 reduced tile-component domain has zero
+            // extent on either axis carries no precincts, so B.6 assigns it
+            // no packets at any layer. An existing precinct whose bands
+            // contribute no code-blocks is a different case: its empty
+            // packet header is still required (B.6 with B.9), so band or
+            // code-block emptiness must not decide packet presence.
+            if !resolution_has_packets(
+                width,
+                height,
+                coding.num_decomp_levels,
+                origin_x,
+                origin_y,
+                r,
+            ) {
+                continue;
+            }
             for component in 0..num_components {
                 if pos >= tile_data.len() {
                     bail!(
@@ -339,9 +488,10 @@ pub(crate) fn decode_tile_planes(
     }
 
     // EBCOT-decode each code-block into the Mallat coefficient plane. `bp_plane`
-    // records, per coefficient, the lowest bit-plane its code-block decoded so
-    // the irreversible reconstruction can place the dequantized value at the
-    // midpoint of the still-undecoded interval (ISO 15444-1 §E.1.1.2).
+    // records, per coefficient, the lowest bit-plane whose coding pass coded a
+    // bit for it (T.800 D.2.1, E-6's per-coefficient N_b(u,v)), so the
+    // reconstruction places the dequantized value at the midpoint of that
+    // coefficient's own still-undecoded interval.
     let mut mallats: Vec<Vec<i32>> = Vec::with_capacity(num_components);
     for _ in 0..num_components {
         mallats.push(vec![0i32; sample_count]);
@@ -352,11 +502,9 @@ pub(crate) fn decode_tile_planes(
         for (ci, c) in cblks.iter().enumerate() {
             let b = &bands[c.band];
             let st = &states[component][ci];
-            let exponent = coding
-                .exponents
-                .get(c.band)
-                .copied()
-                .unwrap_or(coding.precision + b.gain);
+            let Some(&(exponent, _mantissa)) = coding.pairs.get(c.band) else {
+                bail!("J2K: QCD carries no quantizer pair for band {}", c.band);
+            };
             // Mb = ε_b + G − 1 (ISO 15444-1 §E.1).
             let total_bp = total_bit_planes(coding.num_guard_bits, exponent);
             let num_bit_planes = if st.included_before {
@@ -364,27 +512,35 @@ pub(crate) fn decode_tile_planes(
             } else {
                 0
             };
-            let block = decode_code_block(
-                &st.data,
-                c.w,
-                c.h,
-                num_bit_planes as u8,
-                st.num_passes,
-                b.orient,
-            )
-            .with_context(|| format!("J2K: decode code-block {ci}"))?;
+            let block =
+                decode_code_block(&st.data, c.w, c.h, num_bit_planes, st.num_passes, b.orient)
+                    .with_context(|| format!("J2K: decode code-block {ci}"))?;
             for y in 0..c.h {
                 let off = (b.y0 + c.y0 + y) * width + b.x0 + c.x0;
                 mallat[off..off + c.w].copy_from_slice(&block.samples[y * c.w..(y + 1) * c.w]);
-                for x in 0..c.w {
-                    bp_plane[off + x] = block.lowest_bitplane;
-                }
+                bp_plane[off..off + c.w]
+                    .copy_from_slice(&block.lowest_bitplanes[y * c.w..(y + 1) * c.w]);
             }
         }
 
         match coding.transform {
             WaveletTransform::Reversible => {
-                inverse_dwt_5_3(mallat, width, height, coding.num_decomp_levels)?;
+                // T.800 E.1.2: the reversible step size is one. A coefficient
+                // decoded to plane 0 is E-7's exact value; a truncated one
+                // reconstructs at E-8's midpoint of its own undecoded interval
+                // with r = 1/2. The values stay integers because half of two
+                // to a positive power is an integer.
+                for (coefficient, plane) in mallat.iter_mut().zip(bp_plane.iter()) {
+                    *coefficient = dequantize(*coefficient, 1.0, *plane, false).round() as i32;
+                }
+                inverse_dwt_5_3_at(
+                    mallat,
+                    width,
+                    height,
+                    coding.num_decomp_levels,
+                    origin_x,
+                    origin_y,
+                )?;
             }
             WaveletTransform::Irreversible => {
                 // Dequantize each subband (Δ_b from the QCD ε_b/μ_b relative to
@@ -396,11 +552,22 @@ pub(crate) fn decode_tile_planes(
                 let mut coeffs = vec![0f32; sample_count];
                 for (bi, b) in bands.iter().enumerate() {
                     let r_b = coding.precision + b.gain;
-                    let exponent = coding.exponents.get(bi).copied().unwrap_or(r_b);
-                    let mantissa = coding.mantissas.get(bi).copied().unwrap_or(0);
+                    let Some(&(exponent, mantissa)) = coding.pairs.get(bi) else {
+                        bail!("J2K: QCD carries no quantizer pair for band {bi}");
+                    };
                     let delta = step_size(r_b, exponent, mantissa);
-                    let exact_integer =
-                        coding.num_decomp_levels == 0 && exponent == r_b && mantissa == 0;
+                    // The fully decoded exact-integer class is the
+                    // no-transform zero-level LL band whose coefficients are
+                    // the original integer samples at Delta = 1. With the
+                    // inverse multiple component transform applied, even a
+                    // zero-level band holds fractional ICT outputs (T.800
+                    // G.3), so those coefficients are continuous and take
+                    // r = 1/2; the reversible RCT is exact on integers and
+                    // keeps the integer class.
+                    let exact_integer = coding.num_decomp_levels == 0
+                        && exponent == r_b
+                        && mantissa == 0
+                        && !multiple_component_transform;
                     let continuous = !exact_integer;
                     for y in 0..b.h {
                         for x in 0..b.w {
@@ -409,7 +576,14 @@ pub(crate) fn decode_tile_planes(
                         }
                     }
                 }
-                inverse_dwt_9_7(&mut coeffs, width, height, coding.num_decomp_levels)?;
+                inverse_dwt_9_7_at(
+                    &mut coeffs,
+                    width,
+                    height,
+                    coding.num_decomp_levels,
+                    origin_x,
+                    origin_y,
+                )?;
                 // The inverse ICT needs these floats unrounded. The rounding
                 // waits until after `multiple_component_transform` below.
                 float_planes.push(coeffs);
@@ -501,5 +675,116 @@ mod inverse_colour_transform {
         }
         let bytes: [i32; 3] = [y0[0], y1[0], y2[0]].map(|value| (value + 128.0).round() as i32);
         assert_eq!(bytes, [47, 120, 139]);
+    }
+}
+
+#[cfg(test)]
+mod resolution_presence_tests {
+    use super::{resolution_has_packets, spans_multiple_cells};
+    use crate::jpeg_2000::subband::b14_span;
+
+    /// The qualified one-pixel odd-origin tile [65, 66) on both axes with
+    /// two decompositions: B-14's reduced domains are [17, 17), [33, 33)
+    /// and [65, 66) at resolutions 0, 1 and 2. The first two have zero
+    /// width on both axes, so per B-16's piecewise zero case they carry no
+    /// precincts and no packets; the last has one default precinct.
+    /// T.800 B-14, B-16, hand-computed from the ceilings.
+    #[test]
+    fn the_one_pixel_odd_tile_has_packets_only_at_resolution_two() {
+        let (width, height) = (1, 1);
+        let (origin_x, origin_y) = (65, 65);
+        assert_eq!(b14_span(origin_x, width, 2), 0, "r0 x is [17, 17)");
+        assert_eq!(b14_span(origin_y, height, 2), 0, "r0 y is [17, 17)");
+        assert_eq!(b14_span(origin_x, width, 1), 0, "r1 x is [33, 33)");
+        assert_eq!(b14_span(origin_y, height, 1), 0, "r1 y is [33, 33)");
+        assert_eq!(b14_span(origin_x, width, 0), 1, "r2 x is [65, 66)");
+        assert_eq!(b14_span(origin_y, height, 0), 1, "r2 y is [65, 66)");
+        assert!(!resolution_has_packets(
+            width, height, 2, origin_x, origin_y, 0
+        ));
+        assert!(!resolution_has_packets(
+            width, height, 2, origin_x, origin_y, 1
+        ));
+        assert!(resolution_has_packets(
+            width, height, 2, origin_x, origin_y, 2
+        ));
+        // An empty domain cannot span a precinct cell, so the multi
+        // precinct refusal stays silent on it.
+        assert!(!spans_multiple_cells(17, 0, 15));
+    }
+
+    /// The x-only and y-only zero-reduced-axis one-pixel tiles: the
+    /// qualified x-only tile [65, 66) x [64, 65) has an empty reduced x
+    /// domain and a nonempty reduced y domain at resolutions 0 and 1, so
+    /// either axis being empty is enough to carry no packets, and the
+    /// nonempty axis does not restore them. The mirror tile [64, 65) x
+    /// [65, 66) is the y-only case.
+    #[test]
+    fn one_empty_reduced_axis_removes_the_packets_of_that_resolution() {
+        // x-only: [65, 66) x [64, 65).
+        assert_eq!(b14_span(65, 1, 2), 0, "x-only r0 x is [17, 17)");
+        assert_eq!(b14_span(64, 1, 2), 1, "x-only r0 y is [16, 17)");
+        assert_eq!(b14_span(65, 1, 1), 0, "x-only r1 x is [33, 33)");
+        assert_eq!(b14_span(64, 1, 1), 1, "x-only r1 y is [32, 33)");
+        assert!(!resolution_has_packets(1, 1, 2, 65, 64, 0));
+        assert!(!resolution_has_packets(1, 1, 2, 65, 64, 1));
+        assert!(resolution_has_packets(1, 1, 2, 65, 64, 2));
+        // y-only: [64, 65) x [65, 66).
+        assert!(!resolution_has_packets(1, 1, 2, 64, 65, 0));
+        assert!(!resolution_has_packets(1, 1, 2, 64, 65, 1));
+        assert!(resolution_has_packets(1, 1, 2, 64, 65, 2));
+    }
+
+    /// The even-origin one-pixel positive control: the tile [64, 65) on
+    /// both axes has a nonempty reduced domain at every resolution, so
+    /// every resolution has packets even where its B-15 high bands are
+    /// empty. The B-16 check must not skip anything here. This control
+    /// does not discriminate the forbidden shortcut that skips
+    /// resolutions whose bands are all empty: the tile carries no
+    /// high-band data, so that shortcut's decode stays exact on it. The
+    /// varied even-origin one-by-two adapter fixture is the
+    /// discriminator for that shortcut.
+    #[test]
+    fn the_even_origin_one_pixel_tile_has_packets_at_every_resolution() {
+        for r in 0..=2_u32 {
+            assert!(
+                resolution_has_packets(1, 1, 2, 64, 64, r as usize),
+                "resolution {r} of [64, 65) has a precinct and packets"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod precinct_tests {
+    use super::{refuse_multi_precinct_resolutions, spans_multiple_cells};
+
+    #[test]
+    fn small_domains_inside_one_default_cell_are_accepted() {
+        // The ordinary geometries: a whole 64-wide tile-component at every
+        // resolution exponent, and a domain sitting inside one 2^15 cell.
+        for levels in 0..=5u8 {
+            refuse_multi_precinct_resolutions(64, 64, levels, 0, 0)
+                .expect("a 64-wide tile at origin zero has one precinct per resolution");
+        }
+        refuse_multi_precinct_resolutions(65, 63, 3, 1, 1)
+            .expect("the odd-origin 65 by 63 geometry has one precinct per resolution");
+        refuse_multi_precinct_resolutions(64, 64, 3, 32_760, 32_760)
+            .expect_err("prec_rev_n3's domain [32760, 32824) crosses the 2^15 boundary");
+    }
+
+    #[test]
+    fn spans_multiple_cells_distinguishes_the_control_geometries() {
+        let cell = 15u32;
+        // Non-crossing: wholly inside one cell, and exactly aligned to one.
+        assert!(!spans_multiple_cells(0, 64, cell));
+        assert!(!spans_multiple_cells(32_768, 64, cell));
+        assert!(!spans_multiple_cells(0, 32_768, cell));
+        // A true crossing: the domain starts before the boundary and ends
+        // after it.
+        assert!(spans_multiple_cells(32_760, 64, cell));
+        assert!(spans_multiple_cells(0, 32_769, cell));
+        // An empty domain spans nothing.
+        assert!(!spans_multiple_cells(32_760, 0, cell));
     }
 }

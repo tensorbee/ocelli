@@ -70,6 +70,22 @@ const LONG_AXIS = { scheme: "SCT", value: "103339001", meaning: "Long Axis" };
 const SHORT_AXIS = { scheme: "SCT", value: "103340004", meaning: "Short Axis" };
 const CENTER = { scheme: "DCM", value: "111010", meaning: "Center" };
 
+// F-284 slice B. The page's own record items, under the private coding
+// scheme 99OCELLI. PS3.16 2026d TID 1410 and TID 1501 are both Type
+// Extensible, so the record group carries these beside the template rows.
+// The written TID 1500 document never gains them: only the save path calls
+// `markToGroup`, which writes the bare standard group.
+const LOCAL_SCHEME = "99OCELLI";
+const KIND = { scheme: LOCAL_SCHEME, value: "KIND", meaning: "Mark kind" };
+const COLOUR = { scheme: LOCAL_SCHEME, value: "COLOUR", meaning: "Mark colour" };
+const TEXT_SIZE = { scheme: LOCAL_SCHEME, value: "TEXT SIZE", meaning: "Text size" };
+const SPLINE_CONTROL_POINTS = { scheme: LOCAL_SCHEME, value: "SPLINE CONTROL POINTS", meaning: "Spline control points" };
+const SPLINE_TYPE = { scheme: LOCAL_SCHEME, value: "SPLINE TYPE", meaning: "Spline type" };
+const SPLINE_SCALE = { scheme: LOCAL_SCHEME, value: "SPLINE SCALE", meaning: "Spline scale" };
+const LIVEWIRE_ANCHORS = { scheme: LOCAL_SCHEME, value: "LIVEWIRE ANCHORS", meaning: "Livewire anchors" };
+const ETDRS_ROW_SPACING = { scheme: LOCAL_SCHEME, value: "ETDRS ROW SPACING", meaning: "ETDRS row spacing" };
+const REPORT_ITEM = { scheme: LOCAL_SCHEME, value: "REPORT", meaning: "Saved report SOP Instance UID" };
+
 /**
  * The UCUM codes of the units this page writes, dcmjs 0.52.0's
  * `unitCodeMap`, transcribed from the pinned `build/dcmjs.es.js`.
@@ -451,12 +467,12 @@ export function markToGroup(mark, image) {
   }
   const angle = cobbNumber(mark);
   if (mark.type === "cobb" && angle !== null) {
-    // dcmjs's Cobb writer, 22070 to 22088: the angle in degrees with the
-    // UCUM deg unit. The CodingSchemeVersion 1.4 the reference writes
-    // rides the MeasurementUnitsCodeSequence version, a field the
-    // content tree's NUM item does not carry and `sr.ts` is outside this
-    // write set, so it is a named gap and P1-AC8 stays open.
-    children.push({ relationship: "CONTAINS", valueType: "NUM", concept: COBB_ANGLE, number: angle, unit: "deg", unitMeaning: "°", children: [] });
+    // dcmjs 0.52.2's Cobb writer, `CobbAngle$1` at 22147 to 22188 of
+    // `build/dcmjs.es.js`, the version at 22180: the angle in degrees with the
+    // UCUM deg unit and the CodingSchemeVersion 1.4 the reference writes
+    // on the Measurement Units Code Sequence item. The version rides the
+    // NUM item's optional `unitVersion`, so no other mark's output changes.
+    children.push({ relationship: "CONTAINS", valueType: "NUM", concept: COBB_ANGLE, number: angle, unit: "deg", unitMeaning: "°", unitVersion: "1.4", children: [] });
   }
   if (mark.type === "text" || mark.type === "arrow") {
     children.push({ relationship: "CONTAINS", valueType: "TEXT", concept: COMMENT, text: String(mark.text || ""), children: [] });
@@ -674,6 +690,311 @@ export function groupToMark(group) {
     return { reason: "graphic" };
   }
   return { reason: "geometry" };
+}
+
+/**
+ * The page's annotation record, F-284 slice B. One group for one mark, a
+ * CONTAINS child of the record's CONTAINER root. The builder writes every
+ * kind's geometry itself, in drawn order and at full double precision,
+ * never reading `mark.result`, so the rebuild restores the drawn mark
+ * exactly and needs no measurement reply. It reuses only `markToGroup`'s
+ * concept codes and tracking items, and appends the 99OCELLI items. The
+ * IMAGE child is omitted when either UID is empty, because the content
+ * tree refuses an IMAGE item whose SOP Class UID or whose SOP Instance UID
+ * is empty. Returns null for a kind the builder does not write.
+ */
+export function markToRecordGroup(mark) {
+  if (!mark || typeof mark.type !== "string" || mark.type === "dragprobe") return null;
+  const points = Array.isArray(mark.points) ? mark.points : [];
+  if (!points.every((point) => point && Number.isFinite(point.x) && Number.isFinite(point.y))) return null;
+  const graphic = (type, items) => ({
+    relationship: "CONTAINS",
+    valueType: "SCOORD",
+    concept: IMAGE_REGION,
+    graphic: type,
+    points: items.map((point) => [point.x, point.y]),
+    children: [],
+  });
+  const children = [
+    { relationship: "HAS_OBS_CONTEXT", valueType: "TEXT", concept: TRACKING, text: TRACKING_PREFIX + mark.type, children: [] },
+  ];
+  if (mark.tracking) {
+    children.push({ relationship: "HAS_OBS_CONTEXT", valueType: "UIDREF", concept: TRACKING_UID, uid: mark.tracking, children: [] });
+  }
+  children.push({
+    relationship: "CONTAINS",
+    valueType: "CODE",
+    concept: KIND,
+    code: { scheme: LOCAL_SCHEME, value: mark.type, meaning: "Ocelli mark kind" },
+    children: [],
+  });
+  if (typeof mark.color === "string" && mark.color.length > 0) {
+    children.push({ relationship: "CONTAINS", valueType: "TEXT", concept: COLOUR, text: mark.color, children: [] });
+  }
+  if (typeof mark.text === "string") {
+    children.push({ relationship: "CONTAINS", valueType: "TEXT", concept: COMMENT, text: mark.text, children: [] });
+  }
+  if (Number.isFinite(mark.size) && mark.size > 0) {
+    children.push({ relationship: "CONTAINS", valueType: "NUM", concept: TEXT_SIZE, number: mark.size, unit: "1", children: [] });
+  }
+  if (mark.type === "spline") {
+    if (points.length < 3) return null;
+    children.push({ relationship: "CONTAINS", valueType: "SCOORD", concept: SPLINE_CONTROL_POINTS, graphic: "POLYLINE", points: points.map((point) => [point.x, point.y]), children: [] });
+    if (typeof mark.splineType === "string" && mark.splineType.length > 0) {
+      children.push({ relationship: "CONTAINS", valueType: "CODE", concept: SPLINE_TYPE, code: { scheme: LOCAL_SCHEME, value: mark.splineType, meaning: "Spline type" }, children: [] });
+      const scale = Number(String(mark.splineType).split(":")[1]);
+      if (Number.isFinite(scale)) {
+        children.push({ relationship: "CONTAINS", valueType: "NUM", concept: SPLINE_SCALE, number: scale, unit: "1", children: [] });
+      }
+    }
+  } else if (mark.type === "livewire") {
+    if (points.length < 2) return null;
+    children.push(graphic("POLYLINE", points));
+    // A moved livewire is no longer the searched path its anchors
+    // produced, and the page deletes the anchors then, so the anchors
+    // ride only while they stand.
+    const anchors = Array.isArray(mark.anchors) ? mark.anchors : [];
+    if (anchors.length) {
+      if (!anchors.every((point) => point && Number.isFinite(point.x) && Number.isFinite(point.y))) return null;
+      children.push({ relationship: "CONTAINS", valueType: "SCOORD", concept: LIVEWIRE_ANCHORS, graphic: "POLYLINE", points: anchors.map((point) => [point.x, point.y]), children: [] });
+    }
+  } else if (mark.type === "etdrs") {
+    // The grid's rings are the constants 0.5, 1.5 and 3 mm at
+    // packages/core/src/marks.ts, so the record holds the centre and the
+    // row spacing the placement read, and the rebuild recomputes the
+    // marks from those two through `etdrsMarks`, never the displayed
+    // image's facts, because an undo can run while an image of another
+    // spacing is displayed.
+    if (points.length !== 1) return null;
+    if (!Number.isFinite(mark.rowSpacing) || mark.rowSpacing <= 0) return null;
+    children.push(graphic("POINT", points));
+    children.push({ relationship: "CONTAINS", valueType: "NUM", concept: ETDRS_ROW_SPACING, number: mark.rowSpacing, unit: "mm", children: [] });
+  } else {
+    // The drawn geometry as the group's own region, in drawn order. The
+    // bidirectional holds its two axes as two polylines, long then short.
+    if (mark.type === "probe" || mark.type === "text") {
+      if (points.length !== 1) return null;
+      children.push(graphic("POINT", points));
+    } else if (mark.type === "bidirectional") {
+      if (points.length !== 4) return null;
+      children.push(graphic("POLYLINE", [points[0], points[1]]));
+      children.push(graphic("POLYLINE", [points[2], points[3]]));
+    } else if (mark.type === "angle") {
+      if (points.length !== 3) return null;
+      children.push(graphic("POLYLINE", points));
+    } else if (mark.type === "cobb") {
+      if (points.length !== 4) return null;
+      children.push(graphic("POLYLINE", points));
+    } else if (mark.type === "contour") {
+      if (points.length < 3) return null;
+      children.push(graphic("POLYLINE", points));
+    } else if (
+      mark.type === "rect" || mark.type === "ellipse" || mark.type === "circle"
+      || mark.type === "length" || mark.type === "arrow" || mark.type === "height"
+    ) {
+      if (points.length !== 2) return null;
+      children.push(graphic("POLYLINE", points));
+    } else {
+      return null;
+    }
+  }
+  if (typeof mark.report === "string" && mark.report.length > 0) {
+    // The saved document's SOP Instance UID, written by Save marks'
+    // non-history refresh, so the rebuild restores the page's own
+    // `report` and Load marks' replacement filter keeps working.
+    children.push({ relationship: "CONTAINS", valueType: "UIDREF", concept: REPORT_ITEM, uid: mark.report, children: [] });
+  }
+  return { relationship: "CONTAINS", valueType: "CONTAINER", concept: GROUP, children };
+}
+
+/**
+ * The whole record tree for one image's marks: a CONTAINER root holding
+ * one group per mark, in drawn order, PS3.16 TID 1410 row 1's root with
+ * the Measurement Groups as its CONTAINS children. `img` is the page's
+ * mark image shape; the root carries no IMAGE itself, and each group's
+ * IMAGE child is omitted when either UID is empty. One refused mark
+ * refuses the whole record, so a commit writes nothing partial.
+ */
+export function marksToRecord(marks, img) {
+  if (!Array.isArray(marks)) return null;
+  const children = [];
+  for (const mark of marks) {
+    const group = markToRecordGroup(mark);
+    if (!group) return null;
+    if (img && img.sopClass && img.sopInstance) {
+      group.children.push(imageItem(img, "SELECTED_FROM"));
+    }
+    children.push(group);
+  }
+  return { relationship: null, valueType: "CONTAINER", concept: GROUP, children };
+}
+
+/** One mark as the whole record tree, the single-mark form of `marksToRecord`. */
+export function markToRecord(mark, img) {
+  return marksToRecord([mark], img);
+}
+
+/**
+ * The extended rebuild path of `groupToMark`: one record group back to a
+ * page mark. It needs no image reference and no SOP Instance UID, so a
+ * mark on an image without either still round-trips. The kind comes from
+ * the tracking text, which the builder and the save path both write, and
+ * the 99OCELLI KIND item is carried for readers of the tree alone, the
+ * tracking text winning when the two disagree. The geometry comes from the
+ * group's own SCOORD items at full doubles, and the colour, size, spline
+ * type token, livewire anchors, ETDRS row spacing and saved report from
+ * the private items. Returns `{ mark }` or `{ reason }`.
+ */
+export function recordGroupToMark(group) {
+  if (!group || group.valueType !== "CONTAINER") return { reason: "geometry" };
+  let kind = "";
+  let tracking = "";
+  let text = "";
+  let hasText = false;
+  let colour = "";
+  let size = null;
+  let splineType = "";
+  let anchors = null;
+  let rowSpacing = null;
+  let report = "";
+  const own = [];
+  for (const item of group.children) {
+    if (item.valueType === "TEXT" && item.concept.value === TRACKING.value && item.text.startsWith(TRACKING_PREFIX)) {
+      kind = item.text.slice(TRACKING_PREFIX.length);
+    } else if (item.valueType === "UIDREF" && item.concept.value === TRACKING_UID.value) {
+      tracking = item.uid;
+    } else if (item.valueType === "TEXT" && item.concept.value === COMMENT.value) {
+      text = item.text;
+      hasText = true;
+    } else if (item.valueType === "TEXT" && item.concept.value === COLOUR.value) {
+      colour = item.text;
+    } else if (item.valueType === "NUM" && item.concept.value === TEXT_SIZE.value) {
+      size = item.number;
+    } else if (item.valueType === "CODE" && item.concept.value === SPLINE_TYPE.value) {
+      splineType = item.code.value;
+    } else if (item.valueType === "SCOORD" && item.concept.value === SPLINE_CONTROL_POINTS.value) {
+      own.push(item);
+    } else if (item.valueType === "SCOORD" && item.concept.value === LIVEWIRE_ANCHORS.value) {
+      anchors = item.points.map((point) => ({ x: point[0], y: point[1] }));
+    } else if (item.valueType === "NUM" && item.concept.value === ETDRS_ROW_SPACING.value) {
+      rowSpacing = item.number;
+    } else if (item.valueType === "UIDREF" && item.concept.value === REPORT_ITEM.value) {
+      report = item.uid;
+    } else if (item.valueType === "SCOORD" && item.concept.value === IMAGE_REGION.value) {
+      own.push(item);
+    }
+  }
+  if (!kind) return { reason: "geometry" };
+  const pointsOf = (item) => item.points.map((point) => ({ x: point[0], y: point[1] }));
+  const mark = { type: kind, points: [] };
+  if (kind === "spline") {
+    const held = own.find((item) => item.concept.value === SPLINE_CONTROL_POINTS.value);
+    if (!held || held.graphic !== "POLYLINE" || held.points.length < 3) return { reason: "graphic" };
+    mark.points = pointsOf(held);
+    if (splineType) mark.splineType = splineType;
+  } else if (kind === "livewire") {
+    const held = own.find((item) => item.concept.value === IMAGE_REGION.value);
+    if (!held || held.graphic !== "POLYLINE" || held.points.length < 2) return { reason: "graphic" };
+    mark.points = pointsOf(held);
+    if (anchors) mark.anchors = anchors;
+  } else if (kind === "etdrs") {
+    const held = own.find((item) => item.concept.value === IMAGE_REGION.value);
+    if (!held || held.graphic !== "POINT" || held.points.length !== 1) return { reason: "graphic" };
+    if (!Number.isFinite(rowSpacing) || rowSpacing <= 0) return { reason: "graphic" };
+    mark.points = pointsOf(held);
+    mark.rowSpacing = rowSpacing;
+  } else if (kind === "probe" || kind === "text") {
+    const held = own[0];
+    if (!held || held.graphic !== "POINT" || held.points.length !== 1) return { reason: "graphic" };
+    mark.points = pointsOf(held);
+    if (kind === "text" && typeof text !== "string") return { reason: "graphic" };
+    if (kind === "text") mark.text = text;
+  } else if (kind === "bidirectional") {
+    const lines = own.filter((item) => item.concept.value === IMAGE_REGION.value);
+    if (lines.length !== 2 || lines.some((item) => item.graphic !== "POLYLINE" || item.points.length !== 2)) {
+      return { reason: "graphic" };
+    }
+    mark.points = [...pointsOf(lines[0]), ...pointsOf(lines[1])];
+  } else if (kind === "angle") {
+    const held = own[0];
+    if (!held || held.graphic !== "POLYLINE" || held.points.length !== 3) return { reason: "graphic" };
+    mark.points = pointsOf(held);
+  } else if (kind === "cobb") {
+    const held = own[0];
+    if (!held || held.graphic !== "POLYLINE" || held.points.length !== 4) return { reason: "graphic" };
+    mark.points = pointsOf(held);
+  } else if (kind === "contour") {
+    const held = own[0];
+    if (!held || held.graphic !== "POLYLINE" || held.points.length < 3) return { reason: "graphic" };
+    mark.points = pointsOf(held);
+  } else if (
+    kind === "rect" || kind === "ellipse" || kind === "circle"
+    || kind === "length" || kind === "arrow" || kind === "height"
+  ) {
+    const held = own[0];
+    if (!held || held.graphic !== "POLYLINE" || held.points.length !== 2) return { reason: "graphic" };
+    mark.points = pointsOf(held);
+    // The arrow's editable label rides the same COMMENT the text mark's
+    // does, so the rebuild restores it when the builder wrote one, an
+    // arrow drawn without a label carrying none.
+    if (kind === "arrow" && hasText) mark.text = text;
+  } else {
+    return { reason: "geometry" };
+  }
+  if (tracking) mark.tracking = tracking;
+  if (colour) mark.color = colour;
+  if (Number.isFinite(size)) mark.size = size;
+  if (report) mark.report = report;
+  return { mark };
+}
+
+/** The tracking UID one record group carries, or "" when it names none. */
+export function groupTrackingUid(group) {
+  if (!group || !Array.isArray(group.children)) return "";
+  for (const item of group.children) {
+    if (item.valueType === "UIDREF" && item.concept.value === TRACKING_UID.value) return item.uid;
+  }
+  return "";
+}
+
+function sameItem(a, b) {
+  if (a === b) return true;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((item, index) => sameItem(item, b[index]));
+  }
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return a === b;
+  const keys = Object.keys(a);
+  if (keys.length !== Object.keys(b).length) return false;
+  return keys.every((key) => Object.hasOwn(b, key) && sameItem(a[key], b[key]));
+}
+
+/**
+ * The structural baseline the page's notes view is rebuilt against, the
+ * groups matched by the tracking UID every group carries. The changed list
+ * holds the UIDs whose group is new in `nextTree` or structurally differs
+ * from the same UID's group in `previousTree`, and the kept list the UIDs
+ * whose groups are structurally equal though different objects, which a
+ * put's `contentTree` copy always produces. A group without a tracking UID
+ * is always changed, and a null `previousTree` changes every group. The
+ * comparison is structural, not by object identity, so after any put, undo
+ * or redo only the groups that really changed rebuild their notes.
+ */
+export function changedGroups(previousTree, nextTree) {
+  const changed = [];
+  const kept = [];
+  const before = new Map();
+  for (const group of (previousTree && Array.isArray(previousTree.children)) ? previousTree.children : []) {
+    const uid = groupTrackingUid(group);
+    if (uid) before.set(uid, group);
+  }
+  for (const group of (nextTree && Array.isArray(nextTree.children)) ? nextTree.children : []) {
+    const uid = groupTrackingUid(group);
+    const previous = uid ? before.get(uid) : undefined;
+    if (previous && sameItem(previous, group)) kept.push(uid);
+    else changed.push(uid);
+  }
+  return { changed, kept };
 }
 
 /**

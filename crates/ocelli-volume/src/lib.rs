@@ -21,18 +21,29 @@ use ocelli_cache::{
     Pressure, SeriesId,
 };
 use ocelli_core::{Pt, World};
-use ocelli_pixel::{ImageOrientationPatient, PixelRepresentation};
+use ocelli_pixel::{
+    ImageOrientationPatient, ImagePlane, PixelError, PixelRepresentation, StoredPixelDescription,
+};
 
+mod frames;
 mod fusion;
 mod levels;
 mod ortho;
 mod slab;
 mod sync;
 
+pub use frames::frame_plane;
 pub use fusion::{FusionPlane, plane_from_ortho, world_on_plane};
-pub use ortho::{ObliquePlane, OrthoImage, OrthoPlane, PlaneSample};
-pub use slab::{SlabImage, SlabPlane};
-pub use sync::{HeldPlane, PlaneSyncError};
+pub use ortho::{
+    NamedPlane, ObliquePlane, OrthoImage, OrthoPlane, PlaneName, PlaneSample, named_hold,
+    named_plane, oblique_plane,
+};
+pub use slab::{SlabImage, SlabPlane, named_slab_frame, named_slab_reach, oblique_slab_frame};
+pub use sync::{
+    DEAD_ZONE_MM, DISPLAY_THRESHOLD_MM, Follow, FollowRefusal, HeldPlane, PAGE_PIXEL_CENTRE,
+    PlaneLocation, PlaneSyncError, index_from_page, nearest_index, page_from_index, page_inside,
+    within_display_threshold,
+};
 
 /// The crate's own name. The scaffold test asserts it matches Cargo's, which
 /// is the one mistake a copy-pasted crate skeleton actually makes.
@@ -164,6 +175,116 @@ pub fn group_volumes(inputs: Vec<(FrameOfReferenceUid, DecodedFrame)>) -> Vec<Vo
     groups
 }
 
+/// The form of one instance's Modality LUT, PS3.3 C.11.1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModalityLutKind {
+    /// Rescale Slope and Rescale Intercept define the transform.
+    Rescale,
+    /// A Modality LUT Sequence table.
+    Sequence,
+}
+
+/// One slice's header-only evidence for plane-only assembly: the extracted
+/// geometry, the stored pixel description and the modality attributes the
+/// agreement check reads. No samples are carried, because before grouping no
+/// slice has decoded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaneRecord {
+    /// The instance's `FrameOfReferenceUID`.
+    pub frame_of_reference: FrameOfReferenceUid,
+    /// The instance's validated image plane, from `frame_plane`.
+    pub plane: ImagePlane,
+    /// The instance's stored pixel description.
+    pub description: StoredPixelDescription,
+    /// The instance's Rescale Slope.
+    pub rescale_slope: f32,
+    /// The instance's Rescale Intercept.
+    pub rescale_intercept: f32,
+    /// The form of the instance's Modality LUT.
+    pub modality_lut: ModalityLutKind,
+}
+
+/// The one grouped set of plane records, ready for
+/// [`Volume::assemble_planes`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaneCandidate {
+    /// The shared frame of reference.
+    pub frame_of_reference: FrameOfReferenceUid,
+    /// The shared orientation.
+    pub orientation: ImageOrientationPatient,
+    /// The records, in whatever order they arrived.
+    pub records: Vec<PlaneRecord>,
+}
+
+/// Group header-only plane records into one candidate and refuse what the
+/// decoded path would refuse before any decode runs.
+///
+/// Every record must share one `FrameOfReferenceUID` and one
+/// `ImageOrientationPatient`, because the result is one candidate and a
+/// split set is not one volume. A record carrying a Modality LUT Sequence
+/// refuses by name, and records that disagree on Rescale Slope or Rescale
+/// Intercept refuse by name, because interpolating stored units through one
+/// slice's transform would be a quietly wrong value. The assembled byte
+/// size Rows * Columns * slice count * `VoxelKind::bytes_per_voxel()` is
+/// computed from the records alone and refuses
+/// [`VolumeError::ResidencyExceeded`] before any decode runs. A description
+/// whose kind [`VoxelKind`] cannot name skips the size check and is refused
+/// by [`Volume::assemble_planes`] instead.
+///
+/// # Errors
+///
+/// [`VolumeError::TooFewSlices`] on no records, [`VolumeError::NotOneVolume`]
+/// on a split set, [`VolumeError::ModalityLutSequence`] and
+/// [`VolumeError::ModalityDisagreement`] on the modality checks, and
+/// [`VolumeError::ResidencyExceeded`] over the budget.
+pub fn group_planes(
+    inputs: Vec<PlaneRecord>,
+    budget_bytes: u64,
+) -> Result<PlaneCandidate, VolumeError> {
+    let Some(first) = inputs.first() else {
+        return Err(VolumeError::TooFewSlices);
+    };
+    let frame_of_reference = first.frame_of_reference.clone();
+    let orientation = first.plane.orientation;
+    for record in &inputs {
+        if record.frame_of_reference != first.frame_of_reference
+            || record.plane.orientation != orientation
+        {
+            return Err(VolumeError::NotOneVolume);
+        }
+    }
+    for record in &inputs {
+        if record.modality_lut == ModalityLutKind::Sequence {
+            return Err(VolumeError::ModalityLutSequence);
+        }
+        // Bit-exact agreement, the crate's exact comparison. A NaN slope
+        // disagrees with itself, so it refuses too.
+        if record.rescale_slope.to_bits() != first.rescale_slope.to_bits()
+            || record.rescale_intercept.to_bits() != first.rescale_intercept.to_bits()
+        {
+            return Err(VolumeError::ModalityDisagreement);
+        }
+    }
+    if let Ok((_, kind)) = describe(&first.description) {
+        let slices = u64::try_from(inputs.len()).unwrap_or(u64::MAX);
+        let bytes = u64::from(first.description.dimensions.rows())
+            .saturating_mul(u64::from(first.description.dimensions.columns()))
+            .saturating_mul(slices)
+            .saturating_mul(u64::try_from(kind.bytes_per_voxel()).unwrap_or(u64::MAX));
+        if bytes > budget_bytes {
+            return Err(VolumeError::ResidencyExceeded {
+                bytes,
+                budget: budget_bytes,
+            });
+        }
+    }
+    Ok(PlaneCandidate {
+        frame_of_reference,
+        orientation,
+        records: inputs,
+    })
+}
+
 /// Why a candidate is not a volume.
 #[derive(Clone, Copy, Debug, PartialEq, thiserror::Error)]
 pub enum VolumeError {
@@ -287,6 +408,45 @@ pub enum VolumeError {
         axis: u8,
         /// The index that was refused.
         index: f64,
+    },
+    /// A header attribute a frame plane cannot be built from. The inner
+    /// refusal names the attribute: a non-finite Image Position
+    /// (Patient), Image Orientation (Patient) or PixelSpacing, or a zero
+    /// spacing on a non-singleton dimension.
+    #[error("a frame plane attribute was refused: {0:?}")]
+    FrameAttributes(PixelError),
+    /// The Frame of Reference UID is missing, which is an empty string on
+    /// the header-only path.
+    #[error("the Frame of Reference UID is missing")]
+    MissingFrameOfReference,
+    /// Rows and Columns disagree with the stored pixel description
+    /// extracted from the same header.
+    #[error("Rows {rows} and Columns {columns} disagree with the stored pixel description")]
+    DescriptionMismatch {
+        /// The Rows that were offered.
+        rows: u32,
+        /// The Columns that were offered.
+        columns: u32,
+        /// The description's own dimensions.
+        description: ocelli_pixel::ImageDimensions,
+    },
+    /// The records disagree on Rescale Slope or Rescale Intercept, so no
+    /// one modality transform exists for the series.
+    #[error("the slices disagree on the modality transform")]
+    ModalityDisagreement,
+    /// A record carries a Modality LUT Sequence table. Interpolating stored
+    /// values through the table would not be the table of the interpolated
+    /// anatomy, so the series refuses before construction.
+    #[error("a slice carries a Modality LUT Sequence")]
+    ModalityLutSequence,
+    /// The header-computed byte size of the assembled volume passes the
+    /// residency budget, refused before any decode runs.
+    #[error("the volume needs {bytes} bytes and the residency budget is {budget}")]
+    ResidencyExceeded {
+        /// The header-computed size, in bytes.
+        bytes: u64,
+        /// The budget it was refused against, in bytes.
+        budget: u64,
     },
 }
 
@@ -524,7 +684,7 @@ impl TiltedVolume {
     /// Every shared [`VolumeError`] from [`Volume::assemble`] except
     /// [`VolumeError::ShearedVolume`], plus the two refusals above.
     pub fn assemble(candidate: VolumeCandidate) -> Result<Self, VolumeError> {
-        let prepared = prepare(&candidate, Shear::Keep)?;
+        let prepared = prepare(candidate.orientation, &candidate.slices, Shear::Keep)?;
         Ok(Self {
             dims: prepared.dims,
             spacing: prepared.spacing,
@@ -571,9 +731,32 @@ impl Volume {
     }
 
     fn assemble_from(candidate: &VolumeCandidate) -> Result<Self, VolumeError> {
-        let prepared = prepare(candidate, Shear::Refuse)?;
+        let prepared = prepare(candidate.orientation, &candidate.slices, Shear::Refuse)?;
+        Ok(Self::from_prepared(prepared))
+    }
+
+    /// Assemble a plane-only candidate into a cleared volume, or refuse it.
+    ///
+    /// The candidate comes from [`group_planes`]. Geometry, ordering and
+    /// every refusal are `prepare`'s, the same checks
+    /// [`Self::assemble`] runs over a decoded candidate, so both paths
+    /// refuse by the same names. Slices decode one at a time after this
+    /// returns and are placed through [`Self::place`] in the public
+    /// [`Volume::order`], the assemble-then-place shape
+    /// [`Self::construct`] uses over already-decoded frames, so the decoded
+    /// series is never held whole.
+    ///
+    /// # Errors
+    ///
+    /// Every [`VolumeError`] [`Self::assemble`] returns.
+    pub fn assemble_planes(candidate: PlaneCandidate) -> Result<Self, VolumeError> {
+        let prepared = prepare(candidate.orientation, &candidate.records, Shear::Refuse)?;
+        Ok(Self::from_prepared(prepared))
+    }
+
+    fn from_prepared(prepared: Prepared) -> Self {
         let count = u32::try_from(prepared.order.len()).unwrap_or(u32::MAX);
-        Ok(Self {
+        Self {
             dims: prepared.dims,
             spacing: prepared.spacing,
             origin: Pt::new(prepared.origin.x, prepared.origin.y, prepared.origin.z),
@@ -587,7 +770,7 @@ impl Volume {
             }],
             present: SlicePresence::new(count),
             order: prepared.order,
-        })
+        }
     }
 
     /// Fill one candidate.
@@ -877,6 +1060,38 @@ impl Budgeted for Volume {
 /// millimetres, and dot-product noise sits far below a micrometre.
 const LATERAL_BOUND_MM: f64 = 1e-6;
 
+/// One slice's geometry for assembly: the validated plane and the stored
+/// pixel description, whatever carried them. `SliceEvidence` carries them
+/// inside a decoded frame and `PlaneRecord` carries them on the header-only
+/// path, so both assemble through one `prepare`.
+trait SliceInput {
+    /// The slice's validated image plane.
+    fn plane(&self) -> ImagePlane;
+
+    /// The slice's stored pixel description.
+    fn description(&self) -> StoredPixelDescription;
+}
+
+impl SliceInput for SliceEvidence {
+    fn plane(&self) -> ImagePlane {
+        self.frame.plane()
+    }
+
+    fn description(&self) -> StoredPixelDescription {
+        self.frame.description()
+    }
+}
+
+impl SliceInput for PlaneRecord {
+    fn plane(&self) -> ImagePlane {
+        self.plane
+    }
+
+    fn description(&self) -> StoredPixelDescription {
+        self.description
+    }
+}
+
 /// Whether assembly refuses a lateral step or keeps one shared step.
 enum Shear {
     Refuse,
@@ -893,19 +1108,23 @@ struct Prepared {
     lateral: DVec3,
 }
 
-fn prepare(candidate: &VolumeCandidate, shear: Shear) -> Result<Prepared, VolumeError> {
-    if candidate.slices.len() < 2 {
+fn prepare<T: SliceInput>(
+    orientation: ImageOrientationPatient,
+    slices: &[T],
+    shear: Shear,
+) -> Result<Prepared, VolumeError> {
+    if slices.len() < 2 {
         return Err(VolumeError::TooFewSlices);
     }
-    let first = candidate.slices.first().ok_or(VolumeError::TooFewSlices)?;
-    let first_plane = first.frame.plane();
-    let (dims, voxel) = describe(first)?;
-    for evidence in &candidate.slices {
-        let plane = evidence.frame.plane();
-        if plane.orientation != candidate.orientation {
+    let first = slices.first().ok_or(VolumeError::TooFewSlices)?;
+    let first_plane = first.plane();
+    let (dims, voxel) = describe(&first.description())?;
+    for evidence in slices {
+        let plane = evidence.plane();
+        if plane.orientation != orientation {
             return Err(VolumeError::NotOneVolume);
         }
-        let (held_dims, held_kind) = describe(evidence)?;
+        let (held_dims, held_kind) = describe(&evidence.description())?;
         if held_dims != dims || held_kind != voxel {
             return Err(VolumeError::InconsistentDimensions);
         }
@@ -915,18 +1134,17 @@ fn prepare(candidate: &VolumeCandidate, shear: Shear) -> Result<Prepared, Volume
         // is not one volume, and the answer must not depend on which
         // slice arrived first.
         if plane.spacing() != first_plane.spacing()
-            || evidence.frame.description().layout.samples_per_pixel() != 1
+            || evidence.description().layout.samples_per_pixel() != 1
         {
             return Err(VolumeError::InconsistentSpacing);
         }
     }
     let normal: DVec3 = first_plane.slice_normal();
-    let mut projected: Vec<(f64, DVec3, usize)> = candidate
-        .slices
+    let mut projected: Vec<(f64, DVec3, usize)> = slices
         .iter()
         .enumerate()
         .map(|(arrival, evidence)| {
-            let plane = evidence.frame.plane();
+            let plane = evidence.plane();
             (
                 plane.position_vector().dot(normal),
                 plane.position_vector(),
@@ -1054,8 +1272,7 @@ fn prepare(candidate: &VolumeCandidate, shear: Shear) -> Result<Prepared, Volume
     })
 }
 
-fn describe(evidence: &SliceEvidence) -> Result<([u32; 2], VoxelKind), VolumeError> {
-    let description = evidence.frame.description();
+fn describe(description: &StoredPixelDescription) -> Result<([u32; 2], VoxelKind), VolumeError> {
     // A kind `VoxelKind` cannot name refuses rather than borrowing the kind
     // with the same byte width. Signed 8-bit has no variant, and a 32-bit
     // stored container is an integer in this system, not a float, so 32-bit

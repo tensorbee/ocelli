@@ -6,19 +6,22 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use ocelli_pixel::{AutoWindowBasis, AutoWindowPool, VoiFunction};
 
+use crate::cursor::{CURSOR_NUMBER_CHARS, POINT_WORD, cursor_json};
 use crate::held::{
     BodyPermit, CacheHandle, CachedFrame, FileId, Flight, GreyClaim, GreyGate, GreyHome,
     GreyWaiter, KEPT_INSPECT_CAP, PageToken, PreviewSource, SharedBytes, Viewer, ViewerConfig,
     Workspace, detach_grey, retire_bytes, with_decode_workspace,
 };
 use crate::held::{InflightCharge, SourceLease};
-use crate::link::{CELLS, COUNT_FIELD_CHARS, SOURCE_WORD, TARGET_WORD, TOKEN_MAX_CHARS, link_json};
+use crate::link::{
+    CELLS, COUNT_FIELD_CHARS, LINK_SOURCES, SOURCE_WORD, TARGET_WORD, TOKEN_MAX_CHARS, link_json,
+};
 use crate::measure::{
     FREEFORM_POINT_CAP, HistogramForm, HistogramRefusal, LivewireRefusal, MeasureShape,
     histogram_json, livewire_json_with_scratch, measure_json_with_scratch, parse_livewire_body,
@@ -34,8 +37,9 @@ use crate::series_window::{Folded, SeriesRefusal, fold, series_window};
 use crate::value::value_json_with_scratch;
 use crate::video_upload::{self, OwnedBuffer};
 use crate::{
-    CompareError, FrameRequest, ImagePoint, Preview, PreviewError, SLICES, compare_json,
-    conformance_json, headers_json, inspect_json, preview_frame, slice, window_function_from_token,
+    CompareError, DisplayPreview, DisplayRequest, DisplayRequestError, FrameRequest, ImagePoint,
+    Preview, PreviewError, SLICES, compare_json, conformance_json, headers_json, inspect_json,
+    preview_display_frame, preview_frame, slice, window_function_from_token,
     window_preset_from_token,
 };
 
@@ -50,15 +54,25 @@ const DICWEB_INSTANCE_BODY_CAP: usize = 32 * 1024 * 1024;
 const PAGE: &str = include_str!("page.html");
 const MORE: &str = include_str!("more.html");
 const USE_PAGE: &str = include_str!("use.html");
+/// The one-line test-only bootstrap injected into the served viewer page
+/// under the arming setting. The page's flag reader runs only when this has
+/// set `window.__ocelliTestArming`, so the query flags are inert in every
+/// production load whatever the query string carries.
+const ARMING_BOOTSTRAP: &str = "<script>window.__ocelliTestArming=true;</script>\n";
+/// The head marker the bootstrap rides in front of, so it has run before the
+/// page's own scripts read the arming state.
+const ARMING_HEAD: &str = "<head>\n";
 /// The page's document module, F-215. It imports `@ocelli/core`, which the
 /// page's import map sends to `/lib/`, and is loaded only by Save marks and
 /// by a folder or file that holds a document.
 const MARK_DOCUMENTS: &str = include_str!("mark-documents.mjs");
-/// The two worker scripts, served as fixed GET routes from the checked-in
+/// The three worker scripts, served as fixed GET routes from the checked-in
 /// sources. `include_str!` makes the served bytes the tracked files
-/// themselves, never a copy that can drift.
+/// themselves, never a copy that can drift. The volume worker is F-203's,
+/// loaded only when a cell enters an MPR mode.
 const RENDER_WORKER: &str = include_str!("render-worker.js");
 const DECODE_WORKER: &str = include_str!("decode-worker.js");
+const VOLUME_WORKER: &str = include_str!("volume-worker.js");
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Bytes read and discarded after a 503 so a raw client can finish the response.
@@ -74,6 +88,8 @@ struct Request {
     body: Vec<u8>,
     frame: FrameRequest,
     file_id: Option<FileId>,
+    /// The F-246 display headers as they arrived, `/preview` only.
+    display: DisplayHeaders,
     /// `X-Ocelli-Page`, read only by `/file`.
     page: Option<PageToken>,
     /// `X-Ocelli-Points`, read only by `/value`.
@@ -130,6 +146,10 @@ impl Drop for BodyCharge<'_> {
 struct Grey {
     width: u32,
     height: u32,
+    /// The drawn frame's source extent for a display reply, F-246. `None`
+    /// keeps every reply at its own extent, so a target extent never
+    /// overwrites a source dimension.
+    source: Option<[u32; 2]>,
     frames: u32,
     /// `X-Ocelli-Auto-Window`, F-227: `series`, `image` or `none`.
     auto: &'static str,
@@ -200,9 +220,14 @@ struct Reply {
 
 /// One concrete delivery owner. JSON and waveform bodies keep their
 /// collected capacity charged, while video streams borrow their allocation
-/// through the existing source lease.
+/// through the existing source lease. A library reply holds the shared
+/// immutable bytes its file was last read into and borrows them for the
+/// write, so no reply copies them again.
 enum ReplyOwner {
     Stream(SourceLease),
+    /// The served library bytes of [`library_reply`]'s bounded cache, shared
+    /// by every reply for one file.
+    Library(std::sync::Arc<[u8]>),
     Body {
         _charge: InflightCharge,
     },
@@ -212,10 +237,10 @@ enum ReplyOwner {
 }
 impl Reply {
     fn bytes(&self) -> &[u8] {
-        if let Some(ReplyOwner::Stream(source)) = self.owner.as_deref() {
-            source.stream()
-        } else {
-            &self.body
+        match self.owner.as_deref() {
+            Some(ReplyOwner::Stream(source)) => source.stream(),
+            Some(ReplyOwner::Library(bytes)) => bytes,
+            _ => &self.body,
         }
     }
 }
@@ -246,7 +271,11 @@ pub fn serve() -> std::io::Result<()> {
         crate::dicomweb::viewer_dicomweb_config_from_os(studies.as_deref(), wado.as_deref())?;
     let listener = TcpListener::bind(("127.0.0.1", chosen_port()?))?;
     let addr = listener.local_addr()?;
-    let viewer = Arc::new(Viewer::server(config));
+    #[cfg(target_os = "macos")]
+    let _ = crate::native_video::prime();
+    let mut viewer = Viewer::server(config);
+    viewer.enable_native_platform_video();
+    let viewer = Arc::new(viewer);
     start_census_log(&viewer);
     println!("http://{addr}/");
     std::io::stdout().flush()?;
@@ -337,8 +366,14 @@ impl ServeContext {
         viewer: Arc<Viewer>,
         dicomweb: Option<crate::dicomweb::ViewerDicomwebConfig>,
     ) -> Self {
+        // The armed page's policy is computed over the armed page text, the
+        // bytes with the injected bootstrap, so the inline hashes cover it.
+        // The unarmed page's bytes and its policy are unchanged.
         let main_policy = dicomweb.as_ref().map(|config| {
-            crate::csp::configured_main_policy(PAGE, std::slice::from_ref(&config.connect_origin))
+            crate::csp::configured_main_policy(
+                served_page_source(HtmlPage::Image),
+                std::slice::from_ref(&config.connect_origin),
+            )
         });
         Self {
             viewer,
@@ -619,6 +654,11 @@ fn route(
             retire_request_body(charge, request.body);
             (reply, None)
         }
+        ("POST", "/cursor") => {
+            let reply = cursor_route(&request);
+            retire_request_body(charge, request.body);
+            (reply, None)
+        }
         ("POST", "/inspect") => {
             let reply = inspect_route(viewer, &request);
             retire_request_body(charge, request.body);
@@ -814,11 +854,7 @@ fn get_reply(viewer: &Viewer, request: &Request) -> Reply {
         return bare(200, "application/json", body.into_bytes());
     }
     if request.path == "/mark-documents.mjs" {
-        return bare(
-            200,
-            "text/javascript; charset=utf-8",
-            MARK_DOCUMENTS.as_bytes().to_vec(),
-        );
+        return library_reply(&library_root(), &request.path, test_arming());
     }
     if request.path == "/render-worker.js" {
         return worker_script_reply(RENDER_WORKER);
@@ -826,8 +862,17 @@ fn get_reply(viewer: &Viewer, request: &Request) -> Reply {
     if request.path == "/decode-worker.js" {
         return worker_script_reply(DECODE_WORKER);
     }
+    if request.path == "/volume-worker.js" {
+        return worker_script_reply(VOLUME_WORKER);
+    }
     if request.path.starts_with("/lib/") {
-        return library_reply(&library_root(), &request.path);
+        if request.path.starts_with("/lib/decode-trap-probe/")
+            || request.path.starts_with("/lib/render-trap-probe/")
+            || request.path.starts_with("/lib/volume-trap-probe/")
+        {
+            return trap_probe_reply(&library_root(), &request.path, test_arming());
+        }
+        return library_reply(&library_root(), &request.path, test_arming());
     }
     if let Some(rest) = request.path.strip_prefix("/synthetic/")
         && let Ok(index) = rest.parse::<u32>()
@@ -838,11 +883,12 @@ fn get_reply(viewer: &Viewer, request: &Request) -> Reply {
     text_reply(404, None, "not found")
 }
 
-/// `GET /render-worker.js` and `GET /decode-worker.js`.
+/// `GET /render-worker.js`, `GET /decode-worker.js` and
+/// `GET /volume-worker.js`.
 ///
-/// The two fixed worker scripts, each the checked-in source itself through
-/// its `include_str!` constant, with the worker policy attached to these two
-/// responses and to no others.
+/// The three fixed worker scripts, each the checked-in source itself through
+/// its `include_str!` constant, with the worker policy attached to these
+/// three responses and to no others.
 fn worker_script_reply(source: &'static str) -> Reply {
     let mut reply = bare(
         200,
@@ -924,84 +970,321 @@ const LIBRARY_FILES: &[&str] = &[
 ];
 
 /// The repository root this crate was built in. `/lib/` reads under it at
-/// request time, so the crate builds and its tests run without the library build.
+/// request time, revalidated by each resolved file's length and
+/// modification time, so the crate builds and its tests run without the
+/// library build and a rebuild is served without a restart.
 fn library_root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// `GET /lib/ocelli-core/<name>.js` and `GET /lib/dcmjs.js`.
+/// The served library bytes, held per resolved file and shared.
+///
+/// The bound: an entry exists only for a resolved file path from
+/// [`library_reply`]'s fixed match arms, which name the fixed module routes,
+/// dcmjs's one build and the names in [`LIBRARY_FILES`], or for the one
+/// fixed [`MARK_DOCUMENTS`] route. A request path that resolves to none of
+/// them is refused before any read and never enters the map, so the map
+/// holds at most the bytes of that fixed set and never grows with traffic.
+/// A file entry is replaced, never added to: a request whose
+/// `std::fs::metadata` length or modification time differs from the
+/// entry's re-reads the file and replaces the bytes, so a rebuild while the
+/// viewer runs is served fresh. A file whose read fails is not cached, so
+/// a missing build keeps answering its error until the build exists. A
+/// metadata error falls back to the old uncached read for that request.
+/// The static entry is the compiled-in script, pinned at compile time,
+/// with no file behind it to revalidate.
+type LibraryBytes = std::collections::HashMap<std::path::PathBuf, LibraryEntry>;
+
+/// One cached library payload, keyed by its resolved source.
+///
+/// A file entry carries the length and modification time
+/// `std::fs::metadata` reported when its bytes were read, and a request
+/// whose stat differs on either re-reads the file and replaces the entry.
+/// The static entry is the compiled-in mark-documents script, which has no
+/// file behind it and nothing to revalidate.
+enum LibraryEntry {
+    File {
+        len: u64,
+        modified: Option<std::time::SystemTime>,
+        bytes: std::sync::Arc<[u8]>,
+    },
+    Static(std::sync::Arc<[u8]>),
+}
+
+/// What a request resolves to before any read: a file named by the fixed
+/// match arms, or the compiled-in script. The request never names a file.
+enum LibraryPayload {
+    File(std::path::PathBuf),
+    Static(&'static [u8]),
+}
+
+static LIBRARY_BYTES: std::sync::LazyLock<std::sync::Mutex<LibraryBytes>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// `GET /lib/ocelli-core/<name>.js`, `GET /lib/dcmjs.js` and
+/// `GET /mark-documents.mjs`.
 ///
 /// The first serves `packages/core/dist/<name>.js` only when `<name>` is in
 /// [`LIBRARY_FILES`], and the file read is named by the listed constant, not
 /// by the request. The second serves dcmjs's ES build, which the SR modules
-/// of `@ocelli/core` import. Four fixed build assets are also read by their
-/// literal paths: the render module from `crates/ocelli-wasm/pkg` and the
-/// decode module from `crates/ocelli-wasm/pkg-decode`, each as its
-/// `ocelli_wasm.js` glue and `ocelli_wasm_bg.wasm` binary. Any other path
+/// of `@ocelli/core` import. Six fixed build assets are also read by their
+/// literal paths: the render module from `crates/ocelli-wasm/pkg`, the
+/// decode module from `crates/ocelli-wasm/pkg-decode`, the video module
+/// from `crates/ocelli-wasm/pkg-video` and the volume module from
+/// `crates/ocelli-wasm/pkg-volume`, each as its `ocelli_wasm.js` glue and
+/// `ocelli_wasm_bg.wasm` binary. Any other path
 /// under `/lib/` is 404. A listed file that is not on disk is 404 with
 /// `X-Ocelli-Error: library`, and a missing module build with
 /// `X-Ocelli-Error: wasm`, which is how the page knows what is missing.
-fn library_reply(root: &std::path::Path, path: &str) -> Reply {
-    let (file, content_type, code, missing) = match path {
+///
+/// Each resolved file is held in [`LIBRARY_BYTES`] and served from those
+/// shared bytes, re-read and its entry replaced when its length or
+/// modification time changes, so a repeated page open neither re-reads nor
+/// re-allocates an unchanged file and a rebuild is served fresh. Reply
+/// bytes and headers are unchanged.
+///
+/// Armed, the three module routes the workers import serve the panic-probe
+/// trap builds from the gitignored out-dirs instead, so a worker's own
+/// instance is the probe build, and a missing build names the trap build
+/// command. Unarmed, the served builds and every message are unchanged.
+fn library_reply(root: &std::path::Path, path: &str, armed: bool) -> Reply {
+    let read = |file: &std::path::Path| std::fs::read(file);
+    library_reply_through(&LIBRARY_BYTES, root, path, armed, &read)
+}
+
+/// [`library_reply`] with the cache and the read named, so a test can count
+/// the file reads the cache absorbs through this seam and hold its own
+/// bounded map.
+fn library_reply_through(
+    cache: &std::sync::Mutex<LibraryBytes>,
+    root: &std::path::Path,
+    path: &str,
+    armed: bool,
+    read: &dyn Fn(&std::path::Path) -> std::io::Result<Vec<u8>>,
+) -> Reply {
+    // Armed, the three module routes the workers already import read the
+    // panic-probe builds out of the gitignored out-dirs, and a missing
+    // build names the trap build command. Unarmed, the directories, bytes
+    // and messages are the production ones.
+    let (render_dir, decode_dir, volume_dir, render_missing, decode_missing, volume_missing) =
+        if armed {
+            (
+                "crates/ocelli-wasm/target/render-trap-probe",
+                "crates/ocelli-wasm/target/decode-trap-probe",
+                "crates/ocelli-wasm/target/volume-trap-probe",
+                "the render module build is not on disk. Build it with: wasm-pack build crates/ocelli-wasm --target web --out-dir target/render-trap-probe -- --features panic-probe",
+                "the decode module build is not on disk. Build it with: wasm-pack build crates/ocelli-wasm --target web --out-dir target/decode-trap-probe -- --no-default-features --features decode-worker,panic-probe",
+                "the volume module build is not on disk. Build it with: wasm-pack build crates/ocelli-wasm --target web --out-dir target/volume-trap-probe -- --no-default-features --features volume-worker,panic-probe",
+            )
+        } else {
+            (
+                "crates/ocelli-wasm/pkg",
+                "crates/ocelli-wasm/pkg-decode",
+                "crates/ocelli-wasm/pkg-volume",
+                "the render module build is not on disk. Run bin/ocelli.sh wasm in the repository",
+                "the decode module build is not on disk. Run bin/ocelli.sh wasm-decode in the repository",
+                "the volume module build is not on disk. Run bin/ocelli.sh wasm-volume in the repository",
+            )
+        };
+    let (payload, content_type, code, missing) = match path {
         "/lib/ocelli-wasm/ocelli_wasm.js" => (
-            Some(root.join("crates/ocelli-wasm/pkg/ocelli_wasm.js")),
+            Some(LibraryPayload::File(
+                root.join(render_dir).join("ocelli_wasm.js"),
+            )),
             "text/javascript; charset=utf-8",
             "wasm",
-            "the render module build is not on disk. Run bin/ocelli.sh wasm in the repository",
+            render_missing,
         ),
         "/lib/ocelli-wasm/ocelli_wasm_bg.wasm" => (
-            Some(root.join("crates/ocelli-wasm/pkg/ocelli_wasm_bg.wasm")),
+            Some(LibraryPayload::File(
+                root.join(render_dir).join("ocelli_wasm_bg.wasm"),
+            )),
             "application/wasm",
             "wasm",
-            "the render module build is not on disk. Run bin/ocelli.sh wasm in the repository",
+            render_missing,
         ),
         "/lib/ocelli-wasm-decode/ocelli_wasm.js" => (
-            Some(root.join("crates/ocelli-wasm/pkg-decode/ocelli_wasm.js")),
+            Some(LibraryPayload::File(
+                root.join(decode_dir).join("ocelli_wasm.js"),
+            )),
             "text/javascript; charset=utf-8",
             "wasm",
-            "the decode module build is not on disk. Run bin/ocelli.sh wasm-decode in the repository",
+            decode_missing,
         ),
         "/lib/ocelli-wasm-decode/ocelli_wasm_bg.wasm" => (
-            Some(root.join("crates/ocelli-wasm/pkg-decode/ocelli_wasm_bg.wasm")),
+            Some(LibraryPayload::File(
+                root.join(decode_dir).join("ocelli_wasm_bg.wasm"),
+            )),
             "application/wasm",
             "wasm",
-            "the decode module build is not on disk. Run bin/ocelli.sh wasm-decode in the repository",
+            decode_missing,
         ),
         "/lib/ocelli-video/ocelli_wasm.js" => (
-            Some(root.join("crates/ocelli-wasm/pkg-video/ocelli_wasm.js")),
+            Some(LibraryPayload::File(
+                root.join("crates/ocelli-wasm/pkg-video/ocelli_wasm.js"),
+            )),
             "text/javascript; charset=utf-8",
             "library",
             "the video module build is not on disk. Run bin/ocelli.sh wasm-video in the repository",
         ),
         "/lib/ocelli-video/ocelli_wasm_bg.wasm" => (
-            Some(root.join("crates/ocelli-wasm/pkg-video/ocelli_wasm_bg.wasm")),
+            Some(LibraryPayload::File(
+                root.join("crates/ocelli-wasm/pkg-video/ocelli_wasm_bg.wasm"),
+            )),
             "application/wasm",
             "library",
             "the video module build is not on disk. Run bin/ocelli.sh wasm-video in the repository",
         ),
+        "/lib/ocelli-volume/ocelli_wasm.js" => (
+            Some(LibraryPayload::File(
+                root.join(volume_dir).join("ocelli_wasm.js"),
+            )),
+            "text/javascript; charset=utf-8",
+            "wasm",
+            volume_missing,
+        ),
+        "/lib/ocelli-volume/ocelli_wasm_bg.wasm" => (
+            Some(LibraryPayload::File(
+                root.join(volume_dir).join("ocelli_wasm_bg.wasm"),
+            )),
+            "application/wasm",
+            "wasm",
+            volume_missing,
+        ),
+        "/lib/viewer-theme.js" => (
+            Some(LibraryPayload::Static(include_bytes!("viewer-theme.js"))),
+            "text/javascript; charset=utf-8",
+            "library",
+            "the static theme script has no file to miss",
+        ),
+        "/lib/viewer-theme.css" => (
+            Some(LibraryPayload::Static(include_bytes!("viewer-theme.css"))),
+            "text/css; charset=utf-8",
+            "library",
+            "the static theme style has no file to miss",
+        ),
+        "/lib/viewer-select.js" => (
+            Some(LibraryPayload::File(
+                root.join("examples/folder-viewer/dist/viewer-select.js"),
+            )),
+            "text/javascript; charset=utf-8",
+            "library",
+            "the viewer controls are not built. Run npm run build -w @ocelli/folder-viewer in the repository",
+        ),
         "/lib/dcmjs.js" => (
-            Some(root.join("node_modules/dcmjs/build/dcmjs.es.js")),
+            Some(LibraryPayload::File(
+                root.join("node_modules/dcmjs/build/dcmjs.es.js"),
+            )),
             "text/javascript; charset=utf-8",
             "library",
             "dcmjs is not installed. Run npm ci in the repository",
+        ),
+        // The compiled-in marks script, served from the same shared cache
+        // as the `/lib/` files instead of copied per request. There is no
+        // file behind the static entry, so the error code and message are
+        // never read.
+        "/mark-documents.mjs" => (
+            Some(LibraryPayload::Static(MARK_DOCUMENTS.as_bytes())),
+            "text/javascript; charset=utf-8",
+            "library",
+            "the static script has no file to miss",
         ),
         _ => (
             path.strip_prefix("/lib/ocelli-core/")
                 .and_then(|rest| rest.strip_suffix(".js"))
                 .and_then(|asked| LIBRARY_FILES.iter().find(|name| **name == asked))
-                .map(|name| root.join("packages/core/dist").join(format!("{name}.js"))),
+                .map(|name| {
+                    LibraryPayload::File(root.join("packages/core/dist").join(format!("{name}.js")))
+                }),
             "text/javascript; charset=utf-8",
             "library",
             "the library build is not on disk. Run npm run build -w @ocelli/core in the repository",
         ),
     };
-    let Some(file) = file else {
+    let Some(payload) = payload else {
         return text_reply(404, None, "not found");
     };
-    match std::fs::read(file) {
-        Ok(bytes) => bare(200, content_type, bytes),
-        Err(_) => text_reply(404, Some(code), missing),
-    }
+    // The bounded cache: one entry per resolved served file, never a
+    // request path, replaced and never added to. A failed read is not
+    // cached, so a missing build keeps answering its error, and the lock is
+    // held across the read so concurrent first requests share one read
+    // instead of racing two.
+    let bytes = match payload {
+        // The static script is pinned at compile time, so its entry
+        // needs no stat and no read, keyed by the one fixed route.
+        LibraryPayload::Static(static_bytes) => {
+            let mut held = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match held.get(std::path::Path::new(path)) {
+                Some(LibraryEntry::Static(bytes)) => std::sync::Arc::clone(bytes),
+                _ => {
+                    let bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(static_bytes);
+                    held.insert(
+                        std::path::PathBuf::from(path),
+                        LibraryEntry::Static(std::sync::Arc::clone(&bytes)),
+                    );
+                    bytes
+                }
+            }
+        }
+        LibraryPayload::File(file) => {
+            // The stat is taken before the cache lock, so a hit holds the
+            // lock only for the map lookup and compare. A rebuild landing
+            // between the stat and the read stores the new bytes under the
+            // old stat, which the next request's stat corrects with one
+            // extra read.
+            let stat = std::fs::metadata(&file);
+            let mut held = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match stat {
+                // Revalidation: one stat per request allocates nothing, and
+                // a length or modification time that differs from the
+                // entry's re-reads the file and replaces the entry, so a
+                // rebuild while the viewer runs is served fresh.
+                Ok(meta) => {
+                    let modified = meta.modified().ok();
+                    let mut cached = None;
+                    if let Some(LibraryEntry::File {
+                        len,
+                        modified: held_modified,
+                        bytes,
+                    }) = held.get(&file)
+                        && *len == meta.len()
+                        && *held_modified == modified
+                    {
+                        cached = Some(std::sync::Arc::clone(bytes));
+                    }
+                    match cached {
+                        Some(bytes) => bytes,
+                        None => match read(&file) {
+                            Ok(bytes) => {
+                                let bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(bytes);
+                                held.insert(
+                                    file.clone(),
+                                    LibraryEntry::File {
+                                        len: meta.len(),
+                                        modified,
+                                        bytes: std::sync::Arc::clone(&bytes),
+                                    },
+                                );
+                                bytes
+                            }
+                            Err(_) => return text_reply(404, Some(code), missing),
+                        },
+                    }
+                }
+                // A metadata error falls back to the old uncached read for
+                // this request, served and not stored.
+                Err(_) => match read(&file) {
+                    Ok(bytes) => std::sync::Arc::from(bytes),
+                    Err(_) => return text_reply(404, Some(code), missing),
+                },
+            }
+        }
+    };
+    shared(200, content_type, bytes)
 }
 
 fn held_reply(viewer: &Viewer) -> Reply {
@@ -1031,14 +1314,139 @@ fn page_reply() -> Reply {
     html_page(HtmlPage::Image)
 }
 
+/// The test-only arming switch, the environment variable `OCELLI_TEST_ARMING`,
+/// read once at startup into a lazy static and off by default.
+///
+/// When it is unset nothing test-only is served or armed: the page is served
+/// byte-identical to its literal, the page's query flags are inert on every
+/// code path, and the two trap routes answer 404 with
+/// `X-Ocelli-Error: test-arming`. Only the exact value `1` arms, through
+/// [`arming_from_env`]: `0`, the empty string and any other text stay
+/// unarmed, because a security toggle must fail closed. When it is set to
+/// `1`, the served viewer page carries the arming bootstrap, the two module
+/// routes the workers import serve the panic-probe trap builds, and the two
+/// trap routes serve those builds directly for the browser cases to assert.
+fn test_arming() -> bool {
+    static ARMING: OnceLock<bool> = OnceLock::new();
+    *ARMING.get_or_init(|| arming_from_env(std::env::var_os("OCELLI_TEST_ARMING").as_deref()))
+}
+
+/// The pure form of [`test_arming`]'s decision, so the exact-match rule is
+/// testable without the process environment. Only the exact value `1` arms:
+/// `0`, the empty string, any other text and unset all stay unarmed, because
+/// an operator who writes `OCELLI_TEST_ARMING=0` to be explicit must get a
+/// server that serves nothing test-only.
+fn arming_from_env(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
+}
+
+/// The page text one response serves.
+///
+/// Armed, the viewer page carries the bootstrap line ahead of its own
+/// scripts, and every policy for it is computed over the same text, so the
+/// inline hashes cover the bootstrap. Unarmed, the page constant itself,
+/// byte for byte. The More and Use pages carry no flags and are never armed.
+fn served_page_source(page: HtmlPage) -> &'static str {
+    served_page_source_arming(page, test_arming())
+}
+
+/// The pure form of [`served_page_source`], so the armed text is testable
+/// without the process environment.
+fn served_page_source_arming(page: HtmlPage, armed: bool) -> &'static str {
+    match page {
+        HtmlPage::Image if armed => armed_page_text(),
+        _ => page.source(),
+    }
+}
+
+/// The armed viewer page text, leaked once per process so the page policy
+/// cache can key on it. A page literal without the head marker serves
+/// unarmed, which keeps this total without a panic.
+fn armed_page_text() -> &'static str {
+    static ARMED: OnceLock<&'static str> = OnceLock::new();
+    ARMED.get_or_init(|| match PAGE.find(ARMING_HEAD) {
+        Some(at) => {
+            let mut text = String::with_capacity(PAGE.len() + ARMING_BOOTSTRAP.len());
+            text.push_str(&PAGE[..at + ARMING_HEAD.len()]);
+            text.push_str(ARMING_BOOTSTRAP);
+            text.push_str(&PAGE[at + ARMING_HEAD.len()..]);
+            Box::leak(text.into_boxed_str())
+        }
+        None => PAGE,
+    })
+}
+
 fn html_page(page: HtmlPage) -> Reply {
     let mut reply = bare(
         200,
         "text/html; charset=utf-8",
-        page.source().as_bytes().to_vec(),
+        served_page_source(page).as_bytes().to_vec(),
     );
     reply.html_page = Some(page);
     reply
+}
+
+/// `GET /lib/decode-trap-probe/...`, `GET /lib/render-trap-probe/...` and
+/// `GET /lib/volume-trap-probe/...`, the three trap-build routes.
+///
+/// Armed, they serve the panic-probe builds by their literal paths from the
+/// gitignored out-dirs, with the glue and binary content types, and a
+/// missing build answers 404 with `X-Ocelli-Error: wasm` naming its build
+/// command, the way `scripts/panic_probe.mjs` reports a missing probe
+/// module. Unarmed, they answer 404 with `X-Ocelli-Error: test-arming`, so
+/// nothing test-only is served and nothing arms. Any other path is 404.
+fn trap_probe_reply(root: &std::path::Path, path: &str, armed: bool) -> Reply {
+    if !armed {
+        return text_reply(
+            404,
+            Some("test-arming"),
+            "the trap routes serve nothing without OCELLI_TEST_ARMING",
+        );
+    }
+    let decode = "wasm-pack build crates/ocelli-wasm --target web --out-dir target/decode-trap-probe -- --no-default-features --features decode-worker,panic-probe";
+    let render = "wasm-pack build crates/ocelli-wasm --target web --out-dir target/render-trap-probe -- --features panic-probe";
+    let volume = "wasm-pack build crates/ocelli-wasm --target web --out-dir target/volume-trap-probe -- --no-default-features --features volume-worker,panic-probe";
+    let (file, content_type, command) = match path {
+        "/lib/decode-trap-probe/ocelli_wasm.js" => (
+            root.join("crates/ocelli-wasm/target/decode-trap-probe/ocelli_wasm.js"),
+            "text/javascript; charset=utf-8",
+            decode,
+        ),
+        "/lib/decode-trap-probe/ocelli_wasm_bg.wasm" => (
+            root.join("crates/ocelli-wasm/target/decode-trap-probe/ocelli_wasm_bg.wasm"),
+            "application/wasm",
+            decode,
+        ),
+        "/lib/render-trap-probe/ocelli_wasm.js" => (
+            root.join("crates/ocelli-wasm/target/render-trap-probe/ocelli_wasm.js"),
+            "text/javascript; charset=utf-8",
+            render,
+        ),
+        "/lib/render-trap-probe/ocelli_wasm_bg.wasm" => (
+            root.join("crates/ocelli-wasm/target/render-trap-probe/ocelli_wasm_bg.wasm"),
+            "application/wasm",
+            render,
+        ),
+        "/lib/volume-trap-probe/ocelli_wasm.js" => (
+            root.join("crates/ocelli-wasm/target/volume-trap-probe/ocelli_wasm.js"),
+            "text/javascript; charset=utf-8",
+            volume,
+        ),
+        "/lib/volume-trap-probe/ocelli_wasm_bg.wasm" => (
+            root.join("crates/ocelli-wasm/target/volume-trap-probe/ocelli_wasm_bg.wasm"),
+            "application/wasm",
+            volume,
+        ),
+        _ => return text_reply(404, None, "not found"),
+    };
+    match std::fs::read(file) {
+        Ok(bytes) => bare(200, content_type, bytes),
+        Err(_) => text_reply(
+            404,
+            Some("wasm"),
+            &format!("the trap probe build is not on disk. Build it with: {command}"),
+        ),
+    }
 }
 
 /// A waveform uses the same body home and native decode schedule as preview.
@@ -1147,13 +1555,30 @@ fn preview_route(
         );
     }
     if let Some(id) = request.file_id {
-        return preview_held(viewer, id, request.frame, stream);
+        return preview_held(viewer, id, request.frame, &request.display, stream);
     }
     let body = request.body;
     if !viewer.schedules() {
         // The direct path decodes on the caller, which is the thread that
-        // allocated the body here.
-        let mut reply = from_preview(preview_frame(&body, request.frame));
+        // allocated the body here. The frame checks run before the display
+        // headers resolve, the same order the held route keeps.
+        if let Err(error) = validate_frame_request(request.frame) {
+            retire_request_body(charge, body);
+            return (error_reply(error), None);
+        }
+        let display = match display_request_from(&request.display) {
+            Ok(display) => display,
+            Err(reply) => {
+                retire_request_body(charge, body);
+                return (reply, None);
+            }
+        };
+        let mut reply = match display {
+            Some(display) => {
+                from_display_preview(preview_display_frame(&body, request.frame, display))
+            }
+            None => from_preview(preview_frame(&body, request.frame)),
+        };
         if reply.status == 200 {
             reply.source = Some("body");
         }
@@ -1166,6 +1591,15 @@ fn preview_route(
         retire_request_body(charge, body);
         return (error_reply(error), None);
     }
+    // The display headers resolve after the frame and window checks above,
+    // F-246.
+    let display = match display_request_from(&request.display) {
+        Ok(display) => display,
+        Err(reply) => {
+            retire_request_body(charge, body);
+            return (reply, None);
+        }
+    };
     let home = charge.slot.as_ref().map(BodyPermit::worker);
     let mut live = || stream.is_none_or(peer_open);
     let Some(permit) = viewer.acquire_decode(home, &mut live) else {
@@ -1184,15 +1618,15 @@ fn preview_route(
     let job_gate = Arc::clone(&gate);
     let job_cache = cache.clone();
     let job_inflight = Arc::clone(&inflight);
-    let Some(outcome) =
-        permit.call(move || pooled_body_preview(body, frame, &job_inflight, &job_gate, &job_cache))
-    else {
+    let Some(outcome) = permit.call(move || {
+        pooled_body_preview(body, frame, display, &job_inflight, &job_gate, &job_cache)
+    }) else {
         return (busy_reply(), None);
     };
     let work = match outcome {
         PooledOutcome::Ready(work) => work,
         PooledOutcome::Congested(congested) => {
-            debug_assert_eq!(congested.place.grey_len(), congested.input.grey_len());
+            debug_assert_eq!(congested.place.grey_len(), congested.grey_len());
             let place = congested.place;
             let sample_charge = congested.sample_charge;
             // The samples stay charged as in flight until they are recycled,
@@ -1225,8 +1659,9 @@ fn preview_route(
                 return (busy_reply(), None);
             };
             let job_gate = Arc::clone(&gate);
+            let source = display.is_some().then_some([held.width, held.height]);
             let Some((rendered, held, phase)) =
-                permit.call(move || render_decoded(held, request.frame, &job_gate, claim))
+                permit.call(move || render_decoded(held, request.frame, display, &job_gate, claim))
             else {
                 // The job did not run. The closure, the claim and the frame
                 // inside it were dropped with it.
@@ -1241,11 +1676,21 @@ fn preview_route(
                 return (grey_busy_reply(), None);
             };
             let (preview, claim) = *done;
-            return reply_with_home(from_preview(preview), "body", permit, claim);
+            return reply_with_home(
+                from_preview_with_source(preview, source),
+                "body",
+                permit,
+                claim,
+            );
         }
     };
     merge_worker_phases(work.phase);
-    reply_with_home(from_preview(work.preview), "body", permit, work.claim)
+    reply_with_home(
+        from_preview_with_source(work.preview, work.source),
+        "body",
+        permit,
+        work.claim,
+    )
 }
 
 /// A 200 reply keeps its claim with the worker's way home. Any other reply
@@ -1311,6 +1756,7 @@ impl Drop for BodyHome {
 fn pooled_body_preview(
     body: BodyHome,
     request: FrameRequest,
+    display: Option<DisplayRequest>,
     inflight: &std::sync::atomic::AtomicUsize,
     gate: &Arc<GreyGate>,
     cache: &CacheHandle,
@@ -1333,12 +1779,14 @@ fn pooled_body_preview(
     drop(body);
     match decoded {
         Ok(held) => {
-            let (preview, claim) = match render_capped(&held, request, gate, None) {
+            let (source_width, source_height) = (held.width, held.height);
+            let (preview, claim) = match render_capped(&held, request, gate, None, display) {
                 Capped::Rendered(done) => *done,
                 Capped::Full(place) => {
                     return PooledOutcome::Congested(Box::new(CongestedWork {
                         input: RenderInput::Decoded(Box::new(held)),
                         sample_charge,
+                        display,
                         place,
                     }));
                 }
@@ -1352,6 +1800,7 @@ fn pooled_body_preview(
             cache.recycle_sample_buffer(samples);
             PooledOutcome::Ready(Box::new(PooledWork {
                 gone: false,
+                source: display.is_some().then_some([source_width, source_height]),
                 preview,
                 claim,
                 fresh: false,
@@ -1366,6 +1815,7 @@ fn pooled_body_preview(
             PooledOutcome::Ready(Box::new(PooledWork {
                 gone: false,
                 preview: Err(error),
+                source: None,
                 claim: None,
                 fresh: false,
                 phase: phases(),
@@ -1463,6 +1913,10 @@ fn peer_open(stream: &TcpStream) -> bool {
 struct PooledWork {
     gone: bool,
     preview: Result<Preview, PreviewError>,
+    /// The drawn frame's source extent for a display reply, F-246, written
+    /// to `X-Ocelli-Source-Width` and `X-Ocelli-Source-Height`. `None` for
+    /// every source-size reply.
+    source: Option<[u32; 2]>,
     /// The grey reply's bytes under the cap. Only a rendered grey has one.
     claim: Option<GreyClaim>,
     fresh: bool,
@@ -1492,6 +1946,23 @@ impl RenderInput {
         };
         grey_bytes(width, height, channels)
     }
+
+    /// The grey length one request waits for: the display target's byte
+    /// count when a display request drew, F-246, and the source grey's
+    /// otherwise. The channels the display reply carries are the held
+    /// frame's own, one monochrome byte or three colour bytes.
+    fn grey_len_for(&self, display: Option<DisplayRequest>) -> usize {
+        match display {
+            None => self.grey_len(),
+            Some(display) => {
+                let channels = match self {
+                    Self::Hit(held) => held.channels(),
+                    Self::Decoded(held) => held.channels(),
+                };
+                grey_bytes(display.target[0], display.target[1], channels)
+            }
+        }
+    }
 }
 
 /// What one decode worker job returned.
@@ -1510,8 +1981,17 @@ struct CongestedWork {
     input: RenderInput,
     /// Inflight charge on decoded samples, released when they are consumed.
     sample_charge: usize,
+    /// The deferred request's display request, F-246, else `None`.
+    display: Option<DisplayRequest>,
     /// The request's place in the queue, taken when the cap refused it.
     place: GreyWaiter,
+}
+
+impl CongestedWork {
+    /// The grey length the deferred request waits for.
+    fn grey_len(&self) -> usize {
+        self.input.grey_len_for(self.display)
+    }
 }
 
 /// One render under the grey cap.
@@ -1545,8 +2025,14 @@ fn render_capped(
     request: FrameRequest,
     gate: &Arc<GreyGate>,
     claim: Option<GreyClaim>,
+    display: Option<DisplayRequest>,
 ) -> Capped {
-    let len = grey_bytes(held.width, held.height, held.channels());
+    // F-246. A display reply is admitted by its target byte length, which
+    // the cap counts before the draw, never by the source grey's.
+    let len = match display {
+        None => grey_bytes(held.width, held.height, held.channels()),
+        Some(display) => grey_bytes(display.target[0], display.target[1], held.channels()),
+    };
     with_decode_workspace(|workspace| {
         if workspace.grey.capacity() > len.saturating_mul(2) {
             let oversized = std::mem::take(&mut workspace.grey);
@@ -1559,13 +2045,19 @@ fn render_capped(
             Ok(claim) => claim,
             Err(place) => return Capped::Full(place),
         };
-        let preview = render_held(
-            held,
-            request,
-            &mut workspace.scratch,
-            &mut workspace.colour,
-            &mut workspace.grey,
-        );
+        let preview = match display {
+            None => render_held(
+                held,
+                request,
+                &mut workspace.scratch,
+                &mut workspace.colour,
+                &mut workspace.grey,
+            ),
+            // The display draw is charged to the same workspace and the same
+            // claim, by the target length above.
+            Some(display) => crate::display::render_display_held(held, request, display, workspace)
+                .map(|drawn| drawn.preview),
+        };
         let reply = grey_capacity(&preview);
         // A refused render can leave its buffer here. One larger than the cap
         // is never kept, so it is freed before the settle.
@@ -1637,6 +2129,7 @@ fn wait_for_grey_until(
 fn render_decoded(
     held: Box<crate::preview::HeldFrame>,
     request: FrameRequest,
+    display: Option<DisplayRequest>,
     gate: &Arc<GreyGate>,
     claim: GreyClaim,
 ) -> (
@@ -1644,7 +2137,7 @@ fn render_decoded(
     Box<crate::preview::HeldFrame>,
     crate::preview::PhaseRecord,
 ) {
-    let rendered = render_capped(&held, request, gate, Some(claim));
+    let rendered = render_capped(&held, request, gate, Some(claim), display);
     (rendered, held, phases())
 }
 
@@ -1656,6 +2149,7 @@ fn preview_held_on_worker(
     viewer: &Viewer,
     id: FileId,
     request: FrameRequest,
+    headers: &DisplayHeaders,
     stream: Option<&TcpStream>,
 ) -> (Reply, Option<GreyHome>) {
     if let Err(error) = validate_frame_request(request) {
@@ -1691,6 +2185,12 @@ fn preview_held_on_worker(
                 return (error_reply(PreviewError::VideoFrameRequired), None);
             }
         };
+        // The display headers resolve after the held-file check above, so a
+        // gone file with an unusable target answers 410, F-246.
+        let display = match display_request_from(headers) {
+            Ok(display) => display,
+            Err(reply) => return (reply, None),
+        };
         let Some(permit) = viewer.acquire_decode(home, &mut live) else {
             return (busy_reply(), None);
         };
@@ -1705,6 +2205,7 @@ fn preview_held_on_worker(
             pooled_preview(
                 found,
                 request,
+                display,
                 job_claim,
                 &job_inflight,
                 &job_gate,
@@ -1716,7 +2217,7 @@ fn preview_held_on_worker(
         let work = match outcome {
             PooledOutcome::Ready(work) => work,
             PooledOutcome::Congested(congested) => {
-                debug_assert_eq!(congested.place.grey_len(), congested.input.grey_len());
+                debug_assert_eq!(congested.place.grey_len(), congested.grey_len());
                 let place = congested.place;
                 // The frame goes into the cache before the wait, so a waiting
                 // request holds no frame and no permit. After the wait it
@@ -1765,7 +2266,12 @@ fn preview_held_on_worker(
         } else {
             "held"
         };
-        return reply_with_home(from_preview(work.preview), source, permit, work.claim);
+        return reply_with_home(
+            from_preview_with_source(work.preview, work.source),
+            source,
+            permit,
+            work.claim,
+        );
     }
     (grey_busy_reply(), None)
 }
@@ -1783,6 +2289,7 @@ const GREY_ROUNDS: usize = 2;
 fn pooled_preview(
     found: PreviewSource,
     request: FrameRequest,
+    display: Option<DisplayRequest>,
     claim: Option<GreyClaim>,
     inflight: &std::sync::atomic::AtomicUsize,
     gate: &Arc<GreyGate>,
@@ -1800,27 +2307,33 @@ fn pooled_preview(
                 } else {
                     PreviewError::VideoFrameRequired
                 }),
+                source: None,
                 claim: None,
                 fresh: false,
                 phase: phases(),
                 decoded: None,
             }))
         }
-        PreviewSource::Hit(held) => match render_capped(&held, request, gate, claim) {
-            Capped::Full(place) => PooledOutcome::Congested(Box::new(CongestedWork {
-                input: RenderInput::Hit(held),
-                sample_charge: 0,
-                place,
-            })),
-            Capped::Rendered(done) => PooledOutcome::Ready(Box::new(PooledWork {
-                gone: false,
-                preview: done.0,
-                claim: done.1,
-                fresh: false,
-                phase: phases(),
-                decoded: None,
-            })),
-        },
+        PreviewSource::Hit(held) => {
+            let source = display.is_some().then_some([held.width, held.height]);
+            match render_capped(&held, request, gate, claim, display) {
+                Capped::Full(place) => PooledOutcome::Congested(Box::new(CongestedWork {
+                    input: RenderInput::Hit(held),
+                    sample_charge: 0,
+                    display,
+                    place,
+                })),
+                Capped::Rendered(done) => PooledOutcome::Ready(Box::new(PooledWork {
+                    gone: false,
+                    preview: done.0,
+                    source,
+                    claim: done.1,
+                    fresh: false,
+                    phase: phases(),
+                    decoded: None,
+                })),
+            }
+        }
         PreviewSource::Shared(bytes) => {
             let mut samples = Vec::new();
             let mut sample_charge = 0_usize;
@@ -1839,27 +2352,32 @@ fn pooled_preview(
             });
             drop(bytes);
             match decoded {
-                Ok(held) => match render_capped(&held, request, gate, claim) {
-                    Capped::Full(place) => PooledOutcome::Congested(Box::new(CongestedWork {
-                        input: RenderInput::Decoded(Box::new(held)),
-                        sample_charge,
-                        place,
-                    })),
-                    Capped::Rendered(done) => {
-                        let (preview, claim) = *done;
-                        PooledOutcome::Ready(Box::new(PooledWork {
-                            gone: false,
-                            preview,
-                            claim,
-                            fresh: decode_ticks() != before,
-                            phase: phases(),
-                            decoded: Some(DecodedWork {
-                                held,
-                                sample_charge,
-                            }),
-                        }))
+                Ok(held) => {
+                    let source = display.is_some().then_some([held.width, held.height]);
+                    match render_capped(&held, request, gate, claim, display) {
+                        Capped::Full(place) => PooledOutcome::Congested(Box::new(CongestedWork {
+                            input: RenderInput::Decoded(Box::new(held)),
+                            sample_charge,
+                            display,
+                            place,
+                        })),
+                        Capped::Rendered(done) => {
+                            let (preview, claim) = *done;
+                            PooledOutcome::Ready(Box::new(PooledWork {
+                                gone: false,
+                                preview,
+                                source,
+                                claim,
+                                fresh: decode_ticks() != before,
+                                phase: phases(),
+                                decoded: Some(DecodedWork {
+                                    held,
+                                    sample_charge,
+                                }),
+                            }))
+                        }
                     }
-                },
+                }
                 Err(error) => {
                     drop(claim);
                     cache.recycle_sample_buffer(std::mem::take(&mut samples));
@@ -1869,6 +2387,7 @@ fn pooled_preview(
                     PooledOutcome::Ready(Box::new(PooledWork {
                         gone: false,
                         preview: Err(error),
+                        source: None,
                         claim: None,
                         fresh: false,
                         phase: phases(),
@@ -1891,10 +2410,11 @@ fn preview_held(
     viewer: &Viewer,
     id: FileId,
     request: FrameRequest,
+    headers: &DisplayHeaders,
     stream: Option<&TcpStream>,
 ) -> (Reply, Option<GreyHome>) {
     if viewer.schedules() {
-        return preview_held_on_worker(viewer, id, request, stream);
+        return preview_held_on_worker(viewer, id, request, headers, stream);
     }
     if let Err(error) = validate_frame_request(request) {
         return (error_reply(error), None);
@@ -1905,6 +2425,20 @@ fn preview_held(
     if let Some(started) = lookup_started {
         note_lookup(started.elapsed().as_micros());
     }
+    // The display headers resolve here, after the held-file lookup could
+    // refuse a gone file and after the frame and window checks above, so a
+    // gone file with an unusable target answers 410 and the page's re-post
+    // recovery runs, F-246.
+    let display = match found {
+        PreviewSource::Gone => return (gone(), None),
+        PreviewSource::VideoRequired => {
+            return (error_reply(PreviewError::VideoFrameRequired), None);
+        }
+        PreviewSource::Hit(_) | PreviewSource::Shared(_) => match display_request_from(headers) {
+            Ok(display) => display,
+            Err(reply) => return (reply, None),
+        },
+    };
     // A free permit serves the request already read, including a client that
     // has finished sending. A thread waits for a permit only while that client
     // is still there, so a closed peer does not keep the connection slot.
@@ -1913,18 +2447,28 @@ fn preview_held(
         return (busy_reply(), None);
     };
     let workspace = &mut loan.workspace;
+    // The display reply's source extent, F-246. Every source-size reply
+    // leaves this `None` and keeps its own extent.
+    let mut source = None;
     let preview = match found {
         PreviewSource::Gone => return (gone(), None),
         PreviewSource::VideoRequired => {
             return (error_reply(PreviewError::VideoFrameRequired), None);
         }
-        PreviewSource::Hit(held) => render_held(
-            &held,
-            request,
-            &mut workspace.scratch,
-            &mut workspace.colour,
-            &mut workspace.grey,
-        ),
+        PreviewSource::Hit(held) => match display {
+            None => render_held(
+                &held,
+                request,
+                &mut workspace.scratch,
+                &mut workspace.colour,
+                &mut workspace.grey,
+            ),
+            Some(display) => {
+                source = Some([held.width, held.height]);
+                crate::display::render_display_held(&held, request, display, workspace)
+                    .map(|drawn| drawn.preview)
+            }
+        },
         PreviewSource::Shared(mut bytes) => {
             // The posted file stays in the cache for the whole decode.
             // The sample buffer is inflight only until it is stored. The
@@ -1956,13 +2500,20 @@ fn preview_held(
                     }
                     #[cfg(test)]
                     viewer.trace_inflight("frame");
-                    render_held(
-                        &held,
-                        request,
-                        &mut workspace.scratch,
-                        &mut workspace.colour,
-                        &mut workspace.grey,
-                    )
+                    match display {
+                        None => render_held(
+                            &held,
+                            request,
+                            &mut workspace.scratch,
+                            &mut workspace.colour,
+                            &mut workspace.grey,
+                        ),
+                        Some(display) => {
+                            source = Some([held.width, held.height]);
+                            crate::display::render_display_held(&held, request, display, workspace)
+                                .map(|drawn| drawn.preview)
+                        }
+                    }
                 }
                 Err(error) => {
                     viewer.recycle_sample_buffer(std::mem::take(&mut samples));
@@ -1975,7 +2526,7 @@ fn preview_held(
         }
     };
     loan.note_growth();
-    let mut reply = from_preview(preview);
+    let mut reply = from_preview_with_source(preview, source);
     if reply.status == 200 {
         reply.source = Some(if decode_ticks() == before {
             "held"
@@ -2298,6 +2849,18 @@ fn link_route(request: &Request) -> Reply {
     match link_json(&request.body) {
         Ok(json) => bare(200, "application/json; charset=utf-8", json.into_bytes()),
         Err(_) => text_reply(400, Some("link"), "the link request is not usable"),
+    }
+}
+
+/// `POST /cursor`: the patient-space linked cursor for stack targets.
+///
+/// The body carries every plane the answer needs, so this process holds
+/// nothing between requests and reads no file. A body it would not write is
+/// `400` with `X-Ocelli-Error: cursor`.
+fn cursor_route(request: &Request) -> Reply {
+    match cursor_json(&request.body) {
+        Ok(json) => bare(200, "application/json; charset=utf-8", json.into_bytes()),
+        Err(_) => text_reply(400, Some("cursor"), "the cursor request is not usable"),
     }
 }
 
@@ -2983,6 +3546,22 @@ fn parse_forget_ids(body: &[u8]) -> Option<Vec<FileId>> {
 }
 
 fn from_preview(result: Result<Preview, PreviewError>) -> Reply {
+    from_preview_with_source(result, None)
+}
+
+/// Assemble one display reply, F-246. The preview carries the target extent
+/// in its width and height and the source extent beside it.
+fn from_display_preview(result: Result<DisplayPreview, PreviewError>) -> Reply {
+    match result {
+        Ok(drawn) => from_preview_with_source(Ok(drawn.preview), Some(drawn.source)),
+        Err(error) => error_reply(error),
+    }
+}
+
+fn from_preview_with_source(
+    result: Result<Preview, PreviewError>,
+    source: Option<[u32; 2]>,
+) -> Reply {
     match result {
         Ok(preview) => {
             let corners = preview
@@ -2996,6 +3575,7 @@ fn from_preview(result: Result<Preview, PreviewError>) -> Reply {
                 grey: Some(Box::new(Grey {
                     width: preview.width,
                     height: preview.height,
+                    source,
                     frames: preview.frames,
                     auto: preview.auto.token(),
                     shown_frame: preview.frame,
@@ -3078,6 +3658,26 @@ fn bare(status: u16, content_type: &'static str, body: Vec<u8>) -> Reply {
         html_page: None,
         worker_policy: false,
         owner: None,
+    }
+}
+
+/// A library reply whose body is the shared immutable bytes the cache holds
+/// for its file. The reply borrows those bytes for the write instead of
+/// copying them per request. A first read copies the file once, into the
+/// cache's own allocation, and a revalidated read replaces that entry.
+fn shared(status: u16, content_type: &'static str, body: std::sync::Arc<[u8]>) -> Reply {
+    Reply {
+        status,
+        content_type,
+        error: None,
+        grey: None,
+        body: Vec::new(),
+        source: None,
+        file_id: None,
+        held_flag: None,
+        html_page: None,
+        worker_policy: false,
+        owner: Some(Box::new(ReplyOwner::Library(body))),
     }
 }
 
@@ -3206,7 +3806,7 @@ fn write_reply_by(
         if let (HtmlPage::Image, Some(p)) = (page, policy) {
             head.push_str(p);
         } else {
-            head.push_str(crate::csp::page_policy(page.source()));
+            head.push_str(crate::csp::page_policy(served_page_source(page)));
         }
         head.push_str("\r\n");
     }
@@ -3271,9 +3871,20 @@ fn write_reply_by(
         let width = format_window(grey.window_width);
         let flag = u8::from(grey.inverted);
         head.push_str(&format!(
-            "X-Ocelli-Width: {width_px}\r\nX-Ocelli-Height: {height}\r\nX-Ocelli-Frames: {frames}\r\nX-Ocelli-Auto-Window: {auto}\r\nX-Ocelli-Frame: {frame}\r\nX-Ocelli-Window-Center: {center}\r\nX-Ocelli-Window-Width: {width}\r\nX-Ocelli-Window-Function: {function}\r\nX-Ocelli-Invert: {flag}\r\n",
+            "X-Ocelli-Width: {width_px}\r\nX-Ocelli-Height: {height}\r\n",
             width_px = grey.width,
             height = grey.height,
+        ));
+        // F-246. A display reply carries its source extent beside the
+        // target extent, so the page never mistakes the target for the
+        // stored image. Source-size replies write neither header.
+        if let Some([source_width, source_height]) = grey.source {
+            head.push_str(&format!(
+                "X-Ocelli-Source-Width: {source_width}\r\nX-Ocelli-Source-Height: {source_height}\r\n"
+            ));
+        }
+        head.push_str(&format!(
+            "X-Ocelli-Frames: {frames}\r\nX-Ocelli-Auto-Window: {auto}\r\nX-Ocelli-Frame: {frame}\r\nX-Ocelli-Window-Center: {center}\r\nX-Ocelli-Window-Width: {width}\r\nX-Ocelli-Window-Function: {function}\r\nX-Ocelli-Invert: {flag}\r\n",
             frames = grey.frames,
             frame = grey.shown_frame,
             function = grey.window_function,
@@ -3529,6 +4140,7 @@ fn read_request_charged(
             body: Vec::new(),
             frame: FrameRequest::default(),
             file_id: None,
+            display: DisplayHeaders::default(),
             page: None,
             points: PointsHeader::Absent,
             shape: None,
@@ -3580,6 +4192,13 @@ fn read_request_charged(
                 400,
                 Some("link"),
                 "the link request is too large",
+            )));
+        }
+        Some(value) if parsed.path == "/cursor" && value > CURSOR_BODY_CAP => {
+            return Err(ReadStop::Reply(text_reply(
+                400,
+                Some("cursor"),
+                "the cursor request is too large",
             )));
         }
         Some(value) if parsed.path == "/forget" && value > FORGET_BODY_CAP => {
@@ -3701,6 +4320,7 @@ fn read_request_charged(
         body,
         frame: parsed.frame,
         file_id: parsed.file_id,
+        display: parsed.display,
         page: parsed.page,
         points: parsed.points,
         shape: parsed.shape,
@@ -3779,7 +4399,7 @@ fn native_video_route(
                 .prepare_video_source_permitted(file, headers.page, &mut || peer_open(stream))?;
             if headers.route == Route::Stream {
                 // An MPEG-2 source is decoded here, so its stream stays here.
-                if source.mpeg2().is_some() {
+                if source.decodes_locally() {
                     return Err(crate::video_source::SourceError::NativeProducer.into());
                 }
                 #[cfg(test)]
@@ -3809,7 +4429,7 @@ fn native_video_route(
                 // want, under a decode permit, and the frame is held before
                 // the reply, so the page draws it as any held video frame.
                 let source = viewer.video_frame_source(want)?;
-                if source.mpeg2().is_some() {
+                if source.decodes_locally() {
                     let counter = viewer.inflight_counter();
                     let decoded = if viewer.schedules() {
                         let permit = viewer
@@ -3826,6 +4446,8 @@ fn native_video_route(
                         viewer.qualify_video_frame(want, &source)?;
                         video_upload::decode_native(source, want, counter)?
                     };
+                    #[cfg(test)]
+                    viewer.video_upload_step(crate::held::UploadStage::Converted);
                     viewer.commit_video_frame(
                         want,
                         &decoded.source,
@@ -3855,7 +4477,7 @@ fn native_video_route(
             let source = viewer.video_frame_source(want)?;
             // F-242 lead ruling S1: a source this process decodes takes no
             // planes from the page, so its frames have one producer.
-            if source.mpeg2().is_some() {
+            if source.decodes_locally() {
                 return Err(crate::video_source::SourceError::NativeProducer.into());
             }
             let mut fixed = [0_u8; video_upload::HEADER_BYTES];
@@ -4482,6 +5104,11 @@ struct HeaderParts {
     points: PointsHeader,
     shape: Option<String>,
     region: Option<String>,
+    /// The F-246 display headers as they arrived, resolved on `/preview`
+    /// only, after that route's own held-file, frame and window checks. The
+    /// way `PointsHeader` is `/value`'s alone, a malformed display set never
+    /// refuses another route.
+    display: DisplayHeaders,
     close: bool,
 }
 
@@ -4544,8 +5171,21 @@ const fn digits(value: usize) -> usize {
 
 /// One listed image at its longest: a space, a UID, a space and a token.
 const LINK_IMAGE_MAX: usize = 1 + UID_MAX_CHARS + 1 + TOKEN_MAX_CHARS;
-/// `source <uid> <plane>` and its newline.
-const LINK_SOURCE_LINE_MAX: usize = SOURCE_WORD.len() + 1 + UID_MAX_CHARS + 1 + TOKEN_MAX_CHARS + 1;
+/// The longest purpose word, `grid`.
+const LINK_PURPOSE_MAX_CHARS: usize = 4;
+/// `source <cell> <purpose> <uid> <token>` and its newline. The cell field
+/// is a count of at most `COUNT_FIELD_CHARS` digits, so the bound holds
+/// whatever value the grammar admits, including a leading-zero cell.
+const LINK_SOURCE_LINE_MAX: usize = SOURCE_WORD.len()
+    + 1
+    + LINK_PURPOSE_MAX_CHARS
+    + 1
+    + COUNT_FIELD_CHARS
+    + 1
+    + UID_MAX_CHARS
+    + 1
+    + TOKEN_MAX_CHARS
+    + 1;
 /// `target <cell> <shown> <scroll>`, `FRAME_LIST_CAP` images and a newline.
 const LINK_TARGET_LINE_MAX: usize = TARGET_WORD.len()
     + 1
@@ -4556,13 +5196,61 @@ const LINK_TARGET_LINE_MAX: usize = TARGET_WORD.len()
     + 1
     + FRAME_LIST_CAP * LINK_IMAGE_MAX
     + 1;
-/// Every shown cell but the active one is a target.
-const LINK_TARGETS: usize = CELLS - 1;
+/// Every shown cell may be a target: a target line's cell may equal a
+/// source cell when the target holds a toggle, and the self pair is skipped
+/// rather than refusing the body.
+const LINK_TARGETS: usize = CELLS;
 /// Longest `/link` body. A longer one is refused from its declared length,
-/// before any of it is read. Its terms are the grammar in `link.rs`.
-const LINK_BODY_CAP: usize = LINK_SOURCE_LINE_MAX + LINK_TARGETS * LINK_TARGET_LINE_MAX;
+/// before any of it is read. Its terms are the grammar in `link.rs`:
+/// `LINK_SOURCES` source lines and `LINK_TARGETS` target lines.
+const LINK_BODY_CAP: usize =
+    LINK_SOURCES * LINK_SOURCE_LINE_MAX + LINK_TARGETS * LINK_TARGET_LINE_MAX;
 const _: () = assert!(LINK_BODY_CAP < BODY_CAP);
 const _: () = assert!(COUNT_FIELD_CHARS >= digits(FRAME_LIST_CAP - 1));
+
+/// `source <cell> <uid> <plane> <x> <y>` and its newline, each field at its
+/// longest. The cell field is a count of at most `COUNT_FIELD_CHARS`
+/// digits, so the bound holds whatever value the grammar admits, including
+/// a leading-zero cell, and the two number fields are the measured
+/// [`CURSOR_NUMBER_CHARS`] each.
+const CURSOR_SOURCE_LINE_MAX: usize = SOURCE_WORD.len()
+    + 1
+    + COUNT_FIELD_CHARS
+    + 1
+    + UID_MAX_CHARS
+    + 1
+    + TOKEN_MAX_CHARS
+    + 1
+    + CURSOR_NUMBER_CHARS
+    + 1
+    + CURSOR_NUMBER_CHARS
+    + 1;
+/// `point <uid> <x> <y> <z>` and its newline.
+const CURSOR_POINT_LINE_MAX: usize =
+    POINT_WORD.len() + 1 + UID_MAX_CHARS + 3 * (CURSOR_NUMBER_CHARS + 1) + 1;
+/// `target <cell> <shown>`, `FRAME_LIST_CAP` images and a newline. A
+/// cursor target line has no scroll field: a cursor target always follows
+/// the nearest slice.
+const CURSOR_TARGET_LINE_MAX: usize = TARGET_WORD.len()
+    + 1
+    + digits(CELLS - 1)
+    + 1
+    + digits(FRAME_LIST_CAP - 1)
+    + FRAME_LIST_CAP * LINK_IMAGE_MAX
+    + 1;
+/// Longest `/cursor` body. A longer one is refused from its declared
+/// length, before any of it is read. The grammar admits one head line and
+/// targets on every cell but the source's, so a stack-source body's
+/// longest form is a source line and `CELLS - 1` target lines, and an MPR
+/// body's is a point line and `CELLS` of them. The cap is the larger,
+/// which the point form is, so a body of exactly [`CURSOR_BODY_CAP`] bytes
+/// is a body the grammar admits.
+pub const CURSOR_BODY_CAP: usize = CURSOR_POINT_LINE_MAX + CELLS * CURSOR_TARGET_LINE_MAX;
+const _: () = assert!(
+    CURSOR_POINT_LINE_MAX + CELLS * CURSOR_TARGET_LINE_MAX
+        >= CURSOR_SOURCE_LINE_MAX + (CELLS - 1) * CURSOR_TARGET_LINE_MAX
+);
+const _: () = assert!(CURSOR_BODY_CAP < BODY_CAP);
 
 fn parse_header(header: &str) -> Result<HeaderParts, Reply> {
     let mut lines = header.split("\r\n");
@@ -4616,6 +5304,7 @@ fn parse_header(header: &str) -> Result<HeaderParts, Reply> {
     let mut seen_series = false;
     let mut seen_page = false;
     let mut seen_overlays = false;
+    let mut display = DisplayHeaders::default();
     let mut page = None;
     let mut shape = None;
     let mut region = None;
@@ -4709,6 +5398,21 @@ fn parse_header(header: &str) -> Result<HeaderParts, Reply> {
                 "1" => false,
                 _ => return Err(header_unusable()),
             };
+        } else if name.eq_ignore_ascii_case("x-ocelli-interpolation") {
+            if display.mode.is_some() {
+                display.unusable = true;
+            }
+            display.mode = parse_display_number(text);
+        } else if name.eq_ignore_ascii_case("x-ocelli-display-width") {
+            if display.width.is_some() {
+                display.unusable = true;
+            }
+            display.width = parse_display_number(text);
+        } else if name.eq_ignore_ascii_case("x-ocelli-display-height") {
+            if display.height.is_some() {
+                display.unusable = true;
+            }
+            display.height = parse_display_number(text);
         }
     }
     Ok(HeaderParts {
@@ -4721,8 +5425,75 @@ fn parse_header(header: &str) -> Result<HeaderParts, Reply> {
         points,
         shape,
         region,
+        display,
         close,
     })
+}
+
+/// The F-246 display headers as they arrived. They are resolved by
+/// `/preview` only, so a malformed or overlarge set never refuses another
+/// route, the way `PointsHeader` is `/value`'s alone.
+#[derive(Debug, Default)]
+struct DisplayHeaders {
+    mode: Option<u32>,
+    width: Option<u32>,
+    height: Option<u32>,
+    /// A display header arrived twice or was not a plain count.
+    unusable: bool,
+}
+
+/// Resolve the display headers on `/preview`, F-246. The three headers must
+/// occur together, once each, digits only. Unknown modes, partial sets,
+/// non-integers and a product that no u32 reply can carry refuse 400
+/// `interpolation`. A target above MAX_PIXELS refuses `too-large`, also
+/// before any allocation.
+///
+/// # Errors
+///
+/// [`display_request_unusable`] for an unusable or partial set, and the
+/// `too-large` reply for a target above the preview's pixel cap.
+fn display_request_from(headers: &DisplayHeaders) -> Result<Option<DisplayRequest>, Reply> {
+    if headers.unusable {
+        return Err(display_request_unusable());
+    }
+    let (Some(mode), Some(width), Some(height)) = (headers.mode, headers.width, headers.height)
+    else {
+        if headers.mode.is_none() && headers.width.is_none() && headers.height.is_none() {
+            return Ok(None);
+        }
+        return Err(display_request_unusable());
+    };
+    match DisplayRequest::new(mode, width, height) {
+        Ok(display) => Ok(Some(display)),
+        Err(DisplayRequestError::Mode | DisplayRequestError::Extent) => {
+            Err(display_request_unusable())
+        }
+        Err(DisplayRequestError::TooLarge) => Err(text_reply(
+            400,
+            Some("too-large"),
+            "the display target is larger than this preview will draw",
+        )),
+    }
+}
+
+/// One display header's unsigned integer, F-246. `None` for anything a u32
+/// does not read, including a leading `+` and a non-integer text: the plan's
+/// display request is a positive u32, and the refusal belongs to the route
+/// that resolves the headers.
+fn parse_display_number(text: &str) -> Option<u32> {
+    // Digits only. `parse` alone would also take a leading `+`.
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u32>().ok()
+}
+
+fn display_request_unusable() -> Reply {
+    text_reply(
+        400,
+        Some("interpolation"),
+        "the display request could not be applied",
+    )
 }
 
 fn connection_closes(value: &str) -> bool {
@@ -5807,6 +6578,7 @@ mod tests {
                 body,
                 frame: FrameRequest::default(),
                 file_id: None,
+                display: DisplayHeaders::default(),
                 page: None,
                 points: PointsHeader::Absent,
                 shape: None,
@@ -6075,10 +6847,10 @@ mod tests {
                 ("/lib/ocelli-core/index.js", "export const index = 1;\n"),
                 ("/lib/dcmjs.js", "export default {};\n"),
             ] {
-                let reply = library_reply(&root, path);
+                let reply = library_reply(&root, path, false);
                 if reply.status != 200
                     || reply.content_type != "text/javascript; charset=utf-8"
-                    || reply.body != body.as_bytes()
+                    || reply.bytes() != body.as_bytes()
                 {
                     return Err(format!("{path} answered {}", reply.status));
                 }
@@ -6092,7 +6864,7 @@ mod tests {
                 "/lib/other.js",
                 "/lib/dcmjs.es.js",
             ] {
-                let reply = library_reply(&root, path);
+                let reply = library_reply(&root, path, false);
                 if reply.status != 404 || reply.error.is_some() {
                     return Err(format!(
                         "{path} answered {} {:?}",
@@ -6106,7 +6878,7 @@ mod tests {
                 .iter()
                 .find(|name| **name != "index")
                 .ok_or_else(|| "the list has one name".to_owned())?;
-            let reply = library_reply(&root, &format!("/lib/ocelli-core/{absent}.js"));
+            let reply = library_reply(&root, &format!("/lib/ocelli-core/{absent}.js"), false);
             if reply.status != 404 || reply.error != Some("library") {
                 return Err(format!("a missing {absent} answered {}", reply.status));
             }
@@ -6117,12 +6889,421 @@ mod tests {
             {
                 return Err("a missing module did not name the library build".to_owned());
             }
-            let reply = library_reply(&root, "/lib/dcmjs.js");
+            // The dcmjs file was served once at the top of this test, so the
+            // process cache holds its bytes and answers from them, which is
+            // the read-once contract. The missing-file reply this assertion
+            // checks is the state of a server that has not yet read the
+            // file, so it goes through the seam with an empty map.
+            let fresh: std::sync::Mutex<LibraryBytes> =
+                std::sync::Mutex::new(std::collections::HashMap::new());
+            let read = |file: &std::path::Path| std::fs::read(file);
+            let reply = library_reply_through(&fresh, &root, "/lib/dcmjs.js", false, &read);
             if reply.status != 404
                 || reply.error != Some("library")
                 || reply.body != b"dcmjs is not installed. Run npm ci in the repository"
             {
                 return Err(format!("a missing dcmjs answered {}", reply.status));
+            }
+            Ok(())
+        })();
+        std::fs::remove_dir_all(&root).map_err(|error| error.to_string())?;
+        checked
+    }
+
+    #[test]
+    fn library_bytes_read_once_then_served_shared() -> Result<(), String> {
+        // The served library set is read once and shared while the file is
+        // unchanged: the same path requested twice drives one read through
+        // the seam, and both replies carry the file's own bytes with the
+        // unchanged content type. The listed index module's file was written
+        // by `library_root` as "export const index = 1;\n", and that exact
+        // content is the expected reply body. A rebuild of the file is
+        // covered by `library_cache_revalidates_the_file_it_holds`.
+        let root = library_root("cache-shared")?;
+        let checked = (|| {
+            let cache: std::sync::Mutex<LibraryBytes> =
+                std::sync::Mutex::new(std::collections::HashMap::new());
+            let reads = std::cell::RefCell::new(Vec::new());
+            let counted = |file: &std::path::Path| {
+                reads.borrow_mut().push(file.to_path_buf());
+                std::fs::read(file)
+            };
+            let served = root.join("packages/core/dist/index.js");
+            let body = b"export const index = 1;\n";
+            for _ in 0..2 {
+                let reply = library_reply_through(
+                    &cache,
+                    &root,
+                    "/lib/ocelli-core/index.js",
+                    false,
+                    &counted,
+                );
+                if reply.status != 200
+                    || reply.content_type != "text/javascript; charset=utf-8"
+                    || reply.bytes() != body
+                {
+                    return Err(format!("index answered {}", reply.status));
+                }
+            }
+            if reads.borrow().as_slice() != [served.as_path()] {
+                return Err(format!(
+                    "two requests drove {} reads, expected one read of the resolved dist path",
+                    reads.borrow().len()
+                ));
+            }
+            let held = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if held.len() != 1 || !held.contains_key(&served) {
+                return Err("the cache does not hold exactly the resolved file".to_owned());
+            }
+            drop(held);
+            // The file is rebuilt with a different length. The stat
+            // differs from the entry, so the cache re-reads the file,
+            // replaces the entry and serves the new bytes, as before the
+            // cache. Hand-counted: "export const index = 22;\n" is 25
+            // bytes, one longer than the cached 24.
+            let rebuilt = b"export const index = 22;\n";
+            std::fs::write(&served, rebuilt).map_err(|e| e.to_string())?;
+            let reply =
+                library_reply_through(&cache, &root, "/lib/ocelli-core/index.js", false, &counted);
+            if reply.status != 200 || reply.bytes() != rebuilt {
+                return Err("a rebuilt file was not served fresh".to_owned());
+            }
+            if reads.borrow().len() != 2 {
+                return Err(format!(
+                    "a rebuilt file drove {} reads, expected the re-read",
+                    reads.borrow().len()
+                ));
+            }
+            let held = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if held.len() != 1 || !held.contains_key(&served) {
+                return Err("a re-read added a second entry".to_owned());
+            }
+            Ok(())
+        })();
+        std::fs::remove_dir_all(&root).map_err(|error| error.to_string())?;
+        checked
+    }
+
+    #[test]
+    fn library_cache_revalidates_the_file_it_holds() -> Result<(), String> {
+        // The S49 rssfix ruling: every request stats the resolved file, and
+        // the cached entry is re-read and replaced when the stat's length
+        // or modification time differs from the entry's, so a rebuild while
+        // the viewer runs is served fresh. A metadata error falls back to
+        // the old uncached read for that request, and an unchanged file is
+        // read once across requests. The modification times are set
+        // explicitly with `FileTimes`, never by sleeping, so the rows do
+        // not depend on the clock. Hand-counted lengths: "export const
+        // index = 1;\n" is 24 bytes, "= 1234;\n" and "= 4321;\n" are 27,
+        // and "= 5;\n" is 24, so the same-length row keeps the length the
+        // entry holds and the last length row changes it under an unchanged
+        // time.
+        let root = library_root("cache-revalidate")?;
+        let checked = (|| {
+            let cache: std::sync::Mutex<LibraryBytes> =
+                std::sync::Mutex::new(std::collections::HashMap::new());
+            let reads = std::cell::RefCell::new(Vec::new());
+            let counted = |file: &std::path::Path| {
+                reads.borrow_mut().push(file.to_path_buf());
+                std::fs::read(file)
+            };
+            let served = root.join("packages/core/dist/index.js");
+            let set_mtime = |seconds: u64| -> Result<(), String> {
+                let file = std::fs::File::options()
+                    .write(true)
+                    .open(&served)
+                    .map_err(|error| error.to_string())?;
+                file.set_times(std::fs::FileTimes::new().set_modified(
+                    std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds),
+                ))
+                .map_err(|error| error.to_string())
+            };
+            let served_bytes = |row: &str, reply: &Reply, expected: &[u8]| -> Result<(), String> {
+                if reply.status != 200 {
+                    return Err(format!("{row} answered {}", reply.status));
+                }
+                if reply.content_type != "text/javascript; charset=utf-8" {
+                    return Err(format!("{row} answered {}", reply.content_type));
+                }
+                if reply.bytes() != expected {
+                    return Err(format!("{row} served stale or wrong bytes"));
+                }
+                Ok(())
+            };
+            // The first request reads the file once.
+            let reply =
+                library_reply_through(&cache, &root, "/lib/ocelli-core/index.js", false, &counted);
+            served_bytes("the first request", &reply, b"export const index = 1;\n")?;
+            if reads.borrow().len() != 1 {
+                return Err(format!(
+                    "the first request drove {} reads, expected one",
+                    reads.borrow().len()
+                ));
+            }
+            // A rebuild with a different length is served fresh, whatever
+            // its modification time.
+            let rebuilt = b"export const index = 1234;\n";
+            std::fs::write(&served, rebuilt).map_err(|e| e.to_string())?;
+            let reply =
+                library_reply_through(&cache, &root, "/lib/ocelli-core/index.js", false, &counted);
+            served_bytes("the rebuilt length row", &reply, rebuilt)?;
+            if reads.borrow().len() != 2 {
+                return Err(format!(
+                    "a different length drove {} reads, expected the re-read",
+                    reads.borrow().len()
+                ));
+            }
+            // A rebuild with the same length and an explicitly newer
+            // modification time is served fresh too. "export const index =
+            // 4321;\n" is also 27 bytes, and 1_900_000_000 is a fixed
+            // instant after today, so only the time differs.
+            let rebuilt = b"export const index = 4321;\n";
+            std::fs::write(&served, rebuilt).map_err(|e| e.to_string())?;
+            set_mtime(1_900_000_000)?;
+            let reply =
+                library_reply_through(&cache, &root, "/lib/ocelli-core/index.js", false, &counted);
+            served_bytes("the newer time row", &reply, rebuilt)?;
+            if reads.borrow().len() != 3 {
+                return Err(format!(
+                    "a newer modification time drove {} reads, expected the re-read",
+                    reads.borrow().len()
+                ));
+            }
+            // Either difference is enough: the length changes back under an
+            // unchanged modification time, and the file is still served
+            // fresh. "export const index = 5;\n" is 24 bytes, against the
+            // 27 the entry holds, and the time is set to the same fixed
+            // instant the entry now holds.
+            let rebuilt = b"export const index = 5;\n";
+            std::fs::write(&served, rebuilt).map_err(|e| e.to_string())?;
+            set_mtime(1_900_000_000)?;
+            let reply =
+                library_reply_through(&cache, &root, "/lib/ocelli-core/index.js", false, &counted);
+            served_bytes("the equal time row", &reply, rebuilt)?;
+            if reads.borrow().len() != 4 {
+                return Err(format!(
+                    "a different length under an equal time drove {} reads, expected the re-read",
+                    reads.borrow().len()
+                ));
+            }
+            // The unchanged file is read once across requests: two further
+            // requests drive no read at all.
+            for _ in 0..2 {
+                let reply = library_reply_through(
+                    &cache,
+                    &root,
+                    "/lib/ocelli-core/index.js",
+                    false,
+                    &counted,
+                );
+                served_bytes("the unchanged row", &reply, rebuilt)?;
+            }
+            if reads.borrow().len() != 4 {
+                return Err(format!(
+                    "unchanged requests drove {} reads, expected four",
+                    reads.borrow().len()
+                ));
+            }
+            // A metadata error falls back to the old uncached read for that
+            // request. The file is gone, so the stat fails, and the seam
+            // read stands in for a rebuild that answers: each request reads
+            // once, so the second request reads again instead of serving
+            // the first request's bytes.
+            std::fs::remove_file(&served).map_err(|e| e.to_string())?;
+            let fallback = |file: &std::path::Path| -> std::io::Result<Vec<u8>> {
+                reads.borrow_mut().push(file.to_path_buf());
+                Ok(b"export const rebuilt = 1;\n".to_vec())
+            };
+            for _ in 0..2 {
+                let reply = library_reply_through(
+                    &cache,
+                    &root,
+                    "/lib/ocelli-core/index.js",
+                    false,
+                    &fallback,
+                );
+                served_bytes(
+                    "the metadata error row",
+                    &reply,
+                    b"export const rebuilt = 1;\n",
+                )?;
+            }
+            if reads.borrow().len() != 6 {
+                return Err(format!(
+                    "a metadata error drove {} reads, expected one uncached read per request",
+                    reads.borrow().len()
+                ));
+            }
+            // A read error after a successful stat is not cached either:
+            // the file is on disk, so the stat succeeds, and the seam read
+            // stands in for a permission refusal or a file removed between
+            // the stat and the read. The reply is the 404 with its error
+            // code, the held entry keeps the bytes it already had, and the
+            // next request through a working read serves the file. Hand
+            // count: "export const index = 7;\n" is 24 bytes, the same
+            // length the entry holds, so the recovery read is driven by the
+            // fresh modification time alone.
+            let rebuilt = b"export const index = 7;\n";
+            std::fs::write(&served, rebuilt).map_err(|e| e.to_string())?;
+            let failing = |file: &std::path::Path| -> std::io::Result<Vec<u8>> {
+                reads.borrow_mut().push(file.to_path_buf());
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "the seam read refused",
+                ))
+            };
+            let reply =
+                library_reply_through(&cache, &root, "/lib/ocelli-core/index.js", false, &failing);
+            if reply.status != 404 || reply.error != Some("library") {
+                return Err(format!(
+                    "a read error after a stat answered {} {:?}",
+                    reply.status, reply.error
+                ));
+            }
+            if reply.body
+                != b"the library build is not on disk. Run npm run build -w @ocelli/core in the repository"
+            {
+                return Err("a read error after a stat did not name the library build".to_owned());
+            }
+            if reads.borrow().len() != 7 {
+                return Err(format!(
+                    "a read error after a stat drove {} reads, expected the one failed read",
+                    reads.borrow().len()
+                ));
+            }
+            match cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&served)
+            {
+                Some(LibraryEntry::File { bytes, .. })
+                    if bytes.as_ref() == &b"export const index = 5;\n"[..] => {}
+                _ => return Err("a failed read replaced the held entry".to_owned()),
+            }
+            let reply =
+                library_reply_through(&cache, &root, "/lib/ocelli-core/index.js", false, &counted);
+            served_bytes("the recovery row", &reply, rebuilt)?;
+            if reads.borrow().len() != 8 {
+                return Err(format!(
+                    "the recovery request drove {} reads, expected the re-read",
+                    reads.borrow().len()
+                ));
+            }
+            Ok(())
+        })();
+        std::fs::remove_dir_all(&root).map_err(|error| error.to_string())?;
+        checked
+    }
+
+    #[test]
+    fn mark_documents_is_served_from_the_shared_cache() -> Result<(), String> {
+        // N1. The compiled-in marks script is served from the same shared
+        // cache as the `/lib/` files instead of copied per request: the one
+        // fixed route resolves to one static entry, no file is read through
+        // the seam, the served bytes are the compiled-in script itself, and
+        // two requests leave the map holding that one entry.
+        let cache: std::sync::Mutex<LibraryBytes> =
+            std::sync::Mutex::new(std::collections::HashMap::new());
+        let reads = std::cell::RefCell::new(Vec::new());
+        let counted = |file: &std::path::Path| {
+            reads.borrow_mut().push(file.to_path_buf());
+            std::fs::read(file)
+        };
+        for _ in 0..2 {
+            let reply = library_reply_through(
+                &cache,
+                std::path::Path::new(""),
+                "/mark-documents.mjs",
+                false,
+                &counted,
+            );
+            if reply.status != 200
+                || reply.content_type != "text/javascript; charset=utf-8"
+                || reply.bytes() != MARK_DOCUMENTS.as_bytes()
+            {
+                return Err(format!("/mark-documents.mjs answered {}", reply.status));
+            }
+        }
+        if !reads.borrow().is_empty() {
+            return Err("the static route drove a file read".to_owned());
+        }
+        let held = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if held.len() != 1 || !held.contains_key(std::path::Path::new("/mark-documents.mjs")) {
+            return Err("the static route never entered the shared cache".to_owned());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn library_cache_refuses_outside_paths_and_never_caches_them() -> Result<(), String> {
+        // The bound: only a path that resolves to a served file reaches the
+        // map. Every refused path answers as before, drives no read through
+        // the seam, and leaves the map empty, including a listed name whose
+        // build is missing, which keeps its library error and is not cached.
+        let root = library_root("cache-bound")?;
+        let checked = (|| {
+            let cache: std::sync::Mutex<LibraryBytes> =
+                std::sync::Mutex::new(std::collections::HashMap::new());
+            let reads = std::cell::RefCell::new(Vec::new());
+            let counted = |file: &std::path::Path| {
+                reads.borrow_mut().push(file.to_path_buf());
+                std::fs::read(file)
+            };
+            for path in [
+                "/lib/ocelli-core/index.test.js",
+                "/lib/ocelli-core/other.js",
+                "/lib/ocelli-core/../x.js",
+                "/lib/ocelli-core/index",
+                "/lib/other.js",
+                "/lib/dcmjs.es.js",
+            ] {
+                let reply = library_reply_through(&cache, &root, path, false, &counted);
+                if reply.status != 404 || reply.error.is_some() {
+                    return Err(format!(
+                        "{path} answered {} {:?} instead of the plain refusal",
+                        reply.status, reply.error
+                    ));
+                }
+                if !reads.borrow().is_empty() {
+                    return Err(format!("{path} drove a read"));
+                }
+                if !cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty()
+                {
+                    return Err(format!("{path} entered the cache"));
+                }
+            }
+            let absent = LIBRARY_FILES
+                .iter()
+                .find(|name| **name != "index")
+                .ok_or_else(|| "the list has one name".to_owned())?;
+            let reply = library_reply_through(
+                &cache,
+                &root,
+                &format!("/lib/ocelli-core/{absent}.js"),
+                false,
+                &counted,
+            );
+            if reply.status != 404 || reply.error != Some("library") {
+                return Err(format!("a missing {absent} answered {}", reply.status));
+            }
+            if reads.borrow().len() != 1 {
+                return Err("the missing build was not read once".to_owned());
+            }
+            if !cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+            {
+                return Err("a failed read was cached".to_owned());
             }
             Ok(())
         })();
@@ -6151,10 +7332,10 @@ mod tests {
                     &bytes,
                 )
                 .map_err(|e| e.to_string())?;
-                let reply = library_reply(&root, &format!("/lib/ocelli-core/{name}.js"));
+                let reply = library_reply(&root, &format!("/lib/ocelli-core/{name}.js"), false);
                 assert_eq!(reply.status, 200);
                 assert_eq!(reply.content_type, "text/javascript; charset=utf-8");
-                assert_eq!(reply.body, bytes.as_bytes());
+                assert_eq!(reply.bytes(), bytes.as_bytes());
             }
             let video = root.join("crates/ocelli-wasm/pkg-video");
             std::fs::create_dir_all(&video).map_err(|e| e.to_string())?;
@@ -6171,17 +7352,17 @@ mod tests {
                 ),
             ] {
                 let path = format!("/lib/ocelli-video/{name}");
-                let missing = library_reply(&root, &path);
+                let missing = library_reply(&root, &path, false);
                 assert_eq!(missing.status, 404);
                 assert_eq!(missing.error, Some("library"));
                 assert!(
                     String::from_utf8_lossy(&missing.body).contains("bin/ocelli.sh wasm-video")
                 );
                 std::fs::write(video.join(name), bytes).map_err(|e| e.to_string())?;
-                let reply = library_reply(&root, &path);
+                let reply = library_reply(&root, &path, false);
                 assert_eq!(reply.status, 200);
                 assert_eq!(reply.content_type, mime);
-                assert_eq!(reply.body, bytes);
+                assert_eq!(reply.bytes(), bytes);
             }
             Ok(())
         })();
@@ -6197,6 +7378,7 @@ mod tests {
             body: Vec::new(),
             frame: FrameRequest::default(),
             file_id: None,
+            display: DisplayHeaders::default(),
             page: None,
             points: PointsHeader::Absent,
             shape: None,
@@ -6221,8 +7403,10 @@ mod tests {
         if built {
             let render = root.join("crates/ocelli-wasm/pkg");
             let decode = root.join("crates/ocelli-wasm/pkg-decode");
+            let volume = root.join("crates/ocelli-wasm/pkg-volume");
             std::fs::create_dir_all(&render).map_err(|error| error.to_string())?;
             std::fs::create_dir_all(&decode).map_err(|error| error.to_string())?;
+            std::fs::create_dir_all(&volume).map_err(|error| error.to_string())?;
             std::fs::write(
                 render.join("ocelli_wasm.js"),
                 b"// synthetic render glue fixture\n",
@@ -6243,8 +7427,301 @@ mod tests {
                 b"synthetic decode binary fixture",
             )
             .map_err(|error| error.to_string())?;
+            std::fs::write(
+                volume.join("ocelli_wasm.js"),
+                b"// synthetic volume glue fixture\n",
+            )
+            .map_err(|error| error.to_string())?;
+            std::fs::write(
+                volume.join("ocelli_wasm_bg.wasm"),
+                b"synthetic volume binary fixture",
+            )
+            .map_err(|error| error.to_string())?;
         }
         Ok(root)
+    }
+
+    /// A root that also holds the trap-probe out-dirs, so the armed
+    /// routes and remap read real files. Plain non-DICOM fixture bytes only.
+    fn f202_trap_arming_root(name: &str, built: bool) -> Result<std::path::PathBuf, String> {
+        let root = f202_worker_asset_root(name, true)?;
+        if built {
+            let decode = root.join("crates/ocelli-wasm/target/decode-trap-probe");
+            let render = root.join("crates/ocelli-wasm/target/render-trap-probe");
+            let volume = root.join("crates/ocelli-wasm/target/volume-trap-probe");
+            std::fs::create_dir_all(&decode).map_err(|error| error.to_string())?;
+            std::fs::create_dir_all(&render).map_err(|error| error.to_string())?;
+            std::fs::create_dir_all(&volume).map_err(|error| error.to_string())?;
+            std::fs::write(
+                decode.join("ocelli_wasm.js"),
+                b"// synthetic decode trap glue fixture\n",
+            )
+            .map_err(|error| error.to_string())?;
+            std::fs::write(
+                decode.join("ocelli_wasm_bg.wasm"),
+                b"synthetic decode trap binary fixture",
+            )
+            .map_err(|error| error.to_string())?;
+            std::fs::write(
+                render.join("ocelli_wasm.js"),
+                b"// synthetic render trap glue fixture\n",
+            )
+            .map_err(|error| error.to_string())?;
+            std::fs::write(
+                render.join("ocelli_wasm_bg.wasm"),
+                b"synthetic render trap binary fixture",
+            )
+            .map_err(|error| error.to_string())?;
+            std::fs::write(
+                volume.join("ocelli_wasm.js"),
+                b"// synthetic volume trap glue fixture\n",
+            )
+            .map_err(|error| error.to_string())?;
+            std::fs::write(
+                volume.join("ocelli_wasm_bg.wasm"),
+                b"synthetic volume trap binary fixture",
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        Ok(root)
+    }
+
+    #[test]
+    fn f202_trap_arming_arms_only_on_the_exact_value_one() -> Result<(), String> {
+        // The arming toggle fails closed: only the exact value `1` arms.
+        // `0`, the empty string and unset all stay unarmed, because an
+        // operator who writes OCELLI_TEST_ARMING=0 to be explicit must get
+        // a server that serves nothing test-only. The values are passed
+        // in, so the case never reads the process environment.
+        if !arming_from_env(Some(std::ffi::OsStr::new("1"))) {
+            return Err("the exact value 1 did not arm".to_owned());
+        }
+        for value in ["0", ""] {
+            if arming_from_env(Some(std::ffi::OsStr::new(value))) {
+                return Err(format!("the value {value:?} armed"));
+            }
+        }
+        if arming_from_env(None) {
+            return Err("an unset arming setting armed".to_owned());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn f202_trap_arming_unarmed_trap_routes_answer_test_arming() -> Result<(), String> {
+        // Without the arming setting nothing test-only is served: the trap
+        // routes, the decode and render pair and the volume pair, answer
+        // 404 with `X-Ocelli-Error: test-arming`, and the page is the
+        // literal. The unarmed state is passed in rather than read through
+        // `test_arming`, so the case cannot go red because the shell that
+        // ran cargo test exports the setting. The unarmed answer is decided
+        // before any filesystem read, so the root here is never touched.
+        // The volume pair's row is review pass 3 S1: the arming shape is
+        // F-202's exactly, and nothing in an unarmed build can arm it, so
+        // the fail-closed answer is what watches the volume routes for the
+        // wasm binary too.
+        let root = std::path::Path::new("unused-unarmed-root");
+        for path in [
+            "/lib/decode-trap-probe/ocelli_wasm.js",
+            "/lib/decode-trap-probe/ocelli_wasm_bg.wasm",
+            "/lib/render-trap-probe/ocelli_wasm.js",
+            "/lib/render-trap-probe/ocelli_wasm_bg.wasm",
+            "/lib/volume-trap-probe/ocelli_wasm.js",
+            "/lib/volume-trap-probe/ocelli_wasm_bg.wasm",
+        ] {
+            let reply = trap_probe_reply(root, path, false);
+            if reply.status != 404 || reply.error != Some("test-arming") {
+                return Err(format!(
+                    "{path} answered {} {:?}",
+                    reply.status, reply.error
+                ));
+            }
+        }
+        if served_page_source_arming(HtmlPage::Image, false) != PAGE {
+            return Err("the unarmed page is not the page literal".to_owned());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn f202_trap_arming_armed_trap_routes_serve_the_probe_builds() -> Result<(), String> {
+        // Armed, the two trap routes serve the panic-probe builds by their
+        // literal paths with the glue and binary content types, and a
+        // missing build answers the wasm error naming its build command.
+        let root = f202_trap_arming_root("trap-routes", true)?;
+        let checked = (|| {
+            for (path, bytes, mime) in [
+                (
+                    "/lib/decode-trap-probe/ocelli_wasm.js",
+                    b"// synthetic decode trap glue fixture\n".as_slice(),
+                    "text/javascript; charset=utf-8",
+                ),
+                (
+                    "/lib/decode-trap-probe/ocelli_wasm_bg.wasm",
+                    b"synthetic decode trap binary fixture".as_slice(),
+                    "application/wasm",
+                ),
+                (
+                    "/lib/render-trap-probe/ocelli_wasm.js",
+                    b"// synthetic render trap glue fixture\n".as_slice(),
+                    "text/javascript; charset=utf-8",
+                ),
+                (
+                    "/lib/render-trap-probe/ocelli_wasm_bg.wasm",
+                    b"synthetic render trap binary fixture".as_slice(),
+                    "application/wasm",
+                ),
+                (
+                    "/lib/volume-trap-probe/ocelli_wasm.js",
+                    b"// synthetic volume trap glue fixture\n".as_slice(),
+                    "text/javascript; charset=utf-8",
+                ),
+                (
+                    "/lib/volume-trap-probe/ocelli_wasm_bg.wasm",
+                    b"synthetic volume trap binary fixture".as_slice(),
+                    "application/wasm",
+                ),
+            ] {
+                let reply = trap_probe_reply(&root, path, true);
+                if reply.status != 200
+                    || reply.content_type != mime
+                    || reply.body != bytes
+                    || reply.error.is_some()
+                {
+                    return Err(format!("{path} answered {}", reply.status));
+                }
+            }
+            let other = trap_probe_reply(&root, "/lib/decode-trap-probe/other.js", true);
+            if other.status != 404 || other.error.is_some() {
+                return Err(format!("an unlisted trap path answered {}", other.status));
+            }
+            Ok(())
+        })();
+        std::fs::remove_dir_all(root).map_err(|error| error.to_string())?;
+        checked?;
+        let root = f202_trap_arming_root("trap-routes-missing", false)?;
+        let checked = (|| {
+            for (path, command) in [
+                (
+                    "/lib/decode-trap-probe/ocelli_wasm_bg.wasm",
+                    "--out-dir target/decode-trap-probe",
+                ),
+                (
+                    "/lib/render-trap-probe/ocelli_wasm_bg.wasm",
+                    "--out-dir target/render-trap-probe",
+                ),
+                (
+                    "/lib/volume-trap-probe/ocelli_wasm_bg.wasm",
+                    "--out-dir target/volume-trap-probe",
+                ),
+            ] {
+                let reply = trap_probe_reply(&root, path, true);
+                if reply.status != 404 || reply.error != Some("wasm") {
+                    return Err(format!("{path} answered {}", reply.status));
+                }
+                if !String::from_utf8_lossy(&reply.body).contains(command) {
+                    return Err(format!("{path} did not name {command}"));
+                }
+            }
+            Ok(())
+        })();
+        std::fs::remove_dir_all(root).map_err(|error| error.to_string())?;
+        checked
+    }
+
+    #[test]
+    fn f202_trap_arming_armed_module_routes_serve_the_trap_builds() -> Result<(), String> {
+        // Armed, the three module routes the workers already import serve
+        // the trap-probe builds, so a worker's own instance is the probe
+        // build. Unarmed, the same routes serve the pkg builds, byte for
+        // byte.
+        let root = f202_trap_arming_root("trap-remap", true)?;
+        let checked = (|| {
+            for (path, bytes, mime) in [
+                (
+                    "/lib/ocelli-wasm-decode/ocelli_wasm.js",
+                    b"// synthetic decode trap glue fixture\n".as_slice(),
+                    "text/javascript; charset=utf-8",
+                ),
+                (
+                    "/lib/ocelli-wasm-decode/ocelli_wasm_bg.wasm",
+                    b"synthetic decode trap binary fixture".as_slice(),
+                    "application/wasm",
+                ),
+                (
+                    "/lib/ocelli-wasm/ocelli_wasm.js",
+                    b"// synthetic render trap glue fixture\n".as_slice(),
+                    "text/javascript; charset=utf-8",
+                ),
+                (
+                    "/lib/ocelli-wasm/ocelli_wasm_bg.wasm",
+                    b"synthetic render trap binary fixture".as_slice(),
+                    "application/wasm",
+                ),
+                (
+                    "/lib/ocelli-volume/ocelli_wasm.js",
+                    b"// synthetic volume trap glue fixture\n".as_slice(),
+                    "text/javascript; charset=utf-8",
+                ),
+                (
+                    "/lib/ocelli-volume/ocelli_wasm_bg.wasm",
+                    b"synthetic volume trap binary fixture".as_slice(),
+                    "application/wasm",
+                ),
+            ] {
+                let reply = library_reply(&root, path, true);
+                if reply.status != 200
+                    || reply.content_type != mime
+                    || reply.bytes() != bytes
+                    || reply.error.is_some()
+                {
+                    if reply.status == 200 && reply.content_type == mime && reply.bytes() != bytes {
+                        return Err(format!("armed {path} served the unarmed build"));
+                    }
+                    return Err(format!("armed {path} answered {}", reply.status));
+                }
+                let plain = library_reply(&root, path, false);
+                if plain.status != 200 || plain.error.is_some() {
+                    return Err(format!("unarmed {path} answered {}", plain.status));
+                }
+                if plain.bytes() == bytes {
+                    return Err(format!("unarmed {path} served the trap build"));
+                }
+            }
+            Ok(())
+        })();
+        std::fs::remove_dir_all(root).map_err(|error| error.to_string())?;
+        checked
+    }
+
+    #[test]
+    fn f202_trap_arming_the_armed_page_carries_the_bootstrap_and_its_policy() -> Result<(), String>
+    {
+        // Armed, the served viewer page carries the one-line bootstrap ahead
+        // of the page's own scripts, and the policy computed over the armed
+        // text differs from the page literal's, because its inline hashes
+        // cover the bootstrap. The unarmed policy is unchanged.
+        let armed = served_page_source_arming(HtmlPage::Image, true);
+        if armed == PAGE {
+            return Err("the armed page is the unarmed page literal".to_owned());
+        }
+        let bootstrap = "<script>window.__ocelliTestArming=true;</script>\n";
+        let head = match armed.find("<head>\n") {
+            Some(at) => at,
+            None => return Err("the armed page has no head element".to_owned()),
+        };
+        if !armed[head + "<head>\n".len()..].starts_with(bootstrap) {
+            return Err("the bootstrap is not the first line after head".to_owned());
+        }
+        if armed.len() != PAGE.len() + bootstrap.len() {
+            return Err("the armed page is not the page literal plus one line".to_owned());
+        }
+        let armed_policy = crate::csp::configured_main_policy(armed, &[]);
+        let plain_policy = crate::csp::page_policy(PAGE);
+        if armed_policy == plain_policy {
+            return Err("the armed policy does not cover the bootstrap".to_owned());
+        }
+        Ok(())
     }
 
     #[test]
@@ -6298,10 +7775,10 @@ mod tests {
                     "application/wasm",
                 ),
             ] {
-                let reply = library_reply(&root, path);
+                let reply = library_reply(&root, path, false);
                 if reply.status != 200
                     || reply.content_type != mime
-                    || reply.body != bytes
+                    || reply.bytes() != bytes
                     || reply.error.is_some()
                 {
                     return Err(format!("{path} answered {}", reply.status));
@@ -6333,7 +7810,7 @@ mod tests {
                     "bin/ocelli.sh wasm-decode",
                 ),
             ] {
-                let reply = library_reply(&root, path);
+                let reply = library_reply(&root, path, false);
                 if reply.status != 404 || reply.error != Some("wasm") {
                     return Err(format!("{path} answered {}", reply.status));
                 }
@@ -6346,17 +7823,123 @@ mod tests {
                 .iter()
                 .find(|name| **name != "index")
                 .ok_or_else(|| "the list has one name".to_owned())?;
-            let library = library_reply(&root, &format!("/lib/ocelli-core/{listed}.js"));
+            let library = library_reply(&root, &format!("/lib/ocelli-core/{listed}.js"), false);
             if library.status != 404 || library.error != Some("library") {
                 return Err(format!("a missing module answered {}", library.status));
             }
-            let video = library_reply(&root, "/lib/ocelli-video/ocelli_wasm.js");
+            let video = library_reply(&root, "/lib/ocelli-video/ocelli_wasm.js", false);
             if video.status != 404 || video.error != Some("library") {
                 return Err(format!("a missing video build answered {}", video.status));
             }
-            let unlisted = library_reply(&root, "/lib/other.js");
+            let unlisted = library_reply(&root, "/lib/other.js", false);
             if unlisted.status != 404 || unlisted.error.is_some() {
                 return Err(format!("an unlisted path answered {}", unlisted.status));
+            }
+            Ok(())
+        })();
+        std::fs::remove_dir_all(root).map_err(|error| error.to_string())?;
+        checked
+    }
+
+    /// The volume build asset root, F-203 slice D: one `pkg-volume` directory
+    /// beside the two the F-202 helper plants, built or missing as asked.
+    fn f203_volume_worker_asset_root(
+        name: &str,
+        built: bool,
+    ) -> Result<std::path::PathBuf, String> {
+        let root = std::env::temp_dir().join(format!(
+            "ocelli-f203-volume-assets-{name}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+        if built {
+            let volume = root.join("crates/ocelli-wasm/pkg-volume");
+            std::fs::create_dir_all(&volume).map_err(|error| error.to_string())?;
+            std::fs::write(
+                volume.join("ocelli_wasm.js"),
+                b"// synthetic volume glue fixture\n",
+            )
+            .map_err(|error| error.to_string())?;
+            std::fs::write(
+                volume.join("ocelli_wasm_bg.wasm"),
+                b"synthetic volume binary fixture",
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        Ok(root)
+    }
+
+    #[test]
+    fn f203_volume_worker_route_serves_the_checked_in_source_bytes() -> Result<(), String> {
+        // The volume worker's fixed route serves the checked-in script
+        // through its include_str! constant, with the worker policy
+        // attached, exactly as the two F-202 worker routes answer.
+        let viewer = Viewer::new(ViewerConfig {
+            cache_bytes: 8 * 1024 * 1024,
+        });
+        let reply = get_reply(&viewer, &f202_worker_get_request("/volume-worker.js"));
+        if reply.status != 200
+            || reply.content_type != "text/javascript; charset=utf-8"
+            || reply.body != VOLUME_WORKER.as_bytes()
+            || !reply.worker_policy
+        {
+            return Err(format!("/volume-worker.js answered {}", reply.status));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn f203_volume_worker_built_assets_serve_their_fixed_pair() -> Result<(), String> {
+        // The two fixed volume build assets are read from the pkg-volume
+        // directory by their literal paths, with the glue and binary
+        // content types, the decode pair's own shape.
+        let root = f203_volume_worker_asset_root("built", true)?;
+        let checked = (|| {
+            for (path, bytes, mime) in [
+                (
+                    "/lib/ocelli-volume/ocelli_wasm.js",
+                    b"// synthetic volume glue fixture\n".as_slice(),
+                    "text/javascript; charset=utf-8",
+                ),
+                (
+                    "/lib/ocelli-volume/ocelli_wasm_bg.wasm",
+                    b"synthetic volume binary fixture".as_slice(),
+                    "application/wasm",
+                ),
+            ] {
+                let reply = library_reply(&root, path, false);
+                if reply.status != 200
+                    || reply.content_type != mime
+                    || reply.bytes() != bytes
+                    || reply.error.is_some()
+                {
+                    return Err(format!("{path} answered {}", reply.status));
+                }
+            }
+            Ok(())
+        })();
+        std::fs::remove_dir_all(root).map_err(|error| error.to_string())?;
+        checked
+    }
+
+    #[test]
+    fn f203_volume_worker_missing_build_names_its_wasm_volume_command() -> Result<(), String> {
+        // A missing volume module build is 404 with `X-Ocelli-Error: wasm`
+        // and a message naming its actual build prerequisite, the way the
+        // render and decode missing builds answer.
+        let root = f203_volume_worker_asset_root("missing", false)?;
+        let checked = (|| {
+            for path in [
+                "/lib/ocelli-volume/ocelli_wasm.js",
+                "/lib/ocelli-volume/ocelli_wasm_bg.wasm",
+            ] {
+                let reply = library_reply(&root, path, false);
+                if reply.status != 404 || reply.error != Some("wasm") {
+                    return Err(format!("{path} answered {}", reply.status));
+                }
+                if !String::from_utf8_lossy(&reply.body).contains("bin/ocelli.sh wasm-volume") {
+                    return Err(format!("{path} did not name bin/ocelli.sh wasm-volume"));
+                }
             }
             Ok(())
         })();
@@ -6560,6 +8143,7 @@ mod tests {
                 body,
                 frame: FrameRequest::default(),
                 file_id: None,
+                display: DisplayHeaders::default(),
                 page: None,
                 points: PointsHeader::Absent,
                 shape: None,
@@ -6591,7 +8175,13 @@ mod tests {
                 cached.inflight, cached.files, cached.pressure.used
             ));
         }
-        let (preview, _permit) = preview_held(&viewer, id, FrameRequest::default(), None);
+        let (preview, _permit) = preview_held(
+            &viewer,
+            id,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if preview.status != 200 {
             return Err(format!("the preview status was {}", preview.status));
         }
@@ -6697,7 +8287,13 @@ mod tests {
         let id = viewer
             .insert_file(bytes)
             .ok_or("the synthetic slice was not held")?;
-        let (first, _permit) = preview_held(&viewer, id, FrameRequest::default(), None);
+        let (first, _permit) = preview_held(
+            &viewer,
+            id,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if first.status != 200 {
             return Err(format!("the first preview status was {}", first.status));
         }
@@ -6723,7 +8319,13 @@ mod tests {
                 "the grey buffer capacity was {grey} for {pixels} pixels"
             ));
         }
-        let (second, _permit) = preview_held(&viewer, id, FrameRequest::default(), None);
+        let (second, _permit) = preview_held(
+            &viewer,
+            id,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if second.status != 200 {
             return Err(format!("the second preview status was {}", second.status));
         }
@@ -7014,7 +8616,13 @@ mod tests {
         let probe_id = probe
             .insert_file(file_a.clone())
             .ok_or("the probe file was refused")?;
-        let (probe_reply, _) = preview_held(&probe, probe_id, FrameRequest::default(), None);
+        let (probe_reply, _) = preview_held(
+            &probe,
+            probe_id,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if probe_reply.status != 200 {
             return Err(format!(
                 "the probe preview status was {}",
@@ -7036,7 +8644,13 @@ mod tests {
             cache_bytes: budget,
         });
         let id_a = viewer.insert_file(file_a).ok_or("file A was refused")?;
-        let (first, _) = preview_held(&viewer, id_a, FrameRequest::default(), None);
+        let (first, _) = preview_held(
+            &viewer,
+            id_a,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if first.status != 200 {
             return Err(format!("preview A status was {}", first.status));
         }
@@ -7050,7 +8664,13 @@ mod tests {
         let id_b = viewer.insert_file(file_b).ok_or("file B was refused")?;
         let fresh = preview_frame(&file_b_copy, FrameRequest::default())
             .map_err(|error| format!("a fresh decode of B failed: {error}"))?;
-        let (second, _) = preview_held(&viewer, id_b, FrameRequest::default(), None);
+        let (second, _) = preview_held(
+            &viewer,
+            id_b,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if second.status != 200 {
             return Err(format!("preview B status was {}", second.status));
         }
@@ -7059,7 +8679,13 @@ mod tests {
         }
         // The image on screen is still served from the cache. A 410 would
         // make the page re-post the file.
-        let (again, _) = preview_held(&viewer, id_a, FrameRequest::default(), None);
+        let (again, _) = preview_held(
+            &viewer,
+            id_a,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if again.status != 200 {
             return Err(format!(
                 "the frame being read answered {}: the page would re-post",
@@ -7137,7 +8763,13 @@ mod tests {
         let id = viewer
             .insert_file(file)
             .ok_or_else(|| format!("file {name} was refused"))?;
-        let (reply, _) = preview_held(viewer, id, FrameRequest::default(), None);
+        let (reply, _) = preview_held(
+            viewer,
+            id,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if reply.status != 200 {
             return Err(format!("preview {name} status was {}", reply.status));
         }
@@ -7197,7 +8829,13 @@ mod tests {
                  {reused_after} fresh {fresh_after}, so it did not steal X's buffer"
             ));
         }
-        let (again, _) = preview_held(&viewer, id_a, FrameRequest::default(), None);
+        let (again, _) = preview_held(
+            &viewer,
+            id_a,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if again.status != 200 || again.source != Some("held") {
             return Err(format!(
                 "the frame being read answered {} from {:?}",
@@ -7205,7 +8843,13 @@ mod tests {
             ));
         }
         // X's frame left with its buffer, and its bytes had already gone.
-        let (stolen, _) = preview_held(&viewer, id_x, FrameRequest::default(), None);
+        let (stolen, _) = preview_held(
+            &viewer,
+            id_x,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if stolen.status != 410 {
             return Err(format!(
                 "frame X answered {} after its buffer was stolen",
@@ -7252,7 +8896,13 @@ mod tests {
                 "held bytes were {used}, not A and a B with a 256-byte unit"
             ));
         }
-        let (again, _) = preview_held(&viewer, id_a, FrameRequest::default(), None);
+        let (again, _) = preview_held(
+            &viewer,
+            id_a,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if again.status != 200 || again.source != Some("held") {
             return Err(format!(
                 "the frame being read answered {} from {:?}",
@@ -7284,7 +8934,13 @@ mod tests {
         let probe_id = probe
             .insert_file(file_a.clone())
             .ok_or("the probe file was refused")?;
-        let (probe_reply, _) = preview_held(&probe, probe_id, FrameRequest::default(), None);
+        let (probe_reply, _) = preview_held(
+            &probe,
+            probe_id,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if probe_reply.status != 200 {
             return Err(format!(
                 "the probe preview status was {}",
@@ -7301,7 +8957,13 @@ mod tests {
             cache_bytes: budget,
         });
         let id_a = viewer.insert_file(file_a).ok_or("file A was refused")?;
-        let (first, _) = preview_held(&viewer, id_a, FrameRequest::default(), None);
+        let (first, _) = preview_held(
+            &viewer,
+            id_a,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if first.status != 200 {
             return Err(format!("preview A status was {}", first.status));
         }
@@ -7312,11 +8974,23 @@ mod tests {
             }
         };
         let id_b = viewer.insert_file(file_b).ok_or("file B was refused")?;
-        let (second, _) = preview_held(&viewer, id_b, FrameRequest::default(), None);
+        let (second, _) = preview_held(
+            &viewer,
+            id_b,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if second.status != 200 {
             return Err(format!("preview B status was {}", second.status));
         }
-        let (again, _) = preview_held(&viewer, id_a, FrameRequest::default(), None);
+        let (again, _) = preview_held(
+            &viewer,
+            id_a,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if again.status != 200 || again.source != Some("held") {
             return Err(format!(
                 "the frame being read answered {} from {:?}",
@@ -7358,6 +9032,19 @@ mod tests {
         if source != "decoded" {
             return Err(format!("the pooled preview source was {source}"));
         }
+        // The response can close before the queued grey return publishes its
+        // workspace count. Drain both worker queues before reading the census.
+        let first = viewer
+            .acquire_decode(None, &mut || true)
+            .ok_or("the first decode worker was absent")?;
+        let second = viewer
+            .acquire_decode(None, &mut || true)
+            .ok_or("the second decode worker was absent")?;
+        if first.worker() == second.worker() {
+            return Err("both census barriers used the same decode queue".to_owned());
+        }
+        first.call(|| ()).ok_or("the first decode queue closed")?;
+        second.call(|| ()).ok_or("the second decode queue closed")?;
         let census = viewer.memory_census();
         if census.inflight != 0 || census.frames != 1 || census.workspace == 0 {
             return Err(format!(
@@ -7380,7 +9067,13 @@ mod tests {
         let probe_id = probe
             .insert_file(file_a.clone())
             .ok_or("the probe file was refused")?;
-        let (probe_reply, _) = preview_held(&probe, probe_id, FrameRequest::default(), None);
+        let (probe_reply, _) = preview_held(
+            &probe,
+            probe_id,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if probe_reply.status != 200 {
             return Err(format!(
                 "the probe preview status was {}",
@@ -7404,7 +9097,13 @@ mod tests {
             cache_bytes: budget,
         });
         let id_a = viewer.insert_file(file_a).ok_or("file A was refused")?;
-        let (reply_a, _) = preview_held(&viewer, id_a, FrameRequest::default(), None);
+        let (reply_a, _) = preview_held(
+            &viewer,
+            id_a,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if reply_a.status != 200 {
             return Err(format!("preview A status was {}", reply_a.status));
         }
@@ -7417,7 +9116,13 @@ mod tests {
             .ok_or("the evicted buffer was not parked")?;
         let fresh = preview_frame(&file_b, FrameRequest::default())
             .map_err(|error| format!("a fresh decode of B failed: {error}"))?;
-        let (reply_b, _) = preview_held(&viewer, id_b, FrameRequest::default(), None);
+        let (reply_b, _) = preview_held(
+            &viewer,
+            id_b,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if reply_b.status != 200 {
             return Err(format!("preview B status was {}", reply_b.status));
         }
@@ -7533,7 +9238,7 @@ mod tests {
         let id = viewer
             .insert_file(bytes.to_vec())
             .ok_or_else(|| format!("manifest row {row} frame {index} was refused"))?;
-        let (first, _) = preview_held(viewer, id, request, None);
+        let (first, _) = preview_held(viewer, id, request, &DisplayHeaders::default(), None);
         if first.status != 200 {
             return Err(format!(
                 "manifest row {row} frame {index} preview status was {}",
@@ -7572,7 +9277,7 @@ mod tests {
             })?
         };
         let reused_before = viewer.buffer_claims().0;
-        let (second, _) = preview_held(viewer, again_id, request, None);
+        let (second, _) = preview_held(viewer, again_id, request, &DisplayHeaders::default(), None);
         if second.status != 200 {
             return Err(format!(
                 "manifest row {row} frame {index} recycled preview status was {}",
@@ -7801,6 +9506,92 @@ mod tests {
         bytes.extend_from_slice(&meta);
         bytes.extend_from_slice(&data);
         Ok(bytes)
+    }
+
+    /// The byte position of an explicit VR OW element's value in a grey
+    /// file: the marker `OW` plus its two reserved bytes, then the 4-byte
+    /// length.
+    fn ow_value_at(file: &[u8]) -> Result<usize, String> {
+        let marker = *b"OW\0\0";
+        let at = file
+            .windows(marker.len())
+            .position(|window| window == marker)
+            .ok_or("the pixel data element was absent")?;
+        Ok(at + 8)
+    }
+
+    /// A grey file whose Pixel Data element declares and carries only
+    /// `keep` bytes, so the decoded sample source is shorter than the
+    /// described frame.
+    fn file_with_short_pixels(file: &[u8], keep: usize) -> Result<Vec<u8>, String> {
+        let value_at = ow_value_at(file)?;
+        let head = file
+            .get(..value_at - 4)
+            .ok_or("the pixel data header was short")?
+            .to_vec();
+        let mut out = head;
+        out.extend_from_slice(&u32::try_from(keep).unwrap_or(0).to_le_bytes());
+        out.extend_from_slice(
+            file.get(value_at..value_at + keep)
+                .ok_or("the pixel data value was short")?,
+        );
+        Ok(out)
+    }
+
+    /// A grey file with a Pixel Padding Range Limit and no Pixel Padding
+    /// Value, so `read_padding` refuses with PaddingLimitWithoutValue and
+    /// the frame's padding is unreadable, PS3.3 C.7.5.1.1.2.
+    fn file_with_padding_limit_without_value(file: &[u8]) -> Result<Vec<u8>, String> {
+        // The (0028,1052) element header starts two bytes before its element
+        // number, at the group bytes, and the insertion point keeps the data
+        // set in tag order.
+        let marker = [0x52, 0x10, 0x44, 0x53];
+        let at = file
+            .windows(marker.len())
+            .position(|window| window == marker)
+            .ok_or("the rescale intercept element was absent")?
+            .saturating_sub(2);
+        let mut out = file
+            .get(..at)
+            .ok_or("the rescale intercept header was short")?
+            .to_vec();
+        out.extend_from_slice(&[0x28, 0x00, 0x21, 0x01, b'U', b'S', 2, 0, 1, 0]);
+        out.extend_from_slice(file.get(at..).ok_or("the file tail was short")?);
+        Ok(out)
+    }
+
+    /// F-277 AC6, the page tokens through `preview_frame`. A short pixel
+    /// source is refused upstream of `file_window_of`, by the decode's
+    /// frame index, which needs the described frame's bytes before the
+    /// window is asked for, so the two short cases here pin the page's
+    /// `Decode` token at that decode refusal and not at the F-277
+    /// `FrameRead` mapping, whose coverage the direct `file_window_of` test
+    /// in `preview.rs` carries, review pass 1 D2. An unreadable padding
+    /// alone does go through the F-277 branch and refuses with the window
+    /// token: the image's own window cannot be read, while the series
+    /// window the page sends can still draw the frame.
+    #[test]
+    fn no_window_refusals_keep_the_page_tokens() -> Result<(), String> {
+        let file = grey_file_windowed(8, 8, |at| u16::try_from(at).unwrap_or(0), false)?;
+        let short = file_with_short_pixels(&file, 6)?;
+        if let Err(error) = ocelli_dicom::parse_part10(&short) {
+            return Err(format!("the short file did not parse: {error:?}"));
+        }
+        let refused = preview_frame(&short, FrameRequest::default());
+        assert_eq!(refused.err(), Some(PreviewError::Decode));
+
+        let padded = file_with_padding_limit_without_value(&file)?;
+        let padded = file_with_short_pixels(&padded, 6)?;
+        let refused = preview_frame(&padded, FrameRequest::default());
+        assert_eq!(refused.err(), Some(PreviewError::Decode));
+
+        // The unreadable padding alone refuses with the window token: the
+        // image's own window cannot be read, so the draw refuses, while the
+        // series window the page sends can still draw the frame.
+        let padded = file_with_padding_limit_without_value(&file)?;
+        let refused = preview_frame(&padded, FrameRequest::default());
+        assert_eq!(refused.err(), Some(PreviewError::Window));
+        Ok(())
     }
 
     fn send_late(addr: std::net::SocketAddr, headers: &str) -> Result<TcpStream, String> {
@@ -8803,7 +10594,7 @@ mod tests {
         let worker_gate = Arc::clone(&gate);
         // A fresh thread has an empty workspace, as a new worker does.
         let (refused, left) = std::thread::spawn(move || {
-            let rendered = render_capped(&held, FrameRequest::default(), &worker_gate, None);
+            let rendered = render_capped(&held, FrameRequest::default(), &worker_gate, None, None);
             let refused = match rendered {
                 Capped::Rendered(done) => done.0.is_err() && done.1.is_none(),
                 Capped::Full(_) => false,
@@ -9208,6 +10999,7 @@ mod tests {
         let _gone = pooled_preview(
             PreviewSource::Gone,
             FrameRequest::default(),
+            None,
             Some(claim),
             &inflight,
             &gate,
@@ -9229,6 +11021,7 @@ mod tests {
         let outcome = pooled_preview(
             found,
             FrameRequest::default(),
+            None,
             Some(claim),
             &inflight,
             &gate,
@@ -9888,7 +11681,13 @@ mod f239_palette_admission {
             cache_bytes: 64 * 1024 * 1024,
         });
         let probeid = probe.insert_file(a.clone()).ok_or("probe post refused")?;
-        let (first, _) = preview_held(&probe, probeid, FrameRequest::default(), None);
+        let (first, _) = preview_held(
+            &probe,
+            probeid,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         assert_eq!(first.status, 200);
         let frame = probe.pressure().used;
         let budget = frame
@@ -9900,9 +11699,15 @@ mod f239_palette_admission {
         });
         let aid = viewer.insert_file(a).ok_or("A post refused")?;
         assert_eq!(
-            preview_held(&viewer, aid, FrameRequest::default(), None)
-                .0
-                .status,
+            preview_held(
+                &viewer,
+                aid,
+                FrameRequest::default(),
+                &DisplayHeaders::default(),
+                None
+            )
+            .0
+            .status,
             200
         );
         let reading = match viewer.preview_source(aid, 0) {
@@ -9910,9 +11715,21 @@ mod f239_palette_admission {
             _ => return Err("A not held".to_owned()),
         };
         let bid = viewer.insert_file(b).ok_or("B post refused")?;
-        let (second, _) = preview_held(&viewer, bid, FrameRequest::default(), None);
+        let (second, _) = preview_held(
+            &viewer,
+            bid,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         assert_eq!(second.status, 200);
-        let (again, _) = preview_held(&viewer, aid, FrameRequest::default(), None);
+        let (again, _) = preview_held(
+            &viewer,
+            aid,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         assert_eq!(
             (again.status, again.source),
             (200, Some("held")),
@@ -9940,7 +11757,13 @@ mod f239_palette_admission {
         let id = viewer
             .insert_file(bytes)
             .ok_or("missing-palette file was not held")?;
-        let (first, _) = preview_held(&viewer, id, FrameRequest::default(), None);
+        let (first, _) = preview_held(
+            &viewer,
+            id,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         assert_eq!(
             (first.status, first.error),
             (400, Some("colour-unavailable"))
@@ -9960,7 +11783,13 @@ mod f239_palette_admission {
         )
         .map_err(|error| error.to_string())?;
         assert_eq!(result, json);
-        let (again, _) = preview_held(&viewer, id, FrameRequest::default(), None);
+        let (again, _) = preview_held(
+            &viewer,
+            id,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         assert_eq!(
             (again.status, again.error),
             (400, Some("colour-unavailable"))
@@ -11285,6 +13114,71 @@ mod video_http_tests {
                 reply_header(&reply, "X-Ocelli-Error"),
                 Some("video-producer")
             );
+            assert_eq!(f.viewer.memory_census().inflight, 0);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires access to macOS VideoToolbox hardware"]
+    fn native_video_cannot_publish_after_a_slot_release_or_file_retirement() -> Result<(), String> {
+        for forget in [false, true] {
+            let mut viewer = Viewer::server(ViewerConfig {
+                cache_bytes: 8 * 1024 * 1024,
+            });
+            viewer.enable_native_platform_video();
+            let viewer = Arc::new(viewer);
+            let page = PageToken::parse(PAGE_TOKEN).ok_or("page")?;
+            let file = viewer
+                .insert_posted(
+                    synthetic_video_instance(MP4, "1.2.840.10008.1.2.4.102", 60)?,
+                    None,
+                    None,
+                    Some(page),
+                )
+                .ok_or("post")?;
+            let f = Fixture { viewer, page, file };
+            let source = ask(&f, "/video-source", "", &[])?;
+            assert_eq!(
+                json(&source)?
+                    .get("producer")
+                    .and_then(serde_json::Value::as_str),
+                Some("native")
+            );
+            assert_eq!(status(&want_sample(&f, 0, 1)?)?, 200);
+
+            let pending = VideoWant {
+                page,
+                file,
+                slot: 0,
+                issue: 2,
+                sample: 3,
+                epoch: 1,
+            };
+            let (reached, resume) = f.viewer.hold_video_upload(UploadStage::Converted);
+            let mut connection = session(&f.viewer)?;
+            connection
+                .client
+                .write_all(headers(&f, "/video-want", 0, &tuple_headers(pending)).as_bytes())
+                .map_err(|err| err.to_string())?;
+            reached.wait();
+            let revoked = if forget {
+                f.viewer.forget(&[file]);
+                Ok(())
+            } else {
+                f.viewer
+                    .release_video_slot(page, 0, 3)
+                    .map_err(|err| format!("{err:?}"))
+            };
+            resume.wait();
+            revoked?;
+            let reply = finish(connection)?;
+            assert_eq!(status(&reply)?, if forget { 410 } else { 409 });
+            assert_eq!(f.viewer.memory_census().frames, if forget { 0 } else { 1 });
+            if !forget {
+                f.viewer.forget(&[file]);
+            }
             assert_eq!(f.viewer.memory_census().inflight, 0);
         }
         Ok(())

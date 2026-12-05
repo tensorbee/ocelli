@@ -1,7 +1,7 @@
 # The benchmark harness
 
-**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241
-**Last updated:** 2026-11-23
+**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-252, F-253, F-270, F-277, F-247, F-246
+**Last updated:** 2026-12-05
 
 HLD `docs/hld/23-performance-rules.md` section 26 ends with a rule that names an
 instrument:
@@ -393,6 +393,21 @@ exactly 15 values, and its standing test proves the recorded value is their
 median, the structured and documented series agree, every point is inside the
 band, and the tolerance remains exactly 10 per cent.
 
+F-270 observed 0.7986 ms on the S49 base `410a747f` and 0.7298 ms on the
+integrated tip `60854fe5` on host class
+`darwin|27.0.0|arm64|Apple_M4_Max|16|51539607552`. Both are release
+medians over 31 samples with four decodes per sample and checksum 1563934.
+The tip was measured with FSEvents and other system activity recorded and
+memory pressure 1 before and after. These are AC12 observations with no
+threshold.
+
+The controlled 2026-12-04 repeat measured 0.8092 ms at `410a747f` and
+0.7115 ms with the release codec from `60854fe5`, whose codec sources and
+lockfile match the shipping revision `df3940be`. Both runs exited 0 and
+retained 31 samples with four decodes each and checksum 1563934. The two
+host samples around each run recorded memory pressure 1 and detected no
+competing browser, viewer, compiler or development listener.
+
 F-027 adds `decode.transfer_syntax.htj2k`, the P0 kill criterion's number and
 the subject Appendix A gate A1 has been pointing at since F-006. Its release
 runner measures one `.203` decode of the same 64 by 96 manifest-backed mono16
@@ -693,9 +708,120 @@ prints.
 F-216 measures the local series viewer. The five subjects are `viewer.open`,
 `viewer.first_image`, `viewer.scroll_rate`, `viewer.window_step` and
 `viewer.resident_memory`. Their definitions are in `tools/bench/subjects.json`.
-The shared browser work lives in `tools/bench/src/viewer_work.mjs`, outside
-the runner directory, so the registry does not treat it as a subject. Each
-runner file only calls one measurement.
+F-277 adds one subject beside them, `viewer.auto_window_peak`, whose runner
+measures the kernel peak resident set size difference between a no-window
+decode and its windowed control at the largest admitted frame, one fresh
+release process per case. The S49 release acquisition on host class
+`darwin|27.0.0|arm64|Apple_M4_Max|16|51539607552` recorded these differences.
+
+| Tree | Pair 1 | Pair 2 | Pair 3 |
+| --- | ---: | ---: | ---: |
+| Base `69f318b7` | 272,613,376 B | 272,629,760 B | 272,646,144 B |
+| Changed `e2c0c086` | 4,177,920 B | 4,177,920 B | 4,177,920 B |
+
+Memory pressure was 1 before and after all six changed-tree cases. With
+`s = 16,384 B` and `sigma = 32,768 B`, the fixed AC2 bound is 4,243,456 B.
+All changed pairs pass. The named mutant measured 71,270,400 B and is
+rejected. The resolution check is 98,304 B.
+
+For F-277 AC9, fresh release viewers at `524534a9` before the change and
+`df3940be` on the shipping revision each opened with an empty cache. A
+`POST /preview` of the same synthetic `pet_no_window` image produced
+identical 16,384-byte grey payloads and `X-Ocelli-Auto-Window: image`.
+
+F-203 defines two subjects beside them, `viewer.mpr_first_plane` and
+`viewer.mpr_plane_step`. `viewer.mpr_first_plane` starts when the page enters
+an MPR mode on a cell, the moment it posts the volume worker's first `stage`
+message, so the lazy module load is inside the measured span, and ends when
+the page consumes the first `facts` reply for that cell's plane.
+`viewer.mpr_plane_step` starts when the page posts one `plane` message for a
+one-index step and ends when the page consumes that step's matching `facts`
+reply, one step per sample, the step issued only after the previous reply, so
+animation-frame coalescing never folds two steps into one sample. Both are
+timed with `performance.now()` in the page, the clock the page-timed rows
+state, against the release wasm module, with no threshold, and the timings
+are the sprint's end-of-sprint batch. Each runner generates its own
+synthetic CT series with full geometry, Image Position, Image Orientation,
+Pixel Spacing and one Frame of Reference UID, 128 axial slices of 256 by 256
+16-bit pixels, 16,777,216 bytes assembled, well inside
+`VOLUME_RESIDENCY_BYTES`, written to a temporary directory and removed, so no
+corpus data lands in git. A sample is valid only when its end is the matching
+`facts` reply on the tier the run resolves, the tier of the run's first
+sample: a refusal status, a reply the page discards as stale and a page whose
+tier differs from the run's first sample each invalidate the sample, and the
+runner counts them. A headless run resolves tier C and fills only that tier's
+row, and the A and B rows are filled only by a run on a host that resolves
+them.
+
+F-253 adds `viewer.slab_step` using the same synthetic MPR series. It holds
+a 5 mm axial slab and times a one-index step from its `slab` message to the
+matching `slabFacts` reply. It issues 12 serial steps on each of five fresh
+pages and reports their median without a threshold. A refusal, stale reply
+or tier mismatch invalidates the run and produces no figure. The functional
+self-test uses three steps on one page. On tier C it reports that the
+measurement does not apply.
+
+The 2026-12-03 release batch on integrated code `60854fe5` used Chromium
+151.0.7922.34 and Apple M4 Max Metal for its headed runs. The operator
+authorized acquisition with the macOS FSEvents daemon active. Memory
+pressure was 1 before and after the headed run.
+
+| Subject | Tier | Median | Valid samples |
+| --- | --- | ---: | ---: |
+| `viewer.mpr_first_plane` | A | 10,232.1 ms | 5 |
+| `viewer.mpr_plane_step` | A | 4.0 ms | 60 |
+| `viewer.slab_step` | A | 13.3 ms | 60 |
+| `viewer.cursor_stack_pair` | C | 3.4 ms | 40 |
+| `viewer.cursor_mpr_preset` | A | 21.7 ms | 40 |
+
+The 2026-12-04 controlled release batch on `44e8a77d` used Apple M4 Max
+and Chromium 151.0.7922.34. Every host sample reported memory pressure 1
+with no competing browser, viewer or build process. The headed MPR runs
+resolved tier A. The stack cursor used the tier C raster in the headed
+browser. Scroll and resident memory used headless Chromium.
+
+| Subject | Result | Valid samples |
+| --- | ---: | ---: |
+| `viewer.mpr_first_plane` | 10,232.4 ms | 5 pages |
+| `viewer.mpr_plane_step` | 4.10 ms | 60 steps |
+| `viewer.slab_step` | 13.35 ms | 60 steps |
+| `viewer.cursor_stack_pair` | 3.35 ms | 40 exchanges |
+| `viewer.cursor_mpr_preset` | 21.45 ms | 40 exchanges |
+| `viewer.scroll_rate` | 109.11 frames per second | 5 runs |
+| `viewer.resident_memory` | 442,449,920 B peak RSS | 2,040 readings |
+
+Both cursor configurations recorded zero refused, dropped or unclosed
+exchanges and zero worker refusals.
+
+On the same host, the release volume worker held a 16 MiB benchmark volume
+on tier A. Its Wasm linear memory capacity was 36,896,768 B after the first
+plane and 40,632,320 B at its peak across the 5, 7 and 5 mm thickness
+sequence and 12 slab slice steps. The worker's memory cannot shrink during
+these operations, so the last read captures its peak reserved capacity.
+This figure includes all Wasm linear memory. The diagnostic did not sample
+live allocations or the worker's JavaScript heap.
+
+The F-253 follow-up ran the same subjects on release tree `bb7ad286` on
+2026-12-04. Chromium 151.0.7922.34 used the Apple M4 Max Metal adapter
+for the headed runs. All 77 host snapshots, including the separate
+heap diagnostic, qualified at memory pressure 1.
+
+| Subject | Result | Valid samples |
+| --- | ---: | ---: |
+| `viewer.mpr_first_plane` (tier A) | 10,230.1 ms | 5 pages |
+| `viewer.mpr_plane_step` (tier A) | 3.90 ms | 60 steps |
+| `viewer.slab_step` (tier A) | 13.40 ms | 60 steps |
+| `viewer.resident_memory` | 451,788,800 B peak RSS | 2,060 readings |
+
+The 16 MiB synthetic series produced zero plane or slab refusals or
+stale replies. Peak reserved worker Wasm linear memory was 40,632,320 B
+across the same thickness and slice sequence. The last sample reads the
+capacity of the Wasm linear memory buffer. The reported timings are
+observations.
+
+The shared browser work lives in `tools/bench/src/viewer_work.mjs` and
+`tools/bench/src/viewer_mpr_work.mjs`. Each registered runner calls one
+measurement.
 
 `viewer.scroll_rate` dispatches one ArrowDown inside each
 `requestAnimationFrame` callback and counts a presented frame when the
@@ -719,6 +845,125 @@ measured, and no remote memory or timing claim exists. The DICOMweb workflow
 is proved by `examples/folder-viewer/tests/browser/dicomweb.mjs`, which is a
 correctness suite and measures nothing.
 
+#### Controlled S49 viewer comparisons
+
+The 2026-12-04 release acquisitions used Node 24.13.0, Playwright 1.62.1 and
+Chromium 151.0.7922.34 on host class
+`darwin|27.0.0|arm64|Apple_M4_Max|16|51539607552`. Each revision was built
+in a separate worktree and Cargo target. The F-245 pair used identical
+viewer timing source and entry point. The F-247 pair used the instrument
+from its before tree on both revisions. The captured CT, DX and
+`pet_no_window` fixture hashes matched within each pair. All 184 host
+samples recorded normal memory pressure and detected no competing
+browser, viewer or development listener. Raw runs and host captures
+are retained separately.
+
+| Subject | F-245 AC8 before `1f2809c0` | F-245 AC8 after `ac962c64` | F-247 AC19 before `6134e92e` | F-247 AC19 after `df3940be` |
+| --- | ---: | ---: | ---: | ---: |
+| `viewer.open` | 990 ms | 1,013 ms | 1,012 ms | 1,057 ms |
+| `viewer.first_image` | 10.7 ms | 10.1 ms | 11.4 ms | 9.8 ms |
+| `viewer.scroll_rate` | 108.89 fps | 109.06 fps | 109.09 fps | 109.08 fps |
+| `viewer.window_step` | 2.00 ms | 2.80 ms | 2.90 ms | 0.70 ms |
+| `viewer.resident_memory` | 468,910,080 B | 476,446,720 B | 449,642,496 B | 473,415,680 B |
+| `viewer.colour_frame` |  |  | 2,714.14 ms | 2,935.86 ms |
+
+All five F-245 subjects were within their existing bands on both revisions.
+The F-247 comparison at `df3940be` exited 1 because window step was
+70.8 percent below its existing baseline. The other four banded subjects
+were within their bands. Colour increased by 8.2 percent and has no
+registered baseline band. The F-247 pair spans the integrated changes
+between the two revisions. It also supplies the controlled local before
+and after observations for F-241 AC22.
+
+F-246 used the same historical instrument on the required S49 base
+`410a747f` and the shipping product at `df3940be`. The CT, DX and
+no-window PET fixture hashes matched. Memory pressure stayed at 1 across
+107 before-run host samples and 103 after-run samples. The five local
+viewer subjects from the design and the additional viewer open observation
+measured the following release values.
+
+| Subject | F-246 before `410a747f` | F-246 after `df3940be` |
+| --- | ---: | ---: |
+| `viewer.first_image` | 11.0 ms | 9.9 ms |
+| `viewer.window_step` | 2.80 ms | 0.70 ms |
+| `viewer.scroll_rate` | 109.07 fps | 109.09 fps |
+| `viewer.resident_memory` | 452,722,688 B | 479,281,152 B |
+| `viewer.colour_frame` | 2,829.74 ms | 2,957.44 ms |
+| `viewer.open`, additional | 982 ms | 1,034 ms |
+
+The base command exited 0. The after command exited 1 because window step
+moved below its existing band. The other banded subjects stayed within
+their bands. Colour has no comparison band. These values reflect the
+changes between the two revisions. The separate `render.first_frame`
+worker session benchmark measured 7.5 ms before and 7.6 ms after on tier C.
+Each controlled run used the same 128 by 128 monochrome canvas at DPR 1,
+verified its release artifact receipt, kept 11 samples and exited 0.
+
+#### F-241 AC22 release comparison
+
+The 2026-12-04 comparison used pre-video `bcb40b67` and sprint tip
+`85cfb7a5` on the F-216 host. Both revisions used identical benchmark
+source, the same registered subjects, Node 24.13.0 and Playwright 1.62.1.
+The five standard viewer subjects used Chromium 151.0.7922.34. The native
+colour subject used four synthetic files with matching SHA-256 digests
+across builds.
+
+The approved comparison froze 1.013% before any tip timing, the maximum of
+three base-only paired differences (0.604%, 0.258%, 1.013%). The separate
+held-out base pair measured 0.436%. Signed differences divide tip minus base
+by the mean of the two observations. The registered colour scalar is the
+median held-window time for untagged RGB8.
+
+| Pair order | Base RGB8 | Tip RGB8 | Paired difference |
+| --- | ---: | ---: | ---: |
+| base then tip | 2,642.86 ms | 2,909.67 ms | +9.61% |
+| tip then base | 2,657.89 ms | 2,880.60 ms | +8.04% |
+| base then tip | 2,699.14 ms | 2,853.34 ms | +5.55% |
+| tip then base | 2,675.46 ms | 2,886.47 ms | +7.59% |
+| Median | 2,666.67 ms | 2,883.54 ms | +7.82% |
+
+The tip exceeded the frozen colour reference in all four pairs. AC22
+remains open.
+
+| Standard viewer subject | Base | Tip | Existing band at base / tip |
+| --- | ---: | ---: | --- |
+| `viewer.open` | 1,005 ms | 1,067 ms | within / within |
+| `viewer.first_image` | 10.8 ms | 9.7 ms | within / within |
+| `viewer.window_step` | 2.70 ms | 0.70 ms | within / moved |
+| `viewer.scroll_rate` | 109.08 fps | 109.10 fps | within / within |
+| `viewer.resident_memory` | 449,396,736 B | 457,834,496 B | within / within |
+
+Both revisions met all five functional benchmark thresholds. Window step
+improved from 2.70 ms to 0.70 ms and was below its existing range. The
+1,112 qualified host samples reported normal memory pressure and no competing
+browser, viewer or development listener. Both runs used the standing baseline.
+
+The rerun on sprint revision `81a797b0` used the original pre-video build
+and the same benchmark source. The held-out base pair measured 2,536.92 ms
+and 2,619.90 ms, a 3.218% difference. This exceeded the frozen 1.013% band,
+so the approved method stopped before comparing candidate colour timings.
+The colour result remains inconclusive.
+
+| Standard viewer subject | Base | Tip | Existing band at base / tip |
+| --- | ---: | ---: | --- |
+| `viewer.open` | 1,000 ms | 1,042 ms | within / within |
+| `viewer.first_image` | 10.6 ms | 9.6 ms | within / within |
+| `viewer.window_step` | 2.10 ms | 0.70 ms | within / moved |
+| `viewer.scroll_rate` | 109.10 fps | 108.84 fps | within / within |
+| `viewer.resident_memory` | 462,782,464 B | 432,668,672 B | within / within |
+
+The tip met all five functional thresholds and again improved window step
+beyond its existing band. The retained comparison used a candidate build
+from the sprint checkout and the same reference benchmark source.
+
+A separate RGB8 diagnostic used the same synthetic input and held-window
+readout to bracket the opening S49 revision. The pre-video build took
+2,687.18 ms. At `410a747f`, the two observations were 2,917.49 and
+2,869.28 ms. The measured tip took 2,955.54 ms. The opening build already
+showed most of the slowdown. These single-workload observations narrow
+the history under investigation. The four paired AC22 observations
+supply the acceptance result.
+
 The synthetic Part 10 files are written under `tools/bench/out/`, which is
 ignored. They are not staged.
 
@@ -733,11 +978,24 @@ threshold, because the operator accepted the cost of the extra decodes, and
 neither moves the recorded value, which stays the CT median. F-216's CT and DX
 workloads store Window Center 40, so they never ask for a series window.
 `viewer.resident_memory` opens the `pet_no_window` folder three times, so the
-run includes three series window rounds, and its bound carries F-227's named
-term `P * 4 MiB` for the rounds' pools, `serverRssBound`'s
-`SERIES_POOL_BYTES`, with the fixed constant at 24 MiB so the total stays
-F-216's 528,194,192 bytes. The implementer's runs during the story are
-informational only, taken on a loaded host.
+run includes three series window rounds, and its bound carries F-277's named
+term `2 * P * 4 MiB` for the series rounds' and per-image decodes' pools,
+`serverRssBound`'s `SERIES_POOL_BYTES`, with the fixed constant at 16 MiB so
+the total stays F-216's 528,194,192 bytes. The implementer's runs during the
+story are informational only, taken on a loaded host.
+
+The S49 release resident run on integrated code `60854fe5` and the same
+host class exercised all three `pet_no_window` rounds and observed a peak
+of 450,052,096 B. It reported the 528,194,192 B bound met and measured
+0.92 percent above the existing F-216 baseline, within the recorded band.
+
+F-277 AC10 uses the F-247 controlled after run at `df3940be`. It observed
+a peak of 473,415,680 B and included three `pet_no_window` opens. The current
+`serverRssBound` computes 528,194,192 B for the recorded 256 MiB budget,
+two permits, 17,400,538-byte DX input and 8,700,000 source pixels. The
+historical runner used for the controlled comparison computes the same
+total for this workload. The peak was 6.16 percent above the existing
+445,956,096 B resident-memory baseline, within its 12 percent band.
 
 The figures of record for F-227 are one run of `bin/ocelli.sh bench
 viewer.open viewer.first_image` on 2026-11-11, release build, nine samples
@@ -975,6 +1233,56 @@ trials and the complete process receipts remain in the JSON, with separate
 memory bounds. No equipped comparison or cost conclusion follows from the
 fake-tool contract tests or bounded functional smoke checks.
 
+### Production video seek reference, F-241
+
+The `viewer.video_playback` subject compares each clip's random-seek p95
+with its median production cold seek to physical frame 29 on the same
+host. Each of five cold trials opens a new page and posts the clip under
+a new native file ID. It releases the opening producer before starting
+the clock. The fresh worker must feed the 30 pictures in the group and
+the next key frame at identity 30 to drain reordered output. It must
+close all 30 group outputs and the page must show frame 29 in a new
+physical commit. A cached seek cannot supply these events.
+
+The 2026-12-03 release observations used stable Chrome 158.0.8127.107 on
+the F-216 host class. All cold trials proved the required inputs,
+outputs and physical commit. Both runs completed the seek battery for
+each clip without an identity miss.
+
+The AC23 acquisition also recorded five first-frame trials per clip, ten
+seconds of cine, the 50-seek battery and the owned browser and native RSS
+sampled every 20 ms. Late signals are samples of the player's late-state
+indicator. The first-frame, seek and cine figures below are from the same
+confirmatory run.
+
+| Clip | First frame median | Presented fps | Stream fps | Late signals | Seek median | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| HD | 225.4 ms | 5.40 | 30 | 589 | 192.6 ms | 1,901,625,344 B |
+| SD | 72.6 ms | 24.28 | 25 | 35 | 50.0 ms | 1,704,198,144 B |
+
+| Run | Clip | Random seek p95 | Cold seek median | Bound |
+| --- | --- | ---: | ---: | --- |
+| First | HD | 229.2 ms | 219.8 ms | Exceeded |
+| First | SD | 50.5 ms | 66.7 ms | Met |
+| Confirmatory | HD | 199.6 ms | 216.7 ms | Met |
+| Confirmatory | SD | 50.6 ms | 66.2 ms | Met |
+
+Memory pressure was 1 in both runs. The first run ended with endpoint
+security scanning active. The confirmatory run recorded lower scanner
+activity during its sampled intervals, with activity rising again at the
+end. Both observations are retained.
+
+The `81a797b0` rerun used stable Chrome 158.0.8127.108 and a release binary
+with SHA-256 `f751756ecd28bd1546d8cc08861557a0f31edb5794c81c3b9be5088be2413cd1`.
+All 100 random seeks returned the requested frame. Each cold trial observed
+31 inputs through the reorder drain, 30 group outputs and physical frame 29.
+Both clips met the AC24 bound.
+
+| Clip | First frame median | Presented fps | Stream fps | Late signals | Seek median | Seek p95 | Cold seek median | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| HD | 66.2 ms | 29.66 | 30 | 17 | 49.9 ms | 50.8 ms | 67.3 ms | 1,934,999,552 B |
+| SD | 45.5 ms | 24.57 | 25 | 0 | 16.6 ms | 17.3 ms | 39.0 ms | 1,745,190,912 B |
+
 ### Video comparison mode, F-241
 
 `bin/ocelli.sh bench --compare-cornerstone --video --video-dir <root>` runs
@@ -1022,9 +1330,13 @@ three fifty-seek batteries per side per clip through each side's own seek
 entry, where a wrong physical frame is a miss with its cause and never a
 faster success.
 
-Every trial that does not complete, and every presented identity that does
-not qualify, becomes a miss row with its cause and an invalid summary cell.
-The summary carries no threshold and no pass or fail. The mode writes
+An incomplete trial or an unreadable identity invalidates its summary cell.
+A legible wrong frame in a complete seek battery counts toward its miss
+total and retains its requested and observed identities. The reference
+media server honours single byte-range requests so Chrome can seek. A
+completed reference seek reads the canvas at the viewport's own post-seek
+draw. The summary reports observations for the acceptance decision. The
+mode writes
 ignored `video-comparison.json` and `video-comparison.txt`, the text
 rendered by the video record's own renderer rather than the image report's.
 One attempt owns only its own mode's artifact names, so a video attempt
@@ -1033,6 +1345,120 @@ attempt never removes the video reports. Video actors register in the
 comparison context before any resource is acquired, a failed startup rolls
 its browser and native process back while preserving the primary error, and
 a failing cleanup marks the run so it cannot read green.
+
+#### Controlled AC25 observations
+
+On 2026-12-04, commit `dc32b08e` ran the release comparison on the F-216
+host in Chrome 158.0.8127.108 on both sides, with Playwright 1.62.1 and
+cornerstone3D 5.8.2. All 112 host-environment checks qualified. The timing and RSS
+figures below are medians. Each identity row covers three batteries of
+50 requests per side. The RSS row uses three sessions per side over both
+clips.
+
+| Observation | Clip | Ocelli | cornerstone3D |
+| --- | --- | ---: | ---: |
+| First physical frame | HD | 259.4 ms | 56.6 ms |
+| First physical frame | SD | 117.4 ms | 55.1 ms |
+| Presented frames per second | HD | 5.59 | 29.98 |
+| Presented frames per second | SD | 24.77 | 24.99 |
+| Identity misses across all requests | HD | 0 / 150 | 63 / 150 |
+| Identity misses across all requests | SD | 0 / 150 | 12 / 150 |
+| Peak session RSS | Both | 1,945,747,456 B | 839,352,320 B |
+
+Ocelli showed all 300 requested frames in the seek batteries. Each reference
+identity miss showed
+the previous frame after the viewport's completed seek. Ocelli took
+longer to show the first frame on both clips and missed the HD playback
+rate target. AC25's measured performance target remains open.
+
+The follow-up at `81a797b0` repeated the balanced comparison after the
+upload and preview changes. Both sides used Chrome 158.0.8127.108. All
+101 host samples qualified and the instrument exited zero.
+
+| Observation | Clip | Ocelli | cornerstone3D |
+| --- | --- | ---: | ---: |
+| First physical frame | HD | 116.1 ms | 57.6 ms |
+| First physical frame | SD | 94.3 ms | 56.0 ms |
+| Presented frames per second | HD | 29.59 | 29.99 |
+| Presented frames per second | SD | 24.59 | 25.07 |
+| Identity misses across all requests | HD | 0 / 150 | 63 / 150 |
+| Identity misses across all requests | SD | 0 / 150 | 12 / 150 |
+| Peak session RSS | Both | 1,909,473,280 B | 841,924,608 B |
+
+The HD cine rate rose from 5.59 fps to 29.59 fps. Startup still exceeded
+the reference on both clips and both cine rates remained lower. The
+reference misses still showed the previous frame. AC25 remains open.
+
+#### Final macOS video and still-image comparison
+
+The integrated release at `777f5d09` had binary SHA-256
+`d4b3f2e97d0953c24a74fdf48c8b4270889003d47e723ebca29d16036c2e3cba`. Chrome 158.0.8127.108,
+Playwright 1.62.1 and Cornerstone3D
+5.8.2 ran on the F-216 host.
+Both sides used the registered synthetic video inputs.
+
+The approved AC22 study ran twelve balanced base and tip pairs, with
+all twelve below the frozen 1.013469 percent
+margin. The base and tip RGB8 window medians were
+2,697.20 ms and 1,903.16 ms.
+Baseline drift was 0.176 percent and
+the paired upper bound was -33.396 percent.
+
+| Still-image subject | Base | Tip |
+| --- | ---: | ---: |
+| `viewer.open` | 1,025.00 ms | 1,078.00 ms |
+| `viewer.first_image` | 10.40 ms | 9.60 ms |
+| `viewer.scroll_rate` | 109.10 fps | 109.11 fps |
+| `viewer.window_step` | 2.00 ms | 0.60 ms |
+| `viewer.resident_memory` | 462,569,472 B | 446,529,536 B |
+
+The standing Open, First Image, Scroll Rate and Resident Memory
+comparisons were within band. Window Step moved in the faster direction
+with the operator's existing approval to record its improved baseline.
+Before the folder-open repair, `610ce05f` measured 1,082 ms and then
+1,076 and 1,081 ms in two repeats. The existing upper band is 1,079.08 ms
+for a 1,018 ms baseline. The repair starts the annotation imports together
+and waits for both before beginning the folder open. The isolated repair
+measured 1,071 and 1,070 ms. The recorded final release measured 1,078 ms.
+
+| Clip | First frame median | Cine | Late signals | Seek median | Seek p95 | Cold frame 29 median | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| HD | 42.40 ms | 30.082 fps | 0 | 39.15 ms | 52.30 ms | 55.00 ms | 1,747,763,200 B |
+| SD | 22.30 ms | 24.978 fps | 0 | 16.60 ms | 16.80 ms | 24.10 ms | 1,481,523,200 B |
+
+Each native cold trial prepared a fresh source and suppressed the initial
+request for frame zero. The matching trace-on release proved submissions
+0 through 28, one timestamp-qualified callback per submission and a new
+physical frame 29 commit. It used the independent
+prime and no additional sample to drain output. The previously qualified
+portable route used the next key frame. The integrated release repeated the
+cold timing without trace output.
+
+| Native seek repeat | HD p95 / cold | SD p95 / cold |
+| --- | ---: | ---: |
+| 1 | 50.70 ms / 53.10 ms | 17.60 ms / 23.80 ms |
+| 2 | 50.80 ms / 52.70 ms | 17.50 ms / 27.20 ms |
+| 3 | 50.10 ms / 53.40 ms | 17.40 ms / 24.60 ms |
+
+The preceding `fbd5122a` release missed one SD and two HD bounds across
+three supplemental attempts. All sample identities were correct. The
+final release reuses a healthy AVC session at a stream-verified IDR to
+avoid constructing a decoder at each seek. The HEVC seek policy is
+unchanged.
+
+| AC25 observation | Clip | Ocelli | Cornerstone3D |
+| --- | --- | ---: | ---: |
+| First physical frame | HD | 43.70 ms | 57.70 ms |
+| First physical frame | SD | 22.70 ms | 56.30 ms |
+| Cine | HD | 30.075 fps | 29.990 fps |
+| Cine | SD | 25.084 fps | 24.984 fps |
+| Identity misses | HD | 0 / 150 | 63 / 150 |
+| Identity misses | SD | 0 / 150 | 12 / 150 |
+| Peak session RSS | Both | 1,717,403,648 B | 840,957,952 B |
+
+The native producer started sooner on both clips, sustained their nominal
+rates and showed all requested frame identities. Its measured peak session
+RSS was higher. The reference misses showed the previous frame.
 
 ## Measured largest colour frames, F-239 and F-240
 

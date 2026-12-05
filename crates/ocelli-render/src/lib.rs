@@ -90,6 +90,7 @@ pub mod slab;
 mod surface;
 pub mod tier_b;
 pub mod voi;
+mod volume_surface;
 
 pub use brick_upload::{BrickPlan, BrickUploadError, brick_bytes_match, brick_format, brick_plan};
 pub use caps::{
@@ -103,9 +104,13 @@ pub use colour::{
     mask_display_bytes,
 };
 pub use contour::{ContourDrawError, ContourView};
+// F-247. `CpuRaster::set_mask` takes the mask type, so the session that
+// names the mask's own type reaches it through this crate's surface, the
+// one edge the render-worker feature already declares.
 pub use cpu::{
     CpuRaster, RasterColor, RasterError, RasterGrid, RasterQuality, RasterResult,
-    colour_bytes_into, converted_rgb_bytes_into,
+    byte_from_channel, colour_bytes_into, converted_rgb_bytes_into,
+    stored_colour_is_a_display_byte, texel_of,
 };
 pub use extent::{ExtentError, css_from_device, device_extent};
 pub use fusion::{
@@ -118,16 +123,19 @@ pub use gpu::{
 };
 pub use graph::{
     BlendMode, Dirty, FrameOutcome, GraphError, LabelmapDrawError, Pass, PassKind, PipelineFamily,
-    PipelineKey, RayAxis, RenderGraph, STORED_FORMAT, SegPass, SlabPass, StackPass, Upload,
-    UploadError, ViewportId, VolumeBrick, VolumePass, VolumeRaySource, device_camera_words,
+    PipelineKey, RayAxis, RenderGraph, STORED_FORMAT, SegPass, SlabPass, SlabTag, StackPass,
+    Upload, UploadError, ViewportId, VolumeBrick, VolumePass, VolumeRaySource, device_camera_words,
     sampled_texture_limit, tier_b_fragment_module, volume_ray_admission, volume_ray_module,
 };
 pub use interpolation::{
     Interpolation, InterpolationError, TierSample, available, available_when, blend_display,
-    blend_on_tier, write_sample,
+    blend_on_tier, blend_points, write_sample,
 };
+pub use ocelli_pixel::PresentationMask;
 pub use opacity::{OpacityError, OpacityPreset, OpacityTable};
-pub use ortho::{OrthoError, copy_plane_stored, present_cpu_plane, present_plane};
+pub use ortho::{
+    Background, OrthoError, PlaneStamp, copy_plane_stored, present_cpu_plane, present_plane,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use probe::resolve_native_gl;
 pub use probe::{

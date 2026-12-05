@@ -15,14 +15,25 @@ use anyhow::{bail, Context, Result};
 pub struct DecodedBlock {
     /// Reconstructed samples (row-major), in the order they appear in the tile.
     pub samples: Vec<i32>,
-    /// Index of the lowest bit-plane reached by any executed coding pass
-    /// (`0` when the block decoded down to the LSB, i.e. fully decoded).
-    /// A truncated block stops at a higher plane, so the magnitudes carry zero
-    /// in bits `0..lowest_bitplane`; the irreversible reconstruction uses this
-    /// to place the dequantized value at the midpoint of the still-undecoded
-    /// interval (ISO 15444-1 §E.1.1.2) rather than a fixed half-step.
-    pub lowest_bitplane: u32,
+    /// Per sample, the lowest bit-plane whose coding pass coded a bit for
+    /// that coefficient. T.800 D.2.1 and E-6's `N_b(u,v)`: "Nb(u, v) may be
+    /// different for different coefficients within the same code-block", so
+    /// the reconstruction of E-6 is indexed by the coefficient. A fully
+    /// decoded block carries zeros here; a truncated block stops at a higher
+    /// plane for the coefficients its passes coded.
+    pub lowest_bitplanes: Vec<u32>,
 }
+
+/// The largest magnitude bit-plane count a positive-pass code-block
+/// supports. The magnitude buffer is `u32` and the reconstructed samples
+/// are `i32`: with at most 31 planes the largest possible magnitude is
+/// `2^31 - 1`, so every `1 << bp` shift and both sign conversions fit the
+/// declared types (T.800 D.2.1, E-6). A larger positive-pass budget is
+/// refused with a named error before any shift or signed conversion
+/// instead of overflowing them; SIZ's stored precision does not bound
+/// these quantizer-derived planes, and the zero-pass all-zero shortcut
+/// needs neither operation, so it stays accepted for any nominal budget.
+pub(crate) const MAX_MAGNITUDE_BIT_PLANES: u32 = 31;
 
 /// Decode one EBCOT code-block.
 ///
@@ -39,11 +50,16 @@ pub struct DecodedBlock {
 /// - `orient`: subband orientation (selects the ZC context function).
 ///
 /// Returns the decoded DC-shifted samples in row-major order.
+///
+/// # Errors
+/// When the block declares more coding passes than its bit-planes allow, a
+/// declared pass has no entropy bytes, or a positive-pass budget exceeds
+/// [`MAX_MAGNITUDE_BIT_PLANES`] and cannot be represented.
 pub fn decode_code_block(
     data: &[u8],
     width: usize,
     height: usize,
-    num_bit_planes: u8,
+    num_bit_planes: u32,
     num_passes: u32,
     orient: SubbandOrientation,
 ) -> Result<DecodedBlock> {
@@ -52,12 +68,22 @@ pub fn decode_code_block(
         .context("J2K EBCOT code-block dimensions overflow")?;
     let mut state = vec![SampleState::default(); n];
     let mut mag = vec![0u32; n]; // accumulated magnitude
+                                 // Per sample, the lowest plane whose coding pass coded a bit for that
+                                 // coefficient (T.800 D.2.1, E-6's N_b(u,v)). Updated at every `mag` write
+                                 // below, which is exactly the set of samples each pass codes a bit for.
+    let mut planes = vec![0u32; n];
 
     if num_passes == 0 {
         return Ok(DecodedBlock {
             samples: vec![0i32; n],
-            lowest_bitplane: num_bit_planes as u32,
+            lowest_bitplanes: vec![num_bit_planes; n],
         });
+    }
+    if num_bit_planes > MAX_MAGNITUDE_BIT_PLANES {
+        bail!(
+            "J2K EBCOT declares {num_passes} coding passes for {num_bit_planes} magnitude bit-planes; \
+             the supported positive-pass coefficient domain is at most {MAX_MAGNITUDE_BIT_PLANES} planes"
+        );
     }
     if num_bit_planes == 0 {
         bail!("J2K EBCOT declares {num_passes} coding passes for zero bit-planes");
@@ -66,7 +92,7 @@ pub fn decode_code_block(
         bail!("J2K EBCOT declares {num_passes} coding passes with an empty code-block body");
     }
     let maximum_passes = 3u32
-        .checked_mul(u32::from(num_bit_planes))
+        .checked_mul(num_bit_planes)
         .and_then(|passes| passes.checked_sub(2))
         .context("J2K EBCOT coding-pass limit overflow")?;
     if num_passes > maximum_passes {
@@ -78,11 +104,8 @@ pub fn decode_code_block(
     let mut mq = MqDecoder::new(data);
     let mut ctxs = initial_contexts();
 
-    let total_bit_planes = num_bit_planes as u32;
+    let total_bit_planes = num_bit_planes;
     let mut passes_remaining = num_passes;
-    // Lowest bit-plane index touched by an executed pass; starts above the MSB
-    // and descends to the plane of the last pass run (0 ⟺ fully decoded).
-    let mut lowest_bp = total_bit_planes;
 
     // Iterate bit-planes from MSB (highest) downward. The first (MSB) plane
     // carries only a cleanup pass (ISO 15444-1 §D.4.1): nothing can be
@@ -97,7 +120,6 @@ pub fn decode_code_block(
                 break;
             }
             passes_remaining -= 1;
-            lowest_bp = bp;
             // Stripe-oriented scan (ISO 15444-1 §D.2): 4-row stripes, columns
             // within each stripe, rows within each column.
             let mut sy = 0;
@@ -118,6 +140,7 @@ pub fn decode_code_block(
                         trace(ctx, sig_bit);
                         if sig_bit == 1 {
                             mag[idx] |= 1 << bp;
+                            planes[idx] = bp;
                             state[idx].set_significant();
                             let (kh, kv) = sign_contributions(&state, width, height, x, y);
                             let (sc_ctx, xor_bit) = sc_context(kh, kv);
@@ -142,7 +165,6 @@ pub fn decode_code_block(
                 break;
             }
             passes_remaining -= 1;
-            lowest_bp = bp;
             let mut sy = 0;
             while sy < height {
                 for x in 0..width {
@@ -156,6 +178,9 @@ pub fn decode_code_block(
                         let bit = mq.decode(&mut ctxs[ctx]);
                         trace(ctx, bit);
                         mag[idx] |= bit << bp;
+                        // The refinement pass codes plane bp for every sample
+                        // it visits, whether the bit is 0 or 1.
+                        planes[idx] = bp;
                         state[idx].set_refined();
                     }
                 }
@@ -171,7 +196,6 @@ pub fn decode_code_block(
             break;
         }
         passes_remaining -= 1;
-        lowest_bp = bp;
         let mut y = 0;
         while y < height {
             let mut x = 0;
@@ -211,6 +235,7 @@ pub fn decode_code_block(
                         } else if row_off == run_pos as usize {
                             // This sample becomes significant.
                             mag[idx] |= 1 << bp;
+                            planes[idx] = bp;
                             state[idx].set_significant();
                             let (kh, kv) = sign_contributions(&state, width, height, x, yy);
                             let (sc_ctx, xor_bit) = sc_context(kh, kv);
@@ -229,6 +254,7 @@ pub fn decode_code_block(
                                 trace(ctx, sig_bit);
                                 if sig_bit == 1 {
                                     mag[idx] |= 1 << bp;
+                                    planes[idx] = bp;
                                     state[idx].set_significant();
                                     let (kh, kv) = sign_contributions(&state, width, height, x, yy);
                                     let (sc_ctx, xor_bit) = sc_context(kh, kv);
@@ -260,6 +286,7 @@ pub fn decode_code_block(
                     trace(ctx, sig_bit);
                     if sig_bit == 1 {
                         mag[idx] |= 1 << bp;
+                        planes[idx] = bp;
                         state[idx].set_significant();
                         let (kh, kv) = sign_contributions(&state, width, height, x, yy);
                         let (sc_ctx, xor_bit) = sc_context(kh, kv);
@@ -285,9 +312,6 @@ pub fn decode_code_block(
     if passes_remaining != 0 {
         bail!("J2K EBCOT ended with {passes_remaining} unconsumed coding passes");
     }
-    if mq.synthesized_marker_count() > 2 {
-        bail!("J2K EBCOT code-block body ended before {num_passes} coding passes completed");
-    }
 
     // Reconstruct signed integer samples from sign + magnitude.
     let samples = state
@@ -309,6 +333,6 @@ pub fn decode_code_block(
 
     Ok(DecodedBlock {
         samples,
-        lowest_bitplane: lowest_bp,
+        lowest_bitplanes: planes,
     })
 }

@@ -1,7 +1,7 @@
 # Build targets
 
 **F-IDs that contributed:** F-002, F-004, F-005, F-007, F-008, F-016, F-017, F-021, F-022, F-023, F-026, F-039, F-050, F-101, F-X003, F-X008, F-110, F-198, F-233, F-231, F-239, F-240, F-238, F-244, F-268, F-266, F-245, F-204, F-281, F-247, F-202, F-241, F-242, F-249, F-265
-**Last updated:** 2026-11-23
+**Last updated:** 2026-12-05
 
 The wasm build pipeline, the size budget, and the invariants that keep the
 core target-agnostic. This describes what the code does today.
@@ -74,10 +74,14 @@ module does not depend on `ocelli-render`, `ocelli-viewport` or `wgpu`.
 `eslint.config.js` ignores `**/pkg/**` and `**/pkg-decode/**`. Both are
 generated wasm-bindgen glue, and the floor lint walks the tree.
 `ci/wasm-decode-size.json` records its measured size and is not the render
-budget. The recorded size has re-baselined twice since F-110's 16455-byte
+budget. The recorded size has re-baselined four times since F-110's 16455-byte
 first measurement: F-202's approved decode-worker edges took it to 2204235
-bytes, measured on 2026-11-20, and F-249's metadata walk took it to the
-recorded 2410896 bytes, measured on 2026-11-21. F-265's waveform stages add
+bytes, measured on 2026-11-20, F-249's metadata walk took it to 2410896
+bytes, measured on 2026-11-21, F-202's remote route slices took it to
+2415967 bytes, measured on 2026-11-25, and F-247's presentation mask builder
+took it to the recorded 2429812 bytes raw and 1040926 bytes gzip at
+compression level 9, measured on 2026-11-26 through the record's
+`--accept-decode-size` path, the record's only writer. F-265's waveform stages add
 the two decode exports `waveform_staged` and `waveform_ptr`, which hand the
 staged WFM1 record's length and pointer to the decode worker, and the
 reader and writer they link are F-202's `ocelli-dicom` edge, so they add no
@@ -86,6 +90,16 @@ crate to the recorded graph. Those edges reach
 allowlist, which `scripts/decode_graph_check.py` holds each wasm module's
 graph to. The default feature is `render-worker`. `canvas` and `session`
 compile only with that feature.
+
+The folder viewer serves both modules and their worker scripts. The page's
+decode worker is `GET /decode-worker.js` and its render worker is
+`GET /render-worker.js`, each answered from the source the binary embeds, and
+the two leaf modules load lazily under `/lib/`: the render module from
+`/lib/ocelli-wasm/` and the decode module from `/lib/ocelli-wasm-decode/`, so
+a page that never displays a fetched instance never fetches the decode module.
+A module build that is not on disk answers `X-Ocelli-Error: wasm` with the
+build command that provides it, and a listed library file that is not on
+disk answers `X-Ocelli-Error: library`.
 
 F-265 adds the viewer's `POST /waveform` route beside `POST /preview`. It
 takes a raw Part 10 body or an `X-Ocelli-File` id, never both, reads the
@@ -1024,11 +1038,55 @@ and the same `web_sys_unstable_apis` cfg applies. The plain video build
 refuses an MPEG-2 source by name with code 3 and a message that names the
 MPEG-2 module. The built pkg-video measures 3087206 bytes against the
 recorded 2943774, which leaves 3756 bytes under the record's 3090962
-ceiling. The growth arrived with F-241 and F-242's shared demuxer work, and
-no record attributes it by symbol, because a release build strips names.
+ceiling. The largest attributed contributor to the growth is F-241's owned
+DICOMweb input path, and no record attributed the growth by symbol before S49 slice C,
+because a release build strips names.
 The mpeg2 record's
 measured size is 3177941 bytes, recorded with `--accept-mpeg2`, which writes
 that file and nothing else.
+
+**AC13, the growth attributed by symbol, S49 slice C.** Rebuilt on
+2026-11-24 by `bin/ocelli.sh wasm-video`, pkg-video measures 3087206 bytes,
+sha256 `37348f49c2a91cc47f1a8c7d9fb2a148aadaad4eefeb54e7c2cff77120b1451b`.
+A build of the sprint-opening base 410a747f in a separate target directory
+is byte-identical, the same size and the same sha256, so nothing grew by
+symbol since the sprint opened, and the 143432-byte gap to the recorded
+2943774 arrived before 410a747f. Between 410a747f and the tip the non-test
+video-module inputs that changed are `ocelli-pixel`'s auto-window frame
+route (`auto_window.rs`, `stored_pixel.rs` and `lib.rs`, a dependency the
+`video-worker` feature pulls in) and three comment lines in `remote.rs`.
+The byte identity shows those changes compile to no difference in
+pkg-video, not that nothing changed. The attribution of the
+recorded growth comes from unstripped raw cdylib builds, `cargo build
+--release --target wasm32-unknown-unknown -p ocelli-wasm
+--no-default-features --features video-worker` with
+`RUSTFLAGS='--cfg web_sys_unstable_apis'` and
+`CARGO_PROFILE_RELEASE_STRIP=none` so the name section survives, built
+without the `--remap-path-prefix` flags `wasm_remap_config` gives the
+shipped build, of the
+recorded pre-growth source checkpoint a5b92d40 (8729551 raw bytes) and the
+tip (8974636 raw bytes), both built on the same toolchain on 2026-11-24 and
+diffed with `twiggy diff`, the crate-hash disambiguators normalized so the
+same symbol's minus and plus rows net out. The raw delta is 245085 bytes,
+larger than the shipped 143432 because the raw build keeps the 67823 bytes
+of function-name entries that the release profile's `strip = true` removes and the
+`__wasm_bindgen_unstable` section that wasm-bindgen removes, along with
+code wasm-opt shrinks. The largest net-growing symbols, in raw bytes:
+
+| Symbol | Delta |
+|---|---|
+| `uriparse`, its scheme map initializer, `Scheme::clone` and `parse_authority` among its rows, reachable in the tip build with the video DICOMweb path | +42858 |
+| `.rodata` data segment | +33736 |
+| `video_glue::on_output` closure 4 and `video_glue::show` closure 0 | +6727 |
+| `video_glue::video_query` thread-local closure | +6177 |
+| `ocelli_codec::video::mpeg2::headers::split` | +5889 |
+| video DTO serde deserializers | +4063 |
+| `ocelli_dicom::dicomweb::parse_multipart` and `compose_video_instance` | +3680 |
+| `ocelli_codec::video::demux` | +2836 |
+
+The largest net shrink is `ocelli_codec::video::mpeg2::access_units` at
+-3560. No budget changed, and the module stays 3756 bytes under its
+ceiling.
 
 **The measurement that took the branch, corrected.** The video-in-render
 variant was measured on 2026-11-12 before the split. Its render module was
@@ -1107,6 +1165,59 @@ surface it implies. The 104714 byte delta that took the branch is this set
 plus the link-order and descriptor cost of carrying it inside the render
 module, which the shipping profile does not name.
 
+**AC21, the new edge, recorded S49.** `cargo tree -p ocelli-wasm -e normal
+--target wasm32-unknown-unknown --prefix none --depth 1 --locked` lists the
+render module's direct edges as js-sys, ocelli-cache, ocelli-core,
+ocelli-render, ocelli-viewport, wasm-bindgen, wasm-bindgen-futures, web-sys
+and wgpu, with no `ocelli-codec` edge, so the bridge and the demuxer are
+not in the render module. The same command with `--no-default-features
+--features video-worker` adds ocelli-codec, ocelli-dicom, ocelli-geom,
+ocelli-pixel, serde and serde_json over the render module's set, and `-e
+features` shows the `ocelli-codec` edge carrying its `video` feature only.
+That is the measure-first branch above: the edge AC21 names went to the
+video module, not the render module. The decode module's `ocelli-codec`
+edge carries the same `video` feature through the one shared declaration
+in `crates/ocelli-wasm/Cargo.toml`, which its comment records and
+`scripts/decode_graph_check.py` pins.
+
+The macOS folder viewer links the platform VideoToolbox, CoreMedia,
+CoreVideo and IOSurface frameworks through its local C adapter. The
+generated C ABI is private to that target. The platform adapter has no
+link from the Linux folder viewer or the Wasm package modules.
+
+**AC27, no software H.264 or HEVC decoder in a shipped graph, recorded
+S49.** Each command is `cargo tree ... -e normal --prefix none --locked`,
+and every one exited 0. The counts are distinct crate names.
+
+| Graph | Arguments | Crates |
+|---|---|---|
+| render module | `-p ocelli-wasm --target wasm32-unknown-unknown` | 76 |
+| decode module | the above with `--no-default-features --features decode-worker` | 95 |
+| video module | the above with `--no-default-features --features video-worker` | 112 |
+| mpeg2 module | the above with `--no-default-features --features mpeg2-worker` | 112 |
+| every feature | the above with `--all-features` | 134 |
+| native, default | `-p ocelli-native` | 72 |
+| native, shipped | `-p ocelli-native --no-default-features` | 61 |
+| folder viewer | `-p ocelli-folder-viewer` | 131 |
+| union of the eight | | 159 |
+
+No `openh264`, `h264`, `rust_h265`, `hevc`, `ffmpeg`, `libav` or
+`gstreamer` crate appears in any graph. Every crate's `cargo metadata`
+description was read, and the ones whose names say codec, media or
+decoder were checked by purpose: `ocelli-codec` hands H.264 and HEVC to
+WebCodecs and holds the Rust MPEG-2 decoder the source policy permits,
+`oxideav-core` holds format, packet, frame and registry types,
+`oxideav-mjpeg` is JPEG only, `ritk-codecs`, `openjph-core`,
+`jpeg-decoder` and the `jxl` crates are still-image decoders, and
+`web-sys` carries the `VideoDecoder` bindings, which call the browser's
+decoder and contain none. `npm ls --omit=dev --all -w @ocelli/core
+--package-lock-only` exits 0 and lists 13 packages, `@ocelli/core`,
+`@ocelli/wasm` and `dcmjs` with dcmjs's ten dependencies, and none decodes
+video. The lock-resolved form is the one recorded because a worktree whose
+`node_modules` is linked from another checkout makes the plain form read
+that other install. The volume module's graph is not listed: it is F-203's
+and enters with that story.
+
 ## The F-245 npm dev launcher, and the viewer browser suite
 
 F-245 adds `bin/folder-viewer-dev.mjs`. The root `npm run dev` runs it. It
@@ -1167,10 +1278,13 @@ input, and reads the real canvas bytes the drawn replies paint. It asserts
 the `X-Ocelli-Overlay-Bits` and `X-Ocelli-Shutter` reply headers, the
 bottom-right corner's absent-value and refusal notices, frame stepping on
 multi-frame overlays, the toggle in single and tile mode against the grey
-cache key, and the invert toggle's untouched mask byte. The remote route
-exists and applies no shutter or overlay yet, and F-247's remote half is
-carried to S49. It is registered in the `viewer-browser` gate's module
-list after `colour.mjs`.
+cache key, and the invert toggle's untouched mask byte. The suite covers the
+local route. The remote route draws the frame's presentation mask through the
+same decision: the decode route builds the wire from the kept parse and the
+render session accepts it beside the frame commit, with the page reading only
+the plain presentation notice token, and the remote route's browser rows are
+F-247's in the `worker.mjs` suite. It is registered in the `viewer-browser`
+gate's module list after `colour.mjs`.
 
 `examples/folder-viewer/tests/browser/one-to-one.mjs` is the F-204 browser
 suite. It writes seven wholly synthetic identity fixtures into a temporary

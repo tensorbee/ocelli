@@ -579,14 +579,14 @@
           "replaced": 109.0305043793416
         },
         "viewer.window_step": {
-          "value": 2.400000035762787,
+          "value": 0.6999999284744263,
           "unit": "ms",
           "tolerance": 0.25,
           "tolerance_provenance": "viewer.open at 0.06 and viewer.resident_memory at 0.12 are set so that the recorded value times 1 plus the tolerance stays at or below the operator's answered budget in the F-216 design, Open question A, which is 1,100 ms to open and the 528,194,192 byte resident bound. viewer.first_image, viewer.scroll_rate and viewer.window_step keep the 0.25 carried from the 2026-11-05 first recording as headroom. None of the five is a calibrated spread.",
           "provenance": "measured",
-          "recorded": "2026-11-06",
-          "story": "F-216",
-          "why": "F-216 re-recording of the five folder viewer subjects in one run of bin/ocelli.sh bench --accept on this host, release build, at commit 2e3b42c with the uncommitted per-subject --tolerance change to tools/bench/run.mjs and tools/bench/src/record.mjs, which no runner imports. It replaces the 2026-11-06 entries that a script outside the harness wrote from a saved run record.",
+          "recorded": "2026-12-05",
+          "story": "F-252",
+          "why": "Deferred neighbour prefetch until after the visible reply. Operator approved the measured improvement for S49 sprint verification.",
           "host_class": {
             "platform": "darwin",
             "release": "27.0.0",
@@ -602,44 +602,44 @@
           },
           "conditions": {
             "load_average": [
-              6.02880859375,
-              5.89208984375,
-              7.16064453125
+              4.05859375,
+              4.39990234375,
+              4.2763671875
             ],
-            "free_memory_bytes": 1027129344,
-            "uptime_seconds": 529279
+            "free_memory_bytes": 1433026560,
+            "uptime_seconds": 1032030
           },
           "detail": {
             "profile": "release",
             "ct_ms": [
-              2.700000047683716,
-              2.399999976158142,
-              2.400000035762787,
-              2.399999976158142,
-              2.300000011920929,
-              2.200000047683716,
-              2.5,
-              2.5,
-              3
+              1,
+              0.5999999046325684,
+              0.7999999523162842,
+              0.5999999046325684,
+              0.7999999523162842,
+              0.6000000238418579,
+              0.6999999284744263,
+              0.5999999046325684,
+              1.1999999284744263
             ],
             "dx_ms": [
-              16.80000001192093,
-              16.69999998807907,
-              18.5,
-              18.19999998807907,
-              18.299999952316284,
-              17.600000023841858,
-              18.900000035762787,
-              18,
-              17.5
+              19.399999976158142,
+              21.700000047683716,
+              19.5,
+              19.699999928474426,
+              19.600000023841858,
+              17.200000047683716,
+              19.299999952316284,
+              17.200000047683716,
+              19.5
             ],
-            "dx_median_ms": 18,
+            "dx_median_ms": 19.5,
             "preview_bodies": 0,
             "ct_threshold_ms": 5,
             "dx_threshold_ms": 70,
             "thresholds_met": true
           },
-          "replaced": 2.5
+          "replaced": 2.400000035762787
         },
         "viewer.resident_memory": {
           "value": 445956096,

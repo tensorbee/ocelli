@@ -41,6 +41,8 @@ export type ContentItem =
       unit: string;
       /** The UCUM code meaning, such as CID 7460's "millimeter". */
       unitMeaning?: string;
+      /** The unit code's CodingSchemeVersion, such as UCUM 1.4. */
+      unitVersion?: string;
     })
   | (ItemBase & { valueType: "CODE"; code: Concept })
   | (ItemBase & { valueType: "UIDREF"; uid: string })
@@ -180,10 +182,20 @@ function copyItem(item: ContentItem, root: boolean): ContentItem | null {
       unit: item.unit,
       children: nested,
     };
-    if (item.unitMeaning === undefined) {
-      return num;
+    let carried = num;
+    if (item.unitMeaning !== undefined) {
+      if (text(item.unitMeaning) === null) {
+        return null;
+      }
+      carried = { ...carried, unitMeaning: item.unitMeaning };
     }
-    return text(item.unitMeaning) === null ? null : { ...num, unitMeaning: item.unitMeaning };
+    if (item.unitVersion !== undefined) {
+      if (text(item.unitVersion) === null) {
+        return null;
+      }
+      carried = { ...carried, unitVersion: item.unitVersion };
+    }
+    return carried;
   }
   if (item.valueType === "CODE") {
     const code = concept(item.code);

@@ -76,18 +76,22 @@ describe("private folder upload ownership", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
-  it("sends the exact owned prefixed buffer once and qualifies the native acknowledgement", async () => {
+  it("uploads an immutable byte snapshot once and qualifies the native acknowledgement", async () => {
     const buffer = planes(); let signal: AbortSignal | undefined;
+    const expectedBytes = new Uint8Array(buffer).slice();
     let sent: Parameters<typeof fetch> | undefined;
     const fetcher = vi.fn<typeof fetch>((...args) => {
       sent = args; signal = args[1]?.signal ?? undefined;
       return Promise.resolve(ack());
     });
     const timeout = vi.fn(), upload = startFolderUpload(buffer, WANT, fetcher, timeout);
+    new Uint8Array(buffer).fill(0);
     await expect(upload.result).resolves.toBe(true);
     expect(sent?.[0]).toBe("/video-frame"); expect(sent?.[1]?.method).toBe("POST");
-    expect(sent?.[1]?.body).toBe(buffer);
-    expect(Array.from(new Uint8Array(sent?.[1]?.body as ArrayBuffer, 48))).toEqual(Array(12).fill(123));
+    const body = sent?.[1]?.body;
+    expect(body).toBeInstanceOf(Blob);
+    if (!(body instanceof Blob)) throw new Error("the plane upload did not own a Blob snapshot");
+    expect(new Uint8Array(await body.arrayBuffer())).toEqual(expectedBytes);
     expect(sent?.[1]?.headers).toEqual({ "Content-Type": "application/octet-stream",
       "X-Ocelli-File": WANT.file, "X-Ocelli-Page": WANT.page, "X-Ocelli-Video-Slot": "2",
       "X-Ocelli-Video-Issue": String(WANT.issue), "X-Ocelli-Frame": "3", "X-Ocelli-Video-Epoch": "7" });
