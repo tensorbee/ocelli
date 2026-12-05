@@ -620,9 +620,9 @@ fn camera_row(
             dims: volume.dims,
             flags: &flags,
             sampled_limit: fixture.limit,
-            spacing_mm: [1.0; 3],
-            origin_mm: ORIGIN_MM,
-            direction: IDENTITY_DIRECTION,
+            spacing_mm: spacing_of(volume),
+            origin_mm: [volume.origin.x, volume.origin.y, volume.origin.z],
+            direction: direction_of(volume),
         },
     )?;
     Ok((viewport, texture))
@@ -748,6 +748,135 @@ fn volume_camera_draws_both_directions_without_reuploading()
         assert_eq!(fixture.graph.submissions(), submissions + 1);
         assert_eq!(fixture.graph.brick_uploads(), uploads);
         assert_eq!(fixture.graph.uploads(), writes);
+        assert_ray(read_pixel(&fixture.context, &texture), colour, 0.75);
+    }
+
+    let camera = VolumeRayCamera::fit(&volume, [1, 1], 0.0, 0.0, [0.0; 2], 1.0)?;
+    fixture
+        .graph
+        .set_volume_ray_camera(&fixture.context, row, camera)?;
+    fixture.graph.set_opacity(
+        &fixture.context,
+        row,
+        &OpacityTable::preset(OpacityPreset::Ramp),
+    )?;
+    assert_eq!(
+        fixture.graph.tick(&fixture.context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+    let alpha = 200.0_f32 / 255.0;
+    assert_ray(read_pixel(&fixture.context, &texture), alpha * alpha, alpha);
+    assert_eq!(fixture.graph.brick_uploads(), uploads);
+    assert_eq!(fixture.graph.uploads(), writes);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn volume_camera_changes_diffuse_direction_at_fixed_alpha() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut fixture = open_ray().ok_or("expected a real GPU adapter")?;
+    let mut volume = empty_volume([1, 1, 3]);
+    volume.place(0, &[100])?;
+    volume.place(1, &[255])?;
+    volume.place(2, &[0])?;
+    let route = StoredRoute::Tabled {
+        first: 0,
+        count: 256,
+    };
+    let (row, texture) = camera_row(&mut fixture, &volume, route, &exact_chain(127.5, 255.0))?;
+    // Clip the near and far centres from the integral. Their stored values
+    // still give the visible white centre a -50 per mm gradient along z.
+    let planes = [
+        ClipPlane {
+            origin_mm: [0.0, 0.0, 0.5],
+            normal: [0.0, 0.0, 1.0],
+        },
+        ClipPlane {
+            origin_mm: [0.0, 0.0, 1.5],
+            normal: [0.0, 0.0, -1.0],
+        },
+    ];
+    fixture
+        .graph
+        .set_clip_planes(&fixture.context, row, &planes)?;
+    let uploads = fixture.graph.brick_uploads();
+    let writes = fixture.graph.uploads();
+    let drawn = FrameOutcome::Submitted {
+        viewports: 1,
+        passes: 1,
+    };
+    let diffuse = diffuse_only();
+    fixture.graph.set_shade(&fixture.context, row, &diffuse)?;
+    for (azimuth, colour) in [(0.0, 0.5), (180.0, 0.0)] {
+        let camera = VolumeRayCamera::fit(&volume, [1, 1], azimuth, 0.0, [0.0; 2], 1.0)?;
+        fixture
+            .graph
+            .set_volume_ray_camera(&fixture.context, row, camera)?;
+        assert_eq!(fixture.graph.tick(&fixture.context), drawn);
+        assert_ray(read_pixel(&fixture.context, &texture), colour, 0.5);
+    }
+    let submissions = fixture.graph.submissions();
+    fixture.graph.set_shade(&fixture.context, row, &diffuse)?;
+    assert_eq!(fixture.graph.tick(&fixture.context), FrameOutcome::Noop);
+    fixture
+        .graph
+        .set_shade(&fixture.context, row, &ShadeWeights::unlit())?;
+    assert_eq!(fixture.graph.tick(&fixture.context), drawn);
+    assert_ray(read_pixel(&fixture.context, &texture), 0.5, 0.5);
+    assert_eq!(fixture.graph.submissions(), submissions + 1);
+    assert_eq!(fixture.graph.brick_uploads(), uploads);
+    assert_eq!(fixture.graph.uploads(), writes);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn volume_camera_keeps_the_rotated_patient_clip_boundary() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut fixture = open_ray().ok_or("expected a real GPU adapter")?;
+    let mut volume = empty_volume([3, 1, 1]);
+    volume.origin = Pt::new(10.0, 20.0, 30.0);
+    volume.direction = DMat3::from_cols(glam::DVec3::Y, glam::DVec3::Z, glam::DVec3::X);
+    // The single slice is 6 mm thick. A 1.5 × 2 × 6 mm extent gives
+    // a 6.5 mm fitted diameter and exact half-millimetre ray chords.
+    volume.spacing = [0.5, 2.0, 6.0];
+    volume
+        .levels
+        .first_mut()
+        .ok_or("expected the base fixture level")?
+        .spacing = volume.spacing;
+    volume.place(0, &[20, 120, 200])?;
+    let route = StoredRoute::Tabled {
+        first: 0,
+        count: 256,
+    };
+    let (row, texture) = camera_row(&mut fixture, &volume, route, &exact_chain(127.5, 255.0))?;
+    let camera = VolumeRayCamera::fit(&volume, [1, 1], 90.0, 0.0, [0.0; 2], 1.0)?;
+    fixture
+        .graph
+        .set_volume_ray_camera(&fixture.context, row, camera)?;
+
+    // Column centres lie at patient y=20, 20.5 and 21 mm. Both directions
+    // keep the middle centre. The 0.5 mm chords have exactly flat alpha.
+    for (direction_y, colour) in [(1.0, 110.0 / 255.0), (-1.0, 40.0 / 255.0)] {
+        let plane = ClipPlane {
+            origin_mm: [10.0, 20.5, 30.0],
+            normal: [0.0, direction_y, 0.0],
+        };
+        fixture
+            .graph
+            .set_clip_planes(&fixture.context, row, &[plane])?;
+        assert_eq!(
+            fixture.graph.tick(&fixture.context),
+            FrameOutcome::Submitted {
+                viewports: 1,
+                passes: 1
+            }
+        );
         assert_ray(read_pixel(&fixture.context, &texture), colour, 0.75);
     }
     Ok(())

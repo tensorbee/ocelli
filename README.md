@@ -19,7 +19,8 @@ configured DICOMweb service.
 - Explore supported local and DICOMweb series in orthographic or oblique
   multiplanar views. Use slab projections where your browser and device
   support them, or choose **3D volume** to orbit, pan and zoom an admitted
-  volume.
+  volume. In the 3D cell, choose opacity and colour presets, adjust
+  shading, or clip the view with up to six patient-space planes.
 - Measure distances and regions, inspect pixel values, and use histograms
   and metadata to understand the selected image. Save supported marks and key
   images as DICOM documents.

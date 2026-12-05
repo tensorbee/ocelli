@@ -354,8 +354,9 @@ function recordWorkerMessages() {
           if (data.id >= 100000) window.lifecycleReplies[data.id] = data;
           if (data.kind === "facts") window.planeReady = true;
           if (Object.hasOwn(window.appearanceRequests, data.id)) {
+            const elapsedMs = performance.now() - window.appearanceRequests[data.id];
             delete window.appearanceRequests[data.id];
-            window.appearanceReplies.push(data);
+            window.appearanceReplies.push({ ...data, workerNumber: this.volumeWorkerNumber, elapsedMs });
             if (window.appearanceReplies.length > 32) window.appearanceReplies.shift();
           }
           if (!Object.hasOwn(window.raySent, data.id)) return;
@@ -371,7 +372,7 @@ function recordWorkerMessages() {
           if (message.id < 100000) window.lifecycleRay = message;
           window.raySent[message.id] = performance.now();
         }
-        if (message.kind === "rayAppearance") window.appearanceRequests[message.id] = true;
+        if (message.kind === "rayAppearance") window.appearanceRequests[message.id] = performance.now();
       }
       return super.postMessage(message, transfer);
     }
@@ -596,6 +597,53 @@ async function appearanceShade(page, applied) {
   console.log("F-256 physical shading and idle repeat passed");
 }
 
+async function appearanceLatency(browser, url, folder, forceWebGl, tier) {
+  const acquisitions = [];
+  for (let repetition = 0; repetition < 5; repetition += 1) {
+    const { page, adapter, errors } = await setup(browser, url, folder, forceWebGl, true);
+    try {
+      await mode(page, "ray");
+      const applied = await waitRay(page, 0);
+      const identity = ({ viewport, generation, residencyId, workerNumber }) =>
+        [viewport, generation, residencyId, workerNumber];
+      assert.equal(applied.residentBricks, applied.totalBricks);
+      assert.equal(applied.totalBricks, 2);
+      if (tier === "A") assert.ok(adapter.some((line) => line.includes("device ok")), JSON.stringify(adapter));
+      if (tier === "B") {
+        assert.ok(!adapter.some((line) => line.includes("device ok")), JSON.stringify(adapter));
+        assert.ok(adapter.some((line) => line.includes("WebGL2") && !/swiftshader|llvmpipe|software/i.test(line)), JSON.stringify(adapter));
+      }
+      const baseline = await snapshot(page);
+      const controls = page.locator(APPEARANCE);
+      await controls.locator("summary").click();
+      const opacity = controls.locator("[data-ray-opacity]");
+      let previous = await appearanceAction(page, () => choosePicker(page, opacity, "ramp"));
+      assert.deepEqual(identity(previous), identity(applied));
+      const ramp = await snapshot(page, baseline.fingerprint);
+      const samples = [];
+      for (let step = 0; step < 20; step += 1) {
+        const preset = step % 2 === 0 ? "flat" : "ramp";
+        const next = await appearanceAction(page, () => choosePicker(page, opacity, preset));
+        assert.deepEqual(identity(next), identity(applied));
+        assert.equal(next.opacity, preset);
+        assert.equal(next.colour, "grayscale");
+        assert.equal(next.submissions, previous.submissions + 1);
+        assert.equal(next.brickUploads, applied.brickUploads);
+        assert.ok(Number.isFinite(next.elapsedMs) && next.elapsedMs >= 0);
+        samples.push({ id: next.id, preset, submissions: next.submissions, elapsedMs: next.elapsedMs });
+        previous = next;
+      }
+      await snapshot(page, undefined, ramp.fingerprint);
+      assert.deepEqual(errors, []);
+      acquisitions.push({ identity: identity(applied), brickUploads: applied.brickUploads, samples });
+    } finally {
+      await page.close();
+    }
+  }
+  const times = acquisitions.flatMap(({ samples }) => samples.map(({ elapsedMs }) => elapsedMs));
+  console.log(JSON.stringify({ subject: "ray appearance", tier, medianMs: median(times), acquisitions }));
+}
+
 async function appearanceClipRefusal(page, applied) {
   const controls = page.locator(APPEARANCE);
   const baseline = await snapshot(page);
@@ -618,6 +666,9 @@ async function appearanceClipRefusal(page, applied) {
   const bad = await postLifecycleRequest(page, { kind: "rayAppearance", residencyId: applied.residencyId,
     change: { kind: "clip", planes: [...flipped.planes, ...Array(6).fill(flipped.planes[0])] } });
   assert.equal(bad.name, "ray-clip-count");
+  const nonfinite = await postLifecycleRequest(page, { kind: "rayAppearance", residencyId: applied.residencyId,
+    change: { kind: "clip", planes: [{ ...flipped.planes[0], originMm: [NaN, 0, 0] }] } });
+  assert.equal(nonfinite.name, "ray-clip-not-finite");
   await snapshot(page, undefined, other.fingerprint);
   const removed = await appearanceAction(page, () => controls.getByRole("button", { name: "Remove clip" }).click());
   assert.deepEqual(removed.planes, []);
@@ -651,6 +702,19 @@ async function appearanceLifecycle(page, adapter, tier, applied) {
     tier === "A" ? /^ray-not-presented$/ : /^graph-refused$/);
   assert.equal(count(), before + 1);
   assert.equal(await opacity.inputValue(), "flat");
+  await snapshot(page, undefined, baseline.fingerprint);
+  // Keep the stored near-entry background away from display 128, where
+  // Flat and Ramp have almost the same opacity.
+  const changedWindow = await postLifecycleRequest(page, { kind: "window", centre: 40, width: 320, invert: 0, function: 1 });
+  assert.equal(changedWindow.ok, true);
+  const windowPixels = await snapshot(page, baseline.fingerprint);
+  const retry = await appearanceAction(page, () => choosePicker(page, opacity, "ramp"));
+  assert.equal(retry.opacity, "ramp");
+  assert.equal(retry.brickUploads, applied.brickUploads);
+  await snapshot(page, windowPixels.fingerprint);
+  await appearanceAction(page, () => choosePicker(page, opacity, "flat"));
+  const restoredWindow = await postLifecycleRequest(page, { kind: "window", centre: 80, width: 320, invert: 0, function: 1 });
+  assert.equal(restoredWindow.ok, true);
   await snapshot(page, undefined, baseline.fingerprint);
 
   const ambient = controls.locator("[data-ray-ambient]");
@@ -871,6 +935,11 @@ async function main() {
     }
     const gpu = await chromium.launch({ args: forceWebGl ? webgl : GPU_ARGS });
     try {
+      if (process.argv.includes("--appearance-latency")) {
+        assert.ok(expected === "A" || expected === "B", "select an explicit physical timing tier");
+        await appearanceLatency(gpu, server.url, folder, forceWebGl, expected);
+        return;
+      }
       const { page, adapter, errors } = await setup(gpu, server.url, folder, forceWebGl, true);
       await mode(page, "axial");
       try {
