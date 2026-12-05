@@ -9,7 +9,9 @@
 
 `docs/hld/16-volume-representation.md`, section 19:
 
-> **Layout.** One contiguous allocation, x fastest then y then z. Slice n starts at n \* dims\[0\] \* dims\[1\] \* bytes_per_voxel. Do not introduce a per-slice Vec
+```text
+- **Layout.** One contiguous allocation, x fastest then y then z. Slice n starts at n \* dims\[0\] \* dims\[1\] \* bytes_per_voxel. Do not introduce a per-slice Vec; the whole point is a single upload region.
+```
 
 `docs/hld/26-differentiating-capabilities.md`, section 30:
 
@@ -18,6 +20,8 @@
 PS3.3 C.11.1 defines `Output units = m*SV + b`. PS3.3 C.7.5.1.1.2
 defines Pixel Padding Value and Pixel Padding Range Limit as inclusive
 bounds in original stored pixels, before the modality transform.
+[Modality LUT Module](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.11.html)
+[Pixel Padding Value](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.7.5.html#sect_C.7.5.1.1.2)
 
 ## What the specification does not cover
 
@@ -47,7 +51,10 @@ stored padding range. Refuse a Modality LUT Sequence by name at this seam. Descr
 supplies verified stored-space bounds from the existing padding parser.
 Raw inputs retain F-119 and F-222 behavior. Reject partial metadata, non-finite
 bounds and invalid modality coefficients. Retain both declared padding endpoint
-orders, so the range predicate includes the endpoints in either order. The two public Rust signatures change together. In-tree raw callers
+orders, so the range predicate includes the endpoints in either order. The two public Rust signatures change together and return a pyramid error
+that preserves existing volume refusals. New metadata and integer empty-box
+refusals belong to that pyramid error and require no Wasm error codes.
+In-tree raw callers
 migrate explicitly, and no published JS binding or production consumer calls
 either signature. Generated samples have already excluded their source's
 padding, so later consumers do not reapply input padding tags to children.
