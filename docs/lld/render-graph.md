@@ -391,6 +391,11 @@ shade and clip candidate before writing. It writes only changed
 uniforms. An equal update leaves a clean row clean. A changed
 appearance enters the same graph tick and surface publication as the
 camera. It introduces no brick upload or buffer allocation in the tick.
+On WebGL2, the worker copies submitted peer rows first and the edited
+appearance cell last, at its existing bitmap size. A refused peer copy
+leaves the edited bitmap untouched. The previous uniforms are restored
+before a later draw, and a refused copy leaves the submitted rows dirty
+for retry.
 
 ## Thick slab
 

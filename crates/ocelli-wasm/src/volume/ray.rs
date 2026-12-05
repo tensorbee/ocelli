@@ -12,8 +12,8 @@ use ocelli_volume::VoxelKind;
 use wasm_bindgen::prelude::wasm_bindgen;
 
 use crate::canvas::{
-    volume_move_surface_to, volume_register_ray_row, volume_release_ray_row, with_volume_graph,
-    with_volume_named_row, with_volume_surface_row,
+    SurfacePublication, volume_move_surface_to, volume_register_ray_row, volume_release_ray_row,
+    with_volume_graph, with_volume_named_row, with_volume_surface_row,
 };
 use crate::surface_state::{MovePlan, SurfaceRow};
 
@@ -259,30 +259,33 @@ impl VolumeWorker {
         let previous = cell.ray_appearance;
         let candidate = previous.changed(tag, argument, read)?;
         let mut staged = false;
-        let result = with_volume_surface_row(viewport, |graph, ctx, _, row, surface| {
-            if surface.holds() != SurfaceRow::Ray
-                || graph.held_volume_ray_camera(row) != Some(held.camera)
-                || !graph.volume_ray_surface_matches(row, held.camera.extent)
-            {
-                return Err(VolumeRefusal::RayNotPresented);
-            }
-            set_ray_appearance(graph, ctx, row, candidate)?;
-            staged = true;
-            present_ray_appearance(graph, ctx, row)?;
-            if !graph.volume_ray_surface_settled(row, held.camera.extent) {
-                return Err(VolumeRefusal::RayNotPresented);
-            }
-            Ok((graph.brick_uploads(), graph.submissions()))
-        });
-        // The table reported success only after the Tier B copy. A failed
-        // copy can leave the submitted uniforms in the graph, so replace
-        // them with the previous controls before returning to the FIFO.
+        let publication = SurfacePublication::RayAppearance;
+        let result =
+            with_volume_surface_row(viewport, publication, |graph, ctx, _, row, surface| {
+                if surface.holds() != SurfaceRow::Ray
+                    || graph.held_volume_ray_camera(row) != Some(held.camera)
+                    || !graph.volume_ray_surface_matches(row, held.camera.extent)
+                {
+                    return Err(VolumeRefusal::RayNotPresented);
+                }
+                set_ray_appearance(graph, ctx, row, candidate)?;
+                staged = true;
+                present_ray_appearance(graph, ctx, row)?;
+                if !graph.volume_ray_surface_settled(row, held.camera.extent) {
+                    return Err(VolumeRefusal::RayNotPresented);
+                }
+                Ok((graph.brick_uploads(), graph.submissions()))
+            });
+        // The edited Tier B canvas copies last, so a refusal cannot
+        // display the candidate. Restore the held uniforms before the
+        // next tick. Even a refused restoration copy retains the old
+        // bitmap and leaves submitted rows dirty for another draw.
         let (brick_uploads, submissions) = match result {
             Ok(counters) => counters,
             Err(refusal) => {
                 if staged && !glue::device_lost() {
                     let _ =
-                        with_volume_named_row(viewport, SurfaceRow::Ray, |graph, ctx, _, row| {
+                        with_volume_surface_row(viewport, publication, |graph, ctx, _, row, _| {
                             set_ray_appearance(graph, ctx, row, previous)?;
                             present_ray_appearance(graph, ctx, row)
                         });

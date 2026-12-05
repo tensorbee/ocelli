@@ -166,10 +166,31 @@ function lateResizeControl() {
       return get.call(this);
     };
   } else {
+    const owners = new WeakMap();
+    let planned = [];
+    globalThis.addEventListener("message", ({ data }) => {
+      if (data?.kind === "stage" && data.canvas instanceof globalThis.OffscreenCanvas) {
+        owners.set(data.canvas, data.viewport);
+      }
+    });
+    const transaction = new globalThis.BroadcastChannel("ocelli-f256-publication-control");
+    transaction.onmessage = ({ data }) => {
+      if (!Array.isArray(data)) return;
+      planned = data;
+      transaction.postMessage("armed");
+    };
     const draw = globalThis.OffscreenCanvasRenderingContext2D.prototype.drawImage;
     globalThis.OffscreenCanvasRenderingContext2D.prototype.drawImage = function (...args) {
       fail();
+      const owner = owners.get(this.canvas);
+      const tracing = planned.length > 0;
+      if (tracing && owner === planned[0]) {
+        planned.shift();
+        console.log(`[gpucount] F-256 publication refused viewport ${owner}`);
+        throw new Error("synthetic per-cell publication refusal");
+      }
       const result = draw.apply(this, args);
+      if (tracing) console.log(`[gpucount] F-256 publication copied viewport ${owner}`);
       if (observeCopy) {
         observeCopy = false;
         console.log("[gpucount] shared ray publication copied real pixels");
@@ -257,7 +278,8 @@ async function rayResizeRollback(page, adapter, tier, repeat = "single") {
 async function postLifecycleRequest(page, fields) {
   const id = await page.evaluate((fields) => {
     const id = window.lifecycleId++;
-    const latest = window.lifecycleRay;
+    const latest = fields.viewport === undefined ? window.lifecycleRay : window.rayInputs[fields.viewport];
+    if (!latest) throw new Error("the requested viewport has no observed ray input");
     window.lifecycleWorker.postMessage({ generation: latest.generation, viewport: latest.viewport, id,
       ...(["ray", "window", "rayAppearance"].includes(fields.kind) ? { series: latest.series } : {}), ...fields });
     window.lifecycleWorker.postMessage({ kind: "status", id: window.lifecycleId++ });
@@ -328,6 +350,7 @@ function recordWorkerMessages() {
   window.lifecycleId = 100000;
   window.lifecycleReplies = {};
   window.raySent = {};
+  window.rayInputs = {};
   window.volumeTrace = [];
   window.Worker = class extends NativeWorker {
     constructor(url, options) {
@@ -369,7 +392,10 @@ function recordWorkerMessages() {
       if (this.isVolume) {
         if (window.volumeTrace.length < 500) window.volumeTrace.push(["out", message.kind, message.id]);
         if (message.kind === "ray") {
-          if (message.id < 100000) window.lifecycleRay = message;
+          if (message.id < 100000) {
+            window.lifecycleRay = message;
+            window.rayInputs[message.viewport] = message;
+          }
           window.raySent[message.id] = performance.now();
         }
         if (message.kind === "rayAppearance") window.appearanceRequests[message.id] = performance.now();
@@ -740,6 +766,82 @@ async function appearanceLifecycle(page, adapter, tier, applied) {
   console.log(`F-256 changed and restored physical ray appearance on tier ${tier}`);
 }
 
+async function armAppearancePublication(page, failures) {
+  await page.evaluate((owners) => new Promise((resolve, reject) => {
+    const channel = new window.BroadcastChannel("ocelli-f256-publication-control");
+    const timeout = setTimeout(() => {
+      channel.close();
+      reject(new Error("the worker did not arm per-cell publication refusals"));
+    }, 10_000);
+    channel.onmessage = ({ data }) => {
+      if (data !== "armed") return;
+      clearTimeout(timeout);
+      channel.close();
+      resolve();
+    };
+    channel.postMessage(owners);
+  }), failures);
+}
+
+async function appearancePeerRollback(browser, url, folder) {
+  const { page, adapter } = await setup(browser, url, folder, true, true);
+  const peer = '.cell[data-cell="1"]';
+  const peerCanvas = `${peer} .mpr-plane`;
+  try {
+    await page.getByRole("button", { name: "Layout" }).click();
+    await page.getByRole("menuitem", { name: "2 by 1", exact: true }).click();
+    await page.locator(peer).click();
+    await page.locator("#series-list button", { hasText: "#1" }).first().click();
+    await mode(page, "ray");
+    await choosePicker(page, page.locator(`${peer} .mpr-select`), "ray");
+    await page.waitForFunction(() => [0, 1].every((viewport) => window.rayReplies.some((reply) =>
+      reply.viewport === viewport && reply.kind === "rayFacts" && reply.totalBricks === reply.residentBricks)));
+    assert.equal(observedTier(adapter), "B", JSON.stringify(adapter));
+    const before = await snapshot(page);
+    const peerBefore = await snapshot(page, undefined, undefined, peerCanvas);
+    const publication = () => adapter.filter((line) => line.startsWith("[gpucount] F-256 publication "));
+    await armAppearancePublication(page, [1]);
+    // Fail the peer's current frame publication. It still holds its prior
+    // bitmap and the shared graph must include it on the next submission.
+    const peerEdit = await postLifecycleRequest(page, {
+      kind: "window", viewport: 1, centre: 80, width: 320, invert: 1, function: 1,
+    });
+    assert.equal(peerEdit.ok, false);
+    assert.match(peerEdit.name, /^graph-refused$/);
+    assert.match(publication().at(-1), /refused viewport 1$/);
+    await snapshot(page, undefined, peerBefore.fingerprint, peerCanvas);
+
+    const cut = publication().length;
+    await armAppearancePublication(page, [1, 0]);
+    const controls = page.locator(APPEARANCE);
+    await controls.locator("summary").click();
+    const opacity = controls.locator("[data-ray-opacity]");
+    await appearanceAction(page, () => choosePicker(page, opacity, "ramp"), /^graph-refused$/);
+    const copies = publication().slice(cut);
+    assert.match(copies.find((line) => /refused viewport 1$/.test(line)), /refused viewport 1$/);
+    assert.match(copies.find((line) => /refused viewport 0$/.test(line)), /refused viewport 0$/);
+    assert.equal(await opacity.inputValue(), "flat");
+    // OffscreenCanvas presentation follows browser frames, so the trace
+    // also rejects a provisional successful copy even if never sampled.
+    console.log(JSON.stringify({ appearanceRollback: copies }));
+    assert.equal(copies.some((line) => /copied viewport 0$/.test(line)), false);
+    await snapshot(page, undefined, before.fingerprint);
+
+    // Repeating the committed default repairs any lingering dirty row.
+    // A subsequent valid edit must produce different real target pixels.
+    const flat = await appearanceAction(page, () => controls.getByRole("button", { name: "Reset appearance" }).click());
+    assert.equal(flat.opacity, "flat");
+    await snapshot(page, undefined, before.fingerprint);
+    const ramp = await appearanceAction(page, () => choosePicker(page, opacity, "ramp"));
+    assert.equal(ramp.submissions, flat.submissions + 1);
+    assert.equal(ramp.brickUploads, flat.brickUploads);
+    await snapshot(page, before.fingerprint);
+    console.log("F-256 Tier B peer and rollback refusals kept the exact target bitmap, then admitted retry");
+  } finally {
+    await page.close();
+  }
+}
+
 async function sourceChangeDuringDraw(page) {
   const replacement = mkdtempSync(join(tmpdir(), "ocelli-f255-ray-replace-"));
   try {
@@ -935,6 +1037,11 @@ async function main() {
     }
     const gpu = await chromium.launch({ args: forceWebGl ? webgl : GPU_ARGS });
     try {
+      if (process.argv.includes("--appearance-peer-rollback")) {
+        assert.equal(expected, "B", "the shared publication check needs physical WebGL2");
+        await appearancePeerRollback(gpu, server.url, folder);
+        return;
+      }
       if (process.argv.includes("--appearance-latency")) {
         assert.ok(expected === "A" || expected === "B", "select an explicit physical timing tier");
         await appearanceLatency(gpu, server.url, folder, forceWebGl, expected);
@@ -968,6 +1075,7 @@ async function main() {
       }
       await rayResizeRollback(page, adapter, tier);
       if (tier === "B") {
+        await appearancePeerRollback(gpu, server.url, folder);
         for (const repeat of ["camera", "resize"]) {
           const trial = await setup(gpu, server.url, folder, forceWebGl, true);
           try {

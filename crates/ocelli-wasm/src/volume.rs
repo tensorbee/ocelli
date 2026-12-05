@@ -7588,6 +7588,7 @@ mod glue {
                     .unwrap_or(None);
             let (drew, report) = crate::canvas::with_volume_surface_row(
                 viewport,
+                crate::canvas::SurfacePublication::Ordinary,
                 |graph, ctx, _adapter, id, _state| {
                     if let Some(camera) = camera {
                         graph
@@ -8009,28 +8010,32 @@ mod glue {
         // F-253: a window change on a slab cell calls `set_voi` on the row
         // holding the surface, the slab row, and ticks. A plane cell's
         // surface row is its plane row, the accessor's own answer.
-        crate::canvas::with_volume_surface_row(viewport, |graph, ctx, _adapter, id, state| {
-            graph.set_voi(ctx, id, &chain).map_err(graph_refusal)?;
-            let outcome = graph.tick(ctx);
-            if outcome == FrameOutcome::DeviceLost {
-                return Err(VolumeRefusal::DeviceLost);
-            }
-            let drew = super::tick_presented(graph, id, outcome);
-            let report = if drew {
-                // The tick redrew the identity the row the surface holds
-                // carries, the plane's or the slab's, so the report reads
-                // the graph's held identity, never the cell's last
-                // presented copy, D1's pass 10 ruling, with F-253's
-                // thickness read from `held_slab` after the tick.
-                super::held_frame(graph, id)
-            } else {
-                super::GpuFrame {
-                    stamp: None,
-                    slab_thickness: None,
+        crate::canvas::with_volume_surface_row(
+            viewport,
+            crate::canvas::SurfacePublication::Ordinary,
+            |graph, ctx, _adapter, id, state| {
+                graph.set_voi(ctx, id, &chain).map_err(graph_refusal)?;
+                let outcome = graph.tick(ctx);
+                if outcome == FrameOutcome::DeviceLost {
+                    return Err(VolumeRefusal::DeviceLost);
                 }
-            };
-            Ok((drew, report, state))
-        })
+                let drew = super::tick_presented(graph, id, outcome);
+                let report = if drew {
+                    // The tick redrew the identity the row the surface holds
+                    // carries, the plane's or the slab's, so the report reads
+                    // the graph's held identity, never the cell's last
+                    // presented copy, D1's pass 10 ruling, with F-253's
+                    // thickness read from `held_slab` after the tick.
+                    super::held_frame(graph, id)
+                } else {
+                    super::GpuFrame {
+                        stamp: None,
+                        slab_thickness: None,
+                    }
+                };
+                Ok((drew, report, state))
+            },
+        )
     }
 
     /// The slab draw's GPU arm, slice 4's seam: the cell's slab row
