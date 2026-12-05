@@ -560,12 +560,14 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    the cell's plane." The interpolation selector hides in an MPR mode,
    because the volume worker draws the plane, and Stack shows it again with
    the cell's committed mode. Stack returns the cell to its
-   acquired-frame view, where those tools work again. A series a DICOMweb
-   frame owns refuses MPR with "MPR is not available for a DICOMweb series
-   yet.", because the remote route is not available yet. The mouse profile picks
-   the tool that starts active, Scroll or W/L, and choosing a profile also
-   switches the current tool to that one, from a drawing tool too. The right
-   column holds the window list, the marks and the mouse and key lists. The
+   acquired-frame view, where those tools work again. To use MPR with a
+   DICOMweb series, display one of its instances and select a plane. The
+   viewer retrieves the rest of the series with bounded concurrency and
+   keeps the acquired frame visible until the first plane is ready. The
+   mouse profile picks the tool that starts active, Scroll or W/L, and
+   choosing a profile also switches the current tool to that one, from a
+   drawing tool too. The right column holds the window list, the marks and
+   the mouse and key lists. The
    icons at either end of the top bar, or the `[` and `]` keys, hide and show
    the two side columns. On a CT the window list starts with the three
    presets, Soft tissue, Lung and Bone, and then lists the file's own windows

@@ -1324,6 +1324,8 @@ describe("wasm session boundary", () => {
 async function loadVolumeModule(): Promise<SessionVolumeExports & {
   volume_stage_remote(ticket: number, len: number, series: number, instance: number, stack: number, boundary: string, identity: string): number;
   volume_discard_remote_stage(series: number): number;
+  volume_construct(series: number, viewport: number): number;
+  volume_refusal_code(): number;
 }> {
   const root = join(ROOT, "crates/ocelli-wasm/pkg-volume");
   const glue = await import(`${pathToFileURL(join(root, "ocelli_wasm.js")).href}?volume=${instance++}`);
@@ -1332,6 +1334,30 @@ async function loadVolumeModule(): Promise<SessionVolumeExports & {
 }
 
 describe("volume remote staging built boundary", () => {
+  it("publishes each remote refusal and leaves the reserved ticket releasable", async () => {
+    const wasm = await loadVolumeModule();
+    expect(wasm.volume_construct(31, 1)).toBe(0);
+    expect(wasm.volume_refusal_code()).toBe(2);
+    expect(wasm.volume_alloc(4)).toBeGreaterThan(0);
+    const ticket = wasm.volume_bulk_ticket();
+    // PS3.5 9.1, empty numeric components cannot identify a DICOM UID.
+    for (const malformed of ["2..25.1\n2.25.2\n2.25.3", "2.25.1\n2.25.2"]) {
+      expect(wasm.volume_stage_remote(ticket, 4, 31, 0, 0, "boundary", malformed)).toBe(0);
+      expect(wasm.volume_refusal_code()).toBe(68);
+      expect(wasm.volume_bulk_ticket()).toBe(ticket);
+    }
+    const expected = ["2.25.1", "2.25.2", "2.25.3"] as const;
+    expect(wasm.volume_stage_remote(ticket, 4, 31, 0, 0, "", expected.join("\n"))).toBe(0);
+    expect(wasm.volume_refusal_code()).toBe(3);
+    expect(wasm.volume_bulk_ticket()).toBe(ticket);
+    expect(wasm.volume_release_bulk(ticket)).toBe(1);
+    writeVolumeInstance(wasm, new Uint8Array([1, 2, 3, 4]), {
+      series: 31, instance: 0, stack: 0, kind: 1, boundary: "boundary", expected,
+    });
+    expect(wasm.volume_refusal_code()).toBe(0);
+    expect(wasm.volume_bulk_ticket()).toBe(0);
+  });
+
   it("refuses zero allocation and stale tickets after actual address reuse", async () => {
     const wasm = await loadVolumeModule();
     expect(wasm.volume_alloc(0)).toBe(0);

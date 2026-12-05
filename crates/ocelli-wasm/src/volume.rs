@@ -6358,7 +6358,8 @@ pub fn volume_stage(
 }
 
 /// Stage a remote multipart response, with a requested identity consisting of
-/// study, series and SOP Instance UID separated by line feeds.
+/// study, series and SOP Instance UID separated by line feeds. A refusal
+/// records its own status and keeps the write ticket for the caller.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_stage_remote))]
 #[must_use]
 pub fn volume_stage_remote(
@@ -6371,21 +6372,28 @@ pub fn volume_stage_remote(
     identity: &str,
 ) -> u32 {
     let mut parts = identity.splitn(4, '\n');
-    let (Some(study), Some(series_uid), Some(sop), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return 0;
+    let expected = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(study), Some(series_uid), Some(sop), None) => {
+            ExpectedInstanceIdentity::try_new(study, series_uid, sop).ok()
+        }
+        _ => None,
     };
-    let Ok(expected) = ExpectedInstanceIdentity::try_new(study, series_uid, sop) else {
-        return 0;
-    };
-    let framing = StagingFraming {
-        kind: 1,
-        boundary,
-        expected: Some(expected),
-    };
-    let staged = with_worker(|worker| worker.stage(ticket, len, series, instance, stack, framing))
-        .unwrap_or(false);
+    let staged = with_worker(|worker| {
+        let Some(expected) = expected else {
+            worker.record_refusal(Some(VolumeRefusal::RemoteIdentity), None);
+            return false;
+        };
+        let framing = StagingFraming {
+            kind: 1,
+            boundary,
+            expected: Some(expected),
+        };
+        // A framing or ticket refusal belongs to this request. Stage can
+        // override this default when it checks a cohort or its budget.
+        worker.record_refusal(Some(VolumeRefusal::Parse), None);
+        worker.stage(ticket, len, series, instance, stack, framing)
+    })
+    .unwrap_or(false);
     u32::from(staged)
 }
 
@@ -9811,6 +9819,39 @@ mod tests {
         );
         assert_ne!(volume_construct(12, 1), 0);
         assert!(drained_events().is_empty());
+    }
+
+    #[test]
+    fn remote_stage_names_each_refusal_and_keeps_the_write_ticket() {
+        reset();
+        assert_eq!(volume_construct(12, 1), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::NotStaged.code());
+        let len = 5;
+        assert_ne!(volume_alloc(len), 0);
+        let ticket = volume_bulk_ticket();
+        let expected = "2.25.20301\n2.25.20302\n2.25.203.0";
+        for malformed in ["2..25.1\n2.25.20302\n2.25.203.0", "2.25.20301\n2.25.20302"] {
+            assert_eq!(
+                volume_stage_remote(ticket, len, 12, 0, 0, BOUNDARY, malformed),
+                0
+            );
+            assert_eq!(volume_refusal_code(), VolumeRefusal::RemoteIdentity.code());
+            assert_eq!(volume_bulk_ticket(), ticket);
+        }
+        for (size, boundary) in [(len, ""), (len - 1, BOUNDARY)] {
+            assert_eq!(
+                volume_stage_remote(ticket, size, 12, 0, 0, boundary, expected),
+                0
+            );
+            assert_eq!(volume_refusal_code(), VolumeRefusal::Parse.code());
+            assert_eq!(volume_bulk_ticket(), ticket);
+        }
+        assert_eq!(
+            volume_stage_remote(ticket, len, 12, 0, 0, BOUNDARY, expected),
+            1
+        );
+        assert_eq!(volume_refusal_code(), 0);
+        assert_eq!(volume_bulk_ticket(), 0);
     }
 
     #[test]

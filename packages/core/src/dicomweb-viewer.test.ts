@@ -2082,6 +2082,60 @@ it("refuses a pre-aborted searchStudies signal before any state change", async (
 });
 });
 
+it("keeps remote volume inventory and panel browsing independent under the shared cap", async () => {
+  const captured: CapturedCalls = { native: [], upstream: [] };
+  const pending = new Map<string, () => void>();
+  const provider = makeProvider(async (call) => {
+    const level = call.headers.get("X-Qido-Level") as QidoLevel;
+    await new Promise<void>((resolve) => pending.set(level, resolve));
+    return nativeOkResponse(call, level, []);
+  }, captured);
+  const owner = new AbortController();
+  const queuedOwner = new AbortController();
+  try {
+    const studies = provider.searchStudies();
+    await vi.waitFor(() => expect(pending.has("study")).toBe(true));
+    const inventory = provider.searchVolumeInstances(STUDY_UID, SERIES_UID, {
+      signal: owner.signal, limit: 100, offset: 4,
+    });
+    await vi.waitFor(() => expect(pending.has("instance")).toBe(true));
+
+    const queued = expectOcelliCode(provider.searchVolumeInstances(STUDY_UID, SERIES_UID, {
+      signal: queuedOwner.signal, limit: 100, offset: 8,
+    }), "Aborted");
+    await Promise.resolve();
+    expect(captured.upstream).toHaveLength(2);
+    queuedOwner.abort();
+    await queued;
+    pending.get("study")?.();
+    expect(await studies).toMatchObject({ level: "study" });
+
+    const series = provider.searchSeries(STUDY_UID);
+    await vi.waitFor(() => expect(pending.has("series")).toBe(true));
+    pending.get("series")?.();
+    expect(await series).toMatchObject({ level: "series" });
+    pending.get("instance")?.();
+    expect(await inventory).toMatchObject({ level: "instance" });
+    const inventoryCall = captured.upstream[1];
+    if (!inventoryCall) throw new Error("the provider did not request the inventory page");
+    const query = new URL(inventoryCall.url);
+    expect(query.searchParams.get("offset")).toBe("4");
+    expect(query.searchParams.get("limit")).toBe("100");
+
+    pending.delete("instance");
+    const canceled = expectOcelliCode(provider.searchVolumeInstances(STUDY_UID, SERIES_UID, {
+      signal: owner.signal, limit: 100, offset: 5,
+    }), "Aborted");
+    await vi.waitFor(() => expect(pending.has("instance")).toBe(true));
+    provider.cancelPending();
+    pending.get("instance")?.();
+    await canceled;
+  } finally {
+    provider.dispose();
+    for (const release of pending.values()) release();
+  }
+});
+
 describe("remote volume collection", () => {
   const identityAt = (index: number): InstanceIdentity => ({
     studyUid: STUDY_UID, seriesUid: SERIES_UID, instanceUid: `2.25.60${index}`,

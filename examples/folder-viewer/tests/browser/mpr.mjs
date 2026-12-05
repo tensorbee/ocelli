@@ -91,7 +91,7 @@
 // Browser globals inside page.evaluate callbacks. The names the lint
 // config already grants the browser suites, viewports, showIndex,
 // chooseWindow, currentImage and notes among them, are not repeated here.
-/* global setTool, setLayout, windowInfo, positions, volumeWorker,
+/* global setTool, setLayout, windowInfo, positions, volumeWorker, remoteOwner,
    volumeProbePixel, volumeRequestProbe, volumeSendResize, volumeSchedule,
    OffscreenCanvas, requestAnimationFrame, PerformanceObserver */
 
@@ -1612,8 +1612,11 @@ async function observeTrap(url, chromium, folder) {
 
 async function pollRemote(check, message) {
   const deadline = Date.now() + 15000;
-  while (!check() && Date.now() < deadline) await pause(20);
-  assert.ok(check(), message);
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await pause(20);
+  }
+  assert.fail(message);
 }
 
 async function observeRemoteMpr(binary, chromium, folder) {
@@ -1632,6 +1635,8 @@ async function observeRemoteMpr(binary, chromium, folder) {
   let inFlight = 0;
   let maxInFlight = 0;
   let hold = true;
+  let holdInventory = true;
+  let releaseInventory = null;
   let refusalCase = "";
   const browser = await chromium.launch({ args: GPU_ARGS });
   const server = await startViewer(binary, {
@@ -1652,6 +1657,10 @@ async function observeRemoteMpr(binary, chromium, folder) {
     if (path === series) return json([{ "0020000D": ui(STUDY), "0020000E": ui(ASC) }]);
     if (path === instances) {
       const offset = Number(url.searchParams.get("offset") || 0);
+      if (holdInventory && url.searchParams.has("offset")) {
+        holdInventory = false;
+        await new Promise(resolve => { releaseInventory = resolve; });
+      }
       return json(membership.slice(offset).map(({ uid }) => ({
         "0020000D": ui(STUDY), "0020000E": ui(ASC), "00080018": ui(uid),
       })));
@@ -1710,7 +1719,23 @@ async function observeRemoteMpr(binary, chromium, folder) {
     await page.waitForFunction(() => viewports[0].remoteDisplayed);
     assert.equal(await page.evaluate(() => viewports[0].mprMode), null,
       "remote activation retired the local MPR source");
+    await page.locator("#tool-pan").click();
+    const activeTool = () => page.locator(".icon.active[id^='tool-']").getAttribute("id");
+    assert.equal(await activeTool(), "tool-pan");
+    const stackPresentation = () => page.evaluate(() => ({
+      camera: remoteOwner.camera,
+      invert: remoteOwner.remoteInvert,
+      frame: remoteOwner.publishedFrame,
+      window: remoteOwner.remoteWindow,
+    }));
+    const heldStack = await stackPresentation();
     await mode(page, 0, "acquired");
+    await pollRemote(() => releaseInventory !== null, "the displayed series inventory is held");
+    await page.getByRole("button", { name: "Back to studies" }).click();
+    await page.waitForFunction(() => document.getElementById("remote-state")?.textContent === "Choose a study.");
+    assert.equal(await page.evaluate(() => viewports[0].remoteDisplayed && !viewports[0].dom.remoteWrap.hidden), true,
+      "browsing retains the acquired frame while its inventory is pending");
+    releaseInventory();
     await pollRemote(() => pending.size === 2, "two remote WADO requests were admitted");
     assert.equal(await page.evaluate(() => viewports[0].dom.remoteWrap.hidden), false, "staging kept the remote stack visible");
     const [first, second] = [...pending.keys()];
@@ -1740,19 +1765,71 @@ async function observeRemoteMpr(binary, chromium, folder) {
       "refused local-series replacement preserves the remote residency");
     assert.equal((await probeAt(page, 0, 0.02, 0.5)).value, 40,
       "refused local-series replacement preserves physical remote pixels");
-    await page.evaluate(() => setTool("wl"));
+    const initialPlanePixels = await planeFingerprint(page, 0);
+    await page.locator("#invert").click();
+    assert.equal(await page.locator("#invert").evaluate(button => button.classList.contains("active")), true);
+    assert.ok((await log(page)).some(entry => entry.dir === "out" && entry.m.kind === "window"
+      && entry.m.invert === 1 && entry.m.viewport === 0),
+    "Invert applies the initial plane window through the volume worker");
+    await pollRemote(async () => (await planeFingerprint(page, 0)) !== initialPlanePixels,
+      "Invert changes the visible remote MPR pixels");
+    await page.locator("#reset").click();
+    await pollRemote(async () => (await planeFingerprint(page, 0)) === initialPlanePixels,
+      "Reset restores the initial MPR window and presentation");
+    assert.equal(await page.locator("#invert").evaluate(button => button.classList.contains("active")), false);
+    for (const [selector, message] of [
+      ["#rotate", /Rotate is not available in an MPR mode/],
+      ["#flip-h", /Flip is not available in an MPR mode/],
+      ["#flip-v", /Flip is not available in an MPR mode/],
+      ["#one-to-one", /1:1 is not available in an MPR mode/],
+    ]) {
+      await page.locator(selector).click();
+      assert.match(await statusText(page), message);
+    }
+    await page.locator("#fit").click();
+    assert.deepEqual(await stackPresentation(), heldStack,
+      "plane presentation controls preserve the acquired stack");
+    const bone = await page.evaluate(() => remoteOwner.presets.find(row => row.id === "bone"));
+    assert.ok(bone, "the displayed instance offers the Bone preset");
+    await page.locator("#remote-presets button", { hasText: "Bone" }).click();
+    const boneWindow = await page.evaluate(() => viewports[0].overrideWindow);
+    assert.deepEqual(boneWindow, { center: bone.center, width: bone.width, fn: "LINEAR", from: "preset" });
+    assert.ok((await log(page)).some(entry => entry.dir === "out" && entry.m.kind === "window"
+      && entry.m.viewport === 0 && entry.m.centre === boneWindow.center && entry.m.width === boneWindow.width),
+    "the remote preset applies its reported window to the visible plane");
+    await page.locator("#reset").click();
+    await page.locator("#tool-wl").click();
+    assert.equal(await activeTool(), "tool-wl");
     const beforeWindow = await page.evaluate(() => ({ ...viewports[0].mprWindow }));
+    const beforePixels = await planeFingerprint(page, 0);
     const centre = await canvasCenter(page, 0);
     await page.mouse.move(centre.x, centre.y);
     await page.mouse.down();
     await page.mouse.move(centre.x + 25, centre.y + 15, { steps: 3 });
     await page.mouse.up();
-    await page.waitForFunction((prior) => viewports[0].mprWindow &&
-      (viewports[0].mprWindow.center !== prior.center || viewports[0].mprWindow.width !== prior.width), beforeWindow);
+    const committed = await page.evaluate(() => ({ ...viewports[0].overrideWindow }));
+    const speed = Math.max(0.5, Math.abs(beforeWindow.width) / 200);
+    assert.equal(committed.center, Math.round((beforeWindow.center - 15 * speed) * 100) / 100);
+    assert.equal(committed.width, Math.round((beforeWindow.width + 25 * speed) * 100) / 100);
+    assert.ok((await log(page)).some(entry => entry.dir === "out" && entry.m.kind === "window"
+      && entry.m.viewport === 0 && entry.m.centre === committed.center && entry.m.width === committed.width),
+    "the committed window reaches the volume worker");
+    await pollRemote(async () => (await planeFingerprint(page, 0)) !== beforePixels,
+      "the remote MPR canvas displays the changed window");
     assert.equal(await page.evaluate(() => viewports[0].remoteDisplayed), true,
       "ordinary plane W/L preserves the remote owner");
     assert.equal((await state(page, 0)).residency, acquired.residency);
-    await page.evaluate(() => setTool("scroll"));
+    await page.locator("#tool-scroll").click();
+    assert.equal(await activeTool(), "tool-scroll");
+    const scrub = page.locator("#scrub");
+    assert.equal(await scrub.getAttribute("max"), "3", "the scrubber follows the visible acquired plane axis");
+    const scrubBox = await scrub.boundingBox();
+    assert.ok(scrubBox, "the plane scrubber is visible");
+    await page.mouse.click(scrubBox.x + scrubBox.width / 3, scrubBox.y + scrubBox.height / 2);
+    await page.waitForFunction(() => viewports[0].mprShownSnap?.index === 1
+      && document.getElementById("counter").textContent === "2 / 4 plane");
+    assert.equal((await probeAt(page, 0, 0.02, 0.5)).value, 20,
+      "the scrubber presents the previous physical plane");
 
     await mode(page, 0, "sagittal");
     await waitFacts(page, 0);
@@ -1778,6 +1855,10 @@ async function observeRemoteMpr(binary, chromium, folder) {
     await page.waitForFunction(() => viewports[0].mprShownSnap?.thickness === 0);
     await mode(page, 0, "stack");
     assert.equal(await page.evaluate(() => viewports[0].dom.remoteWrap.hidden), false);
+    assert.equal(await activeTool(), "tool-pan",
+      "returning to the stack restores its own tool");
+    assert.deepEqual(await stackPresentation(), heldStack,
+      "returning to the stack retains the original camera, inversion and frame");
 
     await mode(page, 0, "coronal");
     await pollRemote(() => pending.size === 2, "retry requests are in flight");
@@ -1820,8 +1901,21 @@ async function observeRemoteMpr(binary, chromium, folder) {
     assert.equal(new Set(preset.map(cell => cell.residency)).size, 1, "the preset shares one remote residency");
     assert.equal(new Set(preset.map(cell => cell.cohort)).size, 1, "the preset shares one retrieval cohort");
     assert.equal(requested.filter(uid => uid === selected).length, 1, "the remote preset reuses the displayed snapshot");
+    const secondary = await canvasCenter(page, 1);
+    await page.mouse.click(secondary.x, secondary.y);
+    assert.equal(await scrub.getAttribute("max"), "47", "the secondary sagittal plane exposes its own axis");
+    assert.equal(await scrub.inputValue(), "24", "the scrubber names the secondary's presented centre");
+    const secondaryScrub = await scrub.boundingBox();
+    assert.ok(secondaryScrub, "the secondary plane scrubber is visible");
+    await page.mouse.click(secondaryScrub.x + secondaryScrub.width / 4, secondaryScrub.y + secondaryScrub.height / 2);
+    await page.waitForFunction(() => {
+      const index = viewports[1].mprShownSnap?.index;
+      return Number.isInteger(index) && index !== 24 && index === Number(document.getElementById("scrub").value);
+    });
+    assert.deepEqual(await stackPresentation(), heldStack, "secondary scrubbing preserves the acquired remote stack");
     assert.deepEqual(errors, []);
   } finally {
+    releaseInventory?.();
     for (const release of pending.values()) release();
     await browser.close();
     await stopByPid(server.pid);

@@ -31,7 +31,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, URLSearchParams } from "node:url";
 
 import { ensureViewerBinary, longEl, shortEl, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
@@ -80,7 +80,7 @@ async function startSyntheticDicomweb({ origin, origins, study, series, instance
       return;
     }
 
-    const [pathOnly] = path.split("?");
+    const [pathOnly, search] = path.split("?");
     const base = "/dicom-web/studies";
 
     if (pathOnly === base) {
@@ -108,8 +108,11 @@ async function startSyntheticDicomweb({ origin, origins, study, series, instance
 
     if (pathOnly === `${base}/${study}/series/${series}/instances`) {
       setCors();
+      const query = new URLSearchParams(search);
+      const offset = Number(query.get("offset") ?? "0");
+      const limit = Number(query.get("limit") ?? instances.length);
       const body = JSON.stringify(
-        instances.map((instance) => ({
+        instances.slice(offset, offset + limit).map((instance) => ({
           "00080018": { vr: "UI", Value: [instance.uid] },
           "0020000E": { vr: "UI", Value: [series] },
           "0020000D": { vr: "UI", Value: [study] },

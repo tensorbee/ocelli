@@ -922,9 +922,22 @@ async function observeTierSlab(url, chromium, folder) {
     await waitFacts(page, 0);
     await waitPlaneSettled(page, 0);
 
-    const planeFp = await fingerprint(page, 0);
+    const input = page.locator('.cell[data-cell="0"] .mpr-thickness');
+    await input.fill("10");
     await clearLog(page);
-    await setThickness(page, 0, 10);
+    await page.setViewportSize({ width: 1300, height: 820 });
+    const resized = await waitOutMatch(page, "resize", { viewport: 0 });
+    await waitReply(page, resized.id, true);
+    await page.waitForFunction((resizeId) => {
+      const log = window.__log;
+      const sent = log.findIndex(entry => entry.dir === "out" && entry.m.kind === "resize" && entry.m.id === resizeId);
+      return sent >= 0 && log.some((entry, at) => at > sent && entry.dir === "in" && entry.m.kind === "events"
+        && entry.m.events.some(event => event.kind === "presented" && event.viewport === 0));
+    }, resized.id);
+    await waitPlaneSettled(page, 0);
+    assert.equal(await input.inputValue(), "10", "a presentation while editing preserves the typed thickness");
+    const planeFp = await fingerprint(page, 0);
+    await input.press("Tab");
     // The refusal matched by its request's id, never a poll, review S1.
     const sent = await waitOutMatch(page, "slab", { viewport: 0, thicknessMm: 10 });
     const refused = await waitReply(page, sent.id, false);
@@ -2883,11 +2896,9 @@ async function observeMaxQuiet(url, chromium, folder) {
 
 /**
  * The DICOMweb cell, AC24, over the pinned viewer and the synthetic
- * upstream: the remote frame is displayed into the first cell, the MPR
- * entry refuses by name, the slab controls stay hidden, and the volume
- * log holds no message at all, the cell never having entered the volume
- * route. A page that let a remote series enter an MPR mode would answer
- * no sentence, show the controls, and send.
+ * upstream: a remote series with only one slice refuses MPR admission by
+ * name. The accepted stack remains visible, the slab controls are hidden
+ * after the refusal, and no slice bytes or plane work reach the worker.
  */
 async function observeRemote(url, chromium) {
   const browser = await chromium.launch({ headless: true });
@@ -2906,37 +2917,22 @@ async function observeRemote(url, chromium) {
     await page.click("#remote-display");
     await page.waitForFunction(() => Boolean(viewports[0] && viewports[0].remoteDisplayed));
 
-    // The MPR entry refuses by name, the named refusal of the entry path.
-    // The remote cell's own mode select is hidden with the rest of the
-    // local bar, so the attempt rides the select's change event directly,
-    // the same listener a visible select commits through.
-    await page.evaluate(() => {
-      const select = viewports[0].dom.mprSelect;
-      select.value = "axial";
-      select.dispatchEvent(new Event("change"));
-    });
+    await mode(page, 0, "axial");
     await page.waitForFunction(() => (document.getElementById("status").textContent || "")
-      .includes("MPR is not available for a DICOMweb series yet."), null, { timeout: 10000 });
+      .includes("The DICOMweb series needs at least two slices including the displayed image."), null, { timeout: 10000 });
     const left = await state(page, 0);
-    assert.equal(left.mode, null, "the remote cell never entered an MPR mode, AC24");
-    // The whole local bar is hidden on the remote cell, the mode select
-    // included, so the slab controls are absent with it, AC24.
-    const selectHidden = await page.evaluate(() => {
-      const select = viewports[0].dom.mprSelect;
-      return !select || (select.offsetWidth === 0 && select.offsetHeight === 0);
-    });
-    assert.equal(selectHidden, true, "the remote cell's local MPR bar is absent, AC24");
+    assert.equal(left.mode, null, "the refused entry leaves the cell in Stack");
+    assert.equal(await page.evaluate(() => viewports[0].remoteDisplayed && !viewports[0].dom.remoteWrap.hidden),
+      true, "the mounted remote stack remains visible");
     const words = await slabWords(page, 0);
     assert.equal(words.thicknessHidden, true,
       "the thickness control is absent outside an MPR mode, the remote cell's refusal, AC24");
     assert.equal(words.blendHidden, true,
       "the blend control is absent outside an MPR mode, the remote cell's refusal, AC24");
-    // Nothing is sent: the volume log holds no message at all, no stage,
-    // no plane, no slab, the remote cell never having bound a canvas.
-    const messages = await log(page);
-    assert.deepEqual(messages, [],
-      "the DICOMweb cell's MPR refusal sent no volume message, AC24");
-    console.log("the remote row: the named refusal, the hidden controls and the silent log asserted");
+    const work = (await log(page)).filter(entry => entry.dir === "out" &&
+      ["bytes", "construct", "plane", "slab"].includes(entry.m.kind));
+    assert.deepEqual(work, [], "the incomplete remote series sends no bytes or plane work");
+    console.log("the remote row: the single-slice refusal keeps the remote stack and submits no volume work");
     await page.close();
   } finally {
     await browser.close();

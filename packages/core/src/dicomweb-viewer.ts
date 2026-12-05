@@ -592,6 +592,27 @@ export class DicomwebProvider {
     seriesUid: string,
     options?: QidoSearchOptions,
   ): Promise<QidoInstanceEnvelope> {
+    return this.#searchInstanceRows(studyUid, seriesUid, options, false);
+  }
+
+  /**
+   * Read a displayed volume's inventory without replacing the browsing
+   * request or its staged instance.
+   */
+  async searchVolumeInstances(
+    studyUid: string,
+    seriesUid: string,
+    options: QidoSearchOptions,
+  ): Promise<QidoInstanceEnvelope> {
+    return this.#searchInstanceRows(studyUid, seriesUid, options, true);
+  }
+
+  async #searchInstanceRows(
+    studyUid: string,
+    seriesUid: string,
+    options: QidoSearchOptions | undefined,
+    volume: boolean,
+  ): Promise<QidoInstanceEnvelope> {
     if (!validUid(studyUid)) {
       throw new OcelliError("InvalidRequest", "studyUid is not a valid UI VM1 UID");
     }
@@ -605,6 +626,7 @@ export class DicomwebProvider {
         ["seriesUid", seriesUid],
       ]),
       options,
+      volume,
     );
     if (envelope.level !== "instance") {
       throw new OcelliError("CommitRefused", "native endpoint returned a mismatched level");
@@ -649,13 +671,15 @@ export class DicomwebProvider {
     context: PendingContext | WadoPendingContext,
     stage: string,
   ): void {
-    if (
-      this.#disposed ||
-      this.#generation !== context.generation ||
-      context.controller.signal.aborted
-    ) {
+    if (this.#contextStale(context)) {
       throw new OcelliError("Aborted", `${stage}: operation was replaced`);
     }
+  }
+
+  #contextStale(context: PendingContext | WadoPendingContext): boolean {
+    return this.#disposed ||
+      context.controller.signal.aborted ||
+      (this.#generation !== context.generation && !this.#volumeOwners.has(context.controller));
   }
 
   #validateQidoOptions(options?: QidoSearchOptions): QidoSearchOptions {
@@ -739,6 +763,7 @@ export class DicomwebProvider {
     level: QidoLevel,
     scope: ReadonlyMap<string, string>,
     options?: QidoSearchOptions,
+    volume = false,
   ): Promise<QidoEnvelope> {
     const validated = withQidoIncludeFields(
       level,
@@ -748,7 +773,19 @@ export class DicomwebProvider {
     if (externalSignal !== null && externalSignal.aborted) {
       throw new OcelliError("Aborted", "operation was aborted before admission");
     }
-    const { sourceNonce, generation, controller } = this.#beginIntent();
+    const { sourceNonce, generation, controller } = volume
+      ? { sourceNonce: randomSourceNonce(), generation: 1, controller: new AbortController() }
+      : this.#beginIntent();
+    const context: PendingContext = {
+      level,
+      scope: new Map(scope),
+      sourceNonce,
+      generation,
+      options: validated,
+      controller,
+      signal: controller.signal,
+    };
+    if (volume) return this.#runVolumeQido(context, externalSignal);
     let externalListener: (() => void) | null = null;
     if (externalSignal !== null) {
       externalListener = () => {
@@ -762,15 +799,6 @@ export class DicomwebProvider {
       };
       externalSignal.addEventListener("abort", externalListener, { once: true });
     }
-    const context: PendingContext = {
-      level,
-      scope: new Map(scope),
-      sourceNonce,
-      generation,
-      options: validated,
-      controller,
-      signal: controller.signal,
-    };
     return await new Promise<QidoEnvelope>((resolve, reject) => {
       const job: QidoQueuedJob = {
         operation: "qido",
@@ -782,6 +810,22 @@ export class DicomwebProvider {
       };
       this.#startOrQueue(job);
     });
+  }
+
+  async #runVolumeQido(context: PendingContext, signal: AbortSignal | null): Promise<QidoEnvelope> {
+    const { controller } = context;
+    const cancel = (): void => controller.abort();
+    signal?.addEventListener("abort", cancel, { once: true });
+    this.#volumeOwners.add(controller);
+    try {
+      const entry = await this.#admitVolumeOperation(controller);
+      return await new Promise<QidoEnvelope>((resolve, reject) => {
+        void this.#execute(context, resolve, reject, entry, null, null);
+      });
+    } finally {
+      this.#volumeOwners.delete(controller);
+      signal?.removeEventListener("abort", cancel);
+    }
   }
 
   #drainQueued(): void {
@@ -835,11 +879,7 @@ export class DicomwebProvider {
       this.#checkFresh(context, "success");
       resolve(envelope);
     } catch (error: unknown) {
-      const stale =
-        this.#disposed ||
-        this.#generation !== context.generation ||
-        context.controller.signal.aborted;
-      if (stale) {
+      if (this.#contextStale(context)) {
         reject(new OcelliError("Aborted", "operation was replaced"));
         return;
       }
@@ -988,11 +1028,7 @@ export class DicomwebProvider {
         await client.searchInstances(studyUid, seriesUid, upstreamOptions);
       }
     } catch (error: unknown) {
-      if (
-        this.#disposed ||
-        this.#generation !== context.generation ||
-        context.controller.signal.aborted
-      ) {
+      if (this.#contextStale(context)) {
         throw new OcelliError("Aborted", "operation was replaced");
       }
       if (error instanceof OcelliError) {
@@ -1082,7 +1118,7 @@ export class DicomwebProvider {
     }
   }
 
-  async #admitVolumeSlice(controller: AbortController): Promise<LiveEntry> {
+  async #admitVolumeOperation(controller: AbortController): Promise<LiveEntry> {
     const signal = controller.signal;
     while (this.#live.size >= MAX_LIVE_OPERATIONS && !signal.aborted) {
       await new Promise<void>((resolve) => {
@@ -1143,7 +1179,7 @@ export class DicomwebProvider {
     const collect = async (): Promise<void> => {
       try {
         for (let identity = ordered[next++]; identity !== undefined; identity = ordered[next++]) {
-          const entry = await this.#admitVolumeSlice(controller);
+          const entry = await this.#admitVolumeOperation(controller);
           try {
             const { raw, boundary } = await this.#collectMultipart(identity, controller.signal, checkFresh);
             checkFresh();

@@ -72,7 +72,7 @@ describe("F203 remote MPR admission", () => {
     const source = {
       identity, boundary: "remote-slices", body,
       provider: {
-        searchInstances: (_study: string, _series: string, options: { offset: number }) => {
+        searchVolumeInstances: (_study: string, _series: string, options: { offset: number }) => {
           offsets.push(options.offset);
           return Promise.resolve({ rows: pages.shift() ?? [] });
         },
@@ -164,7 +164,7 @@ describe("F203 remote MPR admission", () => {
     };
     let synced = 0;
     const p = page(["volumePlaneReply", "volumeEvents", "mprCell", "volumeModeWire", "volumeWindowFnName"], {
-      viewports: [vp], valueState: { cell: -1 },
+      viewports: [vp], valueState: { cell: -1 }, activeCell: -1,
       syncStage: () => { synced += 1; },
       volumeLayout: () => undefined, paintEdges: () => undefined,
       paintOverlays: () => undefined, syncVolumeBar: () => undefined,
@@ -187,6 +187,71 @@ describe("F203 remote MPR admission", () => {
     expect(synced).toBe(1);
     p.call("volumeEvents", [presented]);
     expect(synced).toBe(1);
+  });
+
+  it.each(["volumePlaneReply", "volumeSlabReply"])(
+    "%s leaves a newer remote opening eligible after an older refusal",
+    (callback) => {
+      const remote = { shown: false, cohort: {} };
+      const acquired = { hidden: false };
+      const vp = {
+        cell: 0, mprMode: "axial" as string | null, mprGeneration: 3, mprSendSeq: 2,
+        mprResidency: 7, mprRemote: remote as typeof remote | null, dom: { remoteWrap: acquired },
+      };
+      const refusals: unknown[] = [];
+      const p = page([callback, "mprCell", "volumeEvents", "volumeModeWire", "volumeWindowFnName"], {
+        activeCell: -1, viewports: [vp], valueState: { cell: -1 },
+        volumeLeaveCell: (cell: typeof vp) => { cell.mprRemote = null; cell.mprMode = null; },
+        volumeRefuseSentence: (reply: unknown) => { refusals.push(reply); },
+        volumeRefusalRestore: () => undefined,
+        syncStage: () => undefined, volumeLayout: () => undefined,
+        paintEdges: () => undefined, paintOverlays: () => undefined,
+        syncVolumeBar: () => undefined, volumeSchedule: () => undefined,
+      });
+      const refused = { ok: false, name: "out-of-bounds" };
+      p.call(callback, vp, 3, { seq: 1 }, refused);
+      expect(vp.mprRemote).toBe(remote);
+      expect(vp.mprMode).toBe("axial");
+      expect(acquired.hidden).toBe(false);
+      expect(refusals).toEqual([]);
+
+      const thickness = callback === "volumeSlabReply" ? 10 : 0;
+      p.call(callback, vp, 3, { mode: "axial", index: 2, seq: 2, horizontal: 0, vertical: 0, thickness },
+        { ok: true, residencyId: 7, width: 48, height: 32, windowCentre: 40, windowWidth: 400 });
+      p.call("volumeEvents", [{ kind: "presented", viewport: 0, residency: 7,
+        mode: 1, index: 2, horizontal: 0, vertical: 0, slabThickness: thickness }]);
+      expect(remote.shown).toBe(true);
+      expect(acquired.hidden).toBe(true);
+
+      const opening = { ...vp, mprRemote: { shown: false, cohort: {} }, dom: { remoteWrap: { hidden: false } } };
+      p.call(callback, opening, 3, { seq: 2 }, refused);
+      expect(opening.mprRemote).toBeNull();
+      expect(opening.mprMode).toBeNull();
+      expect(opening.dom.remoteWrap.hidden).toBe(false);
+      expect(refusals).toEqual([refused]);
+    },
+  );
+
+  it("restores the active remote scrubber when its requested slab is refused", () => {
+    const scrubber = { value: "0", max: "31", disabled: false };
+    const counter = { textContent: "9 / 32 plane" };
+    const snapshot = { mode: "sagittal", index: 8, horizontal: 0, vertical: 0, thickness: 10,
+      blend: 0, facts: {}, rotation: 0 };
+    const vp = {
+      cell: 1, mprGeneration: 3, mprSendSeq: 2, mprResidency: 7, mprRemote: { shown: true },
+      mprExtents: [32, 32, 5], mprMode: "sagittal", mprIndex: 0, viewIndex: 0, mprShownSnap: snapshot,
+    };
+    const p = page(["volumeSlabReply", "volumeRefusalRestore", "syncRemoteMprScrubber",
+      "volumeAxisExtent", "volumeModeWire", "mprCell"], {
+      activeCell: 1, scrubber, counter, volumeLayout: () => undefined, paintEdges: () => undefined,
+      paintOverlays: () => undefined, syncVolumeBar: () => undefined, volumeRefuseSentence: () => undefined,
+    });
+
+    p.call("volumeSlabReply", vp, 3, { seq: 2 }, { ok: false, name: "slab-incomplete" });
+    expect(vp.mprIndex).toBe(8);
+    expect(vp.mprShownSnap).toBe(snapshot);
+    expect(scrubber).toEqual({ value: "8", max: "31", disabled: false });
+    expect(counter.textContent).toBe("9 / 32 plane");
   });
 
   it("names a local-series replacement refusal while preserving shown remote MPR", () => {
@@ -704,6 +769,8 @@ describe("F203 slice D page halves", () => {
     await p.call("scheduleLive", vp);
     expect(vp.mprWindowDirty).toBe(true);
     expect(scheduled).toBe(1);
+    Object.assign(vp, { overrideWindow: { center: 41, width: 430, fn: "LINEAR" } });
+    expect(p.call("dragWindow", vp)).toEqual({ center: 41, width: 430, fn: "LINEAR" });
   });
 
   it("schedules the histogram on an MPR entry, leave and mode change", () => {
