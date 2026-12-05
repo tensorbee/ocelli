@@ -718,6 +718,16 @@ def check_consumer(work: Path, tarballs: list[Path]) -> list[str]:
     problems += module_surface_problems(SMOKE_SCRIPT, CHECK_TS)
     problems += unreachable_problems(consumer, _unreachable_rows())
 
+    # The installation above supplies the README from the actual core tarball.
+    # Parse and resolve the examples here without starting a browser.
+    readme = run(["node", str(ROOT / "packages/core/browser/readme.mjs"),
+                  "--check", str(consumer)], consumer)
+    if readme.returncode != 0:
+        problems.append("the packed core README JavaScript examples fail:\n"
+                        f"{readme.stderr.strip()}")
+    else:
+        print(readme.stdout.strip())
+
     # 2. It type-checks under BOTH resolution modes. `bundler` is what a Vite
     #    or webpack consumer uses and `node16` is what a plain tsc consumer
     #    uses, and an exports map can satisfy one and not the other.

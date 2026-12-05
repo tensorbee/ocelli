@@ -8393,14 +8393,16 @@ def _advisory_scope_padded(box: Sandbox) -> None:
         'scope = "unreachable "')
 
 
-def _unreachable_trace_snippet(record_entry: bool) -> str:
+def _package_consumer_snippet(record_entry: bool, *, readme_failed: bool = False) -> str:
     """`check_consumer` over a synthetic directory, installer and tsc stubbed.
 
     The refused run writes a trace that records neither dcmjs build. The
     control writes one that records both. Both are otherwise a healthy
     consumer, so the only refusal is a missing URL. Deleting the
     `unreachable_problems` call inside `check_consumer` leaves the refused
-    run with nothing to print.
+    run with nothing to print. The README case gives the snippet checker a
+    nonzero exit in an otherwise healthy consumer and requires it to survive
+    through the package gate.
     """
     line = (
         "file:///tmp/consumer/node_modules/dcmjs/build/dcmjs.es.js\n"
@@ -8429,6 +8431,8 @@ def _unreachable_trace_snippet(record_entry: bool) -> str:
         "    if cmd[:3] == ['node', '--import', './trace.mjs']:\n"
         f"        (cwd / 'trace-urls.txt').write_text({line!r})\n"
         "        return CompletedProcess(cmd, 0, 'ok\\n', '')\n"
+        "    if cmd[0] == 'node' and cmd[1].endswith('/browser/readme.mjs') and cmd[2] == '--check':\n"
+        f"        return CompletedProcess(cmd, {int(readme_failed)}, '', 'missing main.js example')\n"
         "    if cmd and cmd[0] == 'node':\n"
         "        return CompletedProcess(cmd, 0, '', '')\n"
         "    return CompletedProcess(cmd, 1, '', 'unexpected command')\n"
@@ -16021,7 +16025,8 @@ GUARDS: tuple[Guard, ...] = (
                 "do not hash to. The consumer "
                 "proof must pin a render-only export on the root entry and "
                 "its absence on ./decode, so a staging edit that swaps the "
-                "two modules is refused.",
+                "two modules is refused. Packed README examples must parse "
+                "as JavaScript and import through the public package entries.",
         claims=("*",),
         probes=(
             Probe(
@@ -16202,17 +16207,31 @@ GUARDS: tuple[Guard, ...] = (
                 "packages.unreachable-trace", None,
                 python_snippet(
                     "package_check.check_consumer, trace misses dcmjs",
-                    _unreachable_trace_snippet(False)),
+                    _package_consumer_snippet(False)),
                 "does not record dcmjs/build/dcmjs.es.js",
                 level=1,
                 control=python_snippet(
                     "package_check.check_consumer, trace records dcmjs",
-                    _unreachable_trace_snippet(True)),
+                    _package_consumer_snippet(True)),
                 note="A synthetic consumer whose trace does not record the "
                      "dcmjs ES entry or the CommonJS build the smoke run "
                      "must load. The installer and the typecheck are stubbed. "
                      "The call is check_consumer, so deleting "
                      "unreachable_problems from it turns this probe red."),
+            Probe(
+                "packages.readme-examples", None,
+                python_snippet(
+                    "package_check.check_consumer, rejected README snippet",
+                    _package_consumer_snippet(True, readme_failed=True)),
+                "the packed core README JavaScript examples fail",
+                level=1,
+                control=python_snippet(
+                    "package_check.check_consumer, accepted README snippets",
+                    _package_consumer_snippet(True)),
+                note="The snippet check refuses an otherwise healthy package "
+                     "consumer. The real packages gate reads the installed "
+                     "README, and the browser proof runs its code outside "
+                     "the workspace."),
             Probe(
                 "packages.smoke-requires-dcmjs", None,
                 python_snippet(

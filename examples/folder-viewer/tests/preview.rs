@@ -1383,21 +1383,19 @@ fn more_says_what_the_page_keeps() -> Result<(), String> {
 }
 
 #[test]
-fn the_readme_names_what_the_browser_holds() -> Result<(), String> {
-    // F-205 review pass 3, N2. The two sentences about what the browser
-    // holds are pinned as one adjacent passage each, beside the More page's,
-    // so the documents cannot drift apart about the one key the page does
-    // not write or about where a kept profile's failure is named.
+fn the_readme_explains_viewer_preferences() -> Result<(), String> {
+    // The product README gives the saved choices, their scope and where to
+    // find a failed save. The More page pins the underlying storage policy.
     let readme = include_str!("../../../README.md");
     require(
         readme,
         &[
-            "The browser also holds the library's log level setting,\n   which dcmjs writes when the page loads the library, and nothing else.",
-            "A profile change the browser did not keep is\n   named in the MOUSE section.",
+            "The viewer remembers your mouse profile, play rate, side panel visibility and\n\
+             default window preset at the same local address.",
+            "Check the **Mouse** section\nfor a profile change the browser could not save.",
         ],
-        "F-205 review pass 3 N2",
-    )?;
-    Ok(())
+        "viewer preferences in the README",
+    )
 }
 
 #[test]

@@ -150,7 +150,7 @@ describe("every document quotes the one policy", () => {
     // ordered list of expected headers, each document to exactly that
     // number of marked blocks.
     const expectations: readonly (readonly [string, readonly string[]])[] = [
-      ["README.md", [policyHeader(), policyHeader(["https://pacs.example"])]],
+      ["packages/core/README.md", [policyHeader(), policyHeader(["https://pacs.example"])]],
       ["docs/lld/typescript-packaging.md", [policyHeader()]],
       ["examples/folder-viewer/src/use.html", [policyHeader()]],
     ];
