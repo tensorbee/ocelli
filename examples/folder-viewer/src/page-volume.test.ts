@@ -79,14 +79,15 @@ describe("F203 remote MPR admission", () => {
           offsets.push(options.offset);
           return Promise.resolve({ rows: pages.shift() ?? [] });
         },
-        retrieveVolumeSlices: (identities: Array<{ instanceUid: string }>) => {
+        retrieveVolumeSlices: async (identities: Array<{ instanceUid: string }>, _signal: AbortSignal,
+          stage: (slice: { identity: unknown; body: ArrayBuffer; boundary: string }) => Promise<void>) => {
           requested.push(...identities);
-          return Promise.resolve();
+          for (const identity of identities) await stage({ identity, body: body.slice(0), boundary: "remote-slices" });
         },
       },
     };
     const cohort = { source, controller, cells: new Map(), selectedIndex: null, ready: false };
-    const p = page(["volumeFetchRemoteCohort"], {
+    const p = page(["volumeFetchRemoteCohort", "volumeRetrieveRemoteCohort"], {
       volumeStageRemoteSlice: (_cohort: unknown, slice: typeof staged[number]) => {
         staged.push(slice);
         return Promise.resolve();
@@ -104,7 +105,7 @@ describe("F203 remote MPR admission", () => {
     expect(observation.offsets).toEqual([0, 2, 3]);
     expect(observation.cohort.selectedIndex).toBe(1);
     expect(observation.requested.map(row => row.instanceUid)).toEqual(["2.25.203.1", "2.25.203.3"]);
-    expect(observation.staged).toHaveLength(1);
+    expect(observation.staged).toHaveLength(3);
     const selected = observation.staged.at(0);
     if (!selected) throw new Error("selected slice was not staged");
     expect(selected.body).not.toBe(observation.body);
@@ -1924,7 +1925,7 @@ describe("F253 slice 5 page halves", () => {
 });
 
 describe("F254 settled local fusion page", () => {
-  function setup(files: Array<{ arrayBuffer: () => Promise<ArrayBuffer> }> = []) {
+  function setup(files: Array<{ arrayBuffer: () => Promise<ArrayBuffer> }> = [], remoteGlobals: Record<string, unknown> = {}) {
     const makeView = (cell: number, seriesKey: string, residency: number) => ({
       cell, seriesKey, mprSeriesKey: seriesKey, mprSpawn: 2, mprGeneration: 3 + cell,
       mprResidency: residency, mprMode: "axial", mprShownStamp: { mode: 1, index: 4 },
@@ -1953,6 +1954,8 @@ describe("F254 settled local fusion page", () => {
       "volumeFusionSource", "volumeFusionCurrent", "volumeFusionPair", "volumeFusionMatches",
       "volumeFusionRelease", "volumeFusionLeave", "volumeFusionSourceLeaving", "volumeFusionEnter", "volumeFusionPrepare",
       "volumeFusionStageLocal", "volumeFusionCancelLocal", "volumeFusionKeepLocal", "volumeFusionLocalPost", "volumeStagePlan",
+      "volumeFusionSelectRemote", "volumeFusionStageRemote", "volumeFusionCancelRemote",
+      "volumeRetrieveRemoteCohort", "volumeStageRemoteSlice", "volumeRemoteRefusal",
       "volumeFusionControl", "volumeFusionSetting", "volumeFusionAppearanceEquals", "volumeFusionRestoreAppearance",
       "FUSION_APPEARANCE_FIELDS", "volumeFusionPresentation", "volumeFusionFlush", "volumeFlush", "mprCell", "volumeWindowMessage", "volumeWindowFnWire",
       "volumeFusionQueueProbe", "volumeFusionProbeSelected", "volumeFusionSendProbe",
@@ -1970,7 +1973,7 @@ describe("F254 settled local fusion page", () => {
       volumeSchedule: schedule, volumeLayout: layout, volumeRefuseSentence: refuse,
       volumeCursorQueued: null, volumeSendPlane: ordinaryPlane, cursorState: { ticket: 0 }, leavePointerFor: vi.fn(),
       paintValue, valueState, resetValue,
-      volumeSentence: vi.fn(), syncVolumeBar: vi.fn(), volumeFusionSync: syncFusion, clearCursor: vi.fn(),
+      volumeSentence: vi.fn(), syncVolumeBar: vi.fn(), volumeFusionSync: syncFusion, clearCursor: vi.fn(), ...remoteGlobals,
     });
     const pair = { back: { series: 5, residencyId: 11 }, front: { series: 7, residencyId: 13 } };
     const serial = 0xfedc_ba98_7654_3210n;
@@ -1980,6 +1983,86 @@ describe("F254 settled local fusion page", () => {
     return { p, base, overlay, messages, layout, refuse, syncFusion, prepared, drawn, serial, pair, ordinaryPlane, fileWindow,
       paintValue, valueState };
   }
+
+  it("retrieves a panel-selected DICOMweb overlay without consuming its body or relinking the base", async () => {
+    const identity = { studyUid: "2.25.254.1", seriesUid: "2.25.254.3", instanceUid: "2.25.254.5" };
+    const other = { ...identity, instanceUid: "2.25.254.4" };
+    const staged = { identity };
+    const provider = {
+      readStagedInfo: vi.fn(() => staged), takeStagedInstance: vi.fn(),
+      searchVolumeInstances: vi.fn((_study: string, _series: string, { offset }: { offset: number }) =>
+        Promise.resolve({ rows: offset ? [] : [identity, other] })),
+      retrieveVolumeSlices: vi.fn(async (instances: (typeof identity)[], _signal: AbortSignal,
+        publish: (entry: { identity: typeof identity; body: ArrayBuffer; boundary: string }) => Promise<void>) => {
+        for (const identity of instances) await publish({ identity, body: new ArrayBuffer(4), boundary: "bounded" });
+      }),
+    };
+    const { p, base, messages, prepared, serial } = setup([], {
+      remoteProvider: provider, remoteEpoch: 8, remoteStagedMeta: staged,
+      seriesOf: () => ({ images: [{ info: { studyUid: identity.studyUid, seriesUid: "2.25.254.2" } }] }),
+    });
+    p.call("volumeFusionSelectRemote", base);
+    for (const [index, identified] of [other, identity].entries()) {
+      const id = index + 1;
+      await vi.waitFor(() => expect(messages[index]?.message).toMatchObject({ kind: "remote-bytes", id,
+        index, series: 27, expected: [identified.studyUid, identified.seriesUid, identified.instanceUid] }));
+      messages[index]?.done?.({ kind: "status", id, ok: true, series: 27, index });
+    }
+    await vi.waitFor(() => expect(messages[2]?.message).toEqual({ kind: "fusion-prepare", id: 3, viewport: 0,
+      generation: 3, initialFrontWindow: true, back: { series: 5, residencyId: 11 }, front: { series: 27, residencyId: 0 } }));
+    expect(provider.takeStagedInstance).not.toHaveBeenCalled();
+    const window = { centre: 35, width: 2, invert: 0, function: 2 };
+    messages[2]?.done?.({ ...prepared, id: 3, front: { series: 27, residencyId: 43 }, initialFrontWindow: window });
+    p.call("volumeFusionFlush", base);
+    expect(messages[3]?.message).toMatchObject({ kind: "fusion", serial,
+      back: { series: 5, residencyId: 11, centre: 2 }, front: { series: 27, residencyId: 43, ...window } });
+    expect(base.mprResidency).toBe(11);
+  });
+
+  it.each(["wrong study", "same series", "retired panel stage"])("refuses %s before remote fusion staging", (variant) => {
+    const identity = { studyUid: "2.25.254.1", seriesUid: "2.25.254.3", instanceUid: "2.25.254.5" };
+    const staged = { identity };
+    const provider = { readStagedInfo: () => variant === "retired panel stage" ? null : staged };
+    const sentence = vi.fn();
+    const { p, base, messages } = setup([], {
+      remoteProvider: provider, remoteEpoch: 8, remoteStagedMeta: staged, volumeSentence: sentence,
+      seriesOf: () => ({ images: [{ info: {
+        studyUid: variant === "wrong study" ? "2.25.254.2" : identity.studyUid,
+        seriesUid: variant === "same series" ? identity.seriesUid : "2.25.254.2",
+      } }] }),
+    });
+    p.call("volumeFusionSelectRemote", base);
+    expect(messages).toEqual([]);
+    expect(base.mprFusion).toBeNull();
+    expect(sentence).toHaveBeenCalledOnce();
+  });
+
+  it("cancels only the detached DICOMweb stage when the base leaves before inventory returns", async () => {
+    const identity = { studyUid: "2.25.254.1", seriesUid: "2.25.254.3", instanceUid: "2.25.254.5" };
+    const staged = { identity };
+    let admit = (_reply: { rows: (typeof identity)[] }) => {};
+    const pending = new Promise<{ rows: (typeof identity)[] }>((resolve) => { admit = resolve; });
+    const provider = {
+      readStagedInfo: () => staged,
+      searchVolumeInstances: vi.fn((..._scope: [string, string, { signal: AbortSignal }]) => pending),
+      retrieveVolumeSlices: vi.fn(),
+    };
+    const { p, base, messages } = setup([], {
+      remoteProvider: provider, remoteEpoch: 8, remoteStagedMeta: staged,
+      seriesOf: () => ({ images: [{ info: { studyUid: identity.studyUid, seriesUid: "2.25.254.2" } }] }),
+    });
+    p.call("volumeFusionSelectRemote", base);
+    const signal = provider.searchVolumeInstances.mock.calls[0]?.[2].signal;
+    expect(signal?.aborted).toBe(false);
+    p.call("volumeFusionLeave", base, true);
+    expect(signal?.aborted).toBe(true);
+    admit({ rows: [identity, { ...identity, instanceUid: "2.25.254.4" }] });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(messages.map(({ message }) => message)).toEqual([{ kind: "remote-discard", id: 1, series: 27 }]);
+    expect(provider.retrieveVolumeSlices).not.toHaveBeenCalled();
+    expect(base.mprResidency).toBe(11);
+    expect(base.mprPlaneDirty).toBe(false);
+  });
 
   it("claims, writes and consumes the exact detached key without relinking the settled base", async () => {
     const buffers = [new ArrayBuffer(3), new ArrayBuffer(5)];

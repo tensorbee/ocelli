@@ -15,14 +15,15 @@ use wasm_bindgen::prelude::wasm_bindgen;
 use crate::canvas::with_volume_surface_row;
 
 use super::super::{
-    CellWindow, PlaneRequest, VolumeRefusal, VolumeWorker, chain_of, mapped_request, parse_window,
-    with_worker,
+    CellWindow, PlaneRequest, VolumeRefusal, VolumeWorker, chain_of, function_wire, mapped_request,
+    parse_window, with_worker,
 };
 use super::{FusionSource, FusionTicket};
 
 const PREPARE_BYTES: usize = 24;
 const LOCAL_PREPARE_BYTES: usize = 40;
 const TICKET_BYTES: usize = 20;
+const PREPARE_WINDOW_BYTES: usize = 40;
 const DRAW_BYTES: usize = 80;
 const FACTS_BYTES: usize = 60;
 const COVERAGE_FACTS_BYTES: usize = 80;
@@ -140,12 +141,22 @@ impl AppliedFusion {
 /// and residency, in that order as little-endian u32 words. Detached local
 /// preparation appends one little-endian u64 claim per side, zero for a side
 /// without a claim. Reply: refusal code or zero, u64 ticket, back and front
-/// u32 resident handles.
+/// u32 resident handles. An extended reply appends a u32 window presence,
+/// f32 centre and width, u32 invert and u32 function for the overlay's
+/// own initial window.
 #[wasm_bindgen(js_name = volume_fusion_prepare)]
 pub fn volume_fusion_prepare(request: &DataView, reply: &DataView) -> bool {
     let local = request.byte_length() == LOCAL_PREPARE_BYTES;
-    if (!local && request.byte_length() != PREPARE_BYTES) || reply.byte_length() != TICKET_BYTES {
+    let window_requested = reply.byte_length() == PREPARE_WINDOW_BYTES;
+    if (!local && request.byte_length() != PREPARE_BYTES)
+        || (!window_requested && reply.byte_length() != TICKET_BYTES)
+    {
         return false;
+    }
+    if window_requested {
+        for at in [20, 24, 28, 32, 36] {
+            reply.set_uint32_endian(at, 0, true);
+        }
     }
     let viewport = request.get_uint32_endian(0, true);
     let generation = request.get_uint32_endian(4, true);
@@ -154,10 +165,31 @@ pub fn volume_fusion_prepare(request: &DataView, reply: &DataView) -> bool {
         handle: request.get_uint32_endian(at + 4, true),
         claim: if local { read_u64(request, at + 16) } else { 0 },
     };
-    match with_worker(|worker| worker.prepare_fusion(viewport, generation, [source(8), source(16)]))
-        .unwrap_or(Err(VolumeRefusal::TableBusy))
-    {
-        Ok(ticket) => write_ticket(reply, ticket),
+    let prepared = with_worker(|worker| {
+        let ticket = worker.prepare_fusion(viewport, generation, [source(8), source(16)])?;
+        let window = window_requested
+            .then(|| {
+                worker
+                    .residencies
+                    .iter()
+                    .find(|entry| entry.id == ticket.sources[1])
+            })
+            .flatten()
+            .and_then(|residency| residency.initial_window);
+        Ok((ticket, window))
+    })
+    .unwrap_or(Err(VolumeRefusal::TableBusy));
+    match prepared {
+        Ok((ticket, window)) => {
+            write_ticket(reply, ticket);
+            if let Some(window) = window {
+                reply.set_uint32_endian(20, 1, true);
+                reply.set_float32_endian(24, window.centre, true);
+                reply.set_float32_endian(28, window.width, true);
+                reply.set_uint32_endian(32, u32::from(window.invert), true);
+                reply.set_uint32_endian(36, function_wire(window.function), true);
+            }
+        }
         Err(refusal) => reply.set_uint32_endian(0, refusal.code(), true),
     }
     true

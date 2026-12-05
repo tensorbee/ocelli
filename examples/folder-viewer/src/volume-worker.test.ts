@@ -548,6 +548,29 @@ function fusionResidency(series: number): number {
   return 0;
 }
 
+it("qualifies a detached remote overlay's native initial window without altering the existing prepare record", async () => {
+  const prepare = vi.fn((request: DataView, reply: DataView) => {
+    expect(request.byteLength).toBe(24);
+    expect(request.getUint32(20, true)).toBe(0);
+    expect(reply.byteLength).toBe(40);
+    writeFusionTicket(reply);
+    reply.setUint32(20, 1, true);
+    reply.setFloat32(24, -25, true);
+    reply.setFloat32(28, 1.5, true);
+    reply.setUint32(32, 0, true);
+    reply.setUint32(36, 2, true);
+    return true;
+  });
+  const realm = await bindCell(makeGlue({ volume_fusion_prepare: prepare, volume_residency: fusionResidency }));
+  const request = { kind: "fusion-prepare", id: 30, viewport: 2, generation: 1, initialFrontWindow: true, back: FUSION_BACK };
+  send(realm, { ...request, front: { ...FUSION_FRONT, residencyId: 0 } });
+  expect(await waitReply(30, "fusionPrepared")).toMatchObject({ ok: true, serial: FUSION_SERIAL,
+    back: FUSION_BACK, front: FUSION_FRONT, initialFrontWindow: { centre: -25, width: 1.5, invert: 0, function: 2 } });
+  send(realm, { ...request, id: 31, front: FUSION_FRONT });
+  expect(await waitReply(31, "status")).toMatchObject({ ok: false, code: "InvalidValue" });
+  expect(prepare).toHaveBeenCalledOnce();
+});
+
 describe("the private F-254 fusion worker adapter", () => {
   it("packs exact little-endian records and returns correlated applied facts and lossless release", async () => {
     const prepare = vi.fn((request: DataView, reply: DataView) => {

@@ -241,7 +241,7 @@ const REQUEST_KEYS = {
     "kind", "id", "generation", "series", "viewport",
     "mode", "index", "horizontal", "vertical", "thicknessMm", "blend",
   ],
-  "fusion-prepare": ["kind", "id", "viewport", "generation", "back", "front"],
+  "fusion-prepare": ["kind", "id", "viewport", "generation", "back", "front", "initialFrontWindow"],
   "fusion-local-claim": ["kind", "id", "viewport", "generation", "series"],
   "fusion-local-bytes": ["kind", "id", "viewport", "generation", "series", "claim", "index", "buffer"],
   "fusion-local-cancel": ["kind", "id", "viewport", "generation", "series", "claim"],
@@ -283,6 +283,7 @@ const FUSION_SIDE_KEYS = [...FUSION_SOURCE_KEYS, "centre", "width", "opacity", "
 const FUSION_PREPARE_BYTES = 24;
 const FUSION_LOCAL_PREPARE_BYTES = 40;
 const FUSION_TICKET_BYTES = 20;
+const FUSION_PREPARE_WINDOW_BYTES = 40;
 const FUSION_DRAW_BYTES = 80;
 const FUSION_FACTS_BYTES = 80;
 const FUSION_PROBE_BYTES = 40;
@@ -296,6 +297,8 @@ const fusionDrawCommand = new DataView(new ArrayBuffer(FUSION_DRAW_BYTES));
 const fusionPrepareBytes = new Uint8Array(FUSION_TICKET_BYTES);
 const fusionDrawBytes = new Uint8Array(FUSION_FACTS_BYTES);
 const fusionPrepareReply = new DataView(fusionPrepareBytes.buffer);
+const fusionPrepareWindowBytes = new Uint8Array(FUSION_PREPARE_WINDOW_BYTES);
+const fusionPrepareWindowReply = new DataView(fusionPrepareWindowBytes.buffer);
 const fusionDrawReply = new DataView(fusionDrawBytes.buffer);
 const fusionProbeCommand = new DataView(new ArrayBuffer(FUSION_PROBE_BYTES));
 const fusionProbeBytes = new Uint8Array(FUSION_PROBE_FACTS_BYTES);
@@ -1089,6 +1092,12 @@ function validateRequest(data) {
       request.back = validateFusionSide(data.back, data.kind);
       request.front = validateFusionSide(data.front, data.kind);
     }
+    if (data.kind === "fusion-prepare" && Object.hasOwn(data, "initialFrontWindow")) {
+      if (data.initialFrontWindow !== true || request.front.residencyId !== 0 || request.front.claim !== 0n) {
+        throw invalid("InvalidValue", "the initial window requires a detached remote overlay");
+      }
+      request.initialFrontWindow = true;
+    }
     if (data.kind === "fusion" || data.kind === "fusion-probe") {
       request.mode = u32Field(data.mode, "fusion mode");
       if (request.mode > 3) throw invalid("InvalidValue", "fusion mode is not one of the four");
@@ -1674,6 +1683,19 @@ function fusionTicketOf(reply, request) {
   return { serial, back, front };
 }
 
+function fusionInitialWindow(reply) {
+  const present = reply.getUint32(20, true);
+  if (present === 0) return null;
+  const centre = reply.getFloat32(24, true);
+  const width = reply.getFloat32(28, true);
+  const invert = reply.getUint32(32, true);
+  const fn = reply.getUint32(36, true);
+  return present === 1 && Number.isFinite(centre) && Number.isFinite(width) &&
+    width > 0 && (fn !== 0 || width >= 1) && invert <= 1 && fn <= 2
+    ? { centre, width, invert, function: fn }
+    : null;
+}
+
 function runFusion(request) {
   requireCell(request.viewport);
   const generation = checkedGeneration(request.viewport, request.generation);
@@ -1693,8 +1715,9 @@ function runFusion(request) {
   }
   const preparingLocal = !drawing && (request.back.claim !== 0n || request.front.claim !== 0n);
   const command = drawing ? fusionDrawCommand : preparingLocal ? fusionLocalPrepareCommand : fusionPrepareCommand;
-  const reply = drawing ? fusionDrawReply : fusionPrepareReply;
-  (drawing ? fusionDrawBytes : fusionPrepareBytes).fill(0);
+  const extended = request.initialFrontWindow === true;
+  const reply = drawing ? fusionDrawReply : extended ? fusionPrepareWindowReply : fusionPrepareReply;
+  (drawing ? fusionDrawBytes : extended ? fusionPrepareWindowBytes : fusionPrepareBytes).fill(0);
   writeFusionCommand(command, request, drawing);
   const execute = requireExport(drawing ? "volume_fusion_draw" : "volume_fusion_prepare");
   if (!execute(command, reply)) throw named("fusion-unavailable", "the fusion record length refused");
@@ -1705,7 +1728,9 @@ function runFusion(request) {
       || residencyHandleOf(ticket.front.series) !== ticket.front.residencyId) {
       throw named("fusion-not-presented", "fusion prepare returned a different source pair");
     }
-    post({ kind: "fusionPrepared", ...header });
+    post({ kind: "fusionPrepared", ...header,
+      ...(extended ? { initialFrontWindow: fusionInitialWindow(reply) } : {}),
+    });
     return;
   }
 
