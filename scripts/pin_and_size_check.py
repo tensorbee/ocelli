@@ -749,6 +749,9 @@ VOLUME_EXPORTS = (
     "volume_probe",
     "volume_facts",
     "volume_slab_facts",
+    "volume_fusion_prepare",
+    "volume_fusion_draw",
+    "volume_fusion_release",
     "volume_release",
     "volume_drain_events",
     # F-252 slice D's cursor exports: the MPR cell source and the stack
