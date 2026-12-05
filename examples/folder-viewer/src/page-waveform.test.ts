@@ -131,7 +131,7 @@ function signalHarness() {
     "clearImageLines", "syncRefLayer", "hideLineNodes",
     // The page-wide MPR predicate, injected as the page's actual function,
     // false for these stack fixtures.
-    "mprCell"];
+    "mprCell", "syncVolumeBar"];
   for (const name of names) runInContext(functions.get(name)!, context);
   const vp = runInContext("blankViewport(0)", context) as Record<string, unknown>;
   vp.dom = dom; context.vp = vp;

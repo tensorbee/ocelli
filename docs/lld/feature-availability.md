@@ -279,7 +279,7 @@ as a source. MPR cells rotate through the volume worker's camera, and a
 turned plane is fitted whole in its cell.
 
 F-203's orthographic and oblique MPR in the showcase declares its three tier
-states on the local route in phase 1. Tier A and tier B are `Available`
+states on local and bounded DICOMweb series. Tier A and tier B are `Available`
 through `RenderGraph::show_ortho` and the shared stack pass, the presence
 mask beside the texture in the same upload. On wasm32 the device opens on a
 fresh adapter the browser answers with, refused unless the fresh adapter's
@@ -288,9 +288,12 @@ the tier resolves once per worker, so an MPR cell's bind never runs a second
 detection. Tier C is `Available` through `present_cpu_plane` into the cell's
 own slot, with the same named-plane and oblique answers the F-X004 contract
 declares. A sheared or tilted stack is refused as a volume source before any
-plane is read, on every tier. The DICOMweb remote route is phase 2: a series
-a remote frame owns refuses MPR by name, and moving that wording to
-available is owned by F-203 phase 2. The two bench subjects
+plane is read, on every tier. A displayed single-frame DICOMweb image can
+enter MPR through the same volume worker. The route validates complete
+instance membership and each returned identity, keeps at most two upstream
+operations live, and reuses the selected instance without fetching it again.
+A malformed or over-budget series keeps the remote stack visible and permits
+a new entry. The two bench subjects
 `viewer.mpr_first_plane` and `viewer.mpr_plane_step` are registered in
 `tools/bench/subjects.json`, and no timing is claimed.
 

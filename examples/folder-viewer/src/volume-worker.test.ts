@@ -614,6 +614,40 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     expect(fixture.calls).toContain(`volume_stage:77:2:${SERIES}:0:0:1:sep`);
   });
 
+  it("stages remote bytes with all requested UIDs and discards only the named cohort", async () => {
+    const staged = vi.fn(() => 1);
+    const discarded = vi.fn(() => 1);
+    const fixture = makeGlue({ volume_stage_remote: staged, volume_discard_remote_stage: discarded });
+    const realm = await boot(fixture);
+    send(realm, {
+      kind: "remote-bytes", id: 71, series: SERIES, index: 2,
+      boundary: "remote-boundary", buffer: new Uint8Array([4, 5, 6]).buffer,
+      expected: ["2.25.20301", "2.25.20302", "2.25.203.2"],
+    });
+    expect(await waitReply(71, "status")).toMatchObject({ ok: true, series: SERIES, index: 2 });
+    expect(staged).toHaveBeenCalledExactlyOnceWith(
+      77, 3, SERIES, 2, 2, "remote-boundary", "2.25.20301\n2.25.20302\n2.25.203.2",
+    );
+    expect(Array.from(new Uint8Array(fixture.backing, SLOT_PTR, 3))).toEqual([4, 5, 6]);
+    send(realm, { kind: "remote-discard", id: 72, series: SERIES });
+    expect(await waitReply(72, "status")).toMatchObject({ ok: true, series: SERIES, removed: 1 });
+    expect(discarded).toHaveBeenCalledExactlyOnceWith(SERIES);
+    expect(fixture.calls.some(call => call.startsWith("volume_release:"))).toBe(false);
+  });
+
+  it("names remote staging budget refusal and releases the unconsumed ticket", async () => {
+    const fixture = makeGlue({ volume_stage_remote: () => 0 });
+    fixture.setRefusal(69);
+    const realm = await boot(fixture);
+    send(realm, {
+      kind: "remote-bytes", id: 73, series: SERIES, index: 2,
+      boundary: "remote-boundary", buffer: new Uint8Array([4, 5, 6]).buffer,
+      expected: ["2.25.20301", "2.25.20302", "2.25.203.2"],
+    });
+    expect(await waitReply(73, "status")).toMatchObject({ ok: false, code: 69, name: "remote-stage-budget" });
+    expect(fixture.calls).toContain("volume_release_bulk:77");
+  });
+
   it("answers a refused stage by its code and releases the captured ticket", async () => {
     const fixture = makeGlue({
       volume_stage: () => 0,

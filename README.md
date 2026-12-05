@@ -16,8 +16,9 @@ configured DICOMweb service.
 - Browse series and arrange images side by side. Adjust window and level,
   zoom, pan, rotate and flip. Link compatible local viewports by position,
   window or zoom.
-- Explore supported local series in orthographic or oblique multiplanar
-  views and use slab projections where supported by your browser and device.
+- Explore supported local and DICOMweb series in orthographic or oblique
+  multiplanar views. Use slab projections where your browser and device
+  support them.
 - Measure distances and regions, inspect pixel values, and use histograms
   and metadata to understand the selected image. Save supported marks and key
   images as DICOM documents.
@@ -59,8 +60,12 @@ npm run dev
 
 Choose **DICOMweb**, select a study, series and instance, and choose
 **Display remote frame** after the fetch completes. The service must allow
-requests from the viewer's origin. For the local multiplanar tools, build the volume module
-with `bin/ocelli.sh wasm-volume` before starting the viewer.
+requests from the viewer's origin.
+
+For multiplanar views, run `bin/ocelli.sh wasm-volume` before starting the
+viewer. Display a single-frame image from a supported DICOMweb series, then
+choose a plane or the **MPR** preset. The viewer retrieves the series and
+keeps the acquired frame visible until the first matching plane is ready.
 
 ## Use the library in a web app
 

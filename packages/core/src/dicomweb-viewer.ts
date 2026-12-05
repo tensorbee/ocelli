@@ -60,6 +60,13 @@ interface PendingContext {
 
 interface LiveEntry {
   readonly controller: AbortController;
+  readonly volume?: true;
+}
+
+interface VolumeSliceDelivery {
+  readonly identity: InstanceIdentity;
+  readonly body: ArrayBuffer;
+  readonly boundary: string;
 }
 
 // Private queued job union. The prior QIDO-only QueuedJob is replaced by
@@ -488,6 +495,8 @@ export class DicomwebProvider {
   #generation: number = 0;
   #disposed: boolean = false;
   readonly #live: Set<LiveEntry> = new Set();
+  readonly #volumeOwners = new Set<AbortController>();
+  readonly #volumeSlotWaiters = new Set<() => void>();
   #queued: QueuedJob | null = null;
 
   #staged: OwnedEncodedInstance | null = null;
@@ -503,8 +512,8 @@ export class DicomwebProvider {
     if (this.#generation >= QIDO_MAX_GENERATION) {
       throw new OcelliError("InvalidRequest", "generation overflow");
     }
-    for (const entry of [...this.#live]) {
-      entry.controller.abort();
+    for (const entry of this.#live) {
+      if (!entry.volume) entry.controller.abort();
     }
     this.#release();
     const replaced = this.#queued;
@@ -583,6 +592,27 @@ export class DicomwebProvider {
     seriesUid: string,
     options?: QidoSearchOptions,
   ): Promise<QidoInstanceEnvelope> {
+    return this.#searchInstanceRows(studyUid, seriesUid, options, false);
+  }
+
+  /**
+   * Read a displayed volume's inventory without replacing the browsing
+   * request or its staged instance.
+   */
+  async searchVolumeInstances(
+    studyUid: string,
+    seriesUid: string,
+    options: QidoSearchOptions,
+  ): Promise<QidoInstanceEnvelope> {
+    return this.#searchInstanceRows(studyUid, seriesUid, options, true);
+  }
+
+  async #searchInstanceRows(
+    studyUid: string,
+    seriesUid: string,
+    options: QidoSearchOptions | undefined,
+    volume: boolean,
+  ): Promise<QidoInstanceEnvelope> {
     if (!validUid(studyUid)) {
       throw new OcelliError("InvalidRequest", "studyUid is not a valid UI VM1 UID");
     }
@@ -596,6 +626,7 @@ export class DicomwebProvider {
         ["seriesUid", seriesUid],
       ]),
       options,
+      volume,
     );
     if (envelope.level !== "instance") {
       throw new OcelliError("CommitRefused", "native endpoint returned a mismatched level");
@@ -605,6 +636,7 @@ export class DicomwebProvider {
 
   cancelPending(): void {
     this.#generation += 1;
+    for (const controller of this.#volumeOwners) controller.abort();
     for (const entry of [...this.#live]) {
       entry.controller.abort();
     }
@@ -639,13 +671,15 @@ export class DicomwebProvider {
     context: PendingContext | WadoPendingContext,
     stage: string,
   ): void {
-    if (
-      this.#disposed ||
-      this.#generation !== context.generation ||
-      context.controller.signal.aborted
-    ) {
+    if (this.#contextStale(context)) {
       throw new OcelliError("Aborted", `${stage}: operation was replaced`);
     }
+  }
+
+  #contextStale(context: PendingContext | WadoPendingContext): boolean {
+    return this.#disposed ||
+      context.controller.signal.aborted ||
+      (this.#generation !== context.generation && !this.#volumeOwners.has(context.controller));
   }
 
   #validateQidoOptions(options?: QidoSearchOptions): QidoSearchOptions {
@@ -729,6 +763,7 @@ export class DicomwebProvider {
     level: QidoLevel,
     scope: ReadonlyMap<string, string>,
     options?: QidoSearchOptions,
+    volume = false,
   ): Promise<QidoEnvelope> {
     const validated = withQidoIncludeFields(
       level,
@@ -738,7 +773,19 @@ export class DicomwebProvider {
     if (externalSignal !== null && externalSignal.aborted) {
       throw new OcelliError("Aborted", "operation was aborted before admission");
     }
-    const { sourceNonce, generation, controller } = this.#beginIntent();
+    const { sourceNonce, generation, controller } = volume
+      ? { sourceNonce: randomSourceNonce(), generation: 1, controller: new AbortController() }
+      : this.#beginIntent();
+    const context: PendingContext = {
+      level,
+      scope: new Map(scope),
+      sourceNonce,
+      generation,
+      options: validated,
+      controller,
+      signal: controller.signal,
+    };
+    if (volume) return this.#runVolumeQido(context, externalSignal);
     let externalListener: (() => void) | null = null;
     if (externalSignal !== null) {
       externalListener = () => {
@@ -752,15 +799,6 @@ export class DicomwebProvider {
       };
       externalSignal.addEventListener("abort", externalListener, { once: true });
     }
-    const context: PendingContext = {
-      level,
-      scope: new Map(scope),
-      sourceNonce,
-      generation,
-      options: validated,
-      controller,
-      signal: controller.signal,
-    };
     return await new Promise<QidoEnvelope>((resolve, reject) => {
       const job: QidoQueuedJob = {
         operation: "qido",
@@ -772,6 +810,22 @@ export class DicomwebProvider {
       };
       this.#startOrQueue(job);
     });
+  }
+
+  async #runVolumeQido(context: PendingContext, signal: AbortSignal | null): Promise<QidoEnvelope> {
+    const { controller } = context;
+    const cancel = (): void => controller.abort();
+    signal?.addEventListener("abort", cancel, { once: true });
+    this.#volumeOwners.add(controller);
+    try {
+      const entry = await this.#admitVolumeOperation(controller);
+      return await new Promise<QidoEnvelope>((resolve, reject) => {
+        void this.#execute(context, resolve, reject, entry, null, null);
+      });
+    } finally {
+      this.#volumeOwners.delete(controller);
+      signal?.removeEventListener("abort", cancel);
+    }
   }
 
   #drainQueued(): void {
@@ -825,11 +879,7 @@ export class DicomwebProvider {
       this.#checkFresh(context, "success");
       resolve(envelope);
     } catch (error: unknown) {
-      const stale =
-        this.#disposed ||
-        this.#generation !== context.generation ||
-        context.controller.signal.aborted;
-      if (stale) {
+      if (this.#contextStale(context)) {
         reject(new OcelliError("Aborted", "operation was replaced"));
         return;
       }
@@ -839,9 +889,8 @@ export class DicomwebProvider {
       }
       reject(new OcelliError("Network", "qido search failed"));
     } finally {
-      this.#live.delete(entry);
       this.#removeExternalListener(externalSignal, externalListener);
-      this.#drainQueued();
+      this.#releaseOperation(entry);
     }
   }
 
@@ -979,11 +1028,7 @@ export class DicomwebProvider {
         await client.searchInstances(studyUid, seriesUid, upstreamOptions);
       }
     } catch (error: unknown) {
-      if (
-        this.#disposed ||
-        this.#generation !== context.generation ||
-        context.controller.signal.aborted
-      ) {
+      if (this.#contextStale(context)) {
         throw new OcelliError("Aborted", "operation was replaced");
       }
       if (error instanceof OcelliError) {
@@ -1065,10 +1110,111 @@ export class DicomwebProvider {
     });
   }
 
-  async #collectInstance(
-    context: WadoPendingContext,
+  #releaseOperation(entry: LiveEntry): void {
+    this.#live.delete(entry);
+    this.#drainQueued();
+    if (this.#live.size < MAX_LIVE_OPERATIONS) {
+      for (const wake of this.#volumeSlotWaiters) wake();
+    }
+  }
+
+  async #admitVolumeOperation(controller: AbortController): Promise<LiveEntry> {
+    const signal = controller.signal;
+    while (this.#live.size >= MAX_LIVE_OPERATIONS && !signal.aborted) {
+      await new Promise<void>((resolve) => {
+        const wake = (): void => {
+          this.#volumeSlotWaiters.delete(wake);
+          signal.removeEventListener("abort", wake);
+          resolve();
+        };
+        this.#volumeSlotWaiters.add(wake);
+        signal.addEventListener("abort", wake, { once: true });
+      });
+    }
+    if (this.#disposed || signal.aborted) {
+      throw new OcelliError("Aborted", "volume retrieval was canceled");
+    }
+    const entry = { controller, volume: true } as const;
+    this.#live.add(entry);
+    return entry;
+  }
+
+  /**
+   * Collect the missing slices of one remote volume through a single intent.
+   * Each received body is handed off before that collector admits a new slice.
+   */
+  async retrieveVolumeSlices(
+    instances: readonly InstanceIdentity[],
+    signal: AbortSignal,
+    receive: (slice: VolumeSliceDelivery) => Promise<void>,
+  ): Promise<void> {
+    const first = instances[0];
+    if (first === undefined) return;
+    const seen = new Set<string>();
+    const ordered = instances.map((identity) => {
+      const { studyUid, seriesUid, instanceUid } = identity;
+      if (
+        !validUid(studyUid) || !validUid(seriesUid) || !validUid(instanceUid) ||
+        studyUid !== first.studyUid || seriesUid !== first.seriesUid ||
+        seen.has(instanceUid)
+      ) {
+        throw new OcelliError("InvalidRequest", "volume slice identity refused");
+      }
+      seen.add(instanceUid);
+      return { studyUid, seriesUid, instanceUid };
+    });
+    const controller = new AbortController();
+    const cancel = (): void => controller.abort();
+    const checkFresh = (): void => {
+      if (this.#disposed || controller.signal.aborted) {
+        throw new OcelliError("Aborted", "volume retrieval was canceled");
+      }
+    };
+    if (signal.aborted) cancel();
+    checkFresh();
+    signal.addEventListener("abort", cancel, { once: true });
+    this.#volumeOwners.add(controller);
+    let next = 0;
+    let firstFailure: { cause: unknown } | undefined;
+    const collect = async (): Promise<void> => {
+      try {
+        for (let identity = ordered[next++]; identity !== undefined; identity = ordered[next++]) {
+          const entry = await this.#admitVolumeOperation(controller);
+          try {
+            const { raw, boundary } = await this.#collectMultipart(identity, controller.signal, checkFresh);
+            checkFresh();
+            const body = raw.buffer instanceof ArrayBuffer &&
+              raw.byteOffset === 0 && raw.byteLength === raw.buffer.byteLength
+              ? raw.buffer
+              : raw.slice().buffer;
+            await receive({ identity, body, boundary });
+            checkFresh();
+          } finally {
+            this.#releaseOperation(entry);
+          }
+        }
+      } catch (error) {
+        firstFailure ??= { cause: error };
+        cancel();
+      }
+    };
+    try {
+      const attempts = Array.from({ length: Math.min(MAX_LIVE_OPERATIONS, ordered.length) }, collect);
+      await Promise.all(attempts);
+      if (firstFailure) throw firstFailure.cause;
+      checkFresh();
+    } finally {
+      this.#volumeOwners.delete(controller);
+      signal.removeEventListener("abort", cancel);
+    }
+  }
+
+  async #collectMultipart(
+    identity: InstanceIdentity,
+    signal: AbortSignal,
+    checkFresh: () => void,
   ): Promise<{ raw: Uint8Array; boundary: string }> {
-    this.#checkFresh(context, "wado");
+    checkFresh();
     let result: { readonly raw: Uint8Array; readonly boundary: string } | null =
       null;
     let received = false;
@@ -1079,7 +1225,7 @@ export class DicomwebProvider {
       if (kind.type !== "wado-rs-instances") {
         throw new OcelliError("ContentType", "unexpected wado response kind");
       }
-      this.#checkFresh(context, "wado-delivery");
+      checkFresh();
       received = true;
       result = { raw, boundary: kind.boundary };
     };
@@ -1091,35 +1237,18 @@ export class DicomwebProvider {
       receive,
     } satisfies DicomwebBoundedDeliveryOptions);
     try {
-      await client.retrieveInstance(
-        context.identity.studyUid,
-        context.identity.seriesUid,
-        context.identity.instanceUid,
-        context.controller.signal,
-      );
+      await client.retrieveInstance(identity.studyUid, identity.seriesUid, identity.instanceUid, signal);
     } catch (error: unknown) {
-      if (
-        this.#disposed ||
-        this.#generation !== context.generation ||
-        context.controller.signal.aborted
-      ) {
-        throw new OcelliError("Aborted", "operation was replaced");
-      }
-      if (error instanceof OcelliError) {
-        if (error.code === "Aborted") {
-          throw new OcelliError("Aborted", "operation was aborted");
-        }
-        throw error;
-      }
+      checkFresh();
+      if (error instanceof OcelliError) throw error;
       throw new OcelliError("Network", "upstream instance retrieval failed");
     }
-    this.#checkFresh(context, "wado-collected");
+    checkFresh();
     if (received === false || result === null) {
-      throw new OcelliError("CommitRefused", "wado body was not delivered");
+      throw new OcelliError("CommitRefused", "upstream body was not delivered");
     }
-    const holder: { readonly raw: Uint8Array; readonly boundary: string } =
-      result;
-    return { raw: holder.raw, boundary: holder.boundary };
+    const holder: { readonly raw: Uint8Array; readonly boundary: string } = result;
+    return holder;
   }
 
   async #postInstance(context: WadoPendingContext, body: ArrayBuffer, boundary: string): Promise<Response> {
@@ -1182,7 +1311,11 @@ export class DicomwebProvider {
   ): Promise<void> {
     try {
       this.#checkFresh(context, "wado-collect");
-      const { raw, boundary } = await this.#collectInstance(context);
+      const { raw, boundary } = await this.#collectMultipart(
+        context.identity,
+        context.controller.signal,
+        () => this.#checkFresh(context, "wado"),
+      );
       this.#checkFresh(context, "wado-copy");
       const owned = new ArrayBuffer(raw.byteLength);
       new Uint8Array(owned).set(raw);
@@ -1225,8 +1358,7 @@ export class DicomwebProvider {
       }
       reject(new OcelliError("Network", "wado instance retrieval failed"));
     } finally {
-      this.#live.delete(entry);
-      this.#drainQueued();
+      this.#releaseOperation(entry);
     }
   }
 

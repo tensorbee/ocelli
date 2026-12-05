@@ -1456,6 +1456,15 @@ class WasmPaths(unittest.TestCase):
         self.assertIn("volume bindings do not export volume_plane",
                       problems[0])
 
+    def test_volume_bindings_require_remote_stage_and_discard_exports(self):
+        for missing in ("volume_stage_remote", "volume_discard_remote_stage"):
+            with self.subTest(missing=missing):
+                names = [name for name in pin_and_size_check.VOLUME_EXPORTS
+                         if name != missing]
+                self.plant_volume_bindings(names)
+                self.assertEqual(self.check_volume_bindings(),
+                                 [f"volume bindings do not export {missing}"])
+
     def test_volume_bindings_refuse_an_undeclared_export(self):
         # Any `export function` the declared tuple does not name is
         # refused, so no readback can enter the volume module unnoticed.

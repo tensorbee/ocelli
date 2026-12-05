@@ -48,8 +48,9 @@ use ocelli_cache::{KIND_EVICTED, KIND_REFUSED, KIND_RELEASED, RingEvent};
 use ocelli_codec::{Capability, FrameDesc, FrameDescInput, PixelDataVr, Registry};
 use ocelli_core::{Pt, Stored, World};
 use ocelli_dicom::{
-    DicomwebSource, DispatchPath, MetadataSet, MetadataValue, ParsedDicom, SourceBatch,
-    SourceResponseKind, SourceResponseLimits, Tag, VR, parse_part10, project_metadata,
+    DicomwebSource, DispatchPath, ExpectedInstanceIdentity, MetadataSet, MetadataValue,
+    ParsedDicom, SourceBatch, SourceResponseKind, SourceResponseLimits, Tag, VR, parse_part10,
+    project_metadata, requested_instance_identity,
 };
 use ocelli_pixel::{
     AutoWindowError, AutoWindowPool, ByteOrder, ImageDimensions, LutChain, ModalityTransform,
@@ -314,6 +315,10 @@ pub enum VolumeRefusal {
     /// the probe refuses by name on a slab cell, as F-203 refuses
     /// per-frame tools on an MPR cell.
     SlabProbe,
+    /// A remote part's Study, Series or SOP Instance UID disagrees with the requested member.
+    RemoteIdentity,
+    /// Pending remote bodies would exceed the encoded staging budget.
+    RemoteStageBudget,
 }
 
 impl VolumeRefusal {
@@ -420,6 +425,8 @@ impl VolumeRefusal {
             Self::SlabCapacity => 65,
             Self::SlabIncomplete => 66,
             Self::SlabProbe => 67,
+            Self::RemoteIdentity => 68,
+            Self::RemoteStageBudget => 69,
         }
     }
 
@@ -506,6 +513,8 @@ impl VolumeRefusal {
             Self::SlabCapacity => "slab-capacity",
             Self::SlabIncomplete => "slab-incomplete",
             Self::SlabProbe => "slab-probe",
+            Self::RemoteIdentity => "remote-identity",
+            Self::RemoteStageBudget => "remote-stage-budget",
         }
     }
 }
@@ -588,6 +597,13 @@ struct StagedBody {
     kind: u32,
     /// The multipart boundary, empty for kind 0.
     boundary: String,
+    expected: Option<ExpectedInstanceIdentity>,
+}
+
+struct StagingFraming<'a> {
+    kind: u32,
+    boundary: &'a str,
+    expected: Option<ExpectedInstanceIdentity>,
 }
 
 /// One staged instance's slot: its index key, its position in the page's
@@ -606,6 +622,14 @@ struct StagedInstance {
 struct StagedSeries {
     series: u32,
     instances: Vec<StagedInstance>,
+}
+
+impl StagedSeries {
+    fn is_remote(&self) -> bool {
+        self.instances
+            .first()
+            .is_some_and(|slot| slot.body.expected.is_some())
+    }
 }
 
 /// One constructed volume, held by the viewports that asked for it.
@@ -1784,10 +1808,6 @@ impl VolumeWorker {
     /// the legitimate-replacement rule of decode's stage, so a series'
     /// staged set never holds a repeated index and the set cannot refuse
     /// one at construct.
-    // The stack position is S3's staging argument, so the call grows by
-    // one and the argument list reaches eight, the graph registration's
-    // own shape.
-    #[allow(clippy::too_many_arguments)]
     fn stage(
         &mut self,
         ticket: u32,
@@ -1795,9 +1815,13 @@ impl VolumeWorker {
         series: u32,
         instance: u32,
         stack: u32,
-        kind: u32,
-        boundary: &str,
+        framing: StagingFraming<'_>,
     ) -> bool {
+        let StagingFraming {
+            kind,
+            boundary,
+            expected,
+        } = framing;
         if kind > 1 || (kind == 1 && boundary.is_empty()) {
             return false;
         }
@@ -1812,14 +1836,27 @@ impl VolumeWorker {
                 return false;
             }
         }
+        let is_remote = expected.is_some();
+        if let Some(set) = self.staged.iter().find(|set| set.series == series)
+            && set.is_remote() != is_remote
+        {
+            self.last_refusal = VolumeRefusal::RemoteIdentity.code();
+            return false;
+        }
+        if is_remote && !self.remote_stage_fits(series, instance, len) {
+            self.last_refusal = VolumeRefusal::RemoteStageBudget.code();
+            return false;
+        }
         let bulk = match self.bulk.take() {
             Some(bulk) => bulk,
             None => return false,
         };
+        self.last_refusal = 0;
         let body = StagedBody {
             bytes: bulk.bytes,
             kind,
             boundary: boundary.to_owned(),
+            expected,
         };
         match self.staged.iter_mut().find(|set| set.series == series) {
             Some(set) => match set
@@ -1847,6 +1884,28 @@ impl VolumeWorker {
             }),
         }
         true
+    }
+
+    fn remote_stage_fits(&self, series: u32, instance: u32, len: u32) -> bool {
+        let other_bytes = self
+            .staged
+            .iter()
+            .filter(|set| set.is_remote())
+            .flat_map(|set| {
+                set.instances
+                    .iter()
+                    .filter(move |slot| set.series != series || slot.index != instance)
+            })
+            .map(|slot| u64::try_from(slot.body.bytes.len()).unwrap_or(u64::MAX))
+            .fold(u64::from(len), u64::saturating_add);
+        other_bytes <= self.residency_budget
+    }
+
+    fn discard_remote_stage(&mut self, series: u32) -> bool {
+        let before = self.staged.len();
+        self.staged
+            .retain(|set| set.series != series || !set.is_remote());
+        self.staged.len() != before
     }
 
     /// Construct the staged set of one series key, or refuse by name.
@@ -5886,7 +5945,13 @@ fn parse_body(body: &StagedBody) -> Result<ParsedDicom, VolumeRefusal> {
             };
             match DicomwebSource.consume_borrowed(&body.bytes, &kind, &limits) {
                 Ok(SourceBatch::Instances(mut instances)) => match instances.pop() {
-                    Some(parsed) if instances.is_empty() => Ok(parsed),
+                    Some(parsed) if instances.is_empty() => {
+                        if let Some(expected) = &body.expected {
+                            requested_instance_identity(parsed.object(), expected)
+                                .map_err(|_| VolumeRefusal::RemoteIdentity)?;
+                        }
+                        Ok(parsed)
+                    }
                     _ => Err(VolumeRefusal::Parse),
                 },
                 _ => Err(VolumeRefusal::Parse),
@@ -6282,10 +6347,61 @@ pub fn volume_stage(
     kind: u32,
     boundary: &str,
 ) -> u32 {
-    let staged =
-        with_worker(|worker| worker.stage(ticket, len, series, instance, stack, kind, boundary))
-            .unwrap_or(false);
+    let framing = StagingFraming {
+        kind,
+        boundary,
+        expected: None,
+    };
+    let staged = with_worker(|worker| worker.stage(ticket, len, series, instance, stack, framing))
+        .unwrap_or(false);
     u32::from(staged)
+}
+
+/// Stage a remote multipart response, with a requested identity consisting of
+/// study, series and SOP Instance UID separated by line feeds. A refusal
+/// records its own status and keeps the write ticket for the caller.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_stage_remote))]
+#[must_use]
+pub fn volume_stage_remote(
+    ticket: u32,
+    len: u32,
+    series: u32,
+    instance: u32,
+    stack: u32,
+    boundary: &str,
+    identity: &str,
+) -> u32 {
+    let mut parts = identity.splitn(4, '\n');
+    let expected = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(study), Some(series_uid), Some(sop), None) => {
+            ExpectedInstanceIdentity::try_new(study, series_uid, sop).ok()
+        }
+        _ => None,
+    };
+    let staged = with_worker(|worker| {
+        let Some(expected) = expected else {
+            worker.record_refusal(Some(VolumeRefusal::RemoteIdentity), None);
+            return false;
+        };
+        let framing = StagingFraming {
+            kind: 1,
+            boundary,
+            expected: Some(expected),
+        };
+        // A framing or ticket refusal belongs to this request. Stage can
+        // override this default when it checks a cohort or its budget.
+        worker.record_refusal(Some(VolumeRefusal::Parse), None);
+        worker.stage(ticket, len, series, instance, stack, framing)
+    })
+    .unwrap_or(false);
+    u32::from(staged)
+}
+
+/// Discard only the pending remote bodies for this series cohort.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_discard_remote_stage))]
+#[must_use]
+pub fn volume_discard_remote_stage(series: u32) -> u32 {
+    u32::from(with_worker(|worker| worker.discard_remote_stage(series)).unwrap_or(false))
 }
 
 /// Construct the staged set of one series key and add the calling
@@ -8264,6 +8380,8 @@ mod tests {
         };
         file.extend(text(0x0008, 0x0016, "UI", CT_IMAGE_STORAGE));
         file.extend(text(0x0008, 0x0018, "UI", &instance_uid));
+        file.extend(text(0x0020, 0x000D, "UI", "2.25.20301"));
+        file.extend(text(0x0020, 0x000E, "UI", "2.25.20302"));
         file.extend(text(0x0020, 0x0032, "DS", &ipp_text));
         file.extend(text(0x0020, 0x0037, "DS", spec.iop));
         if !spec.drop_frame_of_reference {
@@ -9701,6 +9819,192 @@ mod tests {
         );
         assert_ne!(volume_construct(12, 1), 0);
         assert!(drained_events().is_empty());
+    }
+
+    #[test]
+    fn remote_stage_names_each_refusal_and_keeps_the_write_ticket() {
+        reset();
+        assert_eq!(volume_construct(12, 1), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::NotStaged.code());
+        let len = 5;
+        assert_ne!(volume_alloc(len), 0);
+        let ticket = volume_bulk_ticket();
+        let expected = "2.25.20301\n2.25.20302\n2.25.203.0";
+        for malformed in ["2..25.1\n2.25.20302\n2.25.203.0", "2.25.20301\n2.25.20302"] {
+            assert_eq!(
+                volume_stage_remote(ticket, len, 12, 0, 0, BOUNDARY, malformed),
+                0
+            );
+            assert_eq!(volume_refusal_code(), VolumeRefusal::RemoteIdentity.code());
+            assert_eq!(volume_bulk_ticket(), ticket);
+        }
+        for (size, boundary) in [(len, ""), (len - 1, BOUNDARY)] {
+            assert_eq!(
+                volume_stage_remote(ticket, size, 12, 0, 0, boundary, expected),
+                0
+            );
+            assert_eq!(volume_refusal_code(), VolumeRefusal::Parse.code());
+            assert_eq!(volume_bulk_ticket(), ticket);
+        }
+        assert_eq!(
+            volume_stage_remote(ticket, len, 12, 0, 0, BOUNDARY, expected),
+            1
+        );
+        assert_eq!(volume_refusal_code(), 0);
+        assert_eq!(volume_bulk_ticket(), 0);
+    }
+
+    #[test]
+    fn a_remote_slice_with_another_sop_uid_cannot_build_the_requested_volume() {
+        // PS3.5 9.1 and PS3.3 C.12.1. The second complete slice has the
+        // same dimensions and spacing, but its SOP UID ends in .2 while
+        // the request is for .1. Geometry alone would admit it.
+        reset();
+        for (index, actual) in [(0, 0), (1, 2)] {
+            let bytes = multipart(
+                BOUNDARY,
+                &slice_file(&SliceSpec {
+                    instance: actual,
+                    ipp: [0.0, 0.0, 10.0 * f64::from(index)],
+                    ..SliceSpec::default()
+                }),
+            );
+            let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+            assert_ne!(volume_alloc(len), 0);
+            let ticket = volume_bulk_ticket();
+            assert!(volume_write_bulk(ticket, &bytes));
+            let expected = format!("2.25.20301\n2.25.20302\n2.25.203.{index}");
+            assert_eq!(
+                volume_stage_remote(ticket, len, 12, index, index, BOUNDARY, &expected),
+                1
+            );
+        }
+        assert_eq!(volume_construct(12, 1), 0, "wrong SOP UID built a volume");
+        assert_eq!(volume_refusal_code(), VolumeRefusal::RemoteIdentity.code());
+        assert_eq!(volume_residency(12), 0);
+        assert_eq!(volume_discard_remote_stage(12), 1);
+        assert_eq!(volume_discard_remote_stage(12), 0);
+    }
+
+    #[test]
+    fn remote_parent_identity_and_boundary_refusals_allow_a_valid_retry() {
+        // PS3.3 C.12.1 and C.7.3.1 identify the requested study, series
+        // and SOP independently of the compatible plane geometry.
+        for (study, series_uid, supplied_boundary, refusal) in [
+            (
+                "2.25.999",
+                "2.25.20302",
+                BOUNDARY,
+                VolumeRefusal::RemoteIdentity,
+            ),
+            (
+                "2.25.20301",
+                "2.25.999",
+                BOUNDARY,
+                VolumeRefusal::RemoteIdentity,
+            ),
+            (
+                "2.25.20301",
+                "2.25.20302",
+                "wrong-boundary",
+                VolumeRefusal::Parse,
+            ),
+        ] {
+            reset();
+            for index in 0..2 {
+                let bytes = multipart(
+                    BOUNDARY,
+                    &slice_file(&SliceSpec {
+                        instance: index,
+                        ipp: [0.0, 0.0, 10.0 * f64::from(index)],
+                        ..SliceSpec::default()
+                    }),
+                );
+                let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                assert_ne!(volume_alloc(len), 0);
+                let ticket = volume_bulk_ticket();
+                assert!(volume_write_bulk(ticket, &bytes));
+                let expected = format!("{study}\n{series_uid}\n2.25.203.{index}");
+                assert_eq!(
+                    volume_stage_remote(
+                        ticket,
+                        len,
+                        12,
+                        index,
+                        index,
+                        supplied_boundary,
+                        &expected
+                    ),
+                    1
+                );
+            }
+            assert_eq!(volume_construct(12, 1), 0);
+            assert_eq!(volume_refusal_code(), refusal.code());
+            assert_eq!(volume_residency(12), 0);
+            assert_eq!(volume_discard_remote_stage(12), 1);
+            for index in 0..2 {
+                let bytes = multipart(
+                    BOUNDARY,
+                    &slice_file(&SliceSpec {
+                        instance: index,
+                        ipp: [0.0, 0.0, 10.0 * f64::from(index)],
+                        ..SliceSpec::default()
+                    }),
+                );
+                let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                assert_ne!(volume_alloc(len), 0);
+                let ticket = volume_bulk_ticket();
+                assert!(volume_write_bulk(ticket, &bytes));
+                let expected = format!("2.25.20301\n2.25.20302\n2.25.203.{index}");
+                assert_eq!(
+                    volume_stage_remote(ticket, len, 12, index, index, BOUNDARY, &expected),
+                    1
+                );
+            }
+            assert_ne!(volume_construct(12, 1), 0);
+            assert_eq!(volume_discard_remote_stage(12), 0);
+            assert_ne!(volume_residency(12), 0);
+        }
+    }
+
+    #[test]
+    fn remote_staging_budget_is_aggregate_and_discard_preserves_local_bytes() {
+        reset();
+        with_worker(|worker| worker.set_residency_budget(8));
+        stage(90, 0, 0, &[1, 2], 0, "");
+        let stage_remote = |series, index| {
+            let bytes = [3, 4, 5, 6];
+            assert_ne!(volume_alloc(4), 0);
+            let ticket = volume_bulk_ticket();
+            assert!(volume_write_bulk(ticket, &bytes));
+            let expected = format!("2.25.20301\n2.25.20302\n2.25.203.{index}");
+            volume_stage_remote(ticket, 4, series, index, index, BOUNDARY, &expected)
+        };
+        assert_eq!(stage_remote(91, 0), 1);
+        assert_eq!(stage_remote(92, 0), 1);
+        // Replacement charges only its new bytes. A distinct cohort
+        // would need twelve bytes and must leave the current bulk owned.
+        assert_eq!(stage_remote(91, 0), 1);
+        assert_eq!(stage_remote(93, 0), 0);
+        assert_eq!(
+            volume_refusal_code(),
+            VolumeRefusal::RemoteStageBudget.code()
+        );
+        let rejected = volume_bulk_ticket();
+        assert_ne!(rejected, 0);
+        assert_eq!(volume_release_bulk(rejected), 1);
+        assert_eq!(volume_discard_remote_stage(90), 0);
+        assert_eq!(volume_discard_remote_stage(91), 1);
+        assert_eq!(volume_discard_remote_stage(91), 0);
+        assert_eq!(stage_remote(93, 0), 1);
+        assert_eq!(
+            with_worker(|worker| worker
+                .staged
+                .iter()
+                .map(|set| set.series)
+                .collect::<Vec<_>>()),
+            Some(vec![90, 92, 93])
+        );
     }
 
     #[test]
@@ -15939,6 +16243,8 @@ mod tests {
             VolumeRefusal::SlabCapacity => codes.push(VolumeRefusal::SlabCapacity.code()),
             VolumeRefusal::SlabIncomplete => codes.push(VolumeRefusal::SlabIncomplete.code()),
             VolumeRefusal::SlabProbe => codes.push(VolumeRefusal::SlabProbe.code()),
+            VolumeRefusal::RemoteIdentity => codes.push(VolumeRefusal::RemoteIdentity.code()),
+            VolumeRefusal::RemoteStageBudget => codes.push(VolumeRefusal::RemoteStageBudget.code()),
             VolumeRefusal::Volume(_) => {}
         }
     }
@@ -16133,6 +16439,8 @@ mod tests {
             VolumeRefusal::SlabCapacity,
             VolumeRefusal::SlabIncomplete,
             VolumeRefusal::SlabProbe,
+            VolumeRefusal::RemoteIdentity,
+            VolumeRefusal::RemoteStageBudget,
         ] {
             push_outer_code(&mut codes, &token);
         }

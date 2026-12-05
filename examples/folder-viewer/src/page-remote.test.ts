@@ -330,7 +330,7 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
   }
   for (const name of new Set(["remoteSyncPresets", "remoteCatalogue", "positionRemotePanel", "remoteOwns", "remoteState", "remoteError", "blankViewport", "fileSerial", "drawable", "autoWords", "iccWarning", "turnedOrFlipped",
     // F-246. The selector state paintOverlays and the lifecycle resync.
-    "updateInterpControl", "setViewerSelect", ...names])) {
+    "updateInterpControl", "setViewerSelect", "syncVolumeBar", "mprCell", ...names])) {
     const text = functions.get(name);
     if (!text) throw new Error("missing actual page function " + name);
     runInContext(text, context);
@@ -2433,6 +2433,50 @@ describe("remote pointer camera inputs", () => {
     expect(document.getElementById("tool-zoom").classList.contains("active")).toBe(false);
     expect(document.getElementById("tool-wl").classList.contains("active")).toBe(true);
     expect(h.context.tool).toBe("wl");
+  });
+
+  it("sends Invert to the presented remote MPR with its initial window", () => {
+    const mprRemote = { shown: true, invert: false };
+    const vp = fixtureViewport({ remoteDisplayed: true, mprRemote, mprMode: "acquired", mprResidency: 7,
+      mprGeneration: 3, mprWindow: { center: 40, width: 400, fn: "LINEAR" }, invert: false });
+    const owner = { vp, remoteInvert: false };
+    const volumeSend = vi.fn();
+    const volumeSchedule = vi.fn();
+    const h = page(["remoteLocalAction", "mprCell", "volumeSendWindow", "volumeWindowMessage", "volumeWindowFnWire"], {
+      viewports: [vp], remoteOwner: owner, volumeViewportSeries: () => 11, volumeNextId: 1,
+      volumeSend, volumeSchedule, paintOverlays: vi.fn(),
+    });
+    click({ h }, "invert");
+    expect(volumeSend).toHaveBeenCalledExactlyOnceWith({
+      kind: "window", id: 1, generation: 3, series: 11, viewport: 0,
+      centre: 40, width: 400, invert: 1, function: 0,
+    }, null, null);
+    expect(volumeSchedule).toHaveBeenCalledTimes(1);
+    expect(mprRemote.invert).toBe(true);
+    expect(owner.remoteInvert).toBe(false);
+    expect(vp.invert).toBe(false);
+  });
+
+  it("windows the presented MPR from the current remote preset catalogue", async () => {
+    const volumeSource = {};
+    const vp = fixtureViewport({ remoteDisplayed: true, mprMode: "axial",
+      mprRemote: { shown: true, source: volumeSource } });
+    const owner = { vp, volumeSource, spawn: 1, decodeGeneration: 3, presetGeneration: 3,
+      presets: [{ id: "bone", center: 700, width: 2000 }] };
+    const volumeSendWindow = vi.fn();
+    const currentImage = vi.fn();
+    const h = page(["mprCell", "chooseWindow"], {
+      viewports: [vp], remoteOwner: owner, windowNotice: "",
+      remotePairs: new Map([[1, { decodeGeneration: 3 }]]), remoteStillOwner: () => true,
+      setWindowNotice: vi.fn(),
+      volumeSendWindow, volumeSchedule: vi.fn(), currentImage,
+    });
+    expect(await h.call("chooseWindow", vp, { preset: "bone" }, { owner: { ...owner } })).toBe(false);
+    expect(volumeSendWindow).not.toHaveBeenCalled();
+    expect(await h.call("chooseWindow", vp, { preset: "bone" }, { owner })).toBe(true);
+    expect(vp.overrideWindow).toEqual({ center: 700, width: 2000, fn: "LINEAR", from: "preset" });
+    expect(volumeSendWindow).toHaveBeenCalledExactlyOnceWith(vp);
+    expect(currentImage).not.toHaveBeenCalled();
   });
 
 });
