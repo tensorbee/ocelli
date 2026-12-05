@@ -6144,8 +6144,7 @@ async function readFolder(fileList) {
   // commit precedes resolution while the build is present and no mark is
   // ever drawn outside the store in that window. With the build absent a
   // commit keeps today's behaviour and the store stays null.
-  const library = await loadLibrary();
-  const marks = await loadMarksModule();
+  const [library, marks] = await Promise.all([loadLibrary(), loadMarksModule()]);
   if (generation !== currentGeneration) return false;
   if (library && marks) {
     annState = library.createAnnotationState();
