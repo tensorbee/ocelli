@@ -598,12 +598,118 @@ describe("the private F-254 fusion worker adapter", () => {
       [{ ...valid, id: 15, front: { ...valid.front, series: valid.back.series } }, "wrong-residency"],
       [{ ...valid, id: 16, front: { ...valid.front, residencyId: 0 } }, "InvalidValue"],
       [{ ...valid, id: 17, mode: 4 }, "InvalidValue"],
+      [{ ...valid, id: 18, front: { ...valid.front, claim: FUSION_SERIAL } }, "UnknownOption"],
     ] as const;
     for (const [request, name] of badRequests) {
       send(realm, request);
       expect(await waitReply(request.id, "status")).toMatchObject({ ok: false, name });
     }
     expect(draw).not.toHaveBeenCalled();
+  });
+
+  it("stages exact detached local bytes and sends the claim only in an extended prepare record", async () => {
+    const claim = vi.fn(() => FUSION_SERIAL);
+    const stage = vi.fn(() => 1);
+    const prepare = vi.fn((request: DataView, reply: DataView) => {
+      expect(request.byteLength).toBe(40);
+      expect(reply.byteLength).toBe(20);
+      expect([0, 4, 8, 12, 16, 20].map((at) => request.getUint32(at, true))).toEqual([2, 1, 9, 13, 10, 0]);
+      expect(request.getBigUint64(24, true)).toBe(0n);
+      expect(request.getBigUint64(32, true)).toBe(FUSION_SERIAL);
+      writeFusionTicket(reply);
+      return true;
+    });
+    const ordinary = vi.fn(() => 1);
+    const fixture = makeGlue({ volume_fusion_claim_local: claim, volume_fusion_stage_local: stage,
+      volume_fusion_prepare: prepare, volume_stage: ordinary, volume_residency: fusionResidency });
+    const realm = await bindCell(fixture);
+    const owner = { viewport: 2, generation: 1, series: FUSION_FRONT.series };
+    send(realm, { kind: "fusion-local-claim", id: 30, ...owner });
+    expect(await waitReply(30, "status")).toEqual({ kind: "status", id: 30, ok: true, ...owner, claim: FUSION_SERIAL });
+    send(realm, { kind: "fusion-local-bytes", id: 31, ...owner, claim: FUSION_SERIAL,
+      index: 5, buffer: new Uint8Array([4, 8, 12]).buffer });
+    expect(await waitReply(31, "status")).toEqual({ kind: "status", id: 31, ok: true, ...owner, claim: FUSION_SERIAL, index: 5 });
+    expect(claim).toHaveBeenCalledExactlyOnceWith(2, 1, 10);
+    expect(stage).toHaveBeenCalledExactlyOnceWith(77, 3, 10, 5, 5, FUSION_SERIAL);
+    expect(Array.from(new Uint8Array(fixture.backing, SLOT_PTR, 3))).toEqual([4, 8, 12]);
+    expect(ordinary).not.toHaveBeenCalled();
+    send(realm, { kind: "fusion-prepare", id: 32, viewport: 2, generation: 1,
+      back: FUSION_BACK, front: { series: owner.series, residencyId: 0, claim: FUSION_SERIAL } });
+    expect(await waitReply(32, "fusionPrepared")).toEqual({ kind: "fusionPrepared", id: 32, ok: true,
+      viewport: 2, generation: 1, serial: FUSION_SERIAL, back: FUSION_BACK, front: FUSION_FRONT });
+    expect(prepare).toHaveBeenCalledTimes(1);
+    prepare.mockImplementationOnce((request, reply) => {
+      expect(request.byteLength).toBe(40);
+      expect(request.getBigUint64(24, true)).toBe(FUSION_SERIAL - 1n);
+      expect(request.getBigUint64(32, true)).toBe(0n);
+      writeFusionTicket(reply);
+      return true;
+    });
+    send(realm, { kind: "fusion-prepare", id: 45, viewport: 2, generation: 1,
+      back: { ...FUSION_BACK, residencyId: 0, claim: FUSION_SERIAL - 1n }, front: FUSION_FRONT });
+    expect(await waitReply(45, "fusionPrepared")).toMatchObject({ ok: true, back: FUSION_BACK, front: FUSION_FRONT });
+  });
+
+  it("refuses stale local writes before byte allocation and still forwards the old lease for cleanup", async () => {
+    const claim = vi.fn(() => FUSION_SERIAL);
+    const stage = vi.fn(() => 1);
+    let removed = false;
+    const cancel = vi.fn((viewport: number, generation: number, series: number, serial: bigint) => {
+      if (removed || viewport !== 2 || generation !== 1 || series !== 10 || serial !== FUSION_SERIAL) return false;
+      removed = true;
+      return true;
+    });
+    const fixture = makeGlue({ volume_fusion_claim_local: claim, volume_fusion_stage_local: stage,
+      volume_fusion_cancel_local: cancel });
+    const realm = await bindCell(fixture);
+    const owner = { viewport: 2, generation: 1, series: 10 };
+    send(realm, { kind: "fusion-local-claim", id: 33, ...owner });
+    expect(await waitReply(33, "status")).toMatchObject({ ok: true, claim: FUSION_SERIAL });
+    send(realm, { kind: "stage", id: 34, viewport: 2, generation: 2 });
+    expect(await waitReply(34, "status")).toMatchObject({ ok: true, generation: 2 });
+    send(realm, { kind: "fusion-local-bytes", id: 35, ...owner, claim: FUSION_SERIAL,
+      index: 0, buffer: new ArrayBuffer(4) });
+    expect(await waitReply(35, "status")).toMatchObject({ ok: false, name: "InvalidValue", generation: 2 });
+    expect(stage).not.toHaveBeenCalled();
+    expect(fixture.calls.some((call) => call.startsWith("volume_alloc:"))).toBe(false);
+    for (const [id, token, removed] of [[36, FUSION_SERIAL + 1n, false], [37, FUSION_SERIAL, true],
+      [38, FUSION_SERIAL, false]] as const) {
+      send(realm, { kind: "fusion-local-cancel", id, ...owner, claim: token });
+      expect(await waitReply(id, "status")).toEqual({ kind: "status", id, ok: true, ...owner, claim: token, removed });
+    }
+    expect(cancel.mock.calls).toEqual([[2, 1, 10, FUSION_SERIAL + 1n], [2, 1, 10, FUSION_SERIAL],
+      [2, 1, 10, FUSION_SERIAL]]);
+  });
+
+  it("preserves named local stage refusal, releases the bulk ticket and rejects invalid optional claims", async () => {
+    const claim = vi.fn(() => 0n);
+    const stage = vi.fn(() => 0);
+    const prepare = vi.fn(() => true);
+    const fixture = makeGlue({ volume_fusion_claim_local: claim, volume_fusion_stage_local: stage,
+      volume_fusion_prepare: prepare });
+    const realm = await bindCell(fixture);
+    const owner = { viewport: 2, generation: 1, series: 10 };
+    fixture.setRefusal(31);
+    send(realm, { kind: "fusion-local-claim", id: 39, ...owner });
+    expect(await waitReply(39, "status")).toMatchObject({ ok: false, code: 31, name: "wrong-residency" });
+    fixture.setRefusal(82);
+    const bytes = { kind: "fusion-local-bytes", ...owner, index: 0, buffer: new ArrayBuffer(4) };
+    send(realm, { ...bytes, id: 40, claim: FUSION_SERIAL });
+    expect(await waitReply(40, "status")).toMatchObject({ ok: false, code: 82, name: "fusion-budget" });
+    expect(fixture.calls).toContain("volume_release_bulk:77");
+    const pair = { kind: "fusion-prepare", viewport: 2, generation: 1, back: FUSION_BACK };
+    const invalid = [
+      { ...bytes, id: 41, claim: 0n },
+      { ...bytes, id: 42, claim: 1n << 64n },
+      { ...pair, id: 43, front: { ...FUSION_FRONT, claim: FUSION_SERIAL } },
+      { ...pair, id: 44, front: { ...FUSION_FRONT, residencyId: 0, claim: Number(FUSION_SERIAL) } },
+    ];
+    for (const request of invalid) {
+      send(realm, request);
+      expect(await waitReply(request.id, "status")).toMatchObject({ ok: false, name: "InvalidValue" });
+    }
+    expect(stage).toHaveBeenCalledTimes(1);
+    expect(prepare).not.toHaveBeenCalled();
   });
 
   it("preserves named native refusals, rejects unmatched success and never promotes a stale release", async () => {

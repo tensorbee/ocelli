@@ -29,7 +29,14 @@
  *   plane     { kind, id, generation, series, viewport, mode, index,
  *               horizontal, vertical }
  *   fusion-prepare { kind, id, viewport, generation, back, front }
- *                  each side { series, residencyId } (0 adopts or constructs)
+ *                  each side { series, residencyId, claim? }
+ *                  Residency 0 adopts or constructs. A local claim is
+ *                  consumed on successful prepare and requires residency 0.
+ *   fusion-local-claim   { kind, id, viewport, generation, series }
+ *   fusion-local-bytes   { kind, id, viewport, generation, series, claim,
+ *                          index, buffer } [buffer] transferred
+ *   fusion-local-cancel  { kind, id, viewport, generation, series, claim }
+ *             Cancels the captured lease, even after the viewport advances.
  *   fusion    { kind, id, viewport, generation, serial, mode, index, back, front }
  *             each side { series, residencyId, centre, width, opacity,
  *                         invert, function, preset }
@@ -230,6 +237,9 @@ const REQUEST_KEYS = {
     "mode", "index", "horizontal", "vertical", "thicknessMm", "blend",
   ],
   "fusion-prepare": ["kind", "id", "viewport", "generation", "back", "front"],
+  "fusion-local-claim": ["kind", "id", "viewport", "generation", "series"],
+  "fusion-local-bytes": ["kind", "id", "viewport", "generation", "series", "claim", "index", "buffer"],
+  "fusion-local-cancel": ["kind", "id", "viewport", "generation", "series", "claim"],
   fusion: ["kind", "id", "viewport", "generation", "serial", "mode", "index", "back", "front"],
   "fusion-release": ["kind", "id", "viewport", "generation", "serial"],
   window: [
@@ -259,11 +269,13 @@ const CAPACITY = 8;
 const U32_MAX = 0xffff_ffff;
 const U64_MAX = 0xffff_ffff_ffff_ffffn;
 const FUSION_SOURCE_KEYS = ["series", "residencyId"];
+const FUSION_PREPARE_KEYS = [...FUSION_SOURCE_KEYS, "claim"];
 const FUSION_SIDE_KEYS = [...FUSION_SOURCE_KEYS, "centre", "width", "opacity", "invert", "function", "preset"];
 
 // Fixed caller-owned records in volume/fusion/draw.rs. These views reference
 // JS buffers and are independent of wasm linear memory.
 const FUSION_PREPARE_BYTES = 24;
+const FUSION_LOCAL_PREPARE_BYTES = 40;
 const FUSION_TICKET_BYTES = 20;
 const FUSION_DRAW_BYTES = 80;
 const FUSION_FACTS_BYTES = 60;
@@ -271,6 +283,7 @@ const FUSION_FACTS_BYTES = 60;
 // Dispatch serializes the synchronous fusion exports, so every frame can
 // reuse the same fixed views without sharing live or transferred bytes.
 const fusionPrepareCommand = new DataView(new ArrayBuffer(FUSION_PREPARE_BYTES));
+const fusionLocalPrepareCommand = new DataView(new ArrayBuffer(FUSION_LOCAL_PREPARE_BYTES));
 const fusionDrawCommand = new DataView(new ArrayBuffer(FUSION_DRAW_BYTES));
 const fusionPrepareBytes = new Uint8Array(FUSION_TICKET_BYTES);
 const fusionDrawBytes = new Uint8Array(FUSION_FACTS_BYTES);
@@ -878,9 +891,9 @@ function finiteField(value, name) {
   return value;
 }
 
-function fusionSerial(value) {
+function fusionU64(value, field) {
   if (typeof value !== "bigint" || value <= 0n || value > U64_MAX) {
-    throw invalid("InvalidValue", "fusion needs a nonzero u64 serial");
+    throw invalid("InvalidValue", `fusion needs a nonzero u64 ${field}`);
   }
   return value;
 }
@@ -894,10 +907,16 @@ function validateFusionSide(data, drawing) {
     throw invalid("InvalidOptions", "fusion side is not an options object");
   }
   optionsModule.refuseUnknownOptions("VolumeWorkerFusionSide", data,
-    drawing ? FUSION_SIDE_KEYS : FUSION_SOURCE_KEYS);
+    drawing ? FUSION_SIDE_KEYS : FUSION_PREPARE_KEYS);
   const series = u32Field(data.series, "fusion series");
   const residencyId = u32Field(data.residencyId, "fusion residency");
-  if (!drawing) return { series, residencyId };
+  if (!drawing) {
+    const claim = data.claim === undefined ? 0n : fusionU64(data.claim, "local claim");
+    if (claim !== 0n && residencyId !== 0) {
+      throw invalid("InvalidValue", "a local fusion claim cannot name a resident source");
+    }
+    return { series, residencyId, claim };
+  }
 
   // Keep representability here and leave admissible window and opacity
   // domains with the native transaction, which owns pending-pin rollback.
@@ -1033,10 +1052,22 @@ function validateRequest(data) {
     }
     request.thicknessMm = data.thicknessMm;
     request.blend = u32Field(data.blend, "blend");
+  } else if (data.kind === "fusion-local-claim" || data.kind === "fusion-local-bytes" || data.kind === "fusion-local-cancel") {
+    request.viewport = u32Field(data.viewport, "viewport");
+    request.generation = u32Field(data.generation, "generation");
+    request.series = u32Field(data.series, "series");
+    if (data.kind !== "fusion-local-claim") request.claim = fusionU64(data.claim, "local claim");
+    if (data.kind === "fusion-local-bytes") {
+      request.index = u32Field(data.index, "index");
+      if (!(data.buffer instanceof ArrayBuffer)) {
+        throw invalid("InvalidValue", "local fusion bytes buffer is not an ArrayBuffer");
+      }
+      request.buffer = data.buffer;
+    }
   } else if (data.kind === "fusion-prepare" || data.kind === "fusion" || data.kind === "fusion-release") {
     request.viewport = u32Field(data.viewport, "viewport");
     request.generation = u32Field(data.generation, "generation");
-    if (data.kind !== "fusion-prepare") request.serial = fusionSerial(data.serial);
+    if (data.kind !== "fusion-prepare") request.serial = fusionU64(data.serial, "serial");
     const drawing = data.kind === "fusion";
     if (data.kind !== "fusion-release") {
       request.back = validateFusionSide(data.back, drawing);
@@ -1252,6 +1283,40 @@ async function runRemoteBytes(request) {
 function runRemoteDiscard(request) {
   const removed = requireExport("volume_discard_remote_stage")(request.series);
   post({ kind: "status", id: request.id, ok: true, series: request.series, removed });
+}
+
+function runFusionLocal(request) {
+  const { id, kind, viewport, generation, series, claim } = request;
+  const status = { kind: "status", id, ok: true, viewport, generation, series };
+  if (kind === "fusion-local-cancel") {
+    // Cleanup belongs to the lease, even if the cell has advanced since it
+    // was acquired. WASM validates the full old tuple without finding a
+    // replacement by series.
+    const removed = glue !== null && requireExport("volume_fusion_cancel_local")(viewport, generation, series, claim);
+    post({ ...status, claim, removed });
+    return;
+  }
+  requireCell(viewport);
+  checkedGeneration(viewport, generation);
+  if (kind === "fusion-local-claim") {
+    const acquired = requireExport("volume_fusion_claim_local")(viewport, generation, series);
+    if (acquired === 0n) throw refusalOfLastCode();
+    post({ ...status, claim: fusionU64(acquired, "local claim") });
+    return;
+  }
+  const stage = requireExport("volume_fusion_stage_local");
+  try {
+    bulkModule.writeVolumeInstance({
+      ...volumeExports(),
+      volume_stage: (ticket, len, key, instance, stack) => stage(ticket, len, key, instance, stack, claim),
+    }, new Uint8Array(request.buffer), {
+      series, instance: request.index, stack: request.index, kind: 0,
+    });
+  } catch (error) {
+    if (error?.code === "CommitRefused") throw refusalOfLastCode();
+    throw error;
+  }
+  post({ ...status, claim, index: request.index });
 }
 
 /** Construct the staged set of one series for one cell's hold. The reply
@@ -1561,6 +1626,10 @@ function writeFusionCommand(command, request, drawing) {
     command.setUint32(12, request.back.residencyId, true);
     command.setUint32(16, request.front.series, true);
     command.setUint32(20, request.front.residencyId, true);
+    if (command === fusionLocalPrepareCommand) {
+      command.setBigUint64(24, request.back.claim, true);
+      command.setBigUint64(32, request.front.claim, true);
+    }
   }
 }
 
@@ -1596,7 +1665,8 @@ function runFusion(request) {
     || residencyHandleOf(request.front.series) !== request.front.residencyId)) {
     throw named("wrong-residency", "fusion draw did not name the current source pair");
   }
-  const command = drawing ? fusionDrawCommand : fusionPrepareCommand;
+  const preparingLocal = !drawing && (request.back.claim !== 0n || request.front.claim !== 0n);
+  const command = drawing ? fusionDrawCommand : preparingLocal ? fusionLocalPrepareCommand : fusionPrepareCommand;
   const reply = drawing ? fusionDrawReply : fusionPrepareReply;
   (drawing ? fusionDrawBytes : fusionPrepareBytes).fill(0);
   writeFusionCommand(command, request, drawing);
@@ -1708,6 +1778,8 @@ async function dispatch(data) {
       runPlane(request);
     } else if (request.kind === "slab") {
       runSlab(request);
+    } else if (request.kind === "fusion-local-claim" || request.kind === "fusion-local-bytes" || request.kind === "fusion-local-cancel") {
+      runFusionLocal(request);
     } else if (request.kind === "fusion-prepare" || request.kind === "fusion" || request.kind === "fusion-release") {
       runFusion(request);
     } else if (request.kind === "window") {
