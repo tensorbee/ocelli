@@ -537,6 +537,9 @@ function writeFusionFacts(reply: DataView, serial = FUSION_SERIAL) {
   for (const [index, lane] of [2.5, 3, 72, 48].entries()) reply.setFloat32(28 + index * 4, lane, true);
   reply.setBigUint64(44, 5n, true);
   reply.setBigUint64(52, 0x1_0000_0007n, true);
+  reply.setUint32(60, 1, true);
+  reply.setBigUint64(64, 3n, true);
+  reply.setBigUint64(72, 1536n, true);
 }
 
 function fusionResidency(series: number): number {
@@ -556,7 +559,7 @@ describe("the private F-254 fusion worker adapter", () => {
     });
     const draw = vi.fn((request: DataView, reply: DataView) => {
       expect(request.byteLength).toBe(80);
-      expect(reply.byteLength).toBe(60);
+      expect(reply.byteLength).toBe(80);
       expect([0, 4, 16, 20, 24, 28].map((at) => request.getUint32(at, true))).toEqual([2, 1, 13, 29, 2, 7]);
       expect(request.getBigUint64(8, true)).toBe(FUSION_SERIAL);
       expect([32, 36, 40, 56, 60, 64].map((at) => request.getFloat32(at, true))).toEqual([-10, 20, 0.25, 101.5, 9, 0.75]);
@@ -575,7 +578,8 @@ describe("the private F-254 fusion worker adapter", () => {
     expect(await waitReply(2, "fusionPrepared")).toEqual({ kind: "fusionPrepared", id: 2, ...pair });
     send(realm, fusionRunningRequest());
     expect(await waitReply(3, "fusionFacts")).toEqual({ kind: "fusionFacts", id: 3, ...pair,
-      mode: 2, index: 7, width: 48, height: 32, rect: [2.5, 3, 72, 48], sampleUploads: 5n, submissions: 0x1_0000_0007n });
+      mode: 2, index: 7, width: 48, height: 32, rect: [2.5, 3, 72, 48], sampleUploads: 5n, submissions: 0x1_0000_0007n,
+      ready: true, absentBack: 3, absentFront: 1536 });
     send(realm, { kind: "fusion-release", id: 4, viewport: 2, generation: 1, serial: FUSION_SERIAL });
     expect(await waitReply(4, "status")).toEqual({
       kind: "status", id: 4, ok: true, viewport: 2, generation: 1, released: true,
@@ -788,6 +792,33 @@ describe("the private F-254 fusion worker adapter", () => {
     expect(latestReply(22, "fusionFacts")).toBeUndefined();
     send(realm, { kind: "fusion-release", id: 23, viewport: 2, generation: 1, serial: FUSION_SERIAL });
     expect(await waitReply(23, "status")).toMatchObject({ ok: false, code: 78, name: "fusion-stale" });
+  });
+
+  it("refuses missing readiness or impossible absence counts for the exact matched draw", async () => {
+    const draw = vi.fn((_request: DataView, reply: DataView) => {
+      writeFusionFacts(reply);
+      return true;
+    });
+    const realm = await bindCell(makeGlue({ volume_fusion_draw: draw, volume_residency: fusionResidency }));
+    for (const [id, alter] of [
+      [80, (reply: DataView) => reply.setUint32(60, 0, true)],
+      [81, (reply: DataView) => reply.setUint32(60, 2, true)],
+      [82, (reply: DataView) => reply.setBigUint64(64, 1537n, true)],
+      [83, (reply: DataView) => reply.setBigUint64(72, 0xffff_ffff_ffff_ffffn, true)],
+    ] as const) {
+      draw.mockImplementationOnce((_request, reply) => {
+        writeFusionFacts(reply);
+        alter(reply);
+        return true;
+      });
+      send(realm, { ...fusionRunningRequest(), id });
+      expect(await waitReply(id, "status")).toMatchObject({ ok: false, code: 80, name: "fusion-not-presented" });
+      expect(latestReply(id, "fusionFacts")).toBeUndefined();
+    }
+    send(realm, { ...fusionRunningRequest(), id: 84 });
+    expect(await waitReply(84, "fusionFacts")).toMatchObject({
+      ok: true, ready: true, absentBack: 3, absentFront: 1536,
+    });
   });
 
   it("reuses fixed views and refuses a skipped write instead of recycling the last applied facts", async () => {

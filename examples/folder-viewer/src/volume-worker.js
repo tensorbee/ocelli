@@ -284,7 +284,7 @@ const FUSION_PREPARE_BYTES = 24;
 const FUSION_LOCAL_PREPARE_BYTES = 40;
 const FUSION_TICKET_BYTES = 20;
 const FUSION_DRAW_BYTES = 80;
-const FUSION_FACTS_BYTES = 60;
+const FUSION_FACTS_BYTES = 80;
 const FUSION_PROBE_BYTES = 40;
 const FUSION_PROBE_FACTS_BYTES = 72;
 
@@ -1715,12 +1715,17 @@ function runFusion(request) {
     reply.getFloat32(36, true), reply.getFloat32(40, true)];
   const sampleUploads = reply.getBigUint64(44, true);
   const submissions = reply.getBigUint64(52, true);
+  const ready = reply.getUint32(60, true) === 1;
+  const absentBack = Number(reply.getBigUint64(64, true));
+  const absentFront = Number(reply.getBigUint64(72, true));
+  const samples = width * height;
   if (width === 0 || height === 0 || !rect.every(Number.isFinite) || rect[0] < 0 || rect[1] < 0
-    || rect[2] <= 0 || rect[3] <= 0 || submissions === 0n) {
+    || rect[2] <= 0 || rect[3] <= 0 || submissions === 0n || !ready
+    || !Number.isSafeInteger(samples) || absentBack > samples || absentFront > samples) {
     throw named("fusion-not-presented", "fusion returned no qualified applied frame");
   }
   post({ kind: "fusionFacts", ...header, mode: request.mode, index: request.index,
-    width, height, rect, sampleUploads, submissions });
+    width, height, rect, sampleUploads, submissions, ready, absentBack, absentFront });
 }
 
 /** Read one patient point and the stored values from the applied pair. */
