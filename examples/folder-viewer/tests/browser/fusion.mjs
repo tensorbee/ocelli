@@ -1,6 +1,7 @@
 // F-254's settled local pair and its synthetic PS3.3 C.7.6.2.1.1 geometry.
 // Run from the repository with the release volume package and viewer assets.
-// Pass --tier-c for the independent unavailable control.
+// Pass --tier-c for the independent unavailable control. --direct-local
+// selects the folder overlay and also checks the public scalar probe.
 /* global requestAnimationFrame */
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
@@ -197,7 +198,55 @@ Object.defineProperty(self.navigator, "gpu", { value: undefined });
 })();
 `;
 
-async function fusedDisplay(browser, url, folder, tier) {
+async function checkDetachedStaging(page, cutoff, prepare) {
+  const trace = await page.evaluate((after) => window.__fusionTrace.filter(({ data }) => data.id > after), cutoff);
+  const claims = trace.filter(({ direction, data }) => direction === "out" && data.kind === "fusion-local-claim");
+  assert.equal(claims.length, 1);
+  const claim = claims[0].data;
+  const claimed = trace.find(({ direction, data }) => direction === "in" && data.id === claim.id)?.data;
+  assert.equal(claimed?.ok, true);
+  assert.ok(claimed.claim > 0n);
+  assert.deepEqual(prepare.request.front, { series: claim.series, residencyId: 0, claim: claimed.claim });
+  assert.ok(prepare.reply.front.residencyId > 0);
+  const writes = trace.filter(({ direction, data }) => direction === "out" && data.kind === "fusion-local-bytes");
+  assert.deepEqual(writes.map(({ data }) => data.index), [0, 1, 2]);
+  for (const { data } of writes) {
+    assert.equal(data.viewport, claim.viewport);
+    assert.equal(data.generation, claim.generation);
+    assert.equal(data.series, claim.series);
+    assert.equal(data.claim, claimed.claim);
+    const written = trace.find(({ direction, data: reply }) => direction === "in" && reply.id === data.id)?.data;
+    assert.equal(written?.ok, true);
+    assert.equal(written.index, data.index);
+    assert.equal(written.claim, claimed.claim);
+  }
+}
+
+async function checkFusionProbe(page, applied) {
+  const point = await cellAt(page, 0).locator(".mpr-plane").evaluate((canvas, rect) => {
+    const box = canvas.getBoundingClientRect();
+    const [left, top, width, height] = rect;
+    return { x: box.left + (left + width * 0.75) / canvas.width * box.width,
+      y: box.top + (top + height * 0.25) / canvas.height * box.height };
+  }, applied.reply.rect);
+  await page.locator("#toggle-cross").click();
+  await page.mouse.move(point.x, point.y);
+  const probe = await waitExchange(page, { command: "fusion-probe", reply: "fusionProbe", after: applied.request.id });
+  assert.equal(probe.reply.ok, true, probe.reply.name);
+  assert.deepEqual([probe.request.column, probe.request.row], [1, 0]);
+  assert.equal(probe.request.serial, applied.reply.serial);
+  assert.deepEqual(probe.request.back, applied.reply.back);
+  assert.deepEqual(probe.request.front, applied.reply.front);
+  assert.deepEqual(probe.reply.point, [1, 0, 2]);
+  assert.equal(probe.reply.backValue, 1);
+  assert.equal(probe.reply.frontValue, 35);
+  await page.waitForFunction(() => {
+    const read = document.getElementById("cross-read");
+    return read && !read.hidden && read.textContent.includes("Base 1  Overlay 35  (1.00, 0.00, 2.00)");
+  });
+}
+
+async function fusedDisplay(browser, url, folder, tier, direct) {
   const cpu = tier === "C";
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
   page.setDefaultTimeout(30000);
@@ -214,10 +263,13 @@ async function fusedDisplay(browser, url, folder, tier) {
   await page.goto(url);
   await page.locator("#folder").setInputFiles(folder);
   await page.locator("#series-list button").nth(1).waitFor();
-  await page.locator("#layout").click();
-  await page.getByRole("menuitem", { name: "2 by 1", exact: true }).click();
-  await selectSeries(page, 1, 2);
-  const front = await settleAcquired(page, 1, 0);
+  let front = null;
+  if (!direct) {
+    await page.locator("#layout").click();
+    await page.getByRole("menuitem", { name: "2 by 1", exact: true }).click();
+    await selectSeries(page, 1, 2);
+    front = await settleAcquired(page, 1, 0);
+  }
   await selectSeries(page, 0, 1);
   await page.locator("#scrub").evaluate((input) => {
     input.valueAsNumber = 1;
@@ -225,13 +277,15 @@ async function fusedDisplay(browser, url, folder, tier) {
   });
   await page.waitForFunction(() => viewports[0].viewIndex === 1 && Number(viewports[0].paintedImage?.info?.instanceNumber) === 2);
   const base = await settleAcquired(page, 0, 1);
-  assert.notEqual(base.residencyId, front.residencyId);
   assert.deepEqual(base.window, { center: 2, width: 2, fn: "LINEAR" });
-  assert.deepEqual(front.window, { center: 35, width: 2, fn: "LINEAR" });
+  if (front) {
+    assert.notEqual(base.residencyId, front.residencyId);
+    assert.deepEqual(front.window, { center: 35, width: 2, fn: "LINEAR" });
+  }
   const cell = cellAt(page, 0);
   const baseBefore = await capturePlane(page, 0);
-  const peerBefore = await capturePlane(page, 1);
-  for (const [index, rgba] of [baseBefore, peerBefore].entries()) {
+  const peerBefore = front ? await capturePlane(page, 1) : null;
+  for (const [index, rgba] of (peerBefore ? [baseBefore, peerBefore] : [baseBefore]).entries()) {
     assert.ok(rgba.some((value, offset) => offset % 4 === 0 && value === 255),
       `acquired cell ${index} displayed white source pixels before admission`);
   }
@@ -239,26 +293,30 @@ async function fusedDisplay(browser, url, folder, tier) {
   const bound = await page.evaluate((value) => window.__fusionTrace.filter(({ direction, data }) =>
     direction === "in" && data.kind === "status" && data.ok && data.gpu === value)
     .map(({ data }) => data.viewport), expectedGpu);
-  assert.ok(bound.includes(0) && bound.includes(1));
+  assert.ok(bound.includes(0) && (direct || bound.includes(1)));
   const cutoff = await page.evaluate(() => window.__fusionTrace.reduce((last, { data }) => Math.max(last, data.id ?? 0), 0));
-  await choosePicker(page, cell.locator(".fusion-overlay"), "1");
-  const prepare = await waitExchange(page, { command: "fusion-prepare", reply: "fusionPrepared", after: cutoff });
+  await choosePicker(page, cell.locator(".fusion-overlay"), direct ? { label: "Folder series 2" } : "1");
+  const command = direct && cpu ? "fusion-local-claim" : "fusion-prepare";
+  const prepare = await waitExchange(page, { command, reply: "fusionPrepared", after: cutoff });
   assert.equal(prepare.request.viewport, 0);
   assert.equal(prepare.request.generation, base.generation);
-  assert.equal(prepare.request.back.residencyId, base.residencyId);
-  assert.equal(prepare.request.front.residencyId, front.residencyId);
-  const staged = await page.evaluate((after) => window.__fusionTrace.some(({ direction, data }) =>
-    direction === "out" && data.id > after && ["bytes", "construct", "fusion-local-claim"].includes(data.kind)), cutoff);
-  assert.equal(staged, false, "the public picker adopts both settled handles without staging or relinking");
+  if (command === "fusion-prepare") {
+    assert.equal(prepare.request.back.residencyId, base.residencyId);
+    assert.equal(prepare.request.front.residencyId, direct ? 0 : front.residencyId);
+  }
+  const staged = await page.evaluate(([after, detached]) => window.__fusionTrace.some(({ direction, data }) =>
+    direction === "out" && data.id > after && (["bytes", "construct"].includes(data.kind) ||
+      (!detached && data.kind === "fusion-local-claim"))), [cutoff, direct]);
+  assert.equal(staged, false, "fusion neither restages nor relinks the ordinary base cell");
   if (cpu) {
     assert.equal(prepare.reply.ok, false);
     assert.equal(prepare.reply.name, "tier-c-unavailable");
     assert.ok(gpu.length > 0 && gpu.every((line) => !line.includes("device ok") && !line.endsWith(" resolved")));
     assert.deepEqual(await capturePlane(page, 0), baseBefore);
-    assert.deepEqual(await capturePlane(page, 1), peerBefore);
+    if (peerBefore) assert.deepEqual(await capturePlane(page, 1), peerBefore);
     assert.equal(await page.evaluate(() => window.__fusionTrace.some(({ direction, data }) =>
-      direction === "out" && data.kind === "fusion")), false);
-    console.log("F-254 Tier C refused fusion before a draw and preserved both acquired displays");
+      direction === "out" && ["fusion", "fusion-local-bytes"].includes(data.kind))), false);
+    console.log("F-254 Tier C refused fusion before staging or drawing and preserved the acquired display");
     return;
   }
   assert.equal(gpu.some((line) => line.includes("device ok")), tier === "A", JSON.stringify(gpu));
@@ -266,10 +324,13 @@ async function fusedDisplay(browser, url, folder, tier) {
     assert.ok(gpu.some((line) => line.includes("WebGL2") && !/swiftshader|llvmpipe|software/i.test(line)), JSON.stringify(gpu));
   }
   assert.equal(prepare.reply.ok, true, prepare.reply.name);
+  if (direct) await checkDetachedStaging(page, cutoff, prepare);
   const initial = await waitExchange(page, { command: "fusion", reply: "fusionFacts", after: prepare.request.id });
   assert.equal(initial.reply.ok, true, initial.reply.name);
   assert.equal(initial.request.mode, 0);
   assert.equal(initial.request.index, 1);
+  assert.equal(initial.request.front.centre, 35);
+  assert.equal(initial.request.front.width, 2);
   assert.equal(initial.reply.serial, prepare.reply.serial);
   assert.deepEqual([initial.reply.width, initial.reply.height], [2, 2]);
   assert.ok(initial.reply.sampleUploads > 0n);
@@ -290,7 +351,8 @@ async function fusedDisplay(browser, url, folder, tier) {
   assert.equal(quarter.reply.submissions, stops.reply.submissions + 1n);
   assert.equal(quarter.reply.rect[2], 2 * quarter.reply.rect[3], "the device rectangle fits the base's 2:1 physical extent");
   await checkPixels(page, quarter.reply.rect, [0, 64, 255, 255]);
-  assert.deepEqual(await capturePlane(page, 1), peerBefore);
+  if (peerBefore) assert.deepEqual(await capturePlane(page, 1), peerBefore);
+  if (direct) await checkFusionProbe(page, quarter);
 
   await postQuarter();
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -299,6 +361,7 @@ async function fusedDisplay(browser, url, folder, tier) {
   assert.deepEqual(later, [], "an equal settled opacity does not post another draw or start staging");
   await checkPixels(page, quarter.reply.rect, [0, 64, 255, 255]);
   console.log(`F-254 Tier ${tier}: public local fusion displayed RGBA 0, 64, 255, 255 at the four fitted pixel centers and reused its sampled planes`);
+  if (direct) console.log("F-254 detached folder overlay staged three slices and the public pointer reported Base 1, Overlay 35 at (1, 0, 2)");
 }
 
 async function main() {
@@ -306,6 +369,7 @@ async function main() {
     if (!existsSync(repoPath(asset))) throw new Error(`build the release viewer assets first (${asset} is missing)`);
   }
   const tier = process.argv.includes("--tier-c") ? "C" : process.argv.includes("--tier-b") ? "B" : "A";
+  const direct = process.argv.includes("--direct-local");
   const { chromium } = await loadPlaywright();
   const binary = process.env.F254_VIEWER_BINARY ?? await ensureViewerBinary("release", true);
   const folder = mkdtempSync(join(tmpdir(), "ocelli-f254-fusion-"));
@@ -315,7 +379,7 @@ async function main() {
     try {
       const browser = await chromium.launch({ args: { A: GPU_ARGS, B: WEBGL_ARGS, C: TIER_C_ARGS }[tier] });
       try {
-        await fusedDisplay(browser, server.url, folder, tier);
+        await fusedDisplay(browser, server.url, folder, tier, direct);
       } finally {
         await browser.close();
       }
