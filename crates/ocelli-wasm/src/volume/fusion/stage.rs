@@ -218,6 +218,19 @@ impl VolumeWorker {
             }
         }
     }
+
+    /// Invalidate encoded leases from the replaced device, including leases
+    /// on cells without a held plane. Resident pair tickets have their own
+    /// recovery and are unaffected by retiring the encoded inputs.
+    pub(in crate::volume) fn retire_local_fusion_stages_for_recovery(&mut self) {
+        let claims = core::mem::take(&mut self.fusion.local_stages.claims);
+        self.staged.retain(|set| {
+            !claims
+                .iter()
+                .flatten()
+                .any(|stage| stage.series == set.series)
+        });
+    }
 }
 
 /// Claim one unused series key for a single detached local source.

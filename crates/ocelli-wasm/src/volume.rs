@@ -4204,6 +4204,7 @@ impl VolumeWorker {
     /// own, D1's pass 10 ruling, so the re-show draws and reports the same
     /// plane.
     pub(crate) fn reshow_entries(&mut self) -> Vec<ReshowEntry> {
+        self.retire_local_fusion_stages_for_recovery();
         let live: Vec<u64> = self.residencies.iter().map(|r| r.id).collect();
         let mut entries = Vec::new();
         for index in 0..CAPACITY {
@@ -8936,6 +8937,95 @@ mod tests {
         assert!(!volume_fusion_cancel_local(0, 2, 20, retry));
         assert_eq!(volume_construct(22, 0), 0);
         assert_eq!(volume_refusal_code(), VolumeRefusal::NotStaged.code());
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_retires_encoded_fusion_leases_before_any_cell_is_reshown()
+    -> Result<(), VolumeRefusal> {
+        use super::fusion::stage::{
+            volume_fusion_cancel_local, volume_fusion_claim_local, volume_fusion_stage_local,
+        };
+
+        reset();
+        for series in [11, 12, 15] {
+            stage_v(series);
+        }
+        let remote_len = 5;
+        assert_ne!(volume_alloc(remote_len), 0);
+        assert_eq!(
+            volume_stage_remote(
+                volume_bulk_ticket(),
+                remote_len,
+                16,
+                0,
+                0,
+                BOUNDARY,
+                "2.25.20301\n2.25.20302\n2.25.203.0"
+            ),
+            1
+        );
+        let base = with_worker(|worker| {
+            worker.bind_gpu_cell(0, 4.0, 4.0, 1.0)?;
+            let base = worker.construct(11, 0)?;
+            let ticket =
+                worker.prepare_fusion(0, 7, [fusion_source(11, base), fusion_source(12, 0)])?;
+            worker.commit_fusion(ticket)?;
+            Ok(base)
+        })
+        .ok_or(VolumeRefusal::TableBusy)??;
+        let front = volume_residency(12);
+        assert_ne!(front, 0);
+        let claims = [13, 14].map(|series| {
+            let claim = volume_fusion_claim_local(0, 7, series);
+            assert_ne!(claim, 0);
+            assert_ne!(volume_alloc(1), 0);
+            assert_eq!(
+                volume_fusion_stage_local(volume_bulk_ticket(), 1, series, 0, 0, claim),
+                1
+            );
+            (series, claim)
+        });
+        with_worker(|worker| {
+            assert!(
+                worker.reshow_entries().is_empty(),
+                "the bound cell has no ordinary held plane yet"
+            );
+            assert!(worker.fusion.pins(u64::from(base)));
+            assert!(worker.fusion.pins(u64::from(front)));
+            assert_eq!(worker.cell_residency(0), Some(u64::from(base)));
+        })
+        .ok_or(VolumeRefusal::TableBusy)?;
+        for (series, claim) in claims {
+            assert!(!volume_fusion_cancel_local(0, 7, series, claim));
+            assert_eq!(volume_construct(series, 1), 0);
+            assert_eq!(volume_refusal_code(), VolumeRefusal::NotStaged.code());
+            assert_ne!(volume_alloc(1), 0);
+            let bulk = volume_bulk_ticket();
+            assert_eq!(volume_fusion_stage_local(bulk, 1, series, 0, 0, claim), 0);
+            assert_eq!(volume_refusal_code(), VolumeRefusal::FusionStale.code());
+            assert_eq!(volume_release_bulk(bulk), 1);
+            let retry = volume_fusion_claim_local(0, 7, series);
+            assert_ne!(retry, 0);
+            assert_ne!(retry, claim);
+            with_worker(|worker| {
+                let retired = super::fusion::FusionSource {
+                    series,
+                    handle: 0,
+                    claim,
+                };
+                assert!(matches!(
+                    worker.prepare_fusion(0, 7, [fusion_source(11, base), retired]),
+                    Err(VolumeRefusal::FusionStale)
+                ));
+            })
+            .ok_or(VolumeRefusal::TableBusy)?;
+            assert!(volume_fusion_cancel_local(0, 7, series, retry));
+        }
+        assert_eq!(volume_residency(11), base);
+        assert_eq!(volume_residency(12), front);
+        assert_ne!(volume_construct(15, 1), 0);
+        assert_eq!(volume_discard_remote_stage(16), 1);
         Ok(())
     }
 
