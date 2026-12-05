@@ -305,16 +305,19 @@ impl NativeVideo {
             || (target_rasl && state.skip_rasl && state.start > start)
         {
             state.pending.clear();
-            state.session = None;
-            let (_, _, input) = sample_at(start)?;
-            let sets = config
-                .platform_parameter_sets(codec, input)
-                .map_err(|_| NativeDecodeError::Invalid)?;
-            let session = NativeVideoSession::open(self.config, &sets)?;
-            if session.surface_bound() > self.surface_bound {
-                return Err(NativeDecodeError::Invalid);
+            // Each AVC seek start is an IDR with the admitted parameter sets.
+            // It retires pictures from the preceding decode sequence.
+            if codec != VideoCodec::H264 || state.session.is_none() {
+                state.session = None;
+                let sets = config
+                    .platform_parameter_sets(codec, input)
+                    .map_err(|_| NativeDecodeError::Invalid)?;
+                let session = NativeVideoSession::open(self.config, &sets)?;
+                if session.surface_bound() > self.surface_bound {
+                    return Err(NativeDecodeError::Invalid);
+                }
+                state.session = Some(session);
             }
-            state.session = Some(session);
             state.start = start;
             state.next = start;
             state.skip_rasl = skip_rasl;
