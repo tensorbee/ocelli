@@ -607,6 +607,58 @@ describe("the private F-254 fusion worker adapter", () => {
     expect(draw).not.toHaveBeenCalled();
   });
 
+  it("returns one exact fusion grid point and keeps absent source values distinct", async () => {
+    const probe = vi.fn((request: DataView, reply: DataView) => {
+      expect(request.byteLength).toBe(40);
+      expect(reply.byteLength).toBe(72);
+      expect([0, 4, 16, 20, 24, 28, 32, 36].map((at) => request.getUint32(at, true)))
+        .toEqual([2, 1, 13, 29, 0, 1, 1, 0]);
+      expect(request.getBigUint64(8, true)).toBe(FUSION_SERIAL);
+      writeFusionTicket(reply);
+      reply.setUint32(24, 1, true);
+      reply.setUint32(28, 1, true);
+      reply.setUint32(36, 3, true);
+      reply.setFloat64(40, 1, true);
+      reply.setFloat64(56, 2, true);
+      reply.setFloat32(64, 1, true);
+      reply.setFloat32(68, 35, true);
+      return true;
+    });
+    const realm = await bindCell(makeGlue({ volume_fusion_probe: probe, volume_residency: fusionResidency }));
+    const address = { viewport: 2, generation: 1, serial: FUSION_SERIAL,
+      mode: 0, index: 1, column: 1, row: 0, back: FUSION_BACK, front: FUSION_FRONT };
+    send(realm, { kind: "fusion-probe", id: 27, ...address });
+    expect(await waitReply(27, "fusionProbe")).toEqual({
+      kind: "fusionProbe", id: 27, ok: true, ...address, point: [1, 0, 2], backValue: 1, frontValue: 35,
+    });
+    probe.mockImplementationOnce((request, reply) => {
+      expect(request.getUint32(32, true)).toBe(1);
+      writeFusionTicket(reply);
+      reply.setUint32(24, 1, true);
+      reply.setUint32(28, 1, true);
+      reply.setUint32(36, 1, true);
+      reply.setFloat64(40, 1, true);
+      reply.setFloat64(56, 2, true);
+      reply.setFloat32(64, 1, true);
+      reply.setFloat32(68, 35, true);
+      return true;
+    });
+    send(realm, { kind: "fusion-probe", id: 28, ...address });
+    expect(await waitReply(28, "fusionProbe")).toMatchObject({ ok: true, backValue: 1, frontValue: null });
+    probe.mockImplementationOnce((_request, reply) => {
+      writeFusionTicket(reply);
+      reply.setUint32(24, 1, true);
+      reply.setUint32(28, 2, true);
+      return true;
+    });
+    send(realm, { kind: "fusion-probe", id: 29, ...address });
+    expect(await waitReply(29, "status")).toMatchObject({ ok: false, code: 80, name: "fusion-not-presented" });
+    expect(latestReply(29, "fusionProbe")).toBeUndefined();
+    send(realm, { kind: "fusion-probe", id: 30, ...address, front: { ...address.front, residencyId: 0 } });
+    expect(await waitReply(30, "status")).toMatchObject({ ok: false, name: "InvalidValue" });
+    expect(probe).toHaveBeenCalledTimes(3);
+  });
+
   it("stages exact detached local bytes and sends the claim only in an extended prepare record", async () => {
     const claim = vi.fn(() => FUSION_SERIAL);
     const stage = vi.fn(() => 1);

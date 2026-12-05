@@ -40,6 +40,11 @@
  *   fusion    { kind, id, viewport, generation, serial, mode, index, back, front }
  *             each side { series, residencyId, centre, width, opacity,
  *                         invert, function, preset }
+ *   fusion-probe { kind, id, viewport, generation, serial, mode, index,
+ *                  back, front, column, row }
+ *             Each side names its series and residency. The fusionProbe
+ *             reply echoes the address and returns one patient point and
+ *             optional stored values for the two sides.
  *   fusion-release { kind, id, viewport, generation, serial }
  *             Serial is a nonzero bigint. `fusionPrepared` returns the
  *             ticket with both resolved sources. `fusionFacts` echoes that
@@ -241,6 +246,7 @@ const REQUEST_KEYS = {
   "fusion-local-bytes": ["kind", "id", "viewport", "generation", "series", "claim", "index", "buffer"],
   "fusion-local-cancel": ["kind", "id", "viewport", "generation", "series", "claim"],
   fusion: ["kind", "id", "viewport", "generation", "serial", "mode", "index", "back", "front"],
+  "fusion-probe": ["kind", "id", "viewport", "generation", "serial", "mode", "index", "back", "front", "column", "row"],
   "fusion-release": ["kind", "id", "viewport", "generation", "serial"],
   window: [
     "kind", "id", "generation", "series", "viewport",
@@ -279,6 +285,8 @@ const FUSION_LOCAL_PREPARE_BYTES = 40;
 const FUSION_TICKET_BYTES = 20;
 const FUSION_DRAW_BYTES = 80;
 const FUSION_FACTS_BYTES = 60;
+const FUSION_PROBE_BYTES = 40;
+const FUSION_PROBE_FACTS_BYTES = 72;
 
 // Dispatch serializes the synchronous fusion exports, so every frame can
 // reuse the same fixed views without sharing live or transferred bytes.
@@ -289,6 +297,9 @@ const fusionPrepareBytes = new Uint8Array(FUSION_TICKET_BYTES);
 const fusionDrawBytes = new Uint8Array(FUSION_FACTS_BYTES);
 const fusionPrepareReply = new DataView(fusionPrepareBytes.buffer);
 const fusionDrawReply = new DataView(fusionDrawBytes.buffer);
+const fusionProbeCommand = new DataView(new ArrayBuffer(FUSION_PROBE_BYTES));
+const fusionProbeBytes = new Uint8Array(FUSION_PROBE_FACTS_BYTES);
+const fusionProbeReply = new DataView(fusionProbeBytes.buffer);
 
 /** The section 17.3 ring copy's layout, in bytes. */
 const EVENT_HEADER_BYTES = 16;
@@ -902,15 +913,21 @@ function fusionFloat(value, name) {
   return finiteField(Math.fround(finiteField(value, name)), `${name} as f32`);
 }
 
-function validateFusionSide(data, drawing) {
+function validateFusionSide(data, kind) {
+  const drawing = kind === "fusion";
+  const preparing = kind === "fusion-prepare";
   if (data === null || typeof data !== "object" || Array.isArray(data)) {
     throw invalid("InvalidOptions", "fusion side is not an options object");
   }
   optionsModule.refuseUnknownOptions("VolumeWorkerFusionSide", data,
-    drawing ? FUSION_SIDE_KEYS : FUSION_PREPARE_KEYS);
+    drawing ? FUSION_SIDE_KEYS : preparing ? FUSION_PREPARE_KEYS : FUSION_SOURCE_KEYS);
   const series = u32Field(data.series, "fusion series");
   const residencyId = u32Field(data.residencyId, "fusion residency");
-  if (!drawing) {
+  if (!preparing && residencyId === 0) {
+    throw invalid("InvalidValue", "fusion needs an admitted residency");
+  }
+  if (!preparing && !drawing) return { series, residencyId };
+  if (preparing) {
     const claim = data.claim === undefined ? 0n : fusionU64(data.claim, "local claim");
     if (claim !== 0n && residencyId !== 0) {
       throw invalid("InvalidValue", "a local fusion claim cannot name a resident source");
@@ -923,7 +940,6 @@ function validateFusionSide(data, drawing) {
   const centre = fusionFloat(data.centre, "fusion centre");
   const width = fusionFloat(data.width, "fusion width");
   const opacity = fusionFloat(data.opacity, "fusion opacity");
-  if (residencyId === 0) throw invalid("InvalidValue", "fusion draw needs a prepared residency");
   return {
     series, residencyId, centre, width, opacity,
     invert: u32Field(data.invert, "fusion invert"),
@@ -1064,19 +1080,23 @@ function validateRequest(data) {
       }
       request.buffer = data.buffer;
     }
-  } else if (data.kind === "fusion-prepare" || data.kind === "fusion" || data.kind === "fusion-release") {
+  } else if (data.kind === "fusion-prepare" || data.kind === "fusion" ||
+    data.kind === "fusion-release" || data.kind === "fusion-probe") {
     request.viewport = u32Field(data.viewport, "viewport");
     request.generation = u32Field(data.generation, "generation");
     if (data.kind !== "fusion-prepare") request.serial = fusionU64(data.serial, "serial");
-    const drawing = data.kind === "fusion";
     if (data.kind !== "fusion-release") {
-      request.back = validateFusionSide(data.back, drawing);
-      request.front = validateFusionSide(data.front, drawing);
+      request.back = validateFusionSide(data.back, data.kind);
+      request.front = validateFusionSide(data.front, data.kind);
     }
-    if (drawing) {
+    if (data.kind === "fusion" || data.kind === "fusion-probe") {
       request.mode = u32Field(data.mode, "fusion mode");
       if (request.mode > 3) throw invalid("InvalidValue", "fusion mode is not one of the four");
       request.index = u32Field(data.index, "fusion index");
+    }
+    if (data.kind === "fusion-probe") {
+      request.column = u32Field(data.column, "fusion column");
+      request.row = u32Field(data.row, "fusion row");
     }
   } else if (data.kind === "window") {
     request.generation = u32Field(data.generation, "generation");
@@ -1610,18 +1630,24 @@ function writeFusionSide(command, side, at) {
   command.setUint32(at + 20, side.preset, true);
 }
 
-function writeFusionCommand(command, request, drawing) {
+function writeFusionIdentity(command, request) {
   command.setUint32(0, request.viewport, true);
   command.setUint32(4, request.generation, true);
+  command.setBigUint64(8, request.serial, true);
+  command.setUint32(16, request.back.residencyId, true);
+  command.setUint32(20, request.front.residencyId, true);
+  command.setUint32(24, request.mode, true);
+  command.setUint32(28, request.index, true);
+}
+
+function writeFusionCommand(command, request, drawing) {
   if (drawing) {
-    command.setBigUint64(8, request.serial, true);
-    command.setUint32(16, request.back.residencyId, true);
-    command.setUint32(20, request.front.residencyId, true);
-    command.setUint32(24, request.mode, true);
-    command.setUint32(28, request.index, true);
+    writeFusionIdentity(command, request);
     writeFusionSide(command, request.back, 32);
     writeFusionSide(command, request.front, 56);
   } else {
+    command.setUint32(0, request.viewport, true);
+    command.setUint32(4, request.generation, true);
     command.setUint32(8, request.back.series, true);
     command.setUint32(12, request.back.residencyId, true);
     command.setUint32(16, request.front.series, true);
@@ -1695,6 +1721,41 @@ function runFusion(request) {
   }
   post({ kind: "fusionFacts", ...header, mode: request.mode, index: request.index,
     width, height, rect, sampleUploads, submissions });
+}
+
+/** Read one patient point and the stored values from the applied pair. */
+function runFusionProbe(request) {
+  requireCell(request.viewport);
+  const generation = checkedGeneration(request.viewport, request.generation);
+  if (residencyHandleOf(request.back.series) !== request.back.residencyId ||
+      residencyHandleOf(request.front.series) !== request.front.residencyId) {
+    throw named("wrong-residency", "fusion probe did not name the current source pair");
+  }
+  const reply = fusionProbeReply;
+  fusionProbeBytes.fill(0);
+  writeFusionIdentity(fusionProbeCommand, request);
+  fusionProbeCommand.setUint32(32, request.column, true);
+  fusionProbeCommand.setUint32(36, request.row, true);
+  if (!requireExport("volume_fusion_probe")(fusionProbeCommand, reply)) {
+    throw named("fusion-unavailable", "the fusion probe record length refused");
+  }
+  const ticket = fusionTicketOf(reply, request);
+  if (reply.getUint32(20, true) !== request.mode || reply.getUint32(24, true) !== request.index ||
+      reply.getUint32(28, true) !== request.column || reply.getUint32(32, true) !== request.row) {
+    throw named("fusion-not-presented", "fusion returned a different probe position");
+  }
+  const mask = reply.getUint32(36, true);
+  const point = [40, 48, 56].map((offset) => reply.getFloat64(offset, true));
+  const backValue = mask & 1 ? reply.getFloat32(64, true) : null;
+  const frontValue = mask & 2 ? reply.getFloat32(68, true) : null;
+  if (mask > 3 || !point.every(Number.isFinite) ||
+      (backValue !== null && !Number.isFinite(backValue)) ||
+      (frontValue !== null && !Number.isFinite(frontValue))) {
+    throw named("fusion-not-presented", "fusion returned invalid scalar probe facts");
+  }
+  post({ kind: "fusionProbe", id: request.id, ok: true, viewport: request.viewport, generation,
+    ...ticket, mode: request.mode, index: request.index, column: request.column, row: request.row,
+    point, backValue, frontValue });
 }
 
 /** Release one viewport's hold on one series' residency. */
@@ -1782,6 +1843,8 @@ async function dispatch(data) {
       runFusionLocal(request);
     } else if (request.kind === "fusion-prepare" || request.kind === "fusion" || request.kind === "fusion-release") {
       runFusion(request);
+    } else if (request.kind === "fusion-probe") {
+      runFusionProbe(request);
     } else if (request.kind === "window") {
       runWindow(request);
     } else if (request.kind === "resize") {
