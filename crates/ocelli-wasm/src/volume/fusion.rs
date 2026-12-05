@@ -4,6 +4,8 @@ use super::{CAPACITY, Residency, VolumeError, VolumeRefusal, VolumeWorker};
 
 #[cfg(target_arch = "wasm32")]
 mod draw;
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(super) mod probe;
 pub(super) mod stage;
 
 use stage::LocalStages;

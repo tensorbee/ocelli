@@ -5,10 +5,10 @@ use std::sync::LazyLock;
 use js_sys::DataView;
 use ocelli_pixel::{PhotometricInterpretation, Rgb};
 use ocelli_render::fusion::{
-    FusionError, FusionRequest, FusionViewportError, FusionViewportTarget,
+    FusionError, FusionRequest, FusionViewportError, FusionViewportStamp, FusionViewportTarget,
 };
-use ocelli_render::{ColourLut, FrameOutcome, PresetId, ViewportId, device_extent};
-use ocelli_volume::plane_from_named;
+use ocelli_render::{ColourLut, DeviceState, FrameOutcome, PresetId, ViewportId, device_extent};
+use ocelli_volume::{FusionPlane, plane_from_named};
 use wasm_bindgen::prelude::wasm_bindgen;
 
 use crate::canvas::with_volume_surface_row;
@@ -24,6 +24,8 @@ const LOCAL_PREPARE_BYTES: usize = 40;
 const TICKET_BYTES: usize = 20;
 const DRAW_BYTES: usize = 80;
 const FACTS_BYTES: usize = 60;
+const PROBE_BYTES: usize = 40;
+const POINT_BYTES: usize = 72;
 
 #[derive(Clone, Copy)]
 struct Side {
@@ -104,7 +106,8 @@ pub(super) struct AppliedFusion {
     ticket: FusionTicket,
     controls: Controls,
     row: ViewportId,
-    grid: [u32; 2],
+    plane: FusionPlane,
+    stamp: FusionViewportStamp,
     rect: [f32; 4],
     uploads: u64,
     submissions: u64,
@@ -113,8 +116,8 @@ pub(super) struct AppliedFusion {
 impl AppliedFusion {
     fn write(self, reply: &DataView) {
         write_ticket(reply, self.ticket);
-        reply.set_uint32_endian(20, self.grid[0], true);
-        reply.set_uint32_endian(24, self.grid[1], true);
+        reply.set_uint32_endian(20, self.plane.width, true);
+        reply.set_uint32_endian(24, self.plane.height, true);
         for (index, lane) in self.rect.into_iter().enumerate() {
             reply.set_float32_endian(28 + index * 4, lane, true);
         }
@@ -164,16 +167,12 @@ pub fn volume_fusion_draw(request: &DataView, reply: &DataView) -> bool {
     if request.byte_length() != DRAW_BYTES || reply.byte_length() != FACTS_BYTES {
         return false;
     }
-    let viewport = request.get_uint32_endian(0, true);
-    let generation = request.get_uint32_endian(4, true);
-    let serial = read_u64(request, 8);
-    let ids = [
-        u64::from(request.get_uint32_endian(16, true)),
-        u64::from(request.get_uint32_endian(20, true)),
-    ];
+    let input = read_ticket(request);
     let result = with_worker(|worker| {
-        let ticket = worker.fusion.ticket(viewport, generation, serial)?;
-        if ticket.sources != ids {
+        let ticket = worker
+            .fusion
+            .ticket(input.viewport, input.generation, input.serial)?;
+        if ticket.sources != input.sources {
             return Err(VolumeRefusal::WrongResidency);
         }
         let result =
@@ -186,6 +185,65 @@ pub fn volume_fusion_draw(request: &DataView, reply: &DataView) -> bool {
     .unwrap_or(Err(VolumeRefusal::TableBusy));
     match result {
         Ok(frame) => frame.write(reply),
+        Err(refusal) => reply.set_uint32_endian(0, refusal.code(), true),
+    }
+    true
+}
+
+/// Read one point from the committed fusion plane. The request starts with
+/// the draw ticket and appends mode, index, column and row as u32 words.
+/// The reply starts with the prepare reply, echoes those four words and
+/// appends a u32 presence mask, three f64 patient coordinates and two f32
+/// stored values. Bits 0 and 1 name base and overlay. Absent lanes are zero.
+#[wasm_bindgen(js_name = volume_fusion_probe)]
+pub fn volume_fusion_probe(request: &DataView, reply: &DataView) -> bool {
+    if request.byte_length() != PROBE_BYTES || reply.byte_length() != POINT_BYTES {
+        return false;
+    }
+    let input = read_ticket(request);
+    let mode = request.get_uint32_endian(24, true);
+    let index = request.get_uint32_endian(28, true);
+    let column = request.get_uint32_endian(32, true);
+    let row = request.get_uint32_endian(36, true);
+    let result = with_worker(|worker| {
+        let ticket = worker.fusion.probe_ticket(input)?;
+        let applied = worker
+            .fusion
+            .applied
+            .filter(|frame| {
+                frame.ticket == ticket
+                    && frame.controls.mode == mode
+                    && frame.controls.index == index
+            })
+            .ok_or(VolumeRefusal::FusionNotPresented)?;
+        with_volume_surface_row(ticket.viewport, |graph, ctx, _, surface_row, _| {
+            if matches!(ctx.state(), DeviceState::Lost(_)) {
+                return Err(VolumeRefusal::DeviceLost);
+            }
+            if surface_row != applied.row || graph.presented_fusion_rect(applied.stamp).is_none() {
+                return Err(VolumeRefusal::FusionNotPresented);
+            }
+            Ok(())
+        })?;
+        worker.sample_fusion_point(ticket, &applied.plane, [column, row])
+    })
+    .unwrap_or(Err(VolumeRefusal::TableBusy));
+    match result {
+        Ok(point) => {
+            write_ticket(reply, input);
+            reply.set_uint32_endian(20, mode, true);
+            reply.set_uint32_endian(24, index, true);
+            reply.set_uint32_endian(28, column, true);
+            reply.set_uint32_endian(32, row, true);
+            let [back, front] = point.stored;
+            let presence = u32::from(back.is_some()) | (u32::from(front.is_some()) << 1);
+            reply.set_uint32_endian(36, presence, true);
+            reply.set_float64_endian(40, point.patient.x, true);
+            reply.set_float64_endian(48, point.patient.y, true);
+            reply.set_float64_endian(56, point.patient.z, true);
+            reply.set_float32_endian(64, back.map_or(0.0, |stored| stored.0), true);
+            reply.set_float32_endian(68, front.map_or(0.0, |stored| stored.0), true);
+        }
         Err(refusal) => reply.set_uint32_endian(0, refusal.code(), true),
     }
     true
@@ -207,6 +265,18 @@ pub fn volume_fusion_release(viewport: u32, generation: u32, low: u32, high: u32
 fn read_u64(view: &DataView, at: usize) -> u64 {
     u64::from(view.get_uint32_endian(at, true))
         | (u64::from(view.get_uint32_endian(at + 4, true)) << 32)
+}
+
+fn read_ticket(view: &DataView) -> FusionTicket {
+    FusionTicket {
+        viewport: view.get_uint32_endian(0, true),
+        generation: view.get_uint32_endian(4, true),
+        serial: read_u64(view, 8),
+        sources: [
+            u64::from(view.get_uint32_endian(16, true)),
+            u64::from(view.get_uint32_endian(20, true)),
+        ],
+    }
 }
 
 fn write_u64(view: &DataView, at: usize, value: u64) {
@@ -319,7 +389,8 @@ impl VolumeWorker {
                 ticket,
                 controls,
                 row,
-                grid: [plane.width, plane.height],
+                plane,
+                stamp,
                 rect,
                 uploads: graph.fusion_sample_uploads(),
                 submissions: graph.submissions(),

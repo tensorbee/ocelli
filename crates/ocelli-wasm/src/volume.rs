@@ -8702,6 +8702,94 @@ mod tests {
     }
 
     #[test]
+    fn fusion_point_samples_each_decoded_source_at_one_held_patient_location()
+    -> Result<(), VolumeRefusal> {
+        reset();
+        // PS3.3 C.7.6.2.1.1. Pixel (1,0) on the acquired base plane is
+        // (1,0,2), halfway in both overlay column and slice coordinates.
+        for (series, spacing, step, slices) in [
+            (
+                11,
+                "0.5\\1",
+                2.0,
+                vec![[5; 4], [1, 1, 3, 4], [5; 4], [5; 4], [5; 4], [5; 4]],
+            ),
+            (
+                12,
+                "1\\2",
+                4.0,
+                vec![[10, 20, 30, 40], [50, 60, 70, 80], [90, 100, 110, 120]],
+            ),
+        ] {
+            for (instance, pixel) in (0_u32..).zip(slices) {
+                stage_slice(
+                    series,
+                    instance,
+                    &SliceSpec {
+                        instance,
+                        ipp: [0.0, 0.0, f64::from(instance) * step],
+                        pixel: pixel.to_vec(),
+                        rows: 2,
+                        columns: 2,
+                        spacing,
+                        spacing_between_slices: Some("5"),
+                        slope: "2",
+                        intercept: "100",
+                        ..SliceSpec::default()
+                    },
+                );
+            }
+        }
+        with_worker(|worker| {
+            worker.bind_gpu_cell(0, 4.0, 4.0, 1.0)?;
+            let base = worker.construct(11, 0)?;
+            let ticket =
+                worker.prepare_fusion(0, 1, [fusion_source(11, base), fusion_source(12, 0)])?;
+            worker.commit_fusion(ticket)?;
+            let base = worker
+                .residencies
+                .iter()
+                .find(|source| source.series == 11)
+                .ok_or(VolumeRefusal::UnknownResidency)?;
+            let plane = ocelli_volume::plane_from_named(&base.volume, PlaneName::Acquired, 1)
+                .map_err(VolumeRefusal::Volume)?;
+            for (pixel, point, values) in [
+                ([0, 0], Pt::new(0.0, 0.0, 2.0), [1.0_f32, 30.0_f32]),
+                ([1, 0], Pt::new(1.0, 0.0, 2.0), [1.0, 35.0]),
+                ([0, 1], Pt::new(0.0, 0.5, 2.0), [3.0, 40.0]),
+                ([1, 1], Pt::new(1.0, 0.5, 2.0), [4.0, 45.0]),
+            ] {
+                let result = worker.sample_fusion_point(ticket, &plane, pixel)?;
+                assert_eq!(result.patient, point);
+                assert_eq!(
+                    result
+                        .stored
+                        .map(|value| value.map(|stored| stored.0.to_bits())),
+                    values.map(|value| Some(value.to_bits()))
+                );
+            }
+            for outside in [[2, 0], [0, 2]] {
+                assert!(matches!(
+                    worker.sample_fusion_point(ticket, &plane, outside),
+                    Err(VolumeRefusal::NoSample)
+                ));
+            }
+            let plane = ocelli_volume::plane_from_named(&base.volume, PlaneName::Acquired, 5)
+                .map_err(VolumeRefusal::Volume)?;
+            let result = worker.sample_fusion_point(ticket, &plane, [1, 0])?;
+            assert_eq!(result.patient, Pt::new(1.0, 0.0, 10.0));
+            assert_eq!(
+                result
+                    .stored
+                    .map(|value| value.map(|stored| stored.0.to_bits())),
+                [Some(5.0_f32.to_bits()), None]
+            );
+            Ok(())
+        })
+        .ok_or(VolumeRefusal::TableBusy)?
+    }
+
+    #[test]
     fn fusion_local_stage_requires_exact_claim_without_affecting_ordinary_or_remote_bytes()
     -> Result<(), VolumeRefusal> {
         use super::fusion::stage::{
