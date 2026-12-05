@@ -4918,10 +4918,10 @@ document.getElementById("remote-local").addEventListener("click", () => {
 });
 
 document.getElementById("source-dicomweb").addEventListener("click", () => {
-  // F-202. The source cannot change while a remote frame owns the active
-  // cell. The refusal names itself on the remote status line, which the
-  // forced-visible panel keeps reachable.
-  if (remoteOwns(activeViewport())) {
+  // Keep an acquired remote frame's own source controls. A settled MPR
+  // may browse the panel for a detached overlay without replacing the base.
+  const active = activeViewport();
+  if (remoteOwns(active) && !active.mprRemote?.shown) {
     remoteState("The local source cannot change while a remote frame is shown. Show local first.");
     return;
   }
@@ -18625,10 +18625,25 @@ function volumeFlush() {
 
 // An existing source keeps its own MPR hold while fusion takes separate pins.
 // A detached folder source uses the independent local lease below.
+function volumeFusionRemoteCohort(vp) {
+  const remote = vp.mprRemote;
+  const cohort = remote?.cohort;
+  return remote?.shown && cohort?.ready && cohort.source === remote.source && !cohort.controller.signal.aborted &&
+    cohort.cells.get(vp) === vp.mprGeneration ? cohort : null;
+}
+
 function volumeFusionSource(vp) {
-  if (!vp || !cellShown(vp) || vp.remoteDisplayed || vp.mprRemote || !vp.mprResidency ||
-      vp.mprSeriesKey !== vp.seriesKey || vp.mprSpawn !== volumeSpawn) return null;
+  if (!vp || !cellShown(vp) || !vp.mprResidency || vp.mprSpawn !== volumeSpawn) return null;
+  const remote = vp.mprRemote;
+  if (remote) {
+    const cohort = volumeFusionRemoteCohort(vp);
+    if (!cohort) return null;
+    return { vp, key: remote.source, cohort, identity: remote.source.identity, generation: vp.mprGeneration,
+      series: cohort.series, residencyId: vp.mprResidency };
+  }
+  if (vp.remoteDisplayed || vp.mprSeriesKey !== vp.seriesKey) return null;
   return { vp, key: vp.seriesKey, generation: vp.mprGeneration,
+    identity: seriesByKey.get(vp.seriesKey)?.images[0]?.info,
     series: volumeSeriesIds.get(vp.seriesKey), residencyId: vp.mprResidency };
 }
 
@@ -18638,7 +18653,8 @@ function volumeFusionCurrent(vp, fusion) {
       if (source.record) return seriesByKey.get(source.key) === source.record;
       if (source.remote) return remoteProvider === source.remote.provider && remoteEpoch === source.epoch;
       const current = volumeFusionSource(source.vp);
-      return current && current.key === source.key && current.generation === source.generation &&
+      return current && current.key === source.key && current.cohort === source.cohort &&
+        current.generation === source.generation &&
         current.series === source.series && current.residencyId === source.residencyId;
     });
 }
@@ -18693,7 +18709,7 @@ function volumeFusionSelectRemote(vp) {
   const provider = remoteProvider;
   const staged = remoteStagedMeta;
   const identity = staged?.identity;
-  const base = seriesOf(vp)?.images[0]?.info;
+  const base = vp.mprRemote ? volumeFusionSource(vp)?.identity : seriesOf(vp)?.images[0]?.info;
   if (!provider || !staged || provider.readStagedInfo() !== staged || !base?.studyUid || !base.seriesUid ||
       !identity?.instanceUid || !identity.seriesUid || identity.studyUid !== base.studyUid ||
       identity.seriesUid === base.seriesUid) {
@@ -18708,18 +18724,19 @@ function volumeFusionEnter(vp, overlay, localKey, remote = null) {
   const back = volumeFusionSource(vp);
   const local = localKey === undefined ? null : seriesByKey.get(localKey);
   const front = local ? {
-    record: local, key: localKey, series: 0, residencyId: 0, claim: null,
+    record: local, key: localKey, identity: local.images[0]?.info, series: 0, residencyId: 0, claim: null,
   } : remote ? {
-    remote, epoch: remoteEpoch, controller: new AbortController(), series: 0, residencyId: 0,
+    remote, identity: remote.identity, epoch: remoteEpoch, controller: new AbortController(), series: 0, residencyId: 0,
   } : volumeFusionSource(overlay);
   const stamp = vp.mprShownStamp;
   const baseWindow = vp.overrideWindow || vp.mprWindow;
   const overlayWindow = overlay?.overrideWindow || overlay?.mprWindow;
-  if (!volumeWorker || !back?.series || !front || back.key === front.key || !vp.mprFacts || !baseWindow ||
+  const sameSeries = back?.identity?.seriesUid && back.identity.seriesUid === front?.identity?.seriesUid;
+  if (!volumeWorker || !back?.series || !front || back.key === front.key || sameSeries || !vp.mprFacts || !baseWindow ||
       (!local && !remote && (!front.series || !overlay.mprFacts || !overlayWindow)) || !stamp ||
       !Number.isInteger(stamp.index) || stamp.mode < 0 || stamp.mode > 3 ||
       vp.mprShownSnap?.slab || vp.mprPlaneDirty || vp.mprResizeDirty || vp.mprShownSnap?.seq !== vp.mprSendSeq) {
-    volumeSentence("Settle a local base plane and choose a different overlay series or cell.");
+    volumeSentence("Settle a base plane and choose a different overlay series or cell.");
     volumeFusionSync(vp);
     return;
   }
@@ -19102,23 +19119,31 @@ function volumeFusionSync(vp, restore = null) {
     : "";
   if (fusionReadiness.textContent !== coverage) fusionReadiness.textContent = coverage;
   const count = layout.columns * layout.rows;
-  fusionBar.hidden = !fusion && (!vp.mprMode || vp.remoteDisplayed || vp.mprRemote || (count < 2 && seriesList.length < 2));
+  const cohort = volumeFusionRemoteCohort(vp);
+  const minimumFolder = cohort ? 1 : 2;
+  const sourceReady = vp.mprRemote ? Boolean(cohort?.series) :
+    !vp.remoteDisplayed && vp.mprSeriesKey === vp.seriesKey && volumeSeriesIds.has(vp.seriesKey);
+  fusionBar.hidden = !fusion && (!vp.mprMode || !vp.mprResidency || vp.mprSpawn !== volumeSpawn || !sourceReady ||
+    (count < 2 && seriesList.length < minimumFolder));
   if (fusionBar.hidden) return;
   const previous = vp.dom.fusionChoices;
   const remote = Boolean(fusion?.front.remote);
-  if (previous?.folder !== seriesList || previous.count !== count || previous.base !== vp.seriesKey || previous.remote !== remote) {
+  const baseKey = fusion?.back.key ?? (cohort ? cohort.source : vp.seriesKey);
+  if (previous?.folder !== seriesList || previous.count !== count || previous.base !== baseKey || previous.remote !== remote) {
+    const baseIdentity = fusion?.back.identity ?? (cohort ? cohort.source.identity : seriesByKey.get(vp.seriesKey)?.images[0]?.info);
     const choices = [new Option("Choose overlay", "")];
     if (remote) choices.push(new Option("DICOMweb overlay", "remote"));
     for (let cell = 0; cell < count; cell += 1) {
       if (cell !== vp.cell) choices.push(new Option(`Cell ${cell + 1}`, String(cell)));
     }
     for (const [index, series] of seriesList.entries()) {
-      if (series.key !== vp.seriesKey) {
+      const identity = series.images[0]?.info;
+      if (series.key !== baseKey && (!baseIdentity?.seriesUid || identity?.seriesUid !== baseIdentity.seriesUid)) {
         choices.push(new Option(`Folder series ${series.number || index + 1}`, `series:${series.key}`));
       }
     }
     fusionOverlay.replaceChildren(...choices);
-    vp.dom.fusionChoices = { folder: seriesList, count, base: vp.seriesKey, remote };
+    vp.dom.fusionChoices = { folder: seriesList, count, base: baseKey, remote };
   }
   const selected = remote ? "remote" : fusion ? (fusion.front.record ? `series:${fusion.front.key}` : String(fusion.front.vp.cell)) : "";
   setViewerSelect(fusionOverlay, selected);

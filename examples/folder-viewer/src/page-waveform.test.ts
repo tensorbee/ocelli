@@ -665,7 +665,7 @@ describe("independent waveform controls consumer combinations", () => {
       ensureViewport: vi.fn(), wrap: { style: { setProperty: vi.fn() }, classList: { toggle: vi.fn() } },
       releaseVideoCell: vi.fn(), leavePointer: vi.fn(), setActive: vi.fn(), syncActiveOutline: vi.fn(),
       fillCells: vi.fn(), shownViewports: () => [], relayout: vi.fn(), syncSeriesRows: vi.fn(), markPicker: vi.fn(), scheduleLink: vi.fn() });
-    runInContext(functions.get("setLayout")!, h.context);
+    installActual(h, "setLayout", "volumeFusionSourceLeaving", "volumeFusionLeave");
     let result: boolean | "pending" = "pending"; void work.then(value => { result = value; });
     h.call("setLayout", 1, 1); h.flush();
     await new Promise<void>(done => setImmediate(done));
@@ -686,7 +686,7 @@ function installSignalLayout(h: ReturnType<typeof signalHarness>) {
     syncStage: vi.fn(), syncSeriesRows: vi.fn(), markPicker: vi.fn(), scheduleLink: vi.fn(),
     currentImage: (vp: unknown) => vp === h.vp ? h.state.image : null,
     seriesOf: () => ({ key: "held-waveform", images: [h.a] }), positions: new Map() });
-  installActual(h, "setLayout", "showIndex");
+  installActual(h, "setLayout", "showIndex", "volumeFusionSourceLeaving", "volumeFusionLeave");
 }
 
 describe("repaired waveform input and layout authority", () => {

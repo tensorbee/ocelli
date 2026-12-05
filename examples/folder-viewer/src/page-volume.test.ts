@@ -1924,7 +1924,7 @@ describe("F253 slice 5 page halves", () => {
   });
 });
 
-describe("F254 settled local fusion page", () => {
+describe("F254 settled fusion sources", () => {
   function setup(files: Array<{ arrayBuffer: () => Promise<ArrayBuffer> }> = [], remoteGlobals: Record<string, unknown> = {}) {
     const makeView = (cell: number, seriesKey: string, residency: number) => ({
       cell, seriesKey, mprSeriesKey: seriesKey, mprSpawn: 2, mprGeneration: 3 + cell,
@@ -1951,7 +1951,7 @@ describe("F254 settled local fusion page", () => {
     let nextDetached = 27;
     const fileWindow = vi.fn(() => ({ center: 35, width: 2, fn: "LINEAR" }));
     const p = page([
-      "volumeFusionSource", "volumeFusionCurrent", "volumeFusionPair", "volumeFusionMatches",
+      "volumeFusionSource", "volumeFusionRemoteCohort", "volumeFusionCurrent", "volumeFusionPair", "volumeFusionMatches",
       "volumeFusionRelease", "volumeFusionLeave", "volumeFusionSourceLeaving", "volumeFusionEnter", "volumeFusionPrepare",
       "volumeFusionStageLocal", "volumeFusionCancelLocal", "volumeFusionKeepLocal", "volumeFusionLocalPost", "volumeStagePlan",
       "volumeFusionSelectRemote", "volumeFusionStageRemote", "volumeFusionCancelRemote",
@@ -1984,6 +1984,72 @@ describe("F254 settled local fusion page", () => {
     return { p, base, overlay, messages, layout, refuse, syncFusion, prepared, drawn, serial, pair, ordinaryPlane, fileWindow,
       paintValue, valueState };
   }
+
+  function displayedRemote(base: ReturnType<typeof setup>["base"]) {
+    const source = { identity: { studyUid: "2.25.254.1", seriesUid: "2.25.254.2", instanceUid: "2.25.254.3" } };
+    const cohort = { source, controller: new AbortController(), cells: new Map([[base, base.mprGeneration]]), ready: true, series: 51 };
+    const remote = { source, cohort, shown: true, invert: true };
+    Object.assign(base, { remoteDisplayed: true, mprRemote: remote });
+    return remote;
+  }
+
+  it("uses the committed remote source and rejects a late pair after an exact cohort replacement", () => {
+    const { p, base, overlay, messages, prepared, serial } = setup();
+    const remote = displayedRemote(base);
+    p.call("volumeFusionEnter", base, overlay);
+    const pair = { back: { series: 51, residencyId: 11 }, front: { series: 7, residencyId: 13 } };
+    expect(messages[0]?.message).toEqual({ kind: "fusion-prepare", id: 1, viewport: 0, generation: 3, ...pair });
+    remote.cohort = { ...remote.cohort };
+    messages[0]?.done?.({ ...prepared, ...pair });
+    expect(messages[1]?.message).toEqual({ kind: "fusion-release", id: 2, viewport: 0, generation: 3, serial });
+    expect(messages).toHaveLength(2);
+    expect(base.mprFusion).toBeNull();
+    expect(base.mprResidency).toBe(11);
+
+    p.call("volumeFusionEnter", base, overlay);
+    messages[2]?.done?.({ ...prepared, id: 3, ...pair });
+    p.call("volumeFusionFlush", base);
+    expect(messages[3]?.message).toMatchObject({ kind: "fusion", serial,
+      back: { ...pair.back, centre: 2, width: 2, invert: 1 }, front: { ...pair.front, centre: 35, invert: 0 } });
+  });
+
+  it.each(["opening", "aborted", "stale membership"])("refuses a remote base with %s before allocating the pair", (variant) => {
+    const { p, base, overlay, messages } = setup();
+    const remote = displayedRemote(base);
+    if (variant === "opening") remote.shown = false;
+    else if (variant === "aborted") remote.cohort.controller.abort();
+    else remote.cohort.cells.set(base, base.mprGeneration + 1);
+    p.call("volumeFusionEnter", base, overlay);
+    expect(messages).toEqual([]);
+    expect(base.mprFusion).toBeNull();
+    expect(base.mprResidency).toBe(11);
+  });
+
+  it("refuses a folder copy of the held remote series before reading its bytes", () => {
+    const file = { arrayBuffer: vi.fn() };
+    const identity = { studyUid: "2.25.254.1", seriesUid: "2.25.254.2" };
+    const copy = { key: "copy", images: [{ file, info: identity }] };
+    const { p, base, messages } = setup([], { seriesByKey: new Map([["copy", copy]]) });
+    displayedRemote(base);
+    p.call("volumeFusionEnter", base, null, "copy");
+    expect(messages).toEqual([]);
+    expect(file.arrayBuffer).not.toHaveBeenCalled();
+    expect(base.mprFusion).toBeNull();
+  });
+
+  it("validates a directly selected remote overlay against the held remote base rather than its hidden folder metadata", () => {
+    const selected = { identity: { studyUid: "2.25.254.1", seriesUid: "2.25.254.4", instanceUid: "2.25.254.5" } };
+    const provider = { readStagedInfo: () => selected, searchVolumeInstances: vi.fn(() => new Promise(() => undefined)) };
+    const { p, base, messages } = setup([], {
+      remoteProvider: provider, remoteEpoch: 8, remoteStagedMeta: selected,
+      seriesOf: () => ({ images: [{ info: { studyUid: "2.25.999", seriesUid: "2.25.999.1" } }] }),
+    });
+    displayedRemote(base);
+    p.call("volumeFusionSelectRemote", base);
+    expect(provider.searchVolumeInstances).toHaveBeenCalledWith("2.25.254.1", "2.25.254.4", expect.objectContaining({ offset: 0 }));
+    p.call("volumeFusionLeave", base, true);
+    expect(messages).toEqual([{ message: { kind: "remote-discard", id: 1, series: 27 }, transfer: null, done: null }]);
+  });
 
   it("keeps the prior fit on a stale resize receipt and accepts the same preferred box on a matched retry", () => {
     const { p, base, overlay, messages, prepared, drawn } = setup();

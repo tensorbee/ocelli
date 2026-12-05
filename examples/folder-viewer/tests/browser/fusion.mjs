@@ -63,7 +63,7 @@ function fusionSlice(series, index, unexpectedUid) {
     shortEl(0x0020, 0x0013, "IS", padded(String(index + 1))),
     shortEl(0x0020, 0x0032, "DS", padded(`0\\0\\${index * series.gap}`)),
     shortEl(0x0020, 0x0037, "DS", padded("1\\0\\0\\0\\1\\0")),
-    shortEl(0x0020, 0x0052, "UI", ui(FRAME)),
+    shortEl(0x0020, 0x0052, "UI", ui(series.frameOfReference ?? FRAME)),
     shortEl(0x0028, 0x0002, "US", word(1)),
     shortEl(0x0028, 0x0004, "CS", padded("MONOCHROME2")),
     shortEl(0x0028, 0x0010, "US", word(2)),
@@ -82,24 +82,28 @@ function fusionSlice(series, index, unexpectedUid) {
   ]);
 }
 
-export function writeFusionFolder(folder, includeLocalOverlay = true) {
-  for (const series of includeLocalOverlay ? [BASE, FRONT] : [BASE]) {
+export function writeFusionFolder(folder, includeLocalOverlay = true, includeMismatch = false) {
+  const seriesList = includeLocalOverlay ? [BASE, FRONT] : [BASE];
+  if (includeMismatch) seriesList.push({ ...FRONT, number: 3, frameOfReference: "1.2.4" });
+  for (const series of seriesList) {
     series.values.forEach((_, index) => {
       writeFileSync(join(folder, `${series.number}-${index}.dcm`), fusionSlice(series, index));
     });
   }
 }
 
-async function routeRemoteOverlay(page, origin) {
-  const seriesUid = `${STUDY}.${FRONT.number}`;
+async function routeRemoteSeries(page, origin, sources) {
   const studies = `${REMOTE}/studies`;
   const series = `${studies}/${STUDY}/series`;
-  const instances = `${series}/${seriesUid}/instances`;
-  const members = [2, 0, 1].map((index) => ({ index, uid: `${seriesUid}.${index + 1}` }));
-  const selected = `${seriesUid}.2`;
-  const requests = [];
-  const offsets = [];
-  let mismatch = false;
+  const fixtures = sources.map((source) => {
+    const seriesUid = `${STUDY}.${source.number}`;
+    const instances = `${series}/${seriesUid}/instances`;
+    const order = [2, 0, 1, ...source.values.slice(3).map((_, index) => index + 3)];
+    const members = order.map((index) => ({ index, uid: `${seriesUid}.${index + 1}` }));
+    const fixture = { source, seriesUid, instances, members, selected: `${seriesUid}.2`, requests: [], offsets: [],
+      uids: members.map(({ uid }) => uid).sort(), mismatch: false };
+    return fixture;
+  });
   await page.route(`${REMOTE}/**`, async (route) => {
     const { origin: source, pathname, searchParams } = new URL(route.request().url());
     const path = source + pathname;
@@ -107,7 +111,10 @@ async function routeRemoteOverlay(page, origin) {
     const ui = (value) => ({ vr: "UI", Value: [value] });
     const json = (rows) => route.fulfill({ headers, contentType: "application/dicom+json", json: rows });
     if (path === studies) return json([{ "0020000D": ui(STUDY) }]);
-    if (path === series) return json([{ "0020000D": ui(STUDY), "0020000E": ui(seriesUid) }]);
+    if (path === series) return json(fixtures.map(({ seriesUid }) => ({ "0020000D": ui(STUDY), "0020000E": ui(seriesUid) })));
+    const fixture = fixtures.find(({ instances }) => path === instances || path.startsWith(instances + "/"));
+    if (!fixture) return route.fulfill({ headers, status: 404 });
+    const { source: selectedSource, seriesUid, instances, members, requests, offsets, selected, mismatch } = fixture;
     if (path === instances) {
       const offset = Number(searchParams.get("offset") || 0);
       if (searchParams.has("offset")) offsets.push(offset);
@@ -121,7 +128,8 @@ async function routeRemoteOverlay(page, origin) {
     // The panel selects z=4. The detached residency's physical first
     // slice at z=0 contributes the window of 35 used by the fused drawing.
     const badUid = mismatch && member.index === 2 ? `${seriesUid}.987` : undefined;
-    const part10 = fusionSlice(member.uid === selected ? { ...FRONT, centre: "73" } : FRONT, member.index, badUid);
+    const part10 = fusionSlice(selectedSource === FRONT && member.uid === selected ? { ...FRONT, centre: "73" } : selectedSource,
+      member.index, badUid);
     const boundary = "fusion-overlay-boundary";
     const body = Buffer.concat([
       Buffer.from(`--${boundary}\r\nContent-Type: application/dicom\r\nContent-Location: ${path}\r\nContent-Length: ${part10.length}\r\n\r\n`),
@@ -129,8 +137,18 @@ async function routeRemoteOverlay(page, origin) {
     ]);
     return route.fulfill({ headers, contentType: `multipart/related; type="application/dicom"; boundary=${boundary}`, body });
   });
-  return { seriesUid, selected, requests, offsets, uids: members.map(({ uid }) => uid).sort(),
-    mismatchedSop: (value) => { mismatch = value; } };
+  return new Map(fixtures.map((fixture) => [fixture.source, fixture]));
+}
+
+async function selectRemote(page, fixture) {
+  if (!await page.locator("#remote").isVisible()) await page.locator("#source-dicomweb").click();
+  const back = page.getByRole("button", { name: "Back to studies", exact: true });
+  if (await back.count()) await back.click();
+  const list = page.locator("#remote-list");
+  for (const name of [STUDY, fixture.seriesUid, fixture.selected]) {
+    await list.getByRole("button", { name, exact: true }).click();
+  }
+  await page.locator("#remote-fusion").waitFor({ state: "visible" });
 }
 
 const traceVolume = () => {
@@ -439,7 +457,11 @@ async function checkPixels(page, rect, expected) {
 }
 
 async function capturePlane(page, cell) {
-  return cellAt(page, cell).locator(".mpr-plane").evaluate(async (source) => {
+  return captureCanvas(cellAt(page, cell).locator(".mpr-plane"));
+}
+
+async function captureCanvas(locator) {
+  return locator.evaluate(async (source) => {
     const copy = document.createElement("canvas");
     copy.width = source.width;
     copy.height = source.height;
@@ -521,7 +543,7 @@ async function checkFusionProbe(page, applied, after = applied.request.id) {
   });
 }
 
-async function fusedDisplay(browser, url, folder, tier, direct, detachedRemote, resize, recovery) {
+async function fusedDisplay(browser, url, folder, { tier, direct, detachedRemote, remoteBase, resize, recovery }) {
   const cpu = tier === "C";
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
   page.setDefaultTimeout(30000);
@@ -537,10 +559,19 @@ async function fusedDisplay(browser, url, folder, tier, direct, detachedRemote, 
     const recoveryControl = recovery ? `(${retirePhysicalFusionDevice})();\n` : "";
     await route.fulfill({ response, body: prefix + GPU_COUNT_WRAP + resizeControl + recoveryControl + await response.text() });
   });
-  const remote = detachedRemote ? await routeRemoteOverlay(page, new URL(url).origin) : null;
+  const sources = [remoteBase ? BASE : null, detachedRemote ? FRONT : null].filter(Boolean);
+  const fixtures = sources.length ? await routeRemoteSeries(page, new URL(url).origin, sources) : new Map();
+  const remote = fixtures.get(FRONT);
+  const baseRemote = fixtures.get(BASE);
   await page.goto(url);
   await page.locator("#folder").setInputFiles(folder);
-  await page.locator("#series-list button").nth(remote ? 0 : 1).waitFor();
+  await page.locator("#series-list button").nth(remote && !baseRemote ? 0 : 1).waitFor();
+  const cell = cellAt(page, 0);
+  const remoteCanvas = cell.locator(".remote-wrap canvas");
+  const shownRemote = () => page.evaluate(() => ({ identity: remoteOwner?.identity, window: remoteOwner?.remoteWindow,
+    invert: remoteOwner?.remoteInvert, publishedFrame: remoteOwner?.publishedFrame }));
+  let heldRemote = null;
+  let heldStack = null;
   let front = null;
   if (!direct) {
     await page.locator("#layout").click();
@@ -549,24 +580,45 @@ async function fusedDisplay(browser, url, folder, tier, direct, detachedRemote, 
     front = await settleAcquired(page, 1, 0);
   }
   await selectSeries(page, 0, 1);
-  await page.locator("#scrub").evaluate((input) => {
-    input.valueAsNumber = 1;
-    input.dispatchEvent(new window.Event("input", { bubbles: true }));
-  });
-  await page.waitForFunction(() => viewports[0].viewIndex === 1 && Number(viewports[0].paintedImage?.info?.instanceNumber) === 2);
+  if (baseRemote) {
+    await selectRemote(page, baseRemote);
+    await page.locator("#remote-display").click();
+    await page.waitForFunction(() => viewports[0].remoteDisplayed);
+    await remoteCanvas.waitFor({ state: "visible" });
+    heldRemote = await shownRemote();
+    assert.equal(heldRemote.identity.instanceUid, baseRemote.selected);
+    heldStack = await captureCanvas(remoteCanvas);
+    assert.ok(heldStack.hasWhite);
+  } else {
+    await page.locator("#scrub").evaluate((input) => {
+      input.valueAsNumber = 1;
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await page.waitForFunction(() => viewports[0].viewIndex === 1 && Number(viewports[0].paintedImage?.info?.instanceNumber) === 2);
+  }
   const base = await settleAcquired(page, 0, 1);
   assert.deepEqual(base.window, { center: 2, width: 2, fn: "LINEAR" });
   if (front) {
     assert.notEqual(base.residencyId, front.residencyId);
     assert.deepEqual(front.window, { center: 35, width: 2, fn: "LINEAR" });
   }
-  const cell = cellAt(page, 0);
+  let baseSeries;
+  if (baseRemote) {
+    await page.waitForFunction(() => viewports[0].mprRemote?.shown && viewports[0].dom.remoteWrap.hidden);
+    baseSeries = await page.evaluate(() => viewports[0].mprRemote.cohort.series);
+    assert.deepEqual(baseRemote.offsets, [0, 6]);
+    assert.deepEqual([...baseRemote.requests].sort(), baseRemote.uids);
+    assert.deepEqual(await shownRemote(), heldRemote);
+    const choices = await cell.locator(".fusion-overlay").evaluate((input) => Array.from(input.options, (option) => option.text));
+    assert.equal(choices.includes("Folder series 1"), false);
+    assert.ok(choices.includes("Folder series 2"));
+    if (!remote && await page.locator("#remote").isVisible()) {
+      await page.locator("#source-dicomweb").click();
+      await page.locator("#remote").waitFor({ state: "hidden" });
+    }
+  }
   if (remote) {
-    await page.locator("#source-dicomweb").click();
-    await page.locator("#remote-list button", { hasText: STUDY }).click();
-    await page.locator("#remote-list button", { hasText: remote.seriesUid }).click();
-    await page.locator("#remote-list button", { hasText: remote.selected }).click();
-    await page.locator("#remote-fusion").waitFor({ state: "visible" });
+    await selectRemote(page, remote);
     assert.deepEqual(remote.requests, [remote.selected]);
     assert.deepEqual(remote.offsets, []);
   }
@@ -583,8 +635,23 @@ async function fusedDisplay(browser, url, folder, tier, direct, detachedRemote, 
   assert.ok(bound.includes(0) && (direct || bound.includes(1)));
   const sentThrough = () => page.evaluate(() => window.__fusionTrace.reduce((last, { data }) => Math.max(last, data.id ?? 0), 0));
   let cutoff = await sentThrough();
+  if (baseRemote && !remote && !cpu) {
+    await choosePicker(page, cell.locator(".fusion-overlay"), { label: "Folder series 3" });
+    const refused = await waitExchange(page, { command: "fusion-prepare", reply: "fusionPrepared", after: cutoff });
+    assert.deepEqual(refused.request.back, { series: baseSeries, residencyId: base.residencyId });
+    assert.equal(refused.reply.ok, false);
+    assert.equal(refused.reply.name, "fusion-frame-mismatch");
+    const canceled = await waitExchange(page, { command: "fusion-local-cancel", reply: "status", after: refused.request.id });
+    assert.equal(canceled.request.series, refused.request.front.series);
+    assert.equal(canceled.reply.removed, true);
+    assert.deepEqual(await capturePlane(page, 0), baseBefore);
+    assert.deepEqual(await shownRemote(), heldRemote);
+    assert.deepEqual([...baseRemote.requests].sort(), baseRemote.uids);
+    cutoff = await sentThrough();
+    console.log(`F-254 Tier ${tier}: incompatible folder frame refused while the DICOMweb base stayed visible`);
+  }
   if (remote && !cpu) {
-    remote.mismatchedSop(true);
+    remote.mismatch = true;
     await page.locator("#remote-fusion").click();
     const refused = await waitExchange(page, { command: "fusion-prepare", reply: "fusionPrepared", after: cutoff });
     assert.equal(refused.reply.ok, false);
@@ -599,7 +666,7 @@ async function fusedDisplay(browser, url, folder, tier, direct, detachedRemote, 
         data.id > after && ["plane", "resize", "construct", "fusion"].includes(data.kind)), [cutoff, base.residencyId]), true);
     assert.deepEqual(remote.offsets, [0, 3]);
     assert.deepEqual(remote.requests.slice(1).sort(), remote.uids);
-    remote.mismatchedSop(false);
+    remote.mismatch = false;
     remote.requests.splice(1);
     remote.offsets.length = 0;
     cutoff = await sentThrough();
@@ -625,6 +692,7 @@ async function fusedDisplay(browser, url, folder, tier, direct, detachedRemote, 
   assert.equal(prepare.request.generation, base.generation);
   if (command === "fusion-prepare") {
     assert.equal(prepare.request.back.residencyId, base.residencyId);
+    if (baseRemote) assert.equal(prepare.request.back.series, baseSeries);
     assert.equal(prepare.request.front.residencyId, direct ? 0 : front.residencyId);
   }
   const staged = await page.evaluate(([after, detached]) => window.__fusionTrace.some(({ direction, data }) =>
@@ -659,7 +727,8 @@ async function fusedDisplay(browser, url, folder, tier, direct, detachedRemote, 
       data.id > after && data.kind === "remote-bytes").map(({ data }) => [data.series, data.index, data.expected]), cutoff);
     assert.deepEqual(staged.sort((left, right) => left[1] - right[1]), remote.uids.map((uid, index) =>
       [prepare.request.front.series, index, [STUDY, remote.seriesUid, uid]]));
-    assert.equal(await page.evaluate(() => Boolean(remoteStagedMeta && !remoteOwner && !viewports[0].remoteDisplayed)), true);
+    assert.equal(await page.evaluate((remoteBase) => Boolean(remoteStagedMeta) &&
+      (remoteBase ? Boolean(remoteOwner && viewports[0].mprRemote?.shown) : !remoteOwner && !viewports[0].remoteDisplayed), remoteBase), true);
   } else if (direct) await checkDetachedStaging(page, cutoff, prepare);
   const initial = await waitExchange(page, { command: "fusion", reply: "fusionFacts", after: prepare.request.id });
   assert.equal(initial.reply.ok, true, initial.reply.name);
@@ -705,6 +774,31 @@ async function fusedDisplay(browser, url, folder, tier, direct, detachedRemote, 
   await checkPixels(page, quarter.reply.rect, [0, 64, 255, 255]);
   if (resize) await fusionResize(page, tier, quarter, gpu, peerBefore);
   if (recovery) await fusionDeviceRecovery(page, quarter, gpu, peerBefore, remote);
+  if (baseRemote) {
+    assert.deepEqual(await shownRemote(), heldRemote);
+    assert.deepEqual([...baseRemote.requests].sort(), baseRemote.uids);
+    const after = await sentThrough();
+    await cell.locator(".fusion-close").click();
+    const released = await waitExchange(page, { command: "fusion-release", reply: "status", after });
+    assert.equal(released.request.serial, quarter.reply.serial);
+    assert.equal(released.reply.ok, true, released.reply.name);
+    const returned = await waitExchange(page, { command: "plane", reply: "facts", after: released.request.id });
+    assert.equal(returned.reply.ok, true, returned.reply.name);
+    assert.equal(returned.request.series, baseSeries);
+    assert.equal(returned.reply.residencyId, base.residencyId);
+    assert.equal(returned.request.index, 1);
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.deepEqual(await capturePlane(page, 0), baseBefore);
+    if (!await page.locator("#remote").isVisible()) await page.locator("#source-dicomweb").click();
+    await choosePicker(page, cell.locator(".mpr-select"), "stack");
+    await remoteCanvas.waitFor({ state: "visible" });
+    assert.deepEqual(await captureCanvas(remoteCanvas), heldStack);
+    assert.deepEqual(await shownRemote(), heldRemote);
+    await page.locator("#remote-local").click();
+    await page.waitForFunction(() => !remoteOwner && !viewports[0].remoteDisplayed && !viewports[0].mprFusion);
+    assert.deepEqual([...baseRemote.requests].sort(), baseRemote.uids);
+    console.log(`F-254 Tier ${tier}: held DICOMweb base fused without restaging and returned to its exact acquired bitmap`);
+  }
   console.log(`F-254 Tier ${tier}: public ${remote ? "DICOMweb" : "local"} fusion displayed RGBA 0, 64, 255, 255 at the four fitted pixel centers and reused its sampled planes`);
   if (direct) console.log(`F-254 detached ${remote ? "DICOMweb" : "folder"} overlay staged three slices and the public pointer reported Base 1, Overlay 35 at (1, 0, 2)`);
 }
@@ -715,7 +809,8 @@ async function main() {
   }
   const tier = process.argv.includes("--tier-c") ? "C" : process.argv.includes("--tier-b") ? "B" : "A";
   const remote = process.argv.includes("--direct-remote");
-  const direct = remote || process.argv.includes("--direct-local");
+  const remoteBase = process.argv.includes("--remote-base");
+  const direct = remoteBase || remote || process.argv.includes("--direct-local");
   const resize = process.argv.includes("--resize");
   const recovery = process.argv.includes("--recover");
   if (resize && (direct || tier === "C")) throw new Error("resize controls require an admitted GPU pair in two cells");
@@ -724,15 +819,15 @@ async function main() {
   const binary = process.env.F254_VIEWER_BINARY ?? await ensureViewerBinary("release", true);
   const folder = mkdtempSync(join(tmpdir(), "ocelli-f254-fusion-"));
   try {
-    writeFusionFolder(folder, !remote);
-    const server = await startViewer(binary, remote ? {
+    writeFusionFolder(folder, remoteBase || !remote, remoteBase && !remote);
+    const server = await startViewer(binary, remoteBase || remote ? {
       OCELLI_VIEWER_STUDIES_SERVICE_URL: REMOTE,
       OCELLI_VIEWER_WADO_URI_URL: `${REMOTE}/wado`,
     } : undefined);
     try {
       const browser = await chromium.launch({ args: { A: GPU_ARGS, B: WEBGL_ARGS, C: TIER_C_ARGS }[tier] });
       try {
-        await fusedDisplay(browser, server.url, folder, tier, direct, remote, resize, recovery);
+        await fusedDisplay(browser, server.url, folder, { tier, direct, detachedRemote: remote, remoteBase, resize, recovery });
       } finally {
         await browser.close();
       }
