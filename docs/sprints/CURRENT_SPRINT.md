@@ -11,7 +11,7 @@
 | F-242 | E4.12 | MPEG-2 video decoded in Rust | All | 8w | in-progress |
 | F-251 | E38.46 | Labelmap, contour and surface segmentation displays in the showcase | All | 5w | pending |
 | F-254 | E38.49 | Patient-space multi-volume fusion in the showcase | All | 5w | pending |
-| F-255 | E38.50 | Actual 3D volume viewport in the showcase | All | 6w | pending |
+| F-255 | E38.50 | Actual 3D volume viewport in the showcase | All | 6w | done |
 | F-256 | E38.51 | Volume transfer functions, shading and clipping in the showcase | All | 3w | pending |
 | F-257 | E38.52 | Prior-study search and side-by-side reading in the showcase | All | 4w | pending |
 | F-258 | E38.53 | Rendered exports, document workflows and planned GSPS read/apply in the showcase | All | 5w | pending |

@@ -7045,3 +7045,47 @@ The browser cases exercise its normal route and named unavailable states.
 
 **User-facing documentation.** Use and More describe the Checks panel,
 the local and remote routes and the available report scope.
+
+## F-255, Actual 3D volume viewport, completed 2026-12-05
+
+**What was built.** The folder viewer adds a 3D Volume choice for a
+supported local or bounded DICOMweb series. The volume worker fits an
+orthographic camera and draws a composite ray through resident bricks.
+The cell supports orbit, pan, zoom and reset. The viewport reports
+partial residency and keeps the previous usable display when admission
+or publication fails.
+
+**HLD sections implemented.** 7 for tier declaration, 15 for the
+resource budget and 19 for volume rendering.
+
+**Deviations.** None added.
+
+**Crates / packages modified.** `ocelli-render`, `ocelli-wasm` and the
+folder viewer.
+
+**Tests added.** The raycast controls cover signed and unsigned samples,
+opacity and missing bricks, anisotropic geometry and camera recovery.
+Browser controls exercise the GPU resource limit, resize rollback,
+device recovery, source replacement, remote entry and return to Stack.
+
+**Fixture provenance.** Generated signed and unsigned DICOM stacks with
+plane geometry from PS3.3 C.7.6.2.1.1. The native cases also use hand
+computed rays and opacity.
+
+**Verification.** The reviewed worker `6287114a` and exact integrated
+source passed the feature floor, corpus and registered viewer-browser
+gate. The independent review cleared AC1 through AC8. The native Metal
+suite passed all 19 live raycast cases. In each physical browser tier
+the median was 0.7 ms across 100 warm movements measured from request
+post to matching worker reply, with one submit and no repeat brick upload.
+
+**Corpus.** All 145 approved Mac rows verified.
+
+**Tier coverage.** Physical WebGPU and ANGLE Metal WebGL2 drew the
+fixture. The forced CPU tier reported the named 3D refusal and kept
+the acquired display.
+
+**LLD updated.** Render graph, viewport, volumes and feature availability.
+
+**User-facing documentation.** README, Use and More describe the 3D
+viewport, its controls, supported sources and tier limits.
