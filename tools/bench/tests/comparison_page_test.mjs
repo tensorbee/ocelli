@@ -93,12 +93,15 @@ test("actual presented frames stay distinct from pending work and hidden stages"
     const delivery = await scroll(native);
     assert(delivery.blank > 0, "the actual hidden native stage is sampled");
     const nativeHeld = await syntheticMemoryAttribution(native);
-    assert(nativeHeld.native.files > 0);
+    assert(nativeHeld.native.frames > 0, "the viewer holds decoded native frames before release");
+    assert(nativeHeld.page.file_count > 0, "the page holds the open file references before release");
+    assert(nativeHeld.page.grey_cache_bytes > 0, "the page holds display pixels before release");
     await releaseSyntheticMemory(native);
     await releaseSyntheticMemory(native);
     const released = await syntheticMemoryAttribution(native);
     assert.equal(released.native.files, 0);
     assert.equal(released.native.frames, 0);
+    assert.equal(released.native.inflight, 0);
     assert.equal(released.page.grey_cache_bytes, 0);
     assert.equal(released.page.file_count, 0);
     await native.close();
@@ -135,10 +138,13 @@ test("memory witnesses distinguish physical slices, windows and ignored scroll k
       const first = await syntheticMemoryWitness(actor, 0, 40);
       assert.equal(first.index, 0);
       await assert.rejects(syntheticMemoryWitness(actor, 0, 48), /marker/);
-      await actor.page.evaluate(() => {
+      const canvasSelector = side === "ocelli" ? ".cell.active canvas.view" : "#view canvas";
+      await actor.page.evaluate(selector => {
+        const canvas = document.querySelector(selector);
+        window.__firstMemoryBitmap = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height);
         window.__ignoreMemoryKeys = event => { if (event.key === "ArrowDown") event.stopImmediatePropagation(); };
         window.addEventListener("keydown", window.__ignoreMemoryKeys, true);
-      });
+      }, canvasSelector);
       const ignored = await scroll(actor);
       assert(ignored.keys >= 120);
       assert.equal(ignored.frames, 0);
@@ -149,6 +155,12 @@ test("memory witnesses distinguish physical slices, windows and ignored scroll k
       });
       const next = await syntheticMemoryWitness(actor, 1, 40);
       assert.notDeepEqual(next.samples, first.samples);
+      await actor.page.evaluate(selector => {
+        const canvas = document.querySelector(selector);
+        canvas.getContext("2d").putImageData(window.__firstMemoryBitmap, 0, 0);
+        delete window.__firstMemoryBitmap;
+      }, canvasSelector);
+      await assert.rejects(syntheticMemoryWitness(actor, 1, 40), /marker/);
       for (let index = 0; index < 9; index += 1) await windowStep(actor, 40 + index);
       const windowed = await syntheticMemoryWitness(actor, 1, 48);
       assert.notDeepEqual(windowed.samples, next.samples);

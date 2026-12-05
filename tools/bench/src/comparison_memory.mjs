@@ -97,25 +97,25 @@ export function qualifyMemorySession(session) {
   const scroll = session.attribution.scroll;
   qualifyMemoryScroll(scroll);
   qualifyMemoryWitness(session.attribution.first_paint?.witness, 0, 40);
+  qualifyMemoryWitness(scroll.witness, scroll.keys, 40);
   qualifyMemoryWitness(session.attribution.windows?.witness, scroll.keys, 48);
   return { ...session, figures: memoryFigures(maps), phase_bytes: phaseBytes };
 }
 
 /** Each call must own fresh product processes. No failed trial is retried. */
-export async function collectMemoryPairs(measure) {
+export async function collectMemoryPairs(measure, { version, renderer }) {
   const sessions = [];
-  let environment;
   let workload;
   for (let trial = 1; trial <= 3; trial += 1) {
     const sides = trial % 2 ? ["ocelli", "cornerstone"] : ["cornerstone", "ocelli"];
     for (const side of sides) {
       const session = qualifyMemorySession(await measure(side, trial));
       if (session.side !== side) throw new Error("synthetic memory measured a different product cohort");
-      const identity = JSON.stringify([session.browser_version, session.renderer]);
-      environment ??= identity;
-      if (identity !== environment) throw new Error("synthetic memory environment changed between sessions");
+      if (session.browser_version !== version || session.renderer !== renderer) {
+        throw new Error("synthetic memory environment changed since the pixel precheck");
+      }
       const actualWorkload = JSON.stringify([session.attribution.scroll.keys,
-        ...[session.attribution.first_paint.witness, session.attribution.windows.witness]
+        ...[session.attribution.first_paint.witness, session.attribution.scroll.witness, session.attribution.windows.witness]
           .map(({ name, size, rows, columns, index }) => ({ name, size, rows, columns, index }))]);
       workload ??= actualWorkload;
       if (actualWorkload !== workload) throw new Error("synthetic memory workload changed between sessions");

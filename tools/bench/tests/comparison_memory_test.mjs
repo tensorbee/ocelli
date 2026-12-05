@@ -37,7 +37,9 @@ function receipt(side = "ocelli") {
     // c40/w400 gives rounded102/255; c48/w400 gives97/251.
     // Frame150 is 128+16+4+2, so bits1,2,4,7 are high.
     attribution: { released: true,
-      scroll: { keys: 150, frames: 2, blank: 0, presented_indices: [0, 75, 150] },
+      scroll: { keys: 150, frames: 2, blank: 0, presented_indices: [0, 75, 150],
+        witness: { index: 150, requested_index: 150, name: "ct-0150.dcm", size: 525000, rows: 512, columns: 512,
+          samples: Array.from({ length: 13 }, (_, index) => [0, 2, 3, 5, 8].includes(index) ? [255, 255, 255, 255] : [102, 102, 102, 255]) } },
       first_paint: { witness: { index: 0, requested_index: 0, name: "ct-0000.dcm", size: 525000, rows: 512, columns: 512,
         samples: Array.from({ length: 13 }, (_, index) => [index === 0 ? 255 : 102, index === 0 ? 255 : 102, index === 0 ? 255 : 102, 255]) } },
       windows: { witness: { index: 150, requested_index: 150, name: "ct-0150.dcm", size: 525000, rows: 512, columns: 512,
@@ -75,6 +77,16 @@ test("key dispatch alone and another slice's pixels cannot qualify the memory wo
   assert.throws(() => qualifyMemorySession(unsatisfied), /identity/);
 });
 
+test("a valid window redraw cannot hide a missing or stale terminal scroll bitmap", () => {
+  const missing = receipt();
+  delete missing.attribution.scroll.witness;
+  assert.throws(() => qualifyMemorySession(missing), /identity/);
+
+  const stale = receipt();
+  stale.attribution.scroll.witness.samples = stale.attribution.first_paint.witness.samples.map(rgba => [...rgba]);
+  assert.throws(() => qualifyMemorySession(stale), /marker/);
+});
+
 test("the private physical marker has hand-derived guard cells and binary513", () => {
   const pixels = memoryFramePixels(513);
   // 513=512+1, so only bits0 and9 are high. Cell0 is the high guard,
@@ -88,9 +100,10 @@ test("the private physical marker has hand-derived guard cells and binary513", (
 
 test("three complete pairs alternate and cannot qualify a different browser or partial run", async () => {
   const calls = [];
+  const environment = { version: "fixture", renderer: "fixture" };
   const observed = await collectMemoryPairs(async (side, trial) => {
     calls.push([side, trial]); return receipt(side);
-  });
+  }, environment);
   assert.equal(observed.sessions.length, 6);
   assert.deepEqual(calls, [
     ["ocelli", 1], ["cornerstone", 1], ["cornerstone", 2],
@@ -99,10 +112,10 @@ test("three complete pairs alternate and cannot qualify a different browser or p
   let index = 0;
   await assert.rejects(collectMemoryPairs(async side => {
     const value = receipt(side); if (++index === 6) value.browser_version = "other"; return value;
-  }), /environment/);
+  }, environment), /environment/);
   await assert.rejects(collectMemoryPairs(async side => {
     const value = receipt(side); value.phases = []; return value;
-  }), /phase/);
+  }, environment), /phase/);
 });
 
 test("synthetic controller owns only its reports and refuses pixel failure before measurement", async () => {
@@ -115,9 +128,9 @@ test("synthetic controller owns only its reports and refuses pixel failure befor
     { version: "fixture", renderer: "fixture", defaults: {} }];
   const services = { exclusive: async () => {}, prepare, build: async () => ({}),
     checkPixels: async () => ({ metadata, verdict: { passes: true, low_information: false } }),
-    measureMemory: async () => {
+    measureMemory: async (_measure, environment) => {
       measurements += 1;
-      return collectMemoryPairs(async side => receipt(side));
+      return collectMemoryPairs(async side => receipt(side), environment);
     } };
   try {
     await writeFile(join(out, "comparison.json"), "standing equipped record");
@@ -126,18 +139,24 @@ test("synthetic controller owns only its reports and refuses pixel failure befor
     assert.equal(result.record.sessions.length, 6);
     assert.equal(measurements, 1);
     assert.equal(await readFile(join(out, "comparison.json"), "utf8"), "standing equipped record");
+    await assert.rejects(runComparison(context, { ...services,
+      checkPixels: async () => ({ metadata: metadata.map(entry => ({ ...entry, renderer: "other renderer" })),
+        verdict: { passes: true, low_information: false } }),
+    }), /comparison could not complete/);
+    assert.equal(measurements, 2);
+    await assert.rejects(readFile(join(out, "synthetic-memory.json"), "utf8"), { code: "ENOENT" });
     const refused = await runComparison(context, { ...services,
       checkPixels: async () => ({ metadata, verdict: { passes: false, low_information: true } }),
     });
     assert.equal(refused.state, "refused_pixels");
-    assert.equal(measurements, 1);
+    assert.equal(measurements, 2);
     assert.equal(JSON.parse(await readFile(join(out, "synthetic-memory.json"), "utf8")).state, "refused_pixels");
     assert.equal(await readFile(join(out, "comparison.json"), "utf8"), "standing equipped record");
     const environment = await runComparison(context, { ...services,
       checkPixels: async () => ({ metadata, environmentRefusal: "environment_mismatch" }),
     }).catch(error => error);
     assert.match(environment.message, /different versions or renderers/);
-    assert.equal(measurements, 1);
+    assert.equal(measurements, 2);
     assert.equal(await readFile(join(out, "comparison.json"), "utf8"), "standing equipped record");
   } finally { await rm(out, { recursive: true, force: true }); }
 });

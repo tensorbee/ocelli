@@ -461,7 +461,7 @@ their actual viewer workflow and matrix evidence before completion.
 | F-292 | E38.76 | - | Arrow labels survive Save and Load marks: a saved arrow's label is written to and read back from its DICOM SR TID 1500 group, so Load marks restores it as undo already does, with a round trip row for every labelled kind | All | 1w | F-284 | pending |
 | F-293 | E38.77 | - | Crosshair rotation and oblique cells following the linked cursor: an ocelli-volume oblique provider carries a centre and a roll, so dragging a crosshair rotates the other viewports about the dragged viewport's normal around the cursor point, and an oblique cell follows the patient-space cursor | All | 3w | F-252, F-203 | pending |
 | F-294 | E19.15 | S50 | Product-only README and runnable JavaScript usage in the npm package | Build | 1w | F-003, F-116 | in-progress |
-| F-295 | E38.78 | S50 | Comparative viewer memory investigation and cleanup of retired merged worktrees | All | 2w | F-216 | in-progress |
+| F-295 | E38.78 | S50 | Comparative viewer memory investigation and cleanup of retired merged worktrees | All | 2w | F-216 | done |
 
 ### M14, Out-of-core volume streaming
 

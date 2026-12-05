@@ -34,7 +34,8 @@ The equipped comparison and its hold remain separate.
 
 The production path uses the pinned reference, release viewer and comparator.
 The two viewers must pass the existing pixel precheck before three alternating
-pairs of fresh process cohorts run. Each session opens the generated stack,
+pairs of fresh process cohorts run. Each cohort must use the browser version
+and renderer qualified by that precheck. Each session opens the generated stack,
 scrolls using the standing protocol, applies nine window changes and releases
 the study while the browser remains alive. Required sample phases are baseline,
 settled first paint, scroll, window sequence and confirmed release. Each phase
@@ -43,11 +44,11 @@ validated footprint response, inside its recorded host-clock interval. Samples
 that began before the phase remain in raw evidence and cannot qualify it.
 
 The standing CT generator remains unchanged by default. The private selection
-adds eleven binary identity cells and high/low guards to each slice. Checks at
-first paint and the final settled scroll/window frame compare actual canvas
-samples with hand-derived LINEAR values, alongside requested and presented
-indices and selected-file identity. An ignored-key sequence or wrong slice
-cannot qualify only by dispatching the expected number of key events.
+adds eleven binary identity cells and high/low guards to each slice. The first
+paint, final scroll frame and final window frame each have a separate canvas
+witness. The witnesses compare actual canvas samples with hand-derived LINEAR
+values, requested and presented indices, and selected-file identity. The
+scroll witness is taken before the window changes can redraw the canvas.
 
 The macOS footprint collector includes the native viewer on the Ocelli side
 and the browser process tree on both sides. Its minimum pause between sampling
@@ -61,9 +62,75 @@ The post-release phase waits for the native held-file and frame counts to
 clear, or for the reference's dataset and image caches to purge. It retains
 the resulting counters alongside the process samples. Reference file-manager
 purge is confined to this terminal synthetic session, preserving the ordinary
-open path's cache-key policy. Controlled-host acquisition and attribution
-remain acceptance work until an actual complete receipt is recorded. This
-instrument introduces no performance target or product optimization.
+open path's cache-key policy.
+
+### Mac observation, 2026-12-05
+
+Three alternating pairs ran on a 16-core Apple M4 Max with 48 GiB RAM,
+Darwin 27.0.0, Chromium 151.0.7922.34, Playwright 1.62.1 and the Apple Metal
+renderer. The reference packages were both 5.8.2. The generated stack held
+1,693 CT slices. The initial rendered pixels matched exactly and all six
+sessions settled at physical frame 150 before and after the nine window
+changes. Sampling used a 250 ms minimum pause between collections. Other
+build work was active. Load averages after pixel precheck were 23.50, 22.70
+and 26.49, with 3.37 GB free. All six sessions dispatched 150 scroll key
+presses. Ocelli recorded 148 to 149 presentation changes and the reference
+recorded 60 to 75. The scroll rows describe matched input and final frames
+with different redraw delivery.
+
+| Median sampled footprint, decimal GB | Ocelli | Cornerstone3D |
+|--------------------------------------|-------:|--------------:|
+| Baseline | 0.653 | 0.646 |
+| First paint | 1.148 | 1.871 |
+| Scroll | 1.265 | 2.247 |
+| Window sequence | 1.276 | 2.262 |
+| After release | 1.294 | 2.256 |
+| Peak across the session | 1.294 | 2.262 |
+
+The reference's dataset cache reported 888.5 MB at first paint and after
+windowing. Its image cache reached 40.1 MB under the default 3 GiB cap,
+with eight decode workers. Ocelli's native cache reported 267.7 MB after
+windowing, under its 256 MiB cap with two decode permits. The browser's
+64 MiB grey cache held 49.3 to 49.8 MB over 188 to 190 entries. These are
+owner counters with different charge rules and lifetimes. Compare process
+footprint using the cohort samples above.
+
+The observed owners suggest three follow-up measurements, in this order:
+
+1. Isolate how long the local browser's selected files and the native encoded
+   bodies coexist before first paint. `readFolder` posts the whole selection
+   through `/file`, and the native held cache initially carries about 508
+   encoded entries. Test whether a metadata-first admission path could retain
+   the existing local reopen and identity behavior with fewer encoded bodies
+   held at once.
+2. Measure browser grey-cache entries by frame and display parameters. The
+   cache key includes display and window state. Measure reuse across the nine
+   window changes before deciding whether to retire settled variants earlier.
+3. Measure idle process footprint after release separately from the immediate
+   release phase, which had one qualifying sample per session. The reported
+   study owners cleared on both sides, while sampled footprint stayed close
+   to the window phase. Ocelli's native PID accounted for 300.0 to 301.8 MB
+   in those three immediate release samples.
+   Its reusable native frame pool retained 25.2 to 26.2 MB. The remaining
+   process footprint has no owner-level attribution in this receipt.
+
+The private report SHA-256 is
+`2d30360ac9387bfb77cfb2d1198bbb0cf661487cf626295465749355faf45c46`.
+It records the full sample cohorts, phase clocks, input identity, witness
+pixels, and exact source and build identities.
+
+A second set of three pairs used the same CT input, release binaries and
+reference bundle. Load averages after pixel precheck were 10.93, 14.29 and
+20.29. The pre-run macOS memory pressure query reported 45% system-wide
+memory free. Median sampled peaks were 1.291 GB for Ocelli and 2.149 GB for
+the reference. Both rendered the same initial pixels and settled at the
+same physical scroll and window frames. The reference dataset cache again
+reported 888.5 MB. Ocelli's active study owners again cleared, and the
+native buffer pool retained 25.2 to 27.3 MB at the immediate release check.
+The repeat's private report SHA-256 is
+`11ee94655ac7fd4957a87db3594d29e182317adba4bde2ca065f118465dfdc8b`.
+Both acquisitions support measuring the cache lifetimes above before a
+product change.
 
 ## The defect it exists to prevent
 

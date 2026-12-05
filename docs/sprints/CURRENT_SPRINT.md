@@ -24,7 +24,7 @@
 | F-276 | E30.8 | Pyramid means across differing rescales and padding | Rust | 2w | in-progress |
 | F-278 | E38.68 | Comparison page states what it is | TS | 1w | pending |
 | F-294 | E19.15 | Product-only README and runnable JavaScript usage in the npm package | Build | 1w | in-progress |
-| F-295 | E38.78 | Comparative viewer memory investigation and cleanup of retired merged worktrees | All | 2w | in-progress |
+| F-295 | E38.78 | Comparative viewer memory investigation and cleanup of retired merged worktrees | All | 2w | done |
 
 `grep -c '^| F-[0-9]' docs/sprints/CURRENT_SPRINT.md` counts the sprint stories.
 `python3 scripts/sprint_workflow.py status` reports the current workflow state.

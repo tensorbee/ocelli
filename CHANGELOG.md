@@ -10,6 +10,7 @@ Repository bootstrap. Nothing is published.
 
 ### Added
 
+- The benchmark runner records paired viewer memory and cache ownership on a generated CT stack.
 - The local viewer has a Light and Dark switch. Images, Use and More share the saved choice.
 - The folder viewer uses keyboard-accessible Radix Select controls for its pickers, including in fullscreen.
 

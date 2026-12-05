@@ -792,7 +792,7 @@ export async function measureSyntheticMemorySession(side, context, directory) {
     await phase("scroll", async () => {
       const result = await scroll(actor);
       qualifyMemoryScroll(result);
-      attribution.scroll = result;
+      attribution.scroll = { ...result, witness: await syntheticMemoryWitness(actor, result.keys, 40) };
     });
     await phase("windows", async () => {
       const windowStart = sampler.now();
@@ -1083,7 +1083,7 @@ async function executeComparison(options = {}, services = {}) {
     }
     if (syntheticMemory) {
       const observed = await (services.measureMemory || collectMemoryPairs)((side) =>
-        measureSyntheticMemorySession(side, context, inputs.directories["synthetic-ct"]));
+        measureSyntheticMemorySession(side, context, inputs.directories["synthetic-ct"]), info[0]);
       checkSignal();
       if (context.source) {
         const after = await sourceIdentity();

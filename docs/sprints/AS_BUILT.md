@@ -6847,3 +6847,48 @@ feature-availability, corpus, build-targets and benchmarks.
 
 **User-facing documentation.** README, Use and More describe the actual
 producer, the supported paths and the named refusals.
+
+## F-295, Comparative viewer memory investigation and retired worktree cleanup, completed 2026-12-05
+
+**What was built.** The benchmark harness measures both viewers on the same
+synthetic CT stack. It checks actual settled canvas pixels before and after
+window changes and counts the full product process cohorts. The report
+records observed memory and cache ownership, and identifies measurements
+for encoded input, browser grey variants and post-release residency.
+One clean archived checkout was removed after its merged HEAD and local
+inventory were verified. Its metadata and patches remain in the archive.
+
+**HLD sections implemented.** 20, cache and allocation, 26, performance
+measurement, and 27.2, synthetic fixture verification.
+
+**Deviations.** D-11 supplies the existing reference pin.
+
+**Crates / packages modified.** Benchmark comparison runner and reference
+benchmark page. The collector reads the existing native folder viewer census.
+
+**Tests added.** Receipt, phase-boundary and cache-release controls verify
+complete process samples, matched environments, visible scroll pixels and
+recovery after release. Isolated checks distinguish stale canvas contents
+from a valid later window redraw. Five actual comparison browser cases and
+32 explicit release benchmark controls passed.
+
+**Fixture provenance.** The synthetic 1,693-frame CT stack uses physical
+frame markers with PS3.3 C.11.2.1.2.1 LINEAR values. Retired checkout
+eligibility comes from the Git ancestry and recorded directory inventory.
+
+**Verification.** Two complete Mac acquisitions supplied three pairs each,
+with exact pixel prechecks and matched final frame identities. The measured
+cohorts, source identities and observed host conditions are linked by
+receipt digest in `docs/lld/benchmarks.md`. The completion commit records
+the exact feature-profile result.
+
+**Corpus.** The feature profile uses the manifest-verified Mac corpus.
+The comparative measurement itself uses generated CT only.
+
+**Tier coverage.** The Ocelli folder CPU canvas and pinned Cornerstone3D
+WebGL path were measured on Chromium with Apple Metal.
+
+**LLD updated.** `docs/lld/benchmarks.md`.
+
+**User-facing documentation.** The benchmark guide records reproduction
+steps, the observed phase figures and their scope.
