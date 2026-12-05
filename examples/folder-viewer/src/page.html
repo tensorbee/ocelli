@@ -1197,6 +1197,7 @@
             <option value="0">Grayscale</option><option value="1">Stops</option>
           </select></viewer-select></label>
         </fieldset>
+        <output class="fusion-readiness" aria-live="polite" hidden></output>
         <button type="button" class="fusion-close" hidden>End fusion</button>
       </div>
     </div>
@@ -16334,6 +16335,7 @@ function ensureViewport(cell) {
       fusionBar: node.querySelector(".fusion-controls"),
       fusionOverlay: node.querySelector(".fusion-overlay"),
       fusionSides: node.querySelectorAll("[data-fusion-side]"),
+      fusionReadiness: node.querySelector(".fusion-readiness"),
       fusionClose: node.querySelector(".fusion-close"),
       corners: {
         tl: node.querySelector(".overlay.tl"),
@@ -18878,6 +18880,17 @@ function volumeFusionRestoreAppearance(fusion, refused) {
   return changed;
 }
 
+function volumeFusionPresentation(reply) {
+  const { width, height, rect, absentBack, absentFront } = reply;
+  if (reply.ready !== true || !Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0 ||
+      !Array.isArray(rect) || rect.length !== 4 || !rect.every(Number.isFinite) ||
+      rect[0] < 0 || rect[1] < 0 || rect[2] <= 0 || rect[3] <= 0) return null;
+  const pixels = width * height;
+  if (!Number.isSafeInteger(pixels) || !Number.isInteger(absentBack) || absentBack < 0 || absentBack > pixels ||
+      !Number.isInteger(absentFront) || absentFront < 0 || absentFront > pixels) return null;
+  return { ready: true, width, height, rect, absentBack, absentFront };
+}
+
 function volumeFusionFlush(vp) {
   const fusion = vp.mprFusion;
   if (!volumeFusionCurrent(vp, fusion)) {
@@ -18908,12 +18921,10 @@ function volumeFusionFlush(vp) {
       return;
     }
     fusion.inFlight = false;
-    const matches = volumeFusionMatches(vp, fusion, reply, id, "fusionFacts") &&
+    const presentation = volumeFusionMatches(vp, fusion, reply, id, "fusionFacts") &&
       reply.serial === request.serial && reply.mode === request.mode && reply.index === request.index &&
-      Number.isInteger(reply.width) && reply.width > 0 && Number.isInteger(reply.height) && reply.height > 0 &&
-      Array.isArray(reply.rect) && reply.rect.length === 4 && reply.rect.every(Number.isFinite) &&
-      reply.rect[0] >= 0 && reply.rect[1] >= 0 && reply.rect[2] > 0 && reply.rect[3] > 0;
-    if (!matches) {
+      volumeFusionPresentation(reply);
+    if (!presentation) {
       volumeRefuseSentence(reply?.ok === false ? reply : { name: "fusion-not-presented" });
       if (!fusion.applied) {
         volumeFusionLeave(vp, false);
@@ -18929,7 +18940,7 @@ function volumeFusionFlush(vp) {
       leavePointerFor(vp);
       fusion.probe = null;
       fusion.applied = appearance;
-      fusion.presentation = { width: reply.width, height: reply.height, rect: reply.rect };
+      fusion.presentation = presentation;
       volumeLayout(vp);
     }
     fusion.dirty = !volumeFusionAppearanceEquals(fusion.settings, fusion.applied);
@@ -18992,8 +19003,15 @@ function volumeFusionSendProbe(vp, fusion) {
 }
 
 function volumeFusionSync(vp, restore = null) {
-  const { fusionBar, fusionOverlay, fusionSides, fusionClose } = vp.dom;
+  const { fusionBar, fusionOverlay, fusionSides, fusionReadiness, fusionClose } = vp.dom;
   const fusion = vp.mprFusion;
+  const presentation = fusion?.presentation;
+  fusionReadiness.hidden = !presentation;
+  const pixels = presentation ? presentation.width * presentation.height : 0;
+  const coverage = presentation
+    ? `Ready · Base ${presentation.absentBack} of ${pixels} absent · Overlay ${presentation.absentFront} of ${pixels} absent`
+    : "";
+  if (fusionReadiness.textContent !== coverage) fusionReadiness.textContent = coverage;
   const count = layout.columns * layout.rows;
   fusionBar.hidden = !fusion && (!vp.mprMode || vp.remoteDisplayed || vp.mprRemote || (count < 2 && seriesList.length < 2));
   if (fusionBar.hidden) return;

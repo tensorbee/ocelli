@@ -1931,7 +1931,7 @@ describe("F254 settled local fusion page", () => {
       mprShownSnap: { seq: 6 }, mprSendSeq: 6, mprFacts: { width: 32, height: 16 },
       mprWindow: { center: cell ? 35 : 2, width: 2, fn: "LINEAR" },
       mprSentWidth: 300, mprSentHeight: 220,
-      mprFusion: null as null | { applied: Record<string, Record<string, number>> | null },
+      mprFusion: null as null | { applied: Record<string, Record<string, number>> | null; presentation: unknown },
       mprPlaneDirty: false, dom: { fusionBar: {} },
     });
     const base = makeView(0, "base", 11);
@@ -1954,7 +1954,7 @@ describe("F254 settled local fusion page", () => {
       "volumeFusionRelease", "volumeFusionLeave", "volumeFusionSourceLeaving", "volumeFusionEnter", "volumeFusionPrepare",
       "volumeFusionStageLocal", "volumeFusionCancelLocal", "volumeFusionKeepLocal", "volumeFusionLocalPost", "volumeStagePlan",
       "volumeFusionControl", "volumeFusionSetting", "volumeFusionAppearanceEquals", "volumeFusionRestoreAppearance",
-      "FUSION_APPEARANCE_FIELDS", "volumeFusionFlush", "volumeFlush", "mprCell", "volumeWindowMessage", "volumeWindowFnWire",
+      "FUSION_APPEARANCE_FIELDS", "volumeFusionPresentation", "volumeFusionFlush", "volumeFlush", "mprCell", "volumeWindowMessage", "volumeWindowFnWire",
       "volumeFusionQueueProbe", "volumeFusionProbeSelected", "volumeFusionSendProbe",
     ], {
       volumeWorker: worker, volumeSpawn: 2, volumeNextId: 1,
@@ -1975,7 +1975,8 @@ describe("F254 settled local fusion page", () => {
     const pair = { back: { series: 5, residencyId: 11 }, front: { series: 7, residencyId: 13 } };
     const serial = 0xfedc_ba98_7654_3210n;
     const prepared = { kind: "fusionPrepared", id: 1, viewport: 0, generation: 3, ok: true, serial, ...pair };
-    const drawn = { ...prepared, kind: "fusionFacts", id: 2, mode: 1, index: 4, width: 2, height: 2, rect: [0, 35, 300, 150] };
+    const drawn = { ...prepared, kind: "fusionFacts", id: 2, mode: 1, index: 4, width: 2, height: 2,
+      rect: [0, 35, 300, 150], ready: true, absentBack: 0, absentFront: 0 };
     return { p, base, overlay, messages, layout, refuse, syncFusion, prepared, drawn, serial, pair, ordinaryPlane, fileWindow,
       paintValue, valueState };
   }
@@ -2249,6 +2250,24 @@ describe("F254 settled local fusion page", () => {
     messages[6]?.done?.({ ...probe, id: 7, column: 0, row: 1 });
     expect(valueState.shown).toBe("");
     expect(paintValue).toHaveBeenCalledTimes(2);
+  });
+
+  it("accepts full absence as ready and refuses invalid coverage while retaining committed facts", () => {
+    const { p, base, overlay, messages, prepared, drawn, refuse } = setup();
+    p.call("volumeFusionEnter", base, overlay);
+    messages[0]?.done?.(prepared);
+    p.call("volumeFusionFlush", base);
+    messages[1]?.done?.({ ...drawn, absentFront: 4 });
+    const getPresented = () => base.mprFusion?.presentation;
+    const held = getPresented();
+    expect(held).toEqual({ ready: true, width: 2, height: 2, rect: [0, 35, 300, 150], absentBack: 0, absentFront: 4 });
+    p.call("volumeFusionSetting", base, "front", "opacity", 0.25);
+    p.call("volumeFusionFlush", base);
+    messages[2]?.done?.({ ...drawn, id: 3, absentFront: 5 });
+    expect(refuse).toHaveBeenCalledExactlyOnceWith({ name: "fusion-not-presented" });
+    expect(getPresented()).toBe(held);
+    expect(p.call("volumeFusionPresentation", { ...drawn, ready: false })).toBeNull();
+    expect(p.call("volumeFusionPresentation", { ...drawn, absentBack: 0.5 })).toBeNull();
   });
 
   it("keeps keyboard navigation on the fusion opacity and invert inputs", () => {

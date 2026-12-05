@@ -334,6 +334,11 @@ async function fusedDisplay(browser, url, folder, tier, direct) {
   assert.equal(initial.reply.serial, prepare.reply.serial);
   assert.deepEqual([initial.reply.width, initial.reply.height], [2, 2]);
   assert.ok(initial.reply.sampleUploads > 0n);
+  assert.equal(initial.reply.ready, true);
+  assert.deepEqual([initial.reply.absentBack, initial.reply.absentFront], [0, 0]);
+  await cell.locator(".fusion-readiness").waitFor({ state: "visible" });
+  assert.equal(await cell.locator(".fusion-readiness").textContent(),
+    "Ready · Base 0 of 4 absent · Overlay 0 of 4 absent");
 
   await choosePicker(page, cell.locator('select[aria-label="Fusion overlay palette"]'), "1");
   const stops = await waitExchange(page, { command: "fusion", reply: "fusionFacts", after: initial.request.id, opacity: 0.5, preset: 1 });
@@ -347,6 +352,8 @@ async function fusedDisplay(browser, url, folder, tier, direct) {
   const quarter = await waitExchange(page, { command: "fusion", reply: "fusionFacts", after: stops.request.id, opacity: 0.25, preset: 1 });
   assert.equal(quarter.reply.ok, true, quarter.reply.name);
   assert.equal(quarter.request.back.opacity, 1);
+  assert.equal(quarter.reply.ready, true);
+  assert.deepEqual([quarter.reply.absentBack, quarter.reply.absentFront], [0, 0]);
   assert.equal(quarter.reply.sampleUploads, stops.reply.sampleUploads, "opacity keeps the exact sampled planes");
   assert.equal(quarter.reply.submissions, stops.reply.submissions + 1n);
   assert.equal(quarter.reply.rect[2], 2 * quarter.reply.rect[3], "the device rectangle fits the base's 2:1 physical extent");
