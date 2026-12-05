@@ -5848,13 +5848,15 @@ impl RenderGraph {
         if self.fusion_surface.is_some() {
             return Err(FusionError::Unavailable);
         }
-        self.stage_fusion(ctx, adapter, request)
+        self.stage_fusion(ctx, adapter, request, None)
     }
 
     /// Stage fusion for a cell that already owns a configured GPU surface.
     ///
     /// The copy runs in the same submission as the two fusion passes. A
     /// failed acquisition leaves the stamp pending and the old pixels held.
+    /// The source ids identify two immutable resident lifetimes in back,
+    /// then front order. Replace an id whenever that volume changes.
     ///
     /// # Errors
     ///
@@ -5865,6 +5867,7 @@ impl RenderGraph {
         ctx: &GpuContext,
         adapter: &ResolvedAdapter,
         target: FusionViewportTarget,
+        source_ids: [u64; 2],
         request: &FusionRequest<'_>,
     ) -> Result<FusionViewportStamp, FusionViewportError> {
         if self.tier == Tier::Cpu {
@@ -5886,7 +5889,7 @@ impl RenderGraph {
             .fusion
             .as_ref()
             .is_none_or(|held| !held.matches_extent(request.plane));
-        self.stage_fusion(ctx, adapter, request)?;
+        self.stage_fusion(ctx, adapter, request, Some(source_ids))?;
         let view = self.fusion.as_ref().ok_or(FusionError::Unavailable)?;
         if let Some(held) = self.fusion_surface.as_ref()
             && held.target == target
@@ -5916,19 +5919,21 @@ impl RenderGraph {
         Ok(stamp)
     }
 
-    /// Whether this draw reached the bound cell's graph presentation.
+    /// The fitted rectangle for the exact graph presentation stamp.
     ///
     /// The WebGL2 worker also confirms its private surface copy before
     /// publishing a reply. A failed copy dirties the row for another tick.
     #[must_use]
-    pub fn fusion_viewport_presented(&self, stamp: FusionViewportStamp) -> bool {
-        self.fusion_surface.as_ref().is_some_and(|pass| {
-            pass.drawn == Some(stamp)
-                && self.fusion_surface_extent(pass.target.viewport) == Some(pass.target.extent)
-                && self
-                    .slot_state(pass.target.viewport)
-                    .is_ok_and(|state| !state.dirty.any())
-        })
+    pub fn presented_fusion_rect(&self, stamp: FusionViewportStamp) -> Option<[f32; 4]> {
+        let pass = self.fusion_surface.as_ref()?;
+        if pass.stamp != stamp
+            || pass.drawn != Some(stamp)
+            || self.fusion_surface_extent(pass.target.viewport) != Some(pass.target.extent)
+            || self.slot_state(pass.target.viewport).ok()?.dirty.any()
+        {
+            return None;
+        }
+        Some(pass.rect)
     }
 
     /// Release the fusion binding if this row owns it.
@@ -5964,6 +5969,7 @@ impl RenderGraph {
         ctx: &GpuContext,
         adapter: &ResolvedAdapter,
         request: &FusionRequest<'_>,
+        sources: Option<[u64; 2]>,
     ) -> Result<(), FusionError> {
         if matches!(ctx.state(), crate::gpu::DeviceState::Lost(_)) {
             return Err(FusionError::Unavailable);
@@ -5973,7 +5979,7 @@ impl RenderGraph {
             let dirty = view.map(|view| view.dirty()).unwrap_or(Dirty::full());
             let stamp = view.map(|view| view.stamp());
             let uid = view.and_then(|view| view.uid());
-            fusion::decide(self.tier, request, dirty, stamp.as_ref(), uid)
+            fusion::decide(self.tier, request, dirty, stamp.as_ref(), uid, sources)
         };
         match decision {
             fusion::Decision::Refuse(err) => Err(err),

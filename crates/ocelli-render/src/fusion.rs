@@ -247,6 +247,12 @@ struct Bound {
 }
 
 #[derive(Clone, Copy, PartialEq)]
+enum FusionSamples {
+    Content([u64; 2]),
+    Resident([u64; 2]),
+}
+
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct FusionStamp {
     opacity_a: u32,
     opacity_b: u32,
@@ -255,8 +261,7 @@ pub(crate) struct FusionStamp {
     table_a: u64,
     table_b: u64,
     plane: FusionPlane,
-    samples_a: u64,
-    samples_b: u64,
+    samples: FusionSamples,
     geometry_a: u64,
     geometry_b: u64,
 }
@@ -352,6 +357,7 @@ impl FusionLedger {
             self.dirty,
             self.bound.as_ref().map(|bound| &bound.stamp),
             self.bound.as_ref().map(|bound| bound.uid.as_str()),
+            None,
         );
         match decision {
             Decision::Refuse(err) => Err(err),
@@ -380,6 +386,7 @@ pub(crate) fn decide(
     dirty: Dirty,
     bound_stamp: Option<&FusionStamp>,
     bound_uid: Option<&str>,
+    resident_sources: Option<[u64; 2]>,
 ) -> Decision {
     if tier == Tier::Cpu {
         return Decision::Refuse(FusionError::TierCUnavailable);
@@ -415,8 +422,15 @@ pub(crate) fn decide(
         table_a: table_hash(request.colormap_a),
         table_b: table_hash(request.colormap_b),
         plane: *request.plane,
-        samples_a: sample_hash(request.volume_a),
-        samples_b: sample_hash(request.volume_b),
+        samples: resident_sources.map_or_else(
+            || {
+                FusionSamples::Content([
+                    sample_hash(request.volume_a),
+                    sample_hash(request.volume_b),
+                ])
+            },
+            FusionSamples::Resident,
+        ),
         geometry_a: geometry_hash(request.volume_a),
         geometry_b: geometry_hash(request.volume_b),
     };
@@ -1147,8 +1161,7 @@ pub(crate) fn stage(
 }
 
 fn same_samples(held: &FusionStamp, next: &FusionStamp) -> bool {
-    held.samples_a == next.samples_a
-        && held.samples_b == next.samples_b
+    held.samples == next.samples
         && held.geometry_a == next.geometry_a
         && held.geometry_b == next.geometry_b
         && held.plane == next.plane
@@ -1744,6 +1757,60 @@ mod format_decision {
             allowed_usages: wgpu::TextureUsages::COPY_SRC,
             flags: wgpu::TextureFormatFeatureFlags::empty(),
         }
+    }
+
+    #[test]
+    fn a_new_residency_does_not_reuse_the_previous_fusion_sample_binding() {
+        use super::{FusionSamples, FusionStamp, same_samples};
+        use ocelli_volume::FusionPlane;
+
+        let voi = super::VoiParams {
+            center: 40.0,
+            width: 400.0,
+            slope: 1.0,
+            intercept: 0.0,
+            ymin: 0.0,
+            ymax: 255.0,
+            fn_kind: 1,
+            invert: 0,
+        };
+        let base = FusionStamp {
+            opacity_a: 1.0_f32.to_bits(),
+            opacity_b: 0.5_f32.to_bits(),
+            voi_a: voi,
+            voi_b: voi,
+            table_a: 0,
+            table_b: 0,
+            plane: FusionPlane {
+                origin: ocelli_core::Pt::new(0.0, 0.0, 0.0),
+                row_dir: (1.0, 0.0, 0.0),
+                column_dir: (0.0, 1.0, 0.0),
+                column_mm: 1.0,
+                row_mm: 1.0,
+                width: 1,
+                height: 1,
+            },
+            samples: FusionSamples::Resident([10, 11]),
+            geometry_a: 13,
+            geometry_b: 14,
+        };
+        let warm = FusionStamp {
+            opacity_b: 0.25_f32.to_bits(),
+            ..base
+        };
+        let replacement = FusionStamp {
+            samples: FusionSamples::Resident([10, 12]),
+            ..warm
+        };
+        assert!(same_samples(&base, &warm));
+        assert!(!same_samples(&base, &replacement));
+        assert!(!same_samples(
+            &base,
+            &FusionStamp {
+                samples: FusionSamples::Content([10, 11]),
+                ..base
+            },
+        ));
     }
 
     #[test]

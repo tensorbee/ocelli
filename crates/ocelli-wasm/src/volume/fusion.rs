@@ -2,6 +2,9 @@
 
 use super::{CAPACITY, Residency, VolumeError, VolumeRefusal, VolumeWorker};
 
+#[cfg(target_arch = "wasm32")]
+mod draw;
+
 #[derive(Clone, Copy)]
 pub(super) struct FusionSource {
     pub(super) series: u32,
@@ -24,9 +27,29 @@ pub(super) struct FusionPairs {
     pending: Option<FusionTicket>,
     serial: u64,
     generations: [Option<u32>; CAPACITY],
+    #[cfg(target_arch = "wasm32")]
+    applied: Option<draw::AppliedFusion>,
 }
 
 impl FusionPairs {
+    fn ticket(
+        &self,
+        viewport: u32,
+        generation: u32,
+        serial: u64,
+    ) -> Result<FusionTicket, VolumeRefusal> {
+        // A held frame can still be restored while a replacement is pending.
+        // Only the latest ticket may draw or release through the worker ABI.
+        self.pending
+            .or(self.active)
+            .filter(|ticket| {
+                ticket.viewport == viewport
+                    && ticket.generation == generation
+                    && ticket.serial == serial
+            })
+            .ok_or(VolumeRefusal::FusionStale)
+    }
+
     pub(super) fn pins(&self, id: u64) -> bool {
         self.active
             .iter()
@@ -35,12 +58,6 @@ impl FusionPairs {
     }
 }
 
-// The browser ABI and surface transaction will call these methods together.
-// Native controls exercise the same transaction before wiring that adapter.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the fusion worker adapter is staged separately")
-)]
 impl VolumeWorker {
     pub(super) fn prepare_fusion(
         &mut self,
@@ -192,6 +209,8 @@ impl VolumeWorker {
             self.fusion.pending = None;
         } else if self.fusion.active == Some(ticket) {
             self.fusion.active = None;
+            #[cfg(target_arch = "wasm32")]
+            self.clear_applied_fusion(ticket.viewport);
         } else {
             return false;
         }
@@ -217,6 +236,8 @@ impl VolumeWorker {
             .filter(|ticket| ticket.viewport == viewport)
         {
             self.fusion.active = None;
+            #[cfg(target_arch = "wasm32")]
+            self.clear_applied_fusion(viewport);
             self.release_fusion_sources(ticket);
         }
     }
@@ -238,5 +259,44 @@ impl VolumeWorker {
         {
             self.residencies.remove(index);
         }
+    }
+}
+
+#[cfg(test)]
+mod tickets {
+    use super::{FusionPairs, FusionTicket, VolumeRefusal};
+
+    #[test]
+    fn draw_and_release_select_only_the_exact_worker_ticket() {
+        let old = FusionTicket {
+            serial: 3,
+            viewport: 0,
+            generation: 10,
+            sources: [24, 25],
+        };
+        let new = FusionTicket {
+            serial: 4,
+            viewport: 0,
+            generation: 11,
+            sources: [24, 26],
+        };
+        let mut pairs = FusionPairs {
+            active: Some(old),
+            pending: Some(new),
+            ..FusionPairs::default()
+        };
+
+        assert_eq!(pairs.ticket(0, 10, 3), Err(VolumeRefusal::FusionStale));
+        assert!(
+            pairs.pins(25),
+            "the published pair stays usable for restoration"
+        );
+        assert_eq!(pairs.ticket(0, 11, 4), Ok(new));
+        assert_eq!(pairs.ticket(0, 10, 4), Err(VolumeRefusal::FusionStale));
+        assert_eq!(pairs.ticket(1, 11, 4), Err(VolumeRefusal::FusionStale));
+        pairs.pending = None;
+        pairs.active = Some(new);
+        assert_eq!(pairs.ticket(0, 10, 3), Err(VolumeRefusal::FusionStale));
+        assert_eq!(pairs.ticket(0, 11, 4), Ok(new));
     }
 }

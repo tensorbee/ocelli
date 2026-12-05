@@ -323,6 +323,12 @@ pub enum VolumeRefusal {
     FusionFrame,
     /// The requested pair no longer belongs to this viewport generation.
     FusionStale,
+    /// The fusion opacity or preset is outside the supported controls.
+    FusionControls,
+    /// The requested fusion frame did not reach the matching surface.
+    FusionNotPresented,
+    /// The fusion provider cannot use the GPU formats or resources.
+    FusionUnavailable,
     /// Pending remote bodies would exceed the encoded staging budget.
     RemoteStageBudget,
 }
@@ -435,6 +441,9 @@ impl VolumeRefusal {
             Self::FusionActive => 76,
             Self::FusionFrame => 77,
             Self::FusionStale => 78,
+            Self::FusionControls => 79,
+            Self::FusionNotPresented => 80,
+            Self::FusionUnavailable => 81,
             Self::RemoteStageBudget => 69,
         }
     }
@@ -526,6 +535,9 @@ impl VolumeRefusal {
             Self::FusionActive => "fusion-active",
             Self::FusionFrame => "fusion-frame-mismatch",
             Self::FusionStale => "fusion-stale",
+            Self::FusionControls => "fusion-controls",
+            Self::FusionNotPresented => "fusion-not-presented",
+            Self::FusionUnavailable => "fusion-unavailable",
             Self::RemoteStageBudget => "remote-stage-budget",
         }
     }
@@ -16440,6 +16452,11 @@ mod tests {
             VolumeRefusal::FusionActive => codes.push(VolumeRefusal::FusionActive.code()),
             VolumeRefusal::FusionFrame => codes.push(VolumeRefusal::FusionFrame.code()),
             VolumeRefusal::FusionStale => codes.push(VolumeRefusal::FusionStale.code()),
+            VolumeRefusal::FusionControls => codes.push(VolumeRefusal::FusionControls.code()),
+            VolumeRefusal::FusionNotPresented => {
+                codes.push(VolumeRefusal::FusionNotPresented.code())
+            }
+            VolumeRefusal::FusionUnavailable => codes.push(VolumeRefusal::FusionUnavailable.code()),
             VolumeRefusal::RemoteStageBudget => codes.push(VolumeRefusal::RemoteStageBudget.code()),
             VolumeRefusal::Volume(_) => {}
         }
@@ -16639,6 +16656,9 @@ mod tests {
             VolumeRefusal::FusionActive,
             VolumeRefusal::FusionFrame,
             VolumeRefusal::FusionStale,
+            VolumeRefusal::FusionControls,
+            VolumeRefusal::FusionNotPresented,
+            VolumeRefusal::FusionUnavailable,
             VolumeRefusal::RemoteStageBudget,
         ] {
             push_outer_code(&mut codes, &token);
