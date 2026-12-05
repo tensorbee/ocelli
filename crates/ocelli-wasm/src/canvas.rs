@@ -224,9 +224,12 @@ pub(crate) fn resize_offscreen_canvas_checked(
         if table.webgl.is_some() {
             return resize_bound(&mut table, index, extent);
         }
-        canvas.set_width(extent.0);
-        canvas.set_height(extent.1);
-        resize_bound(&mut table, index, extent)
+        resize_bound(&mut table, index, extent)?;
+        if canvas.width() != extent.0 || canvas.height() != extent.1 {
+            canvas.set_width(extent.0);
+            canvas.set_height(extent.1);
+        }
+        Ok(())
     })
 }
 
@@ -442,8 +445,10 @@ pub(crate) fn with_volume_surface_row<R>(
         let result = body(graph, context, adapter, id, state);
         if let Some(webgl) = webgl
             && graph.submissions() != before
+            && let Err(refusal) = webgl.publish(graph)
         {
-            webgl.publish(graph)?;
+            graph.retry_volume_publication();
+            return Err(refusal);
         }
         result
     })

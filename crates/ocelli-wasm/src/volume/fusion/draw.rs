@@ -16,7 +16,7 @@ use crate::canvas::with_volume_surface_row;
 
 use super::super::{
     CellWindow, PlaneRequest, VolumeRefusal, VolumeWorker, chain_of, function_wire, mapped_request,
-    parse_window, with_worker,
+    parse_window, resize_surface_reason, with_worker,
 };
 use super::{FusionSource, FusionTicket};
 
@@ -25,8 +25,10 @@ const LOCAL_PREPARE_BYTES: usize = 40;
 const TICKET_BYTES: usize = 20;
 const PREPARE_WINDOW_BYTES: usize = 40;
 const DRAW_BYTES: usize = 80;
+const RESIZED_DRAW_BYTES: usize = 104;
 const FACTS_BYTES: usize = 60;
 const COVERAGE_FACTS_BYTES: usize = 80;
+const RESIZED_FACTS_BYTES: usize = 88;
 const PROBE_BYTES: usize = 40;
 const POINT_BYTES: usize = 72;
 
@@ -112,6 +114,7 @@ pub(super) struct AppliedFusion {
     plane: FusionPlane,
     stamp: FusionViewportStamp,
     presentation: FusionPresentation,
+    extent: [u32; 2],
     uploads: u64,
     submissions: u64,
 }
@@ -126,11 +129,15 @@ impl AppliedFusion {
         }
         write_u64(reply, 44, self.uploads);
         write_u64(reply, 52, self.submissions);
-        if reply.byte_length() == COVERAGE_FACTS_BYTES {
+        if reply.byte_length() >= COVERAGE_FACTS_BYTES {
             let [back_absent, front_absent] = self.presentation.absent;
             reply.set_uint32_endian(60, 1, true);
             write_u64(reply, 64, back_absent);
             write_u64(reply, 72, front_absent);
+        }
+        if reply.byte_length() == RESIZED_FACTS_BYTES {
+            reply.set_uint32_endian(80, self.extent[0], true);
+            reply.set_uint32_endian(84, self.extent[1], true);
         }
     }
 }
@@ -204,20 +211,28 @@ pub fn volume_fusion_prepare(request: &DataView, reply: &DataView) -> bool {
 /// size, fitted device rect and u64 upload and submission counts. An
 /// extended reply appends u32 readiness and the u64 base and overlay
 /// absence counts. Readiness is 1 on a matched presentation, including
-/// a source whose samples are all absent.
+/// a source whose samples are all absent. A settled-pair resize appends
+/// three f64 CSS extent and DPR words to the command. Its reply adds the
+/// two u32 physical backing dimensions after the coverage lanes.
 #[wasm_bindgen(js_name = volume_fusion_draw)]
 pub fn volume_fusion_draw(request: &DataView, reply: &DataView) -> bool {
-    if request.byte_length() != DRAW_BYTES
-        || !matches!(reply.byte_length(), FACTS_BYTES | COVERAGE_FACTS_BYTES)
+    let resizing = request.byte_length() == RESIZED_DRAW_BYTES;
+    if !(resizing && reply.byte_length() == RESIZED_FACTS_BYTES
+        || request.byte_length() == DRAW_BYTES
+            && matches!(reply.byte_length(), FACTS_BYTES | COVERAGE_FACTS_BYTES))
     {
         return false;
     }
-    if reply.byte_length() == COVERAGE_FACTS_BYTES {
+    if reply.byte_length() >= COVERAGE_FACTS_BYTES {
         // A reused reply must never carry an earlier frame's coverage on a
         // refusal. The original 60-byte reply contract is unchanged.
         reply.set_uint32_endian(60, 0, true);
         write_u64(reply, 64, 0);
         write_u64(reply, 72, 0);
+    }
+    if resizing {
+        reply.set_uint32_endian(80, 0, true);
+        reply.set_uint32_endian(84, 0, true);
     }
     let input = read_ticket(request);
     let result = with_worker(|worker| {
@@ -227,8 +242,14 @@ pub fn volume_fusion_draw(request: &DataView, reply: &DataView) -> bool {
         if ticket.sources != input.sources {
             return Err(VolumeRefusal::WrongResidency);
         }
-        let result =
-            Controls::read(request).and_then(|controls| worker.draw_fusion(ticket, controls));
+        let result = Controls::read(request).and_then(|controls| {
+            if resizing {
+                let extent = [80, 88, 96].map(|at| request.get_float64_endian(at, true));
+                worker.resize_fusion(ticket, controls, extent)
+            } else {
+                worker.draw_fusion(ticket, controls)
+            }
+        });
         if result.is_err() && worker.fusion.pending == Some(ticket) {
             worker.cancel_fusion(ticket);
         }
@@ -346,6 +367,64 @@ fn write_ticket(view: &DataView, ticket: FusionTicket) {
 }
 
 impl VolumeWorker {
+    fn resize_fusion(
+        &mut self,
+        ticket: FusionTicket,
+        controls: Controls,
+        [width, height, dpr]: [f64; 3],
+    ) -> Result<AppliedFusion, VolumeRefusal> {
+        let previous = self
+            .fusion
+            .applied
+            .filter(|frame| frame.ticket == ticket)
+            .ok_or(VolumeRefusal::FusionStale)?;
+        if super::super::glue::device_lost() {
+            return Err(VolumeRefusal::DeviceLost);
+        }
+        let index = self.cell_index(ticket.viewport)?;
+        let cell = self
+            .cells
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or(VolumeRefusal::NoCell)?;
+        let [old_width, old_height, old_dpr] = [cell.css_width, cell.css_height, cell.dpr];
+        let canvas = self
+            .gpu_canvases
+            .get(index)
+            .and_then(Clone::clone)
+            .ok_or(VolumeRefusal::NoSurface)?;
+        let configure = |width, height, dpr| {
+            crate::canvas::resize_offscreen_canvas_checked(
+                ticket.viewport,
+                &canvas,
+                width,
+                height,
+                dpr,
+            )
+            .map_err(resize_surface_reason)
+        };
+        configure(width, height, dpr)?;
+        self.resize_cell(ticket.viewport, width, height, dpr)?;
+        let result = self.render_fusion(ticket, controls, &mut None);
+        match result {
+            Ok(frame) => {
+                self.fusion.applied = Some(frame);
+                Ok(frame)
+            }
+            Err(refusal) => {
+                // The originally applied box belongs to this pair, even
+                // when a lost device cannot restore pixels in this call.
+                self.resize_cell(ticket.viewport, old_width, old_height, old_dpr)?;
+                if !super::super::glue::device_lost()
+                    && configure(old_width, old_height, old_dpr).is_ok()
+                {
+                    self.restore_fusion_surface(ticket.viewport, previous.row);
+                }
+                Err(refusal)
+            }
+        }
+    }
+
     fn draw_fusion(
         &mut self,
         ticket: FusionTicket,
@@ -444,6 +523,7 @@ impl VolumeWorker {
                 plane,
                 stamp,
                 presentation,
+                extent: [width, height],
                 uploads: graph.fusion_sample_uploads(),
                 submissions: graph.submissions(),
             })

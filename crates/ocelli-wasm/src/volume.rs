@@ -556,47 +556,27 @@ impl VolumeRefusal {
 /// is never echoed.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn resize_surface_refusal(rejection: crate::canvas_rejection::ResizeRejection) -> String {
-    match rejection {
-        crate::canvas_rejection::ResizeRejection::Extent(error) => resize_scale_refusal(error),
-        crate::canvas_rejection::ResizeRejection::ViewportRange => {
-            VolumeRefusal::ViewportRange.name().to_owned()
-        }
-        crate::canvas_rejection::ResizeRejection::TableBusy => {
-            VolumeRefusal::TableBusy.name().to_owned()
-        }
-        crate::canvas_rejection::ResizeRejection::NoSurface => {
-            VolumeRefusal::NoSurface.name().to_owned()
-        }
-        crate::canvas_rejection::ResizeRejection::TierCNoDevice => {
-            VolumeRefusal::TierCNoDevice.name().to_owned()
-        }
-        crate::canvas_rejection::ResizeRejection::Surface(error) => surface_error_refusal(error),
-    }
+    resize_surface_reason(rejection).name().to_owned()
 }
 
-/// The surface cause of a canvas-table resize rejection as its own refusal,
-/// S1's pass 6 ruling: each [`SurfaceError`] names itself, and only the
-/// extent limit is the oversize surface. `NotAttached` is the absent
-/// surface, the same cause the table's own row answer carries.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-fn surface_error_refusal(error: ocelli_render::SurfaceError) -> String {
-    match error {
-        ocelli_render::SurfaceError::ExtentUnavailable => {
-            VolumeRefusal::OversizeSurface.name().to_owned()
-        }
-        ocelli_render::SurfaceError::NotAttached => VolumeRefusal::NoSurface.name().to_owned(),
-        ocelli_render::SurfaceError::EmptyExtent => VolumeRefusal::EmptyExtent.name().to_owned(),
-        ocelli_render::SurfaceError::NoRenderAttachment => {
-            VolumeRefusal::NoRenderAttachment.name().to_owned()
-        }
-        ocelli_render::SurfaceError::NoPresentMode => {
-            VolumeRefusal::NoPresentMode.name().to_owned()
-        }
-        ocelli_render::SurfaceError::NoAlphaMode => VolumeRefusal::NoAlphaMode.name().to_owned(),
-        ocelli_render::SurfaceError::FormatDiffers => {
-            VolumeRefusal::SurfaceFormat.name().to_owned()
-        }
-        ocelli_render::SurfaceError::Create(_) => VolumeRefusal::SurfaceCreate.name().to_owned(),
+fn resize_surface_reason(rejection: crate::canvas_rejection::ResizeRejection) -> VolumeRefusal {
+    use crate::canvas_rejection::ResizeRejection;
+    match rejection {
+        ResizeRejection::Extent(_) => VolumeRefusal::DeviceScale,
+        ResizeRejection::ViewportRange => VolumeRefusal::ViewportRange,
+        ResizeRejection::TableBusy => VolumeRefusal::TableBusy,
+        ResizeRejection::NoSurface => VolumeRefusal::NoSurface,
+        ResizeRejection::TierCNoDevice => VolumeRefusal::TierCNoDevice,
+        ResizeRejection::Surface(error) => match error {
+            ocelli_render::SurfaceError::ExtentUnavailable => VolumeRefusal::OversizeSurface,
+            ocelli_render::SurfaceError::NotAttached => VolumeRefusal::NoSurface,
+            ocelli_render::SurfaceError::EmptyExtent => VolumeRefusal::EmptyExtent,
+            ocelli_render::SurfaceError::NoRenderAttachment => VolumeRefusal::NoRenderAttachment,
+            ocelli_render::SurfaceError::NoPresentMode => VolumeRefusal::NoPresentMode,
+            ocelli_render::SurfaceError::NoAlphaMode => VolumeRefusal::NoAlphaMode,
+            ocelli_render::SurfaceError::FormatDiffers => VolumeRefusal::SurfaceFormat,
+            ocelli_render::SurfaceError::Create(_) => VolumeRefusal::SurfaceCreate,
+        },
     }
 }
 

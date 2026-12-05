@@ -18673,6 +18673,7 @@ function volumeFusionLeave(vp, redraw) {
   if (redraw && (fusion.applied || fusion.inFlight)) {
     vp.mprPlaneDirty = true;
     volumeLayout(vp);
+    if (fusion.resizeInFlight) vp.mprResizeDirty = true;
   }
   if (vp.dom.fusionBar) syncVolumeBar(vp);
   if (redraw) volumeSchedule();
@@ -18737,12 +18738,13 @@ function volumeFusionEnter(vp, overlay, localKey, remote = null) {
   }
   const fusion = {
     worker: volumeWorker, back, front, mode: stamp.mode, index: stamp.index,
-    extent: { width: vp.mprSentWidth, height: vp.mprSentHeight }, serial: null,
+    extent: { width: vp.mprSentWidth, height: vp.mprSentHeight, dpr: vp.mprSentDpr }, preferredExtent: null,
+    aspect: vp.mprSentWidth / vp.mprSentHeight, serial: null,
     settings: {
       back: { ...volumeWindowMessage(vp, baseWindow), opacity: 1, preset: 0 },
       front: local || remote ? null : { ...volumeWindowMessage(overlay, overlayWindow), opacity: 0.5, preset: 0 },
     },
-    dirty: false, inFlight: false, applied: null, presentation: null, probe: null,
+    dirty: false, inFlight: false, resizeInFlight: null, applied: null, presentation: null, probe: null,
   };
   vp.mprFusion = fusion;
   syncVolumeBar(vp);
@@ -18960,29 +18962,37 @@ function volumeFusionPresentation(reply) {
   return { ready: true, width, height, rect, absentBack, absentFront };
 }
 
+function volumeFusionSameExtent(left, right) {
+  return left.width === right.width && left.height === right.height && left.dpr === right.dpr;
+}
+
 function volumeFusionFlush(vp) {
   const fusion = vp.mprFusion;
   if (!volumeFusionCurrent(vp, fusion)) {
     volumeFusionLeave(vp, true);
     return false;
   }
-  // The initial frame and control commits share the ordinary MPR rAF.
-  // Leave size changes pending while this private surface is adopted.
+  // Initial presentation, control commits and resize share the MPR rAF.
   if (fusion.serial === null || fusion.inFlight) return true;
   const appearance = fusion.settings;
   const dirty = fusion.dirty;
   fusion.dirty = false;
-  if (!dirty || (fusion.applied && volumeFusionAppearanceEquals(appearance, fusion.applied))) {
+  const preferred = fusion.preferredExtent;
+  fusion.preferredExtent = null;
+  const resized = Boolean(fusion.applied && preferred && !volumeFusionSameExtent(preferred, fusion.extent));
+  if (!resized && (!dirty || (fusion.applied && volumeFusionAppearanceEquals(appearance, fusion.applied)))) {
     if (fusion.probe && !fusion.probe.sent) volumeFusionSendProbe(vp, fusion);
     return true;
   }
   fusion.inFlight = true;
+  fusion.resizeInFlight = resized ? preferred : null;
   const id = volumeNextId++;
   const request = {
     kind: "fusion", id, viewport: vp.cell, generation: fusion.back.generation, serial: fusion.serial,
     mode: fusion.mode, index: fusion.index,
     back: { ...volumeFusionPair(fusion.back), ...appearance.back },
     front: { ...volumeFusionPair(fusion.front), ...appearance.front },
+    ...(resized ? { extent: preferred } : {}),
   };
   const sent = volumeSend(request, null, (reply) => {
     if (!volumeFusionCurrent(vp, fusion)) {
@@ -18990,8 +19000,12 @@ function volumeFusionFlush(vp) {
       return;
     }
     fusion.inFlight = false;
+    fusion.resizeInFlight = null;
     const presentation = volumeFusionMatches(vp, fusion, reply, id, "fusionFacts") &&
       reply.serial === request.serial && reply.mode === request.mode && reply.index === request.index &&
+      (!resized || (Array.isArray(reply.extent) && reply.extent.length === 2 &&
+        reply.extent[0] === Math.max(1, Math.round(preferred.width * preferred.dpr)) &&
+        reply.extent[1] === Math.max(1, Math.round(preferred.height * preferred.dpr)))) &&
       volumeFusionPresentation(reply);
     if (!presentation) {
       volumeRefuseSentence(reply?.ok === false ? reply : { name: "fusion-not-presented" });
@@ -19010,11 +19024,17 @@ function volumeFusionFlush(vp) {
       fusion.probe = null;
       fusion.applied = appearance;
       fusion.presentation = presentation;
+      if (resized) {
+        fusion.extent = preferred;
+        vp.mprSentWidth = preferred.width;
+        vp.mprSentHeight = preferred.height;
+        vp.mprSentDpr = preferred.dpr;
+      }
       volumeLayout(vp);
     }
     fusion.dirty = !volumeFusionAppearanceEquals(fusion.settings, fusion.applied);
     syncVolumeBar(vp);
-    if (fusion.dirty || (fusion.probe && !fusion.probe.sent)) volumeSchedule();
+    if (fusion.dirty || fusion.preferredExtent || (fusion.probe && !fusion.probe.sent)) volumeSchedule();
   });
   if (!sent && vp.mprFusion === fusion) volumeFusionLeave(vp, true);
   return true;
@@ -19741,15 +19761,15 @@ function volumeLayout(vp) {
     boxWidth = Math.max(1, Math.floor(gridWidth * fit));
     boxHeight = Math.max(1, Math.floor(gridHeight * fit));
   }
-  if (fusion && fusion.extent.width > 0 && fusion.extent.height > 0) {
-    const { width, height } = fusion.extent;
-    const fit = Math.min(frameBox.width / width, frameBox.height / height);
-    boxWidth = Math.max(1, Math.floor(width * fit));
-    boxHeight = Math.max(1, Math.floor(height * fit));
+  if (fusion && fusion.aspect > 0) {
+    const fit = Math.min(frameBox.width / fusion.aspect, frameBox.height);
+    boxWidth = Math.max(1, Math.floor(fusion.aspect * fit));
+    boxHeight = Math.max(1, Math.floor(fit));
   }
   const left = Math.floor((frameBox.width - boxWidth) / 2);
   const top = Math.floor((frameBox.height - boxHeight) / 2);
-  if (canvas.style.width !== boxWidth + "px") {
+  if (canvas.style.width !== boxWidth + "px" || canvas.style.height !== boxHeight + "px" ||
+      canvas.style.left !== left + "px" || canvas.style.top !== top + "px") {
     canvas.style.width = boxWidth + "px";
     canvas.style.height = boxHeight + "px";
     canvas.style.left = left + "px";
@@ -19777,6 +19797,12 @@ function volumeLayout(vp) {
   // comparison keeps those units, never the device extent twice squared.
   const width = Math.max(1, Math.round(boxWidth));
   const height = Math.max(1, Math.round(boxHeight));
+  if (fusion) {
+    const extent = { width, height, dpr };
+    fusion.preferredExtent = volumeFusionSameExtent(extent, fusion.resizeInFlight ?? fusion.extent) ? null : extent;
+    if (fusion.preferredExtent) volumeSchedule();
+    return;
+  }
   if (!facts || (width === vp.mprSentWidth && height === vp.mprSentHeight && dpr === vp.mprSentDpr)) return;
   vp.mprSentWidth = width;
   vp.mprSentHeight = height;

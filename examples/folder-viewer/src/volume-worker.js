@@ -37,9 +37,11 @@
  *                          index, buffer } [buffer] transferred
  *   fusion-local-cancel  { kind, id, viewport, generation, series, claim }
  *             Cancels the captured lease, even after the viewport advances.
- *   fusion    { kind, id, viewport, generation, serial, mode, index, back, front }
+ *   fusion    { kind, id, viewport, generation, serial, mode, index, back, front, extent? }
  *             each side { series, residencyId, centre, width, opacity,
  *                         invert, function, preset }
+ *             An optional { width, height, dpr } changes the applied
+ *             pair's extent. The reply includes its real backing dimensions.
  *   fusion-probe { kind, id, viewport, generation, serial, mode, index,
  *                  back, front, column, row }
  *             Each side names its series and residency. The fusionProbe
@@ -245,7 +247,7 @@ const REQUEST_KEYS = {
   "fusion-local-claim": ["kind", "id", "viewport", "generation", "series"],
   "fusion-local-bytes": ["kind", "id", "viewport", "generation", "series", "claim", "index", "buffer"],
   "fusion-local-cancel": ["kind", "id", "viewport", "generation", "series", "claim"],
-  fusion: ["kind", "id", "viewport", "generation", "serial", "mode", "index", "back", "front"],
+  fusion: ["kind", "id", "viewport", "generation", "serial", "mode", "index", "back", "front", "extent"],
   "fusion-probe": ["kind", "id", "viewport", "generation", "serial", "mode", "index", "back", "front", "column", "row"],
   "fusion-release": ["kind", "id", "viewport", "generation", "serial"],
   window: [
@@ -285,7 +287,9 @@ const FUSION_LOCAL_PREPARE_BYTES = 40;
 const FUSION_TICKET_BYTES = 20;
 const FUSION_PREPARE_WINDOW_BYTES = 40;
 const FUSION_DRAW_BYTES = 80;
+const FUSION_RESIZED_DRAW_BYTES = 104;
 const FUSION_FACTS_BYTES = 80;
+const FUSION_RESIZED_FACTS_BYTES = 88;
 const FUSION_PROBE_BYTES = 40;
 const FUSION_PROBE_FACTS_BYTES = 72;
 
@@ -294,12 +298,15 @@ const FUSION_PROBE_FACTS_BYTES = 72;
 const fusionPrepareCommand = new DataView(new ArrayBuffer(FUSION_PREPARE_BYTES));
 const fusionLocalPrepareCommand = new DataView(new ArrayBuffer(FUSION_LOCAL_PREPARE_BYTES));
 const fusionDrawCommand = new DataView(new ArrayBuffer(FUSION_DRAW_BYTES));
+const fusionResizedDrawCommand = new DataView(new ArrayBuffer(FUSION_RESIZED_DRAW_BYTES));
 const fusionPrepareBytes = new Uint8Array(FUSION_TICKET_BYTES);
 const fusionDrawBytes = new Uint8Array(FUSION_FACTS_BYTES);
+const fusionResizedDrawBytes = new Uint8Array(FUSION_RESIZED_FACTS_BYTES);
 const fusionPrepareReply = new DataView(fusionPrepareBytes.buffer);
 const fusionPrepareWindowBytes = new Uint8Array(FUSION_PREPARE_WINDOW_BYTES);
 const fusionPrepareWindowReply = new DataView(fusionPrepareWindowBytes.buffer);
 const fusionDrawReply = new DataView(fusionDrawBytes.buffer);
+const fusionResizedDrawReply = new DataView(fusionResizedDrawBytes.buffer);
 const fusionProbeCommand = new DataView(new ArrayBuffer(FUSION_PROBE_BYTES));
 const fusionProbeBytes = new Uint8Array(FUSION_PROBE_FACTS_BYTES);
 const fusionProbeReply = new DataView(fusionProbeBytes.buffer);
@@ -1103,6 +1110,15 @@ function validateRequest(data) {
       if (request.mode > 3) throw invalid("InvalidValue", "fusion mode is not one of the four");
       request.index = u32Field(data.index, "fusion index");
     }
+    if (data.kind === "fusion" && Object.hasOwn(data, "extent")) {
+      const extent = data.extent;
+      if (!extent || typeof extent !== "object" || Array.isArray(extent)) {
+        throw invalid("InvalidOptions", "fusion extent is not an options object");
+      }
+      optionsModule.refuseUnknownOptions("VolumeWorkerFusionExtent", extent, ["width", "height", "dpr"]);
+      request.extent = { width: finiteField(extent.width, "extent width"),
+        height: finiteField(extent.height, "extent height"), dpr: finiteField(extent.dpr, "extent DPR") };
+    }
     if (data.kind === "fusion-probe") {
       request.column = u32Field(data.column, "fusion column");
       request.row = u32Field(data.row, "fusion row");
@@ -1654,6 +1670,11 @@ function writeFusionCommand(command, request, drawing) {
     writeFusionIdentity(command, request);
     writeFusionSide(command, request.back, 32);
     writeFusionSide(command, request.front, 56);
+    if (request.extent) {
+      command.setFloat64(80, request.extent.width, true);
+      command.setFloat64(88, request.extent.height, true);
+      command.setFloat64(96, request.extent.dpr, true);
+    }
   } else {
     command.setUint32(0, request.viewport, true);
     command.setUint32(4, request.generation, true);
@@ -1714,10 +1735,12 @@ function runFusion(request) {
     throw named("wrong-residency", "fusion draw did not name the current source pair");
   }
   const preparingLocal = !drawing && (request.back.claim !== 0n || request.front.claim !== 0n);
-  const command = drawing ? fusionDrawCommand : preparingLocal ? fusionLocalPrepareCommand : fusionPrepareCommand;
+  const resized = drawing && request.extent !== undefined;
+  const command = resized ? fusionResizedDrawCommand : drawing ? fusionDrawCommand
+    : preparingLocal ? fusionLocalPrepareCommand : fusionPrepareCommand;
   const extended = request.initialFrontWindow === true;
-  const reply = drawing ? fusionDrawReply : extended ? fusionPrepareWindowReply : fusionPrepareReply;
-  (drawing ? fusionDrawBytes : extended ? fusionPrepareWindowBytes : fusionPrepareBytes).fill(0);
+  const reply = resized ? fusionResizedDrawReply : drawing ? fusionDrawReply : extended ? fusionPrepareWindowReply : fusionPrepareReply;
+  (resized ? fusionResizedDrawBytes : drawing ? fusionDrawBytes : extended ? fusionPrepareWindowBytes : fusionPrepareBytes).fill(0);
   writeFusionCommand(command, request, drawing);
   const execute = requireExport(drawing ? "volume_fusion_draw" : "volume_fusion_prepare");
   if (!execute(command, reply)) throw named("fusion-unavailable", "the fusion record length refused");
@@ -1743,14 +1766,18 @@ function runFusion(request) {
   const ready = reply.getUint32(60, true) === 1;
   const absentBack = Number(reply.getBigUint64(64, true));
   const absentFront = Number(reply.getBigUint64(72, true));
+  const extent = resized ? [reply.getUint32(80, true), reply.getUint32(84, true)] : null;
   const samples = width * height;
   if (width === 0 || height === 0 || !rect.every(Number.isFinite) || rect[0] < 0 || rect[1] < 0
     || rect[2] <= 0 || rect[3] <= 0 || submissions === 0n || !ready
-    || !Number.isSafeInteger(samples) || absentBack > samples || absentFront > samples) {
+    || !Number.isSafeInteger(samples) || absentBack > samples || absentFront > samples
+    || (extent && !extent.every((length, axis) => length > 0 && length === Math.max(1, Math.round(request.extent.dpr *
+      (axis === 0 ? request.extent.width : request.extent.height)))))) {
     throw named("fusion-not-presented", "fusion returned no qualified applied frame");
   }
   post({ kind: "fusionFacts", ...header, mode: request.mode, index: request.index,
-    width, height, rect, sampleUploads, submissions, ready, absentBack, absentFront });
+    width, height, rect, sampleUploads, submissions, ready, absentBack, absentFront,
+    ...(resized ? { extent } : {}) });
 }
 
 /** Read one patient point and the stored values from the applied pair. */

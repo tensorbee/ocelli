@@ -2745,6 +2745,20 @@ impl RenderGraph {
         Some([rect.x, rect.y, rect.width, rect.height])
     }
 
+    /// Keep submitted shared-surface rows eligible to draw when copying the
+    /// private frame to the visible canvases failed. A repeated camera must
+    /// publish that frame before it can report success.
+    pub fn retry_volume_publication(&mut self) {
+        if self.volume_surface.is_none() {
+            return;
+        }
+        for (state, &drew) in self.registry.states.iter_mut().zip(&self.frame_passes) {
+            if let Some(state) = state.as_mut().filter(|state| drew && state.surface_bound) {
+                state.dirty.camera = true;
+            }
+        }
+    }
+
     /// Reconfigure a bound surface to `extent` and drop its previous texture.
     ///
     /// The held frame texture is dropped before `configure`, because wgpu

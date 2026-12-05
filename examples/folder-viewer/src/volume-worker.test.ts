@@ -572,6 +572,30 @@ it("qualifies a detached remote overlay's native initial window without altering
 });
 
 describe("the private F-254 fusion worker adapter", () => {
+  it("correlates the native physical extent and rejects mismatched resize facts", async () => {
+    const draw = vi.fn((request: DataView, reply: DataView) => {
+      expect(request.byteLength).toBe(104);
+      expect(reply.byteLength).toBe(88);
+      expect([80, 88, 96].map((at) => request.getFloat64(at, true))).toEqual([420, 310, 1.5]);
+      writeFusionFacts(reply);
+      reply.setUint32(80, draw.mock.calls.length === 1 ? 629 : 630, true);
+      reply.setUint32(84, 465, true);
+      return true;
+    });
+    const realm = await bindCell(makeGlue({ volume_fusion_draw: draw, volume_residency: fusionResidency }));
+    const resize = { kind: "fusion", viewport: 2, generation: 1, serial: FUSION_SERIAL, mode: 2, index: 7,
+      back: { ...FUSION_BACK, centre: -10, width: 20, opacity: 0.25, invert: 1, function: 2, preset: 0 },
+      front: { ...FUSION_FRONT, centre: 101.5, width: 9, opacity: 0.75, invert: 0, function: 0, preset: 1 },
+      extent: { width: 420, height: 310, dpr: 1.5 } };
+    send(realm, { ...resize, id: 20 });
+    expect(await waitReply(20, "status")).toMatchObject({ ok: false, name: "fusion-not-presented" });
+    send(realm, { ...resize, id: 21 });
+    expect(await waitReply(21, "fusionFacts")).toMatchObject({ ok: true, serial: FUSION_SERIAL, extent: [630, 465] });
+    send(realm, { ...resize, id: 22, extent: { ...resize.extent, viewport: 1 } });
+    expect(await waitReply(22, "status")).toMatchObject({ ok: false, code: "UnknownOption" });
+    expect(draw).toHaveBeenCalledTimes(2);
+  });
+
   it("packs exact little-endian records and returns correlated applied facts and lossless release", async () => {
     const prepare = vi.fn((request: DataView, reply: DataView) => {
       expect(request.byteLength).toBe(24);

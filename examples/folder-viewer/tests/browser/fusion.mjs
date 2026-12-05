@@ -145,6 +145,9 @@ const traceVolume = () => {
 
     postMessage(message, transfer) {
       if (this.volume) {
+        if (message.kind === "fusion" && message.extent && window.__fusionNextExtent) {
+          message = { ...message, extent: window.__fusionNextExtent };
+        }
         const data = { ...message };
         delete data.buffer;
         delete data.canvas;
@@ -199,6 +202,106 @@ async function waitExchange(page, match) {
     return reply && { request, reply };
   }, match);
   return handle.jsonValue();
+}
+
+function refuseNextFusionResize() {
+  let pending = false;
+  const channel = new globalThis.BroadcastChannel("ocelli-f254-resize-control");
+  channel.onmessage = ({ data }) => {
+    if (data !== "arm") return;
+    pending = true;
+    channel.postMessage("armed");
+  };
+  const refuse = () => {
+    if (!pending) return;
+    pending = false;
+    console.log("[gpucount] refused one fusion extent presentation");
+    throw new Error("synthetic surface acquisition or publication refusal");
+  };
+  if (globalThis.navigator.gpu) {
+    const get = globalThis.GPUCanvasContext.prototype.getCurrentTexture;
+    globalThis.GPUCanvasContext.prototype.getCurrentTexture = function () {
+      refuse();
+      return get.call(this);
+    };
+  } else {
+    const draw = globalThis.OffscreenCanvasRenderingContext2D.prototype.drawImage;
+    globalThis.OffscreenCanvasRenderingContext2D.prototype.drawImage = function (...args) {
+      refuse();
+      return draw.apply(this, args);
+    };
+  }
+}
+
+async function fusionResize(page, tier, applied, gpu, peer) {
+  const held = await capturePlane(page, 0);
+  const extent = { width: held.width - 80, height: held.height - 80, dpr: 1 };
+  const original = await page.evaluate(() => viewports[0].mprFusion.extent);
+  const pixelCommit = () => page.evaluate(() => new Promise((resolve) =>
+    requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const expectRetained = async () => {
+    await pixelCommit();
+    assert.deepEqual(await capturePlane(page, 0), held);
+    assert.deepEqual(await capturePlane(page, 1), peer);
+    assert.deepEqual(await page.evaluate(() => viewports[0].mprFusion.extent), original);
+  };
+  const cell = cellAt(page, 0);
+  await cell.evaluate((node, { width, height }) => {
+    window.__fusionNextExtent = { width: 65_536, height: 720, dpr: 1 };
+    node.style.width = `${width}px`;
+    node.style.height = `${height}px`;
+    window.dispatchEvent(new Event("resize"));
+  }, extent);
+  const oversized = await waitExchange(page, { command: "fusion", reply: "fusionFacts", after: applied.request.id });
+  assert.deepEqual(oversized.request.extent, { width: 65_536, height: 720, dpr: 1 });
+  assert.equal(oversized.reply.ok, false);
+  assert.equal(oversized.reply.name, "oversize-surface");
+  await expectRetained();
+  await page.waitForFunction(() => !viewports[0].mprFusion.inFlight && !viewports[0].mprFusion.preferredExtent);
+  const afterPreflight = await page.evaluate(() => {
+    window.__fusionNextExtent = null;
+    return window.__fusionTrace.reduce((last, { data }) => Math.max(last, data.id ?? 0), 0);
+  });
+  assert.equal(gpu.some((line) => line.includes("refused one fusion extent presentation")), false);
+  await page.evaluate(() => new Promise((resolve, reject) => {
+    const channel = new window.BroadcastChannel("ocelli-f254-resize-control");
+    const timeout = setTimeout(() => { channel.close(); reject(new Error("fusion resize injection was not armed")); }, 10000);
+    channel.onmessage = ({ data }) => {
+      if (data !== "armed") return;
+      clearTimeout(timeout);
+      channel.close();
+      resolve();
+    };
+    channel.postMessage("arm");
+  }));
+  const offerSameSize = () => page.evaluate(() => window.dispatchEvent(new Event("resize")));
+  await offerSameSize();
+  const late = await waitExchange(page, { command: "fusion", reply: "fusionFacts", after: afterPreflight });
+  assert.equal(late.reply.ok, false);
+  assert.equal(late.reply.name, tier === "A" ? "fusion-not-presented" : "graph-refused");
+  assert.equal(gpu.filter((line) => line.includes("refused one fusion extent presentation")).length, 1);
+  assert.notDeepEqual(late.request.extent, original);
+  await expectRetained();
+
+  await offerSameSize();
+  const retried = await waitExchange(page, { command: "fusion", reply: "fusionFacts", after: late.request.id });
+  assert.equal(retried.reply.ok, true, retried.reply.name);
+  assert.deepEqual(retried.request.extent, late.request.extent);
+  assert.deepEqual(retried.reply.extent, [late.request.extent.width, late.request.extent.height]);
+  assert.equal(retried.reply.serial, applied.reply.serial);
+  assert.equal(retried.reply.sampleUploads, applied.reply.sampleUploads);
+  assert.deepEqual(retried.reply.back, applied.reply.back);
+  assert.deepEqual(retried.reply.front, applied.reply.front);
+  await checkPixels(page, retried.reply.rect, [0, 64, 255, 255]);
+  const resized = await capturePlane(page, 0);
+  assert.deepEqual([resized.width, resized.height], retried.reply.extent);
+  assert.deepEqual(await capturePlane(page, 1), peer);
+  await checkFusionProbe(page, retried);
+  const displaced = await page.evaluate((after) => window.__fusionTrace.some(({ direction, data }) =>
+    direction === "out" && data.id > after && data.viewport === 0 &&
+    ["plane", "resize", "construct", "release", "fusion-prepare"].includes(data.kind)), applied.request.id);
+  assert.equal(displaced, false, "resize never switched the active pair back to an ordinary plane or restaged either source");
+  console.log(`F-254 Tier ${tier}: rejected oversize and late resize, retained both physical canvases, and retried the exact extent without uploads`);
 }
 
 async function checkPixels(page, rect, expected) {
@@ -308,7 +411,7 @@ async function checkFusionProbe(page, applied) {
   });
 }
 
-async function fusedDisplay(browser, url, folder, tier, direct, detachedRemote) {
+async function fusedDisplay(browser, url, folder, tier, direct, detachedRemote, resize) {
   const cpu = tier === "C";
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
   page.setDefaultTimeout(30000);
@@ -320,7 +423,8 @@ async function fusedDisplay(browser, url, folder, tier, direct, detachedRemote) 
   await page.route("**/volume-worker.js", async (route) => {
     const response = await route.fetch();
     const prefix = tier === "B" ? WEBGL_WRAP : "";
-    await route.fulfill({ response, body: prefix + GPU_COUNT_WRAP + await response.text() });
+    const resizeControl = resize ? `(${refuseNextFusionResize})();\n` : "";
+    await route.fulfill({ response, body: prefix + GPU_COUNT_WRAP + resizeControl + await response.text() });
   });
   const remote = detachedRemote ? await routeRemoteOverlay(page, new URL(url).origin) : null;
   await page.goto(url);
@@ -488,6 +592,7 @@ async function fusedDisplay(browser, url, folder, tier, direct, detachedRemote) 
     direction === "out" && data.id > after && ["fusion", "fusion-prepare", "bytes", "construct"].includes(data.kind)), quarter.request.id);
   assert.deepEqual(later, [], "an equal settled opacity does not post another draw or start staging");
   await checkPixels(page, quarter.reply.rect, [0, 64, 255, 255]);
+  if (resize) await fusionResize(page, tier, quarter, gpu, peerBefore);
   console.log(`F-254 Tier ${tier}: public ${remote ? "DICOMweb" : "local"} fusion displayed RGBA 0, 64, 255, 255 at the four fitted pixel centers and reused its sampled planes`);
   if (direct) console.log(`F-254 detached ${remote ? "DICOMweb" : "folder"} overlay staged three slices and the public pointer reported Base 1, Overlay 35 at (1, 0, 2)`);
 }
@@ -499,6 +604,8 @@ async function main() {
   const tier = process.argv.includes("--tier-c") ? "C" : process.argv.includes("--tier-b") ? "B" : "A";
   const remote = process.argv.includes("--direct-remote");
   const direct = remote || process.argv.includes("--direct-local");
+  const resize = process.argv.includes("--resize");
+  if (resize && (direct || tier === "C")) throw new Error("resize controls require an admitted GPU pair in two cells");
   const { chromium } = await loadPlaywright();
   const binary = process.env.F254_VIEWER_BINARY ?? await ensureViewerBinary("release", true);
   const folder = mkdtempSync(join(tmpdir(), "ocelli-f254-fusion-"));
@@ -511,7 +618,7 @@ async function main() {
     try {
       const browser = await chromium.launch({ args: { A: GPU_ARGS, B: WEBGL_ARGS, C: TIER_C_ARGS }[tier] });
       try {
-        await fusedDisplay(browser, server.url, folder, tier, direct, remote);
+        await fusedDisplay(browser, server.url, folder, tier, direct, remote, resize);
       } finally {
         await browser.close();
       }

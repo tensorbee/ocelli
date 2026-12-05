@@ -1931,7 +1931,7 @@ describe("F254 settled local fusion page", () => {
       mprResidency: residency, mprMode: "axial", mprShownStamp: { mode: 1, index: 4 },
       mprShownSnap: { seq: 6 }, mprSendSeq: 6, mprFacts: { width: 32, height: 16 },
       mprWindow: { center: cell ? 35 : 2, width: 2, fn: "LINEAR" },
-      mprSentWidth: 300, mprSentHeight: 220,
+      mprSentWidth: 300, mprSentHeight: 220, mprSentDpr: 1,
       mprFusion: null as null | { applied: Record<string, Record<string, number>> | null; presentation: unknown },
       mprPlaneDirty: false, dom: { fusionBar: {} },
     });
@@ -1958,6 +1958,7 @@ describe("F254 settled local fusion page", () => {
       "volumeRetrieveRemoteCohort", "volumeStageRemoteSlice", "volumeRemoteRefusal",
       "volumeFusionControl", "volumeFusionSetting", "volumeFusionAppearanceEquals", "volumeFusionRestoreAppearance",
       "FUSION_APPEARANCE_FIELDS", "volumeFusionPresentation", "volumeFusionFlush", "volumeFlush", "mprCell", "volumeWindowMessage", "volumeWindowFnWire",
+      "volumeFusionSameExtent",
       "volumeFusionQueueProbe", "volumeFusionProbeSelected", "volumeFusionSendProbe",
     ], {
       volumeWorker: worker, volumeSpawn: 2, volumeNextId: 1,
@@ -1983,6 +1984,51 @@ describe("F254 settled local fusion page", () => {
     return { p, base, overlay, messages, layout, refuse, syncFusion, prepared, drawn, serial, pair, ordinaryPlane, fileWindow,
       paintValue, valueState };
   }
+
+  it("keeps the prior fit on a stale resize receipt and accepts the same preferred box on a matched retry", () => {
+    const { p, base, overlay, messages, prepared, drawn } = setup();
+    p.call("volumeFusionEnter", base, overlay);
+    messages[0]?.done?.(prepared);
+    p.call("volumeFusionFlush", base);
+    messages[1]?.done?.(drawn);
+    const fusion = base.mprFusion as unknown as { extent: unknown; preferredExtent: unknown; presentation: unknown };
+    const initial = fusion.presentation;
+    const preferred = { width: 220, height: 180, dpr: 2 };
+    fusion.preferredExtent = preferred;
+    p.call("volumeFusionFlush", base);
+    expect(messages[2]?.message).toMatchObject({ kind: "fusion", extent: preferred });
+    messages[2]?.done?.({ ...drawn, id: 3, extent: [440, 361] });
+    expect(fusion.presentation).toBe(initial);
+    expect(fusion.extent).toEqual({ width: 300, height: 220, dpr: 1 });
+    expect(base.mprSentWidth).toBe(300);
+    fusion.preferredExtent = preferred;
+    p.call("volumeFusionFlush", base);
+    expect(messages[3]?.message).toMatchObject({ kind: "fusion", extent: preferred });
+    messages[3]?.done?.({ ...drawn, id: 4, extent: [440, 360] });
+    expect(fusion.extent).toEqual(preferred);
+    expect(fusion.presentation).not.toBe(initial);
+    expect(base.mprSentWidth).toBe(220);
+    expect(overlay.mprSentWidth).toBe(300);
+    expect(base.mprPlaneDirty).toBe(false);
+  });
+
+  it("does not queue a duplicate layout during an in-flight resize and can offer it afterward", () => {
+    const extent = { width: 220, height: 110, dpr: 1 };
+    const fusion = { applied: {}, aspect: 2, extent: { width: 300, height: 150, dpr: 1 },
+      resizeInFlight: extent as typeof extent | null, preferredExtent: null };
+    const layout = vi.fn();
+    const p = page(["volumeLayout", "volumeFusionSameExtent"], {
+      window: { devicePixelRatio: 1 }, volumeSchedule: layout, leavePointerFor: vi.fn(),
+    });
+    const vp = { mprFusion: fusion, mprCanvas: { style: {} }, dom: { cell: { getBoundingClientRect: () => extent } } };
+    p.call("volumeLayout", vp);
+    expect(fusion.preferredExtent).toBeNull();
+    expect(layout).not.toHaveBeenCalled();
+    fusion.resizeInFlight = null;
+    p.call("volumeLayout", vp);
+    expect(fusion.preferredExtent).toEqual(extent);
+    expect(layout).toHaveBeenCalledOnce();
+  });
 
   it("retrieves a panel-selected DICOMweb overlay without consuming its body or relinking the base", async () => {
     const identity = { studyUid: "2.25.254.1", seriesUid: "2.25.254.3", instanceUid: "2.25.254.5" };
@@ -2040,11 +2086,11 @@ describe("F254 settled local fusion page", () => {
   it("cancels only the detached DICOMweb stage when the base leaves before inventory returns", async () => {
     const identity = { studyUid: "2.25.254.1", seriesUid: "2.25.254.3", instanceUid: "2.25.254.5" };
     const staged = { identity };
-    let admit = (_reply: { rows: (typeof identity)[] }) => {};
+    let admit: (reply: { rows: (typeof identity)[] }) => void = () => undefined;
     const pending = new Promise<{ rows: (typeof identity)[] }>((resolve) => { admit = resolve; });
     const provider = {
       readStagedInfo: () => staged,
-      searchVolumeInstances: vi.fn((..._scope: [string, string, { signal: AbortSignal }]) => pending),
+      searchVolumeInstances: vi.fn<(study: string, series: string, options: { signal: AbortSignal }) => typeof pending>(() => pending),
       retrieveVolumeSlices: vi.fn(),
     };
     const { p, base, messages } = setup([], {
