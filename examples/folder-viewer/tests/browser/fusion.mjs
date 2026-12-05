@@ -576,7 +576,13 @@ async function fusionTerminalFault(page, tier, applied, gpu, peer) {
     assert.deepEqual(await capturePlane(page, 0), fused, "lost atlas contents cannot replace the held 2D canvas");
     assert.deepEqual(await capturePlane(page, 1), peer, "the failed fused draw cannot change a clean peer");
   }
-  console.log(`F-254 Tier ${tier}: observed ${signal} and independently refused two ordinary fusion changes`);
+  await cellAt(page, 0).locator(".fusion-close").click();
+  const released = await waitExchange(page, { command: "fusion-release", reply: "status", after });
+  assert.equal(released.request.serial, applied.reply.serial);
+  assert.equal(released.reply.ok, true, released.reply.name);
+  await page.waitForFunction(() => viewports[0].mprFusion === null);
+  if (tier === "B") assert.deepEqual(await capturePlane(page, 1), peer);
+  console.log(`F-254 Tier ${tier}: observed ${signal}, refused two fusion changes and released the held pair`);
 }
 
 async function checkDetachedStaging(page, cutoff, prepare) {

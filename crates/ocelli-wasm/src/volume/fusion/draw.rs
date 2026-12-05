@@ -12,7 +12,7 @@ use ocelli_render::{ColourLut, DeviceState, FrameOutcome, PresetId, ViewportId, 
 use ocelli_volume::{FusionPlane, plane_from_named};
 use wasm_bindgen::prelude::wasm_bindgen;
 
-use crate::canvas::with_volume_surface_row;
+use crate::canvas::{with_volume_graph, with_volume_surface_row};
 
 use super::super::{
     CellWindow, PlaneRequest, VolumeRefusal, VolumeWorker, chain_of, function_wire, mapped_request,
@@ -583,7 +583,7 @@ impl VolumeWorker {
 }
 
 fn clear_fusion_surface(viewport: u32, row: ViewportId) {
-    let _ = with_volume_surface_row(viewport, |graph, _ctx, _adapter, _current, _| {
+    let _ = with_volume_graph(viewport, |graph, _ctx, _adapter, _current| {
         graph.clear_fusion_viewport(row);
         Ok(())
     });
