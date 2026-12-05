@@ -176,7 +176,29 @@ async function capturePlane(page, cell) {
   });
 }
 
-async function fusedDisplay(browser, url, folder, cpu) {
+const WEBGL_ARGS = [
+  "--use-gl=angle", process.platform === "darwin" ? "--use-angle=metal" : "--use-angle=vulkan",
+  "--ignore-gpu-blocklist",
+];
+
+const WEBGL_WRAP = `
+Object.defineProperty(self.navigator, "gpu", { value: undefined });
+(() => {
+  const get = self.OffscreenCanvas.prototype.getContext;
+  self.OffscreenCanvas.prototype.getContext = function (kind, ...args) {
+    const context = get.call(this, kind, ...args);
+    if (kind === "webgl2" && context) {
+      const debug = context.getExtension("WEBGL_debug_renderer_info");
+      const renderer = debug ? debug.UNMASKED_RENDERER_WEBGL : context.RENDERER;
+      console.log("[gpucount] WebGL2 " + context.getParameter(renderer));
+    }
+    return context;
+  };
+})();
+`;
+
+async function fusedDisplay(browser, url, folder, tier) {
+  const cpu = tier === "C";
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
   page.setDefaultTimeout(30000);
   const gpu = [];
@@ -186,7 +208,8 @@ async function fusedDisplay(browser, url, folder, cpu) {
   await page.addInitScript(traceVolume);
   await page.route("**/volume-worker.js", async (route) => {
     const response = await route.fetch();
-    await route.fulfill({ response, body: GPU_COUNT_WRAP + await response.text() });
+    const prefix = tier === "B" ? WEBGL_WRAP : "";
+    await route.fulfill({ response, body: prefix + GPU_COUNT_WRAP + await response.text() });
   });
   await page.goto(url);
   await page.locator("#folder").setInputFiles(folder);
@@ -238,7 +261,10 @@ async function fusedDisplay(browser, url, folder, cpu) {
     console.log("F-254 Tier C refused fusion before a draw and preserved both acquired displays");
     return;
   }
-  assert.ok(gpu.some((line) => line.includes("device ok")), JSON.stringify(gpu));
+  assert.equal(gpu.some((line) => line.includes("device ok")), tier === "A", JSON.stringify(gpu));
+  if (tier === "B") {
+    assert.ok(gpu.some((line) => line.includes("WebGL2") && !/swiftshader|llvmpipe|software/i.test(line)), JSON.stringify(gpu));
+  }
   assert.equal(prepare.reply.ok, true, prepare.reply.name);
   const initial = await waitExchange(page, { command: "fusion", reply: "fusionFacts", after: prepare.request.id });
   assert.equal(initial.reply.ok, true, initial.reply.name);
@@ -272,24 +298,24 @@ async function fusedDisplay(browser, url, folder, cpu) {
     direction === "out" && data.id > after && ["fusion", "fusion-prepare", "bytes", "construct"].includes(data.kind)), quarter.request.id);
   assert.deepEqual(later, [], "an equal settled opacity does not post another draw or start staging");
   await checkPixels(page, quarter.reply.rect, [0, 64, 255, 255]);
-  console.log("F-254 Tier A: public local fusion displayed RGBA 0, 64, 255, 255 at the four fitted pixel centers and reused its sampled planes");
+  console.log(`F-254 Tier ${tier}: public local fusion displayed RGBA 0, 64, 255, 255 at the four fitted pixel centers and reused its sampled planes`);
 }
 
 async function main() {
   for (const asset of ["crates/ocelli-wasm/pkg-volume/ocelli_wasm_bg.wasm", "packages/core/dist/bulk.js"]) {
     if (!existsSync(repoPath(asset))) throw new Error(`build the release viewer assets first (${asset} is missing)`);
   }
-  const cpu = process.argv.includes("--tier-c");
+  const tier = process.argv.includes("--tier-c") ? "C" : process.argv.includes("--tier-b") ? "B" : "A";
   const { chromium } = await loadPlaywright();
-  const binary = await ensureViewerBinary("release", true);
+  const binary = process.env.F254_VIEWER_BINARY ?? await ensureViewerBinary("release", true);
   const folder = mkdtempSync(join(tmpdir(), "ocelli-f254-fusion-"));
   try {
     writeFusionFolder(folder);
     const server = await startViewer(binary);
     try {
-      const browser = await chromium.launch({ args: cpu ? TIER_C_ARGS : GPU_ARGS });
+      const browser = await chromium.launch({ args: { A: GPU_ARGS, B: WEBGL_ARGS, C: TIER_C_ARGS }[tier] });
       try {
-        await fusedDisplay(browser, server.url, folder, cpu);
+        await fusedDisplay(browser, server.url, folder, tier);
       } finally {
         await browser.close();
       }
