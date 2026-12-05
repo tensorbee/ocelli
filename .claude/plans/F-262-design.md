@@ -1,14 +1,13 @@
 # F-262, One-viewer feature inventory, parity matrix and standing workflow gate
 
-**Status**: draft
+**Status**: approved
 **Epic ref**: E38.57
 **Sprint**: S50
 **Estimate**: 3w
 
 Scheduling and one-viewer scope were authorized by the operator on 2026-11-08.
-The estimate is a provisional lead engineering estimate, not measured capacity
-or a calendar promise. This draft is intake for the normal pre-implementation
-design round, not authorization to skip its API and numerical review.
+The estimate is a provisional lead engineering estimate. The implementation
+design below records the scope and acceptance conditions.
 
 ## Normative source, transcribed
 
@@ -38,111 +37,200 @@ D-11 pins actual parity to cornerstone3D 5.8.2 rather than the nonexistent
 version in the imported appendix. D-07 and F-X005 permit honest CPU volume
 unavailability. User-facing delivery is in the single showcase viewer.
 
+## Normative validation source, transcribed
+
+`docs/hld/08-validation-architecture.md`, section 11:
+
+> Cornerstone3D is a correct reference implementation that can render any series you own. The harness pushes the same study through both stacks and compares frames within a written per-modality tolerance, with metadata diffed alongside pixels because a wrong rescale slope can still produce a plausible image.
+
+D-04 records the local corpus/GPU verification rule. D-11 defines today's
+official oracle pin. Appendix B is the HLD capability list. It gives family
+counts and names in its Notes cell. It has no per-item Covered by field.
+
 ## What the specification does not cover
 
-The HLD specifies the library boundary and capability families, not the
-complete control placement, browser fixture inventory or final module split.
-This draft selects the scheduled scope below. Detailed signatures, new command
-codes and any new numerical rule must be transcribed from the applicable HLD
-and DICOM/ICC standards before implementation, never inferred from a demo.
-No tolerance or new deviation is approved by this planning change.
+The showcase workflow inventory, its evidence links and the standing test
+registration are repo mechanisms. Product availability and reference
+comparison are independent facts. A deployed tier can also refuse a
+capability with a known reason.
 
 ## Problem and reproducer
 
-At source tree `4a3c0132b8040f5393b038366b7202404d5a2bd9`, open the
-folder viewer and attempt this story's first acceptance action below.
-The existing library capability is absent from, incomplete in, or split across
-the user-facing applications. The More audit identifies the exact gap.
-Final closure of the More inventory and all user-facing library features. Later scheduled AI/WSI/streaming stories must add their workflow and matrix evidence before their own completion.
+At the S50 opening tree, open `/more`. It still contains an S47 integration
+preview and a 5.8.2 source-inspection label. The page has `data-features` on
+some comparison rows and the schedule header has an editable prose copy.
+`bin/ocelli.sh gate viewer-browser` runs many direct synthetic cases, but
+there is no completeness check connecting a user-facing story, rendered More
+row, reachable control, tier and permanent test. A stale Implemented row can
+survive removal of its user action.
 
-## Scope, API and compatibility
+## Scope, format and compatibility
 
-Concrete existing providers: `canonical viewer feature inventory, browser suites, oracle and benchmark subjects`.
-Reuse them and the current source, viewport, annotation and cache identities.
-Expose the actual result in the same canonical viewer that opens local data
-and DICOMweb sources. A separate demo, a text-only panel, a formula re-created
-in JavaScript or a screen control disconnected from the provider is refused
-as an implementation of this story. Existing S46 workflows remain reachable.
-The final module and public signature selection is part of design completion,
-not an invented signature asserted to exist today.
+Keep the canonical Images, More and Use routes. Add unique stable
+`data-workflow` values to More product rows as the lookup keys for one private,
+reviewed workflow fixture catalogue under
+`examples/folder-viewer/tests/browser/workflows.json`. Do not introduce
+runtime feature IDs. One product row can describe multiple workflows and one
+story can have multiple product rows. The fixture catalogue maps each
+leaf workflow to its feature IDs and declares its delivery state, source
+modes, A/B/C dispositions, reachable control and permanent evidence cases.
+Use these explicit fields:
 
-## Consumer and provider map
+```text
+workflow: stable descriptive string, unique
+moreRow: stable descriptive string
+features: nonempty set of allocated F-IDs
+delivery: available | partial | planned | deferred
+sources: local | dicomweb | generated, admitted per case
+tiers: A/B/C each with available | degraded | unavailable | not-applicable,
+       evidence target and reason where appropriate
+control: concrete Images selector for each available workflow
+cases: repository-relative script path and named observed case per behavior
+reference: measured | source-inspected | beyond-reference | unverified,
+           exact reference build and case or source locator
+```
 
-| Consumer / entry point | Provider | Policy and visible output |
-|------------------------|----------|---------------------------|
-| Canonical viewer action | canonical viewer feature inventory, browser suites, oracle and benchmark subjects | Selected source and viewport produce the actual result |
-| Existing local folder and browser worker modes | Current source/cache/render owners | Same action vocabulary, explicit capability limits |
-| More matrix and permanent workflow test | Actual reachable feature inventory | Qualified status and reproducible evidence |
+The tracked catalogue contains public workflow selectors and evidence
+identities only. Sprint delivery records stay in the current backlog and
+allocation. Read those records during validation. A planned or deferred
+row records owner, reason and visible roadmap status where the feature has
+no producer. Availability declarations require actual route evidence and
+limit disclosure even if the feature is marked done in the backlog.
+Expected non-user-facing foundation stories are outside the showcase
+denominator, tracked as an explicit reviewed scope policy. Do not infer
+scope from missing test names.
 
-## State transitions and invariants
+Measured means a captured candidate/reference observation on a pinned
+workload, host and reference. Source-inspected means a matching named
+reference API or behavior was found in the pinned install, with plain
+scope. Beyond-reference requires positive source or controlled observations
+for the specific claimed difference. Unverified stays visible where the
+comparison could not establish the claim. The standing gate validates
+identity, evidence presence and observed workflow results. It cannot turn
+source inspection into measured performance.
 
-| Start and event | Committed result | Refusal and preserved state |
-|-----------------|------------------|-----------------------------|
-| Valid source, action selected | Publish only the current source/viewport generation | Keep prior usable view on refusal |
-| Source, frame or mode changes while work is pending | Cancel or discard stale result before any visible commit | No old result or document leaks into the new source |
-| Repeated action, release, retry | Same declared semantics with owned resources released once | No duplicate download, handlers or stale actor |
+## Provider, ownership and gate map
 
-## Ownership, commit and recovery
+| Consumer | Provider | Observable result |
+|----------|----------|-------------------|
+| Product More matrix | Existing `more.html` rows with stable attributes and one modifier per verdict | User can tell workflow status, tier/source limits, configured reference and evidence type |
+| Workflow coverage check | New `tests/browser/workflow-coverage.mjs`, catalogue, tracked backlog/allocation and production viewer routes | Identifies missing, orphaned or stale rows, controls, tier dispositions or permanent cases by workflow key |
+| Browser behavior gate | Existing `viewer-browser` case modules plus F-251 to F-264 named cases | Browser opens actual local release viewer and independently observes reachable actions, pixels, documents or refusals |
+| Reference renderer and candidate | Existing `tools/oracle/run.mjs`, `compare produce`, `compare gate` | Reports exact input and build identities with comparable results per selected view |
+| Latency comparison | Existing `tools/bench` qualified axis where candidate and both reference builds can complete equal workload | Release timings with run order and host/baseline metadata |
 
-The current viewer owns DOM, selected tool and source identity. The core owns
-pixel arithmetic, geometry, decoder output and the render surface. Buffers are
-prepared outside the render loop. Pending work carries source and viewport
-selection generations, not a reused address. Successful validation and draw
-or completed document construction is the visible commit point. A refusal
-before it preserves the last usable image, configuration and selection.
-Tests must inject failure after staging and before publication and then retry.
+The gate builds the same viewer assets and uses the same release server that
+ships the showcase. It validates rendered More rows and selected Images
+controls through that server. Runtime probe scenarios first open the right
+source and tier with the permanent fixture before evaluating reachability.
+Check enabled user action from the actual UI under those conditions, rather
+than counting a hidden element or a test-only control. A visible control
+plus start signal alone cannot certify that workflow. Keep the existing
+named browser suites in the gate, correlate existing case selectors on
+success, and add a focused new case for a missing product route. Existing
+unit tests may count as secondary implementation evidence.
+
+Modify the `viewer-browser` gate and existing CI job through its normal
+entry point. Static fixture validation precedes running browser cases to
+avoid turning a typo into a GPU failure. Every mounted state and temporary
+fixture is owned by its case. Cleanup closes the browser, server and
+synthetic service even after a failure. The inventory itself is stateless
+view/build metadata. No production provider, hot path or wire change.
+
+## Reference comparison and source identity
+
+The S50 goal asks for the opening stable Cornerstone3D 5.28.0 build at
+`ef81b5b0b3cdff1a59b234dedc19432fd26b33bf`. Verify exact registry metadata for
+Core, DICOM Image Loader, Metadata, Tools and Utils and the installed
+transitive decoder artifacts before running. The S50 qualification belongs to
+F-262. The registry lists loader decoder pins `codec-charls@1.2.7`,
+`codec-libjpeg-turbo-8bit@1.2.7`, `codec-openjpeg@1.3.6`,
+`codec-openjph@2.4.11`, `codec-libjxl@1.1.1` and
+`jpeg-lossless-decoder-js@2.2.1`. Record each installed artifact digest and
+its usage by the isolated browser build. Use isolated npm profiles and
+the same comparator, approved corpus digests, Ocelli candidate build, view
+parameters, measurements and browser settings for 5.8.2 and 5.28.0. Profile
+directories and outputs stay under the ignored oracle output tree. Never
+silently overwrite the baseline or retune thresholds.
+
+Build with the current Ocelli checkout and record source tree, exact install
+lock/dependency and wasm digests, release profiles, per-view disposition,
+selected and compared counts and representative axes. Compare decoded values
+and frame identity through corresponding decoded/slice records, geometry
+through the current sidecar/independent truth route, and availability by
+exact refusal or success. Extend the harness where a required observation
+does not yet exist. For latency, use common first-completed-frame and
+subsequent-frame completion events under existing qualified bench workload
+and host policy. Take warmup-separated timed samples and alternate the two
+reference runs. Include host, engine versions, adapter and share the input
+selection digest. This is a descriptive delta against stable reference,
+without inventing a pass band. Include only synthetic identifiers or
+permitted corpus row IDs in checked-in evidence.
+
+Keep D-11's known 5.8.2 verification path applicable until a reviewed
+reference decision changes it. A comparison that cannot start either
+version, collect matching scopes or reach a required axis records that
+axis as unavailable, with the missing producer or host named. A missing
+view does not make a passing report. Promotion or retention of the
+official baseline follows the sprint-level D-11 decision. Verify it against
+the same full view inventory and unchanged tolerances when applying a
+new pin, and regenerate qualifying reports if the integrated tree changes.
 
 ## Numbered acceptance inventory
 
-| ID | Trigger and expected behaviour | Permanent observation | Wrong implementation rejected | Stage |
-|----|--------------------------------|-----------------------|-------------------------------|-------|
-| AC1 | Every developed user-facing capability has a reachable action and real synthetic workflow in the one canonical viewer | Named real browser workflow `f-262-primary` in the canonical viewer | Text, stub or detached demo counted as usable | integrated browser |
-| AC2 | More distinguishes measured parity, source-inspected capability, beyond-reference features, scheduled work and explicit tier refusal | Independent hand/spec or pinned oracle fixture through the actual consumer | Shared wrong formula or a label-only control | implementation and integrated |
-| AC3 | A missing control, a demo-only route, an unsupported silent substitute or a stale implemented label makes the permanent coverage check fail | Negative and recovery browser case `f-262-refusal-retry` | Partial commit, silent substitution or stale result | integrated browser |
-| AC4 | Repeat the action, change viewport, source and frame while pending, release and reopen | Lifecycle case `f-262-ownership` with actual surface/document identity | A settled cache or late reply bypasses validation | integrated browser |
-| AC5 | Existing S46 mono, colour, ICC, links, marks, presets and conformance still work | Current permanent suites on the final stacked source | New control breaks another source or viewport kind | integration |
-| AC6 | A, B and C each produce the declared result or precise unavailable reason | Actual capable tier observation and declared forced-refusal control | Missing tier branch or counterfeit CPU fallback | external where hardware required |
-| AC7 | More status and comparison row name the usable workflow, limits and evidence | Single-viewer feature inventory and source-pinned matrix | Library-only status passed off as viewer availability | integration |
-| AC8 | Changed hot path retains the required release performance evidence | Existing named benchmark subjects before/after and raw observations | Debug timing, unrun measurement or changed tolerance claimed green | external if hot path changed |
+| ID | Trigger and expected behaviour | Test and wrong implementation rejected | Stage |
+|----|--------------------------------|----------------------------------------|-------|
+| AC1 | All scheduled user-facing capabilities have a linked More row, accessible action on Images and a real named case | `workflow-coverage.mjs --inventory` with the built viewer and case paths. Compare the declared S47-S50 scope to allocation and existing release/schedule rows. A library-only route, duplicate alias or removed control fails by workflow key | integrated static and browser |
+| AC2 | Reference version, method and claim match exact evidence | `f-262-verdicts` validates rendered row methods against evidence, with 5.8.2, stable profile and unverified examples. A 5.8.2 inspection cannot qualify a 5.28.0 measured claim | integrated |
+| AC3 | Missing evidence and status drift fail the permanent gate for the intended reason | `f-262-inventory-negative` removes a control, case, tier row and qualifying evidence one at a time from otherwise valid synthetic inputs. Restore each and assert green | implementation and integrated |
+| AC4 | Cases open, settle and change real source or tier state without fabricated fallback | Reuse named positive and refusal cases registered in `viewer-browser`, including release and re-open for asynchronous workflows. A selector-only demo cannot produce the expected pixel, document or action outcome | integrated browser |
+| AC5 | Existing mature stack and new S50 workflows keep their behavior | Full `viewer-browser` gate including stack, colour, volume, remote, links, measurements, document and conformance cases | integrated |
+| AC6 | Every feature has an observed tier result or a specific unmeasured/unavailable disposition | Real adapter or CPU route using ordinary resolution and existing forced-refusal controls. Forced refusal is not a measurement of hardware output | integrated or equipped evidence |
+| AC7 | Both pinned reference builds run the same approved representative corpus and Ocelli build | Pair reports from the official oracle route with digest and comparison validation. A deliberately wrong candidate frame identity or missing view rejects. Compare decode, identity, geometry, availability and latency before modifying More's parity claims | integrated and equipped evidence |
+| AC8 | Future feature additions acquire evidence through the permanent workflow | One positive synthetic planned-to-available transition and a negative transition with missing case/route, both with valid inventory and tree metadata | implementation |
 
-## Approach and dependencies
+## Dependencies, write ownership and verification
 
-Reuse `canonical viewer feature inventory, browser suites, oracle and benchmark subjects`. First write the independent synthetic fixture and
-browser action/refusal controls, then connect the smallest real consumer,
-then challenge a lifecycle combination the initial test did not cover.
-Dependencies: F-202, F-203, F-204, F-205, F-245, F-246, F-247, F-248, F-249, F-250, F-251, F-252, F-253, F-254, F-255, F-256, F-257, F-258, F-259, F-260, F-261, F-263, F-264, F-241, F-242, F-265. Same-sprint dependencies must be done before the consumer starts, as
-`/start-feature` requires. A source review or partial checkpoint does not
-satisfy that precondition. No shared page, renderer,
-provider or ledger file has concurrent writers. Browser and GPU observations
-use one allocated resource slot. Root coordinates complete source unions.
-
-## Verification and evidence reuse
-
-Use focused unit and named browser selectors while implementing. Run the
-required feature profile only on the final staged integration tree, then
-record exact source, binary, selected tests, direct exits and observations.
-A final plan, metadata, status or provider change invalidates prior evidence.
-Use `viewer.open`, `viewer.first_image`, `viewer.window_step`,
-`viewer.scroll_rate` and `viewer.resident_memory` when their paths change.
-Add an instrument before claiming a new performance axis. A missing host or
-benchmark is open evidence, not acceptance. The sprint profile runs once at
-sprint close under the current workflow.
+Wait for the full F-262 allocation dependency set. Among S50 stories these
+are F-203, F-242, F-251, F-254, F-255, F-256, F-257, F-258, F-259, F-260,
+F-261 and F-264. Keep F-273/F-278's equipped study hold separate from the
+controlled dual-reference exercise. Finish viewer workflow edits and
+collect exact integration evidence before sealing the catalogue. Own
+the private catalogue and validator, affected browser gate registration,
+More and Use, reference report, and LLD. Management of the reference
+lockfile and D-11 entry belongs to the explicitly reviewed baseline decision.
+Serialize browser/GPU runs. Focused checks are Node fixture/negative tests,
+current release viewer coverage, both explicit reference probes and exact
+artifact verification. Verify the feature profile against the final staged
+tree, followed later by consolidated sprint verification.
 
 ## Boundary and tier
 
-- wasm-bindgen: only `ocelli-wasm` if this slice needs an export.
-- Pixels across the wasm boundary: no. The worker owns its real surface.
-- Render-loop allocation: none. Reuse pre-sized provider and viewport buffers.
-- unsafe: none outside the existing two allowed files, and none planned here.
-- Tier A (WebGPU): Use the existing provider on this tier.
-- Tier B (WebGL2): Use the existing provider on this tier.
-- Tier C (CPU): Use the existing CPU provider or report its precise unsupported mode. Attribute-only, persistence and document operations are rendering-tier independent.
+- wasm-bindgen: untouched.
+- Pixels across the boundary: no new crossing.
+- Render-loop allocation: none.
+- unsafe: none.
+- Tier A (WebGPU): applicable production workflows and actual adapter evidence.
+- Tier B (WebGL2): applicable production workflows and actual adapter evidence.
+- Tier C (CPU): applicable production workflows and named unsupported paths.
 
-## Open questions for implementation design
+## Tests, parity and documentation
 
-Complete the concrete module/API and numerical transcription against the
-applicable standards before code begins. Establish the named fixture and
-actual consumer selector, and resolve any provider gap found by the inventory
-without silently expanding another story's completion claim. These are draft
-design tasks within this assigned sprint, not an unscheduled backlog escape.
-The scope, one-viewer requirement and sprint allocation are already decided.
+Appendix B families are reported by actual named capabilities. The catalogue
+links viewport/interaction, blend, VOI, transfer syntax, segmentation,
+adapter and meaningful workflow outcomes separately. No percentages are
+reported without a pinned denominator and acquisition date. Update
+`docs/lld/feature-availability.md`, `docs/lld/oracle.md`, the More matrix and
+Use. Feed verified claims to F-294's README pass. Ensure Later roadmap work links to its own delivery record.
+
+## Deviations
+
+D-04, D-07 and D-11 constrain the evidence route. No new deviation is
+approved by this draft.
+
+## Open questions
+
+None for the qualification work. A promotion decision depends on the reviewed
+observations and its separate D-11 approval. The dual control keeps the
+incumbent pin. A failed or incomplete reference observation prevents
+changing affected parity claims.

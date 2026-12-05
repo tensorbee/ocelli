@@ -498,3 +498,84 @@ the story incomplete. These remain.
   `page-video.test.ts` regression and the MONOCHROME2 row in
   `examples/folder-viewer/tests/browser/video.mjs`, so plan item 5 and the
   page clause of AC7 hold for the folder viewer.
+
+## S50 implementation design, benchmark carry
+
+The S49 close records F-241 done and carries its browser Main 10 evidence
+separately. F-242 resumes AC16 to AC18 only. Decision 5 and those rows set the
+thresholds. AC9's independent frame-identity measurement and the completed
+decoder remain the baseline. The S50 comparison may add a newer reference
+when the sprint's D-11 review qualifies it. AC18 observes the pinned 5.8.2
+local-file result directly.
+
+### Inputs and production consumers
+
+| Consumer / entry point | Concrete provider | Qualified input and observation |
+|------------------------|-------------------|---------------------------------|
+| `uv run scripts/corpus_synth.py --benchmark-mpeg2 sd\|hd --out DIR` | `scripts/video_synth.py` and `write_video_instance` in `scripts/corpus_synth.py` | Reuse the existing eight-block identity generator. Use a host-only encoder and independently check stream facts and raw decoded identities. Publish the clip, DICOM and digest and identity JSON in ignored benchmark output |
+| `codec.mpeg2_decode` | New release example `mpeg2_decode_bench` in `ocelli-codec`, called by the standing bench runner | Exercise `video::demux`, `Mpeg2Session::open` and `decode_to`. Read the actual decoded luma identity using the existing divergence reader's method |
+| AC17 Chrome stable | Published `@ocelli/core` `loadVideo`, `VideoSource.setFrame`, `play`, `pause` and `lateFrames`, with the built `pkg-mpeg2` module | Open the same stream bytes in the production worker. Read opaque canvas pixels using the existing browser identity probe. Count distinct physical frame changes in a ten-second interval |
+| AC18 reference | Add a local-file observation path to `tools/bench/page/video-cornerstone.mjs`, using the same pinned `VideoViewport` | Select the same original encoded file through a browser file input. Observe its physical result or attributable media refusal |
+
+Generate 300 progressive YUV 4:2:0 frames at 720 by 576 and 25 fps in
+MPEG-2 Main Profile at Main Level, and 300 at 1920 by 1080 and 30 fps in Main
+Profile at High Level. Use the supported MPEG-2 transport-stream route and
+closed groups of 30 frames with reordered B pictures. Confirm the actual
+group lengths and random-access indices with host ffprobe and the Ocelli
+sample table. Record generator and tool identities, stream and DICOM digests
+and all embedded frame indexes. Keep the H.264 workloads, commands and gold
+schema compatible. An incorrect level, stream rate, group structure, missing
+frame or wrong identity invalidates the fixture before timing starts.
+
+### Measurement and controls
+
+- Register `codec.mpeg2_decode` with owner F-242 in `tools/bench/subjects.json`.
+  Record native SD frames per second as the scalar, with both sizes and all
+  observations in detail. Measure with release `Instant` inside the Rust
+  process from before the first `decode_to` to after the last. Session setup
+  and fixture generation take place before timing. Qualify all identities on
+  a fresh session in a separate pass. A failed call or incomplete count
+  refuses the observation. For each clip time 50 seeded random `decode_to`
+  calls on a separate fresh session, verify each output's physical identity
+  and report all samples, median and nearest-rank p95. Report the sampler's
+  peak RSS of the owned decoder process, interval and sample count, using
+  the existing 20 ms process sampling method.
+- Exercise Chrome stable serially with the packaged worker and release wasm.
+  Qualify all 300 shuffled physical requests before timing, in an independent
+  page session. Start timed play on identity zero with looping active. Count
+  distinct physical changes including wrap in a fixed 10,000 ms wall-clock
+  interval. Record raw presentation timestamps, expected and observed
+  indexes, late-frame delta and any lost or out-of-order observation. The
+  seed, repaint duplicates, a blank canvas and worker-only reported indexes
+  contribute no change. Wrong physical sequence refuses the speed verdict.
+- The existing F-223 reference page opens a served URL. Add a separate
+  local-file input for AC18. After the new reference viewport is enabled,
+  observe its underlying video element's `error` event before assigning the
+  source. Pass the selected file's object URL to the viewport's existing
+  `setVideoURL` method. The pinned method waits for `loadedmetadata`, so the
+  probe must independently settle a media error and retain its code, ready
+  state and zero-publication witness. A metadata success still requires an
+  opaque canvas and an embedded frame identity. Record actual playback or
+  refusal. An unattributed timeout remains incomplete. Detach the observer
+  and revoke the object URL on every outcome. Use an existing H.264 fixture
+  through the same file-input route as a positive control. Keep the
+  existing served-URL workflow and its evidence unchanged.
+- Permanent benchmark controls refuse missing final frames, inconsistent
+  clip or build receipts, wrong identities with valid elapsed times, blank
+  output claiming identity zero and duplicate repaints counted as frames.
+  Report native and browser results independently. When a required floor
+  misses, retain the observation and profile before changing the decoder.
+  Any IDCT replacement must pass AC5 first. Browser HD has no floor.
+
+The available host fingerprint matches the tracked F-216 Apple
+M4 Max, 16 cores, 48 GiB, Darwin 27.0.0 class. Host ffmpeg, ffprobe and
+Chrome are present. The default sandbox denies the uptime read that the
+standing driver needs to record conditions. Run qualified acquisition with
+normal host access and no concurrent browser or GPU job. Capture actual
+conditions at both ends. Before acquisition, run the benchmark registry
+gate, the new runner's permanent controls, `mpeg2_corpus_identity` and the
+built library video browser tests. The acquisition entry point is
+`bin/ocelli.sh bench codec.mpeg2_decode --out DIR` with an ignored output
+directory. Record raw receipts, digests, host and build identities and AC
+decisions in `docs/lld/benchmarks.md`. Native process and browser-owned
+render measurements retain their own labels.

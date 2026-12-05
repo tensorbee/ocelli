@@ -1,8 +1,8 @@
 # F-264, Segmentation editing and DICOM interchange in the showcase
 
-**Status**: draft
+**Status**: approved
 **Epic ref**: E38.59
-**Sprint**: S49
+**Sprint**: S50
 **Estimate**: 5w
 
 Scheduling and one-viewer scope were authorized by the operator on 2026-11-08.
@@ -150,24 +150,23 @@ acceptance" (BACKLOG allocation note, `docs/sprints/BACKLOG.md:452`).
 
 ### In scope, the local route end to end
 
-The route shape follows F-203's MPR route and F-251's ingest route: the
-native process produces the result, the page paints final bytes, and no
-pixel arithmetic leaves Rust. F-251 lands first and this plan builds on its
-module `examples/folder-viewer/src/segmentation.rs`, its `/preview`
-segmentation field and its ingest refusals
-(`.claude/plans/F-203-design.md:196-226`, `.claude/plans/F-251-design.md:202-266`).
+The native acquired stack owns the working edit session. F-251's native
+`/preview` overlay route and the shared `ocelli-dicom` ingest supply its
+readers. The page displays final bytes. The live MPR and volume surfaces
+use their separate worker display providers. They retain read-only
+segmentation display and do not gain edit controls in this story.
 
 - **The working labelmap.** One editable labelmap per held source series,
   stored in the viewer state beside F-251's ingest caches. It lives on the
   source series' own grid: one `LabelGrid`
   (`crates/ocelli-seg/src/labelmap.rs:56-63`, `width`, `height`,
   `width * height` u16 `indices`) per source frame, with the per-frame
-  patient geometry F-203's `frame_plane` already derives. Created empty on
+  patient geometry `FrameGeometry::derive` supplies. Created empty on
   the first edit, or seeded by F-251's ingest when a SEG is posted. The
   bytes are `frame count * width * height * 2`, checked against a
   `ViewerConfig` budget field whose default is a named constant beside the
-  route, in the shape of F-203's volume budget
-  (`.claude/plans/F-203-design.md:253-258`). Over budget refuses by name
+  route. Charge checked grid capacity, deltas, export workspace and a
+  pending replacement under the edit session's admission. Over budget refuses by name
   and the page keeps its current view.
 - **Edit route.** A new `POST /seg-edit` route in the route table
   (`examples/folder-viewer/src/serve.rs:577-662`, where every data route is
@@ -242,10 +241,10 @@ segmentation field and its ingest refusals
   the newest entry of one combined page-side journal is a segmentation
   step. F-284 orders before this story's visible undo acceptance
   (`docs/sprints/BACKLOG.md:452`, `docs/sprints/AS_BUILT.md:6374`).
-- **Export.** A `POST /seg-export` action on the edit route (or a sibling
-  route, decided at implementation design) encodes the working labelmap
-  and the source geometry as a DICOM SEG file and returns the Part 10
-  bytes. The writer is new. The tree has no Part 10 writer: grep for
+- **Export.** A sibling `POST /seg-export` route encodes a snapshot of the
+  working labelmap and source geometry as DICOM SEG. It returns Part 10
+  bytes for browser download. The export reads the admitted session
+  generation and leaves edit history and the held-file inventory untouched. The writer is new. The tree has no Part 10 writer: grep for
   `write_part10`, `encode_part10` and similar names under `crates/`
   returns nothing (grep run 2026-11-24), `crates/ocelli-seg/src/seg_roundtrip.rs:1-6`
   states "This is not a Part 10 file", and `ocelli-dicom`'s only writer is
@@ -258,7 +257,7 @@ segmentation field and its ingest refusals
   - Frame of Reference UID (0020,0052) copied from the source series. A
     source whose frames disagree on it refuses the export by name.
   - Per-frame: a Per-frame Functional Groups Sequence item
-    (5200,9230) per source frame, each carrying Plane Position Sequence
+    (5200,9230) per emitted segment/source-frame pair, each carrying Plane Position Sequence
     (0020,9113) with that frame's own Image Position Patient (0020,0032),
     and Segment Identification Sequence (0062,0008) with the Referenced
     Segment Number (0062,0006). The IPPs are the source's own projected
@@ -270,15 +269,25 @@ segmentation field and its ingest refusals
     same order) and Slice Thickness (0018,0050).
   - The Segmentation Image module: Segmentation Type (0062,0001) BINARY,
     Bits Allocated 1, and a Segment Sequence (0062,0002) item per segment
-    with its Recommended Display CIELab Value (0062,000D) encoded back
-    from the segment's sRGB through the inverse of F-251's decode path
-    (`cie_lab_to_linear_srgb` and `encode_srgb`,
-    `crates/ocelli-pixel/src/icc.rs:482` and `:461`, cited by F-251). A
-    segment whose colour has no CIELab inverse is named, not silently
-    re-quantised.
-  - Per-frame Referenced SOP Instance UIDs as F-251's ingest reads them
-    (`crates/ocelli-seg/src/seg_roundtrip.rs:14` documents the field's
-    meaning, "Referenced SOP instance UID. Empty is refused").
+    with its Recommended Display CIELab Value (0062,000D) copied from the
+    segment's original declared PCS words. New editable segments select a
+    documented palette of explicit CIELab triplets, also displayed through
+    F-251's landed DICOM CIELab decode and sRGB encode. Ingest and export
+    retain the same words. A segment marked for export without a declared
+    colour follows the named AC10 rule.
+  - Per-frame Derivation Image source references carry SOP Class UID,
+    SOP Instance UID, and the one-based Referenced Frame Number for a
+    multiframe source. Distinct segments present on one source frame
+    produce independent BINARY masks and frame items. Omit empty
+    segment/source pairs and refuse an entirely empty export. Emit the
+    required Segmentation IOD modules and attributes in scope, including
+    Dimension Organization and Index Sequence, and validate actual Part 10
+    output independently before calling the export conformant.
+  - Pack one continuous native BINARY bitstream, with the first pixel at
+    bit 0 and a single final even-length Value Field pad. The independent
+    fixture inspects writer bytes before reader round-trip, as reversed bit
+    order can cancel when both ends share it.
+    [DICOM PS3.5 §8.2](https://dicom.nema.org/medical/dicom/current/output/chtml/part05/sect_8.2.html)
 - **Import round trip.** F-251's ingest reads the exported file back
   through `parse_part10` (`crates/ocelli-dicom/src/parse.rs:309`) and the
   round-trip fixture compares the re-read voxels, frame by frame, against
@@ -299,8 +308,8 @@ segmentation field and its ingest refusals
 
 ### Explicit non-goals
 
-- Editing on the remote DICOMweb route and in F-203's MPR cells, the same
-  provider cut F-251 records (`.claude/plans/F-251-design.md:308-320`).
+- Editing on the remote DICOMweb route and in MPR or 3D cells. F-251
+  provides their separate read-only display workflow.
   Both reply with the named reason.
 - Surface editing. No mesher and no DICOM Surface Segmentation parser exist
   (`crates/ocelli-seg/src/surface.rs` has no builder, and F-251's Open
@@ -311,7 +320,7 @@ segmentation field and its ingest refusals
   round trip is the SEG.
 - A separate demo page, a text-only panel, or any pixel arithmetic in
   JavaScript (operator rulings, restated in the intake draft above).
-- FRACTIONAL and UNSIGNED segmentation types, following F-251's refusal
+- FRACTIONAL and LABELMAP segmentation types, following F-251's refusal
   (`.claude/plans/F-251-design.md:215-216`).
 
 ### Compatibility
@@ -331,7 +340,7 @@ reused, not changed.
 |------------------------|-------------------|-------------------------|-------------------|
 | `POST /seg-edit`, new, route table `serve.rs:577-662` | `stamp_brush` `brush.rs:65`, `cut_scissor` `scissors.rs:81`, `flood_fill` `fill.rs:35`, `paint_fill` `fill.rs:69`, `threshold_roi` `threshold.rs:81`, `edit_labelmap_with_contour` `contour_edit.rs:49`, `interpolate_labelmap` `interpolate.rs:37`, `segment_at` `segment_tools.rs:60`, `label_segment` `segment_tools.rs:76` | The route owns canvas-to-source-index mapping, the commit token and single-flight per series | Edit reply with coverage counts and named refusals. A refusal leaves the working labelmap byte-identical (every provider documents that a refusal leaves the grid unchanged, e.g. `fill.rs:29` and `threshold.rs:72-73`) |
 | `POST /seg-edit` `undo` and `redo` actions | The session's own inverse-delta stacks in the viewer state | One combined page-side journal decides which store the page's undo control dispatches to | The working labelmap returns to the prior step's exact bytes and the next `/preview` redraws it |
-| `POST /seg-export`, new, on or beside the edit route | New SEG writer module in `crates/ocelli-dicom` beside `parse.rs:309` | The route owns geometry assembly and the Frame of Reference and segment tables | Part 10 bytes the page downloads. Refusals are named and return no bytes |
+| `POST /seg-export`, new sibling of the edit route | New SEG writer module in `crates/ocelli-dicom` beside `parse.rs:309` | The route owns geometry assembly and the Frame of Reference and segment tables | Part 10 bytes the page downloads. Refusals are named and return no bytes |
 | `/preview` with F-251's segmentation field, `serve.rs:1132` | F-251's `composite_overlay` in `examples/folder-viewer/src/segmentation.rs` | Pure reader of the working labelmap. Never mutates it | The composited reply bytes after the mask post-pass |
 | Page tool controls, `page.html` beside F-251's representation control | The two new routes above | One batched edit or preview job per animation frame (`page.html:9405-9411`) | Cursor geometry and painted overlay bytes |
 | More matrix F-264 row, `more.html:172` | The actual reachable workflow and its named limits | Standing workflow test pattern | Row states the usable editing and interchange workflow and the unavailable cells with reasons |
@@ -391,10 +400,10 @@ retry, without losing the current visible overlay.
 | AC5 | The sphere brush's slice reach on a series with IPP step 1.0 mm and Slice Thickness 2.0 mm follows the consecutive projected IPP z differences, never SpacingBetweenSlices | Fixture W4, hand-computed, citing PS3.3 C.7.6.2 and `CURRENT_SPRINT.md:61` | Taking slice spacing from a SpacingBetweenSlices tag, misplacing every slice when frames overlap or gap | implementation fixture and route test |
 | AC6 | Threshold paints where the source value is inside the span in modality-corrected units on the synthetic CT (the rescaled HU value, not the stored value) | Fixture W5, hand-computed from `synthetic.rs:75`'s stored samples and the file's rescale pair | Passing stored values where the readout shows corrected units, or inventing a second modality transform | implementation fixture and route test |
 | AC7 | Export writes a SEG whose frames each carry the source's own IPP (fixture source with unequal IPP steps), the source's Frame of Reference UID, row-then-column Pixel Spacing and per-frame Referenced Segment Numbers, and F-251's ingest reads it back to the same voxels on the source grid, frame for frame | Fixture R1, the story's round trip, hand-computed, citing PS3.3 C.8.20, C.7.6.16 and C.7.6.2 | Synthesising per-frame positions from a spacing tag, swapping the Pixel Spacing pair, or a round trip through a shared private format instead of the real consumer | implementation fixture and route test |
-| AC8 | The exported BINARY pixel data packs MSB-first per PS3.5 Section 8.2: fixture W6's known segment pattern reads back through F-251's ingest with identical segment numbers | Fixture W6, hand-computed | LSB-first packing in the new writer, or a reader and writer that agree with each other and not with the standard | implementation fixture and route test |
-| AC9 | Segment colours survive the round trip through Recommended Display CIELab Value (0062,000D): the white triplet `[65535, 32768, 32768]` decodes to sRGB bytes 255, 255, 255 and re-encodes to the same triplet | Fixture W7, hand-computed through `cie_lab_to_linear_srgb` (`icc.rs:482`) and `encode_srgb` (`icc.rs:461`) | Writing sRGB bytes into the CIELab element, or a round trip that only works on one hand-picked colour | implementation fixture |
-| AC10 | A segment with no colour is named and skipped on export, never invented, following F-251's ingest rule (`.claude/plans/F-251-design.md:226-227`) | Fixture W7 refusal row | Inventing a default colour or failing the whole export silently | implementation route test |
-| AC11 | Undo after any committed edit restores the working labelmap to the prior step's exact bytes and the next `/preview` redraws them. Redo restores forward. Any new edit clears redo | Browser undo case riding F-284's delivered controls, plus the route twin on the inverse deltas | An undo that recomputes instead of restoring, a delta taken from the wrong grid, or redo surviving a new edit | integrated browser, after F-284 lands |
+| AC8 | The exported BINARY pixel data packs least-significant-bit first per PS3.5 §8.2. Fixture W6 checks the raw byte field, then reads it back through F-251's ingest with identical segment numbers | Fixture W6, hand-computed | MSB-first packing or separate frame padding in the new writer, or a reader and writer that agree with each other and not with the standard | implementation fixture and route test |
+| AC9 | Segment colours survive the round trip through Recommended Display CIELab Value (0062,000D): the white triplet `[65535, 32896, 32896]` decodes to sRGB bytes 255, 255, 255 and export preserves the original triplet | Fixture W7, hand-computed through `cie_lab_to_linear_srgb` (`icc.rs:482`) and `encode_srgb` (`icc.rs:461`) | Writing sRGB bytes into the CIELab element, or a round trip that only works on one hand-picked colour | implementation fixture |
+| AC10 | A segment with no colour is named and skipped on export, never invented, following F-251's colour admission rule | Fixture W7 refusal row | Inventing a default colour or failing the whole export silently | implementation route test |
+| AC11 | Brush, annotation, paint, then undo three times and redo three times in the same chronological order. Each step restores the exact owner and existing preview state. A new action in either domain clears shared redo | Browser undo case riding F-284's delivered controls, plus the route twin on the inverse deltas | An undo that recomputes instead of restoring, a delta taken from the wrong grid, or redo surviving a new edit | integrated browser, after F-284 lands |
 | AC12 | Provider refusals (seed outside the grid, fewer than three polygon points, inverted threshold span, empty stack undo) leave the grid unchanged, push no history entry and are named in the reply | Negative route cases over the real providers' documented refusals (`fill.rs:29`, `contour_edit.rs:54-56`, `threshold.rs:73`) | A refusal that partially commits or that is swallowed into a generic error | implementation route test |
 | AC13 | Over-budget creation refuses by name and keeps the last usable view. `/forget` of the source series in either form drops the working labelmap and any pending reply. A valid retry after each refusal works before and after settlement | Lifecycle route and browser case with a small configured budget | A refusal replacing the last usable view, a stale actor answering for a forgotten series, or a partial commit | integrated browser and route test |
 | AC14 | Existing S46 to S49 workflows stay reachable: every permanent suite passes on the final stacked source, and a `/preview` request without the segmentation field returns today's reply bit for bit | Existing permanent suites and the no-field route assertion | A new route entry or control breaking another source or viewport kind | integration |
@@ -407,9 +416,8 @@ The smallest implementation in terms of the transcribed source:
 
 1. F-251's module and routes exist first. This story adds the working
    labelmap state and the `POST /seg-edit` route beside them, in
-   `examples/folder-viewer/src/segmentation.rs`, reusing F-203's
-   single-flight and held-id revalidation pattern
-   (`.claude/plans/F-203-design.md:259-270`).
+   `examples/folder-viewer/src/segmentation.rs`, reusing F-251's held
+   object revalidation and owner-generation pattern.
 2. The pointer-to-index mapping is one named function in
    `segmentation.rs`, composing `docs/lld/viewport.md`'s canvas mapping
    with the two frame geometries. It is pinned by fixture W1 before any
@@ -421,14 +429,11 @@ The smallest implementation in terms of the transcribed source:
    shaped like `encode_seg` (`crates/ocelli-seg/src/seg_roundtrip.rs:108`):
    borrowed input, one result buffer, named refusals. The viewer's export
    action assembles the writer's input from the working labelmap and the
-   source geometry F-203's `frame_plane` already derives.
-5. Rejected alternatives: editing in JavaScript against a wasm export
-   (no segmentation surface exists in `ocelli-wasm`, `crates/ocelli-wasm/src/lib.rs`
-   greps clean for seg, brush and labelmap names, run 2026-11-24, and it
-   would duplicate patient-space mapping in the shell). Client-side
-   snapshot undo (memory per step is a full grid copy, against the
-   provider's own delta-sized coverage returns). A separate demo page
-   (refused by the allocation note).
+   source geometry `FrameGeometry::derive` supplies.
+5. Exercise the combined edit history, the refusal-before-commit
+   lifecycle and borrowed Part 10 export through the canonical viewer.
+   The native editing provider owns compact deltas and the shell holds
+   only chronology and applied owner identities.
 
 ## Dependencies, write ownership and resources
 
@@ -508,7 +513,7 @@ story does not change those paths, so their existing declarations stand.
 | fixture W4 | Sphere reach follows consecutive IPP z steps of 1.0 mm against Slice Thickness 2.0 mm, citing PS3.3 C.7.6.2 and `CURRENT_SPRINT.md:61` | Route test |
 | fixture W5 | Threshold spans match modality-corrected values from `synthetic.rs:75`'s stored samples | Route test |
 | fixture R1 | Export then F-251 ingest reads back identical voxels, per-frame IPPs and Frame of Reference UID on the source grid, citing PS3.3 C.8.20 and C.7.6.16 | Route test, the story's round trip |
-| fixture W6 | Writer BINARY packing is MSB-first, citing PS3.5 Section 8.2 | Route test against `parse_part10` |
+| fixture W6 | Two 3-by-1 emitted frames with bits `[1,0,1]` and `[0,1,0]` produce raw `[0x15, 0x00]` for the entire native Pixel Data Value Field per PS3.5 §8.2. Independently inspect that value before calling the F-251 reader. Include one source frame with two segments to verify one mask per segment | Route test against `parse_part10` plus a generated fixture read by the pinned pydicom environment |
 | fixture W7 | CIELab colour round trip, white triplet to bytes 255, 255, 255 and back, citing `icc.rs:482` and `icc.rs:461` | Unit test in `crates/ocelli-dicom` or `ocelli-pixel`'s consumer |
 | negative set | Provider refusals leave the grid byte-identical and push no delta | Route tests |
 | lifecycle set | Budget refusal, `/forget`, stale reply discard, retry before and after settlement | Route twin plus browser case |
@@ -568,38 +573,16 @@ from a written rule.
 
 ## Open questions
 
-1. **Writer placement.** The SEG Part 10 writer in `crates/ocelli-dicom`
-   (this plan's choice, beside `parse.rs`, mirroring the WFM1 writer
-   precedent `crates/ocelli-dicom/src/waveform.rs:163`) versus a
-   viewer-local module in `examples/folder-viewer/src/`. Affects AC7
-   through AC10 and the fixture locations. Decision owner: lead, at
-   design approval. Consequence of deferral: the fixtures' home is
-   undecided and `ocelli-dicom`'s public surface grows or does not.
-2. **Undo interleaving.** Whether one combined page-side journal orders
-   mark steps (F-284's store) and segmentation steps (this story's
-   session) in a single undo order, or whether the two stores undo
-   independently with the control dispatching to whichever store is
-   active. Affects AC11. Options: combined journal (one user-visible
-   order, more coupling to F-284's store) or per-store stacks with
-   tool-conditional dispatch (simpler, but undoing a mark after painting
-   needs two presses or a policy). Decision owner: lead with F-284's
-   implementer. Consequence of deferral: the undo control's behaviour on
-   mixed edits is undefined and AC11 cannot be written concretely.
-3. **Export delivery.** Whether the export route returns bytes for a
-   browser download (this plan's choice) or posts the file back into the
-   held store as a new held file, or both. Affects AC13's lifecycle rows
-   and the use.html text. No download route exists today (grep over
-   `serve.rs:599-662`, run 2026-11-24). Decision owner: lead. Consequence
-   of deferral: the page control's semantics stay open.
-4. **Route shape.** One `POST /seg-edit` route with an action field
-   versus separate export and edit routes. This plan drafts one edit
-   route and an export action on it or beside it. Affects the route
-   table's growth and the refusal vocabulary. Decision owner: lead, at
-   implementation design. Consequence of deferral: small, the fixtures
-   do not depend on it.
-5. **Threshold value units.** This plan passes modality-corrected values
-   so the span matches the readout. If F-251's ingest or the held frame
-   values are stored units, the route applies the modality transform once
-   and names it. Affects W5. Decision owner: lead. Consequence of
-   deferral: the threshold span's unit is ambiguous and W5 cannot pin
-   it.
+None. One chronological Undo/Redo order covers marks and segmentation
+edits, with commits retained by their respective owners.
+
+### Resolved implementation choices
+
+- The writer belongs in `crates/ocelli-dicom`. The existing `/seg-edit`
+  route owns session mutation. A sibling `/seg-export` submits the committed
+  snapshot for browser download without entering it into the held store.
+- The threshold span uses modality-corrected values via the existing
+  readout's modality stage. Stored padding is excluded before rescale.
+  An unsupported or inconsistent modality unit refuses before stamping.
+  Fixture W5 distinguishes the observed corrected value from the stored
+  sample.

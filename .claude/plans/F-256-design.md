@@ -1,6 +1,6 @@
 # F-256, Volume transfer functions, shading and clipping in the showcase
 
-**Status**: draft
+**Status**: approved
 **Epic ref**: E38.51
 **Sprint**: S50
 **Estimate**: 3w
@@ -68,111 +68,245 @@ impl<A, B> Transform<A, B> {
 }
 ```
 
+`docs/hld/19-render-graph.md`, §22:
+
+> **Dirty tracking.** A viewport re-renders only when camera, VOI, slice, segmentation or data changed. Everything else is a no-op frame.
+
+`docs/hld/14-the-boundary-in-code.md`, §17.1 and §17.3, for the shared
+boundary F-255 uses:
+
+```text
+// wire format, little-endian
+// [u16 kind][u16 viewport_id][u32 payload_len][payload ...] repeated
+```
+
+```rust
+// ocelli-wasm/src/ring.rs -- single producer (Rust), single consumer (JS)
+#[repr(C)]
+pub struct RingHeader {
+    pub head: u32, // producer writes
+    pub tail: u32, // consumer writes
+    pub cap: u32, // power of two
+    pub dropped: u32, // overflow count; nonzero means JS is not draining
+}
+#[repr(C)]
+pub struct Event {
+    pub kind: u32,
+    pub viewport: u32,
+    pub seq: u64,
+    pub payload: [u8; 32],
+}
+// 48-byte stride. JS reads with a DataView at header_size + i * 48.
+```
+
+`docs/hld/15-lut-chain.md`, §18.2 and §18.3, exact formulas and fixture:
+
+```text
+// PS3.3 C.11.2.1.2 -- LINEAR. Requires w >= 1.
+// c' = c - 0.5 ; w' = w - 1
+// x <= c' - w'/2 -> ymin
+// x > c' + w'/2 -> ymax
+// else y = ((x - c') / w' + 0.5) * (ymax - ymin) + ymin
+// PS3.3 C.11.2.1.3.2 -- LINEAR_EXACT. Requires w > 0.
+// x <= c - w/2 -> ymin
+// x > c + w/2 -> ymax
+// else y = ((x - c) / w + 0.5) * (ymax - ymin) + ymin
+// PS3.3 C.11.2.1.3.1 -- SIGMOID. Requires w > 0.
+// y = (ymax - ymin) / (1 + exp(-4 * (x - c) / w)) + ymin
+```
+
+The published soft-tissue fixture uses centre 40, width 400 and output 0 to 255.
+
+| **Input (HU)** | **LINEAR** | **LINEAR_EXACT** | **Why this row** |
+|----|----|----|----|
+| −160 | 0.000 | 1.594 | LINEAR boundary is c'−w'/2 = −160 exactly; the comparison is \<=, so this clamps |
+| 40 | 127.819 | 127.500 | The window centre. A 0.32 divergence no reviewer would see by eye |
+| 240 | 255.000 | 255.000 | LINEAR upper bound is c'+w'/2 = 239, so 240 clamps |
+| −60 | 63.910 | 63.750 | Mid-lower quarter; catches sign and slope errors |
+
+D-13 corrects `LINEAR_EXACT(-160)` to 0.000. The change reuses the
+landed VOI chain and this corrected expected boundary.
+
 ## What the specification does not cover
 
-The HLD specifies the library boundary and capability families, not the
-complete control placement, browser fixture inventory or final module split.
-This draft selects the scheduled scope below. Detailed signatures, new command
-codes and any new numerical rule must be transcribed from the applicable HLD
-and DICOM/ICC standards before implementation, never inferred from a demo.
-No tolerance or new deviation is approved by this planning change.
+The showcase chooses a small set of controls over the existing typed
+opacity, shade and clip providers. The HLD does not set control labels,
+scope, defaults or colormap. Reuse `OpacityPreset::Flat` and `Ramp`, the
+existing `PresetId::Stops` table and the continuous grayscale baseline,
+and give each staged control one committed value per 3D cell. Control state
+is independent of source voxel values and MPR windows.
 
 ## Problem and reproducer
 
-At source tree `4a3c0132b8040f5393b038366b7202404d5a2bd9`, open the
-folder viewer and attempt this story's first acceptance action below.
-The existing library capability is absent from, incomplete in, or split across
-the user-facing applications. The More audit identifies the exact gap.
-F-203 volume controls remainder, consuming existing library APIs rather than another implementation of their math.
+At S50 base `07c01219`, `RenderGraph::set_opacity`, `set_shade` and
+`set_clip_planes` accept controls on a bound ray. The showcase has no
+route to these APIs. After F-255, open an admitted GPU volume in the 3D
+cell. Prior to this story, the actual camera renders a grayscale composite,
+but opacity, shade and clipping cannot be changed through the page. The
+current ray shader has no colour transfer binding. The existing
+`ColourLut::preset(PresetId, PhotometricInterpretation)` provides the
+bytes for the colour preset and the existing WGSL `table_index` addresses
+them after VOI.
 
 ## Scope, API and compatibility
 
-Concrete existing providers: `OpacityTable, ShadeWeights and ClipPlane in ocelli-render`.
-Reuse them and the current source, viewport, annotation and cache identities.
-Expose the actual result in the same canonical viewer that opens local data
-and DICOMweb sources. A separate demo, a text-only panel, a formula re-created
-in JavaScript or a screen control disconnected from the provider is refused
-as an implementation of this story. Existing S46 workflows remain reachable.
-The final module and public signature selection is part of design completion,
-not an invented signature asserted to exist today.
+- Add a **3D appearance** control group in the current 3D cell, keyed by
+  `data-volume-appearance`. Separate labelled selectors choose opacity
+  (Flat or Ramp) and colour (Grayscale or RGB Stops). Numeric ambient and
+  diffuse inputs are each finite in `[0,1]`. Default is Flat, Grayscale,
+  ambient 1, diffuse 0 and empty clipping, matching F-255's initial draw.
+- A volume cell can hold up to six independently removable clip planes.
+  Each plane has a point in patient LPS mm and a finite nonzero patient
+  normal. Present the point and normal fields and an at-volume-centre
+  reset supplied by the worker's admitted volume facts. Changing the
+  kept half-space negates the normal. Pass planes to
+  `RenderGraph::set_clip_planes` through the existing
+  `ClipPlane { origin_mm, normal }` contract. The GPU keeps centres exactly
+  on a plane and clips away centres on its negative side.
+- Add a dedicated internal `rayAppearance` message. It uses the bound
+  cell's generation and source residency, with one tagged change
+  `opacity`, `colour`, `shade`, `clip` or `reset`. Use exact
+  own-key validation in `volume-worker.js`. The JS layer transfers
+  finite scalar control input to the wasm export and consumes the
+  applied facts. The pipeline changes only the existing appearance
+  uniforms plus one preallocated colour preset uniform.
+- The volume worker constructs `OpacityTable::preset`,
+  `ShadeWeights::from_weights` and a bounded `ClipPlane` slice, and
+  applies them via the landed graph API. Reuse `ColourLut::preset` for
+  Stops. Prepare one 1 KiB uniform of 256 packed RGBA8 entries aligned to
+  64 vectors of four u32 words and a grayscale/Stops mode flag. Index
+  it through the same display-stage `table_index` used by opacity.
+  Grayscale takes the existing continuous value directly, so the
+  default camera output does not acquire colour quantization. This
+  viewer change neither alters the existing palette/ICC routes nor
+  introduces a second transfer function for the same preset.
+- A reset, generation change, recovery or failed presentation uses the
+  complete appearance set. Validate all of a change before the first
+  write. A reset commits all defaults together only after a matching
+  successful draw. Distinguish expected admission failures from an
+  invalidated surface. If a failed draw has staged GPU values, reapply
+  the last committed uniform set before any later frame may present.
+  Preserve F-255's document, camera and volume ownership rules.
+- Opacity and appearance changes only apply to the 3D ray. Returning to
+  MPR or stack keeps its existing controls and separate window state.
+  A new residency starts with defaults. Existing 3D cells unaffected
+  by the command retain their own states.
+
+## Independent numerical witnesses
+
+Use an admitted 2-by-2-by-2 synthetic volume, identity IOP and 1 mm
+spacing, one ray with values 0 then 200 from the near end. The HLD §18.2
+LINEAR_EXACT window with centre 127.5 and width 255 maps those samples
+to 0 and 200. Flat opacity yields `C=50/255`, `A=0.75`. Ramp has
+`a0=0`, `a1=200/255`, giving `C=(200/255)^2`, `A=200/255`.
+Changing shade to ambient 0.5 and diffuse 0 halves RGB at fixed alpha.
+For a separate nonzero gradient case, the stored samples of a white
+middle voxel's near and far neighbours are 100 and 0 as the camera sees
+along +z. Central difference is -50 per mm in z, and a unit light
+pointing toward -z gives one at the diffuse dot product. An otherwise
+identical reversed patient ray gives zero contribution from diffuse.
+Hold opacity fixed to demonstrate shading never multiplies alpha.
+
+For coloured output give the visible sample display index 128 after
+its VOI transform. Stops uses red at index 128 and flat opacity of 0.5
+yields premultiplied `(0.5,0,0,0.5)` for a single resident white-box
+ray sample. Choose a different stored value that maps to 128 to reject
+lookup before VOI. For clip geometry use IOP row `(0,1,0)`, column
+`(0,0,1)`, spacing `2\0.5`, patient origin `(10,20,30)` and a plane
+with positive patient y normal through `(10,20.5,30)`. Column 0 is
+discarded, column 1 remains exactly on the plane and column 2 remains
+on the positive side. Certify actual pixels and alpha. The geometry
+cites PS3.3 C.7.6.2.1.1 and the clip equation is the landed F-062
+boundary. Numeric tolerances are the standing shader/readback policy.
 
 ## Consumer and provider map
 
-| Consumer / entry point | Provider | Policy and visible output |
-|------------------------|----------|---------------------------|
-| Canonical viewer action | OpacityTable, ShadeWeights and ClipPlane in ocelli-render | Selected source and viewport produce the actual result |
-| Existing local folder and browser worker modes | Current source/cache/render owners | Same action vocabulary, explicit capability limits |
-| More matrix and permanent workflow test | Actual reachable feature inventory | Qualified status and reproducible evidence |
+| Entry point | Provider | Policy and visible result |
+|-------------|----------|---------------------------|
+| Opacity and colour inputs | `OpacityTable` and `ColourLut` | Post-VOI table index. Grayscale keeps continuous baseline |
+| Shade sliders | `ShadeWeights` and the existing central difference shader | Range checked before writing. Changes RGB, preserves transfer alpha |
+| Clip edit, add, remove and reset | `ClipPlane`, `set_clip_planes`, patient-space cell geometry | At most six half-spaces. Point in mm. Boundary remains included |
+| Recovery and resize | F-255 ray ownership and render graph | Valid accepted appearance restored per cell and source |
 
-## State transitions and invariants
+## State transitions and recovery
 
 | Start and event | Committed result | Refusal and preserved state |
 |-----------------|------------------|-----------------------------|
-| Valid source, action selected | Publish only the current source/viewport generation | Keep prior usable view on refusal |
-| Source, frame or mode changes while work is pending | Cancel or discard stale result before any visible commit | No old result or document leaks into the new source |
-| Repeated action, release, retry | Same declared semantics with owned resources released once | No duplicate download, handlers or stale actor |
+| 3D row is live, change one control | Existing camera and current bricks present a newly shaded ray | Invalid options preserve prior controls, graph uniforms and pixels |
+| Request repeats the same accepted values | Applied state stays at the same generation with no extra upload or submit | Stale generation, unbound route and unsupported tier still validate and refuse |
+| Graphics refuses after staging | No DOM commit and old appearance is restored before next encode | Retry keeps the prior usable settings and can complete once |
+| View switches or resizes while pending | Only matching applied identity becomes visible | Change for a retired residency is dropped |
+| Reset or recovery | Reset atomically restores defaults. Recovery reapplies the last accepted settings when the same source is admitted | A failed recovery never relabels old pixels with new controls |
 
-## Ownership, commit and recovery
-
-The current viewer owns DOM, selected tool and source identity. The core owns
-pixel arithmetic, geometry, decoder output and the render surface. Buffers are
-prepared outside the render loop. Pending work carries source and viewport
-selection generations, not a reused address. Successful validation and draw
-or completed document construction is the visible commit point. A refusal
-before it preserves the last usable image, configuration and selection.
-Tests must inject failure after staging and before publication and then retry.
+The volume worker holds committed control state for only the live 3D
+generation. The GPU setters reuse buffers prepared at bind. Implement
+colour byte packing and clip normalization outside the render loop. The
+draw report is the commit point and the DOM displays applied state from
+that report. The existing one-submit graph owns presentation.
 
 ## Numbered acceptance inventory
 
-| ID | Trigger and expected behaviour | Permanent observation | Wrong implementation rejected | Stage |
-|----|--------------------------------|-----------------------|-------------------------------|-------|
-| AC1 | Change an opacity preset, colour transfer function, shade weights and a clip plane and inspect actual ray output | Named real browser workflow `f-256-primary` in the canonical viewer | Text, stub or detached demo counted as usable | integrated browser |
-| AC2 | Restore defaults and repeat equal operations without accumulating handlers, allocations or altered geometry | Independent hand/spec or pinned oracle fixture through the actual consumer | Shared wrong formula or a label-only control | implementation and integrated |
-| AC3 | A refused nonfinite parameter or resource failure preserves the previous usable ray and controls | Negative and recovery browser case `f-256-refusal-retry` | Partial commit, silent substitution or stale result | integrated browser |
-| AC4 | Repeat the action, change viewport, source and frame while pending, release and reopen | Lifecycle case `f-256-ownership` with actual surface/document identity | A settled cache or late reply bypasses validation | integrated browser |
-| AC5 | Existing S46 mono, colour, ICC, links, marks, presets and conformance still work | Current permanent suites on the final stacked source | New control breaks another source or viewport kind | integration |
-| AC6 | A, B and C each produce the declared result or precise unavailable reason | Actual capable tier observation and declared forced-refusal control | Missing tier branch or counterfeit CPU fallback | external where hardware required |
-| AC7 | More status and comparison row name the usable workflow, limits and evidence | Single-viewer feature inventory and source-pinned matrix | Library-only status passed off as viewer availability | integration |
-| AC8 | Changed hot path retains the required release performance evidence | Existing named benchmark subjects before/after and raw observations | Debug timing, unrun measurement or changed tolerance claimed green | external if hot path changed |
+| ID | Trigger and expected result | Permanent observation | Wrong implementation rejected | Stage |
+|----|-----------------------------|-----------------------|-------------------------------|-------|
+| AC1 | Switch opacity and then colour in a real canonical 3D cell. The independently derived colour/alpha values change only on the intended axes | `volume-ray.mjs` case `appearanceTransfer` and live `raycast.rs` pixel readbacks | Text-only setting, colour lookup before window or opacity quantized by colour | Integrated browser and GPU |
+| AC2 | Set shade, change the orientation of a nonconstant voxel gradient, then reset and repeat an equal command | Browser `appearanceShade` and a GPU fixture with separate alpha, write/upload and submit counters | Multiplying alpha by shade, camera light facing the wrong direction, or resending equal uniforms | GPU and integrated browser |
+| AC3 | Add and flip the patient-plane clip, preserve its boundary, then refuse a nonfinite, seven-plane or zero-normal request | Browser `appearanceClipRefusal` and rotated anisotropic GPU fixture | Index-space clipping, off-by-one boundary, partial state replacement | Integrated browser and GPU |
+| AC4 | Valid draw, appearance refusal, window change, valid appearance retry, then switch sources before its repeat. Check a resize and device recovery with prior appearance | Browser `appearanceLifecycle` and existing volume-worker recovery selectors | Updating controls before rendering, reusing wrong residency, or replaying default on recovery | Integrated |
+| AC5 | Existing stack, MPR, colour, window and 3D default results remain stable | Current focused suites and the previous F-255 fixture | Quantized grayscale or misplaced uniform changes | Integration |
+| AC6 | WebGPU and WebGL2 production paths run the accepted controls. Tier C names ray unavailability without altering the previous mode | GPU instrumentation matching F-255 and forced Tier C browser | Missing adapter counted as success or CPU fallback | Integrated and equipped host |
+| AC7 | More, use and README identify the actual controls and constraints | Standing inventory and browser navigation | Library APIs presented as viewer coverage | Integrated |
+| AC8 | One appearance change updates its uniform and at most one graph submit per frame. No brick reupload and no allocation inside tick | Existing graph resource counters, extended through the real ray worker and release timing observer | Control edits forcing resource rebuilds | Integrated and external timing |
 
-## Approach and dependencies
+## Approach, dependencies and write ownership
 
-Reuse `OpacityTable, ShadeWeights and ClipPlane in ocelli-render`. First write the independent synthetic fixture and
-browser action/refusal controls, then connect the smallest real consumer,
-then challenge a lifecycle combination the initial test did not cover.
-Dependencies: F-255, F-060, F-061, F-062. Same-sprint dependencies must be done before the consumer starts, as
-`/start-feature` requires. A source review or partial checkpoint does not
-satisfy that precondition. No shared page, renderer,
-provider or ledger file has concurrent writers. Browser and GPU observations
-use one allocated resource slot. Root coordinates complete source unions.
+F-255 owns the first browser ray, signed/unsigned shader setup and row
+lifecycle. F-060, F-061 and F-062 are completed foundations. Keep the same
+production ray and share the graph's uniform operations. Write ownership
+covers `ocelli-render/src/graph.rs`, `shaders/raycast.wgsl`,
+`ocelli-wasm/src/volume.rs`, `volume-worker.js`, `page.html`, the ray
+browser and GPU suites, and the user-facing docs. GPU sessions are
+exclusive during live-adapter observations.
 
 ## Verification and evidence reuse
 
-Use focused unit and named browser selectors while implementing. Run the
-required feature profile only on the final staged integration tree, then
-record exact source, binary, selected tests, direct exits and observations.
-A final plan, metadata, status or provider change invalidates prior evidence.
-Use `viewer.open`, `viewer.first_image`, `viewer.window_step`,
-`viewer.scroll_rate` and `viewer.resident_memory` when their paths change.
-Add an instrument before claiming a new performance axis. A missing host or
-benchmark is open evidence, not acceptance. The sprint profile runs once at
-sprint close under the current workflow.
+Run the existing ray, opacity, shade and clip tests. Add the permanent
+GPU fixture in `ocelli-render/tests/raycast.rs` and new selectors in
+F-255's `examples/folder-viewer/tests/browser/volume-ray.mjs`. Run the
+wasm boundary suite and the release viewer chain in
+`bin/ocelli.sh gate viewer-browser`. Use the F-255 release timing setup
+with matched posts and applied draw replies, warmed one-control
+changes per sample, the same fixture and independently observed tier.
+Report per-tier elapsed observations without inventing a budget.
+Final evidence keys the exact staged tree including completion metadata.
 
 ## Boundary and tier
 
-- wasm-bindgen: only `ocelli-wasm` if this slice needs an export.
-- Pixels across the wasm boundary: no. The worker owns its real surface.
-- Render-loop allocation: none. Reuse pre-sized provider and viewport buffers.
-- unsafe: none outside the existing two allowed files, and none planned here.
-- Tier A (WebGPU): Full supported library path, subject to declared format and target admission.
-- Tier B (WebGL2): Full supported downlevel library path, with its documented format and target refusals.
-- Tier C (CPU): For slab, fusion, volume ray and unsupported segmentation paths, report unavailable before sampling and preserve the last valid view. Never invent a CPU image. Existing CPU stack and MPR paths remain usable.
+- wasm-bindgen: only `ocelli-wasm`.
+- Pixels remain on the worker's rendered surface. Facts report choices
+  and applied identity.
+- Render-loop allocation: none. Uniforms and fixed-capacity plane state
+  are sized when the ray row is created.
+- unsafe: none.
+- Tier A: supported appearance controls on the WebGPU ray.
+- Tier B: the same controls on the admitted fragment and surface.
+- Tier C: the 3D controls are unavailable, following F-255 and D-07.
 
-## Open questions for implementation design
+## Tests, parity and LLD
 
-Complete the concrete module/API and numerical transcription against the
-applicable standards before code begins. Establish the named fixture and
-actual consumer selector, and resolve any provider gap found by the inventory
-without silently expanding another story's completion claim. These are draft
-design tasks within this assigned sprint, not an unscheduled backlog escape.
-The scope, one-viewer requirement and sprint allocation are already decided.
+Fixtures cover DICOM geometry, VOI processing, colour and premultiplied
+alpha separately from DOM facts. The canonical viewer browser suite
+covers actual workflow and pending-source cancellation. Appendix B's
+`VOLUME_3D` capability is the entry point. The More row records the
+measured control and tier coverage without generalizing to arbitrary
+reference transfer functions. Update `docs/lld/render-graph.md`,
+`docs/lld/viewport.md`, `docs/lld/feature-availability.md`,
+`examples/folder-viewer/src/more.html`, `use.html` and README.
+
+## Deviations
+
+None. Tier C follows D-07 and the F-255 availability contract.
+
+## Open questions
+
+None. F-255 defines continuous orthographic camera and recovery behavior.
+The appearance cases retain independent pixel and adapter evidence.

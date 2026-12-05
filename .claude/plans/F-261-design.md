@@ -1,8 +1,8 @@
 # F-261, Fractional between-slice stack sampling in the showcase
 
-**Status**: draft
+**Status**: approved
 **Epic ref**: E38.56
-**Sprint**: S49
+**Sprint**: S50
 **Estimate**: 3w
 
 Scheduling and one-viewer scope were authorized by the operator on 2026-11-08.
@@ -176,343 +176,203 @@ The allocation note, `docs/sprints/allocation.json:5760`:
 > measured capacity or a calendar promise. Scheduling is authorized,
 > detailed implementation design remains draft.
 
+`docs/hld/15-lut-chain.md`, §18.2 and §18.3, exact formulas and fixture:
+
+```text
+// PS3.3 C.11.2.1.2 -- LINEAR. Requires w >= 1.
+// c' = c - 0.5 ; w' = w - 1
+// x <= c' - w'/2 -> ymin
+// x > c' + w'/2 -> ymax
+// else y = ((x - c') / w' + 0.5) * (ymax - ymin) + ymin
+// PS3.3 C.11.2.1.3.2 -- LINEAR_EXACT. Requires w > 0.
+// x <= c - w/2 -> ymin
+// x > c + w/2 -> ymax
+// else y = ((x - c) / w + 0.5) * (ymax - ymin) + ymin
+// PS3.3 C.11.2.1.3.1 -- SIGMOID. Requires w > 0.
+// y = (ymax - ymin) / (1 + exp(-4 * (x - c) / w)) + ymin
+```
+
+The published soft-tissue fixture uses centre 40, width 400 and output 0 to 255.
+
+| **Input (HU)** | **LINEAR** | **LINEAR_EXACT** | **Why this row** |
+|----|----|----|----|
+| −160 | 0.000 | 1.594 | LINEAR boundary is c'−w'/2 = −160 exactly; the comparison is \<=, so this clamps |
+| 40 | 127.819 | 127.500 | The window centre. A 0.32 divergence no reviewer would see by eye |
+| 240 | 255.000 | 255.000 | LINEAR upper bound is c'+w'/2 = 239, so 240 clamps |
+| −60 | 63.910 | 63.750 | Mid-lower quarter; catches sign and slope errors |
+
+D-13 corrects `LINEAR_EXACT(-160)` to 0.000. The change reuses the
+landed VOI chain and this corrected expected boundary.
+
 ## What the specification does not cover
 
-The HLD names reslicing as `ocelli-volume`'s job
-(`docs/hld/03-architecture-and-crates.md:34`) and requires every feature to
-declare its tier, but no HLD file mentions a fractional slice position, a
-between-slice mode, its control, its refusal policy or its reply facts. A
-grep of `docs/hld/` for `fractional` and `between slice` returns nothing.
-This plan therefore makes, and the review must check, these decisions:
-
-1. The between-slice workflow is the F-203 `/mpr` route's acquired-plane
-   mode at a fractional still index, not a new route and not an extension of
-   the per-frame stack mode. The stack mode stays whole-slice and keeps the
-   per-frame tools (F-203-design.md:393-394).
-2. The boundary is the provider's refusal, not a clamp. `in_range`
-   (`crates/ocelli-volume/src/ortho.rs:225-232`) accepts exactly
-   `[0, dim - 1]` and refuses anything outside, so a position past the last
-   slice refuses `PlaneOutOfRange` instead of drawing the end slice.
-3. Between-slice sampling is offered only where the fixed index is the
-   volume's slice axis. A fractional index on a patient-named plane whose
-   still axis is an in-plane axis would blend between pixels, which is
-   F-246's domain, so this story does not open it.
-4. The reply gains a fact naming the fractional index and the plane's
-   patient position along the normal, computed in Rust by `voxel_world`
-   (`crates/ocelli-volume/src/ortho.rs:88-94`). The field's exact name and
-   wire shape is design completion, not invented here.
-5. The page control shape (scroll accumulation versus an explicit value
-   input) is not specified anywhere and is held as Open question 1.
-6. No new deviation and no tolerance change. The 0.5 percent uniformity
-   tolerance (`crates/ocelli-volume/src/lib.rs:1008`) is the provider's
-   existing rule, reused as it stands.
+The interpolation position and UI are showcase policy. The reader enables
+**Between slices** in acquired MPR. This exposes an index control in spatial
+volume order, with a half-slice step and the committed patient position.
+The original acquired mode stays in displayed stack order. A shuffled stack
+may number the same source planes differently from the volume. Separate
+request modes preserve that distinction.
 
 ## Problem and reproducer
 
-At source tree `410a747f4412b7bca8d157fe57f8b061fbce3aa9`, open the folder
-viewer on a local multi-slice series and try to look between two slices.
-There is no way to do it. The stack scroll accumulates wheel deltas and
-steps whole frames: the wheel handler sums into `wheelAcc` and calls
-`queueSlice(sign)` at 40 pixels (`examples/folder-viewer/src/page.html:8902-8911`),
-and `queueSlice` adds the pending whole-frame delta to `vp.viewIndex` once
-per animation frame (`page.html:8952-8962`). The interpolation section of
-the More matrix states the gap in its own words
-(`examples/folder-viewer/src/more.html:299`):
-
-> Sampling <em>between</em> two slices is a volume operation.
-> <code>Volume::reslice</code> takes a fractional slice index and reads it
-> through the volume's trilinear sample, shown under MPR below. A stack mode
-> that blends slice <em>n</em> with slice <em>n + 1</em> on screen is not
-> built.
-
-The delivery row exists and reads "Not yet" with "A distinct stack-blend
-workflow is planned" (`more.html:158`). The library capability is already
-landed: the slice index of `OrthoPlane::Axial` is an `f64`
-(`crates/ocelli-volume/src/ortho.rs:42-46`), `Volume::reslice` accepts it
-(`ortho.rs:120`) and the trilinear sampler blends along the normal with
-weights taken from the fractional index (`ortho.rs:246-276`). What is
-absent is the showcase delivery: a route field, a page control and the
-refusal policy that let a reader position the acquired stack plane between
-two slices and see the provider's blend. The parity reference does not
-offer this either, which the parity section records.
-
-This is a story because the capability exists behind the crate boundary and
-is unreachable in the one user-facing viewer, while the sprint's allocation
-note commits the delivery row (`docs/sprints/allocation.json:5760`).
+At S50 base `07c01219`, open the folder viewer, choose a geometric CT
+series and select acquired MPR. The production page sends a `plane`
+message to `examples/folder-viewer/src/volume-worker.js`. The wasm export
+`volume_plane` accepts `f64`, then rejects a fractional index at
+`plane_index`. There is no control that invokes the landed
+`Volume::reslice(OrthoPlane::Axial { slice })` fractional sample.
+`mapped_request` maps the existing whole stack position through
+`Residency::stack_slice`. Feeding half a stack position into that mapping
+would blend display-adjacent frames even when their patient positions are
+separated by another slice.
 
 ## Scope, API and compatibility
 
-In scope, building on F-203's route and page work:
-
-- The `/mpr` route's acquired mode accepts a fractional still index. F-203
-  defines the request as naming "the viewport cell, the orientation mode
-  (acquired, axial, sagittal, coronal or oblique), the still index or, for
-  oblique, the two angles" (F-203-design.md:200-206). F-261 lets the
-  acquired mode's still index carry a fraction, and the route passes it
-  straight to `Volume::reslice` as `OrthoPlane::Axial { slice }`
-  (`crates/ocelli-volume/src/ortho.rs:42-46`, `ortho.rs:120`), the same call
-  F-203 makes for integer positions (F-203-design.md:279-280). No new route,
-  no new mode name, no new wasm export.
-- Index validation is the provider's, not a second rule. The route maps
-  `VolumeError::PlaneOutOfRange { axis, index }`
-  (`crates/ocelli-volume/src/lib.rs:283-290`) to its named error reply.
-  A non-finite index refuses the same way, because `in_range` requires
-  `is_finite` (`ortho.rs:226`). Nothing is allocated on a refusal
-  (`ortho.rs:118-120`).
-- The reply names where the plane is. F-203's plane post-pass supplies
-  width, height and spacing facts from the `OrthoImage`
-  (F-203-design.md:345-350), which do not say which slice position the plane
-  sits at. The post-pass gains one fact giving the fractional still index
-  and the plane's patient position along the normal, computed in Rust by
-  `voxel_world` (`crates/ocelli-volume/src/ortho.rs:88-94`). The page
-  renders it as readout and never recomputes the position in JavaScript.
-- Page control in the acquired mode. The reader moves the fractional
-  position with the same gesture vocabulary the stack mode uses. The wheel
-  accumulation and one-step-per-animation-frame discipline
-  (`page.html:8902-8911`, `page.html:8952-8962`) drives the fractional
-  index instead of whole-frame steps, and integer positions land exactly on
-  stored slices. The control saturates at 0 and `dim - 1` as a UI bound.
-  Saturation in the control is not a numeric clamp of the sample. The
-  route's refusal stays the authority for anything that slips past it.
-  The exact gesture-to-fraction step and whether an explicit numeric input
-  joins it are Open question 1.
-- Refusals inherited and named: a series that is not one volume, a series
-  with fewer than two slices (`TooFewSlices`, `lib.rs:170-172`), unevenly
-  spaced slices (`NonUniformSpacing`, `lib.rs:179-188`, applied at
-  `lib.rs:1008-1014`), and an out-of-range or non-finite index
-  (`PlaneOutOfRange`). A refused request keeps the last usable view
-  (`docs/sprints/CURRENT_SPRINT.md:61`).
-- Windowing unchanged from F-203: per sample through the one `LutChain`
-  (`examples/folder-viewer/src/preview.rs:1749-1750`) with
-  `LutChain::apply` on the `f32` value, bytes through `display_index`
-  (`crates/ocelli-render/src/colour.rs:554`). The fractional sample is
-  windowed as sampled, never rounded to a stored integer first. The plane's
-  window does not blend between files. A Modality LUT Sequence refuses
-  before construction, as F-203 rules (F-203-design.md:241-248).
-
-Explicit non-goals:
-
-- The per-frame stack mode is unchanged. It keeps whole-frame steps and the
-  per-frame tools. F-261 adds no blending to `/preview`.
-- F-246's in-plane interpolation selector is untouched. Its plan states
-  "No orthographic or volume interpolation is introduced"
-  (F-246-design.md:338-339). The between-slice blend is the volume's own
-  trilinear read along the normal (`ortho.rs:236-285`), not an
-  `Interpolation` mode (`crates/ocelli-render/src/interpolation.rs:16`).
-- Fractional still indices on patient-named planes whose resolved still axis
-  is not the volume's slice axis. F-203 resolves those still axes with an
-  exact integer index mapping (F-203-design.md:292-312), and a fraction
-  there would blend between pixels, not between slices.
-- The remote route. It inherits F-203's cut: the wasm boundary exposes no
-  volume or reslice surface (F-203-design.md:418-429), and F-261 adds none.
-- Slabs, fusion and volume rendering (F-253, F-254, F-255, F-256).
-
-Compatibility: existing S46 to S48 viewer workflows remain reachable and
-unchanged. The stack route, window presets, links, marks and conformance
-controls are not modified. A series that refuses the between-slice workflow
-keeps its stack view with whole-frame steps.
+- The page adds a cell-local `[data-between-slices]` toggle and
+  `[data-between-slices-position]` range input in acquired MPR. The cached
+  extents supply max `dims[2] - 1`. Range input, keys and wheel steps
+  accumulate on that cell and use the existing animation-frame send slot.
+  The readout is drawn from the committed facts. The page uses no geometry
+  arithmetic. On entering the mode the current acquired plane's worker
+  facts supply its spatial index. Leaving uses the previous whole stack
+  selection and preserves the existing wheel step.
+- The internal worker contract reuses
+  `{kind:"plane",id,generation,series,viewport,mode,index,horizontal,vertical}`
+  and the existing numeric wasm export. Mode 5 means acquired plane at
+  **spatial** index. It bypasses the integer stack-position mapping and
+  uses `PlaneRequest::AcquiredSpatial(f64)`. Modes 0 to 4 preserve their
+  units, mapping and refusal semantics. The mode number is private to
+  `page.html`, `volume-worker.js` and `ocelli-wasm/src/volume.rs`.
+- In `ocelli-volume/src/ortho.rs`, share the existing named-plane geometry,
+  raster orientation and sample code by introducing one internal
+  fractional-index implementation called by the existing public
+  `named_plane(&Volume, PlaneName, u32)` and a new
+  `acquired_plane_at(&Volume, f64) -> Result<NamedPlane, VolumeError>`.
+  The latter always uses the physical slice axis. `Volume::reslice`
+  performs the range check before allocation and supplies its trilinear
+  `PlaneSample`. The origin and output axes come from the same named-plane
+  orientation as the samples.
+- The new internal scalar facts query reads the most recently committed
+  plane stamp and `ObliquePlane` geometry for the matching residency and
+  viewport. It returns a compact fixed record of spatial index, patient
+  origin and projected slice position in mm, all as f64. The ordinary
+  acquired mode can read that spatial index as the toggle's seed. The
+  mode-5 worker reply echoes viewport, residency and generation and
+  carries those facts beside the existing image facts. Preserve the
+  established fixed plane and slab record lengths and HLD 17.3's 48-byte
+  event stride. Applied index, origin and patient position are read from
+  the held draw. The page renders the record without reconstructing IPP.
+- Normal frame and whole-slice navigation, named patient planes and
+  F-246's in-plane request remain unchanged. The standalone between-slice
+  mode uses the same staged volume regardless of local or remote source.
+  F-203's bounded DICOMweb retrieval and refusal remain its own admission
+  policy. Link-target movement and slab controls are unavailable while a
+  fractional mode owns the cell. The worker refuses direct slab and
+  cursor target requests that would overwrite the fractional plane through
+  the integer mode. A plane probe reads the committed fractional sample
+  and its geometry from the existing probe. Mark and stack tools keep
+  their existing MPR availability rules.
 
 ## Consumer and provider map
 
-| Consumer / entry point | Concrete provider | Caller context / policy | Observable output |
-|------------------------|-------------------|-------------------------|-------------------|
-| Acquired-mode control in a cell, `page.html` | F-203's `POST /mpr` route, acquired mode with a fractional still index (F-203-design.md:200-206) | One request per animation frame through the `queueSlice` discipline (`page.html:8952-8962`), generation checked on reply | Plane grey painted via `paintGrey` (`page.html:7302`), the fractional index and patient position shown as readout |
-| `POST /mpr` route, acquired mode, fractional index | `Volume::reslice` with `OrthoPlane::Axial { slice: f64 }` (`crates/ocelli-volume/src/ortho.rs:120`, `ortho.rs:42-46`) | Validation by `in_range` (`ortho.rs:225-232`), `PlaneOutOfRange` mapped to the named error reply, no allocation on refusal | `OrthoImage` with the plane's own `column_mm` and `row_mm` (`ortho.rs:68-81`) or a named refusal |
-| Reply facts | F-203's plane post-pass, extended with the fractional index and the position from `voxel_world` (`ortho.rs:88-94`) | Computed in Rust from the same volume and spacing the plane was sampled with | The reply names index and patient position, the page prints them as readout |
-| Windowing | One `LutChain` (`preview.rs:1749-1750`), `display_index` (`colour.rs:554`) | Same PS3.3 C.11 rules as F-203, per sample on the `f32` value | Grey bytes windowed per sample, no rounding of the fractional sample |
-| Volume assembly and cache | `group_volumes` (`lib.rs:148`), `Volume::construct` (`lib.rs:605`), `VolumeCache` (`lib.rs:1113`) | F-203's single-flight, budget and revalidation rows, unchanged (F-203-design.md:501-503) | One cached volume per series, shared by integer and fractional requests |
-| Uneven-spacing refusal | `prepare`'s gap check (`crates/ocelli-volume/src/lib.rs:1000-1014`) | Applies at construction, before any plane is sampled | `NonUniformSpacing { median, worst, index }` by name, stack view kept |
-| More matrix and user docs | `more.html:158` row and the interpolation section (`more.html:285-301`), `use.html` | Status moves from "Not yet" to the delivered workflow with its limits | Single-viewer inventory names the workflow, local only, acquired plane only |
-| Bench | F-203's planned `viewer.mpr_plane_step` subject (F-203-design.md:566-581) | The fractional step is the same workload with a fractional index, no new subject | No new performance axis claimed |
+| Entry point | Provider | Policy and visible output |
+|-------------|----------|---------------------------|
+| Acquired MPR and the between-slices input in `page.html` | Existing volume worker stage and draw slots | Distinct spatial and display orders. One coalesced request per animation frame. Await the matching applied facts before updating the position |
+| `volume_plane` mode 5 | `acquired_plane_at`, then `Volume::reslice` | Fixed index in spatial slice units. One categorical present or absent value for each output pixel |
+| Tier A and B canvas | `RenderGraph::show_ortho` and `route_upload_decision` | Preserve fractional f32. The existing upload path pre-applies the admitted linear modality rule if a table cannot index fractional values |
+| Tier C canvas | `present_cpu_plane` and the existing CPU raster upload | Apply the same selected rescale and VOI to the fractional sample. Preserve the existing mode and colour admission |
+| Resize, device recovery and readout | Held plane and draw stamp in `volume.rs` | Re-show the same spatial index, window and geometry only for the current residency |
 
-The owner of units is the provider. Millimetres are `f64` end to end in
-`ocelli-volume` and `ocelli-pixel`. The slice index is unitless, one step
-per stored slice. The page receives final grey bytes and a fact line and
-never blends, rescales or reprojects anything.
+## State transitions, ownership and recovery
 
-## State transitions and invariants
+| Start and event | Committed output | Refusal and preserved state |
+|-----------------|------------------|-----------------------------|
+| Whole acquired plane, toggle enabled | Initial fractional mode starts at the source slice's committed spatial index | If there is no valid held plane, keep the existing mode and give the existing volume refusal |
+| Fractional plane, half-step request | Present and report this plane on the existing cell surface | Out-of-range, missing neighbours, incompatible window or failed draw leaves the prior mode, geometry and pixels |
+| Fractional plane, same position and same view | No extra page request once the exact applied stamp and source match | A same-valued request for a different generation still validates; a refusal cannot seed the cache |
+| Fractional plane, valid resize or window command | Recompose from the exact held fractional plane | Wrong residency and stale replies preserve the latest surface and facts |
+| Fractional plane, source or mode replaced during work | Latest source generation owns the next visible frame | Cancel pending page work, discard stale facts, release once through the existing volume-worker lifecycle |
 
-| Entry point / starting state | Input or event | Resulting state and output | Refusal and preserved state |
-|------------------------------|----------------|----------------------------|-----------------------------|
-| Stack view of a local series in one cell | Reader switches the cell to the acquired mode with a fractional position | The cell shows the acquired plane at that position, one plane drawn from the cached volume | A series that refuses assembly (not one volume, uneven spacing, under two slices) keeps the stack view and the refusal is named |
-| Acquired cell, fractional position change | Reader scrolls or steps the position | Next plane drawn at the new index, one request per animation frame batch, readout updates | Out-of-range index refuses `PlaneOutOfRange` (`ortho.rs:225-232`), the current plane stays |
-| Acquired cell at the boundary | Position reaches 0 or `dim - 1` | Both bounds are valid positions and draw exactly (`ortho.rs:226` includes both ends) | The control saturates at the bounds. A request beyond them refuses `PlaneOutOfRange` and is never drawn clamped |
-| Series with unevenly spaced slices | Between-slice position requested | Construction refuses `NonUniformSpacing` (`lib.rs:1008-1014`), the route names it | No fractional control acts on the series, the stack view stays whole-slice |
-| Sample whose upper corner sits on a slice that has not landed | Fractional position on an incomplete volume | The sample is `PlaneSample::Absent` (`ortho.rs:59-66`), never a blend with zero, per the existing test (`crates/ocelli-volume/tests/ortho.rs:76-77`) | `Volume::construct` writes every slice (`lib.rs:605`), so a route-served volume is complete and the in-range fractional plane has zero `Absent` samples |
-| Source or series changes while a fractional request is pending | Reply arrives late | The reply's generation no longer matches and is discarded before paint, per F-203's rows (F-203-design.md:484-485) | No stale fractional plane paints over the new source |
-| Acquired cell returns to stack mode | Stack mode chosen while a fractional request is pending | The cell returns to the acquired-frame stack view, the late reply is discarded by generation (F-203-design.md:485) | Per-frame tools work again in the stack cell |
-| Repeated request at the same fractional position | Same index requested again | Same reply semantics, the page may skip the request when the index is unchanged | No duplicate paint, no stale-actor leak |
-
-Invariants spanning consumers: a fractional plane's samples are
-patient-space samples of the one assembled volume, taken by
-`Volume::sample_at` along the volume's own normal (`ortho.rs:236-285`), and
-the position the readout names comes from the same volume geometry through
-`voxel_world` (`ortho.rs:88-94`). The blend is linear in slice index, and
-the assembly-time uniformity refusal (`lib.rs:1008`) is what makes
-index-linear equal millimetre-linear within the 0.5 percent tolerance. A
-consumer that needs the millimetre position reads the reply's fact, never a
-page-side copy of the spacing.
-
-## Ownership, commit and recovery
-
-| Resource or visible state | Acquired or staged by | Lifetime identity | Observable commit point | Failure and duplicate-operation behavior |
-|---------------------------|-----------------------|-------------------|-------------------------|------------------------------------------|
-| Cached volume | F-203's `VolumeCache` ownership, single-flight per key inside one `acquire_round` permit (F-203-design.md:503) | `VolumeKey { series }` (`lib.rs:1104-1107`), unchanged | `Volume::construct` returned complete and ids re-checked, unchanged | F-203's rows govern. F-261 adds no new owned resource and no new cache input, because the fractional index changes which plane is read, not which volume is cached |
-| One fractional plane reply | The `/mpr` route, staged grey plus the index and position facts | Request generation held by the page | Page paints the reply, `paintGrey` (`page.html:7302`) | Stale generation discards before paint. A refused index keeps the last plane. A repeat at the same index is the same reply, and the page may skip the request |
-| Viewport cell mode | Page state, the cell's orientation mode | Cell, series and mode pair | First successful fractional plane paint in that cell | Refusal preserves the cell's previous view, stack or plane |
-
-This story changes no ownership rule. The inputs that determine a cached
-volume's validity are F-203's (the exact file id set, the decoded geometry,
-the assemble refusals), and the fractional index is not one of them. The
-commit point for a fractional view is the same paintGrey commit F-203
-declares, and a refusal before it preserves the last usable plane or stack
-view, matching the sprint rule that a refusal keeps the last good frame
-(`docs/sprints/CURRENT_SPRINT.md:61`).
+The producer captures generation and residency before the existing draw
+preparation. CPU blit or a matching GPU graph draw is the commit point.
+Keep the prior usable image on a staged upload or resize refusal. Device
+recovery reuses the original fractional request and never overwrites it
+with a rounded index. The shell publishes no raw samples except the
+existing single-value probe contract.
 
 ## Numbered acceptance inventory
 
-| ID | Trigger and expected behavior | Test / observation | Wrong implementation rejected | Evidence stage / owner |
-|----|-------------------------------|---------------------|-------------------------------|------------------------|
-| AC1 | Halfway blend. On the F-052 fixture volume (identity direction, origin `(10, 20, 30)`, spacing `[0.5, 2.0, 3.0]`, dims `[2, 2, 2]`, value `x + 10y + 100z`, `crates/ocelli-volume/tests/ortho.rs:3-5`), `reslice(Axial { slice: 0.5 })` blends each pixel's two slices equally: pixel `(c, r)` holds `c + 10r + 50`, so pixel `(1, 1)` holds `0.5 * 11 + 0.5 * 111` = 61 | New crate rows in `crates/ocelli-volume/tests/ortho.rs`, extending the existing file, hand-computed table in the file header | Sampling nearest instead of blending (11 or 111 at `(1, 1)`), or averaging the wrong pair of slices | implementation, ocelli-volume |
-| AC2 | Weight order. Same fixture at `slice: 0.25`: pixel `(1, 1)` holds `0.75 * 11 + 0.25 * 111` = 36, and the position `voxel_world([1, 1, 0.25])` is `(10.5, 22.0, 30.75)` | Same crate row | Reversed weights, which read 86 at `(1, 1)`, invisible at the halfway point | implementation, ocelli-volume |
-| AC3 | Absence is not zero. A fractional sample whose upper corner sits on a slice that has not landed is `PlaneSample::Absent`, never a partial blend with zero | The existing regression `an_absent_slice_is_not_stored_zero` stays green (`crates/ocelli-volume/tests/ortho.rs:58-80`, the `slice: 0.5` absent case at `ortho.rs:76-77`) | Treating the missing neighbour as value 0 and drawing a faded blend, or snapping to the one landed slice | implementation, regression suite |
-| AC4 | Boundary. `slice: 0.0` and `slice: 1.0` (the last index, `dim - 1`) both draw exactly, because `in_range` includes both ends (`ortho.rs:226`). `slice: 1.5`, `slice: -0.5` and a non-finite index refuse `PlaneOutOfRange { axis: 2, index }` (`lib.rs:283-290`) before anything is allocated (`ortho.rs:118-120`) | Crate row for the two refusals and the two inclusive bounds, plus a route twin asserting the named error reply | Clamping an out-of-range position onto the last slice and drawing it, or accepting a non-finite index | implementation and integrated route |
-| AC5 | Patient position of the fractional plane. On F-203's fixture N geometry (dims `[4, 3, 3]`, IPP of slice k `(0, 0, 10k)`, value `100k + 10j + i`, F-203-design.md:712), the acquired plane at index 0.5 reports the patient position `voxel_world([0, 0, 0.5])` = `(0, 0, 5.0)` and pixel `(2, 1)` holds `0.5 * 12 + 0.5 * 112` = 62. The file may carry SpacingBetweenSlices 5.0 as F-203's twin does, and the reported position is still 5.0 mm | Route test in F-203's planned `examples/folder-viewer/tests/mpr.rs` over posted DICOM bytes, citing PS3.3 C.7.6.2.1.1 and `lib.rs:3-7` | Taking the position from SpacingBetweenSlices, which reads 2.5 mm at index 0.5 on this fixture, or sampling in voxel index order while calling the result patient space, the sprint's defect class (`docs/sprints/CURRENT_SPRINT.md:61`) | implementation and integrated route |
-| AC6 | Uneven spacing refuses. A candidate whose projected IPP gaps are 5 and 15 mm (median 10, worst 15, departure 5 above the 0.5 percent bound of 0.05 mm, `lib.rs:1000-1014`) refuses `NonUniformSpacing { median: 10, worst: 15, index: 1 }` at assembly. The route names the refusal and the stack view stays whole-slice | Crate fixture built in the style of `crates/ocelli-volume/tests/construct.rs:48-66`, plus a browser refusal case | Assembling anyway and blending index-linear across a 15 mm gap, or averaging adjacent file indices in JavaScript when the volume refused | implementation and integrated browser |
-| AC7 | In-plane independence. Switching F-246's in-plane interpolation selector does not change the between-slice blend, and the between-slice control does not set the in-plane mode, per F-246's "No orthographic or volume interpolation is introduced" (F-246-design.md:338-339) | Browser case asserting the two controls move independently on one cell, with the readout values compared against the AC1 fixture values | Driving the blend from the interpolation selector, or labelling the fractional position as a "linear mode" of the frame path | integrated browser |
-| AC8 | Control and batching. In the acquired mode the scroll gesture moves the fractional position with at most one request per animation frame (`page.html:8902-8911`, `page.html:8952-8962` pattern), integer positions land exactly on stored slices, and out-of-bounds gestures saturate at the control while the route still refuses anything beyond by name | Browser case with a permanent selector, asserting one plane request per frame batch and the exact values at integer stops | A request per wheel event, a page-side blend of two preview frames in JavaScript, or a silent numeric clamp past the last slice | integrated browser |
-| AC9 | Windowing of the fractional sample. A two-slice fixture with container values 100 and 103 sampled at index 0.5 holds the fractional sample 101.5. With numeric window centre 101, width 5, LINEAR (PS3.3 C.11.2.1.2, `c'` = 100.5, `w'` = 4), `y = ((101.5 - 100.5) / 4 + 0.5) * 255` = 191.25 and the byte through `display_index` (`colour.rs:554`) is 191 | Crate row for the sample value, route row for the byte, in F-203's `mpr.rs` route test file | Rounding the sample half-up to 102 before windowing (byte 223.125 becomes 223) or flooring it to 101 (byte 159.375 becomes 159) | implementation and integrated route |
-| AC10 | Lifecycle. A fractional request pending while the reader switches mode or source, then release and retry: the stale reply is discarded by generation, a refusal keeps the last plane, and retry draws the new position | Browser case joining F-203's planned `mpr.mjs` lifecycle sections (F-203-design.md:564-565) | A stale fractional plane painting after the switch, or a settled cache replying without revalidation | integrated browser |
-| AC11 | Tiers. The acquired plane at a fractional index is identical on tiers A, B and C, because the plane is produced server-side in Rust with no GPU and no wasm surface (F-203-design.md:455, 687-697) | Tier observation on the resolved tier of the test host, and the declared forced-refusal control where one exists | A tier-conditional branch that changes the answer, or a counterfeit CPU fallback | external where the hardware is required, otherwise integrated |
-| AC12 | Performance. The fractional plane step costs no more than the integer plane step in the measured batch, per the no-slowdown ruling | F-203's planned `viewer.mpr_plane_step` subject (F-203-design.md:566-581), release build, end-of-sprint batch | A debug-build timing, an unrun measurement claimed green, or a busy-host run passed off as the idle-host figure | external, end-of-sprint batch, open evidence on a busy host (`docs/sprints/CURRENT_SPRINT.md:65`) |
-| AC13 | More status and docs. The `more.html:158` row names the delivered workflow, its limits (local route only, acquired plane only, refusal cases) and its evidence, and the interpolation section's between-slice paragraph (`more.html:299`) describes what is built | Single-viewer feature inventory and source-pinned matrix rows | Library-only capability passed off as viewer availability, or a text-only panel counted as the workflow | integration |
+| ID | Trigger and expected result | Permanent observation | Wrong implementation rejected | Stage |
+|----|-----------------------------|-----------------------|-------------------------------|-------|
+| AC1 | Identity volume with dims `[2,2,2]`, spacing `[0.5,2,3]`, IPP `(10,20,30)` and samples `x+10y+100z`. Halfway at output `(0,0)` is 50 and its patient location is `(10,20,31.5)` per PS3.3 C.7.6.2.1.1 | `ocelli-volume/tests/ortho.rs`, acquired fractional fixture | Index clamp or hardcoded unit spacing | Implementation |
+| AC2 | Same fixture at 0.25. Output `(1,1)` is 36 and `(10.5,22,30.75)` | Same fixture | Reversed weights or swapped spacing | Implementation |
+| AC3 | The upper neighbour is unresident. Midpoint is `PlaneSample::Absent` and a complete-only draw refuses before publish | Existing absence fixture and added worker case | Substituting zero silently | Implementation |
+| AC4 | 0 and `dims[2]-1` draw. Negative, past-end and non-finite indices refuse by name before sampling | Worker case over the actual numeric export and browser negative where serializable | Clamping producer requests or breaking valid endpoints | Implementation and built wasm |
+| AC5 | Stack order `[z20,z0,z10]`. Whole position 0 still draws z20. Between-slice at spatial 0.5 draws the blend of z0/z10 at z5 and returns that origin | Worker and browser `betweenSlicesSpatialOrder` at the synthetic folder route | Blending display-adjacent frames, reusing projected z instead of the full origin, or relabeling the old route | Integrated browser |
+| AC6 | IPPs with gaps 5 then 15 mm fail the existing uniformity check even if a spacing tag claims 10 mm | Browser fixture and existing construction selector | Warping nonuniform geometry onto a claimed tag spacing | Integrated browser |
+| AC7 | The stack in-plane interpolation selector remains independent. Fractional mode leaves integer names and slab/linked-target actions unavailable by name while preserving the held plane | Browser `betweenSlicesToolAdmission` plus direct worker negative | Falling through to an unrelated integer request or changing F-246’s mode | Integrated browser |
+| AC8 | Four wheel events before a frame produce one position command. The step and range endpoints follow the spatial extent | Browser `betweenSlicesBatch` inspects the worker message counter and captures the committed readout | A request per input event or display-stack bounds | Integrated browser |
+| AC9 | Stored values 100 and 103 yield 101.5 at 0.5. LINEAR C.11.2.1.2 with centre 101 and width 5 yields 191.25 on a 0 to 255 scale and byte 191. Assert 191 on the admitted surface and sample 101.5 on the probe. Also run a nonidentity rescale control through both paths | Built wasm CPU canvas capture and actual GPU render-target fixture | Gating the fraction to a stored integer, double rescale, or comparing only facts | Integrated browser and GPU |
+| AC10 | Settle fractional draw, inject a refused command, resize and change window, then retry and switch source with an old request pending | Browser `betweenSlicesLifecycle`, plus a recovery/reshow test on the enabled volume-worker suite | Last draw stamp overwritten, old resize mode, stale source or unreported refusal | Integrated browser and focused wasm |
+| AC11 | A and B use the production fragment provider. C uses the production CPU provider. Run independent tier selection and pixel readback on each claimed route | Existing `gpu_env.mjs` adapter instrumentation plus CPU forced-refusal profile and checked WebGL2 device selection | A failed adapter counted as evidence for a GPU path | Integrated browser and equipped host where required |
+| AC12 | Warm mode-5 and mode-0 stepping on the same recorded workload, tier and release build through the extended `viewer.mpr_plane_step` procedure | Matched sample medians plus raw series, tier, idle host and artifact identity | Comparing different tiers, ignoring stale completions or using debug output | External idle-host observation |
+| AC13 | More, use and README name the acquired workflow, known refusal boundaries and observed tiers | Integrated feature inventory and browser action | Library coverage presented as a working viewer option | Integration |
 
-## Approach
+Use the HLD §18.2 VOI transcriptions and §18.3 fixtures already required by
+the pixel consumer. The fractional fixture uses the existing VOI chain
+without changing any of those definitions. The comparison adds a physical
+position proof even if the visually rendered bytes happen to coincide.
 
-The smallest implementation in terms of the transcribed source. The library
-side is already landed by F-051 and F-052, so this story is a showcase
-delivery over F-203's route:
+## Approach, dependencies and resources
 
-1. Write the AC1 to AC4 crate rows first against the existing
-   `ocelli-volume` API, in the existing `crates/ocelli-volume/tests/ortho.rs`.
-   The provider already accepts a fractional slice index
-   (`ortho.rs:42-46`, `ortho.rs:120`), so these rows are expected to pass
-   immediately. If one fails, the defect is in the plan or the crate, and
-   the plan stops for review before any viewer code. No tolerance changes
-   and no new numeric rule is introduced.
-2. After F-203 lands its route and page work, add the fractional still index
-   to the acquired mode's request parsing, the `PlaneOutOfRange` mapping and
-   the post-pass fact for index and patient position, in
-   `examples/folder-viewer/src/serve.rs` beside F-203's route.
-3. Add the acquired-mode fractional control to `page.html`, riding the
-   existing wheel accumulation and animation-frame batching
-   (`page.html:8902-8911`, `page.html:8952-8962`).
-4. Add the browser cases to F-203's planned `mpr.mjs` lifecycle and refusal
-   sections, and the AC7 independence case.
-5. Update `more.html`, `use.html` and `docs/lld/viewport.md`.
-
-Rejected alternatives:
-
-- A page-side blend of two `/preview` frames in JavaScript. It re-creates
-  pixel arithmetic outside Rust, which the allocation note refuses
-  (`docs/sprints/allocation.json:5760`), and it would interpolate stored
-  bytes after per-file windowing instead of volume values before it.
-- Clamping an out-of-range position onto the last slice. The provider
-  refuses (`ortho.rs:225-232`), and the refusal is the named boundary
-  behaviour this plan adopts.
-- A new "between" orientation mode beside acquired, axial, sagittal, coronal
-  and oblique. The acquired mode at a fractional index is the same provider
-  call with one field, and a separate mode would duplicate the plane
-  request path F-203 already defines.
-- Fractional indices on patient-named planes' in-plane axes. That is
-  between-pixel blending, F-246's domain (F-246-design.md:338-339).
-- New wasm exports for volume sampling on the remote route. It grows the
-  module against the size budget and duplicates F-203's cut
-  (F-203-design.md:587-590).
-
-## Dependencies, write ownership and resources
-
-Declared dependencies, `docs/sprints/BACKLOG.md:449`: F-203, F-246, F-051.
-F-051 is done (`docs/sprints/BACKLOG.md:204`). F-203 and F-246 are
-same-sprint and pending (`docs/sprints/CURRENT_SPRINT.md:15`), and
-`/start-feature` requires them done before the consumer starts. F-203 is a
-source dependency in the strict sense: the route, the post-pass, the page
-controls and the browser case file this story extends are F-203's planned
-artefacts and do not exist in the tree yet (`examples/folder-viewer/src/`
-has no `mpr.rs` and `serve.rs` has no `/mpr` route at source tree
-`410a747f4412b7bca8d157fe57f8b061fbce3aa9`). F-246 is a write-order
-dependency on `more.html`: its plan rewrites the in-plane half of the
-interpolation section (`more.html:285-301`) and this story rewrites the
-between-slice half (`more.html:299`), so the two must not write the section
-concurrently.
-
-Files that cannot have concurrent writers: `serve.rs` (route table, F-203
-then F-261), `page.html` (controls, F-203 then F-261), `more.html`
-(F-246 then F-261), `crates/ocelli-volume/tests/ortho.rs` (F-052's file,
-extended in place). No new exclusive resource: the route and volume cache
-are F-203's, and the browser and GPU observation slot is the sprint's one
-slot. No shader is touched and no ledger is written by this story.
+F-203, F-246 and F-051 are tracked dependencies. F-246 and F-051 are done.
+F-203 local MPR is in the S49 tree. Its S50 remote completion orders before
+this story. Extend the live volume worker rather than the superseded proposed
+native MPR HTTP route. `ortho.rs`, `volume.rs`, `volume-worker.js`, `page.html`,
+`mpr.mjs`, the bench runner and viewer documentation are exclusive write
+resources. Schedule the browser/GPU runs serially with other GPU users.
 
 ## Verification and evidence reuse
 
-Focused checks while implementing: the extended
-`crates/ocelli-volume/tests/ortho.rs` rows, the route test rows in
-`examples/folder-viewer/tests/mpr.rs`, and the browser cases in
-`examples/folder-viewer/tests/browser/mpr.mjs`. The final required profile
-runs once on the final staged integration tree, with the exact source,
-binary, selected tests and direct exits recorded.
+Run `bin/ocelli.sh test ocelli-volume --test ortho` for geometry and
+`bin/ocelli.sh cargo test -p ocelli-wasm --no-default-features --features volume-worker`
+for worker admission, facts and recovery. Extend the existing
+`examples/folder-viewer/tests/browser/mpr.mjs` cases after the release wasm
+and viewer build used by `bin/ocelli.sh gate viewer-browser`. The built
+target evidence identifies the generated glue, Wasm binary, actual adapter
+or forced Tier C, and fixture. Stage the final owned tree before the feature
+profile. Record mutation RED and restored GREEN through the actual route.
 
-Evidence reuse: the AC1 to AC4 crate rows reuse the F-052 fixture volume
-(`crates/ocelli-volume/tests/ortho.rs:3-5`) and the absence regression
-(`ortho.rs:58-80`). The AC5 route row reuses F-203's fixture N
-(F-203-design.md:712), so its identity is F-203's route test file. The AC6
-fixture is new and built in the `construct.rs:48-66` style. No benchmark
-subject is added. The AC12 performance row reuses F-203's planned
-`viewer.mpr_plane_step` subject definition (F-203-design.md:566-581),
-measured in the end-of-sprint batch on an idle host. A run on a busy host
-is recorded as an observation, not a pass
-(`docs/sprints/CURRENT_SPRINT.md:65`).
-
-What invalidates evidence: any change to the fixture numbers, the route
-request or reply contract, the refusal mapping or the page control after
-the run, and any provider change in `ocelli-volume` that touches `reslice`,
-`in_range` or the uniformity check. A missing idle-host measurement stays
-an open evidence row with an owner and an acquisition prerequisite, never a
-passed row.
+Extend `viewer.mpr_plane_step` with an explicit between-slices workload
+variant, leaving its existing one-index benchmark definition and evidence
+identity intact. Use 12 sequential requests on each of five fresh pages,
+warm positions, the same synthetic 128-by-256-by-256 CT and the same
+release artifact. Start at post, end at consumption of matching facts.
+Report baseline and half-step medians and the raw runs separately by tier.
+The standing registered subject's threshold is none. Acceptance of a
+separate no-slowdown budget would need a predeclared baseline and decision.
+An unobserved tier or unavailable idle host stays open evidence.
 
 ## Boundary and tier
 
-- wasm-bindgen: not touched. The local route needs no new export and the
-  remote route stays cut with F-203's.
-- Pixels across the boundary: no. The server returns final grey bytes and
-  the facts, the page paints and prints them.
-- Render-loop allocation: none. Plane requests are one per animation frame
-  batch, the reply is allocated server-side outside any render loop, and
-  `Volume::reslice` builds its sample buffer outside the page entirely
-  (`ortho.rs:135-153`).
-- unsafe: none. No file in this story is one of the two permitted.
-- Tier A (WebGPU): available, full. The plane is produced server-side in
-  Rust with no GPU involved, so the answer is identical to the other tiers
-  (F-203-design.md:687-691).
-- Tier B (WebGL2): available, full, same answer, same reason.
-- Tier C (CPU): available, full, same answer, same reason. The provider is
-  CPU Rust on every tier, so D-07's unavailable case does not arise for
-  this feature. Nothing here is refused by tier, and a tier-conditional
-  difference in the answer is a defect (`docs/hld/05-rendering.md:20`).
+- wasm-bindgen stays in `ocelli-wasm`.
+- The worker owns the canvas. Its replies carry facts and one optional
+  probe value under the existing boundary contract.
+- A plane change follows the existing bounded preparation and upload.
+  No new allocation runs during graph tick, and events retain the
+  HLD §17.3 stride.
+- unsafe: none.
+- Tier A: existing production GPU plane draw with a fractional sample.
+- Tier B: the same admitted downlevel fragment semantics and format checks.
+- Tier C: the existing volume CPU slot renders the fractional scalar.
 
 ## Tests
 
-| Category | What it proves | Where |
-|----------|----------------|-------|
-| fixture | AC1 and AC2. The F-052 fixture volume, existing in the tree (`crates/ocelli-volume/tests/ortho.rs:3-5`): identity direction, origin `(10, 20, 30)`, spacing `[0.5, 2.0, 3.0]`, dims `[2, 2, 2]`, stored value `x + 10y + 100z`. `reslice(Axial { slice: 0.5 })` blends the two slices equally, so pixel `(1, 1)` holds `0.5 * 11 + 0.5 * 111` = 61 and `voxel_world([1, 1, 0.5])` = `(10.5, 22.0, 31.5)`. At `slice: 0.25` pixel `(1, 1)` holds 36 and `voxel_world([1, 1, 0.25])` = `(10.5, 22.0, 30.75)`. Cites PS3.3 C.7.6.2.1.1 for the patient point of the plane and the sampler weights at `ortho.rs:246-276` | `crates/ocelli-volume/tests/ortho.rs`, extended |
-| fixture | AC4 boundary. On the same fixture, `slice: 0.0` and `slice: 1.0` draw exactly, `slice: 1.5` and `slice: -0.5` refuse `PlaneOutOfRange { axis: 2, index }` (`lib.rs:283-290`), and a NaN index refuses the same way through `is_finite` (`ortho.rs:226`). Cites `ortho.rs:225-232` | same file |
-| fixture | AC9 sample. A two-slice volume, dims `[1, 1, 2]`, spacing `[1, 1, 5]`, slice 0 container value 100, slice 1 container value 103, built with `place` in the style of `crates/ocelli-volume/tests/ortho.rs:60-61`. `reslice(Axial { slice: 0.5 })` holds 101.5 at the single pixel. The windowing byte 191 is asserted in the route test, not here | same file, byte row in `examples/folder-viewer/tests/mpr.rs` |
-| fixture | AC6 uneven spacing. Three frames with IPP `(0, 0, 0)`, `(0, 0, 5)`, `(0, 0, 20)`, identity IOP, built in the style of `crates/ocelli-volume/tests/construct.rs:48-66`. Gaps 5 and 15, median 10, worst 15 at index 1, departure 5 above the 0.05 mm bound, so `Volume::construct` refuses `NonUniformSpacing { median: 10, worst: 15, index: 1 }` (`lib.rs:1000-1014`). Cites PS3.3 C.7.6.2.1.1, the projected-IPP spacing rule (`lib.rs:3-7`) and Table C.7-10 for PixelSpacing | `crates/ocelli-volume/tests/`, new row beside the construct tests |
-| fixture | AC5 patient position. F-203's fixture N (F-203-design.md:712), acquired plane at index 0.5, pixel `(2, 1)` holds 62, the reply's position fact is `(0, 0, 5.0)`, and a file carrying SpacingBetweenSlices 5.0 does not move it. Cites PS3.3 C.7.6.2.1.1 and `lib.rs:3-7` | `examples/folder-viewer/tests/mpr.rs`, F-203's planned route test file |
-| route | AC9 byte, AC4 named error reply, AC6 named refusal reply, the post-pass fact for index and position, generation discard for a stale fractional reply, and the repeat-at-same-index no-op | `examples/folder-viewer/tests/mpr.rs` |
-| regression | AC3. The existing absence regression stays green, `crates/ocelli-volume/tests/ortho.rs:58-80` | existing suite |
-| browser | AC7, AC8, AC10, the independence, batching and lifecycle cases with permanent selectors, joined to F-203's planned `mpr.mjs` | `examples/folder-viewer/tests/browser/mpr.mjs` |
-| browser | AC6 refusal case, the stack view staying whole-slice with the named error | same file |
+Crate fixture cases cover physical coordinates, weights and absence. The
+built worker tests mode numbers, admissions and matching draw identities.
+The browser covers real local pixels, one bounded remote request through
+F-203 when its synthetic server is available, and navigation/ownership.
+The feature profile and the standing viewer browser gate run the case.
 
 ## Parity surface covered
 
@@ -560,8 +420,7 @@ gains the F-261 declaration row with its three tier states beside F-203's
 row, per the one-declaration-per-feature contract
 (`docs/lld/feature-availability.md`, "One declaration per feature"). No
 other LLD file changes. `docs/lld/cache.md` is unchanged because the
-fractional index is not a cache input, and `docs/lld/benchmarks.md` is
-unchanged because no new subject is defined.
+fractional index is not a cache input, and `docs/lld/benchmarks.md` records the between-slices variant when its runner is added.
 
 ## User-facing documentation impact
 
@@ -575,20 +434,6 @@ unchanged because no new subject is defined.
 
 ## Open questions
 
-1. Control shape and step. Whether the acquired mode's fractional position
-   is driven by the scroll gesture with a fixed step (0.5 proposed, so the
-   halfway fixture is directly reachable), by an explicit numeric input, or
-   both. Affects AC8 and AC13, not the numeric rows. Decision owner: the
-   implementation design round. Consequence of deferral: the browser case's
-   selector wording waits, nothing else.
-2. Named-plane reach. Patient axial mode resolves its still axis to the
-   volume's slice axis on an axially acquired volume, where the same
-   fractional field would work unchanged. This plan scopes it out
-   (Scope decision 3). Affects AC7's independence case only positively.
-   Decision owner: the design review. Consequence of deferral: none, the
-   mechanism is additive later.
-3. The reply fact's exact field name and shape (index plus patient
-   position, or position only with the index in the corner text). Affects
-   AC5's route assertion. Decision owner: the implementation design round
-   with F-203's post-pass owner. Consequence of deferral: the route test
-   row waits for the name.
+No material scope questions remain. The mode, half-step, reply and spatial
+order are design choices. A physical tier or host measurement remains an
+acceptance observation in AC11 and AC12.
