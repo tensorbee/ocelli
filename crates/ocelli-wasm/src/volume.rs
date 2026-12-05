@@ -329,6 +329,8 @@ pub enum VolumeRefusal {
     FusionNotPresented,
     /// The fusion provider cannot use the GPU formats or resources.
     FusionUnavailable,
+    /// The fusion draw cannot stage its working set within the worker budget.
+    FusionBudget,
     /// Pending remote bodies would exceed the encoded staging budget.
     RemoteStageBudget,
 }
@@ -444,6 +446,7 @@ impl VolumeRefusal {
             Self::FusionControls => 79,
             Self::FusionNotPresented => 80,
             Self::FusionUnavailable => 81,
+            Self::FusionBudget => 82,
             Self::RemoteStageBudget => 69,
         }
     }
@@ -538,6 +541,7 @@ impl VolumeRefusal {
             Self::FusionControls => "fusion-controls",
             Self::FusionNotPresented => "fusion-not-presented",
             Self::FusionUnavailable => "fusion-unavailable",
+            Self::FusionBudget => "fusion-budget",
             Self::RemoteStageBudget => "remote-stage-budget",
         }
     }
@@ -2372,6 +2376,13 @@ impl VolumeWorker {
         });
     }
 
+    fn resident_bytes(&self) -> u64 {
+        self.residencies
+            .iter()
+            .map(|residency| residency.bytes)
+            .fold(0, u64::saturating_add)
+    }
+
     /// Make room for `needed` bytes among the residencies, evicting the
     /// least recently used first until the summed residency bytes plus
     /// `needed` fit the budget.
@@ -2395,9 +2406,7 @@ impl VolumeWorker {
     /// so a construct that is then refused has evicted nothing and the
     /// refused event is the only event about it.
     fn evict_for(&mut self, needed: u64, viewport: u32) -> Result<(), VolumeError> {
-        let resident = self.residencies.iter().fold(0_u64, |total, residency| {
-            total.saturating_add(residency.bytes)
-        });
+        let resident = self.resident_bytes();
         if resident.saturating_add(needed) <= self.residency_budget {
             return Ok(());
         }
@@ -16457,6 +16466,7 @@ mod tests {
                 codes.push(VolumeRefusal::FusionNotPresented.code())
             }
             VolumeRefusal::FusionUnavailable => codes.push(VolumeRefusal::FusionUnavailable.code()),
+            VolumeRefusal::FusionBudget => codes.push(VolumeRefusal::FusionBudget.code()),
             VolumeRefusal::RemoteStageBudget => codes.push(VolumeRefusal::RemoteStageBudget.code()),
             VolumeRefusal::Volume(_) => {}
         }
@@ -16659,6 +16669,7 @@ mod tests {
             VolumeRefusal::FusionControls,
             VolumeRefusal::FusionNotPresented,
             VolumeRefusal::FusionUnavailable,
+            VolumeRefusal::FusionBudget,
             VolumeRefusal::RemoteStageBudget,
         ] {
             push_outer_code(&mut codes, &token);

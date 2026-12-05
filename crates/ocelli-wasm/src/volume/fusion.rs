@@ -96,11 +96,7 @@ impl VolumeWorker {
         let held_base = self.fusion_source(base)?;
         let held_overlay = self.fusion_source(overlay)?;
         let shared = base.series == overlay.series;
-        let resident = self
-            .residencies
-            .iter()
-            .map(|volume| volume.bytes)
-            .fold(0, u64::saturating_add);
+        let resident = self.resident_bytes();
         let budget = self.residency_budget;
         let available = budget.checked_sub(resident).ok_or(VolumeRefusal::Volume(
             VolumeError::ResidencyExceeded {

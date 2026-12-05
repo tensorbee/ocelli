@@ -5849,6 +5849,10 @@ impl RenderGraph {
             return Err(FusionError::Unavailable);
         }
         self.stage_fusion(ctx, adapter, request, None)
+            .map_err(|error| match error {
+                FusionViewportError::Fusion(error) => error,
+                _ => FusionError::Unavailable,
+            })
     }
 
     /// Stage fusion for a cell that already owns a configured GPU surface.
@@ -5857,6 +5861,8 @@ impl RenderGraph {
     /// failed acquisition leaves the stamp pending and the old pixels held.
     /// The source ids identify two immutable resident lifetimes in back,
     /// then front order. Replace an id whenever that volume changes.
+    /// `budget_bytes` is the worker's available allowance after accounting
+    /// for its resident sources.
     ///
     /// # Errors
     ///
@@ -5869,6 +5875,7 @@ impl RenderGraph {
         target: FusionViewportTarget,
         source_ids: [u64; 2],
         request: &FusionRequest<'_>,
+        budget_bytes: u64,
     ) -> Result<FusionViewportStamp, FusionViewportError> {
         if self.tier == Tier::Cpu {
             return Err(FusionError::TierCUnavailable.into());
@@ -5889,7 +5896,7 @@ impl RenderGraph {
             .fusion
             .as_ref()
             .is_none_or(|held| !held.matches_extent(request.plane));
-        self.stage_fusion(ctx, adapter, request, Some(source_ids))?;
+        self.stage_fusion(ctx, adapter, request, Some((source_ids, budget_bytes)))?;
         let view = self.fusion.as_ref().ok_or(FusionError::Unavailable)?;
         if let Some(held) = self.fusion_surface.as_ref()
             && held.target == target
@@ -5969,22 +5976,38 @@ impl RenderGraph {
         ctx: &GpuContext,
         adapter: &ResolvedAdapter,
         request: &FusionRequest<'_>,
-        sources: Option<[u64; 2]>,
-    ) -> Result<(), FusionError> {
+        viewport: Option<([u64; 2], u64)>,
+    ) -> Result<(), FusionViewportError> {
         if matches!(ctx.state(), crate::gpu::DeviceState::Lost(_)) {
-            return Err(FusionError::Unavailable);
+            return Err(FusionError::Unavailable.into());
         }
-        let decision = {
-            let view = self.fusion.as_ref();
-            let dirty = view.map(|view| view.dirty()).unwrap_or(Dirty::full());
-            let stamp = view.map(|view| view.stamp());
-            let uid = view.and_then(|view| view.uid());
-            fusion::decide(self.tier, request, dirty, stamp.as_ref(), uid, sources)
+        let view = self.fusion.as_ref();
+        let dirty = view.map_or_else(Dirty::full, FusionGpu::dirty);
+        let stamp = view.map(FusionGpu::stamp);
+        let uid = view.and_then(FusionGpu::uid);
+        let sources = viewport.map(|(ids, _)| ids);
+        let next = match fusion::decide(self.tier, request, dirty, stamp.as_ref(), uid, sources) {
+            fusion::Decision::Refuse(error) => return Err(error.into()),
+            fusion::Decision::Idle => None,
+            fusion::Decision::Encode(stamp) => Some(stamp),
         };
-        match decision {
-            fusion::Decision::Refuse(err) => Err(err),
-            fusion::Decision::Idle => Ok(()),
-            fusion::Decision::Encode(stamp) => fusion::stage(
+        if let Some((_, limit)) = viewport {
+            let max = ctx.device().limits().max_texture_dimension_2d;
+            if !fusion::plane_fits_limit(request.plane.width, request.plane.height, max) {
+                return Err(FusionError::Unavailable.into());
+            }
+            let required = fusion::viewport_bytes(
+                adapter,
+                self.tier,
+                view,
+                self.format,
+                request.plane,
+                next.as_deref(),
+            )?;
+            fusion::admit_viewport_bytes(required, limit)?;
+        }
+        if let Some(stamp) = next {
+            fusion::stage(
                 ctx,
                 adapter,
                 self.tier,
@@ -5992,8 +6015,9 @@ impl RenderGraph {
                 self.format,
                 request,
                 *stamp,
-            ),
+            )?;
         }
+        Ok(())
     }
 
     /// How many times a fusion bind uploaded volume samples.

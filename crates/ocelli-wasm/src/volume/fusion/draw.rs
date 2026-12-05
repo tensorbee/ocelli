@@ -234,6 +234,9 @@ impl VolumeWorker {
                 Ok(frame)
             }
             Err(refusal) => {
+                if self.fusion.pending == Some(ticket) {
+                    self.cancel_fusion(ticket);
+                }
                 if let Some(row) = staged {
                     self.restore_fusion_surface(ticket.viewport, row);
                 }
@@ -286,6 +289,9 @@ impl VolumeWorker {
         };
         let (width, height) = device_extent(cell.css_width, cell.css_height, cell.dpr)
             .map_err(|_| VolumeRefusal::NoSurface)?;
+        // Both source lifetimes are already in the resident total. Account
+        // for their bytes once before passing the remaining draw allowance.
+        let budget_bytes = self.residency_budget.saturating_sub(self.resident_bytes());
         // On Tier B this accessor returns only after copying the submitted
         // shared surface to the cell's canvas. The graph stamp alone does
         // not qualify that browser publication.
@@ -295,7 +301,7 @@ impl VolumeWorker {
                 extent: [width, height],
             };
             let stamp = graph
-                .show_fusion_viewport(ctx, adapter, target, ticket.sources, &request)
+                .show_fusion_viewport(ctx, adapter, target, ticket.sources, &request, budget_bytes)
                 .map_err(fusion_refusal)?;
             *staged = Some(row);
             if graph.tick(ctx) == FrameOutcome::DeviceLost {
@@ -319,9 +325,16 @@ impl VolumeWorker {
     fn restore_fusion_surface(&mut self, viewport: u32, row: ViewportId) {
         if let Some(previous) = self.fusion.applied {
             let mut staged = None;
-            if let Ok(restored) =
+            let restored = self.render_fusion(previous.ticket, previous.controls, &mut staged);
+            let restored = if matches!(restored, Err(VolumeRefusal::FusionBudget)) {
+                // A larger previous working set may fit after retiring the
+                // candidate GPU resources, with its source pins still held.
+                clear_fusion_surface(viewport, row);
                 self.render_fusion(previous.ticket, previous.controls, &mut staged)
-            {
+            } else {
+                restored
+            };
+            if let Ok(restored) = restored {
                 self.fusion.applied = Some(restored);
                 return;
             }
@@ -352,6 +365,7 @@ fn fusion_refusal(error: FusionViewportError) -> VolumeRefusal {
     match error {
         FusionViewportError::InUse => VolumeRefusal::FusionActive,
         FusionViewportError::Surface => VolumeRefusal::NoSurface,
+        FusionViewportError::Budget { .. } => VolumeRefusal::FusionBudget,
         FusionViewportError::Fusion(FusionError::TierCUnavailable) => {
             VolumeRefusal::TierCUnavailable
         }

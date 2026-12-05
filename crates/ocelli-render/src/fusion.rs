@@ -119,6 +119,14 @@ pub enum FusionViewportError {
     /// The viewport does not own a surface with the requested extent.
     #[error("the fusion viewport surface is unavailable")]
     Surface,
+    /// The staged fusion resources do not fit beside the held resources.
+    #[error("fusion requires {required} bytes beside its resident sources, with {limit} available")]
+    Budget {
+        /// The peak bytes needed for this request.
+        required: u64,
+        /// The bytes available after the worker accounts for its residents.
+        limit: u64,
+    },
     /// A common fusion input or provider error.
     #[error(transparent)]
     Fusion(#[from] FusionError),
@@ -463,7 +471,7 @@ fn table_len_ok(table: Option<&[Rgb]>) -> bool {
     }
 }
 
-fn plane_fits_limit(width: u32, height: u32, max_texture_dimension_2d: u32) -> bool {
+pub(crate) fn plane_fits_limit(width: u32, height: u32, max_texture_dimension_2d: u32) -> bool {
     width <= max_texture_dimension_2d && height <= max_texture_dimension_2d
 }
 
@@ -1133,6 +1141,129 @@ impl FusionGpu {
     }
 }
 
+/// The fusion-owned texture and explicit staging footprint. The caller
+/// already owns the cell surface. Its acquisition is shared with ordinary
+/// graph rendering and does not allocate another fusion surface.
+pub(crate) fn viewport_bytes(
+    adapter: &ResolvedAdapter,
+    tier: Tier,
+    held: Option<&FusionGpu>,
+    output: wgpu::TextureFormat,
+    plane: &FusionPlane,
+    change: Option<&FusionStamp>,
+) -> Result<Option<u64>, FusionError> {
+    let held_bytes = held.map_or(Some(0), |view| {
+        target_bytes(
+            view.width,
+            view.height,
+            view.texel_bytes,
+            view.output.texture().format(),
+        )
+    });
+    let Some(stamp) = change else {
+        return Ok(held_bytes);
+    };
+    let bytes = if let Some(view) = held.filter(|view| view.matches_extent(plane)) {
+        let repack = !same_samples(&view.stamp, stamp);
+        let tables_changed =
+            view.stamp.table_a != stamp.table_a || view.stamp.table_b != stamp.table_b;
+        working_bytes(
+            held_bytes,
+            Some(0),
+            plane.width,
+            plane.height,
+            view.texel_bytes,
+            repack,
+            tables_changed,
+        )
+    } else {
+        let texel_bytes = sample_texel_bytes(fusion_sample_format(adapter, tier)?)?;
+        let created = target_bytes(plane.width, plane.height, texel_bytes, output);
+        working_bytes(
+            held_bytes,
+            created,
+            plane.width,
+            plane.height,
+            texel_bytes,
+            true,
+            true,
+        )
+    };
+    Ok(bytes)
+}
+
+pub(crate) fn admit_viewport_bytes(
+    required: Option<u64>,
+    limit: u64,
+) -> Result<(), FusionViewportError> {
+    if required.is_none_or(|bytes| bytes > limit) {
+        return Err(FusionViewportError::Budget {
+            required: required.unwrap_or(u64::MAX),
+            limit,
+        });
+    }
+    Ok(())
+}
+
+fn target_bytes(
+    width: u32,
+    height: u32,
+    texel_bytes: u32,
+    output: wgpu::TextureFormat,
+) -> Option<u64> {
+    if output.block_dimensions() != (1, 1) {
+        return None;
+    }
+    let rgba16 = u64::from(wgpu::TextureFormat::Rgba16Float.block_copy_size(None)?);
+    let output = u64::from(output.block_copy_size(None)?);
+    let per_pixel = u64::from(texel_bytes)
+        .checked_mul(4)?
+        .checked_add(rgba16)?
+        .checked_add(output)?;
+    // Two RGBA8 LUTs, a one-texel R32 modality stand-in, a one-texel
+    // RGBA16Float front stand-in, and the buffers the bind groups hold.
+    let fixed = 2 * 1024
+        + 4
+        + rgba16
+        + u64::try_from(
+            2 * size_of::<VoiParams>() + 2 * size_of::<FusionParams>() + size_of::<ModalityRoute>(),
+        )
+        .ok()?;
+    u64::from(width)
+        .checked_mul(u64::from(height))?
+        .checked_mul(per_pixel)?
+        .checked_add(fixed)
+}
+
+fn working_bytes(
+    held: Option<u64>,
+    created: Option<u64>,
+    width: u32,
+    height: u32,
+    texel_bytes: u32,
+    repack: bool,
+    tables_changed: bool,
+) -> Option<u64> {
+    let mut total = held?.checked_add(created?)?;
+    if repack {
+        // Two dense f32 sample arrays and two dense f32 coverage arrays
+        // coexist with four aligned byte arrays. Allow one additional set
+        // of aligned rows for queue upload staging.
+        let pixels = u64::from(width).checked_mul(u64::from(height))?;
+        let dense = pixels.checked_mul(4 * 4)?;
+        let aligned = u64::from(aligned_row_bytes(width.checked_mul(texel_bytes)?)?);
+        let upload = aligned.checked_mul(u64::from(height))?.checked_mul(4 * 2)?;
+        total = total.checked_add(dense)?.checked_add(upload)?;
+    }
+    if tables_changed {
+        total = total.checked_add(2 * u64::try_from(size_of::<PackedTables>()).ok()?)?;
+    }
+    // Prepared uniform values and their staging copy, including on an
+    // opacity-only change. This bound does not include driver bookkeeping.
+    let uniforms = 2 * u64::try_from(size_of::<PreparedUniforms>()).ok()?;
+    total.checked_add(uniforms)
+}
+
 pub(crate) fn stage(
     ctx: &GpuContext,
     adapter: &ResolvedAdapter,
@@ -1233,10 +1364,10 @@ fn prepare_plane_samples(
     texel_bytes: u32,
 ) -> Result<PreparedPlanes, FusionError> {
     let count = pixel_count(width, height)?;
-    let mut pet_samples = vec![0.0; count];
-    let mut pet_mask = vec![0.0; count];
-    let mut ct_samples = vec![0.0; count];
-    let mut ct_mask = vec![0.0; count];
+    let mut pet_samples = filled_plane(count, 0.0)?;
+    let mut pet_mask = filled_plane(count, 0.0)?;
+    let mut ct_samples = filled_plane(count, 0.0)?;
+    let mut ct_mask = filled_plane(count, 0.0)?;
     fill_plane(
         request.volume_b,
         request.plane,
@@ -1288,9 +1419,18 @@ fn pack_plane(
     let rows = usize::try_from(height).map_err(|_| FusionError::Plane)?;
     let stride = usize::try_from(row_bytes).map_err(|_| FusionError::Plane)?;
     let bytes = rows.checked_mul(stride).ok_or(FusionError::Plane)?;
-    let mut dst = vec![0_u8; bytes];
+    let mut dst = filled_plane(bytes, 0u8)?;
     pack_f32(&mut dst, width, height, row_bytes, texel_bytes, samples)?;
     Ok(dst)
+}
+
+fn filled_plane<T: Copy>(count: usize, value: T) -> Result<Vec<T>, FusionError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count)
+        .map_err(|_| FusionError::Unavailable)?;
+    values.resize(count, value);
+    Ok(values)
 }
 
 fn commit_planes(
@@ -1811,6 +1951,51 @@ mod format_decision {
                 ..base
             },
         ));
+    }
+
+    #[test]
+    fn fusion_budget_counts_aligned_coverage_and_keeps_the_held_output_charged() {
+        use super::{FusionViewportError, admit_viewport_bytes, target_bytes, working_bytes};
+
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let held = target_bytes(65, 2, 4, format);
+        // 130 pixels, 4 float planes, one RGBA16Float window and one RGBA8
+        // output. The fixed LUT, dummy images and uniform buffers cost 2172.
+        assert_eq!(held, Some(130 * 28 + 2172));
+
+        let cold = working_bytes(Some(0), held, 65, 2, 4, true, true);
+        // The 260-byte upload rows align to 512. Both the four packed
+        // planes and their queue staging overlap the dense arrays.
+        let peak = 5812 + 130 * 16 + 8 * 512 * 2 + 4096 + 192;
+        assert_eq!(cold, Some(peak));
+        assert_eq!(admit_viewport_bytes(cold, peak), Ok(()));
+        assert_eq!(
+            admit_viewport_bytes(cold, peak - 1),
+            Err(FusionViewportError::Budget {
+                required: peak,
+                limit: peak - 1
+            })
+        );
+
+        let warm = working_bytes(held, Some(0), 65, 2, 4, false, false);
+        assert_eq!(
+            warm,
+            Some(5812 + 192),
+            "only the warm uniforms need staging"
+        );
+        let resized = target_bytes(3, 2, 8, format);
+        assert_eq!(
+            resized,
+            Some(6 * 44 + 2172),
+            "Tier B may widen each float texel"
+        );
+        let replacement = working_bytes(held, resized, 3, 2, 8, true, true);
+        assert_eq!(
+            replacement,
+            Some(5812 + 2436 + 6 * 16 + 8 * 256 * 2 + 4096 + 192)
+        );
+        assert!(working_bytes(Some(0), Some(0), u32::MAX, u32::MAX, 16, true, false).is_none());
+        assert!(admit_viewport_bytes(None, u64::MAX).is_err());
     }
 
     #[test]
