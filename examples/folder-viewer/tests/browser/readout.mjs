@@ -600,18 +600,25 @@ export async function observeReadout(url, chromium) {
       await page.locator('#layout-picker [data-columns="2"][data-rows="1"]').focus();
       await page.keyboard.press("Enter");
     }));
+    // Each case has its own context. Close it after collecting the result
+    // so its idle HTTP connections cannot occupy the next case's slots.
+    await page.close();
     const fresh = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
     fresh.setDefaultTimeout(30000);
     const empty = await emptyTileCase(fresh, url);
+    await fresh.close();
     const thrownPage = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
     thrownPage.setDefaultTimeout(30000);
     const thrown = await thrownLayoutCase(thrownPage, url);
+    await thrownPage.close();
     const faultPage = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
     faultPage.setDefaultTimeout(30000);
     const faulted = await faultedCellCase(faultPage, url);
+    await faultPage.close();
     const gapPage = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
     gapPage.setDefaultTimeout(30000);
     const gap = await tileGapCase(gapPage, url);
+    await gapPage.close();
     const maskedPage = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
     maskedPage.setDefaultTimeout(30000);
     const masked = await maskedReadoutCase(maskedPage, url);

@@ -1,7 +1,7 @@
 # Frame open
 
 **F-IDs that contributed:** F-191, F-210, F-229, F-239, F-240, F-202, F-241
-**Last updated:** 2026-12-02
+**Last updated:** 2026-12-05
 
 `open_frame` reads one Part 10 object and returns the inputs `LutChain`
 already accepts. It does not map samples. The example helper maps the
@@ -140,6 +140,12 @@ to `0xFF`. The record is the creator string. Private values are not copied
 into it.
 
 ## Video streams and `YBR_PARTIAL_420`, F-241
+
+The folder viewer prepares the encoded source before opening a decoder.
+On macOS an eligible source owns its VideoToolbox session until retirement.
+The browser library and portable folder route open their WebCodecs worker
+from the same stream and sample table. A decoded surface reaches the
+current cell only after its source lease and frame request qualify.
 
 `video_stream(metadata, pixel_data, transfer_syntax)` extracts one video
 stream's bytes and nothing else. It refuses a transfer syntax outside the

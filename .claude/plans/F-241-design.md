@@ -2576,3 +2576,19 @@ readable 10-bit HEVC planes on the test host. The browser route keeps the
 existing refusal for an unavailable decoder or output format. The S50
 evidence must show both synthetic Main 10 containers, exact frame
 identity and retained 10-bit output through the actual library worker.
+
+## Final S49 acceptance
+
+The local feature checkpoint `777f5d09` retains a healthy VideoToolbox
+session across AVC seeks at a stream-verified IDR. H.264 (08/2024) 3.69
+and 8.2.5.2 define the restart boundary. The source's admitted parameter
+sets remain fixed. It discards pending outputs before the seek, checks
+the new timestamp before publication and resets the decoder after a
+platform submission refusal. HEVC continues to reopen on a seek restart.
+
+The exact release observations, including the earlier mixed seek timings
+and the revised repeated seek bounds, are in `docs/lld/benchmarks.md`.
+The separately traced matching source proves the submissions and
+timestamps. The released portable path retains the WebCodecs next-key
+reorder drain. The browser library's Main 10 frame-identity check is the
+only F-241 acceptance carried to S50.

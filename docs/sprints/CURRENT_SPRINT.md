@@ -18,7 +18,7 @@
 | F-284 | E38.72 | Annotation eraser, sculptor and visible undo and redo in the showcase | All | 3w | done |
 | F-288 | E38.74 | Measured cornerstone comparison of ECG waveform viewing in the showcase | All | 1w | done |
 | F-202 | E38.12 | Worker decode and owned frame render in the single showcase viewer | All | 6w | done |
-| F-241 | E4.11 | DICOM video in the folder viewer and @ocelli/core | All | 12w | in-progress |
+| F-241 | E4.11 | DICOM video in the folder viewer and @ocelli/core | All | 12w | done |
 | F-242 | E4.12 | MPEG-2 video decoded in Rust | All | 8w | in-progress |
 | F-245 | E38.40 | One showcase viewer for local, DICOMweb and future user-facing workflows | All | 4w | done |
 | F-246 | E38.41 | Nearest and linear display interpolation controls in the showcase | All | 3w | done |

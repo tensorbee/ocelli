@@ -1,7 +1,7 @@
 # Feature availability
 
 **F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253
-**Last updated:** 2026-12-04
+**Last updated:** 2026-12-05
 
 The contract every tier-gated feature declares, and the distinction between a
 working primary path, a declared fallback and an unavailable feature. This is
@@ -248,18 +248,15 @@ same synthetic records. Its named differences are recorded in
 `docs/lld/oracle.md`, section "ECG waveform comparison, F-288", and in the
 More page's F-265 row, and the comparison adds no tier answer of its own.
 
-The F-241 video route declares the same answer in every tier. H.264 and HEVC
-decode through the browser's own WebCodecs `VideoDecoder` inside the wasm
-video worker, the stream is demuxed in Rust, and the colour is converted once
-in `ocelli-pixel` on the CPU before the worker publishes the frame to the
-canvas it owns, so the route opens no GPU device, resolves no adapter and
-runs no compute shader on any tier. MPEG-2 decodes through F-242's Rust
-session by the same CPU route. The one capability condition is the browser's
-own codec support, which is a browser fact and not a tier fact: H.264 needs
-a Chrome stable class browser, HEVC plays where the platform provides the
-decoder, and a stream neither decodes is refused by name rather than drawn
-through a different path. The measured divergence from the browser's own
-colour, AC16, is recorded in `docs/lld/pixel-pipeline.md`.
+F-241 uses the same CPU colour conversion on every tier. The browser
+library relies on WebCodecs for H.264 and HEVC, with playback depending
+on the codec and readable output formats the browser exposes. The macOS
+folder viewer uses VideoToolbox hardware for eligible local sources,
+including the observed Main 10 inputs. Unsupported native formats use
+the portable worker route when it can supply the required planes. F-242
+provides MPEG-2 through a Rust decoder. S50 still needs to verify
+Main 10 frame identity in the browser library. The measured browser colour divergence
+remains in `docs/lld/pixel-pipeline.md`.
 
 F-283's four showcase controls declare the same answer in every tier.
 Rotation and the magnify lens are page JavaScript over the already-held

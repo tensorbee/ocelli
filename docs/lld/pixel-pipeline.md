@@ -5,7 +5,7 @@
 `docs/hld/15-lut-chain.md` sections 18 through 18.3, DICOM PS3.3 C.7.6.2,
 C.7.6.3, C.7.9 and C.11
 **F-IDs that contributed:** F-018, F-029, F-030, F-041, F-044, F-046, F-216, F-229, F-239, F-240, F-227, F-271, F-279, F-247, F-241, F-277
-**Last updated:** 2026-12-04
+**Last updated:** 2026-12-05
 
 Living current-state document. It describes what the code does today.
 
@@ -531,6 +531,12 @@ The 4:2:2 upsample **replicates** rather than interpolating. PS3.3 names no
 filter, so interpolation would invent values the standard does not define.
 
 ### The 4:2:0 video route, F-241
+
+The macOS folder viewer crops eligible VideoToolbox surfaces to the
+visible rectangle from the coded stream. It copies NV12 at eight bits and
+unpacks P010 into little-endian planar I420P10 at ten bits. Both feed
+`ColorTransform::map_video_planes`, with the same declared range and the
+same per-channel window and invert as the portable path.
 
 `YBR_PARTIAL_420` is the one colour space whose samples never arrive as
 stored values: PS3.5 8.2 forbids a native encoding of it, so the route is

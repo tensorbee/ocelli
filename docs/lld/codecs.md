@@ -1,7 +1,7 @@
 # Codec registry
 
 **F-IDs that contributed:** F-023, F-024, F-025, F-026, F-027, F-028, F-030, F-X021, F-217, F-229, F-239, F-243, F-241, F-242, F-270, F-202
-**Last updated:** 2026-12-04
+**Last updated:** 2026-12-05
 
 `ocelli-codec` owns decoder capability, registration, and exact Transfer
 Syntax UID dispatch. Concrete adapters cover native Implicit and Explicit VR
@@ -1220,14 +1220,17 @@ units and answers `starts_decode`, an H.264 IDR, nal_unit_type 5, or an HEVC
 IRAP picture, 16 to 23, as the stream's own fact beside the container's
 `stss`, and seek uses `starts_decode`, never `stss`.
 
-Decode is split by codec. `Mpeg2Session` is the one Rust decode session and
-F-242's section below owns it. H.264 and HEVC decode through the browser's
-own WebCodecs `VideoDecoder` in a worker: the stream is demuxed in Rust, the
-frames are copied into wasm memory, and the colour is converted once in
-`ocelli-pixel` through `ColorTransform::map_video_planes`. No shipped
-artefact contains a software H.264 or HEVC decoder, and the bridge, demuxer
-and 4:2:0 conversion's wasm entry live in the third `video-worker` module,
-whose build and budget `docs/lld/build-targets.md` records.
+Decode is split by codec and consumer. F-242's `Mpeg2Session` handles
+MPEG-2. The macOS folder viewer uses hardware VideoToolbox for eligible
+H.264 and HEVC. Its prepared source owns the decoder, the decode-order
+index and a bounded queue of retained surfaces. The source checks the
+coded and visible dimensions against the stream and checks the output
+timestamp before copying a surface. The browser library and the folder
+viewer's portable route use WebCodecs `VideoDecoder` in a worker. The
+same Rust demuxer and `ColorTransform::map_video_planes` serve both routes.
+The bridge and the Wasm 4:2:0 conversion entry live in the `video-worker`
+module. Its budget and the shipped decoder graphs are in
+`docs/lld/build-targets.md`.
 
 The decoded planes' comparison against an independent decoder is
 `packages/core/browser/video.mjs`, the library video consumer in a real
@@ -1243,7 +1246,7 @@ suite needs Chrome stable through Playwright's `channel: 'chrome'`, because
 the repository's bundled Chromium has no H.264, and it fails loudly when the
 built module or the browser is missing rather than reading as skipped.
 
-### Safari HEVC observations
+### H.264 and HEVC playback observations
 
 On 2026-12-04, Safari 27.0.1 (22625.1.29.11.28) ran the release folder
 viewer from `81a797b0` on the F-216 Mac. The 60-frame synthetic HEVC Main
@@ -1251,9 +1254,18 @@ MP4 displayed a frame, advanced during playback and displayed frame 32
 after pausing and seeking. The HEVC Main MPEG-TS displayed frame 33 after
 seeking. These are manual playback and seek observations.
 
-The HEVC Main 10 MP4 and MPEG-TS each reported that Bits Stored 10
-disagreed with the 8-bit output from the decoder. The viewer refused both
-at that check. Successful Main 10 decode remains open on this host.
+That portable viewer refused both Main 10 inputs after the decoder returned
+8-bit output for Bits Stored 10. The macOS route subsequently displayed all
+60 shuffled Main 10 identities in each container and retained independent
+frames in two cells. Native P010 preserves the ten significant bits through
+conversion. S50 still needs to verify Main 10 frame identity in the browser library.
+Browsers on the measured host supplied no readable ten-bit planes.
+
+On Chrome 158.0.8127.108, the browser library matched all 240 AVC and HEVC
+Main frames from the MP4 and TS fixtures to the independent FFmpeg Y, Cb
+and Cr plane digests. Its worker-owned canvas also presented all 240
+shuffled sample identities. The wrong-frame and changed-plane controls
+both failed as intended.
 
 ## MPEG-2 video, normative preparation (F-242)
 

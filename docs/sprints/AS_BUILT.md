@@ -6797,3 +6797,53 @@ The digests above are prefixes as the report records them. The full decode diges
 **LLD updated.** `docs/lld/volumes.md`, `docs/lld/viewport.md`, `docs/lld/render-graph.md`, `docs/lld/feature-availability.md`, the volume worker message contract and `docs/lld/benchmarks.md`.
 
 **User-facing documentation.** Use and More describe thickness and blend, hardware requirements, remote availability and the slab probe refusal.
+
+## F-241, DICOM video in the folder viewer and @ocelli/core, completed 2026-12-05
+
+**What was built.** The registry recognises the DICOM video syntaxes, the
+Rust demuxer builds a sample table, and the viewer shows each chosen sample
+with the shared pixel conversion, window and readout. The browser library
+and portable folder route use WebCodecs. Eligible macOS folder sources
+use VideoToolbox and keep their own bounded decode state. F-242 supplies
+MPEG-2 decode.
+
+**HLD sections implemented.** Video source ownership in 13, codec
+registration in 21, performance in 23 and the measured acceptance in 26
+and 27.2.
+
+**Deviations.** D-32 records the WebCodecs frame lifetime and the macOS
+folder viewer's local decoder boundary.
+
+**Crates / packages modified.** `ocelli-codec`, `ocelli-dicom`,
+`ocelli-pixel`, `ocelli-wasm`, `@ocelli/core`, the folder viewer
+and the benchmark runner.
+
+**Tests added.** Synthetic stream unit tests cover transfer syntax,
+container structure, sample order and exact colour. Browser tests
+verify sample identity, independent decoded planes and frame retirement.
+Hardware runs exercise P010, seek, colour, two cells and refusal
+recovery. The review records the independent plane and identity mutations
+and the status-preservation control.
+
+**Fixture provenance.** DICOM PS3.3 C.7.6.3.1.2, PS3.5 8.2, and the
+cited MP4, MPEG-TS, H.264 and HEVC specifications define the synthetic
+cases in the plan. Independent FFmpeg planes verify decoder output.
+
+**Verification.** The integrated feature floor and corpus passed on the
+release source `777f5d09`. The filed F-241 review and
+`docs/lld/benchmarks.md` record the equipped acceptance results,
+including the twelve-pair colour comparison and the video evidence.
+
+**Corpus.** The corpus gate passed. All playback and performance fixtures
+in the F-241 measurements were synthetic.
+
+**Tier coverage.** The same CPU colour conversion serves the three tiers.
+The library's browser codec availability depends on readable WebCodecs
+output. The macOS route played Main 10. The operator carried only the
+outstanding browser library Main 10 identity verification to S50.
+
+**LLD updated.** Codecs, frame-open, pixel-pipeline, public-api,
+feature-availability, corpus, build-targets and benchmarks.
+
+**User-facing documentation.** README, Use and More describe the actual
+producer, the supported paths and the named refusals.

@@ -1,7 +1,7 @@
 # The benchmark harness
 
 **F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-252, F-253, F-270, F-277, F-247, F-246
-**Last updated:** 2026-12-04
+**Last updated:** 2026-12-05
 
 HLD `docs/hld/23-performance-rules.md` section 26 ends with a rule that names an
 instrument:
@@ -1388,6 +1388,77 @@ upload and preview changes. Both sides used Chrome 158.0.8127.108. All
 The HD cine rate rose from 5.59 fps to 29.59 fps. Startup still exceeded
 the reference on both clips and both cine rates remained lower. The
 reference misses still showed the previous frame. AC25 remains open.
+
+#### Final macOS video and still-image comparison
+
+The integrated release at `777f5d09` had binary SHA-256
+`d4b3f2e97d0953c24a74fdf48c8b4270889003d47e723ebca29d16036c2e3cba`. Chrome 158.0.8127.108,
+Playwright 1.62.1 and Cornerstone3D
+5.8.2 ran on the F-216 host.
+Both sides used the registered synthetic video inputs.
+
+The approved AC22 study ran twelve balanced base and tip pairs, with
+all twelve below the frozen 1.013469 percent
+margin. The base and tip RGB8 window medians were
+2,697.20 ms and 1,903.16 ms.
+Baseline drift was 0.176 percent and
+the paired upper bound was -33.396 percent.
+
+| Still-image subject | Base | Tip |
+| --- | ---: | ---: |
+| `viewer.open` | 1,025.00 ms | 1,078.00 ms |
+| `viewer.first_image` | 10.40 ms | 9.60 ms |
+| `viewer.scroll_rate` | 109.10 fps | 109.11 fps |
+| `viewer.window_step` | 2.00 ms | 0.60 ms |
+| `viewer.resident_memory` | 462,569,472 B | 446,529,536 B |
+
+The standing Open, First Image, Scroll Rate and Resident Memory
+comparisons were within band. Window Step moved in the faster direction
+with the operator's existing approval to record its improved baseline.
+Before the folder-open repair, `610ce05f` measured 1,082 ms and then
+1,076 and 1,081 ms in two repeats. The existing upper band is 1,079.08 ms
+for a 1,018 ms baseline. The repair starts the annotation imports together
+and waits for both before beginning the folder open. The isolated repair
+measured 1,071 and 1,070 ms. The recorded final release measured 1,078 ms.
+
+| Clip | First frame median | Cine | Late signals | Seek median | Seek p95 | Cold frame 29 median | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| HD | 42.40 ms | 30.082 fps | 0 | 39.15 ms | 52.30 ms | 55.00 ms | 1,747,763,200 B |
+| SD | 22.30 ms | 24.978 fps | 0 | 16.60 ms | 16.80 ms | 24.10 ms | 1,481,523,200 B |
+
+Each native cold trial prepared a fresh source and suppressed the initial
+request for frame zero. The matching trace-on release proved submissions
+0 through 28, one timestamp-qualified callback per submission and a new
+physical frame 29 commit. It used the independent
+prime and no additional sample to drain output. The previously qualified
+portable route used the next key frame. The integrated release repeated the
+cold timing without trace output.
+
+| Native seek repeat | HD p95 / cold | SD p95 / cold |
+| --- | ---: | ---: |
+| 1 | 50.70 ms / 53.10 ms | 17.60 ms / 23.80 ms |
+| 2 | 50.80 ms / 52.70 ms | 17.50 ms / 27.20 ms |
+| 3 | 50.10 ms / 53.40 ms | 17.40 ms / 24.60 ms |
+
+The preceding `fbd5122a` release missed one SD and two HD bounds across
+three supplemental attempts. All sample identities were correct. The
+final release reuses a healthy AVC session at a stream-verified IDR to
+avoid constructing a decoder at each seek. The HEVC seek policy is
+unchanged.
+
+| AC25 observation | Clip | Ocelli | Cornerstone3D |
+| --- | --- | ---: | ---: |
+| First physical frame | HD | 43.70 ms | 57.70 ms |
+| First physical frame | SD | 22.70 ms | 56.30 ms |
+| Cine | HD | 30.075 fps | 29.990 fps |
+| Cine | SD | 25.084 fps | 24.984 fps |
+| Identity misses | HD | 0 / 150 | 63 / 150 |
+| Identity misses | SD | 0 / 150 | 12 / 150 |
+| Peak session RSS | Both | 1,717,403,648 B | 840,957,952 B |
+
+The native producer started sooner on both clips, sustained their nominal
+rates and showed all requested frame identities. Its measured peak session
+RSS was higher. The reference misses showed the previous frame.
 
 ## Measured largest colour frames, F-239 and F-240
 
