@@ -1,6 +1,6 @@
 # Feature availability
 
-**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253
+**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-260
 **Last updated:** 2026-12-05
 
 The contract every tier-gated feature declares, and the distinction between a
@@ -247,6 +247,14 @@ not a tier answer. F-288 measured cornerstone3D 5.8.2's ECG viewport on the
 same synthetic records. Its named differences are recorded in
 `docs/lld/oracle.md`, section "ECG waveform comparison, F-288", and in the
 More page's F-265 row, and the comparison adds no tier answer of its own.
+
+F-260 Checks is available on tiers A, B and C. The same decode wasm checker
+reads the local Part 10 data in a temporary worker or the DICOMweb image's
+retained parse in its display decode worker. Neither request needs a
+graphics adapter. A released remote waveform parse, missing decode assets
+or an exceeded report limit produces a named Checks refusal. The report's
+scope and worker ownership are described in
+[DICOM ingest](dicom-ingest.md#browser-checks).
 
 F-241 uses the same CPU colour conversion on every tier. The browser
 library relies on WebCodecs for H.264 and HEVC, with playback depending

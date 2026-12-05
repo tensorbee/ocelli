@@ -1591,7 +1591,14 @@ const HISTOGRAM_BINS = 256;
 // Reports kept for this open, oldest dropped first.
 const CHECKS_CAP = 512;
 const CHECKS_LIBRARY_MISSING = "The checks need the library build. Run npm run build in the repository, then start the viewer again.";
-const CHECKS_DCMJS_MISSING = "The checks need dcmjs, which the library imports. Run npm ci in the repository, then start the viewer again.";
+const CHECKS_MAX_FILE = 64 * 1024 * 1024;
+const CHECKS_MAX_BYTES = 2 * 1024 * 1024;
+const CHECKS_MAX_FINDINGS = 4096;
+const CHECKS_TOO_LARGE = "The file exceeds the 64 MiB limit for Checks.";
+const CHECKS_BUDGET = "The Checks report exceeds its size limit.";
+const CHECKS_DECODER_MISSING = "The Checks decoder is unavailable. Try opening Headers again.";
+const CHECKS_REMOTE_UNAVAILABLE = "The staged image is unavailable for Checks. Display it again to retry.";
+const CHECKS_WAVEFORM = "Checks are unavailable for this remote waveform because its staged parse has been released.";
 const CHECKS_UNREAD = "the checks could not be read";
 // F-249. The Headers sheet's sentences over a remote frame. The three named
 // refusals of the decode route have their own sentence, and every other
@@ -1604,7 +1611,6 @@ const REMOTE_HEADERS_REFUSED = {
   "wrong-uid": "the staged instance is not the one displayed"
 };
 const REMOTE_HEADERS_UNREAD = "the rows could not be read. Display again and reopen the sheet.";
-const CHECKS_REMOTE = "Conformance checks run on local files. This frame comes from the DICOMweb server.";
 // The SOP classes read as documents and left out of the series list:
 // Enhanced SR, Comprehensive SR, Comprehensive 3D SR and Key Object
 // Selection Document. `DOCUMENT_CLASSES` in mark-documents.mjs is the same list.
@@ -1909,20 +1915,21 @@ let remoteHeadersSheet = null;
 // `names` the two side labels the copied comparison is headed with, and
 // `selected` the selected row's index or -1.
 const compareState = { token: 0, abort: null, choices: [], source: "", rows: [], names: ["", ""], selected: -1, published: false };
-// F-225. `reports` maps a picked `File` to `{ report }` or `{ error }` for
-// this open. `shown` is the file whose report the badge is for, `due` the
-// file whose delay has passed, and `busy` is true while the one request is
-// in flight. `token` advances whenever `shown` changes.
+// Local reports are keyed by File for this open. Remote reports belong
+// to the one displayed decode owner. Both use the same quiet dispatcher.
 const checks = {
   reports: new Map(),
+  remote: null,
   shown: null,
   due: null,
-  busy: false,
+  job: null,
+  failure: null,
   token: 0,
   timer: 0,
-  // The file the open sheet's Checks section is for.
   sheet: null
 };
+let checksReaderModule = null;
+let checksNextId = 1;
 // `POST /file` requests and thumbnail runs in progress. No report is asked
 // for while either is above zero.
 let filePostsOpen = 0;
@@ -2469,6 +2476,7 @@ window.addEventListener("pagehide", () => {
   currentGeneration += 1;
   openIds = new Set();
   openFiles = new WeakSet();
+  resetChecks();
   try { navigator.sendBeacon("/forget", "page " + PAGE_TOKEN); } catch {}
 });
 // Operator ruling of 2026-11-20. When the browser restores the page from
@@ -3386,6 +3394,7 @@ function remoteSelectFrame(vp, target) {
   if (owner.queuedFrame === target || (owner.queuedFrame === null && owner.frame === target && !owner.frameFailed)) return true;
   if (remoteNextChoice(owner, pair) === null) return false;
   owner.queuedFrame = target;
+  checksRemoteActivity(owner);
   pair.batch = null;
   pair.odd.clear();
   // Only unknown-intent show/selection recovery and stage finalizers remain
@@ -3803,8 +3812,7 @@ function remoteCanvasFault(pair, reply) {
   try { pair.render.terminate(); } catch {}
   remotePairs.delete(pair.spawn);
   if (!matching) return;
-  // F-249. The sheet half of the release a trap takes. The cell keeps its
-  // failure card, so Checks keeps the remote sentence.
+  // The cell keeps its failure card and neither sheet can use its stage.
   remoteHeadersRelease(false);
   owner.frameFailed = true; owner.cancelled = true; owner.choice = null; owner.queuedFrame = null;
   owner.waveform = null; owner.waveformPublished = false; owner.presets = []; owner.presetGeneration = null;
@@ -4625,7 +4633,12 @@ function showRemoteFrame(vp) {
   // waveform paths that call this with the flag already set do not
   // reschedule.
   if (activating) scheduleLink();
-  syncChecksBadge();
+  if (vp.cell === activeCell) {
+    const target = checksRemoteTarget(vp);
+    if (activating && checks.sheet?.vp === vp && checks.sheet.target !== target) checksClose();
+    if (target && target === checks.shown) checksRemoteActivity(owner);
+    else checksShown(target);
+  }
   // F-248. The remote invalidation: the generation bumps, the settle timer
   // cancels, and the clear-and-refuse step runs, so no local graph is
   // presented over the remote frame and no request is sent for it. A reply
@@ -4783,6 +4796,14 @@ function remoteDecodeReply(pair, data) {
   if (reply.kind === "trap") { remotePairPoisoned(pair); return; }
   if (reply.kind === "facts") return;
   if (reply.kind === "metadata") { remoteHeadersReply(pair, reply); return; }
+  if (reply.kind === "checks-staged") {
+    const entry = pair.pending.get(reply.id);
+    if (entry?.worker === "decode" && entry.kind === "checks") {
+      pair.pending.delete(reply.id);
+      entry.handle(reply);
+    }
+    return;
+  }
   if (reply.kind !== "status" || !Number.isSafeInteger(reply.id)) return;
   const entry = pair.pending.get(reply.id);
   if (entry && entry.worker === "decode") {
@@ -5523,7 +5544,7 @@ async function ensureFile(file) {
   // removed. F-226's contract binds every asker on the page: after the
   // pagehide beacon this page posts nothing. pagehide empties openFiles
   // with openIds, so this check is the one fact that refuses a late asker
-  // on any path, the 410 re-post paths and fetchChecks included, and no
+  // on any path, including the 410 re-post paths, and no
   // caller needs a capture of its own. Operator ruling of 2026-11-20: the
   // refusal stands between pagehide and pageshow, and a persisted pageshow
   // re-opens the last source through readFolder, which is the only path
@@ -8190,6 +8211,7 @@ async function probeFiles(files, generation) {
 function markChanged(file) {
   if (changedFiles.has(file)) return;
   changedFiles.add(file);
+  if (checks.shown === file) syncChecksBadge();
   const id = filePosts.get(file);
   filePosts.delete(file);
   if (id) {
@@ -14747,9 +14769,7 @@ async function openHeaders() {
   paintHeaderRows();
   // The sheet asks at once rather than after the delay, because opening it
   // is a request for exactly this file.
-  checks.sheet = file;
-  paintChecks();
-  checksNow(file);
+  checksOpen(file, activeViewport(), token);
   openCompare(file);
   let response;
   try {
@@ -14786,9 +14806,8 @@ async function openHeaders() {
 // F-249. The Headers sheet over the remote frame `vp` shows. Its rows are
 // the staged instance's, walked by the decode worker from the parse it kept
 // at stage time and asked for with one `metadata` message, never a local
-// file's and never refetched. Checks names its refusal, because the
-// conformance report runs on local files only. A dead pair fails
-// remoteStillOwner and is refused here, before anything is posted.
+// file's and never refetched. Checks has its own request over the same
+// staged instance. A dead pair is refused before either request is sent.
 function openRemoteHeaders(vp) {
   const token = ++headerToken;
   videoSourceFactsEl.hidden = true;
@@ -14799,8 +14818,10 @@ function openRemoteHeaders(vp) {
   headerSentence = "";
   headerRows = [];
   paintHeaderRows();
-  checks.sheet = null;
-  paintRemoteChecks();
+  const target = checksRemoteTarget(vp);
+  const error = remoteOwner?.vp === vp && remoteOwner.sourceKind === 1
+    ? CHECKS_WAVEFORM : CHECKS_REMOTE_UNAVAILABLE;
+  checksOpen(target, vp, token, target ? "" : error);
   openCompare(null);
   remoteHeadersRetire();
   remoteHeadersSheet = { token, vp, painted: false };
@@ -14887,6 +14908,7 @@ function remoteHeadersReply(pair, reply) {
 // by it, so no remote row stays over a cell that is now local, and when
 // `local` is true the Checks section returns to the cell's local file.
 function remoteHeadersRelease(local) {
+  checksRemoteReleased(local ? "" : CHECKS_REMOTE_UNAVAILABLE);
   remoteHeadersSettle();
   const sheet = remoteHeadersSheet;
   if (!sheet || sheet.token !== headerToken || modal.hidden) return;
@@ -14898,20 +14920,7 @@ function remoteHeadersRelease(local) {
   if (!local) return;
   remoteHeadersSheet = null;
   const image = displayedImage(sheet.vp);
-  if (!image) {
-    // A cell with no local image has no file to check, which is the
-    // section's state before any file is shown, not "Checking.".
-    checks.sheet = null;
-    checksRows.replaceChildren();
-    checksWrap.hidden = true;
-    checksScope.textContent = "";
-    checksModules.textContent = "";
-    checksMessage.textContent = "";
-    return;
-  }
-  checks.sheet = image.file;
-  paintChecks();
-  checksNow(image.file);
+  if (sheet.vp === activeViewport()) checksOpen(image?.file || null, sheet.vp, sheet.token);
 }
 
 // A release, a trap, a failed post or a corrupt reply while the current
@@ -14930,14 +14939,6 @@ function remoteHeadersRetire() {
   const request = remoteHeaders;
   remoteHeaders = null;
   if (request) request.pair.pending.delete(request.id);
-}
-
-function paintRemoteChecks() {
-  checksRows.replaceChildren();
-  checksWrap.hidden = true;
-  checksScope.textContent = "";
-  checksModules.textContent = "";
-  checksMessage.textContent = CHECKS_REMOTE;
 }
 
 function showHeaderMessage(message) {
@@ -15032,7 +15033,7 @@ function closeModal() {
   modal.hidden = true;
   headerToken += 1;
   remoteHeadersSheet = null;
-  checks.sheet = null;
+  checksClose();
   closeCompare();
 }
 
@@ -15407,45 +15408,124 @@ function copyCompare(kind) {
   });
 }
 
-// F-225. The file the badge is for changed, or `null` when the active
-// viewport shows nothing drawn. A file with no report yet is asked for after
-// CHECKS_DELAY_MS, if it is still the one shown.
-function checksShown(file) {
-  if (file === checks.shown) return;
-  checks.shown = file;
-  checks.due = null;
+// Keep the captured remote target stable across frame presentations.
+function checksRemoteTarget(vp) {
+  const owner = remoteOwner;
+  const pair = owner && remotePairs.get(owner.spawn);
+  if (!owner || owner.vp !== vp || !vp.remoteDisplayed || owner.sourceKind !== 0
+    || !Number.isSafeInteger(owner.decodeGeneration) || !remoteStillOwner(owner, pair)) return null;
+  const { studyUid: study, seriesUid: series, instanceUid: instance } = owner.identity;
+  const held = checks.remote;
+  if (held && held.owner === owner && held.pair === pair && held.decodeGeneration === owner.decodeGeneration
+    && held.study === study && held.series === series && held.instance === instance) return held;
+  checksRemoteReleased();
+  checks.remote = { owner, pair, decodeGeneration: owner.decodeGeneration, study, series, instance, report: null };
+  return checks.remote;
+}
+
+function checksRemoteCurrent(target) {
+  const { owner, pair, decodeGeneration, study, series, instance } = target;
+  return target === checks.remote && owner.vp.remoteDisplayed && remoteStillOwner(owner, pair)
+    && owner.decodeGeneration === decodeGeneration && owner.identity.studyUid === study
+    && owner.identity.seriesUid === series && owner.identity.instanceUid === instance;
+}
+
+function checksRemoteReleased(error = "") {
+  const target = checks.remote;
+  if (!target) return;
+  checks.remote = null;
+  if (checks.job?.target === target) checks.job.cancel();
+  if (checks.due?.target === target) checks.due = null;
+  if (checks.failure?.target === target) checks.failure = null;
+  if (checks.shown === target) checksShown(null);
+  if (checks.sheet?.target === target) {
+    checks.sheet = { ...checks.sheet, target: null, error };
+    if (!modal.hidden) paintChecks();
+  }
+}
+
+function checksResult(target) {
+  if (!target) return null;
+  if (target === checks.remote) return checksRemoteCurrent(target) ? target.report : null;
+  return changedFiles.has(target) ? null : checks.reports.get(target);
+}
+
+function checksShown(target) {
+  if (target === checks.shown) return;
+  const previous = checks.shown;
+  checks.shown = target;
+  if (checks.failure?.target === previous && checks.sheet?.target !== previous) checks.failure = null;
+  if (!checks.due?.explicit) checks.due = null;
   checks.token += 1;
   clearTimeout(checks.timer);
   syncChecksBadge();
-  if (!file || checks.reports.has(file)) return;
+  if (!target || checksResult(target)) return;
+  checksWait();
+}
+
+function checksWait() {
   const token = checks.token;
+  clearTimeout(checks.timer);
   checks.timer = setTimeout(() => checksDue(token), CHECKS_DELAY_MS);
+}
+
+// Frame selection and publication restart automatic Checks without losing
+// the report already cached for this instance or an explicit Headers job.
+function checksRemoteActivity(owner) {
+  const target = checks.remote;
+  if (!target || target.owner !== owner || target !== checks.shown || target.report
+    || checks.due?.explicit) return;
+  checks.due = null;
+  checks.token += 1;
+  checksWait();
+}
+
+function checksBusy(target) {
+  if (filePostsOpen > 0 || thumbRuns > 0) return true;
+  if (!target || target !== checks.remote) return false;
+  const { owner, pair } = target;
+  return owner.queuedFrame !== null || pair.showBusy || (!owner.frameFailed && owner.publishedFrame !== owner.frame);
 }
 
 function checksDue(token) {
   if (token !== checks.token) return;
-  // Never beside a folder read or a thumbnail run. Ask again a delay later.
-  if (filePostsOpen > 0 || thumbRuns > 0) {
-    checks.timer = setTimeout(() => checksDue(token), CHECKS_DELAY_MS);
+  if (checksBusy(checks.shown) || checks.due?.explicit) {
+    checksWait();
     return;
   }
-  checks.due = checks.shown;
+  checks.due = { target: checks.shown, explicit: false };
   pumpChecks();
 }
 
-// The open sheet's file, asked for now.
-function checksNow(file) {
-  if (checks.reports.has(file)) return;
-  if (file !== checks.shown) checksShown(file);
-  clearTimeout(checks.timer);
-  checks.due = file;
+function checksOpen(target, vp, token, error = "") {
+  checks.sheet = { target, vp, token, error };
+  if (checks.failure?.target === target) checks.failure = null;
+  paintChecks();
+  checksNow(target);
+}
+
+function checksClose() {
+  if (checks.due?.explicit && checks.due.target === checks.sheet?.target) checks.due = null;
+  checks.sheet = null;
+  if (!modal.hidden) paintChecks();
+}
+
+function checksNow(target) {
+  if (!target || checksResult(target)) return;
+  if (checks.job?.target === target) {
+    checks.job.explicit = true;
+    return;
+  }
+  if (target === checks.shown) clearTimeout(checks.timer);
+  checks.due = { target, explicit: true };
   pumpChecks();
 }
 
-// A new open. Nothing of the last open's reports is kept, and a reply still
-// in flight is dropped by the generation check in `pumpChecks`.
 function resetChecks() {
+  checks.job?.cancel();
   checks.reports.clear();
+  checks.remote = null;
+  checks.failure = null;
   checks.shown = null;
   checks.due = null;
   checks.token += 1;
@@ -15936,100 +16016,160 @@ function histogramFault() {
   histogramNote(HISTOGRAM_FAULT);
 }
 
-// One request at a time. After each reply the loop reads `due` again, so a
-// file whose delay passed while a request was out is asked for next.
+// One job owns the local File reader or the staged request at a time.
 async function pumpChecks() {
-  if (checks.busy) return;
-  checks.busy = true;
+  if (checks.job || !checks.due) return;
+  const { target, explicit } = checks.due;
+  checks.due = null;
+  if (!target || checksResult(target)) return;
+  if (!explicit && checksBusy(target)) {
+    checksWait();
+    return;
+  }
+  const remote = target === checks.remote;
+  const generation = currentGeneration;
+  const aborter = new AbortController();
+  const job = { target, explicit, cancel: () => aborter.abort() };
+  checks.job = job;
+  const live = () => !aborter.signal.aborted && (remote ? checksRemoteCurrent(target)
+    : generation === currentGeneration && openFiles.has(target));
   try {
-    for (;;) {
-      const file = checks.due;
-      if (!file || checks.reports.has(file)) break;
-      // A file of an open the page has left is not asked for: after
-      // pagehide no check is sent, and the next open's checks come due
-      // through its own timer.
-      if (!openFiles.has(file)) break;
-      const generation = currentGeneration;
-      const entry = await fetchChecks(file);
-      // A reply for an open the page has left is dropped, and the loop reads
-      // `due` again, because the new open's request may have come due while
-      // this one was out and found the loop busy. The continue also carries
-      // the pump's reliance on a null entry arriving only with a left
-      // generation: fetchChecks returns null only on an AbortError, raised
-      // only by ensureFile and postFile when openFiles or openIds were
-      // replaced, and both replacements bump currentGeneration, so a null
-      // entry never reaches the report store with the generation still
-      // current.
-      if (generation !== currentGeneration) continue;
-      // A report is a function of the file's bytes alone, so one that arrives
-      // after its file stopped being shown is kept for when it is shown again.
-      if (checks.reports.size >= CHECKS_CAP) checks.reports.delete(checks.reports.keys().next().value);
-      checks.reports.set(file, entry);
-      if (checks.due === file) checks.due = null;
-      if (file === checks.shown) syncChecksBadge();
-      if (file === checks.sheet && !modal.hidden) paintChecks();
+    if (!live()) return;
+    const quietToken = checks.token;
+    const readyToPost = () => job.explicit || (quietToken === checks.token && !checksBusy(target));
+    const result = await fetchChecks(target, remote, live, aborter.signal, readyToPost);
+    if (!live()) return;
+    if (result.deferred) {
+      if (target === checks.shown && !checks.due) checksWait();
+      return;
     }
+    if (result.report && (remote || !changedFiles.has(target))) {
+      if (remote) target.report = result;
+      else {
+        if (checks.reports.size >= CHECKS_CAP) checks.reports.delete(checks.reports.keys().next().value);
+        checks.reports.set(target, result);
+      }
+    } else if (target === checks.shown || checks.sheet?.target === target) {
+      checks.failure = { target, error: result.error || CHECKS_UNREAD };
+    }
+    if (target === checks.shown) syncChecksBadge();
+    if (checks.sheet?.target === target && !modal.hidden) paintChecks();
   } finally {
-    checks.busy = false;
+    checks.job = null;
+    if (checks.due) void pumpChecks();
   }
 }
 
-function sendChecks(file, id) {
-  if (id) {
-    return fetch("/conformance", {
-      method: "POST",
-      headers: { "X-Ocelli-File": id },
-      body: new Uint8Array(0)
+async function fetchChecks(target, remote, live, signal, readyToPost) {
+  if (!remote && (changedFiles.has(target) || target.size === 0)) return { error: CHECKS_UNREAD };
+  if (!remote && target.size > CHECKS_MAX_FILE) return { error: CHECKS_TOO_LARGE };
+  if (!checksReaderModule) {
+    checksReaderModule = import("/lib/ocelli-core/conformance.js").catch(() => {
+      checksReaderModule = null;
+      return null;
     });
   }
-  return fetch("/conformance", { method: "POST", body: file });
-}
-
-// `{ report }`, `{ error }`, or `null` when the open was left. Every refusal
-// and failed request reads as CHECKS_UNREAD, and the headers table beside it
-// is not touched.
-//
-// A 410 sends the same request once more with the file as its body, and does
-// not post the file again. The process lets a file's encoded bytes go once
-// every frame of it is held, so the id of a file already drawn usually
-// answers 410. Posting it again would give it a new id whose frames are not
-// held, and the next window change on it would decode again. The body form
-// holds nothing. A second refusal is an error, not another try.
-async function fetchChecks(file) {
-  const core = await loadLibrary();
-  if (!core || typeof core.readConformanceReport !== "function") {
-    let built = false;
-    try {
-      built = (await fetch("/lib/ocelli-core/index.js", { method: "GET" })).ok;
-    } catch {}
-    return { error: built ? CHECKS_DCMJS_MISSING : CHECKS_LIBRARY_MISSING };
-  }
-  let response;
+  const core = await checksReaderModule;
+  if (!live()) return { error: CHECKS_UNREAD };
+  if (!core || typeof core.readConformanceReport !== "function") return { error: CHECKS_LIBRARY_MISSING };
+  // Loading the report reader yields to frame selection. Recheck at the
+  // shared decode worker's actual submission point.
+  if (remote && !readyToPost()) return { deferred: true };
+  let reply;
   try {
-    const id = await ensureFile(file);
-    response = await sendChecks(file, id);
-    if (response.status === 410 && id) response = await sendChecks(file, "");
-  } catch (error) {
-    if (error && error.name === "AbortError") return null;
-    return { error: CHECKS_UNREAD };
-  }
-  let text = "";
-  try {
-    text = await response.text();
+    reply = remote ? await checksStaged(target, signal) : await checksPart10(target, live, signal);
   } catch {
     return { error: CHECKS_UNREAD };
   }
-  if (!response.ok) return { error: CHECKS_UNREAD };
+  if (reply?.code === "too-large") return { error: CHECKS_TOO_LARGE };
+  if (reply?.code === "report-budget") return { error: CHECKS_BUDGET };
+  if (reply?.code === "decoder" || reply?.code === "CoreLoadFailed" || reply?.code === "ExportUnavailable") {
+    return { error: CHECKS_DECODER_MISSING };
+  }
+  if (remote && reply?.ok === false) return { error: CHECKS_REMOTE_UNAVAILABLE };
+  const text = reply?.report;
+  if (typeof text !== "string") return { error: CHECKS_UNREAD };
+  if (text.length > CHECKS_MAX_BYTES || new TextEncoder().encode(text).byteLength > CHECKS_MAX_BYTES) {
+    return { error: CHECKS_BUDGET };
+  }
   const read = core.readConformanceReport(text);
-  return read.ok ? { report: read.report } : { error: CHECKS_UNREAD };
+  if (!read.ok) return { error: CHECKS_UNREAD };
+  if (read.report.findings.length > CHECKS_MAX_FINDINGS) return { error: CHECKS_BUDGET };
+  return { report: read.report };
 }
 
-// Hidden until a report arrives for the shown file, and while it has no
-// finding.
+function checksReadFile(file, signal) {
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    const cancel = () => reader.abort();
+    function finish(value) {
+      signal.removeEventListener("abort", cancel);
+      resolve(value);
+    }
+    reader.onload = () => finish(reader.result instanceof ArrayBuffer ? reader.result : null);
+    reader.onerror = reader.onabort = () => finish(null);
+    signal.addEventListener("abort", cancel, { once: true });
+    try { reader.readAsArrayBuffer(file); } catch { finish(null); }
+  });
+}
+
+async function checksPart10(file, live, signal) {
+  const body = await checksReadFile(file, signal);
+  if (!live() || !body || body.byteLength !== file.size || changedFiles.has(file)) return null;
+  const id = checksNextId++;
+  return new Promise((resolve) => {
+    let worker;
+    try { worker = new Worker("/decode-worker.js", { type: "module" }); }
+    catch { resolve({ code: "decoder" }); return; }
+    let settled = false;
+    const cancel = () => finish(null);
+    function finish(reply) {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", cancel);
+      worker.terminate();
+      resolve(reply);
+    }
+    worker.onmessage = ({ data }) => {
+      if (data?.kind === "trap") { finish({ code: "decoder" }); return; }
+      if (data?.id !== id) { finish(null); return; }
+      if (data.kind === "checks-part10" || (data.kind === "status" && data.ok === false)) finish(data);
+      else finish(null);
+    };
+    worker.onerror = worker.onmessageerror = () => finish({ code: "decoder" });
+    signal.addEventListener("abort", cancel, { once: true });
+    try { worker.postMessage({ kind: "checks-part10", id, body }, [body]); }
+    catch { finish({ code: "decoder" }); }
+  });
+}
+
+function checksStaged(target, signal) {
+  const { owner, pair, decodeGeneration, study, series, instance } = target;
+  const id = remoteNextRpcId();
+  if (!id || !checksRemoteCurrent(target)) return null;
+  return new Promise((resolve) => {
+    const cancel = () => finish(null);
+    function finish(reply) {
+      pair.pending.delete(id);
+      signal.removeEventListener("abort", cancel);
+      resolve(reply);
+    }
+    pair.pending.set(id, { worker: "decode", kind: "checks", owner, handle: (reply) => {
+      if (reply.ok === false) { finish(reply); return; }
+      if (reply.kind !== "checks-staged" || reply.decodeGeneration !== decodeGeneration
+        || reply.study !== study || reply.series !== series || reply.instance !== instance) { finish(null); return; }
+      finish(reply);
+    } });
+    signal.addEventListener("abort", cancel, { once: true });
+    // A failed optional report post has no transferred state to retire.
+    try { pair.decode.postMessage({ kind: "checks-staged", id, decodeGeneration, study, series, instance }); }
+    catch { finish({ code: "decoder" }); }
+  });
+}
+
 function syncChecksBadge() {
-  // F-249. A remote frame in the active cell shows no local file's count.
-  const entry = checks.shown && !remoteOwns(activeViewport()) ? checks.reports.get(checks.shown) : null;
-  const count = entry && entry.report ? entry.report.findings.length : 0;
+  const entry = checksResult(checks.shown);
+  const count = entry?.report?.findings.length || 0;
   const text = count > 999 ? "999+" : String(count);
   if (headersBadge.textContent !== text) headersBadge.textContent = text;
   if (headersBadge.hidden !== !(count > 0)) headersBadge.hidden = !(count > 0);
@@ -16080,17 +16220,17 @@ function modulesText(modules) {
 // sentence is the report's own, which `readConformanceReport` refuses to
 // accept unless it is the catalogue sentence exactly.
 function paintChecks() {
-  const entry = checks.sheet ? checks.reports.get(checks.sheet) : null;
+  const sheet = checks.sheet;
+  const current = sheet && sheet.token === headerToken && sheet.vp === activeViewport();
+  const entry = current ? checksResult(sheet.target) : null;
   checksRows.replaceChildren();
   checksWrap.hidden = true;
   checksScope.textContent = "";
   checksModules.textContent = "";
   if (!entry) {
-    checksMessage.textContent = "Checking.";
-    return;
-  }
-  if (!entry.report) {
-    checksMessage.textContent = entry.error || CHECKS_UNREAD;
+    const failure = checks.failure;
+    checksMessage.textContent = !current ? "" : sheet.error
+      || (failure && failure.target === sheet.target ? failure.error : sheet.target ? "Checking." : "");
     return;
   }
   const report = entry.report;
@@ -16426,6 +16566,7 @@ function setActive(cell) {
   drag = null;
   selected = null;
   activeCell = cell;
+  if (checks.sheet) checksClose();
   // F-248. The graph becomes the new cell's image: the token changes with
   // the pair, and a cell showing a remote frame runs the clear-and-refuse
   // step inside the schedule.
@@ -16456,7 +16597,8 @@ function syncActiveOutline() {
 function syncControls() {
   const vp = activeViewport();
   remoteSyncPresets();
-  syncChecksBadge();
+  if (remoteOwns(vp)) checksShown(checksRemoteTarget(vp));
+  else if (vp?.signalDisplayed) checksShown(null);
   if ((vp?.signalDisplayed && !remoteOwns(vp)) || remoteWaveformInput(vp)) { syncSignalControls(); return; }
   const ecg = document.getElementById("ecg-controls");
   if (ecg) { placeSignalControls(ecg, false); ecg.hidden = true; ecg.replaceChildren(); ecg.signalOwner = null; }

@@ -5,12 +5,14 @@
 //! conforms to DICOM.
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 
 use dicom_core::VR;
 use dicom_core::dictionary::{DataDictionary, DataDictionaryEntry, VirtualVr};
 use dicom_core::value::{PrimitiveValue, Value};
 use dicom_object::{InMemDicomObject, StandardDataDictionary, Tag};
 
+use crate::metadata_rows::RecordedPixel;
 use crate::parse::ParsedDicom;
 use crate::parse_decimal_string;
 
@@ -25,6 +27,9 @@ pub const CONFORMANCE_SCOPE: &str = "This report checks the rules it lists and n
 
 /// DICOM edition the quoted rules were read from.
 pub const CONFORMANCE_EDITION: &str = "2026d";
+
+const BROWSER_FINDING_LIMIT: usize = 4_096;
+const BROWSER_JSON_LIMIT: usize = 2 * 1024 * 1024;
 
 const IS_MIN: i64 = -2_147_483_648;
 const IS_MAX: i64 = 2_147_483_647;
@@ -467,29 +472,113 @@ impl ConformanceReport {
     /// in the order above.
     #[must_use]
     pub fn to_json(&self) -> String {
-        json_object(&[
-            ("scope", json_string(CONFORMANCE_SCOPE)),
-            ("edition", json_string(CONFORMANCE_EDITION)),
-            ("rules", rules_json()),
-            ("modules", modules_json(&self.modules)),
-            (
-                "counts",
-                json_object(&[
-                    ("elements", json_u32(self.elements)),
-                    ("notCheckedUn", json_u32(self.not_checked_un)),
-                ]),
-            ),
-            ("findings", findings_json(&self.findings)),
-        ])
+        let mut json = String::new();
+        let result = self.write_json(|part| {
+            json.push_str(part);
+            Ok::<(), Infallible>(())
+        });
+        match result {
+            Ok(()) => json,
+            Err(never) => match never {},
+        }
+    }
+
+    fn write_json<E>(&self, mut write: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
+        let mut prefix = String::from("{");
+        append_json_pairs(
+            &mut prefix,
+            &[
+                ("scope", json_string(CONFORMANCE_SCOPE)),
+                ("edition", json_string(CONFORMANCE_EDITION)),
+                ("rules", rules_json()),
+                ("modules", modules_json(&self.modules)),
+                (
+                    "counts",
+                    json_object(&[
+                        ("elements", json_u32(self.elements)),
+                        ("notCheckedUn", json_u32(self.not_checked_un)),
+                    ]),
+                ),
+            ],
+        );
+        prefix.push_str(",\"findings\":[");
+        write(&prefix)?;
+        for (index, finding) in self.findings.iter().enumerate() {
+            if index > 0 {
+                write(",")?;
+            }
+            write(&finding_json(finding))?;
+        }
+        write("]}")
+    }
+
+    fn bounded_json(&self, max_bytes: usize) -> Result<String, ConformanceReportLimit> {
+        let mut json = String::new();
+        self.write_json(|part| {
+            if part.len() > max_bytes - json.len() {
+                return Err(ConformanceReportLimit::JsonBytes);
+            }
+            json.push_str(part);
+            Ok(())
+        })?;
+        Ok(json)
     }
 }
 
 /// Check one parsed Part 10 object. Infallible. Does not modify `parsed`.
 #[must_use]
 pub fn check_conformance(parsed: &ParsedDicom) -> ConformanceReport {
-    let mut state = State::default();
+    let (state, modules) = inspect(parsed, usize::MAX, None);
+    state.finish(modules)
+}
+
+/// Limit that prevented a complete browser conformance report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConformanceReportLimit {
+    /// The checker encountered a finding beyond its count limit.
+    Findings,
+    /// The JSON would exceed its UTF-8 byte limit.
+    JsonBytes,
+}
+
+/// Check an existing parse and return the same JSON as the native report,
+/// with a maximum of 4,096 findings and 2 MiB of UTF-8 output.
+/// Pass the stage record when the decode route has emptied the top-level
+/// OB or OW Pixel Data value. Other values are read from the parse.
+///
+/// # Errors
+///
+/// Returns the first exceeded limit without returning a partial report.
+pub fn check_conformance_json_bounded(
+    parsed: &ParsedDicom,
+    staged_pixel: Option<RecordedPixel>,
+) -> Result<String, ConformanceReportLimit> {
+    let (state, modules) = inspect(parsed, BROWSER_FINDING_LIMIT, staged_pixel);
+    if state.finding_limit_exceeded {
+        return Err(ConformanceReportLimit::Findings);
+    }
+    state.finish(modules).bounded_json(BROWSER_JSON_LIMIT)
+}
+
+fn inspect(
+    parsed: &ParsedDicom,
+    max_findings: usize,
+    staged_pixel: Option<RecordedPixel>,
+) -> (State, ModuleScope) {
+    let mut state = State {
+        max_findings,
+        staged_pixel,
+        ..State::default()
+    };
     walk(parsed.object(), &mut state, &[]);
-    state.finish()
+    let modules = module_scope(state.sop_class.as_deref());
+    if !state.finding_limit_exceeded
+        && let ModuleScope::Evaluated { .. } = modules
+    {
+        let iod = iod_of(state.sop_class.as_deref());
+        state.apply_presence(iod);
+    }
+    (state, modules)
 }
 
 struct Iod {
@@ -543,6 +632,9 @@ const IODS: &[Iod] = &[
 
 #[derive(Default)]
 struct State {
+    staged_pixel: Option<RecordedPixel>,
+    max_findings: usize,
+    finding_limit_exceeded: bool,
     findings: Vec<ConformanceFinding>,
     elements: u32,
     not_checked_un: u32,
@@ -558,11 +650,7 @@ struct State {
 }
 
 impl State {
-    fn finish(mut self) -> ConformanceReport {
-        let modules = module_scope(self.sop_class.as_deref());
-        if let ModuleScope::Evaluated { .. } = modules {
-            self.apply_presence(iod_of(self.sop_class.as_deref()));
-        }
+    fn finish(mut self, modules: ModuleScope) -> ConformanceReport {
         self.findings.sort_by(|left, right| {
             left.path
                 .cmp(&right.path)
@@ -684,6 +772,10 @@ impl State {
         value: Option<u32>,
         measure: Measure,
     ) {
+        if self.findings.len() >= self.max_findings {
+            self.finding_limit_exceeded = true;
+            return;
+        }
         self.findings.push(ConformanceFinding {
             tag,
             keyword: keyword_of(tag),
@@ -807,6 +899,23 @@ fn walk(object: &InMemDicomObject<StandardDataDictionary>, state: &mut State, pa
         }
         if !vr_matches(vr, tag) {
             state.push(tag, path, ConformanceRule::VrMismatch, None, Measure::None);
+            if state.finding_limit_exceeded {
+                return;
+            }
+        }
+        if root
+            && tag == TAG_PIXEL_DATA
+            && let Some(pixel) = state.staged_pixel
+        {
+            let vm = pixel.vm();
+            state.root.insert(tag, vm == 0);
+            // Stage accepts OB and OW only. The shared parser already
+            // rejected odd native lengths and non-OB encapsulated headers.
+            check_vm(state, tag, path, vm);
+            if state.finding_limit_exceeded {
+                return;
+            }
+            continue;
         }
         match element.value() {
             Value::Sequence(sequence) => {
@@ -818,6 +927,9 @@ fn walk(object: &InMemDicomObject<StandardDataDictionary>, state: &mut State, pa
                     continue;
                 }
                 check_vm(state, tag, path, 1);
+                if state.finding_limit_exceeded {
+                    return;
+                }
                 for (index, item) in sequence.items().iter().enumerate() {
                     let number = u32::try_from(index.saturating_add(1)).unwrap_or(u32::MAX);
                     let mut nested = path.to_vec();
@@ -826,6 +938,9 @@ fn walk(object: &InMemDicomObject<StandardDataDictionary>, state: &mut State, pa
                         item: number,
                     });
                     walk(item, state, &nested);
+                    if state.finding_limit_exceeded {
+                        return;
+                    }
                 }
             }
             Value::PixelSequence(_) => {
@@ -846,8 +961,13 @@ fn walk(object: &InMemDicomObject<StandardDataDictionary>, state: &mut State, pa
                 let count = value_count(vr, primitive);
                 check_vm(state, tag, path, count);
                 check_binary_length(state, tag, path, vr, element.header().len.get());
-                check_text(state, tag, path, vr, primitive);
+                if !state.finding_limit_exceeded {
+                    check_text(state, tag, path, vr, primitive);
+                }
             }
+        }
+        if state.finding_limit_exceeded {
+            return;
         }
     }
 }
@@ -1019,6 +1139,9 @@ fn check_text(state: &mut State, tag: Tag, path: &[PathStep], vr: VR, primitive:
     let one_ui = vr == VR::UI && parts.len() == 1;
     let values = field_values(vr, parts);
     for (index, part) in parts.iter().enumerate() {
+        if state.finding_limit_exceeded {
+            return;
+        }
         let number = u32::try_from(index.saturating_add(1)).unwrap_or(u32::MAX);
         let last_of_many = total > 1 && number == total;
         // PS3.5 6.4. A value of a multi-valued string may be empty. It is
@@ -1996,11 +2119,6 @@ fn modules_json(modules: &ModuleScope) -> String {
     }
 }
 
-fn findings_json(findings: &[ConformanceFinding]) -> String {
-    let rows = findings.iter().map(finding_json).collect::<Vec<_>>();
-    json_array(&rows)
-}
-
 fn finding_json(finding: &ConformanceFinding) -> String {
     let path = finding
         .path
@@ -2098,6 +2216,12 @@ fn json_array(items: &[String]) -> String {
 
 fn json_object(pairs: &[(&str, String)]) -> String {
     let mut out = String::from("{");
+    append_json_pairs(&mut out, pairs);
+    out.push('}');
+    out
+}
+
+fn append_json_pairs(out: &mut String, pairs: &[(&str, String)]) {
     for (index, (key, value)) in pairs.iter().enumerate() {
         if index > 0 {
             out.push(',');
@@ -2106,8 +2230,6 @@ fn json_object(pairs: &[(&str, String)]) -> String {
         out.push(':');
         out.push_str(value);
     }
-    out.push('}');
-    out
 }
 
 fn tag_text(tag: Tag) -> String {

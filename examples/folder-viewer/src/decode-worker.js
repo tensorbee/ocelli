@@ -28,6 +28,8 @@
  *   status { kind, id }
  *   release { kind, id, generation }
  *   metadata { kind, id, requestToken, generation, decodeGeneration, study, series, instance }
+ *   checks-part10 { kind, id, body }
+ *   checks-staged { kind, id, decodeGeneration, study, series, instance }
  *
  * `release` retires the staged source while both workers stay alive. `id`
  * stays an arbitrary non-negative correlation: the page allocates it from
@@ -190,6 +192,7 @@ const LOAD_URL = "/lib/ocelli-core/load.js";
 const OPTIONS_URL = "/lib/ocelli-core/options.js";
 const ERROR_URL = "/lib/ocelli-core/ocelli-error.js";
 const GLUE_URL = "/lib/ocelli-wasm-decode/ocelli_wasm.js";
+const CONFORMANCE_URL = "/lib/ocelli-core/conformance.js";
 
 /** The 76-byte facts record, little-endian. The offsets are Scope item 1's
  * table and `remote.rs` states the same numbers. The record is parsed from
@@ -197,6 +200,8 @@ const GLUE_URL = "/lib/ocelli-wasm-decode/ocelli_wasm.js";
 const FACTS_RECORD_BYTES = 76;
 /** Same64MiB bound as native MAX_STAGED_BYTES, not another budget. */
 const MAX_STAGED_BYTES = 64 * 1024 * 1024;
+const MAX_CHECK_BYTES = 2 * 1024 * 1024;
+const MAX_CHECK_FINDINGS = 4096;
 const OFFSET_KIND = 0;
 const OFFSET_COLUMNS = 4;
 const OFFSET_ROWS = 8;
@@ -272,6 +277,8 @@ const REQUEST_KEYS = {
   facts: ["kind", "id", "frame"],
   status: ["kind", "id"],
   release: ["kind", "id", "generation"],
+  "checks-part10": ["kind", "id", "body"],
+  "checks-staged": ["kind", "id", "decodeGeneration", "study", "series", "instance"],
   metadata: [
     "kind", "id", "requestToken", "generation", "decodeGeneration",
     "study", "series", "instance",
@@ -491,11 +498,10 @@ function validateRequest(data) {
   if (data === null || typeof data !== "object" || Array.isArray(data)) {
     throw invalid("InvalidOptions", "decode worker message is not an options object");
   }
-  const keys = REQUEST_KEYS[data.kind];
-  if (keys === undefined) {
-    throw invalid("InvalidOptions", "decode worker message kind is not one of stage, decode, facts, status, release, metadata");
+  if (typeof data.kind !== "string" || !Object.hasOwn(REQUEST_KEYS, data.kind)) {
+    throw invalid("InvalidOptions", "unknown decode worker message kind");
   }
-  optionsModule.refuseUnknownOptions("DecodeWorkerMessage", data, keys);
+  optionsModule.refuseUnknownOptions("DecodeWorkerMessage", data, REQUEST_KEYS[data.kind]);
   if (!Number.isSafeInteger(data.id) || data.id < 0) {
     throw invalid("InvalidValue", "decode worker message id is not a correlation id");
   }
@@ -550,21 +556,29 @@ function validateRequest(data) {
       throw invalid("InvalidValue", "release generation is not a u32");
     }
     request.generation = data.generation;
-  } else if (data.kind === "metadata") {
-    if (!Number.isSafeInteger(data.requestToken) || data.requestToken < 0) {
-      throw invalid("InvalidValue", "metadata requestToken is not a request token");
+  } else if (data.kind === "checks-part10") {
+    if (!(data.body instanceof ArrayBuffer) || data.body.byteLength === 0) {
+      throw invalid("InvalidValue", "checks body is not a nonempty ArrayBuffer");
+    }
+    if (data.body.byteLength > MAX_STAGED_BYTES) throw "too-large";
+    request.body = data.body;
+  } else if (data.kind === "metadata" || data.kind === "checks-staged") {
+    if (data.kind === "metadata") {
+      if (!Number.isSafeInteger(data.requestToken) || data.requestToken < 0) {
+        throw invalid("InvalidValue", "metadata requestToken is not a request token");
+      }
+      request.requestToken = data.requestToken;
+      // The page's remote token, echoed untouched and never read here.
+      request.generation = data.generation;
     }
     if (!Number.isSafeInteger(data.decodeGeneration) || data.decodeGeneration < 0 || data.decodeGeneration > U32_MAX) {
-      throw invalid("InvalidValue", "metadata decodeGeneration is not a u32");
+      throw invalid("InvalidValue", `${data.kind} decodeGeneration is not a u32`);
     }
     for (const name of ["study", "series", "instance"]) {
       if (typeof data[name] !== "string") {
-        throw invalid("InvalidValue", `metadata ${name} is not a string`);
+        throw invalid("InvalidValue", `${data.kind} ${name} is not a string`);
       }
     }
-    request.requestToken = data.requestToken;
-    // The page's remote token, echoed untouched and never read here.
-    request.generation = data.generation;
     request.decodeGeneration = data.decodeGeneration;
     request.study = data.study;
     request.series = data.series;
@@ -696,12 +710,13 @@ function replyRelease(request, released) {
  * correlation. A poisoned worker is silent here, because the trap reply
  * already reported it.
  */
-function replyRefusal(id, error) {
+function replyRefusal(id, error, kind) {
   if (poisoned || error instanceof TrapSignal) {
     return;
   }
   let code = "decode";
-  if (typeof error === "string" && (REMOTE_ERROR_CODES.has(error) || WAVEFORM_ERROR_CODES.has(error) || error === "waveform-none")) {
+  const checksBudget = error === "report-budget" && (kind === "checks-part10" || kind === "checks-staged");
+  if (typeof error === "string" && (checksBudget || REMOTE_ERROR_CODES.has(error) || WAVEFORM_ERROR_CODES.has(error) || error === "waveform-none")) {
     code = error;
   } else if (error instanceof errorModule.OcelliError) {
     code = error.code;
@@ -1097,6 +1112,67 @@ async function runMetadata(request) {
   });
 }
 
+/** Run one quiet report job and free its native output before replying. */
+async function runChecks(request) {
+  const local = request.kind === "checks-part10";
+  if (local) {
+    if (boundPort !== null || staged || nativeOwned || ticket !== 0) throw "staged";
+    await ensureInstance();
+  } else {
+    if (request.decodeGeneration !== generation) {
+      throw invalid("InvalidValue", "checks do not own the current source generation");
+    }
+    if (!staged) throw "not-staged";
+    if (sourceKind !== 0) throw "not-image";
+  }
+  const operation = local ? "checks_part10" : "checks_staged";
+  for (const name of [operation, "checks_ptr", "release_checks"]) {
+    if (!Object.hasOwn(glue, name) || typeof glue[name] !== "function") {
+      throw invalid("ExportUnavailable", "decode module lacks the checks exports");
+    }
+  }
+  const { readConformanceReport } = await import(/* @vite-ignore */ CONFORMANCE_URL);
+  let resultHeld = false;
+  let resultReleased = true;
+  let report;
+  try {
+    let length;
+    if (local) {
+      const held = bulkModule.holdSessionBytes(bulkAdapter, new Uint8Array(request.body), 0);
+      if (held === 0) throw invalid("AllocationRefused", "the decode slot refused the checks body");
+      length = guarded(operation)(held, request.body.byteLength);
+    } else {
+      length = guarded(operation)(request.study, request.series, request.instance);
+    }
+    resultHeld = true;
+    if (!Number.isSafeInteger(length) || length <= 0) throw "attribute";
+    if (length > MAX_CHECK_BYTES) throw "report-budget";
+    const pointer = guarded("checks_ptr")();
+    const end = pointer + length;
+    if (!Number.isSafeInteger(pointer) || pointer <= 0 || pointer > U32_MAX
+      || !Number.isSafeInteger(end) || end > memoryHolder.memory.buffer.byteLength) throw "attribute";
+    const copy = bulkModule.exportDecodedFrame(memoryHolder, pointer, length);
+    try { report = new TextDecoder("utf-8", { fatal: true }).decode(copy); }
+    catch { throw "attribute"; }
+    const checked = readConformanceReport(report);
+    if (!checked.ok) throw "attribute";
+    if (checked.report.findings.length > MAX_CHECK_FINDINGS) throw "report-budget";
+  } finally {
+    try {
+      if (resultHeld && !poisoned) resultReleased = guarded("release_checks")() === 1;
+    } finally {
+      if (local && !poisoned && ticket !== 0) {
+        const remaining = guarded("bulk_ticket")();
+        if (remaining === 0) ticket = 0;
+        else bulkAdapter.release_bulk(ticket);
+      }
+    }
+  }
+  if (!resultReleased) throw invalid("ExportUnavailable", "decode module did not release the checks report");
+  const { kind, id, decodeGeneration, study, series, instance } = request;
+  post(local ? { kind, id, report } : { kind, id, decodeGeneration, study, series, instance, report });
+}
+
 /**
  * The correlation id a partially valid message still carried, or null.
  *
@@ -1131,11 +1207,13 @@ async function dispatch(data) {
       await runRelease(request);
     } else if (request.kind === "metadata") {
       await runMetadata(request);
+    } else if (request.kind === "checks-part10" || request.kind === "checks-staged") {
+      await runChecks(request);
     } else {
       await replyFacts(request);
     }
   } catch (error) {
-    replyRefusal(request === null ? correlationIdOf(data) : request.id, error);
+    replyRefusal(request === null ? correlationIdOf(data) : request.id, error, request?.kind);
   }
 }
 

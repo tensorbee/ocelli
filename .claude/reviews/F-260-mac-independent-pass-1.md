@@ -1,0 +1,21 @@
+# F-260 independent Mac review, pass 1
+
+**Author / reviewer**: Implementation worker and root integrator / independent `/root/mac242`.
+**Reviewed source**: Tree `7ccfef4d991e2c9d7d05ec1e3077a632f8429b67`, base `70d7f4604cddc29319ed2e3fbfea558caa13a037`. Frozen patch SHA-256 `04c267c0283455842ca7d494f6c7307f8b9b64dc7aba3dc9c6233d1cb58ff00b`.
+**Scope**: Public Checks composition, owner and worker lifetimes, stale replies, report bounds and native endpoint compatibility.
+**Result**: 1 defect, 0 smells, 0 nitpicks.
+
+## Defect 1, remote scrolling can admit automatic Checks on an occupied display worker
+
+The public `remoteSelectFrame` path at `examples/folder-viewer/src/page.html:3385` keeps the decoded instance and records the requested frame in `owner.queuedFrame`. During actual display activity `pair.showBusy` owns the outstanding selection or show. The frame-publication caller at `:4615` retains the same Checks target across those requests and calls `checksShown`. That function at `:15451` returns before deferring the timer when the object is unchanged. The automatic timer at `:15465` and its final admission in `pumpChecks` at `:15992` honor the local file-post and thumbnail counts. A nonempty remote frame queue and a busy remote pair do not defer them. `checksStaged` consequently posts a potentially expensive conformance walk to the single shared decode FIFO at `examples/folder-viewer/src/decode-worker.js:298`, which serializes it with stage and decode work. This violates the approved AC8 quiet path on a remote multi-frame source. The standalone exact-function probe `/private/tmp/f260-checks-probe.mjs` reproduced the post with a current target, `queuedFrame=12`, `showBusy=true` and zero local counters. The actual browser burst test changes local files. The remote reuse case already has a cached report and cannot disprove a too-early first post.
+
+Defer first-time automatic remote Checks on real repeated frame admission and until the matching shown owner settles. Recheck that ownership at both timer and job admission. Keep the explicit Headers path and same-instance cache. Exercise a pending report on the existing public remote multi-frame interaction. The test must verify zero checks during the burst and exactly one after the final settled presentation and quiet interval.
+
+## Controls and source review
+
+- `/private/tmp/f260-checks-ownership-probe.mjs` ran the exact page functions with deterministic reader and worker transport. A folder-generation reset aborts one pending `FileReader` without constructing a worker. Reset after transfer terminates the original report worker exactly once. A deliberately late old reply does not populate the new generation. A new owner recovers and caches its own report. A cancelled staged correlation is removed and its late handler cannot recover the settled promise.
+- The browser's exact remote success must match the current generation and all three UIDs. The retained WASM stage independently checks its image kind and exact DICOM identity before report generation. Report release is distinct from retained stage lifetime. Normal worker FIFO closes the gap between the JavaScript generation check and the native call.
+- The native endpoint handler and preview provider are unchanged. The existing handler still calls `conformance_json` for body and held-id clients. Browser Checks calls the isolated local worker or retained remote owner directly. The only page URL containing `conformance` is the static report reader module. Both native and bounded output use the same ordered JSON writer. The browser input size, count and UTF-8 output limits are enforced before trusting the report. Rust stops accepting findings at 4,096, refuses the first excess finding, and bounds serialization without returning a prefix to the browser.
+- Reviewed the owner's successful exact public local conformance, remote metadata and adjacent remote-display logs and their three zero exits. These cover real worker messages, scoped rows, absence of a `/conformance` browser request, invalid-stage refusal and stale owner recovery. The remote multi-frame quiet defect remains outside their coverage.
+
+This independent review used frozen source and lightweight transport probes. It did not rerun Chrome or Cargo. The finding applies to the frozen candidate above.

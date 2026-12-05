@@ -678,7 +678,8 @@ const read = readConformanceReport(await response.text());
 if (read.ok) {
   for (const finding of read.report.findings) console.log(finding.tag, finding.rule, finding.section);
 }</code></pre>
-    <p>The report is made in Rust by the local process, not in the browser. The video and decode wasm modules link <code>ocelli-dicom</code>, through the <code>video-worker</code> and <code>decode-worker</code> features of <code>ocelli-wasm</code>, to parse video input and the staged DICOMweb instance, but neither exposes this report, so a browser build cannot produce one. This folder viewer answers <code>POST /conformance</code> with the report, by a held file's <code>X-Ocelli-File</code> id or with the file as the body, with the same error forms as <code>POST /headers</code>. The page reads it with <code>readConformanceReport</code> and shows it in Checks on the Headers sheet.</p>
+    <p>In the folder viewer, open <strong>Headers</strong> and look under <strong>Checks</strong>. The decode worker generates the report locally from the displayed file or the staged DICOMweb instance. Move between frames of the same remote instance to reuse its report. A remote waveform whose parse was released and a report beyond the size limit show a reason in Checks.</p>
+    <p>Native clients can still send <code>POST /conformance</code> with a local viewer's held <code>X-Ocelli-File</code> id or the file as the body.</p>
   </section>
 
   <section class="chapter" id="rust-decode">
