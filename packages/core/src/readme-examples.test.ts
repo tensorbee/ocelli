@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { execPath } from "node:process";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
 
@@ -24,7 +25,7 @@ function checkReadme(main: string) {
       [`<!-- example: ${file} -->`, "```" + language, body, "```"].join("\n"),
     ).join("\n\n");
     writeFileSync(join(core, "README.md"), readme);
-    return spawnSync(process.execPath, [runner, "--check", consumer], { encoding: "utf8" });
+    return spawnSync(execPath, [runner, "--check", consumer], { encoding: "utf8" });
   } finally {
     rmSync(consumer, { recursive: true, force: true });
   }

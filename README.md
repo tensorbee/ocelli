@@ -40,6 +40,10 @@ try the viewer immediately, or choose **Folder** and select a folder containing
 DICOM files. The **Use** tab in the viewer explains the tools and keyboard
 controls. The **More** tab lists supported workflows and their limits.
 
+The viewer remembers your mouse profile, play rate, side panel visibility and
+default window preset at the same local address. Check the **Mouse** section
+for a profile change the browser could not save.
+
 ### Connect to DICOMweb
 
 Build the two WebAssembly modules with `wasm-pack` installed. Then start the
@@ -54,8 +58,8 @@ npm run dev
 ```
 
 Choose **DICOMweb**, select a study, series and instance, and choose
-**Display** after the fetch completes. The service must allow requests from
-the viewer's origin. For the local multiplanar tools, build the volume module
+**Display remote frame** after the fetch completes. The service must allow
+requests from the viewer's origin. For the local multiplanar tools, build the volume module
 with `bin/ocelli.sh wasm-volume` before starting the viewer.
 
 ## Use the library in a web app
