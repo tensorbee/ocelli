@@ -45,6 +45,42 @@ pub enum PresetId {
     Stops,
 }
 
+pub(crate) const RAY_COLOUR_BYTES: usize = 16 + 256 * 4;
+
+/// Display colour for a volume ray. Opacity has its own transfer table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VolumeRayColour {
+    /// Continuous grayscale through the existing VOI normalization.
+    #[default]
+    Grayscale,
+    /// The existing RGB Stops preset indexed after VOI.
+    Stops,
+}
+
+impl VolumeRayColour {
+    pub(crate) fn uniform_bytes(self) -> Result<&'static [u8; RAY_COLOUR_BYTES], ColourLutError> {
+        static GRAYSCALE: [u8; RAY_COLOUR_BYTES] = [0; RAY_COLOUR_BYTES];
+        static STOPS: std::sync::LazyLock<Result<[u8; RAY_COLOUR_BYTES], ColourLutError>> =
+            std::sync::LazyLock::new(|| {
+                let lut =
+                    ColourLut::preset(PresetId::Stops, PhotometricInterpretation::Monochrome2)?;
+                let mut bytes = [0; RAY_COLOUR_BYTES];
+                let (header, words) = bytes.split_at_mut(16);
+                let mode = header.get_mut(..4).ok_or(ColourLutError::Length)?;
+                mode.copy_from_slice(&1_u32.to_le_bytes());
+                if words.len() != lut.texture_bytes().len() {
+                    return Err(ColourLutError::Length);
+                }
+                words.copy_from_slice(lut.texture_bytes());
+                Ok(bytes)
+            });
+        match self {
+            Self::Grayscale => Ok(&GRAYSCALE),
+            Self::Stops => STOPS.as_ref().map_err(|error| *error),
+        }
+    }
+}
+
 /// Why a colour table was not built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ColourLutError {
@@ -629,6 +665,26 @@ fn rgb_at(bytes: &[u8], index: u32) -> Rgb {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ray_colour_packets_keep_the_mode_and_existing_stops_byte_order()
+    -> Result<(), super::ColourLutError> {
+        use super::VolumeRayColour;
+
+        let grey = VolumeRayColour::Grayscale.uniform_bytes()?;
+        let stops = VolumeRayColour::Stops.uniform_bytes()?;
+        assert_eq!(grey.len(), 1040);
+        assert!(grey.iter().all(|&byte| byte == 0));
+        let entry = |index: usize| stops.get(16 + index * 4..20 + index * 4);
+        assert_eq!(
+            stops.get(..16),
+            Some([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0].as_slice())
+        );
+        assert_eq!(entry(64), Some([0, 0, 0, 255].as_slice()));
+        assert_eq!(entry(128), Some([255, 0, 0, 255].as_slice()));
+        assert_eq!(entry(255), Some([255, 255, 255, 255].as_slice()));
+        Ok(())
+    }
+
     #[test]
     fn the_colour_shader_keeps_one_lut_chain_and_the_two_keys() {
         let module = crate::graph::tier_b_fragment_module();

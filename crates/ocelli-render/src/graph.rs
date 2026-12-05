@@ -44,7 +44,7 @@ use wgpu::util::DeviceExt;
 use crate::brick_upload::{BrickResidency, BrickUploadError, brick_format};
 use crate::caps::Tier;
 use crate::clip::{CLIP_UNIFORM_BYTES, ClipList, PatientFrame};
-use crate::colour::{ColourLut, ColourParams};
+use crate::colour::{ColourLut, ColourParams, RAY_COLOUR_BYTES, VolumeRayColour};
 use crate::fusion::{self, FusionError, FusionGpu, FusionRequest};
 use crate::gpu::{GpuContext, Recovered, SurfaceError, first_render_attachment};
 use crate::interpolation::Interpolation;
@@ -1210,12 +1210,8 @@ struct SlotState {
     colour: Option<HeldColour>,
     /// Column-major CSS camera. Identity until `set_view`.
     camera: [f32; 16],
-    /// Opacity table for a volume ray. Flat until `set_opacity`.
-    opacity: OpacityTable,
-    /// Shade weights for a volume ray. Unlit until `set_shade`.
-    shade: ShadeWeights,
-    /// Clip planes for a volume ray. Empty until `set_clip_planes`.
-    clip: ClipList,
+    /// The volume ray controls retained across a ray binding rebuild.
+    ray_appearance: RayAppearance,
     /// Patient frame copied by a successful `bind_volume_ray`.
     frame: PatientFrame,
     /// Device pixels per CSS pixel uploaded beside the CSS camera.
@@ -1478,6 +1474,26 @@ pub struct VolumeRaySource<'a> {
     pub direction: [[f64; 3]; 3],
 }
 
+/// Complete appearance retained when a ray's GPU binding is replaced.
+#[derive(Clone, Copy)]
+struct RayAppearance {
+    opacity: OpacityTable,
+    colour: VolumeRayColour,
+    shade: ShadeWeights,
+    clip: ClipList,
+}
+
+impl Default for RayAppearance {
+    fn default() -> Self {
+        Self {
+            opacity: OpacityTable::preset(OpacityPreset::Flat),
+            colour: VolumeRayColour::Grayscale,
+            shade: ShadeWeights::unlit(),
+            clip: ClipList::empty(),
+        }
+    }
+}
+
 /// Ray resources for one volume viewport. Created at bind, not inside a tick.
 struct VolumeRayBinding {
     capacity: u32,
@@ -1490,6 +1506,7 @@ struct VolumeRayBinding {
     /// 1024 bytes. Created at bind. `set_opacity` writes it and does not
     /// replace it.
     opacity: wgpu::Buffer,
+    colour: wgpu::Buffer,
     /// 16 bytes. Created at bind. `set_shade` writes it and does not
     /// replace it.
     shade: wgpu::Buffer,
@@ -1590,9 +1607,7 @@ impl Registry {
                     held_slab: None,
                     stored_uploaded: false,
                     surface_bound: false,
-                    opacity: OpacityTable::preset(OpacityPreset::Flat),
-                    shade: ShadeWeights::unlit(),
-                    clip: ClipList::empty(),
+                    ray_appearance: RayAppearance::default(),
                     frame: PatientFrame::identity(),
                 });
                 return Ok(ViewportId(
@@ -2190,6 +2205,7 @@ impl RenderGraph {
                     uniform_binding(5),
                     uniform_binding(6),
                     uniform_binding(7),
+                    uniform_binding(8),
                 ],
             });
         let source_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -4128,15 +4144,13 @@ impl RenderGraph {
         if ready_bricks > self.brick_slots {
             return Err(GraphError::SampledTextureLimit);
         }
-        let (axis, from_far, opacity, shade, clip, declared) = {
+        let (axis, from_far, appearance, declared) = {
             let state = self.slot_state(id)?;
             match &state.pass {
                 Pass::VolumeRaycast(volume) => (
                     volume.axis,
                     volume.from_far,
-                    state.opacity,
-                    state.shade,
-                    state.clip,
+                    state.ray_appearance,
                     state.route,
                 ),
                 _ => return Err(GraphError::RayUnavailable),
@@ -4347,22 +4361,30 @@ impl RenderGraph {
             contents: bytemuck::bytes_of(&camera_uniform),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let opacity_bytes = opacity.uniform_bytes();
+        let opacity_bytes = appearance.opacity.uniform_bytes();
         let opacity_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ocelli ray opacity"),
             contents: &opacity_bytes,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let shade_bytes = shade.uniform_bytes();
+        let shade_bytes = appearance.shade.uniform_bytes();
         let shade_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ocelli ray shade"),
             contents: &shade_bytes,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let clip_bytes = clip.uniform_bytes(&frame);
+        let clip_bytes = appearance.clip.uniform_bytes(&frame);
         let clip_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ocelli ray clip"),
             contents: &clip_bytes,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let colour_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ocelli ray colour"),
+            contents: appearance
+                .colour
+                .uniform_bytes()
+                .map_err(|_| GraphError::ColourUnavailable)?,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let bind_uniform = {
@@ -4406,6 +4428,10 @@ impl RenderGraph {
                     wgpu::BindGroupEntry {
                         binding: 7,
                         resource: camera_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: colour_buffer.as_entire_binding(),
                     },
                 ],
             })
@@ -4454,6 +4480,7 @@ impl RenderGraph {
             geometry,
             signed,
             opacity: opacity_buffer,
+            colour: colour_buffer,
             shade: shade_buffer,
             clip: clip_buffer,
             bind_uniform,
@@ -4466,6 +4493,7 @@ impl RenderGraph {
         if binding.residency.size().width != binding.capacity
             || binding.params.size() != uniform_bytes
             || binding.opacity.size() != 1024
+            || binding.colour.size() != u64::try_from(RAY_COLOUR_BYTES).unwrap_or(u64::MAX)
             || binding.shade.size() != 16
             || binding.clip.size() != u64::try_from(CLIP_UNIFORM_BYTES).unwrap_or(u64::MAX)
         {
@@ -4588,6 +4616,24 @@ impl RenderGraph {
             .is_some_and(|ray| camera.uniform(ray.geometry, target).is_some())
     }
 
+    /// Select display colour for a bound volume ray. An equal selection is
+    /// idle. A change writes only the preallocated colour uniform.
+    ///
+    /// # Errors
+    /// [`GraphError::TierCUnavailable`] on tier C, or the viewport, binding
+    /// or preset refusal before writing any bytes.
+    pub fn set_volume_ray_colour(
+        &mut self,
+        ctx: &GpuContext,
+        id: ViewportId,
+        colour: VolumeRayColour,
+    ) -> Result<(), GraphError> {
+        self.update_ray_appearance(ctx, id, |next| {
+            next.colour = colour;
+            Ok(())
+        })
+    }
+
     /// Write the opacity uniform for a bound volume ray.
     ///
     /// The buffer was created by [`RenderGraph::bind_volume_ray`]. This call
@@ -4616,52 +4662,10 @@ impl RenderGraph {
         id: ViewportId,
         table: &OpacityTable,
     ) -> Result<(), GraphError> {
-        if self.tier == Tier::Cpu {
-            return Err(GraphError::TierCUnavailable);
-        }
-        let index = usize::try_from(id.0).unwrap_or(usize::MAX);
-        let is_volume = {
-            let state = self
-                .registry
-                .states
-                .get(index)
-                .and_then(Option::as_ref)
-                .ok_or(GraphError::UnknownViewport)?;
-            matches!(state.pass, Pass::VolumeRaycast(_))
-        };
-        if !is_volume {
-            return Err(GraphError::PassHasNoUniform);
-        }
-        if self.gpu.get(index).and_then(Option::as_ref).is_none() {
-            return Err(GraphError::ViewportNotRebound);
-        }
-        if self
-            .gpu
-            .get(index)
-            .and_then(Option::as_ref)
-            .and_then(|slot| slot.ray.as_ref())
-            .is_none()
-        {
-            return Err(GraphError::RayUnavailable);
-        }
-        if self.slot_state(id)?.opacity.same(table) {
-            return Ok(());
-        }
-        let bytes = table.uniform_bytes();
-        {
-            let ray = self
-                .gpu
-                .get(index)
-                .and_then(Option::as_ref)
-                .and_then(|slot| slot.ray.as_ref())
-                .ok_or(GraphError::RayUnavailable)?;
-            ctx.queue().write_buffer(&ray.opacity, 0, &bytes);
-        }
-        if let Some(state) = self.registry.state_mut(id) {
-            state.opacity = *table;
-            state.dirty.data = true;
-        }
-        Ok(())
+        self.update_ray_appearance(ctx, id, |next| {
+            next.opacity = *table;
+            Ok(())
+        })
     }
 
     /// Write the shade uniform for a bound volume ray.
@@ -4694,52 +4698,10 @@ impl RenderGraph {
         id: ViewportId,
         weights: &ShadeWeights,
     ) -> Result<(), GraphError> {
-        if self.tier == Tier::Cpu {
-            return Err(GraphError::TierCUnavailable);
-        }
-        let index = usize::try_from(id.0).unwrap_or(usize::MAX);
-        let is_volume = {
-            let state = self
-                .registry
-                .states
-                .get(index)
-                .and_then(Option::as_ref)
-                .ok_or(GraphError::UnknownViewport)?;
-            matches!(state.pass, Pass::VolumeRaycast(_))
-        };
-        if !is_volume {
-            return Err(GraphError::PassHasNoUniform);
-        }
-        if self.gpu.get(index).and_then(Option::as_ref).is_none() {
-            return Err(GraphError::ViewportNotRebound);
-        }
-        if self
-            .gpu
-            .get(index)
-            .and_then(Option::as_ref)
-            .and_then(|slot| slot.ray.as_ref())
-            .is_none()
-        {
-            return Err(GraphError::RayUnavailable);
-        }
-        if self.slot_state(id)?.shade.same(weights) {
-            return Ok(());
-        }
-        let bytes = weights.uniform_bytes();
-        {
-            let ray = self
-                .gpu
-                .get(index)
-                .and_then(Option::as_ref)
-                .and_then(|slot| slot.ray.as_ref())
-                .ok_or(GraphError::RayUnavailable)?;
-            ctx.queue().write_buffer(&ray.shade, 0, &bytes);
-        }
-        if let Some(state) = self.registry.state_mut(id) {
-            state.shade = *weights;
-            state.dirty.data = true;
-        }
-        Ok(())
+        self.update_ray_appearance(ctx, id, |next| {
+            next.shade = *weights;
+            Ok(())
+        })
     }
 
     /// Write the clip uniform for a bound volume ray.
@@ -4773,53 +4735,85 @@ impl RenderGraph {
         id: ViewportId,
         planes: &[crate::clip::ClipPlane],
     ) -> Result<(), GraphError> {
+        self.update_ray_appearance(ctx, id, |next| {
+            next.clip = ClipList::from_planes(planes).map_err(clip_error)?;
+            Ok(())
+        })
+    }
+
+    /// Update the complete appearance of one bound volume ray. All values
+    /// are admitted before any write. Equal settings do not dirty the row.
+    ///
+    /// # Errors
+    /// The same viewport, binding, tier, colour and clip refusals as the
+    /// individual setters. A refusal leaves every previous uniform held.
+    pub fn set_volume_ray_appearance(
+        &mut self,
+        ctx: &GpuContext,
+        id: ViewportId,
+        opacity: &OpacityTable,
+        colour: VolumeRayColour,
+        shade: &ShadeWeights,
+        planes: &[crate::clip::ClipPlane],
+    ) -> Result<(), GraphError> {
+        self.update_ray_appearance(ctx, id, |next| {
+            *next = RayAppearance {
+                opacity: *opacity,
+                colour,
+                shade: *shade,
+                clip: ClipList::from_planes(planes).map_err(clip_error)?,
+            };
+            Ok(())
+        })
+    }
+
+    fn update_ray_appearance(
+        &mut self,
+        ctx: &GpuContext,
+        id: ViewportId,
+        edit: impl FnOnce(&mut RayAppearance) -> Result<(), GraphError>,
+    ) -> Result<(), GraphError> {
         if self.tier == Tier::Cpu {
             return Err(GraphError::TierCUnavailable);
         }
-        let index = usize::try_from(id.0).unwrap_or(usize::MAX);
-        let is_volume = {
-            let state = self
-                .registry
-                .states
-                .get(index)
-                .and_then(Option::as_ref)
-                .ok_or(GraphError::UnknownViewport)?;
-            matches!(state.pass, Pass::VolumeRaycast(_))
-        };
-        if !is_volume {
+        let state = self.slot_state(id)?;
+        if !matches!(state.pass, Pass::VolumeRaycast(_)) {
             return Err(GraphError::PassHasNoUniform);
         }
-        if self.gpu.get(index).and_then(Option::as_ref).is_none() {
-            return Err(GraphError::ViewportNotRebound);
-        }
-        if self
+        let slot = self
             .gpu
-            .get(index)
+            .get(usize::try_from(id.0).unwrap_or(usize::MAX))
             .and_then(Option::as_ref)
-            .and_then(|slot| slot.ray.as_ref())
-            .is_none()
-        {
-            return Err(GraphError::RayUnavailable);
-        }
-        let accepted = ClipList::from_planes(planes).map_err(clip_error)?;
-        if self.slot_state(id)?.clip.same(&accepted) {
+            .ok_or(GraphError::ViewportNotRebound)?;
+        let ray = slot.ray.as_ref().ok_or(GraphError::RayUnavailable)?;
+        let previous = state.ray_appearance;
+        let mut next = previous;
+        edit(&mut next)?;
+        let opacity_changed = !previous.opacity.same(&next.opacity);
+        let shade_changed = !previous.shade.same(&next.shade);
+        let clip_changed = !previous.clip.same(&next.clip);
+        let colour = (previous.colour != next.colour)
+            .then(|| next.colour.uniform_bytes())
+            .transpose()
+            .map_err(|_| GraphError::ColourUnavailable)?;
+        if !opacity_changed && !shade_changed && !clip_changed && colour.is_none() {
             return Ok(());
         }
-        let bytes = {
-            let frame = self.slot_state(id)?.frame;
-            accepted.uniform_bytes(&frame)
-        };
-        {
-            let ray = self
-                .gpu
-                .get(index)
-                .and_then(Option::as_ref)
-                .and_then(|slot| slot.ray.as_ref())
-                .ok_or(GraphError::RayUnavailable)?;
-            ctx.queue().write_buffer(&ray.clip, 0, &bytes);
+        let queue = ctx.queue();
+        if opacity_changed {
+            queue.write_buffer(&ray.opacity, 0, &next.opacity.uniform_bytes());
+        }
+        if shade_changed {
+            queue.write_buffer(&ray.shade, 0, &next.shade.uniform_bytes());
+        }
+        if clip_changed {
+            queue.write_buffer(&ray.clip, 0, &next.clip.uniform_bytes(&state.frame));
+        }
+        if let Some(bytes) = colour {
+            queue.write_buffer(&ray.colour, 0, bytes);
         }
         if let Some(state) = self.registry.state_mut(id) {
-            state.clip = accepted;
+            state.ray_appearance = next;
             state.dirty.data = true;
         }
         Ok(())
@@ -6936,6 +6930,38 @@ fn write_stored_samples(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn both_raycast_shaders_validate_the_packed_colour_uniform() -> Result<(), String> {
+        use wgpu::naga::{TypeInner, front::wgsl, valid};
+
+        for signed in [false, true] {
+            let source = super::ray_module_for(4, signed);
+            let shader = wgsl::parse_str(&source).map_err(|error| error.emit_to_string(&source))?;
+            valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
+                .validate(&shader)
+                .map_err(|error| error.to_string())?;
+            let uniform = shader.global_variables.iter().find_map(|(_, variable)| {
+                variable
+                    .binding
+                    .as_ref()
+                    .filter(|binding| binding.group == 0 && binding.binding == 8)
+                    .map(|_| &shader.types[variable.ty].inner)
+            });
+            let Some(TypeInner::Struct { members, span }) = uniform else {
+                return Err("ray colour uniform is missing".to_owned());
+            };
+            assert_eq!(usize::try_from(*span).ok(), Some(super::RAY_COLOUR_BYTES));
+            assert_eq!(
+                members
+                    .iter()
+                    .map(|member| member.offset)
+                    .collect::<Vec<_>>(),
+                [0, 16]
+            );
+        }
+        Ok(())
+    }
+
     use super::{
         CompiledKey, Dirty, Registry, SlotState, aligned_row_bytes, gpu_binding_ready,
         pipeline_index, slab_mask_bytes, slab_value_bytes,

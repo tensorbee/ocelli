@@ -630,6 +630,82 @@ fn camera_row(
 
 #[test]
 #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn ray_stops_reads_display_index_without_changing_alpha_or_reuploading()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ocelli_render::colour::VolumeRayColour;
+
+    let mut fixture = open_ray().ok_or("expected a real GPU adapter")?;
+    let mut volume = empty_volume([1, 1, 1]);
+    volume.place(0, &[64])?;
+    let route = StoredRoute::Tabled {
+        first: 0,
+        count: 256,
+    };
+    // Stored 64 maps to 127.5, so the existing display index is 128.
+    let (row, texture) = camera_row(&mut fixture, &volume, route, &exact_chain(64.0, 255.0))?;
+    let camera = VolumeRayCamera::fit(&volume, [1, 1], 0.0, 0.0, [0.0; 2], 1.0)?;
+    fixture
+        .graph
+        .set_volume_ray_camera(&fixture.context, row, camera)?;
+    let drawn = FrameOutcome::Submitted {
+        viewports: 1,
+        passes: 1,
+    };
+    assert_eq!(fixture.graph.tick(&fixture.context), drawn);
+    let baseline = read_pixel(&fixture.context, &texture);
+    assert_ray(baseline, 0.25, 0.5);
+    let uploads = fixture.graph.brick_uploads();
+    let writes = fixture.graph.uploads();
+    let submissions = fixture.graph.submissions();
+    let invalid = ClipPlane {
+        origin_mm: ORIGIN_MM,
+        normal: [0.0; 3],
+    };
+    assert!(matches!(
+        fixture.graph.set_volume_ray_appearance(
+            &fixture.context,
+            row,
+            &OpacityTable::preset(OpacityPreset::Ramp),
+            VolumeRayColour::Stops,
+            &ShadeWeights::unlit(),
+            &[invalid]
+        ),
+        Err(GraphError::ClipZeroNormal)
+    ));
+    assert_eq!(fixture.graph.tick(&fixture.context), FrameOutcome::Noop);
+    assert_eq!(
+        read_pixel(&fixture.context, &texture).map(f32::to_bits),
+        baseline.map(f32::to_bits)
+    );
+    fixture
+        .graph
+        .set_volume_ray_colour(&fixture.context, row, VolumeRayColour::Stops)?;
+    assert_eq!(fixture.graph.tick(&fixture.context), drawn);
+    let rgb = read_pixel(&fixture.context, &texture);
+    assert_eq!(
+        rgb.map(f32::to_bits),
+        [0.5_f32, 0.0, 0.0, 0.5].map(f32::to_bits)
+    );
+    fixture
+        .graph
+        .set_volume_ray_colour(&fixture.context, row, VolumeRayColour::Stops)?;
+    assert_eq!(fixture.graph.tick(&fixture.context), FrameOutcome::Noop);
+    fixture
+        .graph
+        .set_volume_ray_colour(&fixture.context, row, VolumeRayColour::Grayscale)?;
+    assert_eq!(fixture.graph.tick(&fixture.context), drawn);
+    assert_eq!(
+        read_pixel(&fixture.context, &texture).map(f32::to_bits),
+        baseline.map(f32::to_bits)
+    );
+    assert_eq!(fixture.graph.submissions(), submissions + 2);
+    assert_eq!(fixture.graph.brick_uploads(), uploads);
+    assert_eq!(fixture.graph.uploads(), writes);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
 fn volume_camera_draws_both_directions_without_reuploading()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut fixture = open_ray().ok_or("expected a real GPU adapter")?;
