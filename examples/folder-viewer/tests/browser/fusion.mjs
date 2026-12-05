@@ -123,9 +123,22 @@ async function settleAcquired(page, cell, expectedIndex) {
   await choosePicker(page, cellAt(page, cell).locator(".mpr-select"), "acquired");
   const handle = await page.waitForFunction(([index, position]) => {
     const vp = viewports[index];
-    return vp?.mprFacts && vp.mprWindow && vp.mprResidency && !vp.mprPlaneDirty && !vp.mprResizeDirty &&
-      vp.mprShownSnap?.seq === vp.mprSendSeq && vp.mprShownStamp?.mode === 0 && vp.mprShownStamp.index === position &&
-      { residencyId: vp.mprResidency, generation: vp.mprGeneration, window: vp.mprWindow };
+    if (!vp?.mprFacts || !vp.mprWindow || !vp.mprResidency || vp.mprPlaneDirty || vp.mprResizeDirty ||
+        vp.mprShownSnap?.seq !== vp.mprSendSeq || vp.mprShownStamp?.mode !== 0 || vp.mprShownStamp.index !== position) {
+      return false;
+    }
+    // The page clears resize-dirty on send. Wait for the worker's exact
+    // extent acknowledgement and the transferred canvas's backing extent.
+    const extent = window.__fusionTrace.findLast(({ direction, data }) => direction === "out" &&
+      ["stage", "resize"].includes(data.kind) && data.viewport === index && data.generation === vp.mprGeneration &&
+      data.width === vp.mprSentWidth && data.height === vp.mprSentHeight && data.dpr === vp.mprSentDpr)?.data;
+    if (!extent || !window.__fusionTrace.some(({ direction, data }) => direction === "in" &&
+        data.kind === "status" && data.id === extent.id && data.ok === true &&
+        data.viewport === index && data.generation === vp.mprGeneration)) return false;
+    const canvas = vp.mprCanvas;
+    if (canvas.width !== Math.round(extent.width * extent.dpr) ||
+        canvas.height !== Math.round(extent.height * extent.dpr)) return false;
+    return { residencyId: vp.mprResidency, generation: vp.mprGeneration, window: vp.mprWindow };
   }, [cell, expectedIndex]);
   return handle.jsonValue();
 }
@@ -168,12 +181,16 @@ async function checkPixels(page, rect, expected) {
 }
 
 async function capturePlane(page, cell) {
-  return cellAt(page, cell).locator(".mpr-plane").evaluate((source) => {
+  return cellAt(page, cell).locator(".mpr-plane").evaluate(async (source) => {
     const copy = document.createElement("canvas");
-    copy.width = copy.height = 8;
+    copy.width = source.width;
+    copy.height = source.height;
     const context = copy.getContext("2d", { willReadFrequently: true });
-    context.drawImage(source, 0, 0, 8, 8);
-    return Array.from(context.getImageData(0, 0, 8, 8).data);
+    context.drawImage(source, 0, 0);
+    const rgba = context.getImageData(0, 0, copy.width, copy.height).data;
+    const hasWhite = rgba.some((value, offset) => offset % 4 === 0 && value === 255);
+    const digest = await crypto.subtle.digest("SHA-256", rgba);
+    return { width: copy.width, height: copy.height, hasWhite, sha256: Array.from(new Uint8Array(digest)) };
   });
 }
 
@@ -285,8 +302,8 @@ async function fusedDisplay(browser, url, folder, tier, direct) {
   const cell = cellAt(page, 0);
   const baseBefore = await capturePlane(page, 0);
   const peerBefore = front ? await capturePlane(page, 1) : null;
-  for (const [index, rgba] of (peerBefore ? [baseBefore, peerBefore] : [baseBefore]).entries()) {
-    assert.ok(rgba.some((value, offset) => offset % 4 === 0 && value === 255),
+  for (const [index, frame] of (peerBefore ? [baseBefore, peerBefore] : [baseBefore]).entries()) {
+    assert.ok(frame.hasWhite,
       `acquired cell ${index} displayed white source pixels before admission`);
   }
   const expectedGpu = cpu ? 0 : 1;
@@ -316,6 +333,9 @@ async function fusedDisplay(browser, url, folder, tier, direct) {
     if (peerBefore) assert.deepEqual(await capturePlane(page, 1), peerBefore);
     assert.equal(await page.evaluate(() => window.__fusionTrace.some(({ direction, data }) =>
       direction === "out" && ["fusion", "fusion-local-bytes"].includes(data.kind))), false);
+    assert.equal(await page.evaluate((after) => window.__fusionTrace.some(({ direction, data }) =>
+      direction === "out" && data.id > after && ["plane", "resize"].includes(data.kind)), cutoff), false,
+    "The refused overlay did not request a replacement acquired bitmap.");
     console.log("F-254 Tier C refused fusion before staging or drawing and preserved the acquired display");
     return;
   }
