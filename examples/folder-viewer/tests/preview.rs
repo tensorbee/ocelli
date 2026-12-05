@@ -1048,8 +1048,8 @@ fn the_page_stores_the_validated_preference_document() -> Result<(), String> {
         &[
             "const PREFS_KEY = \"ocelli.prefs\";",
             "const PREFS_VERSION = 1;",
-            "const PREFS_FIELDS = [\"mouseProfile\", \"cineFps\", \"hideSeries\", \"hideInspector\", \"defaultPreset\"];",
-            "const PREFS_DEFAULTS = Object.freeze({ mouseProfile: \"ocelli\", cineFps: 10, hideSeries: false, hideInspector: false, defaultPreset: \"none\" });",
+            "const PREFS_FIELDS = [\"mouseProfile\", \"cineFps\", \"hideSeries\", \"hideInspector\", \"defaultPreset\", \"theme\"];",
+            "const PREFS_DEFAULTS = Object.freeze({ mouseProfile: \"ocelli\", cineFps: 10, hideSeries: false, hideInspector: false, defaultPreset: \"none\", theme: \"dark\" });",
             "const PREFS_LEGACY_KEYS = Object.freeze({ mouseProfile: MOUSE_KEY, cineFps: FPS_KEY, hideSeries: \"ocelli.no-series\", hideInspector: \"ocelli.no-inspector\" });",
             "const DEFAULT_PRESETS = Object.freeze([\"none\", \"soft_tissue\", \"lung\", \"bone\"]);",
             "<p id=\"prefs-note\" class=\"note-text\" hidden></p>",
@@ -1094,8 +1094,8 @@ fn the_page_stores_the_validated_preference_document() -> Result<(), String> {
             return Err(format!("the closed sets lack {needle}"));
         }
     }
-    // The document as stored carries the version and exactly the five fields
-    // in order, so an unknown field cannot survive a write.
+    // The document carries the required fields in order, so an unknown
+    // field cannot survive a write.
     let stored = function_body(&page, "prefsDocumentJSON")?;
     for needle in [
         "version: PREFS_VERSION,",

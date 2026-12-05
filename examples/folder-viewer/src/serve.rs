@@ -1147,6 +1147,18 @@ fn library_reply_through(
             "wasm",
             volume_missing,
         ),
+        "/lib/viewer-theme.js" => (
+            Some(LibraryPayload::Static(include_bytes!("viewer-theme.js"))),
+            "text/javascript; charset=utf-8",
+            "library",
+            "the static theme script has no file to miss",
+        ),
+        "/lib/viewer-theme.css" => (
+            Some(LibraryPayload::Static(include_bytes!("viewer-theme.css"))),
+            "text/css; charset=utf-8",
+            "library",
+            "the static theme style has no file to miss",
+        ),
         "/lib/viewer-select.js" => (
             Some(LibraryPayload::File(
                 root.join("examples/folder-viewer/dist/viewer-select.js"),

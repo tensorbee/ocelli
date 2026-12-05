@@ -1165,3 +1165,21 @@ stored value again only when the stored value for that field itself moved,
 which is the other tab's kept write of the same field, and then its
 write-failure sentence goes with it. The state table row for another tab's
 write above says the same.
+
+## S49 viewer theme extension
+
+The Images header has a keyboard-operable Light theme switch. The choice
+changes the viewer chrome and the More and Use pages. The image raster and
+its viewing background keep their existing colors.
+
+The version 1 preferences document keeps its five required values and
+allows one optional field, `theme`, with the closed set `"dark"` and
+`"light"`. A missing field means dark. Writes include the field only for
+light. A stored value outside the closed set uses dark and adds a refusal
+sentence. Refused documents and failed writes follow the existing rules.
+The viewer applies a choice in the current tab even if its write fails.
+Other tabs apply a kept choice through the storage event.
+
+The whole-origin key set and the four legacy encodings stay the same.
+The Images page uses its two guarded preference helpers. The guides
+perform a guarded read of the same document and do not write storage.
