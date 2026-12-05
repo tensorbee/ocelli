@@ -35,6 +35,7 @@
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
+import { CONFORMANCE_SCOPE } from "../../../packages/core/src/conformance.js";
 
 /** The exact leaf URLs the worker imports, and the glue URL it lazy-loads. */
 const BULK_URL = "/lib/ocelli-core/bulk.js";
@@ -43,6 +44,7 @@ const LOAD_URL = "/lib/ocelli-core/load.js";
 const OPTIONS_URL = "/lib/ocelli-core/options.js";
 const ERROR_URL = "/lib/ocelli-core/ocelli-error.js";
 const GLUE_URL = "/lib/ocelli-wasm-decode/ocelli_wasm.js";
+const CONFORMANCE_URL = "/lib/ocelli-core/conformance.js";
 
 /** The worker module, imported through a plain string variable so the raw
  * JavaScript file needs no declaration stub in this slice. */
@@ -347,6 +349,7 @@ async function boot(glue: Record<string, unknown>, pendingLibrary?: (realm: Work
   vi.doMock(OPTIONS_URL, async () => await vi.importActual("../../../packages/core/src/options.js"));
   vi.doMock(ERROR_URL, async () => await vi.importActual("../../../packages/core/src/ocelli-error.js"));
   vi.doMock(GLUE_URL, () => glue);
+  vi.doMock(CONFORMANCE_URL, async () => await vi.importActual("../../../packages/core/src/conformance.js"));
   vi.stubGlobal("self", {
     onmessage: null,
     postMessage: (message: unknown, transfer?: Transferable[]) => {
@@ -1856,5 +1859,126 @@ describe("the decode worker's metadata rows", () => {
     expect(await waitRefusal("attribute", 5)).toEqual({ kind: "status", ok: false, code: "attribute", id: 5 });
     expect(fixture.calls.slice(afterStage)).toEqual(["metadata", "metadata_ptr", "release_metadata", "facts_ptr"]);
     expect(selfPosts.some((entry) => entry.message.kind === "metadata")).toBe(false);
+  });
+});
+
+describe("the decode worker's conformance report", () => {
+  const REPORT_PTR = 32768;
+  const REPORT = JSON.stringify({
+    scope: CONFORMANCE_SCOPE, edition: "2026d",
+    modules: { evaluated: false, sopClass: null, sopClassNote: null },
+    counts: { elements: 4, notCheckedUn: 0 },
+    findings: [],
+  });
+  const BODY = new Uint8Array([1, 3, 7, 9]);
+
+  function mockReport(fixture: GlueFixture, raw = REPORT, pointer = REPORT_PTR): number {
+    const backing = (fixture.glue.memory as { buffer: ArrayBuffer }).buffer;
+    const bytes = new TextEncoder().encode(raw);
+    new Uint8Array(backing, REPORT_PTR, bytes.byteLength).set(bytes);
+    fixture.glue.checks_ptr = () => {
+      fixture.calls.push("checks_ptr");
+      return pointer;
+    };
+    fixture.glue.release_checks = () => {
+      fixture.calls.push("release_checks");
+      return 1;
+    };
+    return bytes.byteLength;
+  }
+
+  it("consumes the local request, validates and copies its report, and frees it", async () => {
+    let consumed = false;
+    const fixture = makeGlue({
+      alloc: () => { consumed = false; return SLOT_PTR; },
+      bulkTicket: () => consumed ? 0 : TICKET,
+    });
+    const size = mockReport(fixture);
+    fixture.glue.checks_part10 = (ticket: number, len: number) => {
+      fixture.calls.push("checks_part10");
+      expect(ticket).toBe(TICKET);
+      expect(len).toBe(BODY.length);
+      const backing = (fixture.glue.memory as { buffer: ArrayBuffer }).buffer;
+      expect(new Uint8Array(backing, SLOT_PTR, len)).toEqual(BODY);
+      consumed = true;
+      return size;
+    };
+    const realm = await boot(fixture.glue);
+    for (const id of [10, 11]) {
+      send(realm, { kind: "checks-part10", id, body: BODY.buffer });
+      expect(await waitReply(id, "checks-part10")).toEqual({ kind: "checks-part10", id, report: REPORT });
+    }
+    const actions = [`alloc:${BODY.length}`, "bulk_ticket", "checks_part10", "checks_ptr", "release_checks", "bulk_ticket"];
+    expect(fixture.calls.slice(3)).toEqual([...actions, ...actions]);
+  });
+
+  it("keeps a staged source intact across stale checks, refused identity, and a valid reply", async () => {
+    const fixture = makeGlue();
+    const size = mockReport(fixture);
+    fixture.glue.checks_staged = (study: string, series: string, instance: string) => {
+      fixture.calls.push("checks_staged");
+      if (study !== IDENTITY.study || series !== IDENTITY.series || instance !== IDENTITY.instance) throw "wrong-uid";
+      return size;
+    };
+    const { realm, portCalls } = await bootStaged(fixture);
+    const initial = fixture.calls.length;
+    const request = { kind: "checks-staged", decodeGeneration: 1, ...DECODE_IDENTITY };
+    send(realm, { ...request, id: 9, decodeGeneration: 0 });
+    await waitRefusal("InvalidValue", 9);
+    send(realm, { kind: "checks-part10", id: 10, body: BODY.buffer });
+    await waitRefusal("staged", 10);
+    expect(fixture.calls.slice(initial)).toEqual([]);
+    send(realm, { ...request, id: 11, instance: "2.25.19" });
+    await waitRefusal("wrong-uid", 11);
+    send(realm, { ...request, id: 12 });
+    expect(await waitReply(12, "checks-staged")).toEqual({ ...request, id: 12, report: REPORT });
+    expect(fixture.calls.slice(initial)).toEqual(["checks_staged", "checks_staged", "checks_ptr", "release_checks"]);
+    expect(portCalls).toEqual([]);
+    send(realm, { kind: "release", id: 13, generation: 1 });
+    await waitReply(13, "status");
+    const released = fixture.calls.length;
+    send(realm, { ...request, id: 14 });
+    await waitRefusal("not-staged", 14);
+    expect(fixture.calls.slice(released)).toEqual([]);
+  });
+
+  it("refuses over-budget and malformed native results and frees each held report", async () => {
+    for (const [raw, length, code] of [
+      [REPORT, 2 * 1024 * 1024 + 1, "report-budget"],
+      ["{", 1, "attribute"],
+    ] as const) {
+      const fixture = makeGlue();
+      mockReport(fixture, raw);
+      fixture.glue.checks_staged = () => length;
+      const { realm } = await bootStaged(fixture);
+      const initial = fixture.calls.length;
+      send(realm, { kind: "checks-staged", id: 9, decodeGeneration: 1, ...DECODE_IDENTITY });
+      await waitRefusal(code, 9);
+      expect(fixture.calls.slice(initial)).toEqual(length === 1 ? ["checks_ptr", "release_checks"] : ["release_checks"]);
+    }
+  });
+
+  it("forwards the report budget refusal only from a Checks request", async () => {
+    const fixture = makeGlue({ decodeStaged: () => { throw "report-budget"; } });
+    mockReport(fixture);
+    fixture.glue.checks_staged = () => { throw "report-budget"; };
+    const { realm, portCalls } = await bootStaged(fixture);
+    send(realm, { kind: "decode", id: 9, generation: 1, frame: 0, ...DECODE_IDENTITY });
+    await waitRefusal("decode", 9);
+    send(realm, { kind: "checks-staged", id: 10, decodeGeneration: 1, ...DECODE_IDENTITY });
+    await waitRefusal("report-budget", 10);
+    expect(portCalls).toEqual([]);
+  });
+
+  it("refuses invalid request fields and a released stage without loading the decoder", async () => {
+    const fixture = makeGlue();
+    const realm = await boot(fixture.glue);
+    send(realm, { kind: "checks-part10", id: 1, body: BODY });
+    await waitRefusal("InvalidValue", 1);
+    send(realm, { kind: "checks-part10", id: 2, body: BODY.buffer, study: "2.25.4" });
+    await waitRefusal("UnknownOption", 2);
+    send(realm, { kind: "checks-staged", id: 3, decodeGeneration: 0, ...DECODE_IDENTITY });
+    await waitRefusal("not-staged", 3);
+    expect(fixture.inits()).toBe(0);
   });
 });

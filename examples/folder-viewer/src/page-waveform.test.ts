@@ -878,16 +878,19 @@ describe("committed local waveform through remote waveform activation", () => {
     const remoteCanvas = {style:{}}, remoteWrap = {children:[] as unknown[],hidden:true,replaceChildren(...children:unknown[]){this.children=children;}};
     Object.assign(h.dom,{remoteWrap});
     const remote = {vp:h.vp,spawn:1,sourceKind:1,waveformPublished:true};
-    Object.assign(h.context, {viewports:[h.vp],wheelCell:-1,activeCell:0,playing:false,selected:null,noteInput:{hidden:true},
+    const checks = {shown:h.a.file,sheet:null,due:null,token:0,timer:1};
+    Object.assign(h.context, {checks,clearTimeout:vi.fn(),viewports:[h.vp],wheelCell:-1,activeCell:0,playing:false,selected:null,noteInput:{hidden:true},
       remoteEpoch:1,remoteStagedMeta:null,remoteFetchOwner:null,remoteDisplayTarget:null,remoteDisplayBusy:false,
       remoteOwner:remote,remoteProvider:null,remotePairs:new Map([[1,{canvas:remoteCanvas}]]),
       remoteShutdownOwner:vi.fn(),remoteSyncActions:vi.fn(),positionRemotePanel:vi.fn(),
       document:{getElementById:(id:string)=>id === "remote" ? {hidden:false} : null},syncControls:vi.fn(),commitLabels:vi.fn(),
       activeViewport:()=>h.vp,seriesOf:()=>({key:"waveform",images:[h.a]}),positions:new Map(),
       remoteOwns:(vp:{remoteDisplayed?:boolean})=>Boolean(vp.remoteDisplayed)});
-    installActual(h,"remotePrepareActivation","showRemoteFrame","remoteIccNotice","remoteIccKindName","iccWarning","remoteLayoutWaveform","remoteRelease","syncStage","showIndex");
+    installActual(h,"remotePrepareActivation","showRemoteFrame","remoteIccNotice","remoteIccKindName","iccWarning","remoteLayoutWaveform","remoteRelease","syncStage","showIndex","checksRemoteTarget","checksShown");
     h.call("showRemoteFrame",h.vp);
     expect(h.vp.remoteDisplayed).toBe(true); expect(h.vp.signal).toBe(local);
+    expect(checks.shown).toBeNull();
+    expect(h.context.clearTimeout).toHaveBeenCalledWith(1);
     expect(local.record).toBe(record); expect(local.view).toBe(view);
     h.call("remoteRelease"); h.flush();
     expect(h.vp.remoteDisplayed).toBe(false); expect(h.vp.signal).toBe(local);

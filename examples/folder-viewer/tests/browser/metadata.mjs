@@ -34,9 +34,9 @@
 //         controls are disabled, and no match reads "no matches".
 //   AC8   the reply's keys are the ten of the plan in order, the first four
 //         being the original tag, vr, name and value.
-//   AC12  the local half. The sheet reads attributes and no pixel, so it
-//         must paint the same rows with WebGPU and WebGL2 taken away from
-//         the page and must start neither worker.
+//   AC12  the local half. With graphics APIs and the independent Checks
+//         reader blocked, Headers still paints the same rows and starts
+//         neither worker.
 //   AC15  PS3.5 6.1.2. `Öhrström^Sven` stored as UTF-8 under ISO_IR 192 and
 //         as ISO 8859-1 under ISO_IR 100, each with one 0x20 pad, shows the
 //         same text. A nested unrecognised term gets one notice row at its
@@ -76,9 +76,8 @@
 //         trap on cell B's pair after B's sheet closed leaves cell A's open
 //         local sheet and Checks as they were. The held draw must still be
 //         outstanding when the in-flight run ends.
-//   AC11  over the remote frame the badge hides and Checks reads
-//         "Conformance checks run on local files. This frame comes from the
-//         DICOMweb server.", and both return on the local file.
+//   AC11  Checks reports the displayed instance's findings and the local
+//         file's report and badge return on Show local.
 //   AC12  the remote half. A browser with the 3D APIs disabled, and WebGPU
 //         and WebGL2 taken away from the page, paints the same remote rows.
 //         This claims nothing about the workers' tier.
@@ -185,18 +184,20 @@ function contentTree(levels, leaf, withCodes) {
  */
 function ctFile(instance, charset, name, extra, ids = {}) {
   const sop = ids.instance || `2.25.249${instance}`;
+  const sopClass = ids.sopClass || CT;
+  const frames = ids.frames || 1;
   const meta = Buffer.concat([
     longEl(0x0002, 0x0001, "OB", Buffer.from([0, 1])),
-    shortEl(0x0002, 0x0002, "UI", uid(CT)),
+    shortEl(0x0002, 0x0002, "UI", uid(sopClass)),
     shortEl(0x0002, 0x0003, "UI", uid(sop)),
     shortEl(0x0002, 0x0010, "UI", uid(EXPLICIT_LE)),
     shortEl(0x0002, 0x0012, "UI", uid("2.25.249")),
   ]);
-  const pixels = Buffer.alloc(32 * 32 * 2);
-  for (let at = 0; at < 32 * 32; at += 1) pixels.writeUInt16LE((at * 7) % 300, at * 2);
+  const pixels = Buffer.alloc(32 * 32 * 2 * frames);
+  for (let at = 0; at < 32 * 32 * frames; at += 1) pixels.writeUInt16LE((at * 7) % 300, at * 2);
   const elements = [
     ...(charset ? [[0x00080005, shortEl(0x0008, 0x0005, "CS", charset)]] : []),
-    [0x00080016, shortEl(0x0008, 0x0016, "UI", uid(CT))],
+    [0x00080016, shortEl(0x0008, 0x0016, "UI", uid(sopClass))],
     [0x00080018, shortEl(0x0008, 0x0018, "UI", uid(sop))],
     [0x00080060, shortEl(0x0008, 0x0060, "CS", text("CT"))],
     [0x00100010, shortEl(0x0010, 0x0010, "PN", name)],
@@ -206,6 +207,7 @@ function ctFile(instance, charset, name, extra, ids = {}) {
     [0x00200013, shortEl(0x0020, 0x0013, "IS", text("1"))],
     [0x00280002, shortEl(0x0028, 0x0002, "US", u16(1))],
     [0x00280004, shortEl(0x0028, 0x0004, "CS", text("MONOCHROME2"))],
+    ...(frames > 1 ? [[0x00280008, shortEl(0x0028, 0x0008, "IS", text(String(frames)))]] : []),
     [0x00280010, shortEl(0x0028, 0x0010, "US", u16(32))],
     [0x00280011, shortEl(0x0028, 0x0011, "US", u16(32))],
     [0x00280030, shortEl(0x0028, 0x0030, "DS", text("0.5\\1.25"))],
@@ -569,13 +571,13 @@ export async function observeMetadata(url, chromium, folder) {
     notes.push(`main: ${rows.length} rows`);
     await page.close();
 
-    // AC12. A second browser with the 3D APIs disabled, and WebGPU and
-    // WebGL2 taken away from the page before its script runs, must paint the
-    // same rows.
+    // AC12. Headers must paint the same rows with graphics APIs and the
+    // independent Checks reader unavailable.
     const flat = await chromium.launch({ headless: true, args: ["--disable-3d-apis", "--disable-gpu"] });
     try {
       const workers = [];
-      const bare = await openFolder(flat, url, join(folder, "main"), (target) => {
+      const bare = await openFolder(flat, url, join(folder, "main"), async (target) => {
+        await target.route("**/lib/ocelli-core/conformance.js", (route) => route.abort());
         target.on("request", (request) => {
           const path = new URL(request.url()).pathname;
           if (path.endsWith("/render-worker.js") || path.endsWith("/decode-worker.js")) workers.push(path);
@@ -594,7 +596,8 @@ export async function observeMetadata(url, chromium, folder) {
       if (JSON.stringify(again.table) !== JSON.stringify(painted)) problems.push("AC12: the sheet painted other rows with no GPU");
       if (JSON.stringify(again.rows) !== JSON.stringify(rows)) problems.push("AC12: the reply differs with no GPU");
       if (bare.errors.length) problems.push(`AC12: page errors ${JSON.stringify(bare.errors)}`);
-      if (workers.length) problems.push(`AC12: the local sheet path requested ${JSON.stringify(workers)}`);
+      if (workers.length) problems.push(`AC12: the local Headers path requested ${JSON.stringify(workers)}`);
+      await bare.page.waitForFunction(() => document.getElementById("checks-message").textContent.includes("The checks need the library build."));
     } finally {
       await flat.close();
     }
@@ -728,7 +731,7 @@ export async function observeMetadata(url, chromium, folder) {
     if (!more.includes(row)) problems.push("AC13: the served More matrix does not carry the metadata browser row");
     if (more.includes("Recursive browsing, comparison and copy workflows remain")) problems.push("AC13: the More section keeps the partial sentence");
     if (more.includes("Over a DICOMweb frame the sheet is not available yet") || more.includes("The sheet over a DICOMweb frame remains")) problems.push("AC13: the More page still says the remote sheet is not available");
-    if (!more.includes('Checks section reads "Conformance checks run on local files. This frame comes from the DICOMweb server."')) problems.push("AC13: the More section does not name the remote Checks refusal");
+    if (!more.includes("Checks reads the same staged instance and shares its report across frames")) problems.push("AC13: the More section does not describe staged Checks");
     const readme = readFileSync(new URL("../../../../README.md", import.meta.url), "utf8");
     if (readme.includes("the sheet\n   is not available yet")) problems.push("AC13: the README still says the remote sheet is not available");
     return { problems, notes, chromium: browser.version() };
@@ -746,6 +749,7 @@ const REMOTE_STUDY = "2.25.24990";
 const REMOTE_SERIES = "2.25.24991";
 const REMOTE_IMAGE = "2.25.24992";
 const REMOTE_WAVE = "2.25.24993";
+const REMOTE_CHECKS_CASE = "2.25.26094";
 // AC18's sentinels, planted as the staged instance's Patient Name and
 // Patient ID. Each must reach the rows, and none may reach a console line,
 // a page error or a status line.
@@ -763,7 +767,8 @@ const NOT_STAGED = "no instance is staged in the decode worker";
 const NOT_IMAGE = "the rows of a remote waveform are not available";
 const WRONG_UID = "the staged instance is not the one displayed";
 const UNREAD = "the rows could not be read. Display again and reopen the sheet.";
-const CHECKS_REMOTE = "Conformance checks run on local files. This frame comes from the DICOMweb server.";
+const CHECKS_UNAVAILABLE = "The staged image is unavailable for Checks. Display it again to retry.";
+const CHECKS_WAVEFORM = "Checks are unavailable for this remote waveform because its staged parse has been released.";
 // The lead amendment after the remote wasm slice: the request and the reply.
 const ENVELOPE = ["kind", "id", "requestToken", "generation", "decodeGeneration", "study", "series", "instance"];
 const REPLY = [...ENVELOPE, "parseCount", "rows"];
@@ -777,6 +782,17 @@ const PROBE_BUILD = ["build", "crates/ocelli-wasm", "--target", "web", "--out-di
 // row kind the local half asserts.
 function remoteImageFile() {
   return mainFile(text(SENTINEL_NAME), { study: REMOTE_STUDY, series: REMOTE_SERIES, instance: REMOTE_IMAGE, patientId: SENTINEL_ID });
+}
+
+// Secondary Capture is outside the scoped Presence modules. This image
+// carries two independent PS3.5 6.2 violations: LO longer than 64 and AS
+// without a D, W, M or Y suffix. The selected UID triple stays valid.
+function remoteChecksFile() {
+  return ctFile(1, null, text("Synthetic"), [
+    [0x00080080, shortEl(0x0008, 0x0080, "LO", text("Q".repeat(66)))],
+    [0x00101010, shortEl(0x0010, 0x1010, "AS", text("040 "))],
+  ], { study: REMOTE_STUDY, series: REMOTE_SERIES, instance: REMOTE_CHECKS_CASE,
+    sopClass: "1.2.840.10008.5.1.4.1.1.7.3", frames: 2 });
 }
 
 // A three-channel ECG, PS3.3 C.10.9, staged as a remote waveform, which
@@ -822,8 +838,10 @@ async function freePort() {
 // one field of the next post, and can hold the next `metadata` reply so the
 // suite delivers it, or a copy with one echoed field changed, by hand. Rows
 // stay in page memory and are never logged.
-function instrument(bare) {
-  const meta = { posts: [], replies: [], hold: false, held: [], rewrite: null, errors: [], holdRender: false, renderHeld: [] };
+function instrument({ bare, trapPlans }) {
+  const meta = { posts: [], replies: [], hold: false, held: [], rewrite: null, errors: [], holdRender: false, renderHeld: [],
+    checksPosts: [], checksReplies: [], checksRewrite: null, checksHold: false, checksHeld: null,
+    openingPair: false, trapArms: [] };
   window.__meta = meta;
   window.addEventListener("error", (event) => meta.errors.push(String(event.message)));
   if (bare) {
@@ -836,9 +854,16 @@ function instrument(bare) {
   const Native = window.Worker;
   window.Worker = class extends Native {
     constructor(url, options) {
+      const decodeSide = String(url).includes("decode-worker");
+      if (decodeSide && meta.openingPair) {
+        const plan = trapPlans[meta.trapArms.length];
+        meta.trapArms.push(plan ? "armed" : "unarmed");
+        if (plan) options = { ...options, name: "metadata-trap:" + JSON.stringify(plan) };
+      }
       super(url, options);
-      this.decodeSide = String(url).includes("decode-worker");
+      this.decodeSide = decodeSide;
       this.renderSide = String(url).includes("render-worker");
+      this.checksIds = new Set();
     }
     postMessage(message, transfer) {
       if (this.decodeSide && message && message.kind === "metadata") {
@@ -846,6 +871,13 @@ function instrument(bare) {
         meta.rewrite = null;
         if (rewrite) message[rewrite.field] = rewrite.add === undefined ? rewrite.value : message[rewrite.field] + rewrite.add;
         meta.posts.push({ keys: Object.keys(message), ...message });
+      }
+      if (this.decodeSide && message?.kind === "checks-staged") {
+        const rewrite = meta.checksRewrite;
+        meta.checksRewrite = null;
+        if (rewrite) message = { ...message, ...rewrite };
+        this.checksIds.add(message.id);
+        meta.checksPosts.push({ ...message });
       }
       return transfer === undefined ? super.postMessage(message) : super.postMessage(message, transfer);
     }
@@ -864,7 +896,16 @@ function instrument(bare) {
       }
       super.onmessage = (event) => {
         const data = event.data;
-        if (data && (data.kind === "metadata" || data.kind === "trap" || (data.kind === "status" && data.ok === false))) {
+        if (data && this.checksIds.has(data.id)) {
+          this.checksIds.delete(data.id);
+          const { report, ...shape } = data;
+          meta.checksReplies.push({ ...shape, reportBytes: typeof report === "string" ? report.length : 0 });
+          if (meta.checksHold && data.kind === "checks-staged") {
+            meta.checksHold = false;
+            meta.checksHeld = () => handler(event);
+            return;
+          }
+        } else if (data && (data.kind === "metadata" || data.kind === "trap" || (data.kind === "status" && data.ok === false))) {
           meta.replies.push({ keys: Object.keys(data), ...data });
           if (data.kind === "metadata" && meta.hold) {
             meta.hold = false;
@@ -896,26 +937,39 @@ function instrument(bare) {
   };
 }
 
-async function remotePage(context, origin, folder, bare) {
+async function remotePage(context, origin, folder, bare, trapPlans = []) {
   const page = await context.newPage({ viewport: { width: 1400, height: 760 } });
   page.setDefaultTimeout(30000);
   const lines = [];
   const errors = [];
-  const headers = [];
+  const headers = [], conformance = [];
+  await page.route("**/conformance", (route) => route.abort());
   page.on("console", (message) => lines.push(message.text()));
   page.on("pageerror", (error) => errors.push(String(error)));
   page.on("request", (request) => {
-    if (new URL(request.url()).pathname === "/headers") headers.push(request.url());
+    const { pathname } = new URL(request.url());
+    if (pathname === "/headers") headers.push(request.url());
+    if (pathname === "/conformance") conformance.push(pathname);
   });
-  await page.addInitScript(instrument, bare);
+  await page.addInitScript(instrument, { bare, trapPlans });
   await page.goto(`${origin}/`);
+  if (trapPlans.length) {
+    await page.evaluate(() => {
+      const ensurePair = window.remotePairEnsure;
+      window.remotePairEnsure = () => {
+        window.__meta.openingPair = true;
+        try { return ensurePair(); }
+        finally { window.__meta.openingPair = false; }
+      };
+    });
+  }
   await page.locator("#folder").setInputFiles(folder);
   await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("1 series."));
   await page.waitForFunction(() => {
     const node = document.querySelector('.cell[data-cell="0"] canvas.view');
     return node && node.width === 32 && displayedImage(activeViewport());
   });
-  return { page, lines, errors, headers };
+  return { page, lines, errors, headers, conformance };
 }
 
 async function remoteState(page, expected) {
@@ -1021,6 +1075,9 @@ async function checksState(page) {
     message: document.getElementById("checks-message").textContent,
     wrap: document.getElementById("checks-wrap").hidden,
     rows: document.querySelectorAll("#checks-rows tr").length,
+    findings: Array.from(document.querySelectorAll("#checks-rows tr"), (row) => Array.from(row.cells).slice(0, 4).map((cell) => cell.textContent)),
+    modules: document.getElementById("checks-modules").textContent,
+    section: document.getElementById("checks").textContent,
   }));
 }
 
@@ -1041,27 +1098,25 @@ function ensureTrapProbe() {
 // staged body or the `walk`th metadata walk of this one decode instance.
 // The decode worker calls `panic_probe_trigger` after every `stage_body`, as
 // F-202 AC25 arranges, so an unarmed stage is a no-op here.
-function trapGlue(plan) {
+function trapGlue() {
   return [
     'import * as probe from "./probe/ocelli_wasm.js";',
     'export * from "./probe/ocelli_wasm.js";',
     'export { default } from "./probe/ocelli_wasm.js";',
+    'const prefix = "metadata-trap:";',
+    'const plan = self.name.startsWith(prefix) ? JSON.parse(self.name.slice(prefix.length)) : {};',
     "let stages = 0;",
     "let walks = 0;",
-    `export function panic_probe_trigger() { stages += 1; if (stages === ${plan.stage}) probe.panic_probe_trigger(); }`,
-    `export function metadata(study, series, instance) { walks += 1; if (walks === ${plan.walk}) probe.panic_probe_trigger(); return probe.metadata(study, series, instance); }`,
+    "export function panic_probe_trigger() { stages += 1; if (stages === plan.stage) probe.panic_probe_trigger(); }",
+    "export function metadata(study, series, instance) { walks += 1; if (walks === plan.walk) probe.panic_probe_trigger(); return probe.metadata(study, series, instance); }",
   ].join("\n");
 }
 
-async function armTraps(context, plans) {
-  const served = [];
+async function serveTrapModule(context) {
   await context.route(/\/lib\/ocelli-wasm-decode\//, async (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path === "/lib/ocelli-wasm-decode/ocelli_wasm.js") {
-      const plan = plans[served.length];
-      served.push(plan ? "armed" : "production");
-      if (!plan) return route.continue();
-      return route.fulfill({ status: 200, contentType: "text/javascript; charset=utf-8", body: trapGlue(plan) });
+      return route.fulfill({ status: 200, contentType: "text/javascript; charset=utf-8", body: trapGlue() });
     }
     if (path === "/lib/ocelli-wasm-decode/probe/ocelli_wasm.js") {
       return route.fulfill({ status: 200, contentType: "text/javascript; charset=utf-8", body: readFileSync(join(PROBE, "ocelli_wasm.js")) });
@@ -1071,7 +1126,6 @@ async function armTraps(context, plans) {
     }
     return route.continue();
   });
-  return served;
 }
 
 // Asks the staged instance's walk again, straight to the decode worker, so
@@ -1094,6 +1148,95 @@ async function refusalRetry(page) {
   return { refused, rows: retry.rows };
 }
 
+async function observeStagedChecks(page, upstream, session, problems, notes) {
+  const fetched = () => upstream.requests.filter((request) => request.path.includes(`/instances/${REMOTE_CHECKS_CASE}`)).length;
+  const before = await page.evaluate(() => window.__meta.checksPosts.length);
+  await page.evaluate(() => {
+    window.__meta.checksRewrite = { decodeGeneration: 2147483647 };
+  });
+  await displayRemote(page, REMOTE_CHECKS_CASE);
+  const canvas = page.locator('.cell[data-cell="1"] .remote-wrap canvas');
+  const scrub = page.locator("#scrub");
+  await scrub.focus();
+  // Keep submitting actual remote frame selections across the original
+  // 300 ms delay, settling each visible frame before the next key.
+  for (const frame of [1, 0, 1, 0, 1, 0]) {
+    await scrub.press(frame === 1 ? "End" : "Home");
+    await page.waitForFunction((expected) => remoteOwner?.publishedFrame === expected, frame);
+    await page.waitForTimeout(75);
+  }
+  await scrub.blur();
+  if (await page.evaluate(() => window.__meta.checksPosts.length) !== before) {
+    problems.push("f-260-staged: automatic Checks posted during the remote scroll burst");
+  }
+  const frame1 = await canvas.screenshot();
+  await page.waitForFunction((from) => window.__meta.checksReplies.length > from, before);
+  const stale = await page.evaluate(() => window.__meta.checksReplies.at(-1));
+  if (stale.code !== "InvalidValue") problems.push(`f-260-staged: stale generation returned ${stale.code}`);
+
+  await page.evaluate(() => { window.__meta.checksRewrite = { instance: "2.25.26095" }; });
+  await openRemoteSheet(page, false);
+  await page.waitForFunction(() => document.getElementById("checks-message").textContent !== "Checking.");
+  const wrong = await page.evaluate(() => window.__meta.checksReplies.at(-1));
+  if (wrong.code !== "wrong-uid" || (await checksState(page)).message !== CHECKS_UNAVAILABLE) {
+    problems.push(`f-260-staged: changed identity returned ${wrong.code}`);
+  }
+
+  const opened = await openRemoteSheet(page, false);
+  await page.waitForFunction(() => document.getElementById("checks-message").textContent !== "Checking.");
+  const report = await checksState(page);
+  const expected = [
+    ["(0008,0080)", "InstitutionName", "VALUE-LENGTH", "PS3.5 6.2 Table 6.2-1"],
+    ["(0010,1010)", "PatientAge", "AS-FORMAT", "PS3.5 6.2 Table 6.2-1"],
+  ];
+  if (report.message !== "2 findings." || JSON.stringify(report.findings) !== JSON.stringify(expected)
+    || !report.modules.startsWith("Presence not checked") || report.section.includes("QQQQ") || report.section.includes("040")) {
+    problems.push(`f-260-staged: unexpected finding rows or scope ${JSON.stringify(report.findings)}`);
+  }
+  const admitted = await page.evaluate(() => window.__meta.checksPosts.length);
+  if (opened.reply?.parseCount !== 1 || fetched() !== 1 || admitted !== before + 3) {
+    problems.push("f-260-staged: Checks used a new parse, fetch, or duplicate report request");
+  }
+
+  await page.evaluate(() => closeModal());
+  if (!(await canvas.screenshot()).equals(frame1)) problems.push("f-260-staged: Checks changed the displayed canvas");
+  await scrub.focus();
+  await scrub.press("End");
+  await scrub.blur();
+  await page.waitForFunction(() => remoteOwner?.publishedFrame === 1);
+  if ((await canvas.screenshot()).equals(frame1)) problems.push("f-260-staged: stepping frames did not change the displayed canvas");
+  const moved = await openRemoteSheet(page, false);
+  if ((await checksState(page)).message !== "2 findings." || moved.reply?.parseCount !== 1 || fetched() !== 1
+    || await page.evaluate(() => window.__meta.checksPosts.length) !== admitted) {
+    problems.push("f-260-staged: stepping to frame two changed the retained instance or rechecked its report");
+  }
+
+  // A new displayed owner starts with no report. Release the worker's held
+  // parse before its quiet Checks request and observe the named refusal.
+  await showLocal(page);
+  await displayRemote(page, REMOTE_CHECKS_CASE);
+  await page.evaluate(() => {
+    const owner = remoteOwner;
+    remotePairs.get(owner.spawn).decode.postMessage({ kind: "release", id: 999993, generation: owner.decodeGeneration });
+  });
+  await page.locator("#headers").click();
+  await page.waitForFunction(() => document.getElementById("checks-message").textContent !== "Checking.");
+  if ((await checksState(page)).message !== CHECKS_UNAVAILABLE) problems.push("f-260-staged: released stage did not refuse Checks");
+
+  await showLocal(page);
+  const localBefore = await checksState(page);
+  await page.evaluate(() => { window.__meta.checksHold = true; });
+  await displayRemote(page, REMOTE_CHECKS_CASE);
+  await page.waitForFunction(() => window.__meta.checksHeld !== null);
+  await showLocal(page);
+  await page.evaluate(() => window.__meta.checksHeld());
+  const localAfter = await checksState(page);
+  if (localAfter.count !== localBefore.count || localAfter.badge !== localBefore.badge || session.conformance.length) {
+    problems.push("f-260-staged: a retired report reached the local badge or the server endpoint");
+  }
+  notes.push("f-260-staged: two exact findings, two displayed frames, one retained staged parse");
+}
+
 export async function observeRemote(binary, chromium, folder) {
   const problems = [];
   const notes = [];
@@ -1104,7 +1247,10 @@ export async function observeRemote(binary, chromium, folder) {
     origin,
     study: REMOTE_STUDY,
     series: REMOTE_SERIES,
-    instances: [{ uid: REMOTE_IMAGE, part10: remoteImageFile() }, { uid: REMOTE_WAVE, part10: remoteWaveFile() }],
+    instances: [
+      { uid: REMOTE_IMAGE, part10: remoteImageFile() }, { uid: REMOTE_WAVE, part10: remoteWaveFile() },
+      { uid: REMOTE_CHECKS_CASE, part10: remoteChecksFile() },
+    ],
   });
   const gets = () => upstream.requests.filter((request) => request.path.includes(`/instances/${REMOTE_IMAGE}`)).length;
   const probeProblem = ensureTrapProbe();
@@ -1135,10 +1281,8 @@ export async function observeRemote(binary, chromium, folder) {
     await displayRemote(page, REMOTE_IMAGE);
     if (!(await page.evaluate(() => viewports[1].remoteDisplayed && !viewports[0].remoteDisplayed && activeCell === 1))) problems.push("AC9: the remote frame is not in the active viewport 2 alone");
 
-    // AC11. The badge hides over the remote frame and Checks names the refusal.
-    const remoteBadge = await checksState(page);
-    if (localBadge.badge || !(Number(localBadge.count) > 0)) problems.push(`AC11: the local file shows no badge to hide, ${JSON.stringify(localBadge)}`);
-    if (!remoteBadge.badge) problems.push("AC11: the badge shows the local count over the remote frame");
+    // The local fixture deliberately has checks to restore after Show local.
+    if (localBadge.badge || !(Number(localBadge.count) > 0)) problems.push("AC11: the local file shows no findings");
 
     // AC9. D opens the sheet on the staged instance through exactly one
     // message, the rows match the local rows of the same bytes, and nothing
@@ -1149,9 +1293,11 @@ export async function observeRemote(binary, chromium, folder) {
     checkEnvelope(problems, "first open", first);
     if (JSON.stringify(first.rows) !== JSON.stringify(localSheet.rows)) problems.push("AC9: the remote rows differ from the local rows of the same bytes");
     if (JSON.stringify(first.table) !== JSON.stringify(localSheet.table)) problems.push("AC9: the remote table paints otherwise than the local one");
+    await page.waitForFunction(() => document.getElementById("checks-message").textContent !== "Checking.");
     const sheetChecks = await checksState(page);
-    if (sheetChecks.message !== CHECKS_REMOTE || !sheetChecks.wrap || sheetChecks.rows !== 0) problems.push(`AC11: the remote Checks section reads ${JSON.stringify(sheetChecks)}`);
-    if (sheetChecks.message.includes("F-")) problems.push("AC11: the Checks refusal names a story");
+    if (sheetChecks.message !== localChecks || sheetChecks.wrap || !sheetChecks.rows) {
+      problems.push(`AC11: Checks on the staged copy reads "${sheetChecks.message}", expected "${localChecks}"`);
+    }
     const second = await openRemoteSheet(page, false);
     checkEnvelope(problems, "second open", second);
     if (second.token === first.token) problems.push("AC9: the two opens carried one sheet token");
@@ -1329,6 +1475,7 @@ export async function observeRemote(binary, chromium, folder) {
     await page.locator("#headers").click();
     const wave = await sheetMessage(page, NOT_IMAGE);
     if (wave !== NOT_IMAGE) problems.push(`AC10: a remote waveform reads "${wave}"`);
+    if ((await checksState(page)).message !== CHECKS_WAVEFORM) problems.push("F-260: the remote waveform lost its named Checks refusal");
     await showLocal(page);
 
     // AC10, the workers stay usable for a following valid display.
@@ -1340,6 +1487,8 @@ export async function observeRemote(binary, chromium, folder) {
     notes.push(`refusals: ${codes.map((code) => code.split(" ")[0]).join(", ")}`);
     await noSentinel(problems, "refusals", session, after.rows);
     if (session.errors.length) problems.push(`remote: page errors ${JSON.stringify(session.errors)}`);
+    await showLocal(page);
+    await observeStagedChecks(page, upstream, session, problems, notes);
     await context.close();
 
     // AC12, the tier-variant case. A browser with the 3D APIs disabled and
@@ -1366,8 +1515,9 @@ export async function observeRemote(binary, chromium, folder) {
     // sheet's request is pending, the second on its second staged body.
     if (!probeProblem) {
       const trapContext = await browser.newContext({ viewport: { width: 1400, height: 760 } });
-      const served = await armTraps(trapContext, [{ stage: 0, walk: 1 }, { stage: 2, walk: 0 }, { stage: 0, walk: 2 }, { stage: 0, walk: 2 }]);
-      const trap = await remotePage(trapContext, origin, local, false);
+      await serveTrapModule(trapContext);
+      const plans = [{ stage: 0, walk: 1 }, { stage: 2, walk: 0 }, { stage: 0, walk: 2 }, { stage: 0, walk: 2 }];
+      const trap = await remotePage(trapContext, origin, local, false, plans);
       const tp = trap.page;
       await tp.evaluate(() => { setLayout(2, 1); loadSeries(viewports[1], viewports[0].seriesKey); setActive(1); });
       await tp.waitForFunction(() => displayedImage(viewports[1]));
@@ -1423,8 +1573,9 @@ export async function observeRemote(binary, chromium, folder) {
       // instance traps on its second walk, asked for directly. The release
       // replaces the remote rows with the sentence, and Checks and the badge
       // return to the cell's local file.
+      await tp.waitForFunction(() => document.getElementById("checks-message").textContent !== "Checking.");
       const remoteChecks = await checksState(tp);
-      if (remoteChecks.message !== CHECKS_REMOTE) problems.push(`AC11: the open remote sheet's Checks reads ${remoteChecks.message}`);
+      if (remoteChecks.message !== localChecks) problems.push(`AC11: the open remote sheet's Checks reads ${remoteChecks.message}`);
       const trapsBefore = await tp.evaluate(() => window.__meta.replies.filter((reply) => reply.kind === "trap").length);
       await walkAgain(tp, 999997);
       await remoteState(tp, FAILED);
@@ -1460,11 +1611,12 @@ export async function observeRemote(binary, chromium, folder) {
       const checksA = await checksState(tp);
       if (JSON.stringify(afterA) !== JSON.stringify(sheetA.table)) problems.push("AC10: a trap on cell B's pair changed cell A's open local sheet");
       if (checksA.message !== localChecks) problems.push(`AC11: a trap on cell B's pair changed cell A's Checks to ${checksA.message}`);
-      if (JSON.stringify(served) !== '["armed","armed","armed","armed"]') problems.push(`AC10: the decode glue was served ${JSON.stringify(served)}`);
+      const armed = await tp.evaluate(() => window.__meta.trapArms);
+      if (JSON.stringify(armed) !== '["armed","armed","armed","armed"]') problems.push(`AC10: the remote decode workers were armed ${JSON.stringify(armed)}`);
       await noSentinel(problems, "trap", trap, recovered.rows);
       const trapErrors = trap.errors.filter((error) => !error.includes("RuntimeError"));
       if (trapErrors.length) problems.push(`AC10: page errors ${JSON.stringify(trapErrors)}`);
-      notes.push(`traps: glue ${served.join(", ")}, spawns ${firstSpawn} then ${secondSpawn}`);
+      notes.push(`traps: remote decode arms ${armed.join(", ")}, spawns ${firstSpawn} then ${secondSpawn}`);
       await trapContext.close();
     }
     return { problems, notes };

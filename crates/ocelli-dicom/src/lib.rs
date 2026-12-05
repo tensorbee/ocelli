@@ -33,8 +33,8 @@ mod waveform;
 
 pub use conformance::{
     CONFORMANCE_EDITION, CONFORMANCE_SCOPE, CharacterClass, ConformanceFinding, ConformanceReport,
-    ConformanceRule, Measure, ModuleScope, PathStep, SOP_CLASS_NOTES, VmEntry, VmVr,
-    check_conformance, vm_entries,
+    ConformanceReportLimit, ConformanceRule, Measure, ModuleScope, PathStep, SOP_CLASS_NOTES,
+    VmEntry, VmVr, check_conformance, check_conformance_json_bounded, vm_entries,
 };
 pub use dicom_core::VR;
 pub use dicom_object::{DefaultDicomObject, Tag};

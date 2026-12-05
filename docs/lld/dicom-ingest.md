@@ -1,7 +1,7 @@
 # DICOM ingest
 
-**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265
-**Last updated:** 2026-12-04
+**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260
+**Last updated:** 2026-12-05
 
 `ocelli-dicom` owns the first ingest boundary. It accepts an in-memory DICOM
 Part 10 file, resolves its declared transfer syntax, and returns the complete
@@ -336,12 +336,11 @@ supplies its actual positive parse count, which rides the header as
 
 ## Conformance report
 
-`ocelli_dicom::check_conformance(&ParsedDicom)` produces the report, and
-`to_json` owns its wire form. The check is advisory and on demand. It runs
-after a successful parse, performs no decode, and never gates image
-display. Producing a report in the browser would need a wasm build that
-links the parser, and this build does not supply one. Measurements are
-recorded in [the benchmark LLD](benchmarks.md).
+`ocelli_dicom::check_conformance(&ParsedDicom)` produces the native report.
+The browser calls `check_conformance_json_bounded` through the decode wasm
+module. Both use the same rule walk and ordered JSON writer. The check reads
+a parsed data set without decoding pixels. The viewer treats the findings
+as advisory and displays images independently.
 
 The rule catalogue is produced by
 `crates/ocelli-dicom/tests/conformance_typegen.rs`, which writes
@@ -391,15 +390,12 @@ outside that root are not repeated. The field is null with a closed note, or jus
 when absent or empty. This selector is separate from a finding's value
 ordinal and does not permit arbitrary attribute contents in findings.
 
-`POST /conformance` accepts the original raw Part 10 body, or an
-`X-Ocelli-File` id with an empty body. Both together are a 400. An unknown
-id, or one whose encoded bytes have retired, answers 410. Bytes that are
-not Part 10 get the
-refusal `/headers` gives. The route performs no decode and touches no held
-frame. Encoded bytes can retire after decode, for CT and DX alike, while
-the decoded held frames remain. The viewer asks with the id first. On 410
-it retries once with the original File as the `/conformance` body. It does
-not repost to `/file` and does not create a new held id.
+The native `POST /conformance` endpoint accepts a raw Part 10 body or an
+`X-Ocelli-File` id with an empty body. Supplying both returns 400. An unknown
+id or retired encoded bytes returns 410, even if the process still holds
+decoded frames. The route uses the same Part 10 refusal as `/headers` and
+leaves the held frames untouched. The browser Checks requests below use
+its static decode wasm assets.
 
 `POST /metadata/compare` beside `/headers` compares the metadata of two
 held files. The body is JSON naming two held file ids, `a` and `b`. Each
@@ -416,21 +412,39 @@ prepared source's sheet keeps the out-of-order notice.
 Pixel Data is never compared, and file meta is not compared. The route
 decodes no pixels, and nothing it compares reaches a log.
 
-The page asks for the report of the file the active viewport shows once
-that file has stayed stable for 300 ms. Delayed background requests wait
-during file posts and thumbnails. One request is in flight at a time. Reports are cached
-against the File object, not against a retired native id, at most 512 per
-folder, oldest dropped first. A new folder resets the cache, and replies
-from a stale generation are dropped. A sheet open can request immediately.
-Findings never gate display. The badge stays hidden until the shown file
-has findings above zero, and an absent badge is not a conformance
-certificate. A missing library build shows:
+### Browser Checks
 
-> The checks need the library build. Run npm run build in the repository, then start the viewer again.
+For a local image, the page reads the selected `File` and transfers its
+owned `ArrayBuffer` to a temporary decode worker with `checks-part10`. The
+worker consumes a ticketed input slot, parses the Part 10 data and copies
+out the report before releasing it. The page terminates the temporary
+worker when the request settles or is cancelled. A new folder cancels the
+previous read or worker and clears the report cache. The page retains at
+most 512 reports per folder, keyed by `File` object, and drops the oldest
+entry when the cache is full.
 
-If the library entry is served but the library cannot load, it shows:
+For a DICOMweb image, `checks-staged` goes to the image's existing decode
+worker. The request names the decode generation and the Study, Series and
+SOP Instance UIDs. The worker checks the generation and the native route
+checks the UID tuple before walking the retained parse. The reply must
+match the current owner, request id, generation and tuple. Its report is
+reused across frames of that staged instance. A source release, failed
+worker or superseded owner retires the pending result. A remote waveform
+whose parse has been released reports Checks unavailable.
 
-> The checks need dcmjs, which the library imports. Run npm ci in the repository, then start the viewer again.
+Automatic Checks wait 300 ms for a quiet selection. They defer during file
+posting and thumbnail work, and on a remote stack they also wait for its
+selected frame to finish publishing or fail. Later remote selections and
+publications restart the quiet interval. Opening Headers can request the
+report immediately or promote the pending request for that target. One
+report job runs at a time. The badge shows a finding count only for the
+currently shown source. A reply for a different source cannot set that badge.
+
+The local input and decoded data set are each limited to 64 MiB. Both
+browser paths refuse reports over 4,096 findings or 2 MiB of UTF-8 JSON.
+The report is validated before display, and an oversized result produces
+a named refusal. Checks also names an unavailable library or decode worker.
+Headers and image display use their own requests.
 
 ## Derived frame geometry
 

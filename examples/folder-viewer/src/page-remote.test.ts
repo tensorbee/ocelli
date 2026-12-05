@@ -298,7 +298,10 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
     paintValue: vi.fn(),
     requestValue: vi.fn(),
     leavePointerFor: vi.fn(),
-    checksShown: vi.fn(),
+    checks: { sheet: null },
+    checksShown: vi.fn(), checksRemoteTarget: vi.fn(), checksRemoteReleased: vi.fn(),
+    checksRemoteActivity: vi.fn(),
+    checksClose: vi.fn(), CHECKS_REMOTE_UNAVAILABLE: "staged image unavailable",
     paintPrefsNote: vi.fn(),
     noteChanged: vi.fn(),
     probeActive: vi.fn(),
@@ -3387,23 +3390,22 @@ describe("remote ECG resize cohort lifetime", () => {
   it("leaves Checks in its no-file state when a remote cell with no local image is released", () => {
     // F-249 lead amendment after review pass 3, N3: a cell with no local
     // image has no file to check, so the release must not write "Checking.".
-    const h = page(["remoteHeadersRelease", "remoteHeadersSettle"]);
+    const h = page(["remoteHeadersRelease", "remoteHeadersSettle", "checksOpen", "checksNow", "paintChecks"]);
     const message = fakeNode(), wrap = fakeNode(), rows = fakeNode();
-    message.textContent = "Conformance checks run on local files. This frame comes from the DICOMweb server.";
-    const checks = { sheet: null };
-    const paintChecks = vi.fn(), checksNow = vi.fn(), shown = vi.fn();
+    message.textContent = "A prior remote Checks result.";
+    const checks = { sheet: null, failure: null };
+    const pumpChecks = vi.fn(), shown = vi.fn();
     const vp = { cell: 1 };
     Object.assign(h.context, { remoteHeaders: null, remoteHeadersSheet: { token: 3, vp, painted: true }, headerToken: 3,
-      modal: { hidden: false }, headerRows: [{}], checks, paintChecks, checksNow, displayedImage: () => null,
-      showHeaderMessage: shown, REMOTE_HEADERS_UNREAD: "unread", checksRows: rows, checksWrap: wrap,
+      modal: { hidden: false }, headerRows: [{}], checks, pumpChecks, checksResult: () => null, displayedImage: () => null,
+      activeViewport: () => vp, showHeaderMessage: shown, REMOTE_HEADERS_UNREAD: "unread", checksRows: rows, checksWrap: wrap,
       checksScope: fakeNode(), checksModules: fakeNode(), checksMessage: message });
     h.call("remoteHeadersRelease", true);
     expect(shown).toHaveBeenCalledWith("unread");
-    expect(paintChecks).not.toHaveBeenCalled();
-    expect(checksNow).not.toHaveBeenCalled();
+    expect(pumpChecks).not.toHaveBeenCalled();
     expect(message.textContent).toBe("");
     expect(wrap.hidden).toBe(true);
-    expect(checks.sheet).toBeNull();
+    expect(checks.sheet).toMatchObject({ target: null, vp, token: 3 });
     expect(h.context.remoteHeadersSheet).toBeNull();
   });
 
@@ -3646,5 +3648,197 @@ describe("F-283 N1 the actual link reason sentences",()=>{
     // property, so the map is read in the context, not off it.
     const keys=runInContext("Object.keys(LINK_REASON_WORDS)",context) as string[];
     expect(keys.sort()).toEqual(["degenerate","frame-of-reference","mpr","no-plane","not-coplanar","parallel","remote"]);
+  });
+});
+
+describe("Checks page ownership", () => {
+  it("waits for the current remote frame and restarts the quiet delay on a new selection", async () => {
+    const owner = { vp: {}, frames: 13, frame: 0, queuedFrame: null as number | null, publishedFrame: 0 };
+    const pair = { showBusy: false, batch: null, odd: new Map(), pending: new Map() };
+    const target = { owner, pair, report: null };
+    const checks = { remote: target, shown: target, due: null, timer: null, token: 1, job: null };
+    const timers: (() => void)[] = [];
+    const fetchChecks = vi.fn(async () => ({ report: { findings: [] } }));
+    const h = page(["remoteSelectFrame", "checksRemoteActivity", "checksWait", "checksDue", "checksBusy",
+      "pumpChecks", "checksResult"], {
+      checks, remoteOwner: owner, remotePairs: new Map([[undefined, pair]]),
+      remoteStillOwner: () => true, remoteNextChoice: () => 1, remoteScheduleBatch: vi.fn(),
+      checksRemoteCurrent: () => true, syncChecksBadge: vi.fn(), fetchChecks, currentGeneration: 1,
+      setTimeout: (callback: () => void) => { timers.push(callback); return timers.length; },
+      clearTimeout: vi.fn(), filePostsOpen: 0, thumbRuns: 0, CHECKS_DELAY_MS: 300,
+    });
+    h.call("checksWait");
+    expect(h.call("remoteSelectFrame", owner.vp, 12)).toBe(true);
+    expect(owner.queuedFrame).toBe(12);
+    expect(checks.token).toBe(2);
+    timers.shift()?.();
+    expect(fetchChecks).not.toHaveBeenCalled();
+    timers.shift()?.();
+    expect(fetchChecks).not.toHaveBeenCalled();
+
+    owner.queuedFrame = null;
+    owner.frame = 12;
+    pair.showBusy = true;
+    timers.shift()?.();
+    expect(fetchChecks).not.toHaveBeenCalled();
+    pair.showBusy = false;
+    timers.shift()?.();
+    expect(fetchChecks).not.toHaveBeenCalled();
+    owner.publishedFrame = 12;
+    h.call("checksRemoteActivity", owner);
+    timers.shift()?.();
+    expect(fetchChecks).not.toHaveBeenCalled();
+    timers.shift()?.();
+    expect(fetchChecks).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(target.report).toEqual({ report: { findings: [] } }));
+  });
+
+  it("checks the remote quiet token again after loading the report reader", async () => {
+    const owner = { queuedFrame: null as number | null, frame: 0, publishedFrame: 0 };
+    const target = { owner, pair: { showBusy: false } };
+    const checks = { remote: target, token: 2 };
+    const checksStaged = vi.fn(async () => ({ report: "{}" }));
+    const checksReaderModule = Promise.resolve({ readConformanceReport: () => ({ ok: true, report: { findings: [] } }) });
+    const h = page(["fetchChecks", "checksBusy"], {
+      checks, checksStaged, checksReaderModule, filePostsOpen: 0, thumbRuns: 0,
+      CHECKS_MAX_BYTES: 2 * 1024 * 1024, CHECKS_MAX_FINDINGS: 4096,
+    });
+    const signal = new AbortController().signal;
+    const readyToPost = () => checks.token === 2 && !h.call("checksBusy", target);
+    const automatic = h.call<Promise<unknown>>("fetchChecks", target, true, () => true, signal, readyToPost);
+    checks.token = 3;
+    owner.queuedFrame = 12;
+    await expect(automatic).resolves.toEqual({ deferred: true });
+    expect(checksStaged).not.toHaveBeenCalled();
+    await expect(h.call<Promise<unknown>>("fetchChecks", target, true, () => true, signal, () => true))
+      .resolves.toEqual({ report: { findings: [] } });
+    expect(checksStaged).toHaveBeenCalledTimes(1);
+  });
+
+  it("upgrades the pending report when Headers explicitly requests the same target", async () => {
+    const owner = { queuedFrame: null as number | null, frame: 0, publishedFrame: 0, frameFailed: false };
+    const target = { owner, pair: { showBusy: false }, report: null };
+    const checks = { remote: target, shown: target, token: 2, due: { target, explicit: false }, job: null, timer: 0 };
+    const checksStaged = vi.fn(async () => ({ report: "{}" }));
+    let ready: () => void = () => undefined;
+    const checksReaderModule = new Promise(resolve => {
+      ready = () => resolve({ readConformanceReport: () => ({ ok: true, report: { findings: [] } }) });
+    });
+    const h = page(["pumpChecks", "checksBusy", "checksResult", "fetchChecks", "checksNow"], {
+      checks, checksStaged, checksReaderModule, currentGeneration: 1, checksRemoteCurrent: () => true,
+      filePostsOpen: 0, thumbRuns: 0, CHECKS_MAX_BYTES: 2 * 1024 * 1024, CHECKS_MAX_FINDINGS: 4096,
+    });
+    const automatic = h.call<Promise<void>>("pumpChecks");
+    h.call("checksNow", target);
+    owner.queuedFrame = 12;
+    checks.token = 3;
+    ready();
+    await automatic;
+    expect(checksStaged).toHaveBeenCalledTimes(1);
+    expect(target.report).toEqual({ report: { findings: [] } });
+    owner.queuedFrame = null;
+    owner.frame = 12;
+    owner.frameFailed = true;
+    expect(h.call("checksBusy", target)).toBe(false);
+  });
+
+  it("uses one selected-instance request with exact echo and retires only its own pending entry", async () => {
+    const postMessage = vi.fn();
+    const pair = { dead: false, pending: new Map(), decode: { postMessage } };
+    const owner = {};
+    const target = { owner, pair, decodeGeneration: 54, study: "2.25.1", series: "2.25.2", instance: "2.25.3" };
+    const h = page(["checksStaged", "remoteDecodeReply"], {
+      remoteNextRpcId: () => 8, checksRemoteCurrent: () => true,
+    });
+    const metadata = { worker: "decode", kind: "metadata", handle: vi.fn() };
+    pair.pending.set(6, metadata);
+    const start = (signal: AbortSignal) => h.call<Promise<unknown>>("checksStaged", target, signal);
+    const deliver = (reply: Record<string, unknown>) => h.call("remoteDecodeReply", pair, reply);
+    const reply = { kind: "checks-staged", id: 8, decodeGeneration: 54,
+      study: "2.25.1", series: "2.25.2", instance: "2.25.3", report: "{}" };
+
+    const first = start(new AbortController().signal);
+    expect(postMessage).toHaveBeenCalledExactlyOnceWith({
+      kind: "checks-staged", id: 8, decodeGeneration: 54,
+      study: "2.25.1", series: "2.25.2", instance: "2.25.3",
+    });
+    deliver({ ...reply, id: 6 });
+    expect(pair.pending.get(6)).toBe(metadata);
+    expect(pair.pending.has(8)).toBe(true);
+    deliver({ ...reply, decodeGeneration: 53 });
+    await expect(first).resolves.toBeNull();
+    expect(pair.pending.has(8)).toBe(false);
+
+    const second = start(new AbortController().signal);
+    deliver(reply);
+    await expect(second).resolves.toEqual(reply);
+
+    const controller = new AbortController();
+    const retired = start(controller.signal);
+    controller.abort();
+    deliver(reply);
+    await expect(retired).resolves.toBeNull();
+    expect(pair.pending.get(6)).toBe(metadata);
+    expect(metadata.handle).not.toHaveBeenCalled();
+  });
+
+  it("retires a transient local worker immediately and ignores its captured late callback", async () => {
+    const file = { size: 4 };
+    const body = new ArrayBuffer(file.size);
+    const terminated = vi.fn();
+    const postMessage = vi.fn();
+    let resolveWorker: (worker: WorkerProbe) => void = () => undefined;
+    const constructed = new Promise<WorkerProbe>((resolve) => { resolveWorker = resolve; });
+    const spawn = vi.fn<(url: string, options: WorkerOptions, worker: WorkerProbe) => void>();
+    class WorkerProbe {
+      onmessage: ((event: { data: unknown }) => void) | null = null;
+      postMessage = postMessage;
+      terminate = terminated;
+      constructor(url: string, options: WorkerOptions) {
+        spawn(url, options, this);
+        resolveWorker(this);
+      }
+    }
+    const h = page(["checksPart10"], {
+      checksReadFile: () => Promise.resolve(body), checksNextId: 1,
+      Worker: WorkerProbe, changedFiles: new WeakSet(),
+    });
+    const controller = new AbortController();
+    const result = h.call<Promise<unknown>>("checksPart10", file, () => !controller.signal.aborted, controller.signal);
+    const worker = await constructed;
+    expect(spawn).toHaveBeenCalledExactlyOnceWith("/decode-worker.js", { type: "module" }, worker);
+    expect(postMessage).toHaveBeenCalledExactlyOnceWith({ kind: "checks-part10", id: 1, body }, [body]);
+    const late = worker.onmessage;
+    expect(late).toBeTypeOf("function");
+    controller.abort();
+    late?.({ data: { kind: "checks-part10", id: 1, report: "{}" } });
+    await expect(result).resolves.toBeNull();
+    expect(terminated).toHaveBeenCalledTimes(1);
+  });
+
+  it("caches a late same-open result under its file without repainting a newer viewport", async () => {
+    const first = {}, second = {};
+    type Result = { report: { findings: unknown[] } };
+    let finish: (result: Result) => void = () => undefined;
+    const pendingResult = new Promise<Result>((resolve) => { finish = resolve; });
+    const checks = { reports: new Map(), remote: null, job: null, shown: first, due: { target: first, explicit: false },
+      sheet: { target: first }, token: 1 };
+    const syncChecksBadge = vi.fn(), paintChecks = vi.fn();
+    const h = page(["pumpChecks", "checksResult", "checksBusy"], {
+      checks, syncChecksBadge, paintChecks, fetchChecks: () => pendingResult,
+      openFiles: new WeakSet([first, second]), changedFiles: new WeakSet(), currentGeneration: 7,
+      filePostsOpen: 0, thumbRuns: 0, CHECKS_CAP: 512,
+    });
+    const pending = h.call<Promise<void>>("pumpChecks");
+    checks.shown = second;
+    checks.sheet = { target: second };
+    const result = { report: { findings: [{}] } };
+    finish(result);
+    await pending;
+    expect(checks.reports.get(first)).toBe(result);
+    expect(checks.reports.has(second)).toBe(false);
+    expect(syncChecksBadge).not.toHaveBeenCalled();
+    expect(paintChecks).not.toHaveBeenCalled();
+    expect(checks.job).toBeNull();
   });
 });

@@ -9815,7 +9815,11 @@ fn the_page_shows_the_conformance_checks() -> Result<(), String> {
             "checksScope.textContent = report.scope;",
             "\"The checks need the library build. Run npm run build in the repository, then start the viewer again.\"",
             // Never beside a folder read or a thumbnail run.
-            "if (filePostsOpen > 0 || thumbRuns > 0) {",
+            "if (!explicit && checksBusy(target)) {",
+            "if (filePostsOpen > 0 || thumbRuns > 0) return true;",
+            "import(\"/lib/ocelli-core/conformance.js\")",
+            "kind: \"checks-part10\", id, body }, [body]",
+            "kind: \"checks-staged\", id, decodeGeneration, study, series, instance",
         ],
         "the conformance checks",
     )?;
@@ -9831,9 +9835,9 @@ fn the_page_shows_the_conformance_checks() -> Result<(), String> {
     if !(sheet < checks && checks < table) {
         return Err("the Checks section is not inside the sheet above the table".to_owned());
     }
-    // One function sends the request, and every `POST /file` is counted, so
-    // the wait in `checksDue` sees each of them.
-    if page.matches("fetch(\"/conformance\"").count() != 2
+    // The page checks in the decode worker and counts each `POST /file`
+    // so the quiet dispatcher sees all of them.
+    if page.contains("fetch(\"/conformance\"")
         || page.matches("fetch(\"/file\"").count() != 1
         || !page.contains("filePostsOpen += 1;\n  try {\n    return await fetch(\"/file\"")
     {
@@ -11516,7 +11520,8 @@ fn the_local_headers_sheet_resolves_no_tier_and_paints_text_by_kind() -> Result<
         "function closeModal() {",
         "async function postHeaders(file) {",
         "function remoteLocalAction(vp) {",
-        "function checksNow(file) {",
+        "function checksOpen(target, vp, token, error = \"\") {",
+        "function checksNow(target) {",
         "function paintChecks() {",
         // The remote half's sheet functions, which ask the decode worker by
         // message and must name no tier, adapter or worker script either.
@@ -11526,7 +11531,6 @@ fn the_local_headers_sheet_resolves_no_tier_and_paints_text_by_kind() -> Result<
         "function remoteHeadersSettle() {",
         "function remoteHeadersRelease(local) {",
         "function remoteHeadersRetire() {",
-        "function paintRemoteChecks() {",
     ] {
         sheet.push_str(block_from(page, start)?);
     }
