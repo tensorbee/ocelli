@@ -516,11 +516,25 @@
     border-radius: 4px;
     font-size: 12px;
   }
-  .fusion-controls:not([hidden]) {
+  .mpr-bar:has(.fusion-side:not([hidden])) {
+    width: max-content;
+    max-width: calc(100% - 12px);
+    flex-wrap: wrap;
+  }
+  .fusion-controls:not([hidden]), .fusion-side:not([hidden]) {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 6px;
   }
+  .fusion-side {
+    margin: 0;
+    padding: 2px 4px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+  }
+  .fusion-side label { display: flex; align-items: center; gap: 3px; }
+  .fusion-side input[type="checkbox"] { width: auto; }
   .mpr-bar input {
     width: 5em;
   }
@@ -1157,8 +1171,32 @@
       <span class="mpr-slab-readout" hidden></span>
       <div class="fusion-controls" hidden>
         <label>Overlay <viewer-select><select class="fusion-overlay" aria-label="Fusion overlay"></select></viewer-select></label>
-        <label hidden>Base opacity <input class="fusion-base-opacity" type="range" min="0" max="1" step="0.05" aria-label="Fusion base opacity"></label>
-        <label hidden>Overlay opacity <input class="fusion-front-opacity" type="range" min="0" max="1" step="0.05" aria-label="Fusion overlay opacity"></label>
+        <fieldset class="fusion-side" data-fusion-side="back" hidden>
+          <legend>Base</legend>
+          <label>Level <input type="number" step="any" data-fusion-field="centre" aria-label="Fusion base window level"></label>
+          <label>Width <input type="number" step="any" data-fusion-field="width" aria-label="Fusion base window width"></label>
+          <label>Function <viewer-select><select data-fusion-field="function" aria-label="Fusion base window function">
+            <option value="0">Linear</option><option value="1">Linear exact</option><option value="2">Sigmoid</option>
+          </select></viewer-select></label>
+          <label>Invert <input type="checkbox" data-fusion-field="invert" aria-label="Fusion base invert"></label>
+          <label>Opacity <input type="range" min="0" max="1" step="0.05" data-fusion-field="opacity" aria-label="Fusion base opacity"></label>
+          <label>Palette <viewer-select><select data-fusion-field="preset" aria-label="Fusion base palette">
+            <option value="0">Grayscale</option><option value="1">Stops</option>
+          </select></viewer-select></label>
+        </fieldset>
+        <fieldset class="fusion-side" data-fusion-side="front" hidden>
+          <legend>Overlay</legend>
+          <label>Level <input type="number" step="any" data-fusion-field="centre" aria-label="Fusion overlay window level"></label>
+          <label>Width <input type="number" step="any" data-fusion-field="width" aria-label="Fusion overlay window width"></label>
+          <label>Function <viewer-select><select data-fusion-field="function" aria-label="Fusion overlay window function">
+            <option value="0">Linear</option><option value="1">Linear exact</option><option value="2">Sigmoid</option>
+          </select></viewer-select></label>
+          <label>Invert <input type="checkbox" data-fusion-field="invert" aria-label="Fusion overlay invert"></label>
+          <label>Opacity <input type="range" min="0" max="1" step="0.05" data-fusion-field="opacity" aria-label="Fusion overlay opacity"></label>
+          <label>Palette <viewer-select><select data-fusion-field="preset" aria-label="Fusion overlay palette">
+            <option value="0">Grayscale</option><option value="1">Stops</option>
+          </select></viewer-select></label>
+        </fieldset>
         <button type="button" class="fusion-close" hidden>End fusion</button>
       </div>
     </div>
@@ -14621,7 +14659,7 @@ function typingTarget(event) {
   // one fell through to the shortcuts: the digits chose window rows, an
   // arrow stepped the still index, "-" zoomed and Backspace deleted a
   // selected mark while the reader edited the angle.
-  return type === "text" || type === "search" || type === "number";
+  return type === "text" || type === "search" || type === "number" || Boolean(node.hasAttribute?.("data-fusion-field"));
 }
 
 function togglePlay() {
@@ -16283,8 +16321,7 @@ function ensureViewport(cell) {
       mprSlabReadout: node.querySelector(".mpr-slab-readout"),
       fusionBar: node.querySelector(".fusion-controls"),
       fusionOverlay: node.querySelector(".fusion-overlay"),
-      fusionBaseOpacity: node.querySelector(".fusion-base-opacity"),
-      fusionFrontOpacity: node.querySelector(".fusion-front-opacity"),
+      fusionSides: node.querySelectorAll("[data-fusion-side]"),
       fusionClose: node.querySelector(".fusion-close"),
       corners: {
         tl: node.querySelector(".overlay.tl"),
@@ -16323,8 +16360,10 @@ function ensureViewport(cell) {
       const value = vp.dom.fusionOverlay.value;
       if (value !== "") volumeFusionEnter(vp, viewports[Number(value)]);
     });
-    vp.dom.fusionBaseOpacity.addEventListener("input", () => volumeFusionOpacity(vp, "back", vp.dom.fusionBaseOpacity.valueAsNumber));
-    vp.dom.fusionFrontOpacity.addEventListener("input", () => volumeFusionOpacity(vp, "front", vp.dom.fusionFrontOpacity.valueAsNumber));
+    for (const side of vp.dom.fusionSides) {
+      side.addEventListener("input", (event) => volumeFusionControl(vp, side, event));
+      side.addEventListener("change", (event) => volumeFusionControl(vp, side, event));
+    }
     vp.dom.fusionClose.addEventListener("click", () => volumeFusionLeave(vp, true));
     const readAngle = (input, field) => {
       input.addEventListener("change", () => {
@@ -18669,13 +18708,56 @@ function volumeFusionEnter(vp, overlay) {
   if (!sent && vp.mprFusion === fusion) volumeFusionLeave(vp, false);
 }
 
-function volumeFusionOpacity(vp, side, opacity) {
+const FUSION_APPEARANCE_FIELDS = ["centre", "width", "opacity", "invert", "function", "preset"];
+
+function volumeFusionControl(vp, side, event) {
+  const input = event.target;
+  const field = input?.dataset?.fusionField;
+  if (!FUSION_APPEARANCE_FIELDS.includes(field) || (field === "opacity" ? event.type !== "input" : event.type !== "change")) return;
+  const value = input.type === "checkbox" ? Number(input.checked)
+    : input.tagName === "SELECT" ? Number(input.value) : input.valueAsNumber;
+  volumeFusionSetting(vp, side.dataset.fusionSide, field, value);
+}
+
+function volumeFusionSetting(vp, side, field, value) {
   const fusion = vp.mprFusion;
-  if (!fusion || !Number.isFinite(opacity) || opacity < 0 || opacity > 1 ||
-      fusion.settings[side].opacity === opacity) return;
-  fusion.settings[side].opacity = opacity;
+  if (!fusion || (side !== "back" && side !== "front") || !FUSION_APPEARANCE_FIELDS.includes(field)) return;
+  const current = fusion.settings[side];
+  const valid = typeof value === "number" && Number.isFinite(Math.fround(value)) && (
+    field === "invert" || field === "preset" ? value === 0 || value === 1
+      : field === "function" ? value === 0 || value === 1 || value === 2
+        : field !== "opacity" || (value >= 0 && value <= 1)
+  );
+  if (!valid) {
+    volumeRefuseSentence({ name: "fusion-controls" });
+    volumeFusionSync(vp, { [side]: [field] });
+    return;
+  }
+  // Compare in the actual f32 wire representation so an equal control
+  // never schedules another draw merely due to decimal formatting.
+  if (Math.fround(current[field]) === Math.fround(value)) return;
+  fusion.settings = { ...fusion.settings, [side]: { ...current, [field]: value } };
   fusion.dirty = true;
   volumeSchedule();
+}
+
+function volumeFusionAppearanceEquals(left, right) {
+  return ["back", "front"].every((side) =>
+    FUSION_APPEARANCE_FIELDS.every((field) => Math.fround(left[side][field]) === Math.fround(right[side][field])));
+}
+
+function volumeFusionRestoreAppearance(fusion, refused) {
+  const restored = { back: { ...fusion.applied.back }, front: { ...fusion.applied.front } };
+  const changed = { back: [], front: [] };
+  for (const side of ["back", "front"]) {
+    for (const field of FUSION_APPEARANCE_FIELDS) {
+      const latest = fusion.settings[side][field];
+      if (latest !== refused[side][field]) restored[side][field] = latest;
+      else if (restored[side][field] !== latest) changed[side].push(field);
+    }
+  }
+  fusion.settings = restored;
+  return changed;
 }
 
 function volumeFusionFlush(vp) {
@@ -18688,13 +18770,15 @@ function volumeFusionFlush(vp) {
   // Leave size changes pending while this private surface is adopted.
   if (fusion.serial === null || fusion.inFlight || !fusion.dirty) return true;
   fusion.dirty = false;
+  const appearance = fusion.settings;
+  if (fusion.applied && volumeFusionAppearanceEquals(appearance, fusion.applied)) return true;
   fusion.inFlight = true;
   const id = volumeNextId++;
   const request = {
     kind: "fusion", id, viewport: vp.cell, generation: fusion.back.generation, serial: fusion.serial,
     mode: fusion.mode, index: fusion.index,
-    back: { ...volumeFusionPair(fusion.back), ...fusion.settings.back },
-    front: { ...volumeFusionPair(fusion.front), ...fusion.settings.front },
+    back: { ...volumeFusionPair(fusion.back), ...appearance.back },
+    front: { ...volumeFusionPair(fusion.front), ...appearance.front },
   };
   const sent = volumeSend(request, null, (reply) => {
     if (!volumeFusionCurrent(vp, fusion)) {
@@ -18710,18 +18794,16 @@ function volumeFusionFlush(vp) {
         volumeFusionLeave(vp, false);
         return;
       }
-      if (!fusion.dirty) {
-        fusion.settings.back.opacity = fusion.applied.back;
-        fusion.settings.front.opacity = fusion.applied.front;
-      }
+      volumeFusionSync(vp, volumeFusionRestoreAppearance(fusion, appearance));
     } else {
       if (!fusion.applied) {
         clearCursor(vp);
         volumeSentence("Fusion displayed.");
       }
-      fusion.applied = { back: request.back.opacity, front: request.front.opacity };
+      fusion.applied = appearance;
       volumeLayout(vp);
     }
+    fusion.dirty = !volumeFusionAppearanceEquals(fusion.settings, fusion.applied);
     syncVolumeBar(vp);
     if (fusion.dirty) volumeSchedule();
   });
@@ -18729,8 +18811,8 @@ function volumeFusionFlush(vp) {
   return true;
 }
 
-function volumeFusionSync(vp) {
-  const { fusionBar, fusionOverlay, fusionBaseOpacity, fusionFrontOpacity, fusionClose } = vp.dom;
+function volumeFusionSync(vp, restore = null) {
+  const { fusionBar, fusionOverlay, fusionSides, fusionClose } = vp.dom;
   const fusion = vp.mprFusion;
   const choices = shownViewports().filter((other) => other !== vp);
   fusionBar.hidden = !fusion && (!vp.mprMode || vp.remoteDisplayed || vp.mprRemote || choices.length === 0);
@@ -18743,12 +18825,23 @@ function volumeFusionSync(vp) {
   }
   setViewerSelect(fusionOverlay, fusion ? String(fusion.front.vp.cell) : "");
   fusionOverlay.disabled = Boolean(fusion);
-  fusionBaseOpacity.closest("label").hidden = !fusion;
-  fusionFrontOpacity.closest("label").hidden = !fusion;
   fusionClose.hidden = !fusion;
-  if (!fusion) return;
-  fusionBaseOpacity.value = String(fusion.settings.back.opacity);
-  fusionFrontOpacity.value = String(fusion.settings.front.opacity);
+  for (const side of fusionSides) {
+    side.hidden = !fusion;
+    if (!fusion) continue;
+    const name = side.dataset.fusionSide;
+    const appearance = fusion.settings[name];
+    for (const control of side.querySelectorAll("[data-fusion-field]")) {
+      const field = control.dataset.fusionField;
+      const value = appearance[field];
+      if (control.type === "checkbox") control.checked = Boolean(value);
+      else if (control.tagName === "SELECT") setViewerSelect(control, String(value));
+      else if (restore?.[name]?.includes(field) || control.type !== "number" || control !== document.activeElement) {
+        // A number field may still have an uncommitted typed value.
+        if (control.valueAsNumber !== value) control.value = String(value);
+      }
+    }
+  }
 }
 
 // The orientation mode's one entry point, the per-cell select and the MPR

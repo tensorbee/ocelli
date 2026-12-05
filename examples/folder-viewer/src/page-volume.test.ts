@@ -48,10 +48,10 @@ function page(names: string[], globals: Record<string, unknown> = {}) {
   }
   const context = createContext({ Error, AbortController, Number, Map, Set, Array, Object, Promise, JSON, Math, Boolean, String, isNaN, parseInt, parseFloat, viewports: [], ...globals });
   for (const [name, text] of constants) {
-    if (names.includes(name) && name.startsWith("VOLUME_")) runInContext(text, context);
+    if (names.includes(name) && /^(VOLUME|FUSION)_/.test(name)) runInContext(text, context);
   }
   for (const name of names) {
-    if (!name.startsWith("VOLUME_")) {
+    if (!/^(VOLUME|FUSION)_/.test(name)) {
       const text = functions.get(name) ?? constants.get(name);
       if (!text) throw new Error("missing actual page function " + name);
       runInContext(text, context);
@@ -1931,7 +1931,7 @@ describe("F254 settled local fusion page", () => {
       mprShownSnap: { seq: 6 }, mprSendSeq: 6, mprFacts: { width: 32, height: 16 },
       mprWindow: { center: cell ? 35 : 2, width: 2, fn: "LINEAR" },
       mprSentWidth: 300, mprSentHeight: 220,
-      mprFusion: null as null | { applied: { back: number; front: number } | null },
+      mprFusion: null as null | { applied: Record<string, Record<string, number>> | null },
       mprPlaneDirty: false, dom: { fusionBar: {} },
     });
     const base = makeView(0, "base", 11);
@@ -1941,11 +1941,13 @@ describe("F254 settled local fusion page", () => {
     const layout = vi.fn();
     const ordinaryPlane = vi.fn();
     const refuse = vi.fn();
+    const syncFusion = vi.fn();
     const worker = {};
     const p = page([
       "volumeFusionSource", "volumeFusionCurrent", "volumeFusionPair", "volumeFusionMatches",
       "volumeFusionRelease", "volumeFusionLeave", "volumeFusionSourceLeaving", "volumeFusionEnter",
-      "volumeFusionOpacity", "volumeFusionFlush", "volumeFlush", "mprCell", "volumeWindowMessage", "volumeWindowFnWire",
+      "volumeFusionControl", "volumeFusionSetting", "volumeFusionAppearanceEquals", "volumeFusionRestoreAppearance",
+      "FUSION_APPEARANCE_FIELDS", "volumeFusionFlush", "volumeFlush", "mprCell", "volumeWindowMessage", "volumeWindowFnWire",
     ], {
       volumeWorker: worker, volumeSpawn: 2, volumeNextId: 1,
       volumeSeriesIds: new Map([["base", 5], ["overlay", 7]]),
@@ -1956,13 +1958,13 @@ describe("F254 settled local fusion page", () => {
       },
       volumeSchedule: schedule, volumeLayout: layout, volumeRefuseSentence: refuse,
       volumeCursorQueued: null, volumeSendPlane: ordinaryPlane,
-      volumeSentence: vi.fn(), syncVolumeBar: vi.fn(), volumeFusionSync: vi.fn(), clearCursor: vi.fn(),
+      volumeSentence: vi.fn(), syncVolumeBar: vi.fn(), volumeFusionSync: syncFusion, clearCursor: vi.fn(),
     });
     const pair = { back: { series: 5, residencyId: 11 }, front: { series: 7, residencyId: 13 } };
     const serial = 0xfedc_ba98_7654_3210n;
     const prepared = { kind: "fusionPrepared", id: 1, viewport: 0, generation: 3, ok: true, serial, ...pair };
     const drawn = { ...prepared, kind: "fusionFacts", id: 2, mode: 1, index: 4 };
-    return { p, base, overlay, messages, layout, refuse, prepared, drawn, serial, pair, ordinaryPlane };
+    return { p, base, overlay, messages, layout, refuse, syncFusion, prepared, drawn, serial, pair, ordinaryPlane };
   }
 
   it("adopts both held sources without staging or constructing and waits for exact applied facts", () => {
@@ -1973,8 +1975,8 @@ describe("F254 settled local fusion page", () => {
     expect(messages).toHaveLength(1);
     messages[0]?.done?.(prepared);
     expect(base.mprFusion?.applied).toBeNull();
-    p.call("volumeFusionOpacity", base, "front", 0.25);
-    p.call("volumeFusionOpacity", base, "front", 0.75);
+    p.call("volumeFusionSetting", base, "front", "opacity", 0.25);
+    p.call("volumeFusionSetting", base, "front", "opacity", 0.75);
     expect(p.call("volumeFusionFlush", base)).toBe(true);
     expect(messages[1]?.message).toEqual({
       kind: "fusion", id: 2, viewport: 0, generation: 3, serial, mode: 1, index: 4,
@@ -1983,7 +1985,7 @@ describe("F254 settled local fusion page", () => {
     });
     expect(layout).not.toHaveBeenCalled();
     messages[1]?.done?.(drawn);
-    expect(base.mprFusion?.applied).toEqual({ back: 1, front: 0.75 });
+    expect(base.mprFusion?.applied).toMatchObject({ back: { opacity: 1 }, front: { opacity: 0.75 } });
     expect(layout).toHaveBeenCalledExactlyOnceWith(base);
     expect(overlay.mprResidency).toBe(13);
     expect(overlay.mprFusion).toBeNull();
@@ -1991,6 +1993,73 @@ describe("F254 settled local fusion page", () => {
     expect(base.mprFusion).toBeNull();
     expect(base.mprPlaneDirty).toBe(true);
     expect(messages[2]?.message).toEqual({ kind: "fusion-release", id: 3, viewport: 0, generation: 3, serial });
+  });
+
+  it("batches the two sets of actual control values into one draw and idles on a wire-equal repeat", () => {
+    const { p, base, overlay, messages, prepared, drawn, pair } = setup();
+    p.call("volumeFusionEnter", base, overlay);
+    messages[0]?.done?.(prepared);
+    const control = (side: string, field: string, values: object, type = "change") =>
+      p.call("volumeFusionControl", base, { dataset: { fusionSide: side } }, {
+        type, target: { dataset: { fusionField: field }, ...values },
+      });
+    control("back", "centre", { type: "number", valueAsNumber: 12.3 }, "input");
+    control("back", "centre", { type: "number", valueAsNumber: 12.3 });
+    control("back", "width", { type: "number", valueAsNumber: 9 });
+    control("back", "function", { tagName: "SELECT", value: "1" });
+    control("back", "opacity", { type: "range", valueAsNumber: 0.7 }, "input");
+    control("front", "centre", { type: "number", valueAsNumber: -4 });
+    control("front", "function", { tagName: "SELECT", value: "2" });
+    control("front", "invert", { type: "checkbox", checked: true });
+    control("front", "preset", { tagName: "SELECT", value: "1" });
+    expect(messages).toHaveLength(1);
+    p.call("volumeFusionFlush", base);
+    expect(messages).toHaveLength(2);
+    expect(messages[1]?.message).toMatchObject({
+      back: { ...pair.back, centre: 12.3, width: 9, function: 1, opacity: 0.7, invert: 0, preset: 0 },
+      front: { ...pair.front, centre: -4, width: 2, function: 2, opacity: 0.5, invert: 1, preset: 1 },
+    });
+    messages[1]?.done?.(drawn);
+    control("back", "centre", { type: "number", valueAsNumber: Math.fround(12.3) });
+    control("front", "preset", { tagName: "SELECT", value: "0" });
+    control("front", "preset", { tagName: "SELECT", value: "1" });
+    p.call("volumeFusionFlush", base);
+    expect(messages).toHaveLength(2);
+  });
+
+  it("restores rejected controls without dropping new edits queued during the refusal", () => {
+    const { p, base, overlay, messages, prepared, drawn, refuse, syncFusion } = setup();
+    p.call("volumeFusionEnter", base, overlay);
+    messages[0]?.done?.(prepared);
+    p.call("volumeFusionFlush", base);
+    messages[1]?.done?.(drawn);
+    const confirmed = base.mprFusion?.applied;
+    p.call("volumeFusionSetting", base, "back", "width", 0);
+    p.call("volumeFusionSetting", base, "front", "preset", 1);
+    p.call("volumeFusionFlush", base);
+    expect(messages[2]?.message).toMatchObject({ back: { width: 0 }, front: { preset: 1 } });
+    p.call("volumeFusionSetting", base, "back", "centre", 8);
+    p.call("volumeFusionSetting", base, "front", "invert", 1);
+    p.call("volumeFusionFlush", base);
+    expect(messages).toHaveLength(3);
+    const rejected = { kind: "status", id: 3, viewport: 0, generation: 3, ok: false, name: "window" };
+    messages[2]?.done?.(rejected);
+    expect(refuse).toHaveBeenCalledExactlyOnceWith(rejected);
+    expect(base.mprFusion?.applied).toBe(confirmed);
+    expect(syncFusion).toHaveBeenCalledExactlyOnceWith(base, { back: ["width"], front: ["preset"] });
+    p.call("volumeFusionFlush", base);
+    expect(messages[3]?.message).toMatchObject({ back: { centre: 8, width: 2 }, front: { invert: 1, preset: 0 } });
+    messages[3]?.done?.({ ...drawn, id: 4 });
+    expect(base.mprFusion?.applied).toMatchObject({ back: { centre: 8, width: 2 }, front: { invert: 1, preset: 0 } });
+  });
+
+  it("keeps keyboard navigation on the fusion opacity and invert inputs", () => {
+    const p = page(["typingTarget"]);
+    for (const type of ["range", "checkbox"]) {
+      const target = { tagName: "INPUT", type, hasAttribute: (name: string) => name === "data-fusion-field" };
+      expect(p.call("typingTarget", { target })).toBe(true);
+      expect(p.call("typingTarget", { target: { tagName: "INPUT", type } })).toBe(false);
+    }
   });
 
   it("flushes fusion and the companion ordinary plane in the same frame", () => {
