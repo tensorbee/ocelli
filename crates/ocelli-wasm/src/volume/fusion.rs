@@ -241,6 +241,15 @@ impl VolumeWorker {
 }
 
 impl VolumeWorker {
+    /// Device recovery keeps the committed pair and retires encoded
+    /// leases and prepared pairs that have never presented.
+    pub(super) fn retire_unapplied_fusion_for_recovery(&mut self) {
+        self.retire_local_fusion_stages_for_recovery();
+        if let Some(ticket) = self.fusion.pending.take() {
+            self.release_fusion_sources(ticket);
+        }
+    }
+
     /// Source replacement and ordinary cell release retire both tickets.
     pub(super) fn retire_fusion_viewport(&mut self, viewport: u32) {
         self.retire_local_fusion_stages(viewport, None);

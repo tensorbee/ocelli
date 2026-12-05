@@ -4184,7 +4184,7 @@ impl VolumeWorker {
     /// own, D1's pass 10 ruling, so the re-show draws and reports the same
     /// plane.
     pub(crate) fn reshow_entries(&mut self) -> Vec<ReshowEntry> {
-        self.retire_local_fusion_stages_for_recovery();
+        self.retire_unapplied_fusion_for_recovery();
         let live: Vec<u64> = self.residencies.iter().map(|r| r.id).collect();
         let mut entries = Vec::new();
         for index in 0..CAPACITY {
@@ -7556,9 +7556,14 @@ mod glue {
             ),
             RecoveryAction::Rebuild => {
                 let recovered = crate::canvas::volume_recover_device().await?;
-                let entries = with_worker(|worker| Some(worker.reshow_entries()))
-                    .unwrap_or(None)
-                    .unwrap_or_default();
+                let entries = with_worker(|worker| {
+                    let mut entries = worker.reshow_entries();
+                    if let Some(fused) = worker.fusion_recovery_viewport() {
+                        entries.retain(|entry| entry.viewport != fused);
+                    }
+                    entries
+                })
+                .unwrap_or_default();
                 let surfaces = with_worker(|worker| Some(worker.gpu_surfaces()))
                     .unwrap_or(None)
                     .unwrap_or_default();
@@ -7695,6 +7700,7 @@ mod glue {
                         }
                     }
                 }
+                worker_result(super::VolumeWorker::reshow_fusion)?;
                 Ok(1)
             }
         }
@@ -9006,6 +9012,38 @@ mod tests {
         assert_eq!(volume_residency(12), front);
         assert_ne!(volume_construct(15, 1), 0);
         assert_eq!(volume_discard_remote_stage(16), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn fusion_recovery_releases_pending_pair_and_preserves_committed_pins()
+    -> Result<(), VolumeRefusal> {
+        reset();
+        for series in [17, 18, 19] {
+            stage_v(series);
+        }
+        with_worker(|worker| -> Result<(), VolumeRefusal> {
+            worker.bind_gpu_cell(0, 640.0, 480.0, 1.0)?;
+            let base = worker.construct(17, 0)?;
+            let back = fusion_source(17, base);
+            let active = worker.prepare_fusion(0, 8, [back, fusion_source(18, 0)])?;
+            worker.commit_fusion(active)?;
+            let held = worker.residency_of_series(18);
+            assert_ne!(held, 0);
+            let pending = worker.prepare_fusion(0, 9, [back, fusion_source(19, 0)])?;
+            assert_ne!(worker.residency_of_series(19), 0);
+
+            worker.reshow_entries();
+            assert_eq!(worker.residency_of_series(19), 0);
+            assert!(!worker.cancel_fusion(pending));
+            assert_eq!(worker.residency_of_series(17), base);
+            assert_eq!(worker.residency_of_series(18), held);
+            assert_eq!(worker.cell_residency(0), Some(u64::from(base)));
+            assert!(worker.cancel_fusion(active));
+            assert_eq!(worker.residency_of_series(18), 0);
+            Ok(())
+        })
+        .ok_or(VolumeRefusal::TableBusy)??;
         Ok(())
     }
 

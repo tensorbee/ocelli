@@ -1916,6 +1916,16 @@ async function dispatch(data) {
       await runRelease(request);
     }
   } catch (error) {
+    if (error?.refusalName === "device-lost") {
+      try {
+        // The lost operation stays refused. Recovery redraws the held
+        // requests before the next FIFO operation can address the device.
+        await guardedAsync("volumeRecover");
+      } catch {
+        // Keep the triggering refusal. A trapped rebuild already reports
+        // its trap and leaves the realm poisoned.
+      }
+    }
     replyRefusal(
       request === null ? correlationIdOf(data) : request.id,
       error,

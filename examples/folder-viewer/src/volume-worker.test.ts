@@ -572,6 +572,44 @@ it("qualifies a detached remote overlay's native initial window without altering
 });
 
 describe("the private F-254 fusion worker adapter", () => {
+  it("keeps the lost fusion draw refused and delays later draws until recovery completes", async () => {
+    let rebuilt: (value: number) => void = () => undefined;
+    const rebuilding = new Promise<number>((resolve) => { rebuilt = resolve; });
+    const recover = vi.fn(() => rebuilding);
+    const draw = vi.fn((request: DataView, reply: DataView) => {
+      expect(request.byteLength).toBe(80);
+      if (draw.mock.calls.length === 1) reply.setUint32(0, 32, true);
+      else writeFusionFacts(reply);
+      return true;
+    });
+    const realm = await bindCell(makeGlue({ volume_fusion_draw: draw, volumeRecover: recover, volume_residency: fusionResidency }));
+    const request = fusionRunningRequest();
+    send(realm, { ...request, id: 20 });
+    await vi.waitFor(() => expect(recover).toHaveBeenCalledOnce());
+    send(realm, { ...request, id: 21 });
+    await realSleep(0);
+    expect(draw).toHaveBeenCalledOnce();
+    rebuilt(1);
+    expect(await waitReply(20, "status")).toMatchObject({ ok: false, name: "device-lost", viewport: 2, generation: 1 });
+    expect(await waitReply(21, "fusionFacts")).toMatchObject({ ok: true, serial: FUSION_SERIAL });
+    expect(draw).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves the named device refusal if recovery itself is unavailable", async () => {
+    const recover = vi.fn(async () => { throw new Error("Device recreation is unavailable"); });
+    const draw = vi.fn((request: DataView, reply: DataView) => {
+      expect(request.byteLength).toBe(80);
+      reply.setUint32(0, 32, true);
+      return true;
+    });
+    const realm = await bindCell(makeGlue({ volume_fusion_draw: draw, volumeRecover: recover, volume_residency: fusionResidency }));
+    send(realm, fusionRunningRequest());
+    expect(await waitReply(3, "status")).toMatchObject({ ok: false, name: "device-lost" });
+    expect(latestReply(3, "fusionFacts")).toBeUndefined();
+    expect(recover).toHaveBeenCalledOnce();
+    expect(draw).toHaveBeenCalledOnce();
+  });
+
   it("correlates the native physical extent and rejects mismatched resize facts", async () => {
     const draw = vi.fn((request: DataView, reply: DataView) => {
       expect(request.byteLength).toBe(104);

@@ -367,6 +367,21 @@ fn write_ticket(view: &DataView, ticket: FusionTicket) {
 }
 
 impl VolumeWorker {
+    pub(in crate::volume) fn fusion_recovery_viewport(&self) -> Option<u32> {
+        let frame = self.fusion.applied?;
+        (self.fusion.active == Some(frame.ticket)).then_some(frame.ticket.viewport)
+    }
+
+    pub(in crate::volume) fn reshow_fusion(&mut self) -> Result<(), VolumeRefusal> {
+        if let Some(frame) = self.fusion.applied
+            && self.fusion.active == Some(frame.ticket)
+        {
+            self.fusion.applied =
+                Some(self.render_fusion(frame.ticket, frame.controls, &mut None)?);
+        }
+        Ok(())
+    }
+
     fn resize_fusion(
         &mut self,
         ticket: FusionTicket,
@@ -443,7 +458,9 @@ impl VolumeWorker {
                 if self.fusion.pending == Some(ticket) {
                     self.cancel_fusion(ticket);
                 }
-                if let Some(row) = staged {
+                if let Some(row) = staged
+                    && !matches!(refusal, VolumeRefusal::DeviceLost)
+                {
                     self.restore_fusion_surface(ticket.viewport, row);
                 }
                 Err(refusal)
@@ -457,6 +474,9 @@ impl VolumeWorker {
         controls: Controls,
         staged: &mut Option<ViewportId>,
     ) -> Result<AppliedFusion, VolumeRefusal> {
+        if super::super::glue::device_lost() {
+            return Err(VolumeRefusal::DeviceLost);
+        }
         let index = self.cell_index(ticket.viewport)?;
         let cell = self
             .cells

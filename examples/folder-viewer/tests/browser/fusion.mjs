@@ -233,6 +233,52 @@ function refuseNextFusionResize() {
   }
 }
 
+function retirePhysicalFusionDevice() {
+  const requestDevice = globalThis.GPUAdapter.prototype.requestDevice;
+  const configure = globalThis.GPUCanvasContext.prototype.configure;
+  const acquire = globalThis.GPUCanvasContext.prototype.getCurrentTexture;
+  const devices = new WeakMap();
+  const cells = new WeakMap();
+  const surfaceDevice = new WeakMap();
+  let opens = 0;
+  let active = null;
+  globalThis.addEventListener("message", ({ data }) => {
+    if (data?.kind === "stage" && data.canvas) cells.set(data.canvas, data.viewport);
+  });
+  const channel = new globalThis.BroadcastChannel("ocelli-f254-device-control");
+  channel.onmessage = ({ data }) => {
+    if (data !== "retire device" || !active) return;
+    const { device, notify } = active;
+    active = null;
+    notify({ reason: "unknown", message: "Synthetic recoverable loss for the fusion fixture" });
+    device.destroy();
+    channel.postMessage("retired");
+  };
+  globalThis.GPUAdapter.prototype.requestDevice = async function (descriptor) {
+    const device = await requestDevice.call(this, descriptor);
+    if (descriptor?.label !== "ocelli device") return device;
+    const original = device.lost;
+    let notify;
+    const notice = new Promise((resolve) => { notify = resolve; });
+    Object.defineProperty(device, "lost", { value: Promise.race([notice, original]) });
+    active = { device, notify };
+    devices.set(device, ++opens);
+    console.log(`[gpucount] fusion physical device ${opens}`);
+    return device;
+  };
+  globalThis.GPUCanvasContext.prototype.configure = function (configuration) {
+    const result = configure.call(this, configuration);
+    surfaceDevice.set(this, devices.get(configuration.device));
+    return result;
+  };
+  globalThis.GPUCanvasContext.prototype.getCurrentTexture = function () {
+    const texture = acquire.call(this);
+    const device = surfaceDevice.get(this);
+    if (device > 1) console.log(`[gpucount] fusion device ${device} acquired cell ${cells.get(this.canvas)}`);
+    return texture;
+  };
+}
+
 async function fusionResize(page, tier, applied, gpu, peer) {
   const held = await capturePlane(page, 0);
   const extent = { width: held.width - 80, height: held.height - 80, dpr: 1 };
@@ -302,6 +348,70 @@ async function fusionResize(page, tier, applied, gpu, peer) {
     ["plane", "resize", "construct", "release", "fusion-prepare"].includes(data.kind)), applied.request.id);
   assert.equal(displaced, false, "resize never switched the active pair back to an ordinary plane or restaged either source");
   console.log(`F-254 Tier ${tier}: rejected oversize and late resize, retained both physical canvases, and retried the exact extent without uploads`);
+}
+
+async function fusionDeviceRecovery(page, applied, gpu, peer, remote) {
+  const held = await capturePlane(page, 0);
+  const ownFacts = () => page.evaluate(() => {
+    const fusion = viewports[0].mprFusion;
+    return { extent: fusion.extent, appearance: fusion.applied, presentation: fusion.presentation };
+  });
+  const facts = await ownFacts();
+  const requested = remote?.requests.slice();
+  const inventory = remote?.offsets.slice();
+  assert.deepEqual(gpu.filter((line) => line.includes("fusion physical device")), ["[gpucount] fusion physical device 1"]);
+  await page.evaluate(() => new Promise((resolve, reject) => {
+    const channel = new window.BroadcastChannel("ocelli-f254-device-control");
+    const timeout = setTimeout(() => { channel.close(); reject(new Error("fusion device loss was not delivered")); }, 10000);
+    channel.onmessage = ({ data }) => {
+      if (data !== "retired") return;
+      clearTimeout(timeout);
+      channel.close();
+      resolve();
+    };
+    channel.postMessage("retire device");
+  }));
+  const opacity = cellAt(page, 0).locator('input[aria-label="Fusion overlay opacity"]');
+  const offer = () => opacity.evaluate((input) => {
+    input.valueAsNumber = 0.5;
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+  await offer();
+  const refused = await waitExchange(page, { command: "fusion", reply: "fusionFacts", after: applied.request.id, opacity: 0.5, preset: 1 });
+  assert.equal(refused.reply.ok, false);
+  assert.equal(refused.reply.name, "device-lost");
+  assert.equal(refused.reply.viewport, applied.request.viewport);
+  assert.equal(refused.reply.generation, applied.request.generation);
+  assert.equal(refused.request.serial, applied.reply.serial);
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.deepEqual(gpu.filter((line) => line.includes("fusion physical device")),
+    ["[gpucount] fusion physical device 1", "[gpucount] fusion physical device 2"]);
+  const replacement = gpu.filter((line) => line.includes("fusion device 2 acquired cell")).sort();
+  assert.deepEqual(replacement, peer
+    ? ["[gpucount] fusion device 2 acquired cell 0", "[gpucount] fusion device 2 acquired cell 1"]
+    : ["[gpucount] fusion device 2 acquired cell 0"]);
+  assert.deepEqual(await capturePlane(page, 0), held);
+  if (peer) assert.deepEqual(await capturePlane(page, 1), peer);
+  assert.deepEqual(await ownFacts(), facts);
+  assert.equal(await opacity.inputValue(), "0.25");
+  assert.equal(await page.evaluate((after) => window.__fusionTrace.filter(({ direction, data }) => direction === "out" &&
+    data.id > after && ["fusion", "fusion-prepare", "plane", "bytes", "construct", "remote-bytes", "fusion-local-bytes"].includes(data.kind)).length,
+  applied.request.id), 1, "the worker republishes the committed pair without a second page draw or source staging");
+  await page.mouse.move(0, 0);
+  await checkFusionProbe(page, applied, refused.request.id);
+
+  await offer();
+  const retried = await waitExchange(page, { command: "fusion", reply: "fusionFacts", after: refused.request.id, opacity: 0.5, preset: 1 });
+  assert.equal(retried.reply.ok, true, retried.reply.name);
+  assert.equal(retried.reply.serial, applied.reply.serial);
+  assert.deepEqual(retried.reply.back, applied.reply.back);
+  assert.deepEqual(retried.reply.front, applied.reply.front);
+  assert.deepEqual(retried.reply.rect, applied.reply.rect);
+  await checkPixels(page, retried.reply.rect, [0, 128, 255, 255]);
+  await checkFusionProbe(page, retried);
+  assert.deepEqual(remote?.requests, requested);
+  assert.deepEqual(remote?.offsets, inventory);
+  console.log(`F-254 Tier A ${remote ? "DICOMweb" : "two-cell local"}: replacement device republished the held RGBA and preserved the exact pair for retry`);
 }
 
 async function checkPixels(page, rect, expected) {
@@ -387,16 +497,16 @@ async function checkDetachedStaging(page, cutoff, prepare) {
   }
 }
 
-async function checkFusionProbe(page, applied) {
+async function checkFusionProbe(page, applied, after = applied.request.id) {
   const point = await cellAt(page, 0).locator(".mpr-plane").evaluate((canvas, rect) => {
     const box = canvas.getBoundingClientRect();
     const [left, top, width, height] = rect;
     return { x: box.left + (left + width * 0.75) / canvas.width * box.width,
       y: box.top + (top + height * 0.25) / canvas.height * box.height };
   }, applied.reply.rect);
-  await page.locator("#toggle-cross").click();
+  if (!await page.locator("#toggle-cross.active").count()) await page.locator("#toggle-cross").click();
   await page.mouse.move(point.x, point.y);
-  const probe = await waitExchange(page, { command: "fusion-probe", reply: "fusionProbe", after: applied.request.id });
+  const probe = await waitExchange(page, { command: "fusion-probe", reply: "fusionProbe", after });
   assert.equal(probe.reply.ok, true, probe.reply.name);
   assert.deepEqual([probe.request.column, probe.request.row], [1, 0]);
   assert.equal(probe.request.serial, applied.reply.serial);
@@ -411,7 +521,7 @@ async function checkFusionProbe(page, applied) {
   });
 }
 
-async function fusedDisplay(browser, url, folder, tier, direct, detachedRemote, resize) {
+async function fusedDisplay(browser, url, folder, tier, direct, detachedRemote, resize, recovery) {
   const cpu = tier === "C";
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
   page.setDefaultTimeout(30000);
@@ -424,7 +534,8 @@ async function fusedDisplay(browser, url, folder, tier, direct, detachedRemote, 
     const response = await route.fetch();
     const prefix = tier === "B" ? WEBGL_WRAP : "";
     const resizeControl = resize ? `(${refuseNextFusionResize})();\n` : "";
-    await route.fulfill({ response, body: prefix + GPU_COUNT_WRAP + resizeControl + await response.text() });
+    const recoveryControl = recovery ? `(${retirePhysicalFusionDevice})();\n` : "";
+    await route.fulfill({ response, body: prefix + GPU_COUNT_WRAP + resizeControl + recoveryControl + await response.text() });
   });
   const remote = detachedRemote ? await routeRemoteOverlay(page, new URL(url).origin) : null;
   await page.goto(url);
@@ -584,7 +695,7 @@ async function fusedDisplay(browser, url, folder, tier, direct, detachedRemote, 
   assert.equal(quarter.reply.rect[2], 2 * quarter.reply.rect[3], "the device rectangle fits the base's 2:1 physical extent");
   await checkPixels(page, quarter.reply.rect, [0, 64, 255, 255]);
   if (peerBefore) assert.deepEqual(await capturePlane(page, 1), peerBefore);
-  if (direct) await checkFusionProbe(page, quarter);
+  if (direct && !recovery) await checkFusionProbe(page, quarter);
 
   await postQuarter();
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -593,6 +704,7 @@ async function fusedDisplay(browser, url, folder, tier, direct, detachedRemote, 
   assert.deepEqual(later, [], "an equal settled opacity does not post another draw or start staging");
   await checkPixels(page, quarter.reply.rect, [0, 64, 255, 255]);
   if (resize) await fusionResize(page, tier, quarter, gpu, peerBefore);
+  if (recovery) await fusionDeviceRecovery(page, quarter, gpu, peerBefore, remote);
   console.log(`F-254 Tier ${tier}: public ${remote ? "DICOMweb" : "local"} fusion displayed RGBA 0, 64, 255, 255 at the four fitted pixel centers and reused its sampled planes`);
   if (direct) console.log(`F-254 detached ${remote ? "DICOMweb" : "folder"} overlay staged three slices and the public pointer reported Base 1, Overlay 35 at (1, 0, 2)`);
 }
@@ -605,7 +717,9 @@ async function main() {
   const remote = process.argv.includes("--direct-remote");
   const direct = remote || process.argv.includes("--direct-local");
   const resize = process.argv.includes("--resize");
+  const recovery = process.argv.includes("--recover");
   if (resize && (direct || tier === "C")) throw new Error("resize controls require an admitted GPU pair in two cells");
+  if (recovery && (resize || tier !== "A")) throw new Error("device recovery control requires Tier A without other injections");
   const { chromium } = await loadPlaywright();
   const binary = process.env.F254_VIEWER_BINARY ?? await ensureViewerBinary("release", true);
   const folder = mkdtempSync(join(tmpdir(), "ocelli-f254-fusion-"));
@@ -618,7 +732,7 @@ async function main() {
     try {
       const browser = await chromium.launch({ args: { A: GPU_ARGS, B: WEBGL_ARGS, C: TIER_C_ARGS }[tier] });
       try {
-        await fusedDisplay(browser, server.url, folder, tier, direct, remote, resize);
+        await fusedDisplay(browser, server.url, folder, tier, direct, remote, resize, recovery);
       } finally {
         await browser.close();
       }
