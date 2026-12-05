@@ -2329,12 +2329,12 @@ impl VolumeWorker {
             .get_mut(usize::try_from(viewport).unwrap_or(usize::MAX))
             .and_then(Option::as_mut)
             && cell.residency == id
-            && cell.ray.is_some()
         {
-            if crate::canvas::volume_release_ray_row(viewport).is_err() {
+            if cell.ray.is_some() && crate::canvas::volume_release_ray_row(viewport).is_err() {
                 return false;
             }
             cell.ray = None;
+            cell.ray_appearance = ray_appearance::RayAppearance::default();
         }
         residency.holds.remove(hold);
         let last = residency.holds.is_empty();

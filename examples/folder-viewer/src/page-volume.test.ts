@@ -230,6 +230,83 @@ describe("F255 3D volume presentation", () => {
   });
 });
 
+describe("F256 3D appearance presentation", () => {
+  function appearancePage() {
+    const messages: Array<{ message: Record<string, unknown>; settle: (reply: unknown) => void }> = [];
+    const notices: unknown[] = [];
+    const rendered: unknown[] = [];
+    const worker = {};
+    const vp = {
+      cell: 2, mprGeneration: 4, mprResidency: 9, mprSeriesKey: "original",
+      mprMode: "ray", mprRayFacts: { residencyId: 9 }, mprShownSnap: { mode: "ray" },
+      mprRayAppearanceFlight: null, mprRayAppearance: null as unknown,
+    };
+    const p = page(["volumeRayAppearanceShown", "volumeSendRayAppearance", "volumeRayAppearanceAction"], {
+      volumeWorker: worker, volumeNextId: 100, volumeViewportSeries: () => 7,
+      volumeSend: (message: Record<string, unknown>, _transfer: unknown, settle: (reply: unknown) => void) => {
+        messages.push({ message, settle });
+        return true;
+      },
+      volumeRayAppearanceBusy: () => undefined,
+      volumeRenderRayAppearance: () => rendered.push(vp.mprRayAppearance),
+      volumeRefuseSentence: (reply: unknown) => notices.push(reply),
+    });
+    const reply = (id: number, facts: Record<string, unknown> = {}) => ({
+      kind: "rayAppearanceFacts", id, ok: true, viewport: 2, generation: 4, residencyId: 9,
+      opacity: "flat", colour: "grayscale", ambient: 1, diffuse: 0, planes: [], centre: [10, 20, 30],
+      ...facts,
+    });
+    return { p, vp, messages, notices, rendered, reply };
+  }
+
+  it("commits only the exact appearance reply and leaves the held ray on refusal or source change", () => {
+    const { p, vp, messages, notices, rendered, reply } = appearancePage();
+    const presentation = vp.mprShownSnap;
+    const colour = { kind: "colour", preset: "stops" };
+    expect(p.call("volumeSendRayAppearance", vp, colour)).toBe(true);
+    expect(p.call("volumeSendRayAppearance", vp, { kind: "reset" })).toBe(false);
+    expect(messages[0]?.message).toEqual({ kind: "rayAppearance", id: 100, generation: 4,
+      viewport: 2, series: 7, residencyId: 9, change: colour });
+    expect(vp.mprRayAppearance).toBeNull();
+    expect(rendered.at(-1)).toBeNull();
+    messages[0]?.settle(reply(101, { colour: "stops" }));
+    expect(vp.mprRayAppearance).toBeNull();
+    expect(notices).toEqual([{ name: "ray-not-presented" }]);
+    expect(p.call("volumeSendRayAppearance", vp, colour)).toBe(true);
+    const applied = reply(101, { colour: "stops" });
+    messages[1]?.settle(applied);
+    expect(vp.mprRayAppearance).toBe(applied);
+    expect(p.call("volumeSendRayAppearance", vp, { kind: "shade", ambient: 0.5, diffuse: 0 })).toBe(true);
+    messages[2]?.settle({ ok: false, name: "ray-appearance" });
+    expect(rendered.at(-1)).toBe(applied);
+    expect(vp.mprShownSnap).toBe(presentation);
+    expect(p.call("volumeSendRayAppearance", vp, { kind: "reset" })).toBe(true);
+    vp.mprSeriesKey = "replacement";
+    vp.mprGeneration += 1;
+    vp.mprRayAppearance = null;
+    messages[3]?.settle(reply(103));
+    expect(vp.mprRayAppearance).toBeNull();
+    expect(vp.mprRayAppearanceFlight).toBeNull();
+    expect(notices).toEqual([{ name: "ray-not-presented" }, { ok: false, name: "ray-appearance" }]);
+  });
+
+  it("adds a clip only after the matched patient centre and flips only that clip", () => {
+    const { p, vp, messages, reply } = appearancePage();
+    const action = (kind: string) => ({ closest: () => ({ dataset: { rayControl: kind },
+      closest: () => ({ dataset: { rayClipIndex: "0" } }) }) });
+    p.call("volumeRayAppearanceAction", vp, action("add"));
+    expect(messages[0]?.message.change).toEqual({ kind: "reset" });
+    expect(messages).toHaveLength(1);
+    messages[0]?.settle(reply(100));
+    const clip = { originMm: [10, 20, 30], normal: [0, 0, 1] };
+    expect(messages[1]?.message.change).toEqual({ kind: "clip", planes: [clip] });
+    messages[1]?.settle(reply(101, { planes: [clip] }));
+    p.call("volumeRayAppearanceAction", vp, action("flip"));
+    expect(messages[2]?.message.change).toEqual({ kind: "clip", planes: [{ ...clip, normal: [0, 0, -1] }] });
+    expect(vp.mprRayAppearance).toMatchObject({ planes: [clip] });
+  });
+});
+
 describe("F203 remote MPR admission", () => {
   const identity = { studyUid: "2.25.20301", seriesUid: "2.25.20302", instanceUid: "2.25.203.2" };
 
