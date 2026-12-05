@@ -262,6 +262,7 @@ Otherwise record `not measured` rather than inventing a capacity input.
 | F-203 | Orthographic and oblique MPR in the single showcase viewer | S50 | 6w | not measured | 2026-12-05 |
 | F-276 | Pyramid means across differing rescales and padding | S50 | 2w | not measured | 2026-12-05 |
 | F-294 | Product-only README and runnable JavaScript usage in the npm package | S50 | 1w | not measured | 2026-12-05 |
+| F-260 | Browser-owned DICOM conformance checks in the showcase | S50 | 4w | not measured | 2026-12-05 |
 
 ## S46 acceptance status correction, 2026-11-09
 

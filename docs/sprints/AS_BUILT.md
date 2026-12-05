@@ -7004,3 +7004,44 @@ tier requirement. The worker bootstrap was exercised in Chromium.
 **LLD updated.** Packaging.
 
 **User-facing documentation.** Root README and the three package READMEs.
+
+## F-260, Browser-owned DICOM conformance checks, completed 2026-12-05
+
+**What was built.** Browser Checks runs the shared Rust rules through the
+decode wasm. A temporary worker reads the selected local file. The bound
+decode worker checks the exact staged DICOMweb image and reuses the
+parsed instance. Quiet work waits for frame publication, and the report
+budget returns its own refusal. Native report callers retain the existing
+endpoint.
+
+**HLD sections implemented.** 7, tier declarations, 17, worker data
+boundaries, and 26, work on the display path.
+
+**Deviations.** None added.
+
+**Crates / packages modified.** `ocelli-dicom`, `ocelli-wasm` and the
+folder viewer.
+
+**Tests added.** Native and built wasm checks cover retained parse, exact
+identity, release and capped reports. Browser controls cover local startup,
+missing decode assets, stale work, remote metadata and actual changes
+through the remote scrubber. The image worker vocabulary keeps its
+existing error set.
+
+**Fixture provenance.** Synthetic DICOM rows exercise the existing
+F-225 rules from PS3.3, PS3.5 and PS3.6. No pixel arithmetic changed.
+
+**Verification.** The Mac worker passed all 30 floor gates and corpus on
+`722f6d99`. Chromium passed conformance, metadata and remote display
+after rebuilding the release assets. The exact integration `de5571d8`
+passed the policy checks and 387 focused viewer and worker cases.
+
+**Corpus.** All 145 approved Mac corpus rows verified.
+
+**Tier coverage.** The report uses the same decode worker on A, B and C.
+The browser cases exercise its normal route and named unavailable states.
+
+**LLD updated.** DICOM ingest and feature availability.
+
+**User-facing documentation.** Use and More describe the Checks panel,
+the local and remote routes and the available report scope.
