@@ -10,7 +10,7 @@
 /* global openIds, remoteOwner, remoteStagedMeta, requestAnimationFrame, volumeWorker */
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -809,6 +809,39 @@ async function checkFusionLifetime(page, applied, baseBefore, front) {
   return redrawn;
 }
 
+async function checkForgottenBaseFile(page, applied, folder, peerBefore) {
+  const held = await holdFusionDraw(page, applied);
+  const fileId = await page.evaluate(() => {
+    const view = viewports[0];
+    const file = seriesByKey.get(view.seriesKey)?.images[1]?.file;
+    return file ? filePosts.get(file) : null;
+  });
+  assert.ok(fileId, "the acquired base slice belongs to an actual native file owner");
+  const forgotten = page.waitForResponse((response) => {
+    const request = response.request();
+    return new URL(response.url()).pathname.endsWith("/forget") && request.method() === "POST" &&
+      request.postData()?.split("\n").includes(fileId);
+  });
+  const path = join(folder, "1-1.dcm");
+  const stamp = new Date(statSync(path).mtimeMs + 5000);
+  const values = BASE.values.map((slice, index) => index === 1 ? [9, 9, 9, 9] : slice);
+  writeFileSync(path, fusionSlice({ ...BASE, values }, 1));
+  utimesSync(path, stamp, stamp);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  assert.ok((await forgotten).ok(), "the changed file was forgotten through the actual route");
+
+  const released = await waitExchange(page, { command: "fusion-release", reply: "status", after: held.id });
+  assert.equal(released.request.serial, applied.reply.serial);
+  assert.equal(released.reply.ok, true, released.reply.name);
+  await page.waitForFunction(() => {
+    const view = viewports[0];
+    return !view.mprFusion && !view.mprMode && view.dom.mprWrap.hidden;
+  });
+  await replayFusionDraw(page);
+  assert.equal(await page.evaluate(() => viewports[0].mprFusion), null);
+  assert.deepEqual(await capturePlane(page, 1), peerBefore);
+}
+
 async function checkFolderForget(page, applied, folder) {
   const cell = cellAt(page, 0);
   const held = await holdFusionDraw(page, applied);
@@ -854,7 +887,7 @@ async function checkFolderForget(page, applied, folder) {
   await checkPixels(page, redrawn.reply.rect, [0, 128, 255, 255]);
 }
 
-async function fusedDisplay(browser, url, folder, { tier, direct, detachedRemote, remoteBase, resize, recovery, terminal, allProbes, absentOverlay, independentVoi, rotated, refusals, lifetime }) {
+async function fusedDisplay(browser, url, folder, { tier, direct, detachedRemote, remoteBase, resize, recovery, terminal, allProbes, absentOverlay, independentVoi, rotated, refusals, lifetime, forgottenFile }) {
   const cpu = tier === "C";
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
   page.setDefaultTimeout(30000);
@@ -1130,6 +1163,11 @@ async function fusedDisplay(browser, url, folder, { tier, direct, detachedRemote
     await checkIndependentVoi(page, quarter);
     console.log(`F-254 Tier ${tier}: separate base and overlay windows and inversions changed the exact physical pixels without resampling`);
   }
+  if (forgottenFile) {
+    await checkForgottenBaseFile(page, quarter, folder, peerBefore);
+    console.log(`F-254 Tier ${tier}: an actual changed file forgot the base lease, released fusion and kept the unrelated pane`);
+    return;
+  }
   if (lifetime) {
     const redrawn = await checkFusionLifetime(page, quarter, baseBefore, front);
     await checkFolderForget(page, redrawn, folder);
@@ -1188,12 +1226,14 @@ async function main() {
   const rotated = process.argv.includes("--rotated");
   const refusals = process.argv.includes("--refusals");
   const lifetime = process.argv.includes("--lifetime");
+  const forgottenFile = process.argv.includes("--forgotten-file");
   const handControls = [allProbes, absentOverlay, independentVoi, rotated].filter(Boolean).length;
   if (handControls && (!direct || remote || remoteBase || tier === "C" ||
       resize || recovery || terminal || handControls > 1)) {
     throw new Error("the hand fixture controls each require the isolated GPU --direct-local route");
   }
-  if ((refusals || lifetime) && (direct || tier === "C" || resize || recovery || terminal || handControls || refusals && lifetime)) {
+  const ownershipControls = [refusals, lifetime, forgottenFile].filter(Boolean).length;
+  if (ownershipControls && (direct || tier === "C" || resize || recovery || terminal || handControls || ownershipControls > 1)) {
     throw new Error("ownership and refusal controls each require the isolated GPU two-cell route");
   }
   if (resize && (direct || tier === "C")) throw new Error("resize controls require an admitted GPU pair in two cells");
@@ -1213,7 +1253,7 @@ async function main() {
     try {
       const browser = await chromium.launch({ args: { A: GPU_ARGS, B: WEBGL_ARGS, C: TIER_C_ARGS }[tier] });
       try {
-        await fusedDisplay(browser, server.url, folder, { tier, direct, detachedRemote: remote, remoteBase, resize, recovery, terminal, allProbes, absentOverlay, independentVoi, rotated, refusals, lifetime });
+        await fusedDisplay(browser, server.url, folder, { tier, direct, detachedRemote: remote, remoteBase, resize, recovery, terminal, allProbes, absentOverlay, independentVoi, rotated, refusals, lifetime, forgottenFile });
       } finally {
         await browser.close();
       }

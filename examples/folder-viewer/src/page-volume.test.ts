@@ -1965,7 +1965,8 @@ describe("F254 settled fusion sources", () => {
     let nextDetached = 27;
     const fileWindow = vi.fn(() => ({ center: 35, width: 2, fn: "LINEAR" }));
     const p = page([
-      "volumeFusionSource", "volumeFusionRemoteCohort", "volumeFusionCurrent", "volumeFusionPair", "volumeFusionMatches",
+      "volumeFusionSource", "volumeFusionRemoteCohort", "volumeFusionSourceCurrent", "volumeFusionCurrent",
+      "volumeFusionForgetFile", "volumeFusionPair", "volumeFusionMatches",
       "volumeFusionRelease", "volumeFusionLeave", "volumeFusionSourceLeaving", "volumeFusionEnter", "volumeFusionPrepare",
       "volumeFusionStageLocal", "volumeFusionCancelLocal", "volumeFusionKeepLocal", "volumeFusionLocalPost", "volumeStagePlan",
       "volumeFusionSelectRemote", "volumeFusionStageRemote", "volumeFusionCancelRemote",
@@ -2353,6 +2354,39 @@ describe("F254 settled fusion sources", () => {
     expect(base.mprFusion).toBeNull();
     expect(base.mprPlaneDirty).toBe(true);
     expect(messages[2]?.message).toEqual({ kind: "fusion-release", id: 3, viewport: 0, generation: 3, serial });
+  });
+
+  it("releases only the fused pair when its linked local overlay file is forgotten", () => {
+    const forgotten = {};
+    const unrelated = {};
+    const leaveCell = vi.fn();
+    const records = new Map([
+      ["overlay", { images: [{ file: {} }, { file: forgotten }] }],
+      ["base", { images: [{ file: unrelated }] }],
+    ]);
+    const { p, base, overlay, messages, prepared, drawn, serial } = setup([], {
+      seriesByKey: records, volumeLeaveCell: leaveCell,
+    });
+    const remote = displayedRemote(base);
+    const pair = { back: { series: 51, residencyId: 11 }, front: { series: 7, residencyId: 13 } };
+    p.call("volumeFusionEnter", base, overlay);
+    messages[0]?.done?.({ ...prepared, ...pair });
+    p.call("volumeFusionFlush", base);
+    messages[1]?.done?.({ ...drawn, ...pair });
+    const held = base.mprFusion;
+    expect(held?.presentation).toBeTruthy();
+
+    p.call("volumeFusionForgetFile", unrelated);
+    expect(base.mprFusion).toBe(held);
+    expect(messages).toHaveLength(2);
+    expect(leaveCell).not.toHaveBeenCalled();
+
+    p.call("volumeFusionForgetFile", forgotten);
+    expect(base.mprFusion).toBeNull();
+    expect(base.mprPlaneDirty).toBe(true);
+    expect(messages[2]?.message).toEqual({ kind: "fusion-release", id: 3, viewport: 0, generation: 3, serial });
+    expect(leaveCell).toHaveBeenCalledExactlyOnceWith(overlay);
+    expect(base).toMatchObject({ mprRemote: remote, mprResidency: 11 });
   });
 
   it("batches the two sets of actual control values into one draw and idles on a wire-equal repeat", () => {

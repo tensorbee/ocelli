@@ -8322,6 +8322,7 @@ function markChanged(file) {
     vp.loadToken += 1;
     showIndex(vp, vp.viewIndex);
   }
+  volumeFusionForgetFile(file);
   noteChanged();
 }
 
@@ -18642,21 +18643,24 @@ function volumeFusionSource(vp) {
       series: cohort.series, residencyId: vp.mprResidency };
   }
   if (vp.remoteDisplayed || vp.mprSeriesKey !== vp.seriesKey) return null;
-  return { vp, key: vp.seriesKey, generation: vp.mprGeneration,
-    identity: seriesByKey.get(vp.seriesKey)?.images[0]?.info,
+  const localRecord = seriesByKey.get(vp.seriesKey);
+  return { vp, key: vp.seriesKey, generation: vp.mprGeneration, localRecord,
+    identity: localRecord?.images[0]?.info,
     series: volumeSeriesIds.get(vp.seriesKey), residencyId: vp.mprResidency };
+}
+
+function volumeFusionSourceCurrent(source) {
+  if (source.record) return seriesByKey.get(source.key) === source.record;
+  if (source.remote) return remoteProvider === source.remote.provider && remoteEpoch === source.epoch;
+  const current = volumeFusionSource(source.vp);
+  return current && current.key === source.key && current.cohort === source.cohort &&
+    current.localRecord === source.localRecord && current.generation === source.generation &&
+    current.series === source.series && current.residencyId === source.residencyId;
 }
 
 function volumeFusionCurrent(vp, fusion) {
   return vp.mprFusion === fusion && fusion.worker === volumeWorker &&
-    [fusion.back, fusion.front].every((source) => {
-      if (source.record) return seriesByKey.get(source.key) === source.record;
-      if (source.remote) return remoteProvider === source.remote.provider && remoteEpoch === source.epoch;
-      const current = volumeFusionSource(source.vp);
-      return current && current.key === source.key && current.cohort === source.cohort &&
-        current.generation === source.generation &&
-        current.series === source.series && current.residencyId === source.residencyId;
-    });
+    volumeFusionSourceCurrent(fusion.back) && volumeFusionSourceCurrent(fusion.front);
 }
 
 function volumeFusionPair(source) {
@@ -18698,6 +18702,25 @@ function volumeFusionLeave(vp, redraw) {
 function volumeFusionSourceLeaving(source) {
   for (const vp of viewports) {
     if (vp === source || vp.mprFusion?.front.vp === source) volumeFusionLeave(vp, vp !== source);
+  }
+}
+
+// The native file forget and the worker's volume leases have separate owners.
+function volumeFusionForgetFile(file) {
+  for (const vp of shownViewports()) {
+    const fusion = vp.mprFusion;
+    if (!fusion) continue;
+    const back = fusion.back;
+    const front = fusion.front;
+    const backChanged = back.localRecord?.images.some((image) => !image.video && image.file === file);
+    const frontChanged = (front.record ?? front.localRecord)?.images.some((image) => !image.video && image.file === file);
+    if (!backChanged && !frontChanged) continue;
+    const sameWorker = fusion.worker === volumeWorker;
+    const leaveBack = backChanged && sameWorker && volumeFusionSourceCurrent(back);
+    const leaveFront = frontChanged && front.vp && sameWorker && volumeFusionSourceCurrent(front);
+    volumeFusionLeave(vp, !backChanged);
+    if (leaveBack) volumeLeaveCell(back.vp);
+    if (leaveFront) volumeLeaveCell(front.vp);
   }
 }
 
@@ -18746,6 +18769,12 @@ function volumeFusionEnter(vp, overlay, localKey, remote = null) {
   }
   if (shownViewports().some((candidate) => candidate.mprFusion)) {
     volumeRefuseSentence({ name: "fusion-active" });
+    volumeFusionSync(vp);
+    return;
+  }
+  if ([back.localRecord, front.localRecord ?? front.record].some((record) =>
+    record?.images.some((image) => !image.video && changedFiles.has(image.file)))) {
+    volumeRefuseSentence({ name: "not-staged" });
     volumeFusionSync(vp);
     return;
   }
