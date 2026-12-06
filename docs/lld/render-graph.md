@@ -1,7 +1,7 @@
 # Render graph
 
-**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253, F-255, F-254
-**Last updated:** 2026-12-05
+**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253, F-255, F-254, F-256
+**Last updated:** 2026-12-06
 
 HLD section 22's graph and scheduler, made into `crates/ocelli-render::graph`.
 
@@ -377,6 +377,25 @@ actual compiled slots before staging. At most one new ready brick enters
 each applied loading frame. A missing brick contributes neither colour nor
 opacity. Row retirement removes unbound keys for the former residency and
 keeps keys that another ray row still samples.
+
+The orthographic ray binds a 16-byte mode record and 1024 bytes of
+packed RGBA8 entries at row creation. RGB Stops uses the shared
+`ColourLut` preset and indexes it after VOI. Grayscale keeps the
+continuous VOI result. Opacity reads the same post-VOI index
+independently, and gradient shade affects RGB while leaving opacity
+unchanged. Clip planes keep the nonnegative patient-space half-space,
+including centres on the boundary.
+
+`set_volume_ray_appearance` validates the complete opacity, colour,
+shade and clip candidate before writing. It writes only changed
+uniforms. An equal update leaves a clean row clean. A changed
+appearance enters the same graph tick and surface publication as the
+camera. It introduces no brick upload or buffer allocation in the tick.
+On WebGL2, the worker copies submitted peer rows first and the edited
+appearance cell last, at its existing bitmap size. A refused peer copy
+leaves the edited bitmap untouched. The previous uniforms are restored
+before a later draw, and a refused copy leaves the submitted rows dirty
+for retry.
 
 ## Thick slab
 

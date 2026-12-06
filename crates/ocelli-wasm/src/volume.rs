@@ -84,6 +84,7 @@ use web_sys::OffscreenCanvas;
 
 #[cfg(target_arch = "wasm32")]
 mod ray;
+mod ray_appearance;
 
 /// The worker's residency budget, in bytes of assembled volume.
 ///
@@ -344,6 +345,14 @@ pub enum VolumeRefusal {
     RayVoxel,
     /// The candidate ray was not acquired and presented.
     RayNotPresented,
+    /// A ray appearance tag, preset or shade weight was refused.
+    RayAppearance,
+    /// More clip planes were supplied than one ray admits.
+    RayClipCount,
+    /// A patient clip point or normal is not representable.
+    RayClipNotFinite,
+    /// A patient clip normal has no direction.
+    RayClipZeroNormal,
 }
 
 impl VolumeRefusal {
@@ -463,6 +472,10 @@ impl VolumeRefusal {
             Self::RayCapacity => 71,
             Self::RayVoxel => 72,
             Self::RayNotPresented => 73,
+            Self::RayAppearance => 83,
+            Self::RayClipCount => 84,
+            Self::RayClipNotFinite => 85,
+            Self::RayClipZeroNormal => 86,
         }
     }
 
@@ -562,6 +575,10 @@ impl VolumeRefusal {
             Self::RayCapacity => "ray-capacity",
             Self::RayVoxel => "ray-voxel",
             Self::RayNotPresented => "ray-not-presented",
+            Self::RayAppearance => "ray-appearance",
+            Self::RayClipCount => "ray-clip-count",
+            Self::RayClipNotFinite => "ray-clip-not-finite",
+            Self::RayClipZeroNormal => "ray-clip-zero-normal",
         }
     }
 }
@@ -1574,6 +1591,8 @@ struct Cell {
     slab: Option<CellSlab>,
     #[cfg(target_arch = "wasm32")]
     ray: Option<ray::AppliedRay>,
+    #[cfg(target_arch = "wasm32")]
+    ray_appearance: ray_appearance::RayAppearance,
     /// The dimensions of the slab stamp the graph still holds for the
     /// cell, ruling D5, `None` until an admitted slab request. A plane
     /// request does not clear it, the same lifetime as the graph's
@@ -2339,12 +2358,12 @@ impl VolumeWorker {
             .get_mut(usize::try_from(viewport).unwrap_or(usize::MAX))
             .and_then(Option::as_mut)
             && cell.residency == id
-            && cell.ray.is_some()
         {
-            if crate::canvas::volume_release_ray_row(viewport).is_err() {
+            if cell.ray.is_some() && crate::canvas::volume_release_ray_row(viewport).is_err() {
                 return false;
             }
             cell.ray = None;
+            cell.ray_appearance = ray_appearance::RayAppearance::default();
         }
         residency.holds.remove(hold);
         let last = residency.holds.is_empty();
@@ -2564,6 +2583,8 @@ impl VolumeWorker {
             slab: None,
             #[cfg(target_arch = "wasm32")]
             ray: None,
+            #[cfg(target_arch = "wasm32")]
+            ray_appearance: ray_appearance::RayAppearance::default(),
             slab_stamp: None,
             generation: 0,
             css_width,
@@ -2632,6 +2653,8 @@ impl VolumeWorker {
             slab: None,
             #[cfg(target_arch = "wasm32")]
             ray: None,
+            #[cfg(target_arch = "wasm32")]
+            ray_appearance: ray_appearance::RayAppearance::default(),
             slab_stamp: None,
             generation: 0,
             css_width,
@@ -2833,6 +2856,7 @@ impl VolumeWorker {
             )]
             crate::canvas::volume_release_slab_row(viewport);
             cell.ray = None;
+            cell.ray_appearance = ray_appearance::RayAppearance::default();
             let _ = crate::canvas::volume_release_ray_row(viewport);
         }
     }
@@ -7615,6 +7639,7 @@ mod glue {
                     .unwrap_or(None);
             let (drew, report) = crate::canvas::with_volume_surface_row(
                 viewport,
+                crate::canvas::SurfacePublication::Ordinary,
                 |graph, ctx, _adapter, id, _state| {
                     if let Some(camera) = camera {
                         graph
@@ -8042,28 +8067,32 @@ mod glue {
         // F-253: a window change on a slab cell calls `set_voi` on the row
         // holding the surface, the slab row, and ticks. A plane cell's
         // surface row is its plane row, the accessor's own answer.
-        crate::canvas::with_volume_surface_row(viewport, |graph, ctx, _adapter, id, state| {
-            graph.set_voi(ctx, id, &chain).map_err(graph_refusal)?;
-            let outcome = graph.tick(ctx);
-            if outcome == FrameOutcome::DeviceLost {
-                return Err(VolumeRefusal::DeviceLost);
-            }
-            let drew = super::tick_presented(graph, id, outcome);
-            let report = if drew {
-                // The tick redrew the identity the row the surface holds
-                // carries, the plane's or the slab's, so the report reads
-                // the graph's held identity, never the cell's last
-                // presented copy, D1's pass 10 ruling, with F-253's
-                // thickness read from `held_slab` after the tick.
-                super::held_frame(graph, id)
-            } else {
-                super::GpuFrame {
-                    stamp: None,
-                    slab_thickness: None,
+        crate::canvas::with_volume_surface_row(
+            viewport,
+            crate::canvas::SurfacePublication::Ordinary,
+            |graph, ctx, _adapter, id, state| {
+                graph.set_voi(ctx, id, &chain).map_err(graph_refusal)?;
+                let outcome = graph.tick(ctx);
+                if outcome == FrameOutcome::DeviceLost {
+                    return Err(VolumeRefusal::DeviceLost);
                 }
-            };
-            Ok((drew, report, state))
-        })
+                let drew = super::tick_presented(graph, id, outcome);
+                let report = if drew {
+                    // The tick redrew the identity the row the surface holds
+                    // carries, the plane's or the slab's, so the report reads
+                    // the graph's held identity, never the cell's last
+                    // presented copy, D1's pass 10 ruling, with F-253's
+                    // thickness read from `held_slab` after the tick.
+                    super::held_frame(graph, id)
+                } else {
+                    super::GpuFrame {
+                        stamp: None,
+                        slab_thickness: None,
+                    }
+                };
+                Ok((drew, report, state))
+            },
+        )
     }
 
     /// The slab draw's GPU arm, slice 4's seam: the cell's slab row
@@ -17083,6 +17112,10 @@ mod tests {
             VolumeRefusal::RayCapacity => codes.push(VolumeRefusal::RayCapacity.code()),
             VolumeRefusal::RayVoxel => codes.push(VolumeRefusal::RayVoxel.code()),
             VolumeRefusal::RayNotPresented => codes.push(VolumeRefusal::RayNotPresented.code()),
+            VolumeRefusal::RayAppearance => codes.push(VolumeRefusal::RayAppearance.code()),
+            VolumeRefusal::RayClipCount => codes.push(VolumeRefusal::RayClipCount.code()),
+            VolumeRefusal::RayClipNotFinite => codes.push(VolumeRefusal::RayClipNotFinite.code()),
+            VolumeRefusal::RayClipZeroNormal => codes.push(VolumeRefusal::RayClipZeroNormal.code()),
             VolumeRefusal::Volume(_) => {}
         }
     }
@@ -17290,6 +17323,10 @@ mod tests {
             VolumeRefusal::RayCapacity,
             VolumeRefusal::RayVoxel,
             VolumeRefusal::RayNotPresented,
+            VolumeRefusal::RayAppearance,
+            VolumeRefusal::RayClipCount,
+            VolumeRefusal::RayClipNotFinite,
+            VolumeRefusal::RayClipZeroNormal,
         ] {
             push_outer_code(&mut codes, &token);
         }

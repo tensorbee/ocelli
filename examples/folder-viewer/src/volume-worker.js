@@ -55,6 +55,8 @@
  *             ticket and adds the applied mode, index, grid extent, fitted
  *             device rectangle and cumulative GPU counts. Release replies
  *             with a status for the exact viewport and generation.
+ *   rayAppearance { kind, id, generation, series, viewport, residencyId, change }
+ *             Change selects one of opacity, colour, shade, clip or reset.
  *   window    { kind, id, generation, series, viewport, centre, width,
  *               invert, function }
  *   resize    { kind, id, generation, viewport, width, height, dpr }
@@ -168,6 +170,9 @@
  *               azimuthDeg, elevationDeg, panXmm, panYmm, zoom, width,
  *               height, residentBricks, totalBricks, millimetresPerPixel,
  *               brickUploads, submissions }
+ *   rayAppearanceFacts { kind, id, ok, viewport, generation, residencyId,
+ *                        opacity, colour, ambient, diffuse, planes, centre,
+ *                        brickUploads, submissions }
  *   probe      { kind, id, ok, viewport, generation, residencyId, value?,
  *               patientX?, patientY?, patientZ?, refusal? }
  *                                       the probe's own reply
@@ -260,6 +265,7 @@ const REQUEST_KEYS = {
   fusion: ["kind", "id", "viewport", "generation", "serial", "mode", "index", "back", "front", "extent"],
   "fusion-probe": ["kind", "id", "viewport", "generation", "serial", "mode", "index", "back", "front", "column", "row"],
   "fusion-release": ["kind", "id", "viewport", "generation", "serial"],
+  rayAppearance: ["kind", "id", "generation", "series", "viewport", "residencyId", "change"],
   window: [
     "kind", "id", "generation", "series", "viewport",
     "centre", "width", "invert", "function",
@@ -279,6 +285,16 @@ const CURSOR_SOURCE_KEYS = {
   point: ["kind", "x", "y", "z", "frame"],
 };
 const CURSOR_TARGET_KEYS = ["viewport", "generation", "series"];
+const RAY_APPEARANCE_KEYS = {
+  opacity: ["kind", "preset"],
+  colour: ["kind", "preset"],
+  shade: ["kind", "ambient", "diffuse"],
+  clip: ["kind", "planes"],
+  reset: ["kind"],
+};
+const CLIP_PLANE_KEYS = ["originMm", "normal"];
+const MAX_RAY_CLIP_PLANES = 6;
+const RAY_APPEARANCE_TAGS = { opacity: 0, colour: 1, shade: 2, clip: 3, reset: 4 };
 
 /** The worker's own capacity guard, AC23, the same eight the module's
  * per-cell table holds. The ninth cell refuses before any bind. */
@@ -290,6 +306,8 @@ const rayResidencies = new Uint32Array(CAPACITY);
 const rayRequests = new DataView(new ArrayBuffer(CAPACITY * RAY_REQUEST_BYTES));
 const rayReplies = new DataView(new ArrayBuffer(CAPACITY * RAY_RECORD_BYTES));
 const recoveredRayReplies = new DataView(new ArrayBuffer(CAPACITY * RAY_RECORD_BYTES));
+const rayAppearanceRequest = new DataView(new ArrayBuffer(304));
+const rayAppearanceReply = new DataView(new ArrayBuffer(360));
 let queuedRayCount = 0;
 
 const U32_MAX = 0xffff_ffff;
@@ -446,6 +464,10 @@ const REFUSAL_NAMES = new Map([
   [80, "fusion-not-presented"],
   [81, "fusion-unavailable"],
   [82, "fusion-budget"],
+  [83, "ray-appearance"],
+  [84, "ray-clip-count"],
+  [85, "ray-clip-not-finite"],
+  [86, "ray-clip-zero-normal"],
 ]);
 
 /** A trap marker thrown by the export guard once the instance is poisoned. */
@@ -955,6 +977,34 @@ function finiteField(value, name) {
   return value;
 }
 
+function validateRayAppearance(change) {
+  if (!change || typeof change !== "object" || Array.isArray(change) || !Object.hasOwn(RAY_APPEARANCE_KEYS, change.kind)) {
+    throw invalid("InvalidOptions", "the ray appearance change kind is not supported");
+  }
+  optionsModule.refuseUnknownOptions("VolumeRayAppearance", change, RAY_APPEARANCE_KEYS[change.kind]);
+  if ((change.kind === "opacity" && change.preset !== "flat" && change.preset !== "ramp")
+    || (change.kind === "colour" && change.preset !== "grayscale" && change.preset !== "stops")
+    || (change.kind === "shade" && ![change.ambient, change.diffuse].every((weight) =>
+      Number.isFinite(weight) && weight >= 0 && weight <= 1))) {
+    throw named("ray-appearance", "the ray appearance value is out of range");
+  }
+  if (change.kind === "clip") {
+    if (!Array.isArray(change.planes)) throw invalid("InvalidOptions", "the clips must be an array");
+    if (change.planes.length > MAX_RAY_CLIP_PLANES) throw named("ray-clip-count", "the ray accepts at most six clips");
+    for (const plane of change.planes) {
+      if (!plane || typeof plane !== "object" || Array.isArray(plane)) {
+        throw invalid("InvalidOptions", "each clip must be a point and normal");
+      }
+      optionsModule.refuseUnknownOptions("VolumeRayClipPlane", plane, CLIP_PLANE_KEYS);
+      if (![plane.originMm, plane.normal].every((point) =>
+        Array.isArray(point) && point.length === 3 && Array.from(point).every(Number.isFinite))) {
+        throw named("ray-clip-not-finite", "clip points and normals must be finite patient triples");
+      }
+    }
+  }
+  return change;
+}
+
 function fusionU64(value, field) {
   if (typeof value !== "bigint" || value <= 0n || value > U64_MAX) {
     throw invalid("InvalidValue", `fusion needs a nonzero u64 ${field}`);
@@ -1175,6 +1225,12 @@ function validateRequest(data) {
       request.column = u32Field(data.column, "fusion column");
       request.row = u32Field(data.row, "fusion row");
     }
+  } else if (data.kind === "rayAppearance") {
+    request.generation = u32Field(data.generation, "generation");
+    request.series = u32Field(data.series, "series");
+    request.viewport = u32Field(data.viewport, "viewport");
+    request.residencyId = u32Field(data.residencyId, "residencyId");
+    request.change = validateRayAppearance(data.change);
   } else if (data.kind === "window") {
     request.generation = u32Field(data.generation, "generation");
     request.series = u32Field(data.series, "series");
@@ -1654,6 +1710,98 @@ function readRayCounter(record, at) {
   return record.getUint32(at, true) + record.getUint32(at + 4, true) * 4294967296;
 }
 
+function rayTriple(record, at) {
+  return [record.getFloat64(at, true), record.getFloat64(at + 8, true), record.getFloat64(at + 16, true)];
+}
+
+function writeRayAppearance(request) {
+  const { change } = request;
+  const command = rayAppearanceRequest;
+  new Uint8Array(command.buffer).fill(0);
+  command.setUint32(0, request.viewport, true);
+  command.setUint32(4, request.residencyId, true);
+  command.setUint32(8, RAY_APPEARANCE_TAGS[change.kind], true);
+  if (change.kind === "opacity" || change.kind === "colour") {
+    command.setUint32(12, Number(change.preset === "ramp" || change.preset === "stops"), true);
+  } else if (change.kind === "shade") {
+    command.setFloat64(16, change.ambient, true);
+    command.setFloat64(24, change.diffuse, true);
+  } else if (change.kind === "clip") {
+    command.setUint32(12, change.planes.length, true);
+    for (const [index, plane] of change.planes.entries()) {
+      const at = 16 + index * 48;
+      for (let lane = 0; lane < 3; lane += 1) {
+        command.setFloat64(at + lane * 8, plane.originMm[lane], true);
+        command.setFloat64(at + 24 + lane * 8, plane.normal[lane], true);
+      }
+    }
+  }
+}
+
+function readRayAppearance(record) {
+  const opacity = ["flat", "ramp"][record.getUint32(8, true)];
+  const colour = ["grayscale", "stops"][record.getUint32(12, true)];
+  const ambient = record.getFloat32(16, true);
+  const diffuse = record.getFloat32(20, true);
+  const count = record.getUint32(24, true);
+  const centre = rayTriple(record, 32);
+  const brickUploads = readRayCounter(record, 56);
+  const submissions = readRayCounter(record, 64);
+  if (!opacity || !colour || ![ambient, diffuse].every((weight) => weight >= 0 && weight <= 1)
+    || count > MAX_RAY_CLIP_PLANES || record.getUint32(28, true) !== 0 || !centre.every(Number.isFinite)
+    || !Number.isSafeInteger(brickUploads) || !Number.isSafeInteger(submissions) || submissions === 0) {
+    throw named("ray-not-presented", "the ray did not return valid applied appearance facts");
+  }
+  const planes = Array.from({ length: count }, (_, index) => {
+    const at = 72 + index * 48;
+    const originMm = rayTriple(record, at);
+    const normal = rayTriple(record, at + 24);
+    if (!originMm.every(Number.isFinite) || !normal.every(Number.isFinite) || !normal.some((axis) => axis !== 0)) {
+      throw named("ray-not-presented", "the ray did not return a valid applied clip");
+    }
+    return { originMm, normal };
+  });
+  return { opacity, colour, ambient, diffuse, planes, centre, brickUploads, submissions };
+}
+
+function rayAppearanceMatches(facts, change) {
+  if (change.kind === "opacity" || change.kind === "colour") return facts[change.kind] === change.preset;
+  if (change.kind === "shade") {
+    return facts.ambient === Math.fround(change.ambient) && facts.diffuse === Math.fround(change.diffuse);
+  }
+  if (change.kind === "clip") {
+    return facts.planes.length === change.planes.length && facts.planes.every((plane, index) =>
+      CLIP_PLANE_KEYS.every((key) => plane[key].every((axis, lane) => axis === change.planes[index][key][lane])));
+  }
+  return facts.opacity === "flat" && facts.colour === "grayscale" && facts.ambient === 1
+    && facts.diffuse === 0 && facts.planes.length === 0;
+}
+
+async function runRayAppearance(request) {
+  requireCell(request.viewport);
+  checkedGeneration(request.viewport, request.generation);
+  const residency = requireResidency(request.series);
+  if (request.residencyId !== residency) throw named("wrong-residency", "the appearance names a different residency");
+  writeRayAppearance(request);
+  const record = rayAppearanceReply;
+  new Uint8Array(record.buffer).fill(0);
+  if (!requireExport("volume_ray_appearance")(rayAppearanceRequest, record)) {
+    throw named("ray-not-presented", "the ray did not return an appearance record");
+  }
+  const code = record.getUint32(0, true);
+  if (code !== 0) {
+    if (code === 32) {
+      try { await guardedAsync("volumeRecover"); } catch { /* Preserve the triggering refusal. */ }
+    }
+    throw named(REFUSAL_NAMES.get(code) ?? "unknown-refusal", "the ray appearance refused");
+  }
+  if (record.getUint32(4, true) !== residency) throw named("wrong-residency", "the applied appearance names a different residency");
+  const facts = readRayAppearance(record);
+  if (!rayAppearanceMatches(facts, request.change)) throw named("ray-not-presented", "the ray did not apply the requested appearance");
+  post({ kind: "rayAppearanceFacts", id: request.id, ok: true, viewport: request.viewport,
+    generation: request.generation, residencyId: residency, ...facts });
+}
+
 function replyRay(request, residency, record, at) {
   const code = record.getUint32(at, true);
   if (code !== 0) {
@@ -2086,6 +2234,8 @@ async function dispatch(data) {
       runFusion(request);
     } else if (request.kind === "fusion-probe") {
       runFusionProbe(request);
+    } else if (request.kind === "rayAppearance") {
+      await runRayAppearance(request);
     } else if (request.kind === "window") {
       runWindow(request);
     } else if (request.kind === "resize") {

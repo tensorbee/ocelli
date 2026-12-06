@@ -1,6 +1,6 @@
 # Viewport
 
-**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254
+**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256
 **Last updated:** 2026-12-06
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
@@ -384,6 +384,17 @@ after the ray row and its initial brick set have been staged. A refused
 draw restores the prior surface owner. Camera facts name the applied
 residency and frame. The viewport uses that identity to discard a late
 reply after the source changes.
+
+**3D appearance** belongs to the committed 3D cell. Its volume worker
+request carries the cell generation, series and residency plus one
+tagged change. The page keeps the previous controls until the
+matching worker reply confirms presentation. The worker holds the full
+applied set and restores it before a subsequent draw if a staged
+change is refused. Resize and device rebind use that same set for the
+retained cell and residency. A new residency or **Reset appearance**
+starts with Flat opacity, Grayscale, ambient 1, diffuse 0 and no clips.
+A camera reset leaves appearance alone. Stack and MPR own their own
+display controls and window state.
 
 ## Fusion pane
 

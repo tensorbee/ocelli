@@ -12,7 +12,7 @@ use ocelli_render::{ColourLut, DeviceState, FrameOutcome, PresetId, ViewportId, 
 use ocelli_volume::{FusionPlane, plane_from_named};
 use wasm_bindgen::prelude::wasm_bindgen;
 
-use crate::canvas::{with_volume_graph, with_volume_surface_row};
+use crate::canvas::{SurfacePublication, with_volume_graph, with_volume_surface_row};
 
 use super::super::{
     CellWindow, PlaneRequest, VolumeRefusal, VolumeWorker, chain_of, function_wire, mapped_request,
@@ -289,15 +289,21 @@ pub fn volume_fusion_probe(request: &DataView, reply: &DataView) -> bool {
                     && frame.controls.index == index
             })
             .ok_or(VolumeRefusal::FusionNotPresented)?;
-        with_volume_surface_row(ticket.viewport, |graph, ctx, _, surface_row, _| {
-            if matches!(ctx.state(), DeviceState::Lost(_)) {
-                return Err(VolumeRefusal::DeviceLost);
-            }
-            if surface_row != applied.row || graph.presented_fusion_rect(applied.stamp).is_none() {
-                return Err(VolumeRefusal::FusionNotPresented);
-            }
-            Ok(())
-        })?;
+        with_volume_surface_row(
+            ticket.viewport,
+            SurfacePublication::Ordinary,
+            |graph, ctx, _, surface_row, _| {
+                if matches!(ctx.state(), DeviceState::Lost(_)) {
+                    return Err(VolumeRefusal::DeviceLost);
+                }
+                if surface_row != applied.row
+                    || graph.presented_fusion_rect(applied.stamp).is_none()
+                {
+                    return Err(VolumeRefusal::FusionNotPresented);
+                }
+                Ok(())
+            },
+        )?;
         worker.sample_fusion_point(ticket, &applied.plane, [column, row])
     })
     .unwrap_or(Err(VolumeRefusal::TableBusy));
@@ -521,33 +527,44 @@ impl VolumeWorker {
         // On Tier B this accessor returns only after copying the submitted
         // shared surface to the cell's canvas. The graph stamp alone does
         // not qualify that browser publication.
-        with_volume_surface_row(ticket.viewport, |graph, ctx, adapter, row, _| {
-            let target = FusionViewportTarget {
-                viewport: row,
-                extent: [width, height],
-            };
-            let stamp = graph
-                .show_fusion_viewport(ctx, adapter, target, ticket.sources, &request, budget_bytes)
-                .map_err(fusion_refusal)?;
-            *staged = Some(row);
-            if graph.tick(ctx) == FrameOutcome::DeviceLost {
-                return Err(VolumeRefusal::DeviceLost);
-            }
-            let presentation = graph
-                .presented_fusion_facts(stamp)
-                .ok_or(VolumeRefusal::FusionNotPresented)?;
-            Ok(AppliedFusion {
-                ticket,
-                controls,
-                row,
-                plane,
-                stamp,
-                presentation,
-                extent: [width, height],
-                uploads: graph.fusion_sample_uploads(),
-                submissions: graph.submissions(),
-            })
-        })
+        with_volume_surface_row(
+            ticket.viewport,
+            SurfacePublication::Ordinary,
+            |graph, ctx, adapter, row, _| {
+                let target = FusionViewportTarget {
+                    viewport: row,
+                    extent: [width, height],
+                };
+                let stamp = graph
+                    .show_fusion_viewport(
+                        ctx,
+                        adapter,
+                        target,
+                        ticket.sources,
+                        &request,
+                        budget_bytes,
+                    )
+                    .map_err(fusion_refusal)?;
+                *staged = Some(row);
+                if graph.tick(ctx) == FrameOutcome::DeviceLost {
+                    return Err(VolumeRefusal::DeviceLost);
+                }
+                let presentation = graph
+                    .presented_fusion_facts(stamp)
+                    .ok_or(VolumeRefusal::FusionNotPresented)?;
+                Ok(AppliedFusion {
+                    ticket,
+                    controls,
+                    row,
+                    plane,
+                    stamp,
+                    presentation,
+                    extent: [width, height],
+                    uploads: graph.fusion_sample_uploads(),
+                    submissions: graph.submissions(),
+                })
+            },
+        )
     }
 
     fn restore_fusion_surface(&mut self, viewport: u32, row: ViewportId) {

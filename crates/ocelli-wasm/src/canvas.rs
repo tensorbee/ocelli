@@ -149,49 +149,80 @@ impl WebGlVolume {
         Ok((canvas, context))
     }
 
-    fn publish(&self, graph: &mut RenderGraph) -> Result<(), crate::volume::VolumeRefusal> {
-        let result = self.copy_frame(graph);
+    fn publish(
+        &self,
+        graph: &mut RenderGraph,
+        appearance_cell: Option<usize>,
+    ) -> Result<(), crate::volume::VolumeRefusal> {
+        let result = self.copy_frame(graph, appearance_cell);
         if result.is_err() {
             graph.retry_volume_publication();
         }
         result
     }
 
-    fn copy_frame(&self, graph: &RenderGraph) -> Result<(), crate::volume::VolumeRefusal> {
+    fn copy_frame(
+        &self,
+        graph: &RenderGraph,
+        appearance_cell: Option<usize>,
+    ) -> Result<(), crate::volume::VolumeRefusal> {
         self.require_live()?;
         // Preserve clean cells across private surface clears and repacks.
-        // Each destination remains the owner of its last published frame.
+        // An appearance edit leaves its old bitmap held until every peer
+        // copy succeeds. Its final, same-size drawImage is the commit.
         for (cell, target) in self.cells.iter().enumerate() {
-            let (Some((canvas, context)), Some([x, y, width, height])) =
-                (target, graph.volume_cell_frame(cell))
-            else {
+            if appearance_cell == Some(cell) {
                 continue;
-            };
-            let publication_error = |error| crate::volume::VolumeRefusal::Graph(js_error(error));
-            if canvas.width() != width || canvas.height() != height {
-                canvas.set_width(width);
-                canvas.set_height(height);
-                // Resizing resets the owned 2D context's drawing state.
-                context
-                    .set_global_composite_operation("copy")
-                    .map_err(publication_error)?;
             }
-            let (width, height) = (f64::from(width), f64::from(height));
-            context
-                .draw_image_with_offscreen_canvas_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
-                    &self.source,
-                    f64::from(x),
-                    f64::from(y),
-                    width,
-                    height,
-                    0.0,
-                    0.0,
-                    width,
-                    height,
-                )
-                .map_err(publication_error)?;
+            if let (Some((canvas, context)), Some(rect)) = (target, graph.volume_cell_frame(cell)) {
+                Self::copy_cell(&self.source, canvas, context, rect, true)?;
+            }
+        }
+        if let Some(cell) = appearance_cell {
+            let (Some((canvas, context)), Some(rect)) = (
+                self.cells.get(cell).and_then(Option::as_ref),
+                graph.volume_cell_frame(cell),
+            ) else {
+                return Err(crate::volume::VolumeRefusal::RayNotPresented);
+            };
+            Self::copy_cell(&self.source, canvas, context, rect, false)?;
         }
         Ok(())
+    }
+
+    fn copy_cell(
+        source: &OffscreenCanvas,
+        canvas: &OffscreenCanvas,
+        context: &OffscreenCanvasRenderingContext2d,
+        [x, y, width, height]: [u32; 4],
+        resize: bool,
+    ) -> Result<(), crate::volume::VolumeRefusal> {
+        let publication_error = |error| crate::volume::VolumeRefusal::Graph(js_error(error));
+        if canvas.width() != width || canvas.height() != height {
+            if !resize {
+                return Err(crate::volume::VolumeRefusal::RayNotPresented);
+            }
+            canvas.set_width(width);
+            canvas.set_height(height);
+            // Resizing resets the owned 2D context's drawing state.
+            context
+                .set_global_composite_operation("copy")
+                .map_err(publication_error)?;
+        }
+        let (width, height) = (f64::from(width), f64::from(height));
+        context
+            .draw_image_with_offscreen_canvas_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
+                source,
+                f64::from(x),
+                f64::from(y),
+                width,
+                height,
+                0.0,
+                0.0,
+                width,
+                height,
+            )
+            .map_err(publication_error)
     }
 }
 
@@ -410,10 +441,17 @@ pub(crate) fn with_volume_graph<R>(
         if let Some(webgl) = webgl
             && graph.submissions() != before
         {
-            webgl.publish(graph)?;
+            webgl.publish(graph, None)?;
         }
         result
     })
+}
+
+#[cfg(feature = "volume-worker")]
+#[derive(Clone, Copy)]
+pub(crate) enum SurfacePublication {
+    Ordinary,
+    RayAppearance,
 }
 
 /// Run `body` with the graph, the context, the adapter, the id of the row
@@ -433,6 +471,7 @@ pub(crate) fn with_volume_graph<R>(
 #[cfg(feature = "volume-worker")]
 pub(crate) fn with_volume_surface_row<R>(
     viewport: u32,
+    publication: SurfacePublication,
     body: impl FnOnce(
         &mut RenderGraph,
         &GpuContext,
@@ -482,10 +521,14 @@ pub(crate) fn with_volume_surface_row<R>(
         let result = body(graph, context, adapter, id, state);
         if let Some(webgl) = webgl
             && graph.submissions() != before
-            && let Err(refusal) = webgl.publish(graph)
         {
-            graph.retry_volume_publication();
-            return Err(refusal);
+            match publication {
+                SurfacePublication::Ordinary => webgl.publish(graph, None)?,
+                SurfacePublication::RayAppearance if result.is_ok() => {
+                    webgl.publish(graph, Some(index))?;
+                }
+                SurfacePublication::RayAppearance => graph.retry_volume_publication(),
+            }
         }
         result
     })
@@ -564,7 +607,7 @@ pub(crate) fn with_volume_named_row<R>(
         if let Some(webgl) = webgl
             && graph.submissions() != before
         {
-            webgl.publish(graph)?;
+            webgl.publish(graph, None)?;
         }
         result
     })

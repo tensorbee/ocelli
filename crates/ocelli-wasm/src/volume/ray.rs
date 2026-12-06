@@ -3,19 +3,21 @@
 use js_sys::DataView;
 use ocelli_cache::{BrickKey, VolumeId};
 use ocelli_render::{
-    BlendMode, FrameOutcome, GraphError, RayAxis, StoredRoute, ViewportId, VoiParams, VolumeBrick,
-    VolumePass, VolumeRayCamera, VolumeRaySource, device_extent, sampled_texture_limit,
+    BlendMode, FrameOutcome, GpuContext, GraphError, OpacityPreset, OpacityTable, RayAxis,
+    RenderGraph, StoredRoute, ViewportId, VoiParams, VolumeBrick, VolumePass, VolumeRayCamera,
+    VolumeRaySource, colour::VolumeRayColour, device_extent, sampled_texture_limit,
 };
 use ocelli_viewport::view::f32_from_f64;
 use ocelli_volume::VoxelKind;
 use wasm_bindgen::prelude::wasm_bindgen;
 
 use crate::canvas::{
-    volume_move_surface_to, volume_register_ray_row, volume_release_ray_row, with_volume_graph,
-    with_volume_named_row,
+    SurfacePublication, volume_move_surface_to, volume_register_ray_row, volume_release_ray_row,
+    with_volume_graph, with_volume_named_row, with_volume_surface_row,
 };
 use crate::surface_state::{MovePlan, SurfaceRow};
 
+use super::ray_appearance::RayAppearance;
 use super::{
     CAPACITY, LutChain, Residency, VolumeRefusal, VolumeWorker, chain_of, glue, graph_refusal,
     tick_presented, with_worker,
@@ -23,6 +25,8 @@ use super::{
 
 const REQUEST_BYTES: usize = 48;
 const REPLY_BYTES: usize = 92;
+const APPEARANCE_REQUEST_BYTES: usize = 304;
+const APPEARANCE_REPLY_BYTES: usize = 360;
 
 #[derive(Clone, Copy)]
 pub(super) struct AppliedRay {
@@ -151,7 +155,161 @@ pub fn volume_draw_rays(requests: &DataView, replies: &DataView, count: usize) -
     .unwrap_or(false)
 }
 
+struct AppearanceFacts {
+    controls: RayAppearance,
+    centre: [f64; 3],
+    brick_uploads: u64,
+    submissions: u64,
+}
+
+impl AppearanceFacts {
+    fn write(&self, reply: &DataView, handle: u32) {
+        reply.set_uint32_endian(0, 0, true);
+        reply.set_uint32_endian(4, handle, true);
+        reply.set_uint32_endian(
+            8,
+            u32::from(self.controls.opacity == OpacityPreset::Ramp),
+            true,
+        );
+        reply.set_uint32_endian(
+            12,
+            u32::from(self.controls.colour == VolumeRayColour::Stops),
+            true,
+        );
+        reply.set_float32_endian(16, self.controls.shade.ambient(), true);
+        reply.set_float32_endian(20, self.controls.shade.diffuse(), true);
+        let planes = self.controls.planes();
+        reply.set_uint32_endian(24, u32::try_from(planes.len()).unwrap_or_default(), true);
+        reply.set_uint32_endian(28, 0, true);
+        for (lane, coordinate) in self.centre.into_iter().enumerate() {
+            reply.set_float64_endian(32 + lane * 8, coordinate, true);
+        }
+        write_counter(reply, 56, self.brick_uploads);
+        write_counter(reply, 64, self.submissions);
+        for (index, plane) in planes.iter().enumerate() {
+            let at = 72 + index * 48;
+            for (lane, value) in plane.origin_mm.into_iter().chain(plane.normal).enumerate() {
+                reply.set_float64_endian(at + lane * 8, value, true);
+            }
+        }
+        for at in (72 + planes.len() * 48..APPEARANCE_REPLY_BYTES).step_by(8) {
+            reply.set_float64_endian(at, 0.0, true);
+        }
+    }
+}
+
+/// Apply one tagged appearance change to an already presented ray.
+/// Request words are viewport, residency, tag and argument, followed by
+/// f64 shade weights or up to six point and normal records. The reply
+/// contains the applied controls, patient centre, and graph counters.
+#[wasm_bindgen(js_name = volume_ray_appearance)]
+pub fn volume_ray_appearance(request: &DataView, reply: &DataView) -> bool {
+    if request.byte_length() != APPEARANCE_REQUEST_BYTES
+        || reply.byte_length() != APPEARANCE_REPLY_BYTES
+    {
+        return false;
+    }
+    let viewport = request.get_uint32_endian(0, true);
+    let handle = request.get_uint32_endian(4, true);
+    let tag = request.get_uint32_endian(8, true);
+    let argument = request.get_uint32_endian(12, true);
+    let result = with_worker(|worker| {
+        worker.change_ray_appearance(viewport, handle, tag, argument, |at| {
+            request.get_float64_endian(at, true)
+        })
+    })
+    .unwrap_or(Err(VolumeRefusal::TableBusy));
+    match result {
+        Ok(applied) => applied.write(reply, handle),
+        Err(refusal) => reply.set_uint32_endian(0, refusal.code(), true),
+    }
+    true
+}
+
 impl VolumeWorker {
+    fn change_ray_appearance(
+        &mut self,
+        viewport: u32,
+        handle: u32,
+        tag: u32,
+        argument: u32,
+        read: impl Fn(usize) -> f64,
+    ) -> Result<AppearanceFacts, VolumeRefusal> {
+        let index = self.cell_index(viewport)?;
+        let cell = self
+            .cells
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .ok_or(VolumeRefusal::NoCell)?;
+        if cell.cpu.is_some() {
+            return Err(VolumeRefusal::TierCUnavailable);
+        }
+        let residency = self
+            .residencies
+            .iter()
+            .find(|resident| resident.id == u64::from(handle))
+            .ok_or(VolumeRefusal::UnknownResidency)?;
+        if cell.residency != residency.id {
+            return Err(VolumeRefusal::WrongResidency);
+        }
+        if glue::device_lost() {
+            return Err(VolumeRefusal::DeviceLost);
+        }
+        let held = cell.ray.as_mut().ok_or(VolumeRefusal::RayNotPresented)?;
+        let previous = cell.ray_appearance;
+        let candidate = previous.changed(tag, argument, read)?;
+        let mut staged = false;
+        let publication = SurfacePublication::RayAppearance;
+        let result =
+            with_volume_surface_row(viewport, publication, |graph, ctx, _, row, surface| {
+                if surface.holds() != SurfaceRow::Ray
+                    || graph.held_volume_ray_camera(row) != Some(held.camera)
+                    || !graph.volume_ray_surface_matches(row, held.camera.extent)
+                {
+                    return Err(VolumeRefusal::RayNotPresented);
+                }
+                set_ray_appearance(graph, ctx, row, candidate)?;
+                staged = true;
+                present_ray_appearance(graph, ctx, row)?;
+                if !graph.volume_ray_surface_settled(row, held.camera.extent) {
+                    return Err(VolumeRefusal::RayNotPresented);
+                }
+                Ok((graph.brick_uploads(), graph.submissions()))
+            });
+        // The edited Tier B canvas copies last, so a refusal cannot
+        // display the candidate. Restore the held uniforms before the
+        // next tick. Even a refused restoration copy retains the old
+        // bitmap and leaves submitted rows dirty for another draw.
+        let (brick_uploads, submissions) = match result {
+            Ok(counters) => counters,
+            Err(refusal) => {
+                if staged && !glue::device_lost() {
+                    let _ =
+                        with_volume_surface_row(viewport, publication, |graph, ctx, _, row, _| {
+                            set_ray_appearance(graph, ctx, row, previous)?;
+                            present_ray_appearance(graph, ctx, row)
+                        });
+                }
+                return Err(refusal);
+            }
+        };
+        cell.ray_appearance = candidate;
+        held.brick_uploads = brick_uploads;
+        held.submissions = submissions;
+        let volume = &residency.volume;
+        let point = volume.voxel_world(
+            volume
+                .dims
+                .map(|dim| f64::from(dim.saturating_sub(1)) * 0.5),
+        );
+        Ok(AppearanceFacts {
+            controls: candidate,
+            centre: [point.x, point.y, point.z],
+            brick_uploads,
+            submissions,
+        })
+    }
+
     fn prepare_ray(
         &mut self,
         handle: u32,
@@ -207,7 +365,17 @@ impl VolumeWorker {
             camera,
             previous,
             advance_bricks,
-        );
+        )
+        .and_then(|mut candidate| {
+            if previous.is_none() {
+                with_volume_named_row(viewport, SurfaceRow::Ray, |graph, ctx, _, row| {
+                    set_ray_appearance(graph, ctx, row, cell.ray_appearance)?;
+                    candidate.dirty = graph.dirty(row).map_err(graph_refusal)?.any();
+                    Ok(())
+                })?;
+            }
+            Ok(candidate)
+        });
         if prepared.is_err() && previous.is_none() {
             let _ = volume_release_ray_row(viewport);
         }
@@ -324,6 +492,47 @@ impl VolumeWorker {
             })
             .collect()
     }
+}
+
+fn set_ray_appearance(
+    graph: &mut RenderGraph,
+    ctx: &GpuContext,
+    row: ViewportId,
+    controls: RayAppearance,
+) -> Result<(), VolumeRefusal> {
+    graph
+        .set_volume_ray_appearance(
+            ctx,
+            row,
+            &OpacityTable::preset(controls.opacity),
+            controls.colour,
+            &controls.shade,
+            controls.planes(),
+        )
+        .map_err(|error| match error {
+            GraphError::ClipCount => VolumeRefusal::RayClipCount,
+            GraphError::ClipNotFinite => VolumeRefusal::RayClipNotFinite,
+            GraphError::ClipZeroNormal => VolumeRefusal::RayClipZeroNormal,
+            error => graph_refusal(error),
+        })
+}
+
+fn present_ray_appearance(
+    graph: &mut RenderGraph,
+    ctx: &GpuContext,
+    row: ViewportId,
+) -> Result<(), VolumeRefusal> {
+    if !graph.dirty(row).map_err(graph_refusal)?.any() {
+        return Ok(());
+    }
+    let outcome = graph.tick(ctx);
+    if outcome == FrameOutcome::DeviceLost {
+        return Err(VolumeRefusal::DeviceLost);
+    }
+    if !tick_presented(graph, row, outcome) {
+        return Err(VolumeRefusal::RayNotPresented);
+    }
+    Ok(())
 }
 
 fn open_row(viewport: u32, residency: &Residency, chain: &LutChain) -> Result<(), VolumeRefusal> {

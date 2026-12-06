@@ -538,6 +538,24 @@
   .mpr-bar input {
     width: 5em;
   }
+  .mpr-ray-appearance summary { cursor: pointer; white-space: nowrap; }
+  .mpr-ray-appearance-panel {
+    position: absolute;
+    right: 0;
+    bottom: calc(100% + 4px);
+    width: min(20rem, 78vw);
+    max-height: min(50vh, 26rem);
+    overflow: auto;
+    box-sizing: border-box;
+    padding: 8px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    background: var(--panel);
+  }
+  .mpr-ray-appearance-panel fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+  .mpr-ray-appearance-line { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 4px 0; }
+  .mpr-ray-clip { border-top: 1px solid var(--line); padding-top: 4px; }
+  .mpr-ray-clip .mpr-ray-appearance-line input { width: 4em; }
   .scrubber {
     grid-column: 2;
     grid-row: 4;
@@ -1204,6 +1222,26 @@
         <output class="fusion-readiness" aria-live="polite" hidden></output>
         <button type="button" class="fusion-close" hidden>End fusion</button>
       </div>
+      <details class="mpr-ray-appearance" data-volume-appearance hidden>
+        <summary>3D appearance</summary>
+        <div class="mpr-ray-appearance-panel">
+          <fieldset aria-label="3D appearance controls">
+            <div class="mpr-ray-appearance-line">
+              <label>Opacity <viewer-select><select data-ray-opacity aria-label="3D opacity"><option value="flat">Flat</option><option value="ramp">Ramp</option></select></viewer-select></label>
+              <label>Colour <viewer-select><select data-ray-colour aria-label="3D colour"><option value="grayscale">Grayscale</option><option value="stops">RGB Stops</option></select></viewer-select></label>
+            </div>
+            <div class="mpr-ray-appearance-line">
+              <label>Ambient <input data-ray-ambient type="number" min="0" max="1" step="0.05" value="1"></label>
+              <label>Diffuse <input data-ray-diffuse type="number" min="0" max="1" step="0.05" value="0"></label>
+            </div>
+            <div data-ray-clips></div>
+            <div class="mpr-ray-appearance-line">
+              <button type="button" data-ray-control="add">Add clip plane</button>
+              <button type="button" data-ray-control="reset">Reset appearance</button>
+            </div>
+          </fieldset>
+        </div>
+      </details>
     </div>
     <div class="remote-wrap" hidden></div>
   </div>
@@ -2481,6 +2519,8 @@ function blankViewport(cell) {
     // request is the cell's newest, D1. The turn the shown picture is
     // displayed at lives in the snapshot, D1 of slice 5 review pass 6.
     mprSendSeq: 0,
+    mprRayAppearance: null,
+    mprRayAppearanceFlight: null,
     dom: null
   };
 }
@@ -6617,6 +6657,7 @@ function loadSeries(vp, key) {
     if (!vp.paintedImage) { selected = null; cancelDraft(); }
   }
   releaseVideoCell(vp);
+  const replaceRaySource = vp.mprMode === "ray" && vp.seriesKey !== key;
   const previous = currentImage(vp);
   // The shown image, resolved once through the wrap `showIndex` applies, so
   // the stored-default trial is judged on the image the viewport will show.
@@ -6661,7 +6702,7 @@ function loadSeries(vp, key) {
   syncStage(vp);
   syncSeriesRows();
   if (!vp.paintedImage) clearLine(vp);
-  const drawing = showIndex(vp, shownAt);
+  const drawing = showIndex(vp, shownAt, replaceRaySource);
   if (trialToken != null) {
     const loadToken = vp.loadToken;
     // Every outcome releases the hold, and a release whose load was
@@ -7258,8 +7299,8 @@ function drawSignal(vp, owner) {
   }
 }
 
-async function showIndex(vp, next) {
-  if (vp?.mprMode === "ray") return;
+async function showIndex(vp, next, replaceRaySource = false) {
+  if (vp?.mprMode === "ray" && !replaceRaySource) return;
   // A remote frame owns this cell: no local navigation runs until
   // remoteRelease clears the field, and the release itself clears it before
   // its own restore repaint.
@@ -7290,7 +7331,7 @@ async function showIndex(vp, next) {
     // A real series replace is one the cell had staged: the trap clears
     // the record, so its recovery is not one and never overwrites the
     // stack image the cell left with, D7.
-    const replaced = Boolean(vp.mprSeriesKey) && vp.mprSeriesKey !== vp.seriesKey;
+    const replaced = replaceRaySource || (Boolean(vp.mprSeriesKey) && vp.mprSeriesKey !== vp.seriesKey);
     const shown = ((next % mprSeries.images.length) + mprSeries.images.length) % mprSeries.images.length;
     if (vp.mprMode === "acquired") {
       const mprCount = mprSeries.images.length;
@@ -7314,13 +7355,6 @@ async function showIndex(vp, next) {
       }
     }
     vp.mprPlaneDirty = true;
-    // D8's ruling: any MPR action after a trap respawns the worker, a
-    // plane change included. A scroll on a cell the trap left with no
-    // residency prepares it, and a cell whose own stage chain is in
-    // flight, or whose canvas this spawn still holds, waits for it.
-    if (!vp.mprResidency && (vp.mprSpawn !== volumeSpawn || !vp.mprTransferred)) {
-      volumePrepareCell(vp);
-    }
     if (replaced) {
       // D7's ruling: the replace takes the new series' shown position as
       // the stack image the cell left with, so the acquired plane opens on
@@ -7329,6 +7363,10 @@ async function showIndex(vp, next) {
       // overwritten with the old series' index.
       vp.mprStackIndex = shown;
       vp.mprPendingStart = true;
+      volumePrepareCell(vp);
+    } else if (!vp.mprResidency && (vp.mprSpawn !== volumeSpawn || !vp.mprTransferred)) {
+      // After a trap, the next MPR action prepares the cell again. A cell
+      // whose canvas still belongs to this worker waits for its stage.
       volumePrepareCell(vp);
     }
     volumeSchedule();
@@ -16543,6 +16581,7 @@ function ensureViewport(cell) {
       fusionSides: node.querySelectorAll("[data-fusion-side]"),
       fusionReadiness: node.querySelector(".fusion-readiness"),
       fusionClose: node.querySelector(".fusion-close"),
+      mprRayAppearance: node.querySelector("[data-volume-appearance]"),
       corners: {
         tl: node.querySelector(".overlay.tl"),
         tr: node.querySelector(".overlay.tr"),
@@ -16587,6 +16626,8 @@ function ensureViewport(cell) {
       side.addEventListener("change", (event) => volumeFusionControl(vp, side, event));
     }
     vp.dom.fusionClose.addEventListener("click", () => volumeFusionLeave(vp, true));
+    vp.dom.mprRayAppearance.addEventListener("change", (event) => volumeRayAppearanceChange(vp, event.target));
+    vp.dom.mprRayAppearance.addEventListener("click", (event) => volumeRayAppearanceAction(vp, event.target));
     const readAngle = (input, field) => {
       input.addEventListener("change", () => {
         vp[field] = Number(input.value) || 0;
@@ -19591,6 +19632,8 @@ function volumeLeaveCell(vp) {
   if (vp.mprMode === "ray" && drag?.volumeRay && drag.cell === vp.cell) drag = null;
   vp.mprRayFacts = null;
   vp.mprRayControls = null;
+  vp.mprRayAppearance = null;
+  vp.mprRayAppearanceFlight = null;
   const named = vp.mprMode !== "acquired";
   const remote = vp.mprRemote;
   const leavingSeries = vp.mprConstructPending?.series ?? (
@@ -19699,6 +19742,11 @@ function volumePrepareCell(vp) {
   vp.mprResidency = 0;
   vp.mprFacts = null;
   vp.mprSeriesKey = "";
+  // A new generation has no accepted appearance or outstanding edit.
+  // The previous bitmap can remain until the new source presents.
+  vp.mprRayAppearance = null;
+  vp.mprRayAppearanceFlight = null;
+  syncVolumeBar(vp);
   // D9: the plane box follows the cell, not the hidden stack image's
   // frame, whose fitted box freezes the moment the stack stage hides.
   const frameBox = vp.dom.cell.getBoundingClientRect();
@@ -20161,6 +20209,156 @@ function volumeSetRayControls(vp, controls) {
   volumeSchedule();
 }
 
+function volumeRayAppearanceShown(vp) {
+  return vp.mprMode === "ray" && vp.mprShownSnap?.mode === "ray"
+    && vp.mprResidency > 0 && vp.mprRayFacts?.residencyId === vp.mprResidency
+    && vp.mprRayFacts.generation === vp.mprGeneration;
+}
+
+function volumeSendRayAppearance(vp, change, after) {
+  if (!volumeWorker || !volumeRayAppearanceShown(vp) || vp.mprRayAppearanceFlight) return false;
+  const flight = {
+    worker: volumeWorker, generation: vp.mprGeneration, residencyId: vp.mprResidency,
+    seriesKey: vp.mprSeriesKey, viewport: vp.cell, id: volumeNextId++,
+  };
+  vp.mprRayAppearanceFlight = flight;
+  volumeRenderRayAppearance(vp);
+  const sent = volumeSend({ kind: "rayAppearance", id: flight.id, generation: flight.generation,
+    viewport: flight.viewport, series: volumeViewportSeries(vp), residencyId: flight.residencyId, change }, null, (reply) => {
+    if (vp.mprRayAppearanceFlight !== flight) return;
+    vp.mprRayAppearanceFlight = null;
+    if (volumeWorker !== flight.worker || vp.mprGeneration !== flight.generation
+      || vp.mprResidency !== flight.residencyId || vp.mprSeriesKey !== flight.seriesKey) {
+      volumeRayAppearanceBusy(vp);
+      return;
+    }
+    const applied = reply?.ok === true && reply.kind === "rayAppearanceFacts" && reply.id === flight.id
+      && reply.viewport === flight.viewport && reply.generation === flight.generation && reply.residencyId === flight.residencyId;
+    if (applied) vp.mprRayAppearance = reply;
+    // A mode switch can hide the held owner's controls while the worker
+    // finishes. Only publish to the UI if that ray is still displayed.
+    if (!volumeRayAppearanceShown(vp)) { volumeRayAppearanceBusy(vp); return; }
+    volumeRenderRayAppearance(vp);
+    if (applied) after?.(reply);
+    else volumeRefuseSentence(reply?.ok === false ? reply : { name: "ray-not-presented" });
+  });
+  if (!sent && vp.mprRayAppearanceFlight === flight) {
+    vp.mprRayAppearanceFlight = null;
+    volumeRenderRayAppearance(vp);
+  }
+  return sent;
+}
+
+function volumeRayAppearanceBusy(vp) {
+  const fields = vp.dom?.mprRayAppearance?.querySelector("fieldset");
+  if (fields) fields.disabled = Boolean(vp.mprRayAppearanceFlight);
+}
+
+function volumeRenderRayAppearance(vp) {
+  const controls = vp.dom?.mprRayAppearance;
+  if (!controls) return;
+  const facts = vp.mprRayAppearance;
+  setViewerSelect(controls.querySelector("[data-ray-opacity]"), facts?.opacity ?? "flat");
+  setViewerSelect(controls.querySelector("[data-ray-colour]"), facts?.colour ?? "grayscale");
+  controls.querySelector("[data-ray-ambient]").value = String(facts?.ambient ?? 1);
+  controls.querySelector("[data-ray-diffuse]").value = String(facts?.diffuse ?? 0);
+  const planes = facts?.planes ?? [];
+  const clipRows = controls.querySelector("[data-ray-clips]");
+  if (clipRows.childElementCount !== planes.length) {
+    clipRows.replaceChildren(...planes.map(volumeRayClipControls));
+  } else {
+    for (const input of clipRows.querySelectorAll("[data-ray-clip-field]")) {
+      const index = Number(input.closest("[data-ray-clip-index]").dataset.rayClipIndex);
+      input.value = String(planes[index][input.dataset.rayClipField][Number(input.dataset.rayClipLane)]);
+    }
+  }
+  controls.querySelector('[data-ray-control="add"]').disabled = planes.length >= 6;
+  volumeRayAppearanceBusy(vp);
+}
+
+function volumeRayClipControls(plane, index) {
+  const row = document.createElement("div");
+  row.className = "mpr-ray-clip";
+  row.dataset.rayClipIndex = String(index);
+  for (const [key, caption] of [["originMm", "Point (mm)"], ["normal", "Normal"]]) {
+    const line = document.createElement("div");
+    line.className = "mpr-ray-appearance-line";
+    line.append(caption);
+    for (const [lane, axis] of ["X", "Y", "Z"].entries()) {
+      const input = document.createElement("input");
+      input.type = "number";
+      input.step = "any";
+      input.value = String(plane[key][lane]);
+      input.dataset.rayClipField = key;
+      input.dataset.rayClipLane = String(lane);
+      input.setAttribute("aria-label", `Clip ${index + 1} ${caption} ${axis}`);
+      line.append(input);
+    }
+    row.append(line);
+  }
+  const actions = document.createElement("div");
+  actions.className = "mpr-ray-appearance-line";
+  for (const [kind, label] of [["centre", "At volume centre"], ["flip", "Flip kept side"], ["remove", "Remove clip"]]) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.dataset.rayControl = kind;
+    button.textContent = label;
+    actions.append(button);
+  }
+  row.append(actions);
+  return row;
+}
+
+function volumeRayAppearanceChange(vp, input) {
+  const controls = vp.dom.mprRayAppearance;
+  if (input.hasAttribute("data-ray-opacity")) {
+    volumeSendRayAppearance(vp, { kind: "opacity", preset: input.value });
+  } else if (input.hasAttribute("data-ray-colour")) {
+    volumeSendRayAppearance(vp, { kind: "colour", preset: input.value });
+  } else if (input.hasAttribute("data-ray-ambient") || input.hasAttribute("data-ray-diffuse")) {
+    volumeSendRayAppearance(vp, { kind: "shade",
+      ambient: controls.querySelector("[data-ray-ambient]").valueAsNumber,
+      diffuse: controls.querySelector("[data-ray-diffuse]").valueAsNumber });
+  } else if (input.dataset.rayClipField && vp.mprRayAppearance) {
+    const index = Number(input.closest("[data-ray-clip-index]").dataset.rayClipIndex);
+    const key = input.dataset.rayClipField;
+    const lane = Number(input.dataset.rayClipLane);
+    const planes = vp.mprRayAppearance.planes.map((plane, at) => at === index
+      ? { ...plane, [key]: plane[key].map((value, component) => component === lane ? input.valueAsNumber : value) }
+      : plane);
+    volumeSendRayAppearance(vp, { kind: "clip", planes });
+  }
+}
+
+function volumeRayAppearanceAction(vp, target) {
+  const button = target.closest("[data-ray-control]");
+  if (!button) return;
+  const action = button.dataset.rayControl;
+  const state = vp.mprRayAppearance;
+  if (action === "reset") {
+    volumeSendRayAppearance(vp, { kind: "reset" });
+    return;
+  }
+  if (action === "add") {
+    const add = (facts) => {
+      if (facts.planes.length < 6) volumeSendRayAppearance(vp, { kind: "clip",
+        planes: [...facts.planes, { originMm: facts.centre, normal: [0, 0, 1] }] });
+    };
+    if (state) add(state);
+    else volumeSendRayAppearance(vp, { kind: "reset" }, add);
+    return;
+  }
+  if (!state) return;
+  const index = Number(button.closest("[data-ray-clip-index]").dataset.rayClipIndex);
+  const planes = action === "remove" ? state.planes.filter((_, at) => at !== index)
+    : state.planes.map((plane, at) => {
+      if (at !== index) return plane;
+      if (action === "centre") return { ...plane, originMm: state.centre };
+      return { ...plane, normal: plane.normal.map((value) => value === 0 ? 0 : -value) };
+    });
+  volumeSendRayAppearance(vp, { kind: "clip", planes });
+}
+
 function volumeSendRay(vp) {
   const generation = vp.mprGeneration;
   const seq = ++vp.mprSendSeq;
@@ -20185,6 +20383,7 @@ function volumeRayReply(vp, generation, seq, reply) {
     return;
   }
   const firstRay = vp.mprShownSnap?.mode !== "ray";
+  const newGeneration = vp.mprRayFacts?.generation !== generation;
   vp.mprRayFacts = reply;
   vp.mprShownSnap = { mode: "ray", ray: reply, rotation: 0 };
   vp.mprShownStamp = null;
@@ -20199,6 +20398,7 @@ function volumeRayReply(vp, generation, seq, reply) {
     if (vp.remoteDisplayed) remoteSyncViewportChrome(vp);
   }
   if (firstRay) vp.mprSentWidth = 0;
+  if ((firstRay || newGeneration) && vp.dom?.mprRayAppearance) volumeRenderRayAppearance(vp);
   volumeLayout(vp);
   syncStage(vp);
   paintEdges(vp);
@@ -20522,6 +20722,11 @@ function syncVolumeBar(vp) {
   const mode = vp.mprMode || "stack";
   const ray = mode === "ray";
   if (dom.mprRayReset) dom.mprRayReset.hidden = !ray;
+  if (dom.mprRayAppearance) {
+    const hidden = !volumeRayAppearanceShown(vp);
+    if (dom.mprRayAppearance.hidden !== hidden) dom.mprRayAppearance.hidden = hidden;
+    if (hidden && dom.mprRayAppearance.open) dom.mprRayAppearance.open = false;
+  }
   const pending = ray && vp.mprRayFacts && vp.mprRayFacts.residentBricks < vp.mprRayFacts.totalBricks;
   if (dom.mprRayProgress) {
     dom.mprRayProgress.hidden = !pending;
@@ -20642,6 +20847,8 @@ function volumeTrap() {
     vp.mprFacts = null;
     if (vp.mprRayFacts) vp.mprRayControls = volumeRayControls(vp.mprRayFacts);
     vp.mprRayFacts = null;
+    vp.mprRayAppearance = null;
+    vp.mprRayAppearanceFlight = null;
     vp.mprWindow = null;
     vp.mprEntryWindow = null;
     vp.mprExtents = null;

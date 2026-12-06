@@ -18,6 +18,8 @@
 // point uses the volume origin, spacing and direction. A sample is kept
 // when dot(point - plane_origin, normal) >= 0, which includes the plane.
 // A disabled slot has normal.w of 0. A discarded sample adds nothing.
+// Colour at group 0 binding 8 is continuous grayscale or RGB Stops. The
+// preset uses the same post-VOI table index as the independent opacity.
 // No storage buffer and no compute.
 //
 // volume_ray_module fills the slot count, the brick bindings and the load
@@ -83,6 +85,28 @@ struct RayCamera {
 }
 
 @group(0) @binding(7) var<uniform> camera : RayCamera;
+
+struct RayColour {
+    mode : vec4<u32>,
+    rgba : array<vec4<u32>, 64>,
+}
+
+@group(0) @binding(8) var<uniform> ray_colour : RayColour;
+
+fn sample_colour(display : f32, index : i32) -> vec3<f32> {
+    if (ray_colour.mode.x == 0u) {
+        let span = voi.ymax - voi.ymin;
+        return vec3<f32>(select(0.0, (display - voi.ymin) / span, span > 0.0));
+    }
+    let lane = u32(clamp(index, 0, 255));
+    let words = ray_colour.rgba[lane / 4u];
+    let component = lane % 4u;
+    var rgba = words.w;
+    if (component == 0u) { rgba = words.x; }
+    if (component == 1u) { rgba = words.y; }
+    if (component == 2u) { rgba = words.z; }
+    return vec3<f32>(f32(rgba & 255u), f32((rgba >> 8u) & 255u), f32((rgba >> 16u) & 255u)) / 255.0;
+}
 
 fn opacity_of(index : i32) -> f32 {
     var lane = 0u;
@@ -235,41 +259,41 @@ fn sample_kept(point : vec3<f32>) -> bool {
 
 // Return light and opacity for a complete voxel in a ready
 // brick. A missing brick or clipped centre contributes no opacity.
-fn voxel_sample(voxel : vec3<i32>, light : vec3<f32>, length_in_min_spacing : f32) -> vec2<f32> {
+fn voxel_sample(voxel : vec3<i32>, light : vec3<f32>, length_in_min_spacing : f32) -> vec4<f32> {
     if (!sample_kept(patient_point(voxel))) {
-        return vec2<f32>(0.0);
+        return vec4<f32>(0.0);
     }
     let index = vec3<u32>(voxel);
     let home = index / vec3<u32>(ray.edge);
     let slot = slot_for(home);
     if (slot < 0) {
-        return vec2<f32>(0.0);
+        return vec4<f32>(0.0);
     }
     let local = vec3<i32>(index % vec3<u32>(ray.edge));
     let display = lut_chain(load_brick(u32(slot), local));
-    let span = voi.ymax - voi.ymin;
-    let colour = select(0.0, (display - voi.ymin) / span, span > 0.0);
+    let display_index = table_index(display, 255u);
+    let colour = sample_colour(display, display_index);
     let gx = stored_difference(voxel, vec3<i32>(1, 0, 0), u32(slot), home, ray.spacing_x);
     let gy = stored_difference(voxel, vec3<i32>(0, 1, 0), u32(slot), home, ray.spacing_y);
     let gz = stored_difference(voxel, vec3<i32>(0, 0, 1), u32(slot), home, ray.spacing_z);
     let lit = colour * shade_of(vec3<f32>(gx, gy, gz), light);
-    var alpha = opacity_of(table_index(display, 255u));
+    var alpha = opacity_of(display_index);
     if (length_in_min_spacing != 1.0 && alpha > 0.0 && alpha < 1.0) {
         alpha = 1.0 - pow(1.0 - alpha, length_in_min_spacing);
     }
-    return vec2<f32>(lit, alpha);
+    return vec4<f32>(lit, alpha);
 }
 
-fn composite(accum : vec2<f32>, sample : vec2<f32>) -> vec2<f32> {
-    let remaining = 1.0 - accum.y;
-    return accum + vec2<f32>(remaining * sample.x * sample.y, remaining * sample.y);
+fn composite(accum : vec4<f32>, sample : vec4<f32>) -> vec4<f32> {
+    let remaining = 1.0 - accum.a;
+    return accum + vec4<f32>(remaining * sample.rgb * sample.a, remaining * sample.a);
 }
 
-fn fixed_ray(px : u32, py : u32) -> vec2<f32> {
+fn fixed_ray(px : u32, py : u32) -> vec4<f32> {
     if (!inside_image(px, py)) {
-        return vec2<f32>(0.0);
+        return vec4<f32>(0.0);
     }
-    var result = vec2<f32>(0.0);
+    var result = vec4<f32>(0.0);
     let n = ray.steps;
     for (var i = 0u; i < n; i = i + 1u) {
         let step = select(i, n - 1u - i, ray.from_far != 0u);
@@ -283,9 +307,9 @@ fn fixed_ray(px : u32, py : u32) -> vec2<f32> {
     return result;
 }
 
-fn camera_ray(pixel : vec2<u32>) -> vec2<f32> {
+fn camera_ray(pixel : vec2<u32>) -> vec4<f32> {
     if (any(pixel >= camera.extent.xy)) {
-        return vec2<f32>(0.0);
+        return vec4<f32>(0.0);
     }
     let dims = vec3<i32>(i32(ray.dim_x), i32(ray.dim_y), i32(ray.dim_z));
     let upper = vec3<f32>(dims) - vec3<f32>(0.5);
@@ -297,7 +321,7 @@ fn camera_ray(pixel : vec2<u32>) -> vec2<f32> {
     for (var axis = 0u; axis < 3u; axis += 1u) {
         if (velocity[axis] == 0.0) {
             if (start[axis] < -0.5 || start[axis] > upper[axis]) {
-                return vec2<f32>(0.0);
+                return vec4<f32>(0.0);
             }
         } else {
             let below = (-0.5 - start[axis]) / velocity[axis];
@@ -307,7 +331,7 @@ fn camera_ray(pixel : vec2<u32>) -> vec2<f32> {
         }
     }
     if (!(entry < exit)) {
-        return vec2<f32>(0.0);
+        return vec4<f32>(0.0);
     }
     let delta = vec3<i32>(sign(velocity));
     let shifted = start + entry * velocity + vec3<f32>(0.5);
@@ -316,7 +340,7 @@ fn camera_ray(pixel : vec2<u32>) -> vec2<f32> {
     var voxel = clamp(vec3<i32>(first), vec3<i32>(0), dims - vec3<i32>(1));
     let min_spacing = min(ray.spacing_x, min(ray.spacing_y, ray.spacing_z));
     let half_step = 0.5 * vec3<f32>(delta);
-    var result = vec2<f32>(0.0);
+    var result = vec4<f32>(0.0);
     for (var i = 0u; i < camera.extent.z; i += 1u) {
         if (any(voxel < vec3<i32>(0)) || any(voxel >= dims)) {
             break;
@@ -352,11 +376,8 @@ fn fs_main(@builtin(position) at : vec4<f32>) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
     let pixel = vec2<u32>(at.xy);
-    var result : vec2<f32>;
     if (camera.extent.w == 0u) {
-        result = fixed_ray(pixel.x, pixel.y);
-    } else {
-        result = camera_ray(pixel);
+        return fixed_ray(pixel.x, pixel.y);
     }
-    return vec4<f32>(result.xxx, result.y);
+    return camera_ray(pixel);
 }
