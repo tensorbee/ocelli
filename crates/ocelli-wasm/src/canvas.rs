@@ -162,9 +162,10 @@ impl WebGlVolume {
     fn publish(
         &self,
         graph: &mut RenderGraph,
-        appearance_cell: Option<usize>,
+        target: usize,
+        publication: SurfacePublication,
     ) -> Result<(), crate::volume::VolumeRefusal> {
-        let result = self.copy_frame(graph, appearance_cell);
+        let result = self.copy_frame(graph, target, publication);
         if result.is_err() {
             graph.retry_volume_publication();
         }
@@ -173,29 +174,45 @@ impl WebGlVolume {
 
     fn copy_frame(
         &self,
-        graph: &RenderGraph,
-        appearance_cell: Option<usize>,
+        graph: &mut RenderGraph,
+        target: usize,
+        publication: SurfacePublication,
     ) -> Result<(), crate::volume::VolumeRefusal> {
         self.require_live()?;
-        // Preserve clean cells across private surface clears and repacks.
-        // An appearance edit leaves its old bitmap held until every peer
-        // copy succeeds. Its final, same-size drawImage is the commit.
-        for (cell, target) in self.cells.iter().enumerate() {
-            if appearance_cell == Some(cell) {
+        let addressed = !matches!(publication, SurfacePublication::Ordinary);
+        // Both addressed operations commit the target last. A fractional
+        // draw leaves a refused peer eligible for retry, while an appearance
+        // edit keeps the last target bitmap until the peer copies succeed.
+        for (cell, destination) in self.cells.iter().enumerate() {
+            if addressed && cell == target {
                 continue;
             }
-            if let (Some((canvas, context)), Some(rect)) = (target, graph.volume_cell_frame(cell)) {
-                Self::copy_cell(&self.source, canvas, context, rect, true)?;
+            let (Some((canvas, context)), Some(rect)) =
+                (destination, graph.volume_cell_frame(cell))
+            else {
+                continue;
+            };
+            if let Err(error) = Self::copy_cell(&self.source, canvas, context, rect, true) {
+                if !matches!(publication, SurfacePublication::Fractional) {
+                    return Err(error);
+                }
+                graph.retry_volume_publication();
             }
         }
-        if let Some(cell) = appearance_cell {
+        if addressed {
             let (Some((canvas, context)), Some(rect)) = (
-                self.cells.get(cell).and_then(Option::as_ref),
-                graph.volume_cell_frame(cell),
+                self.cells.get(target).and_then(Option::as_ref),
+                graph.volume_cell_frame(target),
             ) else {
-                return Err(crate::volume::VolumeRefusal::RayNotPresented);
+                return match publication {
+                    SurfacePublication::RayAppearance => {
+                        Err(crate::volume::VolumeRefusal::RayNotPresented)
+                    }
+                    _ => Ok(()),
+                };
             };
-            Self::copy_cell(&self.source, canvas, context, rect, false)?;
+            let resize = matches!(publication, SurfacePublication::Fractional);
+            Self::copy_cell(&self.source, canvas, context, rect, resize)?;
         }
         Ok(())
     }
@@ -416,6 +433,21 @@ pub(crate) fn with_volume_graph<R>(
         ViewportId,
     ) -> Result<R, crate::volume::VolumeRefusal>,
 ) -> Result<R, crate::volume::VolumeRefusal> {
+    with_volume_graph_publication(viewport, false, body)
+}
+
+/// Allow an addressed fractional draw to publish independently of peer copies.
+#[cfg(feature = "volume-worker")]
+pub(crate) fn with_volume_graph_publication<R>(
+    viewport: u32,
+    own_publication: bool,
+    body: impl FnOnce(
+        &mut RenderGraph,
+        &GpuContext,
+        &ResolvedAdapter,
+        ViewportId,
+    ) -> Result<R, crate::volume::VolumeRefusal>,
+) -> Result<R, crate::volume::VolumeRefusal> {
     TABLE.with(|table| {
         let Ok(mut table) = table.try_borrow_mut() else {
             return Err(crate::volume::VolumeRefusal::Graph(
@@ -451,7 +483,12 @@ pub(crate) fn with_volume_graph<R>(
         if let Some(webgl) = webgl
             && graph.submissions() != before
         {
-            webgl.publish(graph, None)?;
+            let publication = if own_publication {
+                SurfacePublication::Fractional
+            } else {
+                SurfacePublication::Ordinary
+            };
+            webgl.publish(graph, index, publication)?;
         }
         result
     })
@@ -461,6 +498,7 @@ pub(crate) fn with_volume_graph<R>(
 #[derive(Clone, Copy)]
 pub(crate) enum SurfacePublication {
     Ordinary,
+    Fractional,
     RayAppearance,
 }
 
@@ -487,7 +525,7 @@ pub(crate) fn with_volume_surface_row<R>(
         &GpuContext,
         &ResolvedAdapter,
         ViewportId,
-        crate::surface_state::SurfaceState,
+        SurfaceState,
     ) -> Result<R, crate::volume::VolumeRefusal>,
 ) -> Result<R, crate::volume::VolumeRefusal> {
     TABLE.with(|table| {
@@ -532,12 +570,10 @@ pub(crate) fn with_volume_surface_row<R>(
         if let Some(webgl) = webgl
             && graph.submissions() != before
         {
-            match publication {
-                SurfacePublication::Ordinary => webgl.publish(graph, None)?,
-                SurfacePublication::RayAppearance if result.is_ok() => {
-                    webgl.publish(graph, Some(index))?;
-                }
-                SurfacePublication::RayAppearance => graph.retry_volume_publication(),
+            if matches!(publication, SurfacePublication::RayAppearance) && result.is_err() {
+                graph.retry_volume_publication();
+            } else {
+                webgl.publish(graph, index, publication)?;
             }
         }
         result
@@ -617,7 +653,7 @@ pub(crate) fn with_volume_named_row<R>(
         if let Some(webgl) = webgl
             && graph.submissions() != before
         {
-            webgl.publish(graph, None)?;
+            webgl.publish(graph, index, SurfacePublication::Ordinary)?;
         }
         result
     })
@@ -860,7 +896,7 @@ pub(crate) fn volume_publish_solid_surface(
             }
             drew_candidate = true;
             if let Some(webgl) = webgl.as_mut() {
-                webgl.publish(graph, None)?;
+                webgl.publish(graph, index, SurfacePublication::Ordinary)?;
             }
             Ok(())
         })();
@@ -873,7 +909,7 @@ pub(crate) fn volume_publish_solid_surface(
                 )
                 && let Some(webgl) = webgl.as_mut()
             {
-                let _ = webgl.publish(graph, None);
+                let _ = webgl.publish(graph, index, SurfacePublication::Ordinary);
             }
             retire_solid_row(graph, solid_retirement, candidate)?;
             solid_retirement.poll(context, webgl.as_ref().map(|webgl| &webgl.source));
@@ -918,8 +954,9 @@ pub(crate) fn volume_move_solid_camera(
         let (Some(graph), Some(context)) = (graph.as_mut(), context.as_ref()) else {
             return Err(VolumeRefusal::TierCUnavailable);
         };
+        let index = row_index(viewport).map_err(graph_refusal)?;
         let row = rows
-            .get(row_index(viewport).map_err(graph_refusal)?)
+            .get(index)
             .and_then(Option::as_ref)
             .filter(|row| row.active == SurfaceRow::Solid)
             .and_then(|row| row.solid)
@@ -927,7 +964,7 @@ pub(crate) fn volume_move_solid_camera(
         solid_retirement.observe_submission(graph.submissions())?;
         if camera == previous {
             let outcome = if graph.dirty(row).map_err(graph_refusal)?.any() {
-                present_solid(graph, context, webgl, row)
+                present_solid(graph, context, webgl, row, index)
             } else {
                 Ok(())
             };
@@ -940,7 +977,7 @@ pub(crate) fn volume_move_solid_camera(
             .set_solid_surface_camera(context, row, camera)
             .map_err(graph_refusal)?;
         solid_retirement.add_upload(write)?;
-        let outcome = present_solid(graph, context, webgl, row);
+        let outcome = present_solid(graph, context, webgl, row, index);
         solid_retirement.observe_submission(graph.submissions())?;
         if outcome.is_err()
             && graph
@@ -948,7 +985,7 @@ pub(crate) fn volume_move_solid_camera(
                 .is_ok()
         {
             solid_retirement.add_upload(write)?;
-            let _ = present_solid(graph, context, webgl, row);
+            let _ = present_solid(graph, context, webgl, row, index);
         }
         solid_retirement.observe_submission(graph.submissions())?;
         solid_retirement.poll(context, webgl.as_ref().map(|webgl| &webgl.source));
@@ -962,6 +999,7 @@ fn present_solid(
     context: &ocelli_render::GpuContext,
     webgl: &mut Option<WebGlVolume>,
     row: ocelli_render::ViewportId,
+    index: usize,
 ) -> Result<(), crate::volume::VolumeRefusal> {
     use crate::volume::{VolumeRefusal, graph_refusal};
     let outcome = graph.tick(context);
@@ -974,7 +1012,7 @@ fn present_solid(
         return Err(VolumeRefusal::SegSurface);
     }
     if let Some(webgl) = webgl.as_mut() {
-        webgl.publish(graph, None)?;
+        webgl.publish(graph, index, SurfacePublication::Ordinary)?;
     }
     Ok(())
 }
@@ -1008,8 +1046,9 @@ pub(crate) fn volume_resize_solid(
         else {
             return Err(VolumeRefusal::TierCUnavailable);
         };
+        let index = row_index(viewport).map_err(graph_refusal)?;
         let row = rows
-            .get(row_index(viewport).map_err(graph_refusal)?)
+            .get(index)
             .and_then(Option::as_ref)
             .filter(|row| row.active == SurfaceRow::Solid)
             .and_then(|row| row.solid)
@@ -1055,7 +1094,7 @@ pub(crate) fn volume_resize_solid(
                     .map_err(graph_refusal)?,
             );
             solid_retirement.add_upload(write)?;
-            present_solid(graph, context, webgl, row)?;
+            present_solid(graph, context, webgl, row, index)?;
             graph
                 .solid_surface_bytes(row)
                 .ok_or(VolumeRefusal::SegSurface)
@@ -1068,12 +1107,12 @@ pub(crate) fn volume_resize_solid(
                     Ok(candidate_depth) => {
                         solid_retirement.retire(candidate_depth.retained_bytes(), false)?;
                         solid_retirement.add_upload(write)?;
-                        let _ = present_solid(graph, context, webgl, row);
+                        let _ = present_solid(graph, context, webgl, row, index);
                     }
                     Err(_) => solid_retirement.retire(previous_bytes, false)?,
                 }
             } else {
-                let _ = present_solid(graph, context, webgl, row);
+                let _ = present_solid(graph, context, webgl, row, index);
             }
         } else if let Some(depth) = old_depth {
             solid_retirement.retire(depth.retained_bytes(), false)?;

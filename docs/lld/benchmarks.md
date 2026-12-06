@@ -1,6 +1,6 @@
 # The benchmark harness
 
-**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-252, F-253, F-270, F-277, F-247, F-246, F-295, F-254, F-259
+**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-252, F-253, F-270, F-277, F-247, F-246, F-295, F-254, F-259, F-261
 **Last updated:** 2026-12-06
 
 HLD `docs/hld/23-performance-rules.md` section 26 ends with a rule that names an
@@ -900,6 +900,24 @@ tier differs from the run's first sample each invalidate the sample, and the
 runner counts them. A headless run resolves tier C and fills only that tier's
 row, and the A and B rows are filled only by a run on a host that resolves
 them.
+
+F-261 adds the opt-in paired measurement to `viewer.mpr_plane_step`.
+The standing registered subject still takes one-index steps. Run the
+release pair with:
+
+```sh
+node tools/bench/src/runners/viewer_mpr_plane_step.mjs --between-slices
+```
+
+The pair uses the same synthetic CT and release artefacts for both
+modes. It alternates which mode goes first over five fresh page pairs.
+Each page settles an initial draw and then issues 12 serial steps.
+Mode 0 steps by one acquired image and mode 5 steps by half a spatial
+slice. Each sample runs from the worker post to the page's consumption
+of matching presented facts. Each reply must retain the warm worker,
+viewport, generation, series and residency. Capture raw samples and
+separate medians on an idle host, recording the resolved tier and
+artefact identities. The procedure sets no elapsed-time threshold.
 
 F-253 adds `viewer.slab_step` using the same synthetic MPR series. It holds
 a 5 mm axial slab and times a one-index step from its `slab` message to the

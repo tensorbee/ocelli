@@ -5467,6 +5467,16 @@ impl RenderGraph {
             .and_then(|state| state.held_plane)
     }
 
+    /// Make a rejected orthographic upload ineligible for later frames.
+    pub fn discard_ortho_upload(&mut self, id: ViewportId, stamp: PlaneStamp) {
+        if let Some(state) = self.registry.state_mut(id)
+            && state.held_plane == Some(stamp)
+        {
+            state.stored_uploaded = false;
+            state.held_plane = None;
+        }
+    }
+
     /// Upload one host slab and select its compiled blend.
     ///
     /// Tier C is refused by [`slab::present_slab`] before a sample is read.

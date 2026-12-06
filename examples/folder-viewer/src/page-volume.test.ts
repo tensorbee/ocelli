@@ -39,8 +39,17 @@ const constants = new Map(declarations
   .map(node => [node.name.getText(parsed), node.getText(parsed)]));
 
 function page(names: string[], globals: Record<string, unknown> = {}) {
+  if (names.some(name => [
+    "showIndex", "syncRemoteMprScrubber", "volumeSetMode", "volumeThicknessCommit", "volumeTrap",
+    "volumeFusionEnter", "volumeFusionSync", "syncVolumeBar",
+  ].includes(name))) {
+    names = [...new Set([...names, "volumeBetweenOwns"])];
+  }
+  if (names.some(name => ["volumeBetweenToggle", "syncVolumeBar"].includes(name))) {
+    names = [...new Set([...names, "volumeFusionOwns", "volumeSegOwns", "mprSegState"])];
+  }
   if (names.includes("volumeSeriesId")) names = [...names, "volumeNextSeriesId"];
-  if (names.includes("changeMprSeg")) names = [...new Set([...names, "canChangeMprSeg"])];
+  if (names.includes("changeMprSeg")) names = [...new Set([...names, "canChangeMprSeg", "volumeBetweenOwns"])];
   if (names.some(name => ["volumeConstructCell", "volumeSendPlane", "volumeSendWindow", "volumeSendProbe", "volumeLeaveCell"].includes(name))) {
     names = [...new Set([...names, "volumeViewportSeries"])];
   }
@@ -108,7 +117,12 @@ describe("F251 MPR segmentation publication", () => {
     let response: ((value: unknown) => void) | undefined;
     let sent: unknown;
     let transferred: unknown;
-    const p = page(["changeMprSeg", "mprSegState", "mprCell"], {
+    const betweenOwnership: unknown[] = [];
+    const p = page(["changeMprSeg", "mprSegState", "mprCell", "volumeSegOwns"], {
+      syncVolumeBar: (target: unknown) => {
+        expect(target).toBe(vp);
+        betweenOwnership.push(p.call("volumeSegOwns", target));
+      },
       acquiredSegControls: controls, volumeNextId: 1, remoteOwns: () => false,
       volumeViewportSeries: () => 5, syncAcquiredSegPicker: () => undefined, volumeSchedule: () => undefined,
       volumeSend: (message: unknown, transfer: unknown, reply: (value: unknown) => void) => {
@@ -129,6 +143,7 @@ describe("F251 MPR segmentation publication", () => {
     await request;
     expect(vp.mprSeg.revision).toBe(4);
     expect(controls.notice.textContent).toContain("seg-source");
+    expect(betweenOwnership).toEqual([true, true]);
 
     const cleared = p.call("changeMprSeg", vp, controls, true);
     expect(sent).toMatchObject({ style: 0, expectedRevision: 4 });
@@ -136,6 +151,7 @@ describe("F251 MPR segmentation publication", () => {
     response?.({ ok: true, viewport: 2, generation: 3, residencyId: 7, series: 5, segRevision: 5 });
     await cleared;
     expect(vp.mprSeg).toMatchObject({ revision: 5, selected: false });
+    expect(betweenOwnership.slice(-2)).toEqual([true, false]);
 
     response = undefined;
     const afterReplace = p.call("changeMprSeg", vp, controls, false);
@@ -147,6 +163,18 @@ describe("F251 MPR segmentation publication", () => {
     await afterReplace;
     expect(p.call("mprSegState", vp)).toBeNull();
     expect(vp.mprSeg.revision).toBe(5);
+    expect(betweenOwnership.slice(-2)).toEqual([true, false]);
+
+    response = undefined;
+    const applied = p.call("changeMprSeg", vp, controls, false);
+    await vi.waitFor(() => expect(response).toBeTypeOf("function"));
+    expect(sent).toMatchObject({ generation: 4, expectedRevision: 0, style: 3 });
+    (response as typeof response | ((value: unknown) => void))?.({
+      ok: true, viewport: 2, generation: 4, residencyId: 7, series: 5, segRevision: 1,
+    });
+    await applied;
+    expect(vp.mprSeg).toMatchObject({ selected: true, generation: 4, residencyId: 7, revision: 1 });
+    expect(betweenOwnership).toEqual([true, true, true, false, true, false, true, true]);
   });
 
   it("applies camera and resize receipts only to the current opaque surface", () => {
@@ -994,6 +1022,119 @@ describe("F203 slice D page halves", () => {
     expect(vp.mprResizeDirty).toBe(true);
     p.call("volumeSendResize", vp);
     expect(sent[0]).toMatchObject({ kind: "resize", width: 968, height: 363, dpr: 2 });
+  });
+
+  it("hides a lost fractional resize until a matching retry presents its retained position", () => {
+    type Reply = { ok: boolean; name?: string };
+    const replies: Array<(reply: Reply) => void> = [];
+    const syncBar = vi.fn();
+    const clearPointer = vi.fn();
+    const refuse = vi.fn();
+    const scrubber = { disabled: false, max: "0", value: "0" };
+    const counter = { textContent: "" };
+    const p = page(["volumeSendResize", "volumeResizeAvailability", "volumeNextId", "syncRemoteMprScrubber", "volumeAxisExtent"], {
+      activeCell: 0, scrubber, counter, mprCell: () => true,
+      volumeSend: (_message: unknown, _transfer: unknown, reply: (reply: Reply) => void) => {
+        replies.push(reply);
+      },
+      syncVolumeBar: syncBar,
+      leavePointerFor: clearPointer,
+      volumeRefuseSentence: refuse,
+    });
+    const acquired = { spatialIndex: 0.5, slicePositionMm: 5, origin: [11, 13, 5] };
+    const stamp = { mode: 5, index: 0.5 };
+    const canvas = { style: { visibility: "" } };
+    const vp = {
+      cell: 0, mprGeneration: 1, mprSentWidth: 250, mprSentHeight: 200, mprSentDpr: 1,
+      mprShownSnap: { mode: "acquired", index: 1, acquired }, mprShownStamp: stamp, mprCanvas: canvas,
+      mprPublicationReplyId: 0, mprResizeUnavailable: false,
+      mprRemote: { shown: true }, mprExtents: [2, 2, 3],
+    };
+    p.call("syncRemoteMprScrubber", vp);
+    expect(counter.textContent).toBe("2 / 3 plane");
+    const heldScrubber = { ...scrubber };
+    p.call("volumeSendResize", vp);
+    replies.shift()?.({ ok: false, name: "graph-refused" });
+    expect(canvas.style.visibility).toBe("");
+    expect(vp.mprShownStamp).toEqual(stamp);
+    expect(syncBar).not.toHaveBeenCalled();
+
+    Object.assign(vp, { mprSentWidth: 250, mprSentHeight: 200, mprSentDpr: 1 });
+    p.call("volumeSendResize", vp);
+    p.call("volumeSendResize", vp);
+    const lateReply = replies.shift();
+    replies.shift()?.({ ok: false, name: "fractional-resize-unpresented" });
+    lateReply?.({ ok: true });
+    expect(canvas.style.visibility).toBe("hidden");
+    expect(vp.mprResizeUnavailable).toBe(true);
+    expect(vp.mprShownStamp).toBeNull();
+    expect(vp.mprShownSnap).toEqual({ mode: "acquired", index: 1, acquired });
+    expect(counter.textContent).toBe("MPR plane unavailable.");
+    expect(scrubber).toEqual(heldScrubber);
+    p.call("syncRemoteMprScrubber", vp);
+    expect(counter.textContent).toBe("MPR plane unavailable.");
+    expect([vp.mprSentWidth, vp.mprSentHeight, vp.mprSentDpr]).toEqual([0, 0, 0]);
+    expect(clearPointer).toHaveBeenCalledOnce();
+    expect(syncBar).toHaveBeenCalledOnce();
+    expect(refuse).toHaveBeenLastCalledWith({ ok: false, name: "fractional-resize-unpresented" });
+
+    Object.assign(vp, { mprSentWidth: 250, mprSentHeight: 200, mprSentDpr: 1 });
+    p.call("volumeSendResize", vp);
+    p.call("volumeSendResize", vp);
+    const lateRefusal = replies.shift();
+    replies.shift()?.({ ok: true });
+    lateRefusal?.({ ok: false, name: "fractional-resize-unpresented" });
+    expect(canvas.style.visibility).toBe("");
+    expect(vp.mprResizeUnavailable).toBe(false);
+    expect(vp.mprShownStamp).toEqual(stamp);
+    expect(counter.textContent).toBe("2 / 3 plane");
+    expect(scrubber).toEqual(heldScrubber);
+    expect(syncBar).toHaveBeenCalledTimes(2);
+  });
+
+  it("restores a lost fractional canvas only on the exact addressed window presentation", () => {
+    type WindowReply = Record<string, unknown>;
+    const pending: Array<{ id: number; reply: (reply: WindowReply) => void }> = [];
+    const refresh = vi.fn();
+    const p = page(["volumeSendWindow", "volumeResizeAvailability", "volumeNextId", "volumeWindowMessage", "volumeWindowFnWire"], {
+      activeCell: 0, paintOverlays: vi.fn(), syncVolumeBar: refresh, syncRemoteMprScrubber: vi.fn(),
+      volumeSend: (message: { id: number }, _transfer: unknown, reply: (reply: WindowReply) => void) => {
+        pending.push({ id: message.id, reply });
+      },
+    });
+    const acquired = { spatialIndex: 0.5, slicePositionMm: 5, origin: [11, 13, 5] };
+    const canvas = { style: { visibility: "hidden" } };
+    const vp = {
+      cell: 0, mprGeneration: 1, mprResidency: 7, mprPublicationReplyId: 0, mprResizeUnavailable: true,
+      mprShownSnap: { acquired }, mprShownStamp: null, mprWindow: { center: 101, width: 29, fn: "LINEAR" },
+      mprCanvas: canvas, mprRemote: { cohort: { series: 5 }, shown: true },
+    };
+    const send = () => {
+      p.call("volumeSendWindow", vp);
+      const request = pending.shift();
+      if (!request) throw new Error("the window did not post");
+      return request;
+    };
+    const offer = (request: ReturnType<typeof send>, patch: WindowReply) => {
+      request.reply({ id: request.id, ok: true, generation: 1, viewport: 0, residencyId: 7, acquired, ...patch });
+    };
+    const stale = send();
+    vp.mprPublicationReplyId = stale.id + 1;
+    offer(stale, {});
+    offer(send(), { acquired: undefined });
+    offer(send(), { residencyId: 8 });
+    offer(send(), { generation: 2 });
+    offer(send(), { acquired: { ...acquired, origin: [11, 13, 8] } });
+    expect(vp.mprResizeUnavailable).toBe(true);
+    expect(canvas.style.visibility).toBe("hidden");
+    expect(refresh).not.toHaveBeenCalled();
+    const valid = send();
+    offer(valid, {});
+    expect(vp.mprPublicationReplyId).toBe(valid.id);
+    expect(vp.mprResizeUnavailable).toBe(false);
+    expect(vp.mprShownStamp).toEqual({ mode: 5, index: 0.5 });
+    expect(canvas.style.visibility).toBe("");
+    expect(refresh).toHaveBeenCalledOnce();
   });
 
   it("fits a quarter-turned non-square plane through the turned extents", () => {
@@ -2557,6 +2698,29 @@ describe("F254 settled fusion sources", () => {
     }
   });
 
+  it.each(["base", "overlay"])("does not pair a live %s with a pending between-slice selection", (source) => {
+    const sentence = vi.fn();
+    const { p, base, overlay, messages } = setup([], { volumeRefuseSentence: sentence });
+    Object.assign(source === "base" ? base : overlay, { mprBetween: { index: null } });
+
+    p.call("volumeFusionEnter", base, overlay);
+    expect(base.mprFusion).toBeNull();
+    expect(messages).toEqual([]);
+    expect(sentence).toHaveBeenCalledExactlyOnceWith({ name: "fractional-plane" });
+  });
+
+  it("refreshes the linked overlay's controls when the pair claims and releases it", () => {
+    const syncVolumeBar = vi.fn();
+    const { p, base, overlay } = setup([], { syncVolumeBar });
+    Object.assign(overlay.dom, { mprBar: {} });
+    p.call("volumeFusionEnter", base, overlay);
+    expect(syncVolumeBar.mock.calls).toEqual([[base], [overlay]]);
+    syncVolumeBar.mockClear();
+
+    p.call("volumeFusionLeave", base, false);
+    expect(syncVolumeBar.mock.calls).toEqual([[base], [overlay]]);
+  });
+
   it("uses the committed remote source and rejects a late pair after an exact cohort replacement", () => {
     const { p, base, overlay, messages, prepared, serial } = setup();
     const remote = displayedRemote(base);
@@ -3133,5 +3297,279 @@ describe("F254 settled fusion sources", () => {
     expect(layout).not.toHaveBeenCalled();
     expect(refuse).toHaveBeenCalledExactlyOnceWith({ name: "fusion-not-presented" });
     expect(messages[2]?.message.kind).toBe("fusion-release");
+  });
+});
+
+describe("F251 and F261 mode ownership", () => {
+  it("keeps the selected or in-flight overlay on its own cell", () => {
+    const send = vi.fn(() => true);
+    const refuse = vi.fn();
+    const view = {
+      cell: 0, mprMode: "acquired", mprGeneration: 4, mprResidency: 11,
+      mprExtents: [4, 4, 6], mprFacts: {}, mprThicknessMm: 0, mprIndex: 1,
+      mprShownStamp: { mode: 0, index: 1 }, mprShownSnap: { mode: "acquired" },
+      mprBetween: null as null | { index: number | null },
+      mprSeg: { selected: true, generation: 4, residencyId: 11 } as null | {
+        selected: boolean; generation: number; residencyId: number;
+      },
+    };
+    const peer = { ...view, cell: 1, mprResidency: 12, mprSeg: null };
+    const p = page(["volumeBetweenToggle", "volumeAxisExtent", "canChangeMprSeg", "volumeBetweenOwns"], {
+      volumeSend: send, volumeRefuseSentence: refuse, syncVolumeBar: vi.fn(), clearCursor: vi.fn(),
+      viewports: [view, peer], volumeNextId: 1, volumeViewportSeries: () => 13, remoteOwns: () => false,
+    });
+
+    p.call("volumeBetweenToggle", view, true);
+    expect(refuse).toHaveBeenLastCalledWith({ name: "seg-mode" });
+    expect(view.mprBetween).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+
+    view.mprSeg = null;
+    p.context.acquiredSegJob = { mpr: true, vp: view, generation: 4, residencyId: 11 };
+    p.call("volumeBetweenToggle", view, true);
+    expect(refuse).toHaveBeenCalledTimes(2);
+    expect(view.mprBetween).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+
+    p.call("volumeBetweenToggle", peer, true);
+    expect(send).toHaveBeenCalledOnce();
+    expect(peer.mprBetween).toEqual({ index: null });
+    expect(p.call("canChangeMprSeg", peer)).toBe(false);
+    expect(p.call("canChangeMprSeg", view)).toBe(true);
+
+    p.context.acquiredSegJob = { mpr: true, vp: view, generation: 3, residencyId: 11 };
+    p.call("volumeBetweenToggle", view, true);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(view.mprBetween).toEqual({ index: null });
+    expect(p.call("canChangeMprSeg", view)).toBe(false);
+  });
+});
+
+describe("F261 acquired spatial controls", () => {
+  it.each(["base", "overlay"])("keeps Between slices out of the %s of a pending fusion pair", (role) => {
+    const send = vi.fn();
+    const refuse = vi.fn();
+    const view = {
+      cell: 0, mprMode: "acquired", mprResidency: 11, mprExtents: [4, 4, 6],
+      mprThicknessMm: 0, mprIndex: 1, mprShownStamp: { mode: 0, index: 1 },
+      mprBetween: null, mprFusion: role === "base" ? { applied: null } : null,
+    };
+    const linked = { mprFusion: role === "overlay" ? { applied: null, front: { vp: view } } : null };
+    const p = page(["volumeBetweenToggle", "volumeAxisExtent"], {
+      volumeSend: send, volumeRefuseSentence: refuse, syncVolumeBar: vi.fn(), viewports: [view, linked],
+    });
+    p.call("volumeBetweenToggle", view, true);
+    expect(view.mprBetween).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+    expect(refuse).toHaveBeenCalledExactlyOnceWith({ name: "fractional-plane" });
+  });
+
+  it("waits for the exact worker seed and keeps the whole stack position", () => {
+    const sent: Array<{
+      message: Record<string, unknown>;
+      done: (reply: Record<string, unknown>) => void;
+    }> = [];
+    const schedule = vi.fn();
+    const p = page([
+      "volumeBetweenToggle", "volumeBetweenPosition", "volumeBetweenStep",
+      "volumePlaneFields", "volumeModeWire", "volumeAxisExtent", "volumeBetweenOwns",
+    ], {
+      volumeNextId: 1, volumeViewportSeries: () => 12,
+      volumeSend: (message: Record<string, unknown>, _transfer: unknown, done: typeof sent[number]["done"]) => {
+        sent.push({ message, done });
+        return true;
+      },
+      syncVolumeBar: vi.fn(), volumeSchedule: schedule,
+      clearCursor: vi.fn(), volumeRefuseSentence: vi.fn(),
+      clamp: (value: number, min: number, max: number) => Math.min(max, Math.max(min, value)),
+    });
+    const vp = {
+      cell: 1, mprMode: "acquired", mprIndex: 0, viewIndex: 0,
+      mprGeneration: 11, mprResidency: 14, mprExtents: [4, 4, 6],
+      mprThicknessMm: 0, mprShownStamp: { mode: 0, index: 0 },
+      mprBetween: null, mprPlaneDirty: false,
+    };
+    p.call("volumeBetweenToggle", vp, true);
+    expect(sent[0]?.message).toEqual({
+      kind: "acquired-facts", id: 1, generation: 11, series: 12, viewport: 1,
+    });
+    expect(p.call("volumePlaneFields", vp)).toBeNull();
+    const seed = { ok: true, generation: 11, residencyId: 14, viewport: 1, acquired: { spatialIndex: 2 } };
+    sent[0]?.done({ ...seed, residencyId: 13 });
+    expect(p.call("volumePlaneFields", vp)).toMatchObject({ mode: 0, index: 0 });
+    p.call("volumeBetweenToggle", vp, true);
+    sent[0]?.done(seed);
+    expect(p.call("volumePlaneFields", vp)).toBeNull();
+    sent[1]?.done(seed);
+    expect(p.call("volumePlaneFields", vp)).toEqual({ mode: 5, index: 2, horizontal: 0, vertical: 0 });
+    for (let notch = 0; notch < 4; notch += 1) p.call("volumeBetweenStep", vp, -1);
+    expect(p.call("volumePlaneFields", vp)).toMatchObject({ mode: 5, index: 0 });
+    p.call("volumeBetweenStep", vp, -1);
+    expect(p.call("volumePlaneFields", vp)).toMatchObject({ mode: 5, index: 0 });
+    p.call("volumeBetweenToggle", vp, false);
+    expect(p.call("volumePlaneFields", vp)).toMatchObject({ mode: 0, index: 0 });
+    expect(vp.viewIndex).toBe(0);
+  });
+
+  it.each([
+    ["active", false, { mprBetween: { index: null }, mprShownSnap: { mode: "acquired" } }],
+    ["active", false, { mprBetween: null, mprShownSnap: { mode: "acquired", acquired: { spatialIndex: 0.5 } } }],
+    ["peer", false, { mprBetween: { index: null }, mprShownSnap: { mode: "acquired" } }],
+    ["peer", false, { mprBetween: null, mprShownSnap: { mode: "acquired", acquired: { spatialIndex: 0.5 } } }],
+    ["peer", true, { mprBetween: null, mprShownSnap: { mode: "acquired", acquired: { spatialIndex: 0.5 } } }],
+  ] as const)("refuses the real MPR preset before changing a fractional %s (remote preset: %s)", (owner, remote, fractional) => {
+    const remoteSource = remote ? {} : undefined;
+    const source = { seriesKey: "base", remoteMprSource: remoteSource };
+    const otherCell = { seriesKey: "other", remoteDisplayed: remote };
+    const held = owner === "active" ? source : otherCell;
+    Object.assign(held, fractional);
+    const refuse = vi.fn();
+    const layout = vi.fn();
+    const load = vi.fn();
+    const setMode = vi.fn();
+    const leave = vi.fn();
+    let click: (() => void) | undefined;
+    const p = page(["volumeBetweenOwns"], {
+      activeViewport: () => source, volumeEntryRefusal: () => null,
+      volumeRefuseSentence: refuse, setLayout: layout, loadSeries: load, volumeSetMode: setMode,
+      mprCell: (vp: unknown) => vp === otherCell, volumeLeaveCell: leave,
+      viewports: [source, otherCell],
+      document: { getElementById: (id: string) => {
+        expect(id).toBe("mpr-preset");
+        return { addEventListener: (event: string, handler: () => void) => {
+          expect(event).toBe("click");
+          click = handler;
+        } };
+      } },
+    });
+    const registration = parsed.statements.find((node) => ts.isExpressionStatement(node) &&
+      node.getText(parsed).startsWith('document.getElementById("mpr-preset").addEventListener'));
+    expect(registration).toBeDefined();
+    runInContext(registration!.getText(parsed), p.context);
+    expect(click).toBeTypeOf("function");
+    click?.();
+    expect(refuse).toHaveBeenCalledExactlyOnceWith({ name: "fractional-plane" });
+    expect(layout).not.toHaveBeenCalled();
+    expect(load).not.toHaveBeenCalled();
+    expect(setMode).not.toHaveBeenCalled();
+    expect(leave).not.toHaveBeenCalled();
+
+    // The same public handler still enters the normal preset after the
+    // whole-frame reply replaces the fractional snapshot.
+    Object.assign(held, { mprBetween: null, mprShownSnap: { mode: "acquired" } });
+    click?.();
+    expect(layout).toHaveBeenCalledExactlyOnceWith(3, 1, remoteSource);
+    if (remote) {
+      expect(load).not.toHaveBeenCalled();
+      expect(leave).toHaveBeenCalledExactlyOnceWith(otherCell);
+      expect(setMode.mock.calls).toEqual([[source, "axial", remoteSource], [otherCell, "sagittal", remoteSource]]);
+    } else {
+      expect(load).toHaveBeenCalledExactlyOnceWith(otherCell, "base");
+      expect(leave).not.toHaveBeenCalled();
+      expect(setMode.mock.calls).toEqual([[source, "axial"], [otherCell, "sagittal"]]);
+    }
+    expect(refuse).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the newest accepted facts across old fractional and whole successes in the same generation", () => {
+    const layout = vi.fn();
+    const refuse = vi.fn();
+    const p = page(["volumePlaneReply", "volumeModeWire", "volumeWindowFnName", "mprCell"], {
+      activeCell: 0, volumeRefuseSentence: refuse, volumeLayout: layout,
+      syncVolumeBar: vi.fn(), paintEdges: vi.fn(), paintOverlays: vi.fn(),
+    });
+    const vp = {
+      cell: 1, mprGeneration: 11, mprResidency: 14, mprMode: "acquired", mprSendSeq: 8,
+      mprShownStamp: { mode: 0, index: 0 }, mprShownSnap: { seq: 3 },
+    };
+    const complete = (seq: number, spatialIndex?: number) => {
+      const reply = {
+        ok: true, generation: 11, viewport: 1, residencyId: 14, width: 48,
+        ...(spatialIndex === undefined ? {} : {
+          acquired: { spatialIndex, origin: [11, 13, spatialIndex * 10], slicePositionMm: spatialIndex * 10 },
+        }),
+      };
+      p.call("volumePlaneReply", vp, 11, { mode: "acquired", index: 0, seq, spatialIndex }, reply);
+    };
+    complete(4, 0.5);
+    expect(vp.mprShownSnap).toMatchObject({ seq: 4, acquired: { spatialIndex: 0.5 } });
+    complete(6, 1.5);
+    expect(vp.mprShownStamp).toEqual({ mode: 5, index: 1.5 });
+    const newer = vp.mprShownSnap;
+    complete(5, 1);
+    complete(2);
+    expect(vp.mprShownSnap).toBe(newer);
+    expect(vp.mprShownStamp).toEqual({ mode: 5, index: 1.5 });
+    complete(7);
+    expect(vp.mprShownStamp).toEqual({ mode: 0, index: 0 });
+    expect(vp.mprShownSnap).toMatchObject({ seq: 7 });
+    const whole = vp.mprShownSnap;
+    complete(6, 1.5);
+    expect(vp.mprShownSnap).toBe(whole);
+    expect(layout).toHaveBeenCalledTimes(3);
+    expect(refuse).not.toHaveBeenCalled();
+  });
+
+  it("ignores an older slab success after newer fractional facts in the same generation", () => {
+    const layout = vi.fn();
+    const refuse = vi.fn();
+    const p = page(["volumePlaneReply", "volumeSlabReply", "volumeModeWire", "volumeWindowFnName", "mprCell"], {
+      activeCell: 0, volumeRefuseSentence: refuse, volumeLayout: layout,
+      syncVolumeBar: vi.fn(), paintEdges: vi.fn(), paintOverlays: vi.fn(),
+    });
+    const vp = {
+      cell: 1, mprMode: "acquired", mprGeneration: 11, mprResidency: 14, mprSendSeq: 8,
+      mprShownStamp: { mode: 0, index: 0 }, mprShownSnap: { seq: 4 },
+    };
+    const reply = { ok: true, generation: 11, viewport: 1, residencyId: 14, width: 48 };
+    const acquired = { spatialIndex: 0.5, origin: [11, 13, 5], slicePositionMm: 5 };
+    p.call("volumePlaneReply", vp, 11, { mode: "acquired", index: 0, seq: 6, spatialIndex: 0.5 }, { ...reply, acquired });
+    const held = vp.mprShownSnap;
+    const slab = { mode: "acquired", index: 0, thickness: 5, slab: true };
+    p.call("volumeSlabReply", vp, 11, { ...slab, seq: 5 }, { ...reply, sampleCount: 3 });
+    expect(vp.mprShownStamp).toEqual({ mode: 5, index: 0.5 });
+    expect(vp.mprShownSnap).toBe(held);
+    expect(layout).toHaveBeenCalledTimes(1);
+
+    // A newer slab is still accepted even while one more request is pending.
+    p.call("volumeSlabReply", vp, 11, { ...slab, seq: 7 }, { ...reply, sampleCount: 3 });
+    expect(vp.mprShownStamp).toEqual({ mode: 0, index: 0 });
+    expect(vp.mprShownSnap).toMatchObject({ seq: 7, slab: true, facts: { sampleCount: 3 } });
+    expect(layout).toHaveBeenCalledTimes(2);
+    expect(refuse).not.toHaveBeenCalled();
+  });
+
+  it("publishes the physical facts only for the matching fractional draw", () => {
+    const refuse = vi.fn();
+    const restore = vi.fn();
+    const p = page(["volumePlaneReply", "volumeModeWire", "volumeWindowFnName", "mprCell"], {
+      activeCell: 0, volumeRefuseSentence: refuse, volumeRefusalRestore: restore,
+      syncVolumeBar: vi.fn(), volumeLayout: vi.fn(), paintEdges: vi.fn(), paintOverlays: vi.fn(),
+    });
+    const vp = {
+      cell: 1, mprMode: "acquired", mprGeneration: 11, mprResidency: 14, mprSendSeq: 3,
+      mprPlaneDirty: false, mprShownStamp: { mode: 0, index: 0 },
+      mprShownSnap: { mode: "acquired", index: 0 },
+    };
+    const drawn = { mode: "acquired", index: 0, seq: 3, spatialIndex: 0.5 };
+    const actual = {
+      ok: true, generation: 11, residencyId: 14, viewport: 1,
+      acquired: { spatialIndex: 0.5, origin: [10, 20, 35], slicePositionMm: 35 },
+    };
+    for (const refused of [
+      { ...actual, viewport: 2 },
+      { ...actual, generation: 10 },
+      { ...actual, acquired: { ...actual.acquired, spatialIndex: 0.25 } },
+    ]) {
+      p.call("volumePlaneReply", vp, 11, drawn, refused);
+      expect(vp.mprShownStamp).toEqual({ mode: 0, index: 0 });
+    }
+    expect(restore).toHaveBeenCalledTimes(3);
+    vp.mprPlaneDirty = true;
+    p.call("volumePlaneReply", vp, 11, drawn, { ok: false, name: "fractional-plane" });
+    expect(restore).toHaveBeenCalledTimes(3);
+    p.call("volumePlaneReply", vp, 11, drawn, actual);
+    expect(vp.mprShownStamp).toEqual({ mode: 5, index: 0.5 });
+    expect(vp.mprShownSnap).toMatchObject({ index: 0, acquired: actual.acquired });
   });
 });

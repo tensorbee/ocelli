@@ -14,11 +14,11 @@
 //! Coronal row 0 pixel `(1, 1)` is voxel `(1, 0, 1)`, value 101, world
 //! `(10.5, 20, 33)`.
 
-use glam::DMat3;
+use glam::{DMat3, DVec3};
 use ocelli_core::{Pt, World};
 use ocelli_volume::{
-    Level, OrthoImage, OrthoPlane, PlaneSample, SlicePresence, Volume, VolumeError, VoxelKind,
-    VoxelStore,
+    Level, OrthoImage, OrthoPlane, PlaneName, PlaneSample, SlicePresence, Volume, VolumeError,
+    VoxelKind, VoxelStore, acquired_plane_at, named_plane,
 };
 
 #[test]
@@ -105,6 +105,71 @@ fn a_plane_index_outside_the_axis_allocates_nothing() {
         volume.reslice(OrthoPlane::Sagittal { column: f64::NAN }),
         Err(VolumeError::PlaneOutOfRange { axis: 0, .. })
     ));
+}
+
+#[test]
+fn acquired_between_slices_blends_values_and_locates_pixels() {
+    let volume = filled_fixture();
+    let Ok(half) = acquired_plane_at(&volume, 0.5) else {
+        unreachable!("the half index is inside the acquired axis")
+    };
+    assert_eq!(present_bits(at(&half.image, 0, 0)), 50.0_f32.to_bits());
+    assert_world(half.origin, (10.0, 20.0, 31.5));
+
+    let Ok(quarter) = acquired_plane_at(&volume, 0.25) else {
+        unreachable!("the quarter index is inside the acquired axis")
+    };
+    assert_eq!(present_bits(at(&quarter.image, 1, 1)), 36.0_f32.to_bits());
+    let origin = DVec3::new(quarter.origin.x, quarter.origin.y, quarter.origin.z);
+    let point =
+        origin + quarter.row * quarter.image.column_mm + quarter.column * quarter.image.row_mm;
+    assert_world(Pt::new(point.x, point.y, point.z), (10.5, 22.0, 30.75));
+}
+
+#[test]
+fn acquired_between_slices_preserves_absence_and_endpoints() {
+    let mut volume = fixture_volume();
+    assert!(volume.place(0, &[0, 1, 10, 11]).is_ok());
+    let Ok(half) = acquired_plane_at(&volume, 0.5) else {
+        unreachable!("the absent neighbour does not make the index out of range")
+    };
+    assert!(
+        half.image
+            .samples
+            .iter()
+            .all(|sample| matches!(sample, PlaneSample::Absent))
+    );
+
+    for (index, coordinate) in [(0, 0.0), (1, 1.0)] {
+        let sampled = acquired_plane_at(&volume, coordinate);
+        assert!(sampled.is_ok());
+        assert_eq!(
+            sampled.ok(),
+            named_plane(&volume, PlaneName::Acquired, index).ok()
+        );
+    }
+    let Ok(first) = acquired_plane_at(&volume, 0.0) else {
+        unreachable!("the exact lower endpoint has landed")
+    };
+    assert_eq!(present_bits(at(&first.image, 0, 0)), 0.0_f32.to_bits());
+
+    assert!(volume.place(1, &[100, 101, 110, 111]).is_ok());
+    let Ok(last) = acquired_plane_at(&volume, 1.0) else {
+        unreachable!("the exact upper endpoint has landed")
+    };
+    assert_eq!(present_bits(at(&last.image, 0, 0)), 100.0_f32.to_bits());
+}
+
+#[test]
+fn acquired_between_slices_refuses_out_of_range_coordinates() {
+    let volume = filled_fixture();
+    for coordinate in [-0.25, 1.25, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let result = acquired_plane_at(&volume, coordinate);
+        assert!(
+            matches!(result, Err(VolumeError::PlaneOutOfRange { axis: 2, index })
+            if index.to_bits() == coordinate.to_bits())
+        );
+    }
 }
 
 fn resliced(volume: &Volume, plane: OrthoPlane) -> OrthoImage {

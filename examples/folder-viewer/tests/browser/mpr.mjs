@@ -92,7 +92,7 @@
 // config already grants the browser suites, viewports, showIndex,
 // chooseWindow, currentImage and notes among them, are not repeated here.
 /* global setTool, setLayout, windowInfo, positions, volumeWorker, remoteOwner,
-   volumeProbePixel, volumeRequestProbe, volumeSendResize, volumeSchedule,
+   volumeLayout, volumeProbePixel, volumeRequestProbe, volumeSendResize, volumeSchedule,
    OffscreenCanvas, requestAnimationFrame, PerformanceObserver */
 
 import { choosePicker } from "./select-picker.mjs";
@@ -110,7 +110,7 @@ import { loadPlaywright, stopByPid } from "./aspect.mjs";
 // The launch args and the worker-realm adapter counter are the shared
 // module's, review N1 of F-253 slice 5 pass 1, so the two suites' values
 // cannot drift.
-import { GPU_ARGS, GPU_COUNT_WRAP } from "./gpu_env.mjs";
+import { GPU_ARGS, GPU_COUNT_WRAP, TIER_C_ARGS } from "./gpu_env.mjs";
 
 const REPO = fileURLToPath(new URL("../../../../", import.meta.url));
 const STUDY = "2.25.2031100";
@@ -143,7 +143,7 @@ function u32(value) {
  * attributes. `k` is the slice's own index in the series' geometry and
  * the Instance Number is k+1, PS3.3 C.7.6.2.1-1 for the plane elements.
  */
-function mprSlice({ uid, series, number, k, z, windowCenter, spacing = "1.0\\1.0", study = STUDY }) {
+function mprSlice({ uid, series, number, k, z, windowCenter, spacing = "1.0\\1.0", study = STUDY, fractional = null }) {
   const sopClass = "1.2.840.10008.5.1.4.1.1.2";
   const columns = 48;
   const rows = 32;
@@ -161,7 +161,7 @@ function mprSlice({ uid, series, number, k, z, windowCenter, spacing = "1.0\\1.0
   const pixels = Buffer.alloc(columns * rows * 2);
   for (let at = 0; at < columns * rows; at += 1) {
     const column = at % columns;
-    pixels.writeUInt16LE(1024 + 10 * column + 20 * k, at * 2);
+    pixels.writeUInt16LE(fractional?.sample ?? (1024 + 10 * column + 20 * k), at * 2);
   }
   return Buffer.concat([
     Buffer.alloc(128),
@@ -179,7 +179,10 @@ function mprSlice({ uid, series, number, k, z, windowCenter, spacing = "1.0\\1.0
     // Reference UID, which the volume route refuses without.
     shortEl(0x0020, 0x0052, "UI", text("2.25.2031103", true)),
     shortEl(0x0018, 0x0050, "DS", text("5")),
-    shortEl(0x0020, 0x0032, "DS", text(`0\\0\\${z}`)),
+    ...(fractional?.spacingBetweenSlices ? [
+      shortEl(0x0018, 0x0088, "DS", text(fractional.spacingBetweenSlices)),
+    ] : []),
+    shortEl(0x0020, 0x0032, "DS", text(`${fractional ? "11\\13" : "0\\0"}\\${z}`)),
     shortEl(0x0020, 0x0037, "DS", text("1\\0\\0\\0\\1\\0")),
     shortEl(0x0028, 0x0002, "US", u16(1)),
     shortEl(0x0028, 0x0004, "CS", text("MONOCHROME2")),
@@ -191,12 +194,34 @@ function mprSlice({ uid, series, number, k, z, windowCenter, spacing = "1.0\\1.0
     shortEl(0x0028, 0x0102, "US", u16(15)),
     shortEl(0x0028, 0x0103, "US", u16(0)),
     shortEl(0x0028, 0x1050, "DS", text(String(windowCenter))),
-    shortEl(0x0028, 0x1051, "DS", text("400")),
+    shortEl(0x0028, 0x1051, "DS", text(fractional?.width ?? "400")),
     shortEl(0x0028, 0x1056, "CS", text("LINEAR")),
-    shortEl(0x0028, 0x1052, "DS", text("-1024")),
-    shortEl(0x0028, 0x1053, "DS", text("1")),
+    shortEl(0x0028, 0x1052, "DS", text(fractional?.intercept ?? "-1024")),
+    shortEl(0x0028, 0x1053, "DS", text(fractional?.slope ?? "1")),
     longEl(0x7fe0, 0x0010, "OW", pixels),
   ]);
+}
+
+function writeBetweenSlicesFolder(folder, includeNonuniform) {
+  // PS3.3 C.7.6.2.1.1. Instance Numbers order the stack at z 20, 0,
+  // 10. The patient axis orders it at z 0, 10, 20. In-plane origin
+  // (11, 13) gives the spatial midpoint an origin of (11, 13, 5).
+  const stack = [[20, 102], [0, 100], [10, 103]];
+  const mappings = [
+    { center: 101, width: "5", intercept: "0", slope: "1" },
+    { center: 101.5, width: "9", intercept: "-100", slope: "2" },
+  ];
+  if (includeNonuniform) mappings.push({ ...mappings[0], spacingBetweenSlices: "10" });
+  for (const [seriesIndex, mapping] of mappings.entries()) {
+    const number = String(seriesIndex + 1);
+    const series = `2.25.2619.${number}`;
+    for (const [k, [z, sample]] of stack.entries()) {
+      writeFileSync(join(folder, `${number}-${k}.dcm`), mprSlice({
+        uid: `${series}.${k + 1}`, series, number, k, z: mapping.spacingBetweenSlices && z === 10 ? 5 : z,
+        windowCenter: mapping.center, fractional: { ...mapping, sample },
+      }));
+    }
+  }
 }
 
 /** The two series, one file per slice, named so the list order is stable. */
@@ -308,7 +333,8 @@ async function openPage(browser, url, options = {}) {
   await page.addInitScript(INSTRUMENT);
   await page.goto(options.query ? url + options.query : url);
   await page.locator("#folder").setInputFiles(options.folder);
-  await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
+  await page.waitForFunction((count) => document.getElementById("status").textContent
+    .startsWith(`${count} series.`), options.seriesCount ?? 2);
   await page.waitForTimeout(800);
   return page;
 }
@@ -437,6 +463,953 @@ const canvasCenter = (page, cell) => page.evaluate((c) => {
   const rect = viewports[c].mprCanvas.getBoundingClientRect();
   return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
 }, cell);
+
+async function waitBetweenSlicesFacts(page, mode, index) {
+  const result = await page.waitForFunction(([wireMode, wanted]) => {
+    const request = window.__log.findLast(({ dir, m }) => dir === "out" && m.kind === "plane" &&
+      m.viewport === 0 && m.mode === wireMode && m.index === wanted)?.m;
+    return request && window.__log.find(({ dir, m }) => dir === "in" && m.kind === "facts" &&
+      m.id === request.id && m.viewport === request.viewport && m.generation === request.generation)?.m;
+  }, [mode, index]);
+  return result.jsonValue();
+}
+
+async function waitBetweenSlicesByte(page, expected) {
+  await page.waitForFunction((grey) => {
+    const plane = document.querySelector('.cell[data-cell="0"] .mpr-plane');
+    if (!plane?.width || !plane.height) return false;
+    const copy = document.createElement("canvas");
+    copy.width = 1;
+    copy.height = 1;
+    const context = copy.getContext("2d");
+    context.drawImage(plane, Math.floor(plane.width / 2), Math.floor(plane.height / 2), 1, 1, 0, 0, 1, 1);
+    const pixel = context.getImageData(0, 0, 1, 1).data;
+    return pixel[0] === grey && pixel[1] === grey && pixel[2] === grey && pixel[3] === 255;
+  }, expected);
+}
+
+async function setBetweenSlicesPosition(page, position, index) {
+  await clearLog(page);
+  await position.evaluate((input, value) => {
+    input.valueAsNumber = value;
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  }, index);
+  const facts = await waitBetweenSlicesFacts(page, 5, index);
+  await page.waitForFunction((value) => document.querySelector('.cell[data-cell="0"] [data-between-slices-readout]')
+    ?.textContent.startsWith(`${value.toFixed(2)} ·`), index);
+  return facts;
+}
+
+async function waitVolumeStatus(page, kind, accepted, name = null) {
+  const result = await page.waitForFunction(([command, ok, reason]) => {
+    const requests = window.__log.filter(({ dir, m }) => dir === "out" && m.kind === command && m.viewport === 0);
+    return window.__log.find(({ dir, m }) => dir === "in" && m.kind === "status" && m.ok === ok &&
+      (reason === null || m.name === reason) && requests.some(({ m: request }) => request.id === m.id))?.m;
+  }, [kind, accepted, name]);
+  return result.jsonValue();
+}
+
+async function betweenSlicesToolAdmission(page, cell, position) {
+  const namedRefusal = "The volume route refused: fractional-plane.";
+  const held = await planeFingerprint(page, 0);
+  await clearLog(page);
+  await mode(page, 0, "sagittal");
+  assert.equal(await statusText(page), namedRefusal);
+  assert.equal(await cell.locator(".mpr-select").inputValue(), "acquired");
+  const slab = cell.locator(".mpr-thickness");
+  assert.equal(await slab.isVisible(), false);
+  // A queued change can still reach the backing control after it hides.
+  await slab.evaluate((input) => {
+    input.value = "3";
+    input.dispatchEvent(new window.Event("change", { bubbles: true }));
+  });
+  assert.equal(await statusText(page), namedRefusal);
+  assert.equal(await position.inputValue(), "0.5");
+  assert.equal(await planeFingerprint(page, 0), held);
+  assert.equal((await log(page)).some(({ dir, m }) => dir === "out" && ["plane", "slab"].includes(m.kind)), false);
+
+  await page.locator("#layout").click();
+  await page.getByRole("menuitem", { name: "2 by 1" }).click();
+  await pickSeries(page, 1, 1);
+  await page.waitForFunction(() => Boolean(viewports[1]?.paintedImage));
+  await page.locator("#toggle-cursor").click();
+  await clearLog(page);
+  const source = await page.locator('.cell[data-cell="1"] canvas.view').boundingBox();
+  assert.ok(source);
+  await page.mouse.move(source.x + source.width / 2, source.y + source.height / 2);
+  await page.waitForFunction(() => window.__log.some(({ dir, m }) => dir === "in" && m.kind === "cursor" && m.ok &&
+    m.targets.some((target) => target.mode === 5 && target.index === 0.5 && target.status === "fractional-fixed")));
+  const note = cell.locator(".cursor-note");
+  await note.waitFor({ state: "visible" });
+  assert.equal(await note.textContent(), "A between-slice plane does not follow the cursor.");
+  assert.equal(await position.inputValue(), "0.5");
+  await waitBetweenSlicesByte(page, 191);
+  await page.locator("#toggle-cursor").click();
+
+  // The preset reads the outlined whole-frame series. Its different
+  // fractional peer must keep the current layout, owner and bitmap.
+  await pickSeries(page, 1, 2);
+  await page.waitForFunction(() => viewports[1].dom.cell.classList.contains("active") &&
+    viewports[1].paintedImage && viewports[1].seriesKey !== viewports[0].seriesKey);
+  const addressed = () => page.evaluate(() => {
+    const vp = viewports[0];
+    const layoutStyle = document.getElementById("wrap").style;
+    return {
+      layout: [layoutStyle.getPropertyValue("--columns"), layoutStyle.getPropertyValue("--rows")],
+      series: vp.seriesKey, generation: vp.mprGeneration, residency: vp.mprResidency,
+      mode: vp.mprMode, spatialIndex: vp.mprShownSnap?.acquired?.spatialIndex,
+    };
+  });
+  const heldPeer = await addressed();
+  assert.deepEqual(heldPeer.layout, ["2", "1"]);
+  assert.equal(heldPeer.spatialIndex, 0.5);
+  const heldPeerPixels = await planeFingerprint(page, 0);
+  await clearLog(page);
+  await page.locator("#mpr-preset").click();
+  assert.equal(await statusText(page), namedRefusal);
+  assert.deepEqual(await addressed(), heldPeer);
+  assert.equal(await position.inputValue(), "0.5");
+  assert.equal(await planeFingerprint(page, 0), heldPeerPixels);
+  assert.equal((await log(page)).some(({ dir, m }) => dir === "out" && m.viewport === 0 &&
+    ["stage", "construct", "release", "plane"].includes(m.kind)), false);
+  console.log("F-261 preset preserved the inactive fractional peer's layout, residency and physical bitmap");
+
+  await clearLog(page);
+  await page.locator("#layout").click();
+  await page.getByRole("menuitem", { name: "1 by 1" }).click();
+  await waitVolumeStatus(page, "resize", true);
+  await waitBetweenSlicesByte(page, 191);
+}
+
+async function betweenSlicesLifecycle(page, cell, toggle, position) {
+  const readout = cell.locator("[data-between-slices-readout]");
+  const viewport = page.viewportSize();
+  const heldReadout = await readout.textContent();
+  const heldBitmap = await planeFingerprint(page, 0);
+  const heldExtent = await cell.locator(".mpr-plane").evaluate((canvas) => [canvas.width, canvas.height]);
+  await clearLog(page);
+  await page.evaluate(() => {
+    const worker = volumeWorker;
+    const original = worker.postMessage;
+    worker.postMessage = function refuseOnePlane(message, transfer) {
+      if (message.kind === "plane" && message.mode === 5 && message.index === 1.5) {
+        worker.postMessage = original;
+        return original.call(this, { ...message, index: -0.5 }, transfer);
+      }
+      return original.call(this, message, transfer);
+    };
+  });
+  await position.evaluate((input) => {
+    input.valueAsNumber = 1.5;
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+  await waitVolumeStatus(page, "plane", false, "plane-out-of-range");
+  await page.waitForFunction(() => document.querySelector('.cell[data-cell="0"] [data-between-slices-position]').value === "0.5");
+  assert.equal(await statusText(page), "The volume route refused: plane-out-of-range.");
+  assert.equal(await readout.textContent(), heldReadout);
+  assert.equal(await planeFingerprint(page, 0), heldBitmap);
+
+  await clearLog(page);
+  await page.setViewportSize({ width: viewport.width - 280, height: viewport.height - 180 });
+  await waitVolumeStatus(page, "resize", true);
+  await page.waitForFunction(([w, h]) => {
+    const plane = document.querySelector('.cell[data-cell="0"] .mpr-plane');
+    return plane?.width !== w || plane.height !== h;
+  }, heldExtent);
+  await waitBetweenSlicesByte(page, 191);
+  assert.equal(await readout.textContent(), heldReadout);
+
+  await clearLog(page);
+  await page.locator("#tool-wl").click();
+  const center = await canvasCenter(page, 0);
+  await page.mouse.move(Math.floor(center.x), Math.floor(center.y));
+  await page.mouse.down();
+  await page.mouse.move(Math.floor(center.x) + 40, Math.floor(center.y));
+  await page.mouse.up();
+  const windowReply = await waitVolumeStatus(page, "window", true);
+  const windowCommand = (await log(page)).find(({ dir, m }) => dir === "out" && m.id === windowReply.id)?.m;
+  assert.equal(windowCommand?.centre, 101.5);
+  assert.equal(windowCommand?.width, 29);
+  // Modality 103 at centre 101.5, width 29 is 0.5 + 2/28 of 255.
+  await waitBetweenSlicesByte(page, 146);
+  assert.equal(await readout.textContent(), heldReadout);
+  assert.deepEqual(await planeMessages(page), [], "a window change reuses the held fractional plane");
+
+  const retried = await setBetweenSlicesPosition(page, position, 1.5);
+  assert.deepEqual(retried.acquired, { spatialIndex: 1.5, origin: [11, 13, 15], slicePositionMm: 15 });
+  // Stored 102.5 at this midpoint gives modality 105 and (0.5 + 4/28) * 255.
+  await waitBetweenSlicesByte(page, 164);
+  await page.evaluate(() => {
+    const original = window.volumeReply;
+    window.volumeReply = function holdOldFacts(reply, worker) {
+      if (reply.kind === "facts" && reply.ok && reply.viewport === 0 && reply.acquired?.spatialIndex === 0.5) {
+        window.__deliverOldBetweenSlicesFacts = () => {
+          window.volumeReply = original;
+          original.call(this, reply, worker);
+        };
+        return;
+      }
+      return original.call(this, reply, worker);
+    };
+  });
+  await position.evaluate((input) => {
+    input.valueAsNumber = 0.5;
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+  await page.waitForFunction(() => typeof window.__deliverOldBetweenSlicesFacts === "function");
+  await clearLog(page);
+  await pickSeries(page, 0, 1);
+  if (await cell.locator(".mpr-select").inputValue() === "stack") await mode(page, 0, "acquired");
+  const current = await waitBetweenSlicesFacts(page, 0, 0);
+  assert.notEqual(current.generation, retried.generation);
+  await waitBetweenSlicesByte(page, 223);
+  const currentBitmap = await planeFingerprint(page, 0);
+  await page.evaluate(() => window.__deliverOldBetweenSlicesFacts());
+  assert.equal(await toggle.isChecked(), false);
+  assert.equal(await readout.isVisible(), false);
+  assert.equal(await planeFingerprint(page, 0), currentBitmap);
+}
+
+async function betweenSlicesNonuniform(page, cell, toggle) {
+  await mode(page, 0, "stack");
+  await pickSeries(page, 0, 3);
+  await clearLog(page);
+  await mode(page, 0, "acquired");
+  await waitVolumeStatus(page, "construct", false, "non-uniform-spacing");
+  assert.equal(await statusText(page), "The volume route refused: non-uniform-spacing.");
+  assert.equal(await toggle.isEnabled(), false);
+  assert.deepEqual(await planeMessages(page), []);
+  assert.equal(await cell.locator("[data-between-slices-readout]").isVisible(), false);
+}
+
+// The two late publication seams also exercised by the 3D volume test.
+// Arm inside the worker so the request still uses the real GPU provider.
+function lateBetweenSlicesControl(cpu = false) {
+  let armed = false;
+  let doubleRefusal = null;
+  let refuseWindowAt = null;
+  let cpuResize = null;
+  const channel = new globalThis.BroadcastChannel("ocelli-f261-fractional-publication");
+  channel.onmessage = ({ data }) => {
+    if (data === "refuse next publication") {
+      armed = true;
+    } else if (data?.kind === "refuse resize and rollback") {
+      doubleRefusal = { extent: data.extent, target: null, remaining: 2 };
+    } else if (data?.kind === "observe fractional CPU blits") {
+      cpuResize = { extent: data.extent, failures: data.failures, target: null };
+    } else if (data?.kind === "refuse addressed window") {
+      refuseWindowAt = data.extent;
+    } else {
+      return;
+    }
+    channel.postMessage("armed");
+  };
+  const refuse = () => {
+    if (!armed) return;
+    armed = false;
+    console.log("[gpucount] refused one fractional publication");
+    throw new Error("synthetic fractional publication refusal");
+  };
+  if (cpu) {
+    const put = globalThis.OffscreenCanvasRenderingContext2D.prototype.putImageData;
+    globalThis.OffscreenCanvasRenderingContext2D.prototype.putImageData = function (...args) {
+      const { width, height } = this.canvas;
+      if (cpuResize && (cpuResize.target === this || (!cpuResize.target
+          && width === cpuResize.extent[0] && height === cpuResize.extent[1]))) {
+        cpuResize.target = this;
+        console.log(`[gpucount] fractional CPU blit ${width} x ${height}`);
+        if (cpuResize.failures > 0) {
+          cpuResize.failures -= 1;
+          throw new Error("synthetic fractional CPU publication refusal");
+        }
+      }
+      return put.apply(this, args);
+    };
+    return;
+  }
+  if (globalThis.navigator.gpu) {
+    const acquire = globalThis.GPUCanvasContext.prototype.getCurrentTexture;
+    globalThis.GPUCanvasContext.prototype.getCurrentTexture = function () {
+      refuse();
+      return acquire.call(this);
+    };
+  } else {
+    const copy = globalThis.OffscreenCanvasRenderingContext2D.prototype.drawImage;
+    globalThis.OffscreenCanvasRenderingContext2D.prototype.drawImage = function (...args) {
+      refuse();
+      if (refuseWindowAt
+          && this.canvas.width === refuseWindowAt[0] && this.canvas.height === refuseWindowAt[1]) {
+        refuseWindowAt = null;
+        console.log("[gpucount] refused addressed fractional window copy");
+        throw new Error("synthetic addressed window publication refusal");
+      }
+      if (doubleRefusal) {
+        const { width, height } = this.canvas;
+        const { target, extent } = doubleRefusal;
+        if (target === this || (!target && width === extent[0] && height === extent[1])) {
+          doubleRefusal.target = this;
+          doubleRefusal.remaining -= 1;
+          console.log(`[gpucount] refused fractional resize copy ${width} x ${height}`);
+          if (doubleRefusal.remaining === 0) doubleRefusal = null;
+          throw new Error("synthetic fractional resize copy refusal");
+        }
+      }
+      return copy.apply(this, args);
+    };
+  }
+}
+
+async function armFractionalPublicationRefusal(page, request = "refuse next publication") {
+  await page.evaluate((message) => new Promise((resolve, reject) => {
+    const channel = new window.BroadcastChannel("ocelli-f261-fractional-publication");
+    const timeout = setTimeout(() => {
+      channel.close();
+      reject(new Error("the volume worker did not arm fractional publication refusal"));
+    }, 10_000);
+    channel.onmessage = ({ data }) => {
+      if (data !== "armed") return;
+      clearTimeout(timeout);
+      channel.close();
+      resolve();
+    };
+    channel.postMessage(message);
+  }), request);
+}
+
+async function betweenSlicesGpuRollback(page, cell, position, tier, gpu) {
+  const canvas = cell.locator(".mpr-plane");
+  const readout = cell.locator("[data-between-slices-readout]");
+  const bitmapExtent = () => canvas.evaluate((plane) => [plane.width, plane.height]);
+  const viewport = page.viewportSize();
+  const heldExtent = await bitmapExtent();
+  const heldBitmap = await planeFingerprint(page, 0);
+  const heldReadout = await readout.textContent();
+  assert.equal(await position.inputValue(), "0.5");
+  await clearLog(page);
+  await armFractionalPublicationRefusal(page);
+  const injected = page.waitForEvent("console", {
+    predicate: (message) => message.text() === "[gpucount] refused one fractional publication",
+  });
+  await position.evaluate((input) => {
+    input.valueAsNumber = 1.5;
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+  const [refused] = await Promise.all([waitVolumeStatus(page, "plane", false), injected]);
+  const request = (await log(page)).find(({ dir, m }) => dir === "out" && m.id === refused.id)?.m;
+  assert.equal(request?.mode, 5);
+  assert.equal(request?.index, 1.5);
+  assert.equal(request?.generation, refused.generation);
+  const expectedRefusal = tier === "A" ? "plane-not-presented" : "graph-refused";
+  assert.equal(refused.name, expectedRefusal);
+  assert.equal(await statusText(page), `The volume route refused: ${expectedRefusal}.`);
+  await page.evaluate(() => new Promise((resolve) => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve))));
+  assert.equal(await position.inputValue(), "0.5");
+  assert.equal(await readout.textContent(), heldReadout);
+  assert.deepEqual(await bitmapExtent(), heldExtent);
+  assert.equal(await planeFingerprint(page, 0), heldBitmap);
+
+  // Widen the window through the existing pointer tool. The held sample
+  // 103 becomes byte 146, while the refused sample 105 would become 164.
+  // The resize must likewise use the same held plane. No explicit plane
+  // request is allowed to repair accidentally retained candidate textures.
+  await clearLog(page);
+  await page.locator("#tool-wl").click();
+  const center = await canvasCenter(page, 0);
+  await page.mouse.move(Math.floor(center.x), Math.floor(center.y));
+  await page.mouse.down();
+  await page.mouse.move(Math.floor(center.x) + 40, Math.floor(center.y));
+  await page.mouse.up();
+  const windowReply = await waitVolumeStatus(page, "window", true);
+  const windowCommand = (await log(page)).find(({ dir, m }) => dir === "out" && m.id === windowReply.id)?.m;
+  assert.equal(windowCommand?.centre, 101.5);
+  assert.equal(windowCommand?.width, 29);
+  await waitPlaneReport(page, { mode: 5, index: 0.5, horizontal: 0, vertical: 0 });
+  await waitBetweenSlicesByte(page, 146);
+  assert.equal(await readout.textContent(), heldReadout);
+  assert.deepEqual(await planeMessages(page), []);
+
+  // A separate one-shot fault after a legal physical resize reaches the
+  // surface. The old extent and new windowed bitmap must both survive.
+  const windowedBitmap = await planeFingerprint(page, 0);
+  await clearLog(page);
+  await armFractionalPublicationRefusal(page);
+  const [resizeRefused] = await Promise.all([
+    waitVolumeStatus(page, "resize", false),
+    page.waitForEvent("console", { predicate: (message) => message.text() === "[gpucount] refused one fractional publication" }),
+    page.setViewportSize({ width: viewport.width - 280, height: viewport.height - 180 }),
+  ]);
+  const resize = (await log(page)).find(({ dir, m }) => dir === "out" && m.id === resizeRefused.id)?.m;
+  assert.ok(resize && resize.width > 0 && resize.height > 0 && resize.dpr > 0);
+  assert.equal(resizeRefused.name, expectedRefusal);
+  assert.equal(resizeRefused.generation, resize.generation);
+  const target = [Math.round(resize.width * resize.dpr), Math.round(resize.height * resize.dpr)];
+  assert.notDeepEqual(target, heldExtent);
+  await page.evaluate(() => new Promise((resolve) => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve))));
+  assert.deepEqual(await bitmapExtent(), heldExtent);
+  assert.equal(await planeFingerprint(page, 0), windowedBitmap);
+  assert.equal(await readout.textContent(), heldReadout);
+  assert.deepEqual(await planeMessages(page), []);
+
+  // Measure the same CSS box again through the ordinary layout path.
+  // A refused request must leave that extent eligible for a fresh send.
+  await clearLog(page);
+  await page.evaluate(() => volumeLayout(viewports[0]));
+  const resized = await waitVolumeStatus(page, "resize", true);
+  const retriedResize = (await log(page)).find(({ dir, m }) => dir === "out" && m.id === resized.id)?.m;
+  assert.deepEqual(retriedResize, { ...resize, id: resized.id });
+  await waitPlaneReport(page, { mode: 5, index: 0.5, horizontal: 0, vertical: 0 });
+  await waitBetweenSlicesByte(page, 146);
+  assert.deepEqual(await bitmapExtent(), target);
+  assert.equal(await readout.textContent(), heldReadout);
+  assert.deepEqual(await planeMessages(page), []);
+  assert.equal(gpu.filter((line) => line === "[gpucount] refused one fractional publication").length, 2);
+  console.log(`F-261 tier ${tier}: one-shot late resize refusal restored the prior extent and pixels, and the exact retry presented`);
+
+  const retried = await setBetweenSlicesPosition(page, position, 1.5);
+  assert.deepEqual(retried.acquired, { spatialIndex: 1.5, origin: [11, 13, 15], slicePositionMm: 15 });
+  await waitBetweenSlicesByte(page, 164);
+  console.log(`F-261 tier ${tier}: late fractional publication refusal preserved physical pixels, window, resize and retry`);
+}
+
+async function changeFractionalCellExtent(page) {
+  // Hold the target's actual layout callback until the worker knows the
+  // exact new backing size. The peer keeps its grid track and owner.
+  return page.evaluate(() => new Promise((resolve) => {
+    const target = viewports[0];
+    const original = window.volumeSendResize;
+    window.volumeSendResize = (vp) => {
+      if (vp !== target) return original(vp);
+      window.volumeSendResize = original;
+      resolve({ width: vp.mprSentWidth, height: vp.mprSentHeight, dpr: vp.mprSentDpr });
+    };
+    target.dom.cell.style.width = `${Math.floor(target.dom.cell.getBoundingClientRect().width / 2)}px`;
+    volumeLayout(target);
+  }));
+}
+
+async function refuseBetweenSlicesResize(page, canvas, heldExtent, gpu) {
+  const css = await changeFractionalCellExtent(page);
+  const target = [Math.round(css.width * css.dpr), Math.round(css.height * css.dpr)];
+  assert.notDeepEqual(target, heldExtent);
+  await clearLog(page);
+  const copyStart = gpu.length;
+  await armFractionalPublicationRefusal(page, { kind: "refuse resize and rollback", extent: target });
+  await page.evaluate(() => volumeSendResize(viewports[0]));
+  const refusal = await waitVolumeStatus(page, "resize", false);
+  assert.deepEqual(gpu.slice(copyStart).filter((line) => line.startsWith("[gpucount] refused fractional resize copy")), [
+    `[gpucount] refused fractional resize copy ${target.join(" x ")}`,
+    `[gpucount] refused fractional resize copy ${heldExtent.join(" x ")}`,
+  ]);
+  assert.deepEqual(await canvas.evaluate((plane) => [plane.width, plane.height]), heldExtent);
+  return { css, target, refusal };
+}
+
+async function betweenSlicesCpuResize(page, cell, toggle, position, gpu) {
+  const viewport = page.viewportSize();
+  const oldWidth = await cell.evaluate((element) => element.style.width);
+  await page.setViewportSize({ width: 1500, height: 900 });
+  await page.locator("#layout").click();
+  await page.getByRole("menuitem", { name: "2 by 1" }).click();
+  await pickSeries(page, 1, 1);
+  await mode(page, 1, "acquired");
+  await waitFacts(page, 1);
+  await pickSeries(page, 0, 1);
+  if (await cell.locator(".mpr-select").inputValue() !== "acquired") await mode(page, 0, "acquired");
+  await waitFacts(page, 0);
+  await clearLog(page);
+  await toggle.check();
+  const seed = await page.waitForFunction(() => {
+    const request = window.__log.find(({ dir, m }) => dir === "out" && m.kind === "acquired-facts" && m.viewport === 0)?.m;
+    return request && window.__log.find(({ dir, m }) => dir === "in" && m.kind === "acquiredFacts" &&
+      m.ok && m.id === request.id && m.viewport === request.viewport && m.generation === request.generation)?.m.acquired;
+  });
+  const seeded = await seed.jsonValue();
+  const initial = await waitBetweenSlicesFacts(page, 5, seeded.spatialIndex);
+  assert.deepEqual(initial.acquired, seeded);
+  await page.waitForFunction(() => {
+    const input = document.querySelector('.cell[data-cell="0"] [data-between-slices-position]');
+    return input && !input.disabled;
+  });
+  const fractional = await setBetweenSlicesPosition(page, position, 0.5);
+  assert.deepEqual(fractional.acquired, { spatialIndex: 0.5, origin: [11, 13, 5], slicePositionMm: 5 });
+  await waitBetweenSlicesByte(page, 191);
+  const bitmap = () => planeFingerprint(page, 0);
+  const canvas = cell.locator(".mpr-plane");
+  const readout = cell.locator("[data-between-slices-readout]");
+  const extent = () => canvas.evaluate((plane) => [plane.width, plane.height]);
+  const held = await bitmap();
+  const heldExtent = await extent();
+  const heldReadout = await readout.textContent();
+  const peer = await planeFingerprint(page, 1);
+  const change = async () => {
+    const css = await changeFractionalCellExtent(page);
+    return [Math.round(css.width * css.dpr), Math.round(css.height * css.dpr)];
+  };
+  const record = (start) => gpu.slice(start).filter((line) => line.startsWith("[gpucount] fractional CPU blit"));
+  const expected = (size) => `[gpucount] fractional CPU blit ${size.join(" x ")}`;
+  const arm = (size, failures) => armFractionalPublicationRefusal(
+    page, { kind: "observe fractional CPU blits", extent: size, failures },
+  );
+
+  const target = await change();
+  assert.notDeepEqual(target, heldExtent);
+  await clearLog(page);
+  const one = gpu.length;
+  await arm(target, 1);
+  await page.evaluate(() => volumeSendResize(viewports[0]));
+  await waitVolumeStatus(page, "resize", false, "raster-refused");
+  assert.deepEqual(record(one), [expected(target), expected(heldExtent)]);
+  assert.deepEqual(await extent(), heldExtent);
+  assert.equal(await bitmap(), held);
+  assert.equal(await planeFingerprint(page, 1), peer);
+  assert.equal(await readout.textContent(), heldReadout);
+
+  await clearLog(page);
+  const retry = gpu.length;
+  await arm(target, 0);
+  await page.evaluate(() => volumeLayout(viewports[0]));
+  await waitVolumeStatus(page, "resize", true);
+  assert.deepEqual(record(retry), [expected(target)]);
+  assert.deepEqual(await extent(), target);
+  const resized = await bitmap();
+
+  const next = await change();
+  assert.notDeepEqual(next, target);
+  await clearLog(page);
+  const twice = gpu.length;
+  await arm(next, 2);
+  await page.evaluate(() => volumeSendResize(viewports[0]));
+  await waitVolumeStatus(page, "resize", false, "fractional-resize-unpresented");
+  assert.deepEqual(record(twice), [expected(next), expected(target)]);
+  assert.deepEqual(await extent(), target);
+  assert.equal(await canvas.isVisible(), false);
+  assert.equal(await readout.isVisible(), false);
+  assert.equal(await planeFingerprint(page, 1), peer);
+
+  await clearLog(page);
+  await arm(target, 0);
+  const restored = gpu.length;
+  await page.evaluate(() => window.volumeSendWindow(viewports[0]));
+  const window = await waitVolumeStatus(page, "window", true);
+  assert.deepEqual(record(restored), [expected(target)]);
+  assert.deepEqual(window.acquired, { spatialIndex: 0.5, origin: [11, 13, 5], slicePositionMm: 5 });
+  await readout.waitFor({ state: "visible" });
+  assert.equal(await readout.textContent(), heldReadout);
+  assert.equal(await bitmap(), resized);
+  assert.equal(await planeFingerprint(page, 1), peer);
+  await page.locator("#layout").click();
+  await cell.evaluate((element, width) => { element.style.width = width; }, oldWidth);
+  await page.getByRole("menuitem", { name: "1 by 1" }).click();
+  await page.locator('.cell[data-cell="1"]').waitFor({ state: "hidden" });
+  if (viewport) await page.setViewportSize(viewport);
+  console.log("F-261 tier C: a failed resize preserved the old bitmap, accepted resize used one blit, and Window restored authority after rollback refused");
+}
+
+async function betweenSlicesLostResize(page, cell, position, gpu) {
+  await page.locator("#layout").click();
+  await page.getByRole("menuitem", { name: "2 by 1" }).click();
+  await pickSeries(page, 1, 1);
+  await mode(page, 1, "acquired");
+  await waitFacts(page, 1);
+  await setBetweenSlicesPosition(page, position, 0.5);
+  await waitBetweenSlicesByte(page, 146);
+  const canvas = cell.locator(".mpr-plane");
+  const readout = cell.locator("[data-between-slices-readout]");
+  const bitmapExtent = () => canvas.evaluate((plane) => [plane.width, plane.height]);
+  const heldExtent = await bitmapExtent();
+  const heldReadout = await readout.textContent();
+  const peer = await planeFingerprint(page, 1);
+
+  const { css, target, refusal } = await refuseBetweenSlicesResize(page, canvas, heldExtent, gpu);
+  assert.equal(await planeFingerprint(page, 1), peer);
+  console.log("F-261 tier B: the actual target copies refused at the new and old extents");
+  assert.equal(await readout.isVisible(), false, "a lost bitmap must not advertise the old spatial position");
+  assert.equal(await canvas.isVisible(), false);
+  assert.equal(refusal.name, "fractional-resize-unpresented");
+  assert.equal(refusal.code, 99);
+  assert.equal(await statusText(page), "The volume route refused: fractional-resize-unpresented.");
+
+  await clearLog(page);
+  await page.evaluate(() => volumeRequestProbe(viewports[0], 0, 0));
+  const probe = await page.waitForFunction(() => window.__log.find(({ dir, m }) =>
+    dir === "in" && m.kind === "probe" && m.viewport === 0)?.m);
+  assert.deepEqual((await probe.jsonValue()).refusal, { name: "plane-not-presented", code: 75 });
+
+  await clearLog(page);
+  await page.evaluate(() => volumeLayout(viewports[0]));
+  const retry = await waitVolumeStatus(page, "resize", true);
+  const retried = (await log(page)).find(({ dir, m }) => dir === "out" && m.id === retry.id)?.m;
+  assert.deepEqual(retried, { kind: "resize", id: retry.id, viewport: 0, generation: refusal.generation, ...css });
+  await readout.waitFor({ state: "visible" });
+  assert.equal(await readout.textContent(), heldReadout);
+  assert.equal(await position.inputValue(), "0.5");
+  assert.deepEqual(await bitmapExtent(), target);
+  await waitBetweenSlicesByte(page, 146);
+  assert.deepEqual(await planeMessages(page), []);
+  assert.equal(await planeFingerprint(page, 1), peer);
+  console.log("F-261 tier B: lost publication withheld its readout and probe and recovered the held position on exact resize retry");
+
+  await cell.click({ position: { x: 5, y: 5 } });
+  const secondLoss = await refuseBetweenSlicesResize(page, canvas, target, gpu);
+  assert.equal(secondLoss.refusal.name, "fractional-resize-unpresented");
+  assert.equal(await readout.isVisible(), false);
+  await clearLog(page);
+  const invert = page.locator("#invert");
+  await invert.click();
+  const window = await waitVolumeStatus(page, "window", true);
+  await waitPlaneReport(page, { mode: 5, index: 0.5, horizontal: 0, vertical: 0 });
+  await waitBetweenSlicesByte(page, 109);
+  assert.equal(await planeFingerprint(page, 1), peer);
+  console.log("F-261 tier B: the real Window operation re-presented the held fractional pixels on the canvas");
+  assert.equal(await readout.isVisible(), true, "a matching Window publication must restore the held readout");
+  assert.deepEqual(window.acquired, { spatialIndex: 0.5, origin: [11, 13, 5], slicePositionMm: 5 });
+  assert.equal(await canvas.isVisible(), true);
+  assert.equal(await position.inputValue(), "0.5");
+  assert.equal(await readout.textContent(), heldReadout);
+  assert.deepEqual(await planeMessages(page), []);
+
+  const heldWindowed = await planeFingerprint(page, 0);
+  const peerExtent = await page.evaluate(() => [viewports[1].mprCanvas.width, viewports[1].mprCanvas.height]);
+  assert.notDeepEqual(target, peerExtent, "the addressed-copy control must select only one canvas");
+  const copyStart = gpu.length;
+  await clearLog(page);
+  await armFractionalPublicationRefusal(page, { kind: "refuse addressed window", extent: target });
+  await invert.click();
+  await waitVolumeStatus(page, "window", false, "graph-refused");
+  assert.equal(gpu.slice(copyStart).filter((line) =>
+    line === "[gpucount] refused addressed fractional window copy").length, 1);
+  assert.equal(await planeFingerprint(page, 0), heldWindowed);
+  assert.equal(await planeFingerprint(page, 1), peer);
+
+  await clearLog(page);
+  await page.evaluate(() => window.volumeSendWindow(viewports[1]));
+  await page.waitForFunction(() => {
+    const request = window.__log.find(({ dir, m }) => dir === "out" && m.kind === "window" && m.viewport === 1);
+    return request && window.__log.some(({ dir, m }) => dir === "in" && m.id === request.m.id && m.ok === true);
+  });
+  assert.equal(await planeFingerprint(page, 0), heldWindowed,
+    "a peer draw must not publish an earlier refused Window");
+  assert.equal(await planeFingerprint(page, 1), peer);
+  assert.equal(await readout.textContent(), heldReadout);
+
+  await clearLog(page);
+  await page.evaluate(() => window.volumeSendWindow(viewports[0]));
+  await waitVolumeStatus(page, "window", true);
+  await waitBetweenSlicesByte(page, 146);
+  assert.equal(await planeFingerprint(page, 1), peer);
+  assert.equal(await readout.textContent(), heldReadout);
+  assert.deepEqual(await planeMessages(page), []);
+  console.log("F-261 tier B: refused Window retained its exact pixels across a peer draw and valid retry");
+}
+
+async function betweenSlicesRemoteLostResize(page, cell, gpu, originalProbe) {
+  const canvas = cell.locator(".mpr-plane");
+  const readout = cell.locator("[data-between-slices-readout]");
+  const counter = page.locator("#counter");
+  const scrubber = page.locator("#scrub");
+  const selector = () => scrubber.evaluate((input) => ({ value: input.value, max: input.max, disabled: input.disabled }));
+  const lastCounter = await counter.textContent();
+  assert.match(lastCounter, / \/ 4 plane$/);
+  const heldSelector = await selector();
+  assert.equal(heldSelector.disabled, true);
+  const heldReadout = await readout.textContent();
+  const heldExtent = await canvas.evaluate((plane) => [plane.width, plane.height]);
+  const { css, target, refusal } = await refuseBetweenSlicesResize(page, canvas, heldExtent, gpu);
+  assert.equal(refusal.name, "fractional-resize-unpresented");
+  assert.equal(await canvas.isVisible(), false);
+  assert.equal(await readout.isVisible(), false);
+  console.log("F-261 remote Tier B: both physical copies refused and the fractional canvas is unavailable");
+  assert.equal(await counter.textContent(), "MPR plane unavailable.",
+    "the remote counter must stop claiming an old plane after the actual copies refuse");
+  assert.deepEqual(await selector(), heldSelector);
+
+  await clearLog(page);
+  await page.evaluate(() => volumeLayout(viewports[0]));
+  const retry = await waitVolumeStatus(page, "resize", true);
+  const retried = (await log(page)).find(({ dir, m }) => dir === "out" && m.id === retry.id)?.m;
+  assert.deepEqual(retried, { kind: "resize", id: retry.id, viewport: 0, generation: refusal.generation, ...css });
+  await readout.waitFor({ state: "visible" });
+  assert.equal(await readout.textContent(), heldReadout);
+  assert.equal(await counter.textContent(), lastCounter);
+  assert.deepEqual(await selector(), heldSelector);
+  assert.deepEqual(await canvas.evaluate((plane) => [plane.width, plane.height]), target);
+  assert.deepEqual(await planeMessages(page), []);
+  const probe = await probeAt(page, 0, 0.02, 0.5);
+  assert.equal(probe.value, originalProbe.value);
+  assert.equal(probe.patientZ, originalProbe.patientZ);
+  console.log("F-261 remote Tier B: the counter withheld the old plane and restored the same remote probe after retry");
+}
+
+// Keep F-255's recoverable-notification pattern. The old physical device
+// is destroyed and the worker must configure the canvas on a new device.
+function betweenSlicesDeviceLossControl() {
+  if (!globalThis.GPUAdapter || !globalThis.GPUCanvasContext) return;
+  const request = globalThis.GPUAdapter.prototype.requestDevice;
+  const configure = globalThis.GPUCanvasContext.prototype.configure;
+  const acquire = globalThis.GPUCanvasContext.prototype.getCurrentTexture;
+  const devices = new WeakMap();
+  const surfaces = new WeakMap();
+  let opens = 0;
+  let active = null;
+  const channel = new globalThis.BroadcastChannel("ocelli-f261-fractional-loss");
+  channel.onmessage = ({ data }) => {
+    if (data !== "retire device" || !active) return;
+    const { device, inject } = active;
+    active = null;
+    inject({ reason: "unknown", message: "Synthetic recoverable loss for the fractional plane control" });
+    device.destroy();
+    channel.postMessage("delivered");
+  };
+  globalThis.GPUAdapter.prototype.requestDevice = async function (descriptor) {
+    const device = await request.call(this, descriptor);
+    if (descriptor?.label !== "ocelli device") return device;
+    const original = device.lost;
+    let inject;
+    const notice = new Promise((resolve) => { inject = resolve; });
+    Object.defineProperty(device, "lost", { value: Promise.race([notice, original]) });
+    active = { device, inject };
+    devices.set(device, ++opens);
+    console.log(`[gpucount] fractional physical device ${opens}`);
+    return device;
+  };
+  globalThis.GPUCanvasContext.prototype.configure = function (configuration) {
+    const result = configure.call(this, configuration);
+    surfaces.set(this, devices.get(configuration.device));
+    return result;
+  };
+  globalThis.GPUCanvasContext.prototype.getCurrentTexture = function () {
+    const texture = acquire.call(this);
+    const device = surfaces.get(this);
+    if (device > 1) console.log(`[gpucount] fractional acquired surface on device ${device}`);
+    return texture;
+  };
+}
+
+async function betweenSlicesGpuRecovery(url, chromium) {
+  const folder = mkdtempSync(join(tmpdir(), "ocelli-f261-device-"));
+  const browser = await chromium.launch({ args: GPU_ARGS });
+  try {
+    writeBetweenSlicesFolder(folder, false);
+    const page = await openPage(browser, url, { folder });
+    const gpu = [];
+    page.on("console", (message) => {
+      if (message.text().startsWith("[gpucount] ")) gpu.push(message.text());
+    });
+    await page.route("**/volume-worker.js", async (route) => {
+      const response = await route.fetch();
+      const control = `(${betweenSlicesDeviceLossControl.toString()})();\n`;
+      await route.fulfill({ response, body: GPU_COUNT_WRAP + control + await response.text() });
+    });
+    const cell = page.locator('.cell[data-cell="0"]');
+    const position = cell.locator("[data-between-slices-position]");
+    const readout = cell.locator("[data-between-slices-readout]");
+    await pickSeries(page, 0, 2);
+    await mode(page, 0, "acquired");
+    await waitBetweenSlicesFacts(page, 0, 0);
+    await cell.locator("[data-between-slices]").check();
+    await waitBetweenSlicesFacts(page, 5, 2);
+    const held = await setBetweenSlicesPosition(page, position, 0.5);
+    assert.deepEqual(held.acquired, { spatialIndex: 0.5, origin: [11, 13, 5], slicePositionMm: 5 });
+    await waitPlaneReport(page, { mode: 5, index: 0.5, horizontal: 0, vertical: 0 });
+    await waitBetweenSlicesByte(page, 191);
+    const heldBitmap = await planeFingerprint(page, 0);
+    const heldReadout = await readout.textContent();
+    assert.deepEqual(gpu.filter((line) => line.includes("fractional physical device")),
+      ["[gpucount] fractional physical device 1"]);
+
+    await clearLog(page);
+    await page.evaluate(() => new Promise((resolve, reject) => {
+      const channel = new window.BroadcastChannel("ocelli-f261-fractional-loss");
+      const timeout = setTimeout(() => {
+        channel.close();
+        reject(new Error("the volume worker did not deliver recoverable device loss"));
+      }, 10_000);
+      channel.onmessage = ({ data }) => {
+        if (data !== "delivered") return;
+        clearTimeout(timeout);
+        channel.close();
+        resolve();
+      };
+      channel.postMessage("retire device");
+    }));
+    const acquiredReplacement = page.waitForEvent("console", {
+      predicate: (message) => message.text() === "[gpucount] fractional acquired surface on device 2",
+    });
+    await position.evaluate((input) => {
+      input.valueAsNumber = 1.5;
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    const [refused] = await Promise.all([waitVolumeStatus(page, "plane", false), acquiredReplacement]);
+    const entries = await log(page);
+    const request = entries.find(({ dir, m }) => dir === "out" && m.id === refused.id)?.m;
+    assert.equal(request?.mode, 5);
+    assert.equal(request?.index, 1.5);
+    assert.equal(refused.name, "device-lost");
+    assert.equal(refused.generation, held.generation);
+    assert.equal(refused.residencyId, held.residencyId);
+    assert.equal(entries.some(({ dir, m }) => dir === "in" && m.kind === "facts" && m.id === refused.id), false);
+    await waitPlaneReport(page, { mode: 5, index: 0.5, horizontal: 0, vertical: 0 });
+    const reports = (await presentedEvents(page)).filter((event) => event.viewport === 0 && event.mode === 5);
+    assert.ok(reports.some((event) => event.index === 0.5 && event.residency === held.residencyId));
+    assert.ok(reports.every((event) => event.index === 0.5));
+    assert.deepEqual(await planeMessages(page), [{ mode: 5, index: 1.5 }],
+      "the replacement redraws the held fractional plane without a page reslice");
+    await waitBetweenSlicesByte(page, 191);
+    assert.equal(await planeFingerprint(page, 0), heldBitmap);
+    assert.equal(await position.inputValue(), "0.5");
+    assert.equal(await readout.textContent(), heldReadout);
+    assert.deepEqual(gpu.filter((line) => line.includes("fractional physical device")),
+      ["[gpucount] fractional physical device 1", "[gpucount] fractional physical device 2"]);
+
+    const retried = await setBetweenSlicesPosition(page, position, 1.5);
+    assert.equal(retried.generation, held.generation);
+    assert.equal(retried.residencyId, held.residencyId);
+    assert.deepEqual(retried.acquired, { spatialIndex: 1.5, origin: [11, 13, 15], slicePositionMm: 15 });
+    // Stored 102.5 becomes modality 105, the upper bound of the held LINEAR window.
+    await waitBetweenSlicesByte(page, 255);
+    console.log("F-261 Tier A: recoverable loss refused the pending request and republished the held fractional plane on the second physical device");
+  } finally {
+    await browser.close();
+    rmSync(folder, { recursive: true, force: true });
+  }
+}
+
+const BETWEEN_WEBGL_ARGS = [
+  "--use-gl=angle", process.platform === "darwin" ? "--use-angle=metal" : "--use-angle=vulkan",
+  "--ignore-gpu-blocklist",
+];
+
+const BETWEEN_WEBGL_WRAP = `
+Object.defineProperty(self.navigator, "gpu", { value: undefined });
+(() => {
+  const get = self.OffscreenCanvas.prototype.getContext;
+  self.OffscreenCanvas.prototype.getContext = function (kind, ...args) {
+    const context = get.call(this, kind, ...args);
+    if (kind === "webgl2" && context) {
+      const debug = context.getExtension("WEBGL_debug_renderer_info");
+      const renderer = debug ? debug.UNMASKED_RENDERER_WEBGL : context.RENDERER;
+      console.log("[gpucount] WebGL2 " + context.getParameter(renderer));
+    }
+    return context;
+  };
+})();
+`;
+
+async function betweenSlicesSpatialOrder(url, chromium, tier = "C") {
+  const folder = mkdtempSync(join(tmpdir(), "ocelli-f261-fractional-"));
+  const args = { A: GPU_ARGS, B: BETWEEN_WEBGL_ARGS, C: TIER_C_ARGS }[tier];
+  const browser = await chromium.launch({ args });
+  try {
+    const verifyC = tier === "C";
+    writeBetweenSlicesFolder(folder, verifyC);
+    const page = await openPage(browser, url, { folder, seriesCount: verifyC ? 3 : 2 });
+    const gpu = [];
+    page.on("console", (message) => {
+      if (message.text().startsWith("[gpucount] ")) gpu.push(message.text());
+    });
+    await page.route("**/volume-worker.js", async (route) => {
+      const response = await route.fetch();
+      const prefix = tier === "B" ? BETWEEN_WEBGL_WRAP : "";
+      const publicationControl = `(${lateBetweenSlicesControl.toString()})(${verifyC});\n`;
+      await route.fulfill({ response, body: prefix + GPU_COUNT_WRAP + publicationControl + await response.text() });
+    });
+    const cell = page.locator('.cell[data-cell="0"]');
+    const toggle = cell.locator("[data-between-slices]");
+    const position = cell.locator("[data-between-slices-position]");
+    const canvas = cell.locator(".mpr-plane");
+    for (const [series, expectedProbe] of [[1, 101.5], [2, 103]]) {
+      await clearLog(page);
+      await pickSeries(page, 0, series);
+      if (verifyC && series === 1) {
+        await choosePicker(page, cell.locator(".interp-select"), "1");
+        await page.waitForFunction(() => viewports[0].interpolation === 1 && !viewports[0].interpTrial);
+      }
+      await mode(page, 0, "acquired");
+      await waitBetweenSlicesFacts(page, 0, 0);
+      await waitBetweenSlicesByte(page, 223);
+      if (series === 1) {
+        const bound = (await log(page)).find(({ dir, m }) => dir === "in" && m.kind === "status" && m.ok && m.viewport === 0 && m.gpu === (tier === "C" ? 0 : 1));
+        assert.ok(bound, `the actual volume worker binds its tier ${tier} canvas`);
+        const observedWebGpu = gpu.some((line) => line.includes("device ok"));
+        const observedGl = gpu.some((line) => line.includes("WebGL2") && !/swiftshader|llvmpipe|software/i.test(line));
+        assert.ok(gpu.length > 0, "the worker adapter observations must be present");
+        assert.equal(observedWebGpu, tier === "A", JSON.stringify(gpu));
+        assert.equal(observedGl, tier === "B", JSON.stringify(gpu));
+        if (tier === "C") assert.ok(gpu.every((line) => !line.endsWith(" resolved")), JSON.stringify(gpu));
+        assert.equal(await toggle.isEnabled(), true);
+      }
+      await clearLog(page);
+      await toggle.check();
+      const seed = await waitBetweenSlicesFacts(page, 5, 2);
+      assert.deepEqual(seed.acquired, { spatialIndex: 2, origin: [11, 13, 20], slicePositionMm: 20 });
+      const query = (await log(page)).find(({ dir, m }) => dir === "in" && m.kind === "acquiredFacts")?.m;
+      assert.deepEqual(query?.acquired, seed.acquired, "the whole display index is seeded through the worker's spatial query");
+      await position.waitFor({ state: "visible" });
+      assert.equal(await position.getAttribute("min"), "0");
+      assert.equal(await position.getAttribute("max"), "2");
+      assert.equal(await position.getAttribute("step"), "0.5");
+
+      const middle = await setBetweenSlicesPosition(page, position, 0.5);
+      assert.deepEqual(middle.acquired, { spatialIndex: 0.5, origin: [11, 13, 5], slicePositionMm: 5 });
+      // PS3.3 C.11.2.1.2.1. Identity gives 101.5 at c=101,w=5.
+      // The second series gives 2*101.5-100=103 at c=101.5,w=9.
+      // Each is 0.75 of the display range, 191.25 before byte rounding.
+      await waitBetweenSlicesByte(page, 191);
+      if (series === 1) await page.locator("#toggle-cross").click();
+      await clearLog(page);
+      const box = await canvas.boundingBox();
+      assert.ok(box);
+      await page.mouse.move(box.x + box.width * (series === 1 ? 0.4 : 0.45), box.y + box.height * 0.6);
+      const probe = await page.waitForFunction(() => window.__log.find(({ dir, m }) =>
+        dir === "in" && m.kind === "probe" && m.ok && m.viewport === 0)?.m);
+      const measured = await probe.jsonValue();
+      assert.equal(measured.value, expectedProbe);
+      assert.equal(measured.patientZ, 5);
+
+      if (series === 1) {
+        if (verifyC) await betweenSlicesToolAdmission(page, cell, position);
+        await setBetweenSlicesPosition(page, position, 0);
+        await clearLog(page);
+        await canvas.evaluate((plane) => {
+          const rect = plane.getBoundingClientRect();
+          for (let step = 0; step < 4; step += 1) {
+            plane.dispatchEvent(new window.WheelEvent("wheel", {
+              bubbles: true, cancelable: true, deltaY: 40,
+              clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
+            }));
+          }
+        });
+        const endpoint = await waitBetweenSlicesFacts(page, 5, 2);
+        assert.deepEqual(endpoint.acquired, seed.acquired);
+        await waitBetweenSlicesByte(page, 223);
+        assert.deepEqual(await planeMessages(page), [{ mode: 5, index: 2 }],
+          "four wheel events in the same task post one final half-step command");
+        assert.equal(await position.inputValue(), "2");
+        await toggle.uncheck();
+        await waitBetweenSlicesFacts(page, 0, 0);
+        await waitBetweenSlicesByte(page, 223);
+        await mode(page, 0, "stack");
+        if (verifyC) {
+          assert.equal(await cell.locator(".interp-select").inputValue(), "1");
+          await choosePicker(page, cell.locator(".interp-select"), "0");
+        }
+      }
+    }
+    if (verifyC) {
+      await betweenSlicesLifecycle(page, cell, toggle, position);
+      await betweenSlicesCpuResize(page, cell, toggle, position, gpu);
+      await betweenSlicesNonuniform(page, cell, toggle);
+      console.log("F-261 tier C: tool refusal, rejected draw recovery, resize, window, source generation and nonuniform IPP asserted");
+    } else {
+      await betweenSlicesGpuRollback(page, cell, position, tier, gpu);
+      if (tier === "B") await betweenSlicesLostResize(page, cell, position, gpu);
+    }
+    console.log(`F-261 tier ${tier}: display and spatial order, half-step batch, physical byte 191 and both modality probes asserted`);
+  } finally {
+    await browser.close();
+    rmSync(folder, { recursive: true, force: true });
+  }
+}
 
 /**
  * The AC18 preset row, the D9 layout row and the S1 window commit row on
@@ -1619,7 +2592,7 @@ async function pollRemote(check, message) {
   assert.fail(message);
 }
 
-async function observeRemoteMpr(binary, chromium, folder) {
+async function observeRemoteMpr(binary, chromium, folder, doubleResize = false) {
   const upstream = "http://127.0.0.1:8401/dicom-web";
   const studies = `${upstream}/studies`;
   const series = `${studies}/${STUDY}/series`;
@@ -1638,7 +2611,7 @@ async function observeRemoteMpr(binary, chromium, folder) {
   let holdInventory = true;
   let releaseInventory = null;
   let refusalCase = "";
-  const browser = await chromium.launch({ args: GPU_ARGS });
+  const browser = await chromium.launch({ args: doubleResize ? BETWEEN_WEBGL_ARGS : GPU_ARGS });
   const server = await startViewer(binary, {
     OCELLI_VIEWER_STUDIES_SERVICE_URL: upstream,
     OCELLI_VIEWER_WADO_URI_URL: upstream + "/wado",
@@ -1647,6 +2620,17 @@ async function observeRemoteMpr(binary, chromium, folder) {
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   await page.addInitScript(INSTRUMENT);
+  const gpu = [];
+  if (doubleResize) {
+    page.on("console", (message) => {
+      if (message.text().startsWith("[gpucount] ")) gpu.push(message.text());
+    });
+    await page.route("**/volume-worker.js", async (route) => {
+      const response = await route.fetch();
+      const control = `(${lateBetweenSlicesControl.toString()})();\n`;
+      await route.fulfill({ response, body: BETWEEN_WEBGL_WRAP + control + await response.text() });
+    });
+  }
   await page.route(`${upstream}/**`, async (route) => {
     const url = new URL(route.request().url());
     const path = url.origin + url.pathname;
@@ -1765,6 +2749,40 @@ async function observeRemoteMpr(binary, chromium, folder) {
       "refused local-series replacement preserves the remote residency");
     assert.equal((await probeAt(page, 0, 0.02, 0.5)).value, 40,
       "refused local-series replacement preserves physical remote pixels");
+    const remoteCell = page.locator('.cell[data-cell="0"]');
+    const between = remoteCell.locator("[data-between-slices]");
+    const position = remoteCell.locator("[data-between-slices-position]");
+    const requestsBeforeBetween = requested.length;
+    await clearLog(page);
+    await between.check();
+    const seed = await waitBetweenSlicesFacts(page, 5, 2);
+    assert.equal(seed.residencyId, acquired.residency);
+    assert.deepEqual(seed.acquired.origin, [0, 0, 10]);
+    const fractional = await setBetweenSlicesPosition(page, position, 0.5);
+    assert.equal(fractional.residencyId, acquired.residency);
+    assert.deepEqual(fractional.acquired, {
+      spatialIndex: 0.5, origin: [0, 0, 2.5], slicePositionMm: 2.5,
+    });
+    const fractionalProbe = await probeAt(page, 0, 0.02, 0.5);
+    assert.equal(fractionalProbe.value, 10);
+    assert.equal(fractionalProbe.patientZ, 2.5);
+    if (doubleResize) {
+      assert.ok(gpu.some((line) => line.startsWith("[gpucount] WebGL2 ") && !/swiftshader|llvmpipe|software/i.test(line)));
+      await betweenSlicesRemoteLostResize(page, remoteCell, gpu, fractionalProbe);
+      assert.equal(requested.length, requestsBeforeBetween);
+      assert.deepEqual(await stackPresentation(), heldStack);
+      assert.deepEqual(errors, []);
+      return;
+    }
+    await clearLog(page);
+    await between.uncheck();
+    await waitBetweenSlicesFacts(page, 0, 2);
+    assert.equal((await probeAt(page, 0, 0.02, 0.5)).value, 40);
+    assert.equal(requested.length, requestsBeforeBetween,
+      "remote fractional inspection uses the already resident volume");
+    assert.deepEqual(await stackPresentation(), heldStack);
+    console.log("F-261 remote: committed progress and physical probe remained on the admitted DICOMweb series");
+
     const initialPlanePixels = await planeFingerprint(page, 0);
     await page.locator("#invert").click();
     assert.equal(await page.locator("#invert").evaluate(button => button.classList.contains("active")), true);
@@ -1925,11 +2943,25 @@ async function observeRemoteMpr(binary, chromium, folder) {
 async function main() {
   ensureVolumeModule();
   const { chromium } = await loadPlaywright();
-  const binary = await ensureViewerBinary("release", true);
+  const binary = process.env.F261_VIEWER_BINARY ?? await ensureViewerBinary("release", true);
   const folder = mkdtempSync(join(tmpdir(), "ocelli-f203-mpr-"));
   const server = await startViewer(binary);
   console.log(`viewer ${server.url} pid ${server.pid}`);
   try {
+    const remoteResize = process.argv.includes("--between-slices-remote-resize-b");
+    if (remoteResize || process.argv.includes("--between-slices-remote")) {
+      writeFolder(folder);
+      await observeRemoteMpr(binary, chromium, folder, remoteResize);
+      return;
+    }
+    if (process.argv.includes("--between-slices-recover-a")) {
+      await betweenSlicesGpuRecovery(server.url, chromium);
+      return;
+    }
+    const betweenTier = ["A", "B", "C"].find((tier) =>
+      process.argv.includes(`--between-slices-${tier.toLowerCase()}`));
+    await betweenSlicesSpatialOrder(server.url, chromium, betweenTier);
+    if (betweenTier) return;
     writeFolder(folder);
     // The unarmed server answers the volume trap route 404 with the
     // test-arming error, the F-202 trap routes' fail-closed rule.

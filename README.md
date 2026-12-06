@@ -17,10 +17,11 @@ configured DICOMweb service.
   zoom, pan, rotate and flip. Link compatible local viewports by position,
   window or zoom.
 - Explore supported local and DICOMweb series in orthographic or oblique
-  multiplanar views. Use slab projections where your browser and device
-  support them, or choose **3D volume** to orbit, pan and zoom an admitted
-  volume. In the 3D cell, choose opacity and colour presets, adjust
-  shading, or clip the view with up to six patient-space planes.
+  multiplanar views. Choose **Between slices** in Acquired MPR to inspect
+  positions halfway between source slices. Use slab projections where your
+  browser and device support them, or choose **3D volume** to orbit, pan and
+  zoom an admitted volume. In the 3D cell, choose opacity and colour
+  presets, adjust shading, or clip the view with up to six patient-space planes.
 - Fuse two monochrome volumes in one acquired or orthographic MPR pane.
   Choose the second series from the base pane’s **Overlay** picker or use
   **Use as fusion overlay** in the DICOMweb panel. The series must share a

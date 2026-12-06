@@ -19178,7 +19178,9 @@ GUARDS: tuple[Guard, ...] = (
              "machinery at the held thickness. The slice 6 fix round adds "
              "the core-module precondition, the worker-trap early ends, the "
              "slab wait's stale early end, the named tier C self-test "
-             "outcome and the per-sample tier rows",
+             "outcome and the per-sample tier rows. F-261 AC12 adds the "
+             "opt-in release pair over identical synthetic inputs, "
+             "physical tier, live plane owner and artefacts",
         refuses="A geometric slice without its stack index or without one "
                 "256 by 256 16-bit pixel block, a page that does not expose "
                 "the volume route's functions, a page with no plane control, "
@@ -19197,7 +19199,12 @@ GUARDS: tuple[Guard, ...] = (
                 "or slab posts fall outside a serial step, a self test "
                 "whose first plane never completed or whose steps do not "
                 "match the issued three, and a workload series the "
-                "residency budget cannot hold.",
+                "residency budget cannot hold. The acquired pair also "
+                "refuses an unmatched or repeated plane, a replaced "
+                "owner, a warm plane outside the synthetic series, "
+                "unreadable served artefacts, a different series file "
+                "set, a requested or reported debug profile, an unknown "
+                "or mixed tier, or changed artefacts or fixture bytes.",
         claims=(
             "a geometric slice needs its stack index",
             "a geometric slice needs one 256 by 256 16-bit pixel block",
@@ -19224,6 +19231,17 @@ GUARDS: tuple[Guard, ...] = (
             r"the page recorded \$ slab posts outside a serial step",
             r"the self test recorded \$ step samples, issued 3",
             r"the self test recorded an invalid step sample: \$",
+            r"mode \$ at \$ did not consume exactly one plane: \$",
+            r"mode \$ at \$ did not match the posted and consumed plane identity",
+            r"mode \$ at \$ replaced the warm plane owner: \$",
+            "the warm plane does not belong to the synthetic acquired series",
+            r"the viewer could not serve \$",
+            "the acquired workload does not have its exact synthetic series files",
+            "the between-slices variant requires the release viewer",
+            "the viewer process did not report release",
+            r"mode \$ page resolved tier \$ against the run tier \$",
+            "the viewer or its volume artifacts changed during the paired run",
+            "the synthetic acquired series changed during the paired run",
             # The three waits throw the pure failure builders' messages, so
             # the throw sites carry no words this scan can read and take the
             # fallback identity. The ordinals are per file and sorted by
@@ -19259,7 +19277,10 @@ GUARDS: tuple[Guard, ...] = (
               "the stale discard, the trap and the ok check that keeps an "
               "unaccepted reply from ending it as success, and the step "
               "wait's row pins the ending event's hand-off to the failure "
-              "builder over a stub page.",
+              "builder over a stub page. Acquired-pair Node controls "
+              "refuse unmatched or repeated steps and warm-owner changes. "
+              "The paired process, served artefact, series-file and "
+              "host-tier checks belong to live acquisition.",
     ),
     Guard(
         id="bench.viewer-cursor-work",

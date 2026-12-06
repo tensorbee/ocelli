@@ -1,6 +1,6 @@
 # Volumes
 
-**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276, F-255, F-254
+**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276, F-255, F-254, F-261
 **Last updated:** 2026-12-06
 
 HLD section 19's volume, made into `crates/ocelli-volume`. Spacing comes from
@@ -382,6 +382,18 @@ resolved still axis, or a zero dimension there, is
 `VolumeError::PlaneOutOfRange`, the same range authority `named_plane`
 applies, so a hold and a reslice of the same named cell accept the same
 indexes.
+
+## Acquired spatial planes
+
+`acquired_plane_at(volume, index)` accepts an f64 on the physical slice axis.
+It uses the acquired orientation and trilinear reslice. A missing neighbour
+with nonzero weight yields an absent sample. The volume worker's private
+plane mode 5 preserves that index through windowing, resize and recovery.
+The worker commits when the requested residency and draw stamp match the
+CPU or GPU publication. Its separate fixed f64 record carries the applied
+spatial index, patient origin and projection onto the slice normal. Modes
+0 through 4 keep their existing units. The facts and ring records keep
+their existing layouts.
 
 ## The user oblique
 

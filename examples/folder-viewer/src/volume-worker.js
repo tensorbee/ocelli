@@ -114,11 +114,11 @@
  * the lead ruling after slice C2b review pass 1, because a pointer's
  * batched moves would flood the 256-event ring.
  *
- * `plane` carries the mode, 0 acquired, 1 axial, 2 sagittal, 3 coronal, 4
- * oblique, the still index along the resolved axis, and the two oblique
- * angles in degrees. On the acquired mode that index is the staged stack
- * position the page holds, which the worker maps to the spatial slice the
- * plane draws, D6. All three numbers travel on every plane message; the
+ * `plane` carries the mode, 0 acquired, 1 axial, 2 sagittal, 3 coronal,
+ * 4 oblique and 5 between slices, plus the index and two oblique angles.
+ * Mode 0 maps a staged stack position to the physical slice. Mode 5
+ * takes a spatial index directly and returns its committed origin and
+ * position. All three numbers travel on every plane message; the
  * modes that do not use one read zero. `window` carries the numeric centre,
  * width, invert flag and VOI LUT Function, wire code 0 LINEAR, 1
  * LINEAR_EXACT, 2 SIGMOID, and updates without a re-reslice. A
@@ -250,6 +250,7 @@ const REQUEST_KEYS = {
     "kind", "id", "generation", "series", "viewport",
     "residencyId", "expectedRevision", "style", "buffer", "remote",
   ],
+  "acquired-facts": ["kind", "id", "generation", "series", "viewport"],
   plane: [
     "kind", "id", "generation", "series", "viewport",
     "mode", "index", "horizontal", "vertical",
@@ -469,6 +470,8 @@ const REFUSAL_NAMES = new Map([
   [71, "ray-capacity"],
   [72, "ray-voxel"],
   [73, "ray-not-presented"],
+  [74, "fractional-plane"],
+  [75, "plane-not-presented"],
   [76, "fusion-active"],
   [77, "fusion-frame-mismatch"],
   [78, "fusion-stale"],
@@ -491,6 +494,7 @@ const REFUSAL_NAMES = new Map([
   [95, "seg-surface"],
   [97, "seg-fractional"],
   [98, "seg-labelmap"],
+  [99, "fractional-resize-unpresented"],
 ]);
 
 /** A trap marker thrown by the export guard once the instance is poisoned. */
@@ -706,7 +710,7 @@ function named(name, message) {
 
 /** The no-plane mode `push_presented` writes when the worker cannot name
  * the plane it presented. No plane request carries it, the modes are 0 to
- * 4, so a presented event whose mode reads this forwards no plane fields. */
+ * 5, so a presented event whose mode reads this forwards no plane fields. */
 const NO_PLANE_MODE = 0xffffffff;
 
 /**
@@ -863,6 +867,23 @@ function parseFactsRecord(record) {
   return parseFactsFields(new DataView(record.buffer, record.byteOffset, record.byteLength));
 }
 
+/** Read the current acquired plane's five finite scalar facts. */
+function parseAcquiredFacts(record) {
+  if (record.byteLength === 0) return null;
+  if (record.byteLength !== 40) {
+    throw invalid("ExportUnavailable", "the spatial facts record is not the fixed 40-byte record");
+  }
+  const view = new DataView(record.buffer, record.byteOffset, record.byteLength);
+  const spatialIndex = view.getFloat64(0, true);
+  const origin = [view.getFloat64(8, true), view.getFloat64(16, true), view.getFloat64(24, true)];
+  const slicePositionMm = view.getFloat64(32, true);
+  if (!Number.isFinite(spatialIndex) || spatialIndex < 0 || !origin.every(Number.isFinite)
+    || !Number.isFinite(slicePositionMm)) {
+    throw invalid("ExportUnavailable", "the acquired plane's spatial facts are invalid");
+  }
+  return { spatialIndex, origin, slicePositionMm };
+}
+
 /** Read the fixed 96-byte slab facts record into the flattened slab facts
  * reply, F-253 slice 3a: the 64-byte facts record's fields, then the
  * sample count, the blend wire code, the step, the thickness and the drawn
@@ -932,6 +953,7 @@ const CURSOR_STATUS_NAMES = new Map([
   [3, "oblique-fixed-centre"],
   [4, "frame-of-reference"],
   [5, "degenerate"],
+  [6, "fractional-fixed"],
 ]);
 
 /** Read one target's fixed 68-byte record at `offset`. */
@@ -1159,7 +1181,7 @@ function validateRequest(data) {
   } else if (data.kind === "remote-discard") {
     request.series = u32Field(data.series, "series");
   } else if (
-    data.kind === "construct" || data.kind === "release" || data.kind === "seg-selection"
+    data.kind === "construct" || data.kind === "release" || data.kind === "seg-selection" || data.kind === "acquired-facts"
   ) {
     request.generation = u32Field(data.generation, "generation");
     request.series = u32Field(data.series, "series");
@@ -1204,8 +1226,8 @@ function validateRequest(data) {
     request.series = u32Field(data.series, "series");
     request.viewport = u32Field(data.viewport, "viewport");
     request.mode = u32Field(data.mode, "mode");
-    if (request.mode > 4) {
-      throw invalid("InvalidValue", "plane mode is not one of the five");
+    if (request.mode > 5) {
+      throw invalid("InvalidValue", "plane mode is not one of the six");
     }
     request.index = finiteField(data.index, "index");
     request.horizontal = finiteField(data.horizontal, "horizontal");
@@ -1215,8 +1237,8 @@ function validateRequest(data) {
     request.series = u32Field(data.series, "series");
     request.viewport = u32Field(data.viewport, "viewport");
     request.mode = u32Field(data.mode, "mode");
-    if (request.mode > 4) {
-      throw invalid("InvalidValue", "slab mode is not one of the five");
+    if (request.mode > 5) {
+      throw invalid("InvalidValue", "slab mode is outside the plane vocabulary");
     }
     request.index = finiteField(data.index, "index");
     request.horizontal = finiteField(data.horizontal, "horizontal");
@@ -1454,6 +1476,7 @@ async function runStage(request) {
     throw invalid("InvalidOptions", "a replacement stage names no bound cell");
   }
   forgetSolid(request.viewport);
+  if (bound.generation !== request.generation) bound.fractionalResizeUnpresented = false;
   bound.generation = request.generation;
   post({
     kind: "status", id: request.id, ok: true,
@@ -1744,6 +1767,20 @@ async function recoverVolume() {
   return rebuilt;
 }
 
+/** Read the committed spatial seed when the acquired control is enabled. */
+function runAcquiredFacts(request) {
+  requireCell(request.viewport);
+  checkedGeneration(request.viewport, request.generation);
+  const residency = requireResidency(request.series);
+  const record = requireExport("volume_acquired_facts")(residency, request.viewport);
+  const acquired = parseAcquiredFacts(record);
+  if (!acquired) throw named("plane-not-presented", "no matching acquired publication");
+  post({
+    kind: "acquiredFacts", id: request.id, ok: true,
+    viewport: request.viewport, generation: request.generation, residencyId: residency, acquired,
+  });
+}
+
 /** Draw one plane and answer the flattened facts, D9's applied window
  * included. */
 function runPlane(request) {
@@ -1755,7 +1792,9 @@ function runPlane(request) {
     request.index, request.horizontal, request.vertical,
   );
   if (!drawn) {
-    replyRefusal(request.id, refusalOfLastCode(), {
+    const refusal = refusalOfLastCode();
+    if (refusal.refusalName === "device-lost") throw refusal;
+    replyRefusal(request.id, refusal, {
       residencyId: residency,
       viewport: request.viewport,
       generation: cellGeneration(request.viewport),
@@ -1764,12 +1803,24 @@ function runPlane(request) {
   }
   forgetSolid(request.viewport);
   const record = requireExport("volume_facts")(request.viewport);
+  const facts = parseFactsRecord(record);
+  const generation = cellGeneration(request.viewport);
+  const acquired = request.mode === 5
+    ? parseAcquiredFacts(requireExport("volume_acquired_facts")(residency, request.viewport))
+    : null;
+  if (request.mode === 5 && acquired?.spatialIndex !== request.index) {
+    replyRefusal(request.id, named("plane-not-presented", "no matching acquired publication"), {
+      residencyId: residency, viewport: request.viewport, generation,
+    });
+    return;
+  }
+  cells.get(request.viewport).fractionalResizeUnpresented = false;
   post({
     kind: "facts", id: request.id, ok: true,
     viewport: request.viewport,
     residencyId: Number(new DataView(record.buffer, record.byteOffset, 8).getBigUint64(0, true)),
-    generation: cellGeneration(request.viewport),
-    ...parseFactsRecord(record),
+    generation, ...facts,
+    ...(acquired && { acquired }),
   });
 }
 
@@ -1825,6 +1876,7 @@ function runSlab(request) {
     return;
   }
   forgetSolid(request.viewport);
+  cells.get(request.viewport).fractionalResizeUnpresented = false;
   const record = requireExport("volume_slab_facts")(request.viewport);
   post({
     kind: "slabFacts", id: request.id, ok: true,
@@ -2065,17 +2117,27 @@ function runWindow(request) {
     request.width, request.invert, request.function,
   );
   if (!updated) {
-    replyRefusal(request.id, refusalOfLastCode(), {
+    const refusal = refusalOfLastCode();
+    if (refusal.refusalName === "device-lost") throw refusal;
+    replyRefusal(request.id, refusal, {
       residencyId: residency,
       viewport: request.viewport,
       generation: cellGeneration(request.viewport),
     });
     return;
   }
+  const cell = cells.get(request.viewport);
+  // A normal window write needs no presentation query. After a failed
+  // fractional rollback, only a current native draw may restore authority.
+  const acquired = cell.fractionalResizeUnpresented
+    ? parseAcquiredFacts(requireExport("volume_acquired_facts")(residency, request.viewport))
+    : null;
+  if (acquired) cell.fractionalResizeUnpresented = false;
   post({
     kind: "status", id: request.id, ok: true,
     viewport: request.viewport, residencyId: residency,
     generation: cellGeneration(request.viewport),
+    ...(acquired && { acquired }),
   });
 }
 
@@ -2083,9 +2145,10 @@ function runWindow(request) {
 async function runResize(request) {
   requireCell(request.viewport);
   checkedGeneration(request.viewport, request.generation);
+  const cell = cells.get(request.viewport);
   const gpu = await guardedAsync(
     "resizeVolumeCanvas",
-    request.viewport, cells.get(request.viewport).canvas,
+    request.viewport, cell.canvas,
     request.width, request.height, request.dpr,
   ).catch((error) => {
     // D1, review pass 4, and S1, review pass 5: the canvas exports reject
@@ -2097,12 +2160,16 @@ async function runResize(request) {
     // refused device scale and the tier C extent failure, reject with
     // their own names and codes and cross unchanged. Raw exception text is
     // never echoed and code 0 is never a resize reply's code.
+    if (error === "fractional-resize-device-lost") {
+      throw named(error, "fractional resize lost its device and presentation");
+    }
     if (typeof error === "string") {
       throw named(refusalCodeOf(error) !== 0 ? error : "device-open",
         "the canvas resize refused");
     }
     throw error;
   });
+  cell.fractionalResizeUnpresented = false;
   post({
     kind: "status", id: request.id, ok: true,
     viewport: request.viewport, generation: cellGeneration(request.viewport), gpu,
@@ -2378,6 +2445,7 @@ function runRelease(request) {
   checkedGeneration(request.viewport, request.generation);
   const released = requireExport("volume_release")(request.series, request.viewport);
   if (released) forgetSolid(request.viewport);
+  if (released) cells.get(request.viewport).fractionalResizeUnpresented = false;
   post({
     kind: "status", id: request.id, ok: true,
     series: request.series, viewport: request.viewport,
@@ -2456,6 +2524,8 @@ async function dispatch(data) {
       await runSolidChange(request);
     } else if (request.kind === "plane") {
       runPlane(request);
+    } else if (request.kind === "acquired-facts") {
+      runAcquiredFacts(request);
     } else if (request.kind === "slab") {
       runSlab(request);
     } else if (request.kind === "ray") {
@@ -2486,17 +2556,27 @@ async function dispatch(data) {
     // operations keep their triggering refusal while recovery redraws
     // held requests before the next FIFO operation.
     const handledSolid = request?.kind === "solid-camera" || request?.kind === "solid-resize";
-    if (error?.refusalName === "device-lost" && !handledSolid) {
+    let refusal = error;
+    const lostFractionalResize = error?.refusalName === "fractional-resize-device-lost";
+    if (!handledSolid && (error?.refusalName === "device-lost" || lostFractionalResize)) {
+      let rebuilt = false;
       try {
-        await recoverVolume();
+        // The lost operation stays refused. Recovery redraws the held
+        // requests before the next FIFO operation can address the device.
+        rebuilt = await recoverVolume() === 1;
       } catch {
-        // Keep the triggering refusal. A trapped rebuild already reports
-        // its trap and leaves the realm poisoned.
+        // A trapped rebuild already reports its trap and poisons the realm.
       }
+      if (lostFractionalResize) {
+        refusal = named(rebuilt ? "device-lost" : "fractional-resize-unpresented", "the fractional resize refused");
+      }
+    }
+    if (request?.kind === "resize" && refusal?.refusalName === "fractional-resize-unpresented") {
+      cells.get(request.viewport).fractionalResizeUnpresented = true;
     }
     replyRefusal(
       request === null ? correlationIdOf(data) : request.id,
-      error,
+      refusal,
       replyContext(request),
     );
   }

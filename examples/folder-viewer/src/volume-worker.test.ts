@@ -318,6 +318,7 @@ function makeGlue(overrides: Record<string, unknown> = {}): GlueFixture {
       calls.push(`volume_cursor_point:${x}:${y}:${z}:${frame}:${targets.join(",")}`);
       return cursorRecord(1);
     },
+    volume_acquired_facts: () => new Uint8Array(),
     volume_facts: (viewport: number) => {
       calls.push(`volume_facts:${viewport}`);
       return factsRecord(viewport);
@@ -1503,6 +1504,43 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     expect(fixture.calls.filter((call) => call === "volume_drain_events")).toHaveLength(1);
   });
 
+  it("keeps acquired display order separate from held spatial facts", async () => {
+    const acquiredFacts = new Uint8Array(40);
+    const view = new DataView(acquiredFacts.buffer);
+    const store = (index: number, originZ: number) => {
+      [index, 10, 20, originZ, originZ].forEach((value, slot) => view.setFloat64(slot * 8, value, true));
+    };
+    const read = vi.fn(() => acquiredFacts);
+    const fixture = makeGlue({ volume_acquired_facts: read });
+    const realm = await bindCell(fixture);
+    const request = { kind: "plane", generation: 1, series: SERIES, viewport: 2, horizontal: 0, vertical: 0 };
+
+    store(2, 20);
+    send(realm, { ...request, id: 81, mode: 0, index: 0 });
+    expect(await waitReply(81, "facts")).not.toHaveProperty("acquired");
+    expect(read).not.toHaveBeenCalled();
+    expect(fixture.calls).toContain(`volume_plane:${RESIDENCY}:2:0:0:0:0`);
+    send(realm, { kind: "acquired-facts", id: 82, generation: 1, series: SERIES, viewport: 2 });
+    expect(await waitReply(82, "acquiredFacts")).toMatchObject({
+      ok: true, residencyId: RESIDENCY, generation: 1,
+      acquired: { spatialIndex: 2, origin: [10, 20, 20], slicePositionMm: 20 },
+    });
+
+    store(0.5, 5);
+    send(realm, { ...request, id: 83, mode: 5, index: 0.5 });
+    expect(await waitReply(83, "facts")).toMatchObject({
+      ok: true, residencyId: RESIDENCY, generation: 1,
+      acquired: { spatialIndex: 0.5, origin: [10, 20, 5], slicePositionMm: 5 },
+    });
+    expect(fixture.calls).toContain(`volume_plane:${RESIDENCY}:2:5:0.5:0:0`);
+    expect(read).toHaveBeenNthCalledWith(2, RESIDENCY, 2);
+
+    send(realm, { ...request, id: 84, mode: 5, index: 0.75 });
+    expect(await waitReply(84, "status")).toMatchObject({
+      ok: false, code: 75, name: "plane-not-presented", residencyId: RESIDENCY, generation: 1,
+    });
+  });
+
   it("answers a refused plane by the code the failed call recorded", async () => {
     const fixture = makeGlue({
       volume_plane: () => 0,
@@ -2060,6 +2098,104 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     expect(JSON.stringify(refused)).not.toContain("consumed");
   });
 
+  it("recovers from a device loss before the next operation and keeps the resize refused", async () => {
+    const order: string[] = [];
+    let lost = true;
+    const fixture = makeGlue({
+      resizeVolumeCanvas: async () => {
+        order.push("resize");
+        if (lost) throw "device-lost";
+        return 1;
+      },
+      volumeRecover: async () => {
+        order.push("recover");
+        lost = false;
+        return 1;
+      },
+    });
+    const realm = await bindCell(fixture);
+    const fields = { kind: "resize", generation: 1, viewport: 2, width: 16, height: 8, dpr: 2 };
+    send(realm, { ...fields, id: 62 });
+    send(realm, { ...fields, id: 63 });
+    expect(await waitReply(62, "status")).toMatchObject({ ok: false, code: 32, name: "device-lost" });
+    expect(await waitReply(63, "status")).toMatchObject({ ok: true, gpu: 1 });
+    expect(order).toEqual(["resize", "recover", "resize"]);
+  });
+
+  it.each([
+    ["rebuilt", 1, "device-lost", 32],
+    ["still unavailable", 0, "fractional-resize-unpresented", 99],
+    ["rebuild refused", null, "fractional-resize-unpresented", 99],
+  ])("correlates a late fractional resize loss after recovery %s", async (_case, result, name, code) => {
+    const order: string[] = [];
+    const fixture = makeGlue({
+      resizeVolumeCanvas: async () => {
+        order.push("resize");
+        if (order.length === 1) throw "fractional-resize-device-lost";
+        return 1;
+      },
+      volumeRecover: async () => {
+        order.push("recover");
+        if (result === null) throw new Error("the replacement device refused");
+        return result;
+      },
+    });
+    const realm = await bindCell(fixture);
+    const fields = { kind: "resize", generation: 1, viewport: 2, width: 16, height: 8, dpr: 2 };
+    send(realm, { ...fields, id: 62 });
+    send(realm, { ...fields, id: 63 });
+    expect(await waitReply(62, "status")).toMatchObject({ ok: false, name, code, viewport: 2, generation: 1 });
+    expect(await waitReply(63, "status")).toMatchObject({ ok: true, gpu: 1 });
+    expect(order).toEqual(["resize", "recover", "resize"]);
+  });
+
+  it("attaches current held facts only to a window that restores a refused fractional resize", async () => {
+    const record = new Uint8Array(40);
+    const view = new DataView(record.buffer);
+    [0.5, 11, 13, 5, 5].forEach((value, index) => view.setFloat64(index * 8, value, true));
+    const acquired = vi.fn().mockReturnValueOnce(new Uint8Array()).mockReturnValue(record);
+    const fixture = makeGlue({
+      volume_acquired_facts: acquired,
+      resizeVolumeCanvas: async () => { throw "fractional-resize-unpresented"; },
+    });
+    const realm = await bindCell(fixture);
+    const window = { kind: "window", generation: 1, series: SERIES, viewport: 2,
+      centre: 101, width: 29, invert: 0, function: 0 };
+    send(realm, { ...window, id: 51 });
+    expect(await waitReply(51, "status")).not.toHaveProperty("acquired");
+    expect(acquired).not.toHaveBeenCalled();
+    send(realm, { kind: "resize", id: 52, generation: 1, viewport: 2, width: 16, height: 8, dpr: 2 });
+    expect(await waitReply(52, "status")).toMatchObject({ ok: false, code: 99 });
+    send(realm, { ...window, id: 53 });
+    expect(await waitReply(53, "status")).not.toHaveProperty("acquired");
+    send(realm, { ...window, id: 54 });
+    expect(await waitReply(54, "status")).toMatchObject({
+      ok: true, viewport: 2, generation: 1, residencyId: RESIDENCY,
+      acquired: { spatialIndex: 0.5, origin: [11, 13, 5], slicePositionMm: 5 },
+    });
+    send(realm, { ...window, id: 55 });
+    expect(await waitReply(55, "status")).not.toHaveProperty("acquired");
+    expect(acquired).toHaveBeenCalledTimes(2);
+    expect(acquired).toHaveBeenCalledWith(RESIDENCY, 2);
+  });
+
+  it("retires the fractional window proof when a replacement generation stages", async () => {
+    const acquired = vi.fn(() => new Uint8Array());
+    const fixture = makeGlue({
+      volume_acquired_facts: acquired,
+      resizeVolumeCanvas: async () => { throw "fractional-resize-unpresented"; },
+    });
+    const realm = await bindCell(fixture);
+    send(realm, { kind: "resize", id: 52, generation: 1, viewport: 2, width: 16, height: 8, dpr: 2 });
+    expect(await waitReply(52, "status")).toMatchObject({ ok: false, code: 99 });
+    send(realm, stageMessage({ id: 53, viewport: 2, generation: 2, canvas: undefined }));
+    expect(await waitReply(53, "status")).toMatchObject({ ok: true, generation: 2 });
+    send(realm, { kind: "window", id: 54, generation: 2, series: SERIES, viewport: 2,
+      centre: 101, width: 29, invert: 0, function: 0 });
+    expect(await waitReply(54, "status")).toMatchObject({ ok: true, generation: 2 });
+    expect(acquired).not.toHaveBeenCalled();
+  });
+
   it("answers a resize rejection the vocabulary does not name with device-open", async () => {
     // D1, review pass 4: the resize is the next message on the same canvas
     // the bind drew through, so the canvas table's own rejection text, the
@@ -2103,6 +2239,7 @@ describe("the volume worker's message contract, F-203 slice D", () => {
       ["no-alpha-mode", 56],
       ["surface-format", 57],
       ["surface-create", 58],
+      ["fractional-resize-unpresented", 99],
     ];
     for (const [index, [name, code]] of names.entries()) {
       const fixture = makeGlue({

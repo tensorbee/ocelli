@@ -1,6 +1,6 @@
 # Viewport
 
-**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251
+**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261
 **Last updated:** 2026-12-06
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
@@ -353,6 +353,17 @@ remains visible until the matching first presented plane, and a failed entry
 returns to that stack. Leaving the final recipient aborts retrieval and drops
 only that cohort's pending bytes. A new remote Display retires a previous local
 MPR hold before its plane controls can target the new source.
+
+## Between-slice acquired MPR
+
+A cell holds the ordinary acquired stack index while its Between slices
+control sends an independent spatial index in half-slice steps. The worker
+supplies the seed from the shown acquired plane. Inputs share the existing
+plane send slot. The readout takes its index, patient origin and projected
+position from the matching worker reply. The ordinary index comes back
+when the control is cleared. A source handover clears both the pending
+request and the displayed snapshot. Stack interpolation retains its own
+selector and lifetime.
 
 ## Thick slab
 

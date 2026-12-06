@@ -36,8 +36,8 @@ pub use frames::frame_plane;
 pub use fusion::{FusionPlane, plane_from_named, plane_from_ortho, world_on_plane};
 pub use levels::{PyramidError, PyramidSlice, PyramidSource};
 pub use ortho::{
-    NamedPlane, ObliquePlane, OrthoImage, OrthoPlane, PlaneName, PlaneSample, named_hold,
-    named_plane, oblique_plane,
+    NamedPlane, ObliquePlane, OrthoImage, OrthoPlane, PlaneName, PlaneSample, acquired_plane_at,
+    named_hold, named_plane, oblique_plane,
 };
 pub use slab::{SlabImage, SlabPlane, named_slab_frame, named_slab_reach, oblique_slab_frame};
 pub use sync::{

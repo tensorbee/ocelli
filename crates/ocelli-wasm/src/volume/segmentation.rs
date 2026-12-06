@@ -746,7 +746,10 @@ impl VolumeWorker {
         if cell.seg_revision != expected_revision {
             return Err(VolumeRefusal::SegRevision);
         }
-        if cell.held.is_none() || cell.slab.is_some() {
+        if cell.held.is_none()
+            || cell.slab.is_some()
+            || matches!(cell.request, Some(super::PlaneRequest::AcquiredSpatial(_)))
+        {
             return Err(VolumeRefusal::SegMode);
         }
         #[cfg(target_arch = "wasm32")]

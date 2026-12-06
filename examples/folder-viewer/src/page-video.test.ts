@@ -28,7 +28,7 @@ function page(names: string[], globals: Record<string, unknown> = {}) {
     updateInterpControl: vi.fn(), displayRequestFor: vi.fn(() => null),
     displayTargetRefusal: vi.fn(() => ""),
     ...globals });
-  for (const name of new Set(["remoteOwns", "remoteLocalAction", "remoteSyncViewportChrome", "honourOwedDraw", "mprCell", "segEditRevision", ...names])) {
+  for (const name of new Set(["remoteOwns", "remoteLocalAction", "remoteSyncViewportChrome", "honourOwedDraw", "mprCell", "segEditRevision", "volumeBetweenOwns", ...names])) {
     const text = functions.get(name);
     if (!text) throw new Error("missing actual page function " + name);
     runInContext(text, context);
