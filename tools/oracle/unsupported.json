@@ -39,7 +39,7 @@
       "boundary": "decoded",
       "errorContains": "No decoder for transfer syntax 1.2.840.10008.1.2.4.111",
       "rows": ["syntax/jpegxl_recompression_rgb8.dcm"],
-      "why": "F-229 design plan fact 12: `tools/oracle/node_modules/@cornerstonejs/` holds `codec-charls`, `codec-libjpeg-turbo-8bit`, `codec-openjpeg` and `codec-openjph`, and `dicom-image-loader` 5.8.2's `dist` contains none of the three JPEG XL UIDs. 1.2.840.10008.1.2.4.111, JPEG XL JPEG Recompression, therefore matches no case of the transfer syntax switch in `dicom-image-loader/dist/esm/imageLoader/decodeImageFrame.js` and reaches its final rejection, `No decoder for transfer syntax ${transferSyntax}`, so the load rejects at decode and no reference frame exists. Ocelli reports this syntax unavailable too, under the operator's ruling in the design plan, so neither side renders this row today."
+      "why": "F-229 design plan fact 12: `tools/oracle/node_modules/@cornerstonejs/` holds `codec-charls`, `codec-libjpeg-turbo-8bit`, `codec-openjpeg` and `codec-openjph`, and `dicom-image-loader` 5.8.2's `dist` contains none of the three JPEG XL UIDs. 1.2.840.10008.1.2.4.111, JPEG XL JPEG Recompression, therefore matches no case of the transfer syntax switch in `dicom-image-loader/dist/esm/imageLoader/decodeImageFrame.js` and reaches its final rejection, `No decoder for transfer syntax ${transferSyntax}`, so the load rejects at decode and no reference frame exists. The candidate's JPEG reconstruction is checked independently against the original JPEG Baseline fragment and its decoded samples."
     },
     {
       "transferSyntax": "1.2.840.10008.1.2.4.112",

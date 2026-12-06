@@ -2439,7 +2439,7 @@ function blankViewport(cell) {
     // (review pass 6, D1), so the tag names its owner: a superseded trial's
     // ending neither releases the wait nor honours the mark. Both are per
     // viewport and reset with the record.
-    owedDraw: false, trialInFlight: null,
+    owedDraw: false, trialInFlight: null, previewReconstructionRetry: null,
     videoTrial: null, mainAbort: new AbortController(), videoBodies: new Set(),
     // F-205. The load whose stored-default trial holds the first paint, and
     // whether the viewport names a stored preset the process does not offer.
@@ -2635,6 +2635,7 @@ document.addEventListener("visibilitychange", () => {
     stopPlay();
     for (const vp of viewports) {
       if (vp.videoBound || videoImage(currentImage(vp))) {
+        if (remoteDisplayTarget?.retry && remoteDisplayTarget.vp === vp) remoteRelease();
         vp.loadToken += 1; vp.liveToken += 1; vp.tileToken += 1;
         vp.mainAbort.abort(); vp.prefetchAbort.abort(); vp.tileAbort.abort();
       }
@@ -2914,6 +2915,8 @@ async function remoteOpenInstances(studyUid, seriesUid) {
 async function remoteFetchInstance(studyUid, seriesUid, instanceUid) {
   const provider = remoteProvider;
   if (!provider) return;
+  if (remoteDisplayTarget?.retry && !remoteOwns(remoteDisplayTarget.vp)) remoteRelease();
+  else if (remoteOwner?.reconstructionRetry) remoteOwner.reconstructionRetry = false;
   const attempt = {};
   const epoch = remoteEpoch;
   remoteFetchOwner = attempt;
@@ -3076,7 +3079,9 @@ function remoteSyncActions() {
   const owner = remoteOwner;
   const remoteOverlay = syncRemoteSegmentationActions();
   actions.hidden = !remoteStagedMeta && !owner && !remoteDisplayBusy && !remoteOverlay;
-  display.disabled = !remoteStagedMeta || Boolean(owner) || remoteDisplayBusy;
+  display.disabled = remoteDisplayBusy || (owner
+    ? !(owner.reconstructionRetry && remoteStillOwner(owner, remotePairs.get(owner.spawn)))
+    : !remoteStagedMeta);
   document.getElementById("remote-fusion").hidden = !remoteStagedMeta;
   local.hidden = !owner && !remoteDisplayBusy;
   remoteSyncPresets();
@@ -3174,6 +3179,7 @@ function remoteStillOwner(owner, pair) {
 
 function remoteFailOwner(owner, pair, text) {
   if (!remoteStillOwner(owner, pair)) return;
+  owner.reconstructionRetry = false;
   owner.frameFailed = true;
   if (owner.waveform) remoteClearWaveformInput(owner.vp, owner.waveform);
   if (!owner.vp.remoteDisplayed) {
@@ -3201,31 +3207,40 @@ async function remoteDisplay(target) {
     remoteState("A remote display is already starting.");
     return false;
   }
-  // One pair serves one remote cell. A second display while an owner holds
-  // the pair would replace the owner without its release, so it is refused
-  // here and not only by the disabled button.
-  if (remoteOwner) {
+  // An offered reconstruction retry keeps the same staged owner and cell.
+  // Choosing another owner still goes through the existing release path.
+  const heldOwner = remoteOwner;
+  const heldPair = heldOwner ? remotePairs.get(heldOwner.spawn) : null;
+  if (heldOwner && (!heldOwner.reconstructionRetry || !remoteStillOwner(heldOwner, heldPair)
+      || (target && target !== heldOwner.vp))) {
     remoteState("Show local before displaying another remote instance.");
     return false;
   }
-  const vp = target || activeViewport();
+  const vp = heldOwner?.vp || target || activeViewport();
   if (!vp || !vp.dom) {
     remoteState("Choose a cell for the remote frame.");
     return false;
   }
   const expected = remoteStagedMeta;
-  if (!expected) {
+  if (!heldOwner && !expected) {
     remoteState("No validated remote instance is staged. Fetch an instance first.");
     return false;
   }
   const epoch = remoteEpoch;
   const loadToken = vp.loadToken;
-  const identity = expected.identity;
-  const attempt = { vp, epoch, loadToken, cancel: remoteDeferred() };
+  const attempt = { vp, epoch, loadToken, retry: Boolean(heldOwner), cancel: remoteDeferred() };
   remoteDisplayTarget = attempt;
   remoteDisplayBusy = true;
   remoteSyncActions();
   try {
+    if (heldOwner) {
+      if (!remoteSelectFrame(vp, heldOwner.frame)) return false;
+      heldOwner.done = false;
+      heldOwner.deferred = remoteDeferred();
+      remoteState("Retrying the remote frame.");
+      return await heldOwner.deferred.promise;
+    }
+    const identity = expected.identity;
     if (!provider.readStagedInfo()) {
       remoteState("The staged remote instance is no longer held. Fetch the instance again.");
       return false;
@@ -3276,6 +3291,7 @@ async function remoteDisplay(target) {
       },
       frame: 0,
       frames: 0, selectedFrame: 0, queuedFrame: null, selectionId: 0, frameFailed: false,
+      reconstructionRetry: false,
       publishedFrame: null, publishedFacts: null,
       facts: null,
       sourceKind: null, waveform: null, waveformPublished: false,
@@ -3344,7 +3360,9 @@ async function remoteDisplay(target) {
     return await owner.deferred.promise;
   } finally {
     if (remoteDisplayTarget === attempt) {
-      remoteDisplayTarget = null;
+      // Keep the existing local-load and layout cancellation owner while an
+      // uncommitted attempt waits for the reader to choose Display again.
+      if (!remoteOwner?.reconstructionRetry || remoteOwner.vp.remoteDisplayed) remoteDisplayTarget = null;
       remoteDisplayBusy = false;
       remoteSyncActions();
     }
@@ -3541,6 +3559,10 @@ function remoteSelectFrame(vp, target) {
   checksRemoteActivity(owner);
   pair.batch = null;
   pair.odd.clear();
+  if (owner.reconstructionRetry) {
+    owner.reconstructionRetry = false;
+    remoteSyncActions();
+  }
   // Only unknown-intent show/selection recovery and stage finalizers remain
   // live. Old presentation ACKs no longer own any action or retained slot.
   for (const [id, entry] of pair.pending) {
@@ -3654,6 +3676,18 @@ function remoteDecodeRefusal(pair, assoc, reply) {
     || owner.renderGeneration !== assoc.renderGeneration
     || owner.decodeGeneration !== assoc.decodeGeneration || reply.ok !== false) return;
   pair.pending.delete(assoc.showId);
+  if (reply.code === "reconstruction-busy" && owner.sourceKind === 0) {
+    owner.frameFailed = true;
+    owner.reconstructionRetry = true;
+    if (!owner.vp.remoteDisplayed && remoteDisplayTarget?.vp === owner.vp) remoteDisplayTarget.retry = true;
+    if (!owner.done) {
+      owner.done = true;
+      owner.deferred.resolve(false);
+    }
+    remoteState("The remote frame could not be decoded. Code reconstruction-busy. Choose Display to retry.");
+    remoteSyncActions();
+    return;
+  }
   remoteFailOwner(owner, pair, "The remote frame could not be decoded. Code " + String(reply.code) + ".");
 }
 
@@ -5022,6 +5056,7 @@ document.getElementById("source-dicomweb").addEventListener("click", () => {
     return;
   }
   const section = document.getElementById("remote");
+  if (!section.hidden && remoteDisplayTarget?.retry && !remoteOwns(remoteDisplayTarget.vp)) remoteRelease();
   section.hidden = !section.hidden;
   positionRemotePanel();
   document.getElementById("source-dicomweb").setAttribute("aria-expanded", section.hidden ? "false" : "true");
@@ -6151,8 +6186,11 @@ function remoteIccNotice(owner) {
 }
 
 function showSentence() {
-  const words = hoverSentence || windowNotice || SENTENCE[toolId(tool)] || "";
-  const image = displayedImage(activeViewport());
+  const vp = activeViewport();
+  const busy = vp?.previewReconstructionRetry && previewReconstructionRetryCurrent(vp);
+  const notice = busy ? "JPEG XL reconstruction is busy (reconstruction-busy). Choose this series again to retry." : windowNotice;
+  const words = hoverSentence || notice || SENTENCE[toolId(tool)] || "";
+  const image = displayedImage(vp);
   const warning = image ? iccWarning(image.info) : "";
   sentence.textContent = words + (warning ? " " + warning : "");
 }
@@ -7032,6 +7070,11 @@ function loadSeries(vp, key) {
   }
   const series = seriesByKey.get(key);
   if (!vp || !series) return;
+  if (vp.previewReconstructionRetry && vp.seriesKey === key && previewReconstructionRetryCurrent(vp)) {
+    if (vp.tileMode) return paintTiles(vp);
+    return pumpMain(vp);
+  }
+  vp.previewReconstructionRetry = null;
   volumeFusionSourceLeaving(vp);
   if (acquiredSeg || acquiredSegJob) retireAcquiredSeg(vp);
   if (vp.signal || vp.signalRequest || vp.signalDisplayed) retireSignal(vp);
@@ -7194,7 +7237,10 @@ function setTileMode(vp, on, silent) {
   if (next && (acquiredSeg || acquiredSegJob)) retireAcquiredSeg(vp);
   // The cell changes between one picture and four, so a readout placed over
   // it goes.
-  if (next !== vp.tileMode) leavePointerFor(vp);
+  if (next !== vp.tileMode) {
+    vp.previewReconstructionRetry = null;
+    leavePointerFor(vp);
+  }
   vp.tileMode = next;
   if (!next) {
     vp.tileToken += 1;
@@ -7882,6 +7928,13 @@ async function showIndex(vp, next, replaceRaySource = false) {
   return pumpMain(vp);
 }
 
+function previewReconstructionRetryCurrent(vp, retry = vp.previewReconstructionRetry) {
+  const image = currentImage(vp);
+  return image && !remoteOwns(vp) && !mprCell(vp) && !vp.signalDisplayed && !vp.signalRequest
+    && retry.tiled === Boolean(vp.tileMode) && retry.token === vp.loadToken && retry.index === vp.viewIndex
+    && retry.choice === (vp.windowChoice || 0) && retry.key === cacheKey(image, vp);
+}
+
 // One main-view request in flight per viewport. The loop re-reads the
 // viewport after each reply, so the last wanted image wins, a viewport that
 // was given a new series or hidden stops, and a reply for anything else is
@@ -8035,6 +8088,16 @@ async function pumpMain(vp) {
         if (error?.name === "AcquiredSeg" && acquiredSegControls) {
           acquiredSegControls.notice.textContent = error.message;
           break;
+        }
+        if (error?.name === "ReconstructionBusy") {
+          if (!vp.tileMode && !vp.mainAbort.signal.aborted && cellShown(vp) && !remoteOwns(vp) && !mprCell(vp)
+              && !vp.signalDisplayed && !vp.signalRequest) {
+            vp.previewReconstructionRetry = { tiled: false, token, index: wanted, choice, key };
+            if (vp.cell === activeCell) showSentence();
+          }
+          // An explicit same-series retry reuses this selection and render.
+          // Returning also keeps an owed draw from immediately asking again.
+          return tail;
         }
         // In tile mode the changed tile carries the sentence, so the other
         // tiles stay on screen.
@@ -8215,6 +8278,7 @@ function adoptGrey(vp, grey, image, key) {
   // draw the pump owed besides the honouring exits, so a yielded-to
   // choice's commit never re-asks for a screen that already names its state.
   vp.owedDraw = false;
+  if (!vp.previewReconstructionRetry?.tiled) vp.previewReconstructionRetry = null;
   const previous = vp.paintedImage;
   const dom = vp.dom;
   hideFault(vp);
@@ -9026,6 +9090,13 @@ async function requestGrey(image, options) {
       throw error;
     }
     if (response.status === 410) throw new Error(FILE_GONE);
+    if (response.status === 503 && response.headers.get("X-Ocelli-Error") === "reconstruction-busy") {
+      void response.body?.cancel().catch(() => {});
+      if (!current() || superseded(view, wantedView, wantedToken, signal)) throw abortError();
+      const error = new Error("JPEG XL reconstruction is busy (reconstruction-busy).");
+      error.name = "ReconstructionBusy";
+      throw error;
+    }
     if (response.status === 503 && response.headers.get("X-Ocelli-Error") === "busy") {
       if (videoImage(image)) await readVideoBytes(response, 4096, signal);
       else await response.arrayBuffer().catch(() => {});
@@ -9373,9 +9444,11 @@ async function paintTiles(vp, publication) {
   vp.tileAbort = new AbortController();
   const signal = vp.tileAbort.signal;
   const token = ++vp.tileToken;
+  const loadToken = vp.loadToken, firstIndex = vp.viewIndex, choice = vp.windowChoice || 0;
   const series = seriesOf(vp);
   const view = publication ? publication.view : vp;
   let firstAccepted = false;
+  let reconstructionBusy = false;
   const nodes = vp.dom.tiles.querySelectorAll("canvas");
   const labels = vp.dom.tiles.querySelectorAll(".tile-label");
   // F-246. One tile cell box per grid: every tile fits its image into the
@@ -9417,8 +9490,10 @@ async function paintTiles(vp, publication) {
     if (tileKey !== null && node.paintedKey === tileKey
       && openFiles.has(image.file) && !changedFiles.has(image.file)) continue;
     const retaining = videoImage(image) && node.paintedImage;
-    if (!retaining) labels[index].textContent = image ? "Image " + (vp.viewIndex + index + 1) : "";
-    labels[index].classList.remove("changed");
+    const heldRaster = tileKey !== null && node.paintedImage;
+    const label = image ? "Image " + (vp.viewIndex + index + 1) : "";
+    if (!retaining && !heldRaster) labels[index].textContent = label;
+    if (!heldRaster) labels[index].classList.remove("changed");
     if (!image || !drawable(image.info)) {
       if (videoImage(image)) {
         labels[index].textContent = image.video.error ? image.video.error.message : "Video preview unavailable";
@@ -9459,6 +9534,10 @@ async function paintTiles(vp, publication) {
       if (videoImage(image) && filePosts.get(image.file) !== transport.file) throw abortError();
       const context = node.getContext("2d");
       if (!context) {
+        if (heldRaster) {
+          labels[index].textContent = label;
+          labels[index].classList.remove("changed");
+        }
         if (publication && index === 0) return false;
         continue;
       }
@@ -9482,7 +9561,8 @@ async function paintTiles(vp, publication) {
       // yet or the file stores no window, is named by the numbers it is
       // drawn at, and by the automatic window's words as the corner says.
       const drawnAt = "WW " + grey.widthText + "  WL " + grey.center + autoWords(grey.auto);
-      labels[index].textContent = "Image " + (vp.viewIndex + index + 1) + "  " + (word || drawnAt);
+      labels[index].textContent = label + "  " + (word || drawnAt);
+      if (heldRaster) labels[index].classList.remove("changed");
       const aspect = greyAspect(grey.facts);
       // F-246. A display reply's raster already carries the anisotropic
       // shape, so the tile's CSS fit stretches nothing; a source-size reply
@@ -9493,6 +9573,21 @@ async function paintTiles(vp, publication) {
     } catch (error) {
       if (error && error.name === "AbortError") return false;
       if (token !== vp.tileToken) return false;
+      if (tileKey !== null && error?.name === "ReconstructionBusy") {
+        const first = currentImage(vp);
+        if (!first || signal.aborted || !cellShown(vp) || (publication && !publication.current())
+            || tileKey !== cacheKey(image, view)) return false;
+        const retry = { tiled: true, token: loadToken, index: firstIndex, choice, key: cacheKey(first, vp) };
+        if (!previewReconstructionRetryCurrent(vp, retry)) return false;
+        vp.previewReconstructionRetry = retry;
+        if (!reconstructionBusy && vp.cell === activeCell) showSentence();
+        reconstructionBusy = true;
+        continue;
+      }
+      if (heldRaster) {
+        labels[index].textContent = label;
+        labels[index].classList.remove("changed");
+      }
       // A changed file says so in its own tile, and the other tiles draw.
       if (error && error.name === "FileChanged") {
         labels[index].textContent = FILE_CHANGED;
@@ -9511,6 +9606,10 @@ async function paintTiles(vp, publication) {
       if (lastPointer && lastPointer.tile === node) refreshMag(vp);
       if (publication && index === 0) return false;
     }
+  }
+  if (!reconstructionBusy && vp.previewReconstructionRetry?.tiled && token === vp.tileToken && !signal.aborted) {
+    vp.previewReconstructionRetry = null;
+    if (vp.cell === activeCell) showSentence();
   }
   return publication ? firstAccepted : undefined;
 }
@@ -10307,6 +10406,10 @@ function faultShown(vp, image) {
 
 function showFault(vp, message) {
   const dom = vp.dom;
+  if (vp.previewReconstructionRetry) {
+    vp.previewReconstructionRetry = null;
+    if (vp.cell === activeCell) showSentence();
+  }
   vp.paintedImage = null;
   // Review pass 6, D2. The fault blanks the cell, so the key of the last
   // accepted paint names nothing the screen carries any more.

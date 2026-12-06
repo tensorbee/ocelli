@@ -1,7 +1,7 @@
 # The benchmark harness
 
-**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-252, F-253, F-270, F-277, F-247, F-246, F-295, F-254
-**Last updated:** 2026-12-05
+**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-252, F-253, F-270, F-277, F-247, F-246, F-295, F-254, F-259
+**Last updated:** 2026-12-06
 
 HLD `docs/hld/23-performance-rules.md` section 26 ends with a rule that names an
 instrument:
@@ -372,6 +372,25 @@ The tolerance is derived from fifteen consecutive calibration runs on the
 recording host. Their medians ranged from 0.0698 to 0.0891 ms, about 24 per
 cent across the range. Thirty per cent covers that measured spread with
 headroom. It is a regression baseline rather than a performance target.
+
+## JPEG XL reconstruction release workload
+
+F-259's supplemental native example measures the same pinned 64 by 96 RGB
+and 288 by 512 monochrome JPEG Baseline and JPEG XL JPEG Recompression
+pairs used in the browser controls. It verifies each encoded fixture digest
+and compares the complete decoded bytes of each pair before reporting.
+
+```sh
+bin/ocelli.sh cargo run --locked --release -p ocelli-codec --example decode_jpegxl_recompression
+```
+
+The command emits JSON with 31 individual decode durations, median duration
+and the input and output digests for each case. There is one unmeasured
+warm-up per case. The clock covers one call to the production registry
+decoder. Fixture validation, decoder lookup, output allocation and sample
+comparison stay outside it. The example adds no standing subject or
+threshold. Use separate native and built WASM resource controls to record
+peak live allocations.
 
 ## Timing is taken outside production code
 

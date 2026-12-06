@@ -68,6 +68,32 @@ VOLUME_FEATURES = {
 # feature adds is the direct edge from `ocelli-wasm`, which the depth-1
 # walk beside the graph check asserts.
 VOLUME_ALLOWED = {"ocelli-volume", "ocelli-seg"}
+# F-259. Both lazy module graphs resolve this parser and boundary set.
+# Neither route enables the codec registry or renderer.
+DICOM_READER_FEATURES = ("conformance-worker", "waveform-worker")
+WORKER_FEATURES = (
+    "video-worker", "decode-worker", "mpeg2-worker", "volume-worker",
+    *DICOM_READER_FEATURES,
+)
+DICOM_READER_ALLOWED = {
+    "adler2", "bumpalo", "bytemuck", "bytemuck_derive", "byteorder",
+    "byteordered", "cfg-if", "chrono", "crc32fast", "dicom-core",
+    "dicom-dictionary-std", "dicom-encoding", "dicom-object", "dicom-parser",
+    "dicom-transfer-syntax-registry", "either", "encoding",
+    "encoding-index-japanese", "encoding-index-korean",
+    "encoding-index-simpchinese", "encoding-index-singlebyte",
+    "encoding-index-tradchinese", "encoding_index_tests", "flate2", "fnv",
+    "futures-core", "futures-task", "futures-util", "glam", "heck", "itertools",
+    "itoa", "js-sys", "lazy_static", "libm", "memchr", "miniz_oxide",
+    "num-traits", "ocelli-cache", "ocelli-core", "ocelli-dicom", "ocelli-pixel",
+    "ocelli-wasm", "once_cell", "pin-project-lite", "proc-macro2", "quote",
+    "safe-transmute", "serde", "serde_core", "serde_derive", "serde_json",
+    "simd-adler32", "slab", "smallvec", "snafu", "snafu-derive", "syn",
+    "thiserror", "thiserror-impl", "tracing", "tracing-attributes",
+    "tracing-core", "unicode-ident", "uriparse", "wasm-bindgen",
+    "wasm-bindgen-futures", "wasm-bindgen-macro",
+    "wasm-bindgen-macro-support", "wasm-bindgen-shared", "web-sys", "zmij",
+}
 # F-202, operator ruling of 2026-11-20. Every package the decode graph
 # names, measured with `cargo tree -p ocelli-wasm --target
 # wasm32-unknown-unknown --no-default-features --features decode-worker -e
@@ -249,34 +275,17 @@ def check_features(manifest: dict) -> list[str]:
     elif mpeg2 != ["video-worker"]:
         problems.append(
             "mpeg2-worker must enable video-worker and nothing else")
-    # A feature outside the video route naming the demuxer or the Part 10
-    # parser is refused, so a new `extras = ["dep:ocelli-codec"]` cannot
-    # re-link either from a second feature. The forms are graph-identical
-    # under the declaration's own default-features off, which no resolved
-    # walk can see, so the manifest is where they are watched. The weak
-    # forms `ocelli-codec?/image` and `ocelli-dicom?/serde` widen the edge
-    # only when the video route already enabled it, so a walk without both
-    # features never sees them either, and they are refused here the same
-    # way.
+    for name in DICOM_READER_FEATURES:
+        if features.get(name) != ["dep:ocelli-dicom"]:
+            problems.append(f"{name} must enable only ocelli-dicom")
+    # Owned worker features have exact sets above. Other features cannot
+    # activate them or their codec and parser directly. This includes weak
+    # dependency edges whose effects only appear in combined features.
     for name, enabled in features.items():
-        # The decode worker's exact set is checked above, so its four
-        # entries are the only codec and parser names outside the video
-        # route that are not refused here. All four worker names are
-        # skipped beside their own refusals: mpeg2-worker implies
-        # video-worker and volume-worker implies render-worker plus the
-        # decode route's codec and parser edges, so a future `extras`
-        # feature still cannot re-link any of them from outside its
-        # route. The exact-set assertions above keep mpeg2-worker and
-        # volume-worker themselves from enabling anything beyond their
-        # approved sets.
-        if name in ("video-worker", "decode-worker", "mpeg2-worker",
-                    "volume-worker"):
+        if name in WORKER_FEATURES:
             continue
         for entry in enabled or []:
-            # A feature that names any worker feature enables that
-            # worker's codec and parser edges from outside its route.
-            if entry in ("decode-worker", "video-worker", "mpeg2-worker",
-                         "volume-worker"):
+            if entry in WORKER_FEATURES:
                 problems.append(
                     f"feature {name} enables {entry} from outside its route")
             if entry == "dep:ocelli-codec" or entry.startswith(
@@ -478,7 +487,12 @@ def graphs() -> list[str]:
     volume_direct_code, volume_direct = cargo_tree([
         "--no-default-features", "--features", "volume-worker", "--depth", "1",
     ])
-    return classify_graph(decode_code, decode, render_code, render) + [
+    dicom_reader_problems = []
+    for worker in DICOM_READER_FEATURES:
+        code, tree = cargo_tree(["--no-default-features", "--features", worker])
+        dicom_reader_problems.extend(classify_dicom_reader_graph(worker, code, tree))
+    return dicom_reader_problems + classify_graph(
+        decode_code, decode, render_code, render) + [
         f"video graph: {problem}"
         for problem in classify_video_graph(video_code, video,
                                             render_code, render)
@@ -489,6 +503,20 @@ def graphs() -> list[str]:
                                              volume_direct_code,
                                              volume_direct)
     ]
+
+
+def classify_dicom_reader_graph(worker: str, code: int, tree: str) -> list[str]:
+    if code != 0:
+        return [f"{worker} graph did not resolve"]
+    packages = _package_names(tree)
+    problems = []
+    if "ocelli-dicom" not in packages:
+        problems.append(f"{worker} does not link the parser")
+    extra = sorted(packages - DICOM_READER_ALLOWED)
+    if extra:
+        problems.append(f"{worker} links crates outside the reviewed route: "
+                        + ", ".join(extra))
+    return problems
 
 
 def classify_video_graph(video_code: int, video: str,

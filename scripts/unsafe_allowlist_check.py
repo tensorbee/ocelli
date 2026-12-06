@@ -108,6 +108,16 @@ VENDORED_UNSAFE = {
     # and colour paths are the ones reachable on wasm32. The architecture SIMD
     # files hold the rest and are compiled only for x86_64 and aarch64.
     "openjph-core-0.1.0": 104,
+    # F-259. The audited jxl-grid unsafe files match the published package.
+    "jxl-grid-0.6.2": 107,
+    "jxl-frame-0.13.3": 0,
+    "jxl-image-0.13.0": 0,
+    "jxl-vardct-0.11.1": 3,
+    "jxl-coding-1.0.1": 2,
+    "jxl-modular-0.11.3": 52,
+    "brotli-decompressor-5.0.3": 58,
+    "jpeg-decoder-0.3.2": 16,
+    "jxl-jbr-0.2.1": 0,
 }
 
 # The attribute levels that weaken `unsafe_code`, and the lint they name.

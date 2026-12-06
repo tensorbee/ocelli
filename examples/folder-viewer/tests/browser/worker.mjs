@@ -72,7 +72,7 @@ import { installPagePortObserver } from "./page-port-observer.mjs";
 const STUDY = "2.25.203001";
 const SERIES = "2.25.203002";
 const QUADRANTS = "2.25.203003";
-const JXL = "2.25.203004";
+const ENCAPSULATED_UNCOMPRESSED = "2.25.203004";
 const MASKED = "2.25.203005";
 const ICC_PLAIN = "2.25.203006";
 const ICC_GAMMA = "2.25.203007";
@@ -127,20 +127,17 @@ function quadrantImage(uid) {
   ]);
 }
 
-// F-202 AC8. A monochrome instance whose transfer syntax is JPEG XL JPEG
-// Recompression, PS3.5 Annex A's 1.2.840.10008.1.2.4.111, known to the
-// registry and unregistered in this build. PS3.5 A.4 and 7.5: an
-// encapsulated transfer syntax carries Pixel Data as an undefined-length OB
-// with an empty Basic Offset Table item, one fragment and the sequence end.
-// The fragment bytes are never read: the refusal happens at the decode
-// worker's stage-time registry lookup.
-function jpegXlImage(uid) {
+// F-202 AC8. PS3.5 A.4.11 defines Encapsulated Uncompressed Explicit VR
+// Little Endian. The Part 10 parser recognises it and the image codec
+// registry has no decoder. Send one 2 by 2 frame in one fragment, with
+// all four unsigned 16-bit samples in native little-endian order.
+function unavailableEncapsulatedUncompressedImage(uid) {
   const sop = "1.2.840.10008.5.1.4.1.1.7";
   const meta = Buffer.concat([
     longEl(2, 1, "OB", Buffer.from([0, 1])),
     shortEl(2, 2, "UI", text(sop, true)),
     shortEl(2, 3, "UI", text(uid, true)),
-    shortEl(2, 0x10, "UI", text("1.2.840.10008.1.2.4.111", true)),
+    shortEl(2, 0x10, "UI", text("1.2.840.10008.1.2.1.98", true)),
     shortEl(2, 0x12, "UI", text("2.25.203", true))
   ]);
   const groupLength = Buffer.alloc(4); groupLength.writeUInt32LE(meta.length);
@@ -153,7 +150,7 @@ function jpegXlImage(uid) {
   const pixel = Buffer.concat([
     Buffer.from([0xe0, 0x7f, 0x10, 0x00]), Buffer.from("OB"), Buffer.from([0, 0]),
     Buffer.from([0xff, 0xff, 0xff, 0xff]),
-    item(Buffer.alloc(0)), item(Buffer.alloc(16)),
+    item(Buffer.alloc(0)), item(Buffer.concat([100, 200, 300, 400].map(u16))),
     Buffer.from([0xfe, 0xff, 0xdd, 0xe0]), Buffer.from([0, 0, 0, 0])
   ]);
   return Buffer.concat([
@@ -163,7 +160,7 @@ function jpegXlImage(uid) {
     shortEl(0x20, 0xd, "UI", text(STUDY, true)), shortEl(0x20, 0xe, "UI", text(SERIES, true)),
     shortEl(0x28, 2, "US", u16(1)), shortEl(0x28, 4, "CS", text("MONOCHROME2")),
     shortEl(0x28, 8, "IS", text("1")),
-    shortEl(0x28, 0x10, "US", u16(64)), shortEl(0x28, 0x11, "US", u16(64)),
+    shortEl(0x28, 0x10, "US", u16(2)), shortEl(0x28, 0x11, "US", u16(2)),
     shortEl(0x28, 0x100, "US", u16(16)), shortEl(0x28, 0x101, "US", u16(16)),
     shortEl(0x28, 0x102, "US", u16(15)), shortEl(0x28, 0x103, "US", u16(0)),
     shortEl(0x28, 0x1052, "DS", text("0")), shortEl(0x28, 0x1053, "DS", text("1")),
@@ -676,7 +673,7 @@ async function main() {
   // CORS answers both relay origins.
   const armedRelayPort = await freePort(), armedOrigin = `http://127.0.0.1:${armedRelayPort}`;
   const upstream = await startSyntheticDicomweb({ origin, origins: [origin, armedOrigin], study: STUDY, series: SERIES,
-    instances: [{ uid: QUADRANTS, part10: quadrantImage(QUADRANTS) }, { uid: JXL, part10: jpegXlImage(JXL) },
+    instances: [{ uid: QUADRANTS, part10: quadrantImage(QUADRANTS) }, { uid: ENCAPSULATED_UNCOMPRESSED, part10: unavailableEncapsulatedUncompressedImage(ENCAPSULATED_UNCOMPRESSED) },
       { uid: MASKED, part10: maskedMultiFrameImage(MASKED) },
       { uid: ICC_PLAIN, part10: colourBandImage(ICC_PLAIN) },
       { uid: ICC_GAMMA, part10: colourBandImage(ICC_GAMMA, iccFixture("gamma1")) },
@@ -826,8 +823,8 @@ async function main() {
     console.log(`remote batch supersession: suspended ${JSON.stringify(flushes.suspended)}, dispatched ${JSON.stringify(flushes.dispatched)}, window ${JSON.stringify(window_)}, pixels ${JSON.stringify(pixels)}`);
     console.log("the held remote batch never dispatches after a newer choice on the same viewport");
 
-    // F-202 AC8. A staged instance whose transfer syntax is JPEG XL JPEG
-    // Recompression refuses `unsupported-syntax` by name, the workers stay
+    // F-202 AC8. A staged encapsulated uncompressed instance refuses
+    // `unsupported-syntax` by name, the workers stay
     // usable, and a following valid instance displays. The page's
     // stage-refusal sentence names the decode route's own refusal code
     // (review pass 1, D1), and the code itself is read from the reply the
@@ -838,7 +835,7 @@ async function main() {
     // settled, so the release and the refusal run after a settled draw.
     await watchStageRefusalCodes(page);
     await page.click("#remote-local"); await state(page, "The DICOMweb panel is idle.");
-    await page.locator("#remote-list button", { hasText: JXL }).click();
+    await page.locator("#remote-list button", { hasText: ENCAPSULATED_UNCOMPRESSED }).click();
     await state(page, FETCHED);
     await page.click("#remote-display");
     await state(page, refusal);
@@ -863,7 +860,7 @@ async function main() {
     await first.click("#source-dicomweb");
     await first.locator("#remote-list button", { hasText: STUDY }).click();
     await first.locator("#remote-list button", { hasText: SERIES }).click();
-    await first.locator("#remote-list button", { hasText: JXL }).click();
+    await first.locator("#remote-list button", { hasText: ENCAPSULATED_UNCOMPRESSED }).click();
     await state(first, FETCHED);
     await first.click("#remote-display");
     await state(first, refusal);
@@ -878,7 +875,7 @@ async function main() {
     assert.deepEqual(await remotePixels(first), [0, 64, 128, 255],
       "the workers stay usable before any draw: the valid instance displays");
     assert.deepEqual(firstErrors, []);
-    console.log("AC8: the JPEG XL stage refusal names no fallback draw and the valid instance displays before and after a settled draw:", JSON.stringify(refusal));
+    console.log("AC8: the encapsulated uncompressed stage refusal names no fallback draw and the valid instance displays before and after a settled draw:", JSON.stringify(refusal));
 
     // -----------------------------------------------------------------
     // F-202 AC22 and AC23, the browser ICC reads. The decode side applies

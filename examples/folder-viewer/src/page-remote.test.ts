@@ -1178,7 +1178,7 @@ function scrollStep(message: Record<string, unknown>): number {
   expect(view.getUint32(4, true)).toBe(4);
   return view.getInt32(8, true);
 }
-function settleRemoteFrame(run: Awaited<ReturnType<typeof published>>, frame: number, intent: number, center: number, frames: number, via = "decode", camera: Parameters<typeof replayGold>[0] = {}) {
+function settleRemoteFrame(run: Pick<Awaited<ReturnType<typeof published>>, "h" | "pair">, frame: number, intent: number, center: number, frames: number, via = "decode", camera: Parameters<typeof replayGold>[0] = {}) {
   const show = lastRemoteMessage(run.pair.render, "show");
   run.pair.render.deliver({ kind: "facts", id: show.id, generation: 7, intent, frame, via,
     facts: { ...FACTS, frames, windowCenter: center } });
@@ -1479,6 +1479,101 @@ async function coldFrameOne() {
   run.pair.render.deliver({ kind: "status", id: show.id, ok: true, resident: false, generation: 7, intent: 6, frame: 1 });
   return { ...run, frameShow: show };
 }
+
+describe("remote reconstruction Busy Display retry", () => {
+  it("offers Display again before first paint and retries the captured source without staging twice", async () => {
+    const run = await decoding();
+    const painted = run.vp.paintedImage;
+    const load = run.vp.loadToken;
+    const owner = run.h.context.remoteOwner;
+    run.pair.decode.deliver({ kind: "status", id: run.oddId, ok: false, code: "reconstruction-busy" });
+    expect(await run.work).toBe(false);
+    expect(run.h.displayButton.disabled).toBe(false);
+    expect(run.h.state.textContent).toContain("Choose Display to retry");
+    expect(run.vp.paintedImage).toBe(painted);
+    expect(run.vp.loadToken).toBe(load);
+    expect(domOf(run.vp).remoteWrap.hidden).toBe(true);
+    expect(run.h.context.remoteOwner).toBe(owner);
+    expect(run.pair.decode.kinds()).toEqual(["stage", "decode"]);
+    expect(run.pair.render.kinds()).toEqual(["stage", "commands", "show"]);
+
+    const retry = run.h.call<Promise<boolean>>("remoteDisplay");
+    expect(run.h.displayButton.disabled).toBe(true);
+    selectBeforeShow(run.h, run.pair);
+    const show = lastRemoteMessage(run.pair.render, "show");
+    expect(show.id).not.toBe(run.showId);
+    expect(show.frame).toBe(0);
+    run.pair.render.deliver({ kind: "facts", id: run.showId, generation: 7, intent: 5, frame: 0, facts: FACTS });
+    expect(domOf(run.vp).remoteWrap.hidden).toBe(true);
+    run.pair.render.deliver({ kind: "status", id: show.id, ok: true, resident: false, generation: 7, intent: 6, frame: 0 });
+    expect(lastRemoteMessage(run.pair.decode, "decode")).toEqual({ kind: "decode", id: 13, generation: 3,
+      frame: 0, study: "2.25.1", series: "2.25.2", instance: "2.25.3" });
+    settleRemoteFrame(run, 0, 6, 40, 1);
+    expect(await retry).toBe(true);
+    expect(run.vp.remoteDisplayed).toBe(true);
+    expect(run.provider.takes).toBe(1);
+    expect(run.pair.decode.kinds()).toEqual(["stage", "decode", "decode"]);
+  });
+
+  it("keeps the prior committed frame and uses a new show identity for a settled Display retry", async () => {
+    const run = await coldFrameOne();
+    const owner = run.h.context.remoteOwner as Record<string, unknown>;
+    const facts = owner.publishedFacts;
+    const wrapper = domOf(run.vp).remoteWrap;
+    const canvas = wrapper.children[0];
+    run.pair.decode.deliver({ kind: "status", id: 13, ok: false, code: "reconstruction-busy" });
+    expect(run.h.displayButton.disabled).toBe(false);
+    expect(owner.publishedFrame).toBe(0);
+    expect(owner.publishedFacts).toBe(facts);
+    expect(wrapper.children[0]).toBe(canvas);
+    expect(wrapper.hidden).toBe(false);
+
+    const retry = run.h.call<Promise<boolean>>("remoteDisplay");
+    selectBeforeShow(run.h, run.pair);
+    const show = lastRemoteMessage(run.pair.render, "show");
+    expect(show).toMatchObject({ frame: 1, generation: 7 });
+    expect(show.id).not.toBe(run.frameShow.id);
+    run.pair.decode.deliver({ kind: "status", id: 13, ok: false, code: "reconstruction-busy" });
+    expect(run.h.displayButton.disabled).toBe(true);
+    expect(owner.publishedFacts).toBe(facts);
+    run.pair.render.deliver({ kind: "status", id: show.id, ok: true, resident: false, generation: 7, intent: 7, frame: 1 });
+    expect(lastRemoteMessage(run.pair.decode, "decode")).toMatchObject({ id: 15, generation: 3, frame: 1 });
+    settleRemoteFrame(run, 1, 7, 2000, 2);
+    expect(await retry).toBe(true);
+    expect(owner.publishedFrame).toBe(1);
+    expect(wrapper.children[0]).toBe(canvas);
+    expect(run.provider.takes).toBe(1);
+  });
+
+  it.each(["local", "replacement", "replacement during retry"] as const)("releases an initial Busy on %s supersession", async (kind) => {
+    const run = await decoding();
+    run.pair.decode.deliver({ kind: "status", id: run.oddId, ok: false, code: "reconstruction-busy" });
+    expect(await run.work).toBe(false);
+    expect(run.h.displayButton.disabled).toBe(false);
+
+    if (kind === "local") {
+      expect(run.h.call("remoteLocalAction", run.vp)).toBe(true);
+      expect(run.h.displayButton.disabled).toBe(true);
+    } else {
+      const retry = kind === "replacement during retry" ? run.h.call<Promise<boolean>>("remoteDisplay") : null;
+      const replacement = { ...META, identity: { ...META.identity, instanceUid: "2.25.4" } };
+      const fetch = vi.fn(async () => replacement);
+      Object.assign(run.provider, { fetchSelectedInstance: fetch });
+      await run.h.call<Promise<void>>("remoteFetchInstance", "2.25.1", "2.25.2", "2.25.4");
+      if (retry) expect(await retry).toBe(false);
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(run.h.context.remoteStagedMeta).toBe(replacement);
+      expect(run.h.displayButton.disabled).toBe(false);
+    }
+    expect(run.h.context.remoteOwner).toBeNull();
+    expect(domOf(run.vp).remoteWrap.hidden).toBe(true);
+    expect(run.pair.decode.first("release")?.generation).toBe(3);
+    expect(run.pair.render.first("release")?.generation).toBe(7);
+    const prior = run.h.state.textContent;
+    run.pair.decode.deliver({ kind: "status", id: run.oddId, ok: false, code: "reconstruction-busy" });
+    expect(run.h.state.textContent).toBe(prior);
+  });
+});
 
 describe("single-use facts authority and presentation publication barrier", () => {
   it("posts no settle for refused presentation, keeps old publication and accepts a qualified retry", async () => {

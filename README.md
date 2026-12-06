@@ -34,6 +34,8 @@ configured DICOMweb service.
 - Measure distances and regions, inspect pixel values, and use histograms
   and metadata to understand the selected image. Save supported marks and key
   images as DICOM documents.
+- Open supported JPEG XL JPEG Recompression images from a local folder or
+  DICOMweb. The viewer restores the original baseline JPEG for decoding.
 - Show supported DICOM overlays and display shutters, play supported video
   objects, and inspect ECG waveforms. The viewer identifies unavailable
   operations for the selected source and rendering tier.
@@ -59,8 +61,8 @@ for a profile change the browser could not save.
 
 ### Connect to DICOMweb
 
-Build the two WebAssembly modules with `wasm-pack` installed. Then start the
-viewer with your DICOMweb service's absolute URLs.
+Build the render and decode WebAssembly modules with `wasm-pack` installed.
+Then start the viewer with your DICOMweb service's absolute URLs.
 
 ```sh
 bin/ocelli.sh wasm
@@ -73,6 +75,10 @@ npm run dev
 Choose **DICOMweb**, select a study, series and instance, and choose
 **Display remote frame** after the fetch completes. The service must allow
 requests from the viewer's origin.
+
+Run `bin/ocelli.sh wasm-waveform` to display supported remote ECG and waveform
+instances. Run `bin/ocelli.sh wasm-checks` to use **Checks** under **Headers**
+on local or remote images. The browser loads these modules when needed.
 
 For multiplanar and 3D views, run `bin/ocelli.sh wasm-volume` before starting
 the viewer. Display a single-frame image from a supported DICOMweb series,

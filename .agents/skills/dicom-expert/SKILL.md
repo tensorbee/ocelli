@@ -7,7 +7,7 @@ description: "Deep DICOM reference for Ocelli. The information model, data eleme
 
 Canonical source: `.claude/skills/dicom-expert/SKILL.md`.
 
-Source SHA-256: `9f4b5868fb6aabef1616c8139d2d628128d6dde145ec3f0cc847c7ccf785a65c`.
+Source SHA-256: `45dfe7de9f6a0963cecc97cf8b9c1fdef05210cfe6a4ff0f0f506ed391366288`.
 
 Before acting, read the canonical source completely and follow it using this
 host's available tools. Treat invocation arguments as arguments to that

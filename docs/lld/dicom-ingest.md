@@ -1,7 +1,7 @@
 # DICOM ingest
 
-**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260
-**Last updated:** 2026-12-05
+**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260, F-259
+**Last updated:** 2026-12-06
 
 `ocelli-dicom` owns the first ingest boundary. It accepts an in-memory DICOM
 Part 10 file, resolves its declared transfer syntax, and returns the complete
@@ -326,21 +326,26 @@ carries only counts, tags and VR evidence, never an attribute value,
 instance identifier or input byte. The one variant that names an attribute
 value names only the public storage SOP Class UID.
 
-`write_waveform_record` is the shared native and decode-build WFM1 writer.
-The record is little-endian: the magic `WFM1`, a `u32` header length, the
-header JSON padded with spaces to a multiple of four and bounded at 65,536
-bytes, then the calibrated `f32` samples channel-major, the body offset
-aligned to four. A local caller supplies no parse count. A decode caller
-supplies its actual positive parse count, which rides the header as
-`parseCount`.
+The native viewer and the optional remote waveform module share
+`write_waveform_record`. The little-endian record starts with `WFM1` and
+a `u32` header length. Header JSON is space-padded to a multiple of four
+and bounded at 65,536 bytes. Calibrated `f32` samples follow in
+channel-major order at an offset aligned to four bytes.
+
+The decode worker parses the remote Part 10 body once and checks the
+requested Study, Series and SOP Instance UIDs. It releases the multipart
+body and sends typed waveform attributes and sample fragments to the
+optional module in chunks of at most 64 KiB. The waveform module uses the
+shared reader and writer to create one record. The original parse drops
+before calibration and record creation. The remote record carries the
+decode worker's actual `parseCount` of one. The local record omits it.
 
 ## Conformance report
 
 `ocelli_dicom::check_conformance(&ParsedDicom)` produces the native report.
-The browser calls `check_conformance_json_bounded` through the decode wasm
-module. Both use the same rule walk and ordered JSON writer. The check reads
-a parsed data set without decoding pixels. The viewer treats the findings
-as advisory and displays images independently.
+The optional Checks module uses the shared rules and ordered JSON writer
+for the browser report. Checks reads DICOM attributes and reports advisory
+findings. Image decoding and display proceed independently.
 
 The rule catalogue is produced by
 `crates/ocelli-dicom/tests/conformance_typegen.rs`, which writes
@@ -395,7 +400,7 @@ The native `POST /conformance` endpoint accepts a raw Part 10 body or an
 id or retired encoded bytes returns 410, even if the process still holds
 decoded frames. The route uses the same Part 10 refusal as `/headers` and
 leaves the held frames untouched. The browser Checks requests below use
-its static decode wasm assets.
+the separate Checks module.
 
 `POST /metadata/compare` beside `/headers` compares the metadata of two
 held files. The body is JSON naming two held file ids, `a` and `b`. Each
@@ -416,8 +421,9 @@ decodes no pixels, and nothing it compares reaches a log.
 
 For a local image, the page reads the selected `File` and transfers its
 owned `ArrayBuffer` to a temporary decode worker with `checks-part10`. The
-worker consumes a ticketed input slot, parses the Part 10 data and copies
-out the report before releasing it. The page terminates the temporary
+worker loads the Checks module, which owns the ticketed input slot,
+parses the Part 10 data and produces the report. The worker copies out
+the report and releases the module's temporary data. The page terminates the temporary
 worker when the request settles or is cancelled. A new folder cancels the
 previous read or worker and clears the report cache. The page retains at
 most 512 reports per folder, keyed by `File` object, and drops the oldest
@@ -426,9 +432,10 @@ entry when the cache is full.
 For a DICOMweb image, `checks-staged` goes to the image's existing decode
 worker. The request names the decode generation and the Study, Series and
 SOP Instance UIDs. The worker checks the generation and the native route
-checks the UID tuple before walking the retained parse. The reply must
-match the current owner, request id, generation and tuple. Its report is
-reused across frames of that staged instance. A source release, failed
+checks the UID tuple before projecting the retained parse. The Checks
+module receives bounded observations and produces the report. The reply
+must match the current owner, request id, generation and tuple. The
+viewer reuses the report across frames of that staged instance. A source release, failed
 worker or superseded owner retires the pending result. A remote waveform
 whose parse has been released reports Checks unavailable.
 
@@ -443,8 +450,8 @@ currently shown source. A reply for a different source cannot set that badge.
 The local input and decoded data set are each limited to 64 MiB. Both
 browser paths refuse reports over 4,096 findings or 2 MiB of UTF-8 JSON.
 The report is validated before display, and an oversized result produces
-a named refusal. Checks also names an unavailable library or decode worker.
-Headers and image display use their own requests.
+a named refusal. Checks also reports a missing library, decode worker
+or Checks module. Headers and image display use their own requests.
 
 ## Derived frame geometry
 

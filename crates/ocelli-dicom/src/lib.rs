@@ -38,9 +38,11 @@ mod surface_segmentation;
 mod waveform;
 
 pub use conformance::{
-    CONFORMANCE_EDITION, CONFORMANCE_SCOPE, CharacterClass, ConformanceFinding, ConformanceReport,
-    ConformanceReportLimit, ConformanceRule, Measure, ModuleScope, PathStep, SOP_CLASS_NOTES,
-    VmEntry, VmVr, check_conformance, check_conformance_json_bounded, vm_entries,
+    CONFORMANCE_EDITION, CONFORMANCE_SCOPE, CharacterClass, ConformanceFinding,
+    ConformanceProjectionError, ConformanceReport, ConformanceReportLimit, ConformanceRule,
+    MAX_CONFORMANCE_FRAGMENT_BYTES, MAX_CONFORMANCE_INPUT_BYTES, Measure, ModuleScope, PathStep,
+    ProjectedConformance, SOP_CLASS_NOTES, VmEntry, VmVr, check_conformance,
+    check_conformance_json_bounded, project_conformance, vm_entries,
 };
 pub use dicom_core::VR;
 pub use dicom_object::{DefaultDicomObject, Tag};
@@ -124,6 +126,8 @@ pub use surface_segmentation::{
     SurfacePatientBounds, SurfacePresentation, SurfaceSegError, SurfaceSegMesh,
     SurfaceSegmentation, is_surface_segmentation_storage, read_surface_segmentation,
 };
+#[doc(hidden)]
+pub use waveform::{ProjectedWaveform, project_waveform};
 pub use waveform::{
     WAVEFORM_MAX_SAMPLES, Waveform, WaveformChannel, WaveformError, WaveformHeader,
     is_waveform_storage, read_waveform, write_waveform_record,

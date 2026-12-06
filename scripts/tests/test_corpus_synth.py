@@ -95,7 +95,7 @@ READ_BACK = {
     "htj2k_lossy.dcm": "pylibjpeg",
     "jpegxl_lossless.dcm": "jpegxl",
     "jpegxl_lossless_rgb8.dcm": "jpegxl",
-    "jpegxl_recompression_rgb8.dcm": "unavailable",
+    "jpegxl_recompression_rgb8.dcm": "jpegxl-recompression-rgb",
     "jpegxl_lossy.dcm": "jpegxl",
     "jpegxl_xyb_rgb8.dcm": "jpegxl",
 }
@@ -128,15 +128,18 @@ def read_back(ds: "pydicom.Dataset", name: str):
     import imagecodecs
     from pydicom.encaps import generate_frames
     if route == "unavailable":
-        raise UnavailableSyntax(
-            f"{corpus_check.UNAVAILABLE_REFUSAL} "
-            f"(jxl-jbr 0.2.1 src/reconstruct.rs:457)")
+        raise UnavailableSyntax(corpus_check.UNAVAILABLE_REFUSAL)
+
+    def jpeg8_rgb(fragment: bytes):
+        return imagecodecs.jpeg8_decode(fragment, outcolorspace="RGB")
+
     decoders = {
         "ljpeg": imagecodecs.ljpeg_decode,
         "jpeg8": imagecodecs.jpeg8_decode,
-        "jpeg8-rgb": lambda fragment: imagecodecs.jpeg8_decode(
-            fragment, outcolorspace="RGB"),
+        "jpeg8-rgb": jpeg8_rgb,
         "jpegxl": imagecodecs.jpegxl_decode,
+        "jpegxl-recompression-rgb": lambda fragment: jpeg8_rgb(
+            imagecodecs.jpegxl_decode_jpeg(fragment)),
     }
     if route not in decoders:
         raise AssertionError(f"unknown read-back route {route}")
@@ -698,8 +701,8 @@ class Conformance(unittest.TestCase):
         for name, uid in corpus_synth.SYNTAX_CASES.items():
             if uid in corpus_synth.LOSSY_TRANSFER_SYNTAXES:
                 continue
-            # `.111` is the unavailable refusal. A pixel compare would
-            # claim a decode the registry does not perform.
+            # Recompression preserves the companion JPEG bytes. The companion
+            # already contains the losses of the initial JPEG compression.
             if uid == corpus_synth.JPEGXL_RECOMPRESSION:
                 continue
             with self.subTest(case=name):
@@ -713,26 +716,22 @@ class Conformance(unittest.TestCase):
                     np.array_equal(read_back(ds, name), want),
                     f"{name} declares a lossless syntax and did not round-trip")
 
-    def test_jpegxl_recompression_is_unavailable(self) -> None:
-        """`.111` is known and the read-back route refuses it.
+    def test_jpegxl_recompression_restores_its_baseline_jpeg(self) -> None:
+        """Independent libjxl reconstruction restores the bytes before RGB decode."""
+        import imagecodecs
 
-        jxl-jbr 0.2.1 src/reconstruct.rs:457 panics on a malformed DHT, so
-        the corpus row expects the unavailable refusal rather than pixels.
-        """
         name = "jpegxl_recompression_rgb8.dcm"
-        self.assertEqual(READ_BACK[name], "unavailable")
-        self.assertIn(
-            corpus_synth.JPEGXL_RECOMPRESSION,
-            corpus_check.UNAVAILABLE_REGISTRY_SYNTAXES)
-        self.assertEqual(
-            self.case(name).file_meta.TransferSyntaxUID,
-            corpus_synth.JPEGXL_RECOMPRESSION)
-        with self.assertRaises(UnavailableSyntax) as caught:
-            read_back(self.case(name), name)
-        message = str(caught.exception)
-        self.assertIn(corpus_check.UNAVAILABLE_REFUSAL, message)
-        self.assertIn("jxl-jbr 0.2.1", message)
-        self.assertIn("reconstruct.rs:457", message)
+        baseline_name = "jpeg_baseline_rgb8.dcm"
+        recompressed = self.case(name)
+        baseline = self.case(baseline_name)
+        self.assertEqual(recompressed.file_meta.TransferSyntaxUID,
+                         corpus_synth.JPEGXL_RECOMPRESSION)
+        self.assertEqual(baseline.file_meta.TransferSyntaxUID,
+                         pydicom.uid.JPEGBaseline8Bit)
+        self.assertEqual(imagecodecs.jpegxl_decode_jpeg(self.frame(recompressed)),
+                         self.frame(baseline))
+        np.testing.assert_array_equal(read_back(recompressed, name),
+                                      read_back(baseline, baseline_name))
 
     def test_jpeg_ls_near_lossless_holds_its_declared_near_bound(self) -> None:
         """ISO/IEC 14495-1 guarantees max abs error <= NEAR. This is the one
@@ -855,7 +854,8 @@ class ReaderRoutes(unittest.TestCase):
     def test_every_syntax_has_one_declared_decoder(self) -> None:
         self.assertEqual(set(READ_BACK), set(corpus_synth.SYNTAX_CASES))
         allowed = {"native", "pylibjpeg", "pyjpegls", "ljpeg", "jpeg8",
-                   "jpeg8-rgb", "jpegxl", "unavailable"}
+                   "jpeg8-rgb", "jpegxl", "jpegxl-recompression-rgb",
+                   "unavailable"}
         for name, route in READ_BACK.items():
             with self.subTest(case=name):
                 self.assertIn(route, allowed)
@@ -875,7 +875,8 @@ class ReaderRoutes(unittest.TestCase):
         self.assertEqual(READ_BACK["rle_lossless.dcm"], "pylibjpeg")
         self.assertEqual(READ_BACK["jpegxl_lossless.dcm"], "jpegxl")
         self.assertEqual(READ_BACK["jpegxl_lossless_rgb8.dcm"], "jpegxl")
-        self.assertEqual(READ_BACK["jpegxl_recompression_rgb8.dcm"], "unavailable")
+        self.assertEqual(READ_BACK["jpegxl_recompression_rgb8.dcm"],
+                         "jpegxl-recompression-rgb")
         self.assertEqual(READ_BACK["jpegxl_lossy.dcm"], "jpegxl")
         self.assertEqual(READ_BACK["jpegxl_xyb_rgb8.dcm"], "jpegxl")
 
@@ -1083,11 +1084,26 @@ class EmptyBasicOffsetTable(unittest.TestCase):
     def names(self) -> list[str]:
         return sorted(corpus_synth.EMPTY_BOT_CASES)
 
-    def test_nineteen_rows_one_per_decodable_syntax_and_five_shapes(self) -> None:
+    def test_f244_rows_and_f259_reconstruction_cover_active_syntaxes(self) -> None:
         self.assertEqual(len(corpus_synth.EMPTY_BOT_SOURCES), 14)
         self.assertEqual(len(corpus_synth.EMPTY_BOT_SHAPES), 5)
         syntaxes = {corpus_synth.SYNTAX_CASES[name]
                     for name in corpus_synth.EMPTY_BOT_SOURCES}
+        # F-244's golden rows stay byte-identical. F-259 adds an exercised
+        # PS3.5 A.4 empty-table shape for its newly registered frame decoder.
+        source = self.case("jpegxl_recompression_rgb8.dcm")
+        original_uid = source.SOPInstanceUID
+        table, fragment = encapsulated_items(source)
+        self.assertEqual(table, b"\0" * 4)
+        with tempfile.TemporaryDirectory(prefix="ocelli-f259-empty-bot-") as scratch:
+            path = Path(scratch) / "jpegxl_recompression_empty_bot.dcm"
+            corpus_synth.write_encapsulated(
+                source, path.name, corpus_synth.empty_table([fragment]), path)
+            empty = pydicom.dcmread(path)
+        self.assertEqual(encapsulated_items(empty), [b"", fragment])
+        self.assertNotEqual(empty.SOPInstanceUID, original_uid)
+        self.assertEqual(empty.file_meta.TransferSyntaxUID, corpus_synth.JPEGXL_RECOMPRESSION)
+        syntaxes.add(str(empty.file_meta.TransferSyntaxUID))
         encapsulated = (set(corpus_check.REGISTRY_TRANSFER_SYNTAXES)
                         - corpus_synth.NATIVE_TRANSFER_SYNTAXES
                         - set(corpus_check.UNAVAILABLE_REGISTRY_SYNTAXES))

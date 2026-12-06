@@ -11081,8 +11081,13 @@ GUARDS: tuple[Guard, ...] = (
                 "a provenance record with undeclared changes, a wrong "
                 "packaged VCS revision, and workspace wiring that is not the "
                 "exact path and version. F-281 also refuses built wasm package "
-                "files retaining builder-home, cargo, toolchain or checkout paths.",
+                "files retaining builder-home, cargo, toolchain or checkout paths. "
+                "For F-259, workspace or lock identity drift in the pinned "
+                "reconstruction packages, a changed inventory, an unrecorded "
+                "file, or bytes differing from their reviewed pin.",
         claims=("*",),
+        covered_by=("scripts/tests/test_pin_and_size_check.py "
+                    "(ReconstructionVendors, run by the wasm gate)",),
         probes=(
             Probe("pins.wasm-home-path", None,
                   python_snippet("wasm path leak", _wasm_paths_input(True)),
@@ -11730,7 +11735,7 @@ GUARDS: tuple[Guard, ...] = (
         file="scripts/decode_graph_check.py",
         gate="wasm",
         spec="HLD 15.2, deviation D-27, deviation D-33, deviation D-35, "
-             "story F-110, story F-202",
+             "story F-110, story F-202, story F-259",
         refuses="A decode build that links any wgpu crate, Naga, the "
                 "renderer or the viewport, a decode-worker feature set that "
                 "is not exactly F-202's ocelli-dicom, ocelli-codec, "
@@ -11759,8 +11764,13 @@ GUARDS: tuple[Guard, ...] = (
                 "a backend the shipped set keeps, a manifest whose `metal` "
                 "forwarding to wgpu is missing from the crates D-33 ships, "
                 "wasm-opt turned off, and a workspace resolve that enables a "
-                "native backend on wasm32 or drops one on the host.",
+                "native backend on wasm32 or drops one on the host. F-259 also "
+                "requires independently resolved Checks and waveform graphs "
+                "with the parser, no packages outside their approved set, "
+                "and activation only through their named parser-only features.",
         claims=("*",),
+        covered_by=("scripts/tests/test_decode_graph_check.py "
+                    "(LazyDicomReaders, run by the wasm gate)",),
         probes=(
             Probe(
                 "decode-graph.decode-worker-dep", None,
@@ -15177,9 +15187,11 @@ GUARDS: tuple[Guard, ...] = (
                     "scripts/tests/test_video_corpus.py "
                     "(run by the `corpus-tests` gate)"),
         limit="The count moved from 43 to 46 with F-229's three decode-digest "
-              "refusals for a known syntax that has no decoder: a `.111` row "
-              "routed to a decoder, a `.111` row carrying a decode digest, and "
-              "an available row routed to the unavailable refusal. Each is "
+              "refusals for a known syntax that has no decoder: an unavailable "
+              "row routed to a decoder, an unavailable row carrying a decode "
+              "digest, and an available row routed to the unavailable refusal. "
+              "The tests supply a stub unavailable syntax after F-259 added "
+              "JPEG XL JPEG Recompression to the available routes. Each is "
               "covered by `UnavailableDecodeDigests` in "
               "`scripts/tests/test_corpus_check.py` rather than by a sandbox "
               "probe, because the function imports "

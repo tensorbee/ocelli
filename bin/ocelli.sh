@@ -347,6 +347,8 @@ run_gate() {
                  # never an optional browser skip.
                  "$0" wasm &&
                  "$0" wasm-decode &&
+                 "$0" wasm-checks &&
+                 "$0" wasm-waveform &&
                  "$0" wasm-volume &&
                  npm run build --workspace @ocelli/core &&
                  # F-202 AC25 and AC26 (S2). The two panic-probe trap builds
@@ -404,6 +406,7 @@ run_gate() {
                  F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform-decimation.mjs &&
                  F202_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/remote-display.mjs &&
                  F202_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/worker.mjs &&
+                 F259_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/jpegxl-reconstruction.mjs &&
                  F246_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/interpolation.mjs &&
                  node examples/folder-viewer/tests/browser/mpr.mjs &&
                  node examples/folder-viewer/tests/browser/cursor.mjs &&
@@ -504,6 +507,8 @@ run_gate() {
     wasm)        python3 scripts/decode_graph_check.py &&
                  "$0" wasm &&
                  "$0" wasm-decode &&
+                 "$0" wasm-checks &&
+                 "$0" wasm-waveform &&
                  "$0" wasm-video &&
                  "$0" wasm-mpeg2 &&
                  "$0" wasm-volume &&
@@ -520,6 +525,12 @@ run_gate() {
                  # volume-worker: the feature names no web-sys binding.
                  cargo clippy -p ocelli-wasm --target wasm32-unknown-unknown \
                    --no-default-features --features volume-worker --no-deps \
+                   -- -D warnings &&
+                 cargo clippy -p ocelli-wasm --target wasm32-unknown-unknown \
+                   --no-default-features --features conformance-worker --no-deps \
+                   -- -D warnings &&
+                 cargo clippy -p ocelli-wasm --target wasm32-unknown-unknown \
+                   --no-default-features --features waveform-worker --no-deps \
                    -- -D warnings &&
                  python3 scripts/pin_and_size_check.py --with-size &&
                  python3 -B -m unittest discover -s scripts/tests \
@@ -897,6 +908,26 @@ case "$command" in
     wasm_remap_config || exit 1
     wasm-pack build crates/ocelli-wasm --target web --out-dir pkg-decode -- \
       --no-default-features --features decode-worker --config "$WASM_REMAP"
+    ;;
+
+  wasm-checks)
+    command -v wasm-pack >/dev/null || {
+      echo "wasm-pack is not installed. See docs/DEVELOPER_SETUP.md" >&2
+      exit 1
+    }
+    wasm_remap_config || exit 1
+    wasm-pack build crates/ocelli-wasm --target web --out-dir pkg-checks -- \
+      --no-default-features --features conformance-worker --config "$WASM_REMAP"
+    ;;
+
+  wasm-waveform)
+    command -v wasm-pack >/dev/null || {
+      echo "wasm-pack is not installed. See docs/DEVELOPER_SETUP.md" >&2
+      exit 1
+    }
+    wasm_remap_config || exit 1
+    wasm-pack build crates/ocelli-wasm --target web --out-dir pkg-waveform -- \
+      --no-default-features --features waveform-worker --config "$WASM_REMAP"
     ;;
 
   wasm-video)

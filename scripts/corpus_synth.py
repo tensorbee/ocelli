@@ -1330,8 +1330,8 @@ def encode_jpegxl_cases(directory: Path) -> None:
     dataset. That file carries DerivationDescription, and this producer
     must not. `.111` is also absent from `LOSSY_TRANSFER_SYNTAXES`, so the
     Lossy Image Compression attributes stay absent. The imagecodecs
-    round trip below only checks that the fixture is a real recompression.
-    Ocelli refuses the row as unavailable.
+    round trip below checks that the fixture restores the original JPEG.
+    The read-back test also checks the reconstructed JPEG's decoded samples.
 
     imagecodecs accepts photometric RGB and GRAY. Its XYB colour-space
     value produced the same bytes as RGB on these ramps, so the XYB row is

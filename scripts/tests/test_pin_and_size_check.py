@@ -248,6 +248,62 @@ class RitkVendor(unittest.TestCase):
                             for problem in problems), problems)
 
 
+class ReconstructionVendors(unittest.TestCase):
+    def test_exact_reconstruction_pins_pass(self):
+        self.assertEqual(pin_and_size_check.check_reconstruction_vendors(), [])
+
+    def test_workspace_selects_the_exact_local_patch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / "Cargo.toml"
+            source = (ROOT / "Cargo.toml").read_text()
+            exact = 'jxl-grid = { path = "vendor/jxl-grid-0.6.2" }'
+            self.assertIn(exact, source)
+            manifest.write_text(source.replace(exact, exact.replace("0.6.2", "0.6.1")))
+            problems = pin_and_size_check.check_reconstruction_vendors(workspace=manifest)
+        self.assertEqual(problems, ["jxl-grid-0.6.2 workspace must select the exact vendor patch"])
+
+    def test_vendor_inventory_reviewed_files_and_extras_are_distinct(self):
+        package = "jxl-grid-0.6.2"
+        pin_failure = "is absent or differs from its pin"
+        cases = (
+            ("PACKAGE-INVENTORY.sha256", f"{package} published-package inventory digest does not match"),
+            ("LICENSE-MIT", f"{package} LICENSE-MIT {pin_failure}"),
+            ("src/lib.rs", f"{package} src/lib.rs {pin_failure}"),
+            ("PATCH-PROVENANCE.md", f"{package} PATCH-PROVENANCE.md {pin_failure}"),
+            ("unrecorded.txt", f"{package} carries an unrecorded file: unrecorded.txt"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            vendor = Path(directory)
+            for crate, version in pin_and_size_check.RECONSTRUCTION_VENDORS:
+                name = f"{crate}-{version}"
+                shutil.copytree(ROOT / "vendor" / name, vendor / name)
+            for filename, expected in cases:
+                with self.subTest(filename=filename):
+                    file = vendor / package / filename
+                    original = file.read_bytes() if file.exists() else None
+                    file.write_bytes((original or b"") + b"\n")
+                    try:
+                        self.assertEqual(pin_and_size_check.check_reconstruction_vendors(vendor),
+                                         [expected])
+                    finally:
+                        if original is None:
+                            file.unlink()
+                        else:
+                            file.write_bytes(original)
+
+    def test_registry_identity_cannot_coexist_with_local_package(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lockfile = Path(directory) / "Cargo.lock"
+            lockfile.write_text((ROOT / "Cargo.lock").read_text() + """
+[[package]]
+name = "jxl-grid"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+""")
+            problems = pin_and_size_check.check_reconstruction_vendors(lockfile=lockfile)
+        self.assertIn("jxl-grid-0.6.2 lock must select exactly one local package identity", problems)
+
+
 class DicomObjectVendor(unittest.TestCase):
     """F-244 and D-18. The published package, one recorded patch, and no other change."""
 

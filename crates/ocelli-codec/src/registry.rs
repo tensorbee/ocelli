@@ -449,6 +449,42 @@ impl fmt::Display for CodecError {
 
 impl Error for CodecError {}
 
+/// A frame decode refusal with temporary workspace exhaustion reported separately.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DecodeRefusal {
+    /// A capability, output length, or codec failure.
+    Codec(CodecError),
+    /// All JPEG XL reconstruction workspaces are in use. The frame may be retried.
+    ReconstructionBusy,
+}
+
+impl From<CodecError> for DecodeRefusal {
+    fn from(error: CodecError) -> Self {
+        Self::Codec(error)
+    }
+}
+
+impl fmt::Display for DecodeRefusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Codec(error) => error.fmt(formatter),
+            Self::ReconstructionBusy => {
+                formatter.write_str("no JPEG XL reconstruction workspace is available")
+            }
+        }
+    }
+}
+
+impl Error for DecodeRefusal {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Codec(error) => Some(error),
+            Self::ReconstructionBusy => None,
+        }
+    }
+}
+
 /// A decoder for one or more exact DICOM Transfer Syntax UIDs.
 pub trait Decoder: Send + Sync {
     /// The complete static set of UIDs this decoder accepts.
@@ -540,10 +576,27 @@ impl fmt::Display for RegistryError {
 
 impl Error for RegistryError {}
 
+#[derive(Clone)]
+enum RegistryEntry {
+    Ordinary(Arc<dyn Decoder>),
+    #[cfg(feature = "image")]
+    JpegXlRecompression,
+}
+
+impl RegistryEntry {
+    fn decoder(&self) -> &dyn Decoder {
+        match self {
+            Self::Ordinary(decoder) => decoder.as_ref(),
+            #[cfg(feature = "image")]
+            Self::JpegXlRecompression => &crate::jpegxl_icc::JpegXlRecompressionDecoder,
+        }
+    }
+}
+
 /// Explicit transfer-syntax capability and decoder registry.
 pub struct Registry {
     known: HashSet<&'static str>,
-    by_ts: HashMap<&'static str, Arc<dyn Decoder>>,
+    by_ts: HashMap<&'static str, RegistryEntry>,
 }
 
 impl Registry {
@@ -611,7 +664,16 @@ impl Registry {
     /// repeated UID, an unknown UID, or a UID already owned by another
     /// decoder. The registry is unchanged on every error.
     pub fn register(&mut self, decoder: Arc<dyn Decoder>) -> Result<(), RegistryError> {
-        let syntaxes = decoder.transfer_syntaxes();
+        self.register_entry(RegistryEntry::Ordinary(decoder))
+    }
+
+    #[cfg(feature = "image")]
+    pub(crate) fn register_jpegxl_recompression(&mut self) -> Result<(), RegistryError> {
+        self.register_entry(RegistryEntry::JpegXlRecompression)
+    }
+
+    fn register_entry(&mut self, entry: RegistryEntry) -> Result<(), RegistryError> {
+        let syntaxes = entry.decoder().transfer_syntaxes();
         if syntaxes.is_empty() {
             return Err(RegistryError::NoTransferSyntaxes);
         }
@@ -636,7 +698,7 @@ impl Registry {
         }
 
         for uid in syntaxes {
-            self.by_ts.insert(*uid, Arc::clone(&decoder));
+            self.by_ts.insert(*uid, entry.clone());
         }
         Ok(())
     }
@@ -648,11 +710,15 @@ impl Registry {
     /// Returns distinct errors for a video syntax, an unknown syntax and a
     /// known syntax with no decoder in this build.
     pub fn decoder(&self, transfer_syntax: &str) -> Result<&dyn Decoder, CodecError> {
+        self.entry(transfer_syntax).map(RegistryEntry::decoder)
+    }
+
+    fn entry(&self, transfer_syntax: &str) -> Result<&RegistryEntry, CodecError> {
         if is_video_transfer_syntax(transfer_syntax) {
             return Err(CodecError::StreamSyntax);
         }
-        if let Some(decoder) = self.by_ts.get(transfer_syntax) {
-            return Ok(decoder.as_ref());
+        if let Some(entry) = self.by_ts.get(transfer_syntax) {
+            return Ok(entry);
         }
         if self.known.contains(transfer_syntax) {
             Err(CodecError::KnownUnavailable)
@@ -721,15 +787,46 @@ impl Registry {
         desc: &FrameDesc,
         out: &mut [u8],
     ) -> Result<(), CodecError> {
-        let decoder = self.decoder(transfer_syntax)?;
-        let expected = decoder.decoded_output_len(desc);
-        if out.len() != expected {
-            return Err(CodecError::OutputLength {
-                expected,
-                actual: out.len(),
-            });
-        }
+        let decoder = self
+            .entry_for_output(transfer_syntax, desc, out.len())?
+            .decoder();
         decoder.decode(src, desc, out)
+    }
+
+    /// Decode one frame and distinguish temporary reconstruction workspace exhaustion.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same codec failures as [`Self::decode`], with a separate
+    /// refusal when the built-in recompression provider has no free workspace.
+    pub fn decode_with_status(
+        &self,
+        transfer_syntax: &str,
+        src: &[u8],
+        desc: &FrameDesc,
+        out: &mut [u8],
+    ) -> Result<(), DecodeRefusal> {
+        match self.entry_for_output(transfer_syntax, desc, out.len())? {
+            RegistryEntry::Ordinary(decoder) => Ok(decoder.decode(src, desc, out)?),
+            #[cfg(feature = "image")]
+            RegistryEntry::JpegXlRecompression => {
+                crate::jpegxl_icc::JpegXlRecompressionDecoder.decode_with_status(src, desc, out)
+            }
+        }
+    }
+
+    fn entry_for_output(
+        &self,
+        transfer_syntax: &str,
+        desc: &FrameDesc,
+        actual: usize,
+    ) -> Result<&RegistryEntry, CodecError> {
+        let entry = self.entry(transfer_syntax)?;
+        let expected = entry.decoder().decoded_output_len(desc);
+        if actual != expected {
+            return Err(CodecError::OutputLength { expected, actual });
+        }
+        Ok(entry)
     }
 }
 

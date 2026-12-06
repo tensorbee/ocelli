@@ -75,13 +75,9 @@ REGISTRY_TRANSFER_SYNTAXES = (
 VIDEO_TRANSFER_SYNTAXES = tuple("1.2.840.10008.1.2.4." + suffix for suffix in
     ("100", "100.1", "101", "101.1", "102", "102.1", "103", "103.1", "104", "104.1", "105", "105.1", "106", "106.1", "107", "108"))
 
-# Known syntaxes with no frame decoder. A corpus row is still required.
-# `.111` stays unregistered because jxl-jbr 0.2.1 src/reconstruct.rs:457
-# panics with `is_last not found` on a malformed DHT. The refusal text is
-# CodecError::KnownUnavailable.
-UNAVAILABLE_REGISTRY_SYNTAXES = (
-    "1.2.840.10008.1.2.4.111",
-)
+# Known syntaxes with no frame decoder still require a corpus row.
+# F-229 recorded JPEG XL JPEG Recompression here before F-259 qualification.
+UNAVAILABLE_REGISTRY_SYNTAXES: tuple[str, ...] = ()
 UNAVAILABLE_REFUSAL = "known DICOM transfer syntax has no registered decoder"
 
 # Plan item 5. PS3.3 C.7.6.3.1.3 declares Planar Configuration only when
