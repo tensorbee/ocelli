@@ -169,7 +169,8 @@ decode-worker = [
 # the module is the render surface beside the decoder. Its edges are the
 # `decode-worker` set plus the volume surface: the parser, the pixel
 # pipeline and the shared codec edge with its `image` forward, plus
-# `ocelli-volume` for the volume assembly and reslice. Nothing else. No
+# ocelli-volume for assembly and reslice and ocelli-seg for F-251's
+# categorical labels. Nothing else. No
 # `dep:ocelli-cache` edge exists and none is named here: `ocelli-cache` is
 # a non-optional dependency of this crate, so `dep:` naming it would be a
 # manifest error, and the volume worker reaches it without a feature. The
@@ -180,7 +181,10 @@ decode-worker = [
 # build's resolved graph.
 volume-worker = [
   "render-worker",
+  "web-sys/WebGl2RenderingContext",
+  "web-sys/WebGlSync",
   "dep:ocelli-volume",
+  "dep:ocelli-seg",
   "dep:ocelli-dicom",
   "dep:ocelli-pixel",
   "dep:ocelli-codec",
@@ -242,6 +246,8 @@ ocelli-core = { path = "../ocelli-core" }
 # no image decoder enters the video graph.
 ocelli-codec = { path = "../ocelli-codec", optional = true, default-features = false, features = ["video"] }
 ocelli-pixel = { path = "../ocelli-pixel", optional = true }
+# F-251 only composes registered labels in the volume worker.
+ocelli-seg = { path = "../ocelli-seg", optional = true }
 # F-241. The local Part 10 input seam: the bounded parse, projection and
 # extraction of one encoded instance through ocelli-dicom's own providers.
 # The default render worker does not link the parser. F-202's decode worker

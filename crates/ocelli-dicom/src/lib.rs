@@ -26,9 +26,15 @@ mod metadata_rows;
 mod multiframe;
 mod nifti;
 mod overlay;
+mod overlay_part10;
 mod parse;
 mod provider;
+mod rt_structure_set;
+mod seg_registration;
+mod segmentation;
 mod series_open;
+mod source_geometry;
+mod surface_segmentation;
 mod waveform;
 
 pub use conformance::{
@@ -40,17 +46,18 @@ pub use dicom_core::VR;
 pub use dicom_object::{DefaultDicomObject, Tag};
 pub use dicomweb::{
     DicomwebSource, EncodedFramePart, EncodedFrames, ExpectedIdentityError,
-    ExpectedInstanceIdentity, SeriesSource, SourceBatch, SourceError, SourceResponse,
-    SourceResponseKind, SourceResponseLimits, VIDEO_INSTANCE_LIMITS, VIDEO_RESPONSE_DECODED_MAX,
-    VIDEO_RESPONSE_ENCODED_MAX, VideoComposeError, VideoInstanceRequest,
-    VideoResponseRepresentation, compose_video_instance, is_valid_uid, requested_instance_identity,
+    ExpectedInstanceIdentity, RemoteOverlayEnvelopeError, SeriesSource, SourceBatch, SourceError,
+    SourceResponse, SourceResponseKind, SourceResponseLimits, VIDEO_INSTANCE_LIMITS,
+    VIDEO_RESPONSE_DECODED_MAX, VIDEO_RESPONSE_ENCODED_MAX, VideoComposeError,
+    VideoInstanceRequest, VideoResponseRepresentation, compose_video_instance, is_valid_uid,
+    requested_instance_identity,
 };
 pub use display_aspect::{
     DisplayAspectSource, DisplayAspectStatus, FrameDisplayAspect, frame_display_aspect,
 };
 pub use frame_geometry::{
     FrameGeometry, FrameGeometryError, FrameGeometrySources, SpacingEvidence, SpacingRelationship,
-    StackGeometry, StackShear, parse_decimal_string,
+    StackGeometry, StackShear, parse_decimal_string, positions_coincide,
 };
 pub use frame_index::{EncapsulatedFrameIndex, FrameDelimiter, FrameIndexError};
 pub use frame_open::{
@@ -88,6 +95,7 @@ pub use overlay::{
     FrameMaskOutcome, OverlayError, OverlayPlane, OverlayReason, OverlaySet, OverlayType, Shutter,
     ShutterShape, frame_presentation_mask, has_presentation_mask, presentation_mask, read_overlays,
 };
+pub use overlay_part10::{NormalizedOverlay, OverlayPart10, OverlayPart10Error};
 pub use parse::{
     DispatchPath, MAX_SEQUENCE_DEPTH, ParseError, ParseLimits, ParsedDicom, PixelDataEdit,
     TransferSyntaxInfo, parse_part10, parse_part10_with_limits,
@@ -96,9 +104,25 @@ pub use provider::{
     MetadataRequest, ProviderAnswer, ProviderFn, ProviderId, ProviderRegistry,
     ProviderRegistryError, data_set_provider, file_meta_provider,
 };
+pub use rt_structure_set::{
+    RtContour, RtContourKind, RtRoi, RtStructureSet, RtStructureSetError,
+    is_rt_structure_set_storage, read_rt_structure_set,
+};
+pub use seg_registration::{
+    BinarySegRegistrationError, BinarySegSourceFrame, resolve_binary_seg_sources,
+};
+pub use segmentation::{
+    BinarySeg, BinarySegDerivation, BinarySegError, BinarySegFrame, BinarySegReference,
+    BinarySegSegment, read_binary_seg,
+};
 pub use series_open::{
     CineTiming, DisplaySeries, FramePlace, ParsedFrame, Playback, SeriesOpenError,
     SeriesOpenReason, SpatialOrder, assemble_display, cine_timing, declared_frame_count,
+};
+pub use source_geometry::SourceGeometry;
+pub use surface_segmentation::{
+    SurfacePatientBounds, SurfacePresentation, SurfaceSegError, SurfaceSegMesh,
+    SurfaceSegmentation, is_surface_segmentation_storage, read_surface_segmentation,
 };
 pub use waveform::{
     WAVEFORM_MAX_SAMPLES, Waveform, WaveformChannel, WaveformError, WaveformHeader,

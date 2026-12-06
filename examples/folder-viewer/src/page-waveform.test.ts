@@ -9,7 +9,7 @@ const source = html.slice(html.lastIndexOf("<script>") + 8, html.lastIndexOf("</
 const parsed = ts.createSourceFile("page.js", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
 const functions = new Map(parsed.statements.filter(ts.isFunctionDeclaration).map(node => [node.name!.text, node.getText(parsed)]));
 function page(name: string, globals: Record<string, unknown>) {
-  const context = createContext(globals);
+  const context = createContext({ acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null, ...globals });
   // mprCell is the page-wide MPR predicate, injected beside the function
   // under test the way remoteOwns is, so a fixture that reads it reads the
   // actual page function and reads false for a stack cell.
@@ -94,6 +94,7 @@ function signalHarness() {
   const core = { parseWaveformRecord: vi.fn(parseWaveformRecord), prepareWaveform: vi.fn(prepareWaveform),
     defaultWaveformView: vi.fn(defaultWaveformView), drawWaveform: vi.fn(drawWaveform), readWaveformPoint: vi.fn(readWaveformPoint), caliperReadout: vi.fn(caliperReadout) };
   const context = createContext({ Number, Math, Error, Uint8Array, ArrayBuffer, AbortController, Promise, Object,
+    acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null,
     remoteOwner: null, remotePairs: new Map(), remoteStillOwner: () => false,
     remoteDisplayTarget: null, remoteRelease: vi.fn(), remoteState: vi.fn(), remoteSyncViewportChrome: vi.fn(),
     document: { getElementById: () => null }, activeViewport: () => vp,

@@ -12,6 +12,7 @@ const parsed = ts.createSourceFile("page.js", script, ts.ScriptTarget.Latest, tr
 const functions = new Map(parsed.statements.filter(ts.isFunctionDeclaration).map(node => [node.name!.text, node.getText(parsed)]));
 function page(names: string[], globals: Record<string, unknown> = {}) {
   const context = createContext({ Error, Number, Map, Set, Uint8Array, AbortController, AbortSignal, TextDecoder,
+    acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null,
     remoteDisplayTarget: null, remoteOwner: null, folderVideoClosed: false, changedFiles: new Set(), openFiles: new Set(), filePosts: new Map(),
     document: { visibilityState: "visible" }, videoSources: new Map(), currentGeneration: 1,
     // F-247's page default, the mask drawn. F-248's histogram hooks.

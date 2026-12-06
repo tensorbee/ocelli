@@ -129,7 +129,7 @@ impl DuplicateSources {
         Self(self.0 | other.0)
     }
 
-    const fn with(mut self, source: FunctionalGroupSource) -> Self {
+    pub(crate) const fn with(mut self, source: FunctionalGroupSource) -> Self {
         self.0 |= match source {
             FunctionalGroupSource::TopLevel => Self::TOP_LEVEL,
             FunctionalGroupSource::Shared => Self::SHARED,
@@ -323,6 +323,10 @@ pub(crate) fn parse_frame_count(metadata: &MetadataSet) -> Result<usize, Multifr
     let Some(raw_text) = values.first() else {
         return Err(MultiframeError::EmptyNumberOfFrames);
     };
+    parse_frame_count_text(raw_text)
+}
+
+pub(crate) fn parse_frame_count_text(raw_text: &str) -> Result<usize, MultiframeError> {
     // DICOM PS3.5 section 6.2 counts retained padding in the 12-byte IS limit.
     if raw_text.len() > 12 {
         return Err(MultiframeError::InvalidNumberOfFrames);

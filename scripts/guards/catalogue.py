@@ -11864,9 +11864,10 @@ GUARDS: tuple[Guard, ...] = (
                     "bad = d.check_features(manifest)\n"
                     "print('\\n'.join(bad))\n"
                     "sys.exit(1 if bad else 0)\n"),
-                "volume-worker must enable exactly the F-203 volume edges "
-                "render-worker, ocelli-volume, ocelli-dicom, ocelli-codec, "
-                "ocelli-pixel and ocelli-codec/image, and nothing else",
+                "volume-worker must enable exactly the F-203 and F-251 edges "
+                "render-worker, ocelli-volume, ocelli-seg, ocelli-dicom, ocelli-codec, "
+                "ocelli-pixel, ocelli-codec/image, web-sys/WebGl2RenderingContext "
+                "and web-sys/WebGlSync, and nothing else",
                 level=1,
                 control=python_snippet(
                     "decode_graph_check.check_features, healthy",

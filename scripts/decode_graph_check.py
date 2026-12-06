@@ -51,12 +51,13 @@ DECODE_FEATURES = {
 }
 # F-203. The volume worker is the render surface beside the decoder, so it
 # implies `render-worker` and names the decode route's exact codec and
-# parser edges plus `ocelli-volume`, the volume assembly the worker
-# constructs the `Volume` with. The set is pinned like the decode one:
-# nothing else.
+# parser edges plus volume assembly and F-251's categorical labelmap
+# provider. Both workspace providers already ride the render graph.
+# The exact feature set still names the direct worker edges.
 VOLUME_FEATURES = {
-    "render-worker", "dep:ocelli-volume", "dep:ocelli-dicom",
+    "render-worker", "dep:ocelli-volume", "dep:ocelli-seg", "dep:ocelli-dicom",
     "dep:ocelli-codec", "dep:ocelli-pixel", "ocelli-codec/image",
+    "web-sys/WebGl2RenderingContext", "web-sys/WebGlSync",
 }
 # F-203. The volume graph is the render graph plus the decode route's
 # pinned packages. `DECODE_ALLOWED` bounds the decode half and the render
@@ -66,7 +67,7 @@ VOLUME_FEATURES = {
 # subtraction cannot see the route's edge at all: what the volume-worker
 # feature adds is the direct edge from `ocelli-wasm`, which the depth-1
 # walk beside the graph check asserts.
-VOLUME_ALLOWED = {"ocelli-volume"}
+VOLUME_ALLOWED = {"ocelli-volume", "ocelli-seg"}
 # F-202, operator ruling of 2026-11-20. Every package the decode graph
 # names, measured with `cargo tree -p ocelli-wasm --target
 # wasm32-unknown-unknown --no-default-features --features decode-worker -e
@@ -176,9 +177,10 @@ def check_features(manifest: dict) -> list[str]:
         problems.append("volume-worker is not a feature")
     elif set(features["volume-worker"] or []) != VOLUME_FEATURES:
         problems.append(
-            "volume-worker must enable exactly the F-203 volume edges "
-            "render-worker, ocelli-volume, ocelli-dicom, ocelli-codec, "
-            "ocelli-pixel and ocelli-codec/image, and nothing else")
+            "volume-worker must enable exactly the F-203 and F-251 edges "
+            "render-worker, ocelli-volume, ocelli-seg, ocelli-dicom, ocelli-codec, "
+            "ocelli-pixel, ocelli-codec/image, web-sys/WebGl2RenderingContext "
+            "and web-sys/WebGlSync, and nothing else")
     render = features.get("render-worker")
     if not isinstance(render, list):
         problems.append("render-worker is not a feature list")

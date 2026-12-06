@@ -743,6 +743,15 @@ VOLUME_EXPORTS = (
     "volume_stage_remote",
     "volume_discard_remote_stage",
     "volume_construct",
+    # F-251 opts into held source witnesses and uses the existing
+    # ticketed channel to change a plane overlay. Neither replies pixels.
+    "volume_construct_seg_sources",
+    "volume_alloc_segmentation",
+    "volume_change_segmentation",
+    "volume_change_remote_segmentation",
+    "volume_move_solid_surface",
+    "volume_resize_solid_surface",
+    "volume_solid_surface_scale",
     "volume_plane",
     "volume_slab",
     # F-255 submits camera controls and applied frame facts in fixed
@@ -899,7 +908,7 @@ def _volume_render_only_in(pkg: Path) -> list[str]:
     return problems
 
 
-def check_volume_size() -> list[str]:
+def check_volume_size(pkg: Path | None = None) -> list[str]:
     """F-203's fifth module, the volume worker, measured, not guessed.
 
     The render budget stays the shipping module. This record is the
@@ -916,10 +925,11 @@ def check_volume_size() -> list[str]:
     # Slice C1 review D2: main() runs this same bindings check before an
     # --accept-volume write, so the accept path is never the only answer a
     # leaking pack gets either.
-    bindings = check_volume_exports(VOLUME_PKG)
-    size = wasm_bytes(VOLUME_PKG)
+    pkg = VOLUME_PKG if pkg is None else pkg
+    bindings = check_volume_exports(pkg)
+    size = wasm_bytes(pkg)
     if size is None:
-        return [f"no .wasm found under {VOLUME_PKG.relative_to(ROOT)}. "
+        return [f"no .wasm found under {pkg.relative_to(ROOT)}. "
                 f"Run `bin/ocelli.sh wasm-volume` first."] + bindings
     if not VOLUME_BUDGET.exists():
         return ["ci/wasm-volume-size.json is absent. Record the measured "

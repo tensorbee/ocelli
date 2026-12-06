@@ -420,6 +420,48 @@ triangle-based surface primitives, the available source routes and
 MPR contour/mesh intersections. It describes the actual 3D surface
 workflow and bounds claims for meshes and unsupported reductions.
 
+## Volume-only optimization qualification
+
+The operator approved qualification on 2026-12-06 after the
+release volume module exceeded its standing ceiling. The 4,583,005
+byte limit and the recorded baseline remain in force. The existing
+release Rust profile, Cargo lock, wasm-bindgen pin, binary feature
+flags and target path remaps remain in force. Render, decode, video,
+MPEG-2 and other package builds keep their current commands.
+
+The candidate uses the same wasm-pack 0.15.0 and Binaryen 125 as the
+measured Mac build. Run the opt-in volume qualification into the
+ignored `crates/ocelli-wasm/target/volume-oz-candidate` directory.
+Build release web glue with wasm-pack and `--no-opt`, then apply one
+Binaryen `-Oz` pass with the existing WebAssembly feature flags. Keep
+the glue and declaration files paired with those module bytes. The
+regular volume build still uses its current optimizer while this
+candidate is under review. Record the optimizer version and executable
+digest on each measured host. An optimizer or packaging failure must
+leave the previously complete candidate and ordinary volume pack
+available.
+
+On Mac the unoptimized release input reproduced the regular module
+byte for byte after the normal `-O` pass. Its single `-Oz` sibling
+measured 4,571,209 bytes, 11,796 below the current ceiling. Preserve the
+ordinary release, unoptimized input and candidate digests. Check the
+actual binary imports and exports with the paired glue, run the size
+predicate without new exceptions and compare the exact served release
+candidates on the same host and browser. No broad build change or
+threshold adjustment is part of this decision.
+
+The matching browser evidence covers local and remote acquired and
+reformatted MPR, slab and ray, the F-251 solid surface and CPU refusal,
+retained peer publication and real device recovery. Independently
+observe A and B devices and the C fallback. Use the registered
+`viewer.mpr_first_plane`, `viewer.mpr_plane_step`,
+`viewer.slab_step` and `viewer.cursor_mpr_preset` subjects on their
+prescribed samples and hardware tiers. Preserve raw per-tier results
+and the current suite's thresholds. A device or sample the subject
+refuses stays visible. An independent reviewer must clear the build
+path, the before and after evidence, and the pinned optimizer before
+the default may change.
+
 ## Deviations
 
 None proposed. D-07 supplies the Tier C refusal for the 3D mesh while
@@ -430,3 +472,112 @@ keeping the separately admitted planar overlays.
 None. The operator authorized real DICOM 3D surfaces and geometry-correct
 MPR overlays in the S50 design round. Equipment and adapter evidence
 remain acceptance observations.
+
+## Shared Part 10 reader qualification
+
+The operator approved this qualification on 2026-12-06 for BINARY SEG,
+RTSTRUCT and Surface Segmentation. Keep the existing 64 MiB overlay
+lease and replacement rules. Preserve the established format and
+character-set dispositions. Keep the conventional Part 10 entry
+points and the current pinned decoders.
+
+Add a private borrowed envelope and index in `ocelli-dicom`. Share
+the Part 10 prefix, transfer-syntax selection and structural rules
+with the conventional reader. The envelope supplies the media SOP
+class and instance before any owning object is collected. The native
+data-set views retain byte ranges with resolved VR and sequence
+item order. A counting pass precedes one fallible reservation for
+the index. The fill pass uses the same rules. Unknown content
+retains its existing structural disposition. The index keeps
+direct item walks available through the whole normalization phase.
+
+Charge the original input capacity once through its existing owner.
+Count the index capacity, temporary traversal work and every
+normalized owner's live storage. Readers return the checked
+remainder to an existing registration or render owner and release
+the index when it stops using borrowed ranges. Existing displays,
+linked source records and pending replacements stay in the same
+lease calculation. Keep measured GPU upload and queue retirement
+accounting visible alongside the reader accounting.
+
+First route Surface through the same geometry normalizer from both
+the acquired and volume worker paths. Read the native numeric lanes
+directly into existing vertex and triangle output types. Keep the
+previous provider entry for its other callers. Next share RTSTRUCT's
+contour and prescribed text conversions and BINARY SEG's packed
+pixels, frame groups and segment labels. Reuse the existing
+`FrameGeometry` math and character-set policy. The posted native
+source geometry fallback consumes the same overlay lease and needs
+an explicit ownership record if it takes an owning path.
+
+Compare complete normalized results on existing valid synthetic
+fixtures. Surface exercises Implicit VR Little Endian, Explicit VR
+Little Endian and Explicit VR Big Endian, triangle lists, strips,
+fans and large indices. SEG and RTSTRUCT retain their established
+geometry, packed frames, text and reference checks. Record exact
+and one-byte-short accounting on native and actual WASM. Confirm
+prior-overlay and peer preservation and the standing viewer tests.
+No package dependency, size ceiling or benchmark tolerance changes.
+
+### Shared validation for ordinary Part 10 files
+
+The operator approved qualifying the broader structural validation change
+on 2026-12-06. Test whether ordinary Part 10 files can use the overlay
+reader's structural walk and reduce the release volume WASM size. Keep the
+ordinary reader's File Meta collection, transfer syntax selection,
+decompression, decoded byte limit and typed object collection. The
+validation-only walk keeps tag-order evidence and the current error
+contract. It skips descriptor allocation and index-only capacity limits.
+
+Compare the complete parsed results and metadata for valid ordinary
+stacks in all supported native byte orders and VR encodings. Use the
+standing positive cases for nested sequences, encapsulated frames,
+deflation and the exact decoded size limit. Replay the approved corpus
+and the overlay fixtures. Measure the paired release builds with the
+same pinned tools and optimizer. Adoption requires the standing size cap,
+ordinary and overlay compatibility checks, browser checks and independent
+review.
+
+### Shared browser decoder qualification
+
+The operator approved probing a module split on 2026-12-06 after the
+combined sprint release exceeded the volume WASM ceiling. Measure whether
+the volume worker can reuse the existing browser decoder for compressed
+frames. Keep native frames on the current volume path. Preserve transfer
+syntax admission, frame order, decoded sample containers, volume metadata,
+source identity and the existing memory limits.
+
+Initialize the shared decoder only for a compressed workload. Account for
+both linear memories and the live encoded and decoded buffers. Keep the
+original refusal, retained presentation and retry behavior. The measured
+size must include each actual shipped module against its own unchanged cap.
+Replay the approved compressed corpus and physical viewer checks. Compare
+native and compressed performance on the prescribed host, with separate
+first-use and steady-state observations. Obtain independent review of the
+exact composed build before adopting the split.
+
+The size probe retains the ordinary volume build and original shader
+sources. The volume worker loads the existing decode package on its
+first compressed construction. While loading, the worker holds the
+original request and its staged source. A later user request may
+retry an initialization failure. The worker reports an unsupported
+syntax only after the shared registry answers. Encapsulated frames
+retain the original index and pass the exact encoded spans in order.
+The shared decoder drops its encoded input after decoding and releases
+its output after the volume worker copies it. The scope does not add a
+smaller limit to the existing accepted frame range.
+
+The volume-only optimizer was a separate size experiment. The split
+uses the ordinary pinned optimizer and release commands. No
+qualification-only build command ships with the split.
+
+A fetched DICOMweb Segmentation, RT Structure Set or Surface
+Segmentation object can outline a compatible local orthographic MPR
+plane. The selected multipart body passes through the existing bounded
+native verifier. The volume worker repeats framing and requested
+identity checks against the selected Part 10 byte range before the
+overlay lease can replace the prior revision. Local MPR construction
+preserves source registration evidence when the service is configured
+or its initial configuration check is pending. Remote source anatomy,
+fetched 3D mesh presentation and acquired-stack remote overlay
+selection stay outside this conditional route.

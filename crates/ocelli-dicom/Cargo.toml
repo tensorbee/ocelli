@@ -44,4 +44,6 @@ uriparse = { workspace = true }
 # Synthetic video audit binds closed native facts to the exact input and stream.
 sha2 = { workspace = true }
 ocelli-codec = { path = "../ocelli-codec" }
+# Synthetic SEG registration feeds the same LabelGrid the viewer will publish.
+ocelli-seg = { path = "../ocelli-seg" }
 proptest = { workspace = true }

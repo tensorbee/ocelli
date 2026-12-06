@@ -262,6 +262,12 @@ function makeGlue(overrides: Record<string, unknown> = {}): GlueFixture {
       calls.push(`volume_alloc:${len}`);
       return SLOT_PTR;
     },
+    volume_alloc_segmentation: (
+      viewport: number, handle: number, revision: number, style: number, len: number,
+    ) => {
+      calls.push(`volume_alloc_segmentation:${viewport}:${handle}:${revision}:${style}:${len}`);
+      return SLOT_PTR;
+    },
     volume_bulk_ticket: () => {
       calls.push("volume_bulk_ticket");
       return ticket;
@@ -749,6 +755,18 @@ describe("the private F-254 fusion worker adapter", () => {
   });
 
   it("stages exact detached local bytes and sends the claim only in an extended prepare record", async () => {
+    let finish: () => void = () => {};
+    const initialize = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
+    const decodeUrl = "/lib/ocelli-wasm-decode/ocelli_wasm.js";
+    vi.doMock(decodeUrl, () => ({
+      default: initialize,
+      volumeCodecAvailable: () => true,
+      beginVolumeFrame: () => true,
+      appendVolumeFragment: () => true,
+      decodeVolumeFrame: () => true,
+      copyVolumeFrame: () => true,
+      discardVolumeFrame: () => {},
+    }));
     const claim = vi.fn(() => FUSION_SERIAL);
     const stage = vi.fn(() => 1);
     const prepare = vi.fn((request: DataView, reply: DataView) => {
@@ -758,6 +776,10 @@ describe("the private F-254 fusion worker adapter", () => {
       expect(request.getBigUint64(24, true)).toBe(0n);
       expect(request.getBigUint64(32, true)).toBe(FUSION_SERIAL);
       writeFusionTicket(reply);
+      return true;
+    });
+    prepare.mockImplementationOnce((_request, reply) => {
+      reply.setUint32(0, 96, true);
       return true;
     });
     const ordinary = vi.fn(() => 1);
@@ -774,11 +796,22 @@ describe("the private F-254 fusion worker adapter", () => {
     expect(stage).toHaveBeenCalledExactlyOnceWith(77, 3, 10, 5, 5, FUSION_SERIAL);
     expect(Array.from(new Uint8Array(fixture.backing, SLOT_PTR, 3))).toEqual([4, 8, 12]);
     expect(ordinary).not.toHaveBeenCalled();
-    send(realm, { kind: "fusion-prepare", id: 32, viewport: 2, generation: 1,
-      back: FUSION_BACK, front: { series: owner.series, residencyId: 0, claim: FUSION_SERIAL } });
-    expect(await waitReply(32, "fusionPrepared")).toEqual({ kind: "fusionPrepared", id: 32, ok: true,
-      viewport: 2, generation: 1, serial: FUSION_SERIAL, back: FUSION_BACK, front: FUSION_FRONT });
-    expect(prepare).toHaveBeenCalledTimes(1);
+    try {
+      send(realm, { kind: "fusion-prepare", id: 32, viewport: 2, generation: 1,
+        back: FUSION_BACK, front: { series: owner.series, residencyId: 0, claim: FUSION_SERIAL } });
+      await until(() => initialize.mock.calls.length === 1 ? true : undefined, "fusion decoder initialization");
+      expect(latestReply(32, "status")).toBeUndefined();
+      expect(latestReply(32, "fusionPrepared")).toBeUndefined();
+      expect(prepare).toHaveBeenCalledTimes(1);
+      finish();
+      expect(await waitReply(32, "fusionPrepared")).toEqual({ kind: "fusionPrepared", id: 32, ok: true,
+        viewport: 2, generation: 1, serial: FUSION_SERIAL, back: FUSION_BACK, front: FUSION_FRONT });
+      expect(prepare).toHaveBeenCalledTimes(2);
+      expect(stage).toHaveBeenCalledTimes(1);
+    } finally {
+      finish();
+      vi.doUnmock(decodeUrl);
+    }
     prepare.mockImplementationOnce((request, reply) => {
       expect(request.byteLength).toBe(40);
       expect(request.getBigUint64(24, true)).toBe(FUSION_SERIAL - 1n);
@@ -1090,6 +1123,269 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     });
     expect(fixture.calls).toContain(`volume_construct:${SERIES}:2`);
   });
+
+  it.each([true, false])("keeps pending codec initialization inside the volume worker (%s)", async (available) => {
+    const attempts: Array<[number, number]> = [];
+    const fixture = makeGlue({
+      volume_construct: (series: number, viewport: number) => {
+        attempts.push([series, viewport]);
+        fixture.setRefusal(attempts.length <= (available ? 1 : 2) ? 96 : 0);
+        return attempts.length <= (available ? 1 : 2) ? 0 : RESIDENCY;
+      },
+    });
+    const realm = await bindCell(fixture);
+    let finish: (value: boolean) => void = () => {};
+    const gate = new Promise<boolean>((resolve) => { finish = resolve; });
+    const initialize = vi.fn()
+      .mockImplementationOnce(async () => {
+        if (!await gate) throw new Error("fixture startup failure");
+      })
+      .mockResolvedValue(undefined);
+    const decodeUrl = "/lib/ocelli-wasm-decode/ocelli_wasm.js";
+    vi.doMock(decodeUrl, () => ({
+      default: initialize,
+      volumeCodecAvailable: () => true,
+      beginVolumeFrame: () => true,
+      appendVolumeFragment: () => true,
+      decodeVolumeFrame: () => true,
+      copyVolumeFrame: () => true,
+      discardVolumeFrame: () => {},
+    }));
+    try {
+      send(realm, { kind: "construct", id: 9, generation: 1, series: SERIES, viewport: 2 });
+      await until(() => initialize.mock.calls.length === 1 ? true : undefined, "decoder initialization");
+      expect(latestReply(9, "status")).toBeUndefined();
+      expect(attempts).toEqual([[SERIES, 2]]);
+      finish(available);
+      const reply = await waitReply(9, "status");
+      if (available) {
+        expect(reply).toMatchObject({ ok: true, residencyId: RESIDENCY, generation: 1 });
+        expect(attempts).toEqual([[SERIES, 2], [SERIES, 2]]);
+      } else {
+        expect(reply).toMatchObject({ ok: false, name: "decode" });
+        expect(attempts).toEqual([[SERIES, 2]]);
+        send(realm, { kind: "construct", id: 10, generation: 1, series: SERIES, viewport: 2 });
+        expect(await waitReply(10, "status")).toMatchObject({ ok: true, residencyId: RESIDENCY, generation: 1 });
+        expect(initialize).toHaveBeenCalledTimes(2);
+        expect(attempts).toEqual([[SERIES, 2], [SERIES, 2], [SERIES, 2]]);
+      }
+    } finally {
+      finish(false);
+      vi.doUnmock(decodeUrl);
+    }
+  });
+
+  it("stages an exact SEG selection and returns its accepted revision", async () => {
+    const fixture: GlueFixture = makeGlue({
+      volume_construct_seg_sources: (series: number, viewport: number) => {
+        fixture.calls.push(`volume_construct_seg_sources:${series}:${viewport}`);
+        return RESIDENCY;
+      },
+      volume_change_segmentation: (...fields: [number, number, number, number, number, number]) => {
+        fixture.calls.push(`volume_change_segmentation:${fields.join(":")}`);
+        return fields[2] + 1;
+      },
+    });
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "construct", id: 9, generation: 1, series: SERIES, viewport: 2, segSources: true,
+    });
+    expect(await waitReply(9, "status")).toMatchObject({ ok: true, residencyId: RESIDENCY });
+    expect(fixture.calls).toContain(`volume_construct_seg_sources:${SERIES}:2`);
+    const selection = {
+      kind: "seg-selection", generation: 1, series: SERIES, viewport: 2,
+      residencyId: RESIDENCY, expectedRevision: 0, style: 3,
+      buffer: new Uint8Array([1, 2, 3]).buffer,
+    };
+    send(realm, { ...selection, id: 10 });
+    expect(await waitReply(10, "status")).toMatchObject({
+      ok: true, residencyId: RESIDENCY, generation: 1, segRevision: 1,
+    });
+    expect(fixture.calls).toContain("volume_change_segmentation:2:7:0:77:3:3");
+    expect(Array.from(new Uint8Array(fixture.backing, SLOT_PTR, 3))).toEqual([1, 2, 3]);
+    send(realm, { ...selection, id: 11, residencyId: 8 });
+    expect(await waitReply(11, "status")).toMatchObject({ ok: false, name: "wrong-residency" });
+    send(realm, { ...selection, id: 12, generation: 2 });
+    expect(await waitReply(12, "status")).toMatchObject({ ok: false, code: "InvalidValue" });
+    expect(fixture.calls.filter((call) => call.startsWith("volume_alloc_segmentation:"))).toEqual([
+      "volume_alloc_segmentation:2:7:0:3:3",
+    ]);
+    expect(fixture.calls).not.toContain("volume_alloc:3");
+    send(realm, { ...selection, id: 13, style: 0, expectedRevision: 1, buffer: undefined });
+    expect(await waitReply(13, "status")).toMatchObject({ ok: true, segRevision: 2 });
+    expect(fixture.calls).toContain("volume_change_segmentation:2:7:1:0:0:0");
+  });
+
+  it("binds a remote overlay to the worker's exact cell and staged DICOMweb instance", async () => {
+    const local = vi.fn(() => 1);
+    const remote = vi.fn(() => 1);
+    const fixture = makeGlue({
+      volume_change_segmentation: local,
+      volume_change_remote_segmentation: remote,
+    });
+    const realm = await bindCell(fixture);
+    const expected = ["2.25.301", "2.25.301.1", "2.25.301.1.1"];
+    const request = {
+      kind: "seg-selection", id: 93, viewport: 2, series: SERIES, generation: 1,
+      residencyId: RESIDENCY, expectedRevision: 0, style: 2,
+      buffer: new Uint8Array([2, 4, 8]).buffer,
+      remote: { boundary: "fixture", expected },
+    };
+    send(realm, request);
+    expect(await waitReply(93, "status")).toMatchObject({ ok: true, residencyId: RESIDENCY, segRevision: 1 });
+    expect(remote).toHaveBeenCalledExactlyOnceWith(2, RESIDENCY, 0, 77, 3, 2, ["fixture", ...expected].join("\n"));
+    expect(local).not.toHaveBeenCalled();
+    expect(Array.from(new Uint8Array(fixture.backing, SLOT_PTR, 3))).toEqual([2, 4, 8]);
+    send(realm, { ...request, id: 94, expectedRevision: 1, residencyId: 8 });
+    expect(await waitReply(94, "status")).toMatchObject({ ok: false, name: "wrong-residency" });
+    expect(remote).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns the allocation refusal and keeps the accepted solid selection", async () => {
+    let refuseAllocation = false;
+    const fixture: GlueFixture = makeGlue({
+      volume_alloc_segmentation: (
+        viewport: number, handle: number, revision: number, style: number, len: number,
+      ) => {
+        fixture.calls.push(`overlay-alloc:${viewport}:${handle}:${revision}:${style}:${len}`);
+        fixture.setRefusal(refuseAllocation ? 88 : 0);
+        return refuseAllocation ? 0 : SLOT_PTR;
+      },
+      volume_change_segmentation: (
+        _viewport: number, _handle: number, revision: number,
+      ) => {
+        fixture.calls.push(`overlay-change:${revision}`);
+        return revision + 1;
+      },
+      volume_move_solid_surface: (_viewport: number, _handle: number, revision: number) => {
+        fixture.calls.push(`overlay-camera:${revision}`);
+        return revision === 1;
+      },
+      volume_solid_surface_scale: () => 0.125,
+    });
+    const realm = await bindCell(fixture);
+    const identity = { viewport: 2, generation: 1, series: SERIES, residencyId: RESIDENCY };
+    const select = (id: number, expectedRevision: number) => send(realm, {
+      ...identity, kind: "seg-selection", id, expectedRevision, style: 4,
+      buffer: new Uint8Array([1, 2, 3]).buffer,
+    });
+    select(20, 0);
+    expect(await waitReply(20, "status")).toMatchObject({ ok: true, segRevision: 1 });
+    refuseAllocation = true;
+    select(21, 1);
+    expect(await waitReply(21, "status")).toMatchObject({
+      ok: false, code: 88, name: "seg-budget", residencyId: RESIDENCY,
+    });
+    expect(fixture.calls.filter((call) => call.startsWith("overlay-change:"))).toEqual(["overlay-change:0"]);
+    expect(fixture.calls.filter((call) => call === "volume_bulk_ticket")).toHaveLength(1);
+    expect(fixture.calls).not.toContain("volume_release_bulk:77");
+    send(realm, {
+      ...identity, kind: "solid-camera", id: 22, expectedRevision: 1,
+      azimuthDeg: 180, elevationDeg: 0, panXmm: 0, panYmm: 0, zoom: 1,
+    });
+    expect(await waitReply(22, "status")).toMatchObject({ ok: true, segRevision: 1 });
+    expect(fixture.calls).toContain("overlay-camera:1");
+    refuseAllocation = false;
+    select(23, 1);
+    expect(await waitReply(23, "status")).toMatchObject({ ok: true, segRevision: 2 });
+    expect(fixture.calls.filter((call) => call.startsWith("overlay-alloc:"))).toEqual([
+      "overlay-alloc:2:7:0:4:3", "overlay-alloc:2:7:1:4:3", "overlay-alloc:2:7:1:4:3",
+    ]);
+    expect(fixture.calls).not.toContain("volume_alloc:3");
+  });
+
+  it("checks solid camera and resize identity before entering the native publication", async () => {
+    const fixture = makeGlue({
+      volume_move_solid_surface: (viewport: number, handle: number, revision: number, inputs: Float64Array) => {
+        fixture.calls.push(`solid-camera:${viewport}:${handle}:${revision}:${inputs.join(":")}`);
+        return revision === 5;
+      },
+      volume_resize_solid_surface: (
+        viewport: number, handle: number, revision: number, _canvas: OffscreenCanvas,
+        width: number, height: number, dpr: number,
+      ) => {
+        fixture.calls.push(`solid-resize:${viewport}:${handle}:${revision}:${width}:${height}:${dpr}`);
+        return revision === 5;
+      },
+      volume_solid_surface_scale: () => 0.125,
+    });
+    fixture.setRefusal(93);
+    const realm = await bindCell(fixture);
+    const identity = { viewport: 2, generation: 1, series: SERIES, residencyId: RESIDENCY, expectedRevision: 5 };
+    const camera = { kind: "solid-camera", azimuthDeg: 180, elevationDeg: 5, panXmm: 1, panYmm: 2, zoom: 1.5 };
+    const resize = { kind: "solid-resize", width: 450, height: 200, dpr: 2 };
+    send(realm, { ...identity, ...camera, id: 8, generation: 2 });
+    expect(await waitReply(8, "status")).toMatchObject({ ok: false, code: "InvalidValue" });
+    send(realm, { ...identity, ...resize, id: 9, residencyId: 8 });
+    expect(await waitReply(9, "status")).toMatchObject({ ok: false, name: "wrong-residency" });
+    expect(fixture.calls.filter((call) => call.startsWith("solid-"))).toHaveLength(0);
+    send(realm, { ...identity, ...camera, id: 10, expectedRevision: 4 });
+    expect(await waitReply(10, "status")).toMatchObject({ ok: false, name: "seg-revision" });
+    send(realm, { ...identity, ...camera, id: 11 });
+    expect(await waitReply(11, "status")).toMatchObject({ ok: true, segRevision: 5, millimetresPerPixel: 0.125 });
+    send(realm, { ...identity, ...resize, id: 12 });
+    expect(await waitReply(12, "status")).toMatchObject({ ok: true, segRevision: 5, millimetresPerPixel: 0.125 });
+    expect(fixture.calls.filter((call) => call.startsWith("solid-"))).toEqual([
+      "solid-camera:2:7:4:180:5:1:2:1.5",
+      "solid-camera:2:7:5:180:5:1:2:1.5",
+      "solid-resize:2:7:5:450:200:2",
+    ]);
+  });
+
+  it.each([true, false])("checks the solid recovery publication before retrying the camera (%s)", async (restored) => {
+    let recovering = false;
+    const fixture = makeGlue({
+      volume_change_segmentation: () => 5,
+      volume_move_solid_surface: () => {
+        fixture.calls.push("solid-camera");
+        fixture.setRefusal(32);
+        return recovering;
+      },
+      volume_solid_surface_scale: () => !recovering || restored ? 0.125 : 0,
+      volumeRecover: async () => {
+        fixture.calls.push("recover");
+        recovering = true;
+        return 1;
+      },
+    });
+    const realm = await bindCell(fixture);
+    const identity = { viewport: 2, generation: 1, series: SERIES, residencyId: RESIDENCY, expectedRevision: 4 };
+    send(realm, { ...identity, kind: "seg-selection", id: 8, style: 4, buffer: new Uint8Array([1, 2, 3]).buffer });
+    expect(await waitReply(8, "status")).toMatchObject({ ok: true, segRevision: 5, millimetresPerPixel: 0.125 });
+    send(realm, {
+      ...identity, kind: "solid-camera", id: 9, expectedRevision: 5,
+      azimuthDeg: 180, elevationDeg: 0, panXmm: 0, panYmm: 0, zoom: 1,
+    });
+    const reply = await waitReply(9, "status");
+    const outcome = fixture.calls.filter((call) => call === "solid-camera" || call === "recover");
+    if (restored) {
+      expect(outcome).toEqual(["solid-camera", "recover", "solid-camera"]);
+      expect(reply).toMatchObject({ ok: true, segRevision: 5, millimetresPerPixel: 0.125 });
+    } else {
+      expect(outcome).toEqual(["solid-camera", "recover"]);
+      expect(reply).toMatchObject({ ok: false, name: "device-lost" });
+      expect(latestEntry((message) => message.kind === "solid-fallback")?.message).toMatchObject({
+        viewport: 2, generation: 1, series: SERIES, residencyId: RESIDENCY, segRevision: 5,
+      });
+    }
+  });
+
+  it.each([[93, "seg-revision"], [94, "seg-contour"], [95, "seg-surface"]])(
+    "preserves native overlay refusal %d while releasing the captured ticket", async (code, name) => {
+    const fixture = makeGlue({ volume_change_segmentation: () => 0 });
+    fixture.setRefusal(code);
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "seg-selection", id: 9, generation: 1, series: SERIES, viewport: 2,
+      residencyId: RESIDENCY, expectedRevision: 5, style: 1,
+      buffer: new Uint8Array([1, 2, 3]).buffer,
+    });
+    expect(await waitReply(9, "status")).toMatchObject({
+      ok: false, code, name, generation: 1, residencyId: RESIDENCY,
+    });
+    expect(fixture.calls).toContain("volume_release_bulk:77");
+    },
+  );
 
   it("answers a refused construct by the code the failed call recorded", async () => {
     const fixture = makeGlue({

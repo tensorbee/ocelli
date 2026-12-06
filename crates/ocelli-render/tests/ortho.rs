@@ -622,3 +622,38 @@ fn a_linear_selection_after_an_orthographic_upload_is_refused() {
     );
     assert_eq!(graph.uploads(), 2);
 }
+
+#[test]
+fn cpu_segmentation_blends_after_base_using_the_fitted_plane_map() {
+    use ocelli_render::{CpuRaster, RasterError, blend_cpu_plane_overlay};
+    use ocelli_viewport::view::View;
+
+    let raster = CpuRaster::open(4.0, 4.0, 1.0);
+    let Ok(raster) = raster else {
+        unreachable!("the synthetic CPU device extent is valid");
+    };
+    let image = OrthoImage {
+        width: 2,
+        height: 1,
+        column_mm: 1.0,
+        row_mm: 1.0,
+        samples: vec![PlaneSample::Present(100.0), PlaneSample::Absent],
+    };
+    let mut view = View::new();
+    view.fit(4.0, 4.0, 2, 1);
+    let base = [100, 100, 100, 255];
+    let mut out = base.repeat(16);
+    // A supplied nonzero texel over the absent sample must not draw.
+    let overlay = [255, 0, 0, 128, 0, 255, 0, 255];
+    assert!(matches!(
+        blend_cpu_plane_overlay(&raster, &view, &image, &[255, 0, 0, 128], &mut out),
+        Err(OrthoError::Raster(RasterError::Length))
+    ));
+    assert_eq!(out, base.repeat(16));
+    assert!(blend_cpu_plane_overlay(&raster, &view, &image, &overlay, &mut out).is_ok());
+    let red = [178, 50, 50, 255];
+    let expected = [
+        base, base, base, base, red, red, base, base, red, red, base, base, base, base, base, base,
+    ];
+    assert_eq!(out, expected.concat());
+}

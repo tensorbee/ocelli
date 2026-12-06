@@ -21,6 +21,7 @@ ocelli-dicom = { path = "../../crates/ocelli-dicom" }
 ocelli-geom = { path = "../../crates/ocelli-geom" }
 ocelli-pixel = { path = "../../crates/ocelli-pixel" }
 ocelli-render = { path = "../../crates/ocelli-render" }
+ocelli-seg = { path = "../../crates/ocelli-seg" }
 ocelli-viewport = { path = "../../crates/ocelli-viewport" }
 sha2 = { workspace = true }
 serde_json = { workspace = true }

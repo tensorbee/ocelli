@@ -33,6 +33,7 @@ use crate::preview::{
     reset_phases, validate_frame_request,
 };
 use crate::preview::{FRAME_LIST_CAP, UID_MAX_CHARS};
+use crate::segmentation::{self, AcquiredSegFrame, BasePreview, NativeSegError};
 use crate::series_window::{Folded, SeriesRefusal, fold, series_window};
 use crate::value::value_json_with_scratch;
 use crate::video_upload::{self, OwnedBuffer};
@@ -230,6 +231,10 @@ enum ReplyOwner {
     Library(std::sync::Arc<[u8]>),
     Body {
         _charge: InflightCharge,
+    },
+    Segmentation {
+        _reservation: InflightCharge,
+        _inflight: InflightCharge,
     },
     UnsupportedMatrix(u16),
     /// The static structure name an MPEG-2 decode refused, F-242.
@@ -594,7 +599,7 @@ fn connection_session(
             // The write is done or failed, so the grey goes home and its
             // claim with it.
             home.restore_grey(std::mem::take(&mut reply.body));
-        } else if reply.grey.is_some() {
+        } else if reply.grey.is_some() && reply.owner.is_none() {
             viewer.recycle_grey(std::mem::take(&mut reply.body));
         }
         written?;
@@ -632,6 +637,11 @@ fn route(
             (reply, None)
         }
         ("POST", "/preview") => preview_route(viewer, request, stream, charge),
+        ("POST", "/overlay/acquired") => {
+            let reply = acquired_seg_action(viewer, &request);
+            retire_request_body(charge, request.body);
+            (reply, None)
+        }
         ("POST", "/waveform") => (waveform_route(viewer, request, stream, charge), None),
         ("POST", "/file") => (file_route(viewer, request, charge), None),
         ("POST", "/value") => {
@@ -1537,6 +1547,117 @@ fn waveform_reply(
     }
 }
 
+fn acquired_seg_action(viewer: &Viewer, request: &Request) -> Reply {
+    let Some(page) = request.page else {
+        return acquired_seg_refusal(NativeSegError::Request);
+    };
+    if request.file_id.is_some() || request.body.len() > segmentation::ACTION_MAX {
+        return acquired_seg_refusal(NativeSegError::Request);
+    }
+    match viewer.acquired_seg().act(viewer, page, &request.body) {
+        Ok(revision) => bare(
+            200,
+            "application/json",
+            format!(r#"{{"revision":"{revision}"}}"#).into_bytes(),
+        ),
+        Err(error) => acquired_seg_refusal(error),
+    }
+}
+
+fn acquired_seg_refusal(error: NativeSegError) -> Reply {
+    let (status, token) = match error {
+        NativeSegError::Gone => (410, "seg-gone"),
+        NativeSegError::Stale => (409, "seg-stale"),
+        NativeSegError::Owner => (409, "seg-owner"),
+        NativeSegError::Budget | NativeSegError::Allocation => (413, "seg-budget"),
+        NativeSegError::Colour => (400, "seg-colour"),
+        NativeSegError::Target => (400, "seg-target"),
+        NativeSegError::Surface => (400, "seg-surface"),
+        NativeSegError::Contour => (400, "seg-contour"),
+        NativeSegError::Import(ocelli_dicom::BinarySegError::Fractional) => (400, "seg-fractional"),
+        NativeSegError::Import(ocelli_dicom::BinarySegError::Labelmap) => (400, "seg-labelmap"),
+        NativeSegError::Import(
+            ocelli_dicom::BinarySegError::Budget | ocelli_dicom::BinarySegError::Allocation,
+        )
+        | NativeSegError::Registration(
+            ocelli_dicom::BinarySegRegistrationError::Budget
+            | ocelli_dicom::BinarySegRegistrationError::Allocation,
+        ) => (413, "seg-budget"),
+        NativeSegError::Registration(_) | NativeSegError::SourceIdentity => (400, "seg-source"),
+        _ => (400, "seg-request"),
+    };
+    text_reply(status, Some(token), &error.to_string())
+}
+
+fn preview_acquired_seg(
+    viewer: &Viewer,
+    request: &Request,
+    stream: Option<&TcpStream>,
+) -> (Reply, Option<GreyHome>) {
+    let (Some(file), Some(page), Some(Ok(revision))) =
+        (request.file_id, request.page, request.display.acquired_seg)
+    else {
+        return (acquired_seg_refusal(NativeSegError::Request), None);
+    };
+    let headers = &request.display;
+    if headers.mode.is_some()
+        || headers.width.is_some()
+        || headers.height.is_some()
+        || headers.unusable
+    {
+        return (acquired_seg_refusal(NativeSegError::Target), None);
+    }
+    let source = AcquiredSegFrame {
+        file,
+        frame: request.frame.frame,
+    };
+    if let Err(error) = viewer.acquired_seg().verify(viewer, page, revision, source) {
+        return (acquired_seg_refusal(error), None);
+    }
+    let (mut reply, home) = preview_held(viewer, file, request.frame, headers, stream);
+    let Some(grey) = reply.grey.as_mut() else {
+        return (reply, home);
+    };
+    // The ordinary renderer has already applied its F-247 mask.
+    let outcome = viewer.acquired_seg().draw(
+        viewer,
+        page,
+        revision,
+        source,
+        BasePreview {
+            width: grey.width,
+            height: grey.height,
+            channels: grey.channels,
+            bytes: &reply.body,
+        },
+    );
+    match outcome {
+        Ok(Some(drawn)) => {
+            let previous = std::mem::replace(&mut reply.body, drawn.bytes);
+            restore_acquired_base(viewer, home, previous);
+            grey.channels = 3;
+            reply.owner = Some(Box::new(ReplyOwner::Segmentation {
+                _reservation: drawn.reservation,
+                _inflight: drawn.inflight,
+            }));
+            (reply, None)
+        }
+        Ok(None) => (reply, home),
+        Err(error) => {
+            restore_acquired_base(viewer, home, reply.body);
+            (acquired_seg_refusal(error), None)
+        }
+    }
+}
+
+fn restore_acquired_base(viewer: &Viewer, home: Option<GreyHome>, bytes: Vec<u8>) {
+    if let Some(home) = home {
+        home.restore_grey(bytes);
+    } else {
+        viewer.recycle_grey(bytes);
+    }
+}
+
 fn preview_route(
     viewer: &Viewer,
     request: Request,
@@ -1553,6 +1674,11 @@ fn preview_route(
             ),
             None,
         );
+    }
+    if request.display.acquired_seg.is_some() {
+        let result = preview_acquired_seg(viewer, &request, stream);
+        retire_request_body(charge, request.body);
+        return result;
     }
     if let Some(id) = request.file_id {
         return preview_held(viewer, id, request.frame, &request.display, stream);
@@ -4187,6 +4313,16 @@ fn read_request_charged(
                 br#"{"code":"AllocationRefused"}"#.to_vec(),
             )));
         }
+        Some(value) if parsed.display.acquired_seg.is_some() && value > 0 => {
+            return Err(ReadStop::Reply(acquired_seg_refusal(
+                NativeSegError::Request,
+            )));
+        }
+        Some(value) if parsed.path == "/overlay/acquired" && value > segmentation::ACTION_MAX => {
+            return Err(ReadStop::Reply(acquired_seg_refusal(
+                NativeSegError::Budget,
+            )));
+        }
         Some(value) if parsed.path == "/link" && value > LINK_BODY_CAP => {
             return Err(ReadStop::Reply(text_reply(
                 400,
@@ -5398,6 +5534,14 @@ fn parse_header(header: &str) -> Result<HeaderParts, Reply> {
                 "1" => false,
                 _ => return Err(header_unusable()),
             };
+        } else if path == "/preview" && name.eq_ignore_ascii_case("x-ocelli-acquired-seg") {
+            display.acquired_seg = Some(if display.acquired_seg.is_none() {
+                segmentation::revision(text)
+                    .filter(|&value| value > 0)
+                    .ok_or(())
+            } else {
+                Err(())
+            });
         } else if name.eq_ignore_ascii_case("x-ocelli-interpolation") {
             if display.mode.is_some() {
                 display.unusable = true;
@@ -5435,6 +5579,7 @@ fn parse_header(header: &str) -> Result<HeaderParts, Reply> {
 /// route, the way `PointsHeader` is `/value`'s alone.
 #[derive(Debug, Default)]
 struct DisplayHeaders {
+    acquired_seg: Option<Result<u64, ()>>,
     mode: Option<u32>,
     width: Option<u32>,
     height: Option<u32>,

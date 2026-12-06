@@ -245,7 +245,11 @@ const REQUEST_KEYS = {
   ],
   "remote-bytes": ["kind", "id", "series", "index", "boundary", "buffer", "expected"],
   "remote-discard": ["kind", "id", "series"],
-  construct: ["kind", "id", "generation", "series", "viewport"],
+  construct: ["kind", "id", "generation", "series", "viewport", "segSources"],
+  "seg-selection": [
+    "kind", "id", "generation", "series", "viewport",
+    "residencyId", "expectedRevision", "style", "buffer", "remote",
+  ],
   plane: [
     "kind", "id", "generation", "series", "viewport",
     "mode", "index", "horizontal", "vertical",
@@ -266,6 +270,14 @@ const REQUEST_KEYS = {
   "fusion-probe": ["kind", "id", "viewport", "generation", "serial", "mode", "index", "back", "front", "column", "row"],
   "fusion-release": ["kind", "id", "viewport", "generation", "serial"],
   rayAppearance: ["kind", "id", "generation", "series", "viewport", "residencyId", "change"],
+  "solid-camera": [
+    "kind", "id", "generation", "series", "viewport", "residencyId",
+    "expectedRevision", "azimuthDeg", "elevationDeg", "panXmm", "panYmm", "zoom",
+  ],
+  "solid-resize": [
+    "kind", "id", "generation", "series", "viewport", "residencyId",
+    "expectedRevision", "width", "height", "dpr",
+  ],
   window: [
     "kind", "id", "generation", "series", "viewport",
     "centre", "width", "invert", "function",
@@ -468,6 +480,17 @@ const REFUSAL_NAMES = new Map([
   [84, "ray-clip-count"],
   [85, "ray-clip-not-finite"],
   [86, "ray-clip-zero-normal"],
+  [87, "seg-source"],
+  [88, "seg-budget"],
+  [89, "seg-overlap"],
+  [90, "seg-mode"],
+  [91, "seg-part10"],
+  [92, "seg-colour"],
+  [93, "seg-revision"],
+  [94, "seg-contour"],
+  [95, "seg-surface"],
+  [97, "seg-fractional"],
+  [98, "seg-labelmap"],
 ]);
 
 /** A trap marker thrown by the export guard once the instance is poisoned. */
@@ -1136,11 +1159,46 @@ function validateRequest(data) {
   } else if (data.kind === "remote-discard") {
     request.series = u32Field(data.series, "series");
   } else if (
-    data.kind === "construct" || data.kind === "release"
+    data.kind === "construct" || data.kind === "release" || data.kind === "seg-selection"
   ) {
     request.generation = u32Field(data.generation, "generation");
     request.series = u32Field(data.series, "series");
     request.viewport = u32Field(data.viewport, "viewport");
+    if (data.kind === "construct" && data.segSources !== undefined) {
+      if (typeof data.segSources !== "boolean") {
+        throw invalid("InvalidValue", "construct segSources is not a boolean");
+      }
+      request.segSources = data.segSources;
+    }
+    if (data.kind === "seg-selection") {
+      request.residencyId = u32Field(data.residencyId, "residencyId");
+      request.expectedRevision = u32Field(data.expectedRevision, "expectedRevision");
+      request.style = u32Field(data.style, "style");
+      if (request.style > 4) {
+        throw named("seg-mode", "the segmentation style is unavailable");
+      }
+      if (request.style === 0 ? data.buffer !== undefined :
+        !(data.buffer instanceof ArrayBuffer) || data.buffer.byteLength === 0) {
+        throw named("seg-part10", "the segmentation bytes do not match the selection");
+      }
+      // Match the native selection allowance. This is an input precheck;
+      // the worker also prices simultaneous resident owners.
+      if (data.buffer?.byteLength > 64 * 1024 * 1024) {
+        throw named("seg-budget", "the segmentation is larger than the worker allowance");
+      }
+      request.buffer = data.buffer;
+      if (data.remote !== undefined) {
+        const remote = data.remote;
+        if (request.style === 0 || !remote || typeof remote !== "object" ||
+          Object.keys(remote).some((name) => name !== "boundary" && name !== "expected") ||
+          typeof remote.boundary !== "string" || !remote.boundary || /[\r\n]/.test(remote.boundary) ||
+          !Array.isArray(remote.expected) || remote.expected.length !== 3 ||
+          remote.expected.some((uid) => typeof uid !== "string" || !/^[0-9.]{1,64}$/.test(uid))) {
+          throw invalid("InvalidValue", "remote segmentation framing is invalid");
+        }
+        request.remote = [remote.boundary, ...remote.expected].join("\n");
+      }
+    }
   } else if (data.kind === "plane") {
     request.generation = u32Field(data.generation, "generation");
     request.series = u32Field(data.series, "series");
@@ -1171,7 +1229,7 @@ function validateRequest(data) {
     }
     request.thicknessMm = data.thicknessMm;
     request.blend = u32Field(data.blend, "blend");
-  } else if (data.kind === "ray") {
+  } else if (data.kind === "ray" || data.kind === "solid-camera") {
     request.generation = u32Field(data.generation, "generation");
     request.series = u32Field(data.series, "series");
     request.viewport = u32Field(data.viewport, "viewport");
@@ -1180,6 +1238,10 @@ function validateRequest(data) {
     request.panXmm = finiteField(data.panXmm, "panXmm");
     request.panYmm = finiteField(data.panYmm, "panYmm");
     request.zoom = finiteField(data.zoom, "zoom");
+    if (data.kind === "solid-camera") {
+      request.residencyId = u32Field(data.residencyId, "residencyId");
+      request.expectedRevision = u32Field(data.expectedRevision, "expectedRevision");
+    }
   } else if (data.kind === "fusion-local-claim" || data.kind === "fusion-local-bytes" || data.kind === "fusion-local-cancel") {
     request.viewport = u32Field(data.viewport, "viewport");
     request.generation = u32Field(data.generation, "generation");
@@ -1242,7 +1304,7 @@ function validateRequest(data) {
     if (request.function > 2) {
       throw invalid("InvalidValue", "window function is not one of the three");
     }
-  } else if (data.kind === "resize") {
+  } else if (data.kind === "resize" || data.kind === "solid-resize") {
     request.generation = u32Field(data.generation, "generation");
     request.viewport = u32Field(data.viewport, "viewport");
     if (
@@ -1255,6 +1317,11 @@ function validateRequest(data) {
     request.width = data.width;
     request.height = data.height;
     request.dpr = data.dpr;
+    if (data.kind === "solid-resize") {
+      request.series = u32Field(data.series, "series");
+      request.residencyId = u32Field(data.residencyId, "residencyId");
+      request.expectedRevision = u32Field(data.expectedRevision, "expectedRevision");
+    }
   } else if (data.kind === "probe") {
     request.generation = u32Field(data.generation, "generation");
     request.series = u32Field(data.series, "series");
@@ -1386,6 +1453,7 @@ async function runStage(request) {
   if (bound === undefined) {
     throw invalid("InvalidOptions", "a replacement stage names no bound cell");
   }
+  forgetSolid(request.viewport);
   bound.generation = request.generation;
   post({
     kind: "status", id: request.id, ok: true,
@@ -1475,10 +1543,45 @@ function runFusionLocal(request) {
 /** Construct the staged set of one series for one cell's hold. The reply
  * is a status, and its success carries the residency id and the volume's
  * axis extents, D8's reply the page's still-index range reads. */
-function runConstruct(request) {
+// Codec readiness stays inside the worker. It does not publish a
+// refusal or consume the staged source while the decoder loads.
+const CODEC_PENDING = 96;
+const SHARED_VOLUME_DECODE_URL = "/lib/ocelli-wasm-decode/ocelli_wasm.js";
+let sharedVolumeDecoder;
+globalThis.ocelliVolumeCodecAvailability = (uid) =>
+  sharedVolumeDecoder ? Number(sharedVolumeDecoder.volumeCodecAvailable(uid)) : 2;
+globalThis.ocelliBeginVolumeFrame = (length) => sharedVolumeDecoder.beginVolumeFrame(length);
+globalThis.ocelliAppendVolumeFragment = (bytes) => sharedVolumeDecoder.appendVolumeFragment(bytes);
+globalThis.ocelliDecodeVolumeFrame = (uid, desc, photo) => sharedVolumeDecoder.decodeVolumeFrame(uid, desc, photo);
+globalThis.ocelliCopyVolumeFrame = (destination) => sharedVolumeDecoder.copyVolumeFrame(destination);
+globalThis.ocelliDiscardVolumeFrame = () => sharedVolumeDecoder.discardVolumeFrame();
+
+async function ensureSharedVolumeDecoder() {
+  if (sharedVolumeDecoder) return;
+  try {
+    const module = await import(SHARED_VOLUME_DECODE_URL);
+    await module.default();
+    const required = ["volumeCodecAvailable", "beginVolumeFrame", "appendVolumeFragment",
+      "decodeVolumeFrame", "copyVolumeFrame", "discardVolumeFrame"];
+    if (!required.every((name) => typeof module[name] === "function")) {
+      throw new Error("the decode package is missing its volume frame exports");
+    }
+    sharedVolumeDecoder = module;
+  } catch {
+    throw named("decode", "could not initialize the shared volume frame decoder");
+  }
+}
+
+async function runConstruct(request) {
   requireCell(request.viewport);
   checkedGeneration(request.viewport, request.generation);
-  const residency = requireExport("volume_construct")(request.series, request.viewport);
+  const construct = request.segSources ? "volume_construct_seg_sources" : "volume_construct";
+  const execute = requireExport(construct);
+  let residency = execute(request.series, request.viewport);
+  if (!residency && requireExport("volume_refusal_code")() === CODEC_PENDING) {
+    await ensureSharedVolumeDecoder();
+    residency = execute(request.series, request.viewport);
+  }
   if (!residency) {
     replyRefusal(request.id, refusalOfLastCode(), {
       residencyId: 0,
@@ -1487,6 +1590,8 @@ function runConstruct(request) {
     });
     return;
   }
+  const solid = cells.get(request.viewport).solid;
+  if (solid && solid.residencyId !== residency) forgetSolid(request.viewport);
   // D1's ruling: the extents cross as a plain array of three numbers, the
   // contract's shape for every reply, because the wasm-bindgen export
   // answers a typed array and the page adopts plain data only.
@@ -1521,6 +1626,124 @@ function requireResidency(series) {
   return residency;
 }
 
+/** Replace or clear one cell's accepted segmentation against its held revision. */
+function runSegSelection(request) {
+  requireCell(request.viewport);
+  checkedGeneration(request.viewport, request.generation);
+  const residency = requireResidency(request.series);
+  if (residency !== request.residencyId) {
+    throw named("wrong-residency", "the segmentation names a replaced volume");
+  }
+  const change = requireExport(request.remote ? "volume_change_remote_segmentation" : "volume_change_segmentation");
+  let ticket = 0;
+  let len = 0;
+  if (request.buffer !== undefined) {
+    len = request.buffer.byteLength;
+    const wasm = volumeExports();
+    const allocate = requireExport("volume_alloc_segmentation");
+    ticket = bulkModule.holdSessionBytes({
+      memory: wasm.memory,
+      alloc: (length) => allocate(
+        request.viewport, residency, request.expectedRevision, request.style, length,
+      ),
+      bulk_ticket: wasm.volume_bulk_ticket,
+      release_bulk: wasm.volume_release_bulk,
+    }, new Uint8Array(request.buffer), 0);
+    if (ticket === 0) {
+      const refusal = refusalOfLastCode();
+      if (refusal.refusalName !== "unknown-refusal") throw refusal;
+      throw named("seg-budget", "the segmentation bytes could not be staged");
+    }
+  }
+  const fields = [request.viewport, residency, request.expectedRevision, ticket, len, request.style];
+  if (request.remote) fields.push(request.remote);
+  const revision = change(...fields);
+  if (!revision) {
+    const refusal = refusalOfLastCode();
+    if (ticket !== 0) {
+      requireExport("volume_release_bulk")(ticket);
+    }
+    throw refusal;
+  }
+  if (request.style === 4) {
+    cells.get(request.viewport).solid = { series: request.series, residencyId: residency, segRevision: revision };
+    postSolid(request, residency, revision);
+    return;
+  }
+  forgetSolid(request.viewport);
+  post({
+    kind: "status", id: request.id, ok: true,
+    series: request.series, viewport: request.viewport,
+    residencyId: residency, generation: cellGeneration(request.viewport), segRevision: revision,
+  });
+}
+
+function forgetSolid(viewport) {
+  const cell = cells.get(viewport);
+  if (cell?.solid) delete cell.solid;
+}
+
+function solidScale(viewport, residency, revision) {
+  return requireExport("volume_solid_surface_scale")(viewport, residency, revision);
+}
+
+function postSolid(request, residency, revision) {
+  post({
+    kind: "status", id: request.id, ok: true,
+    series: request.series, viewport: request.viewport, residencyId: residency,
+    generation: cellGeneration(request.viewport), segRevision: revision,
+    millimetresPerPixel: solidScale(request.viewport, residency, revision),
+  });
+}
+
+async function runSolidChange(request) {
+  requireCell(request.viewport);
+  checkedGeneration(request.viewport, request.generation);
+  const { viewport, expectedRevision } = request;
+  const residency = requireResidency(request.series);
+  if (residency !== request.residencyId) {
+    throw named("wrong-residency", "the surface change names a replaced volume");
+  }
+  const controls = request.kind === "solid-camera" ? new Float64Array([
+    request.azimuthDeg, request.elevationDeg, request.panXmm, request.panYmm, request.zoom,
+  ]) : null;
+  const apply = () => controls
+    ? guarded("volume_move_solid_surface")(viewport, residency, expectedRevision, controls)
+    : guarded("volume_resize_solid_surface")(
+      viewport, residency, expectedRevision, cells.get(viewport).canvas,
+      request.width, request.height, request.dpr,
+    );
+  if (!apply()) {
+    const refusal = refusalOfLastCode();
+    if (refusal.refusalName !== "device-lost" || await recoverVolume() !== 1 || !cells.get(viewport)?.solid) {
+      throw refusal;
+    }
+    checkedGeneration(viewport, request.generation);
+    if (!apply()) throw refusalOfLastCode();
+  }
+  postSolid(request, residency, expectedRevision);
+}
+
+async function recoverVolume() {
+  let rebuilt;
+  try {
+    rebuilt = await guardedAsync("volumeRecover");
+  } catch (error) {
+    if (poisoned || error instanceof TrapSignal) throw error;
+    return 0;
+  }
+  if (rebuilt === 1) {
+    for (const [viewport, cell] of cells) {
+      const solid = cell.solid;
+      if (solid && !solidScale(viewport, solid.residencyId, solid.segRevision)) {
+        forgetSolid(viewport);
+        post({ kind: "solid-fallback", viewport, generation: cell.generation, ...solid });
+      }
+    }
+  }
+  return rebuilt;
+}
+
 /** Draw one plane and answer the flattened facts, D9's applied window
  * included. */
 function runPlane(request) {
@@ -1539,6 +1762,7 @@ function runPlane(request) {
     });
     return;
   }
+  forgetSolid(request.viewport);
   const record = requireExport("volume_facts")(request.viewport);
   post({
     kind: "facts", id: request.id, ok: true,
@@ -1600,6 +1824,7 @@ function runSlab(request) {
     replyRefusal(request.id, refusalOfLastCode(), context);
     return;
   }
+  forgetSolid(request.viewport);
   const record = requireExport("volume_slab_facts")(request.viewport);
   post({
     kind: "slabFacts", id: request.id, ok: true,
@@ -1675,7 +1900,7 @@ function flushRays() {
 async function recoverRays(count) {
   let rebuilt = 0;
   try {
-    rebuilt = await guardedAsync("volumeRecover");
+    rebuilt = await recoverVolume();
   } catch (error) {
     if (poisoned || error instanceof TrapSignal) {
       replyRayBatch(count, null, error);
@@ -1777,7 +2002,7 @@ function rayAppearanceMatches(facts, change) {
     && facts.diffuse === 0 && facts.planes.length === 0;
 }
 
-async function runRayAppearance(request) {
+function runRayAppearance(request) {
   requireCell(request.viewport);
   checkedGeneration(request.viewport, request.generation);
   const residency = requireResidency(request.series);
@@ -1790,9 +2015,6 @@ async function runRayAppearance(request) {
   }
   const code = record.getUint32(0, true);
   if (code !== 0) {
-    if (code === 32) {
-      try { await guardedAsync("volumeRecover"); } catch { /* Preserve the triggering refusal. */ }
-    }
     throw named(REFUSAL_NAMES.get(code) ?? "unknown-refusal", "the ray appearance refused");
   }
   if (record.getUint32(4, true) !== residency) throw named("wrong-residency", "the applied appearance names a different residency");
@@ -1816,6 +2038,7 @@ function replyRay(request, residency, record, at) {
     });
     return;
   }
+  forgetSolid(request.viewport);
   post({
     kind: "rayFacts", id: request.id, ok: true, residencyId: residency,
     viewport: request.viewport, generation: cellGeneration(request.viewport),
@@ -2047,7 +2270,7 @@ function fusionInitialWindow(reply) {
     : null;
 }
 
-function runFusion(request) {
+async function runFusion(request) {
   requireCell(request.viewport);
   const generation = checkedGeneration(request.viewport, request.generation);
   if (request.kind === "fusion-release") {
@@ -2074,6 +2297,10 @@ function runFusion(request) {
   writeFusionCommand(command, request, drawing);
   const execute = requireExport(drawing ? "volume_fusion_draw" : "volume_fusion_prepare");
   if (!execute(command, reply)) throw named("fusion-unavailable", "the fusion record length refused");
+  if (!drawing && reply.getUint32(0, true) === CODEC_PENDING) {
+    await ensureSharedVolumeDecoder();
+    if (!execute(command, reply)) throw named("fusion-unavailable", "the fusion record length refused");
+  }
   const ticket = fusionTicketOf(reply, request);
   const header = { id: request.id, ok: true, viewport: request.viewport, generation, ...ticket };
   if (!drawing) {
@@ -2150,6 +2377,7 @@ function runRelease(request) {
   requireCell(request.viewport);
   checkedGeneration(request.viewport, request.generation);
   const released = requireExport("volume_release")(request.series, request.viewport);
+  if (released) forgetSolid(request.viewport);
   post({
     kind: "status", id: request.id, ok: true,
     series: request.series, viewport: request.viewport,
@@ -2221,7 +2449,11 @@ async function dispatch(data) {
     } else if (request.kind === "remote-discard") {
       runRemoteDiscard(request);
     } else if (request.kind === "construct") {
-      runConstruct(request);
+      await runConstruct(request);
+    } else if (request.kind === "seg-selection") {
+      runSegSelection(request);
+    } else if (request.kind === "solid-camera" || request.kind === "solid-resize") {
+      await runSolidChange(request);
     } else if (request.kind === "plane") {
       runPlane(request);
     } else if (request.kind === "slab") {
@@ -2231,11 +2463,11 @@ async function dispatch(data) {
     } else if (request.kind === "fusion-local-claim" || request.kind === "fusion-local-bytes" || request.kind === "fusion-local-cancel") {
       runFusionLocal(request);
     } else if (request.kind === "fusion-prepare" || request.kind === "fusion" || request.kind === "fusion-release") {
-      runFusion(request);
+      await runFusion(request);
     } else if (request.kind === "fusion-probe") {
       runFusionProbe(request);
     } else if (request.kind === "rayAppearance") {
-      await runRayAppearance(request);
+      runRayAppearance(request);
     } else if (request.kind === "window") {
       runWindow(request);
     } else if (request.kind === "resize") {
@@ -2250,11 +2482,13 @@ async function dispatch(data) {
       await runRelease(request);
     }
   } catch (error) {
-    if (error?.refusalName === "device-lost") {
+    // A solid change owns its one recovery and optional retry. Other
+    // operations keep their triggering refusal while recovery redraws
+    // held requests before the next FIFO operation.
+    const handledSolid = request?.kind === "solid-camera" || request?.kind === "solid-resize";
+    if (error?.refusalName === "device-lost" && !handledSolid) {
       try {
-        // The lost operation stays refused. Recovery redraws the held
-        // requests before the next FIFO operation can address the device.
-        await guardedAsync("volumeRecover");
+        await recoverVolume();
       } catch {
         // Keep the triggering refusal. A trapped rebuild already reports
         // its trap and leaves the realm poisoned.

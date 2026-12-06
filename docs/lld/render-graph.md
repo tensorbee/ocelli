@@ -1,6 +1,6 @@
 # Render graph
 
-**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253, F-255, F-254, F-256
+**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253, F-255, F-254, F-256, F-251
 **Last updated:** 2026-12-06
 
 HLD section 22's graph and scheduler, made into `crates/ocelli-render::graph`.
@@ -291,6 +291,16 @@ before a cut and before a stamp write. A grid product that does not fit in
 `u32` is `ProgressError::Grid`. Coarser levels are not uploaded.
 `ProgressReport` returns `present_count` and `dims[2]`. `sync_volume` takes
 the same `&ResolvedAdapter` `upload_brick` already requires.
+
+## Solid segmentation surfaces
+
+The volume graph stages the selected triangle vertices, indices and
+depth attachment before its next tick. The mesh uses the volume
+camera's patient transform and an opaque depth-tested draw. The
+worker retains the accepted mesh through a refused replacement.
+MPR uses the same admitted triangle geometry for plane cuts.
+Tier C can present planar overlays and answers a named refusal for
+a solid mesh.
 
 ## Volume ray
 

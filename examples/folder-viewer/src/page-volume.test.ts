@@ -40,13 +40,14 @@ const constants = new Map(declarations
 
 function page(names: string[], globals: Record<string, unknown> = {}) {
   if (names.includes("volumeSeriesId")) names = [...names, "volumeNextSeriesId"];
+  if (names.includes("changeMprSeg")) names = [...new Set([...names, "canChangeMprSeg"])];
   if (names.some(name => ["volumeConstructCell", "volumeSendPlane", "volumeSendWindow", "volumeSendProbe", "volumeLeaveCell"].includes(name))) {
     names = [...new Set([...names, "volumeViewportSeries"])];
   }
   if (names.some(name => ["loadSeries", "volumeSetMode", "volumeLeaveCell", "volumePrepareCell"].includes(name))) {
     names = [...new Set([...names, "volumeFusionSourceLeaving", "volumeFusionLeave"])];
   }
-  const context = createContext({ Error, AbortController, Number, Map, Set, Array, Object, Promise, JSON, Math, Boolean, String, isNaN, parseInt, parseFloat, viewports: [], ...globals });
+  const context = createContext({ Error, AbortController, Number, Map, Set, Array, Object, Promise, JSON, Math, Boolean, String, isNaN, parseInt, parseFloat, viewports: [], acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null, remoteConfigSettled: true, remoteStagedMeta: null, ...globals });
   for (const [name, text] of constants) {
     if (names.includes(name) && /^(VOLUME|FUSION)_/.test(name)) runInContext(text, context);
   }
@@ -62,6 +63,160 @@ function page(names: string[], globals: Record<string, unknown> = {}) {
     return fn(...args);
   } };
 }
+
+describe("F251 MPR segmentation publication", () => {
+  it("offers Surface Segmentation as an overlay and isolates its outline style", () => {
+    const surface = { file: { name: "mesh.dcm" }, info: { overlayKind: "surface", seriesUid: "1.2.3" } };
+    const binary = { file: { name: "mask.dcm" }, info: { overlayKind: "seg-binary" } };
+    const acquired = {
+      file: { name: "slice.dcm" }, info: { seriesUid: "1.2.4", frames: 1, modality: "CT" },
+    };
+    const series = new Map<string, unknown>();
+    let offered: unknown;
+    const picker = {
+      rows: [binary, surface], binaryStyle: "both",
+      file: { value: "1", disabled: false }, style: { value: "both", disabled: false },
+      apply: { disabled: false }, clear: { disabled: false },
+    };
+    const p = page(["groupSeries", "numeric", "syncAcquiredSegPicker", "mprCell"], {
+      FRAME_LIST_CAP: 100, seriesList: [], seriesByKey: series, drawable: () => true,
+      videoImage: () => false, showAcquiredSegPicker: (rows: unknown) => { offered = rows; },
+      activeViewport: () => null, acquiredSegControls: picker,
+    });
+    p.call("groupSeries", [acquired, surface, binary]);
+    expect([...series.keys()]).toEqual(["uid:1.2.4"]);
+    expect(offered).toEqual([surface, binary]);
+    p.call("syncAcquiredSegPicker");
+    expect(picker.style).toEqual({ value: "outline", disabled: true });
+    picker.file.value = "0";
+    p.call("syncAcquiredSegPicker");
+    expect(picker.style).toEqual({ value: "both", disabled: false });
+  });
+
+  it("changes the accepted revision only for the current cell, generation and residency", async () => {
+    const vp = {
+      cell: 2, mprMode: "oblique", mprGeneration: 3, mprResidency: 7,
+      mprFacts: { width: 4 }, mprShownSnap: { mode: "oblique" },
+      mprSeg: { selected: true, generation: 3, residencyId: 7, revision: 4 },
+    };
+    const buffer = new ArrayBuffer(5);
+    const controls = {
+      rows: [{ file: { size: 5, arrayBuffer: async () => buffer } }],
+      file: { value: "0" }, style: { value: "both" }, notice: { textContent: "" },
+    };
+    let response: ((value: unknown) => void) | undefined;
+    let sent: unknown;
+    let transferred: unknown;
+    const p = page(["changeMprSeg", "mprSegState", "mprCell"], {
+      acquiredSegControls: controls, volumeNextId: 1, remoteOwns: () => false,
+      volumeViewportSeries: () => 5, syncAcquiredSegPicker: () => undefined, volumeSchedule: () => undefined,
+      volumeSend: (message: unknown, transfer: unknown, reply: (value: unknown) => void) => {
+        sent = message;
+        transferred = transfer;
+        response = reply;
+        return true;
+      },
+    });
+    const request = p.call("changeMprSeg", vp, controls, false);
+    await vi.waitFor(() => expect(response).toBeTypeOf("function"));
+    expect(sent).toMatchObject({
+      kind: "seg-selection", viewport: 2, generation: 3, residencyId: 7,
+      series: 5, expectedRevision: 4, style: 3, buffer,
+    });
+    expect(transferred).toEqual([buffer]);
+    response?.({ ok: false, name: "seg-source" });
+    await request;
+    expect(vp.mprSeg.revision).toBe(4);
+    expect(controls.notice.textContent).toContain("seg-source");
+
+    const cleared = p.call("changeMprSeg", vp, controls, true);
+    expect(sent).toMatchObject({ style: 0, expectedRevision: 4 });
+    expect(transferred).toBeNull();
+    response?.({ ok: true, viewport: 2, generation: 3, residencyId: 7, series: 5, segRevision: 5 });
+    await cleared;
+    expect(vp.mprSeg).toMatchObject({ revision: 5, selected: false });
+
+    response = undefined;
+    const afterReplace = p.call("changeMprSeg", vp, controls, false);
+    await vi.waitFor(() => expect(response).toBeTypeOf("function"));
+    vp.mprGeneration += 1;
+    (response as typeof response | ((value: unknown) => void))?.({
+      ok: true, viewport: 2, generation: 3, residencyId: 7, series: 5, segRevision: 6,
+    });
+    await afterReplace;
+    expect(p.call("mprSegState", vp)).toBeNull();
+    expect(vp.mprSeg.revision).toBe(5);
+  });
+
+  it("applies camera and resize receipts only to the current opaque surface", () => {
+    const control = { azimuthDeg: 180, elevationDeg: 0, panXmm: 2, panYmm: 0, zoom: 1.5 };
+    const state = { generation: 3, residencyId: 7, revision: 4, solid: true, box: [200, 200] };
+    const vp = {
+      cell: 2, mprMode: "solid", mprGeneration: 3, mprResidency: 7, mprSeg: state,
+      mprShownSnap: { mode: "solid", controls: null, ray: {} },
+    };
+    const messages: unknown[] = [];
+    const callbacks: Array<(reply: unknown) => void> = [];
+    const layout = vi.fn();
+    const p = page(["volumeSendSolid", "mprSegState"], {
+      volumeNextId: 10, volumeViewportSeries: () => 5, volumeLayout: layout,
+      volumeSend: (message: unknown, _transfer: unknown, callback: (reply: unknown) => void) => {
+        messages.push(message);
+        callbacks.push(callback);
+        return true;
+      },
+    });
+    const accepted = {
+      ok: true, viewport: 2, generation: 3, series: 5,
+      residencyId: 7, segRevision: 4, millimetresPerPixel: 0.2,
+    };
+    p.call("volumeSendSolid", vp, "solid-camera", control);
+    p.call("volumeSendSolid", vp, "solid-camera", { ...control, zoom: 2 });
+    callbacks.shift()?.({ ...accepted, id: 10 });
+    expect(vp.mprShownSnap.controls).toBeNull();
+    callbacks.shift()?.({ ...accepted, id: 11 });
+    expect(vp.mprShownSnap.controls).toMatchObject({ zoom: 2 });
+    expect(messages[1]).toMatchObject({
+      kind: "solid-camera", viewport: 2, generation: 3, series: 5,
+      residencyId: 7, expectedRevision: 4, zoom: 2,
+    });
+    p.call("volumeSendSolid", vp, "solid-resize", { width: 330, height: 250, dpr: 2 });
+    callbacks.shift()?.({ ...accepted, id: 12 });
+    expect(layout).toHaveBeenCalledOnce();
+    expect(state.box).toEqual([330, 250]);
+    p.call("volumeSendSolid", vp, "solid-resize", { width: 600, height: 250, dpr: 2 });
+    vp.mprGeneration += 1;
+    callbacks.shift()?.({ ...accepted, id: 13 });
+    expect(layout).toHaveBeenCalledOnce();
+    expect(state.box).toEqual([330, 250]);
+  });
+
+  it("preserves a replacement surface when an older recovery fallback arrives", () => {
+    const plane = { mode: "acquired", index: 0, rotation: 0 };
+    const solid = { mode: "solid", rotation: 0 };
+    const selection = { generation: 3, residencyId: 7, revision: 5, selected: true, solid: true, plane };
+    const vp = {
+      cell: 2, mprMode: "solid", mprGeneration: 3, mprResidency: 7,
+      mprSeg: selection, mprShownSnap: solid,
+    };
+    const restore = vi.fn();
+    const status = { textContent: "" };
+    const p = page(["volumeSolidFallback", "mprSegState", "mprCell"], {
+      viewports: [null, null, vp], volumeViewportSeries: () => 5, volumeRefusalRestore: restore, status,
+    });
+    const fallback = { viewport: 2, generation: 3, series: 5, residencyId: 7, segRevision: 5 };
+    p.call("volumeSolidFallback", { ...fallback, generation: 2 });
+    p.call("volumeSolidFallback", { ...fallback, segRevision: 4 });
+    expect(vp.mprShownSnap).toBe(solid);
+    expect(selection.selected).toBe(true);
+    expect(restore).not.toHaveBeenCalled();
+    p.call("volumeSolidFallback", fallback);
+    expect(vp.mprShownSnap).toBe(plane);
+    expect(selection.selected).toBe(false);
+    expect(restore).toHaveBeenCalledWith(vp);
+    expect(status.textContent).toContain("orthographic plane is shown");
+  });
+});
 
 describe("F255 3D volume presentation", () => {
   it.each(["resolve", "reject"])("a retired file read cannot %s into the replacement stage", async (settle) => {
@@ -2147,6 +2302,23 @@ describe("F253 slice 5 page halves", () => {
     expect(scheduled).toBe(3);
     expect(slabCell.mprDrawnSlab).toBe(false);
     expect(slabCell.mprDrawnThickness).toBe(0);
+  });
+
+  it("refreshes remote segmentation actions only after the drawn slab flag changes", () => {
+    const vp = { cell: 0, mprResidency: 9, mprDrawnSlab: false, mprDrawnThickness: 0 };
+    const syncRemoteSegmentationActions = vi.fn(() => vp.mprDrawnSlab);
+    const p = page(["volumeEvents"], {
+      activeCell: 0, viewports: [vp], remoteConfig: {}, mprCell: () => true,
+      syncRemoteSegmentationActions, volumeSchedule: () => undefined,
+      syncVolumeBar: () => undefined, valueState: { cell: -1, column: -1, row: -1 },
+    });
+    const presented = { kind: "presented", viewport: 0, residency: 9 };
+    p.call("volumeEvents", [
+      { ...presented, slabThickness: 4 },
+      { ...presented, slabThickness: 6 },
+      { ...presented, slabThickness: 0 },
+    ]);
+    expect(syncRemoteSegmentationActions.mock.results.map(result => result.value)).toEqual([true, false]);
   });
 
   it("re-reads the other cells when the held slab's charge changes at an equal thickness, D2 of slice 5 review pass 2", () => {

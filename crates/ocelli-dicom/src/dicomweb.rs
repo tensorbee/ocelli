@@ -16,7 +16,8 @@ use serde_json::{Map, Number, Value};
 use uriparse::URIReference;
 
 use crate::{
-    MetadataElement, MetadataSet, ParseError, ParseLimits, ParsedDicom, PersonName, Tag,
+    MetadataElement, MetadataSet, OverlayPart10, ParseError, ParseLimits, ParsedDicom, PersonName,
+    Tag,
     frame_open::{PreparedVideoError, PreparedVideoInstance, prepare_parsed_video_instance},
     parse_part10, parse_part10_with_limits,
 };
@@ -258,9 +259,9 @@ pub fn is_valid_uid(uid: &str) -> bool {
     })
 }
 
-const TAG_STUDY_INSTANCE_UID: Tag = Tag(0x0020, 0x000D);
-const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
-const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
+pub(crate) const TAG_STUDY_INSTANCE_UID: Tag = Tag(0x0020, 0x000D);
+pub(crate) const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
+pub(crate) const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
 
 /// Reads one UID attribute from a parsed Part 10 object. The element must be
 /// present, carry the UI VR, and hold exactly one value. One trailing NULL
@@ -289,14 +290,29 @@ fn instance_uid_text(
         }
         _ => return Err(ExpectedIdentityError::InvalidValue),
     };
-    let trimmed = match text.strip_suffix('\0') {
-        Some(stripped) => stripped,
-        None => text,
-    };
-    if !is_valid_uid(trimmed) {
-        return Err(ExpectedIdentityError::InvalidValue);
-    }
-    Ok(trimmed.to_string())
+    Ok(validated_instance_uid_text(text)?.to_owned())
+}
+
+pub(crate) fn validated_instance_uid_text(text: &str) -> Result<&str, ExpectedIdentityError> {
+    let trimmed = text.strip_suffix('\0').unwrap_or(text);
+    is_valid_uid(trimmed)
+        .then_some(trimmed)
+        .ok_or(ExpectedIdentityError::InvalidValue)
+}
+
+/// Refusal while selecting one borrowed Part 10 overlay from WADO-RS.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum RemoteOverlayEnvelopeError {
+    /// The bounded MIME selection could not admit one DICOM part.
+    #[error(transparent)]
+    Framing(#[from] SourceError),
+    /// The selected part does not have usable File Meta Information.
+    #[error(transparent)]
+    Part10(#[from] ParseError),
+    /// The MIME part's explicit syntax disagrees with the Part 10 syntax.
+    #[error("the overlay part transfer syntax disagrees with File Meta")]
+    TransferSyntax,
 }
 
 /// Validates a parsed instance's identity against the requested triple.
@@ -533,6 +549,44 @@ pub trait SeriesSource {
 pub struct DicomwebSource;
 
 impl DicomwebSource {
+    /// Borrow one Part 10 overlay from an admitted single-instance WADO-RS body.
+    /// The caller owns and charges the original response buffer. MIME provider
+    /// scratch must fit in its remaining byte allowance while the body is live.
+    ///
+    /// # Errors
+    /// Refuses an oversized response, incompatible MIME representation, unreadable
+    /// File Meta, or contradictory explicit MIME transfer syntax.
+    pub fn overlay_part10<'a>(
+        &self,
+        raw: &'a [u8],
+        boundary: &str,
+        encoded_max: usize,
+        scratch_max: usize,
+    ) -> Result<OverlayPart10<'a>, RemoteOverlayEnvelopeError> {
+        if raw.len() > encoded_max {
+            return Err(SourceError::SizeLimit.into());
+        }
+        let parts = parse_multipart_with_workspace(raw, boundary, Some(1), Some(scratch_max))?;
+        let [part] = parts.as_slice() else {
+            return Err(SourceError::InvalidMultipart.into());
+        };
+        if !normalized_media_type(&part.media_type)
+            .is_some_and(|(base, _)| base == "application/dicom")
+        {
+            return Err(SourceError::InvalidPartMediaType { part: 0 }.into());
+        }
+        let bytes = raw
+            .get(part.range.clone())
+            .ok_or(SourceError::InvalidMultipart)?;
+        let overlay = OverlayPart10::new(bytes)?;
+        if let Some(syntax) = media_type_parameter(&part.media_type, "transfer-syntax")
+            && syntax != overlay.transfer_syntax_uid()
+        {
+            return Err(RemoteOverlayEnvelopeError::TransferSyntax);
+        }
+        Ok(overlay)
+    }
+
     /// Consume borrowed response bytes against explicit limits.
     ///
     /// # Errors
@@ -653,6 +707,15 @@ fn parse_multipart(
     boundary: &str,
     max_parts: Option<usize>,
 ) -> Result<Vec<MultipartPart>, SourceError> {
+    parse_multipart_with_workspace(bytes, boundary, max_parts, None)
+}
+
+fn parse_multipart_with_workspace(
+    bytes: &[u8],
+    boundary: &str,
+    max_parts: Option<usize>,
+    scratch_max: Option<usize>,
+) -> Result<Vec<MultipartPart>, SourceError> {
     if !valid_boundary(boundary) {
         return Err(SourceError::InvalidMultipartBoundary);
     }
@@ -683,11 +746,25 @@ fn parse_multipart(
         cursor += 2;
         let header_end =
             find_from(bytes, b"\r\n\r\n", cursor).ok_or(SourceError::InvalidMultipart)?;
-        let headers = parse_part_headers(
-            bytes
-                .get(cursor..header_end)
-                .ok_or(SourceError::InvalidMultipart)?,
-        )?;
+        let header_bytes = bytes
+            .get(cursor..header_end)
+            .ok_or(SourceError::InvalidMultipart)?;
+        if let Some(scratch_max) = scratch_max {
+            if max_parts.is_some_and(|max| parts.len() >= max) {
+                return Err(SourceError::SizeLimit);
+            }
+            // Bounds the header reference pairs, materialized MIME parameters,
+            // their strings, and the single part's marker and range records.
+            let workspace = header_bytes
+                .len()
+                .checked_mul(64)
+                .and_then(|size| size.checked_add(1024))
+                .ok_or(SourceError::SizeLimit)?;
+            if workspace > scratch_max {
+                return Err(SourceError::SizeLimit);
+            }
+        }
+        let headers = parse_part_headers(header_bytes)?;
         let payload_start = header_end + 4;
         let delimiter = [b"\r\n--".as_slice(), boundary.as_bytes()].concat();
         let mut search = payload_start;

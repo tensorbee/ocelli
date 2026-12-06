@@ -1,29 +1,23 @@
 //! The codec helpers the remote route and the volume route share.
 //!
-//! Review D2 of F-203 slice C2a pass 1: the registry builder, the native
-//! container reader, the byte-order answer and the encapsulated frame
-//! extraction lived only in `remote.rs`, which the `decode-worker` feature
-//! gates, so the volume worker could not decode through the registry
-//! without a second copy of each. They live here, compiled under either
-//! the `decode-worker` or the `volume-worker` feature, and both routes
-//! call this one copy: the remote route for its staged frames, the volume
-//! route for its slices. Every container reader is the codec's own
-//! [`RawDecoder`] edge, so the second native-container reader beside it is
-//! gone, which is review S4.
+//! Native frame extraction and encapsulated frame indexing are shared by
+//! the remote decoder and the volume assembler. The browser volume module
+//! calls the decoder package for compressed samples. The decoder package
+//! and native volume tests build the same image codec registry.
 //!
 //! The refusals are this module's own [`SharedCodecError`], which each
 //! route maps onto its own vocabulary, so no behaviour moves.
 
+use ocelli_codec::RawDecoder;
+#[cfg(any(feature = "decode-worker", not(target_arch = "wasm32")))]
 use ocelli_codec::{
-    RawDecoder, Registry, register_htj2k_decoders, register_jpeg_decoders,
-    register_jpeg2000_decoders, register_jpegls_decoders, register_jpegxl_decoders,
-    register_native_and_rle_decoders,
+    Registry, register_htj2k_decoders, register_jpeg_decoders, register_jpeg2000_decoders,
+    register_jpegls_decoders, register_jpegxl_decoders, register_native_and_rle_decoders,
 };
 use ocelli_core::Stored;
-use ocelli_dicom::{
-    DefaultDicomObject, DispatchPath, EncapsulatedFrameIndex, MetadataSet, PaddingRange,
-    ParsedDicom, Tag, VR,
-};
+#[cfg(any(feature = "decode-worker", not(target_arch = "wasm32")))]
+use ocelli_dicom::{DefaultDicomObject, EncapsulatedFrameIndex};
+use ocelli_dicom::{DispatchPath, MetadataSet, PaddingRange, ParsedDicom, Tag, VR};
 use ocelli_pixel::{ByteOrder, PhotometricInterpretation, StoredRange};
 
 /// Pixel Data, the one element the projection keeps out of the metadata.
@@ -41,6 +35,7 @@ pub(crate) enum SharedCodecError {
 }
 
 /// Owned encoded bytes and the checked frame spans built once per parse.
+#[cfg(any(feature = "decode-worker", not(target_arch = "wasm32")))]
 pub(crate) struct EncodedFrames {
     /// Every fragment's bytes, concatenated in frame order.
     pub(crate) bytes: Vec<u8>,
@@ -49,6 +44,7 @@ pub(crate) struct EncodedFrames {
 }
 
 /// Total encoded bytes across the encapsulated pixel fragments.
+#[cfg(any(feature = "decode-worker", not(target_arch = "wasm32")))]
 fn encapsulated_total(object: &DefaultDicomObject) -> Result<usize, SharedCodecError> {
     let Some(element) = object.get(PIXEL_DATA) else {
         return Err(SharedCodecError::Attribute);
@@ -66,6 +62,7 @@ fn encapsulated_total(object: &DefaultDicomObject) -> Result<usize, SharedCodecE
 /// Extract one instance's encapsulated frames into owned bytes with one
 /// checked span per frame. `None` when the transfer syntax is not
 /// encapsulated, so a native caller keeps its own container reader.
+#[cfg(any(feature = "decode-worker", not(target_arch = "wasm32")))]
 pub(crate) fn cache_encoded_frames(
     parsed: &ParsedDicom,
     frames: usize,
@@ -100,6 +97,7 @@ pub(crate) fn cache_encoded_frames(
 }
 
 /// The registry every image decoder family registers into.
+#[cfg(any(feature = "decode-worker", not(target_arch = "wasm32")))]
 pub(crate) fn build_registry() -> Result<Registry, SharedCodecError> {
     let mut registry = Registry::new();
     register_native_and_rle_decoders(&mut registry).map_err(|_| SharedCodecError::Decode)?;

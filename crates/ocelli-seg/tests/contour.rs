@@ -72,6 +72,34 @@ fn open_line_paints_the_stroke_only() {
 }
 
 #[test]
+fn clipping_keeps_the_original_directed_stroke_phase() {
+    // These partially visible lines cross a 4-by-4 grid with slope 1/2 or
+    // its transpose. In each direction a half step stays on the preceding
+    // minor sample. The visible stroke therefore changes when reversed.
+    for ((x, y, other_x, other_y), expected) in [
+        ((-2.0, -1.0, 6.0, 3.0), [0, 1, 6, 7]),
+        ((6.0, 3.0, -2.0, -1.0), [0, 5, 6, 11]),
+        ((-1.0, -2.0, 3.0, 6.0), [0, 4, 9, 13]),
+        ((3.0, 6.0, -1.0, -2.0), [0, 5, 9, 14]),
+        ((4.0, -2.0, 0.0, 6.0), [3, 7, 10, 14]),
+        ((0.0, 6.0, 4.0, -2.0), [3, 6, 10, 13]),
+    ] {
+        let line = contour(
+            ContourGeometricType::OpenPlanar,
+            vec![at(x, y), at(other_x, other_y)],
+        );
+        let mut out = [0_u8; 64];
+        assert_eq!(paint(&line, 4, 4, &mut out), Ok(()));
+        let visible: Vec<_> = out
+            .chunks_exact(4)
+            .enumerate()
+            .filter_map(|(index, pixel)| (pixel == [10, 20, 30, 128]).then_some(index))
+            .collect();
+        assert_eq!(visible, expected);
+    }
+}
+
+#[test]
 fn open_nonplanar_uses_the_same_stroke_on_the_plane() {
     let line = contour(
         ContourGeometricType::OpenNonplanar,

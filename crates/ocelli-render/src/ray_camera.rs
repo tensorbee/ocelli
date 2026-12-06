@@ -51,6 +51,9 @@ pub enum VolumeRayCameraError {
     /// The fitted ray parameters cannot be represented.
     #[error("volume camera fit is not finite")]
     Fit,
+    /// Surface geometry does not provide nonempty finite drawable bounds.
+    #[error("invalid solid surface bounds")]
+    SurfaceBounds,
 }
 
 /// An orthographic volume camera and the affine ray grid it sends to a
@@ -77,6 +80,7 @@ pub struct VolumeRayCamera {
     geometry: RayGeometry,
     diameter_mm: f64,
     light_in_volume: [f64; 3],
+    pan_mm: [f64; 2],
 }
 
 impl VolumeRayCamera {
@@ -210,7 +214,22 @@ impl VolumeRayCamera {
             },
             diameter_mm: diameter,
             light_in_volume: forward.map(|component| -component),
+            pan_mm,
         })
+    }
+
+    /// Fit an opaque patient-space surface with the same orbit, pan and
+    /// zoom as this cell. Its stable bounds determine its own fit and depth.
+    ///
+    /// # Errors
+    /// Returns a named refusal for nonfinite, reversed, or empty mesh bounds
+    /// or an unrepresentable clip transform.
+    pub fn fit_solid_surface(
+        &self,
+        min: Pt<World>,
+        max: Pt<World>,
+    ) -> Result<crate::solid_surface::SolidSurfaceCamera, VolumeRayCameraError> {
+        crate::solid_surface::SolidSurfaceCamera::fit(self, self.diameter_mm, self.pan_mm, min, max)
     }
 
     pub(crate) fn uniform(
