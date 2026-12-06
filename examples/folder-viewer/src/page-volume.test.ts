@@ -47,7 +47,8 @@ function page(names: string[], globals: Record<string, unknown> = {}) {
   if (names.some(name => ["loadSeries", "volumeSetMode", "volumeLeaveCell", "volumePrepareCell"].includes(name))) {
     names = [...new Set([...names, "volumeFusionSourceLeaving", "volumeFusionLeave"])];
   }
-  const context = createContext({ Error, AbortController, Number, Map, Set, Array, Object, Promise, JSON, Math, Boolean, String, isNaN, parseInt, parseFloat, viewports: [], acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null, remoteConfigSettled: true, remoteStagedMeta: null, ...globals });
+  if (names.includes("onPointerDown")) names = [...new Set([...names, "beginSegGesture"])];
+  const context = createContext({ Error, AbortController, Number, Map, Set, Array, Object, Promise, JSON, Math, Boolean, String, isNaN, parseInt, parseFloat, viewports: [], activeCell: -1, retireSegFile: vi.fn(), segEditGesture: null, segEditJob: null, syncSegEditor: vi.fn(), cancelSegGesture: vi.fn(), hideSegCursor: vi.fn(), acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null, remoteConfigSettled: true, remoteStagedMeta: null, ...globals });
   for (const [name, text] of constants) {
     if (names.includes(name) && /^(VOLUME|FUSION)_/.test(name)) runInContext(text, context);
   }

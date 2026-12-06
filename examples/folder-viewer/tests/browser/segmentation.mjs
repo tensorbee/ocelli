@@ -4,7 +4,7 @@
 // column covers displayed column 1 in both rows, including index -0.25.
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -1113,13 +1113,15 @@ async function exerciseSolidSurface(page, tier, bound, devices, testRecovery, pe
   return { tier, gpu: bound.gpu, first, turned, zoomed, panned, reset, resized, recovery: testRecovery, peer: Boolean(peer) };
 }
 
+function segmentationTierArgs(tier) {
+  if (tier === "A") return GPU_ARGS;
+  if (tier === "C") return TIER_C_ARGS;
+  return ["--use-gl=angle", process.platform === "darwin" ? "--use-angle=metal" : "--use-angle=vulkan",
+    "--ignore-gpu-blocklist"];
+}
+
 export async function mprOverlay(url, chromium, fixtures, tier) {
-  const webglArgs = [
-    "--use-gl=angle", process.platform === "darwin" ? "--use-angle=metal" : "--use-angle=vulkan",
-    "--ignore-gpu-blocklist",
-  ];
-  const args = tier === "B" ? webglArgs : tier === "A" ? GPU_ARGS : TIER_C_ARGS;
-  const browser = await chromium.launch({ headless: true, args });
+  const browser = await chromium.launch({ headless: true, args: segmentationTierArgs(tier) });
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
     const errors = [];
@@ -1344,6 +1346,323 @@ async function remoteSegmentation(url, chromium, scratch) {
   }
 }
 
+function writeEditingFixtures(folder, uid = 264) {
+  // PS3.3 C.7.6.2.1.1. Five source samples each way, row 0.7 mm
+  // and column 0.5 mm. Modality samples are stored 20 times slope 2.
+  // Whole-volume interpolation uses consecutive one-millimetre IPPs.
+  for (const [index, z] of [0, 1, 2].entries()) {
+    const instance = "2.25." + uid + "10" + index;
+    const pixels = Buffer.concat([Buffer.alloc(25, 20), Buffer.alloc(1)]);
+    writeFileSync(join(folder, "ct-" + index + ".dcm"), part10(CT, instance, [
+      txt(8, 0x60, "CS", "CT"), txt(8, 0x103e, "LO", "Editing series"),
+      txt(0x20, 0xd, "UI", "2.25." + uid + "001"), txt(0x20, 0xe, "UI", "2.25." + uid + "002"),
+      txt(0x20, 0x11, "IS", 1), txt(0x20, 0x13, "IS", index + 1),
+      txt(0x20, 0x32, "DS", "0\\0\\" + z), txt(0x20, 0x37, "DS", IOP),
+      txt(0x20, 0x52, "UI", "2.25." + uid + "003"), txt(0x18, 0x50, "DS", 2),
+      ...imageAttributes(5, 8, 5),
+      txt(0x28, 0x30, "DS", "0.7\\0.5"), txt(0x28, 0x1050, "DS", 128), txt(0x28, 0x1051, "DS", 256),
+      txt(0x28, 0x1052, "DS", 0), txt(0x28, 0x1053, "DS", 2), txt(0x28, 0x1054, "LO", "HU"),
+      longEl(0x7fe0, 0x10, "OB", pixels),
+    ]));
+  }
+}
+
+async function editingPixels(page, marked = []) {
+  const expected = Array.from({ length: 25 }, (_, i) => marked.includes(i) ? 148 : 40);
+  await page.waitForFunction(want => {
+    const canvas = document.querySelector(".cell.active canvas.view");
+    if (!canvas || canvas.width !== 5 || canvas.height !== 5) return false;
+    const bytes = canvas.getContext("2d").getImageData(0, 0, 5, 5).data;
+    return want.every((value, index) => bytes[index * 4] === value && bytes[index * 4 + 1] === value
+      && bytes[index * 4 + 2] === value && bytes[index * 4 + 3] === 255);
+  }, expected);
+}
+
+async function watchEditingBackend(page, tier) {
+  const devices = [];
+  page.on("console", (message) => {
+    if (message.text().startsWith("[gpucount] ")) devices.push(message.text());
+  });
+  await page.route("**/volume-worker.js", async route => {
+    const response = await route.fetch();
+    const worker = await response.text();
+    const webGlOnly = tier === "B" ? 'Object.defineProperty(self.navigator, "gpu", { value: undefined });' : "";
+    await route.fulfill({ response, body: webGlOnly + GPU_COUNT_WRAP + SOLID_WEBGL_WRAP + worker });
+  });
+  return devices;
+}
+
+async function proveEditingMprLimit(page, fixture, tier, devices) {
+  await page.locator("#folder").setInputFiles(fixture);
+  await canvasEquals(page, source);
+  const plane = page.locator(".cell.active .mpr-select");
+  await choosePicker(page, plane, "axial");
+  await page.waitForFunction(() => viewports[activeCell]?.mprShownSnap?.mode === "axial");
+  await mprCanvasRow(page, [0, 0, 0, 0]);
+  const webgpu = devices.some(line => line.startsWith("[gpucount] device ok"));
+  const webgl = devices.some(line =>
+    line.startsWith("[gpucount] WebGL2") && !/swiftshader|llvmpipe|software/i.test(line));
+  assert.ok(devices.length > 0, "the worker must report its backend");
+  assert.equal(webgpu ? "A" : webgl ? "B" : "C", tier, JSON.stringify(devices));
+  const editor = page.locator("#seg-editor");
+  await editor.locator("summary").click();
+  assert.equal(await editor.locator("#seg-edit-tool").isEnabled(), false);
+  assert.equal(await editor.locator("#seg-editor-limit").textContent(),
+    "Segmentation editing is unavailable on MPR and 3D views.");
+  await editor.locator("summary").click();
+  await choosePicker(page, plane, "stack");
+  await canvasEquals(page, source);
+}
+
+async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = null) {
+  const folder = join(scratch, "editing");
+  mkdirSync(folder);
+  writeEditingFixtures(folder);
+  const browser = await chromium.launch({ headless: true, args: segmentationTierArgs(tier) });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1550, height: 1000 }, acceptDownloads: true });
+    const requests = [];
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    page.on("request", request => {
+      const path = new URL(request.url()).pathname;
+      if (path === "/seg-edit") requests.push(request.postDataJSON());
+    });
+    const devices = mprFixture ? await watchEditingBackend(page, tier) : [];
+    await page.goto(url);
+    if (mprFixture) await proveEditingMprLimit(page, mprFixture, tier, devices);
+    await page.locator("#folder").setInputFiles(folder);
+    await editingPixels(page);
+    await page.locator("#seg-editor summary").click();
+    const tool = page.locator("#seg-edit-tool");
+    await page.locator("#one-to-one").click();
+    assert.equal(await tool.isEnabled(), false);
+    assert.equal(await page.locator("#seg-editor-limit").textContent(), "Leave 1:1 display to edit a segmentation.");
+    await page.locator("#fit").click();
+    await editingPixels(page);
+    assert.equal(await tool.isEnabled(), true);
+    assert.deepEqual(requests, []);
+    const actionReply = (kind) => page.waitForResponse(response => {
+      const request = response.request();
+      return new URL(request.url()).pathname === "/seg-edit" && request.postDataJSON().action.kind === kind;
+    });
+    const point = ([column, row]) => page.evaluate(([x, y]) => imageToClient(viewports[activeCell], { x, y }), [column, row]);
+    const mouse = async (points, onMove = null) => {
+      const start = await point(points[0]);
+      await page.mouse.move(start.x, start.y);
+      if (onMove) await onMove();
+      await page.mouse.down();
+      for (const coord of points.slice(1)) {
+        const position = await point(coord);
+        await page.mouse.move(position.x, position.y);
+        await page.evaluate(() => new Promise(resolve => window.requestAnimationFrame(resolve)));
+      }
+      await page.mouse.up();
+    };
+    const gesture = async (kind, points, onMove = null) => {
+      await tool.selectOption(kind);
+      const reply = actionReply(kind);
+      await mouse(points, onMove);
+      const response = await reply;
+      assert.ok(response.ok(), await response.text());
+      return response.json();
+    };
+    const history = async (control, kind, expected) => {
+      const reply = actionReply(kind);
+      await page.locator("#" + control + "-button").click();
+      assert.ok((await reply).ok());
+      await editingPixels(page, expected);
+    };
+    const cross = [7, 11, 12, 13, 17];
+    const all = Array.from({ length: 25 }, (_, index) => index);
+    const drawShortMark = async (points) => {
+      const count = await page.evaluate(() => [...notes.values()].flat().length);
+      await page.locator("#tool-length").click();
+      await mouse(points);
+      await page.waitForFunction(prior => [...notes.values()].flat().length === prior + 1, count);
+    };
+    const step = async (key, index) => {
+      await page.evaluate(() => document.activeElement?.blur());
+      await page.keyboard.press(key);
+      await page.waitForFunction(expected => viewports[activeCell].viewIndex === expected
+        && viewports[activeCell].paintedImage === currentImage(viewports[activeCell]), index);
+    };
+
+    await page.locator("#tool-pan").click();
+    await mouse([[2.5, 2.5], [2.8, 2.9]]);
+    await page.locator("#tool-zoom").click();
+    await mouse([[2.5, 2.5], [2.5, 2.75]]);
+    const brush = await gesture("brush", [[2.5, 2.5]], async () => {
+      await page.waitForFunction(() => {
+        const ellipse = document.querySelector(".cell.active .seg-edit-cursor ellipse");
+        return ellipse && !ellipse.parentElement.hasAttribute("hidden") &&
+          Number(ellipse.getAttribute("ry")) > Number(ellipse.getAttribute("rx"));
+      });
+    });
+    const initial = requests[0];
+    assert.notEqual(initial.view.zoom, 1);
+    assert.notEqual(initial.view.panX, 0);
+    // Prove the physical pointer reached the exact centre of the odd source grid.
+    assert.deepEqual(initial.action.point,
+      [initial.view.width / 2 + initial.view.panX, initial.view.height / 2 + initial.view.panY]);
+    assert.equal(initial.action.radius, 1);
+    assert.equal(brush.covered, 5);
+    assert.equal(brush.changed, 5);
+    await editingPixels(page, cross);
+    await drawShortMark([[0.5, 0.5], [2.5, 0.5]]);
+    const handle = await point([0.5, 0.5]);
+    assert.equal(await page.evaluate(({ x, y }) =>
+      document.elementFromPoint(x, y)?.classList.contains("handle"), handle), true);
+    const fill = await gesture("paint-fill", [[0.5, 0.5]]);
+    assert.equal(fill.changed, 20);
+    await editingPixels(page, all);
+
+    await history("undo", "undo", cross);
+    await page.locator("#undo-button").click();
+    await page.waitForFunction(() => notes.size === 0);
+    await editingPixels(page, cross);
+    await history("undo", "undo", []);
+    await history("redo", "redo", cross);
+    await page.locator("#redo-button").click();
+    await page.waitForFunction(() => notes.size > 0);
+    await editingPixels(page, cross);
+    await history("redo", "redo", all);
+
+    await history("undo", "undo", cross);
+    const discard = actionReply("discard-redo");
+    await drawShortMark([[0.5, 4.5], [2.5, 4.5]]);
+    assert.ok((await discard).ok());
+    assert.equal(await page.locator("#redo-button").isEnabled(), false);
+    await editingPixels(page, cross);
+
+    await page.locator("#seg-shape").selectOption("circle");
+    const erased = await gesture("erase", [[2.5, 2.5]]);
+    assert.equal(erased.changed, 5);
+    await editingPixels(page);
+    await page.locator("#seg-shape").selectOption("rectangle");
+    await page.locator("#seg-threshold-start").fill("39");
+    await page.locator("#seg-threshold-end").fill("41");
+    // The edges fall between adjacent sample centres, enclosing the nine expected samples.
+    const threshold = await gesture("threshold", [[1.25, 1.25], [3.75, 3.75]]);
+    assert.equal(threshold.changed, 9, "threshold uses rescaled 40 HU rather than stored 20");
+    await editingPixels(page, [6, 7, 8, 11, 12, 13, 16, 17, 18]);
+    await gesture("erase", [[1.25, 1.25], [3.75, 3.75]]);
+    await editingPixels(page);
+    await page.locator("#seg-shape").selectOption("circle");
+    const circle = await gesture("threshold", [[2.5, 2.5]]);
+    assert.equal(circle.changed, 5);
+    await editingPixels(page, cross);
+    await gesture("erase", [[2.5, 2.5]]);
+    await editingPixels(page);
+    const flood = await gesture("flood-fill", [[0.5, 0.5]]);
+    assert.equal(flood.changed, 25);
+    await editingPixels(page, all);
+
+    const chosen = await gesture("select", [[2.5, 2.5]]);
+    assert.equal(chosen.selected, 1);
+    await page.locator("#seg-label").fill("Edited foreground");
+    const label = actionReply("label");
+    await page.locator("#seg-label-apply").click();
+    assert.ok((await label).ok());
+    await editingPixels(page, all);
+
+    await step("ArrowRight", 1);
+    await editingPixels(page);
+    const polygon = await gesture("polygon", [[1.1, 1.1], [3.9, 1.1], [3.9, 3.9], [1.1, 3.9], [1.1, 1.1]]);
+    assert.equal(polygon.changed, 9);
+    await editingPixels(page, [6, 7, 8, 11, 12, 13, 16, 17, 18]);
+    await history("undo", "undo", []);
+    await step("ArrowRight", 2);
+    await editingPixels(page);
+    const lastKey = await gesture("paint-fill", [[2.5, 2.5]]);
+    assert.equal(lastKey.changed, 25);
+    await editingPixels(page, all);
+    const interpolate = actionReply("interpolate");
+    await page.locator("#seg-interpolate").click();
+    const middle = await interpolate;
+    assert.ok(middle.ok());
+    assert.equal((await middle.json()).changed, 25);
+    await step("ArrowLeft", 1);
+    await editingPixels(page, all);
+
+    const setSegment = async (number, name, colour) => {
+      await page.locator("#seg-segment").fill(String(number));
+      await page.locator("#seg-label").fill(name);
+      await page.locator("#seg-colour").selectOption(colour);
+      const done = actionReply("label");
+      await page.locator("#seg-label-apply").click();
+      assert.ok((await done).ok());
+    };
+    await setSegment(17, "Retained white segment", "white");
+    await page.locator("#seg-radius").fill("0.25");
+    assert.equal((await gesture("brush", [[2.5, 2.5]])).changed, 1);
+    await editingPixels(page, all);
+    await setSegment(9, "Omitted segment", "none");
+    assert.equal((await gesture("brush", [[1.5, 1.5]])).changed, 1);
+    const exportedMask = all.filter(index => index !== 6);
+    await editingPixels(page, exportedMask);
+
+    const exportResponse = page.waitForResponse(response => new URL(response.url()).pathname === "/seg-export");
+    const exported = page.waitForEvent("download");
+    await page.locator("#seg-export").click();
+    const snapshot = await exportResponse;
+    assert.equal(snapshot.headers()["x-ocelli-seg-map"], "1:1,17:2");
+    assert.equal(snapshot.headers()["x-ocelli-seg-skipped"], "9");
+    const file = await exported;
+    assert.match(await page.locator("#seg-edit-status").textContent(), /Segments without a colour skipped: 9.*17 → 2/);
+    assert.equal(file.suggestedFilename(), "segmentation.dcm");
+    const path = join(folder, "edited-seg.dcm");
+    await file.saveAs(path);
+    const bytes = readFileSync(path);
+    assert.equal(bytes.subarray(128, 132).toString("ascii"), "DICM");
+    await page.locator("#folder").setInputFiles(folder);
+    await editingPixels(page);
+    await page.locator("#acquired-seg-apply").click();
+    await editingPixels(page, all);
+    await step("ArrowRight", 1);
+    await editingPixels(page, exportedMask);
+
+    const replacement = join(scratch, "replacement");
+    mkdirSync(replacement);
+    writeEditingFixtures(replacement, 265);
+    let releaseReply, reportHeld;
+    const untilRelease = new Promise(resolve => { releaseReply = resolve; });
+    const held = new Promise(resolve => { reportHeld = resolve; });
+    await page.route(new URL("seg-edit", url).href, async route => {
+      const response = await route.fetch();
+      reportHeld({ ok: response.ok(), reply: response.ok() ? await response.json() : null,
+        request: route.request().postDataJSON() });
+      await untilRelease;
+      await route.fulfill({ response });
+    }, { times: 1 });
+    try {
+      await tool.selectOption("erase");
+      const settled = actionReply("erase");
+      await mouse([[2.5, 2.5]]);
+      const prior = await held;
+      assert.equal(prior.ok, true, "the old native request must settle before replacement");
+      assert.match(prior.request.seedRevision, /^[1-9][0-9]*$/u);
+      assert.equal(prior.reply.changed, 1, "first edit must use the reimported mask");
+      await page.locator("#folder").setInputFiles(replacement);
+      await page.waitForFunction(() => viewports[activeCell]?.seriesKey === "uid:2.25.265002");
+      await editingPixels(page);
+      releaseReply();
+      assert.ok((await settled).ok());
+      await page.evaluate(() => new Promise(resolve => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve))));
+      await editingPixels(page);
+      assert.equal(await page.locator("#undo-button").isEnabled(), false);
+    } finally {
+      releaseReply();
+    }
+    assert.deepEqual(errors, []);
+    return { editing: true, chronologicalUndoRedo: true, staleReplyDiscarded: true, exportedBytes: bytes.length,
+      actions: requests.map(request => request.action.kind), actualTier: tier,
+      ...(mprFixture ? { mprLimit: true, devices } : {}) };
+  } finally {
+    await browser.close();
+  }
+}
+
 async function main() {
   const scratch = mkdtempSync(join(tmpdir(), "ocelli-segmentation-"));
   let server;
@@ -1364,6 +1683,7 @@ async function main() {
     const obliqueSurfaceTier = ["A", "B", "C"].find(value =>
       process.argv.includes("--mpr-surface-oblique-tier-" + value.toLowerCase()));
     const solidTier = ["A", "B", "C"].find(value => process.argv.includes("--surface3d-tier-" + value.toLowerCase()));
+    const editingTier = ["A", "B", "C"].find(value => process.argv.includes("--editing-tier-" + value.toLowerCase()));
     let result;
     if (remote) {
       result = await remoteSegmentation(server.url, chromium, scratch);
@@ -1385,6 +1705,8 @@ async function main() {
         server.url, chromium, { ...makeSolidFixtures(scratch, testPeer, testBudget, testUnsupported), testRecovery }, solidTier,
       );
     } else if (tier) result = await mprOverlay(server.url, chromium, fixtures, tier);
+    else if (editingTier) result = await editingWorkflow(server.url, chromium, scratch, editingTier, fixtures.acquired);
+    else if (process.argv.includes("--editing")) result = await editingWorkflow(server.url, chromium, scratch);
     else if (process.argv.includes("--rt-acquired")) {
       result = await acquiredRtOverlay(server.url, chromium, makeRtFixtures(scratch));
     } else result = await acquiredOverlay(server.url, chromium, fixtures);

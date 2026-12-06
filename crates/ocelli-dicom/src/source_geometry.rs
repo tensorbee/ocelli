@@ -6,6 +6,11 @@ use crate::{DuplicateSources, FrameGeometry, FunctionalGroupSource, Tag, VR, is_
 
 const SOP_CLASS: Tag = Tag(0x0008, 0x0016);
 const SOP_INSTANCE: Tag = Tag(0x0008, 0x0018);
+const STUDY_INSTANCE: Tag = Tag(0x0020, 0x000D);
+const SERIES_INSTANCE: Tag = Tag(0x0020, 0x000E);
+const LOSSY: Tag = Tag(0x0028, 0x2110);
+const LOSSY_RATIO: Tag = Tag(0x0028, 0x2112);
+const LOSSY_METHOD: Tag = Tag(0x0028, 0x2114);
 const FRAME_OF_REFERENCE: Tag = Tag(0x0020, 0x0052);
 const ROWS: Tag = Tag(0x0028, 0x0010);
 const COLUMNS: Tag = Tag(0x0028, 0x0011);
@@ -34,9 +39,61 @@ pub struct SourceGeometry<'a> {
     per_frame: Option<Items<'a>>,
     next_frame: usize,
     frame_count: usize,
+    syntax: &'static str,
     rows: u16,
     columns: u16,
     imager: Option<[f64; 2]>,
+}
+
+/// Source Study/Series identity and loss history for a derived image.
+#[derive(Debug, Clone, Copy)]
+pub struct SourceExportMetadata<'a> {
+    /// Study Instance UID from the exact acquired dataset.
+    pub study: &'a str,
+    /// Series Instance UID from the exact acquired dataset.
+    pub series: &'a str,
+    /// Declared frame count, including an ordinary image's implicit one frame.
+    pub frames: usize,
+    /// The source carried a Number of Frames attribute.
+    pub explicit_frames: bool,
+    /// Lossy history, with unavailable evidence represented as `None`.
+    pub lossy: Option<bool>,
+    /// Source Lossy Image Compression Ratio value.
+    pub ratio: Option<&'a str>,
+    /// Source Lossy Image Compression Method value.
+    pub method: Option<&'a str>,
+}
+
+impl<'a> SourceExportMetadata<'a> {
+    /// Interpret the loss flag consistently for indexed and decoded sources.
+    ///
+    /// A known lossless encoding with absent history is admitted. Other
+    /// encodings require an explicit history flag before deriving a new image.
+    #[must_use]
+    pub fn loss_flag(syntax: &str, value: Option<&str>) -> Option<bool> {
+        let lossless_syntax = matches!(
+            syntax,
+            "1.2.840.10008.1.2"
+                | "1.2.840.10008.1.2.1"
+                | "1.2.840.10008.1.2.1.99"
+                | "1.2.840.10008.1.2.2"
+                | "1.2.840.10008.1.2.5"
+                | "1.2.840.10008.1.2.4.57"
+                | "1.2.840.10008.1.2.4.70"
+                | "1.2.840.10008.1.2.4.80"
+                | "1.2.840.10008.1.2.4.90"
+                | "1.2.840.10008.1.2.4.92"
+                | "1.2.840.10008.1.2.4.110"
+                | "1.2.840.10008.1.2.4.201"
+                | "1.2.840.10008.1.2.4.202"
+        );
+        match value {
+            Some("01") => Some(true),
+            Some("00") => Some(false),
+            None if lossless_syntax => Some(false),
+            _ => None,
+        }
+    }
 }
 
 impl<'a> SourceGeometry<'a> {
@@ -97,6 +154,7 @@ impl<'a> SourceGeometry<'a> {
             per_frame,
             next_frame: 0,
             frame_count,
+            syntax: envelope.transfer_syntax().uid(),
             rows,
             columns,
             imager,
@@ -107,6 +165,37 @@ impl<'a> SourceGeometry<'a> {
     #[must_use]
     pub const fn identity(&self) -> [&'a str; 3] {
         [self.sop_class, self.sop_instance, self.frame_of_reference]
+    }
+
+    /// Borrow derivation metadata from the same indexed source dataset.
+    ///
+    /// Returns `None` when the Study or Series Instance UID is unavailable.
+    #[must_use]
+    pub fn export_metadata(&self) -> Option<SourceExportMetadata<'a>> {
+        let text = |tag, vr| {
+            let element = self.top.get(tag)?;
+            if element.vr() != vr {
+                return None;
+            }
+            let text = std::str::from_utf8(element.value()?)
+                .ok()?
+                .trim_matches(' ');
+            (!text.is_empty()).then_some(text)
+        };
+        let raw_loss = self.top.get(LOSSY);
+        let lossy = match (raw_loss, text(LOSSY, VR::CS)) {
+            (Some(_), None) => None,
+            (_, value) => SourceExportMetadata::loss_flag(self.syntax, value),
+        };
+        Some(SourceExportMetadata {
+            study: uid(self.top.get(STUDY_INSTANCE)?)?,
+            series: uid(self.top.get(SERIES_INSTANCE)?)?,
+            frames: self.frame_count,
+            explicit_frames: self.top.get(NUMBER_OF_FRAMES).is_some(),
+            lossy,
+            ratio: text(LOSSY_RATIO, VR::DS),
+            method: text(LOSSY_METHOD, VR::CS),
+        })
     }
 
     /// Resolve an exact zero-based frame. Call once per frame in ascending order.

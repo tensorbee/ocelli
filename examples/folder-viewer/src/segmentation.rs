@@ -80,14 +80,62 @@ pub(crate) enum NativeSegError {
 }
 
 /// Validated source-frame evidence copied from immutable posted Part 10 bytes.
-struct SourceFrame {
-    selection: AcquiredSegFrame,
+pub(crate) struct SourceFrame {
+    pub(crate) selection: AcquiredSegFrame,
     stack_index: usize,
-    sop_class: String,
-    sop_instance: String,
-    reference_system: String,
-    frame_number: NonZeroU32,
-    geometry: FrameGeometry,
+    pub(crate) sop_class: String,
+    pub(crate) sop_instance: String,
+    pub(crate) reference_system: String,
+    pub(crate) frame_number: NonZeroU32,
+    pub(crate) geometry: FrameGeometry,
+}
+
+/// The editor's separate derivation evidence. Ordinary F251 registration
+/// consumes only SourceFrame.
+pub(crate) struct ExportSource {
+    pub(crate) study: String,
+    pub(crate) series: String,
+    pub(crate) frames: usize,
+    pub(crate) explicit_frames: bool,
+    pub(crate) lossy: Option<bool>,
+    pub(crate) ratio: Option<String>,
+    pub(crate) method: Option<String>,
+}
+
+impl ExportSource {
+    pub(crate) fn retain(
+        source: ocelli_dicom::SourceExportMetadata<'_>,
+        space: &mut Budget,
+    ) -> Result<Self, NativeSegError> {
+        Ok(Self {
+            study: space.string(source.study)?,
+            series: space.string(source.series)?,
+            frames: source.frames,
+            explicit_frames: source.explicit_frames,
+            lossy: source.lossy,
+            ratio: source.ratio.map(|value| space.string(value)).transpose()?,
+            method: source.method.map(|value| space.string(value)).transpose()?,
+        })
+    }
+
+    pub(crate) fn borrow(&self) -> ocelli_dicom::SourceExportMetadata<'_> {
+        ocelli_dicom::SourceExportMetadata {
+            study: &self.study,
+            series: &self.series,
+            frames: self.frames,
+            explicit_frames: self.explicit_frames,
+            lossy: self.lossy,
+            ratio: self.ratio.as_deref(),
+            method: self.method.as_deref(),
+        }
+    }
+
+    pub(crate) fn strings_bytes(&self) -> usize {
+        self.study.capacity()
+            + self.series.capacity()
+            + self.ratio.as_ref().map_or(0, String::capacity)
+            + self.method.as_ref().map_or(0, String::capacity)
+    }
 }
 
 impl SourceFrame {
@@ -125,6 +173,13 @@ enum AcquiredRepresentation {
 
 impl AcquiredSegCandidate {
     /// Geometry and SEG planes for the exact held source frame.
+    pub(crate) fn binary_segments(&self) -> Option<&[ocelli_dicom::BinarySegSegment]> {
+        match &self.representation {
+            AcquiredRepresentation::Binary { segmentation, .. } => Some(&segmentation.segments),
+            _ => None,
+        }
+    }
+
     pub(crate) fn frame_geometry_and_masks(
         &self,
         source: AcquiredSegFrame,
@@ -315,6 +370,27 @@ fn load_sources(
     sources: &[AcquiredSegFrame],
     space: &mut Budget,
 ) -> Result<Vec<SourceFrame>, NativeSegError> {
+    load_sources_with_export(viewer, sources, space, None)
+}
+
+pub(crate) type EditSourceRecords = Vec<(AcquiredSegFrame, ExportSource)>;
+
+pub(crate) fn load_edit_sources(
+    viewer: &Viewer,
+    sources: &[AcquiredSegFrame],
+    space: &mut Budget,
+) -> Result<(Vec<SourceFrame>, EditSourceRecords), NativeSegError> {
+    let mut derivation = space.vec(sources.len())?;
+    let frames = load_sources_with_export(viewer, sources, space, Some(&mut derivation))?;
+    Ok((frames, derivation))
+}
+
+fn load_sources_with_export(
+    viewer: &Viewer,
+    sources: &[AcquiredSegFrame],
+    space: &mut Budget,
+    mut derivation: Option<&mut Vec<(AcquiredSegFrame, ExportSource)>>,
+) -> Result<Vec<SourceFrame>, NativeSegError> {
     let mut ordered = space.vec(sources.len())?;
     ordered.extend(sources.iter().copied().enumerate());
     ordered.sort_unstable_by_key(|&(_, source)| source);
@@ -342,6 +418,10 @@ fn load_sources(
                     .seg_source
                     .as_ref()
                     .ok_or(NativeSegError::SourceIdentity)?;
+                if let Some(records) = derivation.as_deref_mut() {
+                    let meta = held.export.as_ref().ok_or(NativeSegError::SourceIdentity)?;
+                    records.push((selection, ExportSource::retain(meta.borrow(), space)?));
+                }
                 frames.push(SourceFrame {
                     selection,
                     stack_index,
@@ -364,7 +444,18 @@ fn load_sources(
             .with_source(working.0, |mut source, available| {
                 let [sop_class, sop_instance, reference_system] = source.identity();
                 let mut remaining = Budget(available);
+                let meta = derivation
+                    .is_some()
+                    .then(|| {
+                        source
+                            .export_metadata()
+                            .ok_or(NativeSegError::SourceIdentity)
+                    })
+                    .transpose()?;
                 for &(stack_index, selection) in group {
+                    if let (Some(records), Some(meta)) = (derivation.as_deref_mut(), meta) {
+                        records.push((selection, ExportSource::retain(meta, &mut remaining)?));
+                    }
                     let frame_number = frame_number(selection.frame)?;
                     let frame = usize::try_from(selection.frame)
                         .map_err(|_| NativeSegError::SourceIdentity)?;
@@ -496,20 +587,20 @@ fn charge_segmentation(seg: &BinarySeg, space: &mut Budget) -> Result<(), Native
     Ok(())
 }
 
-struct Budget(usize);
+pub(crate) struct Budget(pub(crate) usize);
 
 impl Budget {
-    fn take(&mut self, bytes: usize) -> Result<(), NativeSegError> {
+    pub(crate) fn take(&mut self, bytes: usize) -> Result<(), NativeSegError> {
         self.0 = self.0.checked_sub(bytes).ok_or(NativeSegError::Budget)?;
         Ok(())
     }
 
-    fn release(&mut self, bytes: usize) -> Result<(), NativeSegError> {
+    pub(crate) fn release(&mut self, bytes: usize) -> Result<(), NativeSegError> {
         self.0 = self.0.checked_add(bytes).ok_or(NativeSegError::Budget)?;
         Ok(())
     }
 
-    fn items<T>(&mut self, count: usize) -> Result<(), NativeSegError> {
+    pub(crate) fn items<T>(&mut self, count: usize) -> Result<(), NativeSegError> {
         self.take(
             count
                 .checked_mul(size_of::<T>())
@@ -525,7 +616,7 @@ impl Budget {
         )
     }
 
-    fn vec<T>(&mut self, count: usize) -> Result<Vec<T>, NativeSegError> {
+    pub(crate) fn vec<T>(&mut self, count: usize) -> Result<Vec<T>, NativeSegError> {
         self.items::<T>(count)?;
         let mut output = Vec::new();
         output
@@ -535,7 +626,7 @@ impl Budget {
         Ok(output)
     }
 
-    fn string(&mut self, text: &str) -> Result<String, NativeSegError> {
+    pub(crate) fn string(&mut self, text: &str) -> Result<String, NativeSegError> {
         self.take(text.len())?;
         let mut output = String::new();
         output
@@ -750,7 +841,7 @@ impl AcquiredSegWire {
         Ok(())
     }
 
-    fn selection(
+    pub(crate) fn selection(
         &mut self,
         viewer: &Viewer,
         page: PageToken,
@@ -878,6 +969,14 @@ fn render_candidate(
             rgba
         }
     };
+    composite_rgba(&rgba, base, space).map(Some)
+}
+
+pub(crate) fn composite_rgba(
+    rgba: &[u8],
+    base: BasePreview<'_>,
+    space: &mut Budget,
+) -> Result<Vec<u8>, NativeSegError> {
     let pixels = rgba.len() / 4;
     let rgb_bytes = pixels.checked_mul(3).ok_or(NativeSegError::Budget)?;
     let channels = usize::from(base.channels);
@@ -900,7 +999,7 @@ fn render_candidate(
             drawn.push(u8::try_from(blended).map_err(|_| NativeSegError::Composition)?);
         }
     }
-    Ok(Some(drawn))
+    Ok(drawn)
 }
 
 fn outline_for(
@@ -919,7 +1018,7 @@ fn outline_for(
     }
 }
 
-fn prepare_labelmap(
+pub(crate) fn prepare_labelmap(
     candidate: &AcquiredSegCandidate,
     source: AcquiredSegFrame,
     width: u32,
@@ -988,15 +1087,18 @@ fn build_colours(
         a: 0,
     };
     for segment in &segmentation.segments {
-        let colour = segment.recommended_cielab.map_or(TRANSPARENT, |lab| {
-            let [r, g, b] = ocelli_render::mask_display_bytes(MaskDisplay::LinearRgb(
-                cie_lab_to_linear_srgb(lab),
-            ));
-            Rgba8 { r, g, b, a: 128 }
-        });
+        let colour = segment
+            .recommended_cielab
+            .map_or(TRANSPARENT, editing_colour);
         colours.push(colour);
     }
     Ok(LabelColourLut::from_segment_one(colours))
+}
+
+pub(crate) fn editing_colour(lab: [u16; 3]) -> Rgba8 {
+    let [r, g, b] =
+        ocelli_render::mask_display_bytes(MaskDisplay::LinearRgb(cie_lab_to_linear_srgb(lab)));
+    Rgba8 { r, g, b, a: 128 }
 }
 
 #[cfg(test)]
@@ -1804,6 +1906,826 @@ mod tests {
         assert!(crossed_head.contains("X-Ocelli-Error: seg-contour"));
         assert_eq!(preview(&axial)?.1, ring);
         assert_eq!(preview(&sagittal)?.1, expected(&[4, 5]));
+        Ok(())
+    }
+
+    const EDIT_SERIES: &str = "2.25.264700";
+    const EDIT_STUDY: &str = "2.25.264701";
+    const EDIT_PAGE: &str = "X-Ocelli-Page: 00000000000000000000000000000004\r\n";
+
+    fn edit_image(instance: &str, position: &str, iop: &str) -> Result<Vec<u8>, String> {
+        let mut image = image(CT, instance, 16);
+        for (tag, vr, raw) in [
+            (Tag(0x0020, 0x000D), VR::UI, EDIT_STUDY),
+            (Tag(0x0020, 0x000E), VR::UI, EDIT_SERIES),
+            (Tag(0x0008, 0x0060), VR::CS, "CT"),
+            (Tag(0x0020, 0x0032), VR::DS, position),
+            (Tag(0x0020, 0x0037), VR::DS, iop),
+            (Tag(0x0028, 0x0030), VR::DS, "0.7\\0.5"),
+            (Tag(0x0018, 0x0050), VR::DS, "2"),
+            (Tag(0x0028, 0x1050), VR::DS, "128"),
+            (Tag(0x0028, 0x1051), VR::DS, "1500"),
+            (Tag(0x0028, 0x1052), VR::DS, "-1024"),
+            (Tag(0x0028, 0x1053), VR::DS, "1"),
+            (Tag(0x0028, 0x1054), VR::LO, "HU"),
+        ] {
+            value(&mut image, tag, vr, raw);
+        }
+        value(&mut image, Tag(0x0028, 0x0010), VR::US, 5_u16);
+        value(&mut image, Tag(0x0028, 0x0011), VR::US, 5_u16);
+        value(&mut image, Tag(0x0028, 0x0103), VR::US, 1_u16);
+        value(&mut image, Tag(0x0028, 0x0120), VR::SS, 1_065_i16);
+        let pixels: Vec<u16> = [1065, 1064, 1724, 1064, 1064].repeat(5);
+        value(
+            &mut image,
+            Tag(0x7FE0, 0x0010),
+            VR::OW,
+            PrimitiveValue::U16(pixels.into()),
+        );
+        part10(image, CT, instance)
+    }
+
+    fn edit_file(viewer: &Viewer, image: &[u8]) -> Result<String, String> {
+        let (headers, _) = exchange(viewer, "/file", EDIT_PAGE, image)?;
+        headers
+            .lines()
+            .find_map(|line| line.strip_prefix("X-Ocelli-File: ").map(str::to_owned))
+            .ok_or(headers)
+    }
+
+    fn field<'a>(json: &'a serde_json::Value, path: &str) -> Result<&'a serde_json::Value, String> {
+        json.pointer(path)
+            .ok_or_else(|| format!("missing fixture field {path}"))
+    }
+
+    fn set(
+        json: &mut serde_json::Value,
+        path: &str,
+        value: serde_json::Value,
+    ) -> Result<(), String> {
+        *json
+            .pointer_mut(path)
+            .ok_or_else(|| format!("missing fixture field {path}"))? = value;
+        Ok(())
+    }
+
+    fn editing_request(current: &str, sources: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "series": format!("uid:{EDIT_SERIES}"), "cell": 0, "generation": "1",
+            "revision": "0", "token": "1", "frame": {"file": current, "frame": 0},
+            "sources": sources.iter().map(|file| serde_json::json!({"file":file,"frame":0})).collect::<Vec<_>>(),
+            "view": {"width": 40, "height": 35, "panX": 7, "panY": -5,
+                      "zoom": 2, "rotation": 0, "flipH": false, "flipV": false},
+            "action": {"kind": "brush", "shape": "circle", "point": [27,12.5],
+                       "radius": 1, "segment": 1},
+        })
+    }
+
+    fn edit_ok(viewer: &Viewer, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let (head, bytes) = exchange(viewer, "/seg-edit", EDIT_PAGE, body.to_string().as_bytes())?;
+        if !head.starts_with("HTTP/1.1 200") {
+            return Err(format!("{head} {:?}", String::from_utf8_lossy(&bytes)));
+        }
+        serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+    }
+
+    fn edit_rgb(viewer: &Viewer, file: &str, revision: &str) -> Result<Vec<u8>, String> {
+        let headers = format!("{EDIT_PAGE}X-Ocelli-File: {file}\r\n");
+        let edit_headers = format!("{headers}X-Ocelli-Seg-Edit: {revision}\r\n");
+        let (head, pixels) = exchange(viewer, "/preview", &edit_headers, &[])?;
+        if !head.starts_with("HTTP/1.1 200") {
+            return Err(format!("{head} {:?}", String::from_utf8_lossy(&pixels)));
+        }
+        Ok(pixels)
+    }
+
+    #[test]
+    fn edit_wire_projected_order_threshold_history_and_export_round_trip() -> Result<(), String> {
+        let viewer = Viewer::server(ViewerConfig {
+            cache_bytes: 64 * 1024 * 1024,
+        });
+        let plane = "0.6\\0.8\\0\\0\\0\\1";
+        let a = edit_file(&viewer, &edit_image("2.25.264101", "10\\20\\30", plane)?)?;
+        let b = edit_file(
+            &viewer,
+            &edit_image("2.25.264102", "10.8\\19.4\\30", plane)?,
+        )?;
+        let c = edit_file(
+            &viewer,
+            &edit_image("2.25.264103", "12.8\\17.9\\30", plane)?,
+        )?;
+        let mut gesture = editing_request(&c, &[&c, &a, &b]);
+        let selected = edit_ok(&viewer, &gesture)?;
+        assert_eq!(field(&selected, "/covered")?, &serde_json::json!(5));
+        assert_eq!(field(&selected, "/changed")?, &serde_json::json!(5));
+        assert_eq!(
+            field(&edit_ok(&viewer, &gesture)?, "/duplicate")?,
+            &serde_json::json!(true)
+        );
+        let rev = field(&selected, "/revision")?
+            .as_str()
+            .ok_or("edit revision missing")?;
+        let initial = edit_rgb(&viewer, &c, rev)?;
+        assert_eq!(initial.len(), 75);
+        assert_eq!(edit_rgb(&viewer, &a, rev)?.len(), 25);
+        assert_eq!(edit_rgb(&viewer, &b, rev)?.len(), 25);
+        let (base_head, base) = exchange(
+            &viewer,
+            "/preview",
+            &format!("{EDIT_PAGE}X-Ocelli-File: {c}\r\n"),
+            &[],
+        )?;
+        assert!(base_head.contains("X-Ocelli-Channels: 1"));
+        let independently_blended: Vec<u8> = base
+            .iter()
+            .enumerate()
+            .flat_map(|(index, &byte)| {
+                let byte = if [7, 11, 12, 13, 17].contains(&index) {
+                    u8::try_from((u32::from(byte) * 127 + 255 * 128 + 127) / 255)
+                        .unwrap_or_default()
+                } else {
+                    byte
+                };
+                [byte; 3]
+            })
+            .collect();
+        assert_eq!(initial, independently_blended);
+
+        set(
+            &mut gesture,
+            "/revision",
+            field(&selected, "/revision")?.clone(),
+        )?;
+        set(&mut gesture, "/token", serde_json::json!("2"))?;
+        set(&mut gesture, "/frame/file", serde_json::json!(a))?;
+        set(
+            &mut gesture,
+            "/action",
+            serde_json::json!({
+                "kind":"threshold","shape":"rectangle","point":[6.9,-15.6],"endPoint":[47.1,40.6],
+                "start":39,"end":41,"segment":17
+            }),
+        )?;
+        let threshold = edit_ok(&viewer, &gesture)?;
+        assert_eq!(field(&threshold, "/covered")?, &serde_json::json!(15));
+        assert_eq!(field(&threshold, "/changed")?, &serde_json::json!(15));
+        set(&mut gesture, "/action/start", serde_json::json!(700))?;
+        set(
+            &mut gesture,
+            "/revision",
+            field(&threshold, "/revision")?.clone(),
+        )?;
+        set(&mut gesture, "/token", serde_json::json!("3"))?;
+        let (refusal, _) = exchange(
+            &viewer,
+            "/seg-edit",
+            EDIT_PAGE,
+            gesture.to_string().as_bytes(),
+        )?;
+        assert!(refusal.contains("X-Ocelli-Error: seg-edit-threshold"));
+        let snapshot = || {
+            exchange(
+                &viewer,
+                "/seg-export",
+                EDIT_PAGE,
+                gesture.to_string().as_bytes(),
+            )
+        };
+        let (head, bytes) = snapshot()?;
+        assert!(head.contains("Content-Type: application/dicom"), "{head}");
+        assert!(head.contains("X-Ocelli-Seg-Map: 1:1,17:2"));
+        assert_eq!(snapshot()?.1, bytes);
+        let opened = OverlayPart10::new(&bytes)
+            .map_err(|error| error.to_string())?
+            .read_overlay(4 * 1024 * 1024)
+            .map_err(|error| error.to_string())?;
+        let ocelli_dicom::NormalizedOverlay::Binary(exported) = opened else {
+            return Err("download did not reopen as BINARY SEG".into());
+        };
+        assert_eq!(exported.frame_of_reference_uid, REFERENCE_SYSTEM);
+        assert_eq!(exported.frames.len(), 2);
+        for frame in &exported.frames {
+            let plane = frame.geometry.plane();
+            assert_eq!(
+                (plane.spacing().row_mm(), plane.spacing().column_mm()),
+                (0.7, 0.5)
+            );
+            let actual: Vec<usize> = frame
+                .labels
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &label)| (label != 0).then_some(index))
+                .collect();
+            if frame.segment_number == 1 {
+                assert_eq!(actual, [7, 11, 12, 13, 17]);
+                assert_eq!(
+                    plane.position_vector().to_array().map(f64::to_bits),
+                    [12.8_f64, 17.9, 30.0].map(f64::to_bits)
+                );
+            } else {
+                assert_eq!(
+                    actual,
+                    [1, 3, 4, 6, 8, 9, 11, 13, 14, 16, 18, 19, 21, 23, 24]
+                );
+                assert_eq!(
+                    plane.position_vector().to_array().map(f64::to_bits),
+                    [10.0_f64, 20.0, 30.0].map(f64::to_bits)
+                );
+            }
+        }
+        set(&mut gesture, "/action", serde_json::json!({"kind":"undo"}))?;
+        let undone = edit_ok(&viewer, &gesture)?;
+        assert_eq!(field(&undone, "/changed")?, &serde_json::json!(15));
+        let rev = field(&undone, "/revision")?
+            .as_str()
+            .ok_or("undo revision missing")?;
+        assert_eq!(edit_rgb(&viewer, &a, rev)?.len(), 25);
+        assert_eq!(edit_rgb(&viewer, &c, rev)?, initial);
+        set(
+            &mut gesture,
+            "/revision",
+            field(&undone, "/revision")?.clone(),
+        )?;
+        set(&mut gesture, "/token", serde_json::json!("4"))?;
+        set(&mut gesture, "/action", serde_json::json!({"kind":"redo"}))?;
+        let redone = edit_ok(&viewer, &gesture)?;
+        assert_eq!(field(&redone, "/changed")?, &serde_json::json!(15));
+        set(
+            &mut gesture,
+            "/revision",
+            field(&redone, "/revision")?.clone(),
+        )?;
+        let (head, _) = exchange(&viewer, "/forget", "", a.as_bytes())?;
+        assert!(head.starts_with("HTTP/1.1 200"));
+        let (stale, _) = exchange(
+            &viewer,
+            "/seg-export",
+            EDIT_PAGE,
+            gesture.to_string().as_bytes(),
+        )?;
+        assert!(stale.contains("X-Ocelli-Error: seg-stale"));
+        Ok(())
+    }
+
+    #[test]
+    fn edit_wire_names_refused_operations_and_leaves_history_unchanged() -> Result<(), String> {
+        let viewer = Viewer::new(ViewerConfig {
+            cache_bytes: 16 * 1024 * 1024,
+        });
+        let file = edit_file(
+            &viewer,
+            &edit_image("2.25.264930", "0\\0\\0", "1\\0\\0\\0\\1\\0")?,
+        )?;
+        let mut gesture = editing_request(&file, &[&file]);
+        for (action, token) in [
+            (
+                serde_json::json!({"kind":"flood-fill","segment":1,"point":[-10,12.5]}),
+                "seg-edit-seed",
+            ),
+            (
+                serde_json::json!({"kind":"polygon","segment":1,"points":[[17,12.5],[27,12.5]]}),
+                "seg-edit-polygon",
+            ),
+            (
+                serde_json::json!({"kind":"threshold","segment":1,"shape":"circle","point":[27,12.5],"radius":1,"start":40,"end":35}),
+                "seg-edit-threshold",
+            ),
+            (serde_json::json!({"kind":"undo"}), "seg-history"),
+        ] {
+            set(&mut gesture, "/action", action)?;
+            let (refused, _) = exchange(
+                &viewer,
+                "/seg-edit",
+                EDIT_PAGE,
+                gesture.to_string().as_bytes(),
+            )?;
+            assert!(
+                refused.contains(&format!("X-Ocelli-Error: {token}")),
+                "{refused}"
+            );
+        }
+        set(
+            &mut gesture,
+            "/action",
+            serde_json::json!({"kind":"brush","segment":1,"shape":"circle","point":[27,12.5],"radius":1}),
+        )?;
+        let first = edit_ok(&viewer, &gesture)?;
+        assert_eq!(field(&first, "/changed")?, &serde_json::json!(5));
+        set(
+            &mut gesture,
+            "/revision",
+            field(&first, "/revision")?.clone(),
+        )?;
+        set(&mut gesture, "/token", serde_json::json!("2"))?;
+        set(&mut gesture, "/action", serde_json::json!({"kind":"undo"}))?;
+        let undone = edit_ok(&viewer, &gesture)?;
+        assert_eq!(field(&undone, "/changed")?, &serde_json::json!(5));
+        set(
+            &mut gesture,
+            "/revision",
+            field(&undone, "/revision")?.clone(),
+        )?;
+        set(&mut gesture, "/token", serde_json::json!("3"))?;
+        let (still_empty, _) = exchange(
+            &viewer,
+            "/seg-edit",
+            EDIT_PAGE,
+            gesture.to_string().as_bytes(),
+        )?;
+        assert!(still_empty.contains("X-Ocelli-Error: seg-history"));
+        Ok(())
+    }
+
+    #[test]
+    fn edit_wire_retains_attested_loss_history_across_mixed_sources() -> Result<(), String> {
+        let viewer = Viewer::new(ViewerConfig {
+            cache_bytes: 16 * 1024 * 1024,
+        });
+        let plane = "1\\0\\0\\0\\1\\0";
+        let lossy = |instance, z, ratio, method| -> Result<Vec<u8>, String> {
+            let bytes = edit_image(instance, z, plane)?;
+            let mut object = ocelli_dicom::parse_part10(&bytes)
+                .map_err(|e| e.to_string())?
+                .into_object()
+                .into_inner();
+            value(&mut object, Tag(0x0028, 0x2110), VR::CS, "01");
+            value(&mut object, Tag(0x0028, 0x2112), VR::DS, ratio);
+            value(&mut object, Tag(0x0028, 0x2114), VR::CS, method);
+            part10(object, CT, instance)
+        };
+        let a = edit_file(&viewer, &edit_image("2.25.264940", "0\\0\\0", plane)?)?;
+        let b = edit_file(
+            &viewer,
+            &lossy("2.25.264941", "0\\0\\1", "6", "ISO_10918_1")?,
+        )?;
+        let c = edit_file(
+            &viewer,
+            &lossy("2.25.264942", "0\\0\\3", "12", "ISO_15444_1")?,
+        )?;
+        let mut gesture = editing_request(&a, &[&a, &b, &c]);
+        for (file, token) in [(&a, "1"), (&b, "2")] {
+            set(&mut gesture, "/frame/file", serde_json::json!(file))?;
+            set(&mut gesture, "/token", serde_json::json!(token))?;
+            let result = edit_ok(&viewer, &gesture)?;
+            set(
+                &mut gesture,
+                "/revision",
+                field(&result, "/revision")?.clone(),
+            )?;
+        }
+        let (compatible, bytes) = exchange(
+            &viewer,
+            "/seg-export",
+            EDIT_PAGE,
+            gesture.to_string().as_bytes(),
+        )?;
+        assert!(
+            compatible.contains("Content-Type: application/dicom"),
+            "{compatible}"
+        );
+        let output = ocelli_dicom::parse_part10(&bytes).map_err(|e| e.to_string())?;
+        for (tag, expected) in [
+            (Tag(0x0028, 0x2110), "01"),
+            (Tag(0x0028, 0x2112), "6"),
+            (Tag(0x0028, 0x2114), "ISO_10918_1"),
+        ] {
+            let value = output
+                .object()
+                .element(tag)
+                .map_err(|e| e.to_string())?
+                .to_str()
+                .map_err(|e| e.to_string())?;
+            assert_eq!(value, expected);
+        }
+        set(&mut gesture, "/frame/file", serde_json::json!(c))?;
+        set(&mut gesture, "/token", serde_json::json!("3"))?;
+        let mixed = edit_ok(&viewer, &gesture)?;
+        set(
+            &mut gesture,
+            "/revision",
+            field(&mixed, "/revision")?.clone(),
+        )?;
+        let (incompatible, no_file) = exchange(
+            &viewer,
+            "/seg-export",
+            EDIT_PAGE,
+            gesture.to_string().as_bytes(),
+        )?;
+        assert!(
+            incompatible.contains("X-Ocelli-Error: seg-export-source-loss-history"),
+            "{incompatible}"
+        );
+        assert_eq!(no_file, b"seg-export-source-loss-history");
+        set(&mut gesture, "/token", serde_json::json!("4"))?;
+        set(&mut gesture, "/action", serde_json::json!({"kind":"undo"}))?;
+        let undone = edit_ok(&viewer, &gesture)?;
+        set(
+            &mut gesture,
+            "/revision",
+            field(&undone, "/revision")?.clone(),
+        )?;
+        let (restored, _) = exchange(
+            &viewer,
+            "/seg-export",
+            EDIT_PAGE,
+            gesture.to_string().as_bytes(),
+        )?;
+        assert!(
+            restored.contains("Content-Type: application/dicom"),
+            "{restored}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn edit_map_projects_through_patient_space_to_independent_source_geometry() -> Result<(), String>
+    {
+        let viewer = Viewer::new(ViewerConfig {
+            cache_bytes: 16 * 1024 * 1024,
+        });
+        let display = key(posted(
+            &viewer,
+            edit_image("2.25.264901", "13.1\\20.9\\4", "0\\1\\0\\-1\\0\\0")?,
+        )?);
+        let source = key(posted(
+            &viewer,
+            edit_image("2.25.264902", "10\\20\\4", "1\\0\\0\\0\\1\\0")?,
+        )?);
+        let loaded = load_sources(&viewer, &[display, source], &mut Budget(2 * 1024 * 1024))
+            .map_err(|e| e.to_string())?;
+        let [display, source] = loaded.as_slice() else {
+            return Err("expected two geometry owners".into());
+        };
+        let action = editing_request("fixture", &[]);
+        let native = |first, second| {
+            crate::seg_edit::projected_index(first, second, field(&action, "/view")?, [17.0, 26.5])
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(native(display, display)?, (1, 3));
+        assert_eq!(native(display, source)?, (2, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn edit_wire_exact_physical_centre_and_all_omitted_report() -> Result<(), String> {
+        let viewer = Viewer::new(ViewerConfig {
+            cache_bytes: 16 * 1024 * 1024,
+        });
+        let file = edit_file(
+            &viewer,
+            &edit_image("2.25.264910", "0\\0\\0", "1\\0\\0\\0\\1\\0")?,
+        )?;
+        let mut gesture = editing_request(&file, &[&file]);
+        let captured_x = 561.6714477539062;
+        let captured_y = 469.219970703125;
+        set(
+            &mut gesture,
+            "/view",
+            serde_json::json!({
+                "width": 1054, "height": 809, "panX": 34.67144775390625, "panY":64.719970703125,
+                "zoom": 0.6673103011911201, "rotation":0,"flipH":false,"flipV":false
+            }),
+        )?;
+        set(
+            &mut gesture,
+            "/action/point",
+            serde_json::json!([captured_x, captured_y]),
+        )?;
+        set(&mut gesture, "/action/segment", serde_json::json!(17))?;
+        let created = edit_ok(&viewer, &gesture)?;
+        assert_eq!(field(&created, "/changed")?, &serde_json::json!(5));
+        set(&mut gesture, "/token", serde_json::json!("2"))?;
+        set(
+            &mut gesture,
+            "/revision",
+            field(&created, "/revision")?.clone(),
+        )?;
+        set(
+            &mut gesture,
+            "/action",
+            serde_json::json!({"kind":"label", "segment":17, "label":"no recommended colour", "cielab":null}),
+        )?;
+        let labelled = edit_ok(&viewer, &gesture)?;
+        set(
+            &mut gesture,
+            "/revision",
+            field(&labelled, "/revision")?.clone(),
+        )?;
+        let (head, reply) = exchange(
+            &viewer,
+            "/seg-export",
+            EDIT_PAGE,
+            gesture.to_string().as_bytes(),
+        )?;
+        assert!(
+            head.contains("X-Ocelli-Error: seg-export-missing-colour"),
+            "{head}"
+        );
+        assert!(head.contains("X-Ocelli-Seg-Skipped: 17"));
+        assert_eq!(reply, b"seg-export-missing-colour");
+        assert_eq!(viewer.inflight_counter().load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn edit_wire_sphere_uses_projected_centres_and_budget_refusal_preserves_plain_preview()
+    -> Result<(), String> {
+        let viewer = Viewer::new(ViewerConfig {
+            cache_bytes: 16 * 1024 * 1024,
+        });
+        let mut files = Vec::new();
+        for x in 0..5 {
+            let image = edit_image(
+                &format!("2.25.26420{x}"),
+                &format!("{x}\\0\\30"),
+                "0\\1\\0\\0\\0\\1",
+            )?;
+            files.push(edit_file(&viewer, &image)?);
+        }
+        let [a, b, c, d, e] = files.as_slice() else {
+            return Err("expected five source files".into());
+        };
+        let mut gesture = editing_request(c, &[e, a, c, b, d]);
+        set(&mut gesture, "/action/shape", serde_json::json!("sphere"))?;
+        let reply = edit_ok(&viewer, &gesture)?;
+        assert_eq!(field(&reply, "/changed")?, &serde_json::json!(7));
+        let rev = field(&reply, "/revision")?
+            .as_str()
+            .ok_or("sphere revision missing")?;
+        for (file, count) in [(a, 0), (b, 1), (c, 5), (d, 1), (e, 0)] {
+            let painted = edit_rgb(&viewer, file, rev)?;
+            let (_, base) = exchange(
+                &viewer,
+                "/preview",
+                &format!("{EDIT_PAGE}X-Ocelli-File: {file}\r\n"),
+                &[],
+            )?;
+            let changed = if painted.len() == base.len() {
+                assert_eq!(painted, base);
+                0
+            } else {
+                painted
+                    .chunks_exact(3)
+                    .zip(&base)
+                    .filter(|(rgb, base)| **rgb != [**base; 3])
+                    .count()
+            };
+            assert_eq!(changed, count);
+        }
+        for (generation, x) in [(2, 26.99), (3, 27.01)] {
+            let mut shifted = editing_request(c, &[e, a, c, b, d]);
+            set(
+                &mut shifted,
+                "/generation",
+                serde_json::json!(generation.to_string()),
+            )?;
+            set(&mut shifted, "/action/point", serde_json::json!([x, 12.5]))?;
+            assert_eq!(
+                field(&edit_ok(&viewer, &shifted)?, "/changed")?,
+                &serde_json::json!(2)
+            );
+        }
+        let small = Viewer::with_seg_edit_budget(
+            ViewerConfig {
+                cache_bytes: 16 * 1024 * 1024,
+            },
+            512,
+        );
+        let bytes = edit_image("2.25.264999", "0\\0\\30", "1\\0\\0\\0\\1\\0")?;
+        let file = edit_file(&small, &bytes)?;
+        let request = editing_request(&file, &[&file]);
+        let head = format!("{EDIT_PAGE}X-Ocelli-File: {file}\r\n");
+        let before = exchange(&small, "/preview", &head, &[])?;
+        let (refused, _) = exchange(
+            &small,
+            "/seg-edit",
+            EDIT_PAGE,
+            request.to_string().as_bytes(),
+        )?;
+        assert!(refused.contains("X-Ocelli-Error: seg-budget"), "{refused}");
+        assert_eq!(exchange(&small, "/preview", &head, &[])?.1, before.1);
+        Ok(())
+    }
+
+    #[test]
+    fn edit_wire_cross_slice_refuses_shift_and_unequal_step_but_exports_exact_positions()
+    -> Result<(), String> {
+        let plane = "1\\0\\0\\0\\1\\0";
+        for (positions, expected) in [
+            (
+                ["0\\0\\0", "0.5\\0\\1", "0\\0\\2"],
+                [[0.0_f64, 0.0, 0.0], [0.5, 0.0, 1.0], [0.0, 0.0, 2.0]],
+            ),
+            (
+                ["0\\0\\0", "0\\0\\1", "0\\0\\3"],
+                [[0.0_f64, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 3.0]],
+            ),
+        ] {
+            let viewer = Viewer::new(ViewerConfig {
+                cache_bytes: 16 * 1024 * 1024,
+            });
+            let mut files = Vec::new();
+            for (index, position) in positions.into_iter().enumerate() {
+                let image = edit_image(&format!("2.25.26481{index}"), position, plane)?;
+                files.push(edit_file(&viewer, &image)?);
+            }
+            let [first, middle, last] = files.as_slice() else {
+                return Err("expected exact three source frames".into());
+            };
+            let mut action = editing_request(first, &[last, middle, first]);
+            for (file, token) in [(first, "1"), (last, "2")] {
+                set(&mut action, "/frame/file", serde_json::json!(file))?;
+                set(&mut action, "/token", serde_json::json!(token))?;
+                let result = edit_ok(&viewer, &action)?;
+                set(
+                    &mut action,
+                    "/revision",
+                    field(&result, "/revision")?.clone(),
+                )?;
+            }
+            let rev = field(&action, "/revision")?
+                .as_str()
+                .ok_or("revision missing")?
+                .to_owned();
+            let before = [
+                edit_rgb(&viewer, first, &rev)?,
+                edit_rgb(&viewer, middle, &rev)?,
+                edit_rgb(&viewer, last, &rev)?,
+            ];
+            set(&mut action, "/frame/file", serde_json::json!(middle))?;
+            set(&mut action, "/token", serde_json::json!("3"))?;
+            let circle = field(&action, "/action")?.clone();
+            for blocked in [
+                serde_json::json!({"kind":"brush","shape":"sphere","point":[27,12.5],"radius":1,"segment":1}),
+                serde_json::json!({"kind":"erase","shape":"sphere","point":[27,12.5],"radius":1}),
+                serde_json::json!({"kind":"interpolate","segment":1}),
+            ] {
+                set(&mut action, "/action", blocked)?;
+                let (refused, _) = exchange(
+                    &viewer,
+                    "/seg-edit",
+                    EDIT_PAGE,
+                    action.to_string().as_bytes(),
+                )?;
+                assert!(
+                    refused.contains("X-Ocelli-Error: seg-edit-cross-slice-geometry"),
+                    "{refused}"
+                );
+                assert_eq!(
+                    [
+                        edit_rgb(&viewer, first, &rev)?,
+                        edit_rgb(&viewer, middle, &rev)?,
+                        edit_rgb(&viewer, last, &rev)?
+                    ],
+                    before
+                );
+            }
+            set(&mut action, "/action", circle)?;
+            let settled = edit_ok(&viewer, &action)?;
+            assert_eq!(field(&settled, "/changed")?, &serde_json::json!(5));
+            set(
+                &mut action,
+                "/revision",
+                field(&settled, "/revision")?.clone(),
+            )?;
+            let (header, bytes) = exchange(
+                &viewer,
+                "/seg-export",
+                EDIT_PAGE,
+                action.to_string().as_bytes(),
+            )?;
+            assert!(
+                header.contains("Content-Type: application/dicom"),
+                "{header}"
+            );
+            let overlay = OverlayPart10::new(&bytes)
+                .map_err(|e| e.to_string())?
+                .read_overlay(2 * 1024 * 1024)
+                .map_err(|e| e.to_string())?;
+            let ocelli_dicom::NormalizedOverlay::Binary(seg) = overlay else {
+                return Err("expected actual SEG".into());
+            };
+            assert_eq!(seg.frames.len(), expected.len());
+            for (frame, position) in seg.frames.iter().zip(expected) {
+                assert_eq!(
+                    frame
+                        .geometry
+                        .plane()
+                        .position_vector()
+                        .to_array()
+                        .map(f64::to_bits),
+                    position.map(f64::to_bits)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn edit_wire_fixed_workspace_counts_provider_growth_and_page_forget_releases_session()
+    -> Result<(), String> {
+        let config = || ViewerConfig {
+            cache_bytes: 16 * 1024 * 1024,
+        };
+        let enroll = |viewer: &Viewer| -> Result<(String, serde_json::Value), String> {
+            let mut files = Vec::new();
+            for depth in 0..5 {
+                let image = edit_image(
+                    &format!("2.25.26482{depth}"),
+                    &format!("0\\0\\{depth}"),
+                    "1\\0\\0\\0\\1\\0",
+                )?;
+                files.push(edit_file(viewer, &image)?);
+            }
+            let [a, b, c, d, e] = files.as_slice() else {
+                return Err("five exact sources missing".into());
+            };
+            let mut request = editing_request(c, &[e, a, c, b, d]);
+            set(
+                &mut request,
+                "/action",
+                serde_json::json!({"kind":"select","point":[27,12.5]}),
+            )?;
+            let selected = edit_ok(viewer, &request)?;
+            set(
+                &mut request,
+                "/revision",
+                field(&selected, "/revision")?.clone(),
+            )?;
+            set(&mut request, "/token", serde_json::json!("2"))?;
+            Ok((c.clone(), request))
+        };
+        let calibration = Viewer::new(config());
+        let _ = enroll(&calibration)?;
+        let settled = calibration
+            .seg_edits()
+            .used_bytes_for_test()
+            .map_err(|e| e.to_string())?;
+        // Five 5×5 u16 grids admit their mandatory candidate clone and the
+        // old samples-only sphere estimate. The transient descriptor Vec
+        // and its grow predecessor cannot both fit this same budget.
+        let copies = 5 * 25 * size_of::<u16>();
+        let budget = settled
+            + 5 * size_of::<ocelli_seg::LabelGrid>()
+            + copies * 2
+            + size_of::<ocelli_seg::IndexPoint>();
+        let small = Viewer::with_seg_edit_budget(config(), budget);
+        let (old, mut request) = enroll(&small)?;
+        let revision = field(&request, "/revision")?
+            .as_str()
+            .ok_or("revision missing")?
+            .to_owned();
+        let baseline = edit_rgb(&small, &old, &revision)?;
+        for blocked in [
+            serde_json::json!({"kind":"brush","shape":"sphere","point":[27,12.5],"radius":1,"segment":1}),
+            serde_json::json!({"kind":"flood-fill","point":[27,12.5],"segment":1}),
+        ] {
+            set(&mut request, "/action", blocked)?;
+            let (head, _) = exchange(
+                &small,
+                "/seg-edit",
+                EDIT_PAGE,
+                request.to_string().as_bytes(),
+            )?;
+            assert!(head.contains("X-Ocelli-Error: seg-budget"), "{head}");
+            assert_eq!(edit_rgb(&small, &old, &revision)?, baseline);
+        }
+        let circle = serde_json::json!({"kind":"brush","shape":"circle","point":[27,12.5],"radius":1,"segment":1});
+        set(&mut request, "/action", circle.clone())?;
+        let applied = edit_ok(&small, &request)?;
+        assert_eq!(field(&applied, "/changed")?, &serde_json::json!(5));
+        set(
+            &mut request,
+            "/revision",
+            field(&applied, "/revision")?.clone(),
+        )?;
+        set(&mut request, "/token", serde_json::json!("3"))?;
+        let forgotten_page = b"page 00000000000000000000000000000004";
+        let (head, bytes) = exchange(&small, "/forget", "", forgotten_page)?;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let forgotten: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        assert_eq!(field(&forgotten, "/files")?, &serde_json::json!(4));
+        assert_eq!(field(&forgotten, "/frames")?, &serde_json::json!(1));
+        assert!(
+            small
+                .seg_edits()
+                .used_bytes_for_test()
+                .map_err(|e| e.to_string())?
+                < settled
+        );
+        let (stale, _) = exchange(
+            &small,
+            "/seg-edit",
+            EDIT_PAGE,
+            request.to_string().as_bytes(),
+        )?;
+        assert!(stale.contains("X-Ocelli-Error: seg-stale"), "{stale}");
+        let (fresh, mut retry) = enroll(&small)?;
+        assert_ne!(fresh, old);
+        set(&mut retry, "/action", circle)?;
+        let applied_again = edit_ok(&small, &retry)?;
+        assert_eq!(field(&applied_again, "/changed")?, &serde_json::json!(5));
         Ok(())
     }
 

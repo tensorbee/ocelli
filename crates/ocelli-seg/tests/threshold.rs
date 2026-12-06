@@ -4,7 +4,7 @@
 
 use ocelli_seg::{
     LabelColourLut, LabelGrid, LabelStyle, Rgba8, ThresholdCoverage, ThresholdError, ThresholdRoi,
-    ThresholdShape, present_labelmap, threshold_roi,
+    ThresholdShape, present_labelmap, threshold_roi, threshold_roi_masked,
 };
 
 fn grid(width: u32, height: u32, indices: Vec<u16>) -> LabelGrid {
@@ -299,4 +299,45 @@ fn the_presenter_colours_a_painted_edge_and_clears_a_corner() {
     }
     assert_eq!(out.get(4..8), Some([10, 20, 30, 40].as_slice()));
     assert_eq!(out.get(0..4), Some([0, 0, 0, 0].as_slice()));
+}
+
+#[test]
+fn a_mask_excludes_padding_before_checking_values_or_covering_pixels() {
+    let mut labels = grid(2, 2, vec![1, 1, 7, 1]);
+    let request = roi(rectangle(0.0, 0.0, 1.0, 1.0), -1.0, 1.0, 7);
+    assert_eq!(
+        threshold_roi_masked(
+            &mut labels,
+            &[f64::NAN, 0.0, 1.0, 0.0],
+            &[false, true, true, false],
+            request
+        ),
+        Ok(ThresholdCoverage {
+            covered: 2,
+            changed: 1
+        })
+    );
+    assert_eq!(labels.indices, [1, 7, 7, 1]);
+}
+
+#[test]
+fn a_mask_must_match_even_when_the_shape_has_no_pixels() {
+    let mut labels = grid(2, 1, vec![1, 1]);
+    let request = roi(circle(9.0, 9.0, 0.0), -1.0, 1.0, 7);
+    assert_eq!(
+        threshold_roi_masked(&mut labels, &[0.0, 0.0], &[false], request),
+        Err(ThresholdError::Degenerate)
+    );
+    assert_eq!(labels.indices, [1, 1]);
+}
+
+#[test]
+fn an_eligible_nonfinite_value_refuses_the_entire_masked_edit() {
+    let mut labels = grid(2, 1, vec![1, 1]);
+    let request = roi(rectangle(0.0, 0.0, 1.0, 0.0), -1.0, 1.0, 7);
+    assert_eq!(
+        threshold_roi_masked(&mut labels, &[0.0, f64::NAN], &[true, true], request),
+        Err(ThresholdError::Frame)
+    );
+    assert_eq!(labels.indices, [1, 1]);
 }

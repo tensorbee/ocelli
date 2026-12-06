@@ -13,6 +13,7 @@ const functions = new Map(parsed.statements.filter(ts.isFunctionDeclaration).map
 function page(names: string[], globals: Record<string, unknown> = {}) {
   const context = createContext({ Error, Number, Map, Set, Uint8Array, AbortController, AbortSignal, TextDecoder,
     acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null,
+    segEditSessions: new Map(), segEditJob: null, retireSegFile: vi.fn(),
     remoteDisplayTarget: null, remoteOwner: null, folderVideoClosed: false, changedFiles: new Set(), openFiles: new Set(), filePosts: new Map(),
     document: { visibilityState: "visible" }, videoSources: new Map(), currentGeneration: 1,
     // F-247's page default, the mask drawn. F-248's histogram hooks.
@@ -27,7 +28,7 @@ function page(names: string[], globals: Record<string, unknown> = {}) {
     updateInterpControl: vi.fn(), displayRequestFor: vi.fn(() => null),
     displayTargetRefusal: vi.fn(() => ""),
     ...globals });
-  for (const name of new Set(["remoteOwns", "remoteLocalAction", "remoteSyncViewportChrome", "honourOwedDraw", "mprCell", ...names])) {
+  for (const name of new Set(["remoteOwns", "remoteLocalAction", "remoteSyncViewportChrome", "honourOwedDraw", "mprCell", "segEditRevision", ...names])) {
     const text = functions.get(name);
     if (!text) throw new Error("missing actual page function " + name);
     runInContext(text, context);
