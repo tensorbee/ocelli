@@ -48,9 +48,9 @@ use ocelli_cache::{KIND_EVICTED, KIND_REFUSED, KIND_RELEASED, RingEvent};
 use ocelli_codec::{Capability, FrameDesc, FrameDescInput, PixelDataVr, Registry};
 use ocelli_core::{Pt, Stored, World};
 use ocelli_dicom::{
-    DicomwebSource, DispatchPath, ExpectedInstanceIdentity, MetadataSet, MetadataValue,
-    ParsedDicom, SourceBatch, SourceResponseKind, SourceResponseLimits, Tag, VR, parse_part10,
-    project_metadata, requested_instance_identity,
+    DicomwebSource, DispatchPath, ExpectedInstanceIdentity, MetadataElement, MetadataSet,
+    MetadataValue, ParsedDicom, SourceBatch, SourceResponseKind, SourceResponseLimits, Tag, VR,
+    parse_part10, project_metadata, requested_instance_identity,
 };
 use ocelli_pixel::{
     AutoWindowError, AutoWindowPool, ByteOrder, ImageDimensions, LutChain, ModalityTransform,
@@ -6102,6 +6102,12 @@ fn photometric_of(metadata: &MetadataSet) -> Result<PhotometricInterpretation, V
     }
 }
 
+const FRAME_OF_REFERENCE_UID: Tag = Tag(0x0020, 0x0052);
+
+fn semantic_frame_uid(element: &MetadataElement) -> Option<&str> {
+    element.semantic_text()?.into_iter().next()
+}
+
 /// Extract one instance's header-only plane record from its projection.
 ///
 /// The geometry, the modality transform attributes and the duplicate-index
@@ -6168,9 +6174,8 @@ fn plane_record(metadata: &MetadataSet) -> Result<PlaneRecord, VolumeRefusal> {
         ocelli_pixel::PixelError::InvalidPixelSpacing,
     )?;
     let frame_of_reference = metadata
-        .get(Tag(0x0020, 0x0052))
-        .and_then(|element| element.semantic_text())
-        .and_then(|values| values.first().map(|value| (*value).to_string()))
+        .get(FRAME_OF_REFERENCE_UID)
+        .and_then(semantic_frame_uid)
         .unwrap_or_default();
     let modality_lut = if metadata.get(MODALITY_LUT_SEQUENCE).is_some() {
         ModalityLutKind::Sequence
@@ -6186,12 +6191,12 @@ fn plane_record(metadata: &MetadataSet) -> Result<PlaneRecord, VolumeRefusal> {
         spacing,
         u32::from(rows),
         u32::from(columns),
-        &frame_of_reference,
+        frame_of_reference,
         &description,
     )
     .map_err(VolumeRefusal::Volume)?;
     Ok(PlaneRecord {
-        frame_of_reference: FrameOfReferenceUid(frame_of_reference.clone()),
+        frame_of_reference: FrameOfReferenceUid(frame_of_reference.to_owned()),
         plane,
         description,
         rescale_slope,
@@ -8777,6 +8782,106 @@ mod tests {
     }
 
     #[test]
+    fn fusion_frame_identity_precedes_detached_geometry() -> Result<(), VolumeRefusal> {
+        use super::fusion::stage::{
+            volume_fusion_cancel_local, volume_fusion_claim_local, volume_fusion_stage_local,
+        };
+
+        for remote in [false, true] {
+            reset();
+            stage_v(11);
+            stage_v(15);
+            with_worker(|worker| {
+                worker.bind_gpu_cell(0, 4.0, 4.0, 1.0)?;
+                worker.bind_gpu_cell(1, 4.0, 4.0, 1.0)
+            })
+            .ok_or(VolumeRefusal::TableBusy)??;
+            let base = volume_construct(11, 0);
+            let peer = volume_construct(15, 1);
+            assert_ne!(base, 0);
+            assert_ne!(peer, 0);
+            let back = fusion_source(11, base);
+            for (series, frame, missing_tail) in [
+                (12, "2.25.777", false),
+                (13, FRAME_OF_REFERENCE, true),
+                (14, FRAME_OF_REFERENCE, false),
+            ] {
+                let claim = if remote {
+                    0
+                } else {
+                    let claim = volume_fusion_claim_local(0, 7, series);
+                    assert_ne!(claim, 0);
+                    claim
+                };
+                for index in 0..2_u32 {
+                    let file = slice_file(&SliceSpec {
+                        instance: index,
+                        ipp: [0.0, 0.0, f64::from(index) * 2.0],
+                        frame_of_reference: frame,
+                        drop_frame_of_reference: missing_tail && index == 1,
+                        // PS3.3 C.7.6.2.1.1. Two individually valid
+                        // orientations, but a mixed axial/coronal volume.
+                        iop: if index == 0 {
+                            "1\\0\\0\\0\\1\\0"
+                        } else {
+                            "1\\0\\0\\0\\0\\1"
+                        },
+                        ..SliceSpec::default()
+                    });
+                    let body = if remote {
+                        multipart(BOUNDARY, &file)
+                    } else {
+                        file
+                    };
+                    let len = u32::try_from(body.len()).map_err(|_| VolumeRefusal::Decode)?;
+                    assert_ne!(volume_alloc(len), 0);
+                    let bulk = volume_bulk_ticket();
+                    assert!(volume_write_bulk(bulk, &body));
+                    let staged = if remote {
+                        let identity = format!("2.25.20301\n2.25.20302\n2.25.203.{index}");
+                        volume_stage_remote(bulk, len, series, index, index, BOUNDARY, &identity)
+                    } else {
+                        volume_fusion_stage_local(bulk, len, series, index, index, claim)
+                    };
+                    assert_eq!(staged, 1);
+                }
+                let front = super::fusion::FusionSource {
+                    series,
+                    handle: 0,
+                    claim,
+                };
+                let actual = with_worker(|worker| worker.prepare_fusion(0, 7, [back, front]))
+                    .ok_or(VolumeRefusal::TableBusy)?;
+                if series == 14 {
+                    assert!(
+                        matches!(
+                            actual,
+                            Err(VolumeRefusal::Volume(VolumeError::NotOneVolume))
+                        ),
+                        "same-frame control must reach the geometry refusal: {actual:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(actual, Err(VolumeRefusal::FusionFrame)),
+                        "remote={remote} series={series} wrong refusal: {actual:?}"
+                    );
+                }
+                assert_eq!(volume_residency(series), 0);
+                assert_eq!(volume_residency(11), base);
+                assert_eq!(volume_residency(15), peer);
+                assert_eq!(staged_count(series), Some(2));
+                if remote {
+                    assert_eq!(volume_discard_remote_stage(series), 1);
+                } else {
+                    assert!(volume_fusion_cancel_local(0, 7, series, claim));
+                }
+                assert_eq!(staged_count(series), None);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fusion_local_stage_requires_exact_claim_without_affecting_ordinary_or_remote_bytes()
     -> Result<(), VolumeRefusal> {
         use super::fusion::stage::{
@@ -9112,10 +9217,10 @@ mod tests {
             let overlay = worker.residency_of_series(22);
 
             assert!(matches!(
-                worker.prepare_fusion(0, 12, [staged[0], fusion_source(23, 0)]),
+                worker.prepare_fusion(0, 12, [staged[0], fusion_source(24, 0)]),
                 Err(VolumeRefusal::Volume(VolumeError::ResidencyExceeded { .. }))
             ));
-            assert_eq!(worker.residency_of_series(23), 0);
+            assert_eq!(worker.residency_of_series(24), 0);
             assert_eq!(worker.residency_of_series(22), overlay);
             assert_eq!(worker.cell_residency(0), Some(u64::from(base)));
 

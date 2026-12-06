@@ -1,6 +1,11 @@
 //! Admission and ownership of a staged pair of volume residencies.
 
-use super::{CAPACITY, Residency, VolumeError, VolumeRefusal, VolumeWorker};
+use ocelli_dicom::MetadataElement;
+
+use super::{
+    CAPACITY, FRAME_OF_REFERENCE_UID, Residency, VolumeError, VolumeRefusal, VolumeWorker,
+    parse_body, semantic_frame_uid,
+};
 
 #[cfg(target_arch = "wasm32")]
 mod draw;
@@ -104,6 +109,11 @@ impl VolumeWorker {
         let held_base = self.fusion_source(viewport, generation, base)?;
         let held_overlay = self.fusion_source(viewport, generation, overlay)?;
         let shared = base.series == overlay.series;
+        let mut frame = None;
+        self.require_fusion_frame(base.series, held_base, &mut frame)?;
+        if !shared {
+            self.require_fusion_frame(overlay.series, held_overlay, &mut frame)?;
+        }
         let resident = self.resident_bytes();
         let budget = self.residency_budget;
         let available = budget.checked_sub(resident).ok_or(VolumeRefusal::Volume(
@@ -134,11 +144,6 @@ impl VolumeWorker {
                 .or(new_overlay.as_ref())
                 .ok_or(VolumeRefusal::UnknownResidency)?
         };
-        if back.frame_of_reference.0.is_empty()
-            || back.frame_of_reference != front.frame_of_reference
-        {
-            return Err(VolumeRefusal::FusionFrame);
-        }
         let total = resident
             .saturating_add(new_base.as_ref().map_or(0, |volume| volume.bytes))
             .saturating_add(new_overlay.as_ref().map_or(0, |volume| volume.bytes));
@@ -211,6 +216,43 @@ impl VolumeWorker {
             return Ok(resident);
         }
         Err(VolumeRefusal::WrongResidency)
+    }
+
+    fn require_fusion_frame(
+        &self,
+        series: u32,
+        resident: Option<&Residency>,
+        expected: &mut Option<String>,
+    ) -> Result<(), VolumeRefusal> {
+        if let Some(resident) = resident {
+            return compare_fusion_frame(expected, &resident.frame_of_reference.0);
+        }
+        let staged = self
+            .staged
+            .iter()
+            .find(|set| set.series == series)
+            .ok_or(VolumeRefusal::NotStaged)?;
+        // Use the same local or remote source parser as construction. Only
+        // extract the top-level frame identity on this pass, before any
+        // geometry or codec work and without retaining a decoded plane.
+        for staged in &staged.instances {
+            let parsed = parse_body(&staged.body)?;
+            let frame_element = parsed
+                .object()
+                .get(FRAME_OF_REFERENCE_UID)
+                .and_then(|element| {
+                    Some(MetadataElement::from_primitive(
+                        element.vr(),
+                        element.value().primitive()?,
+                    ))
+                })
+                .ok_or(VolumeRefusal::FusionFrame)?;
+            compare_fusion_frame(
+                expected,
+                semantic_frame_uid(&frame_element).unwrap_or_default(),
+            )?;
+        }
+        Ok(())
     }
 
     /// Promote exactly the pending draw after the matching surface presents.
@@ -330,4 +372,14 @@ mod tickets {
         assert_eq!(pairs.ticket(0, 10, 3), Err(VolumeRefusal::FusionStale));
         assert_eq!(pairs.ticket(0, 11, 4), Ok(new));
     }
+}
+
+fn compare_fusion_frame(expected: &mut Option<String>, actual: &str) -> Result<(), VolumeRefusal> {
+    if actual.is_empty() || expected.as_deref().is_some_and(|frame| frame != actual) {
+        return Err(VolumeRefusal::FusionFrame);
+    }
+    if expected.is_none() {
+        *expected = Some(actual.to_owned());
+    }
+    Ok(())
 }
