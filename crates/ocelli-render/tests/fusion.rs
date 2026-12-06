@@ -22,6 +22,9 @@ use ocelli_volume::{
 };
 
 mod fusion {
+    use ocelli_render::fusion::FusionViewportTarget;
+    use ocelli_render::graph::ViewportId;
+
     use super::{
         DMat3, FrameOfReferenceUid, FrameOutcome, FusionError, FusionLedger, FusionPlane,
         FusionRequest, ImageOrientationPatient, Level, LutChain, LutDescriptor, ModalityTransform,
@@ -30,6 +33,42 @@ mod fusion {
         VoxelStore, World, colour_after_voi, composite, composite_sample, fusion_module,
         plane_from_ortho,
     };
+
+    #[test]
+    fn fusion_viewport_fits_millimetres_in_device_pixels() -> Result<(), FusionError> {
+        let mut plane = unit_plane();
+        plane.width = 2;
+        plane.height = 2;
+        plane.column_mm = 1.0;
+        plane.row_mm = 0.5;
+        let target = FusionViewportTarget {
+            viewport: ViewportId(0),
+            extent: [640, 480],
+        };
+
+        let rect = target.fitted_rect(&plane)?;
+        assert_eq!(
+            rect.map(f32::to_bits),
+            [0.0f32, 80.0, 640.0, 320.0].map(f32::to_bits)
+        );
+        // A transposed named grid also transposes the physical axes.
+        plane.column_mm = 0.5;
+        plane.row_mm = 1.0;
+        let rect = target.fitted_rect(&plane)?;
+        assert_eq!(
+            rect.map(f32::to_bits),
+            [200.0f32, 0.0, 240.0, 480.0].map(f32::to_bits)
+        );
+
+        let empty = FusionViewportTarget {
+            extent: [0, 480],
+            ..target
+        };
+        assert_eq!(empty.fitted_rect(&plane), Err(FusionError::Plane));
+        plane.row_mm = f64::INFINITY;
+        assert_eq!(target.fitted_rect(&plane), Err(FusionError::Plane));
+        Ok(())
+    }
 
     #[test]
     fn fusion_request_has_no_patient_weight() {

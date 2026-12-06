@@ -29,6 +29,8 @@ use wasm_bindgen::prelude::wasm_bindgen;
 use web_sys::ImageData;
 use web_sys::OffscreenCanvas;
 use web_sys::OffscreenCanvasRenderingContext2d;
+#[cfg(feature = "volume-worker")]
+use web_sys::WebGl2RenderingContext;
 
 use crate::canvas_rejection::ResizeRejection;
 use crate::session::bind::with_session;
@@ -106,16 +108,30 @@ struct WebGlVolume {
     // wgpu's WebGL adapter accepts surfaces from the GL context it was
     // resolved against. Keep the probe canvas as the private source.
     source: OffscreenCanvas,
+    context: WebGl2RenderingContext,
     cells: [Option<(OffscreenCanvas, OffscreenCanvasRenderingContext2d)>; CAPACITY],
 }
 
 #[cfg(feature = "volume-worker")]
 impl WebGlVolume {
-    fn new(source: OffscreenCanvas) -> Self {
-        Self {
+    fn new(source: OffscreenCanvas) -> Option<Self> {
+        let context = source.get_context("webgl2").ok()??.dyn_into().ok()?;
+        Some(Self {
             source,
+            context,
             cells: std::array::from_fn(|_| None),
+        })
+    }
+
+    fn require_live(&self) -> Result<(), crate::volume::VolumeRefusal> {
+        // The pinned GLES backend can acquire a swapchain wrapper after
+        // browser context loss without reporting wgpu device loss.
+        if self.context.is_context_lost() {
+            return Err(crate::volume::VolumeRefusal::Graph(
+                "the volume WebGL2 context is lost".to_owned(),
+            ));
         }
+        Ok(())
     }
 
     fn make_cell(
@@ -142,6 +158,7 @@ impl WebGlVolume {
     }
 
     fn copy_frame(&self, graph: &RenderGraph) -> Result<(), crate::volume::VolumeRefusal> {
+        self.require_live()?;
         // Preserve clean cells across private surface clears and repacks.
         // Each destination remains the owner of its last published frame.
         for (cell, target) in self.cells.iter().enumerate() {
@@ -458,12 +475,17 @@ pub(crate) fn with_volume_surface_row<R>(
                 "no device is open".to_owned(),
             ));
         };
+        if let Some(webgl) = webgl.as_ref() {
+            webgl.require_live()?;
+        }
         let before = graph.submissions();
         let result = body(graph, context, adapter, id, state);
         if let Some(webgl) = webgl
             && graph.submissions() != before
+            && let Err(refusal) = webgl.publish(graph)
         {
-            webgl.publish(graph)?;
+            graph.retry_volume_publication();
+            return Err(refusal);
         }
         result
     })
@@ -1165,7 +1187,7 @@ async fn resolve_worker_adapter() -> Option<WorkerAdapter> {
         {
             return Some(WorkerAdapter {
                 adapter: opened.adapter,
-                webgl: Some(WebGlVolume::new(canvas)),
+                webgl: Some(WebGlVolume::new(canvas)?),
             });
         }
     }

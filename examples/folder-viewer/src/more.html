@@ -167,7 +167,7 @@
     <tr class="group"><th colspan="5" scope="rowgroup">Volumes and segmentation</th></tr>
     <tr data-features="F-203"><th scope="row">Orthographic and oblique MPR</th><td>Supported volume viewports</td><td>Built, CPU MPR included</td><td><span class="viewer-state part">Partial</span>MPR preset and per-cell plane modes on Images over local and bounded DICOMweb series, with the browser evidence case examples/folder-viewer/tests/browser/mpr.mjs. The selected remote instance is reused, identities and geometry are validated, and failed entry keeps the remote stack. On the local route the series is held twice, the worker's resident volume and the native held cache's slices beside it</td><td class="delivery">S50: F-203</td></tr>
     <tr data-features="F-253"><th scope="row">MIP, MinIP and average slabs</th><td>Supported GPU blend modes</td><td>GPU reductions built</td><td><span class="viewer-state part">Partial</span>Thickness and Blend controls in every MPR mode over local and bounded DICOMweb series, drawn by the volume worker through the slab pass, with browser evidence in examples/folder-viewer/tests/browser/slab.mjs and mpr.mjs. Tiers A and B draw every blend, tier C refuses by name above 0 mm thickness, and labelmap edge projection is not one of the four slab blends here</td><td class="delivery">S49: F-253</td></tr>
-    <tr data-features="F-254"><th scope="row">PET/CT and multi-volume fusion</th><td>Supported</td><td>GPU fusion built</td><td><span class="viewer-state none">Not yet</span>No paired-volume workflow</td><td class="delivery">S50: F-254</td></tr>
+    <tr data-features="F-254"><th scope="row">PET/CT and multi-volume fusion</th><td>Supported</td><td>GPU fusion built</td><td><span class="viewer-state part">Partial</span>Two volumes on a common acquired or named MPR plane</td><td class="delivery">S50: F-254</td></tr>
     <tr data-features="F-255"><th scope="row">3D volume rendering</th><td>Supported</td><td>Composite orthographic rays on the GPU</td><td><span class="viewer-state part">Partial</span>Orbit, pan, zoom and reset for admitted monochrome volumes</td><td class="delivery">S50: F-255</td></tr>
     <tr data-features="F-256"><th scope="row">Volume opacity, shading and clipping</th><td>Supported APIs</td><td>Built</td><td><span class="viewer-state none">Not yet</span>No volume controls</td><td class="delivery">S50: F-256</td></tr>
     <tr data-features="F-251"><th scope="row">Labelmap, contour and surface segmentation display</th><td>Supported</td><td>Rendering built</td><td><span class="viewer-state none">Not yet</span>No segmentation display workflow</td><td class="delivery">S50: F-251</td></tr>
@@ -235,7 +235,7 @@
     <li><a href="#volume-3d">3D volume</a><span class="mark">partial</span></li>
     <li><a href="#slab">Slab</a><span class="mark">partial</span></li>
     <li><a href="#volume">Volume rendering</a><span class="mark">partial</span></li>
-    <li><a href="#fusion">Fusion</a><span class="mark">not yet</span></li>
+    <li><a href="#fusion">Fusion</a><span class="mark">partial</span></li>
     <li><a href="#histogram">Histogram</a><span class="mark">implemented</span></li>
     <li><a href="#auto-window">Automatic window</a><span class="mark">implemented</span></li>
     <li><a href="#metadata">Metadata browser</a><span class="mark">implemented</span></li>
@@ -449,8 +449,9 @@ let outcome = graph.tick(&amp;ctx);</code></pre>
 
   <section class="feature" id="fusion">
     <h2>Fusion</h2>
-    <span class="status none">Not yet in the viewer. The library has same-frame-of-reference GPU fusion.</span>
-    <p>Fusion lays one modality over another in the same patient space, most often PET colour over CT grey, so uptake can be placed on anatomy. The two volumes must share a frame of reference, or the overlay is in the wrong place.</p>
+    <span class="status part">Available for one acquired or named MPR cell on a compatible GPU.</span>
+    <p>Fusion displays two monochrome volumes in the same patient space. Both series must declare the same nonempty Frame of Reference UID. The viewer uses their patient geometry directly and offers no registration. A folder series or a DICOMweb series can supply either side. A directly selected DICOMweb overlay must come from a different series in the base volume’s study. <a href="/use#volume-fusion">Open a fused view and adjust either source.</a></p>
+    <p>Release viewer checks observed the expected four pixels of a synthetic paired series on WebGPU and WebGL2. They also exercised DICOMweb base and overlay staging on both tiers. Forced tier C returned a named refusal.</p>
     <p class="where">The plane lives in <code>ocelli-volume</code>, <code>crates/ocelli-volume/src/fusion.rs</code>. The draw lives in <code>ocelli-render</code>, <code>crates/ocelli-render/src/fusion.rs</code>.</p>
 <details class="api-details"><summary>Library API details</summary>
 <pre><code>use ocelli_render::{FusionError, FusionRequest};
@@ -471,7 +472,7 @@ match graph.show_fusion(&amp;ctx, &amp;adapter, &amp;request) {
     Err(other) =&gt; {}
 }</code></pre>
 </details>
-    <p class="tiers">Tiers A and B draw it when a float sample format and the <code>Rgba16Float</code> target can be bound, and otherwise return <code>FusionError::Unavailable</code>. Tier C returns <code>FusionError::TierCUnavailable</code> before a sample is read.</p>
+    <p class="tiers">WebGPU and WebGL2 require a float texture format that preserves the admitted stored values and an <code>Rgba16Float</code> window target. The viewer reports unavailable when those formats are missing. CPU tier C refuses before reading fusion samples.</p>
   </section>
 
   <section class="feature" id="histogram">

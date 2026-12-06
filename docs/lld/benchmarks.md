@@ -1,6 +1,6 @@
 # The benchmark harness
 
-**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-252, F-253, F-270, F-277, F-247, F-246, F-295
+**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-252, F-253, F-270, F-277, F-247, F-246, F-295, F-254
 **Last updated:** 2026-12-05
 
 HLD `docs/hld/23-performance-rules.md` section 26 ends with a rule that names an
@@ -188,6 +188,21 @@ machine that recorded it, and against nothing else.
 | `ci/bench-baseline.json` | tracked, the recorded measurement per subject per host class |
 | `scripts/bench_check.py` | the `bench` gate |
 | `tools/bench/out/` | ignored. One run's record and the page it served |
+
+## Fusion timing
+
+F-254 specifies `viewer.fusion_first_frame` and
+`viewer.fusion_opacity_step` for a fixed synthetic paired volume on
+independently observed release WebGPU and WebGL2 configurations. The
+registered runners start at a fusion worker post after both local
+16-bit residencies are prepared. The matching page-applied reply ends the
+span. The first-frame median uses five fresh pages. Opacity timing uses
+twelve serial changes on each of five fresh pages after warming the
+plane. Run each GPU tier independently with `OCELLI_F254_TIER=A` or
+`OCELLI_F254_TIER=B`. Refused and wrong-tier attempts stay visible and
+produce no qualified median. Equipped measurements remain open. The
+functional browser gate defaults to the forced CPU refusal fixture and
+uses the same tier option for an equipped local run.
 
 ## The subject registry, and why the rows exist before the subjects do
 

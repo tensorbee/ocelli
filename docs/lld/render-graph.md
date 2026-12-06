@@ -1,6 +1,6 @@
 # Render graph
 
-**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253, F-255
+**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253, F-255, F-254
 **Last updated:** 2026-12-05
 
 HLD section 22's graph and scheduler, made into `crates/ocelli-render::graph`.
@@ -443,6 +443,19 @@ A lost device is `Unavailable` and is not a frame mismatch. The sample
 planes use the preserving float format a slab upload would choose. When
 that format or the `Rgba16Float` window target cannot be bound, the bind
 returns `FusionError::Unavailable` and writes no CPU image.
+
+The folder viewer uses `show_fusion_viewport` for a concrete viewport row.
+The base grid gives the fitted device rectangle. Each input has its own
+sample and presence planes, LUT chain, palette and opacity. The graph
+keys sampling by the exact pair and target plane. Opacity changes reuse
+those sample textures. An equal settled request skips the draw.
+
+Tier A renders to the cell surface. Tier B draws in the shared atlas and
+copies into the destination cell. The live worker reports readiness and
+per-side absent counts after presentation. A late acquisition or copy
+refusal keeps the committed pair and visual controls. A valid retry can
+restore the same extent without sampling or uploading the inputs again.
+Recoverable WebGPU loss rebuilds the committed row from its retained pair.
 
 ## Tier C colour bytes, F-239
 

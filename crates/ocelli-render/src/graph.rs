@@ -45,7 +45,10 @@ use crate::brick_upload::{BrickResidency, BrickUploadError, brick_format};
 use crate::caps::Tier;
 use crate::clip::{CLIP_UNIFORM_BYTES, ClipList, PatientFrame};
 use crate::colour::{ColourLut, ColourParams};
-use crate::fusion::{self, FusionError, FusionGpu, FusionRequest};
+use crate::fusion::{
+    self, FusionError, FusionGpu, FusionPresentation, FusionRequest, FusionSurfacePass,
+    FusionViewportError, FusionViewportStamp, FusionViewportTarget,
+};
 use crate::gpu::{GpuContext, Recovered, SurfaceError, first_render_attachment};
 use crate::interpolation::Interpolation;
 pub use crate::labelmap::LabelmapDrawError;
@@ -1845,6 +1848,8 @@ pub struct RenderGraph {
     /// This is not a [`Pass`]. A viewport with no fusion binding keeps its
     /// stack pipeline. The tick encodes this view in the same encoder.
     fusion: Option<FusionGpu>,
+    fusion_surface: Option<FusionSurfacePass>,
+    fusion_revision: u64,
     /// Viewport indices whose `surface_bound` flag a grouping fixture
     /// placed without an attached surface. The tick's grouping assert
     /// exempts exactly these, because the fixture seam is the plan's own
@@ -2123,6 +2128,8 @@ impl RenderGraph {
             bricks: BrickResidency::new(),
             brick_stamps: BTreeMap::new(),
             fusion: None,
+            fusion_surface: None,
+            fusion_revision: 0,
             #[cfg(test)]
             test_surface_exemptions: Vec::new(),
         })
@@ -2662,6 +2669,7 @@ impl RenderGraph {
         if !self.registry.remove(id) {
             return Err(GraphError::UnknownViewport);
         }
+        self.clear_fusion_viewport(id);
         let index = usize::try_from(id.0).unwrap_or(usize::MAX);
         if let Some(volume_surface) = &mut self.volume_surface {
             volume_surface.remove_row(id);
@@ -5550,6 +5558,7 @@ impl RenderGraph {
             *slot = None;
         }
         self.fusion = None;
+        self.fusion_surface = None;
         self.volume_surface = None;
         self.bricks.clear();
         self.brick_stamps.clear();
@@ -5651,9 +5660,30 @@ impl RenderGraph {
             }),
             "surface grouping: an attached surface must be marked bound and a marked bound viewport must have an attached surface"
         );
+        let fusion_row = self
+            .fusion_surface
+            .as_ref()
+            .and_then(|pass| usize::try_from(pass.target.viewport.0).ok());
+        let fusion_due = self.fusion.as_ref().is_some_and(FusionGpu::needs_encode);
+        let fusion_copy = fusion_row.filter(|&index| {
+            self.fusion_surface.as_ref().is_some_and(|pass| {
+                self.fusion_surface_extent(pass.target.viewport) == Some(pass.target.extent)
+                    && (fusion_due
+                        || pass.drawn != Some(pass.stamp)
+                        || self
+                            .registry
+                            .states
+                            .get(index)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|state| state.dirty.any()))
+            })
+        });
         let mut first_unavailable: Option<ViewportId> = None;
         let mut any_encodable = false;
         for (index, state) in self.registry.states.iter().enumerate() {
+            if fusion_row == Some(index) {
+                continue;
+            }
             let Some(state) = state else { continue };
             if !state.dirty.any() || (self.volume_surface.is_some() && !state.surface_bound) {
                 continue;
@@ -5672,8 +5702,8 @@ impl RenderGraph {
                 first_unavailable = Some(ViewportId(u32::try_from(index).unwrap_or(u32::MAX)));
             }
         }
-        let fusion_due = self.fusion.as_ref().is_some_and(|view| view.needs_encode());
-        if !any_encodable && !fusion_due {
+        let detached_fusion_due = fusion_row.is_none() && fusion_due;
+        if !any_encodable && fusion_copy.is_none() && !detached_fusion_due {
             // No encoder is created for a frame that cannot encode, so
             // nothing unfinished is dropped.
             return match first_unavailable {
@@ -5690,9 +5720,9 @@ impl RenderGraph {
         };
         if self.volume_surface.is_none() {
             self.mark_shared_targets();
-            self.acquire_dirty_surfaces();
+            self.acquire_dirty_surfaces(fusion_row, fusion_copy);
         }
-        self.encode_frame(ctx, first_unavailable, shared_frame)
+        self.encode_frame(ctx, first_unavailable, shared_frame, fusion_copy)
     }
 
     fn discard_frame_textures(&mut self) {
@@ -5765,7 +5795,7 @@ impl RenderGraph {
     /// Success and Suboptimal are both drawable. Every other status drops the
     /// result, which discards it, and leaves the slot empty so the encode
     /// skips that viewport without clearing its dirt.
-    fn acquire_dirty_surfaces(&mut self) {
+    fn acquire_dirty_surfaces(&mut self, fusion_row: Option<usize>, fusion_copy: Option<usize>) {
         self.discard_frame_textures();
         let tier = self.tier;
         let RenderGraph {
@@ -5778,7 +5808,12 @@ impl RenderGraph {
             ..
         } = self;
         for index in 0..registry.states.len() {
-            if !viewport_encodable(registry, gpu, pipelines, keys, tier, index) {
+            let acquire = if fusion_row == Some(index) {
+                fusion_copy == Some(index)
+            } else {
+                viewport_encodable(registry, gpu, pipelines, keys, tier, index)
+            };
+            if !acquire {
                 continue;
             }
             let Some(attached) = surfaces.get(index).and_then(Option::as_ref) else {
@@ -5800,6 +5835,7 @@ impl RenderGraph {
         ctx: &GpuContext,
         first_unavailable: Option<ViewportId>,
         shared_frame: Option<wgpu::SurfaceTexture>,
+        fusion_copy: Option<usize>,
     ) -> FrameOutcome {
         let tier = self.tier;
         let RenderGraph {
@@ -5814,8 +5850,12 @@ impl RenderGraph {
             keys,
             submissions,
             fusion,
+            fusion_surface,
             ..
         } = self;
+        let fusion_row = fusion_surface
+            .as_ref()
+            .and_then(|pass| usize::try_from(pass.target.viewport.0).ok());
         let mut encoder = ctx
             .device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -5824,6 +5864,9 @@ impl RenderGraph {
         frame_passes.fill(false);
         let mut encoded: u32 = 0;
         for index in 0..registry.states.len() {
+            if fusion_row == Some(index) {
+                continue;
+            }
             let (key, state) = {
                 let Some(state) = registry.states.get(index).and_then(Option::as_ref) else {
                     continue;
@@ -5954,10 +5997,44 @@ impl RenderGraph {
             }
         }
         let mut fusion_passes = 0_u32;
-        if let Some(view) = fusion.as_mut()
-            && view.needs_encode()
-        {
-            fusion_passes = view.encode(&mut encoder);
+        let mut drawn_fusion = false;
+        if let Some(view) = fusion.as_mut() {
+            if let Some(copy) = fusion_surface.as_ref() {
+                if let Some(index) = fusion_copy {
+                    let attached =
+                        frame_textures
+                            .get(index)
+                            .and_then(Option::as_ref)
+                            .map(|frame| {
+                                frame
+                                    .texture
+                                    .create_view(&wgpu::TextureViewDescriptor::default())
+                            });
+                    let shared = volume_surface
+                        .as_ref()
+                        .and_then(|surface| surface.color(copy.target.viewport));
+                    if let Some(target) = shared.or(attached.as_ref()).filter(|target| {
+                        let size = target.texture().size();
+                        [size.width, size.height] == copy.target.extent
+                    }) {
+                        if view.needs_encode() {
+                            fusion_passes = view.encode(&mut encoder);
+                        }
+                        copy.encode(&mut encoder, target);
+                        if let Some(drew) = frame_passes.get_mut(index) {
+                            *drew = true;
+                        }
+                        if let Some(state) = registry.states.get_mut(index).and_then(Option::as_mut)
+                        {
+                            state.dirty.clear();
+                        }
+                        drawn_fusion = true;
+                        encoded += 1;
+                    }
+                }
+            } else if view.needs_encode() {
+                fusion_passes = view.encode(&mut encoder);
+            }
         }
         if encoded == 0 && fusion_passes == 0 {
             for held in frame_textures.iter_mut() {
@@ -5985,6 +6062,9 @@ impl RenderGraph {
             if let Some(texture) = held.take() {
                 ctx.queue().present(texture);
             }
+        }
+        if drawn_fusion && let Some(copy) = fusion_surface.as_mut() {
+            copy.drawn = Some(copy.stamp);
         }
         FrameOutcome::Submitted {
             viewports: encoded,
@@ -6019,20 +6099,181 @@ impl RenderGraph {
         adapter: &ResolvedAdapter,
         request: &FusionRequest<'_>,
     ) -> Result<(), FusionError> {
-        if matches!(ctx.state(), crate::gpu::DeviceState::Lost(_)) {
+        if self.fusion_surface.is_some() {
             return Err(FusionError::Unavailable);
         }
-        let decision = {
-            let view = self.fusion.as_ref();
-            let dirty = view.map(|view| view.dirty()).unwrap_or(Dirty::full());
-            let stamp = view.map(|view| view.stamp());
-            let uid = view.and_then(|view| view.uid());
-            fusion::decide(self.tier, request, dirty, stamp.as_ref(), uid)
+        self.stage_fusion(ctx, adapter, request, None)
+            .map_err(|error| match error {
+                FusionViewportError::Fusion(error) => error,
+                _ => FusionError::Unavailable,
+            })
+    }
+
+    /// Stage fusion for a cell that already owns a configured GPU surface.
+    ///
+    /// The copy runs in the same submission as the two fusion passes. A
+    /// failed acquisition leaves the stamp pending and the old pixels held.
+    /// The source ids identify two immutable resident lifetimes in back,
+    /// then front order. Replace an id whenever that volume changes.
+    /// `budget_bytes` is the worker's available allowance after accounting
+    /// for its resident sources.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FusionViewportError`] for a conflicting cell, absent surface, invalid
+    /// extent or fusion input that the existing provider cannot stage.
+    pub fn show_fusion_viewport(
+        &mut self,
+        ctx: &GpuContext,
+        adapter: &ResolvedAdapter,
+        target: FusionViewportTarget,
+        source_ids: [u64; 2],
+        request: &FusionRequest<'_>,
+        budget_bytes: u64,
+    ) -> Result<FusionViewportStamp, FusionViewportError> {
+        if self.tier == Tier::Cpu {
+            return Err(FusionError::TierCUnavailable.into());
+        }
+        if self
+            .fusion_surface
+            .as_ref()
+            .is_some_and(|held| held.target.viewport != target.viewport)
+        {
+            return Err(FusionViewportError::InUse);
+        }
+        if self.fusion_surface_extent(target.viewport) != Some(target.extent) {
+            return Err(FusionViewportError::Surface);
+        }
+        let rect = target.fitted_rect(request.plane)?;
+        let held_stamp = self.fusion.as_ref().map(FusionGpu::stamp);
+        let replaces_texture = self
+            .fusion
+            .as_ref()
+            .is_none_or(|held| !held.matches_extent(request.plane));
+        self.stage_fusion(ctx, adapter, request, Some((source_ids, budget_bytes)))?;
+        let view = self.fusion.as_ref().ok_or(FusionError::Unavailable)?;
+        if let Some(held) = self.fusion_surface.as_ref()
+            && held.target == target
+            && held_stamp == Some(view.stamp())
+        {
+            return Ok(held.stamp);
+        }
+        self.fusion_revision = self.fusion_revision.wrapping_add(1);
+        let stamp = FusionViewportStamp(self.fusion_revision);
+        if let Some(held) = self.fusion_surface.as_mut() {
+            if replaces_texture {
+                held.replace_source(ctx, view.output());
+            }
+            held.target = target;
+            held.stamp = stamp;
+            held.rect = rect;
+        } else {
+            self.fusion_surface = Some(FusionSurfacePass::new(
+                ctx,
+                self.format,
+                target,
+                stamp,
+                rect,
+                view.output(),
+            ));
+        }
+        Ok(stamp)
+    }
+
+    /// The fitted rectangle for the exact graph presentation stamp.
+    ///
+    /// The WebGL2 worker also confirms its private surface copy before
+    /// publishing a reply. A failed copy dirties the row for another tick.
+    #[must_use]
+    pub fn presented_fusion_rect(&self, stamp: FusionViewportStamp) -> Option<[f32; 4]> {
+        self.presented_fusion_facts(stamp).map(|facts| facts.rect)
+    }
+
+    /// The rectangle and source absence counts for the exact presented grid.
+    ///
+    /// The WebGL2 caller confirms its private surface copy before reporting
+    /// these facts outside the graph.
+    #[must_use]
+    pub fn presented_fusion_facts(&self, stamp: FusionViewportStamp) -> Option<FusionPresentation> {
+        let pass = self.fusion_surface.as_ref()?;
+        if pass.stamp != stamp
+            || pass.drawn != Some(stamp)
+            || self.fusion_surface_extent(pass.target.viewport) != Some(pass.target.extent)
+            || self.slot_state(pass.target.viewport).ok()?.dirty.any()
+        {
+            return None;
+        }
+        Some(FusionPresentation {
+            rect: pass.rect,
+            absent: self.fusion.as_ref()?.absent(),
+        })
+    }
+
+    /// Release the fusion binding if this row owns it.
+    pub fn clear_fusion_viewport(&mut self, viewport: ViewportId) {
+        if self
+            .fusion_surface
+            .as_ref()
+            .is_some_and(|pass| pass.target.viewport == viewport)
+        {
+            self.fusion_surface = None;
+            self.fusion = None;
+            if let Some(state) = self.registry.state_mut(viewport) {
+                state.dirty.camera = true;
+            }
+        }
+    }
+
+    fn fusion_surface_extent(&self, viewport: ViewportId) -> Option<[u32; 2]> {
+        if !self.slot_state(viewport).ok()?.surface_bound {
+            return None;
+        }
+        if let Some(surface) = self.volume_surface.as_ref() {
+            let size = surface.color(viewport)?.texture().size();
+            return Some([size.width, size.height]);
+        }
+        let index = usize::try_from(viewport.0).ok()?;
+        let surface = self.surfaces.get(index)?.as_ref()?;
+        Some([surface.width, surface.height])
+    }
+
+    fn stage_fusion(
+        &mut self,
+        ctx: &GpuContext,
+        adapter: &ResolvedAdapter,
+        request: &FusionRequest<'_>,
+        viewport: Option<([u64; 2], u64)>,
+    ) -> Result<(), FusionViewportError> {
+        if matches!(ctx.state(), crate::gpu::DeviceState::Lost(_)) {
+            return Err(FusionError::Unavailable.into());
+        }
+        let view = self.fusion.as_ref();
+        let dirty = view.map_or_else(Dirty::full, FusionGpu::dirty);
+        let stamp = view.map(FusionGpu::stamp);
+        let uid = view.and_then(FusionGpu::uid);
+        let sources = viewport.map(|(ids, _)| ids);
+        let next = match fusion::decide(self.tier, request, dirty, stamp.as_ref(), uid, sources) {
+            fusion::Decision::Refuse(error) => return Err(error.into()),
+            fusion::Decision::Idle => None,
+            fusion::Decision::Encode(stamp) => Some(stamp),
         };
-        match decision {
-            fusion::Decision::Refuse(err) => Err(err),
-            fusion::Decision::Idle => Ok(()),
-            fusion::Decision::Encode(stamp) => fusion::stage(
+        if let Some((_, limit)) = viewport {
+            let max = ctx.device().limits().max_texture_dimension_2d;
+            if !fusion::plane_fits_limit(request.plane.width, request.plane.height, max) {
+                return Err(FusionError::Unavailable.into());
+            }
+            let required = fusion::viewport_bytes(
+                adapter,
+                self.tier,
+                view,
+                self.format,
+                request.plane,
+                next.as_deref(),
+            )?;
+            fusion::admit_viewport_bytes(required, limit)?;
+        }
+        if let Some(stamp) = next {
+            fusion::stage(
                 ctx,
                 adapter,
                 self.tier,
@@ -6040,8 +6281,9 @@ impl RenderGraph {
                 self.format,
                 request,
                 *stamp,
-            ),
+            )?;
         }
+        Ok(())
     }
 
     /// How many times a fusion bind uploaded volume samples.

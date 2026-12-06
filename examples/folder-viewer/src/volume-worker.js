@@ -30,6 +30,31 @@
  *               horizontal, vertical }
  *   ray       { kind, id, generation, series, viewport, azimuthDeg,
  *               elevationDeg, panXmm, panYmm, zoom }
+ *   fusion-prepare { kind, id, viewport, generation, back, front }
+ *                  each side { series, residencyId, claim? }
+ *                  Residency 0 adopts or constructs. A local claim is
+ *                  consumed on successful prepare and requires residency 0.
+ *   fusion-local-claim   { kind, id, viewport, generation, series }
+ *   fusion-local-bytes   { kind, id, viewport, generation, series, claim,
+ *                          index, buffer } [buffer] transferred
+ *   fusion-local-cancel  { kind, id, viewport, generation, series, claim }
+ *             Cancels the captured lease, even after the viewport advances.
+ *   fusion    { kind, id, viewport, generation, serial, mode, index, back, front, extent? }
+ *             each side { series, residencyId, centre, width, opacity,
+ *                         invert, function, preset }
+ *             An optional { width, height, dpr } changes the applied
+ *             pair's extent. The reply includes its real backing dimensions.
+ *   fusion-probe { kind, id, viewport, generation, serial, mode, index,
+ *                  back, front, column, row }
+ *             Each side names its series and residency. The fusionProbe
+ *             reply echoes the address and returns one patient point and
+ *             optional stored values for the two sides.
+ *   fusion-release { kind, id, viewport, generation, serial }
+ *             Serial is a nonzero bigint. `fusionPrepared` returns the
+ *             ticket with both resolved sources. `fusionFacts` echoes that
+ *             ticket and adds the applied mode, index, grid extent, fitted
+ *             device rectangle and cumulative GPU counts. Release replies
+ *             with a status for the exact viewport and generation.
  *   window    { kind, id, generation, series, viewport, centre, width,
  *               invert, function }
  *   resize    { kind, id, generation, viewport, width, height, dpr }
@@ -228,6 +253,13 @@ const REQUEST_KEYS = {
     "kind", "id", "generation", "series", "viewport", "azimuthDeg",
     "elevationDeg", "panXmm", "panYmm", "zoom",
   ],
+  "fusion-prepare": ["kind", "id", "viewport", "generation", "back", "front", "initialFrontWindow"],
+  "fusion-local-claim": ["kind", "id", "viewport", "generation", "series"],
+  "fusion-local-bytes": ["kind", "id", "viewport", "generation", "series", "claim", "index", "buffer"],
+  "fusion-local-cancel": ["kind", "id", "viewport", "generation", "series", "claim"],
+  fusion: ["kind", "id", "viewport", "generation", "serial", "mode", "index", "back", "front", "extent"],
+  "fusion-probe": ["kind", "id", "viewport", "generation", "serial", "mode", "index", "back", "front", "column", "row"],
+  "fusion-release": ["kind", "id", "viewport", "generation", "serial"],
   window: [
     "kind", "id", "generation", "series", "viewport",
     "centre", "width", "invert", "function",
@@ -261,6 +293,41 @@ const recoveredRayReplies = new DataView(new ArrayBuffer(CAPACITY * RAY_RECORD_B
 let queuedRayCount = 0;
 
 const U32_MAX = 0xffff_ffff;
+const U64_MAX = 0xffff_ffff_ffff_ffffn;
+const FUSION_SOURCE_KEYS = ["series", "residencyId"];
+const FUSION_PREPARE_KEYS = [...FUSION_SOURCE_KEYS, "claim"];
+const FUSION_SIDE_KEYS = [...FUSION_SOURCE_KEYS, "centre", "width", "opacity", "invert", "function", "preset"];
+
+// Fixed caller-owned records in volume/fusion/draw.rs. These views reference
+// JS buffers and are independent of wasm linear memory.
+const FUSION_PREPARE_BYTES = 24;
+const FUSION_LOCAL_PREPARE_BYTES = 40;
+const FUSION_TICKET_BYTES = 20;
+const FUSION_PREPARE_WINDOW_BYTES = 40;
+const FUSION_DRAW_BYTES = 80;
+const FUSION_RESIZED_DRAW_BYTES = 104;
+const FUSION_FACTS_BYTES = 80;
+const FUSION_RESIZED_FACTS_BYTES = 88;
+const FUSION_PROBE_BYTES = 40;
+const FUSION_PROBE_FACTS_BYTES = 72;
+
+// Dispatch serializes the synchronous fusion exports, so every frame can
+// reuse the same fixed views without sharing live or transferred bytes.
+const fusionPrepareCommand = new DataView(new ArrayBuffer(FUSION_PREPARE_BYTES));
+const fusionLocalPrepareCommand = new DataView(new ArrayBuffer(FUSION_LOCAL_PREPARE_BYTES));
+const fusionDrawCommand = new DataView(new ArrayBuffer(FUSION_DRAW_BYTES));
+const fusionResizedDrawCommand = new DataView(new ArrayBuffer(FUSION_RESIZED_DRAW_BYTES));
+const fusionPrepareBytes = new Uint8Array(FUSION_TICKET_BYTES);
+const fusionDrawBytes = new Uint8Array(FUSION_FACTS_BYTES);
+const fusionResizedDrawBytes = new Uint8Array(FUSION_RESIZED_FACTS_BYTES);
+const fusionPrepareReply = new DataView(fusionPrepareBytes.buffer);
+const fusionPrepareWindowBytes = new Uint8Array(FUSION_PREPARE_WINDOW_BYTES);
+const fusionPrepareWindowReply = new DataView(fusionPrepareWindowBytes.buffer);
+const fusionDrawReply = new DataView(fusionDrawBytes.buffer);
+const fusionResizedDrawReply = new DataView(fusionResizedDrawBytes.buffer);
+const fusionProbeCommand = new DataView(new ArrayBuffer(FUSION_PROBE_BYTES));
+const fusionProbeBytes = new Uint8Array(FUSION_PROBE_FACTS_BYTES);
+const fusionProbeReply = new DataView(fusionProbeBytes.buffer);
 
 /** The section 17.3 ring copy's layout, in bytes. */
 const EVENT_HEADER_BYTES = 16;
@@ -372,6 +439,13 @@ const REFUSAL_NAMES = new Map([
   [71, "ray-capacity"],
   [72, "ray-voxel"],
   [73, "ray-not-presented"],
+  [76, "fusion-active"],
+  [77, "fusion-frame-mismatch"],
+  [78, "fusion-stale"],
+  [79, "fusion-controls"],
+  [80, "fusion-not-presented"],
+  [81, "fusion-unavailable"],
+  [82, "fusion-budget"],
 ]);
 
 /** A trap marker thrown by the export guard once the instance is poisoned. */
@@ -881,6 +955,52 @@ function finiteField(value, name) {
   return value;
 }
 
+function fusionU64(value, field) {
+  if (typeof value !== "bigint" || value <= 0n || value > U64_MAX) {
+    throw invalid("InvalidValue", `fusion needs a nonzero u64 ${field}`);
+  }
+  return value;
+}
+
+function fusionFloat(value, name) {
+  return finiteField(Math.fround(finiteField(value, name)), `${name} as f32`);
+}
+
+function validateFusionSide(data, kind) {
+  const drawing = kind === "fusion";
+  const preparing = kind === "fusion-prepare";
+  if (data === null || typeof data !== "object" || Array.isArray(data)) {
+    throw invalid("InvalidOptions", "fusion side is not an options object");
+  }
+  optionsModule.refuseUnknownOptions("VolumeWorkerFusionSide", data,
+    drawing ? FUSION_SIDE_KEYS : preparing ? FUSION_PREPARE_KEYS : FUSION_SOURCE_KEYS);
+  const series = u32Field(data.series, "fusion series");
+  const residencyId = u32Field(data.residencyId, "fusion residency");
+  if (!preparing && residencyId === 0) {
+    throw invalid("InvalidValue", "fusion needs an admitted residency");
+  }
+  if (!preparing && !drawing) return { series, residencyId };
+  if (preparing) {
+    const claim = data.claim === undefined ? 0n : fusionU64(data.claim, "local claim");
+    if (claim !== 0n && residencyId !== 0) {
+      throw invalid("InvalidValue", "a local fusion claim cannot name a resident source");
+    }
+    return { series, residencyId, claim };
+  }
+
+  // Keep representability here and leave admissible window and opacity
+  // domains with the native transaction, which owns pending-pin rollback.
+  const centre = fusionFloat(data.centre, "fusion centre");
+  const width = fusionFloat(data.width, "fusion width");
+  const opacity = fusionFloat(data.opacity, "fusion opacity");
+  return {
+    series, residencyId, centre, width, opacity,
+    invert: u32Field(data.invert, "fusion invert"),
+    function: u32Field(data.function, "fusion window function"),
+    preset: u32Field(data.preset, "fusion preset"),
+  };
+}
+
 /**
  * Validate one incoming message against its kind's allowlist and types.
  * Unknown own keys are refused by the landed `refuseUnknownOptions`, so the
@@ -1010,6 +1130,51 @@ function validateRequest(data) {
     request.panXmm = finiteField(data.panXmm, "panXmm");
     request.panYmm = finiteField(data.panYmm, "panYmm");
     request.zoom = finiteField(data.zoom, "zoom");
+  } else if (data.kind === "fusion-local-claim" || data.kind === "fusion-local-bytes" || data.kind === "fusion-local-cancel") {
+    request.viewport = u32Field(data.viewport, "viewport");
+    request.generation = u32Field(data.generation, "generation");
+    request.series = u32Field(data.series, "series");
+    if (data.kind !== "fusion-local-claim") request.claim = fusionU64(data.claim, "local claim");
+    if (data.kind === "fusion-local-bytes") {
+      request.index = u32Field(data.index, "index");
+      if (!(data.buffer instanceof ArrayBuffer)) {
+        throw invalid("InvalidValue", "local fusion bytes buffer is not an ArrayBuffer");
+      }
+      request.buffer = data.buffer;
+    }
+  } else if (data.kind === "fusion-prepare" || data.kind === "fusion" ||
+    data.kind === "fusion-release" || data.kind === "fusion-probe") {
+    request.viewport = u32Field(data.viewport, "viewport");
+    request.generation = u32Field(data.generation, "generation");
+    if (data.kind !== "fusion-prepare") request.serial = fusionU64(data.serial, "serial");
+    if (data.kind !== "fusion-release") {
+      request.back = validateFusionSide(data.back, data.kind);
+      request.front = validateFusionSide(data.front, data.kind);
+    }
+    if (data.kind === "fusion-prepare" && Object.hasOwn(data, "initialFrontWindow")) {
+      if (data.initialFrontWindow !== true || request.front.residencyId !== 0 || request.front.claim !== 0n) {
+        throw invalid("InvalidValue", "the initial window requires a detached remote overlay");
+      }
+      request.initialFrontWindow = true;
+    }
+    if (data.kind === "fusion" || data.kind === "fusion-probe") {
+      request.mode = u32Field(data.mode, "fusion mode");
+      if (request.mode > 3) throw invalid("InvalidValue", "fusion mode is not one of the four");
+      request.index = u32Field(data.index, "fusion index");
+    }
+    if (data.kind === "fusion" && Object.hasOwn(data, "extent")) {
+      const extent = data.extent;
+      if (!extent || typeof extent !== "object" || Array.isArray(extent)) {
+        throw invalid("InvalidOptions", "fusion extent is not an options object");
+      }
+      optionsModule.refuseUnknownOptions("VolumeWorkerFusionExtent", extent, ["width", "height", "dpr"]);
+      request.extent = { width: finiteField(extent.width, "extent width"),
+        height: finiteField(extent.height, "extent height"), dpr: finiteField(extent.dpr, "extent DPR") };
+    }
+    if (data.kind === "fusion-probe") {
+      request.column = u32Field(data.column, "fusion column");
+      request.row = u32Field(data.row, "fusion row");
+    }
   } else if (data.kind === "window") {
     request.generation = u32Field(data.generation, "generation");
     request.series = u32Field(data.series, "series");
@@ -1215,6 +1380,40 @@ async function runRemoteBytes(request) {
 function runRemoteDiscard(request) {
   const removed = requireExport("volume_discard_remote_stage")(request.series);
   post({ kind: "status", id: request.id, ok: true, series: request.series, removed });
+}
+
+function runFusionLocal(request) {
+  const { id, kind, viewport, generation, series, claim } = request;
+  const status = { kind: "status", id, ok: true, viewport, generation, series };
+  if (kind === "fusion-local-cancel") {
+    // Cleanup belongs to the lease, even if the cell has advanced since it
+    // was acquired. WASM validates the full old tuple without finding a
+    // replacement by series.
+    const removed = glue !== null && requireExport("volume_fusion_cancel_local")(viewport, generation, series, claim);
+    post({ ...status, claim, removed });
+    return;
+  }
+  requireCell(viewport);
+  checkedGeneration(viewport, generation);
+  if (kind === "fusion-local-claim") {
+    const acquired = requireExport("volume_fusion_claim_local")(viewport, generation, series);
+    if (acquired === 0n) throw refusalOfLastCode();
+    post({ ...status, claim: fusionU64(acquired, "local claim") });
+    return;
+  }
+  const stage = requireExport("volume_fusion_stage_local");
+  try {
+    bulkModule.writeVolumeInstance({
+      ...volumeExports(),
+      volume_stage: (ticket, len, key, instance, stack) => stage(ticket, len, key, instance, stack, claim),
+    }, new Uint8Array(request.buffer), {
+      series, instance: request.index, stack: request.index, kind: 0,
+    });
+  } catch (error) {
+    if (error?.code === "CommitRefused") throw refusalOfLastCode();
+    throw error;
+  }
+  post({ ...status, claim, index: request.index });
 }
 
 /** Construct the staged set of one series for one cell's hold. The reply
@@ -1629,6 +1828,175 @@ function runCursor(request) {
   });
 }
 
+function writeFusionSide(command, side, at) {
+  command.setFloat32(at, side.centre, true);
+  command.setFloat32(at + 4, side.width, true);
+  command.setFloat32(at + 8, side.opacity, true);
+  command.setUint32(at + 12, side.invert, true);
+  command.setUint32(at + 16, side.function, true);
+  command.setUint32(at + 20, side.preset, true);
+}
+
+function writeFusionIdentity(command, request) {
+  command.setUint32(0, request.viewport, true);
+  command.setUint32(4, request.generation, true);
+  command.setBigUint64(8, request.serial, true);
+  command.setUint32(16, request.back.residencyId, true);
+  command.setUint32(20, request.front.residencyId, true);
+  command.setUint32(24, request.mode, true);
+  command.setUint32(28, request.index, true);
+}
+
+function writeFusionCommand(command, request, drawing) {
+  if (drawing) {
+    writeFusionIdentity(command, request);
+    writeFusionSide(command, request.back, 32);
+    writeFusionSide(command, request.front, 56);
+    if (request.extent) {
+      command.setFloat64(80, request.extent.width, true);
+      command.setFloat64(88, request.extent.height, true);
+      command.setFloat64(96, request.extent.dpr, true);
+    }
+  } else {
+    command.setUint32(0, request.viewport, true);
+    command.setUint32(4, request.generation, true);
+    command.setUint32(8, request.back.series, true);
+    command.setUint32(12, request.back.residencyId, true);
+    command.setUint32(16, request.front.series, true);
+    command.setUint32(20, request.front.residencyId, true);
+    if (command === fusionLocalPrepareCommand) {
+      command.setBigUint64(24, request.back.claim, true);
+      command.setBigUint64(32, request.front.claim, true);
+    }
+  }
+}
+
+function fusionTicketOf(reply, request) {
+  const code = reply.getUint32(0, true);
+  if (code !== 0) throw named(REFUSAL_NAMES.get(code) ?? "unknown-refusal", "the fusion command refused");
+  const serial = reply.getBigUint64(4, true);
+  const back = { series: request.back.series, residencyId: reply.getUint32(12, true) };
+  const front = { series: request.front.series, residencyId: reply.getUint32(16, true) };
+  if (serial === 0n || (request.serial !== undefined && serial !== request.serial)
+    || back.residencyId === 0 || front.residencyId === 0
+    || (request.back.residencyId !== 0 && back.residencyId !== request.back.residencyId)
+    || (request.front.residencyId !== 0 && front.residencyId !== request.front.residencyId)) {
+    throw named("fusion-not-presented", "fusion returned a different ticket or pair");
+  }
+  return { serial, back, front };
+}
+
+function fusionInitialWindow(reply) {
+  const present = reply.getUint32(20, true);
+  if (present === 0) return null;
+  const centre = reply.getFloat32(24, true);
+  const width = reply.getFloat32(28, true);
+  const invert = reply.getUint32(32, true);
+  const fn = reply.getUint32(36, true);
+  return present === 1 && Number.isFinite(centre) && Number.isFinite(width) &&
+    width > 0 && (fn !== 0 || width >= 1) && invert <= 1 && fn <= 2
+    ? { centre, width, invert, function: fn }
+    : null;
+}
+
+function runFusion(request) {
+  requireCell(request.viewport);
+  const generation = checkedGeneration(request.viewport, request.generation);
+  if (request.kind === "fusion-release") {
+    const low = Number(request.serial & BigInt(U32_MAX));
+    const high = Number(request.serial >> 32n);
+    const released = requireExport("volume_fusion_release")(request.viewport, generation, low, high);
+    if (!released) throw named("fusion-stale", "fusion release named no current ticket");
+    post({ kind: "status", id: request.id, ok: true, viewport: request.viewport, generation, released });
+    return;
+  }
+
+  const drawing = request.kind === "fusion";
+  if (drawing && (residencyHandleOf(request.back.series) !== request.back.residencyId
+    || residencyHandleOf(request.front.series) !== request.front.residencyId)) {
+    throw named("wrong-residency", "fusion draw did not name the current source pair");
+  }
+  const preparingLocal = !drawing && (request.back.claim !== 0n || request.front.claim !== 0n);
+  const resized = drawing && request.extent !== undefined;
+  const command = resized ? fusionResizedDrawCommand : drawing ? fusionDrawCommand
+    : preparingLocal ? fusionLocalPrepareCommand : fusionPrepareCommand;
+  const extended = request.initialFrontWindow === true;
+  const reply = resized ? fusionResizedDrawReply : drawing ? fusionDrawReply : extended ? fusionPrepareWindowReply : fusionPrepareReply;
+  (resized ? fusionResizedDrawBytes : drawing ? fusionDrawBytes : extended ? fusionPrepareWindowBytes : fusionPrepareBytes).fill(0);
+  writeFusionCommand(command, request, drawing);
+  const execute = requireExport(drawing ? "volume_fusion_draw" : "volume_fusion_prepare");
+  if (!execute(command, reply)) throw named("fusion-unavailable", "the fusion record length refused");
+  const ticket = fusionTicketOf(reply, request);
+  const header = { id: request.id, ok: true, viewport: request.viewport, generation, ...ticket };
+  if (!drawing) {
+    if (residencyHandleOf(ticket.back.series) !== ticket.back.residencyId
+      || residencyHandleOf(ticket.front.series) !== ticket.front.residencyId) {
+      throw named("fusion-not-presented", "fusion prepare returned a different source pair");
+    }
+    post({ kind: "fusionPrepared", ...header,
+      ...(extended ? { initialFrontWindow: fusionInitialWindow(reply) } : {}),
+    });
+    return;
+  }
+
+  const width = reply.getUint32(20, true);
+  const height = reply.getUint32(24, true);
+  const rect = [reply.getFloat32(28, true), reply.getFloat32(32, true),
+    reply.getFloat32(36, true), reply.getFloat32(40, true)];
+  const sampleUploads = reply.getBigUint64(44, true);
+  const submissions = reply.getBigUint64(52, true);
+  const ready = reply.getUint32(60, true) === 1;
+  const absentBack = Number(reply.getBigUint64(64, true));
+  const absentFront = Number(reply.getBigUint64(72, true));
+  const extent = resized ? [reply.getUint32(80, true), reply.getUint32(84, true)] : null;
+  const samples = width * height;
+  if (width === 0 || height === 0 || !rect.every(Number.isFinite) || rect[0] < 0 || rect[1] < 0
+    || rect[2] <= 0 || rect[3] <= 0 || submissions === 0n || !ready
+    || !Number.isSafeInteger(samples) || absentBack > samples || absentFront > samples
+    || (extent && !extent.every((length, axis) => length > 0 && length === Math.max(1, Math.round(request.extent.dpr *
+      (axis === 0 ? request.extent.width : request.extent.height)))))) {
+    throw named("fusion-not-presented", "fusion returned no qualified applied frame");
+  }
+  post({ kind: "fusionFacts", ...header, mode: request.mode, index: request.index,
+    width, height, rect, sampleUploads, submissions, ready, absentBack, absentFront,
+    ...(resized ? { extent } : {}) });
+}
+
+/** Read one patient point and the stored values from the applied pair. */
+function runFusionProbe(request) {
+  requireCell(request.viewport);
+  const generation = checkedGeneration(request.viewport, request.generation);
+  if (residencyHandleOf(request.back.series) !== request.back.residencyId ||
+      residencyHandleOf(request.front.series) !== request.front.residencyId) {
+    throw named("wrong-residency", "fusion probe did not name the current source pair");
+  }
+  const reply = fusionProbeReply;
+  fusionProbeBytes.fill(0);
+  writeFusionIdentity(fusionProbeCommand, request);
+  fusionProbeCommand.setUint32(32, request.column, true);
+  fusionProbeCommand.setUint32(36, request.row, true);
+  if (!requireExport("volume_fusion_probe")(fusionProbeCommand, reply)) {
+    throw named("fusion-unavailable", "the fusion probe record length refused");
+  }
+  const ticket = fusionTicketOf(reply, request);
+  if (reply.getUint32(20, true) !== request.mode || reply.getUint32(24, true) !== request.index ||
+      reply.getUint32(28, true) !== request.column || reply.getUint32(32, true) !== request.row) {
+    throw named("fusion-not-presented", "fusion returned a different probe position");
+  }
+  const mask = reply.getUint32(36, true);
+  const point = [40, 48, 56].map((offset) => reply.getFloat64(offset, true));
+  const backValue = mask & 1 ? reply.getFloat32(64, true) : null;
+  const frontValue = mask & 2 ? reply.getFloat32(68, true) : null;
+  if (mask > 3 || !point.every(Number.isFinite) ||
+      (backValue !== null && !Number.isFinite(backValue)) ||
+      (frontValue !== null && !Number.isFinite(frontValue))) {
+    throw named("fusion-not-presented", "fusion returned invalid scalar probe facts");
+  }
+  post({ kind: "fusionProbe", id: request.id, ok: true, viewport: request.viewport, generation,
+    ...ticket, mode: request.mode, index: request.index, column: request.column, row: request.row,
+    point, backValue, frontValue });
+}
+
 /** Release one viewport's hold on one series' residency. */
 function runRelease(request) {
   requireCell(request.viewport);
@@ -1712,6 +2080,12 @@ async function dispatch(data) {
       runSlab(request);
     } else if (request.kind === "ray") {
       runRay(request);
+    } else if (request.kind === "fusion-local-claim" || request.kind === "fusion-local-bytes" || request.kind === "fusion-local-cancel") {
+      runFusionLocal(request);
+    } else if (request.kind === "fusion-prepare" || request.kind === "fusion" || request.kind === "fusion-release") {
+      runFusion(request);
+    } else if (request.kind === "fusion-probe") {
+      runFusionProbe(request);
     } else if (request.kind === "window") {
       runWindow(request);
     } else if (request.kind === "resize") {
@@ -1726,6 +2100,16 @@ async function dispatch(data) {
       await runRelease(request);
     }
   } catch (error) {
+    if (error?.refusalName === "device-lost") {
+      try {
+        // The lost operation stays refused. Recovery redraws the held
+        // requests before the next FIFO operation can address the device.
+        await guardedAsync("volumeRecover");
+      } catch {
+        // Keep the triggering refusal. A trapped rebuild already reports
+        // its trap and leaves the realm poisoned.
+      }
+    }
     replyRefusal(
       request === null ? correlationIdOf(data) : request.id,
       error,

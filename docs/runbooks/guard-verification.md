@@ -1039,6 +1039,7 @@ it, for the reason `CLAUDE.md` gives about tier C and the LUT chain.
 | 825 | `tools/bench/src/comparison_memory.mjs` | none in this harness | A missing product process, absent workload phase, invalid sample interval, unconfirmed release or changed browser identity. | - | tools/bench/tests/comparison_memory_test.mjs |
 | 826 | `tools/bench/src/comparison_colour.mjs` | none in this harness | An unknown case, malformed or changed dataset identity, nonstandard measurement dimensions, a path or inventory mismatch, an absent informative CT pixel precheck, an actual cache budget differing from the declared case, invalid trial or process receipts, or differing browser builds. | - | tools/bench/tests/comparison_colour_test.mjs |
 | 827 | `scripts/panic_probe.mjs` | none in this harness | A run that measured the probe's stub rather than the module. | - | bin/ocelli.sh gate panic, which builds a second module carrying the panic-probe feature and runs this file on every floor gate |
+| 828 | `tools/bench/src/viewer_fusion_work.mjs` | none in this harness | An overlapping fusion timing request, or an acquisition that has no qualified figure for the requested tier. | - | tools/bench/tests/viewer_fusion_work_test.mjs |
 
 Known defects this table names, in full:
 
@@ -1105,6 +1106,7 @@ What a probe above does NOT reach, declared rather than left to be discovered:
 - **`tools/bench/src/comparison_memory.mjs`.** Permanent controls use explicit fictional process receipts and exercise the actual controller with injected acquisition. Real browser execution and macOS footprint collection remain separate acceptance evidence. No synthetic result qualifies the held equipped comparison.
 - **`tools/bench/src/comparison_colour.mjs`.** Fake-tool tests drive calibration, alternating counts, window parameters, actual budget, measurement validity, memory receipt presence and cleanup. Tiny identity files challenge manifest schema, sizes, paths, inventory and digests. They are not DICOM or performance evidence. The real browser and all-process collector belong to the separately reviewed F223 runtime and run only on the equipped host.
 - **`scripts/panic_probe.mjs`.** The stub refusal fires only when the wasm module fails to export what the probe imports. Constructing that state needs a broken wasm-pack build and its generated artefact, neither of which exists in the tracked disposable sandbox.
+- **`tools/bench/src/viewer_fusion_work.mjs`.** The overlap control executes the actual page-evaluation callback in an isolated realm. The figure control drives the production result boundary with valid and invalid sample groups. Equipped tier durations run separately.
 
 Declared out of scope. Each of these carries refusals that the census counts and that no gate runs, so calling them guards would inflate the coverage number:
 

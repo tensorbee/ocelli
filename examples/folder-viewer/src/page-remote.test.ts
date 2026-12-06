@@ -1100,6 +1100,7 @@ describe("local asynchronous work across remote activation and release", () => {
       openIds: new Set(), thumbFiles: new Map(), thumbBitmaps: new Map(),
       dropFileGrey: vi.fn(), showsFile: () => true, shownViewports: () => [run.vp],
       showIndex, noteChanged: vi.fn() });
+    runInContext(functions.get("volumeFusionForgetFile")!, run.h.context);
     runInContext(functions.get("markChanged")!, run.h.context);
     return showIndex;
   }

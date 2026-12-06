@@ -21406,6 +21406,24 @@ GUARDS: tuple[Guard, ...] = (
                "DIRECTORY, which is not a backstop for these refusals, so "
                "nothing watches them go red.",
     ),
+    Guard(
+        id="bench.viewer-fusion-work",
+        file="tools/bench/src/viewer_fusion_work.mjs",
+        gate="bench",
+        spec="F-254 AC16, matching page-applied replies for prepared first "
+             "frames and serial warmed opacity changes on an equipped tier",
+        refuses="An overlapping fusion timing request, or an acquisition "
+                "that has no qualified figure for the requested tier.",
+        claims=(
+            "a fusion timing request is already unresolved",
+            "F-254 unqualified acquisition",
+        ),
+        covered_by=("tools/bench/tests/viewer_fusion_work_test.mjs",),
+        limit="The overlap control executes the actual page-evaluation "
+              "callback in an isolated realm. The figure control drives "
+              "the production result boundary with valid and invalid "
+              "sample groups. Equipped tier durations run separately.",
+    ),
 )
 
 

@@ -2874,19 +2874,30 @@ async function observeMaxQuiet(url, chromium, folder) {
     assert.equal(sagReply.sampleCount, 11,
       "the sagittal slab at 10 mm counts 11 samples over the 1.0 mm step, "
       + "the charge the mode change moves against the axial 3");
-    await waitPresented(page, 10);
-    await page.waitForFunction(() => {
+    const modeReread = await page.waitForFunction(([request, residency]) => {
       const entries = window.__log;
-      const presented = entries.findLastIndex((entry) => entry.dir === "in"
+      const sent = entries.findIndex((entry) => entry.dir === "out" && entry.m.id === request.id);
+      if (sent < 0) return false;
+      // A later resize can present the same slab again without changing
+      // the charged identity. The first matching presentation owns the
+      // maximum re-read, even if Chromium drains another one afterward.
+      const presented = entries.findIndex((entry, at) => at > sent && entry.dir === "in"
         && entry.m.kind === "events"
         && entry.m.events.some((event) => event.kind === "presented"
-          && Number(event.slabThickness) === 10));
+          && event.viewport === request.viewport && event.residency === residency
+          && event.mode === request.mode && event.index === request.index
+          && event.horizontal === Math.fround(request.horizontal) && event.vertical === Math.fround(request.vertical)
+          && event.slabThickness === 10));
       if (presented < 0) return false;
-      return entries.some((entry, at) => at > presented && entry.dir === "out"
+      const reread = entries.find((entry, at) => at > presented && entry.dir === "out"
         && entry.m.kind === "plane" && entry.m.viewport === 1);
-    }, null, { timeout: 20000 });
-    const modeReread = await waitOutMatch(page, "plane", { viewport: 1 });
-    await waitReply(page, modeReread.id, true);
+      return reread ? reread.m.id : false;
+    }, [sag, sagReply.residencyId], { timeout: 20000 }).catch(async (error) => {
+      const trace = (await log(page)).filter(({ m }) => ["slab", "plane", "events"].includes(m.kind));
+      console.log("f-253-max-quiet mode-switch trace", JSON.stringify(trace));
+      throw error;
+    });
+    await waitReply(page, await modeReread.jsonValue(), true);
     console.log("f-253-max-quiet: the equal-thickness mode switch re-read the neighbour");
     await page.close();
   } finally {
@@ -2949,6 +2960,11 @@ async function main() {
   console.log(`viewer ${server.url} pid ${server.pid}`);
   try {
     writeFolder(folder);
+    if (process.argv.includes("--max-quiet")) {
+      await observeMaxQuiet(server.url, chromium, folder);
+      console.log("f-253-max-quiet: all asserted");
+      return;
+    }
     if (process.argv.includes("--tier-b")) {
       await observePrimary(server.url, chromium, folder, true);
       await observeSurface(server.url, chromium, folder, true);

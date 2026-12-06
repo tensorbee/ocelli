@@ -20,6 +20,13 @@ configured DICOMweb service.
   multiplanar views. Use slab projections where your browser and device
   support them, or choose **3D volume** to orbit, pan and zoom an admitted
   volume.
+- Fuse two monochrome volumes in one acquired or orthographic MPR pane.
+  Choose the second series from the base pane’s **Overlay** picker or use
+  **Use as fusion overlay** in the DICOMweb panel. The series must share a
+  Frame of Reference UID. A directly selected DICOMweb overlay must come
+  from a different series in the base volume’s study. Adjust window, opacity
+  and palette for each volume. Fusion requires compatible WebGPU or WebGL2
+  formats.
 - Measure distances and regions, inspect pixel values, and use histograms
   and metadata to understand the selected image. Save supported marks and key
   images as DICOM documents.

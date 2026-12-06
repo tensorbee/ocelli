@@ -8,11 +8,139 @@
 //! `(3, 8, 10)` is index `(1, 4, 2)`. Reusing column index 3 is the wrong voxel.
 
 use glam::DMat3;
+use ocelli_cache::DecodedFrame;
 use ocelli_core::{Pt, World};
-use ocelli_volume::{
-    Level, OrthoPlane, PlaneSample, SlicePresence, Volume, VoxelKind, VoxelStore, plane_from_ortho,
-    world_on_plane,
+use ocelli_pixel::{
+    ImageDimensions, ImageOrientationPatient, ImagePlane, ImagePositionPatient,
+    PhotometricInterpretation, PixelRepresentation, PixelSpacing, SampleLayout, StoredBits,
+    StoredPixelDescription,
 };
+use ocelli_volume::{
+    FrameOfReferenceUid, Level, OrthoPlane, PlaneName, PlaneSample, SliceEvidence, SlicePresence,
+    Volume, VolumeCandidate, VolumeError, VoxelKind, VoxelStore, plane_from_named,
+    plane_from_ortho, world_on_plane,
+};
+
+#[test]
+fn named_fusion_projects_both_volumes_onto_the_base_patient_grid() -> Result<(), VolumeError> {
+    let (base, overlay) = fusion_pair([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])?;
+    let plane = plane_from_named(&base, PlaneName::Acquired, 1)?;
+    assert_eq!((plane.width, plane.height), (2, 2));
+    assert_eq!(plane.column_mm.to_bits(), 1.0_f64.to_bits());
+    assert_eq!(plane.row_mm.to_bits(), 0.5_f64.to_bits());
+    for (column, row, [x, y, z], base_value, overlay_value) in [
+        (0, 0, [0.0, 0.0, 2.0], 1.0, 30.0),
+        (1, 0, [1.0, 0.0, 2.0], 1.0, 35.0),
+        (0, 1, [0.0, 0.5, 2.0], 3.0, 40.0),
+        (1, 1, [1.0, 0.5, 2.0], 4.0, 45.0),
+    ] {
+        let point = world_on_plane(&plane, column, row);
+        assert_eq!(point, Pt::new(x, y, z));
+        assert_eq!(base.sample_world(point), PlaneSample::Present(base_value));
+        assert_eq!(
+            overlay.sample_world(point),
+            PlaneSample::Present(overlay_value)
+        );
+    }
+
+    let outside_overlay = plane_from_named(&base, PlaneName::Acquired, 5)?;
+    for (column, row) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+        let point = world_on_plane(&outside_overlay, column, row);
+        assert_eq!(base.sample_world(point), PlaneSample::Present(5.0));
+        assert_eq!(overlay.sample_world(point), PlaneSample::Absent);
+    }
+    assert!(matches!(
+        plane_from_named(&base, PlaneName::Acquired, 6),
+        Err(VolumeError::PlaneOutOfRange { axis: 2, .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn named_fusion_flips_and_transposes_a_rotated_acquisition() -> Result<(), VolumeError> {
+    // Rotating both source grids by 90 degrees maps physical source (i,j)
+    // to (-0.5*j,i) on the base slice. Patient-axial display steps +X then +Y.
+    let (base, overlay) = fusion_pair([0.0, 1.0, 0.0], [-1.0, 0.0, 0.0])?;
+    let plane = plane_from_named(&base, PlaneName::Axial, 1)?;
+    assert_eq!(plane.column_mm.to_bits(), 0.5_f64.to_bits());
+    assert_eq!(plane.row_mm.to_bits(), 1.0_f64.to_bits());
+    for (column, row, [x, y, z], base_value, overlay_value) in [
+        (0, 0, [-0.5, 0.0, 2.0], 3.0, 40.0),
+        (1, 0, [0.0, 0.0, 2.0], 1.0, 30.0),
+        (0, 1, [-0.5, 1.0, 2.0], 4.0, 45.0),
+        (1, 1, [0.0, 1.0, 2.0], 1.0, 35.0),
+    ] {
+        let point = world_on_plane(&plane, column, row);
+        assert_eq!(point, Pt::new(x, y, z));
+        assert_eq!(base.sample_world(point), PlaneSample::Present(base_value));
+        assert_eq!(
+            overlay.sample_world(point),
+            PlaneSample::Present(overlay_value)
+        );
+    }
+    Ok(())
+}
+
+fn fusion_pair(row: [f64; 3], column: [f64; 3]) -> Result<(Volume, Volume), VolumeError> {
+    let orientation = ImageOrientationPatient::new(row, column)
+        .unwrap_or_else(|_| unreachable!("the fixture axes are orthonormal"));
+    let base = fusion_fixture(
+        orientation,
+        (0.5, 1.0),
+        &[
+            (0.0, [5; 4]),
+            (2.0, [1, 1, 3, 4]),
+            (4.0, [5; 4]),
+            (6.0, [5; 4]),
+            (8.0, [5; 4]),
+            (10.0, [5; 4]),
+        ],
+    )?;
+    let overlay = fusion_fixture(
+        orientation,
+        (1.0, 2.0),
+        &[
+            (0.0, [10, 20, 30, 40]),
+            (4.0, [50, 60, 70, 80]),
+            (8.0, [90, 100, 110, 120]),
+        ],
+    )?;
+    Ok((base, overlay))
+}
+
+fn fusion_fixture(
+    orientation: ImageOrientationPatient,
+    spacing: (f64, f64),
+    slices: &[(f64, [u8; 4])],
+) -> Result<Volume, VolumeError> {
+    let layout = SampleLayout::new(1, PhotometricInterpretation::Monochrome2, None)
+        .unwrap_or_else(|_| unreachable!("the fixture is monochrome"));
+    let bits = StoredBits::new(8, 8, 7, PixelRepresentation::Unsigned)
+        .unwrap_or_else(|_| unreachable!("the fixture is unsigned eight-bit"));
+    let dimensions = ImageDimensions::new(2, 2)
+        .unwrap_or_else(|_| unreachable!("the fixture has positive dimensions"));
+    let description = StoredPixelDescription::new(dimensions, layout, bits);
+    let spacing = PixelSpacing::new(spacing.0, spacing.1)
+        .unwrap_or_else(|_| unreachable!("fixture spacing is positive"));
+    let evidence = slices
+        .iter()
+        .rev()
+        .map(|&(z, bytes)| {
+            let position = ImagePositionPatient::new([0.0, 0.0, z])
+                .unwrap_or_else(|_| unreachable!("the fixture origin is finite"));
+            let plane = ImagePlane::new(position, orientation, spacing, dimensions)
+                .unwrap_or_else(|_| unreachable!("the fixture plane has valid geometry"));
+            let decoded = DecodedFrame::new(description, plane, bytes.to_vec())
+                .unwrap_or_else(|_| unreachable!("the fixture has four pixels"));
+            SliceEvidence::new(decoded)
+        })
+        .collect();
+    Volume::construct(VolumeCandidate::new(
+        FrameOfReferenceUid("1.2.3".to_owned()),
+        orientation,
+        evidence,
+    ))
+}
 
 mod fusion {
     use super::{

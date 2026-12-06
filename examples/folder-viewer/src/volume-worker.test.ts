@@ -511,6 +511,420 @@ async function bindCell(
   return realm;
 }
 
+const FUSION_SERIAL = 0xfedc_ba98_7654_3210n;
+const FUSION_BACK = { series: 9, residencyId: 13 };
+const FUSION_FRONT = { series: 10, residencyId: 29 };
+
+function fusionRunningRequest() {
+  return {
+    kind: "fusion", id: 3, viewport: 2, generation: 1, serial: FUSION_SERIAL, mode: 2, index: 7,
+    back: { ...FUSION_BACK, centre: -10, width: 20, opacity: 0.25, invert: 1, function: 2, preset: 0 },
+    front: { ...FUSION_FRONT, centre: 101.5, width: 9, opacity: 0.75, invert: 0, function: 0, preset: 1 },
+  };
+}
+
+function writeFusionTicket(reply: DataView, serial = FUSION_SERIAL) {
+  reply.setUint32(0, 0, true);
+  reply.setBigUint64(4, serial, true);
+  reply.setUint32(12, FUSION_BACK.residencyId, true);
+  reply.setUint32(16, FUSION_FRONT.residencyId, true);
+}
+
+function writeFusionFacts(reply: DataView, serial = FUSION_SERIAL) {
+  writeFusionTicket(reply, serial);
+  reply.setUint32(20, 48, true);
+  reply.setUint32(24, 32, true);
+  for (const [index, lane] of [2.5, 3, 72, 48].entries()) reply.setFloat32(28 + index * 4, lane, true);
+  reply.setBigUint64(44, 5n, true);
+  reply.setBigUint64(52, 0x1_0000_0007n, true);
+  reply.setUint32(60, 1, true);
+  reply.setBigUint64(64, 3n, true);
+  reply.setBigUint64(72, 1536n, true);
+}
+
+function fusionResidency(series: number): number {
+  if (series === FUSION_BACK.series) return FUSION_BACK.residencyId;
+  if (series === FUSION_FRONT.series) return FUSION_FRONT.residencyId;
+  return 0;
+}
+
+it("qualifies a detached remote overlay's native initial window without altering the existing prepare record", async () => {
+  const prepare = vi.fn((request: DataView, reply: DataView) => {
+    expect(request.byteLength).toBe(24);
+    expect(request.getUint32(20, true)).toBe(0);
+    expect(reply.byteLength).toBe(40);
+    writeFusionTicket(reply);
+    reply.setUint32(20, 1, true);
+    reply.setFloat32(24, -25, true);
+    reply.setFloat32(28, 1.5, true);
+    reply.setUint32(32, 0, true);
+    reply.setUint32(36, 2, true);
+    return true;
+  });
+  const realm = await bindCell(makeGlue({ volume_fusion_prepare: prepare, volume_residency: fusionResidency }));
+  const request = { kind: "fusion-prepare", id: 30, viewport: 2, generation: 1, initialFrontWindow: true, back: FUSION_BACK };
+  send(realm, { ...request, front: { ...FUSION_FRONT, residencyId: 0 } });
+  expect(await waitReply(30, "fusionPrepared")).toMatchObject({ ok: true, serial: FUSION_SERIAL,
+    back: FUSION_BACK, front: FUSION_FRONT, initialFrontWindow: { centre: -25, width: 1.5, invert: 0, function: 2 } });
+  send(realm, { ...request, id: 31, front: FUSION_FRONT });
+  expect(await waitReply(31, "status")).toMatchObject({ ok: false, code: "InvalidValue" });
+  expect(prepare).toHaveBeenCalledOnce();
+});
+
+describe("the private F-254 fusion worker adapter", () => {
+  it("keeps the lost fusion draw refused and delays later draws until recovery completes", async () => {
+    let rebuilt: (value: number) => void = () => undefined;
+    const rebuilding = new Promise<number>((resolve) => { rebuilt = resolve; });
+    const recover = vi.fn(() => rebuilding);
+    const draw = vi.fn((request: DataView, reply: DataView) => {
+      expect(request.byteLength).toBe(80);
+      if (draw.mock.calls.length === 1) reply.setUint32(0, 32, true);
+      else writeFusionFacts(reply);
+      return true;
+    });
+    const realm = await bindCell(makeGlue({ volume_fusion_draw: draw, volumeRecover: recover, volume_residency: fusionResidency }));
+    const request = fusionRunningRequest();
+    send(realm, { ...request, id: 20 });
+    await vi.waitFor(() => expect(recover).toHaveBeenCalledOnce());
+    send(realm, { ...request, id: 21 });
+    await realSleep(0);
+    expect(draw).toHaveBeenCalledOnce();
+    rebuilt(1);
+    expect(await waitReply(20, "status")).toMatchObject({ ok: false, name: "device-lost", viewport: 2, generation: 1 });
+    expect(await waitReply(21, "fusionFacts")).toMatchObject({ ok: true, serial: FUSION_SERIAL });
+    expect(draw).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves the named device refusal if recovery itself is unavailable", async () => {
+    const recover = vi.fn(async () => { throw new Error("Device recreation is unavailable"); });
+    const draw = vi.fn((request: DataView, reply: DataView) => {
+      expect(request.byteLength).toBe(80);
+      reply.setUint32(0, 32, true);
+      return true;
+    });
+    const realm = await bindCell(makeGlue({ volume_fusion_draw: draw, volumeRecover: recover, volume_residency: fusionResidency }));
+    send(realm, fusionRunningRequest());
+    expect(await waitReply(3, "status")).toMatchObject({ ok: false, name: "device-lost" });
+    expect(latestReply(3, "fusionFacts")).toBeUndefined();
+    expect(recover).toHaveBeenCalledOnce();
+    expect(draw).toHaveBeenCalledOnce();
+  });
+
+  it("correlates the native physical extent and rejects mismatched resize facts", async () => {
+    const draw = vi.fn((request: DataView, reply: DataView) => {
+      expect(request.byteLength).toBe(104);
+      expect(reply.byteLength).toBe(88);
+      expect([80, 88, 96].map((at) => request.getFloat64(at, true))).toEqual([420, 310, 1.5]);
+      writeFusionFacts(reply);
+      reply.setUint32(80, draw.mock.calls.length === 1 ? 629 : 630, true);
+      reply.setUint32(84, 465, true);
+      return true;
+    });
+    const realm = await bindCell(makeGlue({ volume_fusion_draw: draw, volume_residency: fusionResidency }));
+    const resize = { kind: "fusion", viewport: 2, generation: 1, serial: FUSION_SERIAL, mode: 2, index: 7,
+      back: { ...FUSION_BACK, centre: -10, width: 20, opacity: 0.25, invert: 1, function: 2, preset: 0 },
+      front: { ...FUSION_FRONT, centre: 101.5, width: 9, opacity: 0.75, invert: 0, function: 0, preset: 1 },
+      extent: { width: 420, height: 310, dpr: 1.5 } };
+    send(realm, { ...resize, id: 20 });
+    expect(await waitReply(20, "status")).toMatchObject({ ok: false, name: "fusion-not-presented" });
+    send(realm, { ...resize, id: 21 });
+    expect(await waitReply(21, "fusionFacts")).toMatchObject({ ok: true, serial: FUSION_SERIAL, extent: [630, 465] });
+    send(realm, { ...resize, id: 22, extent: { ...resize.extent, viewport: 1 } });
+    expect(await waitReply(22, "status")).toMatchObject({ ok: false, code: "UnknownOption" });
+    expect(draw).toHaveBeenCalledTimes(2);
+  });
+
+  it("packs exact little-endian records and returns correlated applied facts and lossless release", async () => {
+    const prepare = vi.fn((request: DataView, reply: DataView) => {
+      expect(request.byteLength).toBe(24);
+      expect(reply.byteLength).toBe(20);
+      expect([0, 4, 8, 12, 16, 20].map((at) => request.getUint32(at, true))).toEqual([2, 1, 9, 13, 10, 0]);
+      writeFusionTicket(reply);
+      return true;
+    });
+    const draw = vi.fn((request: DataView, reply: DataView) => {
+      expect(request.byteLength).toBe(80);
+      expect(reply.byteLength).toBe(80);
+      expect([0, 4, 16, 20, 24, 28].map((at) => request.getUint32(at, true))).toEqual([2, 1, 13, 29, 2, 7]);
+      expect(request.getBigUint64(8, true)).toBe(FUSION_SERIAL);
+      expect([32, 36, 40, 56, 60, 64].map((at) => request.getFloat32(at, true))).toEqual([-10, 20, 0.25, 101.5, 9, 0.75]);
+      expect([44, 48, 52, 68, 72, 76].map((at) => request.getUint32(at, true))).toEqual([1, 2, 0, 0, 0, 1]);
+      writeFusionFacts(reply);
+      return true;
+    });
+    const release = vi.fn(() => true);
+    const realm = await bindCell(makeGlue({
+      volume_fusion_prepare: prepare, volume_fusion_draw: draw,
+      volume_fusion_release: release, volume_residency: fusionResidency,
+    }));
+    send(realm, { kind: "fusion-prepare", id: 2, viewport: 2, generation: 1,
+      back: FUSION_BACK, front: { ...FUSION_FRONT, residencyId: 0 } });
+    const pair = { ok: true, viewport: 2, generation: 1, serial: FUSION_SERIAL, back: FUSION_BACK, front: FUSION_FRONT };
+    expect(await waitReply(2, "fusionPrepared")).toEqual({ kind: "fusionPrepared", id: 2, ...pair });
+    send(realm, fusionRunningRequest());
+    expect(await waitReply(3, "fusionFacts")).toEqual({ kind: "fusionFacts", id: 3, ...pair,
+      mode: 2, index: 7, width: 48, height: 32, rect: [2.5, 3, 72, 48], sampleUploads: 5n, submissions: 0x1_0000_0007n,
+      ready: true, absentBack: 3, absentFront: 1536 });
+    send(realm, { kind: "fusion-release", id: 4, viewport: 2, generation: 1, serial: FUSION_SERIAL });
+    expect(await waitReply(4, "status")).toEqual({
+      kind: "status", id: 4, ok: true, viewport: 2, generation: 1, released: true,
+    });
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(draw).toHaveBeenCalledTimes(1);
+    expect(release).toHaveBeenCalledExactlyOnceWith(2, 1, 0x7654_3210, 0xfedc_ba98);
+  });
+
+  it("refuses malformed envelopes, stale generations and unrelated series before drawing", async () => {
+    const draw = vi.fn(() => true);
+    const realm = await bindCell(makeGlue({ volume_fusion_draw: draw, volume_residency: fusionResidency }));
+    const valid = fusionRunningRequest();
+    const badRequests = [
+      [{ ...valid, id: 10, buffer: new ArrayBuffer(4) }, "UnknownOption"],
+      [{ ...valid, id: 11, front: { ...valid.front, buffer: new ArrayBuffer(4) } }, "UnknownOption"],
+      [{ ...valid, id: 12, serial: Number(valid.serial) }, "InvalidValue"],
+      [{ ...valid, id: 13, front: { ...valid.front, centre: Number.MAX_VALUE } }, "InvalidValue"],
+      [{ ...valid, id: 14, generation: 0 }, "InvalidValue"],
+      [{ ...valid, id: 15, front: { ...valid.front, series: valid.back.series } }, "wrong-residency"],
+      [{ ...valid, id: 16, front: { ...valid.front, residencyId: 0 } }, "InvalidValue"],
+      [{ ...valid, id: 17, mode: 4 }, "InvalidValue"],
+      [{ ...valid, id: 18, front: { ...valid.front, claim: FUSION_SERIAL } }, "UnknownOption"],
+    ] as const;
+    for (const [request, name] of badRequests) {
+      send(realm, request);
+      expect(await waitReply(request.id, "status")).toMatchObject({ ok: false, name });
+    }
+    expect(draw).not.toHaveBeenCalled();
+  });
+
+  it("returns one exact fusion grid point and keeps absent source values distinct", async () => {
+    const probe = vi.fn((request: DataView, reply: DataView) => {
+      expect(request.byteLength).toBe(40);
+      expect(reply.byteLength).toBe(72);
+      expect([0, 4, 16, 20, 24, 28, 32, 36].map((at) => request.getUint32(at, true)))
+        .toEqual([2, 1, 13, 29, 0, 1, 1, 0]);
+      expect(request.getBigUint64(8, true)).toBe(FUSION_SERIAL);
+      writeFusionTicket(reply);
+      reply.setUint32(24, 1, true);
+      reply.setUint32(28, 1, true);
+      reply.setUint32(36, 3, true);
+      reply.setFloat64(40, 1, true);
+      reply.setFloat64(56, 2, true);
+      reply.setFloat32(64, 1, true);
+      reply.setFloat32(68, 35, true);
+      return true;
+    });
+    const realm = await bindCell(makeGlue({ volume_fusion_probe: probe, volume_residency: fusionResidency }));
+    const address = { viewport: 2, generation: 1, serial: FUSION_SERIAL,
+      mode: 0, index: 1, column: 1, row: 0, back: FUSION_BACK, front: FUSION_FRONT };
+    send(realm, { kind: "fusion-probe", id: 27, ...address });
+    expect(await waitReply(27, "fusionProbe")).toEqual({
+      kind: "fusionProbe", id: 27, ok: true, ...address, point: [1, 0, 2], backValue: 1, frontValue: 35,
+    });
+    probe.mockImplementationOnce((request, reply) => {
+      expect(request.getUint32(32, true)).toBe(1);
+      writeFusionTicket(reply);
+      reply.setUint32(24, 1, true);
+      reply.setUint32(28, 1, true);
+      reply.setUint32(36, 1, true);
+      reply.setFloat64(40, 1, true);
+      reply.setFloat64(56, 2, true);
+      reply.setFloat32(64, 1, true);
+      reply.setFloat32(68, 35, true);
+      return true;
+    });
+    send(realm, { kind: "fusion-probe", id: 28, ...address });
+    expect(await waitReply(28, "fusionProbe")).toMatchObject({ ok: true, backValue: 1, frontValue: null });
+    probe.mockImplementationOnce((_request, reply) => {
+      writeFusionTicket(reply);
+      reply.setUint32(24, 1, true);
+      reply.setUint32(28, 2, true);
+      return true;
+    });
+    send(realm, { kind: "fusion-probe", id: 29, ...address });
+    expect(await waitReply(29, "status")).toMatchObject({ ok: false, code: 80, name: "fusion-not-presented" });
+    expect(latestReply(29, "fusionProbe")).toBeUndefined();
+    send(realm, { kind: "fusion-probe", id: 30, ...address, front: { ...address.front, residencyId: 0 } });
+    expect(await waitReply(30, "status")).toMatchObject({ ok: false, name: "InvalidValue" });
+    expect(probe).toHaveBeenCalledTimes(3);
+  });
+
+  it("stages exact detached local bytes and sends the claim only in an extended prepare record", async () => {
+    const claim = vi.fn(() => FUSION_SERIAL);
+    const stage = vi.fn(() => 1);
+    const prepare = vi.fn((request: DataView, reply: DataView) => {
+      expect(request.byteLength).toBe(40);
+      expect(reply.byteLength).toBe(20);
+      expect([0, 4, 8, 12, 16, 20].map((at) => request.getUint32(at, true))).toEqual([2, 1, 9, 13, 10, 0]);
+      expect(request.getBigUint64(24, true)).toBe(0n);
+      expect(request.getBigUint64(32, true)).toBe(FUSION_SERIAL);
+      writeFusionTicket(reply);
+      return true;
+    });
+    const ordinary = vi.fn(() => 1);
+    const fixture = makeGlue({ volume_fusion_claim_local: claim, volume_fusion_stage_local: stage,
+      volume_fusion_prepare: prepare, volume_stage: ordinary, volume_residency: fusionResidency });
+    const realm = await bindCell(fixture);
+    const owner = { viewport: 2, generation: 1, series: FUSION_FRONT.series };
+    send(realm, { kind: "fusion-local-claim", id: 30, ...owner });
+    expect(await waitReply(30, "status")).toEqual({ kind: "status", id: 30, ok: true, ...owner, claim: FUSION_SERIAL });
+    send(realm, { kind: "fusion-local-bytes", id: 31, ...owner, claim: FUSION_SERIAL,
+      index: 5, buffer: new Uint8Array([4, 8, 12]).buffer });
+    expect(await waitReply(31, "status")).toEqual({ kind: "status", id: 31, ok: true, ...owner, claim: FUSION_SERIAL, index: 5 });
+    expect(claim).toHaveBeenCalledExactlyOnceWith(2, 1, 10);
+    expect(stage).toHaveBeenCalledExactlyOnceWith(77, 3, 10, 5, 5, FUSION_SERIAL);
+    expect(Array.from(new Uint8Array(fixture.backing, SLOT_PTR, 3))).toEqual([4, 8, 12]);
+    expect(ordinary).not.toHaveBeenCalled();
+    send(realm, { kind: "fusion-prepare", id: 32, viewport: 2, generation: 1,
+      back: FUSION_BACK, front: { series: owner.series, residencyId: 0, claim: FUSION_SERIAL } });
+    expect(await waitReply(32, "fusionPrepared")).toEqual({ kind: "fusionPrepared", id: 32, ok: true,
+      viewport: 2, generation: 1, serial: FUSION_SERIAL, back: FUSION_BACK, front: FUSION_FRONT });
+    expect(prepare).toHaveBeenCalledTimes(1);
+    prepare.mockImplementationOnce((request, reply) => {
+      expect(request.byteLength).toBe(40);
+      expect(request.getBigUint64(24, true)).toBe(FUSION_SERIAL - 1n);
+      expect(request.getBigUint64(32, true)).toBe(0n);
+      writeFusionTicket(reply);
+      return true;
+    });
+    send(realm, { kind: "fusion-prepare", id: 45, viewport: 2, generation: 1,
+      back: { ...FUSION_BACK, residencyId: 0, claim: FUSION_SERIAL - 1n }, front: FUSION_FRONT });
+    expect(await waitReply(45, "fusionPrepared")).toMatchObject({ ok: true, back: FUSION_BACK, front: FUSION_FRONT });
+  });
+
+  it("refuses stale local writes before byte allocation and still forwards the old lease for cleanup", async () => {
+    const claim = vi.fn(() => FUSION_SERIAL);
+    const stage = vi.fn(() => 1);
+    let removed = false;
+    const cancel = vi.fn((viewport: number, generation: number, series: number, serial: bigint) => {
+      if (removed || viewport !== 2 || generation !== 1 || series !== 10 || serial !== FUSION_SERIAL) return false;
+      removed = true;
+      return true;
+    });
+    const fixture = makeGlue({ volume_fusion_claim_local: claim, volume_fusion_stage_local: stage,
+      volume_fusion_cancel_local: cancel });
+    const realm = await bindCell(fixture);
+    const owner = { viewport: 2, generation: 1, series: 10 };
+    send(realm, { kind: "fusion-local-claim", id: 33, ...owner });
+    expect(await waitReply(33, "status")).toMatchObject({ ok: true, claim: FUSION_SERIAL });
+    send(realm, { kind: "stage", id: 34, viewport: 2, generation: 2 });
+    expect(await waitReply(34, "status")).toMatchObject({ ok: true, generation: 2 });
+    send(realm, { kind: "fusion-local-bytes", id: 35, ...owner, claim: FUSION_SERIAL,
+      index: 0, buffer: new ArrayBuffer(4) });
+    expect(await waitReply(35, "status")).toMatchObject({ ok: false, name: "InvalidValue", generation: 2 });
+    expect(stage).not.toHaveBeenCalled();
+    expect(fixture.calls.some((call) => call.startsWith("volume_alloc:"))).toBe(false);
+    for (const [id, token, removed] of [[36, FUSION_SERIAL + 1n, false], [37, FUSION_SERIAL, true],
+      [38, FUSION_SERIAL, false]] as const) {
+      send(realm, { kind: "fusion-local-cancel", id, ...owner, claim: token });
+      expect(await waitReply(id, "status")).toEqual({ kind: "status", id, ok: true, ...owner, claim: token, removed });
+    }
+    expect(cancel.mock.calls).toEqual([[2, 1, 10, FUSION_SERIAL + 1n], [2, 1, 10, FUSION_SERIAL],
+      [2, 1, 10, FUSION_SERIAL]]);
+  });
+
+  it("preserves named local stage refusal, releases the bulk ticket and rejects invalid optional claims", async () => {
+    const claim = vi.fn(() => 0n);
+    const stage = vi.fn(() => 0);
+    const prepare = vi.fn(() => true);
+    const fixture = makeGlue({ volume_fusion_claim_local: claim, volume_fusion_stage_local: stage,
+      volume_fusion_prepare: prepare });
+    const realm = await bindCell(fixture);
+    const owner = { viewport: 2, generation: 1, series: 10 };
+    fixture.setRefusal(31);
+    send(realm, { kind: "fusion-local-claim", id: 39, ...owner });
+    expect(await waitReply(39, "status")).toMatchObject({ ok: false, code: 31, name: "wrong-residency" });
+    fixture.setRefusal(82);
+    const bytes = { kind: "fusion-local-bytes", ...owner, index: 0, buffer: new ArrayBuffer(4) };
+    send(realm, { ...bytes, id: 40, claim: FUSION_SERIAL });
+    expect(await waitReply(40, "status")).toMatchObject({ ok: false, code: 82, name: "fusion-budget" });
+    expect(fixture.calls).toContain("volume_release_bulk:77");
+    const pair = { kind: "fusion-prepare", viewport: 2, generation: 1, back: FUSION_BACK };
+    const invalid = [
+      { ...bytes, id: 41, claim: 0n },
+      { ...bytes, id: 42, claim: 1n << 64n },
+      { ...pair, id: 43, front: { ...FUSION_FRONT, claim: FUSION_SERIAL } },
+      { ...pair, id: 44, front: { ...FUSION_FRONT, residencyId: 0, claim: Number(FUSION_SERIAL) } },
+    ];
+    for (const request of invalid) {
+      send(realm, request);
+      expect(await waitReply(request.id, "status")).toMatchObject({ ok: false, name: "InvalidValue" });
+    }
+    expect(stage).toHaveBeenCalledTimes(1);
+    expect(prepare).not.toHaveBeenCalled();
+  });
+
+  it("preserves named native refusals, rejects unmatched success and never promotes a stale release", async () => {
+    let result = 82;
+    const draw = vi.fn((_request: DataView, reply: DataView) => {
+      writeFusionFacts(reply, FUSION_SERIAL - 1n);
+      reply.setUint32(0, result, true);
+      return true;
+    });
+    const prepare = vi.fn((_request: DataView, reply: DataView) => {
+      reply.setUint32(0, 77, true);
+      return true;
+    });
+    const release = vi.fn(() => false);
+    const realm = await bindCell(makeGlue({ volume_fusion_prepare: prepare, volume_fusion_draw: draw,
+      volume_fusion_release: release, volume_residency: fusionResidency }));
+    send(realm, { kind: "fusion-prepare", id: 20, viewport: 2, generation: 1, back: FUSION_BACK, front: FUSION_FRONT });
+    expect(await waitReply(20, "status")).toMatchObject({ ok: false, code: 77, name: "fusion-frame-mismatch" });
+    send(realm, { ...fusionRunningRequest(), id: 21 });
+    expect(await waitReply(21, "status")).toMatchObject({ ok: false, code: 82, name: "fusion-budget" });
+    result = 0;
+    send(realm, { ...fusionRunningRequest(), id: 22 });
+    expect(await waitReply(22, "status")).toMatchObject({ ok: false, code: 80, name: "fusion-not-presented" });
+    expect(latestReply(22, "fusionFacts")).toBeUndefined();
+    send(realm, { kind: "fusion-release", id: 23, viewport: 2, generation: 1, serial: FUSION_SERIAL });
+    expect(await waitReply(23, "status")).toMatchObject({ ok: false, code: 78, name: "fusion-stale" });
+  });
+
+  it("refuses missing readiness or impossible absence counts for the exact matched draw", async () => {
+    const draw = vi.fn((_request: DataView, reply: DataView) => {
+      writeFusionFacts(reply);
+      return true;
+    });
+    const realm = await bindCell(makeGlue({ volume_fusion_draw: draw, volume_residency: fusionResidency }));
+    for (const [id, alter] of [
+      [80, (reply: DataView) => reply.setUint32(60, 0, true)],
+      [81, (reply: DataView) => reply.setUint32(60, 2, true)],
+      [82, (reply: DataView) => reply.setBigUint64(64, 1537n, true)],
+      [83, (reply: DataView) => reply.setBigUint64(72, 0xffff_ffff_ffff_ffffn, true)],
+    ] as const) {
+      draw.mockImplementationOnce((_request, reply) => {
+        writeFusionFacts(reply);
+        alter(reply);
+        return true;
+      });
+      send(realm, { ...fusionRunningRequest(), id });
+      expect(await waitReply(id, "status")).toMatchObject({ ok: false, code: 80, name: "fusion-not-presented" });
+      expect(latestReply(id, "fusionFacts")).toBeUndefined();
+    }
+    send(realm, { ...fusionRunningRequest(), id: 84 });
+    expect(await waitReply(84, "fusionFacts")).toMatchObject({
+      ok: true, ready: true, absentBack: 3, absentFront: 1536,
+    });
+  });
+
+  it("reuses fixed views and refuses a skipped write instead of recycling the last applied facts", async () => {
+    const draw = vi.fn((_request: DataView, reply: DataView) => {
+      writeFusionFacts(reply);
+      return true;
+    });
+    const realm = await bindCell(makeGlue({ volume_fusion_draw: draw, volume_residency: fusionResidency }));
+    send(realm, { ...fusionRunningRequest(), id: 24 });
+    expect(await waitReply(24, "fusionFacts")).toMatchObject({ ok: true, width: 48 });
+    draw.mockImplementationOnce(() => true);
+    send(realm, { ...fusionRunningRequest(), id: 25 });
+    expect(await waitReply(25, "status")).toMatchObject({ ok: false, code: 80, name: "fusion-not-presented" });
+    expect(draw.mock.calls[1]?.[0]).toBe(draw.mock.calls[0]?.[0]);
+    expect(draw.mock.calls[1]?.[1]).toBe(draw.mock.calls[0]?.[1]);
+    draw.mockImplementationOnce(() => false);
+    send(realm, { ...fusionRunningRequest(), id: 26 });
+    expect(await waitReply(26, "status")).toMatchObject({ ok: false, code: 81, name: "fusion-unavailable" });
+  });
+});
+
 describe("the volume worker's message contract, F-203 slice D", () => {
   it("refuses an unknown own key the F-230 way and an unknown kind by name", async () => {
     const fixture = makeGlue();
