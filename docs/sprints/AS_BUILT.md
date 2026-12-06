@@ -7452,3 +7452,56 @@ segmentation tests report their actual providers and named refusals.
 
 **User-facing documentation.** README, Use and More document the
 supported search, the two independent reading roles and geometry limits.
+
+## F-258, Rendered exports and grayscale presentation states, completed 2026-12-06
+
+**What was built.** Documents saves a settled image view as a DICOM
+Secondary Capture. Supported local stacks, DICOMweb stacks and admitted
+volume views retain their visible bitmap extent and exact source
+references. Documents also saves and reopens existing mark reports and
+key images. A matching local grayscale image can apply and clear a
+supported GSPS presentation, including crop, contrast, polarity and
+PIXEL graphics.
+
+**HLD sections implemented.** 7 for renderer tiers, 16 for typed
+coordinates and source geometry, and 26 for request-only capture and
+measured viewer behavior.
+
+**Deviations.** D-07 renderer tier declarations and D-13 lower-bound
+correction apply. No new HLD deviation.
+
+**Crates / packages modified.** `ocelli-dicom`, `ocelli-render`,
+`ocelli-wasm`, `@ocelli/core` and the folder viewer.
+
+**Tests added.** Independent readback and exact raster tests for
+monochrome and RGB with multiframe source references. Physical browser checks
+cover local and remote capture, owned volume outputs, GSPS apply and
+clear, writer refusal, late replies, and ordinary scrolling.
+
+**Fixture provenance.** The generated test objects use DICOM PS3.3
+A.8.1, C.8.6 and C.12.4 for Secondary Capture. The synthetic GSPS
+control uses PS3.3 C.10.4 and C.10.5 for display area and graphics,
+C.11.6 for polarity, C.11.8 for softcopy VOI and C.11.11 for the
+referenced image. An independent reader checks the stored objects.
+
+**Verification.** The [numbered acceptance record](../../.claude/handoffs/F-258-acceptance.md)
+binds the full browser gate, ten focused selectors including the native
+GSPS check, six supplemental browser cases and the qualified four-subject
+quiet comparison to the runtime they exercised.
+The final feature profile and integration identities are recorded
+separately.
+
+**Corpus.** All 145 approved Mac manifest entries verified.
+
+**Tier coverage.** Local and DICOMweb stack capture use their observed
+Canvas2D paths. Acquired planes and ordinary MPR also passed on the
+CPU tier. WebGPU and WebGL2 produced the documented volume exports
+and named unsupported or unsettled sources. Scoped local GSPS preserves
+the base image across refusal, clear and source changes.
+
+**LLD updated.** DICOM ingest, feature availability, key objects and
+public API.
+
+**User-facing documentation.** README introduces rendered documents.
+Use and More describe the source and tier limits and the local GSPS
+workflow.

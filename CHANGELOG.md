@@ -10,6 +10,7 @@ Repository bootstrap. Nothing is published.
 
 ### Added
 
+- The Documents controls save supported settled views as DICOM Secondary Capture and apply or clear supported grayscale presentation states on matching local images.
 - The folder viewer searches DICOMweb for prior studies and opens Current and Prior images in independently controlled cells. A current-study MPR stays visible while a Prior opens or closes.
 - **Between slices** in Acquired MPR lets readers inspect half-slice positions in supported local and DICOMweb stacks. The position readout shows the applied slice index, millimetres along the slice axis and patient origin.
 - The folder viewer opens orthographic and oblique MPR for supported DICOMweb series. It keeps the acquired frame visible until the first matching plane is ready.
