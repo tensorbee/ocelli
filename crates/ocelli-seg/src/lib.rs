@@ -61,6 +61,7 @@ pub use surface::{SurfaceError, SurfaceMesh, present_surface};
 pub use surface_cut::{SurfaceCutError, SurfaceCutSegment, cut_surface_plane};
 pub use threshold::{
     ThresholdCoverage, ThresholdError, ThresholdRoi, ThresholdShape, threshold_roi,
+    threshold_roi_masked,
 };
 
 /// Which segmentation representation a viewport shows.

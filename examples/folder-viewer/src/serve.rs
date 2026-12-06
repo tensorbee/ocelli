@@ -236,6 +236,12 @@ enum ReplyOwner {
         _reservation: InflightCharge,
         _inflight: InflightCharge,
     },
+    SegExport {
+        skipped: String,
+        mapping: String,
+        _reservation: InflightCharge,
+        _inflight: InflightCharge,
+    },
     UnsupportedMatrix(u16),
     /// The static structure name an MPEG-2 decode refused, F-242.
     Mpeg2Reason(&'static str),
@@ -637,6 +643,16 @@ fn route(
             (reply, None)
         }
         ("POST", "/preview") => preview_route(viewer, request, stream, charge),
+        ("POST", "/seg-edit") => {
+            let reply = seg_edit_action(viewer, &request, stream);
+            retire_request_body(charge, request.body);
+            (reply, None)
+        }
+        ("POST", "/seg-export") => {
+            let reply = seg_edit_export(viewer, &request);
+            retire_request_body(charge, request.body);
+            (reply, None)
+        }
         ("POST", "/overlay/acquired") => {
             let reply = acquired_seg_action(viewer, &request);
             retire_request_body(charge, request.body);
@@ -1547,6 +1563,98 @@ fn waveform_reply(
     }
 }
 
+fn seg_edit_refusal(error: crate::seg_edit::EditError) -> Reply {
+    let (status, token) = error.disposition();
+    text_reply(status, Some(token), &error.to_string())
+}
+
+fn seg_edit_action(viewer: &Viewer, request: &Request, stream: Option<&TcpStream>) -> Reply {
+    use crate::seg_edit::EditError;
+    let Some(page) = request.page else {
+        return seg_edit_refusal(EditError::Request);
+    };
+    if request.file_id.is_some() || request.body.len() > crate::seg_edit::REQUEST_MAX {
+        return seg_edit_refusal(EditError::Request);
+    }
+    match viewer
+        .seg_edits()
+        .edit(viewer, page, &request.body, |source, budget| {
+            let held = match viewer.preview_source(source.file, source.frame) {
+                PreviewSource::Gone => return Err(EditError::Stale),
+                PreviewSource::VideoRequired => return Err(EditError::Mode),
+                PreviewSource::Hit(held) => held,
+                PreviewSource::Shared(bytes) => {
+                    decode_for_value(viewer, source.file, source.frame, bytes, stream)
+                        .map_err(|_| EditError::Modality)?
+                        .ok_or(EditError::Mode)?
+                }
+            };
+            let facts = held.value.as_ref().map_err(|_| EditError::Modality)?;
+            if facts.unit() == "unspecified" {
+                return Err(EditError::Modality);
+            }
+            let length = usize::try_from(u64::from(held.width) * u64::from(held.height))
+                .map_err(|_| EditError::Budget)?;
+            let mut values = budget.vec(length)?;
+            let mut eligible = budget.vec(length)?;
+            for row in 0..held.height {
+                for column in 0..held.width {
+                    let stored = crate::value::stored_at(&held, column, row)
+                        .map_err(|_| EditError::Modality)?;
+                    let padded = if let Some(padding) = facts.padding() {
+                        padding.contains(
+                            crate::value::stored_integer(stored)
+                                .map_err(|_| EditError::Modality)?,
+                        )
+                    } else {
+                        false
+                    };
+                    eligible.push(!padded);
+                    values.push(if padded {
+                        0.0
+                    } else {
+                        f64::from(facts.modality.apply(stored).0)
+                    });
+                }
+            }
+            Ok(crate::seg_edit::ThresholdInput { values, eligible })
+        }) {
+        Ok(bytes) => bare(200, "application/json", bytes),
+        Err(error) => seg_edit_refusal(error),
+    }
+}
+
+fn seg_edit_export(viewer: &Viewer, request: &Request) -> Reply {
+    use crate::seg_edit::EditError;
+    let Some(page) = request.page else {
+        return seg_edit_refusal(EditError::Request);
+    };
+    if request.file_id.is_some() || request.body.len() > crate::seg_edit::REQUEST_MAX {
+        return seg_edit_refusal(EditError::Request);
+    }
+    match viewer.seg_edits().export(viewer, page, &request.body) {
+        Ok(snapshot) => {
+            let mut reply = if snapshot.missing_colour {
+                text_reply(
+                    400,
+                    Some("seg-export-missing-colour"),
+                    "seg-export-missing-colour",
+                )
+            } else {
+                bare(200, "application/dicom", snapshot.bytes)
+            };
+            reply.owner = Some(Box::new(ReplyOwner::SegExport {
+                skipped: snapshot.skipped,
+                mapping: snapshot.mapping,
+                _reservation: snapshot.reservation,
+                _inflight: snapshot.inflight,
+            }));
+            reply
+        }
+        Err(error) => seg_edit_refusal(error),
+    }
+}
+
 fn acquired_seg_action(viewer: &Viewer, request: &Request) -> Reply {
     let Some(page) = request.page else {
         return acquired_seg_refusal(NativeSegError::Request);
@@ -1650,6 +1758,64 @@ fn preview_acquired_seg(
     }
 }
 
+fn preview_seg_edit(
+    viewer: &Viewer,
+    request: &Request,
+    stream: Option<&TcpStream>,
+) -> (Reply, Option<GreyHome>) {
+    use crate::seg_edit::EditError;
+    let (Some(file), Some(page), Some(Ok(revision))) =
+        (request.file_id, request.page, request.display.seg_edit)
+    else {
+        return (seg_edit_refusal(EditError::Request), None);
+    };
+    let headers = &request.display;
+    if headers.mode.is_some()
+        || headers.width.is_some()
+        || headers.height.is_some()
+        || headers.acquired_seg.is_some()
+        || headers.unusable
+    {
+        return (seg_edit_refusal(EditError::Mode), None);
+    }
+    let source = AcquiredSegFrame {
+        file,
+        frame: request.frame.frame,
+    };
+    let (mut reply, home) = preview_held(viewer, file, request.frame, headers, stream);
+    let Some(grey) = reply.grey.as_mut() else {
+        return (reply, home);
+    };
+    match viewer.seg_edits().draw(
+        viewer,
+        page,
+        revision,
+        source,
+        BasePreview {
+            width: grey.width,
+            height: grey.height,
+            channels: grey.channels,
+            bytes: &reply.body,
+        },
+    ) {
+        Ok(Some(drawn)) => {
+            let previous = std::mem::replace(&mut reply.body, drawn.bytes);
+            restore_acquired_base(viewer, home, previous);
+            grey.channels = 3;
+            reply.owner = Some(Box::new(ReplyOwner::Segmentation {
+                _reservation: drawn.reservation,
+                _inflight: drawn.inflight,
+            }));
+            (reply, None)
+        }
+        Ok(None) => (reply, home),
+        Err(error) => {
+            restore_acquired_base(viewer, home, reply.body);
+            (seg_edit_refusal(error), None)
+        }
+    }
+}
+
 fn restore_acquired_base(viewer: &Viewer, home: Option<GreyHome>, bytes: Vec<u8>) {
     if let Some(home) = home {
         home.restore_grey(bytes);
@@ -1674,6 +1840,11 @@ fn preview_route(
             ),
             None,
         );
+    }
+    if request.display.seg_edit.is_some() {
+        let result = preview_seg_edit(viewer, &request, stream);
+        retire_request_body(charge, request.body);
+        return result;
     }
     if request.display.acquired_seg.is_some() {
         let result = preview_acquired_seg(viewer, &request, stream);
@@ -3946,6 +4117,16 @@ fn write_reply_by(
         head.push_str(code);
         head.push_str("\r\n");
     }
+    if let Some(ReplyOwner::SegExport {
+        skipped, mapping, ..
+    }) = reply.owner.as_deref()
+    {
+        head.push_str("X-Ocelli-Seg-Skipped: ");
+        head.push_str(skipped);
+        head.push_str("\r\nX-Ocelli-Seg-Map: ");
+        head.push_str(mapping);
+        head.push_str("\r\n");
+    }
     if let Some(ReplyOwner::UnsupportedMatrix(matrix)) = reply.owner.as_deref() {
         head.push_str("X-Ocelli-Video-Matrix: ");
         head.push_str(&matrix.to_string());
@@ -4316,6 +4497,19 @@ fn read_request_charged(
         Some(value) if parsed.display.acquired_seg.is_some() && value > 0 => {
             return Err(ReadStop::Reply(acquired_seg_refusal(
                 NativeSegError::Request,
+            )));
+        }
+        Some(value)
+            if (parsed.path == "/seg-edit" || parsed.path == "/seg-export")
+                && value > crate::seg_edit::REQUEST_MAX =>
+        {
+            return Err(ReadStop::Reply(seg_edit_refusal(
+                crate::seg_edit::EditError::Budget,
+            )));
+        }
+        Some(value) if parsed.display.seg_edit.is_some() && value > 0 => {
+            return Err(ReadStop::Reply(seg_edit_refusal(
+                crate::seg_edit::EditError::Request,
             )));
         }
         Some(value) if parsed.path == "/overlay/acquired" && value > segmentation::ACTION_MAX => {
@@ -5534,6 +5728,14 @@ fn parse_header(header: &str) -> Result<HeaderParts, Reply> {
                 "1" => false,
                 _ => return Err(header_unusable()),
             };
+        } else if path == "/preview" && name.eq_ignore_ascii_case("x-ocelli-seg-edit") {
+            display.seg_edit = Some(if display.seg_edit.is_none() {
+                segmentation::revision(text)
+                    .filter(|&value| value > 0)
+                    .ok_or(())
+            } else {
+                Err(())
+            });
         } else if path == "/preview" && name.eq_ignore_ascii_case("x-ocelli-acquired-seg") {
             display.acquired_seg = Some(if display.acquired_seg.is_none() {
                 segmentation::revision(text)
@@ -5579,6 +5781,7 @@ fn parse_header(header: &str) -> Result<HeaderParts, Reply> {
 /// route, the way `PointsHeader` is `/value`'s alone.
 #[derive(Debug, Default)]
 struct DisplayHeaders {
+    seg_edit: Option<Result<u64, ()>>,
     acquired_seg: Option<Result<u64, ()>>,
     mode: Option<u32>,
     width: Option<u32>,

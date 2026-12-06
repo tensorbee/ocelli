@@ -669,6 +669,14 @@ async function main() {
       await page.click("#remote-display"); await state(page, SHOWN);
       const observed = await pixels(page);
       assert.deepEqual(observed.values, expected.map(v => [v, v, v, 255]), "normal worker quadrant pixels");
+      if (uid === A) {
+        const editor = page.locator("#seg-editor");
+        await editor.locator("summary").click();
+        assert.equal(await editor.locator("#seg-edit-tool").isEnabled(), false);
+        assert.equal(await editor.locator("#seg-editor-limit").textContent(),
+          "Segmentation editing is unavailable on DICOMweb frames.");
+        await editor.locator("summary").click();
+      }
       const ownership = await page.evaluate(() => ({ spawn: remoteOwner.spawn, decoder: remoteOwner.decodeGeneration,
         renderer: remoteOwner.renderGeneration,
         hiddenCorners: ["tl", "tr", "bl"].every(k => activeViewport().dom.corners[k].hidden),
@@ -686,6 +694,7 @@ async function main() {
       assert.deepEqual(await localState(page), before, "Display changed committed local state");
       await page.click("#remote-local"); await state(page, "The DICOMweb panel is idle.");
       assert.equal(await page.evaluate(() => activeViewport().remoteDisplayed), false);
+      if (uid === A) assert.equal(await page.locator("#seg-edit-tool").isEnabled(), true);
       assert.deepEqual(await localState(page), before, "Show local changed committed local state");
       observations.push({ uid, ...observed, ...ownership });
     }

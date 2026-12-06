@@ -31,6 +31,8 @@ mod parse;
 mod provider;
 mod rt_structure_set;
 mod seg_registration;
+#[cfg(not(target_arch = "wasm32"))]
+mod seg_writer;
 mod segmentation;
 mod series_open;
 mod source_geometry;
@@ -111,6 +113,11 @@ pub use rt_structure_set::{
 pub use seg_registration::{
     BinarySegRegistrationError, BinarySegSourceFrame, resolve_binary_seg_sources,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use seg_writer::{
+    BinarySegExport, BinarySegExportFrame, BinarySegExportSegment, BinarySegWriteError,
+    BinarySegWritten, write_binary_seg,
+};
 pub use segmentation::{
     BinarySeg, BinarySegDerivation, BinarySegError, BinarySegFrame, BinarySegReference,
     BinarySegSegment, read_binary_seg,
@@ -119,7 +126,7 @@ pub use series_open::{
     CineTiming, DisplaySeries, FramePlace, ParsedFrame, Playback, SeriesOpenError,
     SeriesOpenReason, SpatialOrder, assemble_display, cine_timing, declared_frame_count,
 };
-pub use source_geometry::SourceGeometry;
+pub use source_geometry::{SourceExportMetadata, SourceGeometry};
 pub use surface_segmentation::{
     SurfacePatientBounds, SurfacePresentation, SurfaceSegError, SurfaceSegMesh,
     SurfaceSegmentation, is_surface_segmentation_storage, read_surface_segmentation,

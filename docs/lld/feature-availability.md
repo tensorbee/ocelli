@@ -1,6 +1,6 @@
 # Feature availability
 
-**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251
+**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251, F-264
 **Last updated:** 2026-12-06
 
 The contract every tier-gated feature declares, and the distinction between a
@@ -180,6 +180,28 @@ WebGPU and Tier B WebGL2 can display an admitted opaque triangle mesh.
 Tier C keeps planar display and reports that the 3D surface is
 unavailable. An admitted DICOMweb overlay can outline a compatible
 local MPR plane. A refused replacement preserves the accepted view.
+
+## Segmentation editing and interchange
+
+| Feature | Tier A | Tier B | Tier C |
+|---------|--------|--------|--------|
+| Working BINARY segmentation on an admitted local acquired stack | Available | Available | Available |
+
+The native viewer owns the labelmap, source-frame mapping, composed
+preview and DICOM SEG export in every tier. Fit, pan and ordinary zoom
+in Nearest use the acquired-frame geometry for editing. The editor gives a named
+unavailable answer in the one-to-one display, DICOMweb, MPR and 3D
+views. RT Structure Set and Surface Segmentation have read-only
+display controls.
+
+The sphere brush, sphere eraser and between-slice interpolation
+require aligned in-plane grids and uniform projected IPP steps. Two-dimensional edits use
+their acquired frame. The BINARY export uses each contributing
+frame's own IPP, source reference and Slice Thickness. It reports
+skipped segments without a display colour and maps source segment
+numbers to the exported SEG's consecutive numbers. The same
+annotation history controls visit committed segmentation edits and
+marks in order.
 
 ## Ownership of the remaining work
 

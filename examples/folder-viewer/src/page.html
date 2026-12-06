@@ -497,6 +497,17 @@
     pointer-events: none;
     overflow: visible;
   }
+  .seg-edit-cursor {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 4;
+  }
+  #seg-editor { padding: 4px 8px; }
+  #seg-editor fieldset { display: grid; gap: 4px; min-width: 0; border: 0; margin: 0; padding: 4px 0; }
+  #seg-editor input[type="number"] { width: 6em; }
   .mpr-plane {
     position: absolute;
     display: block;
@@ -1059,6 +1070,40 @@
   <div class="panel-head">SERIES</div>
   <div id="series-list"></div>
   <p id="series-empty">No study is open.</p>
+  <details id="seg-editor" hidden>
+    <summary>Edit segmentation</summary>
+    <p id="seg-editor-limit"></p>
+    <fieldset aria-label="Segmentation editing">
+      <label class="profile-row">Editing tool <select id="seg-edit-tool">
+        <option value="">None</option>
+        <option value="brush">Brush</option>
+        <option value="erase">Erase</option>
+        <option value="flood-fill">Flood fill</option>
+        <option value="paint-fill">Paint fill</option>
+        <option value="threshold">Threshold</option>
+        <option value="polygon">Polygon contour</option>
+        <option value="select">Select segment at pointer</option>
+      </select></label>
+      <label class="profile-row">Shape <select id="seg-shape">
+        <option value="circle">Circle</option><option value="sphere">Sphere</option><option value="rectangle">Rectangle</option>
+      </select></label>
+      <label class="profile-row">Radius in source pixels <input id="seg-radius" type="number" min="0" value="1"></label>
+      <label class="profile-row">Segment number <input id="seg-segment" type="number" min="1" max="65535" value="1"></label>
+      <label class="profile-row">Threshold minimum <input id="seg-threshold-start" type="number" step="any" value="0"></label>
+      <label class="profile-row">Threshold maximum <input id="seg-threshold-end" type="number" step="any" value="100"></label>
+      <label class="profile-row">Segment label <input id="seg-label" type="text" maxlength="64"></label>
+      <label class="profile-row">Segment colour <select id="seg-colour">
+        <option value="">Keep current</option><option value="white">White</option>
+        <option value="red">Red</option><option value="green">Green</option>
+        <option value="none">No colour</option>
+      </select></label>
+      <button type="button" id="seg-label-apply">Apply segment label</button>
+      <button type="button" id="seg-interpolate">Interpolate between slices</button>
+      <label><input id="seg-show-edit" type="checkbox" disabled> Show working segmentation</label>
+      <button type="button" id="seg-export" disabled>Export DICOM SEG</button>
+    </fieldset>
+    <p id="seg-edit-status" role="status"></p>
+  </details>
 </aside>
 <template id="acquired-seg-template">
   <section id="acquired-seg" aria-label="Segmentation overlay">
@@ -1176,6 +1221,7 @@
     <p class="fault" hidden></p>
     <div class="mpr-wrap" hidden></div>
     <svg class="cursor-layer" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="none" hidden></svg>
+    <svg class="seg-edit-cursor" xmlns="http://www.w3.org/2000/svg" hidden aria-hidden="true"><ellipse fill="none" stroke="#fff" stroke-width="2"/></svg>
     <div class="mpr-bar" hidden>
       <label>Plane
         <viewer-select><select class="mpr-select" aria-label="Plane">
@@ -1603,8 +1649,8 @@ const SENTENCE = {
   "tool-dragprobe": "Press and drag. The readout shows the column and row, counted from 1, and the modality value with its unit, one value request per batched move. Nothing is kept on release.",
   "tool-eraser": "Click. Every mark on this image whose drawn geometry comes within 10 screen pixels of the click is removed in one undo step, and Undo brings it back. The ETDRS grid answers near its rings, spokes or centre, and a text mark near its anchor or its label box.",
   "tool-sculpt": "Press inside the cursor circle on a freehand or spline mark and drag. The contour moves to the circle's edge and the mark is measured again. Undo brings the drawn contour back.",
-  "undo-button": "Take the last mark change in the open folder back, the same as Ctrl+Z, or Cmd+Z on a Mac.",
-  "redo-button": "Apply the last undone mark change again, the same as Ctrl+Shift+Z, or Cmd+Shift+Z on a Mac.",
+  "undo-button": "Take the last mark or segmentation change in the open folder back, the same as Ctrl+Z, or Cmd+Z on a Mac.",
+  "redo-button": "Apply the last undone mark or segmentation change again, the same as Ctrl+Shift+Z, or Cmd+Shift+Z on a Mac.",
   fit: "Fit the image in the view.",
   "one-to-one": "Show one stored pixel on one device pixel. A stored frame smaller than the device pixel ratio keeps its view and the corner says so.",
   reset: "Put the image back to the first usable window in the file, or to the automatic window when it stores none, and the fitted view.",
@@ -1845,6 +1891,16 @@ let currentGeneration = 0;
 let acquiredSegControls = null;
 let acquiredSeg = null;
 let acquiredSegJob = null;
+const segEditor = document.getElementById("seg-editor");
+const segToolSelect = document.getElementById("seg-edit-tool");
+const segNotice = document.getElementById("seg-edit-status");
+const segEditSessions = new Map();
+const segEditUnavailable = new Set();
+const editorialUndo = [];
+const editorialRedo = [];
+let segEditJob = null;
+let segEditGesture = null;
+let segEditToken = 0;
 let seriesList = [];
 const seriesByKey = new Map();
 let sourceMode = "";
@@ -2588,6 +2644,9 @@ window.addEventListener("pagehide", () => {
   // beacon cut short nor an openSynthetic still fetching its slices can post
   // after the beacon or draw.
   currentGeneration += 1;
+  cancelSegGesture();
+  segEditSessions.clear();
+  segEditJob = null;
   if (acquiredSegJob) acquiredSegJob.cancelled = true;
   acquiredSeg = null;
   openIds = new Set();
@@ -4795,7 +4854,14 @@ function showRemoteFrame(vp) {
   // active viewport": a waveform re-layout into an inactive remote cell
   // must not clear the active cell's own local graph.
   if (vp.cell === activeCell) histogramRefuseRemote();
-  if (activating) remotePrepareActivation(vp);
+  if (activating) {
+    remotePrepareActivation(vp);
+    if (vp.cell === activeCell) {
+      cancelSegGesture();
+      hideSegCursor(vp);
+      syncSegEditor();
+    }
+  }
   dom.remoteWrap.hidden = false;
   const panel = document.getElementById("remote");
   if (panel.hidden) {
@@ -5330,6 +5396,32 @@ document.getElementById("lens-factor").addEventListener("change", (event) => {
     renderLens(vp);
   }
 });
+segToolSelect.addEventListener("change", () => {
+  const vp = activeViewport();
+  if (!vp || segEditorReason(vp)) return;
+  cancelDraft();
+  vp.segTool = segToolSelect.value;
+  hideSegCursor(vp);
+  syncSegEditor();
+});
+document.getElementById("seg-label-apply").addEventListener("click", () => {
+  const segment = document.getElementById("seg-segment").valueAsNumber;
+  const label = document.getElementById("seg-label").value;
+  const colours = { white: [65535, 32896, 32896], red: [35580, 53666, 50858], green: [57562, 12512, 53710], none: null };
+  const cielab = colours[document.getElementById("seg-colour").value];
+  void runSegEdit(activeViewport(), { kind: "label", segment, label, ...(cielab === undefined ? {} : { cielab }) });
+});
+document.getElementById("seg-interpolate").addEventListener("click", () => {
+  void runSegEdit(activeViewport(), { kind: "interpolate", segment: document.getElementById("seg-segment").valueAsNumber });
+});
+document.getElementById("seg-show-edit").addEventListener("change", (event) => {
+  const vp = activeViewport();
+  const session = vp && segEditSessions.get(vp.seriesKey);
+  if (!session) return;
+  session.visible = event.target.checked;
+  redrawSegSession(session);
+});
+document.getElementById("seg-export").addEventListener("click", exportSegEdit);
 document.getElementById("key-image").addEventListener("click", toggleKey);
 for (const button of sizeRow.querySelectorAll("[data-size]")) {
   button.addEventListener("click", () => chooseSize(Number(button.dataset.size)));
@@ -5498,6 +5590,15 @@ wrap.addEventListener("wheel", onWheel, { passive: false });
 // A press makes its cell the active one before any other handler sees it,
 // including a mark's own handler, and the press itself is not swallowed.
 wrap.addEventListener("pointerdown", activateUnder, true);
+wrap.addEventListener("pointerdown", (event) => {
+  if (event.target === noteInput || viewerPickerTarget(event)) return;
+  const vp = activeViewport();
+  // When an editing tool is selected, a mark or its handle must leave the
+  // same image point available to the editor.
+  if (vp?.segTool && viewportAt(event.clientX, event.clientY) === vp && beginSegGesture(vp, event)) {
+    event.stopPropagation();
+  }
+}, true);
 wrap.addEventListener("pointerdown", onPointerDown);
 wrap.addEventListener("pointermove", onPointerMove);
 wrap.addEventListener("pointerup", onPointerUp);
@@ -5789,7 +5890,7 @@ async function postPreview(image, headers, signal, options = {}) {
   // nothing either, including one a retried request answers with again.
   const sent = options.sent;
   let response = await sendPreview(image, headers, id, signal);
-  if (response.status === 410 && id && !headers["X-Ocelli-Acquired-Seg"]) {
+  if (response.status === 410 && id && !headers["X-Ocelli-Acquired-Seg"] && !headers["X-Ocelli-Seg-Edit"]) {
     filePosts.delete(image.file);
     id = await ensureFile(image.file);
     response = await sendPreview(image, headers, id, signal);
@@ -6200,6 +6301,11 @@ function setTool(next) {
     status.textContent = "The " + next + " tool is not available in an MPR mode, because the volume worker draws the cell's plane.";
     return false;
   }
+  if (vp.segTool) {
+    vp.segTool = "";
+    hideSegCursor(vp);
+    syncSegEditor();
+  }
   const leavingTiles = vp.tileMode && isDraw(next);
   tool = next;
   windowNotice = "";
@@ -6299,6 +6405,12 @@ function numeric(text) {
 
 async function readFolder(fileList) {
   const generation = ++currentGeneration;
+  segEditSessions.clear();
+  segEditUnavailable.clear();
+  editorialUndo.length = editorialRedo.length = 0;
+  cancelSegGesture();
+  segEditJob = null;
+  segNotice.textContent = "";
   // A replacement folder invalidates every retained fusion source.
   if (viewports.some((vp) => vp.mprFusion)) volumeDispose();
   // The one point where the open folder's mark state starts afresh.
@@ -6495,6 +6607,384 @@ function groupSeries(found) {
     for (const image of series.images) image.availableIndex = videoImage(image) && !image.video.source ? null : availableIndex++;
   }
   if (masks) showAcquiredSegPicker(masks);
+}
+
+function segEditorReason(vp) {
+  if (remoteOwns(vp)) return "Segmentation editing is unavailable on DICOMweb frames.";
+  if (mprCell(vp)) return "Segmentation editing is unavailable on MPR and 3D views.";
+  if (!vp || !currentImage(vp)) return "Open a local acquired image stack to edit a segmentation.";
+  if (vp.tileMode || vp.signalDisplayed || videoImage(currentImage(vp)) || !drawable(currentImage(vp).info)) {
+    return "Segmentation editing requires one local acquired image.";
+  }
+  if (vp.interpolation !== 0 || vp.interpTrial) return "Choose Nearest interpolation to edit a segmentation.";
+  if (vp.zoomMode === "one") return "Leave 1:1 display to edit a segmentation.";
+  if (segEditUnavailable.has(vp.seriesKey)) return "A segmentation source file changed. Reopen the folder to edit it.";
+  return "";
+}
+
+function segEditRevision(image, vp) {
+  if (!image || !vp || !Number.isInteger(vp.cell) || vp.tileMode || mprCell(vp) || remoteOwns(vp)) return "";
+  const session = segEditSessions.get(image.seriesKey);
+  return session?.visible && session.revision !== "0" ? session.revision : "";
+}
+
+function syncSegEditor() {
+  const vp = activeViewport();
+  const session = vp && segEditSessions.get(vp.seriesKey);
+  const reason = segEditorReason(vp);
+  segEditor.hidden = !vp || (!currentImage(vp) && !mprCell(vp) && !remoteOwns(vp));
+  segEditor.querySelector("fieldset").disabled = Boolean(reason || segEditJob);
+  segToolSelect.value = vp?.segTool || "";
+  const shape = document.getElementById("seg-shape");
+  for (const option of shape.options) {
+    option.disabled = (vp?.segTool === "brush" && option.value === "rectangle")
+      || (vp?.segTool === "threshold" && option.value === "sphere");
+  }
+  if (shape.selectedOptions[0]?.disabled) shape.value = "circle";
+  segEditor.querySelector("#seg-show-edit").checked = Boolean(session?.visible);
+  segEditor.querySelector("#seg-show-edit").disabled = !session?.revision || session.revision === "0";
+  segEditor.querySelector("#seg-export").disabled = !session?.revision || session.revision === "0";
+  segEditor.querySelector("#seg-editor-limit").textContent = reason;
+}
+
+function hideSegCursor(vp) {
+  vp?.dom?.segCursor?.setAttribute("hidden", "");
+}
+
+function drawSegCursor(vp, event) {
+  if (!vp?.segTool || !["brush", "erase", "threshold"].includes(vp.segTool)
+      || document.getElementById("seg-shape").value === "rectangle" || segEditorReason(vp)) {
+    hideSegCursor(vp);
+    return;
+  }
+  const point = clientToImage(vp, event.clientX, event.clientY);
+  const radius = document.getElementById("seg-radius").valueAsNumber;
+  if (!point || !Number.isFinite(radius) || radius < 0) { hideSegCursor(vp); return; }
+  const edgeX = imageToClient(vp, { x: point.x + radius, y: point.y });
+  const edgeY = imageToClient(vp, { x: point.x, y: point.y + radius });
+  const origin = vp.dom.cell.getBoundingClientRect();
+  const layer = vp.dom.segCursor;
+  const ellipse = layer.firstElementChild;
+  const x = event.clientX - origin.left, y = event.clientY - origin.top;
+  ellipse.setAttribute("cx", x);
+  ellipse.setAttribute("cy", y);
+  ellipse.setAttribute("rx", Math.hypot(edgeX.x - event.clientX, edgeX.y - event.clientY));
+  ellipse.setAttribute("ry", Math.hypot(edgeY.x - event.clientX, edgeY.y - event.clientY));
+  ellipse.setAttribute("transform", "rotate(" + vp.rotation + " " + x + " " + y + ")");
+  layer.removeAttribute("hidden");
+}
+
+function segEditView(vp, rect) {
+  const fit = fitScale(vp);
+  return { width: rect.width, height: rect.height, panX: vp.panX, panY: vp.panY,
+    zoom: vp.scale / fit, rotation: vp.rotation, flipH: vp.flipH, flipV: vp.flipV };
+}
+
+function segEditSession(vp) {
+  const series = seriesOf(vp);
+  if (!series) return null;
+  let session = segEditSessions.get(series.key);
+  if (!session) {
+    session = { series, generation: currentGeneration, revision: "0", visible: true };
+    segEditSessions.set(series.key, session);
+  }
+  return session;
+}
+
+function segSessionCurrent(session) {
+  return session.generation === currentGeneration && segEditSessions.get(session.series.key) === session;
+}
+
+function retireSegFile(file) {
+  for (const series of seriesByKey.values()) {
+    if (series.images.some(image => image.file === file)) segEditUnavailable.add(series.key);
+  }
+  const retired = new Set();
+  for (const [key, session] of segEditSessions) {
+    if (!session.series.images.some(image => image.file === file)) continue;
+    retired.add(session);
+    segEditSessions.delete(key);
+  }
+  if (!retired.size) { syncSegEditor(); return; }
+  for (const steps of [editorialUndo, editorialRedo]) {
+    for (let index = steps.length - 1; index >= 0; index -= 1) {
+      if (retired.has(steps[index].session)) steps.splice(index, 1);
+    }
+  }
+  if (retired.has(segEditJob?.session)) segEditJob = null;
+  for (const vp of shownViewports()) {
+    if (seriesOf(vp)?.images.some(image => image.file === file) && currentImage(vp)?.file !== file
+        && !remoteOwns(vp) && !mprCell(vp)) void showIndex(vp, vp.viewIndex);
+  }
+  syncSegEditor();
+  syncHistoryButtons();
+}
+
+function segExportIds(value, mapping = false) {
+  if (!value) return "";
+  const shown = [];
+  let count = 0;
+  const add = (source, written) => {
+    if (mapping && source === written) return;
+    count++;
+    if (shown.length < 5) shown.push(mapping ? source + " → " + written : String(source));
+  };
+  if (value.startsWith("bits:")) {
+    let rank = 0;
+    for (let i = 5; i + 1 < value.length; i += 2) {
+      const bits = Number.parseInt(value.slice(i, i + 2), 16);
+      for (let bit = 0; bit < 8; bit++) {
+        if (bits & (1 << bit)) add(((i - 5) / 2) * 8 + bit + 1, ++rank);
+      }
+    }
+  } else {
+    for (const entry of value.split(",")) {
+      const [source, written] = entry.split(":").map(Number);
+      add(source, written);
+    }
+  }
+  const extra = count > shown.length ? " and " + (count - shown.length) + " more" : "";
+  return shown.join(", ") + extra;
+}
+
+function segExportSkipped(response) {
+  const skipped = segExportIds(response.headers.get("X-Ocelli-Seg-Skipped"));
+  return skipped ? " Segments without a colour skipped: " + skipped + "." : "";
+}
+
+async function segEditReply(route, payload, retry = null) {
+  const request = { method: "POST",
+    headers: { "X-Ocelli-Page": PAGE_TOKEN, "Content-Type": "application/json" }, body: JSON.stringify(payload) };
+  let response;
+  try {
+    response = await fetch(route, request);
+  } catch (error) {
+    if (!retry?.()) throw error;
+    // A connection can fail after commit. A retry keeps the identical token.
+    response = await fetch(route, request);
+  }
+  if (!response.ok) {
+    const code = response.headers.get("X-Ocelli-Error");
+    const refused = (await response.text() || "The segmentation action was refused.") + (code ? " (" + code + ")" : "");
+    throw new Error(refused + (route === "/seg-export" ? segExportSkipped(response) : ""));
+  }
+  return response;
+}
+
+async function segHeldFrame(image) {
+  const id = await ensureFile(image.file);
+  if (!id) throw new Error("The segmentation source is no longer held.");
+  return { file: id, frame: image.frame };
+}
+
+async function requestSegEdit(session, cell, image, action, view, seedRevision, token) {
+  const frame = await segHeldFrame(image);
+  const payload = { series: session.series.key, cell, generation: String(session.generation),
+    revision: session.revision, token: String(token), frame, action };
+  if (view) payload.view = view;
+  if (session.revision === "0") {
+    payload.sources = [];
+    for (const source of session.series.images) {
+      if (!segSessionCurrent(session)) return null;
+      payload.sources.push(await segHeldFrame(source));
+    }
+    if (seedRevision) payload.seedRevision = seedRevision;
+  }
+  if (!segSessionCurrent(session)) return null;
+  const response = await segEditReply("/seg-edit", payload, () => segSessionCurrent(session));
+  const reply = await response.json();
+  if (!/^(0|[1-9][0-9]*)$/.test(reply.revision) || typeof reply.history !== "boolean") {
+    throw new Error("The segmentation edit reply was invalid.");
+  }
+  return reply;
+}
+
+function redrawSegSession(session) {
+  for (const vp of shownViewports()) {
+    if (vp.seriesKey !== session.series.key || segEditorReason(vp)) continue;
+    vp.prefetchAbort.abort();
+    void showIndex(vp, vp.viewIndex);
+  }
+}
+
+function editorialCommit(entry) {
+  const retired = new Set(editorialRedo.filter(step => step.session).map(step => step.session));
+  editorialRedo.length = 0;
+  editorialUndo.push(entry);
+  if (editorialUndo.length > 50) editorialUndo.shift();
+  if (entry.session && annState?.redo.length) annState = { ...annState, redo: [] };
+  for (const session of retired) {
+    if (session === entry.session || !segSessionCurrent(session) || !session.owner) continue;
+    const { cell, image } = session.owner;
+    // This discards only the native redo stack, without repainting or
+    // producing another chronological edit. A later write clears it too.
+    const token = ++segEditToken;
+    session.redoReset = Promise.resolve(session.redoReset).then(() =>
+      requestSegEdit(session, cell, image, { kind: "discard-redo" }, null, "", token)).catch(() => {});
+  }
+}
+
+function commitAnnotationHistory(next) {
+  annState = next;
+  editorialCommit({});
+}
+
+async function runSegEdit(vp, action, view = null, historyStep = null) {
+  if (segEditJob || (!historyStep && historyLocked())) return false;
+  if (!historyStep && segEditorReason(vp)) { segNotice.textContent = segEditorReason(vp); return false; }
+  const session = historyStep?.session || segEditSession(vp);
+  const owner = historyStep?.owner || { cell: vp.cell, image: currentImage(vp) };
+  if (!session || !owner.image || !segSessionCurrent(session)) return false;
+  const originalViewport = viewports[owner.cell];
+  const load = originalViewport?.loadToken;
+  const originalImage = currentImage(originalViewport);
+  const seedRevision = session.revision === "0" && acquiredSeg?.series === session.series.key
+    && acquiredSeg.kind === "seg-binary" ? acquiredSeg.revision : "";
+  const settled = remoteDeferred();
+  const job = { session, settled: settled.promise };
+  segEditJob = job;
+  syncSegEditor();
+  syncHistoryButtons();
+  const stillVisible = () => viewports[owner.cell] === originalViewport && activeCell === owner.cell
+    && originalViewport?.loadToken === load && currentImage(originalViewport) === originalImage;
+  try {
+    await session.redoReset;
+    if (!segSessionCurrent(session)) return false;
+    const reply = await requestSegEdit(session, owner.cell, owner.image, action, view, seedRevision, ++segEditToken);
+    if (!reply || !segSessionCurrent(session)) return false;
+    session.revision = reply.revision;
+    session.owner = owner;
+    session.visible = true;
+    if (historyStep) {
+      const redo = action.kind === "redo";
+      const from = redo ? editorialRedo : editorialUndo;
+      const to = redo ? editorialUndo : editorialRedo;
+      if (from.at(-1) === historyStep) { from.pop(); to.push(historyStep); }
+    } else if (reply.history) editorialCommit({ session, owner });
+    // A commit under a retired frame keeps its session identity without
+    // adopting the reply in a replacement viewport.
+    if (stillVisible() || historyStep) redrawSegSession(session);
+    if (stillVisible()) {
+      if (Number.isInteger(reply.selected) && reply.selected > 0) document.getElementById("seg-segment").value = reply.selected;
+      segNotice.textContent = action.kind === "select"
+        ? (reply.selected ? "Segment " + reply.selected + " selected." : "This sample has no segment.")
+        : "Covered " + reply.covered + " samples. Changed " + reply.changed + ".";
+    }
+    return true;
+  } catch (error) {
+    if (segSessionCurrent(session) && stillVisible()) segNotice.textContent = error.message;
+    return false;
+  } finally {
+    if (segEditJob === job) segEditJob = null;
+    settled.resolve();
+    syncSegEditor();
+    syncHistoryButtons();
+  }
+}
+
+function segToolParameters() {
+  return { segment: document.getElementById("seg-segment").valueAsNumber,
+    shape: document.getElementById("seg-shape").value,
+    radius: document.getElementById("seg-radius").valueAsNumber,
+    start: document.getElementById("seg-threshold-start").valueAsNumber,
+    end: document.getElementById("seg-threshold-end").valueAsNumber };
+}
+
+function beginSegGesture(vp, event) {
+  if (!vp?.segTool || event.button !== 0 || event.ctrlKey || event.altKey) return false;
+  if (segEditGesture || segEditJob || historyLocked()) return true;
+  const reason = segEditorReason(vp);
+  if (reason || vp.paintedImage !== currentImage(vp) || paintHeld(vp)) {
+    segNotice.textContent = reason || "Wait for the selected image to finish drawing.";
+    return true;
+  }
+  const rect = vp.dom.cell.getBoundingClientRect();
+  const point = [event.clientX - rect.left, event.clientY - rect.top];
+  segEditGesture = { vp, rect, point, end: point, points: [point], id: event.pointerId,
+    image: currentImage(vp), load: vp.loadToken, kind: vp.segTool,
+    view: segEditView(vp, rect), parameters: segToolParameters(), tick: 0 };
+  wrap.setPointerCapture(event.pointerId);
+  event.preventDefault();
+  return true;
+}
+
+function addSegGesturePoint(gesture) {
+  const last = gesture.points.at(-1);
+  if (gesture.points.length < 256 && (last[0] !== gesture.end[0] || last[1] !== gesture.end[1])) {
+    gesture.points.push(gesture.end);
+  }
+}
+
+function moveSegGesture(event) {
+  const gesture = segEditGesture;
+  if (!gesture || gesture.id !== event.pointerId) return false;
+  gesture.end = [event.clientX - gesture.rect.left, event.clientY - gesture.rect.top];
+  if (!gesture.tick) gesture.tick = requestAnimationFrame(() => {
+    gesture.tick = 0;
+    addSegGesturePoint(gesture);
+  });
+  drawSegCursor(gesture.vp, event);
+  return true;
+}
+
+function cancelSegGesture() {
+  const gesture = segEditGesture;
+  if (!gesture) return;
+  segEditGesture = null;
+  if (gesture.tick) cancelAnimationFrame(gesture.tick);
+  if (wrap.hasPointerCapture(gesture.id)) wrap.releasePointerCapture(gesture.id);
+  hideSegCursor(gesture.vp);
+}
+
+function endSegGesture(event) {
+  const gesture = segEditGesture;
+  if (!gesture || gesture.id !== event.pointerId) return false;
+  cancelSegGesture();
+  const { vp, kind, point, points, parameters: { segment, shape, radius, start, end } } = gesture;
+  if (event.type === "pointercancel" || vp.loadToken !== gesture.load || currentImage(vp) !== gesture.image
+      || activeCell !== vp.cell || segEditorReason(vp)) return true;
+  gesture.end = [event.clientX - gesture.rect.left, event.clientY - gesture.rect.top];
+  addSegGesturePoint(gesture);
+  let action = { kind, point, segment };
+  if (kind === "brush" || kind === "erase") {
+    action = shape === "rectangle"
+      ? { kind, shape, point, endPoint: gesture.end }
+      : { kind, shape, point, points, radius, ...(kind === "brush" ? { segment } : {}) };
+  } else if (kind === "threshold") {
+    action = { kind, shape, point, start, end, segment,
+      ...(shape === "rectangle" ? { endPoint: gesture.end } : { radius }) };
+  } else if (kind === "polygon") action = { kind, points, segment };
+  else if (kind === "select") action = { kind, point };
+  void runSegEdit(vp, action, gesture.view);
+  return true;
+}
+
+async function exportSegEdit() {
+  const vp = activeViewport();
+  const session = vp && segEditSessions.get(vp.seriesKey);
+  const image = vp && currentImage(vp);
+  if (!session || !image || segEditorReason(vp)) return;
+  const revision = session.revision;
+  const load = vp.loadToken;
+  try {
+    const frame = await segHeldFrame(image);
+    const response = await segEditReply("/seg-export", { series: session.series.key, cell: vp.cell,
+      generation: String(session.generation), revision, frame });
+    const blob = await response.blob();
+    if (!segSessionCurrent(session) || session.revision !== revision || vp.loadToken !== load
+        || currentImage(vp) !== image || activeCell !== vp.cell) return;
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "segmentation.dcm";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    const changed = segExportIds(response.headers.get("X-Ocelli-Seg-Map"), true);
+    segNotice.textContent = "SEG downloaded." + segExportSkipped(response)
+      + (changed ? " Segment numbers in the exported file: " + changed + "." : "");
+  } catch (error) {
+    if (segSessionCurrent(session) && activeCell === vp.cell && vp.loadToken === load) segNotice.textContent = error.message;
+  }
 }
 
 function showAcquiredSegPicker(rows) {
@@ -6807,7 +7297,9 @@ async function changeAcquiredSeg(clear = false) {
     const action = overlay + " " + controls.style.value + "\n" + lines.join("\n");
     revision = await acquiredSegAction("select " + expected + " " + action);
     if (!still()) return;
-    acquiredSeg = { vp, load: job.load, series: series.key, revision, action };
+    acquiredSeg = { vp, load: job.load, series: series.key, revision, action, kind: entry.info.overlayKind };
+    const edit = segEditSessions.get(series.key);
+    if (edit) edit.visible = false;
     vp.prefetchAbort.abort();
     const shown = await showIndex(vp, vp.viewIndex);
     if (!still()) return;
@@ -6898,6 +7390,7 @@ function renderSeries() {
 // visible viewport is `shown`.
 function syncSeriesRows() {
   if (acquiredSegControls || remoteConfig) syncAcquiredSegPicker();
+  syncSegEditor();
   const vp = activeViewport();
   const active = vp ? vp.seriesKey : "";
   const others = new Set();
@@ -8032,6 +8525,10 @@ async function pumpMain(vp) {
           continue;
         }
         if (videoImage(image)) { retainedVideoFault(vp, image, error); break; }
+        if (error?.name === "SegEdit") {
+          if (vp.cell === activeCell) segNotice.textContent = error.message;
+          break;
+        }
         if (error?.name === "AcquiredSeg" && acquiredSegControls) {
           acquiredSegControls.notice.textContent = error.message;
           break;
@@ -8160,7 +8657,7 @@ function refuseInterpolation(vp, sentence) {
 function chooseInterpolation(vp, mode) {
   if (remoteOwns(vp)) { remoteChooseInterpolation(vp, mode); return; }
   const image = currentImage(vp);
-  if (mode === 1 && acquiredSeg && acquiredSegRevision(image, vp)) {
+  if (mode === 1 && (segEditRevision(image, vp) || (acquiredSeg && acquiredSegRevision(image, vp)))) {
     refuseInterpolation(vp, "Clear the segmentation overlay before choosing Linear interpolation.");
     return;
   }
@@ -8333,6 +8830,7 @@ function windowView(image, view) {
 // the caller already derived from the same state, so a layout's key and its
 // extent check read one derivation and cannot diverge (review pass 6, N1).
 function cacheKey(image, view, override, display) {
+  const edit = segEditRevision(image, view);
   const revision = acquiredSeg && acquiredSegRevision(image, view);
   view = windowView(image, view);
   const chosen = override || view.overrideWindow;
@@ -8347,7 +8845,7 @@ function cacheKey(image, view, override, display) {
   return fileSerial(image.file) + "\0" + image.frame + "\0" + win + "\0" + (view.invert ? "1" : "0")
     + "\0" + (showPresentationMask ? "1" : "0")
     + "\0" + (derived ? derived[0] + "@" + derived[1] + "x" + derived[2] : "")
-    + (revision ? "\0seg:" + revision : "");
+    + (edit ? "\0edit:" + edit : revision ? "\0seg:" + revision : "");
 }
 
 // F-246. The preview's own display target cap, MAX_PIXELS in preview.rs: a
@@ -8755,6 +9253,7 @@ async function probeFiles(files, generation) {
 function markChanged(file) {
   if (changedFiles.has(file)) return;
   changedFiles.add(file);
+  retireSegFile(file);
   if (checks.shown === file) syncChecksBadge();
   const id = filePosts.get(file);
   filePosts.delete(file);
@@ -8855,7 +9354,7 @@ function rememberGrey(key, grey) {
 
 async function fetchGrey(image, view, options = {}) {
   if (image.info.waveform) throw new Error("Not available on a waveform.");
-  if (acquiredSeg && acquiredSegRevision(image, view)) return requestGrey(image, { view, ...options });
+  if (segEditRevision(image, view) || (acquiredSeg && acquiredSegRevision(image, view))) return requestGrey(image, { view, ...options });
   const key = cacheKey(image, view);
   if (videoImage(image)) {
     const owner = options.owner || view;
@@ -8962,9 +9461,10 @@ async function requestGrey(image, options) {
     : choice && choice.override ? choice.override : null;
   const headers = { "X-Ocelli-Frame": String(image.frame) };
   const revision = acquiredSeg && acquiredSegRevision(image, view);
-  if (revision) {
+  const edit = segEditRevision(image, view);
+  if (edit || revision) {
     headers["X-Ocelli-Page"] = PAGE_TOKEN;
-    headers["X-Ocelli-Acquired-Seg"] = revision;
+    headers[edit ? "X-Ocelli-Seg-Edit" : "X-Ocelli-Acquired-Seg"] = edit || revision;
   }
   if (window.invert) headers["X-Ocelli-Invert"] = "1";
   // F-247. Absence or `1` draws the mask, `0` hides it.
@@ -9020,9 +9520,11 @@ async function requestGrey(image, options) {
       void response.body?.cancel().catch(() => {});
       throw videoUnavailable("Video preview unavailable until this sample is held.");
     }
-    if (revision && !response.ok && response.headers.get("X-Ocelli-Error")?.startsWith("seg-")) {
-      const error = new Error(await response.text());
-      error.name = "AcquiredSeg";
+    const segRefusal = (edit || revision) && !response.ok ? response.headers.get("X-Ocelli-Error") : "";
+    if (segRefusal?.startsWith("seg-")) {
+      const message = await response.text();
+      const error = new Error(edit ? message + " (" + segRefusal + ")" : message);
+      error.name = edit ? "SegEdit" : "AcquiredSeg";
       throw error;
     }
     if (response.status === 410) throw new Error(FILE_GONE);
@@ -9058,7 +9560,7 @@ async function requestGrey(image, options) {
       : new Uint8Array(await response.arrayBuffer());
     if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0 ||
         (channels !== 1 && channels !== 3) ||
-        (channels !== (image.info.colour ? 3 : 1) && !(revision && channels === 3)) ||
+        (channels !== (image.info.colour ? 3 : 1) && !((edit || revision) && channels === 3)) ||
         bytes.length !== width * height * channels) {
       throw new Error("the preview response did not match the frame");
     }
@@ -9118,7 +9620,7 @@ function headerNumber(response, name) {
 }
 
 function schedulePrefetch(vp) {
-  if (acquiredSeg && acquiredSegRevision(currentImage(vp), vp)) return;
+  if (segEditRevision(currentImage(vp), vp) || (acquiredSeg && acquiredSegRevision(currentImage(vp), vp))) return;
   const series = seriesOf(vp);
   if (!series || !series.images.length) return;
   // F-227. Nothing is fetched at an image's own window while its series
@@ -9798,6 +10300,7 @@ function layoutViewport(vp) {
   const pictureW = Math.max(1, imageWidth * scale * aspectX);
   const pictureH = Math.max(1, imageHeight * scale * aspectY);
   const one = vp.zoomMode === "one";
+  const oneChanged = one !== vp.oneBacking;
   const extents = one ? oneToOneExtents(vp) : null;
   const cellBox = one ? dom.cell.getBoundingClientRect() : null;
   const boxW = one ? oneToOneBox(cellBox.width, ratio) : 0;
@@ -9985,6 +10488,10 @@ function layoutViewport(vp) {
   }
   vp.layoutDirty = false;
   vp.layoutStamp = stamp;
+  if (oneChanged && vp.cell === activeCell) {
+    hideSegCursor(vp);
+    syncSegEditor();
+  }
   // F-246. A layout whose raster the last grey does not match owes a
   // display request at the derived extent, or the source-size reply when
   // the committed Nearest derives none. The pump's and the live drag's own
@@ -11482,6 +11989,9 @@ function pointerMode(event) {
 function onPointerDown(event) {
   if (viewerPickerTarget(event)) return;
   const vp = activeViewport();
+  // A native edit owns the next journal step until its reply settles.
+  // Source and frame navigation remain separate from canvas gestures.
+  if (segEditJob) return;
   if (vp.mprFusion || event.target?.closest?.(".fusion-controls")) return;
   if ((vp?.mprMode === "ray" || vp?.mprMode === "solid") && viewportAt(event.clientX, event.clientY) === vp) {
     if (event.target.closest(".mpr-bar") || !vp.mprRayFacts || drag || sculpt ||
@@ -11645,7 +12155,13 @@ function onPointerDown(event) {
 }
 
 function onPointerMove(event) {
+  if (moveSegGesture(event)) return;
   if (viewerPickerTarget(event)) return;
+  const editView = activeViewport();
+  if (editView?.segTool) {
+    if (viewportAt(event.clientX, event.clientY) === editView) drawSegCursor(editView, event);
+    else hideSegCursor(editView);
+  }
   if (drag?.volumeRay && drag.id === event.pointerId) {
     const motion = drag;
     const vp = viewports[motion.cell];
@@ -11854,6 +12370,7 @@ function onPointerMove(event) {
 }
 
 function onPointerUp(event) {
+  if (endSegGesture(event)) return;
   if (drag?.volumeRay && drag.id === event.pointerId) {
     drag = null;
     if (wrap.hasPointerCapture(event.pointerId)) wrap.releasePointerCapture(event.pointerId);
@@ -13628,7 +14145,7 @@ function commitMarks(key, tracking) {
     next = coreModule.putAnnotation(annState, key, frameOfReference, tree);
   }
   if (!next) return null;
-  annState = next;
+  commitAnnotationHistory(next);
   rebuildNotes();
   if (!tracking) return null;
   for (const note of notes.get(key) || []) {
@@ -13660,7 +14177,7 @@ function markHistoryChanged(previous) {
 
 /** A modal, a draft, a note input or an in-flight move, grip or drag is open. */
 function historyLocked() {
-  return Boolean(!modal.hidden || draft || !noteInput.hidden || move || grip || drag || sculpt);
+  return Boolean(!modal.hidden || draft || !noteInput.hidden || move || grip || drag || sculpt || segEditJob || segEditGesture);
 }
 
 function applyHistory(next) {
@@ -13672,25 +14189,29 @@ function applyHistory(next) {
   return true;
 }
 
-/** Undo one history entry, the named unavailable sentence when the build is absent. */
-function undoAnnotations() {
-  if (!buildsReady()) {
-    if (!buildPending()) status.textContent = UNDO_LIBRARY_MISSING;
+async function stepEditorialHistory(redo) {
+  if (segEditJob || segEditGesture || remoteOwns(activeViewport())) return;
+  const from = redo ? editorialRedo : editorialUndo;
+  const to = redo ? editorialUndo : editorialRedo;
+  const entry = from.at(-1);
+  if (entry?.session) {
+    await runSegEdit(activeViewport(), { kind: redo ? "redo" : "undo" }, null, entry);
     return;
   }
-  if (!annState || remoteOwns(activeViewport())) return;
-  applyHistory(coreModule.undoAnnotation(annState));
+  if (!buildsReady()) {
+    if (!buildPending()) status.textContent = redo ? REDO_LIBRARY_MISSING : UNDO_LIBRARY_MISSING;
+    return;
+  }
+  if (!entry || !annState || !applyHistory(redo ? coreModule.redoAnnotation(annState) : coreModule.undoAnnotation(annState))) return;
+  if (from.at(-1) === entry) {
+    from.pop();
+    to.push(entry);
+  }
+  syncHistoryButtons();
 }
 
-/** Redo one undone entry, the named unavailable sentence when the build is absent. */
-function redoAnnotations() {
-  if (!buildsReady()) {
-    if (!buildPending()) status.textContent = REDO_LIBRARY_MISSING;
-    return;
-  }
-  if (!annState || remoteOwns(activeViewport())) return;
-  applyHistory(coreModule.redoAnnotation(annState));
-}
+function undoAnnotations() { void stepEditorialHistory(false); }
+function redoAnnotations() { void stepEditorialHistory(true); }
 
 /**
  * The buttons sit disabled while their stack is empty, lead ruling 4. When
@@ -13701,7 +14222,7 @@ function syncHistoryButtons() {
   const undoButton = document.getElementById("undo-button");
   const redoButton = document.getElementById("redo-button");
   if (!undoButton || !redoButton) return;
-  if (!annState) {
+  if (!annState && !editorialUndo.length && !editorialRedo.length) {
     // F-284 review pass 1, D5. Before the modules settle the stack is empty
     // and the build is not known to be absent, so both buttons sit
     // disabled. Once both have settled without a build, a click stays
@@ -13712,8 +14233,8 @@ function syncHistoryButtons() {
     redoButton.disabled = !absent;
     return;
   }
-  undoButton.disabled = annState.undo.length === 0;
-  redoButton.disabled = annState.redo.length === 0;
+  undoButton.disabled = Boolean(segEditJob) || editorialUndo.length === 0;
+  redoButton.disabled = Boolean(segEditJob) || editorialRedo.length === 0;
 }
 
 function addNote(note, key, image) {
@@ -14415,6 +14936,7 @@ function findNote(id) {
 }
 
 function deleteSelected() {
+  if (segEditJob) return;
   if (activeViewport()?.signalDisplayed && !remoteOwns(activeViewport())) { status.textContent = "Not available on a waveform."; return; }
   if (!remoteLocalAction(activeViewport())) return;
   const key = noteKey(displayedImage(activeViewport()));
@@ -14522,6 +15044,7 @@ function kindName(type) {
 }
 
 function chooseColor(color) {
+  if (segEditJob) return;
   if (activeViewport()?.signalDisplayed && !remoteOwns(activeViewport())) { status.textContent = "Not available on a waveform."; return; }
   if (!remoteLocalAction(activeViewport())) return;
   currentColor = color;
@@ -14535,6 +15058,7 @@ function chooseColor(color) {
 }
 
 function chooseSize(size) {
+  if (segEditJob) return;
   if (activeViewport()?.signalDisplayed && !remoteOwns(activeViewport())) { status.textContent = "Not available on a waveform."; return; }
   if (!remoteLocalAction(activeViewport())) return;
   currentSize = size;
@@ -14560,6 +15084,7 @@ function syncSizes() {
 }
 
 function openNote(point, clientX, clientY) {
+  if (segEditJob) return;
   if (activeViewport()?.signalDisplayed && !remoteOwns(activeViewport())) { status.textContent = "Not available on a waveform."; return; }
   stopPlay();
   editingId = null;
@@ -14590,6 +15115,7 @@ function beginEdit(note) {
 }
 
 function commitNote() {
+  if (segEditJob) return;
   if (activeViewport()?.signalDisplayed && !remoteOwns(activeViewport())) { status.textContent = "Not available on a waveform."; return; }
   if (!remoteLocalAction(activeViewport())) return;
   if (noteInput.hidden) return;
@@ -14918,6 +15444,8 @@ async function readDocuments(files, generation, before) {
     if (read) documents.push(read);
     else unreadable += 1;
   }
+  while (segEditJob) await segEditJob.settled;
+  if (generation !== currentGeneration) return;
   const images = allImages();
   const byKey = new Map(images.map((image) => [noteKey(image), image]));
   // A later report replaces its predecessor's loaded marks before the
@@ -14994,7 +15522,7 @@ async function readDocuments(files, generation, before) {
     if (puts.length || removedIds.length) {
       const next = coreModule.putAnnotations(annState, puts, removedIds);
       if (next) {
-        annState = next;
+        commitAnnotationHistory(next);
         rebuildNotes();
       }
     }
@@ -16975,6 +17503,7 @@ function ensureViewport(cell) {
       remoteWrap: node.querySelector(".remote-wrap"),
       mprWrap: node.querySelector(".mpr-wrap"),
       cursor: node.querySelector(".cursor-layer"),
+      segCursor: node.querySelector(".seg-edit-cursor"),
       mprBar: node.querySelector(".mpr-bar"),
       mprSelect: node.querySelector(".mpr-select"),
       mprAngleX: node.querySelector(".mpr-angle-x"),
@@ -17226,6 +17755,8 @@ function activateUnder(event) {
 function setActive(cell) {
   if (cell === activeCell || !viewports[cell]) return;
   const old = viewports[activeCell];
+  cancelSegGesture();
+  hideSegCursor(old);
   if (remoteOwner?.vp === old && remoteOwner.waveform) remoteClearWaveformInput(old, remoteOwner.waveform);
   stopPlay();
   cancelDraft();
@@ -17268,6 +17799,7 @@ function syncActiveOutline() {
 
 function syncControls() {
   const vp = activeViewport();
+  syncSegEditor();
   remoteSyncPresets();
   if (remoteOwns(vp)) checksShown(checksRemoteTarget(vp));
   else if (vp?.signalDisplayed) checksShown(null);
@@ -20036,6 +20568,11 @@ function volumeEnterCell(vp, mode, remoteSource) {
   }
   vp.mprRemote = source ? { source, cohort: null, shown: false, invert: false } : null;
   vp.mprMode = mode;
+  if (vp.cell === activeCell) {
+    cancelSegGesture();
+    hideSegCursor(vp);
+    syncSegEditor();
+  }
   if (acquiredSegControls || remoteConfig) syncAcquiredSegPicker();
   if (mode === "ray") vp.mprRayControls = volumeRayFit();
   vp.mprStackIndex = vp.viewIndex;
@@ -20149,6 +20686,7 @@ function volumeLeaveCell(vp) {
   vp.mprStackRotation = null;
   if (vp.dom.mprWrap) vp.dom.mprWrap.hidden = true;
   syncStage(vp);
+  if (vp.cell === activeCell) syncSegEditor();
   if (remote && vp.cell === activeCell) {
     if (vp.remoteDisplayed) remoteSyncViewportChrome(vp);
     else syncControls();

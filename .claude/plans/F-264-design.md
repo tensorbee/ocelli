@@ -109,15 +109,21 @@ It does not make the following decisions, which this plan makes:
    No download route exists in the route table today
    (`examples/folder-viewer/src/serve.rs:599-662` names every route and has
    no Content-Disposition reply, grep run 2026-11-24).
-6. The working labelmap budget. F-203 gives volumes a byte budget as a
-   `ViewerConfig` field with a named default constant
-   (`.claude/plans/F-203-design.md`, Scope). The HLD states no labelmap
-   budget. This plan copies that shape for the working labelmap.
-7. Whether editing reaches MPR cells or the remote DICOMweb route. F-251
-   names both unavailable for display
-   (`.claude/plans/F-251-design.md:308-320`). This plan keeps both
-   unavailable for editing and records the reasons in the reply and the
-   More row, rather than inventing a partial answer.
+6. The working labelmap budget uses a named default in `Viewer::new` and
+   an explicit budget-taking constructor for the editor. The existing
+   public `ViewerConfig` struct literals remain compatible.
+7. Editing belongs to the local acquired stack. F-251 supplies read-only
+   display in MPR and for compatible fetched objects on local MPR. The
+   edit route and More name the limits for MPR and DICOMweb editing.
+   The editor uses the calibrated Fit view, including pan and zoom.
+   The one-to-one display can round anisotropic extents and skip source
+   columns, so the editor asks the reader to return to Fit for accurate
+   pointer mapping.
+8. Sphere brush, sphere eraser and interpolation use a common index grid
+   across their source frames. Admit those actions only on co-located
+   in-plane grids with uniform projected IPP steps. The same-centre 2D
+   edits use their own acquired plane, and SEG export preserves each
+   accepted source's own IPP, including shifted or irregular positions.
 
 ## Problem and reproducer
 
@@ -163,9 +169,9 @@ segmentation display and do not gain edit controls in this story.
   `width * height` u16 `indices`) per source frame, with the per-frame
   patient geometry `FrameGeometry::derive` supplies. Created empty on
   the first edit, or seeded by F-251's ingest when a SEG is posted. The
-  bytes are `frame count * width * height * 2`, checked against a
-  `ViewerConfig` budget field whose default is a named constant beside the
-  route. Charge checked grid capacity, deltas, export workspace and a
+  bytes are `frame count * width * height * 2`, checked against the
+  named default or explicit editor budget. Charge checked grid capacity,
+  deltas, export workspace and a
   pending replacement under the edit session's admission. Over budget refuses by name
   and the page keeps its current view.
 - **Edit route.** A new `POST /seg-edit` route in the route table
@@ -259,12 +265,12 @@ segmentation display and do not gain edit controls in this story.
   - Per-frame: a Per-frame Functional Groups Sequence item
     (5200,9230) per emitted segment/source-frame pair, each carrying Plane Position Sequence
     (0020,9113) with that frame's own Image Position Patient (0020,0032),
-    and Segment Identification Sequence (0062,0008) with the Referenced
-    Segment Number (0062,0006). The IPPs are the source's own projected
+    and Segment Identification Sequence (0062,000A) with the Referenced
+    Segment Number (0062,000B). The IPPs are the source's own projected
     values, never values synthesised from a spacing tag.
-  - Shared groups: Plane Orientation Sequence (0020,9117) with Image
+  - Shared groups: Plane Orientation Sequence (0020,9116) with Image
     Orientation Patient (0020,0037), and Pixel Measures Sequence
-    (0020,9116) with Pixel Spacing (0028,0030) in DICOM's row-then-column
+    (0028,9110) with Pixel Spacing (0028,0030) in DICOM's row-then-column
     order (`crates/ocelli-pixel/src/image_plane.rs:82-87` documents the
     same order) and Slice Thickness (0018,0050).
   - The Segmentation Image module: Segmentation Type (0062,0001) BINARY,
@@ -511,10 +517,10 @@ story does not change those paths, so their existing declarations stand.
 | fixture W2 | One index radius on non-square pixels covers per-axis extents 0.7/0.5 apart in millimetres, citing PS3.3 C.7.6.2 | Route test and the browser cursor observation |
 | fixture W3 | The pointer's patient z selects the source frame when display order differs from source order, citing PS3.3 C.7.6.2 | Route test |
 | fixture W4 | Sphere reach follows consecutive IPP z steps of 1.0 mm against Slice Thickness 2.0 mm, citing PS3.3 C.7.6.2 and `CURRENT_SPRINT.md:61` | Route test |
-| fixture W5 | Threshold spans match modality-corrected values from `synthetic.rs:75`'s stored samples | Route test |
+| fixture W5 | Threshold spans match modality-corrected values from `synthetic.rs:75`'s stored samples, citing PS3.3 C.8.2.1 | Route test |
 | fixture R1 | Export then F-251 ingest reads back identical voxels, per-frame IPPs and Frame of Reference UID on the source grid, citing PS3.3 C.8.20 and C.7.6.16 | Route test, the story's round trip |
 | fixture W6 | Two 3-by-1 emitted frames with bits `[1,0,1]` and `[0,1,0]` produce raw `[0x15, 0x00]` for the entire native Pixel Data Value Field per PS3.5 §8.2. Independently inspect that value before calling the F-251 reader. Include one source frame with two segments to verify one mask per segment | Route test against `parse_part10` plus a generated fixture read by the pinned pydicom environment |
-| fixture W7 | CIELab colour round trip, white triplet to bytes 255, 255, 255 and back, citing `icc.rs:482` and `icc.rs:461` | Unit test in `crates/ocelli-dicom` or `ocelli-pixel`'s consumer |
+| fixture W7 | CIELab colour round trip, white triplet to bytes 255, 255, 255 and back, citing `icc.rs:482` and `icc.rs:461`, and PS3.3 C.8.20.2 and C.10.7.1.1 | Unit test in `crates/ocelli-dicom` or `ocelli-pixel`'s consumer |
 | negative set | Provider refusals leave the grid byte-identical and push no delta | Route tests |
 | lifecycle set | Budget refusal, `/forget`, stale reply discard, retry before and after settlement | Route twin plus browser case |
 | integration | No-field `/preview` byte equality, permanent suites | `examples/folder-viewer/tests/` and the standing workflow pattern |

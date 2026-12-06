@@ -782,6 +782,7 @@ pub(crate) struct SegSourceEvidence {
     pub sop_instance: String,
     pub reference_system: String,
     pub geometry: FrameGeometry,
+    pub export: Option<Box<crate::segmentation::ExportSource>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -800,11 +801,40 @@ impl SegSourceEvidence {
         {
             return None;
         }
+        let export = (|| {
+            use crate::segmentation::{Budget, ExportSource};
+            use ocelli_dicom::SourceExportMetadata;
+            let read = |tag, vr| {
+                let element = object.get(tag).filter(|element| element.vr() == vr)?;
+                element.to_str().ok().filter(|value| !value.is_empty())
+            };
+            let flag = Tag(0x0028, 0x2110);
+            let raw = read(flag, VR::CS);
+            let lossy = if object.get(flag).is_some() && raw.is_none() {
+                None
+            } else {
+                SourceExportMetadata::loss_flag(object.meta().transfer_syntax(), raw.as_deref())
+            };
+            let ratio = read(Tag(0x0028, 0x2112), VR::DS);
+            let method = read(Tag(0x0028, 0x2114), VR::CS);
+            let source = SourceExportMetadata {
+                study: uid(object, STUDY_UID).ok()?,
+                series: uid(object, SERIES_UID).ok()?,
+                frames: multi.frame_count(),
+                explicit_frames: object.get(NUMBER_OF_FRAMES).is_some(),
+                lossy,
+                ratio: ratio.as_deref(),
+                method: method.as_deref(),
+            };
+            let mut space = Budget(512);
+            ExportSource::retain(source, &mut space).map(Box::new).ok()
+        })();
         Some(Box::new(Self {
             sop_class: sop_class.to_owned(),
             sop_instance: sop_instance.to_owned(),
             reference_system: reference_system.to_owned(),
             geometry: FrameGeometry::derive(multi, index).ok()?,
+            export,
         }))
     }
 
@@ -813,6 +843,9 @@ impl SegSourceEvidence {
             + self.sop_class.capacity()
             + self.sop_instance.capacity()
             + self.reference_system.capacity()
+            + self.export.as_ref().map_or(0, |record| {
+                size_of::<crate::segmentation::ExportSource>() + record.strings_bytes()
+            })
     }
 }
 

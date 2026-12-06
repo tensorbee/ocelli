@@ -175,6 +175,7 @@
       <li><a href="#measure">Measurement</a></li>
       <li><a href="#cache-volume">Cache and volume</a></li>
       <li><a href="#segmentation-display">Segmentation display</a></li>
+      <li><a href="#segmentation-editing">Segmentation editing and export</a></li>
       <li><a href="#tiers">Tiers A, B and C</a></li>
       <li><a href="#sr">Annotations as SR</a></li>
       <li><a href="#ecg">ECG and waveforms</a></li>
@@ -966,6 +967,14 @@ for candidate in candidates {
     <p>Native BINARY SEG supports <strong>Fill</strong>, <strong>Outline</strong> and <strong>Fill and outline</strong>. RT Structure Set contours and triangle-based Surface Segmentation draw outlines. The viewer uses the source frame references and patient-space geometry to position the overlay. A 64 MiB allowance covers the accepted overlay and its replacement during selection. The viewer reports FRACTIONAL and LABELMAP as distinct unsupported types and preserves the accepted view if the selection is refused.</p>
     <p>For an admitted Surface Segmentation object, start from a local MPR plane and select <strong>Opaque 3D surface</strong> to orbit, pan and zoom the triangle mesh. A compatible WebGPU or WebGL2 device draws the 3D view. Surfaces limited to wireframe or points receive a named refusal. The CPU fallback displays planar overlays. MPR draws segmentation overlays at zero slab thickness. From a slab reduction or ray view, return to a drawn plane to apply an overlay. Choose <strong>Stack</strong> to use the source image’s DICOM overlay planes and display shutter.</p>
     <p>To use a segmentation object from DICOMweb, keep a local orthographic MPR plane visible. Fetch the compatible object in the DICOMweb panel, then choose <strong>Outline remote segmentation</strong>. The source and geometry checks apply before the selection replaces the accepted view. Choose <strong>Clear remote segmentation</strong> to remove the outline.</p>
+  </section>
+
+  <section class="chapter" id="segmentation-editing">
+    <h2>Segmentation editing and export</h2>
+    <p>Open a local acquired stack in Nearest, then expand <strong>Edit segmentation</strong> under the series list. Use an empty working segmentation or first apply a compatible BINARY SEG as the starting overlay. Working edits use the source series grid. Use Fit or the normal zoom tool while editing. The 1:1 display mode, remote DICOMweb, MPR, 3D, RT Structure Set and Surface Segmentation remain read-only.</p>
+    <p>Choose the editing tool, segment number and shape. Drag to brush or erase, or choose <strong>Flood fill</strong> for a connected region and <strong>Paint fill</strong> for every matching value on the slice. Use circle or rectangle threshold with a minimum and maximum in the image readout's modality units. Draw a closed path with <strong>Polygon contour</strong>. Brush radius uses source index pixels, so the outline follows unequal image spacing and the current view.</p>
+    <p>Use <strong>Select segment at pointer</strong> to read a segment number. Set its label and colour with <strong>Apply segment label</strong>. Choose <strong>Interpolate between slices</strong> to fill between existing slices of the chosen segment. Sphere edits and interpolation require aligned image grids with evenly spaced slice positions. <strong>Undo</strong> and <strong>Redo</strong> follow one history across marks and segmentation edits. A new change clears redo.</p>
+    <p><strong>Export DICOM SEG</strong> downloads the current nonempty BINARY segmentation with its source frame references. Export requires source geometry including Slice Thickness. Reopen the source and the downloaded file together, then apply the file in <strong>Segmentation overlay</strong>. Ocelli names skipped segments without a colour and shows any segment numbers that changed in the exported file.</p>
   </section>
 
   <section class="chapter" id="tiers">
