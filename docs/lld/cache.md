@@ -1,7 +1,7 @@
 # Cache
 
-**F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227, F-246, F-248, F-275, F-279, F-203, F-277
-**Last updated:** 2026-12-05
+**F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227, F-246, F-248, F-275, F-279, F-203, F-277, F-251
+**Last updated:** 2026-12-06
 
 One budget, three tiers, explicit eviction. HLD section 8's sentence, and HLD
 section 20's `Budgeted` trait and `Lru<K, V>`, made into `crates/ocelli-cache`.
@@ -624,6 +624,17 @@ copies the volume rows and stores the sample the caller passed.
 takes the brick by value and the caller drops it, so those bytes are not
 also counted in this cache. A refused upload returns the brick and the
 caller may insert it. This crate still links no wgpu.
+
+## Segmentation overlay leases
+
+The native acquired and worker MPR paths each account for an overlay
+lease under a 64 MiB cap. Encoded input, borrowed index and scratch,
+normalized geometry and staged GPU resources are accounted at their
+owners. A replacement shares the budget with the current overlay.
+The accepted selection remains live through a refusal. GPU buffers
+still in use retain their charge until queue retirement. A remote
+overlay charges the staged multipart allocation before normalization and
+uses its admitted Part 10 byte range directly.
 
 ## Allocation, and the render loop
 

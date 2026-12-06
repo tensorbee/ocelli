@@ -28,6 +28,9 @@ configured DICOMweb service.
   from a different series in the base volume’s study. Adjust window, opacity
   and palette for each volume. Fusion requires compatible WebGPU or WebGL2
   formats.
+- Display supported BINARY DICOM SEG, RT Structure Set contours and Surface
+  Segmentation outlines on local acquired stacks and MPR planes. Use a
+  compatible GPU to orbit an opaque triangle surface in 3D.
 - Measure distances and regions, inspect pixel values, and use histograms
   and metadata to understand the selected image. Save supported marks and key
   images as DICOM documents.
@@ -75,6 +78,17 @@ For multiplanar and 3D views, run `bin/ocelli.sh wasm-volume` before starting
 the viewer. Display a single-frame image from a supported DICOMweb series,
 then choose a plane, **3D volume**, or the **MPR** preset. The viewer retrieves
 the series and keeps the acquired frame visible until the requested view is ready.
+For local compressed DICOM images in MPR, also build the decode module
+with `bin/ocelli.sh wasm-decode`.
+
+For a local segmentation, open the image series and its segmentation object
+from the same folder. Use **Stack** in Nearest mode or a local MPR plane at
+zero slab thickness. Choose the object in **Segmentation overlay** next to
+the series list, select a display style and choose **Apply overlay**.
+**Opaque 3D surface** is available for admitted Surface Segmentation objects
+from a local MPR plane on a compatible GPU. While a local MPR plane is
+shown, you can fetch a compatible segmentation object in **DICOMweb** and
+choose **Outline remote segmentation**.
 
 ## Use the library in a web app
 

@@ -335,6 +335,9 @@ impl VolumeWorker {
         if cell.residency != residency.id {
             return Err(VolumeRefusal::WrongResidency);
         }
+        if cell.seg_selection.is_some() {
+            return Err(VolumeRefusal::SegMode);
+        }
         if glue::device_lost() {
             return Err(VolumeRefusal::DeviceLost);
         }
@@ -396,6 +399,9 @@ impl VolumeWorker {
                     .and_then(Option::as_mut)
                     .ok_or(VolumeRefusal::NoCell)?;
                 cell.ray = Some(applied);
+                if cell.solid.take().is_some() {
+                    let _ = crate::canvas::volume_release_solid_row(ray.viewport);
+                }
                 Ok(applied)
             }
             Err(refusal) => {

@@ -121,6 +121,11 @@ pub use session::{FrameMeta, MAX_BULK_BYTES, Session, SessionError};
     all(feature = "volume-worker", any(test, target_arch = "wasm32"))
 ))]
 mod decode_support;
+#[cfg(all(
+    target_arch = "wasm32",
+    any(feature = "volume-worker", feature = "decode-worker")
+))]
+mod volume_decode_bridge;
 
 // F-202. The staged remote decode route. Pure Rust, host-testable without
 // the wasm exports, exactly like the video module's state machine.

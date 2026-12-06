@@ -1048,6 +1048,8 @@
   <div id="remote-actions" hidden>
     <button type="button" id="remote-display" disabled>Display remote frame</button>
     <button type="button" id="remote-fusion" hidden>Use as fusion overlay</button>
+    <button type="button" id="remote-segmentation" hidden>Outline remote segmentation</button>
+    <button type="button" id="remote-segmentation-clear" hidden>Clear remote segmentation</button>
     <button type="button" id="remote-local" hidden>Show local</button>
   </div>
   <ol id="remote-list"></ol>
@@ -1058,6 +1060,15 @@
   <div id="series-list"></div>
   <p id="series-empty">No study is open.</p>
 </aside>
+<template id="acquired-seg-template">
+  <section id="acquired-seg" aria-label="Segmentation overlay">
+    <label class="profile-row">Segmentation <select id="acquired-seg-file"></select></label>
+    <label class="profile-row">Display <select id="acquired-seg-style"><option value="fill">Fill</option><option value="outline">Outline</option><option value="both">Fill and outline</option><option value="solid" hidden disabled>Opaque 3D surface</option></select></label>
+    <button type="button" id="acquired-seg-apply">Apply overlay</button>
+    <button type="button" id="acquired-seg-clear" disabled>Clear overlay</button>
+    <p id="acquired-seg-status" role="status"></p>
+  </section>
+</template>
 <div class="toolbar" role="toolbar" aria-label="Image tools">
   <button type="button" class="icon" id="tool-scroll" aria-label="Scroll" data-key="S"><svg class="i"><use href="#i-scroll"/></svg><span class="sr">Scroll</span></button>
   <button type="button" class="icon" id="tool-pan" aria-label="Pan" data-key="P"><svg class="i"><use href="#i-pan"/></svg><span class="sr">Pan</span></button>
@@ -1175,6 +1186,7 @@
           <option value="coronal">Coronal</option>
           <option value="oblique">Oblique</option>
           <option value="ray">3D volume</option>
+          <option value="solid" disabled>Opaque 3D surface</option>
         </select></viewer-select>
       </label>
       <label class="mpr-angle" hidden>H <input class="mpr-angle-x" type="number" step="1" value="0" aria-label="Oblique horizontal angle"></label>
@@ -1830,10 +1842,14 @@ const SERIES_TYPE = "application/x-ocelli-series";
 const PLAIN_VIEW = { overrideWindow: null, activePreset: null, windowIndex: 0, invert: false };
 
 let currentGeneration = 0;
+let acquiredSegControls = null;
+let acquiredSeg = null;
+let acquiredSegJob = null;
 let seriesList = [];
 const seriesByKey = new Map();
 let sourceMode = "";
 let remoteConfig = null;
+let remoteConfigSettled = false;
 const positions = new Map();
 const cache = new Map();
 const inflight = new Map();
@@ -2513,6 +2529,7 @@ function blankViewport(cell) {
     // a mode change leaves it standing, so every refusal of either kind
     // restores the cell and every control from it.
     mprShownSnap: null,
+    mprSeg: null,
     // F-253, the lead's design after slice 5 review pass 5. mprSendSeq
     // counts the cell's plane and slab requests, each request's drawn
     // record carrying its value, so a refusal restores only when its
@@ -2571,6 +2588,8 @@ window.addEventListener("pagehide", () => {
   // beacon cut short nor an openSynthetic still fetching its slices can post
   // after the beacon or draw.
   currentGeneration += 1;
+  if (acquiredSegJob) acquiredSegJob.cancelled = true;
+  acquiredSeg = null;
   openIds = new Set();
   openFiles = new WeakSet();
   resetChecks();
@@ -2652,6 +2671,7 @@ async function probeRemoteSource() {
       }
     }
   } catch {}
+  remoteConfigSettled = true;
   if (config) {
     remoteConfig = config;
     document.getElementById("source-dicomweb").hidden = false;
@@ -3054,7 +3074,8 @@ function remoteSyncActions() {
   const display = document.getElementById("remote-display");
   const local = document.getElementById("remote-local");
   const owner = remoteOwner;
-  actions.hidden = !remoteStagedMeta && !owner && !remoteDisplayBusy;
+  const remoteOverlay = syncRemoteSegmentationActions();
+  actions.hidden = !remoteStagedMeta && !owner && !remoteDisplayBusy && !remoteOverlay;
   display.disabled = !remoteStagedMeta || Boolean(owner) || remoteDisplayBusy;
   document.getElementById("remote-fusion").hidden = !remoteStagedMeta;
   local.hidden = !owner && !remoteDisplayBusy;
@@ -3277,6 +3298,7 @@ async function remoteDisplay(target) {
       cancelled: false,
       deferred: remoteDeferred()
     };
+    if (acquiredSeg || acquiredSegJob) retireAcquiredSeg(vp);
     remoteOwner = owner;
     const stageId = remoteNextRpcId();
     if (!stageId) {
@@ -4979,6 +5001,14 @@ document.getElementById("remote-fusion").addEventListener("click", () => {
   const vp = activeViewport();
   if (vp) volumeFusionSelectRemote(vp);
 });
+document.getElementById("remote-segmentation").addEventListener("click", () => {
+  const vp = activeViewport();
+  if (vp && remoteStagedMeta) changeMprSeg(vp, null, false);
+});
+document.getElementById("remote-segmentation-clear").addEventListener("click", () => {
+  const vp = activeViewport();
+  if (vp && mprSegState(vp)?.remote) changeMprSeg(vp, null, true);
+});
 document.getElementById("remote-local").addEventListener("click", () => {
   remoteRelease();
 });
@@ -5652,6 +5682,11 @@ function forgetIds(ids) {
 // A new open. The previous open's ids are forgotten, and from here on only
 // this open's files are posted.
 function beginOpen(files) {
+  if (acquiredSeg || acquiredSegJob) retireAcquiredSeg();
+  if (acquiredSegControls) {
+    acquiredSegControls.panel.remove();
+    acquiredSegControls = null;
+  }
   for (const vp of viewports) if (vp.signal || vp.signalRequest || vp.signalDisplayed) retireSignal(vp);
   videoSources.clear();
   const left = Array.from(openIds);
@@ -5754,7 +5789,7 @@ async function postPreview(image, headers, signal, options = {}) {
   // nothing either, including one a retried request answers with again.
   const sent = options.sent;
   let response = await sendPreview(image, headers, id, signal);
-  if (response.status === 410 && id) {
+  if (response.status === 410 && id && !headers["X-Ocelli-Acquired-Seg"]) {
     filePosts.delete(image.file);
     id = await ensureFile(image.file);
     response = await sendPreview(image, headers, id, signal);
@@ -6408,8 +6443,16 @@ async function readFolder(fileList) {
 
 function groupSeries(found) {
   const map = new Map();
+  let masks = null;
   found.forEach((row, order) => {
     const info = row.info || {};
+    if (info.overlayKind) {
+      if (info.overlayKind === "seg-binary" || info.overlayKind === "seg-fractional" ||
+          info.overlayKind === "seg-labelmap" || info.overlayKind === "rtstruct" || info.overlayKind === "surface") {
+        (masks ??= []).push(row);
+      }
+      return;
+    }
     const key = info.seriesUid ? "uid:" + info.seriesUid : "file:" + order;
     let series = map.get(key);
     if (!series) {
@@ -6450,6 +6493,344 @@ function groupSeries(found) {
     series.images.sort((a, b) => numeric(a.info.instanceNumber) - numeric(b.info.instanceNumber) || a.file.name.localeCompare(b.file.name) || a.frame - b.frame);
     let availableIndex = 0;
     for (const image of series.images) image.availableIndex = videoImage(image) && !image.video.source ? null : availableIndex++;
+  }
+  if (masks) showAcquiredSegPicker(masks);
+}
+
+function showAcquiredSegPicker(rows) {
+  const template = document.getElementById("acquired-seg-template");
+  const panel = template.content.firstElementChild.cloneNode(true);
+  const file = panel.querySelector("#acquired-seg-file");
+  const style = panel.querySelector("#acquired-seg-style");
+  const apply = panel.querySelector("#acquired-seg-apply");
+  const clear = panel.querySelector("#acquired-seg-clear");
+  const notice = panel.querySelector("#acquired-seg-status");
+  const solid = style.querySelector('option[value="solid"]');
+  const fill = [...style.options].filter((option) => option.value === "fill" || option.value === "both");
+  rows.forEach((row, index) => {
+    file.add(new Option(row.info.seriesDescription || row.file.name, String(index)));
+  });
+  acquiredSegControls = { panel, file, style, apply, clear, notice, rows, solid, fill, binaryStyle: style.value, surfaceStyle: "outline" };
+  file.addEventListener("change", syncAcquiredSegPicker);
+  style.addEventListener("change", () => {
+    const controls = acquiredSegControls;
+    if (controls?.style !== style || style.disabled) return;
+    if (controls.rows[Number(file.value)]?.info.overlayKind === "surface") controls.surfaceStyle = style.value;
+    else controls.binaryStyle = style.value;
+  });
+  apply.addEventListener("click", () => changeAcquiredSeg());
+  clear.addEventListener("click", () => changeAcquiredSeg(true));
+  seriesEl.after(panel);
+  syncAcquiredSegPicker();
+}
+
+function acquiredSegRevision(image, view) {
+  return acquiredSeg && image && view.cell === acquiredSeg.vp.cell
+    && view.loadToken === acquiredSeg.load && image.seriesKey === acquiredSeg.series
+    && !view.tileMode && !mprCell(view) && !remoteOwns(view) ? acquiredSeg.revision : "";
+}
+
+function syncAcquiredSegPicker() {
+  if (remoteConfig) remoteSyncActions();
+  const controls = acquiredSegControls;
+  if (!controls) return;
+  const busy = Boolean(acquiredSegJob);
+  const vp = activeViewport();
+  const selected = vp && mprCell(vp) ? mprSegState(vp)?.selected : acquiredSeg;
+  controls.apply.disabled = busy;
+  controls.clear.disabled = busy || !selected;
+  controls.file.disabled = busy;
+  const kind = controls.rows[Number(controls.file.value)]?.info.overlayKind;
+  const solidAvailable = kind === "surface" && vp && mprCell(vp) &&
+    !vp.mprRemote && vp.mprMode !== "ray";
+  if (controls.solid) {
+    controls.solid.hidden = !solidAvailable;
+    controls.solid.disabled = !solidAvailable;
+  }
+  for (const option of controls.fill || []) {
+    option.disabled = kind === "surface" || kind === "rtstruct";
+  }
+  const outlineOnly = kind === "rtstruct" || (kind === "surface" && !solidAvailable);
+  controls.style.value = outlineOnly ? "outline"
+    : solidAvailable ? controls.surfaceStyle : controls.binaryStyle;
+  controls.style.disabled = busy || outlineOnly;
+}
+
+async function acquiredSegAction(body) {
+  const response = await fetch("/overlay/acquired", {
+    method: "POST", headers: { "X-Ocelli-Page": PAGE_TOKEN }, body
+  });
+  if (!response.ok) {
+    const message = await response.text();
+    const error = new Error(message || "The segmentation selection was refused.");
+    error.code = response.headers.get("X-Ocelli-Error");
+    throw error;
+  }
+  const { revision } = await response.json();
+  if (typeof revision !== "string" || !/^(0|[1-9][0-9]*)$/.test(revision)) {
+    throw new Error("The segmentation selection reply was invalid.");
+  }
+  return revision;
+}
+
+async function releaseAcquiredRevision(revision) {
+  if (revision) await acquiredSegAction("clear " + revision).catch(() => {});
+}
+
+function retireAcquiredSeg(vp) {
+  const selected = acquiredSeg;
+  const pending = acquiredSegJob?.mpr ? null : acquiredSegJob;
+  if (vp && selected?.vp !== vp && pending?.vp !== vp) return;
+  if (pending) {
+    pending.cancelled = true;
+    pending.release = selected?.revision;
+  } else if (selected) {
+    const release = { vp: selected.vp, cancelled: true };
+    acquiredSegJob = release;
+    releaseAcquiredRevision(selected.revision).finally(() => {
+      if (acquiredSegJob === release) acquiredSegJob = null;
+      syncAcquiredSegPicker();
+    });
+  }
+  acquiredSeg = null;
+  if (acquiredSegControls) {
+    acquiredSegControls.notice.textContent = "";
+    syncAcquiredSegPicker();
+  }
+}
+
+function mprSegState(vp) {
+  const state = vp.mprSeg;
+  return state && state.generation === vp.mprGeneration &&
+    state.residencyId === vp.mprResidency ? state : null;
+}
+
+function canChangeMprSeg(vp) {
+  return vp && !vp.mprRemote && !remoteOwns(vp) && vp.mprResidency &&
+    (vp.mprFacts || vp.mprMode === "solid") && vp.mprShownSnap &&
+    !vp.mprDrawnSlab && vp.mprMode !== "ray";
+}
+
+function syncRemoteSegmentationActions() {
+  const vp = activeViewport();
+  const apply = document.getElementById("remote-segmentation");
+  const clear = document.getElementById("remote-segmentation-clear");
+  const ready = canChangeMprSeg(vp);
+  const selected = Boolean(ready && mprSegState(vp)?.remote);
+  apply.hidden = !remoteStagedMeta || !ready || vp.mprMode === "solid";
+  clear.hidden = !selected;
+  apply.disabled = clear.disabled = Boolean(acquiredSegJob || remoteDisplayBusy);
+  return selected;
+}
+
+async function changeMprSeg(vp, controls, clear) {
+  if (acquiredSegJob) return;
+  const remote = !controls;
+  const notice = controls ? (text) => { controls.notice.textContent = text; } : remoteState;
+  const previous = mprSegState(vp);
+  if (clear && !previous?.selected) return;
+  if (!canChangeMprSeg(vp)) {
+    notice("Choose a drawn local orthographic plane.");
+    return;
+  }
+  const entry = controls?.rows[Number(controls.file.value)];
+  const style = clear ? 0 : remote ? 2 : { fill: 1, outline: 2, both: 3, solid: 4 }[controls.style.value];
+  if (!clear && (!style || (remote ? !remoteStagedMeta : !entry))) return;
+  const shown = vp.mprShownSnap;
+  const job = {
+    vp, mpr: true, generation: vp.mprGeneration, residencyId: vp.mprResidency,
+    series: volumeViewportSeries(vp),
+  };
+  const still = () => acquiredSegJob === job && !job.cancelled &&
+    (remote || controls === acquiredSegControls) && mprCell(vp) &&
+    job.generation === vp.mprGeneration && job.residencyId === vp.mprResidency;
+  acquiredSegJob = job;
+  syncAcquiredSegPicker();
+  notice(clear ? "Clearing overlay." : "Preparing segmentation.");
+  try {
+    let buffer;
+    if (!clear && !remote) {
+      if (entry.file.size > 64 * 1024 * 1024) {
+        throw new Error("The segmentation exceeds the MPR allowance.");
+      }
+      buffer = await entry.file.arrayBuffer();
+    }
+    if (!still()) return;
+    if (shown !== vp.mprShownSnap || vp.mprPlaneDirty || vp.mprMode !== shown.mode ||
+        (shown.seq !== undefined && shown.seq !== vp.mprSendSeq)) {
+      notice("The displayed plane changed. Apply the overlay again.");
+      return;
+    }
+    let framing;
+    if (!clear && remote) {
+      const staged = remoteStagedMeta;
+      const owned = staged && remoteProvider?.takeStagedInstance(staged);
+      if (!owned) {
+        notice("The remote instance is no longer staged. Fetch it again.");
+        return;
+      }
+      remoteStagedMeta = null;
+      const { studyUid, seriesUid, instanceUid } = staged.identity;
+      framing = { boundary: staged.representation.boundary, expected: [studyUid, seriesUid, instanceUid] };
+      buffer = owned.body;
+      remoteSyncActions();
+    }
+    vp.mprSegPending = job;
+    const expectedRevision = previous?.revision ?? 0;
+    const message = {
+      kind: "seg-selection", id: volumeNextId++, generation: job.generation,
+      viewport: vp.cell, series: job.series, residencyId: job.residencyId,
+      expectedRevision, style,
+    };
+    if (framing) message.remote = framing;
+    if (buffer !== undefined) message.buffer = buffer;
+    const reply = await new Promise((resolve) => {
+      job.finish = resolve;
+      if (!volumeSend(message, buffer === undefined ? null : [buffer], resolve)) resolve(null);
+    });
+    if (!still()) return;
+    if (!reply?.ok) {
+      const detail = reply?.name ? " (" + reply.name + ")" : "";
+      throw new Error("The MPR segmentation selection was refused" + detail + ".");
+    }
+    if (reply.generation !== job.generation || reply.residencyId !== job.residencyId ||
+        reply.viewport !== vp.cell || reply.series !== job.series ||
+        reply.segRevision !== expectedRevision + 1 ||
+        (style === 4 && !(Number.isFinite(reply.millimetresPerPixel) && reply.millimetresPerPixel > 0))) {
+      throw new Error("The MPR segmentation reply was invalid.");
+    }
+    const solid = style === 4;
+    const plane = shown.mode === "solid" ? previous?.plane : shown;
+    vp.mprSeg = {
+      generation: job.generation, residencyId: job.residencyId,
+      revision: reply.segRevision, selected: !clear, remote: !clear && remote, solid, plane,
+      box: solid ? previous?.box || [vp.mprSentWidth, vp.mprSentHeight] : undefined,
+    };
+    if (solid) {
+      vp.mprRayControls = volumeRayFit();
+      vp.mprRayFacts = reply;
+      vp.mprShownSnap = { mode: "solid", ray: reply, controls: vp.mprRayControls, rotation: 0 };
+      vp.mprShownStamp = null;
+      vp.mprFacts = null;
+      if (vp.mprMode === shown.mode) {
+        vp.mprMode = "solid";
+        vp.rotation = 0;
+        clearCursor(vp);
+      }
+    } else if (shown.mode === "solid") {
+      vp.mprShownSnap = plane;
+      if (vp.mprMode === "solid") volumeRefusalRestore(vp);
+    }
+    if (solid || shown.mode === "solid") {
+      vp.mprSentWidth = 0;
+      volumeLayout(vp);
+      syncStage(vp);
+      paintEdges(vp);
+      paintOverlays(vp);
+      syncVolumeBar(vp);
+    }
+    notice(solid ? "Opaque 3D surface shown." : clear ? "Overlay cleared." : "Segmentation overlay shown.");
+  } catch (error) {
+    if (still()) notice(error.message);
+  } finally {
+    if (vp.mprSegPending === job) {
+      vp.mprSegPending = null;
+      volumeSchedule();
+    }
+    if (acquiredSegJob === job) acquiredSegJob = null;
+    syncAcquiredSegPicker();
+  }
+}
+
+async function changeAcquiredSeg(clear = false) {
+  const controls = acquiredSegControls;
+  if (!controls || acquiredSegJob) return;
+  const focused = activeViewport();
+  if (focused && mprCell(focused)) {
+    await changeMprSeg(focused, controls, clear);
+    return;
+  }
+  const previous = acquiredSeg;
+  if (clear && !previous) return;
+  const vp = clear ? previous.vp : focused;
+  if (!clear && previous && previous.vp !== vp) {
+    controls.notice.textContent = "Clear the overlay from the other viewport first.";
+    return;
+  }
+  const series = seriesOf(vp);
+  const image = currentImage(vp);
+  if (!clear && (!series || !image || !cellShown(vp) || !drawable(image.info)
+      || videoImage(image) || remoteOwns(vp) || mprCell(vp) || vp.tileMode)) {
+    controls.notice.textContent = "Choose a local acquired image stack.";
+    return;
+  }
+  if (!clear && (vp.interpolation !== 0 || vp.interpTrial || paintHeld(vp))) {
+    controls.notice.textContent = "Wait for the stack to draw in Nearest before applying a segmentation.";
+    return;
+  }
+  const job = { vp, load: vp.loadToken, cancelled: false, release: "" };
+  const still = () => !job.cancelled && controls === acquiredSegControls
+    && job.load === vp.loadToken && !remoteOwns(vp) && !mprCell(vp) && !vp.tileMode && cellShown(vp);
+  acquiredSegJob = job;
+  let revision = "";
+  const expected = previous ? previous.revision : "0";
+  syncAcquiredSegPicker();
+  controls.notice.textContent = clear ? "Clearing overlay." : "Preparing segmentation.";
+  try {
+    if (clear) {
+      try {
+        await acquiredSegAction("clear " + expected);
+      } catch (error) {
+        if (error.code !== "seg-stale") throw error;
+      }
+      if (!still()) return;
+      acquiredSeg = null;
+      await showIndex(vp, vp.viewIndex);
+      if (still()) controls.notice.textContent = "Overlay cleared.";
+      return;
+    }
+    const entry = controls.rows[Number(controls.file.value)];
+    if (!entry || series.images.length > 4096
+        || series.images.some(item => !drawable(item.info) || videoImage(item)
+          || Boolean(item.info.colour) !== Boolean(image.info.colour))) {
+      throw new Error("This acquired stack is unavailable for a segmentation overlay.");
+    }
+    const overlay = await ensureFile(entry.file);
+    const lines = [];
+    for (const item of series.images) {
+      if (!still()) return;
+      const held = await ensureFile(item.file);
+      if (!held) throw new Error("The segmentation source is no longer held.");
+      lines.push(held + " " + item.frame);
+    }
+    if (!overlay || !still()) return;
+    const action = overlay + " " + controls.style.value + "\n" + lines.join("\n");
+    revision = await acquiredSegAction("select " + expected + " " + action);
+    if (!still()) return;
+    acquiredSeg = { vp, load: job.load, series: series.key, revision, action };
+    vp.prefetchAbort.abort();
+    const shown = await showIndex(vp, vp.viewIndex);
+    if (!still()) return;
+    if (shown) {
+      controls.notice.textContent = "Segmentation overlay shown.";
+    } else if (previous) {
+      const restored = await acquiredSegAction("select " + revision + " " + previous.action);
+      revision = restored;
+      if (still()) {
+        acquiredSeg = { ...previous, revision: restored };
+        controls.notice.textContent = "The new overlay could not be drawn. The previous overlay remains selected.";
+      }
+    } else {
+      await releaseAcquiredRevision(revision);
+      acquiredSeg = null;
+      if (still()) controls.notice.textContent = "The segmentation overlay could not be drawn.";
+    }
+  } catch (error) {
+    if (still()) controls.notice.textContent = error.message || "The segmentation selection was refused.";
+  } finally {
+    if (!still()) await releaseAcquiredRevision(revision || job.release);
+    if (acquiredSegJob === job) acquiredSegJob = null;
+    syncAcquiredSegPicker();
   }
 }
 
@@ -6516,6 +6897,7 @@ function renderSeries() {
 // The active viewport's series is `active`. A series shown in another
 // visible viewport is `shown`.
 function syncSeriesRows() {
+  if (acquiredSegControls || remoteConfig) syncAcquiredSegPicker();
   const vp = activeViewport();
   const active = vp ? vp.seriesKey : "";
   const others = new Set();
@@ -6651,6 +7033,7 @@ function loadSeries(vp, key) {
   const series = seriesByKey.get(key);
   if (!vp || !series) return;
   volumeFusionSourceLeaving(vp);
+  if (acquiredSeg || acquiredSegJob) retireAcquiredSeg(vp);
   if (vp.signal || vp.signalRequest || vp.signalDisplayed) retireSignal(vp);
   if (vp.cell === activeCell) {
     stopPlay();
@@ -6808,6 +7191,7 @@ function gridAllowed(vp) {
 function setTileMode(vp, on, silent) {
   if (remoteOwns(vp)) return;
   const next = Boolean(on) && gridAllowed(vp);
+  if (next && (acquiredSeg || acquiredSegJob)) retireAcquiredSeg(vp);
   // The cell changes between one picture and four, so a readout placed over
   // it goes.
   if (next !== vp.tileMode) leavePointerFor(vp);
@@ -7300,7 +7684,7 @@ function drawSignal(vp, owner) {
 }
 
 async function showIndex(vp, next, replaceRaySource = false) {
-  if (vp?.mprMode === "ray" && !replaceRaySource) return;
+  if (vp?.mprMode === "solid" || (vp?.mprMode === "ray" && !replaceRaySource)) return;
   // A remote frame owns this cell: no local navigation runs until
   // remoteRelease clears the field, and the release itself clears it before
   // its own restore repaint.
@@ -7648,6 +8032,10 @@ async function pumpMain(vp) {
           continue;
         }
         if (videoImage(image)) { retainedVideoFault(vp, image, error); break; }
+        if (error?.name === "AcquiredSeg" && acquiredSegControls) {
+          acquiredSegControls.notice.textContent = error.message;
+          break;
+        }
         // In tile mode the changed tile carries the sentence, so the other
         // tiles stay on screen.
         if (vp.tileMode && error && error.name === "FileChanged") {
@@ -7772,6 +8160,10 @@ function refuseInterpolation(vp, sentence) {
 function chooseInterpolation(vp, mode) {
   if (remoteOwns(vp)) { remoteChooseInterpolation(vp, mode); return; }
   const image = currentImage(vp);
+  if (mode === 1 && acquiredSeg && acquiredSegRevision(image, vp)) {
+    refuseInterpolation(vp, "Clear the segmentation overlay before choosing Linear interpolation.");
+    return;
+  }
   if (!image || image.info.waveform) { refuseInterpolation(vp, HISTOGRAM_WAVEFORM); return; }
   if (videoImage(image)) { refuseInterpolation(vp, "Not available on a video frame."); return; }
   if (!drawable(image.info)) {
@@ -7941,6 +8333,7 @@ function windowView(image, view) {
 // the caller already derived from the same state, so a layout's key and its
 // extent check read one derivation and cannot diverge (review pass 6, N1).
 function cacheKey(image, view, override, display) {
+  const revision = acquiredSeg && acquiredSegRevision(image, view);
   view = windowView(image, view);
   const chosen = override || view.overrideWindow;
   const win = chosen
@@ -7953,7 +8346,8 @@ function cacheKey(image, view, override, display) {
   const derived = display === undefined ? displayRequestFor(image, view) : display;
   return fileSerial(image.file) + "\0" + image.frame + "\0" + win + "\0" + (view.invert ? "1" : "0")
     + "\0" + (showPresentationMask ? "1" : "0")
-    + "\0" + (derived ? derived[0] + "@" + derived[1] + "x" + derived[2] : "");
+    + "\0" + (derived ? derived[0] + "@" + derived[1] + "x" + derived[2] : "")
+    + (revision ? "\0seg:" + revision : "");
 }
 
 // F-246. The preview's own display target cap, MAX_PIXELS in preview.rs: a
@@ -8461,6 +8855,7 @@ function rememberGrey(key, grey) {
 
 async function fetchGrey(image, view, options = {}) {
   if (image.info.waveform) throw new Error("Not available on a waveform.");
+  if (acquiredSeg && acquiredSegRevision(image, view)) return requestGrey(image, { view, ...options });
   const key = cacheKey(image, view);
   if (videoImage(image)) {
     const owner = options.owner || view;
@@ -8566,6 +8961,11 @@ async function requestGrey(image, options) {
   const chosen = window === view && options && options.window ? options.window
     : choice && choice.override ? choice.override : null;
   const headers = { "X-Ocelli-Frame": String(image.frame) };
+  const revision = acquiredSeg && acquiredSegRevision(image, view);
+  if (revision) {
+    headers["X-Ocelli-Page"] = PAGE_TOKEN;
+    headers["X-Ocelli-Acquired-Seg"] = revision;
+  }
   if (window.invert) headers["X-Ocelli-Invert"] = "1";
   // F-247. Absence or `1` draws the mask, `0` hides it.
   if (!showPresentationMask) headers["X-Ocelli-Overlays"] = "0";
@@ -8620,6 +9020,11 @@ async function requestGrey(image, options) {
       void response.body?.cancel().catch(() => {});
       throw videoUnavailable("Video preview unavailable until this sample is held.");
     }
+    if (revision && !response.ok && response.headers.get("X-Ocelli-Error")?.startsWith("seg-")) {
+      const error = new Error(await response.text());
+      error.name = "AcquiredSeg";
+      throw error;
+    }
     if (response.status === 410) throw new Error(FILE_GONE);
     if (response.status === 503 && response.headers.get("X-Ocelli-Error") === "busy") {
       if (videoImage(image)) await readVideoBytes(response, 4096, signal);
@@ -8652,7 +9057,8 @@ async function requestGrey(image, options) {
     const bytes = videoImage(image) ? await readVideoBytes(response, expected, signal, true)
       : new Uint8Array(await response.arrayBuffer());
     if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0 ||
-        (channels !== 1 && channels !== 3) || channels !== (image.info.colour ? 3 : 1) ||
+        (channels !== 1 && channels !== 3) ||
+        (channels !== (image.info.colour ? 3 : 1) && !(revision && channels === 3)) ||
         bytes.length !== width * height * channels) {
       throw new Error("the preview response did not match the frame");
     }
@@ -8712,6 +9118,7 @@ function headerNumber(response, name) {
 }
 
 function schedulePrefetch(vp) {
+  if (acquiredSeg && acquiredSegRevision(currentImage(vp), vp)) return;
   const series = seriesOf(vp);
   if (!series || !series.images.length) return;
   // F-227. Nothing is fetched at an image's own window while its series
@@ -10021,7 +10428,7 @@ function nextUnshownKey() {
 }
 
 function fitView(vp, options = {}) {
-  if (vp?.mprMode === "ray") { volumeSetRayControls(vp, volumeRayFit()); return; }
+  if (vp?.mprMode === "ray" || vp?.mprMode === "solid") { volumeSetRayControls(vp, volumeRayFit()); return; }
   if (!options.remoteActivation && vp.signalDisplayed && !remoteOwns(vp)) { status.textContent = "Not available on a waveform."; return false; }
   if (!options.remoteActivation && vp.mprRemote?.shown) { volumeLayout(vp); return; }
   if (!options.remoteActivation && remoteOwns(vp)) { remoteViewAction(vp, "fit"); return; }
@@ -10111,7 +10518,7 @@ function oneToOneView(vp) {
 }
 
 function resetView(vp) {
-  if (vp?.mprMode === "ray") { volumeSetRayControls(vp, volumeRayFit()); return; }
+  if (vp?.mprMode === "ray" || vp?.mprMode === "solid") { volumeSetRayControls(vp, volumeRayFit()); return; }
   if (vp.signalDisplayed && !remoteOwns(vp)) { status.textContent = "Not available on a waveform."; return false; }
   if (vp.mprRemote?.shown) {
     vp.mprRemote.invert = false;
@@ -10494,6 +10901,7 @@ async function chooseWindow(vp, next, options = {}) {
     aspectX: vp.aspectX, aspectY: vp.aspectY,
     imageWidth: vp.imageWidth, imageHeight: vp.imageHeight
   };
+  if (acquiredSeg) trial.cell = vp.cell;
   // F-280, round 1 ruling D1. A window choice belongs to the viewport, not
   // to one image. cornerstone3D 5.8.2 keeps VOI as a viewport property
   // across the stack index, `StackViewport._getInitialVOIRange` at 1705 to
@@ -10853,7 +11261,7 @@ function onWheel(event) {
     setActive(under.cell);
   }
   const vp = activeViewport();
-  if (vp?.mprMode === "ray") {
+  if (vp?.mprMode === "ray" || vp?.mprMode === "solid") {
     event.preventDefault();
     if (!vp.mprRayFacts || held || !noteInput.hidden || !modal.hidden) return;
     const delta = pixelDelta(event);
@@ -11075,7 +11483,7 @@ function onPointerDown(event) {
   if (viewerPickerTarget(event)) return;
   const vp = activeViewport();
   if (vp.mprFusion || event.target?.closest?.(".fusion-controls")) return;
-  if (vp?.mprMode === "ray" && viewportAt(event.clientX, event.clientY) === vp) {
+  if ((vp?.mprMode === "ray" || vp?.mprMode === "solid") && viewportAt(event.clientX, event.clientY) === vp) {
     if (event.target.closest(".mpr-bar") || !vp.mprRayFacts || drag || sculpt ||
         !noteInput.hidden || !modal.hidden || (event.button !== 0 && event.button !== 2)) return;
     event.preventDefault();
@@ -11241,7 +11649,7 @@ function onPointerMove(event) {
   if (drag?.volumeRay && drag.id === event.pointerId) {
     const motion = drag;
     const vp = viewports[motion.cell];
-    if (vp?.mprMode !== "ray" || !vp.mprRayFacts) { drag = null; return; }
+    if ((vp?.mprMode !== "ray" && vp?.mprMode !== "solid") || !vp.mprRayFacts) { drag = null; return; }
     const dx = event.clientX - motion.x;
     const dy = event.clientY - motion.y;
     motion.x = event.clientX;
@@ -16575,6 +16983,7 @@ function ensureViewport(cell) {
       mprBlendSelect: node.querySelector(".mpr-blend-select"),
       mprSlabReadout: node.querySelector(".mpr-slab-readout"),
       mprRayReset: node.querySelector(".mpr-ray-reset"),
+      mprSolidMode: node.querySelector('.mpr-select option[value="solid"]'),
       mprRayProgress: node.querySelector(".mpr-ray-progress"),
       fusionBar: node.querySelector(".fusion-controls"),
       fusionOverlay: node.querySelector(".fusion-overlay"),
@@ -18617,6 +19026,20 @@ function volumeThicknessCommit(vp, value) {
 function volumeRefusalRestore(vp) {
   const snap = vp && vp.mprShownSnap;
   if (!snap) return;
+  if (snap.mode === "solid") {
+    vp.mprMode = "solid";
+    vp.mprFacts = null;
+    vp.mprShownStamp = null;
+    vp.mprRayFacts = snap.ray;
+    vp.mprRayControls = snap.controls || volumeRayFit();
+    vp.rotation = 0;
+    volumeLayout(vp);
+    syncStage(vp);
+    paintEdges(vp);
+    paintOverlays(vp);
+    syncVolumeBar(vp);
+    return;
+  }
   if (snap.mode === "ray") {
     vp.mprMode = "ray";
     vp.mprFacts = null;
@@ -18735,6 +19158,26 @@ function volumeSend(message, transfer, onReply) {
   }
 }
 
+function volumeSolidFallback(message) {
+  const vp = viewports[message.viewport];
+  if (!vp || !mprCell(vp)) return;
+  const state = mprSegState(vp);
+  if (!state?.solid || !state.plane || message.generation !== state.generation ||
+      message.series !== volumeViewportSeries(vp) || message.residencyId !== state.residencyId ||
+      message.segRevision !== state.revision) return;
+  state.solid = false;
+  state.selected = false;
+  vp.mprShownSnap = state.plane;
+  vp.mprRayFacts = null;
+  if (vp.mprMode === "solid") {
+    vp.mprPlaneDirty = false;
+    vp.mprSentWidth = 0;
+    volumeRefusalRestore(vp);
+  }
+  if (acquiredSegControls || remoteConfig) syncAcquiredSegPicker();
+  status.textContent = "The 3D surface could not be restored. The orthographic plane is shown.";
+}
+
 function volumeReply(message, source) {
   if (!message || typeof message !== "object") return;
   // N3, defence in depth: a reply or a trap from a worker this page has
@@ -18743,6 +19186,7 @@ function volumeReply(message, source) {
   if (source && source.__ocelliSpawn !== volumeSpawn) return;
   if (message.kind === "trap") { volumeTrap(); return; }
   if (message.kind === "events") { volumeEvents(message.events); return; }
+  if (message.kind === "solid-fallback") { volumeSolidFallback(message); return; }
   const resume = Number.isSafeInteger(message.id) ? volumePending.get(message.id) : null;
   if (resume) {
     volumePending.delete(message.id);
@@ -18773,7 +19217,7 @@ function volumeEvents(events) {
   for (const event of events) {
     if (!event || event.kind !== "presented" || !Number.isInteger(event.viewport)) continue;
     const vp = viewports[event.viewport];
-    if (!vp || !mprCell(vp) || event.residency !== vp.mprResidency) continue;
+    if (!vp || !mprCell(vp) || vp.mprMode === "solid" || event.residency !== vp.mprResidency) continue;
     const accepted = vp.mprShownSnap;
     const presented = vp.mprRemote && accepted &&
       event.mode === volumeModeWire(accepted.mode) &&
@@ -18811,8 +19255,10 @@ function volumeEvents(events) {
         volumeSchedule();
       }
       if (named) vp.mprDrawnStamp = stamp;
+      const slabModeChanged = Boolean(vp.mprDrawnSlab) !== slab;
       vp.mprDrawnSlab = slab;
       vp.mprDrawnThickness = drawn;
+      if (remoteConfig && slabModeChanged && vp.cell === activeCell) syncRemoteSegmentationActions();
       syncVolumeBar(vp);
     }
     if (valueState.cell === vp.cell && valueState.column >= 0) {
@@ -18834,7 +19280,7 @@ function volumeSchedule() {
 
 function volumeFlush() {
   for (const vp of shownViewports()) {
-    if (!mprCell(vp) || !vp.mprResidency) continue;
+    if (!mprCell(vp) || !vp.mprResidency || vp.mprSegPending) continue;
     if (vp.mprFusion && vp.mprMode !== "ray" && volumeFusionFlush(vp)) continue;
     if (vp.mprResizeDirty) {
       vp.mprResizeDirty = false;
@@ -19471,7 +19917,9 @@ function volumeFusionSync(vp, restore = null) {
 // at the moment of the switch is discarded by generation.
 function volumeSetMode(vp, mode, remoteSource) {
   if (!vp || !vp.dom) return;
+  if (mode === "solid") return;
   if (mode === "stack" || mode == null) { volumeLeaveCell(vp); return; }
+  if (acquiredSeg || acquiredSegJob) retireAcquiredSeg(vp);
   if (mprCell(vp)) {
     if (vp.mprMode === mode) return;
     if (vp.mprMode === "ray" && vp.mprFusion) {
@@ -19490,10 +19938,11 @@ function volumeSetMode(vp, mode, remoteSource) {
     } else {
       volumeFusionSourceLeaving(vp);
     }
-    if (vp.mprMode === "ray" && drag?.volumeRay && drag.cell === vp.cell) drag = null;
+    if ((vp.mprMode === "ray" || vp.mprMode === "solid") && drag?.volumeRay && drag.cell === vp.cell) drag = null;
     if (mode === "ray") vp.mprRayControls = volumeRayFit();
-    if (mode === "ray" || vp.mprMode === "ray") vp.mprSendSeq += 1;
+    if (mode === "ray" || vp.mprMode === "ray" || vp.mprMode === "solid") vp.mprSendSeq += 1;
     vp.mprMode = mode;
+    if (acquiredSegControls || remoteConfig) syncAcquiredSegPicker();
     // D2: the mode change marks the plane dirty and clears the previous
     // plane's facts, so the batched flush sends the new plane and no old
     // facts stand beside the new label.
@@ -19587,6 +20036,7 @@ function volumeEnterCell(vp, mode, remoteSource) {
   }
   vp.mprRemote = source ? { source, cohort: null, shown: false, invert: false } : null;
   vp.mprMode = mode;
+  if (acquiredSegControls || remoteConfig) syncAcquiredSegPicker();
   if (mode === "ray") vp.mprRayControls = volumeRayFit();
   vp.mprStackIndex = vp.viewIndex;
   // F-252. The layer is cleared when the cell enters an MPR mode.
@@ -19629,7 +20079,7 @@ function volumeEnterCell(vp, mode, remoteSource) {
 function volumeLeaveCell(vp) {
   if (!mprCell(vp)) return;
   volumeFusionSourceLeaving(vp);
-  if (vp.mprMode === "ray" && drag?.volumeRay && drag.cell === vp.cell) drag = null;
+  if ((vp.mprMode === "ray" || vp.mprMode === "solid") && drag?.volumeRay && drag.cell === vp.cell) drag = null;
   vp.mprRayFacts = null;
   vp.mprRayControls = null;
   vp.mprRayAppearance = null;
@@ -19652,8 +20102,11 @@ function volumeLeaveCell(vp) {
     if (vp.remoteDisplayed) vp.dom.remoteWrap.hidden = false;
   }
   vp.mprMode = null;
+  vp.mprSeg = null;
+  vp.mprSegPending = null;
   vp.mprGeneration += 1;
   vp.mprResidency = 0;
+  if (acquiredSegControls || remoteConfig) syncAcquiredSegPicker();
   vp.mprFacts = null;
   // F-252. The plane's stamp dies with the mode, and the layer is cleared:
   // the layer is cleared when the cell enters or leaves an MPR mode. The
@@ -19739,6 +20192,8 @@ function volumePrepareCell(vp) {
   const canvas = volumeCellCanvas(vp);
   if (!canvas) return;
   const generation = ++vp.mprGeneration;
+  vp.mprSeg = null;
+  vp.mprSegPending = null;
   vp.mprResidency = 0;
   vp.mprFacts = null;
   vp.mprSeriesKey = "";
@@ -20048,10 +20503,14 @@ function volumeStartIndex(vp) {
 function volumeConstructCell(vp, generation) {
   const pending = { series: volumeViewportSeries(vp) };
   vp.mprConstructPending = pending;
-  volumeSend({
+  const request = {
     kind: "construct", id: volumeNextId++, generation,
     series: pending.series, viewport: vp.cell,
-  }, null, (reply) => {
+  };
+  if (!vp.mprRemote && (acquiredSegControls || remoteConfig || !remoteConfigSettled)) {
+    request.segSources = true;
+  }
+  volumeSend(request, null, (reply) => {
     if (vp.mprConstructPending !== pending) return;
     vp.mprConstructPending = null;
     if (generation !== vp.mprGeneration || !mprCell(vp)) return;
@@ -20121,8 +20580,9 @@ function volumeLayout(vp) {
   const frameBox = vp.dom.cell.getBoundingClientRect();
   if (!frameBox.width || !frameBox.height) return;
   const fusion = vp.mprFusion?.applied ? vp.mprFusion : null;
-  const shownRay = vp.mprMode === "ray" && vp.mprShownSnap?.mode === "ray";
-  const facts = vp.mprMode === "ray" && !shownRay ? vp.mprShownSnap?.facts : vp.mprFacts;
+  const shownRay = (vp.mprMode === "ray" || vp.mprMode === "solid") && vp.mprShownSnap?.mode === vp.mprMode;
+  const facts = vp.mprMode === "ray" && vp.mprShownSnap?.mode !== "ray"
+    ? vp.mprShownSnap?.facts : vp.mprFacts;
   let boxWidth = frameBox.width;
   let boxHeight = frameBox.height;
   if (!fusion && facts && facts.width && facts.height) {
@@ -20144,12 +20604,15 @@ function volumeLayout(vp) {
     boxWidth = Math.max(1, Math.floor(fusion.aspect * fit));
     boxHeight = Math.max(1, Math.floor(fit));
   }
-  const left = Math.floor((frameBox.width - boxWidth) / 2);
-  const top = Math.floor((frameBox.height - boxHeight) / 2);
-  if (canvas.style.width !== boxWidth + "px" || canvas.style.height !== boxHeight + "px" ||
+  const solidBox = vp.mprMode === "solid" ? mprSegState(vp)?.box : null;
+  const drawnWidth = solidBox?.[0] || boxWidth;
+  const drawnHeight = solidBox?.[1] || boxHeight;
+  const left = Math.floor((frameBox.width - drawnWidth) / 2);
+  const top = Math.floor((frameBox.height - drawnHeight) / 2);
+  if (canvas.style.width !== drawnWidth + "px" || canvas.style.height !== drawnHeight + "px" ||
       canvas.style.left !== left + "px" || canvas.style.top !== top + "px") {
-    canvas.style.width = boxWidth + "px";
-    canvas.style.height = boxHeight + "px";
+    canvas.style.width = drawnWidth + "px";
+    canvas.style.height = drawnHeight + "px";
     canvas.style.left = left + "px";
     canvas.style.top = top + "px";
     leavePointerFor(vp);
@@ -20202,7 +20665,7 @@ function volumeRayControls({ azimuthDeg, elevationDeg, panXmm, panYmm, zoom }) {
 }
 
 function volumeSetRayControls(vp, controls) {
-  if (vp.mprMode !== "ray") return;
+  if (vp.mprMode !== "ray" && vp.mprMode !== "solid") return;
   vp.mprRayControls = { ...(vp.mprRayControls || volumeRayFit()), ...controls };
   vp.mprPlaneDirty = true;
   if (!vp.mprResidency && vp.mprSpawn !== volumeSpawn) volumePrepareCell(vp);
@@ -20383,6 +20846,10 @@ function volumeRayReply(vp, generation, seq, reply) {
     return;
   }
   const firstRay = vp.mprShownSnap?.mode !== "ray";
+  if (vp.mprSeg?.solid) {
+    vp.mprSeg.solid = false;
+    vp.mprSeg.selected = false;
+  }
   const newGeneration = vp.mprRayFacts?.generation !== generation;
   vp.mprRayFacts = reply;
   vp.mprShownSnap = { mode: "ray", ray: reply, rotation: 0 };
@@ -20409,8 +20876,42 @@ function volumeRayReply(vp, generation, seq, reply) {
   }
 }
 
+function volumeSendSolid(vp, kind, fields) {
+  const state = mprSegState(vp);
+  if (!state?.solid) return;
+  const series = volumeViewportSeries(vp);
+  const controls = kind === "solid-camera" ? fields : null;
+  const id = volumeNextId++;
+  state[kind] = id;
+  volumeSend({
+    kind, id, generation: state.generation, viewport: vp.cell,
+    series, residencyId: state.residencyId, expectedRevision: state.revision, ...fields,
+  }, null, (reply) => {
+    if (vp.mprMode !== "solid" || mprSegState(vp) !== state || state[kind] !== id) return;
+    if (!reply?.ok) {
+      if (controls && !vp.mprPlaneDirty) vp.mprRayControls = vp.mprShownSnap.controls || volumeRayFit();
+      volumeRefuseSentence(reply);
+      return;
+    }
+    if (reply.id !== id || reply.generation !== state.generation || reply.viewport !== vp.cell ||
+        reply.series !== series || reply.residencyId !== state.residencyId ||
+        reply.segRevision !== state.revision || !(reply.millimetresPerPixel > 0)) return;
+    vp.mprRayFacts = reply;
+    vp.mprShownSnap.ray = reply;
+    if (controls) vp.mprShownSnap.controls = controls;
+    else {
+      state.box = [fields.width, fields.height];
+      volumeLayout(vp);
+    }
+  });
+}
+
 function volumeSendPlane(vp) {
   if (vp.mprMode === "ray") { volumeSendRay(vp); return; }
+  if (vp.mprMode === "solid") {
+    volumeSendSolid(vp, "solid-camera", vp.mprRayControls || volumeRayFit());
+    return;
+  }
   const fields = volumePlaneFields(vp);
   if (!fields) return;
   const generation = vp.mprGeneration;
@@ -20475,7 +20976,7 @@ function volumeSendPlane(vp) {
 // record.
 function volumeSlabReply(vp, generation, drawn, reply) {
   if (generation !== vp.mprGeneration || !mprCell(vp)) return;
-  if (vp.mprMode === "ray") return;
+  if (vp.mprMode === "ray" || vp.mprMode === "solid") return;
   if (!reply || reply.ok !== true || reply.residencyId !== vp.mprResidency) {
     if (vp.mprRemote && !vp.mprRemote.shown) {
       if (drawn.seq !== vp.mprSendSeq) return;
@@ -20492,6 +20993,10 @@ function volumeSlabReply(vp, generation, drawn, reply) {
   // F-252. The accepted reply stamps what the cell shows with the mode
   // and index its slab message carried, the slab's centre plane the
   // cursor reads, the sprint merge review's D1 ruling.
+  if (vp.mprSeg?.solid) {
+    vp.mprSeg.solid = false;
+    vp.mprSeg.selected = false;
+  }
   vp.mprShownStamp = { mode: volumeModeWire(drawn.mode), index: drawn.index };
   vp.mprFacts = {
     width: reply.width, height: reply.height,
@@ -20537,7 +21042,7 @@ function volumeSlabReply(vp, generation, drawn, reply) {
 // again.
 function volumePlaneReply(vp, generation, drawn, reply) {
   if (generation !== vp.mprGeneration || !mprCell(vp)) return;
-  if (vp.mprMode === "ray") return;
+  if (vp.mprMode === "ray" || vp.mprMode === "solid") return;
   if (!reply || reply.ok !== true || reply.residencyId !== vp.mprResidency) {
     if (vp.mprRemote && !vp.mprRemote.shown) {
       if (drawn.seq !== vp.mprSendSeq) return;
@@ -20551,8 +21056,13 @@ function volumePlaneReply(vp, generation, drawn, reply) {
     if (drawn.seq === vp.mprSendSeq) volumeRefusalRestore(vp);
     return;
   }
+  const updateRemoteOverlay = remoteStagedMeta && vp.cell === activeCell && !canChangeMprSeg(vp);
   // F-252. The accepted reply stamps what the cell shows with the mode
   // and index its plane message carried.
+  if (vp.mprSeg?.solid) {
+    vp.mprSeg.solid = false;
+    vp.mprSeg.selected = false;
+  }
   vp.mprShownStamp = { mode: volumeModeWire(drawn.mode), index: drawn.index };
   vp.mprFacts = {
     width: reply.width, height: reply.height,
@@ -20575,6 +21085,7 @@ function volumePlaneReply(vp, generation, drawn, reply) {
   // D1 of slice 5 review pass 6.
   vp.mprShownSnap = { ...drawn, facts: vp.mprFacts, rotation: vp.rotation };
   vp.mprRayFacts = null;
+  if (updateRemoteOverlay) syncRemoteSegmentationActions();
   volumeLayout(vp);
   // D3: each accepted facts reply repaints the letters, the corners and
   // the scale from the plane's own facts, the reply's applied window
@@ -20588,7 +21099,7 @@ function volumePlaneReply(vp, generation, drawn, reply) {
 // rides the batched flush through scheduleLive. The commit itself lives in
 // chooseWindow, the window fields' one entry point.
 function volumeSendWindow(vp) {
-  if (!vp.mprResidency || vp.mprFusion) return;
+  if (!vp.mprResidency || vp.mprFusion || vp.mprMode === "solid") return;
   const win = vp.draftWindow || vp.overrideWindow || vp.mprWindow;
   if (!win) return;
   volumeSend({
@@ -20605,6 +21116,12 @@ function volumeSendWindow(vp) {
 // The MPR cell's own window choice commits in chooseWindow, the window
 // fields' one entry point, and lands here through volumeSendWindow.
 function volumeSendResize(vp) {
+  if (vp.mprShownSnap?.mode === "solid" && vp.mprSeg?.solid) {
+    volumeSendSolid(vp, "solid-resize", {
+      width: vp.mprSentWidth, height: vp.mprSentHeight, dpr: vp.mprSentDpr,
+    });
+    return;
+  }
   const generation = vp.mprGeneration;
   volumeSend({
     kind: "resize", id: volumeNextId++, generation, viewport: vp.cell,
@@ -20721,7 +21238,7 @@ function syncVolumeBar(vp) {
   if (!shown) return;
   const mode = vp.mprMode || "stack";
   const ray = mode === "ray";
-  if (dom.mprRayReset) dom.mprRayReset.hidden = !ray;
+  if (dom.mprRayReset) dom.mprRayReset.hidden = !ray && mode !== "solid";
   if (dom.mprRayAppearance) {
     const hidden = !volumeRayAppearanceShown(vp);
     if (dom.mprRayAppearance.hidden !== hidden) dom.mprRayAppearance.hidden = hidden;
@@ -20731,6 +21248,10 @@ function syncVolumeBar(vp) {
   if (dom.mprRayProgress) {
     dom.mprRayProgress.hidden = !pending;
     if (pending) dom.mprRayProgress.textContent = `Volume bricks ${vp.mprRayFacts.residentBricks} of ${vp.mprRayFacts.totalBricks}`;
+  }
+  if (dom.mprSolidMode) {
+    if (mode !== "solid") dom.mprSolidMode.remove();
+    else if (!dom.mprSolidMode.parentNode) dom.mprSelect.append(dom.mprSolidMode);
   }
   setViewerSelect(dom.mprSelect, mode);
   const oblique = vp.mprMode === "oblique";
@@ -20817,6 +21338,11 @@ function volumeTrap() {
   volumeWorker = null;
   if (worker) { try { worker.terminate(); } catch { /* already gone */ } }
   volumeClearRemoteCohorts();
+  if (acquiredSegJob?.mpr) {
+    acquiredSegJob.finish?.(null);
+    acquiredSegJob = null;
+    if (acquiredSegControls || remoteConfig) syncAcquiredSegPicker();
+  }
   volumePending.clear();
   volumeStagedKeys.clear();
   volumeStageWaiters.clear();
@@ -20831,8 +21357,10 @@ function volumeTrap() {
     if (vp.mprFusion?.front.remote) vp.mprFusion.front.controller.abort();
     vp.mprFusion = null;
     if (!mprCell(vp) || !vp.dom) continue;
-    if (vp.mprMode === "ray" && drag?.volumeRay && drag.cell === vp.cell) drag = null;
+    if ((vp.mprMode === "ray" || vp.mprMode === "solid") && drag?.volumeRay && drag.cell === vp.cell) drag = null;
     vp.mprGeneration += 1;
+    vp.mprSeg = null;
+    vp.mprSegPending = null;
     if (vp.mprRemote) {
       vp.mprRemote.cohort = null;
       vp.mprRemote.shown = false;
@@ -20912,6 +21440,11 @@ function volumeDispose() {
   volumeWorker = null;
   if (worker) { try { worker.terminate(); } catch { /* already gone */ } }
   volumeClearRemoteCohorts();
+  if (acquiredSegJob?.mpr) {
+    acquiredSegJob.finish?.(null);
+    acquiredSegJob = null;
+    if (acquiredSegControls || remoteConfig) syncAcquiredSegPicker();
+  }
   volumePending.clear();
   volumeStagedKeys.clear();
   volumeStageWaiters.clear();

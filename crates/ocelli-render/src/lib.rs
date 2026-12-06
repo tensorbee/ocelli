@@ -88,12 +88,18 @@ pub mod progressive;
 mod ray_camera;
 pub mod shade;
 pub mod slab;
+mod solid_surface;
+mod solid_surface_gpu;
 mod surface;
 pub mod tier_b;
 pub mod voi;
 mod volume_surface;
 
 pub use ray_camera::{VolumeRayCamera, VolumeRayCameraError};
+pub use solid_surface::{SOLID_SURFACE_WGSL, SolidSurfaceCamera};
+pub use solid_surface_gpu::{
+    SolidSurfaceDepth, SolidSurfaceError, SolidSurfaceMesh, SolidSurfacePipeline, SolidSurfaceRow,
+};
 
 pub use brick_upload::{BrickPlan, BrickUploadError, brick_bytes_match, brick_format, brick_plan};
 pub use caps::{
@@ -137,7 +143,8 @@ pub use interpolation::{
 pub use ocelli_pixel::PresentationMask;
 pub use opacity::{OpacityError, OpacityPreset, OpacityTable};
 pub use ortho::{
-    Background, OrthoError, PlaneStamp, copy_plane_stored, present_cpu_plane, present_plane,
+    Background, OrthoError, PlaneStamp, blend_cpu_plane_overlay, copy_plane_stored,
+    present_cpu_plane, present_plane,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use probe::resolve_native_gl;

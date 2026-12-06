@@ -323,3 +323,58 @@ pub fn present_cpu_plane(
     }
     Ok(drawn)
 }
+
+/// Blend straight-alpha overlay texels onto an already windowed CPU plane.
+/// Use the base draw's settled raster map so label outlines follow its fitted
+/// picture and absent or letterboxed pixels retain the base result.
+///
+/// # Errors
+/// Refuses a second interpolant, incompatible buffer extents, or a singular
+/// view before blending.
+pub fn blend_cpu_plane_overlay(
+    raster: &CpuRaster,
+    view: &View,
+    image: &OrthoImage,
+    overlay: &[u8],
+    out: &mut [u8],
+) -> Result<(), OrthoError> {
+    if raster.interpolation() == Interpolation::Linear {
+        return Err(OrthoError::SecondInterpolant);
+    }
+    let source = [image.width, image.height];
+    let target = raster.device();
+    let pixels =
+        |[width, height]: [u32; 2]| usize::try_from(u64::from(width) * u64::from(height)).ok();
+    if pixels(source) != Some(image.samples.len())
+        || image.samples.len().checked_mul(4) != Some(overlay.len())
+    {
+        return Err(RasterError::Length.into());
+    }
+    if pixels(target).and_then(|count| count.checked_mul(4)) != Some(out.len()) {
+        return Err(RasterError::OutputLength.into());
+    }
+    let map = CpuRaster::source_texel_map(view, source)?;
+    let mut output = out.chunks_exact_mut(4);
+    for row in 0..target[1] {
+        for column in 0..target[0] {
+            let pixel = output.next().ok_or(RasterError::OutputLength)?;
+            let Some(texel) = raster.source_texel_on(&map, source, target, [column, row])? else {
+                continue;
+            };
+            if !matches!(image.samples.get(texel), Some(PlaneSample::Present(_))) {
+                continue;
+            }
+            let start = texel * 4;
+            let Some([red, green, blue, alpha]) = overlay.get(start..start + 4) else {
+                return Err(RasterError::Length.into());
+            };
+            let alpha = u32::from(*alpha);
+            for (&over, under) in [red, green, blue].into_iter().zip(pixel.iter_mut()) {
+                let blended =
+                    (u32::from(over) * alpha + u32::from(*under) * (255 - alpha) + 127) / 255;
+                *under = u8::try_from(blended).map_err(|_| RasterError::Length)?;
+            }
+        }
+    }
+    Ok(())
+}

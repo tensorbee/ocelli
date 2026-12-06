@@ -1,6 +1,6 @@
 # Feature availability
 
-**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256
+**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251
 **Last updated:** 2026-12-06
 
 The contract every tier-gated feature declares, and the distinction between a
@@ -171,6 +171,15 @@ typed context in-process and must not encode ad hoc integers into the record.
 
 See [errors.md](errors.md) for the code registry and current absence of a live
 producer.
+
+## Segmentation display
+
+Local acquired stacks and orthographic or oblique MPR display admitted
+BINARY SEG, RTSTRUCT contours and surface outlines. Physical Tier A
+WebGPU and Tier B WebGL2 can display an admitted opaque triangle mesh.
+Tier C keeps planar display and reports that the 3D surface is
+unavailable. An admitted DICOMweb overlay can outline a compatible
+local MPR plane. A refused replacement preserves the accepted view.
 
 ## Ownership of the remaining work
 

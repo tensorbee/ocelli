@@ -125,14 +125,14 @@ impl VolumeWorker {
 
         let new_base = held_base
             .is_none()
-            .then(|| self.build_residency(base.series, available))
+            .then(|| self.build_residency(base.series, available, false))
             .transpose()?;
         // Construction already checks the assembled size from headers.
         // Deduct the first resident allocation before allocating the second.
         let remaining =
             available.saturating_sub(new_base.as_ref().map_or(0, |volume| volume.bytes));
         let new_overlay = (!shared && held_overlay.is_none())
-            .then(|| self.build_residency(overlay.series, remaining))
+            .then(|| self.build_residency(overlay.series, remaining, false))
             .transpose()?;
         let back = held_base
             .or(new_base.as_ref())

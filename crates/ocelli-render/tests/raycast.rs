@@ -2071,3 +2071,236 @@ fn a_refused_plane_list_keeps_the_clipped_colour() {
     assert_eq!(fixture.graph.tick(&fixture.context), FrameOutcome::Noop);
     assert_eq!(fixture.graph.brick_uploads(), before);
 }
+
+#[test]
+fn solid_surface_depth_tracks_the_camera_not_patient_z() -> Result<(), VolumeRayCameraError> {
+    let volume = empty_volume([4, 3, 2]);
+    let low = Pt::new(10.0, 20.0, 30.0);
+    let high = Pt::new(14.0, 24.0, 32.0);
+    // Extent lengths 4, 4 and 2 mm give a 6 mm enclosing diameter.
+    // A 12 by 6 target fits this at one millimetre per device pixel.
+    let first = VolumeRayCamera::fit(&volume, [12, 6], 0.0, 0.0, [0.0, 0.0], 1.0)?
+        .fit_solid_surface(low, high)?;
+    let turned = VolumeRayCamera::fit(&volume, [12, 6], 180.0, 0.0, [0.0, 0.0], 1.0)?
+        .fit_solid_surface(low, high)?;
+    assert_eq!(first.pivot, Pt::new(12.0, 22.0, 31.0));
+    assert_eq!(turned.pivot, first.pivot);
+    let [
+        [right_x, _, _, _],
+        [_, up_y, _, _],
+        [_, _, forward_z, depth_origin],
+    ] = first.clip_rows;
+    let [
+        [turned_x, _, _, _],
+        [_, turned_y, _, _],
+        [_, _, turned_z, turned_origin],
+    ] = turned.clip_rows;
+    assert!(within_two_ulp(right_x, 1.0 / 6.0));
+    assert!(within_two_ulp(up_y, -1.0 / 3.0));
+    assert!(within_two_ulp(turned_x, -1.0 / 6.0));
+    assert_eq!(turned_y.to_bits(), up_y.to_bits());
+    let forward_near = depth_origin - forward_z;
+    let forward_far = depth_origin + forward_z;
+    let reversed_near = turned_origin + turned_z;
+    let reversed_far = turned_origin - turned_z;
+    assert!(forward_near > 0.0 && forward_far < 1.0);
+    assert!(forward_near < forward_far && reversed_near < reversed_far);
+    assert!(within_two_ulp(forward_near, reversed_near));
+    assert!(within_two_ulp(forward_far, reversed_far));
+
+    let panned = VolumeRayCamera::fit(&volume, [12, 6], 0.0, 0.0, [1.0, -1.0], 2.0)?
+        .fit_solid_surface(low, high)?;
+    let [[x, _, _, pan_x], [_, y, _, pan_y], [_, _, z, origin]] = panned.clip_rows;
+    assert!(within_two_ulp(x, 1.0 / 3.0));
+    assert!(within_two_ulp(y, -2.0 / 3.0));
+    assert!(within_two_ulp(pan_x, -1.0 / 3.0));
+    assert!(within_two_ulp(pan_y, -2.0 / 3.0));
+    assert_eq!(
+        [z, origin].map(f32::to_bits),
+        [forward_z, depth_origin].map(f32::to_bits)
+    );
+    assert_eq!(panned.pivot, first.pivot);
+    Ok(())
+}
+
+#[test]
+fn solid_surface_camera_refuses_unusable_bounds() -> Result<(), VolumeRayCameraError> {
+    let volume = empty_volume([4, 3, 2]);
+    let camera = VolumeRayCamera::fit(&volume, [12, 6], 0.0, 0.0, [0.0, 0.0], 1.0)?;
+    let point = Pt::new(1.0, 2.0, 3.0);
+    assert_eq!(
+        camera.fit_solid_surface(point, point),
+        Err(VolumeRayCameraError::SurfaceBounds)
+    );
+    assert_eq!(
+        camera.fit_solid_surface(point, Pt::new(0.0, 4.0, 5.0)),
+        Err(VolumeRayCameraError::SurfaceBounds)
+    );
+    assert_eq!(
+        camera.fit_solid_surface(point, Pt::new(f64::INFINITY, 4.0, 5.0)),
+        Err(VolumeRayCameraError::SurfaceBounds)
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn solid_surface_gpu_depth_exchanges_opaque_faces_after_orbit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_, context) = session().ok_or("expected a real GPU adapter")?;
+    let (target, texture) = target(context.device());
+    let pipeline = ocelli_render::SolidSurfacePipeline::new(context.device(), texture.format());
+    let low = Pt::new(-1.0, -1.0, 30.0);
+    let high = Pt::new(1.0, 1.0, 32.0);
+    let red = [low, Pt::new(1.0, -1.0, 30.0), Pt::new(0.0, 1.0, 30.0)];
+    let green = [
+        Pt::new(-1.0, -1.0, 32.0),
+        Pt::new(1.0, -1.0, 32.0),
+        Pt::new(0.0, 1.0, 32.0),
+    ];
+    let mesh = |vertices, linear_rgb| ocelli_render::SolidSurfaceMesh {
+        vertices,
+        triangles: &[[0, 1, 2]],
+        linear_rgb,
+    };
+    let volume = empty_volume([4, 3, 2]);
+    let fit = |degrees| {
+        VolumeRayCamera::fit(&volume, [1, 1], degrees, 0.0, [0.0; 2], 1.0)?
+            .fit_solid_surface(low, high)
+    };
+    let initial = fit(0.0)?;
+    // Keep the draw order fixed. The green triangle is submitted last
+    // even when it is farther away than the opaque red triangle.
+    let row = pipeline.stage(
+        context.device(),
+        &initial,
+        &[mesh(&red, [1.0, 0.0, 0.0]), mesh(&green, [0.0, 1.0, 0.0])],
+        4096,
+    )?;
+    let retained = row.retained_bytes();
+    for (degrees, expected) in [
+        (0.0, [1.0_f32, 0.0, 0.0, 1.0]),
+        (180.0, [0.0, 1.0, 0.0, 1.0]),
+    ] {
+        row.set_camera(context.queue(), &fit(degrees)?)?;
+        let mut encoder = context
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        pipeline.encode(&mut encoder, &target, &row);
+        context.queue().submit(std::iter::once(encoder.finish()));
+        assert_eq!(
+            read_pixel(&context, &texture).map(f32::to_bits),
+            expected.map(f32::to_bits)
+        );
+        assert_eq!(row.retained_bytes(), retained);
+    }
+    Ok(())
+}
+
+#[test]
+fn solid_surface_graph_pipeline_is_opaque_on_gpu_tiers_only() {
+    for (tier, available) in [(Tier::A, true), (Tier::B, true), (Tier::Cpu, false)] {
+        let mut key = PipelineKey {
+            pass: PassKind::SolidSurface,
+            blend: BlendMode::Composite,
+            tier,
+        };
+        assert_eq!(
+            RenderGraph::pipeline_family_compiled(&key, PipelineFamily::Fragment),
+            available
+        );
+        assert!(!RenderGraph::pipeline_family_compiled(
+            &key,
+            PipelineFamily::Compute
+        ));
+        key.blend = BlendMode::Mip;
+        assert!(!RenderGraph::pipeline_compiled(&key));
+    }
+}
+
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn solid_surface_graph_keeps_peer_and_old_pixels_after_a_refused_replacement()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_, mut context) = session().ok_or("expected a real GPU adapter")?;
+    let (colour, texture) = target(context.device());
+    let (peer_colour, peer_texture) = target(context.device());
+    let mut graph = RenderGraph::new_with_solid_surfaces(&mut context, 2, texture.format())?;
+    let row = graph.register(
+        &context,
+        colour,
+        dummy_source(context.device()),
+        Pass::SolidSurface,
+        StoredRoute::PreApplied,
+    )?;
+    let peer = graph.register(
+        &context,
+        peer_colour,
+        dummy_source(context.device()),
+        Pass::SolidSurface,
+        StoredRoute::PreApplied,
+    )?;
+    let low = Pt::new(-1.0, -1.0, 30.0);
+    let high = Pt::new(1.0, 1.0, 32.0);
+    let front = [low, Pt::new(1.0, -1.0, 30.0), Pt::new(0.0, 1.0, 30.0)];
+    let far = [
+        Pt::new(-1.0, -1.0, 32.0),
+        Pt::new(1.0, -1.0, 32.0),
+        Pt::new(0.0, 1.0, 32.0),
+    ];
+    let mesh = |vertices, linear_rgb| ocelli_render::SolidSurfaceMesh {
+        vertices,
+        triangles: &[[0, 1, 2]],
+        linear_rgb,
+    };
+    let primary = [mesh(&front, [1.0, 0.0, 0.0]), mesh(&far, [0.0, 1.0, 0.0])];
+    let blue = [mesh(&front, [0.0, 0.0, 1.0])];
+    let volume = empty_volume([4, 3, 2]);
+    let fit = |degrees| {
+        VolumeRayCamera::fit(&volume, [1, 1], degrees, 0.0, [0.0; 2], 1.0)?
+            .fit_solid_surface(low, high)
+    };
+    let initial = fit(0.0)?;
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Unavailable { viewport: row }
+    );
+    graph.show_solid_surface(&context, row, &initial, &primary, 4096)?;
+    graph.show_solid_surface(&context, peer, &initial, &blue, 4096)?;
+    let start = graph.submissions();
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 2,
+            passes: 2
+        }
+    );
+    assert_eq!(graph.submissions(), start + 1);
+    let bits = |texture| read_pixel(&context, texture).map(f32::to_bits);
+    let red = [1.0_f32, 0.0, 0.0, 1.0].map(f32::to_bits);
+    let green = [0.0_f32, 1.0, 0.0, 1.0].map(f32::to_bits);
+    let blue = [0.0_f32, 0.0, 1.0, 1.0].map(f32::to_bits);
+    assert_eq!(bits(&texture), red);
+    assert_eq!(bits(&peer_texture), blue);
+    let bytes = graph.solid_surface_bytes(row).ok_or("absent surface row")?;
+    assert_eq!(
+        graph.show_solid_surface(&context, row, &initial, &primary, bytes),
+        Err(GraphError::SolidSurface(
+            ocelli_render::SolidSurfaceError::Budget
+        ))
+    );
+    assert_eq!(graph.tick(&context), FrameOutcome::Noop);
+    assert_eq!(bits(&texture), red);
+    graph.set_solid_surface_camera(&context, row, &fit(180.0)?)?;
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+    assert_eq!(graph.solid_surface_bytes(row), Some(bytes));
+    assert_eq!(bits(&texture), green);
+    assert_eq!(bits(&peer_texture), blue);
+    Ok(())
+}

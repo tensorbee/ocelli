@@ -28,6 +28,12 @@ pub(crate) enum SurfaceRow {
         expect(dead_code, reason = "only the volume worker can admit a ray row")
     )]
     Ray,
+    /// The opaque 3D solid row, admitted before taking the surface.
+    #[cfg_attr(
+        not(any(test, feature = "volume-worker")),
+        expect(dead_code, reason = "only the volume worker can admit a solid row")
+    )]
+    Solid,
 }
 
 /// What a surface move request plans, the state machine's answer to
@@ -40,14 +46,16 @@ pub(crate) enum MovePlan {
     Stay,
     /// The surface moves to the named row, then the request draws there.
     Move { to: SurfaceRow },
-    /// A move to or from a ray preserves the exact prior row on refusal.
-    MoveRay { from: SurfaceRow, to: SurfaceRow },
+    /// A move involving a 3D row preserves the exact prior row on refusal.
+    MoveWithRollback { from: SurfaceRow, to: SurfaceRow },
     /// A slab request on a cell with no slab row, the first request
     /// registering nothing when the graph is full, plan row 538: the
     /// refusal keeps the plane and its row on the surface.
     RefusedNoSlabRow,
     /// A ray request on a cell with no admitted ray row.
     RefusedNoRayRow,
+    /// A request for a solid surface with no admitted mesh row.
+    RefusedNoSolidRow,
 }
 
 #[cfg(any(test, feature = "volume-worker"))]
@@ -64,8 +72,11 @@ impl MovePlan {
     /// The destination to bind, if this plan moves the surface.
     pub(crate) fn destination(self) -> Option<SurfaceRow> {
         match self {
-            Self::Move { to } | Self::MoveRay { to, .. } => Some(to),
-            Self::Stay | Self::RefusedNoSlabRow | Self::RefusedNoRayRow => None,
+            Self::Move { to } | Self::MoveWithRollback { to, .. } => Some(to),
+            Self::Stay
+            | Self::RefusedNoSlabRow
+            | Self::RefusedNoRayRow
+            | Self::RefusedNoSolidRow => None,
         }
     }
 
@@ -86,11 +97,12 @@ impl MovePlan {
             MovePlan::Move {
                 to: SurfaceRow::Slab,
             } => Some(SurfaceRow::Plane),
-            MovePlan::MoveRay { from, .. } => Some(from),
+            MovePlan::MoveWithRollback { from, .. } => Some(from),
             MovePlan::Move { .. }
             | MovePlan::Stay
             | MovePlan::RefusedNoSlabRow
-            | MovePlan::RefusedNoRayRow => None,
+            | MovePlan::RefusedNoRayRow
+            | MovePlan::RefusedNoSolidRow => None,
         }
     }
 }
@@ -131,6 +143,7 @@ pub(crate) struct SurfaceState {
     /// `slab.is_some()`.
     has_slab_row: bool,
     has_ray_row: bool,
+    has_solid_row: bool,
 }
 
 impl SurfaceState {
@@ -151,6 +164,15 @@ impl SurfaceState {
             held,
             has_slab_row,
             has_ray_row,
+            has_solid_row: false,
+        }
+    }
+
+    /// Record a staged solid row before it may take the visible target.
+    pub(crate) fn with_solid_row(self, staged: bool) -> Self {
+        Self {
+            has_solid_row: staged,
+            ..self
         }
     }
 
@@ -202,11 +224,16 @@ impl SurfaceState {
         if to == SurfaceRow::Ray && !self.has_ray_row {
             return MovePlan::RefusedNoRayRow;
         }
+        if to == SurfaceRow::Solid && !self.has_solid_row {
+            return MovePlan::RefusedNoSolidRow;
+        }
         if self.held == to {
             return MovePlan::Stay;
         }
-        if self.held == SurfaceRow::Ray || to == SurfaceRow::Ray {
-            return MovePlan::MoveRay {
+        if matches!(self.held, SurfaceRow::Ray | SurfaceRow::Solid)
+            || matches!(to, SurfaceRow::Ray | SurfaceRow::Solid)
+        {
+            return MovePlan::MoveWithRollback {
                 from: self.held,
                 to,
             };
@@ -286,6 +313,32 @@ mod rows {
             let rollback = moved.move_to(before);
             assert_eq!(moved.after_move(rollback), state);
         }
+    }
+
+    #[test]
+    fn an_unstaged_or_refused_solid_candidate_keeps_the_previous_surface() {
+        let plane = SurfaceState::with_rows(SurfaceRow::Plane, true, true);
+        let unstaged = plane.move_to(SurfaceRow::Solid);
+        assert_eq!(unstaged, MovePlan::RefusedNoSolidRow);
+        assert_eq!(plane.after_move(unstaged), plane);
+        for (from, to) in [
+            (SurfaceRow::Plane, SurfaceRow::Solid),
+            (SurfaceRow::Slab, SurfaceRow::Solid),
+            (SurfaceRow::Ray, SurfaceRow::Solid),
+            (SurfaceRow::Solid, SurfaceRow::Plane),
+            (SurfaceRow::Solid, SurfaceRow::Slab),
+            (SurfaceRow::Solid, SurfaceRow::Ray),
+        ] {
+            let before = SurfaceState::with_rows(from, true, true).with_solid_row(true);
+            let plan = before.move_to(to);
+            assert_eq!(plan.refusal_restores(), Some(from));
+            let candidate = before.after_move(plan);
+            assert_eq!(candidate.holds(), to);
+            assert_eq!(candidate.after_move(candidate.move_to(from)), before);
+        }
+        let solid = SurfaceState::with_rows(SurfaceRow::Solid, true, true).with_solid_row(true);
+        assert_eq!(solid.move_to(SurfaceRow::Solid), MovePlan::Stay);
+        assert_eq!(solid.after_rebind().holds(), SurfaceRow::Plane);
     }
 
     /// Plan row 531: a slab request on a plane cell moves the surface to

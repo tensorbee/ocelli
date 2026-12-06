@@ -45,7 +45,9 @@ use std::cell::RefCell;
 
 use crate::decode_support;
 use ocelli_cache::{KIND_EVICTED, KIND_REFUSED, KIND_RELEASED, RingEvent};
-use ocelli_codec::{Capability, FrameDesc, FrameDescInput, PixelDataVr, Registry};
+#[cfg(not(target_arch = "wasm32"))]
+use ocelli_codec::Capability;
+use ocelli_codec::{FrameDesc, FrameDescInput, PixelDataVr, Registry};
 use ocelli_core::{Pt, Stored, World};
 use ocelli_dicom::{
     DicomwebSource, DispatchPath, ExpectedInstanceIdentity, MetadataElement, MetadataSet,
@@ -85,6 +87,8 @@ use web_sys::OffscreenCanvas;
 #[cfg(target_arch = "wasm32")]
 mod ray;
 mod ray_appearance;
+// The typed MPR provider is independently qualified before the draw bridge.
+mod segmentation;
 
 /// The worker's residency budget, in bytes of assembled volume.
 ///
@@ -353,6 +357,30 @@ pub enum VolumeRefusal {
     RayClipNotFinite,
     /// A patient clip normal has no direction.
     RayClipZeroNormal,
+    /// No matching held BINARY SEG source.
+    SegSource,
+    /// Bounded overlay storage was refused.
+    SegBudget,
+    /// Two foreground labels cover one indivisible pixel.
+    SegOverlap,
+    /// The cell does not have an admitted orthographic overlay draw.
+    SegMode,
+    /// The selected Part 10 object does not admit native BINARY SEG.
+    SegPart10,
+    /// A used segment has no display recommendation.
+    SegColour,
+    /// The request named a superseded overlay revision.
+    SegRevision,
+    /// An RT contour cannot be drawn in the held plane.
+    SegContour,
+    /// A surface cannot be represented as a cut on the held plane.
+    SegSurface,
+    /// The worker needs to initialize its shared decoder before retrying.
+    CodecPending,
+    /// The overlay declares native FRACTIONAL SEG.
+    SegFractional,
+    /// The overlay declares LABELMAP rather than BINARY SEG.
+    SegLabelmap,
 }
 
 impl VolumeRefusal {
@@ -476,6 +504,18 @@ impl VolumeRefusal {
             Self::RayClipCount => 84,
             Self::RayClipNotFinite => 85,
             Self::RayClipZeroNormal => 86,
+            Self::SegSource => 87,
+            Self::SegBudget => 88,
+            Self::SegOverlap => 89,
+            Self::SegMode => 90,
+            Self::SegPart10 => 91,
+            Self::SegColour => 92,
+            Self::SegRevision => 93,
+            Self::SegContour => 94,
+            Self::SegSurface => 95,
+            Self::CodecPending => 96,
+            Self::SegFractional => 97,
+            Self::SegLabelmap => 98,
         }
     }
 
@@ -579,6 +619,18 @@ impl VolumeRefusal {
             Self::RayClipCount => "ray-clip-count",
             Self::RayClipNotFinite => "ray-clip-not-finite",
             Self::RayClipZeroNormal => "ray-clip-zero-normal",
+            Self::SegSource => "seg-source",
+            Self::SegBudget => "seg-budget",
+            Self::SegOverlap => "seg-overlap",
+            Self::SegMode => "seg-mode",
+            Self::SegPart10 => "seg-part10",
+            Self::SegColour => "seg-colour",
+            Self::SegRevision => "seg-revision",
+            Self::SegContour => "seg-contour",
+            Self::SegSurface => "seg-surface",
+            Self::CodecPending => "volume-codec-pending",
+            Self::SegFractional => "seg-fractional",
+            Self::SegLabelmap => "seg-labelmap",
         }
     }
 }
@@ -717,6 +769,7 @@ struct Residency {
     /// never sent as the stack position. Entry `p` is the sorted slice
     /// that holds stack position `p`, `u32::MAX` where no slice holds it.
     stack_slice: Vec<u32>,
+    seg_sources: Option<Vec<segmentation::SourcePlane>>,
     /// The series' Frame of Reference UID, PS3.3 C.7.4.1.1.1, from the
     /// grouped candidate. A missing UID already refuses the construct, so
     /// a residency always carries one, and the cursor's UID rule compares
@@ -739,6 +792,36 @@ struct Residency {
 struct Bulk {
     ticket: u32,
     bytes: Vec<u8>,
+    owner: BulkOwner,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BulkOwner {
+    Volume,
+    Segmentation {
+        viewport: u32,
+        handle: u32,
+        expected_revision: u32,
+        style: u32,
+    },
+}
+
+impl Bulk {
+    fn matches_segmentation(
+        &self,
+        viewport: u32,
+        handle: u32,
+        expected_revision: u32,
+        style: u32,
+    ) -> bool {
+        self.owner
+            == BulkOwner::Segmentation {
+                viewport,
+                handle,
+                expected_revision,
+                style,
+            }
+    }
 }
 
 /// The worker's own per-cell capacity, AC23. The ninth cell refuses before
@@ -877,6 +960,7 @@ struct CellWindow {
 /// presence mask itself is the image's own absent samples, which
 /// `present_cpu_plane` and the plane shader apply after the LUT.
 struct CellPlane {
+    seg_rgba: Option<Vec<u8>>,
     geometry: ObliquePlane,
     image: OrthoImage,
     background: Background,
@@ -1561,6 +1645,10 @@ struct VolumeWorker {
 /// request and window, the plane it holds, and its tier C slot when the
 /// worker drew it on the CPU surface.
 struct Cell {
+    seg_selection: Option<segmentation::OverlaySelection>,
+    seg_revision: u32,
+    #[cfg(target_arch = "wasm32")]
+    solid: Option<segmentation::SolidSelection>,
     viewport: u32,
     /// The residency id the cell draws from, 0 until a construct links one.
     residency: u64,
@@ -1804,13 +1892,71 @@ impl VolumeWorker {
         let Ok(size) = usize::try_from(len) else {
             return 0;
         };
-        let bytes = vec![0_u8; size];
+        self.install_bulk(vec![0_u8; size], BulkOwner::Volume)
+    }
+
+    fn alloc_segmentation(
+        &mut self,
+        viewport: u32,
+        handle: u32,
+        expected_revision: u32,
+        style: u32,
+        len: u32,
+    ) -> Result<u32, VolumeRefusal> {
+        let overlay_space =
+            self.seg_allocation_space(viewport, handle, expected_revision, style)?;
+        if len == 0 {
+            return Err(VolumeRefusal::SegPart10);
+        }
+        if self.bulk.is_some() {
+            return Err(VolumeRefusal::SegBudget);
+        }
+        let resident = self
+            .residencies
+            .iter()
+            .try_fold(0_u64, |total, residency| total.checked_add(residency.bytes))
+            .ok_or(VolumeRefusal::SegBudget)?;
+        let residency_space = self
+            .residency_budget
+            .checked_sub(resident)
+            .ok_or(VolumeRefusal::SegBudget)?;
+        let available = overlay_space.min(usize::try_from(residency_space).unwrap_or(usize::MAX));
+        let size = usize::try_from(len).map_err(|_| VolumeRefusal::SegBudget)?;
+        if size > available {
+            return Err(VolumeRefusal::SegBudget);
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(size)
+            .map_err(|_| VolumeRefusal::SegBudget)?;
+        if bytes.capacity() > available {
+            return Err(VolumeRefusal::SegBudget);
+        }
+        bytes.resize(size, 0);
+        let owner = BulkOwner::Segmentation {
+            viewport,
+            handle,
+            expected_revision,
+            style,
+        };
+        let address = self.install_bulk(bytes, owner);
+        if address == 0 {
+            return Err(VolumeRefusal::SegBudget);
+        }
+        Ok(address)
+    }
+
+    fn install_bulk(&mut self, bytes: Vec<u8>, owner: BulkOwner) -> u32 {
         let address = self.address_for(&bytes);
         if address == 0 {
             return 0;
         }
         let ticket = self.fresh_ticket();
-        self.bulk = Some(Bulk { ticket, bytes });
+        self.bulk = Some(Bulk {
+            ticket,
+            bytes,
+            owner,
+        });
         address
     }
 
@@ -1885,7 +2031,7 @@ impl VolumeWorker {
             let Some(bulk) = self.bulk.as_ref() else {
                 return false;
             };
-            if ticket == 0 || ticket != bulk.ticket {
+            if ticket == 0 || ticket != bulk.ticket || bulk.owner != BulkOwner::Volume {
                 return false;
             }
             if bulk.bytes.len() != usize::try_from(len).unwrap_or(usize::MAX) {
@@ -1986,6 +2132,15 @@ impl VolumeWorker {
     /// resident beside the volume and the same indices can be staged
     /// again after a release or an eviction.
     fn construct(&mut self, series: u32, viewport: u32) -> Result<u32, VolumeRefusal> {
+        self.construct_with_seg_sources(series, viewport, false)
+    }
+
+    fn construct_with_seg_sources(
+        &mut self,
+        series: u32,
+        viewport: u32,
+        retain_seg_sources: bool,
+    ) -> Result<u32, VolumeRefusal> {
         if self.owns_local_fusion_stage(series) {
             return Err(VolumeRefusal::FusionStale);
         }
@@ -2011,7 +2166,7 @@ impl VolumeWorker {
             self.link_cell(viewport, id);
             return Ok(u32::try_from(id).unwrap_or(0));
         }
-        let built = self.build_residency(series, self.residency_budget)?;
+        let built = self.build_residency(series, self.residency_budget, retain_seg_sources)?;
         // Choose all victims before dropping any. Refusal keeps the old
         // residency and the staged bodies available for retry.
         self.evict_for(built.bytes, viewport)
@@ -2021,34 +2176,57 @@ impl VolumeWorker {
         Ok(u32::try_from(id).unwrap_or(0))
     }
 
-    fn build_residency(&self, series: u32, budget: u64) -> Result<Residency, VolumeRefusal> {
+    fn build_residency(
+        &self,
+        series: u32,
+        budget: u64,
+        retain_seg_sources: bool,
+    ) -> Result<Residency, VolumeRefusal> {
         let staged = self
             .staged
             .iter()
             .find(|set| set.series == series)
             .ok_or(VolumeRefusal::NotStaged)?;
+        if retain_seg_sources && staged.is_remote() {
+            return Err(VolumeRefusal::SegSource);
+        }
         // Pass 1, headers only, one instance at a time: parse, project,
         // refuse a multiframe source, refuse a syntax the registry does
         // not register, and extract the plane record. No samples exist
         // yet, so no decode has run.
         let mut records = Vec::new();
+        #[cfg(not(target_arch = "wasm32"))]
         let mut registry: Option<Registry> = None;
+        #[cfg(target_arch = "wasm32")]
+        let registry = None;
         for staged in &staged.instances {
             let body = &staged.body;
             let parsed = parse_body(body)?;
             if parsed.transfer_syntax().dispatch_path() == DispatchPath::Encapsulated {
-                // The coordinator ruling on D2: volume_construct decodes
-                // compressed transfer syntaxes, parsing and decoding as the
-                // plan says. The registry is built once per construct, and
-                // only when an encapsulated instance needs it, and a
-                // syntax it does not register refuses by name before any
-                // decode.
-                if registry.is_none() {
-                    registry = Some(decode_support::build_registry().map_err(map_codec_support)?);
+                #[cfg(target_arch = "wasm32")]
+                match crate::volume_decode_bridge::codec_availability(
+                    parsed.transfer_syntax().uid(),
+                ) {
+                    1 => {}
+                    2 => return Err(VolumeRefusal::CodecPending),
+                    _ => return Err(VolumeRefusal::UnsupportedSyntax),
                 }
-                let built = registry.as_ref().ok_or(VolumeRefusal::Decode)?;
-                if built.capability(parsed.transfer_syntax().uid()) != Capability::Available {
-                    return Err(VolumeRefusal::UnsupportedSyntax);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    // The coordinator ruling on D2: volume_construct decodes
+                    // compressed transfer syntaxes, parsing and decoding as the
+                    // plan says. The registry is built once per construct, and
+                    // only when an encapsulated instance needs it, and a
+                    // syntax it does not register refuses by name before any
+                    // decode.
+                    if registry.is_none() {
+                        registry =
+                            Some(decode_support::build_registry().map_err(map_codec_support)?);
+                    }
+                    let built = registry.as_ref().ok_or(VolumeRefusal::Decode)?;
+                    if built.capability(parsed.transfer_syntax().uid()) != Capability::Available {
+                        return Err(VolumeRefusal::UnsupportedSyntax);
+                    }
                 }
             }
             let metadata = project_metadata(&parsed).map_err(|_| VolumeRefusal::Attribute)?;
@@ -2132,6 +2310,11 @@ impl VolumeWorker {
         // the branch that needs it. A failed frame leaves the pool
         // unchanged, the pool's own contract, and is skipped.
         let mut auto_pool: Option<AutoWindowPool> = None;
+        let mut seg_sources = if retain_seg_sources {
+            segmentation::source_storage(slices)
+        } else {
+            None
+        };
         // Pass 2, one slice at a time in the public order: parse again for
         // the Pixel Data, decode the frame through the one codec edge,
         // native or encapsulated, unpack through the library's one reader,
@@ -2151,11 +2334,20 @@ impl VolumeWorker {
                 slice_zero_window = window_pair_of(&metadata);
                 slice_zero_function = voi_function_of(&metadata);
             }
-            let description = candidate
+            let record = candidate
                 .records
                 .get(arrival)
-                .map(|record| record.description)
                 .ok_or(VolumeRefusal::Decode)?;
+            let description = record.description;
+            if let Some(sources) = &mut seg_sources {
+                if let Some(source) =
+                    segmentation::SourcePlane::read(&parsed, record.plane, &volume)
+                {
+                    sources.push(source);
+                } else {
+                    seg_sources = None;
+                }
+            }
             let containers = decode_slice_frame(&parsed, &description, registry.as_ref())?;
             let count = description
                 .sample_count()
@@ -2224,7 +2416,17 @@ impl VolumeWorker {
             let index = u32::try_from(sorted).map_err(|_| VolumeRefusal::Decode)?;
             volume.place(index, &bytes).map_err(VolumeRefusal::Volume)?;
         }
-        let bytes = u64::try_from(volume.data.len()).map_err(|_| VolumeRefusal::Decode)?;
+        let source_bytes = seg_sources.as_ref().map_or(0, |sources| {
+            sources
+                .capacity()
+                .saturating_mul(size_of::<segmentation::SourcePlane>())
+        });
+        let bytes = volume
+            .data
+            .len()
+            .checked_add(source_bytes)
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(VolumeRefusal::Decode)?;
         let dims = volume.dims;
         // The plane's initial window, PS3.3 C.11.2: sorted slice 0's file
         // window with its VOI LUT Function when present, LINEAR when that
@@ -2264,6 +2466,7 @@ impl VolumeWorker {
             initial_window,
             dims,
             stack_slice,
+            seg_sources,
             // The series' Frame of Reference UID, from the grouped
             // candidate the construct already refuses a missing UID of.
             frame_of_reference: candidate.frame_of_reference.clone(),
@@ -2290,12 +2493,20 @@ impl VolumeWorker {
 
     /// Construct, and land a refused event on the ring when the construct
     /// refuses. The handle or 0, the export's own answer.
-    fn construct_or_refuse(&mut self, series: u32, viewport: u32) -> u32 {
-        let outcome = self.construct(series, viewport);
+    fn construct_or_refuse(&mut self, series: u32, viewport: u32, retain_seg_sources: bool) -> u32 {
+        let outcome = if retain_seg_sources {
+            self.construct_with_seg_sources(series, viewport, true)
+        } else {
+            self.construct(series, viewport)
+        };
         match outcome {
             Ok(handle) => {
                 self.record_refusal(None, None);
                 handle
+            }
+            Err(VolumeRefusal::CodecPending) => {
+                self.record_refusal(Some(VolumeRefusal::CodecPending), None);
+                0
             }
             Err(refusal) => {
                 self.record_refusal(Some(refusal.clone()), None);
@@ -2364,6 +2575,38 @@ impl VolumeWorker {
             }
             cell.ray = None;
             cell.ray_appearance = ray_appearance::RayAppearance::default();
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(cell) = self
+            .cells
+            .get_mut(usize::try_from(viewport).unwrap_or(usize::MAX))
+            .and_then(Option::as_mut)
+            && cell.residency == id
+            && cell.solid.is_some()
+        {
+            if crate::canvas::volume_release_solid_row(viewport).is_err() {
+                return false;
+            }
+            cell.solid = None;
+        }
+        if let Some(cell) = self
+            .cells
+            .get_mut(usize::try_from(viewport).unwrap_or(usize::MAX))
+            .and_then(Option::as_mut)
+            && cell.residency == id
+        {
+            #[cfg(target_arch = "wasm32")]
+            if cell.cpu.is_none() && cell.seg_selection.is_some() {
+                let _ = crate::canvas::with_volume_graph(viewport, |graph, _, _, id| {
+                    graph.release_ortho_overlay(id);
+                    Ok(())
+                });
+            }
+            cell.seg_selection = None;
+            cell.seg_revision = 0;
+            if let Some(plane) = cell.held.as_mut() {
+                plane.seg_rgba = None;
+            }
         }
         residency.holds.remove(hold);
         let last = residency.holds.is_empty();
@@ -2572,6 +2815,10 @@ impl VolumeWorker {
         }
         let raster = CpuRaster::open(css_width, css_height, dpr).map_err(VolumeRefusal::Raster)?;
         let cell = Cell {
+            seg_selection: None,
+            seg_revision: 0,
+            #[cfg(target_arch = "wasm32")]
+            solid: None,
             viewport,
             residency: 0,
             base: PlaneName::Axial,
@@ -2642,6 +2889,10 @@ impl VolumeWorker {
         self.ensure_gpu_bindable(viewport)?;
         let index = usize::try_from(viewport).map_err(|_| VolumeRefusal::Capacity)?;
         let cell = Cell {
+            seg_selection: None,
+            seg_revision: 0,
+            #[cfg(target_arch = "wasm32")]
+            solid: None,
             viewport,
             residency: 0,
             base: PlaneName::Axial,
@@ -2822,7 +3073,20 @@ impl VolumeWorker {
             .iter()
             .find(|residency| residency.id == id)
             .and_then(|residency| residency.initial_window);
+        #[cfg(target_arch = "wasm32")]
+        if cell.solid.take().is_some() {
+            let _ = crate::canvas::volume_release_solid_row(viewport);
+        }
+        #[cfg(target_arch = "wasm32")]
+        if cell.cpu.is_none() && cell.seg_selection.is_some() {
+            let _ = crate::canvas::with_volume_graph(viewport, |graph, _, _, id| {
+                graph.release_ortho_overlay(id);
+                Ok(())
+            });
+        }
         cell.residency = id;
+        cell.seg_selection = None;
+        cell.seg_revision = 0;
         cell.window = initial;
         cell.request = None;
         cell.held = None;
@@ -2983,7 +3247,14 @@ impl VolumeWorker {
         // re-show draws and reports the same plane.
         let camera = plane_camera(css_width, css_height, &image);
         let stamp = PlaneStamp::new(mode, index, horizontal, vertical);
+        let cell = self
+            .cells
+            .get(cell_index)
+            .and_then(Option::as_ref)
+            .ok_or(VolumeRefusal::NoCell)?;
+        let seg_rgba = self.seg_plane(cell, residency, &geometry, &image)?;
         let cell_plane = CellPlane {
+            seg_rgba,
             geometry,
             image,
             background,
@@ -3091,6 +3362,7 @@ impl VolumeWorker {
                             prep.dpr,
                             draw,
                             prep.cell_plane.stamp,
+                            prep.cell_plane.seg_rgba.as_deref(),
                         )
                     }
                     #[cfg(not(target_arch = "wasm32"))]
@@ -3174,6 +3446,10 @@ impl VolumeWorker {
             #[cfg(target_arch = "wasm32")]
             if cell.ray.take().is_some() {
                 let _ = crate::canvas::volume_release_ray_row(viewport);
+            }
+            #[cfg(target_arch = "wasm32")]
+            if cell.solid.take().is_some() {
+                let _ = crate::canvas::volume_release_solid_row(viewport);
             }
             if cell.cpu.is_none() {
                 cell.needs_chain = false;
@@ -3317,6 +3593,10 @@ impl VolumeWorker {
                 .ok_or((VolumeRefusal::NoCell, id))?;
             if cell.residency != id {
                 return Err((VolumeRefusal::WrongResidency, id));
+            }
+            #[cfg(target_arch = "wasm32")]
+            if cell.solid.is_some() {
+                return Err((VolumeRefusal::SegMode, id));
             }
         }
         let window = parse_window(centre, width, invert, function).map_err(|r| (r, id))?;
@@ -3488,6 +3768,9 @@ impl VolumeWorker {
             ))?;
             if cell.residency != id {
                 return Err((VolumeRefusal::WrongResidency, id, None));
+            }
+            if cell.seg_selection.is_some() {
+                return Err((VolumeRefusal::SegMode, id, None));
             }
             // AC11 and Q2: a tier C cell holds no device image, so every
             // blend at a thickness above 0 refuses by name and the cell
@@ -3743,6 +4026,10 @@ impl VolumeWorker {
             #[cfg(target_arch = "wasm32")]
             if cell.ray.take().is_some() {
                 let _ = crate::canvas::volume_release_ray_row(viewport);
+            }
+            #[cfg(target_arch = "wasm32")]
+            if cell.solid.take().is_some() {
+                let _ = crate::canvas::volume_release_solid_row(viewport);
             }
             // The staged stamp's dimensions, what the next admission's
             // clone term reads and what the graph's `slot.slab` now holds,
@@ -4355,6 +4642,12 @@ impl VolumeWorker {
         // after slice 3b review pass 6: the re-showed facts record
         // computes it when a reply is built, the same rule the plane draw
         // applies, and nothing is stored here.
+        let cell = self
+            .cells
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or(VolumeRefusal::NoCell)?;
+        let seg_rgba = self.seg_plane(cell, residency, &geometry, &image)?;
         let facts = plane_facts(
             entry.residency,
             entry.viewport,
@@ -4368,6 +4661,7 @@ impl VolumeWorker {
             };
             cell.request = Some(entry.request);
             cell.held = Some(CellPlane {
+                seg_rgba,
                 geometry,
                 image: image.clone(),
                 background,
@@ -5453,6 +5747,16 @@ fn present_cpu_slot(
         &mut slot.bytes,
     )
     .map_err(map_ortho)?;
+    if let Some(rgba) = &plane.seg_rgba {
+        ocelli_render::blend_cpu_plane_overlay(
+            &slot.raster,
+            &view,
+            &plane.image,
+            rgba,
+            &mut slot.bytes,
+        )
+        .map_err(map_ortho)?;
+    }
     Ok(())
 }
 
@@ -6334,7 +6638,7 @@ fn frame_desc(
 fn decode_slice_frame(
     parsed: &ParsedDicom,
     description: &StoredPixelDescription,
-    registry: Option<&Registry>,
+    _registry: Option<&Registry>,
 ) -> Result<Vec<u8>, VolumeRefusal> {
     let element = parsed
         .object()
@@ -6343,21 +6647,34 @@ fn decode_slice_frame(
     let desc = frame_desc(description, element.vr())?;
     match parsed.transfer_syntax().dispatch_path() {
         DispatchPath::Encapsulated => {
-            let registry = registry.ok_or(VolumeRefusal::Decode)?;
             let uid = parsed.transfer_syntax().uid();
-            let encoded = decode_support::cache_encoded_frames(parsed, 1)
-                .map_err(map_codec_support)?
-                .ok_or(VolumeRefusal::Decode)?;
-            let range = encoded.ranges.first().ok_or(VolumeRefusal::Decode)?;
-            let encoded = encoded
-                .bytes
-                .get(range.clone())
-                .ok_or(VolumeRefusal::Decode)?;
-            let mut frame = vec![0_u8; desc.output_len()];
-            registry
-                .decode(uid, encoded, &desc, &mut frame)
-                .map_err(|_| VolumeRefusal::Decode)?;
-            Ok(frame)
+            #[cfg(target_arch = "wasm32")]
+            {
+                let index = ocelli_dicom::EncapsulatedFrameIndex::from_parsed(parsed, 1)
+                    .map_err(|_| VolumeRefusal::Decode)?;
+                let fragments = index
+                    .frame_fragments(0)
+                    .map_err(|_| VolumeRefusal::Decode)?;
+                crate::volume_decode_bridge::decode_frame(uid, fragments, &desc)
+                    .ok_or(VolumeRefusal::Decode)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let encoded = decode_support::cache_encoded_frames(parsed, 1)
+                    .map_err(map_codec_support)?
+                    .ok_or(VolumeRefusal::Decode)?;
+                let range = encoded.ranges.first().ok_or(VolumeRefusal::Decode)?;
+                let encoded = encoded
+                    .bytes
+                    .get(range.clone())
+                    .ok_or(VolumeRefusal::Decode)?;
+                let registry = _registry.ok_or(VolumeRefusal::Decode)?;
+                let mut frame = vec![0_u8; desc.output_len()];
+                registry
+                    .decode(uid, encoded, &desc, &mut frame)
+                    .map_err(|_| VolumeRefusal::Decode)?;
+                Ok(frame)
+            }
         }
         path => {
             let decoder = decode_support::native_decoder(path).map_err(map_codec_support)?;
@@ -6429,6 +6746,33 @@ fn voxel_bytes(kind: VoxelKind, stored: &[Stored]) -> Result<Vec<u8>, VolumeRefu
 #[must_use]
 pub fn volume_alloc(len: u32) -> u32 {
     with_worker(|worker| worker.alloc(len)).unwrap_or(0)
+}
+
+/// Reserve Part 10 bytes for the exact live overlay selection.
+/// A refused request leaves both the bulk slot and the presented overlay held.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_alloc_segmentation))]
+#[must_use]
+pub fn volume_alloc_segmentation(
+    viewport: u32,
+    handle: u32,
+    expected_revision: u32,
+    style: u32,
+    len: u32,
+) -> u32 {
+    with_worker(|worker| {
+        let outcome = worker.alloc_segmentation(viewport, handle, expected_revision, style, len);
+        match outcome {
+            Ok(address) => {
+                worker.record_refusal(None, None);
+                address
+            }
+            Err(refusal) => {
+                worker.record_refusal(Some(refusal), None);
+                0
+            }
+        }
+    })
+    .unwrap_or(0)
 }
 
 /// Lifetime ticket for the outstanding allocation. `0` when there is none.
@@ -6537,7 +6881,7 @@ pub fn volume_discard_remote_stage(series: u32) -> u32 {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_construct))]
 #[must_use]
 pub fn volume_construct(series: u32, viewport: u32) -> u32 {
-    with_worker(|worker| worker.construct_or_refuse(series, viewport)).unwrap_or(0)
+    with_worker(|worker| worker.construct_or_refuse(series, viewport, false)).unwrap_or(0)
 }
 
 /// Release one viewport's hold on one series' residency. Returns 1 when a
@@ -7159,6 +7503,7 @@ fn draw_plane_order(
     dpr: f64,
     draw: u64,
     stamp: PlaneStamp,
+    segmentation: Option<&[u8]>,
 ) -> Result<bool, VolumeRefusal> {
     if let Some(chain) = voi {
         graph.set_voi(ctx, id, chain).map_err(graph_refusal)?;
@@ -7174,7 +7519,12 @@ fn draw_plane_order(
     graph
         .set_view(ctx, id, camera, dpr)
         .map_err(graph_refusal)?;
-    let outcome = graph.tick(ctx);
+    let outcome = match segmentation {
+        Some(bytes) => graph
+            .draw_ortho_overlay(ctx, id, stamp, Some(bytes))
+            .map_err(graph_refusal)?,
+        None => graph.tick(ctx),
+    };
     if outcome == FrameOutcome::DeviceLost {
         return Err(VolumeRefusal::DeviceLost);
     }
@@ -7509,6 +7859,16 @@ mod glue {
         css_height: f64,
         dpr: f64,
     ) -> Result<u32, String> {
+        if with_worker(|worker| {
+            usize::try_from(viewport)
+                .ok()
+                .and_then(|index| worker.cells.get(index))
+                .and_then(Option::as_ref)
+                .is_some_and(|cell| cell.solid.is_some())
+        }) == Some(true)
+        {
+            return Err(refusal_string(VolumeRefusal::SegMode));
+        }
         let tier = crate::canvas::resolved_tier().await;
         if tier == "C" {
             // S1, review pass 5: the tier C resize's extent step names its
@@ -7851,6 +8211,7 @@ mod glue {
                         }
                     }
                 }
+                with_worker(super::VolumeWorker::reshow_solids);
                 for (viewport, handle, request) in rays {
                     with_worker(|worker| {
                         if let Err(refusal) = worker.reshow_ray(viewport, handle, request) {
@@ -8002,6 +8363,7 @@ mod glue {
         dpr: f64,
         draw: u64,
         stamp: PlaneStamp,
+        segmentation: Option<&[u8]>,
     ) -> Result<bool, VolumeRefusal> {
         // The chain is the prepare's answer, the Window refusal it raised
         // for a GPU cell with no window, S1's lead ruling after slice 4
@@ -8028,16 +8390,20 @@ mod glue {
                 dpr,
                 draw,
                 stamp,
+                segmentation,
             )
         });
-        if plan.refusal_restores() == Some(crate::surface_state::SurfaceRow::Ray)
+        use crate::surface_state::SurfaceRow;
+        if let Some(restore @ (SurfaceRow::Ray | SurfaceRow::Solid)) = plan.refusal_restores()
             && !matches!(drawn, Ok(true))
         {
-            let _ = crate::canvas::volume_move_surface_to(
-                viewport,
-                crate::surface_state::SurfaceRow::Ray,
-            );
-            return drawn.and(Err(VolumeRefusal::RayNotPresented));
+            let _ = crate::canvas::volume_move_surface_to(viewport, restore);
+            let refusal = if restore == SurfaceRow::Ray {
+                VolumeRefusal::RayNotPresented
+            } else {
+                VolumeRefusal::SegSurface
+            };
+            return drawn.and(Err(refusal));
         }
         drawn
     }
@@ -8152,15 +8518,22 @@ mod glue {
                 draw,
             )
         });
+        use crate::surface_state::SurfaceRow;
         match drawn {
-            Ok(false) if plan.refusal_restores() == Some(crate::surface_state::SurfaceRow::Ray) => {
-                let _ = crate::canvas::volume_move_surface_to(
-                    viewport,
-                    crate::surface_state::SurfaceRow::Ray,
-                );
-                Err(VolumeRefusal::RayNotPresented)
+            Ok(false) => {
+                if let Some(restore @ (SurfaceRow::Ray | SurfaceRow::Solid)) =
+                    plan.refusal_restores()
+                {
+                    let _ = crate::canvas::volume_move_surface_to(viewport, restore);
+                    return Err(if restore == SurfaceRow::Ray {
+                        VolumeRefusal::RayNotPresented
+                    } else {
+                        VolumeRefusal::SegSurface
+                    });
+                }
+                Ok(false)
             }
-            Ok(presented) => Ok(presented),
+            Ok(true) => Ok(true),
             Err(refusal) => {
                 // D3's lead ruling after slice 4 review pass 1: the move
                 // back asks the machine's `refusal_restores`, which names
@@ -8224,44 +8597,56 @@ mod glue {
         let extent = with_worker(|worker| worker.gpu_extent(draw.viewport))
             .unwrap_or(None)
             .unwrap_or((0, 0));
-        crate::canvas::with_volume_graph(draw.viewport, |graph, ctx, adapter, id| {
-            graph
-                .reconfigure_surface(ctx, adapter, id, extent)
-                .map_err(graph_refusal)?;
-            let drew = draw_plane_order(
-                graph,
-                ctx,
-                adapter,
-                id,
-                &draw.image,
-                draw.background,
-                Some(&draw.chain),
-                // D4: the re-shown plane draws fitted to the cell, the
-                // same camera the live draw ran.
-                super::plane_camera(draw.css_width, draw.css_height, &draw.image),
-                draw.dpr,
-                // The re-show reports through its own held read below, so
-                // the order's nonce record rides under 0, a nonce no live
-                // draw attempt takes, the live path's nonces
-                // pre-incrementing from zero.
-                0,
-                draw.stamp,
-            )?;
-            let report = if drew {
-                // The tick redrew the identity the graph holds, so the
-                // report reads the graph's held identity, never the entry's
-                // stamp, D1's pass 10 ruling: a reshow draws and reports
-                // the same plane, with F-253's thickness read from
-                // `held_slab` after the tick.
-                super::held_frame(graph, id)
-            } else {
-                super::GpuFrame {
-                    stamp: None,
-                    slab_thickness: None,
-                }
-            };
-            Ok((drew, report))
+        with_worker(|worker| {
+            let index = worker.cell_index(draw.viewport)?;
+            let segmentation = worker
+                .cells
+                .get(index)
+                .and_then(Option::as_ref)
+                .and_then(|cell| cell.held.as_ref())
+                .filter(|plane| plane.stamp == draw.stamp)
+                .and_then(|plane| plane.seg_rgba.as_deref());
+            crate::canvas::with_volume_graph(draw.viewport, |graph, ctx, adapter, id| {
+                graph
+                    .reconfigure_surface(ctx, adapter, id, extent)
+                    .map_err(graph_refusal)?;
+                let drew = draw_plane_order(
+                    graph,
+                    ctx,
+                    adapter,
+                    id,
+                    &draw.image,
+                    draw.background,
+                    Some(&draw.chain),
+                    // D4: the re-shown plane draws fitted to the cell, the
+                    // same camera the live draw ran.
+                    super::plane_camera(draw.css_width, draw.css_height, &draw.image),
+                    draw.dpr,
+                    // The re-show reports through its own held read below, so
+                    // the order's nonce record rides under 0, a nonce no live
+                    // draw attempt takes, the live path's nonces
+                    // pre-incrementing from zero.
+                    0,
+                    draw.stamp,
+                    segmentation,
+                )?;
+                let report = if drew {
+                    // The tick redrew the identity the graph holds, so the
+                    // report reads the graph's held identity, never the entry's
+                    // stamp, D1's pass 10 ruling: a reshow draws and reports
+                    // the same plane, with F-253's thickness read from
+                    // `held_slab` after the tick.
+                    super::held_frame(graph, id)
+                } else {
+                    super::GpuFrame {
+                        stamp: None,
+                        slab_thickness: None,
+                    }
+                };
+                Ok((drew, report))
+            })
         })
+        .ok_or(VolumeRefusal::NoCell)?
     }
 
     // One render-graph error as the graph refusal it is, the name and
@@ -8410,7 +8795,7 @@ mod tests {
         out.extend(group.to_le_bytes());
         out.extend(element.to_le_bytes());
         out.extend(vr.as_bytes());
-        if ["OB", "OW", "SQ"].contains(&vr) {
+        if ["OB", "OF", "OL", "OW", "SQ"].contains(&vr) {
             out.extend([0, 0]);
             let len = u32::try_from(value.len()).unwrap_or_else(|_| unreachable!("tiny fixture"));
             out.extend(len.to_le_bytes());
@@ -8751,6 +9136,887 @@ mod tests {
     /// The S3 tests stage explicit stack positions through `stage` instead.
     fn stage_slice(series: u32, instance: u32, spec: &SliceSpec) {
         stage(series, instance, instance, &slice_file(spec), 0, "");
+    }
+
+    #[test]
+    fn registered_mpr_labelmap_uses_held_sop_and_spatial_order() {
+        use super::segmentation::{AlignedSegmentation, SEGMENTATION_BYTES, SegRefusal};
+        use ocelli_dicom::{
+            BinarySeg, BinarySegDerivation, BinarySegFrame, BinarySegReference, BinarySegSegment,
+            FrameGeometry, FunctionalGroupSource, MultiframeMetadata,
+        };
+        use std::num::NonZeroU32;
+
+        reset();
+        let series = 252;
+        for (idx, z) in [(2, 10.0), (0, 0.0), (1, 5.0)] {
+            stage_slice(
+                series,
+                idx,
+                &SliceSpec {
+                    instance: idx,
+                    ipp: [0.0, 0.0, z],
+                    columns: 4,
+                    pixel: vec![100; 8],
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        let worker_result =
+            with_worker(|worker| worker.construct_with_seg_sources(series, 0, true));
+        let handle = require(
+            require(worker_result, "worker exists").ok(),
+            "source construct",
+        );
+        let shape = slice_file(&SliceSpec {
+            instance: 251,
+            ipp: [0.8, 0.4, 5.0],
+            spacing: "1.6\\0.8",
+            ..SliceSpec::default()
+        });
+        let parsed = require(parse_part10(&shape).ok(), "synthetic mask geometry Part 10");
+        let metadata = require(project_metadata(&parsed).ok(), "synthetic mask metadata");
+        let multi = require(
+            MultiframeMetadata::new(&metadata).ok(),
+            "synthetic mask frame",
+        );
+        let geometry = require(
+            FrameGeometry::derive(&multi, 0).ok(),
+            "offset rectangular mask",
+        );
+        let mut seg = BinarySeg {
+            sop_instance_uid: "2.25.251.100".to_owned(),
+            frame_of_reference_uid: FRAME_OF_REFERENCE.to_owned(),
+            rows: 2,
+            columns: 3,
+            segments: vec![BinarySegSegment {
+                number: 1,
+                label: "synthetic white".to_owned(),
+                recommended_cielab: Some([65535, 32896, 32896]),
+            }],
+            frames: vec![BinarySegFrame {
+                geometry,
+                segment_number: 1,
+                segment_source: FunctionalGroupSource::PerFrame(0),
+                derivation: Some(BinarySegDerivation {
+                    source: FunctionalGroupSource::PerFrame(0),
+                    references: vec![BinarySegReference {
+                        sop_class_uid: CT_IMAGE_STORAGE.to_owned(),
+                        sop_instance_uid: "2.25.203.1".to_owned(),
+                        frame_numbers: Some(vec![NonZeroU32::MIN]),
+                    }],
+                }),
+                labels: vec![0, 1, 0, 0, 1, 0],
+            }],
+        };
+        require(
+            with_worker(|worker| {
+                let held = require(
+                    worker
+                        .residencies
+                        .iter()
+                        .find(|resident| resident.id == u64::from(handle)),
+                    "held residency",
+                );
+                let sources = require(
+                    held.seg_sources.as_deref(),
+                    "exact retired source identities",
+                );
+                let aligned = require(
+                    AlignedSegmentation::prepare(
+                        &seg,
+                        &held.frame_of_reference.0,
+                        sources,
+                        SEGMENTATION_BYTES,
+                    )
+                    .ok(),
+                    "registered selected source SOP",
+                );
+                assert!(aligned.retained_bytes() > size_of::<AlignedSegmentation>());
+                let oblique = ObliquePlane {
+                    origin: Pt::new(1.6, 0.0, 0.0),
+                    row: [0.6, 0.8, 0.0].into(),
+                    column: [0.0, 0.0, 1.0].into(),
+                    columns: 2,
+                    rows: 3,
+                    column_mm: 1.0,
+                    row_mm: 5.0,
+                };
+                let mut image = require(
+                    held.volume.reslice_oblique(oblique).ok(),
+                    "real oblique samples",
+                );
+                assert_eq!(
+                    aligned.sample_plane(&held.volume, sources, &oblique, &image, 11),
+                    Err(SegRefusal::Budget)
+                );
+                let grid = require(
+                    aligned
+                        .sample_plane(&held.volume, sources, &oblique, &image, 12)
+                        .ok(),
+                    "exact oblique budget",
+                );
+                assert_eq!(grid.indices, [0, 0, 1, 1, 0, 0]);
+                let absent = require(
+                    image.samples.get_mut(3),
+                    "second pixel on the SEG's source plane",
+                );
+                *absent = PlaneSample::Absent;
+                let grid = require(
+                    aligned
+                        .sample_plane(&held.volume, sources, &oblique, &image, 12)
+                        .ok(),
+                    "resliced absence",
+                );
+                assert_eq!(grid.indices, [0, 0, 1, 0, 0, 0]);
+                assert!(worker.staged.iter().all(|staged| staged.series != series));
+
+                seg.frame_of_reference_uid = "2.25.251.1".to_owned();
+                assert!(matches!(
+                    AlignedSegmentation::prepare(
+                        &seg,
+                        &held.frame_of_reference.0,
+                        sources,
+                        SEGMENTATION_BYTES
+                    ),
+                    Err(SegRefusal::Registration)
+                ));
+            }),
+            "worker remains held",
+        );
+    }
+
+    fn synthetic_overlay_sequence(tag: [u16; 2], attrs: &[Vec<u8>]) -> Vec<u8> {
+        let data = attrs.concat();
+        let mut item = [0xfe, 0xff, 0x00, 0xe0].to_vec();
+        item.extend(u32::try_from(data.len()).unwrap_or(u32::MAX).to_le_bytes());
+        item.extend(data);
+        el(tag[0], tag[1], "SQ", &item)
+    }
+
+    fn synthetic_mpr_seg(z: &str) -> Vec<u8> {
+        let class = "1.2.840.10008.5.1.4.1.1.66.4";
+        let instance = "2.25.251.100";
+        let meta = [
+            el(0x0002, 1, "OB", &[0, 1]),
+            text(0x0002, 2, "UI", class),
+            text(0x0002, 3, "UI", instance),
+            text(0x0002, 0x0010, "UI", EXPLICIT_LE),
+        ]
+        .concat();
+        let mut file = vec![0; 128];
+        file.extend(b"DICM");
+        file.extend(el(
+            0x0002,
+            0,
+            "UL",
+            &u32::try_from(meta.len()).unwrap_or(u32::MAX).to_le_bytes(),
+        ));
+        file.extend(meta);
+        file.extend(
+            [
+                text(0x0008, 0x0016, "UI", class),
+                text(0x0008, 0x0018, "UI", instance),
+                text(0x0020, 0x000d, "UI", "2.25.251.90"),
+                text(0x0020, 0x000e, "UI", "2.25.251.91"),
+                text(0x0020, 0x0052, "UI", FRAME_OF_REFERENCE),
+                us(0x0028, 0x0002, 1),
+                text(0x0028, 0x0004, "CS", "MONOCHROME2"),
+                text(0x0028, 0x0008, "IS", "1"),
+                us(0x0028, 0x0010, 2),
+                us(0x0028, 0x0011, 3),
+                us(0x0028, 0x0100, 1),
+                us(0x0028, 0x0101, 1),
+                us(0x0028, 0x0102, 0),
+                us(0x0028, 0x0103, 0),
+                text(0x0062, 0x0001, "CS", "BINARY"),
+                synthetic_overlay_sequence(
+                    [0x0062, 0x0002],
+                    &[
+                        us(0x0062, 0x0004, 1),
+                        text(0x0062, 0x0005, "LO", "synthetic white"),
+                        el(0x0062, 0x000d, "US", &[255, 255, 128, 128, 128, 128]),
+                    ],
+                ),
+                synthetic_overlay_sequence(
+                    [0x5200, 0x9230],
+                    &[
+                        synthetic_overlay_sequence(
+                            [0x0008, 0x9124],
+                            &[synthetic_overlay_sequence(
+                                [0x0008, 0x2112],
+                                &[
+                                    text(0x0008, 0x1150, "UI", CT_IMAGE_STORAGE),
+                                    text(0x0008, 0x1155, "UI", "2.25.203.1"),
+                                    text(0x0008, 0x1160, "IS", "1"),
+                                ],
+                            )],
+                        ),
+                        synthetic_overlay_sequence(
+                            [0x0020, 0x9113],
+                            &[text(0x0020, 0x0032, "DS", &format!("0.8\\0.4\\{z}"))],
+                        ),
+                        synthetic_overlay_sequence(
+                            [0x0020, 0x9116],
+                            &[text(0x0020, 0x0037, "DS", "1\\0\\0\\0\\1\\0")],
+                        ),
+                        synthetic_overlay_sequence(
+                            [0x0028, 0x9110],
+                            &[text(0x0028, 0x0030, "DS", "1.6\\0.8")],
+                        ),
+                        synthetic_overlay_sequence([0x0062, 0x000a], &[us(0x0062, 0x000b, 1)]),
+                    ],
+                ),
+                el(0x7fe0, 0x0010, "OB", &[0x12, 0]),
+            ]
+            .concat(),
+        );
+        file
+    }
+
+    fn synthetic_rt_structure(frame: &str, kind: &str, points: &str) -> Vec<u8> {
+        let class = "1.2.840.10008.5.1.4.1.1.481.3";
+        let instance = "2.25.251.120";
+        let meta = [
+            el(0x0002, 1, "OB", &[0, 1]),
+            text(0x0002, 2, "UI", class),
+            text(0x0002, 3, "UI", instance),
+            text(0x0002, 0x0010, "UI", EXPLICIT_LE),
+        ]
+        .concat();
+        let mut file = vec![0; 128];
+        file.extend(b"DICM");
+        file.extend(el(
+            0x0002,
+            0,
+            "UL",
+            &u32::try_from(meta.len()).unwrap_or(u32::MAX).to_le_bytes(),
+        ));
+        file.extend(meta);
+        file.extend(
+            [
+                text(0x0008, 0x0016, "UI", class),
+                text(0x0008, 0x0018, "UI", instance),
+                text(0x0020, 0x000d, "UI", "2.25.251.90"),
+                text(0x0020, 0x000e, "UI", "2.25.251.91"),
+                synthetic_overlay_sequence(
+                    [0x3006, 0x0020],
+                    &[
+                        text(0x3006, 0x0022, "IS", "7"),
+                        text(0x3006, 0x0024, "UI", frame),
+                    ],
+                ),
+                synthetic_overlay_sequence(
+                    [0x3006, 0x0039],
+                    &[
+                        text(0x3006, 0x002a, "IS", "255\\0\\0"),
+                        synthetic_overlay_sequence(
+                            [0x3006, 0x0040],
+                            &[
+                                text(0x3006, 0x0042, "CS", kind),
+                                text(0x3006, 0x0046, "IS", "4"),
+                                text(0x3006, 0x0050, "DS", points),
+                            ],
+                        ),
+                        text(0x3006, 0x0084, "IS", "7"),
+                    ],
+                ),
+            ]
+            .concat(),
+        );
+        file
+    }
+
+    fn synthetic_mpr_surface(frame: &str, points: &[[f32; 3]], indices: &[u32]) -> Vec<u8> {
+        let class = "1.2.840.10008.5.1.4.1.1.66.5";
+        let instance = "2.25.251.150";
+        let ul = |tag, value: u32| el(0x0066, tag, "UL", &value.to_le_bytes());
+        let meta = [
+            el(0x0002, 1, "OB", &[0, 1]),
+            text(0x0002, 2, "UI", class),
+            text(0x0002, 3, "UI", instance),
+            text(0x0002, 0x0010, "UI", EXPLICIT_LE),
+        ]
+        .concat();
+        let mut file = vec![0; 128];
+        file.extend(b"DICM");
+        file.extend(el(
+            0x0002,
+            0,
+            "UL",
+            &u32::try_from(meta.len()).unwrap_or(u32::MAX).to_le_bytes(),
+        ));
+        file.extend(meta);
+        let points_bytes: Vec<u8> = points
+            .iter()
+            .flatten()
+            .flat_map(|lane| lane.to_le_bytes())
+            .collect();
+        let index_bytes: Vec<u8> = indices.iter().flat_map(|lane| lane.to_le_bytes()).collect();
+        let lab = [65535_u16, 32896, 32896].map(u16::to_le_bytes).concat();
+        file.extend(
+            [
+                text(0x0008, 0x0016, "UI", class),
+                text(0x0008, 0x0018, "UI", instance),
+                text(0x0020, 0x000d, "UI", "2.25.251.90"),
+                text(0x0020, 0x000e, "UI", "2.25.251.91"),
+                text(0x0020, 0x0052, "UI", frame),
+                synthetic_overlay_sequence(
+                    [0x0062, 2],
+                    &[
+                        us(0x0062, 4, 1),
+                        ul(0x2a, 1),
+                        synthetic_overlay_sequence([0x0066, 0x2b], &[ul(0x2c, 1)]),
+                    ],
+                ),
+                ul(1, 1),
+                synthetic_overlay_sequence(
+                    [0x0066, 2],
+                    &[
+                        us(0x0062, 0x000c, 65535),
+                        el(0x0062, 0x000d, "US", &lab),
+                        ul(3, 1),
+                        el(0x0066, 0x000c, "FL", &0.5_f32.to_le_bytes()),
+                        text(0x0066, 0x000d, "CS", "SURFACE"),
+                        synthetic_overlay_sequence(
+                            [0x0066, 0x0011],
+                            &[
+                                ul(0x15, u32::try_from(points.len()).unwrap_or(0)),
+                                el(0x0066, 0x0016, "OF", &points_bytes),
+                            ],
+                        ),
+                        synthetic_overlay_sequence(
+                            [0x0066, 0x0013],
+                            &[el(0x0066, 0x0041, "OL", &index_bytes)],
+                        ),
+                    ],
+                ),
+            ]
+            .concat(),
+        );
+        file
+    }
+
+    #[test]
+    fn requested_wado_overlays_match_local_mpr_pixels_and_preserve_the_live_revision() {
+        use super::segmentation::{
+            volume_change_remote_segmentation, volume_change_segmentation,
+            volume_construct_seg_sources,
+        };
+
+        reset();
+        let series = 256;
+        for (source, z) in [(2, 10.0), (0, 0.0), (1, 5.0)] {
+            stage_slice(
+                series,
+                source,
+                &SliceSpec {
+                    instance: source,
+                    ipp: [0.0, 0.0, z],
+                    columns: 4,
+                    rows: 3,
+                    pixel: vec![100; 12],
+                    window: Some(("128", "256")),
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_eq!(
+            with_worker(|worker| worker.bind_cpu_cell(0, 8.0, 6.0, 1.0)),
+            Some(Ok(()))
+        );
+        let handle = volume_construct_seg_sources(series, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_plane(handle, 0, 0, 1.0, 0.0, 0.0), 1);
+        let shown = || {
+            require(
+                with_worker(|worker| {
+                    let cell = require(worker.cells.first().and_then(Option::as_ref), "cell");
+                    let slot = require(cell.cpu.as_ref(), "CPU pixels");
+                    (cell.seg_revision, slot.bytes.clone())
+                }),
+                "worker",
+            )
+        };
+        let alloc = |body: &[u8], style, revision| {
+            let len = u32::try_from(body.len()).unwrap_or(u32::MAX);
+            assert_ne!(
+                volume_alloc_segmentation(0, handle, revision, style, len),
+                0
+            );
+            let ticket = volume_bulk_ticket();
+            assert!(volume_write_bulk(ticket, body));
+            (ticket, len)
+        };
+        let b = "overlay-part";
+        let rect = "0\\0\\5\\3.2\\0\\5\\3.2\\1.6\\5\\0\\1.6\\5";
+        let triangle = [[0.0, 0.0, 5.0], [3.2, 0.0, 5.0], [0.0, 1.6, 5.0]];
+        let base = shown().1;
+        let mut revision = 0;
+        for (body, instance, style) in [
+            (synthetic_mpr_seg("5"), "2.25.251.100", 1),
+            (
+                synthetic_rt_structure(FRAME_OF_REFERENCE, "CLOSED_PLANAR", rect),
+                "2.25.251.120",
+                2,
+            ),
+            (
+                synthetic_mpr_surface(FRAME_OF_REFERENCE, &triangle, &[1, 2, 3]),
+                "2.25.251.150",
+                2,
+            ),
+        ] {
+            let (ticket, len) = alloc(&body, style, revision);
+            revision += 1;
+            assert_eq!(
+                volume_change_segmentation(0, handle, revision - 1, ticket, len, style),
+                revision
+            );
+            let local = shown();
+            assert_ne!(local.1, base);
+            let requested_body = multipart(b, &body);
+            let descriptor = format!("{b}\n2.25.251.90\n2.25.251.91\n{instance}");
+            let wrong_request = format!("{b}\n2.25.251.90\n2.25.251.99\n{instance}");
+            let (ticket, len) = alloc(&requested_body, style, revision);
+            assert_eq!(
+                volume_change_remote_segmentation(
+                    0,
+                    handle,
+                    revision,
+                    ticket,
+                    len,
+                    style,
+                    &wrong_request
+                ),
+                0
+            );
+            assert_eq!(volume_refusal_code(), VolumeRefusal::RemoteIdentity.code());
+            assert_eq!(volume_bulk_ticket(), 0);
+            assert_eq!(shown(), local);
+
+            let (ticket, len) = alloc(&requested_body, style, revision);
+            assert_eq!(
+                volume_change_remote_segmentation(
+                    0,
+                    handle,
+                    revision - 1,
+                    ticket,
+                    len,
+                    style,
+                    &descriptor
+                ),
+                0
+            );
+            assert_eq!(shown(), local);
+            assert_eq!(volume_release_bulk(ticket), 1);
+
+            let (ticket, len) = alloc(&requested_body, style, revision);
+            revision += 1;
+            assert_eq!(
+                volume_change_remote_segmentation(
+                    0,
+                    handle,
+                    revision - 1,
+                    ticket,
+                    len,
+                    style,
+                    &descriptor
+                ),
+                revision
+            );
+            assert_eq!(shown(), (revision, local.1));
+        }
+        assert_eq!(
+            volume_change_segmentation(0, handle, revision, 0, 0, 0),
+            revision + 1
+        );
+        assert_eq!(shown().1, base);
+    }
+
+    #[test]
+    fn native_worker_draws_surface_cuts_on_the_exact_held_plane_and_preserves_refused_pixels() {
+        use super::segmentation::volume_change_segmentation;
+        reset();
+        let series = 255;
+        for (source, z) in [(2, 3.5), (0, 0.0), (1, 1.75)] {
+            stage_slice(
+                series,
+                source,
+                &SliceSpec {
+                    instance: source,
+                    ipp: [0.0, 0.0, z],
+                    rows: 4,
+                    columns: 4,
+                    spacing: "1\\1",
+                    pixel: vec![100; 16],
+                    window: Some(("128", "256")),
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_eq!(
+            with_worker(|worker| worker.bind_cpu_cell(0, 4.0, 4.0, 1.0)),
+            Some(Ok(()))
+        );
+        let handle = volume_construct(series, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_plane(handle, 0, 0, 1.0, 0.0, 0.0), 1);
+        let shown = || {
+            require(
+                with_worker(|worker| {
+                    let cell = require(
+                        worker.cells.first().and_then(Option::as_ref),
+                        "bound surface cell",
+                    );
+                    let slot = require(cell.cpu.as_ref(), "surface CPU slot");
+                    slot.bytes.clone()
+                }),
+                "active worker",
+            )
+        };
+        let select_for = |viewport, frame, points: &[[f32; 3]], indices: &[u32], revision| {
+            let data = synthetic_mpr_surface(frame, points, indices);
+            let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+            assert_ne!(
+                volume_alloc_segmentation(viewport, handle, revision, 2, len),
+                0
+            );
+            let ticket = volume_bulk_ticket();
+            assert!(volume_write_bulk(ticket, &data));
+            volume_change_segmentation(viewport, handle, revision, ticket, len, 2)
+        };
+        let select = |frame, points: &[[f32; 3]], indices: &[u32], revision| {
+            select_for(0, frame, points, indices, revision)
+        };
+        let base = shown();
+        let triangle = [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [0.0, 4.0, 3.5]];
+        let square = [
+            [0.0, 0.0, 1.75],
+            [3.0, 0.0, 1.75],
+            [3.0, 3.0, 1.75],
+            [0.0, 3.0, 1.75],
+        ];
+        let cut = |selected: &[usize]| -> Vec<u8> {
+            (0..16)
+                .flat_map(|index| {
+                    let grey = if selected.contains(&index) { 178 } else { 100 };
+                    [grey, grey, grey, 255]
+                })
+                .collect()
+        };
+        assert_eq!(base, cut(&[]));
+        assert_eq!(select(FRAME_OF_REFERENCE, &triangle, &[1, 2, 3], 0), 1);
+        assert_eq!(shown(), cut(&[8, 9, 10]));
+        assert_eq!(select("2.25.251.200", &triangle, &[1, 2, 3], 1), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegSource.code());
+        assert_eq!(shown(), cut(&[8, 9, 10]));
+        assert_eq!(select(FRAME_OF_REFERENCE, &triangle, &[1, 0, 3], 1), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegSurface.code());
+        assert_eq!(shown(), cut(&[8, 9, 10]));
+        assert_eq!(volume_plane(handle, 0, 0, 2.0, 0.0, 0.0), 1);
+        assert_eq!(shown(), base);
+        assert_eq!(volume_plane(handle, 0, 0, 1.0, 0.0, 0.0), 1);
+        assert_eq!(shown(), cut(&[8, 9, 10]));
+
+        // The square's shared diagonal is never covered. Common corners
+        // use one alpha blend, so each boundary channel is 178, not 217.
+        assert_eq!(
+            select(FRAME_OF_REFERENCE, &square, &[1, 2, 3, 1, 3, 4], 1),
+            2
+        );
+        assert_eq!(shown(), cut(&[0, 1, 2, 3, 4, 7, 8, 11, 12, 13, 14, 15]));
+        assert_eq!(volume_change_segmentation(0, handle, 2, 0, 0, 0), 3);
+        assert_eq!(shown(), base);
+
+        assert_eq!(
+            with_worker(|worker| worker.bind_cpu_cell(1, 5.0, 5.0, 1.0)),
+            Some(Ok(()))
+        );
+        assert_eq!(volume_construct(series, 1), handle);
+        assert_eq!(volume_plane(handle, 1, 1, 1.0, 0.0, 0.0), 1);
+        // A horizontal 90-degree turn about the axial right axis places
+        // the plane at y=1.5, with patient x right and patient z down.
+        // It crosses this triangle at z=1.75 and x=0.2..2.2. The 5-by-5
+        // millimetre grid starts at x=-0.5, making this row 2 columns 1..3.
+        assert_eq!(volume_plane(handle, 1, 4, 0.0, 90.0, 0.0), 1);
+        let tilted = [[0.2, 0.0, 0.0], [4.2, 0.0, 0.0], [0.2, 3.0, 3.5]];
+        assert_eq!(select_for(1, FRAME_OF_REFERENCE, &tilted, &[1, 2, 3], 0), 1);
+        let actual = require(
+            with_worker(|worker| {
+                let cell = require(
+                    worker.cells.get(1).and_then(Option::as_ref),
+                    "second bound surface cell",
+                );
+                let slot = require(cell.cpu.as_ref(), "turned surface CPU slot");
+                slot.bytes
+                    .chunks_exact(4)
+                    .enumerate()
+                    .filter_map(|(index, pixel)| (pixel == [178, 178, 178, 255]).then_some(index))
+                    .collect::<Vec<_>>()
+            }),
+            "active worker",
+        );
+        assert_eq!(actual, [11, 12, 13]);
+        assert_eq!(shown(), base);
+    }
+
+    #[test]
+    fn native_worker_keeps_rt_ring_and_transverse_cut_in_the_held_patient_plane() {
+        use super::segmentation::volume_change_segmentation;
+        reset();
+        let series = 254;
+        for (source, z) in [(2, 10.0), (0, 0.0), (1, 5.0)] {
+            stage_slice(
+                series,
+                source,
+                &SliceSpec {
+                    instance: source,
+                    ipp: [0.0, 0.0, z],
+                    columns: 4,
+                    rows: 3,
+                    pixel: vec![100; 12],
+                    window: Some(("128", "256")),
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_eq!(
+            with_worker(|worker| worker.bind_cpu_cell(0, 8.0, 6.0, 1.0)),
+            Some(Ok(()))
+        );
+        let handle = volume_construct(series, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_plane(handle, 0, 0, 1.0, 0.0, 0.0), 1);
+        let selection = |frame, kind, points, revision| {
+            let data = synthetic_rt_structure(frame, kind, points);
+            let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+            assert_ne!(volume_alloc_segmentation(0, handle, revision, 2, len), 0);
+            let ticket = volume_bulk_ticket();
+            assert!(volume_write_bulk(ticket, &data));
+            volume_change_segmentation(0, handle, revision, ticket, len, 2)
+        };
+        let displayed = || {
+            require(
+                with_worker(|worker| {
+                    let cell = require(
+                        worker.cells.first().and_then(Option::as_ref),
+                        "bound RT cell",
+                    );
+                    let slot = require(cell.cpu.as_ref(), "drawable CPU slot");
+                    slot.bytes.clone()
+                }),
+                "active worker",
+            )
+        };
+        let samples = || {
+            require(
+                with_worker(|worker| {
+                    let cell = require(
+                        worker.cells.first().and_then(Option::as_ref),
+                        "bound RT cell",
+                    );
+                    let plane = require(cell.held.as_ref(), "held RT plane");
+                    let rgba = require(plane.seg_rgba.as_ref(), "held RT overlay");
+                    rgba.chunks_exact(4)
+                        .map(|pixel| u8::from(pixel == [255, 0, 0, 255]))
+                        .collect::<Vec<_>>()
+                }),
+                "active worker",
+            )
+        };
+        let rect = "0\\0\\5\\3.2\\0\\5\\3.2\\1.6\\5\\0\\1.6\\5";
+        let base = displayed();
+        assert_eq!(selection(FRAME_OF_REFERENCE, "CLOSED_PLANAR", rect, 0), 1);
+        assert_eq!(samples(), [1, 1, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0]);
+        let shown = displayed();
+        assert_ne!(shown, base);
+        assert!(shown.chunks_exact(4).any(|pixel| pixel == [255, 0, 0, 255]));
+        assert_eq!(selection("2.25.251.200", "CLOSED_PLANAR", rect, 1), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegSource.code());
+        assert_eq!(displayed(), shown);
+        assert_eq!(
+            selection(FRAME_OF_REFERENCE, "CLOSEDPLANAR_XOR", rect, 1),
+            0
+        );
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegContour.code());
+        assert_eq!(displayed(), shown);
+
+        let nonplanar = "0\\0\\5\\3.2\\0\\5\\3.2\\1.6\\5\\0\\1.6\\6";
+        assert_eq!(
+            selection(FRAME_OF_REFERENCE, "CLOSED_PLANAR", nonplanar, 1),
+            0
+        );
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegContour.code());
+        assert_eq!(displayed(), shown);
+
+        let repeated = "0\\0\\5\\3.2\\0\\5\\3.2\\1.6\\5\\0\\1.6\\5\\-0\\0\\5";
+        assert_eq!(
+            selection(FRAME_OF_REFERENCE, "CLOSED_PLANAR", repeated, 1),
+            0
+        );
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegContour.code());
+        assert_eq!(displayed(), shown);
+
+        let retraced = "0\\0\\5\\3.2\\1.6\\5\\1.6\\.8\\5\\3.2\\3.2\\5\\0\\1.6\\5";
+        assert_eq!(
+            selection(FRAME_OF_REFERENCE, "CLOSED_PLANAR", retraced, 1),
+            0
+        );
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegContour.code());
+        assert_eq!(displayed(), shown);
+
+        let crossed = "0\\0\\5\\3.2\\1.6\\5\\0\\1.6\\5\\3.2\\0\\5";
+        assert_eq!(
+            selection(FRAME_OF_REFERENCE, "CLOSED_PLANAR", crossed, 1),
+            0
+        );
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegContour.code());
+        assert_eq!(displayed(), shown);
+
+        // Sagittal x=1.6 intersects from y=0 to y=1.6 at patient z=5.
+        assert_eq!(volume_plane(handle, 0, 2, 1.0, 0.0, 0.0), 1);
+        assert_eq!(samples(), [0, 0, 0, 1, 1, 1, 0, 0, 0]);
+        // The parallel sagittal x=4.8 misses despite the shared z=5.
+        assert_eq!(volume_plane(handle, 0, 2, 3.0, 0.0, 0.0), 1);
+        assert_eq!(samples(), [0; 9]);
+        assert_eq!(volume_plane(handle, 0, 0, 1.0, 0.0, 0.0), 1);
+        assert_eq!(displayed(), shown);
+        assert_eq!(volume_change_segmentation(0, handle, 1, 0, 0, 0), 2);
+        assert_eq!(displayed(), base);
+    }
+
+    #[test]
+    fn native_worker_draws_and_clears_admitted_seg_without_replacing_the_base_on_refusal() {
+        use super::segmentation::{volume_change_segmentation, volume_construct_seg_sources};
+        reset();
+        let series = 253;
+        for (source, z) in [(2, 10.0), (0, 0.0), (1, 5.0)] {
+            stage_slice(
+                series,
+                source,
+                &SliceSpec {
+                    instance: source,
+                    ipp: [0.0, 0.0, z],
+                    columns: 4,
+                    pixel: vec![100; 8],
+                    window: Some(("128", "256")),
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        let bound = with_worker(|worker| worker.bind_cpu_cell(0, 8.0, 2.0, 1.0));
+        assert_eq!(bound, Some(Ok(())));
+        let handle = volume_construct_seg_sources(series, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_plane(handle, 0, 0, 1.0, 0.0, 0.0), 1);
+        let snapshot = || {
+            require(
+                with_worker(|worker| {
+                    let cell = require(worker.cells.first().and_then(Option::as_ref), "bound cell");
+                    let slot = require(cell.cpu.as_ref(), "native CPU pixels");
+                    slot.bytes.clone()
+                }),
+                "worker exists",
+            )
+        };
+        let select = |z: &str, revision| {
+            let data = synthetic_mpr_seg(z);
+            let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+            assert_ne!(volume_alloc_segmentation(0, handle, revision, 1, len), 0);
+            let ticket = volume_bulk_ticket();
+            assert!(volume_write_bulk(ticket, &data));
+            volume_change_segmentation(0, handle, revision, ticket, len, 1)
+        };
+        let base = snapshot();
+        assert_eq!(base, [100, 100, 100, 255].repeat(16));
+        assert_eq!(select("5", 0), 1);
+        let with_overlay = snapshot();
+        assert_eq!(
+            with_overlay,
+            [
+                [100, 100, 100, 255],
+                [100, 100, 100, 255],
+                [178, 178, 178, 255],
+                [178, 178, 178, 255],
+                [100, 100, 100, 255],
+                [100, 100, 100, 255],
+                [100, 100, 100, 255],
+                [100, 100, 100, 255],
+            ]
+            .repeat(2)
+            .concat()
+        );
+        assert_eq!(select("0", 1), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegSource.code());
+        assert_eq!(snapshot(), with_overlay);
+        let data = synthetic_mpr_seg("5");
+        let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+        let (overlay_remaining, resident) = require(
+            with_worker(|worker| {
+                let remaining = require(worker.seg_space().ok(), "overlay workspace");
+                let bytes = worker
+                    .residencies
+                    .iter()
+                    .map(|entry| entry.bytes)
+                    .sum::<u64>();
+                (u32::try_from(remaining).unwrap_or(0), bytes)
+            }),
+            "bound volume worker",
+        );
+        assert!(overlay_remaining > len);
+        assert!(resident + u64::from(overlay_remaining) < VOLUME_RESIDENCY_BYTES);
+        assert_eq!(
+            volume_alloc_segmentation(0, handle, 1, 1, overlay_remaining + 1),
+            0
+        );
+        assert_eq!(volume_bulk_ticket(), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegBudget.code());
+        assert_eq!(snapshot(), with_overlay);
+
+        let allocation_limit = resident + u64::from(len);
+        with_worker(|worker| worker.set_residency_budget(allocation_limit - 1));
+        assert_eq!(volume_alloc_segmentation(0, handle, 0, 1, len), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegRevision.code());
+        assert_eq!(volume_alloc_segmentation(0, handle, 1, 1, len), 0);
+        assert_eq!(volume_bulk_ticket(), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegBudget.code());
+        assert_eq!(snapshot(), with_overlay);
+
+        with_worker(|worker| worker.set_residency_budget(allocation_limit));
+        assert_ne!(volume_alloc_segmentation(0, handle, 1, 1, len), 0);
+        let ticket = volume_bulk_ticket();
+        assert!(volume_write_bulk(ticket, &data));
+        assert_eq!(volume_alloc_segmentation(0, handle, 1, 1, len), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegBudget.code());
+        assert_eq!(volume_bulk_ticket(), ticket);
+        assert_eq!(volume_stage(ticket, len, series, 0, 0, 0, ""), 0);
+        assert_eq!(volume_change_segmentation(0, handle, 1, ticket, len, 2), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegPart10.code());
+        assert_eq!(volume_bulk_ticket(), ticket);
+        assert_eq!(volume_release_bulk(ticket), 1);
+        assert_eq!(snapshot(), with_overlay);
+        with_worker(|worker| worker.set_residency_budget(VOLUME_RESIDENCY_BYTES));
+        assert_eq!(volume_change_segmentation(0, handle, 0, 0, 0, 0), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegRevision.code());
+        assert_eq!(snapshot(), with_overlay);
+        assert_eq!(volume_plane(handle, 0, 0, 2.0, 0.0, 0.0), 1);
+        assert_eq!(snapshot(), base);
+        assert_eq!(volume_plane(handle, 0, 0, 1.0, 0.0, 0.0), 1);
+        assert_eq!(snapshot(), with_overlay);
+        assert_eq!(volume_change_segmentation(0, handle, 1, 0, 0, 0), 2);
+        assert_eq!(snapshot(), base);
+        assert_eq!(select("5", 2), 3);
+        assert_eq!(
+            with_worker(|worker| worker.bind_cpu_cell(1, 8.0, 2.0, 1.0)),
+            Some(Ok(()))
+        );
+        assert_eq!(volume_construct_seg_sources(series, 1), handle);
+        assert_eq!(volume_release(series, 0), 1);
+        assert_eq!(volume_change_segmentation(0, handle, 0, 0, 0, 0), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::WrongResidency.code());
+        assert_eq!(volume_construct_seg_sources(series, 0), handle);
+        assert_eq!(volume_plane(handle, 0, 0, 1.0, 0.0, 0.0), 1);
+        assert_eq!(snapshot(), base);
     }
 
     /// The plan's AC1 fixture, Tests row 1: three axial slices, IOP
@@ -17116,6 +18382,18 @@ mod tests {
             VolumeRefusal::RayClipCount => codes.push(VolumeRefusal::RayClipCount.code()),
             VolumeRefusal::RayClipNotFinite => codes.push(VolumeRefusal::RayClipNotFinite.code()),
             VolumeRefusal::RayClipZeroNormal => codes.push(VolumeRefusal::RayClipZeroNormal.code()),
+            VolumeRefusal::SegSource => codes.push(VolumeRefusal::SegSource.code()),
+            VolumeRefusal::SegBudget => codes.push(VolumeRefusal::SegBudget.code()),
+            VolumeRefusal::SegOverlap => codes.push(VolumeRefusal::SegOverlap.code()),
+            VolumeRefusal::SegMode => codes.push(VolumeRefusal::SegMode.code()),
+            VolumeRefusal::SegPart10 => codes.push(VolumeRefusal::SegPart10.code()),
+            VolumeRefusal::SegColour => codes.push(VolumeRefusal::SegColour.code()),
+            VolumeRefusal::SegRevision => codes.push(VolumeRefusal::SegRevision.code()),
+            VolumeRefusal::SegContour => codes.push(VolumeRefusal::SegContour.code()),
+            VolumeRefusal::SegSurface => codes.push(VolumeRefusal::SegSurface.code()),
+            VolumeRefusal::CodecPending => codes.push(VolumeRefusal::CodecPending.code()),
+            VolumeRefusal::SegFractional => codes.push(VolumeRefusal::SegFractional.code()),
+            VolumeRefusal::SegLabelmap => codes.push(VolumeRefusal::SegLabelmap.code()),
             VolumeRefusal::Volume(_) => {}
         }
     }
@@ -17327,6 +18605,18 @@ mod tests {
             VolumeRefusal::RayClipCount,
             VolumeRefusal::RayClipNotFinite,
             VolumeRefusal::RayClipZeroNormal,
+            VolumeRefusal::SegSource,
+            VolumeRefusal::SegBudget,
+            VolumeRefusal::SegOverlap,
+            VolumeRefusal::SegMode,
+            VolumeRefusal::SegPart10,
+            VolumeRefusal::SegColour,
+            VolumeRefusal::SegRevision,
+            VolumeRefusal::SegContour,
+            VolumeRefusal::SegSurface,
+            VolumeRefusal::CodecPending,
+            VolumeRefusal::SegFractional,
+            VolumeRefusal::SegLabelmap,
         ] {
             push_outer_code(&mut codes, &token);
         }
@@ -17959,6 +19249,7 @@ mod tests {
             };
             cell.request = Some(request);
             cell.held = Some(CellPlane {
+                seg_rgba: None,
                 geometry,
                 image,
                 background,
@@ -18046,6 +19337,7 @@ mod tests {
             prep.dpr,
             0,
             stamp,
+            None,
         )
         .unwrap_or_else(|error| unreachable!("the plane draw draws: {error:?}"));
         assert!(presented, "the plane draw ticks");
@@ -18297,6 +19589,7 @@ mod tests {
                     0,
                     request,
                     CellPlane {
+                        seg_rgba: None,
                         geometry,
                         image,
                         background,
@@ -19022,6 +20315,7 @@ mod tests {
             1.0,
             1,
             PlaneStamp::new(1, 2.0, 0.0, 0.0),
+            None,
         );
         assert!(matches!(held, Ok(true)), "the held plane draws: {held:?}");
         let [red, green, blue, _alpha] = read_target_bytes(&context, &target);
@@ -19053,6 +20347,7 @@ mod tests {
             1.0,
             2,
             PlaneStamp::new(3, 0.0, 0.0, 0.0),
+            None,
         );
         assert!(
             matches!(refused, Err(VolumeRefusal::PlaneIncomplete)),
@@ -19393,6 +20688,7 @@ mod tests {
             1.0,
             1,
             draw.stamp,
+            None,
         );
         assert!(
             matches!(presented, Ok(true)),
@@ -19883,6 +21179,7 @@ mod tests {
             };
             cell.request = Some(request);
             cell.held = Some(CellPlane {
+                seg_rgba: None,
                 geometry,
                 image,
                 background,

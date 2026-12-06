@@ -208,6 +208,9 @@ interface Harness {
 }
 
 function page(names: string[], globals: Record<string, unknown> = {}): Harness {
+  if (names.includes("remoteSyncActions")) {
+    names = [...new Set([...names, "syncRemoteSegmentationActions", "canChangeMprSeg", "mprSegState"])];
+  }
   const raf: (() => void)[] = [];
   const elements = new Map<string, FakeNode>();
   const nodeFor = (id: string) => {
@@ -229,6 +232,7 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
     visibilityState: "visible"
   };
   const context = createContext({
+    acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null,
     Error, Number, Map, Set, Promise, Object, Array, String, Boolean, Math, JSON, BigInt, TextEncoder, performance: {now:()=>1000},
     AbortController,
     Worker: FakePort,

@@ -64,6 +64,10 @@ use crate::voi::{
     check_container, fill_modality_table,
 };
 use crate::volume_surface::VolumeSurface;
+use crate::{
+    SolidSurfaceCamera, SolidSurfaceDepth, SolidSurfaceError, SolidSurfaceMesh,
+    SolidSurfacePipeline, SolidSurfaceRow,
+};
 
 /// HLD section 22 listed stack, volume raycast and segmentation overlay.
 /// F-054 adds the thick slab.
@@ -76,6 +80,8 @@ pub enum Pass {
     Slab(SlabPass),
     /// A segmentation overlay, scheduled after its stack pass.
     SegOverlay(SegPass),
+    /// An opaque patient-space surface on its own 3D image target.
+    SolidSurface,
 }
 
 impl Pass {
@@ -86,6 +92,7 @@ impl Pass {
             Self::VolumeRaycast(_) => PassKind::VolumeRaycast,
             Self::Slab(_) => PassKind::Slab,
             Self::SegOverlay(_) => PassKind::SegOverlay,
+            Self::SolidSurface => PassKind::SolidSurface,
         }
     }
 
@@ -96,6 +103,7 @@ impl Pass {
             Self::VolumeRaycast(pass) => pass.blend,
             Self::Slab(pass) => pass.blend,
             Self::SegOverlay(pass) => pass.blend,
+            Self::SolidSurface => BlendMode::Composite,
         }
     }
 }
@@ -278,6 +286,8 @@ pub enum PassKind {
     Slab,
     /// The segmentation overlay pass.
     SegOverlay,
+    /// The opaque indexed 3D surface pass.
+    SolidSurface,
 }
 
 /// A viewport identity. An index would transpose silently at a call site and
@@ -388,6 +398,9 @@ pub enum GraphError {
     /// `set_representation` was called on a stack, a slab or a volume.
     #[error("this viewport is not a segmentation overlay")]
     NotOverlay,
+    /// A shown orthographic plane, matching overlay extent or byte-blend target is missing.
+    #[error("the overlay does not match a held orthographic plane and supported blend target")]
+    OrthoOverlayUnavailable,
     /// A VOI chain with no section 18.4 uniform.
     #[error("{0}")]
     Voi(#[from] VoiParamsError),
@@ -470,6 +483,12 @@ pub enum GraphError {
     /// a second surface would bind to one canvas.
     #[error("this viewport already holds an attached surface")]
     SurfaceAlreadyBound,
+    /// The viewport does not own a compatible opaque surface target.
+    #[error("the solid surface does not match this viewport's target")]
+    SolidSurfaceUnavailable,
+    /// The staged mesh or its camera was refused.
+    #[error("{0}")]
+    SolidSurface(#[from] SolidSurfaceError),
 }
 
 /// Preferred stored-sample format. The constant stays `R32Float`.
@@ -764,6 +783,27 @@ fn device_to_image(at : vec4<f32>) -> vec4<f32> {
     let css_x = select(at.x, at.x / scale, scale > 0.0);
     let css_y = select(at.y, at.y / scale, scale > 0.0);
     return camera.css * vec4<f32>(css_x, css_y, 0.0, 1.0);
+}
+";
+
+const ORTHO_OVERLAY_WGSL: &str = r"
+@group(1) @binding(0) var overlay : texture_2d<f32>;
+
+@vertex
+fn vs_main(@builtin(vertex_index) index : u32) -> @builtin(position) vec4<f32> {
+    let u = f32((index << 1u) & 2u);
+    let v = f32(index & 2u);
+    return vec4<f32>(u * 2.0 - 1.0, v * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) at : vec4<f32>) -> @location(0) vec4<f32> {
+    let mapped = device_to_image(at);
+    let dims = textureDimensions(overlay);
+    if (mapped.x < 0.0 || mapped.y < 0.0 || mapped.x >= f32(dims.x) || mapped.y >= f32(dims.y)) {
+        discard;
+    }
+    return textureLoad(overlay, vec2<i32>(mapped.xy), 0);
 }
 ";
 
@@ -1280,7 +1320,9 @@ fn route_decision(pass: &Pass, route: StoredRoute) -> Result<(), RouteError> {
         return Ok(());
     }
     match pass {
-        Pass::Slab(_) | Pass::SegOverlay(_) => Err(RouteError::PassRefusesTable),
+        Pass::Slab(_) | Pass::SegOverlay(_) | Pass::SolidSurface => {
+            Err(RouteError::PassRefusesTable)
+        }
         Pass::Stack(_) | Pass::VolumeRaycast(_) => check_container(route),
     }
 }
@@ -1385,8 +1427,11 @@ struct GpuSlot {
     ray: Option<VolumeRayBinding>,
     /// Slab value texture, mask and bind groups. Absent until [`RenderGraph::show_slab`].
     slab: Option<SlabBinding>,
+    /// The optional RGBA overlay for the exact held orthographic plane.
+    ortho_overlay: Option<(PlaneStamp, wgpu::BindGroup)>,
     /// Presented labelmap. Absent until [`RenderGraph::show_labelmap`].
     labelmap: Option<crate::labelmap::LabelmapBinding>,
+    solid_surface: Option<SolidSurfaceRow>,
 }
 
 /// Slab bind groups for one viewport. Created at `show_slab`, not inside a tick.
@@ -1646,6 +1691,7 @@ struct CompiledGraph {
     ray_sources: [RayPipeline; 2],
     slab_uniform_layout: wgpu::BindGroupLayout,
     slab_source_layout: wgpu::BindGroupLayout,
+    ortho_overlay_pipeline: Option<wgpu::RenderPipeline>,
     labelmap_layout: wgpu::BindGroupLayout,
     /// `texture_3d` bindings compiled into the volume shader.
     brick_slots: u32,
@@ -1711,6 +1757,7 @@ impl RayPipeline {
             color,
             "ocelli volume ray composite",
             &[],
+            None,
         );
         let format = if signed {
             wgpu::TextureFormat::R16Sint
@@ -1746,6 +1793,7 @@ fn fragment_pipeline(
     format: wgpu::TextureFormat,
     label: &str,
     constants: &[(&str, f64)],
+    blend: Option<wgpu::BlendState>,
 ) -> wgpu::RenderPipeline {
     let stage = wgpu::PipelineCompilationOptions {
         constants,
@@ -1769,7 +1817,7 @@ fn fragment_pipeline(
             compilation_options: stage,
             targets: &[Some(wgpu::ColorTargetState {
                 format,
-                blend: None,
+                blend,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
@@ -1834,7 +1882,9 @@ pub struct RenderGraph {
     ray_sources: [RayPipeline; 2],
     slab_uniform_layout: wgpu::BindGroupLayout,
     slab_source_layout: wgpu::BindGroupLayout,
+    ortho_overlay_pipeline: Option<wgpu::RenderPipeline>,
     labelmap_layout: wgpu::BindGroupLayout,
+    solid_surface: Option<SolidSurfacePipeline>,
     /// Brick bindings the volume shader was compiled with.
     brick_slots: u32,
     format: wgpu::TextureFormat,
@@ -1896,6 +1946,7 @@ impl RenderGraph {
                 key.blend == COMPILED_BLEND || key.blend == BlendMode::LabelmapEdgeProjection
             }
             PassKind::Slab => slab::slab_blend_code(key.blend).is_some(),
+            PassKind::SolidSurface => key.tier != Tier::Cpu && key.blend == COMPILED_BLEND,
         }
     }
 
@@ -2131,7 +2182,9 @@ impl RenderGraph {
             ray_sources: compiled.ray_sources,
             slab_uniform_layout: compiled.slab_uniform_layout,
             slab_source_layout: compiled.slab_source_layout,
+            ortho_overlay_pipeline: compiled.ortho_overlay_pipeline,
             labelmap_layout: compiled.labelmap_layout,
+            solid_surface: None,
             brick_slots: compiled.brick_slots,
             format,
             tier,
@@ -2148,6 +2201,37 @@ impl RenderGraph {
             #[cfg(test)]
             test_surface_exemptions: Vec::new(),
         })
+    }
+
+    /// Create a volume graph with its opaque surface pipeline installed.
+    /// Ordinary stack graphs continue to use [`Self::new`].
+    ///
+    /// # Errors
+    /// Refuses tier C, which has no GPU surface renderer.
+    pub fn new_with_solid_surfaces(
+        ctx: &mut GpuContext,
+        capacity: usize,
+        format: wgpu::TextureFormat,
+    ) -> Result<Self, GraphError> {
+        let mut graph = Self::new(ctx, capacity, format)?;
+        graph.install_solid_surface_pipeline(ctx);
+        let restored = u32::try_from(graph.pipelines.len()).unwrap_or(0) + 1;
+        ctx.register_graph_resources(restored);
+        Ok(graph)
+    }
+
+    fn install_solid_surface_pipeline(&mut self, ctx: &GpuContext) {
+        let pipeline = SolidSurfacePipeline::new(ctx.device(), self.format);
+        self.keys.push(CompiledKey {
+            key: PipelineKey {
+                pass: PassKind::SolidSurface,
+                blend: COMPILED_BLEND,
+                tier: self.tier,
+            },
+            family: PipelineFamily::Fragment,
+        });
+        self.pipelines.push(pipeline.fragment_pipeline());
+        self.solid_surface = Some(pipeline);
     }
 
     fn compile(ctx: &GpuContext, tier: Tier, format: wgpu::TextureFormat) -> CompiledGraph {
@@ -2250,6 +2334,7 @@ impl RenderGraph {
             format,
             "ocelli render graph composite",
             &[],
+            None,
         );
         let slab_source = slab::slab_module();
         let slab_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -2312,6 +2397,7 @@ impl RenderGraph {
                 format,
                 label,
                 &constants,
+                None,
             ));
         }
         let labelmap_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2343,6 +2429,7 @@ impl RenderGraph {
             format,
             "ocelli labelmap composite",
             &[],
+            None,
         ));
         // The edge key is a second pipeline on the same copy shader.
         // The presented bytes are already outline-only. Slab, volume and
@@ -2362,7 +2449,34 @@ impl RenderGraph {
             format,
             "ocelli labelmap edge",
             &[],
+            None,
         ));
+        let ortho_overlay_pipeline = if matches!(
+            format,
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
+        ) {
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ocelli orthographic overlay"),
+                bind_group_layouts: &[Some(&uniform_layout), Some(&labelmap_layout)],
+                immediate_size: 0,
+            });
+            let source = [CAMERA_WGSL, ORTHO_OVERLAY_WGSL].concat();
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ocelli orthographic overlay"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+            Some(fragment_pipeline(
+                device,
+                &layout,
+                &shader,
+                format,
+                "ocelli orthographic overlay",
+                &[],
+                Some(wgpu::BlendState::ALPHA_BLENDING),
+            ))
+        } else {
+            None
+        };
         CompiledGraph {
             uniform_layout,
             source_layout,
@@ -2370,6 +2484,7 @@ impl RenderGraph {
             ray_sources,
             slab_uniform_layout,
             slab_source_layout,
+            ortho_overlay_pipeline,
             labelmap_layout,
             brick_slots,
             keys,
@@ -2402,6 +2517,14 @@ impl RenderGraph {
         pass: Pass,
         route: StoredRoute,
     ) -> Result<ViewportId, GraphError> {
+        if matches!(pass, Pass::SolidSurface) {
+            if self.solid_surface.is_none() {
+                return Err(GraphError::SolidSurfaceUnavailable);
+            }
+            if self.registry.states.iter().all(Option::is_some) {
+                return Err(GraphError::CapacityExhausted);
+            }
+        }
         route_decision(&pass, route).map_err(|_| GraphError::RouteInvalid)?;
         let voi = voi_of(&pass);
         // The slot is created before the registry is occupied, so a failed
@@ -2465,6 +2588,9 @@ impl RenderGraph {
         pass: Pass,
         route: StoredRoute,
     ) -> Result<ViewportId, UploadError> {
+        if matches!(pass, Pass::SolidSurface) {
+            return Err(UploadError::RouteInvalid);
+        }
         route_decision(&pass, route).map_err(|_| UploadError::RouteInvalid)?;
         let format = selected_stored_format(adapter.wgpu_adapter(), self.tier)?;
         let upload = Upload::from_extent(
@@ -2644,7 +2770,9 @@ impl RenderGraph {
             stored,
             ray: None,
             slab: None,
+            ortho_overlay: None,
             labelmap: None,
+            solid_surface: None,
         })
     }
 
@@ -3335,7 +3463,7 @@ impl RenderGraph {
                 Pass::Stack(stack) => stack.voi = params,
                 Pass::VolumeRaycast(volume) => volume.voi = params,
                 Pass::Slab(slab) => slab.voi = params,
-                Pass::SegOverlay(_) => {}
+                Pass::SegOverlay(_) | Pass::SolidSurface => {}
             }
             state.dirty.voi = true;
         }
@@ -3756,6 +3884,9 @@ impl RenderGraph {
             state.orthographic = false;
         }
         self.apply_upload_decision(ctx, id, &decision, token)?;
+        // A fresh base upload must stage its own mask, even when two
+        // sources happen to use the same plane request.
+        self.release_ortho_overlay(id);
         Ok(())
     }
 
@@ -4535,6 +4666,267 @@ impl RenderGraph {
         [size.width, size.height]
     }
 
+    /// Validate and stage a 3D mesh beside this row's accepted mesh.
+    /// `available` excludes other resource owners. The row's current
+    /// retained bytes are charged here until candidate admission succeeds.
+    ///
+    /// # Errors
+    /// Refuses unsupported tiers, incompatible targets, invalid geometry,
+    /// and a candidate that cannot fit alongside the previous row.
+    pub fn show_solid_surface(
+        &mut self,
+        ctx: &GpuContext,
+        id: ViewportId,
+        camera: &SolidSurfaceCamera,
+        meshes: &[SolidSurfaceMesh<'_>],
+        available: usize,
+    ) -> Result<(), GraphError> {
+        let index = self.solid_surface_target(id, camera.extent)?;
+        let slot = self
+            .gpu
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .ok_or(GraphError::ViewportNotRebound)?;
+        let previous = slot
+            .solid_surface
+            .as_ref()
+            .map_or(0, SolidSurfaceRow::retained_bytes);
+        let available = available
+            .checked_sub(previous)
+            .ok_or(SolidSurfaceError::Budget)?;
+        let pipeline = self
+            .solid_surface
+            .as_ref()
+            .ok_or(GraphError::SolidSurfaceUnavailable)?;
+        let prepared = pipeline.stage(ctx.device(), camera, meshes, available)?;
+        slot.solid_surface = Some(prepared);
+        if let Some(state) = self.registry.state_mut(id) {
+            state.dirty.data = true;
+        }
+        Ok(())
+    }
+
+    /// Update this row's camera uniform for the next graph submission.
+    ///
+    /// # Errors
+    /// Refuses a missing surface or a camera that needs a different resize
+    /// or patient pivot.
+    pub fn set_solid_surface_camera(
+        &mut self,
+        ctx: &GpuContext,
+        id: ViewportId,
+        camera: &SolidSurfaceCamera,
+    ) -> Result<(), GraphError> {
+        let index = self.solid_surface_target(id, camera.extent)?;
+        let row = self
+            .gpu
+            .get(index)
+            .and_then(Option::as_ref)
+            .and_then(|slot| slot.solid_surface.as_ref())
+            .ok_or(GraphError::SolidSurfaceUnavailable)?;
+        row.set_camera(ctx.queue(), camera)?;
+        if let Some(state) = self.registry.state_mut(id) {
+            state.dirty.camera = true;
+        }
+        Ok(())
+    }
+
+    /// Prepare a depth attachment before moving a live surface to its new size.
+    ///
+    /// # Errors
+    /// Refuses the device extent or a depth allocation beyond the remaining budget.
+    pub fn prepare_solid_surface_depth(
+        ctx: &GpuContext,
+        extent: [u32; 2],
+        available: usize,
+    ) -> Result<SolidSurfaceDepth, GraphError> {
+        SolidSurfaceDepth::prepare(ctx.device(), extent, available).map_err(Into::into)
+    }
+
+    /// Install the prepared depth while retaining the previous depth for rollback.
+    ///
+    /// # Errors
+    /// Refuses an unbound row or an attachment that does not fit its new camera.
+    pub fn replace_solid_surface_depth(
+        &mut self,
+        ctx: &GpuContext,
+        id: ViewportId,
+        depth: SolidSurfaceDepth,
+        camera: &SolidSurfaceCamera,
+    ) -> Result<SolidSurfaceDepth, GraphError> {
+        let index = self.solid_surface_target(id, camera.extent)?;
+        let row = self
+            .gpu
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .and_then(|slot| slot.solid_surface.as_mut())
+            .ok_or(GraphError::SolidSurfaceUnavailable)?;
+        let old = row.replace_depth(depth, ctx.queue(), camera)?;
+        if let Some(state) = self.registry.state_mut(id) {
+            state.dirty.camera = true;
+        }
+        Ok(old)
+    }
+
+    /// Logical mesh bytes retained by this viewport on the live device.
+    #[must_use]
+    pub fn solid_surface_bytes(&self, id: ViewportId) -> Option<usize> {
+        self.gpu
+            .get(usize::try_from(id.0).ok()?)
+            .and_then(Option::as_ref)?
+            .solid_surface
+            .as_ref()
+            .map(SolidSurfaceRow::retained_bytes)
+    }
+
+    /// Stage a volume surface before registering its placeholder row.
+    /// This lets an invalid or over-budget mesh refuse before any
+    /// placeholder initialization writes enter the queue.
+    ///
+    /// # Errors
+    /// Refuses a missing row or pipeline, an incompatible extent, a full
+    /// graph, or any mesh or allocation refusal from the solid provider.
+    pub fn prepare_volume_solid(
+        &self,
+        ctx: &GpuContext,
+        prior: ViewportId,
+        camera: &SolidSurfaceCamera,
+        meshes: &[SolidSurfaceMesh<'_>],
+        available: usize,
+    ) -> Result<SolidSurfaceRow, GraphError> {
+        if self.registry.states.iter().all(Option::is_some) {
+            return Err(GraphError::CapacityExhausted);
+        }
+        let slot = self
+            .gpu
+            .get(usize::try_from(prior.0).map_err(|_| GraphError::UnknownViewport)?)
+            .and_then(Option::as_ref)
+            .ok_or(GraphError::ViewportNotRebound)?;
+        if self.ray_target(prior, slot) != camera.extent {
+            return Err(GraphError::SolidSurfaceUnavailable);
+        }
+        self.solid_surface
+            .as_ref()
+            .ok_or(GraphError::SolidSurfaceUnavailable)?
+            .stage(ctx.device(), camera, meshes, available)
+            .map_err(Into::into)
+    }
+
+    /// Put a prepared volume surface in a fresh row, before moving the target
+    /// from the row against which the surface was prepared.
+    ///
+    /// # Errors
+    /// Refuses a missing slot, a non-solid pass, or an already staged solid.
+    pub fn install_volume_solid(
+        &mut self,
+        id: ViewportId,
+        prepared: SolidSurfaceRow,
+    ) -> Result<(), GraphError> {
+        if self.slot_state(id)?.pass.kind() != PassKind::SolidSurface {
+            return Err(GraphError::SolidSurfaceUnavailable);
+        }
+        let slot = self
+            .gpu
+            .get_mut(usize::try_from(id.0).map_err(|_| GraphError::UnknownViewport)?)
+            .and_then(Option::as_mut)
+            .ok_or(GraphError::ViewportNotRebound)?;
+        if slot.solid_surface.is_some() {
+            return Err(GraphError::SolidSurfaceUnavailable);
+        }
+        slot.solid_surface = Some(prepared);
+        Ok(())
+    }
+
+    /// Logical device resources and queued initial upload staging for the
+    /// volume solid row's two unit placeholders and generic graph slot.
+    /// Includes a conservative aligned staging row for each texture write.
+    #[must_use]
+    pub fn solid_surface_placeholder_cost(&self) -> Option<(usize, usize)> {
+        let target = usize::try_from(self.format.block_copy_size(None)?).ok()?;
+        let uniforms = size_of::<VoiParams>()
+            + size_of::<ModalityRoute>()
+            + size_of::<ColourParams>()
+            + size_of::<DeviceCamera>();
+        // R32Float source, R32Float modality, RGBA8 colour, and R8 mask.
+        let retained = target.checked_add(uniforms + 4 + 4 + 4 + 1)?;
+        let copy_row = usize::try_from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT).ok()?;
+        Some((retained, uniforms.checked_add(copy_row.checked_mul(2)?)?))
+    }
+
+    /// Solid mesh device bytes and their possible mapped upload copies.
+    /// CPU draw descriptors are excluded when a row is removed.
+    #[must_use]
+    pub fn solid_surface_queue_bytes(&self, id: ViewportId) -> Option<(usize, usize)> {
+        self.gpu
+            .get(usize::try_from(id.0).ok()?)?
+            .as_ref()?
+            .solid_surface
+            .as_ref()
+            .map(SolidSurfaceRow::queue_bytes)
+    }
+
+    /// Uniform bytes written by one camera change of this solid.
+    #[must_use]
+    pub fn solid_surface_camera_upload_bytes(&self, id: ViewportId) -> Option<usize> {
+        self.gpu
+            .get(usize::try_from(id.0).ok()?)?
+            .as_ref()?
+            .solid_surface
+            .as_ref()?
+            .camera_upload_bytes()
+    }
+
+    /// Count present solid rows from the graph, including a row which has yet
+    /// to receive its mesh. The canvas owns every unit placeholder in this
+    /// graph. A provisional row still occupies its bytes if rollback refuses.
+    #[must_use]
+    pub fn volume_solid_active_bytes(&self) -> Option<usize> {
+        let (placeholder, _) = self.solid_surface_placeholder_cost()?;
+        self.registry
+            .states
+            .iter()
+            .enumerate()
+            .filter(|(_, state)| {
+                state
+                    .as_ref()
+                    .is_some_and(|state| state.pass.kind() == PassKind::SolidSurface)
+            })
+            .try_fold(0_usize, |total, (index, _)| {
+                // Recovery keeps a registration until reattach removes
+                // it. The dead device's GPU slot is already gone.
+                let Some(slot) = self.gpu.get(index).and_then(Option::as_ref) else {
+                    return Some(total);
+                };
+                let mesh = slot
+                    .solid_surface
+                    .as_ref()
+                    .map_or(0, SolidSurfaceRow::retained_bytes);
+                total.checked_add(placeholder)?.checked_add(mesh)
+            })
+    }
+
+    fn solid_surface_target(&self, id: ViewportId, extent: [u32; 2]) -> Result<usize, GraphError> {
+        if self.tier == Tier::Cpu {
+            return Err(GraphError::TierCUnavailable);
+        }
+        let state = self.slot_state(id)?;
+        let index = usize::try_from(id.0).map_err(|_| GraphError::UnknownViewport)?;
+        let slot = self
+            .gpu
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or(GraphError::ViewportNotRebound)?;
+        if state.pass.kind() != PassKind::SolidSurface
+            || self.ray_target(id, slot) != extent
+            || (!state.surface_bound
+                && slots_on_texture(&self.registry, &self.gpu, slot.target.texture())
+                    .any(|other| other != index))
+        {
+            return Err(GraphError::SolidSurfaceUnavailable);
+        }
+        Ok(index)
+    }
+
     /// Set the fitted orthographic ray grid for a bound volume.
     ///
     /// A valid repeat skips the write and leaves the row clean. An accepted
@@ -4947,6 +5339,115 @@ impl RenderGraph {
             state.orthographic = true;
         }
         Ok(())
+    }
+
+    /// Redraw the exact held orthographic plane and blend a prepared RGBA mask
+    /// through its current fitted camera. Supplying no mask clears the layer.
+    ///
+    /// The previous overlay binding is restored if this viewport did not
+    /// draw. The mask stays attached to this plane for window and camera draws.
+    ///
+    /// # Errors
+    ///
+    /// The plane, target or mask extent could not be bound.
+    pub fn draw_ortho_overlay(
+        &mut self,
+        ctx: &GpuContext,
+        id: ViewportId,
+        stamp: PlaneStamp,
+        bytes: Option<&[u8]>,
+    ) -> Result<FrameOutcome, GraphError> {
+        let state = self.slot_state(id)?;
+        if !state.orthographic || state.held_plane != Some(stamp) {
+            return Err(GraphError::OrthoOverlayUnavailable);
+        }
+        let extent = state.stored.ok_or(GraphError::OrthoOverlayUnavailable)?;
+        let index = usize::try_from(id.0).unwrap_or(usize::MAX);
+        if viewport_is_stale(&self.registry, &self.gpu, index) {
+            return Err(GraphError::OrthoOverlayUnavailable);
+        }
+        let slot = self
+            .gpu
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .ok_or(GraphError::ViewportNotRebound)?;
+        let binding = if let Some(bytes) = bytes {
+            let row = extent
+                .width()
+                .checked_mul(4)
+                .ok_or(GraphError::OrthoOverlayUnavailable)?;
+            if u64::from(row) * u64::from(extent.height()) != bytes.len() as u64
+                || self.ortho_overlay_pipeline.is_none()
+            {
+                return Err(GraphError::OrthoOverlayUnavailable);
+            }
+            let device = ctx.device();
+            let size = wgpu::Extent3d {
+                width: extent.width(),
+                height: extent.height(),
+                depth_or_array_layers: 1,
+            };
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("ocelli orthographic overlay"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            ctx.queue().write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: None,
+                },
+                size,
+            );
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ocelli orthographic overlay"),
+                layout: &self.labelmap_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                }],
+            });
+            Some((stamp, bind))
+        } else {
+            None
+        };
+        let previous = std::mem::replace(&mut slot.ortho_overlay, binding);
+        if let Some(state) = self.registry.state_mut(id) {
+            state.dirty.segmentation = true;
+        }
+        let outcome = self.tick(ctx);
+        if (!matches!(outcome, FrameOutcome::Submitted { .. })
+            || !self.frame_passes.get(index).copied().unwrap_or(false))
+            && let Some(slot) = self.gpu.get_mut(index).and_then(Option::as_mut)
+        {
+            slot.ortho_overlay = previous;
+        }
+        Ok(outcome)
+    }
+
+    /// Drop the optional mask when its volume cell releases the plane.
+    pub fn release_ortho_overlay(&mut self, id: ViewportId) {
+        if let Some(slot) = self
+            .gpu
+            .get_mut(usize::try_from(id.0).unwrap_or(usize::MAX))
+            .and_then(Option::as_mut)
+        {
+            slot.ortho_overlay = None;
+        }
     }
 
     /// The identity of the plane the stored texture last uploaded, what
@@ -5526,9 +6027,13 @@ impl RenderGraph {
         self.slab_uniform_layout = compiled.slab_uniform_layout;
         self.slab_source_layout = compiled.slab_source_layout;
         self.labelmap_layout = compiled.labelmap_layout;
+        self.ortho_overlay_pipeline = compiled.ortho_overlay_pipeline;
         self.brick_slots = compiled.brick_slots;
         self.keys = compiled.keys;
         self.pipelines = compiled.pipelines;
+        if self.solid_surface.is_some() {
+            self.install_solid_surface_pipeline(ctx);
+        }
         // Every per-viewport object was created on the dead device: the
         // uniform buffers, both bind groups, the stored-sample texture, the
         // colour table texture, the labelmap texture and the caller's views
@@ -5848,6 +6353,8 @@ impl RenderGraph {
             volume_surface,
             pipelines,
             ray_sources,
+            ortho_overlay_pipeline,
+            solid_surface,
             keys,
             submissions,
             fusion,
@@ -5942,7 +6449,25 @@ impl RenderGraph {
                 surface.color(ViewportId(u32::try_from(index).unwrap_or(u32::MAX)))
             });
             let view = shared_view.or(surface_view.as_ref()).unwrap_or(caller);
-            {
+            if key.pass == PassKind::SolidSurface {
+                let (Some(pipeline), Some(row)) =
+                    (solid_surface.as_ref(), slot.solid_surface.as_ref())
+                else {
+                    continue;
+                };
+                let size = view.texture().size();
+                if row.extent() != [size.width, size.height]
+                    || (!bound
+                        && slots_on_texture(registry, gpu, slot.target.texture())
+                            .any(|other| other != index))
+                {
+                    continue;
+                }
+                pipeline.encode(&mut encoder, view, row);
+                if let Some(begun) = frame_passes.get_mut(index) {
+                    *begun = true;
+                }
+            } else {
                 if let Some(begun) = frame_passes.get_mut(index) {
                     *begun = true;
                 }
@@ -5990,6 +6515,16 @@ impl RenderGraph {
                         pass.set_bind_group(1, &slot.bind_source, &[]);
                     }
                     pass.draw(0..3, 0..1);
+                    if let (Some(pipeline), Some((stamp, bind))) =
+                        (ortho_overlay_pipeline.as_ref(), slot.ortho_overlay.as_ref())
+                        && state.orthographic
+                        && state.held_plane == Some(*stamp)
+                    {
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(0, &slot.bind_uniform, &[]);
+                        pass.set_bind_group(1, bind, &[]);
+                        pass.draw(0..3, 0..1);
+                    }
                 }
             }
             encoded += 1;
@@ -6340,6 +6875,7 @@ fn gpu_binding_ready(kind: PassKind, state: &SlotState, slot: Option<&GpuSlot>) 
         PassKind::VolumeRaycast => slot.and_then(|slot| slot.ray.as_ref()).is_some(),
         PassKind::Slab => slot.and_then(|slot| slot.slab.as_ref()).is_some(),
         PassKind::SegOverlay => slot.and_then(|slot| slot.labelmap.as_ref()).is_some(),
+        PassKind::SolidSurface => slot.and_then(|slot| slot.solid_surface.as_ref()).is_some(),
         PassKind::Stack => state.stored.is_none() || state.stored_uploaded,
     }
 }
@@ -6368,7 +6904,7 @@ fn viewport_is_stale(registry: &Registry, gpu: &[Option<GpuSlot>], index: usize)
                 None => false,
             }
         }
-        PassKind::VolumeRaycast => false,
+        PassKind::VolumeRaycast | PassKind::SolidSurface => false,
         _ => state.content_stale,
     }
 }
@@ -6474,7 +7010,7 @@ fn voi_of(pass: &Pass) -> VoiParams {
         Pass::Stack(stack) => stack.voi,
         Pass::VolumeRaycast(volume) => volume.voi,
         Pass::Slab(slab) => slab.voi,
-        Pass::SegOverlay(_) => VoiParams {
+        Pass::SegOverlay(_) | Pass::SolidSurface => VoiParams {
             center: 0.0,
             width: 1.0,
             slope: 1.0,

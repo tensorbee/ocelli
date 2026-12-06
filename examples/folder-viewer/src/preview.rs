@@ -393,6 +393,7 @@ impl PreviewError {
             Self::Modality => "modality",
             Self::Region => "region",
             Self::VideoFrameRequired => "video-frame-required",
+            Self::OverlayObject => "overlay-object",
         }
     }
 }
@@ -402,6 +403,9 @@ impl PreviewError {
 /// No variant carries bytes, names, or sample values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PreviewError {
+    /// Overlay objects have a separate selection path from scalar anatomy.
+    #[error("this object is a segmentation overlay and cannot open as an image")]
+    OverlayObject,
     /// The prepared video source needs an authorized worker plane upload.
     #[error("this video sample requires a decoded-plane upload")]
     VideoFrameRequired,
@@ -771,11 +775,54 @@ impl MaskRefusal {
     }
 }
 
+/// Source identity and plane retained when the cached frame replaces its Part 10 bytes.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct SegSourceEvidence {
+    pub sop_class: String,
+    pub sop_instance: String,
+    pub reference_system: String,
+    pub geometry: FrameGeometry,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SegSourceEvidence {
+    fn read(
+        object: &DefaultDicomObject,
+        multi: &MultiframeMetadata<'_>,
+        index: usize,
+    ) -> Option<Box<Self>> {
+        use crate::segmentation::uid;
+        let sop_class = uid(object, SOP_CLASS).ok()?;
+        let sop_instance = uid(object, SOP_INSTANCE).ok()?;
+        let reference_system = uid(object, FRAME_OF_REFERENCE).ok()?;
+        if sop_class != object.meta().media_storage_sop_class_uid()
+            || sop_instance != object.meta().media_storage_sop_instance_uid()
+        {
+            return None;
+        }
+        Some(Box::new(Self {
+            sop_class: sop_class.to_owned(),
+            sop_instance: sop_instance.to_owned(),
+            reference_system: reference_system.to_owned(),
+            geometry: FrameGeometry::derive(multi, index).ok()?,
+        }))
+    }
+
+    pub(crate) fn charged_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.sop_class.capacity()
+            + self.sop_instance.capacity()
+            + self.reference_system.capacity()
+    }
+}
+
 /// One decoded frame held so a later window does not decode it again.
 ///
 /// The samples are decoder output. Display bytes are not stored, because a
 /// window change maps the decoded samples through their recipe again.
 pub(crate) struct HeldFrame {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) seg_source: Option<Box<SegSourceEvidence>>,
     /// Exactly one owned representation, never integer-described float bytes.
     pub(crate) pixels: HeldPixels,
     /// Request-independent chain inputs, or the refusal that blocks every window.
@@ -906,6 +953,8 @@ impl HeldFrame {
             return Err(PreviewError::Decode);
         }
         Ok(Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            seg_source: None,
             pixels: HeldPixels::ConvertedRgb(rgb),
             recipe: Ok(Recipe::Colour(ColourRecipe::ConvertedVideo { source_icc })),
             facts,
@@ -957,6 +1006,12 @@ impl HeldFrame {
                 .saturating_mul(size_of::<ocelli_pixel::Rgb>())
                 .saturating_add(self.facts.as_ref().map_or(0, FrameFacts::heap_bytes)),
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let pixels = pixels.saturating_add(
+            self.seg_source
+                .as_deref()
+                .map_or(0, SegSourceEvidence::charged_bytes),
+        );
         // Packed facts heaps are a pre-existing omission, outside this change.
         pixels
             .saturating_add(size_of::<Self>())
@@ -1009,8 +1064,17 @@ pub(crate) fn held_from_video_luma(
     let dimensions = ImageDimensions::new(height, width).map_err(|_| PreviewError::Attribute)?;
     let description = StoredPixelDescription::new(dimensions, layout, stored_bits);
     let frame_index = usize::try_from(index).map_err(|_| PreviewError::Frame)?;
-    let prepared = prepare_held(parsed.object(), &description, &luma, frame_index, None);
+    let prepared = prepare_held(
+        parsed.object(),
+        &description,
+        &luma,
+        frame_index,
+        project_metadata(parsed.object()),
+        None,
+    );
     Ok(HeldFrame {
+        #[cfg(not(target_arch = "wasm32"))]
+        seg_source: None,
         pixels: HeldPixels::Packed(PackedPixels {
             samples: luma,
             description,
@@ -1145,6 +1209,9 @@ fn frame_parts(
     frame: u32,
     encoding: PixelDataEncoding,
 ) -> Result<(FrameParts, FrameDesc), PreviewError> {
+    if overlay_kind(object).is_some() {
+        return Err(PreviewError::OverlayObject);
+    }
     let rows = required_u16(object, ROWS)?;
     let columns = required_u16(object, COLUMNS)?;
     let height = u32::from(rows);
@@ -1260,7 +1327,7 @@ fn held_from_samples(
     samples: Vec<u8>,
     frame_index: usize,
     decoded: DecodeFacts,
-    colour: Option<(MetadataSet, Result<ColourRecipe, PreviewError>)>,
+    inputs: HeldInputs,
     mask: Result<Option<PresentationMask>, MaskRefusal>,
     shutter_absent_value: bool,
 ) -> Result<HeldFrame, PreviewError> {
@@ -1271,7 +1338,14 @@ fn held_from_samples(
         .ok()
         .and_then(|mask| mask.as_ref())
         .map_or(0, PresentationMask::overlay_set_bits);
-    let prepared = prepare_held(object, &parts.description, &samples, frame_index, colour);
+    let prepared = prepare_held(
+        object,
+        &parts.description,
+        &samples,
+        frame_index,
+        inputs.metadata,
+        inputs.colour,
+    );
     let mut description = parts.description;
     if decoded.photometric == DecodedPhotometric::Rgb {
         description.layout = SampleLayout::new(
@@ -1291,6 +1365,8 @@ fn held_from_samples(
         .map_err(|_| PreviewError::Attribute)?;
     }
     Ok(HeldFrame {
+        #[cfg(not(target_arch = "wasm32"))]
+        seg_source: inputs.seg_source,
         pixels: HeldPixels::Packed(PackedPixels {
             samples,
             description,
@@ -1340,28 +1416,44 @@ where
     // Prepare owned colour inputs once, before the cache decides which
     // unread frame makes room. A palette's actual capacity is part of that
     // admission, not an extra discovered only when the frame is stored.
+    let metadata = project_metadata(object);
     let colour = if matches!(
         parts.description.layout.photometric_interpretation(),
         PhotometricInterpretation::Monochrome1 | PhotometricInterpretation::Monochrome2
     ) {
         None
     } else {
-        let metadata = project_metadata(object)?;
-        let recipe = ColourRecipe::new(
-            &metadata,
+        Some(ColourRecipe::new(
+            metadata.as_ref().map_err(|error| *error)?,
             parts.description,
             decoded.encoding,
             decoded.photometric,
             decoded.layout,
-        );
-        Some((metadata, recipe))
+        ))
     };
     let overhead = colour
         .as_ref()
-        .map_or_else(monochrome_held_overhead, |(_, recipe)| {
+        .map_or_else(monochrome_held_overhead, |recipe| {
             size_of::<HeldFrame>()
                 .saturating_add(recipe.as_ref().map_or(0, ColourRecipe::heap_bytes))
         });
+    #[cfg(not(target_arch = "wasm32"))]
+    let seg_source = metadata.as_ref().ok().and_then(|metadata| {
+        let multi = MultiframeMetadata::new(metadata).ok()?;
+        SegSourceEvidence::read(object, &multi, frame_index)
+    });
+    #[cfg(not(target_arch = "wasm32"))]
+    let overhead = overhead.saturating_add(
+        seg_source
+            .as_deref()
+            .map_or(0, SegSourceEvidence::charged_bytes),
+    );
+    let inputs = HeldInputs {
+        metadata,
+        colour,
+        #[cfg(not(target_arch = "wasm32"))]
+        seg_source,
+    };
     prepare_samples(samples, parts.expected, overhead, acquire)?;
     on_samples(samples.capacity());
     decode_frame(
@@ -1391,7 +1483,7 @@ where
         taken,
         frame_index,
         decoded,
-        colour,
+        inputs,
         mask,
         shutter_absent_value,
     )
@@ -1458,6 +1550,13 @@ where
     Ok(())
 }
 
+struct HeldInputs {
+    metadata: Result<MetadataSet, PreviewError>,
+    colour: Option<Result<ColourRecipe, PreviewError>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    seg_source: Option<Box<SegSourceEvidence>>,
+}
+
 struct Prepared {
     recipe: Result<Recipe, PreviewError>,
     facts: Result<FrameFacts, PreviewError>,
@@ -1471,13 +1570,10 @@ fn prepare_held(
     description: &StoredPixelDescription,
     samples: &[u8],
     frame_index: usize,
-    colour: Option<(MetadataSet, Result<ColourRecipe, PreviewError>)>,
+    metadata: Result<MetadataSet, PreviewError>,
+    colour_recipe: Option<Result<ColourRecipe, PreviewError>>,
 ) -> Prepared {
     let photometric = description.layout.photometric_interpretation();
-    let (metadata, colour_recipe) = match colour {
-        Some((metadata, recipe)) => (Ok(metadata), Some(recipe)),
-        None => (project_metadata(object), None),
-    };
     let metadata = match metadata {
         Ok(metadata) => metadata,
         Err(error) => {
@@ -2289,6 +2385,40 @@ fn voi_present(recipe: &MonochromeRecipe) -> Result<bool, PreviewError> {
 fn part10_error(_error: ParseError) -> PreviewError {
     // `ParseError` is non-exhaustive. Every refusal is the same preview answer.
     PreviewError::NotPart10
+}
+
+/// Recognize the overlay Storage SOP classes before trying their image fields.
+/// Either declared identity bars scalar admission if the two disagree. The
+/// overlay reader independently checks exact agreement before ingest.
+pub(crate) fn overlay_kind(object: &DefaultDicomObject) -> Option<&'static str> {
+    fn overlay_class(uid: &str) -> Option<&'static str> {
+        match uid.trim_end_matches('\0') {
+            "1.2.840.10008.5.1.4.1.1.66.4" => Some("segmentation"),
+            "1.2.840.10008.5.1.4.1.1.66.5" => Some("surface"),
+            "1.2.840.10008.5.1.4.1.1.66.7" => Some("seg-labelmap"),
+            "1.2.840.10008.5.1.4.1.1.481.3" => Some("rtstruct"),
+            _ => None,
+        }
+    }
+
+    let dataset = object.get(SOP_CLASS).and_then(|value| value.to_str().ok());
+    let meta = object.meta().media_storage_sop_class_uid();
+    let kind = dataset
+        .as_deref()
+        .and_then(overlay_class)
+        .or_else(|| overlay_class(meta))?;
+    if kind != "segmentation" {
+        return Some(kind);
+    }
+    let category = object
+        .get(Tag(0x0062, 0x0001))
+        .and_then(|value| value.to_str().ok());
+    Some(match category.as_deref().map(str::trim) {
+        Some("BINARY") => "seg-binary",
+        Some("FRACTIONAL") => "seg-fractional",
+        Some("LABELMAP") => "seg-labelmap",
+        _ => "segmentation",
+    })
 }
 
 fn photometric(object: &DefaultDicomObject) -> Result<PhotometricInterpretation, PreviewError> {
@@ -3971,7 +4101,9 @@ impl InspectParts {
         let rows = optional_u32(object, ROWS)?;
         let columns = optional_u32(object, COLUMNS)?;
         let frames = frame_count(object).unwrap_or(0);
-        let monochrome = (photometric_text == "MONOCHROME1" || photometric_text == "MONOCHROME2")
+        let overlay = overlay_kind(object);
+        let monochrome = overlay.is_none()
+            && (photometric_text == "MONOCHROME1" || photometric_text == "MONOCHROME2")
             && samples == 1
             && rows > 0
             && columns > 0
@@ -4014,6 +4146,9 @@ impl InspectParts {
             &sendable_uid(optional_text(object, SOP_CLASS).ok().flatten()),
             false,
         );
+        if let Some(kind) = overlay {
+            push_field(&mut out, "overlayKind", kind, false);
+        }
         push_field(
             &mut out,
             "studyUid",
@@ -4105,13 +4240,15 @@ impl InspectParts {
         );
         out.push_str(",\"monochrome\":");
         out.push_str(if monochrome { "true" } else { "false" });
-        let colour = photometric(object).ok().is_some_and(|space| match space {
-            PhotometricInterpretation::Monochrome1 | PhotometricInterpretation::Monochrome2 => {
-                false
-            }
-            PhotometricInterpretation::PaletteColor => samples == 1,
-            _ => samples == 3,
-        }) && rows > 0
+        let colour = overlay.is_none()
+            && photometric(object).ok().is_some_and(|space| match space {
+                PhotometricInterpretation::Monochrome1 | PhotometricInterpretation::Monochrome2 => {
+                    false
+                }
+                PhotometricInterpretation::PaletteColor => samples == 1,
+                _ => samples == 3,
+            })
+            && rows > 0
             && columns > 0
             && frames > 0;
         out.push_str(",\"colour\":");

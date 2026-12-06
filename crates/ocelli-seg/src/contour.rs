@@ -10,7 +10,8 @@ use ocelli_core::{Pt, World};
 
 use crate::brush::same_number;
 use crate::contour_edit::{IndexPoint, inside_polygon, on_segment};
-use crate::labelmap::LabelColourLut;
+use crate::labelmap::{LabelColourLut, Rgba8};
+use crate::surface_cut::SurfaceCutSegment;
 
 /// DICOM PS3.3 C.8.8.6 Contour Geometric Type, as a value rather than a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,29 +26,46 @@ pub enum ContourGeometricType {
     ClosedPlanar,
 }
 
+/// Coordinates relative to a held patient plane. X and y are tangential
+/// millimetres, and z is signed distance from the plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContourPlane {}
+
 /// The world XY plane a contour is drawn on.
+pub type PlaneFrame = ContourFrame<World>;
+
+/// The held patient plane's frame in its own millimetre basis.
+pub type LocalContourFrame = ContourFrame<ContourPlane>;
+
+/// A contour frame with its coordinate space carried by its origin.
 ///
 /// Column `c` is half-away rounding of `(x - origin.x) / spacing_x_mm`.
 /// Row `r` is the same formula on `y`. 0.5 becomes 1 and -0.5 becomes -1.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PlaneFrame {
-    /// Patient millimetres of pixel `(0, 0)`.
-    pub origin: Pt<World>,
+pub struct ContourFrame<S> {
+    /// Millimetres of pixel `(0, 0)`.
+    pub origin: Pt<S>,
     /// Millimetres per column. Must be finite and greater than zero.
     pub spacing_x_mm: f64,
     /// Millimetres per row. Must be finite and greater than zero.
     pub spacing_y_mm: f64,
 }
 
+/// A contour in patient coordinates.
+pub type Contour = ContourPath<World>;
+
+/// A contour in the selected plane's tangential and normal coordinates.
+pub type LocalContour = ContourPath<ContourPlane>;
+
 /// One contour. Segment 0 is background and has no colour.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Contour {
+pub struct ContourPath<S> {
     /// Segment number. Numbers start at 1.
     pub segment: u16,
     /// How the points connect.
     pub kind: ContourGeometricType,
-    /// Patient millimetres, in order.
-    pub points: Vec<Pt<World>>,
+    /// Millimetres in the contour's coordinate space, in order.
+    pub points: Vec<Pt<S>>,
 }
 
 /// Why a contour was not written.
@@ -68,6 +86,8 @@ pub enum ContourError {
     Frame,
     /// The destination is not four bytes per pixel.
     OutputLength,
+    /// The requested contour cut exceeds its workspace allowance.
+    Budget,
 }
 
 /// Write the contour stroke into `out`.
@@ -79,9 +99,9 @@ pub enum ContourError {
 ///
 /// [`ContourError`] when the contour, the frame or the destination cannot
 /// be drawn.
-pub fn present_contour(
-    contour: &Contour,
-    frame: &PlaneFrame,
+pub fn present_contour<S>(
+    contour: &ContourPath<S>,
+    frame: &ContourFrame<S>,
     lut: &LabelColourLut,
     width: u32,
     height: u32,
@@ -129,7 +149,118 @@ pub fn present_contour(
     Ok(())
 }
 
-/// Cut `contour` by the patient plane `z = plane_z`.
+/// Write one surface's cut strokes in its held plane. Shared and
+/// overlapping pixels receive the colour once. An empty cut clears out.
+///
+/// # Errors
+///
+/// An invalid destination or endpoint is refused before writing.
+pub fn stroke_surface_cut(
+    segments: &[SurfaceCutSegment],
+    frame: &LocalContourFrame,
+    colour: Rgba8,
+    extent: [u32; 2],
+    out: &mut [u8],
+) -> Result<(), ContourError> {
+    check_frame(frame)?;
+    let [width, height] = extent;
+    if width == 0 || height == 0 {
+        return Err(ContourError::Empty);
+    }
+    let bytes = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .ok_or(ContourError::OutputLength)?;
+    if out.len() != bytes {
+        return Err(ContourError::OutputLength);
+    }
+    let width = i32::try_from(width).map_err(|_| ContourError::Frame)?;
+    let height = i32::try_from(height).map_err(|_| ContourError::Frame)?;
+    for [start, end] in segments {
+        project(frame, *start)?;
+        project(frame, *end)?;
+    }
+    let Rgba8 { r, g, b, a } = colour;
+    out.fill(0);
+    let mut raster = Raster {
+        pending: out,
+        width,
+        height,
+        colour: [r, g, b, a],
+    };
+    for [start, end] in segments {
+        let (x0, y0) = project(frame, *start)?;
+        let (x1, y1) = project(frame, *end)?;
+        stroke(&mut raster, x0, y0, x1, y1)?;
+    }
+    Ok(())
+}
+
+/// Keep a coincident RT path or cut a transverse closed ring at zero
+/// signed distance. An open path is drawn only when coincident. The
+/// caller owns the projected input allocation and passes its remaining
+/// workspace after that allocation.
+///
+/// # Errors
+///
+/// Returns a named refusal for a nondrawable path or workspace exhaustion.
+pub fn cut_rt_contour(
+    local: LocalContour,
+    available: usize,
+) -> Result<Option<LocalContour>, ContourError> {
+    let count = local.points.len();
+    if !kind_len(local.kind, count)
+        || local
+            .points
+            .iter()
+            .any(|point| !point.x.is_finite() || !point.y.is_finite() || !point.z.is_finite())
+        || local.kind == ContourGeometricType::OpenNonplanar
+    {
+        return Err(ContourError::Frame);
+    }
+    let stroke_bytes = size_of::<(i32, i32)>();
+    if local
+        .points
+        .iter()
+        .all(|point| point.z.to_bits() == 0.0_f64.to_bits())
+    {
+        let bytes = count
+            .checked_mul(stroke_bytes)
+            .ok_or(ContourError::Budget)?;
+        if bytes > available {
+            return Err(ContourError::Budget);
+        }
+        return Ok(Some(local));
+    }
+    if local.points.iter().all(|point| point.z > 0.0)
+        || local.points.iter().all(|point| point.z < 0.0)
+    {
+        return Ok(None);
+    }
+    if local.kind != ContourGeometricType::ClosedPlanar {
+        return Err(ContourError::OutOfPlane);
+    }
+    // Each source edge can emit at most two coordinates. The closed cut
+    // also orders emitted points and tests their intervening spans.
+    let emitted = count.checked_mul(2).ok_or(ContourError::Budget)?;
+    let points = emitted
+        .checked_mul(size_of::<(Pt<ContourPlane>, f64, usize)>() + stroke_bytes)
+        .ok_or(ContourError::Budget)?;
+    let ring = count
+        .checked_mul(size_of::<(Pt<ContourPlane>, IndexPoint)>())
+        .ok_or(ContourError::Budget)?;
+    if points.checked_add(ring).ok_or(ContourError::Budget)? > available {
+        return Err(ContourError::Budget);
+    }
+    match intersect_contour(&local, 0.0) {
+        Ok(cut) => Ok(Some(cut)),
+        Err(ContourError::Empty) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Cut `contour` where its coordinate space has `z = plane_z`.
 ///
 /// A point is on the plane when its Z bits match `plane_z`, so `-0.0` and
 /// `+0.0` stay different. A zero of the other sign adds no point. A crossing
@@ -154,7 +285,10 @@ pub fn present_contour(
 /// crossings, when a joined span leaves the ring, or when a ring in the
 /// cut plane joins a pair that is not a source edge.
 /// [`ContourError::Empty`] when the plane misses the contour.
-pub fn intersect_contour(contour: &Contour, plane_z: f64) -> Result<Contour, ContourError> {
+pub fn intersect_contour<S>(
+    contour: &ContourPath<S>,
+    plane_z: f64,
+) -> Result<ContourPath<S>, ContourError> {
     if !plane_z.is_finite() {
         return Err(ContourError::Frame);
     }
@@ -174,7 +308,7 @@ pub fn intersect_contour(contour: &Contour, plane_z: f64) -> Result<Contour, Con
         }
     }
     if entirely_on_plane {
-        return Ok(Contour {
+        return Ok(ContourPath {
             segment: contour.segment,
             kind: contour.kind,
             points: contour.points.clone(),
@@ -221,7 +355,7 @@ pub fn intersect_contour(contour: &Contour, plane_z: f64) -> Result<Contour, Con
     } else {
         ContourGeometricType::OpenPlanar
     };
-    Ok(Contour {
+    Ok(ContourPath {
         segment: contour.segment,
         kind,
         points: emitted,
@@ -232,10 +366,10 @@ pub fn intersect_contour(contour: &Contour, plane_z: f64) -> Result<Contour, Con
 ///
 /// The boolean is true only for an interpolated crossing. A vertex that
 /// already lies on the plane does not count.
-fn emit_segment(
-    out: &mut Vec<Pt<World>>,
-    start: Pt<World>,
-    end: Pt<World>,
+fn emit_segment<S>(
+    out: &mut Vec<Pt<S>>,
+    start: Pt<S>,
+    end: Pt<S>,
     plane_z: f64,
 ) -> Result<bool, ContourError> {
     let start_on = start.z.to_bits() == plane_z.to_bits();
@@ -280,7 +414,7 @@ fn emit_segment(
 }
 
 /// A closed ring emits its first vertex again from the last segment.
-fn close_ring(out: &mut Vec<Pt<World>>) {
+fn close_ring<S>(out: &mut Vec<Pt<S>>) {
     let Some(first) = out.first().copied() else {
         return;
     };
@@ -296,7 +430,7 @@ fn close_ring(out: &mut Vec<Pt<World>>) {
 ///
 /// The walk can start on a vertex in the middle. After the repeated end
 /// is dropped, the first and last points name the direction.
-fn order_along_chord(points: &mut [Pt<World>]) -> Result<(), ContourError> {
+fn order_along_chord<S>(points: &mut [Pt<S>]) -> Result<(), ContourError> {
     if points.len() < 2 {
         return Ok(());
     }
@@ -345,7 +479,7 @@ fn order_along_chord(points: &mut [Pt<World>]) -> Result<(), ContourError> {
     Ok(())
 }
 
-fn same_point(left: Pt<World>, right: Pt<World>) -> bool {
+fn same_point<S>(left: Pt<S>, right: Pt<S>) -> bool {
     left.x.to_bits() == right.x.to_bits()
         && left.y.to_bits() == right.y.to_bits()
         && left.z.to_bits() == right.z.to_bits()
@@ -355,10 +489,10 @@ fn same_point(left: Pt<World>, right: Pt<World>) -> bool {
 ///
 /// A source edge that already lies on the plane is the boundary, so that
 /// span stays. Any other span is kept only when its midpoint is inside.
-fn refuse_gap_outside_ring(
-    contour: &Contour,
+fn refuse_gap_outside_ring<S>(
+    contour: &ContourPath<S>,
     plane_z: f64,
-    emitted: &[Pt<World>],
+    emitted: &[Pt<S>],
 ) -> Result<(), ContourError> {
     if emitted.len() < 2 {
         return Ok(());
@@ -420,12 +554,12 @@ fn refuse_gap_outside_ring(
 ///
 /// Those vertices are not emitted. They still divide the span, so a gap
 /// between them is tested on its own.
-fn span_splits(
-    contour: &Contour,
+fn span_splits<S>(
+    contour: &ContourPath<S>,
     plane_z: f64,
-    start: Pt<World>,
-    end: Pt<World>,
-) -> Result<Vec<Pt<World>>, ContourError> {
+    start: Pt<S>,
+    end: Pt<S>,
+) -> Result<Vec<Pt<S>>, ContourError> {
     let mut splits = Vec::new();
     splits.push(start);
     for point in &contour.points {
@@ -442,11 +576,7 @@ fn span_splits(
     Ok(splits)
 }
 
-fn strictly_between_xy(
-    point: Pt<World>,
-    start: Pt<World>,
-    end: Pt<World>,
-) -> Result<bool, ContourError> {
+fn strictly_between_xy<S>(point: Pt<S>, start: Pt<S>, end: Pt<S>) -> Result<bool, ContourError> {
     if same_xy(point, start) || same_xy(point, end) {
         return Ok(false);
     }
@@ -462,15 +592,15 @@ fn strictly_between_xy(
     .map_err(|_| ContourError::Frame)
 }
 
-fn same_xy(left: Pt<World>, right: Pt<World>) -> bool {
+fn same_xy<S>(left: Pt<S>, right: Pt<S>) -> bool {
     same_number(left.x, right.x) && same_number(left.y, right.y)
 }
 
-fn pair_is_on_plane_edge(
-    contour: &Contour,
+fn pair_is_on_plane_edge<S>(
+    contour: &ContourPath<S>,
     plane_z: f64,
-    start: Pt<World>,
-    end: Pt<World>,
+    start: Pt<S>,
+    end: Pt<S>,
 ) -> bool {
     let count = contour.points.len();
     for index in 0..count {
@@ -494,7 +624,7 @@ fn pair_is_on_plane_edge(
     false
 }
 
-fn midpoint(start: Pt<World>, end: Pt<World>) -> Result<Pt<World>, ContourError> {
+fn midpoint<S>(start: Pt<S>, end: Pt<S>) -> Result<Pt<S>, ContourError> {
     let x = start.x * 0.5 + end.x * 0.5;
     let y = start.y * 0.5 + end.y * 0.5;
     let z = start.z * 0.5 + end.z * 0.5;
@@ -512,7 +642,7 @@ enum DropAxis {
 }
 
 /// Drop the largest normal axis. A tie drops Z before Y.
-fn drop_axis(points: &[Pt<World>]) -> Result<DropAxis, ContourError> {
+fn drop_axis<S>(points: &[Pt<S>]) -> Result<DropAxis, ContourError> {
     let mut nx = 0.0_f64;
     let mut ny = 0.0_f64;
     let mut nz = 0.0_f64;
@@ -547,7 +677,7 @@ fn drop_axis(points: &[Pt<World>]) -> Result<DropAxis, ContourError> {
     }
 }
 
-fn dropped_pair(point: Pt<World>, axis: DropAxis) -> (f64, f64) {
+fn dropped_pair<S>(point: Pt<S>, axis: DropAxis) -> (f64, f64) {
     match axis {
         DropAxis::X => (point.y, point.z),
         DropAxis::Y => (point.x, point.z),
@@ -555,7 +685,7 @@ fn dropped_pair(point: Pt<World>, axis: DropAxis) -> (f64, f64) {
     }
 }
 
-fn push_unique(out: &mut Vec<Pt<World>>, point: Pt<World>) {
+fn push_unique<S>(out: &mut Vec<Pt<S>>, point: Pt<S>) {
     if let Some(last) = out.last()
         && same_point(*last, point)
     {
@@ -610,7 +740,7 @@ fn kind_len(kind: ContourGeometricType, count: usize) -> bool {
     }
 }
 
-fn check_frame(frame: &PlaneFrame) -> Result<(), ContourError> {
+fn check_frame<S>(frame: &ContourFrame<S>) -> Result<(), ContourError> {
     if !frame.origin.x.is_finite() || !frame.origin.y.is_finite() || !frame.origin.z.is_finite() {
         return Err(ContourError::Frame);
     }
@@ -623,7 +753,7 @@ fn check_frame(frame: &PlaneFrame) -> Result<(), ContourError> {
     Ok(())
 }
 
-fn project(frame: &PlaneFrame, point: Pt<World>) -> Result<(i32, i32), ContourError> {
+fn project<S>(frame: &ContourFrame<S>, point: Pt<S>) -> Result<(i32, i32), ContourError> {
     if !point.x.is_finite() || !point.y.is_finite() || !point.z.is_finite() {
         return Err(ContourError::Frame);
     }
@@ -769,44 +899,65 @@ struct Raster<'a> {
 
 fn stroke(
     raster: &mut Raster<'_>,
-    mut x0: i32,
-    mut y0: i32,
+    x0: i32,
+    y0: i32,
     x1: i32,
     y1: i32,
 ) -> Result<bool, ContourError> {
     let dx = i64::from(x1) - i64::from(x0);
     let dy = i64::from(y1) - i64::from(y0);
-    let adx = dx.checked_abs().ok_or(ContourError::Frame)?;
-    let ady = dy.checked_abs().ok_or(ContourError::Frame)?;
-    let sx: i32 = if dx >= 0 { 1 } else { -1 };
-    let sy: i32 = if dy >= 0 { 1 } else { -1 };
-    let mut err = adx.checked_sub(ady).ok_or(ContourError::Frame)?;
-    let limit = u64::try_from(adx)
-        .map_err(|_| ContourError::Frame)?
-        .saturating_add(u64::try_from(ady).map_err(|_| ContourError::Frame)?)
-        .saturating_add(1);
-    let mut steps = 0_u64;
+    let x_major = dx.abs() >= dy.abs();
+    let (major, minor, run, rise, extent) = if x_major {
+        (x0, y0, dx, dy, raster.width)
+    } else {
+        (y0, x0, dy, dx, raster.height)
+    };
+    if run == 0 {
+        return plot(raster, x0, y0);
+    }
+    let major = i64::from(major);
+    let minor = i64::from(minor);
+    let step = run.signum();
+    let rise_step = rise.signum();
+    let length = run.abs();
+    let last_visible = i64::from(extent) - 1;
+    let (near, far) = if step > 0 {
+        (-major, last_visible - major)
+    } else {
+        (major - last_visible, major)
+    };
+    let first = near.max(0);
+    let last = far.min(length);
+    if first > last {
+        return Ok(false);
+    }
+
+    // Start at the original directed Bresenham phase. Rounding a clipped
+    // endpoint would change the half-step tie and the visible stroke.
+    let period = 2 * length;
+    let delta = 2 * rise.abs();
+    let initial = i128::from(first) * i128::from(delta) + i128::from(length - 1);
+    let period_wide = i128::from(period);
+    let offset = i64::try_from(initial / period_wide).map_err(|_| ContourError::Frame)?;
+    let mut phase = i64::try_from(initial % period_wide).map_err(|_| ContourError::Frame)?;
+    let mut along_minor = minor + rise_step * offset;
     let mut painted = false;
-    loop {
-        steps = steps.saturating_add(1);
-        if steps > limit {
-            return Err(ContourError::Frame);
-        }
-        if plot(raster, x0, y0)? {
-            painted = true;
-        }
-        if x0 == x1 && y0 == y1 {
-            break;
-        }
-        let e2 = err.checked_mul(2).ok_or(ContourError::Frame)?;
-        let neg_dy = ady.checked_neg().ok_or(ContourError::Frame)?;
-        if e2 > neg_dy {
-            err = err.checked_sub(ady).ok_or(ContourError::Frame)?;
-            x0 = x0.checked_add(sx).ok_or(ContourError::Frame)?;
-        }
-        if e2 < adx {
-            err = err.checked_add(adx).ok_or(ContourError::Frame)?;
-            y0 = y0.checked_add(sy).ok_or(ContourError::Frame)?;
+    for i in first..=last {
+        let along_major = major + step * i;
+        let (x, y) = if x_major {
+            (along_major, along_minor)
+        } else {
+            (along_minor, along_major)
+        };
+        painted |= plot(
+            raster,
+            i32::try_from(x).map_err(|_| ContourError::Frame)?,
+            i32::try_from(y).map_err(|_| ContourError::Frame)?,
+        )?;
+        phase += delta;
+        if phase >= period {
+            phase -= period;
+            along_minor += rise_step;
         }
     }
     Ok(painted)
