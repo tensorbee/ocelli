@@ -22,8 +22,10 @@ configured DICOMweb service.
 - Fuse two monochrome volumes in one acquired or orthographic MPR pane.
   Choose the second series from the base pane’s **Overlay** picker or use
   **Use as fusion overlay** in the DICOMweb panel. The series must share a
-  Frame of Reference UID. Window, opacity and palette controls are separate
-  for each volume. Fusion requires compatible WebGPU or WebGL2 formats.
+  Frame of Reference UID. A directly selected DICOMweb overlay must come
+  from a different series in the base volume’s study. Adjust window, opacity
+  and palette for each volume. Fusion requires compatible WebGPU or WebGL2
+  formats.
 - Measure distances and regions, inspect pixel values, and use histograms
   and metadata to understand the selected image. Save supported marks and key
   images as DICOM documents.

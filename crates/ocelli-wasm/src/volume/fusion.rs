@@ -335,6 +335,16 @@ impl VolumeWorker {
     }
 }
 
+fn compare_fusion_frame(expected: &mut Option<String>, actual: &str) -> Result<(), VolumeRefusal> {
+    if actual.is_empty() || expected.as_deref().is_some_and(|frame| frame != actual) {
+        return Err(VolumeRefusal::FusionFrame);
+    }
+    if expected.is_none() {
+        *expected = Some(actual.to_owned());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tickets {
     use super::{FusionPairs, FusionTicket, VolumeRefusal};
@@ -372,14 +382,4 @@ mod tickets {
         assert_eq!(pairs.ticket(0, 10, 3), Err(VolumeRefusal::FusionStale));
         assert_eq!(pairs.ticket(0, 11, 4), Ok(new));
     }
-}
-
-fn compare_fusion_frame(expected: &mut Option<String>, actual: &str) -> Result<(), VolumeRefusal> {
-    if actual.is_empty() || expected.as_deref().is_some_and(|frame| frame != actual) {
-        return Err(VolumeRefusal::FusionFrame);
-    }
-    if expected.is_none() {
-        *expected = Some(actual.to_owned());
-    }
-    Ok(())
 }

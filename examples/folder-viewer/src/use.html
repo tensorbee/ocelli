@@ -950,7 +950,7 @@ for candidate in candidates {
       <h3>Fuse two series</h3>
       <ol>
         <li>Settle the base in an acquired or named MPR plane. For DICOMweb, Display the base series and let its MPR plane draw.</li>
-        <li>In the base cell's Overlay picker, choose another settled MPR cell or a folder series. For DICOMweb, select an instance in the source panel and choose Use as fusion overlay. A DICOMweb base and a directly selected DICOMweb overlay must be different series from the same study.</li>
+        <li>In the base cell's Overlay picker, choose another settled MPR cell or a folder series. For DICOMweb, select an instance in the source panel and choose Use as fusion overlay. A directly selected DICOMweb overlay must come from a different series in the base volume’s study.</li>
         <li>Adjust the base and overlay separately with Level, Width, Function, Invert, Opacity and Palette. Move the pointer over the image to read the patient position and both available stored values. Choose End fusion to return to the base plane.</li>
       </ol>
       <p>Both volumes must declare the same nonempty Frame of Reference UID. Fusion uses the base plane's spacing and reports absent samples separately for each volume. The viewer supports one fused cell, requires compatible WebGPU or WebGL2 formats and offers no registration. See <a href="/more#fusion">fusion availability and verification</a>.</p>
