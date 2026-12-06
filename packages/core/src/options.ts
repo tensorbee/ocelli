@@ -18,7 +18,7 @@ import type {
 import type { WadoInstanceRequest } from "./instance-bytes.js";
 import type { PointerDispatchOptions } from "./pointer.js";
 import type { ResidentFrameRequest } from "./frame-cache.js";
-import type { SecondaryCaptureRequest } from "./secondary-capture.js";
+import type { RenderedSecondaryCapture, SecondaryCaptureRequest } from "./secondary-capture.js";
 import type { KeyObjectRequest } from "./tid2010.js";
 import type { VideoSourceOptions, VideoDicomwebRequest } from "./video.js";
 
@@ -164,6 +164,27 @@ type MissingSecondaryCapture = Exclude<
 >;
 const secondaryCaptureComplete: [MissingSecondaryCapture] extends [never] ? true : never = true;
 
+export const RENDERED_SECONDARY_CAPTURE_KEYS = [
+  "sourceStudy",
+  "sources",
+  "series",
+  "instance",
+  "columns",
+  "rows",
+  "format",
+  "pixelAspectRatio",
+  "pixels",
+  "identity",
+] as const satisfies readonly (keyof RenderedSecondaryCapture)[];
+
+type MissingRenderedSecondaryCapture = Exclude<
+  keyof RenderedSecondaryCapture,
+  (typeof RENDERED_SECONDARY_CAPTURE_KEYS)[number]
+>;
+const renderedSecondaryCaptureComplete: [MissingRenderedSecondaryCapture] extends [never]
+  ? true
+  : never = true;
+
 export const FRAME_COMMIT_META_KEYS = [
   "viewport",
   "columns",
@@ -241,6 +262,7 @@ export const OPTION_LISTS_COMPLETE =
   wadoInstanceComplete &&
   keyObjectComplete &&
   secondaryCaptureComplete &&
+  renderedSecondaryCaptureComplete &&
   frameCommitComplete &&
   residentFrameComplete &&
   videoSourceComplete &&
@@ -257,6 +279,7 @@ export const OPTION_KEY_LISTS: Readonly<Record<string, readonly string[]>> = {
   WadoInstanceRequest: WADO_INSTANCE_REQUEST_KEYS,
   KeyObjectRequest: KEY_OBJECT_REQUEST_KEYS,
   SecondaryCaptureRequest: SECONDARY_CAPTURE_REQUEST_KEYS,
+  RenderedSecondaryCapture: RENDERED_SECONDARY_CAPTURE_KEYS,
   FrameCommitMeta: FRAME_COMMIT_META_KEYS,
   ResidentFrameRequest: RESIDENT_FRAME_REQUEST_KEYS,
   VideoSourceOptions: VIDEO_SOURCE_OPTION_KEYS,

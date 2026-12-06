@@ -133,17 +133,35 @@ impl VolumeWorker {
             },
         ))?;
 
-        let new_base = held_base
+        let mut new_base = held_base
             .is_none()
             .then(|| self.build_residency(base.series, available, false))
             .transpose()?;
-        // Construction already checks the assembled size from headers.
-        // Deduct the first resident allocation before allocating the second.
-        let remaining =
-            available.saturating_sub(new_base.as_ref().map_or(0, |volume| volume.bytes));
-        let new_overlay = (!shared && held_overlay.is_none())
-            .then(|| self.build_residency(overlay.series, remaining, false))
-            .transpose()?;
+        // Both owners must fit simultaneously. A second source whose voxel
+        // allocation cannot fit may retry once after the optional references
+        // from the first have been released. The header check refuses before
+        // allocating that second volume.
+        let new_overlay = if !shared && held_overlay.is_none() {
+            let remaining =
+                available.saturating_sub(new_base.as_ref().map_or(0, |volume| volume.bytes));
+            match self.build_residency(overlay.series, remaining, false) {
+                Err(VolumeRefusal::Volume(VolumeError::ResidencyExceeded { .. }))
+                    if let Some(base) = new_base.as_mut()
+                        && base.capture_sources.is_some() =>
+                {
+                    base.drop_capture_sources();
+                    self.build_residency(
+                        overlay.series,
+                        available.saturating_sub(base.bytes),
+                        false,
+                    )
+                    .map(Some)?
+                }
+                result => result.map(Some)?,
+            }
+        } else {
+            None
+        };
         let back = held_base
             .or(new_base.as_ref())
             .ok_or(VolumeRefusal::UnknownResidency)?;

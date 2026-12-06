@@ -33,8 +33,8 @@ configured DICOMweb service.
   Segmentation outlines on local acquired stacks and MPR planes. Use a
   compatible GPU to orbit an opaque triangle surface in 3D.
 - Measure distances and regions, inspect pixel values, and use histograms
-  and metadata to understand the selected image. Save supported marks and key
-  images as DICOM documents.
+  and metadata to understand the selected image. Save supported marks, key
+  images and rendered views as DICOM documents.
 - Open supported JPEG XL JPEG Recompression images from a local folder or
   DICOMweb. The viewer restores the original baseline JPEG for decoding.
 - Show supported DICOM overlays and display shutters, play supported video

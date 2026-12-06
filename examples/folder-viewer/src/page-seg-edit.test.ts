@@ -20,6 +20,34 @@ function page(names: string[], globals: Record<string, unknown>) {
 }
 
 describe("working segmentation page ownership", () => {
+  it("keeps pending GSPS editable and blocks only the applied presentation and its held history", async () => {
+    const image = { info: { monochrome: true } };
+    const remove = vi.fn();
+    const sync = vi.fn();
+    const notice = { textContent: "" };
+    const vp = { cell: 0, interpolation: 0, pendingPresentation: { abort: { abort: vi.fn() } } };
+    const plain = { ...vp, cell: 1, pendingPresentation: null };
+    const context = page(["segEditorPresentationReason", "segEditorReason", "runSegEdit", "retirePresentation"], {
+      currentImage: () => image, remoteOwns: () => false, mprCell: () => false,
+      videoImage: () => false, drawable: () => true, segEditUnavailable: new Set(),
+      viewports: [vp, plain], activeCell: 0, segEditJob: null, historyLocked: () => false,
+      syncSegEditor: sync, segNotice: notice, vp, plain, remove
+    });
+    const reason = "Clear the presentation state to edit a segmentation.";
+    expect(runInContext("segEditorReason(vp)", context)).toBe("");
+    runInContext("vp.presentationState = { root: { remove }, canvas: { width: 2, height: 2 } }", context);
+    expect(runInContext("segEditorReason(vp)", context)).toBe(reason);
+    expect(runInContext("segEditorReason(plain)", context)).toBe("");
+    await expect(runInContext('runSegEdit(vp, { kind: "brush" })', context)).resolves.toBe(false);
+    await expect(runInContext('runSegEdit(plain, { kind: "undo" }, null, { owner: { cell: 0 } })', context))
+      .resolves.toBe(false);
+    expect(notice.textContent).toBe(reason);
+    expect(runInContext("retirePresentation(vp)", context)).toBe(true);
+    expect(remove).toHaveBeenCalledOnce();
+    expect(sync).toHaveBeenCalledOnce();
+    expect(runInContext("segEditorReason(vp)", context)).toBe("");
+  });
+
   it("reports BINARY SEG renumbering and omitted original IDs in both export encodings", async () => {
     expect(html.match(/<select id="seg-colour">([\s\S]*?)<\/select>/)?.[1])
       .toContain('<option value="none">No colour</option>');

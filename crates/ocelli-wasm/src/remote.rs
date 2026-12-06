@@ -1042,6 +1042,38 @@ impl StagedDecode {
         self.store_checks(report)
     }
 
+    /// Export the bounded DICOM provenance for one exact staged image frame.
+    /// Only an explicit capture asks for this, and no pixel bytes enter the reply.
+    pub fn capture_provenance(
+        &self,
+        study: &str,
+        series: &str,
+        instance: &str,
+        frame: u32,
+    ) -> Result<String, RemoteError> {
+        let staged = match self.staged.as_ref() {
+            Some(StagedSource::Image(staged)) => staged,
+            Some(StagedSource::Waveform(_)) => return Err(RemoteError::NotImage),
+            None => return Err(RemoteError::NotStaged),
+        };
+        if staged.expected.study_uid != study
+            || staged.expected.series_uid != series
+            || staged.expected.instance_uid != instance
+        {
+            return Err(RemoteError::WrongUid);
+        }
+        if frame >= staged.frames {
+            return Err(RemoteError::Frame);
+        }
+        ocelli_dicom::rendered_capture_provenance_json(
+            &staged.parsed,
+            &staged.expected,
+            frame,
+            staged.frames,
+        )
+        .ok_or(RemoteError::Attribute)
+    }
+
     #[cfg(any(test, not(target_arch = "wasm32")))]
     fn store_checks(&mut self, report: String) -> Result<u32, ChecksError> {
         let len = u32::try_from(report.len()).map_err(|_| ChecksError::ReportBudget)?;
@@ -2500,6 +2532,18 @@ mod exports {
         .ok_or_else(|| JsValue::from_str("not-staged"))?
     }
 
+    #[wasm_bindgen(js_name = capture_provenance)]
+    pub fn capture_provenance(
+        study: &str,
+        series: &str,
+        instance: &str,
+        frame: u32,
+    ) -> Result<String, String> {
+        with(|staged| staged.capture_provenance(study, series, instance, frame))
+            .ok_or_else(|| refused(RemoteError::NotStaged))?
+            .map_err(refused)
+    }
+
     #[wasm_bindgen(js_name = metadata)]
     pub fn metadata(study: &str, series: &str, instance: &str) -> Result<u32, String> {
         with(|staged| staged.metadata(study, series, instance))
@@ -2727,6 +2771,34 @@ mod metadata_tests {
         body.extend(file);
         body.extend(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
         body
+    }
+
+    #[test]
+    fn capture_provenance_is_bounded_to_exact_retained_image_and_frame()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut staged = stage(&native_file(false));
+        let json = staged
+            .capture_provenance(STUDY, SERIES, INSTANCE, 0)
+            .map_err(RemoteError::code)?;
+        assert!(json.contains(&format!(r#""sourceStudy":"{STUDY}""#)));
+        assert!(json.contains(&format!(r#""instance":"{INSTANCE}""#)));
+        assert!(json.contains(&format!(r#""patientName":"{SENTINEL}""#)));
+        assert!(json.contains(r#""patientBirthDate":"""#));
+        assert!(!json.contains("referencedFrame"));
+        assert_eq!(
+            staged.capture_provenance(STUDY, SERIES, "2.25.100", 0),
+            Err(RemoteError::WrongUid)
+        );
+        assert_eq!(
+            staged.capture_provenance(STUDY, SERIES, INSTANCE, 1),
+            Err(RemoteError::Frame)
+        );
+        assert!(staged.release_body() > 0);
+        assert_eq!(
+            staged.capture_provenance(STUDY, SERIES, INSTANCE, 0),
+            Err(RemoteError::NotStaged)
+        );
+        Ok(())
     }
 
     fn stage(file: &[u8]) -> StagedDecode {

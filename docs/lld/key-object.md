@@ -1,7 +1,7 @@
 # Key object and secondary capture
 
-**F-IDs that contributed:** F-196, F-215
-**Last updated:** 2026-11-08
+**F-IDs that contributed:** F-196, F-215, F-258
+**Last updated:** 2026-12-06
 
 `writeKeyObject` and `readKeyObject` live in `packages/core`. dcmjs 0.52.2 writes one Key Object Selection document. The SOP class is `1.2.840.10008.5.1.4.1.1.88.59`. The template identifier is 2010. PS3.16 TID 2010 row 1 is the coded title `(113000, DCM, "Of Interest")`. The caller title is row 7, `(113012, DCM, "Key Object Description")`. Row 10 was one COMPOSITE reference until F-215, which writes a reference to an image storage class as an IMAGE item, row 8, a waveform storage class as a WAVEFORM item, row 9, and any other class as a COMPOSITE item, row 10. The image classes follow one rule: every class of PS3.4 Table B.5-1 whose IOD Module Table in PS3.3 includes the Image Pixel Module, C.7.6.3, or its floating point form, C.7.6.24, and the retired image storage classes of PS3.6 Annex A. Each entry in `tid2010.ts` names the IOD section it was checked against, in the 2026d edition. The waveform classes are those whose IOD includes the Waveform Module, C.10.9. A class added to the standard later is COMPOSITE until the list is extended. The reader returns that title and the referenced SOP class and instance. A TID 1500 document returns nothing. Changing only the template identifier to 1500 returns nothing. An empty title, a title of only spaces, or an empty UID returns nothing. Study, series and the document instance must be synthetic `2.25` values. The referenced instance is any well-formed DICOM UID. There is no patient module and no Rust twin.
 
@@ -14,3 +14,27 @@ F-215 adds `writeKeyObjects` and `readKeyObjects` for many references under one 
 The F-196 writers are a TID 2010 content-tree round trip and an 8-bit secondary-capture pixel round trip. They are not complete Key Object Selection or Secondary Capture information objects. The key-object writer omits Current Requested Procedure Evidence Sequence, Content Date, Content Time, Instance Number and Series Number. The secondary-capture writer stores Instance Number 1 and omits Series Number. Both omit the Type 2 Patient Name and Patient ID. A conformant receiver may refuse the files.
 
 The example page shows the title Key image, the referenced CT SOP, and pixels 0, 1, 2, 3.
+
+## Rendered Secondary Capture
+
+`writeRenderedSecondaryCapture` accepts a settled raster as 8-bit
+MONOCHROME2 or interleaved RGB bytes, its exact columns and rows, the
+source study and verified image references, and patient and study
+attributes. Each reference carries its series UID, SOP class UID and SOP
+instance UID, with an optional one-based Referenced Frame Number. The
+caller supplies new, distinct `2.25` series and instance UIDs. The writer
+returns a PS3.10 Secondary Capture Image Storage object
+(1.2.840.10008.5.1.4.1.1.7) with PS3.3 A.8.1's required Type 2
+attributes, WSD Conversion Type, DERIVED and SECONDARY Image Type, and
+the Source Image Sequence. Text uses UTF-8 (ISO_IR 192). Pixel Data has
+VR OB, with one zero pad byte when its byte count is odd. An optional
+`pixelAspectRatio` carries the relative vertical and horizontal pixel
+sizes in Pixel Aspect Ratio (0028,0034). Both values must be positive
+DICOM integers. The pair supplies display shape without physical spacing.
+
+The writer checks the DICOM UID fields, attribute values, reference
+uniqueness, format, dimensions and exact byte count. Its raster limit is
+8,388,608 pixels. It returns `null` for an invalid capture and refuses
+unknown option keys through Core's usual option validator. Captures keep
+the source study context. Apply any required de-identification before
+sharing a capture.

@@ -8,6 +8,7 @@ import { ensureViewerBinary, longEl, median, shortEl, startViewer } from "../../
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
 import { GPU_ARGS, GPU_COUNT_WRAP, TIER_C_ARGS } from "./gpu_env.mjs";
 import { choosePicker } from "./select-picker.mjs";
+import { isEntryPoint } from "../../../../tools/bench/src/paths.mjs";
 
 const CELL = '.cell[data-cell="0"]';
 const CANVAS = `${CELL} .mpr-plane`;
@@ -1232,4 +1233,6 @@ async function main() {
   }
 }
 
-await main();
+export { drag, mode, observedTier, setup, writeFixture };
+
+if (isEntryPoint(import.meta.url)) await main();

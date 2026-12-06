@@ -390,11 +390,20 @@ fn the_page_offers_a_folder_picker() -> Result<(), String> {
     if !page.contains("if (!live || live.revision !== revision) return;") {
         return Err("a measure reply is applied without the revision check".to_owned());
     }
-    // PS3.3 10.7.1.3: the first Pixel Spacing value is the row spacing, the
-    // vertical distance between rows, and the second is the column spacing.
-    // The display stretches x by the column spacing and y by the row spacing.
-    if !page.contains("return { x: facts.column / least, y: facts.row / least };") {
-        return Err("the display aspect does not follow row and column spacing".to_owned());
+    // PS3.3 C.7.6.3.1.7 and 10.7.1.3: pixel aspect and spacing both put the
+    // vertical extent first. The display stretches x by the column extent
+    // and y by the row extent.
+    for derivation in [
+        "const row = facts?.pixelAspectRatio?.[0] ?? facts?.row;",
+        "const column = facts?.pixelAspectRatio?.[1] ?? facts?.column;",
+        "const least = Math.min(row, column);",
+        "return { x: column / least, y: row / least };",
+    ] {
+        if !page.contains(derivation) {
+            return Err(format!(
+                "the page lacks this display aspect derivation: {derivation}"
+            ));
+        }
     }
     for used in [
         "const pictureW = Math.max(1, imageWidth * scale * aspectX);",
@@ -842,7 +851,7 @@ fn the_page_and_the_module_read_the_same_document_classes() -> Result<(), String
         }
     }
     if !page.contains("const documents = found.filter((row) => DOCUMENT_CLASSES.includes((row.info || {}).sopClassUid));")
-        || !page.contains("groupSeries(found.filter((row) => !documents.includes(row)));")
+        || !page.contains("groupSeries(found.filter((row) => !documents.includes(row) && (row.info || {}).sopClassUid !== GSPS_CLASS));")
     {
         return Err("the page does not take documents out of the series list".to_owned());
     }

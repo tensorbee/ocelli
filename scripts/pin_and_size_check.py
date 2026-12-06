@@ -949,6 +949,7 @@ VOLUME_EXPORTS = (
     "volume_extents",
     "volume_residency",
     "volume_refusal_code",
+    "volume_capture_provenance",
     # D1 and S1's lead ruling after slice 3b review pass 6: the last slab
     # refusal's own maximum, the value the refusal reply carries in its
     # own field, never written into the cell.
@@ -967,6 +968,7 @@ VOLUME_EXPORTS = (
     "publishCpuCanvas",
     "publishCpuColor",
     "publishCpuInteraction",
+    "publishCpuStamped",
     # F-246's interpolation setter, which the volume worker never calls,
     # because tier C refuses a linear raster as SecondInterpolant.
     "setCpuInterpolation",

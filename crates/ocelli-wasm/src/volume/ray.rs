@@ -39,6 +39,10 @@ pub(super) struct AppliedRay {
 }
 
 impl AppliedRay {
+    pub(super) fn camera(self) -> VolumeRayCamera {
+        self.camera
+    }
+
     fn write_record(&self, record: &DataView, at: usize, residency: u32) {
         record.set_uint32_endian(at, 0, true);
         write_counter(record, at + 4, u64::from(residency));
@@ -160,6 +164,7 @@ struct AppearanceFacts {
     centre: [f64; 3],
     brick_uploads: u64,
     submissions: u64,
+    presented: bool,
 }
 
 impl AppearanceFacts {
@@ -180,7 +185,7 @@ impl AppearanceFacts {
         reply.set_float32_endian(20, self.controls.shade.diffuse(), true);
         let planes = self.controls.planes();
         reply.set_uint32_endian(24, u32::try_from(planes.len()).unwrap_or_default(), true);
-        reply.set_uint32_endian(28, 0, true);
+        reply.set_uint32_endian(28, u32::from(self.presented), true);
         for (lane, coordinate) in self.centre.into_iter().enumerate() {
             reply.set_float64_endian(32 + lane * 8, coordinate, true);
         }
@@ -270,17 +275,17 @@ impl VolumeWorker {
                 }
                 set_ray_appearance(graph, ctx, row, candidate)?;
                 staged = true;
-                present_ray_appearance(graph, ctx, row)?;
+                let presented = present_ray_appearance(graph, ctx, row)?;
                 if !graph.volume_ray_surface_settled(row, held.camera.extent) {
                     return Err(VolumeRefusal::RayNotPresented);
                 }
-                Ok((graph.brick_uploads(), graph.submissions()))
+                Ok((graph.brick_uploads(), graph.submissions(), presented))
             });
         // The edited Tier B canvas copies last, so a refusal cannot
         // display the candidate. Restore the held uniforms before the
         // next tick. Even a refused restoration copy retains the old
         // bitmap and leaves submitted rows dirty for another draw.
-        let (brick_uploads, submissions) = match result {
+        let (brick_uploads, submissions, presented) = match result {
             Ok(counters) => counters,
             Err(refusal) => {
                 if staged && !glue::device_lost() {
@@ -307,6 +312,7 @@ impl VolumeWorker {
             centre: [point.x, point.y, point.z],
             brick_uploads,
             submissions,
+            presented,
         })
     }
 
@@ -527,9 +533,9 @@ fn present_ray_appearance(
     graph: &mut RenderGraph,
     ctx: &GpuContext,
     row: ViewportId,
-) -> Result<(), VolumeRefusal> {
+) -> Result<bool, VolumeRefusal> {
     if !graph.dirty(row).map_err(graph_refusal)?.any() {
-        return Ok(());
+        return Ok(false);
     }
     let outcome = graph.tick(ctx);
     if outcome == FrameOutcome::DeviceLost {
@@ -538,7 +544,7 @@ fn present_ray_appearance(
     if !tick_presented(graph, row, outcome) {
         return Err(VolumeRefusal::RayNotPresented);
     }
-    Ok(())
+    Ok(true)
 }
 
 fn open_row(viewport: u32, residency: &Residency, chain: &LutChain) -> Result<(), VolumeRefusal> {

@@ -282,6 +282,7 @@ const REQUEST_KEYS = {
   release: ["kind", "id", "generation"],
   "checks-part10": ["kind", "id", "body"],
   "checks-staged": ["kind", "id", "decodeGeneration", "study", "series", "instance"],
+  "capture-provenance": ["kind", "id", "decodeGeneration", "frame", "study", "series", "instance"],
   metadata: [
     "kind", "id", "requestToken", "generation", "decodeGeneration",
     "study", "series", "instance",
@@ -572,7 +573,7 @@ function validateRequest(data) {
     }
     if (data.body.byteLength > MAX_STAGED_BYTES) throw "too-large";
     request.body = data.body;
-  } else if (data.kind === "metadata" || data.kind === "checks-staged") {
+  } else if (data.kind === "metadata" || data.kind === "checks-staged" || data.kind === "capture-provenance") {
     if (data.kind === "metadata") {
       if (!Number.isSafeInteger(data.requestToken) || data.requestToken < 0) {
         throw invalid("InvalidValue", "metadata requestToken is not a request token");
@@ -590,6 +591,7 @@ function validateRequest(data) {
       }
     }
     request.decodeGeneration = data.decodeGeneration;
+    if (data.kind === "capture-provenance") request.frame = frameIndexOf(data);
     request.study = data.study;
     request.series = data.series;
     request.instance = data.instance;
@@ -1137,6 +1139,27 @@ async function replyFacts(request) {
   post({ kind: "facts", id: request.id, frame: request.frame, facts: kept.facts, aspect: kept.aspect, generation });
 }
 
+/** Project only the explicitly requested identity from the current stage. */
+function runCaptureProvenance(request) {
+  if (request.decodeGeneration !== generation) {
+    throw invalid("InvalidValue", "capture does not own the current source generation");
+  }
+  if (!staged) throw "not-staged";
+  const json = guarded("capture_provenance")(request.study, request.series, request.instance, request.frame);
+  if (typeof json !== "string" || json.length === 0 || json.length > 4096) throw "attribute";
+  let provenance;
+  try { provenance = JSON.parse(json); }
+  catch { throw "attribute"; }
+  const source = provenance?.sources?.[0];
+  if (provenance?.sourceStudy !== request.study || !Array.isArray(provenance.sources) || provenance.sources.length !== 1 ||
+      source?.series !== request.series || source.instance !== request.instance ||
+      (source.referencedFrame !== undefined && source.referencedFrame !== request.frame + 1)) {
+    throw "wrong-uid";
+  }
+  post({ kind: "captureProvenance", id: request.id, decodeGeneration: generation,
+    frame: request.frame, provenance });
+}
+
 /**
  * F-249. Answer one Headers sheet request from the staged instance's kept
  * parse.
@@ -1338,6 +1361,8 @@ async function dispatch(data) {
       await runRelease(request);
     } else if (request.kind === "metadata") {
       await runMetadata(request);
+    } else if (request.kind === "capture-provenance") {
+      runCaptureProvenance(request);
     } else if (request.kind === "checks-part10" || request.kind === "checks-staged") {
       await runChecks(request);
     } else {

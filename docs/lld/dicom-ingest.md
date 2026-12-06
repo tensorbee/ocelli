@@ -1,6 +1,6 @@
 # DICOM ingest
 
-**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260, F-259
+**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260, F-259, F-258
 **Last updated:** 2026-12-06
 
 `ocelli-dicom` owns the first ingest boundary. It accepts an in-memory DICOM
@@ -789,3 +789,19 @@ uncompressed reference, reversed by columns and reversed by rows. The ignored co
 projects the exact manifest-backed enhanced CT row through `MetadataSet` and
 `MultiframeMetadata`, then checks its frame count and distinct shared and
 per-frame source labels without reading attribute values into the assertion.
+
+## Grayscale presentation state
+
+F-258 accepts a bounded Grayscale Softcopy Presentation State from an
+Explicit or Implicit VR Little Endian Part 10 object. The reader checks
+the Media Storage and data set SOP identities, one referenced study,
+series and grayscale image or frame, a Scale to Fit displayed area and
+its spacing or aspect, and the supported modality transform, VOI and
+presentation shape. It validates graphic layers and their supported
+pixel-coordinate points, unfilled polylines and anchored text. The
+folder viewer's separate native action verifies the selected source
+identity before applying the grayscale chain to stored samples and
+returns the crop, graphic coordinates and exact pixel aspect when it fits
+DICOM integer storage. A refused presentation state leaves the accepted
+raster in place. Successful DICOMweb stack activation clears the applied
+local state and cancels an unfinished local preview.

@@ -144,8 +144,8 @@
  * maximum out, the field absent, N1's lead ruling after slice 3b review
  * pass 7, the drawn record riding beside it under `drawn`.
  *
- * Volume worker to page, always plain data, never an ArrayBuffer and never
- * a transfer list:
+ * Volume worker to page, with a DICOM Blob only on explicit capture. No
+ * framebuffer, ArrayBuffer or transfer list leaves the worker:
  *
  *   status     { kind, id, ok, code?, name?, generation, residencyId?,
  *               ... }                   every lifecycle reply, construct
@@ -288,6 +288,8 @@ const REQUEST_KEYS = {
   cursor: ["kind", "id", "source", "targets"],
   release: ["kind", "id", "generation", "series", "viewport"],
   status: ["kind", "id"],
+  capture: ["kind", "id", "generation", "series", "viewport", "revision", "view"],
+  "cancel-capture": ["kind", "id", "generation", "viewport"],
 };
 
 /** The cursor message's nested own-key allowlists, one per source kind
@@ -532,6 +534,16 @@ let poisoned = false;
 let lastTrapCode = 0;
 /** The bound cells, viewport id to the cell's stored generation. */
 const cells = new Map();
+const CAPTURE_MUTATIONS = new Set([
+  "stage", "construct", "plane", "slab", "ray", "window", "resize", "release",
+  "rayAppearance", "seg-selection", "solid-camera", "solid-resize",
+  "fusion-prepare", "fusion", "fusion-release",
+]);
+
+// Recovery can redraw other cells. An asynchronous capture must observe
+// the same device epoch as the request it started from.
+let captureDeviceEpoch = 0;
+let capturePublication = 0;
 
 function post(message) {
   self.postMessage(message);
@@ -765,6 +777,13 @@ function drainRing() {
           event.index = header.getFloat64(payload + 12, true);
           event.horizontal = header.getFloat32(payload + 20, true);
           event.vertical = header.getFloat32(payload + 24, true);
+        }
+      }
+      if (kind === KIND_PRESENTED && event.mode !== undefined) {
+        const cell = cells.get(viewport);
+        if (cell) {
+          cell.capturePublication = ++capturePublication;
+          cell.captureResidency = residency;
         }
       }
       events.push(event);
@@ -1344,6 +1363,18 @@ function validateRequest(data) {
       request.residencyId = u32Field(data.residencyId, "residencyId");
       request.expectedRevision = u32Field(data.expectedRevision, "expectedRevision");
     }
+  } else if (data.kind === "capture") {
+    request.generation = u32Field(data.generation, "generation");
+    request.series = u32Field(data.series, "series");
+    request.viewport = u32Field(data.viewport, "viewport");
+    request.view = u32Field(data.view, "view");
+    if (request.view > 3 || !Number.isSafeInteger(data.revision) || data.revision < 0) {
+      throw invalid("InvalidValue", "the capture source stamp is invalid");
+    }
+    request.revision = data.revision;
+  } else if (data.kind === "cancel-capture") {
+    request.generation = u32Field(data.generation, "generation");
+    request.viewport = u32Field(data.viewport, "viewport");
   } else if (data.kind === "probe") {
     request.generation = u32Field(data.generation, "generation");
     request.series = u32Field(data.series, "series");
@@ -1451,7 +1482,9 @@ async function runStage(request) {
       }
       throw error;
     });
-    cells.set(request.viewport, { generation: request.generation, canvas: request.canvas });
+    cells.set(request.viewport, {
+      generation: request.generation, canvas: request.canvas, captureRevision: request.id,
+    });
     // The test-only arming point of D8, the decode pair's shape: the
     // production volume build does not export panic_probe_trigger, the
     // panic-probe build does, and the call happens after the bind
@@ -1476,7 +1509,10 @@ async function runStage(request) {
     throw invalid("InvalidOptions", "a replacement stage names no bound cell");
   }
   forgetSolid(request.viewport);
-  if (bound.generation !== request.generation) bound.fractionalResizeUnpresented = false;
+  if (bound.generation !== request.generation) {
+    bound.fractionalResizeUnpresented = false;
+    bound.capturePublication = 0;
+  }
   bound.generation = request.generation;
   post({
     kind: "status", id: request.id, ok: true,
@@ -1689,7 +1725,9 @@ function runSegSelection(request) {
     throw refusal;
   }
   if (request.style === 4) {
-    cells.get(request.viewport).solid = { series: request.series, residencyId: residency, segRevision: revision };
+    const cell = cells.get(request.viewport);
+    cell.capturePublication = 0;
+    cell.solid = { series: request.series, residencyId: residency, segRevision: revision };
     postSolid(request, residency, revision);
     return;
   }
@@ -1748,6 +1786,7 @@ async function runSolidChange(request) {
 }
 
 async function recoverVolume() {
+  captureDeviceEpoch += 1;
   let rebuilt;
   try {
     rebuilt = await guardedAsync("volumeRecover");
@@ -1802,6 +1841,7 @@ function runPlane(request) {
     return;
   }
   forgetSolid(request.viewport);
+  rememberCaptureExtent(cells.get(request.viewport));
   const record = requireExport("volume_facts")(request.viewport);
   const facts = parseFactsRecord(record);
   const generation = cellGeneration(request.viewport);
@@ -1876,7 +1916,9 @@ function runSlab(request) {
     return;
   }
   forgetSolid(request.viewport);
-  cells.get(request.viewport).fractionalResizeUnpresented = false;
+  const cell = cells.get(request.viewport);
+  cell.fractionalResizeUnpresented = false;
+  rememberCaptureExtent(cell);
   const record = requireExport("volume_slab_facts")(request.viewport);
   post({
     kind: "slabFacts", id: request.id, ok: true,
@@ -2021,11 +2063,12 @@ function readRayAppearance(record) {
   const ambient = record.getFloat32(16, true);
   const diffuse = record.getFloat32(20, true);
   const count = record.getUint32(24, true);
+  const presented = record.getUint32(28, true);
   const centre = rayTriple(record, 32);
   const brickUploads = readRayCounter(record, 56);
   const submissions = readRayCounter(record, 64);
   if (!opacity || !colour || ![ambient, diffuse].every((weight) => weight >= 0 && weight <= 1)
-    || count > MAX_RAY_CLIP_PLANES || record.getUint32(28, true) !== 0 || !centre.every(Number.isFinite)
+    || count > MAX_RAY_CLIP_PLANES || presented > 1 || !centre.every(Number.isFinite)
     || !Number.isSafeInteger(brickUploads) || !Number.isSafeInteger(submissions) || submissions === 0) {
     throw named("ray-not-presented", "the ray did not return valid applied appearance facts");
   }
@@ -2038,7 +2081,7 @@ function readRayAppearance(record) {
     }
     return { originMm, normal };
   });
-  return { opacity, colour, ambient, diffuse, planes, centre, brickUploads, submissions };
+  return { opacity, colour, ambient, diffuse, planes, centre, brickUploads, submissions, presented: presented === 1 };
 }
 
 function rayAppearanceMatches(facts, change) {
@@ -2070,8 +2113,14 @@ function runRayAppearance(request) {
     throw named(REFUSAL_NAMES.get(code) ?? "unknown-refusal", "the ray appearance refused");
   }
   if (record.getUint32(4, true) !== residency) throw named("wrong-residency", "the applied appearance names a different residency");
-  const facts = readRayAppearance(record);
+  const { presented, ...facts } = readRayAppearance(record);
   if (!rayAppearanceMatches(facts, request.change)) throw named("ray-not-presented", "the ray did not apply the requested appearance");
+  if (presented) {
+    const cell = cells.get(request.viewport);
+    rememberCaptureExtent(cell);
+    cell.capturePublication = ++capturePublication;
+    cell.captureResidency = residency;
+  }
   post({ kind: "rayAppearanceFacts", id: request.id, ok: true, viewport: request.viewport,
     generation: request.generation, residencyId: residency, ...facts });
 }
@@ -2091,6 +2140,10 @@ function replyRay(request, residency, record, at) {
     return;
   }
   forgetSolid(request.viewport);
+  const cell = cells.get(request.viewport);
+  rememberCaptureExtent(cell);
+  cell.capturePublication = ++capturePublication;
+  cell.captureResidency = residency;
   post({
     kind: "rayFacts", id: request.id, ok: true, residencyId: residency,
     viewport: request.viewport, generation: cellGeneration(request.viewport),
@@ -2132,7 +2185,10 @@ function runWindow(request) {
   const acquired = cell.fractionalResizeUnpresented
     ? parseAcquiredFacts(requireExport("volume_acquired_facts")(residency, request.viewport))
     : null;
-  if (acquired) cell.fractionalResizeUnpresented = false;
+  if (acquired) {
+    cell.fractionalResizeUnpresented = false;
+    rememberCaptureExtent(cell);
+  }
   post({
     kind: "status", id: request.id, ok: true,
     viewport: request.viewport, residencyId: residency,
@@ -2146,6 +2202,10 @@ async function runResize(request) {
   requireCell(request.viewport);
   checkedGeneration(request.viewport, request.generation);
   const cell = cells.get(request.viewport);
+  // Resizing can clear a canvas before a late copy reports refusal.
+  // A later accepted draw or resize must qualify its dimensions again.
+  cell.captureWidth = 0;
+  cell.captureHeight = 0;
   const gpu = await guardedAsync(
     "resizeVolumeCanvas",
     request.viewport, cell.canvas,
@@ -2170,6 +2230,7 @@ async function runResize(request) {
     throw error;
   });
   cell.fractionalResizeUnpresented = false;
+  rememberCaptureExtent(cell);
   post({
     kind: "status", id: request.id, ok: true,
     viewport: request.viewport, generation: cellGeneration(request.viewport), gpu,
@@ -2381,6 +2442,8 @@ async function runFusion(request) {
     return;
   }
 
+  // Paired pixels must never be exported with ordinary single-source references.
+  cells.get(request.viewport).capturePublication = 0;
   const width = reply.getUint32(20, true);
   const height = reply.getUint32(24, true);
   const rect = [reply.getFloat32(28, true), reply.getFloat32(32, true),
@@ -2500,6 +2563,60 @@ function residencyHandleOf(series) {
   }
 }
 
+function rememberCaptureExtent(cell) {
+  cell.captureWidth = cell.canvas.width;
+  cell.captureHeight = cell.canvas.height;
+}
+
+/** Start the lazy encoder without blocking the FIFO. A later render,
+ * resize, release, or recover can invalidate the capture while it loads. */
+function runCapture(request) {
+  requireCell(request.viewport);
+  checkedGeneration(request.viewport, request.generation);
+  const cell = cells.get(request.viewport);
+  const residencyId = requireResidency(request.series);
+  const { revision, generation, viewport } = request;
+  const epoch = captureDeviceEpoch;
+  const publication = cell.capturePublication;
+  const { captureWidth: width, captureHeight: height } = cell;
+  cell.captureId = request.id;
+  const reply = (result) => {
+    if (!poisoned) post({ kind: "capture", id: request.id, viewport,
+      generation, residencyId, revision, publication, width, height, ...result });
+  };
+  const current = () => !poisoned && captureDeviceEpoch === epoch &&
+    cells.get(viewport) === cell && cell.generation === generation && !cell.solid &&
+    !cell.fractionalResizeUnpresented &&
+    cell.captureRevision === revision && cell.captureId === request.id &&
+    cell.capturePublication === publication && publication > 0 &&
+    cell.captureResidency === residencyId && width > 0 && height > 0 &&
+    cell.captureWidth === width && cell.captureHeight === height &&
+    cell.canvas.width === width && cell.canvas.height === height &&
+    residencyHandleOf(request.series) === residencyId;
+  if (!current()) {
+    reply({ ok: false, name: "capture-superseded" });
+    cell.captureId = null;
+    return;
+  }
+  import("/lib/rendered-capture.js").then(({ encodeRenderedCanvas }) => {
+    if (cell.captureId !== request.id) return;
+    if (!current()) {
+      reply({ ok: false, name: "capture-superseded" });
+      return;
+    }
+    const json = requireExport("volume_capture_provenance")(residencyId, viewport, request.view);
+    if (!json) {
+      reply({ ok: false, name: "capture-source" });
+      return;
+    }
+    reply(encodeRenderedCanvas(cell.canvas, JSON.parse(json)));
+  }).catch(() => {
+    if (cell.captureId === request.id) reply({ ok: false, name: "capture-raster" });
+  }).finally(() => {
+    if (cell.captureId === request.id) cell.captureId = null;
+  });
+}
+
 async function dispatch(data) {
   if (poisoned) {
     post({ kind: "trap", code: lastTrapCode });
@@ -2508,6 +2625,12 @@ async function dispatch(data) {
   let request = null;
   try {
     request = validateRequest(data);
+    if (CAPTURE_MUTATIONS.has(request.kind)) {
+      const cell = cells.get(request.viewport);
+      if (cell && (request.kind === "stage" || cell.generation === request.generation)) {
+        cell.captureRevision = request.id;
+      }
+    }
     if (request.kind === "stage") {
       await runStage(request);
     } else if (request.kind === "bytes") {
@@ -2542,6 +2665,13 @@ async function dispatch(data) {
       runWindow(request);
     } else if (request.kind === "resize") {
       await runResize(request);
+    } else if (request.kind === "capture") {
+      runCapture(request);
+    } else if (request.kind === "cancel-capture") {
+      const cell = cells.get(request.viewport);
+      if (cell?.generation === request.generation && cell.captureId === request.id) {
+        cell.captureId = null;
+      }
     } else if (request.kind === "probe") {
       runProbe(request);
     } else if (request.kind === "cursor") {
