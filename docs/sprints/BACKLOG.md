@@ -438,7 +438,7 @@ their actual viewer workflow and matrix evidence before completion.
 | F-248 | E38.43 | S48 | Image and region histograms in the showcase | All | 3w | F-202, F-245, F-075, F-211 | done |
 | F-249 | E38.44 | S48 | Searchable recursive metadata browser in the showcase | All | 4w | F-202, F-245, F-225 | done |
 | F-250 | E38.45 | S48 | Metadata comparison and copy in the showcase | All | 2w | F-249 | done |
-| F-251 | E38.46 | S50 | Labelmap, contour and surface segmentation displays in the showcase | All | 5w | F-203, F-202, F-245, F-064, F-065, F-066, F-255 | pending |
+| F-251 | E38.46 | S50 | Labelmap, contour and surface segmentation displays in the showcase | All | 5w | F-203, F-202, F-245, F-064, F-065, F-066, F-255 | done |
 | F-252 | E38.47 | S49 | Patient-space linked cursor in the showcase | All | 4w | F-203, F-209, F-088 | done |
 | F-253 | E38.48 | S49 | MIP, MinIP and average slab controls in the showcase | All | 6w | F-203, F-054 | done |
 | F-254 | E38.49 | S50 | Patient-space multi-volume fusion in the showcase | All | 5w | F-203, F-056 | done |

@@ -7197,3 +7197,58 @@ recorded with those observations.
 
 **User-facing documentation.** Product README, Use and More describe
 opacity, colour, shading, clips and their tier availability.
+
+## F-251, Segmentation display in the showcase, completed 2026-12-06
+
+**What was built.** The folder viewer draws native BINARY SEG, RT Structure
+Set and admitted triangle-based Surface Segmentation on local acquired
+stacks and compatible local MPR planes. Source references and patient
+coordinates determine alignment. An admitted Surface Segmentation can
+open as an opaque 3D mesh on WebGPU or WebGL2. A compatible selected
+DICOMweb segmentation can outline a local MPR plane. An invalid or
+unavailable replacement preserves the current view.
+
+**HLD sections implemented.** 7 for rendering tiers, 19 for patient-space
+volume representation, 22 for the render graph and 26 for frame updates.
+
+**Deviations.** None added. The existing D-07 applies to the Tier C
+3D refusal.
+
+**Crates / packages modified.** `ocelli-dicom`, `ocelli-seg`,
+`ocelli-render`, `ocelli-wasm` and the folder viewer.
+
+**Tests added.** Tests cover source-frame conflicts, continuous BINARY
+bits, categorical outline, CIELab and alpha, contour cuts, oblique
+surface projection, mesh depth, selection limits, stale replies and
+release. The registered browser suite checks acquired display and the
+CPU MPR route through the release viewer. Equipped controls exercise
+actual WebGPU and WebGL2 and read the published canvas pixels.
+
+**Fixture provenance.** Synthetic Part 10 inputs use PS3.3 C.7.6.2.1.1
+for image-plane geometry, C.8.20 for Segmentation, C.8.8.6 for ROI
+contours and PS3.5 section 8.2 for least-significant-bit-first order.
+Independent fixtures check actual DICOM values and expected pixel
+locations before the viewer accepts them.
+
+**Verification.** Verified worker `1fdd90ca` and integrated `cab4875f`
+have the same source tree. All 30 floor gates, the approved corpus,
+the full registered Chromium suite, 27 built boundary cases and the
+explicit CPU canvas check passed. See the
+[numbered acceptance record](../../.claude/handoffs/F-251-acceptance.md)
+and the [clearing review](../../.claude/reviews/F-251-independent-pass-3.md).
+
+**Corpus.** All 145 approved Mac corpus files verified and the
+standing shuffled MPEG-2 frame identity check passed.
+
+**Tier coverage.** WebGPU, ANGLE Metal WebGL2 and CPU drew the planar
+fixtures and accepted the same computed stroke and blend samples. The
+CPU path named its opaque 3D refusal. Matched native and RLE release
+measurements used the prescribed Apple M4 Max. The paired runs retain
+observed VM and scanner activity. The volume and shared decode modules
+were within their existing caps.
+
+**LLD updated.** Viewport, render graph, cache and feature availability.
+
+**User-facing documentation.** Product README, Use and More describe
+stack and MPR overlays, compatible DICOMweb selection, opaque 3D,
+zero slab thickness and the named format and tier limits.
