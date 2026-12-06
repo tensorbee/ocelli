@@ -19,7 +19,7 @@
 | F-260 | E38.55 | Browser-owned DICOM conformance checks in the showcase | All | 4w | done |
 | F-261 | E38.56 | Fractional between-slice stack sampling in the showcase | All | 3w | pending |
 | F-262 | E38.57 | One-viewer feature inventory, parity matrix and standing workflow gate | All | 3w | pending |
-| F-264 | E38.59 | Segmentation editing and DICOM interchange in the showcase | All | 5w | pending |
+| F-264 | E38.59 | Segmentation editing and DICOM interchange in the showcase | All | 5w | done |
 | F-273 | E38.64 | Reference scalar normalization for the equipped comparison | All | 3w | pending |
 | F-276 | E30.8 | Pyramid means across differing rescales and padding | Rust | 2w | done |
 | F-278 | E38.68 | Comparison page states what it is | TS | 1w | pending |

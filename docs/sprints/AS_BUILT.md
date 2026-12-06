@@ -7252,3 +7252,54 @@ were within their existing caps.
 **User-facing documentation.** Product README, Use and More describe
 stack and MPR overlays, compatible DICOMweb selection, opaque 3D,
 zero slab thickness and the named format and tier limits.
+
+## F-264, Segmentation editing and DICOM interchange in the showcase, completed 2026-12-06
+
+**What was built.** The folder viewer edits working BINARY segmentation on
+an admitted local acquired stack. It uses the acquired-frame patient
+transform, shares chronological history with annotations, and can
+download the committed mask as DICOM SEG. Sphere and between-slice
+operations require aligned frames and uniform projected IPP steps.
+The export reports source-number remapping and skipped uncoloured
+segments.
+
+**HLD sections implemented.** 16 for typed coordinates, 19 for image
+geometry and 22 for viewer input and publication.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-dicom`, `ocelli-pixel`,
+`ocelli-seg` and the folder viewer.
+
+**Tests added.** Native route controls check the two patient transforms,
+the projected footprint, threshold values, shared history, retirement
+and BINARY interchange. The browser suite exercises the visible editor,
+export, reimport and named unavailable paths.
+
+**Fixture provenance.** Synthetic sources and masks use PS3.3
+C.7.6.2.1.1 for image-plane geometry, C.7.6.16 for functional groups
+and C.8.20 for Segmentation. The W6 reference checks continuous
+least-significant-bit-first encoding under PS3.5 section 8.2. Pydicom,
+DCMTK and the existing F-251 provider independently read the emitted
+objects.
+
+**Verification.** The independently reviewed feature tree `b0693328`
+passed the 30 floor gates and approved corpus. The registered Chromium
+suite, explicit CPU canvas and the physical editing and reimport scopes
+passed. The integration changed only the earlier F-251 delivery records
+relative to verified implementation `31b5728b`. See the
+[numbered acceptance record](../../.claude/handoffs/F-264-acceptance.md)
+and the [clearing review](../../.claude/reviews/F-264-independent-pass-3.md).
+
+**Corpus.** All 145 approved Mac files verified, and the standing
+shuffled MPEG-2 frame identity check passed.
+
+**Tier coverage.** WebGPU, Metal WebGL2 and CPU exercised the same
+native edit and export route. MPR and DICOMweb entry gave named
+unavailable answers while preserving their own display paths.
+
+**LLD updated.** Feature availability and its index.
+
+**User-facing documentation.** Use and More describe local editing,
+shared history, export and reimport. The root README links to the
+viewer usage guidance.
