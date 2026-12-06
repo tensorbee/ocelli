@@ -7089,3 +7089,62 @@ the acquired display.
 
 **User-facing documentation.** README, Use and More describe the 3D
 viewport, its controls, supported sources and tier limits.
+
+## F-254, Patient-space multi-volume fusion, completed 2026-12-06
+
+**What was built.** The folder viewer fuses two supported volumes in
+one orthographic cell. The series share a DICOM Frame of Reference
+UID. A directly selected DICOMweb overlay must be a different series
+in the same study, with either a folder or DICOMweb base. The base
+plane defines the fitted rectangle and patient points. Each volume
+has its own window, invert and palette, and overlay opacity changes
+reuse the sampled planes. The probe reports stored values for both
+sources at one patient point. A named refusal retains the usable
+image and committed controls.
+
+**HLD sections implemented.** 7 for rendering tiers, 19 for volume
+representation, 22 for render graph ownership and 26 for batched
+render updates.
+
+**Deviations.** None added. The existing D-07 applies to Tier C.
+
+**Crates / packages modified.** `ocelli-volume`, `ocelli-render`,
+`ocelli-wasm`, the folder viewer and the benchmark harness.
+
+**Tests added.** Native and browser tests cover frame identity before
+geometry, exact physical spacing, independently windowed samples,
+opacity, missing samples, fitted probes, source lifetime, resize
+rollback, and device loss. The integrated fixture also exercises a
+refused then retried switch from fusion to 3D beside an ordinary
+viewport.
+
+**Fixture provenance.** Synthetic CT-like and PET-like Part 10
+series use PS3.3 C.7.6.2.1.1 for plane geometry. The paired fixture
+checks the four fitted pixel values and the four stored overlay
+values independently of the viewer.
+
+**Verification.** Reviewed worker `f9f162f1` passed the feature floor
+and corpus. The registered viewer-browser gate passed at `b33cfbe8`
+before its review-only successor. Integrated source `775d4d8c` adds
+the completed 3D composition. On both physical GPU tiers, refused 3D
+publication preserved the exact fused and peer pixels. The retry
+presented 3D before releasing the former fused pair. See the
+[numbered acceptance record](../../.claude/handoffs/F-254-acceptance.md)
+and [clearing review](../../.claude/reviews/F-254-independent-combined-pass-2.md).
+
+**Corpus.** All 145 approved Mac rows verified, including the standing
+shuffled MPEG-2 frame identity control.
+
+**Tier coverage.** Physical WebGPU and ANGLE Metal WebGL2 drew the
+fixture. Forced Tier C refused before staging. Native controls
+covered unsupported fusion formats. Direct observations of an
+otherwise-compatible GPU with an unsupported fusion format and
+physical WebGL2 device recreation remain unavailable. The approved
+AC16 alternative records missing qualified idle-host observations
+for both registered timing subjects.
+
+**LLD updated.** Volumes, render graph, viewport, feature availability
+and benchmarks.
+
+**User-facing documentation.** README, Use and More describe the
+sources, controls, matching Frame of Reference and GPU requirements.

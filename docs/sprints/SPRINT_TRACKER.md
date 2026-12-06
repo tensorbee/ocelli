@@ -264,6 +264,7 @@ Otherwise record `not measured` rather than inventing a capacity input.
 | F-294 | Product-only README and runnable JavaScript usage in the npm package | S50 | 1w | not measured | 2026-12-05 |
 | F-260 | Browser-owned DICOM conformance checks in the showcase | S50 | 4w | not measured | 2026-12-05 |
 | F-255 | Actual 3D volume viewport in the showcase | S50 | 6w | not measured | 2026-12-05 |
+| F-254 | Patient-space multi-volume fusion in the showcase | S50 | 5w | not measured | 2026-12-06 |
 
 ## S46 acceptance status correction, 2026-11-09
 
