@@ -2,17 +2,23 @@
 //!
 //! The retained owner contains only the completed WFM1 bytes and the proven
 //! identity. Parsing, calibration and framing remain shared DICOM providers.
+#[cfg(not(target_arch = "wasm32"))]
 use std::num::NonZeroU32;
 
-use ocelli_dicom::{
-    DefaultDicomObject, ExpectedInstanceIdentity, Tag, is_waveform_storage, read_waveform,
-    write_waveform_record,
-};
+#[cfg(target_arch = "wasm32")]
+use ocelli_dicom::ParsedDicom;
+use ocelli_dicom::{DefaultDicomObject, ExpectedInstanceIdentity, Tag, is_waveform_storage};
+#[cfg(not(target_arch = "wasm32"))]
+use ocelli_dicom::{read_waveform, write_waveform_record};
 
-use crate::remote::{MAX_STAGED_BYTES, RemoteError};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::remote::{MAX_STAGED_BYTES, RemoteError, matches_staged_identity};
 
 pub(crate) struct StagedWaveform {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) record: Vec<u8>,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) parsed: Option<Box<ParsedDicom>>,
     pub(crate) expected: ExpectedInstanceIdentity,
 }
 
@@ -23,6 +29,7 @@ pub(crate) fn is_waveform(object: &DefaultDicomObject) -> bool {
         .is_some_and(|uid| is_waveform_storage(uid.strip_suffix('\0').unwrap_or(&uid)))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn prepare(
     object: &DefaultDicomObject,
     expected: ExpectedInstanceIdentity,
@@ -40,6 +47,7 @@ pub(crate) fn prepare(
     Ok(StagedWaveform { record, expected })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl StagedWaveform {
     pub(crate) fn len_for(
         &self,
@@ -47,30 +55,20 @@ impl StagedWaveform {
         series: &str,
         instance: &str,
     ) -> Result<u32, RemoteError> {
-        if self.expected.study_uid != study
-            || self.expected.series_uid != series
-            || self.expected.instance_uid != instance
-        {
+        if !matches_staged_identity(&self.expected, study, series, instance) {
             return Err(RemoteError::WrongUid);
         }
         u32::try_from(self.record.len()).map_err(|_| RemoteError::Waveform("waveform-too-large"))
     }
 
     pub(crate) fn address(&self) -> u32 {
-        #[cfg(target_arch = "wasm32")]
-        {
-            u32::try_from(self.record.as_ptr().addr()).unwrap_or(0)
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            // Opaque native test address. Tests borrow record(), never
-            // dereference this token or allocate a second wire copy.
-            u32::from(!self.record.is_empty())
-        }
+        // Opaque native test address. Tests borrow record(), never
+        // dereference this token or allocate a second wire copy.
+        u32::from(!self.record.is_empty())
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 

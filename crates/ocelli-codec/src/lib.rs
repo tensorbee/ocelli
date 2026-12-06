@@ -38,9 +38,9 @@ pub use native::{NativeFrameIndex, RawDecoder, register_native_and_rle_decoders}
 pub use rle::RleDecoder;
 
 pub use registry::{
-    Capability, CodecError, DecodePhotometricInterpretation, DecodeSampleLayout, Decoder,
-    FrameDesc, FrameDescError, FrameDescInput, JpegLsPreset, KNOWN_TRANSFER_SYNTAXES, PixelDataVr,
-    PixelRepresentation, Registry, RegistryError,
+    Capability, CodecError, DecodePhotometricInterpretation, DecodeRefusal, DecodeSampleLayout,
+    Decoder, FrameDesc, FrameDescError, FrameDescInput, JpegLsPreset, KNOWN_TRANSFER_SYNTAXES,
+    PixelDataVr, PixelRepresentation, Registry, RegistryError,
 };
 
 /// The crate's own name.

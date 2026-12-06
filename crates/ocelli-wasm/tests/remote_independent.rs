@@ -682,6 +682,48 @@ fn stage_preset_fixture(route: &mut StagedDecode, body: &[u8]) {
     );
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn native_checks_public_api_preserves_the_staged_image() {
+    use ocelli_wasm::remote::RemoteError;
+
+    let mut route = StagedDecode::new();
+    let file = auto_window_fixture();
+    let length = u32::try_from(file.len()).unwrap_or_default();
+    let address = route.alloc(length);
+    route
+        .bulk_mut(address)
+        .unwrap_or_else(|| unreachable!("admitted local synthetic slot"))
+        .copy_from_slice(&file);
+    let local = route
+        .checks_part10(route.bulk_ticket(), length)
+        .unwrap_or_else(|_| unreachable!("valid local Checks report"));
+    assert!(local > 0);
+    assert_eq!(route.bulk_ticket(), 0);
+    assert_ne!(route.checks_ptr(), 0);
+    assert_eq!(route.release_checks(), 1);
+    assert_eq!(route.release_checks(), 0);
+
+    stage_preset_fixture(&mut route, &multipart(file));
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(400));
+    let samples = route.samples().to_vec();
+    assert!(route.metadata(STUDY, SERIES, INSTANCE).is_ok());
+    let metadata = route.metadata_rows().to_owned();
+    assert_eq!(
+        route.checks_staged(STUDY, SERIES, "2.25.9"),
+        Err(RemoteError::WrongUid.into())
+    );
+    assert_eq!(route.checks_ptr(), 0);
+    assert_eq!(route.checks_staged(STUDY, SERIES, INSTANCE), Ok(local));
+    assert_ne!(route.checks_ptr(), 0);
+    assert_eq!(route.parse_count(), 1);
+    assert_eq!(route.samples(), samples);
+    assert_eq!(route.metadata_rows(), metadata);
+    assert_eq!(route.release_body(), 1);
+    assert_eq!(route.checks_ptr(), 0);
+    assert_eq!(route.release_checks(), 0);
+}
+
 #[test]
 fn staged_ct_catalogue_uses_common_presets_without_a_second_parse_or_facts_change() {
     use ocelli_wasm::remote::RemoteError;
@@ -1806,24 +1848,30 @@ fn refused_icc_profiles_keep_device_rgb_and_name_their_kind() {
     }
 }
 
-/// AC8. A staged instance whose transfer syntax is JPEG XL JPEG
-/// Recompression, PS3.5 Annex A's `1.2.840.10008.1.2.4.111`, is known to
-/// the registry (`crates/ocelli-codec/src/registry.rs:38`'s
-/// `KNOWN_TRANSFER_SYNTAXES`) and unregistered in this build, so the stage
-/// refuses by name with `unsupported-syntax` and changes nothing. The
-/// worker stays usable: the same route stages and decodes a following
-/// valid instance, both before any draw and again after a settled one, so
-/// a refusal poisons nothing.
+/// AC8. The parser recognizes Encapsulated Uncompressed Explicit VR Little
+/// Endian, PS3.5 A.4.11. The image registry has no decoder for it. Both
+/// before the first draw and after settlement a named stage refusal frees
+/// its admitted storage and the same route can decode a following image.
 #[test]
-fn a_jpeg_xl_jpeg_recompression_stage_refuses_by_name_and_the_worker_stays_usable() {
-    const JPEG_XL_JPEG_RECOMPRESSION: &str = "1.2.840.10008.1.2.4.111";
-    assert!(
-        ocelli_codec::KNOWN_TRANSFER_SYNTAXES.contains(&JPEG_XL_JPEG_RECOMPRESSION),
-        "the syntax is known to the registry"
+fn an_unimplemented_encapsulated_stage_refuses_and_the_worker_stays_usable() {
+    const ENCAPSULATED_UNCOMPRESSED: &str = "1.2.840.10008.1.2.1.98";
+    let instance = encapsulated_uncompressed_instance(ENCAPSULATED_UNCOMPRESSED);
+    let parsed = ocelli_dicom::parse_part10(&instance)
+        .unwrap_or_else(|error| unreachable!("valid encapsulated frame: {error}"));
+    assert_eq!(parsed.transfer_syntax().uid(), ENCAPSULATED_UNCOMPRESSED);
+    assert_eq!(
+        parsed.transfer_syntax().dispatch_path(),
+        ocelli_dicom::DispatchPath::Encapsulated
     );
+    let registry = ocelli_codec::Registry::new();
+    assert_eq!(
+        registry.capability(ENCAPSULATED_UNCOMPRESSED),
+        ocelli_codec::Capability::Unknown
+    );
+    let body = multipart(instance);
     let mut route = StagedDecode::new();
     // Before any draw: a fresh route refuses by name.
-    let mut staged = stage_preset_fixture_result(&mut route, &multipart(jpeg_xl_instance()));
+    let mut staged = stage_preset_fixture_result(&mut route, &body);
     assert_eq!(
         staged.err().as_deref(),
         Some("unsupported-syntax"),
@@ -1840,7 +1888,7 @@ fn a_jpeg_xl_jpeg_recompression_stage_refuses_by_name_and_the_worker_stays_usabl
     // After a settled draw: the refusal again, then recovery on the same
     // route.
     assert_eq!(route.release_body(), 1);
-    staged = stage_preset_fixture_result(&mut route, &multipart(jpeg_xl_instance()));
+    staged = stage_preset_fixture_result(&mut route, &body);
     assert_eq!(staged.err().as_deref(), Some("unsupported-syntax"));
     assert_eq!(route.release_body(), 1);
     stage_preset_fixture(&mut route, &multipart(auto_window_fixture()));
@@ -1867,17 +1915,13 @@ fn stage_preset_fixture_result(route: &mut StagedDecode, body: &[u8]) -> Result<
         .map_err(|error| error.code().to_owned())
 }
 
-/// AC8. A monochrome instance whose transfer syntax is JPEG XL JPEG
-/// Recompression. PS3.5 A.4: an encapsulated transfer syntax carries Pixel
-/// Data as an undefined-length OB holding an empty Basic Offset Table item
-/// and one fragment, the shape the bounded parse requires before the
-/// stage-time registry lookup refuses the syntax.
-fn jpeg_xl_instance() -> Vec<u8> {
+/// PS3.5 A.4.11 stores one native-ordered frame in one fragment.
+fn encapsulated_uncompressed_instance(syntax: &str) -> Vec<u8> {
     let meta = [
         el(2, 1, "OB", vec![0, 1]),
         text(2, 2, "UI", SOP),
         text(2, 3, "UI", INSTANCE),
-        text(2, 0x10, "UI", "1.2.840.10008.1.2.4.111"),
+        text(2, 0x10, "UI", syntax),
         text(2, 0x12, "UI", "2.25.202099"),
     ]
     .concat();
@@ -1893,16 +1937,19 @@ fn jpeg_xl_instance() -> Vec<u8> {
             .to_vec(),
     ));
     file.extend(meta);
-    // The encapsulated Pixel Data element, PS3.5 A.4 and 7.5: OB with an
-    // undefined length, an empty Basic Offset Table item, one fragment and
-    // the sequence end. The fragment bytes are never read: the refusal
-    // happens at the stage-time registry lookup, before any frame decode.
+    // PS3.5 A.4 and 7.5. Pack four 16-bit samples in one OB fragment
+    // after an empty Basic Offset Table and before the sequence end.
     let mut pixel = vec![0xe0, 0x7f, 0x10, 0x00];
     pixel.extend(b"OB");
     pixel.extend([0, 0]);
     pixel.extend(0xffff_ffff_u32.to_le_bytes());
     pixel.extend(item(Vec::new()));
-    pixel.extend(item(vec![0; 16]));
+    pixel.extend(item(
+        [100_u16, 200, 300, 400]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect(),
+    ));
     pixel.extend(0xfffe_u16.to_le_bytes());
     pixel.extend(0xe0dd_u16.to_le_bytes());
     pixel.extend(0_u32.to_le_bytes());
@@ -1915,8 +1962,8 @@ fn jpeg_xl_instance() -> Vec<u8> {
             us(2, 1),
             text(0x28, 4, "CS", "MONOCHROME2"),
             text(0x28, 8, "IS", "1"),
-            us(0x10, 15),
-            us(0x11, 10),
+            us(0x10, 2),
+            us(0x11, 2),
             us(0x100, 16),
             us(0x101, 16),
             us(0x102, 15),

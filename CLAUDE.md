@@ -198,14 +198,13 @@ What exists, in the order it matters:
   `crates/ocelli-codec/tests/registry.rs` says so. S11's sprint review changed
   the then-current five families to six and its next pass changed that count
   back, which is what counting names instead of `register_*` functions costs.
-  **Seventeen of the nineteen known image transfer syntaxes are available**,
-  and two are known and unregistered. Deflated Explicit VR Little Endian is
-  unavailable by design: PS3.5 A.5 deflates the whole data set rather than a
-  frame, so it is `ocelli-dicom`'s route under D-18. JPEG XL JPEG Recompression
-  is unavailable until upstream fixes it: `jxl-jbr` 0.2.1
-  `src/reconstruct.rs:457` panics in its DHT branch on a malformed codestream,
-  which is jxl-oxide issue 512. `crates/ocelli-codec/tests/registry.rs` asserts
-  the counts and both names.
+  **Eighteen of the nineteen known image transfer syntaxes are available**.
+  Deflated Explicit VR Little Endian is handled by `ocelli-dicom` under D-18,
+  since PS3.5 A.5 deflates the whole data set. For JPEG XL JPEG Recompression,
+  the F-259 adapter reconstructs the original JPEG under a shared 128 MiB
+  live-storage ceiling and passes it to the existing JPEG Baseline decoder
+  within its 80 MiB total live-storage ceiling. The registry integration test
+  in `crates/ocelli-codec/tests/registry.rs` asserts the counts and deflated status.
 - **The pixel pipeline**, all four stages of DICOM PS3.3 C.11 in `ocelli-pixel`,
   with the section 18.3 fixtures behind them, inversion resolved exactly once,
   and the colour transform applied exactly once against the decoder's own

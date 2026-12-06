@@ -134,6 +134,27 @@ impl Decoder for JpegDecoder {
     }
 
     fn decode(&self, src: &[u8], desc: &FrameDesc, out: &mut [u8]) -> Result<(), CodecError> {
+        self.decode_with_workspace(src, desc, out, None)
+    }
+}
+
+impl JpegDecoder {
+    pub(crate) fn decode_reconstructed_baseline(
+        src: &[u8],
+        desc: &FrameDesc,
+        out: &mut [u8],
+        workspace: usize,
+    ) -> Result<(), CodecError> {
+        Self::baseline().decode_with_workspace(src, desc, out, Some(workspace))
+    }
+
+    fn decode_with_workspace(
+        &self,
+        src: &[u8],
+        desc: &FrameDesc,
+        out: &mut [u8],
+        baseline_workspace: Option<usize>,
+    ) -> Result<(), CodecError> {
         if out.len() != desc.output_len() {
             return Err(CodecError::OutputLength {
                 expected: desc.output_len(),
@@ -150,7 +171,9 @@ impl Decoder for JpegDecoder {
             JpegSyntax::Extended
             | JpegSyntax::Baseline
             | JpegSyntax::Lossless
-            | JpegSyntax::LosslessSv1 => decode_image_jpeg(codestream, desc, header)?,
+            | JpegSyntax::LosslessSv1 => {
+                decode_image_jpeg(codestream, desc, header, baseline_workspace)?
+            }
         };
         if decoded.len() != out.len() {
             return Err(CodecError::FrameMismatch);
@@ -164,10 +187,15 @@ fn decode_image_jpeg(
     src: &[u8],
     desc: &FrameDesc,
     header: JpegHeader,
+    baseline_workspace: Option<usize>,
 ) -> Result<Vec<u8>, CodecError> {
     let mut decoder = ImageJpegDecoder::new(Cursor::new(src));
     decoder.set_max_decoding_buffer_size(desc.output_len());
-    let mut decoded = decoder.decode().map_err(|_| CodecError::DecoderFailure)?;
+    let decoded = match baseline_workspace {
+        Some(limit) => decoder.decode_baseline_with_workspace_limit(limit),
+        None => decoder.decode(),
+    };
+    let mut decoded = decoded.map_err(|_| CodecError::DecoderFailure)?;
     let info = decoder.info().ok_or(CodecError::DecoderFailure)?;
     if info.width != desc.columns() || info.height != desc.rows() {
         return Err(CodecError::FrameMismatch);

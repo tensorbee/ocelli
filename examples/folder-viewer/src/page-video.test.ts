@@ -909,3 +909,154 @@ describe("final native-ID publication handoff", () => {
     p.call("schedulePrefetch", vp); await new Promise(resolve => setTimeout(resolve, 0)); expect(remember).not.toHaveBeenCalled();
   });
 });
+
+// A named native preview refusal must leave a genuinely committed local frame
+// in place until the existing series button retries the current render.
+describe("native reconstruction capacity retry", () => {
+  function localPreview(failedTile: number | null = null) {
+    const file = { name: "synthetic-reconstruction.dcm" };
+    const current = { file, frame: 1, info: { colour: true } };
+    const old = { ...current, frame: 0 };
+    const oldBytes = new Uint8Array([10, 30, 50, 100, 110, 120]);
+    const newBytes = new Uint8Array([31, 63, 95, 127, 159, 191]);
+    const tiles = Array.from({ length: 4 }, (_, index) => ({ ...current, frame: index + 1 }));
+    tiles[0] = current;
+    const nodes = tiles.map((image, index) => ({ width: 2, height: 1, bytes: oldBytes,
+      paintedImage: index === failedTile ? old : image,
+      paintedKey: index === failedTile ? "old" : `tile-${image.frame}`,
+      getContext: () => ({}), dataset: { aspect: "1" } }));
+    const labels = nodes.map((_, index) => ({ textContent: `Held tile ${index} at a prior window`,
+      classList: { remove: vi.fn(), add: vi.fn() } }));
+    const vp = { cell: 0, loadToken: 4, viewIndex: 1, windowChoice: 2, seriesKey: "s",
+      overrideWindow: { center: 84, width: 192, fn: "LINEAR" },
+      tileMode: failedTile !== null, tileToken: 0, tileAbort: new AbortController(),
+      mainBusy: false, mainAbort: new AbortController(), paintedImage: old,
+      paintedKey: "old", grey: { bytes: oldBytes }, owedDraw: true, trialInFlight: null as number | null,
+      dom: { ink: { setAttribute: vi.fn(), childElementCount: 0 }, refs: { setAttribute: vi.fn() },
+        tiles: { querySelectorAll: (selector: string) => selector === "canvas" ? nodes : labels } } };
+    const series = { images: [old, ...tiles] };
+    const bitmap: { hidden: boolean; bytes: Uint8Array } = { hidden: false, bytes: oldBytes };
+    const good = new Response(newBytes, { headers: {
+      "X-Ocelli-Width": "2", "X-Ocelli-Height": "1", "X-Ocelli-Channels": "3",
+    } });
+    const busy = new Response("Reconstruction is busy.", { status: 503, headers: { "X-Ocelli-Error": "reconstruction-busy" } });
+    const postPreview = vi.fn().mockResolvedValueOnce(busy).mockResolvedValueOnce(good);
+    const showFault = vi.fn(() => { bitmap.hidden = true; });
+    const faultShown = vi.fn();
+    const drawGrey = vi.fn((_vp: unknown, grey: { bytes: Uint8Array }) => {
+      bitmap.bytes = grey.bytes;
+      return true;
+    });
+    const paintGrey = vi.fn((_context: unknown, node: { bytes: Uint8Array }, grey: { bytes: Uint8Array }) => {
+      node.bytes = grey.bytes;
+    });
+    const sentence = { textContent: "" };
+    const inflight = new Map();
+    const rememberGrey = vi.fn();
+    const p = page([...common, "requestGrey", "requestWindowChoice", "headerNumber", "superseded", "fetchGrey",
+      "pumpMain", "loadSeries", "previewReconstructionRetryCurrent", "showSentence", "toolId", "applyGrey", "adoptGrey", "paintTiles"], {
+      activeCell: 0, activeViewport: () => vp, currentImage: () => series.images[vp.viewIndex],
+      seriesByKey: new Map([["s", series]]), cacheKey: (image: { frame: number }) => `tile-${image.frame}`, drawable: () => true,
+      seriesOf: () => series, openFiles: new Set([file]), refreshFrameWindows: vi.fn(), paintGrey,
+      lastPointer: null, autoWords: () => "", sizeTile: vi.fn(),
+      seriesWindowWanted: () => false, cellShown: () => true, schedulePrefetch: vi.fn(), paintHeld: () => false,
+      postPreview, PLAIN_VIEW: {}, processBack: vi.fn(), windowView: (_image: unknown, view: unknown) => view,
+      effectiveIndex: () => 0, seriesHeader: () => "", fileSerial: () => 1,
+      takeGrey: () => null, cacheGeneration: 1, inflight, rememberGrey,
+      showFault, faultShown, drawGrey, sentence, hoverSentence: "", windowNotice: "", SENTENCE: {}, tool: "scroll",
+      displayedImage: () => vp.paintedImage, iccWarning: () => "",
+      hideFault: vi.fn(), greyAspect: () => ({ x: 1, y: 1 }), windowWord: () => "", syncStage: vi.fn(),
+      layoutViewport: vi.fn(), noteKey: (image: { frame: number }) => image.frame, notes: new Map(), draft: null,
+      selected: null, valueState: { cell: -1 }, cancelDraft: vi.fn(), clearImageLines: vi.fn(), scheduleLink: vi.fn(),
+      refreshMag: vi.fn(), commitLabels: vi.fn(), paintOverlays: vi.fn(), paintEdges: vi.fn(), syncKey: vi.fn(), checksShown: vi.fn(),
+    });
+    return { p, vp, bitmap, old, current, oldBytes, newBytes, busy, postPreview, showFault, faultShown,
+      drawGrey, sentence, inflight, rememberGrey, paintGrey, nodes, labels, tiles };
+  }
+
+  it("keeps prior pixels and reissues the exact frame from the same series without changing generation", async () => {
+    const f = localPreview();
+    const first = await f.p.call("pumpMain", f.vp);
+    expect(f.bitmap).toEqual({ hidden: false, bytes: f.oldBytes });
+    expect(first).toBe(false);
+    expect(f.postPreview).toHaveBeenCalledOnce();
+    expect(f.vp.paintedImage).toBe(f.old);
+    expect(f.vp.paintedKey).toBe("old");
+    expect(f.vp.loadToken).toBe(4);
+    expect(f.showFault).not.toHaveBeenCalled();
+    expect(f.faultShown).not.toHaveBeenCalled();
+    expect(f.drawGrey).not.toHaveBeenCalled();
+    expect(f.rememberGrey).not.toHaveBeenCalled();
+    expect(f.inflight.size).toBe(0);
+    expect(f.sentence.textContent).toContain("reconstruction-busy");
+    expect(await f.p.call("loadSeries", f.vp, "s")).toBe(true);
+    expect(f.postPreview).toHaveBeenCalledTimes(2);
+    const headers = { "X-Ocelli-Frame": "1", "X-Ocelli-Window-Center": "84",
+      "X-Ocelli-Window-Width": "192", "X-Ocelli-Window-Function": "LINEAR" };
+    expect(f.postPreview.mock.calls.map(call => [call[0], call[1]])).toEqual([[f.current, headers], [f.current, headers]]);
+    expect(f.vp.loadToken).toBe(4);
+    expect(f.vp.windowChoice).toBe(2);
+    expect(f.vp.paintedImage).toBe(f.current);
+    expect(f.bitmap).toEqual({ hidden: false, bytes: f.newBytes });
+    expect(f.drawGrey).toHaveBeenCalledOnce();
+    expect(f.rememberGrey).toHaveBeenCalledOnce();
+    expect(f.inflight.size).toBe(0);
+    f.p.call("showSentence");
+    expect(f.sentence.textContent).toBe("");
+  });
+
+  it("does not show a named busy reply for a superseded render", async () => {
+    const f = localPreview();
+    const reply = held<Response>();
+    f.postPreview.mockReset().mockReturnValueOnce(reply.promise);
+    const drawing = f.p.call<Promise<boolean>>("pumpMain", f.vp);
+    f.vp.windowChoice += 1;
+    f.vp.trialInFlight = 3;
+    reply.resolve(f.busy);
+    expect(await drawing).toBe(false);
+    expect(f.postPreview).toHaveBeenCalledOnce();
+    expect(f.sentence.textContent).toBe("");
+    expect(f.vp.paintedImage).toBe(f.old);
+    expect(f.showFault).not.toHaveBeenCalled();
+    expect(f.inflight.size).toBe(0);
+  });
+
+  it.each([0, 1])("keeps visible tile %s and its label until the exact four-image retry", async failedTile => {
+    const f = localPreview(failedTile);
+    const reply = held<Response>();
+    const good = new Response(f.newBytes, { headers: {
+      "X-Ocelli-Width": "2", "X-Ocelli-Height": "1", "X-Ocelli-Channels": "3",
+    } });
+    f.postPreview.mockReset().mockReturnValueOnce(reply.promise).mockResolvedValueOnce(good);
+    const previousLabel = f.labels[failedTile]!.textContent;
+    const draw = f.p.call<Promise<unknown>>("paintTiles", f.vp);
+    await vi.waitFor(() => expect(f.postPreview).toHaveBeenCalledOnce());
+    expect(f.labels[failedTile]!.textContent).toBe(previousLabel);
+    reply.resolve(f.busy);
+    await draw;
+    expect(f.nodes[failedTile]).toMatchObject({ paintedImage: f.old, paintedKey: "old", width: 2, height: 1, bytes: f.oldBytes });
+    expect(f.labels[failedTile]!.textContent).toBe(previousLabel);
+    expect(f.paintGrey).not.toHaveBeenCalled();
+    expect(f.rememberGrey).not.toHaveBeenCalled();
+    expect(f.sentence.textContent).toContain("reconstruction-busy");
+    await f.p.call("loadSeries", f.vp, "s");
+    const image = f.tiles[failedTile]!;
+    const headers = { "X-Ocelli-Frame": String(image.frame), "X-Ocelli-Window-Center": "84",
+      "X-Ocelli-Window-Width": "192", "X-Ocelli-Window-Function": "LINEAR" };
+    expect(f.postPreview.mock.calls.map(call => [call[0], call[1]])).toEqual([[image, headers], [image, headers]]);
+    expect(f.vp.loadToken).toBe(4);
+    expect(f.vp.windowChoice).toBe(2);
+    expect(f.paintGrey).toHaveBeenCalledOnce();
+    expect(f.drawGrey).not.toHaveBeenCalled();
+    expect(f.showFault).not.toHaveBeenCalled();
+    expect(f.nodes[failedTile]).toMatchObject({ paintedImage: image, paintedKey: `tile-${image.frame}`, bytes: f.newBytes });
+    expect(f.labels[failedTile]!.textContent).toMatch(`Image ${image.frame + 1}  WW`);
+    expect(f.sentence.textContent).toBe("");
+    for (const [index, node] of f.nodes.entries()) {
+      if (index !== failedTile) {
+        expect(node.bytes).toBe(f.oldBytes);
+        expect(f.labels[index]!.textContent).toBe(`Held tile ${index} at a prior window`);
+      }
+    }
+  });
+});

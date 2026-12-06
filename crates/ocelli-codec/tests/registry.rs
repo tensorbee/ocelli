@@ -9,8 +9,8 @@ use std::{
 
 use ocelli_codec::video::{VideoCodec, codec_for_transfer_syntax};
 use ocelli_codec::{
-    Capability, CodecError, DecodePhotometricInterpretation, DecodeSampleLayout, Decoder,
-    FrameDesc, FrameDescError, FrameDescInput, KNOWN_TRANSFER_SYNTAXES, PixelDataVr,
+    Capability, CodecError, DecodePhotometricInterpretation, DecodeRefusal, DecodeSampleLayout,
+    Decoder, FrameDesc, FrameDescError, FrameDescInput, KNOWN_TRANSFER_SYNTAXES, PixelDataVr,
     PixelRepresentation, Registry, RegistryError, register_htj2k_decoders, register_jpeg_decoders,
     register_jpeg2000_decoders, register_jpegls_decoders, register_jpegxl_decoders,
     register_native_and_rle_decoders,
@@ -592,9 +592,9 @@ const VIDEO_SYNTAXES: [&str; 16] = [
     "1.2.840.10008.1.2.4.108",
 ];
 /// Syntaxes a fully registered build can decode.
-const AVAILABLE_SYNTAX_COUNT: usize = 17;
+const AVAILABLE_SYNTAX_COUNT: usize = 18;
 /// Syntaxes that stay known and unregistered.
-const UNAVAILABLE_SYNTAX_COUNT: usize = 2;
+const UNAVAILABLE_SYNTAX_COUNT: usize = 1;
 
 /// The decoder's own answer to how long a decoded frame is, per the operator's
 /// answer to F-239 question 1. Native `YBR_FULL_422` stores two of its three
@@ -744,13 +744,12 @@ fn every_decoder_family_registers_into_one_registry_without_collision() -> TestR
         }
     }
 
-    // Seventeen available. Two stay known and unregistered. The names are
-    // asserted, because a count alone would hide which one moved. The sixteen
-    // video syntaxes report the stream capability and name themselves.
+    // Eighteen frame syntaxes are available. Name the remaining parser-only
+    // syntax and all sixteen video stream syntaxes explicitly.
     assert_eq!(KNOWN_TRANSFER_SYNTAXES.len(), KNOWN_SYNTAX_COUNT);
     assert_eq!(available.len(), AVAILABLE_SYNTAX_COUNT);
     assert_eq!(unavailable.len(), UNAVAILABLE_SYNTAX_COUNT);
-    assert_eq!(unavailable, vec![DEFLATED, JPEGXL_RECOMPRESSION]);
+    assert_eq!(unavailable, vec![DEFLATED]);
     assert_eq!(
         available.len() + unavailable.len() + stream.len(),
         KNOWN_SYNTAX_COUNT
@@ -765,22 +764,9 @@ fn every_decoder_family_registers_into_one_registry_without_collision() -> TestR
         registry.decoder(DEFLATED).err(),
         Some(CodecError::KnownUnavailable)
     );
-    // JPEG XL JPEG Recompression is unavailable by design. `jxl-jbr` 0.2.1
-    // `src/reconstruct.rs:457` panics with `expect("is_last not found")` in
-    // the DHT branch of JPEG reconstruction. No adapter claims the UID, so
-    // decode refuses before any byte reaches `jxl-oxide`.
     assert_eq!(
         registry.capability(JPEGXL_RECOMPRESSION),
-        Capability::KnownUnavailable
-    );
-    let refusal = match registry.decoder(JPEGXL_RECOMPRESSION) {
-        Err(error) => error,
-        Ok(_) => return Err(".111 registered a decoder".into()),
-    };
-    assert_eq!(refusal, CodecError::KnownUnavailable);
-    assert_eq!(
-        refusal.to_string(),
-        "known DICOM transfer syntax has no registered decoder"
+        Capability::Available
     );
     Ok(())
 }
@@ -817,9 +803,63 @@ const JPEGXL_RECOMPRESSION: &str = "1.2.840.10008.1.2.4.111";
 const JPEGXL: &str = "1.2.840.10008.1.2.4.112";
 
 #[test]
+fn detailed_decode_preserves_the_ordinary_public_contract() -> TestResult {
+    fn name_outside_crate(error: CodecError) -> &'static str {
+        match error {
+            CodecError::UnknownTransferSyntax => "unknown",
+            CodecError::KnownUnavailable => "unavailable",
+            CodecError::OutputLength { .. } => "output",
+            CodecError::InvalidCodestream => "codestream",
+            CodecError::TrailingData => "trailing",
+            CodecError::FrameMismatch => "frame",
+            CodecError::UnsupportedPixelFormat => "pixel",
+            CodecError::DecoderFailure => "decoder",
+            CodecError::StreamSyntax => "stream",
+            CodecError::UnsupportedPreset(_) => "preset",
+        }
+    }
+
+    let mut registry = Registry::new();
+    let desc = frame_desc()?;
+    let mut output = [0xa5; 3];
+    let source = [7, 8, 9];
+    assert_eq!(
+        registry.decode_with_status(JPEGXL_RECOMPRESSION, &source, &desc, &mut output),
+        Err(DecodeRefusal::Codec(CodecError::KnownUnavailable))
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    registry.register(Arc::new(FillDecoder {
+        syntaxes: &[JPEGXL_RECOMPRESSION],
+        fill: 3,
+        calls: Arc::clone(&calls),
+        failure: Some(CodecError::DecoderFailure),
+    }))?;
+    assert_eq!(
+        registry.decode_with_status(JPEGXL_RECOMPRESSION, &source, &desc, &mut output[..2]),
+        Err(DecodeRefusal::Codec(CodecError::OutputLength {
+            expected: 3,
+            actual: 2
+        }))
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    let Err(refusal) = registry.decode(JPEGXL_RECOMPRESSION, &source, &desc, &mut output) else {
+        return Err("the caller-provided decoder unexpectedly succeeded".into());
+    };
+    assert_eq!(name_outside_crate(refusal), "decoder");
+    assert_eq!(
+        registry.decode_with_status(JPEGXL_RECOMPRESSION, &source, &desc, &mut output),
+        Err(DecodeRefusal::Codec(refusal))
+    );
+    assert_eq!(output, [0xa5; 3]);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[test]
 fn registering_jpegxl_twice_refuses() -> TestResult {
-    // A second registration reports the first claimed UID. `.110` and `.112`
-    // stay available. `.111` stays known and unregistered.
+    // A second registration reports the first claimed UID and leaves all
+    // three JPEG XL decoders available.
     let mut registry = Registry::new();
     register_jpegxl_decoders(&mut registry)?;
     assert_eq!(
@@ -832,7 +872,7 @@ fn registering_jpegxl_twice_refuses() -> TestResult {
     assert_eq!(registry.capability(JPEGXL), Capability::Available);
     assert_eq!(
         registry.capability(JPEGXL_RECOMPRESSION),
-        Capability::KnownUnavailable
+        Capability::Available
     );
     Ok(())
 }

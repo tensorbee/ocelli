@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use ocelli_pixel::{AutoWindowBasis, AutoWindowPool, VoiFunction};
 
 use crate::cursor::{CURSOR_NUMBER_CHARS, POINT_WORD, cursor_json};
+use crate::display::preview_display_frame_with_status;
 use crate::held::{
     BodyPermit, CacheHandle, CachedFrame, FileId, Flight, GreyClaim, GreyGate, GreyHome,
     GreyWaiter, KEPT_INSPECT_CAP, PageToken, PreviewSource, SharedBytes, Viewer, ViewerConfig,
@@ -28,9 +29,10 @@ use crate::measure::{
     parse_spline_body, region_extent, region_json, spline_json_with_scratch,
 };
 use crate::preview::{
-    CornerTokens, ShutterState, decode_held, decode_ticks, headers_json_with_recorded_order,
-    inspect_post, merge_worker_phases, note_lookup, note_write, phases, profiling, render_held,
-    reset_phases, validate_frame_request,
+    CornerTokens, PreviewDecodeRefusal, ShutterState, decode_held, decode_held_with_status,
+    decode_ticks, headers_json_with_recorded_order, inspect_post, merge_worker_phases, note_lookup,
+    note_write, phases, preview_frame_with_status, profiling, render_held, reset_phases,
+    validate_frame_request,
 };
 use crate::preview::{FRAME_LIST_CAP, UID_MAX_CHARS};
 use crate::segmentation::{self, AcquiredSegFrame, BasePreview, NativeSegError};
@@ -40,8 +42,7 @@ use crate::video_upload::{self, OwnedBuffer};
 use crate::{
     CompareError, DisplayPreview, DisplayRequest, DisplayRequestError, FrameRequest, ImagePoint,
     Preview, PreviewError, SLICES, compare_json, conformance_json, headers_json, inspect_json,
-    preview_display_frame, preview_frame, slice, window_function_from_token,
-    window_preset_from_token,
+    slice, window_function_from_token, window_preset_from_token,
 };
 
 const HEADER_CAP: usize = 16 * 1024;
@@ -1053,9 +1054,10 @@ static LIBRARY_BYTES: std::sync::LazyLock<std::sync::Mutex<LibraryBytes>> =
 /// The first serves `packages/core/dist/<name>.js` only when `<name>` is in
 /// [`LIBRARY_FILES`], and the file read is named by the listed constant, not
 /// by the request. The second serves dcmjs's ES build, which the SR modules
-/// of `@ocelli/core` import. Six fixed build assets are also read by their
+/// of `@ocelli/core` import. The WASM package assets are also read by their
 /// literal paths: the render module from `crates/ocelli-wasm/pkg`, the
-/// decode module from `crates/ocelli-wasm/pkg-decode`, the video module
+/// decode module from `crates/ocelli-wasm/pkg-decode`, the checks module
+/// from `crates/ocelli-wasm/pkg-checks`, the video module
 /// from `crates/ocelli-wasm/pkg-video` and the volume module from
 /// `crates/ocelli-wasm/pkg-volume`, each as its `ocelli_wasm.js` glue and
 /// `ocelli_wasm_bg.wasm` binary. Any other path
@@ -1144,6 +1146,38 @@ fn library_reply_through(
             "application/wasm",
             "wasm",
             decode_missing,
+        ),
+        "/lib/ocelli-wasm-checks/ocelli_wasm.js" => (
+            Some(LibraryPayload::File(
+                root.join("crates/ocelli-wasm/pkg-checks/ocelli_wasm.js"),
+            )),
+            "text/javascript; charset=utf-8",
+            "wasm",
+            "the checks module build is not on disk. Run bin/ocelli.sh wasm-checks in the repository",
+        ),
+        "/lib/ocelli-wasm-checks/ocelli_wasm_bg.wasm" => (
+            Some(LibraryPayload::File(
+                root.join("crates/ocelli-wasm/pkg-checks/ocelli_wasm_bg.wasm"),
+            )),
+            "application/wasm",
+            "wasm",
+            "the checks module build is not on disk. Run bin/ocelli.sh wasm-checks in the repository",
+        ),
+        "/lib/ocelli-wasm-waveform/ocelli_wasm.js" => (
+            Some(LibraryPayload::File(
+                root.join("crates/ocelli-wasm/pkg-waveform/ocelli_wasm.js"),
+            )),
+            "text/javascript; charset=utf-8",
+            "wasm",
+            "the waveform module build is not on disk. Run bin/ocelli.sh wasm-waveform in the repository",
+        ),
+        "/lib/ocelli-wasm-waveform/ocelli_wasm_bg.wasm" => (
+            Some(LibraryPayload::File(
+                root.join("crates/ocelli-wasm/pkg-waveform/ocelli_wasm_bg.wasm"),
+            )),
+            "application/wasm",
+            "wasm",
+            "the waveform module build is not on disk. Run bin/ocelli.sh wasm-waveform in the repository",
         ),
         "/lib/ocelli-video/ocelli_wasm.js" => (
             Some(LibraryPayload::File(
@@ -1871,10 +1905,15 @@ fn preview_route(
             }
         };
         let mut reply = match display {
-            Some(display) => {
-                from_display_preview(preview_display_frame(&body, request.frame, display))
-            }
-            None => from_preview(preview_frame(&body, request.frame)),
+            Some(display) => from_display_preview(preview_display_frame_with_status(
+                &body,
+                request.frame,
+                display,
+            )),
+            None => match preview_frame_with_status(&body, request.frame) {
+                Ok(preview) => from_preview_with_source(Ok(preview), None),
+                Err(refusal) => preview_decode_reply(refusal),
+            },
         };
         if reply.status == 200 {
             reply.source = Some("body");
@@ -1922,6 +1961,7 @@ fn preview_route(
     };
     let work = match outcome {
         PooledOutcome::Ready(work) => work,
+        PooledOutcome::ReconstructionBusy => return (reconstruction_busy_reply(), None),
         PooledOutcome::Congested(congested) => {
             debug_assert_eq!(congested.place.grey_len(), congested.grey_len());
             let place = congested.place;
@@ -2061,7 +2101,7 @@ fn pooled_body_preview(
     let mut samples = Vec::new();
     let mut sample_charge = 0_usize;
     let decoded = with_decode_workspace(|workspace| {
-        decode_held(
+        decode_held_with_status(
             body.as_slice(),
             request.frame,
             &mut workspace.native,
@@ -2109,9 +2149,13 @@ fn pooled_body_preview(
             if sample_charge > 0 {
                 Viewer::release_counter(inflight, sample_charge);
             }
+            if error == PreviewDecodeRefusal::ReconstructionBusy {
+                cache.recycle_sample_buffer(samples);
+                return PooledOutcome::ReconstructionBusy;
+            }
             PooledOutcome::Ready(Box::new(PooledWork {
                 gone: false,
-                preview: Err(error),
+                preview: Err(error.into()),
                 source: None,
                 claim: None,
                 fresh: false,
@@ -2264,6 +2308,8 @@ impl RenderInput {
 
 /// What one decode worker job returned.
 enum PooledOutcome {
+    /// The decode refused before any frame could enter the cache.
+    ReconstructionBusy,
     /// The grey cap admitted the render, or the frame failed before it, and
     /// the reply is ready.
     Ready(Box<PooledWork>),
@@ -2513,6 +2559,7 @@ fn preview_held_on_worker(
         };
         let work = match outcome {
             PooledOutcome::Ready(work) => work,
+            PooledOutcome::ReconstructionBusy => return (reconstruction_busy_reply(), None),
             PooledOutcome::Congested(congested) => {
                 debug_assert_eq!(congested.place.grey_len(), congested.grey_len());
                 let place = congested.place;
@@ -2635,7 +2682,7 @@ fn pooled_preview(
             let mut samples = Vec::new();
             let mut sample_charge = 0_usize;
             let decoded = with_decode_workspace(|workspace| {
-                decode_held(
+                decode_held_with_status(
                     bytes.as_slice(),
                     request.frame,
                     &mut workspace.native,
@@ -2681,9 +2728,12 @@ fn pooled_preview(
                     if sample_charge > 0 {
                         Viewer::release_counter(inflight, sample_charge);
                     }
+                    if error == PreviewDecodeRefusal::ReconstructionBusy {
+                        return PooledOutcome::ReconstructionBusy;
+                    }
                     PooledOutcome::Ready(Box::new(PooledWork {
                         gone: false,
-                        preview: Err(error),
+                        preview: Err(error.into()),
                         source: None,
                         claim: None,
                         fresh: false,
@@ -2775,7 +2825,7 @@ fn preview_held(
             let mut samples = Vec::new();
             let mut sample_charge = 0_usize;
             let cache = viewer.cache_handle();
-            let decoded = decode_held(
+            let decoded = decode_held_with_status(
                 &bytes,
                 request.frame,
                 &mut workspace.native,
@@ -2817,7 +2867,11 @@ fn preview_held(
                     if sample_charge > 0 {
                         viewer.leave_inflight(sample_charge);
                     }
-                    Err(error)
+                    if error == PreviewDecodeRefusal::ReconstructionBusy {
+                        loan.note_growth();
+                        return (reconstruction_busy_reply(), None);
+                    }
+                    Err(error.into())
                 }
             }
         }
@@ -3842,16 +3896,27 @@ fn parse_forget_ids(body: &[u8]) -> Option<Vec<FileId>> {
     Some(ids)
 }
 
-fn from_preview(result: Result<Preview, PreviewError>) -> Reply {
-    from_preview_with_source(result, None)
+fn reconstruction_busy_reply() -> Reply {
+    text_reply(
+        503,
+        Some("reconstruction-busy"),
+        "all JPEG XL reconstruction workspaces are in use",
+    )
+}
+
+fn preview_decode_reply(refusal: PreviewDecodeRefusal) -> Reply {
+    match refusal {
+        PreviewDecodeRefusal::Preview(error) => error_reply(error),
+        PreviewDecodeRefusal::ReconstructionBusy => reconstruction_busy_reply(),
+    }
 }
 
 /// Assemble one display reply, F-246. The preview carries the target extent
 /// in its width and height and the source extent beside it.
-fn from_display_preview(result: Result<DisplayPreview, PreviewError>) -> Reply {
+fn from_display_preview(result: Result<DisplayPreview, PreviewDecodeRefusal>) -> Reply {
     match result {
         Ok(drawn) => from_preview_with_source(Ok(drawn.preview), Some(drawn.source)),
-        Err(error) => error_reply(error),
+        Err(error) => preview_decode_reply(error),
     }
 }
 
@@ -6072,6 +6137,7 @@ impl From<DicwebHeaderError> for DicwebRefusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::preview_frame;
 
     #[test]
     fn f245_dicweb_route_native_header_cap() -> Result<(), String> {
@@ -7740,7 +7806,7 @@ mod tests {
         }
     }
 
-    /// A root holding synthetic render and decode module builds under their
+    /// A root holding synthetic module builds under their
     /// fixed pkg directories. Plain non-DICOM fixture bytes only.
     fn f202_worker_asset_root(name: &str, built: bool) -> Result<std::path::PathBuf, String> {
         let root = std::env::temp_dir().join(format!(
@@ -7752,6 +7818,10 @@ mod tests {
             let render = root.join("crates/ocelli-wasm/pkg");
             let decode = root.join("crates/ocelli-wasm/pkg-decode");
             let volume = root.join("crates/ocelli-wasm/pkg-volume");
+            let checks = root.join("crates/ocelli-wasm/pkg-checks");
+            let waveform = root.join("crates/ocelli-wasm/pkg-waveform");
+            std::fs::create_dir_all(&waveform).map_err(|error| error.to_string())?;
+            std::fs::create_dir_all(&checks).map_err(|error| error.to_string())?;
             std::fs::create_dir_all(&render).map_err(|error| error.to_string())?;
             std::fs::create_dir_all(&decode).map_err(|error| error.to_string())?;
             std::fs::create_dir_all(&volume).map_err(|error| error.to_string())?;
@@ -7773,6 +7843,26 @@ mod tests {
             std::fs::write(
                 decode.join("ocelli_wasm_bg.wasm"),
                 b"synthetic decode binary fixture",
+            )
+            .map_err(|error| error.to_string())?;
+            std::fs::write(
+                checks.join("ocelli_wasm.js"),
+                b"// synthetic checks glue fixture\n",
+            )
+            .map_err(|error| error.to_string())?;
+            std::fs::write(
+                checks.join("ocelli_wasm_bg.wasm"),
+                b"synthetic checks binary fixture",
+            )
+            .map_err(|error| error.to_string())?;
+            std::fs::write(
+                waveform.join("ocelli_wasm.js"),
+                b"// synthetic waveform glue fixture\n",
+            )
+            .map_err(|error| error.to_string())?;
+            std::fs::write(
+                waveform.join("ocelli_wasm_bg.wasm"),
+                b"synthetic waveform binary fixture",
             )
             .map_err(|error| error.to_string())?;
             std::fs::write(
@@ -8097,8 +8187,7 @@ mod tests {
 
     #[test]
     fn f202_worker_asset_normal_build_assets_serve_their_fixed_pairs() -> Result<(), String> {
-        // The four fixed build assets are read from the two pkg directories
-        // by their literal paths, with the glue and binary content types.
+        // Each pair has a fixed directory, literal paths, and distinct MIME types.
         let root = f202_worker_asset_root("built", true)?;
         let checked = (|| {
             for (path, bytes, mime) in [
@@ -8120,6 +8209,26 @@ mod tests {
                 (
                     "/lib/ocelli-wasm-decode/ocelli_wasm_bg.wasm",
                     b"synthetic decode binary fixture".as_slice(),
+                    "application/wasm",
+                ),
+                (
+                    "/lib/ocelli-wasm-checks/ocelli_wasm.js",
+                    b"// synthetic checks glue fixture\n".as_slice(),
+                    "text/javascript; charset=utf-8",
+                ),
+                (
+                    "/lib/ocelli-wasm-checks/ocelli_wasm_bg.wasm",
+                    b"synthetic checks binary fixture".as_slice(),
+                    "application/wasm",
+                ),
+                (
+                    "/lib/ocelli-wasm-waveform/ocelli_wasm.js",
+                    b"// synthetic waveform glue fixture\n".as_slice(),
+                    "text/javascript; charset=utf-8",
+                ),
+                (
+                    "/lib/ocelli-wasm-waveform/ocelli_wasm_bg.wasm",
+                    b"synthetic waveform binary fixture".as_slice(),
                     "application/wasm",
                 ),
             ] {
@@ -8156,6 +8265,22 @@ mod tests {
                 (
                     "/lib/ocelli-wasm-decode/ocelli_wasm_bg.wasm",
                     "bin/ocelli.sh wasm-decode",
+                ),
+                (
+                    "/lib/ocelli-wasm-checks/ocelli_wasm.js",
+                    "bin/ocelli.sh wasm-checks",
+                ),
+                (
+                    "/lib/ocelli-wasm-checks/ocelli_wasm_bg.wasm",
+                    "bin/ocelli.sh wasm-checks",
+                ),
+                (
+                    "/lib/ocelli-wasm-waveform/ocelli_wasm.js",
+                    "bin/ocelli.sh wasm-waveform",
+                ),
+                (
+                    "/lib/ocelli-wasm-waveform/ocelli_wasm_bg.wasm",
+                    "bin/ocelli.sh wasm-waveform",
                 ),
             ] {
                 let reply = library_reply(&root, path, false);

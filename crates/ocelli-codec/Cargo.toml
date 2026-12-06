@@ -23,6 +23,10 @@ oxideav-mjpeg = { workspace = true, optional = true }
 openjph-core = { workspace = true, optional = true }
 ritk-codecs = { workspace = true, optional = true }
 jxl-oxide = { workspace = true, optional = true }
+jxl-jbr = { workspace = true, optional = true }
+jxl-grid = { version = "=0.6.2", optional = true }
+jxl-frame = { workspace = true, optional = true }
+jxl-threadpool = { workspace = true, optional = true }
 jxl-render = { workspace = true, optional = true }
 jxl-bitstream = { workspace = true, optional = true }
 jxl-oxide-common = { workspace = true, optional = true }
@@ -42,6 +46,10 @@ image = [
   "dep:openjph-core",
   "dep:ritk-codecs",
   "dep:jxl-oxide",
+  "dep:jxl-jbr",
+  "dep:jxl-grid",
+  "dep:jxl-frame",
+  "dep:jxl-threadpool",
   "dep:jxl-render",
   "dep:jxl-bitstream",
   "dep:jxl-oxide-common",
@@ -61,6 +69,10 @@ serde_json.workspace = true
 # and `rle` build without it.
 [[example]]
 name = "decode_frame"
+required-features = ["image"]
+
+[[example]]
+name = "decode_jpegxl_recompression"
 required-features = ["image"]
 
 [[example]]

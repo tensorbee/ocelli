@@ -1,7 +1,7 @@
 # The guard harness
 
-**F-IDs that contributed:** F-037, F-X008, F-X009, F-X010, F-X014, F-X015, F-X018, F-X019, F-X020, F-X023, F-110, F-217, F-218, F-219, F-220, F-232, F-281
-**Last updated:** 2026-11-15
+**F-IDs that contributed:** F-037, F-X008, F-X009, F-X010, F-X014, F-X015, F-X018, F-X019, F-X020, F-X023, F-110, F-217, F-218, F-219, F-220, F-232, F-281, F-259
+**Last updated:** 2026-12-06
 
 A guard is any refusal this repository can produce: a script that exits 1, a
 hook that rejects a commit, a gate that fails.
@@ -1279,6 +1279,14 @@ last, which `python3 scripts/guard_probe.py --record-budget` writes. Neither is
 written on an ordinary gate run, because a gate that quietly rewrote a tracked
 file would leave the tree dirty and make the number a record of the last
 machine to run rather than a baseline anybody agreed to.
+
+F-259 records five additional refusal sites for each of decode-graph and
+pins. The existing wasm gate runs LazyDicomReaders in
+scripts/tests/test_decode_graph_check.py for parser-only feature ownership,
+graph resolution, required parser and extra package refusals. It runs
+ReconstructionVendors in scripts/tests/test_pin_and_size_check.py for
+workspace and lock identity, the published inventory digest, extra files and
+reviewed file bytes. Both test classes include unchanged-input controls.
 
 The wall-clock ceiling is deliberately generous, five times the recorded value
 plus thirty seconds. It catches a change that made the harness ten times slower

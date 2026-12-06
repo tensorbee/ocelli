@@ -102,6 +102,9 @@ mod volume;
 
 pub mod panic;
 
+#[cfg(all(feature = "conformance-worker", target_arch = "wasm32"))]
+mod checks;
+
 #[cfg(feature = "render-worker")]
 mod session;
 
@@ -133,6 +136,8 @@ mod volume_decode_bridge;
 pub mod remote;
 #[cfg(feature = "decode-worker")]
 mod remote_waveform;
+#[cfg(all(target_arch = "wasm32", feature = "waveform-worker"))]
+mod waveform;
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::wasm_bindgen;

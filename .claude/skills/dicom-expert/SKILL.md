@@ -113,13 +113,13 @@ dataset.
 | `1.2.840.10008.1.2.4.202` | HTJ2K Lossless Only, RPCL | openjph-core (D-22) |
 | `1.2.840.10008.1.2.4.203` | HTJ2K | openjph-core (D-22) |
 | `1.2.840.10008.1.2.4.110` | JPEG XL Lossless | jxl-oxide (D-28) |
-| `1.2.840.10008.1.2.4.111` | JPEG XL JPEG Recompression | unavailable, jxl-jbr defect (issue 512) |
+| `1.2.840.10008.1.2.4.111` | JPEG XL JPEG Recompression | bounded jxl-jbr reconstruction and JPEG Baseline (D-28) |
 | `1.2.840.10008.1.2.4.112` | JPEG XL | jxl-oxide (D-28) |
 
-The catalogue is the nineteen UIDs in `KNOWN_TRANSFER_SYNTAXES`, of which
-seventeen have a registered decoder. The two without are the rows above that
-name a reason. Gates A1 and A2 of HLD Appendix A are resolved and their
-records are in `docs/spikes/`.
+Of the nineteen image transfer syntaxes, eighteen have a registered frame
+decoder. The Deflated Explicit VR Little Endian row uses the D-18 dataset
+route. Gates A1 and A2 of HLD Appendix A are resolved and their records are
+in `docs/spikes/`.
 
 ### JPEG XL pixel values
 

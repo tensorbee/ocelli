@@ -1,14 +1,14 @@
 # Codec registry
 
-**F-IDs that contributed:** F-023, F-024, F-025, F-026, F-027, F-028, F-030, F-X021, F-217, F-229, F-239, F-243, F-241, F-242, F-270, F-202
-**Last updated:** 2026-12-05
+**F-IDs that contributed:** F-023, F-024, F-025, F-026, F-027, F-028, F-030, F-X021, F-217, F-229, F-239, F-243, F-241, F-242, F-270, F-202, F-259
+**Last updated:** 2026-12-06
 
 `ocelli-codec` owns decoder capability, registration, and exact Transfer
 Syntax UID dispatch. Concrete adapters cover native Implicit and Explicit VR
 Little Endian, native Explicit VR Big Endian, RLE Lossless, JPEG Baseline
 `.50`, JPEG Extended `.51`, JPEG Lossless `.57`, JPEG Lossless SV1 `.70`,
 JPEG 2000 `.90` and `.91`, JPEG-LS `.80` and `.81`, HTJ2K `.201`, `.202`
-and `.203`, and JPEG XL `.110` and `.112`, with `.111` known and unavailable.
+and `.203`, and the JPEG XL syntaxes `.110`, `.111` and `.112`.
 The crate builds for native and `wasm32-unknown-unknown` from the same Rust
 implementation.
 
@@ -756,20 +756,31 @@ live in `crates/ocelli-codec/src/jpegxl.rs` under deviation **D-28**:
 with default features off, because dicom-rs reaches this family through its
 inventory registry, which section 21 says does not work on WebAssembly.
 
-### `.111` is known and unavailable
+### JPEG XL JPEG Recompression
 
-`register_jpegxl_decoders` claims only `.110` and `.112`, and preflights all
-three UIDs before either adapter is registered. `.111` stays
-`KnownUnavailable`, the same shape as Deflated Explicit VR Little Endian. The
-reason is a measured defect: `jxl-jbr` 0.2.1 `src/reconstruct.rs:457` is an
-unconditional `expect("is_last not found")` in the DHT branch of JPEG
-reconstruction, filed upstream as jxl-oxide issue 512, and under the release
-profile's `panic = "abort"` that panic ends the process. No Ocelli path calls
-`reconstruct_jpeg` or any other `jxl-jbr` entry point, so the reconstruction
-route through `JpegDecoder::baseline()`, which PS3.5 10.19's note would
-make byte-identical to the `.50` source, is not built. A `.111` frame is
-refused by the registry, before any byte reaches `jxl-oxide`. A released
-dependency that fixes the defect turns the syntax on in its own story.
+`register_jpegxl_decoders` preflights all three JPEG XL UIDs before
+registering the two raster decoders and the reconstruction adapter.
+The `.111` route restores an admitted original 8-bit Baseline JPEG and
+passes those exact bytes to the existing baseline decoder. Baseline
+JPEG colour and monochrome use the established decoder layout and
+photometric conversion. The ordinary `.110` and `.112` paths continue
+to render the validated JPEG XL codestream.
+
+The pinned reconstruction providers charge every phase-one backing to
+the common 128 MiB account and the applicable component bounds. Phase
+two retains the JPEG charge and sizes the baseline workspace within
+its 80 MiB limit. Descriptor and limit refusals
+leave caller samples unchanged. A busy reconstruction slot has a typed
+retry result. The exact patched dependency inventory is in the vendor
+provenance records.
+
+For remote compressed colour, the Part 10 description remains the source
+of metadata and decoder input attributes. The staging route unpacks its
+returned frame with the reported decoded layout. A compressed 4:2:2
+object whose decoder returns RGB uses three interleaved output samples
+per pixel before the existing presentation conversion. The approved
+`.50` and `.111` companion pair was checked in native, WASM and the
+browser against the same unchanged Part 10 sources.
 
 ### The pre-check runs before `jxl-oxide` parses anything
 
@@ -946,11 +957,11 @@ Its compressed stream wraps the data set rather than one frame and remains an
 `ocelli-dicom` ingest responsibility. It therefore remains
 `KnownUnavailable` in the frame registry even when all F-025 adapters are
 registered. `register_jpegxl_decoders` preflights all three JPEG XL UIDs the
-same way and registers only `.110` and `.112`, leaving `.111` known and
-unregistered. `crates/ocelli-codec/tests/registry.rs` asserts the partition:
-thirty-five known, nineteen image syntaxes of which seventeen are available
-and Deflated Explicit VR Little Endian and JPEG XL JPEG Recompression are the
-two unavailable, and the sixteen video syntaxes reporting `Capability::Stream`.
+same way and registers the raster and reconstruction providers.
+`crates/ocelli-codec/tests/registry.rs` asserts thirty-five known syntaxes.
+Eighteen of the nineteen image syntaxes have a frame decoder. Deflated
+Explicit VR Little Endian is handled by the Part 10 parser. The sixteen
+video syntaxes report `Capability::Stream`.
 
 ## Frame description and output ownership
 

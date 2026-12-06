@@ -21,10 +21,10 @@ use dicom_core::{DicomValue, PrimitiveValue, Tag, VR};
 use dicom_object::mem::{InMemDicomObject, InMemElement};
 use dicom_object::{DefaultDicomObject, StandardDataDictionary};
 use ocelli_codec::{
-    DecodePhotometricInterpretation, DecodeSampleLayout, Decoder, FrameDesc, FrameDescInput,
-    PixelDataVr, PixelRepresentation, RawDecoder, Registry, register_htj2k_decoders,
-    register_jpeg_decoders, register_jpeg2000_decoders, register_jpegls_decoders,
-    register_jpegxl_decoders, register_native_and_rle_decoders,
+    DecodePhotometricInterpretation, DecodeRefusal, DecodeSampleLayout, Decoder, FrameDesc,
+    FrameDescInput, PixelDataVr, PixelRepresentation, RawDecoder, Registry,
+    register_htj2k_decoders, register_jpeg_decoders, register_jpeg2000_decoders,
+    register_jpegls_decoders, register_jpegxl_decoders, register_native_and_rle_decoders,
 };
 use ocelli_core::Stored;
 use ocelli_dicom::{
@@ -465,6 +465,27 @@ pub enum PreviewError {
     Region,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreviewDecodeRefusal {
+    Preview(PreviewError),
+    ReconstructionBusy,
+}
+
+impl From<PreviewError> for PreviewDecodeRefusal {
+    fn from(error: PreviewError) -> Self {
+        Self::Preview(error)
+    }
+}
+
+impl From<PreviewDecodeRefusal> for PreviewError {
+    fn from(refusal: PreviewDecodeRefusal) -> Self {
+        match refusal {
+            PreviewDecodeRefusal::Preview(error) => error,
+            PreviewDecodeRefusal::ReconstructionBusy => Self::Decode,
+        }
+    }
+}
+
 /// The shared resolvers' two refusal classes map onto this preview's own:
 /// an attribute that cannot be read is [`PreviewError::Attribute`], and a
 /// policy refusal over readable values is [`PreviewError::Window`], the
@@ -496,10 +517,17 @@ pub fn preview_first_frame(bytes: &[u8]) -> Result<Preview, PreviewError> {
 /// Returns [`PreviewError`] before a grey byte is written when the file,
 /// the frame, or the window cannot be shown.
 pub fn preview_frame(bytes: &[u8], request: FrameRequest) -> Result<Preview, PreviewError> {
+    preview_frame_with_status(bytes, request).map_err(Into::into)
+}
+
+pub(crate) fn preview_frame_with_status(
+    bytes: &[u8],
+    request: FrameRequest,
+) -> Result<Preview, PreviewDecodeRefusal> {
     validate_frame_request(request)?;
     let mut native = Vec::new();
     let mut samples = Vec::new();
-    let held = decode_held(
+    let held = decode_held_with_status(
         bytes,
         request.frame,
         &mut native,
@@ -516,6 +544,7 @@ pub fn preview_frame(bytes: &[u8], request: FrameRequest) -> Result<Preview, Pre
         &mut ColourScratch::default(),
         &mut grey,
     )
+    .map_err(Into::into)
 }
 
 /// Refuse a window header that cannot name one window.
@@ -1207,6 +1236,21 @@ where
     F: FnMut(usize),
     A: FnMut(usize, usize) -> Vec<u8>,
 {
+    decode_held_with_status(bytes, frame, native, samples, on_samples, acquire).map_err(Into::into)
+}
+
+pub(crate) fn decode_held_with_status<F, A>(
+    bytes: &[u8],
+    frame: u32,
+    native: &mut Vec<u8>,
+    samples: &mut Vec<u8>,
+    on_samples: &mut F,
+    acquire: &mut A,
+) -> Result<HeldFrame, PreviewDecodeRefusal>
+where
+    F: FnMut(usize),
+    A: FnMut(usize, usize) -> Vec<u8>,
+{
     let _in_flight = DecodeInFlight::enter();
     note_decode();
     if let Some((header, range)) = split_pixel_payload(bytes)
@@ -1428,7 +1472,7 @@ fn finish_decode<F, A>(
     samples: &mut Vec<u8>,
     on_samples: &mut F,
     acquire: &mut A,
-) -> Result<HeldFrame, PreviewError>
+) -> Result<HeldFrame, PreviewDecodeRefusal>
 where
     F: FnMut(usize),
     A: FnMut(usize, usize) -> Vec<u8>,
@@ -1443,7 +1487,7 @@ where
     let decoded = decode_facts(parsed, &desc)?;
     parts.expected = decoded.len;
     if decoded.len == 0 {
-        return Err(PreviewError::Decode);
+        return Err(PreviewError::Decode.into());
     }
     let frame_index = usize::try_from(frame).map_err(|_| PreviewError::Frame)?;
     // Prepare owned colour inputs once, before the cache decides which
@@ -1520,6 +1564,7 @@ where
         mask,
         shutter_absent_value,
     )
+    .map_err(Into::into)
 }
 
 /// The frame's presentation mask, built once at decode, F-247.
@@ -2618,9 +2663,9 @@ fn decode_frame(
     pixels: Option<&[u8]>,
     native: &mut Vec<u8>,
     decoded: &mut [u8],
-) -> Result<(), PreviewError> {
+) -> Result<(), PreviewDecodeRefusal> {
     if decoded.len() != decode_facts(parsed, desc)?.len {
-        return Err(PreviewError::Decode);
+        return Err(PreviewError::Decode.into());
     }
     let object = parsed.object();
     let frame_count = usize::try_from(frames).map_err(|_| PreviewError::Attribute)?;
@@ -2693,7 +2738,7 @@ fn decode_encapsulated(
     frame_count: usize,
     frame_index: usize,
     decoded: &mut [u8],
-) -> Result<(), PreviewError> {
+) -> Result<(), PreviewDecodeRefusal> {
     // F-244. One constructor chooses the Extended or Basic Offset Table and
     // the transfer syntax's frame delimiter, PS3.5 A.4 and PS3.3 C.7.6.3.1.8.
     let index = EncapsulatedFrameIndex::from_parsed(parsed, frame_count)
@@ -2711,16 +2756,20 @@ fn decode_encapsulated(
         .decode_photometric_interpretation(uid, desc)
         .map_err(|_| PreviewError::Decode)?;
     let _ = produced;
-    registry.decode(uid, &encoded, desc, decoded).map_err(|_| {
-        if matches!(
-            desc.photometric_interpretation(),
-            "MONOCHROME1" | "MONOCHROME2"
-        ) {
-            PreviewError::Decode
-        } else {
-            PreviewError::ColourUnavailable(ColourUnavailableReason::Codestream)
-        }
-    })
+    registry
+        .decode_with_status(uid, &encoded, desc, decoded)
+        .map_err(|error| {
+            if error == DecodeRefusal::ReconstructionBusy {
+                PreviewDecodeRefusal::ReconstructionBusy
+            } else if matches!(
+                desc.photometric_interpretation(),
+                "MONOCHROME1" | "MONOCHROME2"
+            ) {
+                PreviewError::Decode.into()
+            } else {
+                PreviewError::ColourUnavailable(ColourUnavailableReason::Codestream).into()
+            }
+        })
 }
 
 fn native_byte_slice<'a>(

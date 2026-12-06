@@ -20,9 +20,9 @@ use ocelli_viewport::view::f32_from_f64;
 use crate::colour::{self, ColourRecipe, ColourUnavailableReason};
 use crate::held::Workspace;
 use crate::preview::{
-    DisplayMask, FrameRequest, HeldFrame, MAX_PIXELS, Preview, PreviewError, Recipe,
-    RenderedWindow, ShutterState, decode_held, display_byte, display_mask, finish_preview_with,
-    fit_exact, monochrome_chain, validate_frame_request,
+    DisplayMask, FrameRequest, HeldFrame, MAX_PIXELS, Preview, PreviewDecodeRefusal, PreviewError,
+    Recipe, RenderedWindow, ShutterState, decode_held_with_status, display_byte, display_mask,
+    finish_preview_with, fit_exact, monochrome_chain, validate_frame_request,
 };
 
 /// A display draw one preview request carries, F-246 slice A.
@@ -415,10 +415,18 @@ pub fn preview_display_frame(
     request: FrameRequest,
     display: DisplayRequest,
 ) -> Result<DisplayPreview, PreviewError> {
+    preview_display_frame_with_status(bytes, request, display).map_err(Into::into)
+}
+
+pub(crate) fn preview_display_frame_with_status(
+    bytes: &[u8],
+    request: FrameRequest,
+    display: DisplayRequest,
+) -> Result<DisplayPreview, PreviewDecodeRefusal> {
     validate_frame_request(request)?;
     let mut native = Vec::new();
     let mut samples = Vec::new();
-    let held = decode_held(
+    let held = decode_held_with_status(
         bytes,
         request.frame,
         &mut native,
@@ -427,7 +435,7 @@ pub fn preview_display_frame(
         &mut |_, _| Vec::new(),
     )?;
     let mut workspace = Workspace::default();
-    render_display_held(&held, request, display, &mut workspace)
+    render_display_held(&held, request, display, &mut workspace).map_err(Into::into)
 }
 
 /// Draw the palette or ICC colour display, F-246 slice A.

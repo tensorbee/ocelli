@@ -1,6 +1,6 @@
 # Feature availability
 
-**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251, F-264
+**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251, F-264, F-259
 **Last updated:** 2026-12-06
 
 The contract every tier-gated feature declares, and the distinction between a
@@ -271,9 +271,10 @@ name, since a held remote frame carries no local mark document to edit.
 
 The F-265 waveform route declares the same answer in every tier. The local
 route reads and calibrates in the native process and draws on the page's 2D
-canvas. The remote route, which waited on F-202 and is delivered, stages the
-WFM1 record through the decode worker and draws the same way in the render
-worker. Neither path resolves an adapter, requests a GPU device or runs a
+canvas. For a remote waveform, the decode worker loads the waveform
+module and sends it observations from the accepted parse. That module
+produces the WFM1 record the render worker draws. A missing waveform
+module produces a named load refusal. Neither path resolves an adapter, requests a GPU device or runs a
 compute shader, so ECG display is available on tier A, tier B and tier C
 alike, and the GPU-less CI browser job draws the same traces as an equipped
 host. A waveform that the reader refuses is a named `waveform-` refusal,
@@ -282,11 +283,12 @@ same synthetic records. Its named differences are recorded in
 `docs/lld/oracle.md`, section "ECG waveform comparison, F-288", and in the
 More page's F-265 row, and the comparison adds no tier answer of its own.
 
-F-260 Checks is available on tiers A, B and C. The same decode wasm checker
-reads the local Part 10 data in a temporary worker or the DICOMweb image's
-retained parse in its display decode worker. Neither request needs a
-graphics adapter. A released remote waveform parse, missing decode assets
-or an exceeded report limit produces a named Checks refusal. The report's
+F-260 Checks is available on tiers A, B and C. The Checks module reads
+a local Part 10 file in a temporary worker or receives observations
+from the DICOMweb image's retained parse in its decode worker. These
+requests run without a graphics adapter. A released remote waveform
+parse, missing worker or Checks assets, or an exceeded report limit
+produces a named Checks refusal. The report's
 scope and worker ownership are described in
 [DICOM ingest](dicom-ingest.md#browser-checks).
 

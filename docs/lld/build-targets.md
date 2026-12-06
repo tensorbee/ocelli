@@ -1,7 +1,7 @@
 # Build targets
 
-**F-IDs that contributed:** F-002, F-004, F-005, F-007, F-008, F-016, F-017, F-021, F-022, F-023, F-026, F-039, F-050, F-101, F-X003, F-X008, F-110, F-198, F-233, F-231, F-239, F-240, F-238, F-244, F-268, F-266, F-245, F-204, F-281, F-247, F-202, F-241, F-242, F-249, F-265
-**Last updated:** 2026-12-05
+**F-IDs that contributed:** F-002, F-004, F-005, F-007, F-008, F-016, F-017, F-021, F-022, F-023, F-026, F-039, F-050, F-101, F-X003, F-X008, F-110, F-198, F-233, F-231, F-239, F-240, F-238, F-244, F-268, F-266, F-245, F-204, F-281, F-247, F-202, F-241, F-242, F-249, F-265, F-260, F-259
+**Last updated:** 2026-12-06
 
 The wasm build pipeline, the size budget, and the invariants that keep the
 core target-agnostic. This describes what the code does today.
@@ -81,22 +81,27 @@ bytes, measured on 2026-11-21, F-202's remote route slices took it to
 2415967 bytes, measured on 2026-11-25, and F-247's presentation mask builder
 took it to the recorded 2429812 bytes raw and 1040926 bytes gzip at
 compression level 9, measured on 2026-11-26 through the record's
-`--accept-decode-size` path, the record's only writer. F-265's waveform stages add
-the two decode exports `waveform_staged` and `waveform_ptr`, which hand the
-staged WFM1 record's length and pointer to the decode worker, and the
-reader and writer they link are F-202's `ocelli-dicom` edge, so they add no
-crate to the recorded graph. Those edges reach
-`ocelli-dicom`, `ocelli-codec` and the image codecs, inside D-35's recorded
-allowlist, which `scripts/decode_graph_check.py` holds each wasm module's
-graph to. The default feature is `render-worker`. `canvas` and `session`
-compile only with that feature.
+`--accept-decode-size` path, the record's only writer. The decode module
+reaches `ocelli-dicom`, `ocelli-codec` and the image codecs inside D-35's
+recorded allowlist, which `scripts/decode_graph_check.py` checks. The
+default feature is `render-worker`, which builds `canvas` and `session`.
 
-The folder viewer serves both modules and their worker scripts. The page's
-decode worker is `GET /decode-worker.js` and its render worker is
-`GET /render-worker.js`, each answered from the source the binary embeds, and
-the two leaf modules load lazily under `/lib/`: the render module from
-`/lib/ocelli-wasm/` and the decode module from `/lib/ocelli-wasm-decode/`, so
-a page that never displays a fetched instance never fetches the decode module.
+The decode worker loads two additional folder-viewer modules as needed.
+`bin/ocelli.sh wasm-checks` builds `pkg-checks` with `conformance-worker`
+and serves it under `/lib/ocelli-wasm-checks/`. It checks the selected
+local file or observations from a retained remote image parse.
+`bin/ocelli.sh wasm-waveform` builds `pkg-waveform` with `waveform-worker`
+and serves it under `/lib/ocelli-wasm-waveform/`. It takes the waveform
+fields projected from the original remote parse through
+`waveform_project_staged` and owns the resulting WFM1 record. Both modules
+use the shared DICOM providers and their own native memory. The ordinary
+decode size limits stay in `ci/wasm-decode-size.json`.
+
+The folder viewer serves its embedded worker scripts at
+`GET /decode-worker.js` and `GET /render-worker.js`. The workers load
+their modules from `/lib/ocelli-wasm-decode/` and `/lib/ocelli-wasm/`
+as needed. A page that never displays a fetched instance never fetches
+the decode module.
 A module build that is not on disk answers `X-Ocelli-Error: wasm` with the
 build command that provides it, and a listed library file that is not on
 disk answers `X-Ocelli-Error: library`.

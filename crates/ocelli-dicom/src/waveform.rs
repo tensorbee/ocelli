@@ -22,9 +22,13 @@ use std::io::{self, Write};
 use std::num::NonZeroU32;
 
 use dicom_core::{DicomValue, PrimitiveValue, Tag};
-use dicom_object::DefaultDicomObject;
+use dicom_object::{DefaultDicomObject, InMemDicomObject};
 
 use crate::parse::DispatchPath;
+
+mod projection;
+#[doc(hidden)]
+pub use projection::{ProjectedWaveform, project_waveform};
 
 const TAG_WAVEFORM_SEQUENCE: Tag = Tag(0x5400, 0x0100);
 const TAG_NUMBER_OF_CHANNELS: Tag = Tag(0x003A, 0x0005);
@@ -424,18 +428,20 @@ fn static_class(uid: &str) -> Option<&'static str> {
 /// Returns a [`WaveformError`] naming the cause, with the stable code from
 /// [`WaveformError::code`].
 pub fn read_waveform(object: &DefaultDicomObject) -> Result<Waveform, WaveformError> {
+    read_projected_waveform(
+        object,
+        transfer_path(object) == Some(DispatchPath::ExplicitVrBigEndian),
+    )
+}
+
+fn read_projected_waveform(
+    object: &InMemDicomObject,
+    big_endian: bool,
+) -> Result<Waveform, WaveformError> {
     // The admission list is exactly the five display classes. A reviewed
     // class outside the five refuses by name. A UID that is not a waveform
     // storage class at all refuses too, so the caller can route on the code.
-    let sop_class_uid = sop_class_uid(object)?;
-    if !is_waveform_storage(sop_class_uid) {
-        return Err(WaveformError::NotWaveformStorage);
-    }
-    if !is_admitted(sop_class_uid) {
-        return Err(WaveformError::UnsupportedClass(
-            static_class(sop_class_uid).unwrap_or("1.2.840.10008.5.1.4.1.1.9"),
-        ));
-    }
+    check_waveform_class(object)?;
 
     // Exactly one Waveform Sequence item, PS3.3 C.10.9: one or more Items,
     // and this reader reads one multiplex group.
@@ -453,6 +459,74 @@ pub fn read_waveform(object: &DefaultDicomObject) -> Result<Waveform, WaveformEr
         return Err(WaveformError::Groups(items.len()));
     };
 
+    let plan = waveform_sizing(group)?;
+    let definitions = waveform_definitions(group, plan.channels)?;
+
+    // The sample words arrive already native, whatever the syntax's order.
+    // This runs after channel-count validation. The little-endian OB
+    // branch's bounded raw word vector is documented on `sample_words`.
+    // Channel metadata and sample validation still follow this allocation.
+    let words = sample_words(big_endian, group, plan.samples, plan.channels)?;
+
+    // Optional scalars first, so the header can be built once the channels
+    // succeed.
+    let multiplex_group_label = match one_text(group, TAG_MULTIPLEX_GROUP_LABEL) {
+        Some(label) => label.trim_matches(' ').to_owned(),
+        None => String::new(),
+    };
+    // Waveform Data Display Scale (003A,0230) is a top-level module
+    // attribute with FL VR, PS3.3 C.10.9 and the PS3.6 registry, so it is
+    // read from the object, not from the multiplex group item, and as a
+    // typed f32, not text. Absence stays optional.
+    let display_scale_mm_per_s = object
+        .get(TAG_DISPLAY_SCALE)
+        .and_then(|element| one_f32(element.value()))
+        .map(f64::from)
+        .filter(|value| value.is_finite());
+    let padding_value = read_padding_word(group).unwrap_or(None);
+
+    // One pass per channel, every refusal before the record exists. The one
+    // calibrated sample allocation, pre-sized from the checked total, is
+    // cut into exactly one chunk per channel by the checked count. The
+    // reader's only other sample-sized allocation is the little-endian OB
+    // branch's bounded raw word vector documented on `sample_words`.
+    let mut header_channels = Vec::with_capacity(definitions.len());
+    let mut calibrated = vec![0.0_f32; usize::try_from(plan.total).unwrap_or(0)];
+    let sample_count = usize::try_from(plan.samples).unwrap_or(0);
+    let chunks = calibrated.chunks_exact_mut(sample_count);
+    for ((index, definition), out) in definitions.iter().enumerate().zip(chunks) {
+        let channel = read_channel(definition, index, plan, padding_value, &words, out)?;
+        header_channels.push(channel);
+    }
+
+    let header = WaveformHeader {
+        sampling_frequency: plan.frequency,
+        samples: plan.samples,
+        multiplex_group_label,
+        sample_interpretation: "SS".to_owned(),
+        bits_allocated: 16,
+        display_scale_mm_per_s,
+        padding_value,
+        channels: header_channels,
+    };
+    Ok(Waveform::new(header, calibrated))
+}
+
+fn check_waveform_class(object: &InMemDicomObject) -> Result<(), WaveformError> {
+    let sop_class_uid = sop_class_uid(object)?;
+    if !is_waveform_storage(sop_class_uid) {
+        return Err(WaveformError::NotWaveformStorage);
+    }
+    if !is_admitted(sop_class_uid) {
+        return Err(WaveformError::UnsupportedClass(
+            static_class(sop_class_uid).unwrap_or("1.2.840.10008.5.1.4.1.1.9"),
+        ));
+    }
+
+    Ok(())
+}
+
+fn waveform_sizing(group: &InMemDicomObject) -> Result<ChannelPlan, WaveformError> {
     // Counts, before any allocation. Number of Waveform Samples is UL per
     // PS3.6, Number of Waveform Channels US. Both are Type 1, so absence
     // refuses; zero refuses as an unusable count.
@@ -496,6 +570,19 @@ pub fn read_waveform(object: &DefaultDicomObject) -> Result<Waveform, WaveformEr
         return Err(WaveformError::Interpretation);
     }
 
+    Ok(ChannelPlan {
+        channels,
+        frequency,
+        interval,
+        samples,
+        total,
+    })
+}
+
+fn waveform_definitions(
+    group: &InMemDicomObject,
+    channels: u32,
+) -> Result<&[InMemDicomObject], WaveformError> {
     // The Channel Definition Sequence carries one item per channel. The
     // sequence shape and channel count are validated before Waveform Data
     // is materialized. Those refusals avoid the raw word copy.
@@ -513,64 +600,10 @@ pub fn read_waveform(object: &DefaultDicomObject) -> Result<Waveform, WaveformEr
         });
     }
 
-    // The sample words arrive already native, whatever the syntax's order.
-    // This runs after channel-count validation. The little-endian OB
-    // branch's bounded raw word vector is documented on `sample_words`.
-    // Channel metadata and sample validation still follow this allocation.
-    let words = sample_words(object, group, samples, channels)?;
-
-    // Optional scalars first, so the header can be built once the channels
-    // succeed.
-    let multiplex_group_label = match one_text(group, TAG_MULTIPLEX_GROUP_LABEL) {
-        Some(label) => label.trim_matches(' ').to_owned(),
-        None => String::new(),
-    };
-    // Waveform Data Display Scale (003A,0230) is a top-level module
-    // attribute with FL VR, PS3.3 C.10.9 and the PS3.6 registry, so it is
-    // read from the object, not from the multiplex group item, and as a
-    // typed f32, not text. Absence stays optional.
-    let display_scale_mm_per_s = object
-        .get(TAG_DISPLAY_SCALE)
-        .and_then(|element| one_f32(element.value()))
-        .map(f64::from)
-        .filter(|value| value.is_finite());
-    let padding_value = read_padding_word(group).unwrap_or(None);
-
-    // One pass per channel, every refusal before the record exists. The one
-    // calibrated sample allocation, pre-sized from the checked total, is
-    // cut into exactly one chunk per channel by the checked count. The
-    // reader's only other sample-sized allocation is the little-endian OB
-    // branch's bounded raw word vector documented on `sample_words`.
-    let plan = ChannelPlan {
-        channels,
-        frequency,
-        interval,
-        samples,
-    };
-    let mut header_channels = Vec::with_capacity(definitions.len());
-    let mut calibrated = vec![0.0_f32; usize::try_from(total).unwrap_or(0)];
-    let sample_count = usize::try_from(samples).unwrap_or(0);
-    let chunks = calibrated.chunks_exact_mut(sample_count);
-    for ((index, definition), out) in definitions.iter().enumerate().zip(chunks) {
-        let channel = read_channel(definition, index, plan, padding_value, &words, out)?;
-        header_channels.push(channel);
-    }
-
-    let header = WaveformHeader {
-        sampling_frequency: frequency,
-        samples,
-        multiplex_group_label,
-        sample_interpretation: interpretation,
-        bits_allocated,
-        display_scale_mm_per_s,
-        padding_value,
-        channels: header_channels,
-    };
-    Ok(Waveform::new(header, calibrated))
+    Ok(definitions)
 }
 
-/// The total declared samples, checked against the design plan's bound
-/// before any allocation.
+/// Enforce the declared sample limit before any sample allocation.
 fn checked_total(channels: u32, samples: u32) -> Result<u64, WaveformError> {
     let total = u64::from(channels) * u64::from(samples);
     if total > WAVEFORM_MAX_SAMPLES {
@@ -580,7 +613,7 @@ fn checked_total(channels: u32, samples: u32) -> Result<u64, WaveformError> {
 }
 
 /// Read the SOP Class UID, one UI value.
-fn sop_class_uid(object: &DefaultDicomObject) -> Result<&str, WaveformError> {
+fn sop_class_uid(object: &InMemDicomObject) -> Result<&str, WaveformError> {
     let element = object
         .get(TAG_SOP_CLASS)
         .ok_or(WaveformError::NotWaveformStorage)?;
@@ -605,7 +638,7 @@ fn sop_class_uid(object: &DefaultDicomObject) -> Result<&str, WaveformError> {
 /// The length is checked against `2 * channels * samples` before any word
 /// is read, truncated and extra refusing by name.
 fn sample_words<'a>(
-    object: &'a DefaultDicomObject,
+    big_endian: bool,
     group: &'a dicom_object::mem::InMemDicomObject<dicom_object::StandardDataDictionary>,
     samples: u32,
     channels: u32,
@@ -618,20 +651,12 @@ fn sample_words<'a>(
         return Err(WaveformError::SampleForm);
     };
     let actual = byte_length(value).ok_or(WaveformError::SampleForm)?;
-    if actual < required {
-        return Err(WaveformError::Truncated { required, actual });
-    }
-    if actual > required {
-        return Err(WaveformError::Extra { required, actual });
-    }
+    check_sample_size(required, actual)?;
     match value {
         PrimitiveValue::U16(words) => Ok(Cow::Borrowed(words.as_slice())),
         PrimitiveValue::U8(bytes) => {
             // OB under a big-endian syntax: undefined word order, refused.
-            if matches!(
-                transfer_path(object),
-                Some(DispatchPath::ExplicitVrBigEndian)
-            ) {
+            if big_endian {
                 return Err(WaveformError::ObBigEndian);
             }
             // Little-endian words, byte-identical to OW there. Read two bytes
@@ -648,6 +673,16 @@ fn sample_words<'a>(
         }
         _ => Err(WaveformError::SampleForm),
     }
+}
+
+fn check_sample_size(required: u64, actual: u64) -> Result<(), WaveformError> {
+    if actual < required {
+        return Err(WaveformError::Truncated { required, actual });
+    }
+    if actual > required {
+        return Err(WaveformError::Extra { required, actual });
+    }
+    Ok(())
 }
 
 /// The transfer syntax's dispatch path, from the File Meta Information.
@@ -706,6 +741,7 @@ struct ChannelPlan {
     interval: f64,
     /// The declared samples per channel.
     samples: u32,
+    total: u64,
 }
 
 /// One channel: metadata, skew, calibration, and its slice of the record.

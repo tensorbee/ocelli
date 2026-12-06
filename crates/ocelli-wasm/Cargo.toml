@@ -114,6 +114,9 @@ wgpu = { workspace = true, optional = true, default-features = false, features =
 # stays narrow and the standalone render module stays codec-free. No
 # declaration is added or duplicated.
 default = ["render-worker"]
+# Lazy browser conformance. The decode worker keeps remote source ownership.
+conformance-worker = ["dep:ocelli-dicom"]
+waveform-worker = ["dep:ocelli-dicom"]
 render-worker = [
   "dep:ocelli-render",
   "dep:ocelli-viewport",

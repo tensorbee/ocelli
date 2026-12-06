@@ -413,7 +413,7 @@ export async function observeChecks(url, chromium, folder) {
     let missingWasm = true;
     let blocked = 0;
     const failing = await openPage(browser, url, series, (target) => target.route(
-      "**/lib/ocelli-wasm-decode/ocelli_wasm_bg.wasm", (route) => {
+      "**/lib/ocelli-wasm-checks/ocelli_wasm_bg.wasm", (route) => {
         if (!missingWasm) return route.continue();
         blocked += 1;
         return route.abort();

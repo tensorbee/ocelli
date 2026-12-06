@@ -403,6 +403,34 @@ was unreachable by that guard whether vendored or not, so the guard's stated
 purpose, that a device-submission reviewer reads two files, was weaker than it
 read. It is now qualified by a number the build holds.
 
+### F-259, pinned JPEG XL reconstruction investigation
+
+The qualification tree vendors the exact published `jxl-jbr` 0.2.1,
+`jxl-grid` 0.6.2, `jxl-image` 0.13.0, `jxl-frame` 0.13.3,
+`jxl-vardct` 0.11.1, `jxl-coding` 1.0.1, `jxl-modular` 0.11.3 and
+`jpeg-decoder` 0.3.2 archives under MIT OR Apache-2.0 with both packaged
+licence texts.
+It also vendors `brotli-decompressor` 5.0.3 under its published
+BSD-3-Clause/MIT terms with the archive's licence.
+The pins gate anchors the original inventories, notices, provenance and
+candidate files outside the vendor trees. It checks that the workspace and
+lock use one exact patched identity for each package.
+
+`jxl-jbr`, `jxl-image` and `jxl-frame` contain no unsafe code. The vendored
+`jxl-grid` retains the 107 published unsafe constructs in the three files
+listed in the F-229 audit below. Its candidate patch is limited to checked
+grid dimensions and fallible tracked allocation. The three published
+`jxl-vardct` unsafe constructs and the two published `jxl-coding`
+constructs remain byte-identical in the files in the F-229 audit below.
+The two audited `jxl-modular` transform files retain all 52 published
+constructs byte-identically.
+The Brotli patch adds reservation checks and
+retains the 58 existing constructs in the audit below. The codec graph
+excludes Brotli's unsafe and FFI features. The 16 published JPEG constructs
+remain in the same architecture dispatch, SIMD, IDCT and decoder code.
+The audited source additions contain no unsafe code. JPEG XL JPEG
+Recompression remains unavailable while qualification is open.
+
 ### jxl-oxide 0.12.6, the unsafe audit
 
 F-229 adds the JPEG XL decode closure. The audited set is what
@@ -563,7 +591,7 @@ them: `=0.12.6`, `=0.12.4`, `=1.1.0` and `=1.0.0` pinned in the workspace
 manifest with default features off, the rest locked in `Cargo.lock`, and the
 pins gate's no-Rayon graphs over both targets.
 
-The malformed-input record is AC16's test family in
+The F-229 delivery record below describes AC16's test family in
 `crates/ocelli-codec/tests/jpegxl.rs`, taken as the tests are. The scan is
 `malformed_jpegxl_never_panics`. For each of its fourteen fixtures it applies
 every truncation at every byte offset and 2,000 seeded single-bit flips, and
@@ -721,3 +749,15 @@ of the three formulas in section 18.2 exactly, and must be proved against the
 four-row fixture in section 18.3 before the shader is written.** If a reference
 you are consulting contains the shape above, it is not authoritative on the
 LUT chain, whatever else it gets right.
+
+### Controlled JPEG XL JPEG Recompression in F-259
+
+F-229's source and control records above apply to its original
+registration. F-259 retains the original package pins and records the
+approved patched source and hashes in the corresponding vendor
+provenance. The .111 codec validates its declared output, restores a
+supported Baseline JPEG and then uses the ordinary baseline decoder.
+Its reconstructed JPEG and working storage stay in the existing bounded
+Rust owners. Native and built WASM checks compare synthetic original
+JPEG bytes and decoded samples. The approved manifest pair retains its
+original Part 10 hashes.

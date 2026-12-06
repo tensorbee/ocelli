@@ -616,7 +616,15 @@ export function observeChangedAfterKeep(binary, chromium, folder) {
     await settleTiles(page, "  Auto window", "series 2's tiles");
     await page.keyboard.press("ArrowDown");
     await page.keyboard.press("ArrowDown");
-    await settleTiles(page, "  Auto window", "the tiles at indices 2 to 5");
+    // The previous tile paints can still carry the same window suffix while
+    // the two scrolls commit. Observe the requested images before rewriting.
+    await page.waitForFunction(() => {
+      const labels = Array.from(document.querySelectorAll(".cell.active .tile-label"));
+      return labels.length === 4 && labels.every((node, offset) => {
+        const label = node.textContent || "";
+        return label.startsWith(`Image ${offset + 3}  `) && label.endsWith("  Auto window");
+      });
+    }, undefined, { timeout: 8000 });
     const before = await tilesOf(page);
     rewriteSlice(folder, INSIDE, 8);
     const marked = await probeSeries2(page);
