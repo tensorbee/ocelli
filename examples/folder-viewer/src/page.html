@@ -19547,7 +19547,8 @@ async function volumeRetrieveRemoteCohort(cohort) {
     }
   }
   if (uids.size < 2 || !uids.has(identity.instanceUid)) {
-    throw { refusal: "The DICOMweb series needs at least two slices including the selected image." };
+    const image = body ? "displayed" : "selected";
+    throw { refusal: `The DICOMweb series needs at least two slices including the ${image} image.` };
   }
   const ordered = [...uids].sort();
   const indexByUid = new Map(ordered.map((uid, index) => [uid, index]));

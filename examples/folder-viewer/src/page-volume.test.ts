@@ -127,6 +127,20 @@ describe("F203 remote MPR admission", () => {
     expect(observation.cohort.ready).toBe(false);
   });
 
+  it.each(["displayed", "selected"])("names the %s image in a single-slice refusal without staging", async (kind) => {
+    const observation = inventory([[{ instanceUid: identity.instanceUid }], []]);
+    const source = { ...observation.cohort.source, body: kind === "displayed" ? observation.body : undefined };
+    const cohort = { ...observation.cohort, source };
+    const route = kind === "displayed" ? "volumeFetchRemoteCohort" : "volumeRetrieveRemoteCohort";
+    await expect(observation.p.call(route, cohort)).rejects.toEqual({
+      refusal: `The DICOMweb series needs at least two slices including the ${kind} image.`,
+    });
+    expect(observation.offsets).toEqual([0, 1]);
+    expect(observation.staged).toEqual([]);
+    expect(observation.requested).toEqual([]);
+    expect(cohort.ready).toBe(false);
+  });
+
   it("ends the previous local MPR before activating a remote stack in the same cell", () => {
     const canvas = { style: {} };
     const source = {};
