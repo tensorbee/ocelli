@@ -443,7 +443,7 @@ let outcome = graph.tick(&amp;ctx);</code></pre>
     <h2>Fusion</h2>
     <span class="status part">Available for one acquired or named MPR cell on a compatible GPU.</span>
     <p>Fusion displays two monochrome volumes in the same patient space. Both series must declare the same nonempty Frame of Reference UID. The viewer uses their patient geometry directly and offers no registration. A folder series or a DICOMweb series can supply either side. A directly selected DICOMweb overlay must belong to the same study and a different series from a DICOMweb base. <a href="/use#volume-fusion">Open a fused view and adjust either source.</a></p>
-    <p>Release viewer checks observed the expected four pixels of a synthetic paired series on WebGPU and WebGL2. They also exercised DICOMweb overlay staging on both tiers and a DICOMweb base on WebGPU. Forced tier C returned a named refusal.</p>
+    <p>Release viewer checks observed the expected four pixels of a synthetic paired series on WebGPU and WebGL2. They also exercised DICOMweb base and overlay staging on both tiers. Forced tier C returned a named refusal.</p>
     <p class="where">The plane lives in <code>ocelli-volume</code>, <code>crates/ocelli-volume/src/fusion.rs</code>. The draw lives in <code>ocelli-render</code>, <code>crates/ocelli-render/src/fusion.rs</code>.</p>
 <details class="api-details"><summary>Library API details</summary>
 <pre><code>use ocelli_render::{FusionError, FusionRequest};

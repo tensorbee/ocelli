@@ -1,7 +1,7 @@
 # Viewport
 
 **F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-254
-**Last updated:** 2026-12-05
+**Last updated:** 2026-12-06
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
 `RenderGraph::set_view` uploads the CSS matrix `View::camera_matrix` returns
@@ -386,7 +386,10 @@ includes each source's absent-sample count and the fitted device rectangle.
 A pointer probe maps its fitted output pixel to a patient position and
 reports the available stored values independently. Named refusals keep the
 last applied controls. A refused resize retains the committed extent for
-retry. Close releases the pair and re-shows the base plane.
+retry. Close releases the pair and re-shows the base plane. If a local
+member file is found changed and forgotten, the page releases the exact
+pair, withdraws its probes and retires the affected plane owner. A
+detached overlay's retirement leaves the ordinary base available.
 
 ## Slice sync
 

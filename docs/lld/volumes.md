@@ -1,7 +1,7 @@
 # Volumes
 
 **F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276, F-254
-**Last updated:** 2026-12-05
+**Last updated:** 2026-12-06
 
 HLD section 19's volume, made into `crates/ocelli-volume`. Spacing comes from
 `ImagePositionPatient` projected on the slice normal, DICOM PS3.3
@@ -556,8 +556,10 @@ The folder viewer pairs two monochrome volumes whose nonempty Frame of
 Reference UIDs agree. It samples each provider at the patient position of
 the base plane independently. A detached folder overlay is admitted through
 a claimed staging lease. A DICOMweb overlay uses bounded membership and
-instance staging with encoded source identity checks. An already held
-volume can supply a side without another staging pass.
+instance staging with encoded source identity checks. The fusion worker
+checks the top-level Frame of Reference UID on every staged member before
+volume geometry or pixel decode. An already held volume supplies its
+admitted frame identity without another staging pass.
 
 The worker pins the exact resolved pair for the live viewport and checks
 the generation and ticket on updates, probes and release. Pending detached
