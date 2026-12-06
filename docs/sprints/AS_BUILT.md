@@ -7409,3 +7409,46 @@ segmentation and fusion coexistence checks.
 **User-facing documentation.** README, Use and More describe the acquired
 workflow, supported tiers and the limits on slab, fusion, overlay and
 cursor movement.
+
+## F-257, Prior-study search and side-by-side reading in the showcase, completed 2026-12-06
+
+**What was built.** Search the configured DICOMweb service by
+study filters and date range. The Current
+and Prior actions display independently owned images in two visible
+cells. A role change retires only that source and its derived planes.
+An established current-study MPR remains visible when its Prior opens
+or closes. Mixed-source positions require the existing geometry check.
+Local folder intake retains a bounded number of upload and decode
+requests while a replacement retires old registrations.
+
+**HLD sections implemented.** 7 for renderer tiers, 13 for the DICOMweb
+source extension, 19 for volume geometry, 20 for bounded allocation and
+26 for measured viewer behavior.
+
+**Deviations.** No new HLD deviation.
+
+**Crates / packages modified.** `@ocelli/core` and the folder viewer.
+
+**Tests added.** QIDO search validation, search dispositions, replacement
+and release ownership, local native intake and the real Priors browser
+suite. Browser controls cover exact frames and pixels, remote MPR
+coexistence and a delayed native response across simulated persisted page transitions.
+
+**Fixture provenance.** Generated Part 10 stacks and exact request
+identities use DICOM PS3.3 C.7.6.2.1.1 for plane geometry.
+
+**Verification.** See the [numbered acceptance record](../../.claude/handoffs/F-257-acceptance.md).
+The recorded quiet repeat passed all four existing local timing limits.
+An earlier valid run on the same staged tree missed the first-image limit
+and remains in the evidence archive.
+
+**Corpus.** All 145 approved Mac manifest entries verified.
+
+**Tier coverage.** The real Current and Prior stack pair used the
+existing browser CPU stack path. The integrated remote MPR, fusion and
+segmentation tests report their actual providers and named refusals.
+
+**LLD updated.** DICOMweb, viewport, feature availability and cache.
+
+**User-facing documentation.** README, Use and More document the
+supported search, the two independent reading roles and geometry limits.

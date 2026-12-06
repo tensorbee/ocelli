@@ -285,3 +285,4 @@ The operator's Chrome observations were recorded as passed on 2026-11-10: F-208 
 | F-251 | Labelmap, contour and surface segmentation displays in the showcase | S50 | 5w | not measured | 2026-12-06 |
 | F-259 | Safe JPEG XL JPEG Recompression decoding and showcase workflow | S50 | 5w | not measured | 2026-12-06 |
 | F-261 | Fractional between-slice stack sampling in the showcase | S50 | 3w | not measured | 2026-12-06 |
+| F-257 | Prior-study search and side-by-side reading in the showcase | S50 | 4w | not measured | 2026-12-06 |
