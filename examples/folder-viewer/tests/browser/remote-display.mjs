@@ -10,7 +10,7 @@ import { createServer } from "node:net";
 import http from "node:http";
 import { longEl, shortEl, startViewer, stopViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright } from "./aspect.mjs";
-import { startSyntheticDicomweb } from "./dicomweb.mjs";
+import { newRemoteObservationPage, startSyntheticDicomweb } from "./dicomweb.mjs";
 import { ensureTrapProbe } from "./trap-probe.mjs";
 
 const STUDY = "2.25.202001";
@@ -650,7 +650,7 @@ async function main() {
       OCELLI_VIEWER_STUDIES_SERVICE_URL: upstream.url, OCELLI_VIEWER_WADO_URI_URL: upstream.url + "/wado" });
     proxy = await relay(port, nativePort);
     const { chromium } = await loadPlaywright(); browser = await chromium.launch();
-    const page = await browser.newPage({ viewport: { width: 1100, height: 800 } });
+    const page = await newRemoteObservationPage(browser, { viewport: { width: 1100, height: 800 } });
     page.setDefaultTimeout(30000);
     const errors = []; page.on("pageerror", error => { errors.push(error.message); console.error("page error", error.message); });
     page.on("worker", worker => worker.on("close", () => console.error("worker closed", new URL(worker.url()).pathname)));
@@ -703,7 +703,7 @@ async function main() {
     // Hold this exact renderer WASM request on a fresh page. Decoder A has
     // acquired ownership before cancellation, while renderer A is awaiting
     // instantiation. B acquires a newer decoder before A's renderer replies.
-    const race = await browser.newPage({ viewport: { width: 1100, height: 800 } });
+    const race = await newRemoteObservationPage(browser, { viewport: { width: 1100, height: 800 } });
     race.setDefaultTimeout(30000);
     const raceErrors = []; race.on("pageerror", error => raceErrors.push(error.message));
     await race.goto(origin); await race.click("#source-synthetic");
@@ -759,7 +759,7 @@ async function main() {
           }
         };
       });
-      const multi = await multiframeContext.newPage(); multi.setDefaultTimeout(30000);
+      const multi = await newRemoteObservationPage(multiframeContext); multi.setDefaultTimeout(30000);
       const multiErrors = []; multi.on("pageerror", error => multiErrors.push(error.message));
       await multi.goto(origin); await multi.click("#source-synthetic");
       await multi.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy);
@@ -924,7 +924,7 @@ async function main() {
           }
         };
       });
-      const aspectPage = await aspectContext.newPage(); aspectPage.setDefaultTimeout(30000);
+      const aspectPage = await newRemoteObservationPage(aspectContext); aspectPage.setDefaultTimeout(30000);
       const errors = []; aspectPage.on("pageerror", error => errors.push(error.message));
       await aspectPage.goto(origin); await aspectPage.click("#source-synthetic");
       await aspectPage.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy);
@@ -1235,7 +1235,7 @@ async function main() {
         probeChannel.port2.onmessage = () => { window.__f202V.portWrapLive = true; };
         probeChannel.port1.postMessage({ kind: "wrap-probe" });
       });
-      const vpage = await sliceV.newPage();
+      const vpage = await newRemoteObservationPage(sliceV);
       vpage.setDefaultTimeout(30000);
       const vErrors = [];
       vpage.on("pageerror", (error) => { vErrors.push(error.message); console.error("page error", error.message); });
@@ -1393,7 +1393,7 @@ async function main() {
       // below assert for this context stay six. The same scratch-canvas
       // read over the real transferred canvas, the pattern of readGrid.
       {
-        const wpage = await sliceV.newPage();
+        const wpage = await newRemoteObservationPage(sliceV);
         wpage.setDefaultTimeout(30000);
         const showOn = async (page, uid) => {
           if (await page.evaluate(() => remoteOwner !== null && remoteOwner !== undefined)) {
@@ -1756,14 +1756,14 @@ async function main() {
     // page displays a frame and the render worker's own counters still
     // read zero, so the flag armed no counted attempt.
     {
-      const unarmedFlag = await browser.newPage({ viewport: { width: 1100, height: 800 } });
+      const unarmedFlag = await newRemoteObservationPage(browser, { viewport: { width: 1100, height: 800 } });
       try {
         await unarmedFlag.goto(origin + "/?ocelli-test-wrong-uid");
         assert.equal(await unarmedFlag.evaluate(() =>
           window.__ocelliTestArming === undefined && window.__ocelliTestFlags === undefined), true,
           "the unarmed page armed from the wrong-uid query flag");
       } finally { await unarmedFlag.close(); }
-      const unarmedProbe = await browser.newPage({ viewport: { width: 1100, height: 800 } });
+      const unarmedProbe = await newRemoteObservationPage(browser, { viewport: { width: 1100, height: 800 } });
       try {
         await unarmedProbe.goto(origin + "/?ocelli-test-probe-adapter");
         assert.equal(await unarmedProbe.evaluate(() =>
@@ -1817,7 +1817,7 @@ async function main() {
       // fails decode is not what answers. The status names the code and the
       // previously drawn local frame is retained byte-identically. The flag
       // is one shot: the next Display stages the valid pair and shows it.
-      const wrongPage = await armedBrowser.newPage({ viewport: { width: 1100, height: 800 } });
+      const wrongPage = await newRemoteObservationPage(armedBrowser, { viewport: { width: 1100, height: 800 } });
       wrongPage.setDefaultTimeout(30000);
       const wrongErrors = [];
       wrongPage.on("pageerror", (error) => { wrongErrors.push(error.message); console.error("page error", error.message); });
@@ -1867,7 +1867,7 @@ async function main() {
       // the render stage, the counted wrapper makes one real attempt, and
       // the worker's own counters read 1 and 0. The control does not need
       // an adapter to resolve.
-      const probePage = await armedBrowser.newPage({ viewport: { width: 1100, height: 800 } });
+      const probePage = await newRemoteObservationPage(armedBrowser, { viewport: { width: 1100, height: 800 } });
       probePage.setDefaultTimeout(30000);
       await probePage.goto(armedOrigin + "/?ocelli-test-probe-adapter");
       assert.equal(await probePage.evaluate(() => window.__ocelliTestArming === true

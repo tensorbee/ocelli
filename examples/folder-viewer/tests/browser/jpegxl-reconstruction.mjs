@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 
 import { ensureViewerBinary, longEl, shortEl, startViewer, stopViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright } from "./aspect.mjs";
-import { startSyntheticDicomweb } from "./dicomweb.mjs";
+import { newRemoteObservationPage, startSyntheticDicomweb } from "./dicomweb.mjs";
 
 const repo = fileURLToPath(new URL("../../../../", import.meta.url));
 const [channel, ...extra] = process.argv.slice(2);
@@ -590,7 +590,7 @@ try {
   receipt.browser = browser.version();
   receipt.channel = channel ?? "pinned Playwright Chromium";
   const newPage = async () => {
-    const page = await browser.newPage({ viewport: { width: 1100, height: 800 }, deviceScaleFactor: 1 });
+    const page = await newRemoteObservationPage(browser, { viewport: { width: 1100, height: 800 }, deviceScaleFactor: 1 });
     page.setDefaultTimeout(45000);
     return page;
   };

@@ -95,9 +95,12 @@ function signalHarness() {
     defaultWaveformView: vi.fn(defaultWaveformView), drawWaveform: vi.fn(drawWaveform), readWaveformPoint: vi.fn(readWaveformPoint), caliperReadout: vi.fn(caliperReadout) };
   const context = createContext({ Number, Math, Error, Uint8Array, ArrayBuffer, AbortController, Promise, Object,
     acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null,
-    remoteOwner: null, remotePairs: new Map(), remoteStillOwner: () => false,
+    remoteOwners: new Map(), remoteOwnerAt: () => null, remoteReadingActive: () => false, remotePendingAt: () => false, remotePairs: new Map(), remoteStillOwner: () => false,
     remoteDisplayTarget: null, remoteRelease: vi.fn(), remoteState: vi.fn(), remoteSyncViewportChrome: vi.fn(),
-    document: { getElementById: () => null }, activeViewport: () => vp,
+    remoteBrowseOwner: null, remoteStudyPage: null, remoteReadingSlots: { current: null, prior: null },
+    document: { getElementById: (id: string) =>
+      id === "prior-next-page" || id === "remote-list" ? { hidden: false, replaceChildren: vi.fn() } : null },
+    activeViewport: () => vp,
     currentImage: () => state.image, remoteOwns: () => state.remote, openFiles: new WeakSet([a.file, b.file]), changedFiles: new Set(),
     filePosts, loadLibrary: vi.fn(async () => core), ensureFile: vi.fn(async (file: object) => {
       if (!filePosts.has(file)) filePosts.set(file, file === a.file ? "a" : "b");
@@ -313,12 +316,13 @@ describe("actual page source transitions for a local waveform", () => {
     Object.assign(h.context, { viewports: [h.vp], wheelCell: -1, activeCell: 0, playing: false,
       selected: null, noteInput: { hidden: true },
       remoteEpoch: 1, remoteStagedMeta: null, remoteFetchOwner: null, remoteDisplayTarget: null,
-      remoteDisplayBusy: false, remoteOwner: null, remoteProvider: null,
+      remoteDisplayBusy: false, remoteProvider: null,
       remoteSyncActions: vi.fn(), remoteState: vi.fn(), syncControls: vi.fn(), commitLabels: vi.fn(),
       activeViewport: () => h.vp, seriesOf: () => series, positions: new Map(),
       remoteOwns: (vp: { remoteDisplayed?: boolean }) => Boolean(vp.remoteDisplayed),
     });
-    installActual(h, "remotePrepareActivation", "remoteRelease", "syncStage", "showIndex");
+    installActual(h, "remotePrepareActivation", "remoteRelease", "remoteRestoreCell",
+      "remoteClearBrowse", "remoteCancelDisplay", "syncStage", "showIndex");
     h.vp.remoteDisplayed = true;
     h.call("remotePrepareActivation", h.vp);
     h.call("remoteRelease");
@@ -779,11 +783,11 @@ describe("ROOT waveform user intent during pending remote Display", () => {
   function pending(h: ReturnType<typeof signalHarness>) {
     h.context.remoteDisplayTarget = {vp:h.vp};
     h.context.activeCell = 0;
-    h.context.remoteRelease = vi.fn(() => { h.context.remoteDisplayTarget = null; });
+    h.context.remoteCancelDisplay = vi.fn(() => { h.context.remoteDisplayTarget = null; });
     h.context.remoteState = vi.fn(); h.context.remoteSyncViewportChrome = vi.fn();
     h.context.viewportAt = () => h.vp;
     installActual(h,"remoteLocalAction");
-    return h.context.remoteRelease as ReturnType<typeof vi.fn>;
+    return h.context.remoteCancelDisplay as ReturnType<typeof vi.fn>;
   }
   it("actual local waveform pointer press cancels the older pending Display", async () => {
     const h = await committedSignal(), release = pending(h); installActual(h,"onPointerDown");
@@ -826,11 +830,11 @@ describe("independent captured current waveform input", () => {
       expect(owner.gesture).not.toBeNull();
       const before = owner.view.timeStart;
       h.context.remoteDisplayTarget = { vp:h.vp };
-      h.context.remoteRelease = vi.fn(() => { h.context.remoteDisplayTarget = null; });
+      h.context.remoteCancelDisplay = vi.fn(() => { h.context.remoteDisplayTarget = null; });
       h.call(handler, { type:handler === "onPointerUp" ? "pointerup" : "pointermove", clientX:250, clientY:120,
         pointerId:11, preventDefault:vi.fn() });
       expect(owner.view.timeStart).not.toBe(before);
-      expect(h.context.remoteRelease).toHaveBeenCalledOnce();
+      expect(h.context.remoteCancelDisplay).toHaveBeenCalledOnce();
       expect(h.context.remoteDisplayTarget).toBeNull();
     });
   }
@@ -844,11 +848,11 @@ describe("waveform non-authoring input preserves pending Display", () => {
       installActual(h,"onPointerDown","onPointerMove","onPointerUp","pointReadout");
       if(input!=="hover")h.call("onPointerDown",{clientX:210,clientY:120,button:0,pointerId:11,preventDefault:vi.fn()});
       const target={vp:h.vp};h.context.remoteDisplayTarget=target;
-      h.context.remoteRelease=vi.fn(()=>{h.context.remoteDisplayTarget=null;});
+      h.context.remoteCancelDisplay=vi.fn(()=>{h.context.remoteDisplayTarget=null;});
       const before={...(h.vp.signal as {view:Record<string,unknown>}).view};
       h.call(input==="cancel"?"onPointerUp":"onPointerMove",{type:input==="cancel"?"pointercancel":"pointermove",
         clientX:250,clientY:120,pointerId:input==="other-pointer"?22:11,preventDefault:vi.fn()});
-      expect(h.context.remoteRelease).not.toHaveBeenCalled();expect(h.context.remoteDisplayTarget).toBe(target);
+      expect(h.context.remoteCancelDisplay).not.toHaveBeenCalled();expect(h.context.remoteDisplayTarget).toBe(target);
       expect((h.vp.signal as {view:Record<string,unknown>}).view).toEqual(before);
     });
   }
@@ -880,17 +884,23 @@ describe("committed local waveform through remote waveform activation", () => {
     view.timeStart = 0.25; view.amplitudeScale = 2;
     const remoteCanvas = {style:{}}, remoteWrap = {children:[] as unknown[],hidden:true,replaceChildren(...children:unknown[]){this.children=children;}};
     Object.assign(h.dom,{remoteWrap});
-    const remote = {vp:h.vp,spawn:1,sourceKind:1,waveformPublished:true};
+    const remote = {vp:h.vp,spawn:1,sourceKind:1,waveformPublished:true,epoch:1,loadToken:h.vp.loadToken};
     const checks = {shown:h.a.file,sheet:null,due:null,token:0,timer:1};
     Object.assign(h.context, {checks,clearTimeout:vi.fn(),viewports:[h.vp],wheelCell:-1,activeCell:0,playing:false,selected:null,noteInput:{hidden:true},
-      remoteEpoch:1,remoteStagedMeta:null,remoteFetchOwner:null,remoteDisplayTarget:null,remoteDisplayBusy:false,
-      remoteOwner:remote,remoteProvider:null,remotePairs:new Map([[1,{canvas:remoteCanvas}]]),
-      remoteShutdownOwner:vi.fn(),remoteSyncActions:vi.fn(),positionRemotePanel:vi.fn(),
-      document:{getElementById:(id:string)=>id === "remote" ? {hidden:false} : null},syncControls:vi.fn(),commitLabels:vi.fn(),
+      remoteEpoch:1,remoteStagedMeta:null,remoteFetchOwner:null,remoteDisplayBusy:false,
+      remoteDisplayTarget:{vp:h.vp,owner:remote,cancel:{resolve:vi.fn()}},
+      remoteOwners:new Map(),remoteProvider:null,remotePairs:new Map([[1,{canvas:remoteCanvas,owner:remote}]]),
+      remoteBrowseOwner:null,remoteStudyPage:null,remoteReadingSlots:{current:null,prior:null},
+      remoteHeaders:null,remoteHeadersSheet:null,remoteShutdownOwner:vi.fn(),remoteSyncActions:vi.fn(),
+      positionRemotePanel:vi.fn(),syncControls:vi.fn(),commitLabels:vi.fn(),
+      document:{getElementById:(id:string)=>["prior-next-page","remote-list","remote"].includes(id)
+        ? {hidden:false,replaceChildren:vi.fn()} : null},
       activeViewport:()=>h.vp,seriesOf:()=>({key:"waveform",images:[h.a]}),positions:new Map(),
       remoteOwns:(vp:{remoteDisplayed?:boolean})=>Boolean(vp.remoteDisplayed)});
-    installActual(h,"remotePrepareActivation","showRemoteFrame","remoteIccNotice","remoteIccKindName","iccWarning","remoteLayoutWaveform","remoteRelease","syncStage","showIndex","checksRemoteTarget","checksShown");
-    h.call("showRemoteFrame",h.vp);
+    installActual(h,"remotePrepareActivation","showRemoteFrame","remoteIccNotice","remoteIccKindName","iccWarning",
+      "remoteLayoutWaveform","remoteRelease","remoteRestoreCell","remoteClearBrowse","remoteCancelDisplay",
+      "remoteOwnerAt","remoteStillOwner","syncStage","showIndex","checksRemoteTarget","checksShown");
+    h.call("showRemoteFrame",h.vp,remote);
     expect(h.vp.remoteDisplayed).toBe(true); expect(h.vp.signal).toBe(local);
     expect(checks.shown).toBeNull();
     expect(h.context.clearTimeout).toHaveBeenCalledWith(1);

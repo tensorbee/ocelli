@@ -57,7 +57,7 @@ function page(names: string[], globals: Record<string, unknown> = {}) {
     names = [...new Set([...names, "volumeFusionSourceLeaving", "volumeFusionLeave"])];
   }
   if (names.includes("onPointerDown")) names = [...new Set([...names, "beginSegGesture"])];
-  const context = createContext({ Error, AbortController, Number, Map, Set, Array, Object, Promise, JSON, Math, Boolean, String, isNaN, parseInt, parseFloat, viewports: [], activeCell: -1, retireSegFile: vi.fn(), segEditGesture: null, segEditJob: null, syncSegEditor: vi.fn(), cancelSegGesture: vi.fn(), hideSegCursor: vi.fn(), acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null, remoteConfigSettled: true, remoteStagedMeta: null, ...globals });
+  const context = createContext({ remoteOwners: new Map(), remoteOwnerAt: () => null, remoteReadingActive: () => false, remotePendingAt: () => false, Error, AbortController, Number, Map, Set, Array, Object, Promise, JSON, Math, Boolean, String, isNaN, parseInt, parseFloat, viewports: [], activeCell: -1, retireSegFile: vi.fn(), segEditGesture: null, segEditJob: null, syncSegEditor: vi.fn(), cancelSegGesture: vi.fn(), hideSegCursor: vi.fn(), acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null, remoteConfigSettled: true, remoteStagedMeta: null, remoteStagedReading: null, ...globals });
   for (const [name, text] of constants) {
     if (names.includes(name) && /^(VOLUME|FUSION)_/.test(name)) runInContext(text, context);
   }
@@ -640,9 +640,10 @@ describe("F203 remote MPR admission", () => {
       },
     };
     let released = 0;
-    const p = page(["showRemoteFrame", "mprCell"], {
-      remoteOwner: { spawn: 1, vp, sourceKind: 0, frames: 1, volumeSource: source },
-      remotePairs: new Map([[1, { canvas }]]), activeCell: -1,
+    const owner = { spawn: 1, vp, sourceKind: 0, frames: 1, volumeSource: source, epoch: 0 };
+    const p = page(["showRemoteFrame", "mprCell", "remoteOwnerAt", "remoteStillOwner"], {
+      remoteOwners: new Map(), remoteDisplayTarget: { owner }, remoteEpoch: 0,
+      remotePairs: new Map([[1, { canvas, owner }]]), activeCell: -1,
       volumeLeaveCell: (cell: typeof vp) => { released += 1; cell.mprMode = null; },
       syncVolumeBar: () => undefined, scheduleLink: () => undefined,
       syncChecksBadge: () => undefined, remotePrepareActivation: () => undefined,
@@ -652,12 +653,12 @@ describe("F203 remote MPR admission", () => {
       paintOverlays: () => undefined, paintEdges: () => undefined,
       clearLine: () => undefined, remoteSyncActions: () => undefined,
     });
-    p.call("showRemoteFrame", vp);
+    p.call("showRemoteFrame", vp, owner);
     expect(released).toBe(1);
     expect(vp.mprMode).toBeNull();
     expect(vp.remoteDisplayed).toBe(true);
     // An ordinary repaint of the same remote owner releases no other hold.
-    p.call("showRemoteFrame", vp);
+    p.call("showRemoteFrame", vp, owner);
     expect(released).toBe(1);
   });
 
@@ -1247,7 +1248,7 @@ describe("F203 slice D page halves", () => {
       ["updateInterpControl", "setViewerSelect", "mprCell"],
       {
         remoteOwns: () => false,
-        remoteOwner: null,
+        remoteOwnerAt: () => null,
         currentImage: () => ({ info: {} }),
       },
     );
@@ -3425,7 +3426,7 @@ describe("F261 acquired spatial controls", () => {
     Object.assign(held, fractional);
     const refuse = vi.fn();
     const layout = vi.fn();
-    const load = vi.fn();
+    const load = vi.fn((viewport: typeof otherCell, key: string) => { viewport.seriesKey = key; });
     const setMode = vi.fn();
     const leave = vi.fn();
     let click: (() => void) | undefined;
@@ -3433,6 +3434,7 @@ describe("F261 acquired spatial controls", () => {
       activeViewport: () => source, volumeEntryRefusal: () => null,
       volumeRefuseSentence: refuse, setLayout: layout, loadSeries: load, volumeSetMode: setMode,
       mprCell: (vp: unknown) => vp === otherCell, volumeLeaveCell: leave,
+      remoteReadingActive: () => false,
       viewports: [source, otherCell],
       document: { getElementById: (id: string) => {
         expect(id).toBe("mpr-preset");
@@ -3469,6 +3471,31 @@ describe("F261 acquired spatial controls", () => {
       expect(setMode.mock.calls).toEqual([[source, "axial"], [otherCell, "sagittal"]]);
     }
     expect(refuse).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps both reading roles intact when a third cell starts the MPR preset", () => {
+    const current = { cell: 0, seriesKey: "held", paintedImage: {}, dom: { cell: { hidden: false } } };
+    const prior = { cell: 1, remoteDisplayed: true, dom: { cell: { hidden: false } } };
+    const source = { cell: 2, seriesKey: "third" };
+    const loadSeries = vi.fn();
+    const volumeSetMode = vi.fn();
+    let click: (() => void) | undefined;
+    const p = page(["volumeBetweenOwns"], {
+      activeViewport: () => source, volumeEntryRefusal: () => null,
+      setLayout: vi.fn(), loadSeries, volumeSetMode,
+      remoteReadingSlots: { current, prior }, remoteReadingActive: () => true,
+      remoteOwnerAt: (vp: unknown) => vp === prior ? {} : null,
+      currentImage: () => null, viewports: [current, prior, source],
+      document: { getElementById: () => ({ addEventListener: (_name: string, handler: () => void) => { click = handler; } }) },
+    });
+    const registration = parsed.statements.find((node) => ts.isExpressionStatement(node) &&
+      node.getText(parsed).startsWith('document.getElementById("mpr-preset").addEventListener'));
+    expect(registration).toBeDefined();
+    runInContext(registration!.getText(parsed), p.context);
+    expect(click).toBeTypeOf("function");
+    click?.();
+    expect(loadSeries).not.toHaveBeenCalled();
+    expect(volumeSetMode).toHaveBeenCalledExactlyOnceWith(source, "coronal");
   });
 
   it("keeps the newest accepted facts across old fractional and whole successes in the same generation", () => {

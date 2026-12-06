@@ -822,6 +822,17 @@ mod tests {
     };
     use crate::{CodecError, FrameDesc, FrameDescInput, PixelDataVr, PixelRepresentation};
 
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    static RECONSTRUCTION_FIXTURES: Mutex<()> = Mutex::new(());
+
+    // These fixtures share the process-wide reconstruction tracker slots.
+    fn lock_reconstruction_fixtures() -> MutexGuard<'static, ()> {
+        RECONSTRUCTION_FIXTURES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     // A fixture-specific bound below the product workspace. The exact
     // overlap can vary with the target's descriptor layout.
     const BASELINE_FRAME_WORKSPACE: usize = 4 * 1024 * 1024;
@@ -844,6 +855,7 @@ mod tests {
     #[ignore = "claims the process-local slots and runs in its own selected test process"]
     fn busy_reconstruction_keeps_private_output_and_allows_retry()
     -> Result<(), Box<dyn std::error::Error>> {
+        let _fixture = lock_reconstruction_fixtures();
         let source = include_bytes!("../tests/fixtures/jpegxl_recompression.jxl");
         let original = include_bytes!("../tests/fixtures/jpeg_baseline_rgb.jpg");
         let descriptor = baseline_descriptor()?;
@@ -870,6 +882,7 @@ mod tests {
     #[ignore = "claims all process-local slots and runs in its own selected test process"]
     fn registry_reconstruction_busy_is_typed_and_retry_is_exact()
     -> Result<(), Box<dyn std::error::Error>> {
+        let _fixture = lock_reconstruction_fixtures();
         use crate::{
             Capability, DecodeRefusal, Registry, register_jpeg_decoders, register_jpegxl_decoders,
         };
@@ -924,6 +937,7 @@ mod tests {
     #[test]
     fn valid_reconstruction_obeys_one_live_phase_budget_and_releases_each_owner()
     -> Result<(), Box<dyn std::error::Error>> {
+        let _fixture = lock_reconstruction_fixtures();
         use super::{
             RECONSTRUCTION_JPEG_LIMIT, RECONSTRUCTION_PHASE_LIMIT, RECONSTRUCTION_WORKSPACE_LIMIT,
             ReconstructedJpeg, decode_reconstructed_with_budgets, write_reconstructed_jpeg_in,
@@ -1007,6 +1021,7 @@ mod tests {
     #[test]
     fn complete_auxiliary_obeys_its_component_inside_the_shared_phase()
     -> Result<(), Box<dyn std::error::Error>> {
+        let _fixture = lock_reconstruction_fixtures();
         use super::{
             RECOMPRESSION_INPUT_LIMIT, RECONSTRUCTION_AUXILIARY_LIMIT,
             RECONSTRUCTION_WORKSPACE_LIMIT, prepare_recompression_in,
@@ -1048,6 +1063,7 @@ mod tests {
     #[test]
     fn bounded_reconstruction_then_baseline_matches_the_original()
     -> Result<(), Box<dyn std::error::Error>> {
+        let _fixture = lock_reconstruction_fixtures();
         use crate::{Decoder, JpegDecoder};
 
         let source = include_bytes!("../tests/fixtures/jpegxl_recompression.jxl");
@@ -1109,6 +1125,7 @@ mod tests {
     #[test]
     fn owning_reconstruction_writer_has_no_growth_and_refuses_before_baseline()
     -> Result<(), Box<dyn std::error::Error>> {
+        let _fixture = lock_reconstruction_fixtures();
         use crate::{Decoder, JpegDecoder};
 
         let source = include_bytes!("../tests/fixtures/jpegxl_recompression.jxl");
@@ -1140,6 +1157,7 @@ mod tests {
     #[test]
     fn frame_jbr_header_and_group_data_share_one_workspace()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let _fixture = lock_reconstruction_fixtures();
         let source = include_bytes!("../tests/fixtures/jpegxl_recompression.jxl");
         let original = include_bytes!("../tests/fixtures/jpeg_baseline_rgb.jpg");
         let prepared = super::prepare_recompression(source, source.len())?;
@@ -1298,6 +1316,7 @@ mod tests {
     #[test]
     fn monochrome_reconstruction_matches_multigroup_original()
     -> Result<(), Box<dyn std::error::Error>> {
+        let _fixture = lock_reconstruction_fixtures();
         use crate::{Decoder, JpegDecoder};
 
         let source = include_bytes!("../tests/fixtures/synthetic-multigroup.jxl");
@@ -1321,6 +1340,7 @@ mod tests {
     #[test]
     fn valid_progressive_reconstruction_refuses_without_writing()
     -> Result<(), Box<dyn std::error::Error>> {
+        let _fixture = lock_reconstruction_fixtures();
         // generate_jpegxl_recompression.py independently recovers all
         // original SOF2 JPEG bytes with libjxl before pinning this pair.
         let source = include_bytes!("../tests/fixtures/synthetic-progressive.jxl");
@@ -1363,6 +1383,7 @@ mod tests {
 
     #[test]
     fn recompression_borrows_a_contiguous_codestream() -> Result<(), Box<dyn std::error::Error>> {
+        let _fixture = lock_reconstruction_fixtures();
         let source = include_bytes!("../tests/fixtures/jpegxl_recompression.jxl");
         let original = super::prepare_recompression(source, source.len())?;
         let mut contiguous = source.get(..32).ok_or("signature and file type")?.to_vec();
@@ -1412,6 +1433,7 @@ mod tests {
     #[test]
     fn bounded_brotli_reconstruction_requires_complete_input_and_exact_workspace()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let _fixture = lock_reconstruction_fixtures();
         let source = include_bytes!("../tests/fixtures/jpegxl_recompression.jxl");
         let original = include_bytes!("../tests/fixtures/jpeg_baseline_rgb.jpg");
         let prepared = super::prepare_recompression(source, source.len())?;
@@ -1470,6 +1492,7 @@ mod tests {
     #[test]
     fn valid_reconstruction_uses_tracked_grids_and_bounded_group_workspace()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let _fixture = lock_reconstruction_fixtures();
         let source = include_bytes!("../tests/fixtures/jpegxl_recompression.jxl");
         let original = include_bytes!("../tests/fixtures/jpeg_baseline_rgb.jpg");
         let prepared = super::prepare_recompression(source, source.len())?;

@@ -77,6 +77,10 @@ Choose **DICOMweb**, select a study, series and instance, and choose
 **Display remote frame** after the fetch completes. The service must allow
 requests from the viewer's origin.
 
+To read two studies side by side, enter an exact **Patient ID** and an
+optional **Study date or range** in the DICOMweb panel. Choose **Current**
+or **Prior**, select an instance and display it in that reading cell.
+
 Run `bin/ocelli.sh wasm-waveform` to display supported remote ECG and waveform
 instances. Run `bin/ocelli.sh wasm-checks` to use **Checks** under **Headers**
 on local or remote images. The browser loads these modules when needed.

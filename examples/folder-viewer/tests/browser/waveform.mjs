@@ -1,6 +1,7 @@
 /* global seriesList, WheelEvent, requestAnimationFrame, remoteOwner, remotePairs, signalCurrent */
 // Synthetic local waveform page control. No measurement, security or trap work.
 // Extra real-pan and resize draft, pending independent preflight.
+import { newRemoteObservationPage } from "./dicomweb.mjs";
 import assert from 'node:assert/strict';
 import {createServer} from 'node:net';
 import { Buffer } from 'node:buffer';
@@ -39,7 +40,7 @@ async function main() {
     viewer = await startViewer(binary, {OCELLI_PORT: String(port),
       OCELLI_VIEWER_STUDIES_SERVICE_URL: upstream.url, OCELLI_VIEWER_WADO_URI_URL: upstream.url + '/wado'});
     const {chromium} = await loadPlaywright(); browser = await chromium.launch();
-    const page = await browser.newPage({viewport: {width: 1100, height: 800}, deviceScaleFactor: 1});
+    const page = await newRemoteObservationPage(browser, {viewport: {width: 1100, height: 800}, deviceScaleFactor: 1});
     page.setDefaultTimeout(30000);
     const errors = [], requests = [];
     page.on('pageerror', error => errors.push(error.message));

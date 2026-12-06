@@ -42,6 +42,25 @@ import { loadPlaywright, stopByPid } from "./aspect.mjs";
 
 import http from "node:http";
 
+// The standing single-source tests observe one remote transaction. Keep
+// that observation test-side while the viewer holds independent cell owners.
+/* global remoteDisplayTarget, remoteOwnerAt, remoteOwners */
+export async function newRemoteObservationPage(browser, options) {
+  const page = await browser.newPage(options);
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "remoteOwner", {
+      configurable: true,
+      get() {
+        if (typeof remoteDisplayTarget === "undefined") return null;
+        const staged = remoteDisplayTarget?.owner;
+        if (staged && !staged.cancelled) return staged;
+        return remoteOwnerAt(activeViewport()) ?? remoteOwners.values().next().value ?? null;
+      },
+    });
+  });
+  return page;
+}
+
 async function startSyntheticDicomweb({ origin, origins, study, series, instances }) {
   const requests = [];
   const byUid = new Map();

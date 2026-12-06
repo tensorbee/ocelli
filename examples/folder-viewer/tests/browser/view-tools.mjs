@@ -39,7 +39,7 @@ import { fileURLToPath } from "node:url";
 
 import { ensureViewerBinary, longEl, shortEl, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
-import { startSyntheticDicomweb } from "./dicomweb.mjs";
+import { newRemoteObservationPage, startSyntheticDicomweb } from "./dicomweb.mjs";
 
 const FRAME_OF_REFERENCE = "2.25.283000";
 const FETCHED = "The remote instance is fetched and validated. Choose Display to show it. The local image is unchanged.";
@@ -2583,7 +2583,7 @@ async function main() {
     // Each scenario runs on its own page, closed when its row is taken, so
     // a scenario's pending loads never compete with the next one's.
     const run = async (scenario, options) => {
-      const page = await browser.newPage({ viewport: { width: 1600, height: 1000 }, ...options });
+      const page = await newRemoteObservationPage(browser, { viewport: { width: 1600, height: 1000 }, ...options });
       page.on("pageerror", (error) => console.error("page error", error.message));
       page.on("console", (message) => { if (message.type() === "error") console.error("console", message.text()); });
       try {

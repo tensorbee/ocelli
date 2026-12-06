@@ -1,6 +1,6 @@
 # Cache
 
-**F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227, F-246, F-248, F-275, F-279, F-203, F-277, F-251
+**F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227, F-246, F-248, F-275, F-279, F-203, F-277, F-251, F-257
 **Last updated:** 2026-12-06
 
 One budget, three tiers, explicit eviction. HLD section 8's sentence, and HLD
@@ -344,6 +344,15 @@ six later previews answered 503 busy at 60.0 seconds and one was served at
 a file post can wait as long, because each of up to four waiting previews
 keeps its request body slot. Measured with four waiting, a file post waited
 58.99 seconds.
+
+F-257 schedules at most six browser file uploads for a folder generation.
+The native service admits four request bodies and retains its existing two
+decode workers and 256 MiB cache. An admitted file reads through a 32 KiB
+buffer limited to its declared remaining length. A successful file inspection
+uses a vectored write for the response header and body when they together fit
+within 16 KiB. Partial writes retry under the same total response deadline.
+An old upload that completes after folder replacement yields its file ID to
+the forget path. The new folder alone can publish its series and canvas.
 
 The folder viewer forgets a folder the page has left. `POST /forget` takes
 held ids, one `<generation>.<serial>` per line, LF separated, at most 65,536

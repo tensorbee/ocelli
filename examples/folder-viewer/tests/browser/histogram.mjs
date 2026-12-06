@@ -200,7 +200,7 @@ import { fileURLToPath } from "node:url";
 
 import { ensureViewerBinary, startViewer, stopViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright } from "./aspect.mjs";
-import { startSyntheticDicomweb } from "./dicomweb.mjs";
+import { newRemoteObservationPage, startSyntheticDicomweb } from "./dicomweb.mjs";
 
 // The page's own top-level bindings, read inside `page.evaluate` bodies,
 // which run in the page and not in Node. The browser block of
@@ -735,7 +735,7 @@ async function waitForNote(page, previous = null) {
  * held one rather than the next ask after the load.
  */
 async function observedPage(browser, url, folder, holdFirst = null) {
-  const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+  const page = await newRemoteObservationPage(browser, { viewport: { width: 1400, height: 900 } });
   page.setDefaultTimeout(30000);
   const seen = { requests: 0, replies: [], held: 0, asks: [] };
   // The page errors the Display diagnostics name when a wait fails.
@@ -1472,7 +1472,7 @@ async function observeMain(url, chromium, folder) {
 
 async function observeBand(url, chromium, folder) {
   return withBrowser(chromium, async (browser) => {
-    const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    const page = await newRemoteObservationPage(browser, { viewport: { width: 1400, height: 900 } });
     page.setDefaultTimeout(30000);
     await page.goto(url);
     await openFolder(page, folder);
@@ -1538,7 +1538,7 @@ async function observeBand(url, chromium, folder) {
 
 async function observeBig(url, chromium, folder) {
   return withBrowser(chromium, async (browser) => {
-    const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    const page = await newRemoteObservationPage(browser, { viewport: { width: 1400, height: 900 } });
     page.setDefaultTimeout(60000);
     await page.goto(url);
     await openFolder(page, folder);
@@ -1552,7 +1552,7 @@ async function observeBig(url, chromium, folder) {
 
 async function observeFree(url, chromium, folder) {
   return withBrowser(chromium, async (browser) => {
-    const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    const page = await newRemoteObservationPage(browser, { viewport: { width: 1400, height: 900 } });
     page.setDefaultTimeout(60000);
     await page.goto(url);
     await openFolder(page, folder);
@@ -1598,7 +1598,7 @@ async function observeHide(url, chromium, goneFolder, keptFolder) {
     // settle before the census is read, so the count the page under test
     // must return to is stable: the census only rises while the page works,
     // so two equal reads in a row are the settle.
-    const other = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    const other = await newRemoteObservationPage(browser, { viewport: { width: 1400, height: 900 } });
     await other.goto(url);
     await openFolder(other, keptFolder);
     let before = await heldCensus(url);

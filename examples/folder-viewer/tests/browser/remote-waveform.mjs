@@ -2,6 +2,7 @@
 // Synthetic local waveform page control. No measurement, security or trap work.
 // Extra real-pan and the approved real-resize observations, pending the page
 // and worker resize consumers. No fake ACK, test worker or synthetic view.
+import { newRemoteObservationPage } from "./dicomweb.mjs";
 import assert from 'node:assert/strict';
 import {createServer} from 'node:net';
 import { Buffer } from 'node:buffer';
@@ -130,7 +131,7 @@ async function remoteWaveformMain(){
       instances:[{uid:"2.25.265003",part10:waveform()},{uid:"2.25.265004",part10:waveform(true,"2.25.265002")},{uid:"2.25.265006",part10:waveform(false,"2.25.265002",true)}]});
     viewer=await startViewer(binary,{OCELLI_PORT:String(port),OCELLI_VIEWER_STUDIES_SERVICE_URL:upstream.url,OCELLI_VIEWER_WADO_URI_URL:upstream.url+"/wado"});
     const {chromium}=await loadPlaywright();browser=await chromium.launch();
-    const page=await browser.newPage({viewport:{width:1100,height:800},deviceScaleFactor:dpr});page.setDefaultTimeout(30000);
+    const page=await newRemoteObservationPage(browser, {viewport:{width:1100,height:800},deviceScaleFactor:dpr});page.setDefaultTimeout(30000);
     const errors=[],requests=[];page.on("pageerror",e=>errors.push(e.message));
     page.on("request",r=>requests.push(new URL(r.url()).pathname));
     await page.addInitScript(()=>{

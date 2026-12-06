@@ -9,6 +9,7 @@
 // two-cell ownership and refusal controls.
 /* global openIds, remoteOwner, remoteStagedMeta, requestAnimationFrame, volumeWorker */
 import assert from "node:assert/strict";
+import { newRemoteObservationPage } from "./dicomweb.mjs";
 import { Buffer } from "node:buffer";
 import { existsSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -889,7 +890,7 @@ async function checkFolderForget(page, applied, folder) {
 
 async function fusedDisplay(browser, url, folder, { tier, direct, detachedRemote, remoteBase, resize, recovery, terminal, allProbes, absentOverlay, independentVoi, rotated, refusals, lifetime, forgottenFile }) {
   const cpu = tier === "C";
-  const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+  const page = await newRemoteObservationPage(browser, { viewport: { width: 1440, height: 960 } });
   page.setDefaultTimeout(30000);
   const gpu = [];
   page.on("console", (message) => {
