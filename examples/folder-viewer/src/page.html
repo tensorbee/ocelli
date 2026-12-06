@@ -526,8 +526,7 @@
     background: var(--panel);
     border-radius: 4px;
     font-size: 12px;
-  }
-  .mpr-bar:has(.fusion-side:not([hidden])) {
+    box-sizing: border-box;
     width: max-content;
     max-width: calc(100% - 12px);
     flex-wrap: wrap;
@@ -567,6 +566,12 @@
   .mpr-ray-appearance-line { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 4px 0; }
   .mpr-ray-clip { border-top: 1px solid var(--line); padding-top: 4px; }
   .mpr-ray-clip .mpr-ray-appearance-line input { width: 4em; }
+  .mpr-bar input[type="checkbox"] {
+    width: auto;
+  }
+  .mpr-bar label {
+    white-space: nowrap;
+  }
   .scrubber {
     grid-column: 2;
     grid-row: 4;
@@ -1235,6 +1240,9 @@
           <option value="solid" disabled>Opaque 3D surface</option>
         </select></viewer-select>
       </label>
+      <label hidden><input data-between-slices type="checkbox"> Between slices</label>
+      <label hidden>Position <input data-between-slices-position type="range" min="0" max="0" step="0.5" value="0" aria-label="Between-slice position"></label>
+      <output data-between-slices-readout aria-live="polite" hidden></output>
       <label class="mpr-angle" hidden>H <input class="mpr-angle-x" type="number" step="1" value="0" aria-label="Oblique horizontal angle"></label>
       <label class="mpr-angle" hidden>V <input class="mpr-angle-y" type="number" step="1" value="0" aria-label="Oblique vertical angle"></label>
       <label class="mpr-slab-thickness" hidden>Thickness <input class="mpr-thickness" type="number" min="0" step="0.1" value="0" aria-label="Slab thickness in millimetres"></label>
@@ -2545,7 +2553,7 @@ function blankViewport(cell) {
     mprRayControls: null, mprRayFacts: null,
     mprConstructPending: null,
     mprFusion: null,
-    mprGeneration: 0, mprResidency: 0, mprFacts: null,
+    mprGeneration: 0, mprResidency: 0, mprFacts: null, mprBetween: null,
     mprWindow: null, mprEntryWindow: null, mprExtents: null,
     mprStackIndex: 0, mprPendingStart: false,
     // S1, review pass 1: the stack view's own rotation, saved at the entry
@@ -2586,6 +2594,7 @@ function blankViewport(cell) {
     // restores the cell and every control from it.
     mprShownSnap: null,
     mprSeg: null,
+    mprPublicationReplyId: 0, mprResizeUnavailable: false,
     // F-253, the lead's design after slice 5 review pass 5. mprSendSeq
     // counts the cell's plane and slab requests, each request's drawn
     // record carrying its value, so a refusal restores only when its
@@ -3106,12 +3115,17 @@ function remoteSyncViewportChrome(vp) {
 }
 
 function syncRemoteMprScrubber(vp) {
+  if (vp.mprResizeUnavailable) {
+    scrubber.disabled = true;
+    counter.textContent = "MPR plane unavailable.";
+    return;
+  }
   const shown = vp.mprShownSnap;
   if (!shown) return;
   const extent = volumeAxisExtent(shown.mode, vp.mprExtents);
   scrubber.max = String(extent ? extent - 1 : 0);
   scrubber.value = String(extent ? shown.index : 0);
-  scrubber.disabled = !extent || extent <= 1;
+  scrubber.disabled = !extent || extent <= 1 || volumeBetweenOwns(vp);
   counter.textContent = extent ? String(shown.index + 1) + " / " + extent + " plane" : "Oblique plane";
 }
 
@@ -5608,6 +5622,10 @@ scrubber.addEventListener("input", () => {
     return;
   }
   if (remoteOwns(vp) && !vp.mprRemote?.shown) { remoteSelectFrame(vp, Number(scrubber.value)); return; }
+  if (volumeBetweenOwns(vp)) {
+    scrubber.value = String(vp.mprRemote ? vp.mprIndex : vp.viewIndex);
+    return;
+  }
   if (!remoteLocalAction(vp)) return;
   showIndex(vp, Number(scrubber.value));
 });
@@ -7133,10 +7151,17 @@ function mprSegState(vp) {
     state.residencyId === vp.mprResidency ? state : null;
 }
 
+function volumeSegOwns(vp) {
+  return Boolean(mprSegState(vp)?.selected || (
+    acquiredSegJob?.mpr && acquiredSegJob.vp === vp &&
+    acquiredSegJob.generation === vp.mprGeneration && acquiredSegJob.residencyId === vp.mprResidency
+  ));
+}
+
 function canChangeMprSeg(vp) {
   return vp && !vp.mprRemote && !remoteOwns(vp) && vp.mprResidency &&
     (vp.mprFacts || vp.mprMode === "solid") && vp.mprShownSnap &&
-    !vp.mprDrawnSlab && vp.mprMode !== "ray";
+    !vp.mprDrawnSlab && !volumeBetweenOwns(vp) && vp.mprMode !== "ray";
 }
 
 function syncRemoteSegmentationActions() {
@@ -7158,7 +7183,8 @@ async function changeMprSeg(vp, controls, clear) {
   const previous = mprSegState(vp);
   if (clear && !previous?.selected) return;
   if (!canChangeMprSeg(vp)) {
-    notice("Choose a drawn local orthographic plane.");
+    notice(volumeBetweenOwns(vp) ? "Segmentation is unavailable between slices (seg-mode)."
+      : "Choose a drawn local orthographic plane.");
     return;
   }
   const entry = controls?.rows[Number(controls.file.value)];
@@ -7174,6 +7200,7 @@ async function changeMprSeg(vp, controls, clear) {
     job.generation === vp.mprGeneration && job.residencyId === vp.mprResidency;
   acquiredSegJob = job;
   syncAcquiredSegPicker();
+  syncVolumeBar(vp);
   notice(clear ? "Clearing overlay." : "Preparing segmentation.");
   try {
     let buffer;
@@ -7255,7 +7282,6 @@ async function changeMprSeg(vp, controls, clear) {
       syncStage(vp);
       paintEdges(vp);
       paintOverlays(vp);
-      syncVolumeBar(vp);
     }
     notice(solid ? "Opaque 3D surface shown." : clear ? "Overlay cleared." : "Segmentation overlay shown.");
   } catch (error) {
@@ -7265,7 +7291,10 @@ async function changeMprSeg(vp, controls, clear) {
       vp.mprSegPending = null;
       volumeSchedule();
     }
-    if (acquiredSegJob === job) acquiredSegJob = null;
+    if (acquiredSegJob === job) {
+      acquiredSegJob = null;
+      syncVolumeBar(vp);
+    }
     syncAcquiredSegPicker();
   }
 }
@@ -7784,7 +7813,7 @@ function commitLabels(vp) {
   if (!series) return;
   const index = image ? Math.max(0, series.images.indexOf(image)) : vp.viewIndex;
   const count = series.images.length;
-  scrubber.disabled = count <= 1;
+  scrubber.disabled = count <= 1 || volumeBetweenOwns(vp);
   scrubber.max = String(Math.max(0, count - 1));
   scrubber.value = String(index);
   const knownCount = count - (series.unavailableVideos || 0);
@@ -8229,6 +8258,7 @@ async function showIndex(vp, next, replaceRaySource = false) {
   // its own restore repaint.
   if (remoteOwns(vp) && !vp.mprRemote?.shown) return false;
   if (vp.mprRemote) {
+    if (volumeBetweenOwns(vp)) return false;
     const extent = volumeAxisExtent(vp.mprMode, vp.mprExtents);
     if (extent) {
       vp.mprIndex = ((next % extent) + extent) % extent;
@@ -8255,6 +8285,7 @@ async function showIndex(vp, next, replaceRaySource = false) {
     // the record, so its recovery is not one and never overwrites the
     // stack image the cell left with, D7.
     const replaced = replaceRaySource || (Boolean(vp.mprSeriesKey) && vp.mprSeriesKey !== vp.seriesKey);
+    if (!replaced && volumeBetweenOwns(vp)) return false;
     const shown = ((next % mprSeries.images.length) + mprSeries.images.length) % mprSeries.images.length;
     if (vp.mprMode === "acquired") {
       const mprCount = mprSeries.images.length;
@@ -11953,7 +11984,8 @@ function onWheel(event) {
   if (playing) {
     stopPlay();
     wheelAcc = 0;
-    queueSlice(dy > 0 ? 1 : -1);
+    const step = dy > 0 ? 1 : -1;
+    if (!volumeBetweenStep(vp, step)) queueSlice(step);
     return;
   }
   const sign = dy > 0 ? 1 : -1;
@@ -11964,7 +11996,7 @@ function onWheel(event) {
   wheelAcc += dy;
   if (Math.abs(wheelAcc) >= 40) {
     wheelAcc = 0;
-    queueSlice(sign);
+    if (!volumeBetweenStep(vp, sign)) queueSlice(sign);
   }
 }
 
@@ -12090,7 +12122,7 @@ function pointerMode(event) {
 }
 
 function onPointerDown(event) {
-  if (viewerPickerTarget(event)) return;
+  if (viewerPickerTarget(event) || event.target?.closest?.(".mpr-bar")) return;
   const vp = activeViewport();
   // A native edit owns the next journal step until its reply settles.
   // Source and frame navigation remain separate from canvas gestures.
@@ -15752,11 +15784,11 @@ function onKey(event) {
   if (event.key === "ArrowRight" || event.key === "ArrowDown") {
     event.preventDefault();
     if (remoteOwns(vp) && !vp.mprRemote?.shown) remoteStepFrame(vp, 1);
-    else if (remoteLocalAction(vp)) showIndex(vp, vp.viewIndex + 1);
+    else if (remoteLocalAction(vp) && !volumeBetweenStep(vp, 1)) showIndex(vp, vp.viewIndex + 1);
   } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
     event.preventDefault();
     if (remoteOwns(vp) && !vp.mprRemote?.shown) remoteStepFrame(vp, -1);
-    else if (remoteLocalAction(vp)) showIndex(vp, vp.viewIndex - 1);
+    else if (remoteLocalAction(vp) && !volumeBetweenStep(vp, -1)) showIndex(vp, vp.viewIndex - 1);
   } else if (event.key === " ") {
     event.preventDefault();
     togglePlay();
@@ -15835,7 +15867,8 @@ function typingTarget(event) {
   // one fell through to the shortcuts: the digits chose window rows, an
   // arrow stepped the still index, "-" zoomed and Backspace deleted a
   // selected mark while the reader edited the angle.
-  return type === "text" || type === "search" || type === "number" || Boolean(node.hasAttribute?.("data-fusion-field"));
+  return type === "text" || type === "search" || type === "number" ||
+    Boolean(node.hasAttribute?.("data-fusion-field") || node.hasAttribute?.("data-between-slices-position"));
 }
 
 function togglePlay() {
@@ -17609,6 +17642,9 @@ function ensureViewport(cell) {
       segCursor: node.querySelector(".seg-edit-cursor"),
       mprBar: node.querySelector(".mpr-bar"),
       mprSelect: node.querySelector(".mpr-select"),
+      mprBetween: node.querySelector("[data-between-slices]"),
+      mprBetweenPosition: node.querySelector("[data-between-slices-position]"),
+      mprBetweenReadout: node.querySelector("[data-between-slices-readout]"),
       mprAngleX: node.querySelector(".mpr-angle-x"),
       mprAngleY: node.querySelector(".mpr-angle-y"),
       mprThickness: node.querySelector(".mpr-thickness"),
@@ -17669,6 +17705,10 @@ function ensureViewport(cell) {
     vp.dom.fusionClose.addEventListener("click", () => volumeFusionLeave(vp, true));
     vp.dom.mprRayAppearance.addEventListener("change", (event) => volumeRayAppearanceChange(vp, event.target));
     vp.dom.mprRayAppearance.addEventListener("click", (event) => volumeRayAppearanceAction(vp, event.target));
+    vp.dom.mprBetween.addEventListener("change", () => volumeBetweenToggle(vp, vp.dom.mprBetween.checked));
+    vp.dom.mprBetweenPosition.addEventListener("input", () => {
+      volumeBetweenPosition(vp, vp.dom.mprBetweenPosition.valueAsNumber);
+    });
     const readAngle = (input, field) => {
       input.addEventListener("change", () => {
         vp[field] = Number(input.value) || 0;
@@ -17696,6 +17736,11 @@ function ensureViewport(cell) {
       if (event.key === "Enter") vp.dom.mprThickness.blur();
     });
     vp.dom.mprBlendSelect.addEventListener("change", () => {
+      if (volumeBetweenOwns(vp)) {
+        volumeRefuseSentence({ name: "fractional-plane" });
+        syncVolumeBar(vp);
+        return;
+      }
       const blend = Number(vp.dom.mprBlendSelect.value);
       if (!Number.isInteger(blend) || blend < 0 || blend > 3) return;
       vp.mprBlend = blend;
@@ -18682,6 +18727,7 @@ let cursorFlight = 0;
 function cursorRefusalWords(status) {
   if (status === "oblique-fixed-centre") return CURSOR_OBLIQUE_WORDS;
   if (status === "edge") return CURSOR_EDGE_WORDS;
+  if (status === "fractional-fixed") return "A between-slice plane does not follow the cursor.";
   return "";
 }
 
@@ -19106,6 +19152,11 @@ function cursorStampHolds(record, vp) {
 // cell the worker's index is a staged stack position, and the page finds
 // the series image holding it by lookup, with no arithmetic.
 function moveCursorMpr(vp, record) {
+  if (volumeBetweenOwns(vp)) {
+    clearCursor(vp);
+    showCursorNote(vp, cursorRefusalWords("fractional-fixed"));
+    return false;
+  }
   if (vp.mprMode === "acquired") {
     const instance = volumeStackInstance(seriesOf(vp), record.movedIndex);
     if (instance === null) {
@@ -19603,10 +19654,95 @@ function volumeWindowMessage(vp, win) {
   };
 }
 
-// The plane message's own fields from the cell's mode and still position.
-// All three numbers travel on every message; the modes that do not use an
-// angle read zero. No MPR mode, no plane message.
+function volumeBetweenOwns(vp) {
+  return Boolean(vp?.mprBetween || vp?.mprShownSnap?.acquired);
+}
+
+function volumeFusionOwns(vp) {
+  return Boolean(vp && (vp.mprFusion || viewports.some((cell) => cell?.mprFusion?.front?.vp === vp)));
+}
+
+function volumeBetweenToggle(vp, on) {
+  if (!on) {
+    if (!vp.mprBetween) return;
+    vp.mprBetween = null;
+    vp.mprPlaneDirty = true;
+    syncVolumeBar(vp);
+    volumeSchedule();
+    return;
+  }
+  const maximum = volumeAxisExtent("acquired", vp.mprExtents) - 1;
+  if (volumeFusionOwns(vp) || vp.mprMode !== "acquired" || !(maximum > 0) || !vp.mprResidency ||
+      vp.mprThicknessMm !== 0 || vp.mprShownSnap?.slab || vp.mprPlaneDirty ||
+      vp.mprShownStamp?.mode !== 0 || vp.mprShownStamp.index !== vp.mprIndex) {
+    volumeRefuseSentence({ name: "fractional-plane" });
+    syncVolumeBar(vp);
+    return;
+  }
+  if (volumeSegOwns(vp)) {
+    volumeRefuseSentence({ name: "seg-mode" });
+    syncVolumeBar(vp);
+    return;
+  }
+  const generation = vp.mprGeneration;
+  const residency = vp.mprResidency;
+  const between = { index: null };
+  vp.mprBetween = between;
+  clearCursor(vp);
+  syncVolumeBar(vp);
+  const sent = volumeSend({
+    kind: "acquired-facts", id: volumeNextId++, generation,
+    series: volumeViewportSeries(vp), viewport: vp.cell,
+  }, null, (reply) => {
+    if (vp.mprBetween !== between || vp.mprGeneration !== generation ||
+        vp.mprResidency !== residency) return;
+    const index = reply?.acquired?.spatialIndex;
+    if (reply?.ok === true && reply.viewport === vp.cell && reply.generation === generation &&
+        reply.residencyId === residency && Number.isInteger(index) && index >= 0 && index <= maximum) {
+      volumeBetweenPosition(vp, index);
+      return;
+    }
+    vp.mprBetween = null;
+    volumeRefuseSentence(reply?.ok === false ? reply : { name: "plane-not-presented" });
+    syncVolumeBar(vp);
+  });
+  if (!sent && vp.mprBetween === between) {
+    vp.mprBetween = null;
+    syncVolumeBar(vp);
+  }
+}
+
+function volumeBetweenPosition(vp, index) {
+  const between = vp.mprBetween;
+  const maximum = volumeAxisExtent("acquired", vp.mprExtents) - 1;
+  if (!between) return;
+  if (!Number.isFinite(index) || index < 0 || index > maximum) {
+    volumeRefuseSentence({ name: "fractional-plane" });
+    syncVolumeBar(vp);
+    return;
+  }
+  if (index === between.index) return;
+  between.index = index;
+  vp.mprPlaneDirty = true;
+  volumeSchedule();
+}
+
+function volumeBetweenStep(vp, step) {
+  if (!volumeBetweenOwns(vp)) return false;
+  const index = vp.mprBetween?.index;
+  if (Number.isFinite(index)) {
+    const maximum = volumeAxisExtent("acquired", vp.mprExtents) - 1;
+    volumeBetweenPosition(vp, clamp(index + step * 0.5, 0, maximum));
+  }
+  return true;
+}
+
+// Send either the committed stack axis or the requested spatial index.
 function volumePlaneFields(vp) {
+  if (vp?.mprBetween) {
+    const index = vp.mprBetween.index;
+    return index === null ? null : { mode: 5, index, horizontal: 0, vertical: 0 };
+  }
   const mode = volumeModeWire(vp && vp.mprMode);
   if (mode === null) return null;
   return {
@@ -19631,6 +19767,11 @@ function volumeSlabSelection(thicknessMm) {
 // a clamped value is never sent as a new request, slice 3b review pass
 // 4's N2.
 function volumeThicknessCommit(vp, value) {
+  if (volumeBetweenOwns(vp)) {
+    volumeRefuseSentence({ name: "fractional-plane" });
+    syncVolumeBar(vp);
+    return;
+  }
   const thickness = Number(value);
   if (!Number.isFinite(thickness)) return;
   vp.mprThicknessMm = thickness;
@@ -19691,6 +19832,7 @@ function volumeRefusalRestore(vp) {
   if (Number.isFinite(snap.rotation)) vp.rotation = snap.rotation;
   vp.mprMode = snap.mode;
   vp.mprIndex = snap.index;
+  vp.mprBetween = snap.acquired ? { index: snap.acquired.spatialIndex } : null;
   vp.viewIndex = snap.mode === "acquired" ? snap.viewIndex : snap.index;
   vp.mprHorizontal = snap.horizontal;
   vp.mprVertical = snap.vertical;
@@ -19698,7 +19840,11 @@ function volumeRefusalRestore(vp) {
   vp.mprBlend = snap.blend;
   vp.mprFacts = snap.facts;
   vp.mprPendingStart = false;
-  vp.mprShownStamp = { mode: volumeModeWire(snap.mode), index: snap.index };
+  if (!vp.mprResizeUnavailable) {
+    vp.mprShownStamp = snap.acquired
+      ? { mode: 5, index: snap.acquired.spatialIndex }
+      : { mode: volumeModeWire(snap.mode), index: snap.index };
+  }
   volumeLayout(vp);
   paintEdges(vp);
   paintOverlays(vp);
@@ -19855,8 +20001,8 @@ function volumeEvents(events) {
     if (!vp || !mprCell(vp) || vp.mprMode === "solid" || event.residency !== vp.mprResidency) continue;
     const accepted = vp.mprShownSnap;
     const presented = vp.mprRemote && accepted &&
-      event.mode === volumeModeWire(accepted.mode) &&
-      event.index === accepted.index &&
+      event.mode === (accepted.acquired ? 5 : volumeModeWire(accepted.mode)) &&
+      event.index === (accepted.acquired?.spatialIndex ?? accepted.index) &&
       event.horizontal === Math.fround(accepted.horizontal) &&
       event.vertical === Math.fround(accepted.vertical) &&
       event.slabThickness === Math.fround(accepted.thickness);
@@ -20038,6 +20184,7 @@ function volumeFusionLeave(vp, redraw) {
     if (fusion.resizeInFlight) vp.mprResizeDirty = true;
   }
   if (vp.dom.fusionBar) syncVolumeBar(vp);
+  if (fusion.front.vp?.dom?.mprBar) syncVolumeBar(fusion.front.vp);
   if (redraw) volumeSchedule();
 }
 
@@ -20086,6 +20233,10 @@ function volumeFusionSelectRemote(vp) {
 
 function volumeFusionEnter(vp, overlay, localKey, remote = null) {
   if (vp.mprFusion) return;
+  if (volumeBetweenOwns(vp) || volumeBetweenOwns(overlay)) {
+    volumeRefuseSentence({ name: "fractional-plane" });
+    return;
+  }
   if (vp.mprMode === "ray") {
     volumeSentence("Choose an acquired or named MPR plane as the fusion base.");
     return;
@@ -20144,6 +20295,7 @@ function volumeFusionEnter(vp, overlay, localKey, remote = null) {
   };
   vp.mprFusion = fusion;
   syncVolumeBar(vp);
+  if (front.vp?.dom?.mprBar) syncVolumeBar(front.vp);
   volumeSentence("Preparing fusion.");
   if (local) void volumeFusionStageLocal(vp, fusion);
   else if (remote) void volumeFusionStageRemote(vp, fusion);
@@ -20502,7 +20654,7 @@ function volumeFusionSync(vp, restore = null) {
   const minimumFolder = cohort ? 1 : 2;
   const sourceReady = vp.mprRemote ? Boolean(cohort?.series) :
     !vp.remoteDisplayed && vp.mprSeriesKey === vp.seriesKey && volumeSeriesIds.has(vp.seriesKey);
-  fusionBar.hidden = !fusion && (!vp.mprMode || vp.mprMode === "ray" || !vp.mprResidency || vp.mprSpawn !== volumeSpawn || !sourceReady ||
+  fusionBar.hidden = !fusion && (!vp.mprMode || vp.mprMode === "ray" || volumeBetweenOwns(vp) || !vp.mprResidency || vp.mprSpawn !== volumeSpawn || !sourceReady ||
     (count < 2 && seriesList.length < minimumFolder));
   if (fusionBar.hidden) return;
   const previous = vp.dom.fusionChoices;
@@ -20557,6 +20709,11 @@ function volumeSetMode(vp, mode, remoteSource) {
   if (acquiredSeg || acquiredSegJob) retireAcquiredSeg(vp);
   if (mprCell(vp)) {
     if (vp.mprMode === mode) return;
+    if (volumeBetweenOwns(vp)) {
+      volumeRefuseSentence({ name: "fractional-plane" });
+      syncVolumeBar(vp);
+      return;
+    }
     if (vp.mprMode === "ray" && vp.mprFusion) {
       volumeSentence("Wait for the 3D view to finish opening.");
       syncVolumeBar(vp);
@@ -20744,6 +20901,7 @@ function volumeLeaveCell(vp) {
   vp.mprMode = null;
   vp.mprSeg = null;
   vp.mprSegPending = null;
+  vp.mprBetween = null;
   vp.mprGeneration += 1;
   vp.mprResidency = 0;
   if (acquiredSegControls || remoteConfig) syncAcquiredSegPicker();
@@ -20755,6 +20913,7 @@ function volumeLeaveCell(vp) {
   // first accepted reply writes a fresh one.
   vp.mprShownStamp = null;
   vp.mprShownSnap = null;
+  if (vp.mprResizeUnavailable) volumeResizeAvailability(vp, true);
   clearCursor(vp);
   vp.mprWindow = null;
   vp.mprEntryWindow = null;
@@ -20835,6 +20994,11 @@ function volumePrepareCell(vp) {
   const generation = ++vp.mprGeneration;
   vp.mprSeg = null;
   vp.mprSegPending = null;
+  if (volumeBetweenOwns(vp)) {
+    vp.mprBetween = null;
+    vp.mprShownStamp = null;
+    vp.mprShownSnap = null;
+  }
   vp.mprResidency = 0;
   vp.mprFacts = null;
   vp.mprSeriesKey = "";
@@ -21555,6 +21719,8 @@ function volumeSendPlane(vp) {
   }
   const fields = volumePlaneFields(vp);
   if (!fields) return;
+  if (fields.mode === 5 && vp.mprShownSnap?.acquired?.spatialIndex === fields.index &&
+      vp.mprShownSnap.seq === vp.mprSendSeq) return;
   const generation = vp.mprGeneration;
   // F-253. The selection between the plane and the slab rides the same
   // batching and the same generation and residency discard, one request
@@ -21592,7 +21758,8 @@ function volumeSendPlane(vp) {
   // the record is the request's own, never the live field. A plane is
   // thickness 0 and holds no slab, whatever the control moved to since.
   const drawn = {
-    mode: vp.mprMode, index: fields.index,
+    mode: vp.mprMode, index: fields.mode === 5 ? vp.mprIndex : fields.index,
+    ...(fields.mode === 5 && { spatialIndex: fields.index }),
     seq: vp.mprSendSeq, viewIndex: vp.viewIndex,
     horizontal: fields.horizontal, vertical: fields.vertical,
     thickness: 0, blend: vp.mprBlend, slab: false,
@@ -21631,6 +21798,12 @@ function volumeSlabReply(vp, generation, drawn, reply) {
     if (drawn.seq === vp.mprSendSeq) volumeRefusalRestore(vp);
     return;
   }
+  if (vp.mprShownSnap?.seq > drawn.seq ||
+      (vp.mprResizeUnavailable && reply.id < vp.mprPublicationReplyId)) return;
+  if (Number.isSafeInteger(reply.id)) {
+    vp.mprPublicationReplyId = Math.max(vp.mprPublicationReplyId || 0, reply.id);
+  }
+  if (vp.mprResizeUnavailable) volumeResizeAvailability(vp, true);
   // F-252. The accepted reply stamps what the cell shows with the mode
   // and index its slab message carried, the slab's centre plane the
   // cursor reads, the sprint merge review's D1 ruling.
@@ -21684,19 +21857,36 @@ function volumeSlabReply(vp, generation, drawn, reply) {
 function volumePlaneReply(vp, generation, drawn, reply) {
   if (generation !== vp.mprGeneration || !mprCell(vp)) return;
   if (vp.mprMode === "ray" || vp.mprMode === "solid") return;
-  if (!reply || reply.ok !== true || reply.residencyId !== vp.mprResidency) {
+  const fractional = Number.isFinite(drawn.spatialIndex);
+  const acquired = fractional ? reply?.acquired : null;
+  const matched = !fractional || (
+    reply?.viewport === vp.cell && reply.generation === generation &&
+    acquired?.spatialIndex === drawn.spatialIndex && Number.isFinite(acquired.slicePositionMm) &&
+    Array.isArray(acquired.origin) && acquired.origin.length === 3 && acquired.origin.every(Number.isFinite)
+  );
+  if (!reply || reply.ok !== true || reply.residencyId !== vp.mprResidency || !matched) {
     if (vp.mprRemote && !vp.mprRemote.shown) {
       if (drawn.seq !== vp.mprSendSeq) return;
       volumeLeaveCell(vp);
     }
-    volumeRefuseSentence(reply);
+    volumeRefuseSentence(reply?.ok === true ? { name: "plane-not-presented" } : reply);
     // D1 of slice 5 review pass 5: only a refusal of the cell's newest
     // request restores. An older request's refusal while a newer one is in
     // flight leaves the state the newer request set, and the newer reply
     // writes the truth when it lands.
-    if (drawn.seq === vp.mprSendSeq) volumeRefusalRestore(vp);
+    if (drawn.seq === vp.mprSendSeq && (
+      !vp.mprPlaneDirty || (!fractional && !vp.mprBetween && !vp.mprShownSnap?.acquired)
+    )) volumeRefusalRestore(vp);
     return;
   }
+  // A pending newer request cannot replace the displayed facts. Once
+  // accepted, its sequence prevents an old success from replacing them.
+  if (vp.mprShownSnap?.seq > drawn.seq ||
+      (vp.mprResizeUnavailable && reply.id < vp.mprPublicationReplyId)) return;
+  if (Number.isSafeInteger(reply.id)) {
+    vp.mprPublicationReplyId = Math.max(vp.mprPublicationReplyId || 0, reply.id);
+  }
+  if (vp.mprResizeUnavailable) volumeResizeAvailability(vp, true);
   const updateRemoteOverlay = remoteStagedMeta && vp.cell === activeCell && !canChangeMprSeg(vp);
   // F-252. The accepted reply stamps what the cell shows with the mode
   // and index its plane message carried.
@@ -21704,7 +21894,9 @@ function volumePlaneReply(vp, generation, drawn, reply) {
     vp.mprSeg.solid = false;
     vp.mprSeg.selected = false;
   }
-  vp.mprShownStamp = { mode: volumeModeWire(drawn.mode), index: drawn.index };
+  vp.mprShownStamp = acquired
+    ? { mode: 5, index: acquired.spatialIndex }
+    : { mode: volumeModeWire(drawn.mode), index: drawn.index };
   vp.mprFacts = {
     width: reply.width, height: reply.height,
     columnMm: reply.columnMm, rowMm: reply.rowMm,
@@ -21724,15 +21916,23 @@ function volumePlaneReply(vp, generation, drawn, reply) {
   // cell's snapshot, thickness 0 and no slab held, the lead ruling after
   // slice 5 review pass 4, and the turn the reader shows the picture at,
   // D1 of slice 5 review pass 6.
-  vp.mprShownSnap = { ...drawn, facts: vp.mprFacts, rotation: vp.rotation };
+  const betweenWasDrawn = Boolean(vp.mprShownSnap?.acquired);
+  vp.mprShownSnap = { ...drawn, ...(acquired && { acquired }), facts: vp.mprFacts, rotation: vp.rotation };
   vp.mprRayFacts = null;
-  if (updateRemoteOverlay) syncRemoteSegmentationActions();
+  if (updateRemoteOverlay || (remoteStagedMeta && vp.cell === activeCell && acquired)) {
+    syncRemoteSegmentationActions();
+  }
   volumeLayout(vp);
   // D3: each accepted facts reply repaints the letters, the corners and
   // the scale from the plane's own facts, the reply's applied window
   // included, D4.
   paintEdges(vp);
   paintOverlays(vp);
+  if (drawn.mode === "acquired") syncVolumeBar(vp);
+  if ((betweenWasDrawn || acquired) && vp.cell === activeCell) {
+    if (vp.mprRemote?.shown) syncRemoteMprScrubber(vp);
+    else commitLabels(vp);
+  }
 }
 
 // The window sender. A window the reader set on the cell, or one a linked
@@ -21743,19 +21943,41 @@ function volumeSendWindow(vp) {
   if (!vp.mprResidency || vp.mprFusion || vp.mprMode === "solid") return;
   const win = vp.draftWindow || vp.overrideWindow || vp.mprWindow;
   if (!win) return;
+  const id = volumeNextId++;
+  const { mprGeneration: generation, mprResidency: residency } = vp;
+  const held = vp.mprShownSnap?.acquired;
   volumeSend({
-    kind: "window", id: volumeNextId++, generation: vp.mprGeneration,
+    kind: "window", id, generation,
     series: volumeViewportSeries(vp), viewport: vp.cell,
     ...volumeWindowMessage(vp, win),
-  }, null, null);
+  }, null, held ? (reply) => {
+    const presented = reply?.acquired;
+    if (vp.mprGeneration !== generation || vp.mprResidency !== residency ||
+        vp.mprShownSnap?.acquired !== held || id <= (vp.mprPublicationReplyId || 0) ||
+        reply?.ok !== true || reply.id !== id || reply.generation !== generation ||
+        reply.viewport !== vp.cell || reply.residencyId !== residency ||
+        !presented || presented.spatialIndex !== held.spatialIndex || presented.slicePositionMm !== held.slicePositionMm ||
+        !Array.isArray(presented.origin) || presented.origin.length !== held.origin.length ||
+        presented.origin.some((value, axis) => value !== held.origin[axis])) return;
+    vp.mprPublicationReplyId = id;
+    if (vp.mprResizeUnavailable) {
+      vp.mprShownStamp = { mode: 5, index: held.spatialIndex };
+      volumeResizeAvailability(vp, true);
+      syncVolumeBar(vp);
+    }
+  } : null);
   // The commit and the drag preview repaint the corners from the state
   // the reader set, D4: the window reply carries no numbers, so the shown
   // window is the commit's own until the next facts reply confirms it.
   paintOverlays(vp);
 }
 
-// The MPR cell's own window choice commits in chooseWindow, the window
-// fields' one entry point, and lands here through volumeSendWindow.
+function volumeResizeAvailability(vp, available) {
+  vp.mprResizeUnavailable = !available;
+  if (vp.mprCanvas) vp.mprCanvas.style.visibility = available ? "" : "hidden";
+  if (vp.cell === activeCell && vp.mprRemote?.shown) syncRemoteMprScrubber(vp);
+}
+
 function volumeSendResize(vp) {
   if (vp.mprShownSnap?.mode === "solid" && vp.mprSeg?.solid) {
     volumeSendSolid(vp, "solid-resize", {
@@ -21763,19 +21985,41 @@ function volumeSendResize(vp) {
     });
     return;
   }
-  const generation = vp.mprGeneration;
+  const { mprGeneration: generation, mprSentWidth: width, mprSentHeight: height, mprSentDpr: dpr } = vp;
+  const id = volumeNextId++;
   volumeSend({
-    kind: "resize", id: volumeNextId++, generation, viewport: vp.cell,
-    width: vp.mprSentWidth, height: vp.mprSentHeight, dpr: vp.mprSentDpr,
+    kind: "resize", id, generation, viewport: vp.cell, width, height, dpr,
   }, null, (reply) => {
-    // A resize whose generation the page has left answers nothing; the
-    // new state's own resize message is already on the wire.
     if (generation !== vp.mprGeneration || !mprCell(vp)) return;
-    if (!reply || reply.ok !== true) volumeRefuseSentence(reply);
-    else if (vp.mprMode === "ray") {
-      vp.mprPlaneDirty = true;
-      volumeSchedule();
+    const acquired = vp.mprShownSnap?.acquired;
+    const unavailable = reply?.name === "fractional-resize-unpresented";
+    if ((acquired || unavailable || vp.mprResizeUnavailable) && id < (vp.mprPublicationReplyId || 0)) return;
+    if (reply?.ok === true) {
+      vp.mprPublicationReplyId = Math.max(vp.mprPublicationReplyId || 0, id);
+      if (vp.mprResizeUnavailable && acquired) {
+        vp.mprShownStamp = { mode: 5, index: acquired.spatialIndex };
+        volumeResizeAvailability(vp, true);
+        syncVolumeBar(vp);
+      }
+      if (vp.mprMode === "ray") {
+        vp.mprPlaneDirty = true;
+        volumeSchedule();
+      }
+      return;
     }
+    if (acquired && vp.mprSentWidth === width && vp.mprSentHeight === height && vp.mprSentDpr === dpr) {
+      vp.mprSentWidth = 0;
+      vp.mprSentHeight = 0;
+      vp.mprSentDpr = 0;
+    }
+    if (unavailable) {
+      vp.mprPublicationReplyId = id;
+      vp.mprShownStamp = null;
+      volumeResizeAvailability(vp, false);
+      leavePointerFor(vp);
+      syncVolumeBar(vp);
+    }
+    volumeRefuseSentence(reply);
   });
 }
 
@@ -21914,7 +22158,28 @@ function syncVolumeBar(vp) {
   // record, never a stored value of the page's own, pass 6 of slice 3b,
   // and the readout prints the reply's sample count and maximum with the
   // presented payload's drawn thickness beside them.
-  const slabShown = Boolean(vp.mprMode) && !ray && !vp.mprFusion;
+  const betweenOwns = volumeBetweenOwns(vp);
+  const acquisition = vp.mprResizeUnavailable ? null : vp.mprShownSnap?.acquired;
+  const betweenShown = mode === "acquired";
+  const maximum = volumeAxisExtent(mode, vp.mprExtents) - 1;
+  dom.mprBetween.closest("label").hidden = !betweenShown;
+  dom.mprBetween.checked = Boolean(vp.mprBetween);
+  dom.mprBetween.disabled = !vp.mprBetween && (
+    volumeFusionOwns(vp) || volumeSegOwns(vp) || !vp.mprResidency || maximum <= 0 || vp.mprThicknessMm > 0 ||
+    vp.mprShownSnap?.slab || vp.mprShownStamp?.mode !== 0
+  );
+  dom.mprBetweenPosition.closest("label").hidden = !betweenShown || !betweenOwns;
+  dom.mprBetweenPosition.disabled = !vp.mprBetween || !acquisition;
+  dom.mprBetweenPosition.max = String(Math.max(0, maximum));
+  if (acquisition) {
+    dom.mprBetweenPosition.value = String(acquisition.spatialIndex);
+    const origin = acquisition.origin.map((value) => value.toFixed(2)).join(", ");
+    const readout = acquisition.spatialIndex.toFixed(2) + " · " +
+      acquisition.slicePositionMm.toFixed(2) + " mm (" + origin + ")";
+    if (dom.mprBetweenReadout.textContent !== readout) dom.mprBetweenReadout.textContent = readout;
+  }
+  dom.mprBetweenReadout.hidden = !betweenShown || !acquisition;
+  const slabShown = Boolean(vp.mprMode) && !ray && !vp.mprFusion && !betweenOwns;
   const thicknessLabel = dom.mprThickness.closest("label");
   const blendLabel = dom.mprBlendSelect.closest("label");
   if (thicknessLabel && thicknessLabel.hidden !== !slabShown) thicknessLabel.hidden = !slabShown;
@@ -22049,8 +22314,11 @@ function volumeTrap() {
     // review pass 4: the trap killed the canvas the snapshot named, so the
     // respawn's first accepted reply writes a fresh one.
     vp.mprShownStamp = null;
+    const between = volumeBetweenOwns(vp);
     vp.mprShownSnap = null;
+    vp.mprBetween = null;
     clearCursor(vp);
+    if (between) syncVolumeBar(vp);
     if (vp.dom.mprWrap) vp.dom.mprWrap.hidden = true;
     vp.dom.fault.hidden = false;
     vp.dom.fault.textContent = "The volume worker hit a trap, so this cell's plane stopped. Use the cell again to restart the volume route.";
@@ -22103,13 +22371,21 @@ function volumeDispose() {
 document.getElementById("mpr-preset").addEventListener("click", () => {
   const source = activeViewport();
   if (!source) return;
-  if (source.mprFusion) volumeFusionLeave(source, true);
+  const modes = ["axial", "sagittal", "coronal"];
+  const remoteSource = source.mprRemote?.source || source.remoteMprSource;
+  // A targeted peer can lose its held plane when the preset loads the
+  // active series, before the individual mode switch checks that peer.
+  if (volumeBetweenOwns(source) || viewports.some((vp, cell) =>
+    cell < modes.length && (remoteSource || !vp?.remoteDisplayed) && volumeBetweenOwns(vp)
+  )) {
+    volumeRefuseSentence({ name: "fractional-plane" });
+    return;
+  }
   const refusal = volumeEntryRefusal(source);
   if (refusal) { status.textContent = refusal; return; }
+  if (source.mprFusion) volumeFusionLeave(source, true);
   const key = source.seriesKey;
-  const remoteSource = source.mprRemote?.source || source.remoteMprSource;
   setLayout(3, 1, remoteSource);
-  const modes = ["axial", "sagittal", "coronal"];
   for (let cell = 0; cell < modes.length; cell += 1) {
     const vp = viewports[cell];
     if (!vp) continue;

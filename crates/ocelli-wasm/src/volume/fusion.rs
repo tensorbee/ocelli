@@ -62,6 +62,13 @@ impl FusionPairs {
             .ok_or(VolumeRefusal::FusionStale)
     }
 
+    pub(super) fn owns_viewport(&self, viewport: u32) -> bool {
+        self.active
+            .iter()
+            .chain(&self.pending)
+            .any(|pair| pair.viewport == viewport)
+    }
+
     pub(super) fn pins(&self, id: u64) -> bool {
         self.active
             .iter()
@@ -85,6 +92,9 @@ impl VolumeWorker {
             .ok_or(VolumeRefusal::NoCell)?;
         if cell.cpu.is_some() {
             return Err(VolumeRefusal::TierCUnavailable);
+        }
+        if matches!(cell.request, Some(super::PlaneRequest::AcquiredSpatial(_))) {
+            return Err(VolumeRefusal::FractionalPlane);
         }
         if self
             .fusion

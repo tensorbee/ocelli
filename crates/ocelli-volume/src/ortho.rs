@@ -395,17 +395,27 @@ pub fn named_plane(
     name: PlaneName,
     index: u32,
 ) -> Result<NamedPlane, VolumeError> {
+    named_plane_at(volume, name, f64_from_u32(index))
+}
+
+/// Acquire a plane at a spatial index along the volume's slice axis.
+/// A fractional index interpolates adjacent slices. A missing slice with
+/// nonzero weight leaves the sample absent.
+///
+/// # Errors
+///
+/// [`VolumeError::PlaneOutOfRange`] when `index` is non-finite or outside
+/// the volume's slice axis.
+pub fn acquired_plane_at(volume: &Volume, index: f64) -> Result<NamedPlane, VolumeError> {
+    named_plane_at(volume, PlaneName::Acquired, index)
+}
+
+fn named_plane_at(volume: &Volume, name: PlaneName, index: f64) -> Result<NamedPlane, VolumeError> {
     let axes = named_axes(volume, name);
     let plane = match axes.still {
-        0 => OrthoPlane::Sagittal {
-            column: f64_from_u32(index),
-        },
-        1 => OrthoPlane::Coronal {
-            row: f64_from_u32(index),
-        },
-        _ => OrthoPlane::Axial {
-            slice: f64_from_u32(index),
-        },
+        0 => OrthoPlane::Sagittal { column: index },
+        1 => OrthoPlane::Coronal { row: index },
+        _ => OrthoPlane::Axial { slice: index },
     };
     let resliced = volume.reslice(plane)?;
     // The volume axis the reslice image steps along its x direction, per
@@ -557,7 +567,7 @@ pub(crate) fn named_axes(volume: &Volume, name: PlaneName) -> NamedAxes {
 /// axis of extent 0 is outside the empty range `[0, dim - 1]`, the refusal
 /// [`Volume::in_range`] gives. Refused before `width - 1` or `height - 1`
 /// is evaluated, so neither subtraction can underflow.
-pub(crate) fn named_origin_index(axes: &NamedAxes, index: u32) -> Result<[f64; 3], VolumeError> {
+pub(crate) fn named_origin_index(axes: &NamedAxes, index: f64) -> Result<[f64; 3], VolumeError> {
     if axes.flip_along_row && axes.width == 0 {
         return Err(VolumeError::PlaneOutOfRange {
             axis: plane_axis_byte(axes.row_axis),
@@ -573,7 +583,7 @@ pub(crate) fn named_origin_index(axes: &NamedAxes, index: u32) -> Result<[f64; 3
     let mut origin_index = [0.0_f64; 3];
     for axis in 0_usize..3 {
         let value = if axis == axes.still {
-            f64_from_u32(index)
+            index
         } else if axis == axes.row_axis {
             f64::from(if axes.flip_along_row {
                 axes.width - 1

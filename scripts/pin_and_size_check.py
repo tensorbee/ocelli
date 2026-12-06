@@ -927,6 +927,7 @@ VOLUME_EXPORTS = (
     "volume_window",
     "volume_probe",
     "volume_facts",
+    "volume_acquired_facts",
     "volume_slab_facts",
     "volume_fusion_prepare",
     "volume_fusion_draw",

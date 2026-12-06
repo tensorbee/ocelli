@@ -198,8 +198,10 @@ fn the_page_offers_a_folder_picker() -> Result<(), String> {
     if !page.contains("if (event.ctrlKey) {\n    event.preventDefault();") {
         return Err("a pinch does not call preventDefault".to_owned());
     }
-    if !page.contains("if (Math.abs(wheelAcc) >= 40) {\n    wheelAcc = 0;\n    queueSlice(sign);") {
-        return Err("a swipe still steps once per event".to_owned());
+    if !page.contains(
+        "if (Math.abs(wheelAcc) >= 40) {\n    wheelAcc = 0;\n    if (!volumeBetweenStep(vp, sign)) queueSlice(sign);",
+    ) {
+        return Err("a swipe bypasses the accumulated notch or posts both slice routes".to_owned());
     }
     // F-215 AC16 and AC17. Marks are saved as documents, and the retired
     // sentences are gone. Lead amendment 2 keeps "It is not saved." on the

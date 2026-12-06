@@ -418,9 +418,10 @@ acquired plane accepts a fractional still index, the boundary refuses by
 name, and the position readout is provider-owned. `docs/lld/feature-availability.md`
 gains the F-261 declaration row with its three tier states beside F-203's
 row, per the one-declaration-per-feature contract
-(`docs/lld/feature-availability.md`, "One declaration per feature"). No
-other LLD file changes. `docs/lld/cache.md` is unchanged because the
-fractional index is not a cache input, and `docs/lld/benchmarks.md` records the between-slices variant when its runner is added.
+(`docs/lld/feature-availability.md`, "One declaration per feature").
+`docs/lld/volumes.md` documents the spatial plane and its applied facts.
+`docs/lld/benchmarks.md` records the between-slices workload.
+`docs/lld/cache.md` is unchanged because the fractional index is not a cache input.
 
 ## User-facing documentation impact
 

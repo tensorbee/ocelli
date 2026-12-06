@@ -109,7 +109,7 @@ pub fn plane_from_named(
 ) -> Result<FusionPlane, VolumeError> {
     let axes = named_axes(volume, name);
     named_index_in_range(volume, axes.still, index)?;
-    let origin = volume.voxel_world(named_origin_index(&axes, index)?);
+    let origin = volume.voxel_world(named_origin_index(&axes, f64::from(index))?);
     Ok(FusionPlane {
         origin,
         row_dir: (
