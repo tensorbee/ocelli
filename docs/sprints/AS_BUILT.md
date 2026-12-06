@@ -7355,3 +7355,57 @@ availability, benchmarks and guards.
 
 **User-facing documentation.** Product README, Use and More describe
 supported images, local and DICOMweb routes and named limits.
+
+## F-261, Fractional between-slice stack sampling in the showcase, completed 2026-12-06
+
+**What was built.** Between slices in Acquired MPR steps by half-slices
+along the physical slice axis of an admitted monochrome volume. The
+volume worker starts from the visible acquired plane and reports the
+applied index, position in millimetres and patient origin. Windowing,
+resize and the value probe use the held fractional plane. Disabling
+the control restores the previous acquired image.
+
+**HLD sections implemented.** 7 for capability tiers, 19 for volume
+geometry and reslicing, and 26 for grouped input and measured stepping.
+
+**Deviations.** No new HLD deviation. The existing volume spacing and
+named refusal rules apply to fractional sampling.
+
+**Crates / packages modified.** `ocelli-volume`, `ocelli-render`,
+`ocelli-wasm`, the folder viewer and the benchmark harness.
+
+**Tests added.** Hand-computed spatial interpolation, bounded endpoint
+and missing-neighbour controls, and real browser readback and probe
+checks. The browser cases exercise coalesced movement, incompatible tools,
+refused and retried publication, resize, device recovery and source
+replacement, including independent segmentation and fusion peers.
+
+**Fixture provenance.** Synthetic stacks exercise deliberately different
+display and spatial orders, nonuniform positions, and non-unit spacing.
+The patient-space witnesses derive from DICOM PS3.3 C.7.6.2.1.1. The
+window byte derives from the PS3.3 C.11.2.1.2 LINEAR rule.
+
+**Verification.** Reconciled candidate `8a926f87` passed all 30 floor
+gates and the approved corpus. Independent pass 3 cleared its coexistence
+scope and the later documentation correction. The selected quiet-host
+acquisition used one frozen release and the same synthetic workload in
+tiers A, B and C. The final worker is `1da0285c` and the
+canonical integration is `762772f9`. See the
+[numbered acceptance record](../../.claude/handoffs/F-261-acceptance.md)
+and [clearing review](../../.claude/reviews/F-261-independent-pass-3.md).
+
+**Corpus.** On `8a926f87`, all 145 approved Mac manifest files verified.
+The same 145 files verified on the final integrated feature tree.
+
+**Tier coverage.** WebGPU and WebGL2 use the volume fragment path.
+Tier C uses the volume CPU canvas. Physical readback and provider
+receipts name the combined and standalone source trees separately.
+The registered suite passed on the identical production tree. The final
+explicit browser selectors passed for A, B and C, including the
+segmentation and fusion coexistence checks.
+
+**LLD updated.** Viewport, volumes, feature availability and benchmarks.
+
+**User-facing documentation.** README, Use and More describe the acquired
+workflow, supported tiers and the limits on slab, fusion, overlay and
+cursor movement.

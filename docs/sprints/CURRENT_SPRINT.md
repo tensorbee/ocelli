@@ -17,7 +17,7 @@
 | F-258 | E38.53 | Rendered exports, document workflows and planned GSPS read/apply in the showcase | All | 5w | pending |
 | F-259 | E38.54 | Safe JPEG XL JPEG Recompression decoding and showcase workflow | All | 5w | done |
 | F-260 | E38.55 | Browser-owned DICOM conformance checks in the showcase | All | 4w | done |
-| F-261 | E38.56 | Fractional between-slice stack sampling in the showcase | All | 3w | pending |
+| F-261 | E38.56 | Fractional between-slice stack sampling in the showcase | All | 3w | done |
 | F-262 | E38.57 | One-viewer feature inventory, parity matrix and standing workflow gate | All | 3w | pending |
 | F-264 | E38.59 | Segmentation editing and DICOM interchange in the showcase | All | 5w | done |
 | F-273 | E38.64 | Reference scalar normalization for the equipped comparison | All | 3w | pending |

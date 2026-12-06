@@ -10,6 +10,7 @@ Repository bootstrap. Nothing is published.
 
 ### Added
 
+- **Between slices** in Acquired MPR lets readers inspect half-slice positions in supported local and DICOMweb stacks. The position readout shows the applied slice index, millimetres along the slice axis and patient origin.
 - The folder viewer opens orthographic and oblique MPR for supported DICOMweb series. It keeps the acquired frame visible until the first matching plane is ready.
 - The folder viewer draws supported DICOM segmentation overlays on local stacks and MPR planes, with opaque 3D surfaces on supported GPUs. A compatible fetched segmentation can outline a local MPR plane.
 - The folder viewer edits BINARY segmentation on supported local stacks, shares undo and redo with marks, and exports the committed mask as DICOM SEG.
