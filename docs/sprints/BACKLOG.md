@@ -446,7 +446,7 @@ their actual viewer workflow and matrix evidence before completion.
 | F-256 | E38.51 | S50 | Volume transfer functions, shading and clipping in the showcase | All | 3w | F-255, F-060, F-061, F-062 | done |
 | F-257 | E38.52 | S50 | Prior-study search and side-by-side reading in the showcase | All | 4w | F-245, F-202, F-209, F-021, F-203 | pending |
 | F-258 | E38.53 | S50 | Rendered exports, document workflows and planned GSPS read/apply in the showcase | All | 5w | F-245, F-215, F-196, F-205, F-203, F-255 | pending |
-| F-259 | E38.54 | S50 | Safe JPEG XL JPEG Recompression decoding and showcase workflow | All | 5w | F-229, F-239, F-244, F-245 | in-progress |
+| F-259 | E38.54 | S50 | Safe JPEG XL JPEG Recompression decoding and showcase workflow | All | 5w | F-229, F-239, F-244, F-245 | done |
 | F-260 | E38.55 | S50 | Browser-owned DICOM conformance checks in the showcase | All | 4w | F-202, F-225, F-234 | done |
 | F-261 | E38.56 | S50 | Fractional between-slice stack sampling in the showcase | All | 3w | F-203, F-246, F-051 | pending |
 | F-262 | E38.57 | S50 | One-viewer feature inventory, parity matrix and standing workflow gate | All | 3w | F-202, F-203, F-204, F-205, F-245, F-246, F-247, F-248, F-249, F-250, F-251, F-252, F-253, F-254, F-255, F-256, F-257, F-258, F-259, F-260, F-261, F-263, F-283, F-284, F-264, F-241, F-242, F-265 | pending |

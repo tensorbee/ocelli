@@ -283,3 +283,4 @@ All earlier implementation entries, source, reviews, durations and delivery date
 The operator's Chrome observations were recorded as passed on 2026-11-10: F-208 AC8 to AC12, F-209 AC16 to AC20 and AC22, F-212 AC12, F-213 AC13, F-214 AC12 and F-215 AC18. F-208, F-209, F-212 and F-213 return to `done`, and F-214 and F-215 are completed. Their earlier rows keep their original completion dates and durations, and no duration was measured for the observations. F-215 AC19 was optional and not chosen. F-227 is not part of this closure.
 | F-256 | Volume transfer functions, shading and clipping in the showcase | S50 | 3w | not measured | 2026-12-06 |
 | F-251 | Labelmap, contour and surface segmentation displays in the showcase | S50 | 5w | not measured | 2026-12-06 |
+| F-259 | Safe JPEG XL JPEG Recompression decoding and showcase workflow | S50 | 5w | not measured | 2026-12-06 |

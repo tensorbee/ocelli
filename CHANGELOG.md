@@ -13,6 +13,7 @@ Repository bootstrap. Nothing is published.
 - The folder viewer opens orthographic and oblique MPR for supported DICOMweb series. It keeps the acquired frame visible until the first matching plane is ready.
 - The folder viewer draws supported DICOM segmentation overlays on local stacks and MPR planes, with opaque 3D surfaces on supported GPUs. A compatible fetched segmentation can outline a local MPR plane.
 - The folder viewer edits BINARY segmentation on supported local stacks, shares undo and redo with marks, and exports the committed mask as DICOM SEG.
+- The folder viewer opens supported 8-bit Baseline JPEG XL JPEG Recompression images from local folders and DICOMweb.
 - The root README covers viewer setup and use. The npm package READMEs include JavaScript examples for worker startup and DICOMweb search.
 - The benchmark runner records paired viewer memory and cache ownership on a generated CT stack.
 - The local viewer has a Light and Dark switch. Images, Use and More share the saved choice.

@@ -7303,3 +7303,55 @@ unavailable answers while preserving their own display paths.
 **User-facing documentation.** Use and More describe local editing,
 shared history, export and reimport. The root README links to the
 viewer usage guidance.
+
+## F-259, JPEG XL JPEG Recompression decoding in the showcase, completed 2026-12-06
+
+**What was built.** Local Folder and DICOMweb routes restore supported
+8-bit Baseline JPEG streams from `.111` and decode them through the
+existing JPEG path. The reconstruction route checks its individual
+capacity limits and shared live account before allocating backing
+storage. The remote decoder counts the actual RGB output, including
+odd-width compressed colour. The browser loads separate Checks and
+remote waveform modules when the corresponding workflow is opened.
+
+**HLD sections implemented.** 15 for release modules, 21 for decoder
+registration, 23 for the shared hot path and 26 for release measurements.
+
+**Deviations.** D-21 and D-28 record bounded reconstruction allocations
+and the exact provider inventory.
+
+**Crates / packages modified.** `ocelli-codec`, `ocelli-dicom`,
+`ocelli-wasm`, their pinned providers and the folder viewer.
+
+**Tests added.** Exact original restoration, handed-off resource
+ownership, valid one-byte-short admission, public native Checks,
+odd-width compressed colour, physical publication and stale-reply
+controls. The dedicated release example measures the four JPEG
+companions and independently checks the complete decoded bytes.
+
+**Fixture provenance.** Approved synthetic JPEG Baseline companions and
+lossless JPEG XL recompressions carry exact encoded SHA-256 digests.
+libjxl restored the original JPEG. DCMTK and libjpeg-turbo independently
+agreed on the colour values in the generated 7 by 3 4:2:2 companion.
+The framework uses PS3.3 C.7.6.3 and PS3.5 A.4 and 8.2.15.
+
+**Verification.** Worker `a597e1a7` passed the 30 floor gates and
+approved corpus. The canonical integration `743354e9` matches
+the reviewed browser and runtime composition. Both matched release arms
+ran the five unchanged subjects, with load recorded. See the
+[numbered acceptance record](../../.claude/handoffs/F-259-acceptance.md)
+and [clearing review](../../.claude/reviews/F-259-independent-pass-3.md).
+
+**Corpus.** All 145 approved Mac files verified. The standing shuffled
+MPEG-2 frame identity control passed. The 5.8.2 reference absence remains
+recorded for JPEG XL.
+
+**Tier coverage.** The same checked native and browser decode paths drew
+matching physical canvases across the three recorded browser capability
+configurations. The remote stack renderer uses the shared CPU path.
+
+**LLD updated.** Codecs, corpus, DICOM ingest, build targets, feature
+availability, benchmarks and guards.
+
+**User-facing documentation.** Product README, Use and More describe
+supported images, local and DICOMweb routes and named limits.
