@@ -186,7 +186,7 @@ const POSITIVE_CASES: readonly PositiveCase[] = [
     run: (provider) => provider.searchStudies(),
     rows: [
       { studyUid: "2.25.100.1" },
-      { studyUid: "2.25.100.2" },
+      { studyUid: "2.25.100.2", studyDate: "20000229" },
       { studyUid: "2.25.100.3" },
     ],
     expectedHeaders: { "X-Qido-Level": "study" },
@@ -372,6 +372,21 @@ describe("QIDO forwarded native envelope validation", () => {
       );
       await expectOcelliCode(provider.searchStudies(), "CommitRefused");
       expect(captured.native).toHaveLength(1);
+    },
+  );
+
+  it.each(["19000229", "20000431", "2000.02.29", "20000229\n", "", null])(
+    "rejects a malformed projected study date %j",
+    async (studyDate) => {
+      const provider = makeProvider(
+        (call) => nativeOkResponse(call, "study", [{ studyUid: STUDY_UID, studyDate }]),
+        { native: [], upstream: [] },
+      );
+      try {
+        await expectOcelliCode(provider.searchStudies(), "CommitRefused");
+      } finally {
+        provider.dispose();
+      }
     },
   );
 
@@ -624,6 +639,32 @@ it.each(sixCases)(
   },
 );
 
+
+it("forwards an exact prior-study search page and requests Study Date", async () => {
+  const captured: CapturedCalls = { native: [], upstream: [] };
+  const provider = makeProvider((call) => nativeOkResponse(call, "study", []), captured);
+  try {
+    await provider.searchStudies({
+      filters: [["PatientID", "F257-SYNTHETIC"], ["StudyDate", "20000201-20000229"]],
+      includeFields: ["00080020"],
+      offset: 25,
+      limit: 25,
+    });
+
+    expect(captured.upstream).toHaveLength(1);
+    const upstream = captured.upstream[0];
+    if (!upstream) throw new Error("upstream call missing");
+    const { searchParams } = new URL(upstream.url);
+    expect(searchParams.getAll("PatientID")).toEqual(["F257-SYNTHETIC"]);
+    expect(searchParams.getAll("StudyDate")).toEqual(["20000201-20000229"]);
+    expect(searchParams.getAll("includefield")).toEqual(["0020000D", "00080020"]);
+    expect(searchParams.get("offset")).toBe("25");
+    expect(searchParams.get("limit")).toBe("25");
+    expect(searchParams.has("fuzzymatching")).toBe(false);
+  } finally {
+    provider.dispose();
+  }
+});
 
 interface HeldNative {
   readonly call: NativeCall;

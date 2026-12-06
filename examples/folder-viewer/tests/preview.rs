@@ -713,14 +713,21 @@ fn the_page_has_viewport_cells() -> Result<(), String> {
         }
     }
     // In the whole page, `setLayout(` and `openLayoutPicker(` appear
-    // exactly 4 and 3 times and `toggleTileMode` 3, which is each one's
-    // definition and its uses today: setLayout's uses are the layout
-    // picker, the boot's restore and the MPR preset's three by one,
-    // openLayoutPicker's are the picker button and the keyboard's G with
-    // its definition, and toggleTileMode's are the tile button and the
-    // keyboard's Shift G with its definition.
+    // exactly 5 and 3 times and `toggleTileMode` 3. The four setLayout
+    // callers are the picker, boot restore, MPR preset and F-257's explicit
+    // prior-study selection. The other two tokens each have their button,
+    // keyboard shortcut and definition.
+    let reading_target = block_from(page, "function remoteReadingTarget() {")?;
+    require(
+        reading_target,
+        &[
+            "if (shown.length < 2 && (role === \"prior\" || !current)) {",
+            "setLayout(2, 1, null, true);",
+        ],
+        "the explicit reading cell layout",
+    )?;
     for (token, expected) in [
-        ("setLayout(", 4),
+        ("setLayout(", 5),
         ("openLayoutPicker(", 3),
         ("toggleTileMode", 3),
     ] {
@@ -11531,7 +11538,7 @@ fn the_local_headers_sheet_resolves_no_tier_and_paints_text_by_kind() -> Result<
         "function remoteHeadersRefused(request, reply) {",
         "function remoteHeadersReply(pair, reply) {",
         "function remoteHeadersSettle() {",
-        "function remoteHeadersRelease(local) {",
+        "function remoteHeadersRelease(local, owner = null) {",
         "function remoteHeadersRetire() {",
     ] {
         sheet.push_str(block_from(page, start)?);

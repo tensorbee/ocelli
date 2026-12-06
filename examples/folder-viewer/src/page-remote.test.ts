@@ -46,7 +46,7 @@ const LIFECYCLE = ["remoteTestTrapArm", "remoteWaveformView", "remoteLayoutWavef
   "cursorPendingPaint", "scheduleCursor", "clearCursor",
   "clearImageLines", "syncRefLayer", "hideLineNodes", "mprCell", "countLinkSources", "clearLinkCapSentence",
   "remotePresentationNotice",
-  "chooseWindow", "remoteChooseWindow", "honourOwedDraw"];
+  "chooseWindow", "remoteChooseWindow", "honourOwedDraw", "setLayout"];
 
 interface FakeNode {
   hidden: boolean;
@@ -151,7 +151,7 @@ interface FakePair {
 }
 
 interface PageDom {
-  cell: { clientWidth: number; clientHeight: number; getBoundingClientRect(): { left: number; top: number; width: number; height: number } };
+  cell: { hidden: boolean; clientWidth: number; clientHeight: number; getBoundingClientRect(): { left: number; top: number; width: number; height: number } };
   remoteWrap: FakeNode;
   corners: Record<"tl" | "tr" | "bl" | "br", FakeNode>;
   edges: Record<"left" | "right" | "top" | "bottom", FakeNode>;
@@ -170,7 +170,7 @@ function fixtureViewport(overrides: Record<string, unknown> = {}) {
   corners.tl.hidden = false;
   corners.tl.textContent = "local";
   const dom = {
-    cell: { clientWidth: 400, clientHeight: 300, getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 300, right: 400, bottom: 300 }) },
+    cell: { hidden: false, clientWidth: 400, clientHeight: 300, getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 300, right: 400, bottom: 300 }) },
     remoteWrap: fakeNode(),
     canvas: fakeCanvas(),
     stage: fakeNode(),
@@ -209,7 +209,7 @@ interface Harness {
 
 function page(names: string[], globals: Record<string, unknown> = {}): Harness {
   if (names.includes("remoteSyncActions")) {
-    names = [...new Set([...names, "syncRemoteSegmentationActions", "canChangeMprSeg", "mprSegState"])];
+    names = [...new Set([...names, "remoteRetryOwner", "syncRemoteSegmentationActions", "canChangeMprSeg", "mprSegState"])];
   }
   const raf: (() => void)[] = [];
   const elements = new Map<string, FakeNode>();
@@ -277,14 +277,20 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
     remoteProvider: null,
     remoteEpoch: 0,
     remoteStagedMeta: null,
+    remoteStagedReading: null,
+    remoteReadingSlots: { current: null, prior: null },
+    remoteStudyPage: null,
+    remoteBrowseOwner: null,
     remoteFetchOwner: null,
     remoteOwner: null,
     remoteDisplayBusy: false,
     remoteDisplayTarget: null,
     remoteNextSpawn: 0,
     remoteNextRpc: 2,
-    remoteLastPair: null,
+    remoteOwners: new Map(),
     remotePairs: new Map(),
+    REMOTE_COMMITTED_CAP: 2,
+    REMOTE_PAIR_CAP: 3,
     REMOTE_VIEWPORT: 1,
     activeViewport: () => (context.viewports as Record<string, unknown>[])[context.activeCell as number],
     syncStage: vi.fn(),
@@ -314,6 +320,7 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
     cancelDraft: vi.fn(),
     clearAllLines: vi.fn(),
     scheduleLink: vi.fn(),
+    volumeFusionSourceLeaving: vi.fn(),
     releaseVideoCell: vi.fn(),
     closeFolderVideo: vi.fn(),
     copyZoom: vi.fn(),
@@ -323,6 +330,29 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
     // F-249. The Headers sheet's remote branch and the badge the remote paths resync.
     remoteHeaders: null, remoteHeadersSheet: null, remoteHeadersSettle: vi.fn(), remoteHeadersRelease: vi.fn(), remoteHeadersReply: vi.fn(), syncChecksBadge: vi.fn(),
     ...globals
+  });
+  const owners = context.remoteOwners as Map<unknown, unknown>;
+  const pairs = context.remotePairs as Map<number, FakePair & { owner?: unknown }>;
+  const selectedCell = () => (context.viewports as unknown[])[context.activeCell as number];
+  const oldOwner = context.remoteOwner as { vp?: unknown; spawn?: number } | null;
+  if (oldOwner) owners.set(oldOwner.vp ?? selectedCell(), oldOwner);
+  // Existing single-source cases observe their candidate before first paint
+  // and their committed owner afterwards. Both values come from page state.
+  Object.defineProperty(context, "remoteOwner", {
+    get() {
+      const attempt = context.remoteDisplayTarget as { owner?: { cancelled?: boolean } } | null;
+      if (attempt?.owner && !attempt.owner.cancelled) return attempt.owner;
+      return owners.get(selectedCell()) ?? owners.values().next().value ?? null;
+    },
+    set(owner: { vp?: unknown; spawn?: number } | null) {
+      if (!owner) {
+        owners.delete(selectedCell());
+        return;
+      }
+      owners.set(owner.vp ?? selectedCell(), owner);
+      const pair = typeof owner.spawn === "number" ? pairs.get(owner.spawn) : null;
+      if (pair) pair.owner = owner;
+    },
   });
   const scaleSizes = parsed.statements.find(node => ts.isVariableStatement(node)
     && node.declarationList.declarations.some(d => ts.isIdentifier(d.name) && d.name.text === "SCALE_SIZES"));
@@ -336,7 +366,8 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
         "cursorPending", "cursorState", "cursorFrame",
         "CURSOR_OBLIQUE_WORDS", "CURSOR_EDGE_WORDS"].includes(d.name.text))) runInContext(node.getText(parsed), context);
   }
-  for (const name of new Set(["remoteSyncPresets", "remoteCatalogue", "positionRemotePanel", "remoteOwns", "remoteState", "remoteError", "blankViewport", "fileSerial", "drawable", "autoWords", "iccWarning", "turnedOrFlipped",
+  for (const name of new Set(["remoteSyncPresets", "remoteCatalogue", "positionRemotePanel", "remoteOwns", "remoteOwnerAt", "remoteReadingActive", "remoteReadingPeer", "remoteReadingConflict", "remotePendingAt", "remoteState", "remoteError", "remoteClearBrowse",
+    "remoteCancelDisplay", "remoteRestoreCell", "remoteReleaseCell", "volumeLeaveRemotePeers", "blankViewport", "fileSerial", "drawable", "autoWords", "iccWarning", "turnedOrFlipped",
     // F-246. The selector state paintOverlays and the lifecycle resync.
     "updateInterpControl", "setViewerSelect", "syncVolumeBar", "mprCell", ...names])) {
     const text = functions.get(name);
@@ -349,7 +380,7 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
     const text = statement.getText(parsed);
     if (text === 'playButton.addEventListener("click", togglePlay);' && context.togglePlay) { context.playButton = nodeFor("play"); runInContext(text, context); }
     if (text.startsWith("for (const name of TOOLS)")) runInContext(text, context);
-    if (/^document\.getElementById\("(?:reset|fit|rotate|flip-h|flip-v|source-dicomweb|invert|one-to-one|toggle-overlays)"\)\.addEventListener\("click",/.test(text)) runInContext(text, context);
+    if (/^document\.getElementById\("(?:reset|fit|rotate|flip-h|flip-v|source-dicomweb|remote-local|invert|one-to-one|toggle-overlays)"\)\.addEventListener\("click",/.test(text)) runInContext(text, context);
   }
   return {
     context: context as Record<string, unknown>,
@@ -367,8 +398,7 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
     pair() {
       const owner = context.remoteOwner as { spawn: number } | null;
       const pairs = context.remotePairs as Map<number, FakePair>;
-      const live = context.remoteLastPair as FakePair | null;
-      const pair = live && (!owner || pairs.get(owner.spawn) === live) ? live : owner ? pairs.get(owner.spawn) : null;
+      const pair = owner ? pairs.get(owner.spawn) : Array.from(pairs.values()).at(-1);
       if (!pair) throw new Error("no live remote pair");
       return pair;
     }
@@ -455,6 +485,137 @@ async function published(overrides: Record<string, unknown> = {}) {
   expect(vp.remoteDisplayed).toBe(true);
   return { h, vp, provider, pair, showId, settleId, oddId };
 }
+
+describe("independent remote reading cells", () => {
+  it("refuses a remote Prior for the painted local Current study before taking its staged body", async () => {
+    const current = fixtureViewport({ paintedImage: { info: { studyUid: META.identity.studyUid } } });
+    const prior = fixtureViewport({ cell: 1 });
+    domOf(current).cell.hidden = false;
+    const { h, provider } = fullHarness({ viewports: [current, prior], remoteReadingSlots: { current, prior } });
+
+    expect(await h.call<Promise<boolean>>("remoteDisplay", prior, "prior")).toBe(false);
+    expect(h.state.textContent).toBe("That study is already selected in another reading cell.");
+    expect(provider.takeStagedInstance).not.toHaveBeenCalled();
+    expect(h.context.remoteStagedMeta).toBe(META);
+    expect(current.paintedImage).toEqual({ info: { studyUid: META.identity.studyUid } });
+  });
+
+  it("reserves an admitted local Current whose next draw has not settled", async () => {
+    const current = fixtureViewport({ paintedImage: { info: { studyUid: "2.25.257" } } });
+    const prior = fixtureViewport({ cell: 1 });
+    domOf(current).cell.hidden = false;
+    const { h, provider } = fullHarness({ viewports: [current, prior], remoteReadingSlots: { current, prior },
+      currentImage: (vp: unknown) => vp === current ? { info: META.identity } : null });
+
+    expect(await h.call<Promise<boolean>>("remoteDisplay", prior, "prior")).toBe(false);
+    expect(h.state.textContent).toBe("That study is already selected in another reading cell.");
+    expect(provider.takeStagedInstance).not.toHaveBeenCalled();
+    expect(current.paintedImage).toEqual({ info: { studyUid: "2.25.257" } });
+  });
+
+  it.each(["committed", "starting"])("holds the local Current against a %s remote Prior of the proposed study", (phase) => {
+    const current = fixtureViewport({ seriesKey: "held", paintedImage: { info: { studyUid: "2.25.257" } } });
+    const prior = fixtureViewport({ cell: 1 });
+    domOf(prior).cell.hidden = false;
+    const retireFusion = vi.fn();
+    const h = page(["loadSeries"], {
+      viewports: [current, prior], remoteReadingSlots: { current, prior },
+      remoteOwners: new Map(phase === "committed" ? [[prior, { identity: META.identity }]] : []),
+      remoteDisplayTarget: phase === "starting" ? { vp: prior, role: "prior", studyUid: META.identity.studyUid } : null,
+      seriesByKey: new Map([["proposed", { images: [{ info: META.identity }] }]]), positions: new Map(),
+      volumeFusionSourceLeaving: retireFusion,
+    });
+
+    h.call("loadSeries", current, "proposed");
+    expect(h.state.textContent).toBe("That study is already selected in another reading cell.");
+    expect(current.seriesKey).toBe("held");
+    expect(current.paintedImage).toEqual({ info: { studyUid: "2.25.257" } });
+    expect(retireFusion).not.toHaveBeenCalled();
+  });
+
+  it("retires a Prior admission without releasing Current or accepting the late stage", async () => {
+    const current = await published();
+    const currentOwner = current.h.call("remoteOwnerAt", current.vp);
+    const prior = fixtureViewport({ cell: 1 });
+    (current.h.context.viewports as unknown[]).push(prior);
+    current.h.context.remoteStagedMeta = {
+      ...META,
+      identity: { studyUid: "2.25.10", seriesUid: "2.25.11", instanceUid: "2.25.12" },
+    };
+    current.h.context.loadLibrary = async () => ({ packCommands });
+    const pending = current.h.call<Promise<boolean>>("remoteDisplay", prior, "prior");
+    await vi.waitFor(() => expect((current.h.context.remoteDisplayTarget as { owner?: unknown })?.owner).toBeTruthy());
+    const staged = current.h.pair();
+    const stage = staged.decode.first("stage")!;
+    expect(staged).not.toBe(current.pair);
+    expect(current.h.call("remoteOwnerAt", prior)).toBeNull();
+
+    const third = fixtureViewport({ cell: 2 });
+    (current.h.context.viewports as unknown[]).push(third);
+    current.h.context.activeCell = third.cell;
+    current.h.call("remoteSyncActions");
+    expect(current.h.localButton.hidden).toBe(true);
+    current.h.localButton.click();
+    expect(current.h.context.remoteDisplayTarget).toBeTruthy();
+    expect(current.h.call("remoteOwnerAt", current.vp)).toBe(currentOwner);
+
+    current.h.context.activeCell = prior.cell;
+    current.h.call("remoteSyncActions");
+    expect(current.h.localButton.hidden).toBe(false);
+    current.h.localButton.click();
+    expect(await pending).toBe(false);
+    staged.decode.deliver({ kind: "status", id: stage.id, ok: true, staged: true, sourceKind: 0,
+      poisoned: false, generation: 8, frames: 1, presets: [] });
+
+    expect(current.h.call("remoteOwnerAt", current.vp)).toBe(currentOwner);
+    expect(current.h.call("remoteOwnerAt", prior)).toBeNull();
+    expect(current.vp.remoteDisplayed).toBe(true);
+    expect(prior.remoteDisplayed).toBe(false);
+    expect(current.pair.decode.kinds()).not.toContain("release");
+    expect(current.provider.cancelled).toBe(0);
+  });
+
+  it("retires a pending Prior fetch when its cell closes through layout", async () => {
+    const current = await published();
+    const before = current.h.call("remoteOwnerAt", current.vp);
+    const prior = fixtureViewport({ cell: 1 });
+    const cells = [current.vp, prior];
+    let returnBody!: (body: unknown) => void;
+    const fetchSelectedInstance = vi.fn(() => new Promise(resolve => { returnBody = resolve; }));
+    Object.assign(current.provider, { fetchSelectedInstance });
+    Object.assign(current.h.context, {
+      viewports: cells,
+      shownViewports: () => cells.filter(cell => !domOf(cell).cell.hidden),
+      MAX_SIDE: 3,
+      clamp: (value: number, lower: number, upper: number) => Math.min(Math.max(value, lower), upper),
+      layout: { columns: 2, rows: 1 },
+      wrap: { style: { setProperty: vi.fn() }, classList: { toggle: vi.fn() } },
+      ensureViewport: vi.fn(), leavePointer: vi.fn(), fillCells: vi.fn(), relayout: vi.fn(),
+      syncActiveOutline: vi.fn(), markPicker: vi.fn(),
+    });
+    const reading = { role: "prior", vp: prior };
+    const validated = { ...META, identity: { studyUid: "2.25.12", seriesUid: "2.25.13", instanceUid: "2.25.14" } };
+    const inflight = current.h.call<Promise<void>>("remoteFetchInstance", "2.25.12", "2.25.13", "2.25.14", reading);
+    expect(fetchSelectedInstance).toHaveBeenCalledOnce();
+
+    current.h.call("setLayout", 1, 1);
+    expect(domOf(prior).cell.hidden).toBe(true);
+    expect(current.h.context.remoteFetchOwner).toBeNull();
+    current.h.call("setLayout", 2, 1, null, true);
+    expect(domOf(prior).cell.hidden).toBe(false);
+    returnBody(validated);
+    await inflight;
+
+    expect(current.provider.takeStagedInstance).toHaveBeenLastCalledWith(validated);
+    expect(current.h.context.remoteStagedMeta).toBeNull();
+    expect(current.h.context.remoteStagedReading).toBeNull();
+    expect(current.h.state.textContent).not.toContain("fetched and validated");
+    expect(current.provider.cancelled).toBe(0);
+    expect(current.h.call("remoteOwnerAt", current.vp)).toBe(before);
+    expect(current.vp.remoteDisplayed).toBe(true);
+    expect(prior.remoteDisplayed).toBe(false);
+  });
+});
 
 describe("the one-shot test arming flags", () => {
   it("arms once, then disarms every later stage, and stays absent on an unarmed page", () => {
@@ -3658,16 +3819,18 @@ describe("remote ECG resize cross-owner isolation",()=>{
 
   it("retires a failed old pair without touching the owner or fetch of another pair",async()=>{
     const run=await interactiveWaveform(),oldOwner=run.h.context.remoteOwner as Record<string,unknown>;
-    run.h.context.remoteLastPair=null;const next=run.h.call<FakePair>("remotePairEnsure");
+    const next=run.h.call<FakePair>("remotePairEnsure");
     const vp=fixtureViewport({cell:1,remoteDisplayed:true});
     const waveform={...(oldOwner.waveform as Record<string,unknown>),spawn:next.spawn};
     const owner={...oldOwner,spawn:next.spawn,vp,waveform};run.h.context.remoteOwner=owner;
+    (run.h.context.viewports as unknown[]).push(vp);
+    run.h.context.activeCell = vp.cell;
     const fetch={};run.h.context.remoteFetchOwner=fetch;run.h.context.remoteStagedMeta=META;
     run.pair.render.deliver({kind:"canvas-fault",code:"waveform-record"});
     expect(run.pair.dead).toBe(true);expect(next.dead).toBe(false);
     expect(run.h.context.remoteOwner).toBe(owner);expect(owner.waveform).toBe(waveform);
     expect(run.h.context.remoteFetchOwner).toBe(fetch);expect(run.h.context.remoteStagedMeta).toBe(META);
-    expect(run.h.call("remotePairEnsure")).toBe(next);
+    expect((run.h.context.remotePairs as Map<number, FakePair>).get(next.spawn)).toBe(next);
   });
 });
 

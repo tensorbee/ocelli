@@ -107,7 +107,7 @@ import { fileURLToPath } from "node:url";
 
 import { ensureViewerBinary, longEl, shortEl, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
-import { startSyntheticDicomweb } from "./dicomweb.mjs";
+import { newRemoteObservationPage, startSyntheticDicomweb } from "./dicomweb.mjs";
 
 const CT = "1.2.840.10008.5.1.4.1.1.2";
 const EXPLICIT_LE = "1.2.840.10008.1.2.1";
@@ -298,7 +298,7 @@ function writeFolders(folder) {
 }
 
 async function openFolder(browser, url, folder, setup) {
-  const page = await browser.newPage({ viewport: { width: 1400, height: 760 } });
+  const page = await newRemoteObservationPage(browser, { viewport: { width: 1400, height: 760 } });
   page.setDefaultTimeout(20000);
   const errors = [];
   page.on("pageerror", (error) => errors.push(String(error)));
@@ -682,7 +682,7 @@ export async function observeMetadata(url, chromium, folder) {
     // File X's sheet is refused and closed. File Y's sheet then opens with
     // its reply held: the table is empty and shows no sentence while the
     // reply is pending, and a valid empty reply shows no X sentence either.
-    const xy = await browser.newPage({ viewport: { width: 1400, height: 760 } });
+    const xy = await newRemoteObservationPage(browser, { viewport: { width: 1400, height: 760 } });
     xy.setDefaultTimeout(20000);
     const xyHeld = [];
     let xyRefuse = true;
@@ -938,7 +938,7 @@ function instrument({ bare, trapPlans }) {
 }
 
 async function remotePage(context, origin, folder, bare, trapPlans = []) {
-  const page = await context.newPage({ viewport: { width: 1400, height: 760 } });
+  const page = await newRemoteObservationPage(context, { viewport: { width: 1400, height: 760 } });
   page.setDefaultTimeout(30000);
   const lines = [];
   const errors = [];

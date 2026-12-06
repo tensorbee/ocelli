@@ -9,7 +9,10 @@ import { OcelliError } from "./ocelli-error.js";
  * captured hierarchy and validated headers. No stubs, no unresolved promises.
  */
 
-export interface QidoStudyRow { readonly studyUid: string; }
+export interface QidoStudyRow {
+  readonly studyUid: string;
+  readonly studyDate?: string;
+}
 export interface QidoSeriesRow { readonly seriesUid: string; readonly returnedStudyUid?: string; }
 export interface QidoInstanceRow { readonly instanceUid: string; readonly returnedStudyUid?: string; readonly returnedSeriesUid?: string; }
 export type QidoStudyCapturedScope = Readonly<Record<string, never>>;
@@ -128,6 +131,18 @@ function validUid(value: unknown): value is string {
   return /^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))*$/.test(value);
 }
 
+function validStudyDate(value: unknown): value is string {
+  if (typeof value !== "string" || value.length !== 8 || !/^[0-9]{8}$/.test(value)) {
+    return false;
+  }
+  const year = Number(value.slice(0, 4));
+  const month = Number(value.slice(4, 6));
+  const day = Number(value.slice(6, 8));
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const days = month === 2 ? (leap ? 29 : 28) : [4, 6, 9, 11].includes(month) ? 30 : 31;
+  return month >= 1 && month <= 12 && day >= 1 && day <= days;
+}
+
 function isAbsoluteHttpUrl(value: string): boolean {
   try {
     const parsed = new URL(value);
@@ -236,14 +251,25 @@ function decodeEnvelope(
     }
     const rows: QidoStudyRow[] = [];
     for (const candidate of parsed["rows"]) {
-      if (!isRecord(candidate) || !exactKeys(candidate, ["studyUid"])) {
+      if (
+        !isRecord(candidate) ||
+        !(exactKeys(candidate, ["studyUid"]) || exactKeys(candidate, ["studyUid", "studyDate"]))
+      ) {
         throw nativeBodyError();
       }
       const studyUid = candidate["studyUid"];
       if (!validUid(studyUid)) {
         throw nativeBodyError();
       }
-      rows.push(Object.freeze({ studyUid }));
+      if ("studyDate" in candidate) {
+        const studyDate = candidate["studyDate"];
+        if (!validStudyDate(studyDate)) {
+          throw nativeBodyError();
+        }
+        rows.push(Object.freeze({ studyUid, studyDate }));
+      } else {
+        rows.push(Object.freeze({ studyUid }));
+      }
     }
     const envelope: QidoStudyEnvelope = {
       level: "study",

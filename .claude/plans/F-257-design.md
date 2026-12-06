@@ -98,6 +98,23 @@ layout. Local stacks can already sit side by side.
   cells continue to use F-209. Positional links never substitute an array
   index or common study description for physical alignment.
 
+### Local folder-open timing
+
+The same local folder open supplies the standing release timing. Six
+browser upload tasks share the existing file cursor and folder
+generation. The native viewer still admits four request bodies and
+uses its existing decode workers and retained cache. An admitted body
+uses a 32 KiB read buffer, capped at the remaining declared bytes.
+The viewer sends the existing header and body of a small successful
+file inspection with a vectored write. It preserves the same bounded
+send, total deadline, and ordinary response path for other replies.
+It keeps the original body ownership and complete reply bytes.
+
+Only the current folder generation publishes a series or a frame.
+When an old upload completes after replacement, the viewer forgets
+its native file ID. The replacement keeps its accepted pixels and
+selection.
+
 ## Consumer and provider map
 
 | Consumer and entry point | Concrete provider | Context and observable output |
@@ -106,6 +123,7 @@ layout. Local stacks can already sit side by side.
 | Current and prior viewport display | F-202 `remoteFetchInstance` and `remoteDisplay` route, existing decode/render pair and local viewport store | Committed SOP/frame and transform on each target cell |
 | Link/reference controls | F-209 viewer link ownership, existing calibrated geometry in `link.rs` | Existing transforms only for link-eligible groups, or precise refusal |
 | Existing single remote/local source controls | Same target lookup and release helpers | Single-cell use retains the normal F-245 behavior |
+| Local Folder file intake | Existing native body admission and file inspection through six browser upload tasks | Same file identities and cache ownership, with the original four native body slots |
 
 ## State transitions and ownership
 
@@ -183,17 +201,35 @@ documented claim needs refreshed evidence.
 ## Tests and parity surface
 
 Use unit cases for QIDO URL projection, date validation and captured scope.
+For the affected local path, use the original four standing release
+subjects, unchanged fixtures, limits and instrument. Count all 1,693
+approved synthetic CT identities before treating a series sentence as
+successful intake. Check a real replacement with the sixth upload
+pending, native retirement of the late ID and the new folder's
+physical pixels. Observe the existing process RSS and resident state
+on the same equipped host. Preserve every failed or host-refused
+attempt and rerun the comparison on the final combined release.
+
 Keep the existing PS3.3 C.7.6.2.1.1 geometry fixtures unchanged and exercise
 `viewer-browser` for selection, ownership and committed pixels. Appendix B lists STACK and
 synchronizer-related utility tools. Search and two-study orchestration are
 showcase behavior over those providers, without promising a reference
 application, registration capability or parity based on a UI label.
 
-## Deviations and documentation
+## Deviations
 
-No new deviation. Update `docs/lld/dicomweb.md`, `docs/lld/viewport.md` and
-`docs/lld/feature-availability.md`. Update the prior-study More row, Use
-workflow. Feed verified claims to F-294's README pass.
+No new deviation.
+
+## LLD impact
+
+Update `docs/lld/dicomweb.md`, `docs/lld/viewport.md`,
+`docs/lld/feature-availability.md` and `docs/lld/cache.md`. The cache topic
+covers the bounded local folder intake in AC8.
+
+## User-facing documentation impact
+
+Update the README, the prior-study More row and the Use workflow with the
+verified search and reading controls.
 
 ## Open questions
 

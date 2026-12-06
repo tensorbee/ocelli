@@ -1,6 +1,6 @@
 # Viewport
 
-**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261
+**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257
 **Last updated:** 2026-12-06
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
@@ -210,6 +210,15 @@ the GPU route: the stack pass takes its mode from F-194's
 `RenderGraph::set_stack_interpolation`, written into the camera uniform's
 spare lane `scale.y`, and the folder viewer's display route does not drive
 that setter.
+
+A DICOMweb reading cell owns its selected instance and worker pair by
+viewport identity. The workspace admits two committed cells and one staged
+replacement. Replies resolve against the pair that produced them. The
+commit swaps the surface after its matching physical presentation. The
+other cell retains its camera, window, selected frame and remote MPR
+residency. Closing a reading cell retires its own generation. The ordinary
+workspace release retires every remote source. Position linking keeps the
+existing compatible-local-geometry requirement.
 
 Two rules beside the commit block complete the record. The tile rule stated
 beside the page's AC15 skip paints a settled tile once: a tile whose drawn

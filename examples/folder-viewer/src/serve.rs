@@ -4,7 +4,7 @@
 //! not written to a log, and a response does not repeat a path. One connection
 //! may carry several requests. Bytes past one body stay available for the next.
 
-use std::io::{Read, Write};
+use std::io::{IoSlice, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock};
@@ -4110,8 +4110,8 @@ struct DeadlineWriter<'a> {
     deadline: Instant,
 }
 
-impl Write for DeadlineWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+impl DeadlineWriter<'_> {
+    fn apply_remaining_timeout(&self) -> std::io::Result<()> {
         let left = self.deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(std::io::Error::new(
@@ -4119,7 +4119,30 @@ impl Write for DeadlineWriter<'_> {
                 "the reply was not written by its deadline",
             ));
         }
-        self.stream.set_write_timeout(Some(left))?;
+        self.stream.set_write_timeout(Some(left))
+    }
+
+    /// Send a small file-inspection reply without copying its header or body.
+    fn write_small_reply(&mut self, header: &[u8], body: &[u8]) -> std::io::Result<()> {
+        debug_assert!(header.len().saturating_add(body.len()) <= WRITE_CHUNK);
+        let mut parts = [IoSlice::new(header), IoSlice::new(body)];
+        let mut remaining = parts.as_mut_slice();
+        while !remaining.is_empty() {
+            self.apply_remaining_timeout()?;
+            match self.stream.write_vectored(remaining) {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(written) => IoSlice::advance_slices(&mut remaining, written),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Write for DeadlineWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.apply_remaining_timeout()?;
         // A send that keeps moving bytes keeps its timeout alive, so one
         // large send can outlive the deadline. A bounded send cannot.
         let chunk = bytes.get(..bytes.len().min(WRITE_CHUNK)).unwrap_or(bytes);
@@ -4342,9 +4365,16 @@ fn write_reply_by(
         head.push_str("\r\n");
     }
     head.push_str("\r\n");
+    let body = reply.bytes();
+    // Only successful file inspection replies carry a held flag.
+    if reply.status == 200
+        && reply.held_flag.is_some()
+        && head.len().saturating_add(body.len()) <= WRITE_CHUNK
+    {
+        return stream.write_small_reply(head.as_bytes(), body);
+    }
     stream.write_all(head.as_bytes())?;
-    stream.write_all(reply.bytes())?;
-    Ok(())
+    stream.write_all(body)
 }
 
 fn read_header_bytes(stream: &mut TcpStream, pending: &mut Vec<u8>) -> Result<usize, ReadStop> {
@@ -5003,9 +5033,13 @@ fn fill_prepared<R: Read>(
             "the preview request could not be stored",
         )));
     }
-    let mut chunk = [0_u8; 8192];
+    // Larger reads reduce socket calls during folder import. Stop at the body
+    // boundary so this scratch buffer cannot enlarge the pending next request.
+    let mut chunk = [0_u8; 32 * 1024];
     while body.len() < declared {
-        let n = stream.read(&mut chunk).map_err(ReadStop::Io)?;
+        let limit = (declared - body.len()).min(chunk.len());
+        let (target, _) = chunk.split_at_mut(limit);
+        let n = stream.read(target).map_err(ReadStop::Io)?;
         if n == 0 {
             return Err(ReadStop::Reply(text_reply(
                 400,
@@ -5013,43 +5047,18 @@ fn fill_prepared<R: Read>(
                 "the preview request ended early",
             )));
         }
-        let Some(got) = chunk.get(..n) else {
+        let Some(got) = target.get(..n) else {
             return Err(ReadStop::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "read",
             )));
         };
-        let need = declared - body.len();
-        if got.len() <= need {
-            if !push_within(body, got) {
-                return Err(ReadStop::Reply(text_reply(
-                    400,
-                    Some("body"),
-                    "the preview request could not be stored",
-                )));
-            }
-        } else {
-            let Some(take) = got.get(..need) else {
-                return Err(ReadStop::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "read",
-                )));
-            };
-            let Some(extra) = got.get(need..) else {
-                return Err(ReadStop::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "read",
-                )));
-            };
-            if !push_within(body, take) {
-                return Err(ReadStop::Reply(text_reply(
-                    400,
-                    Some("body"),
-                    "the preview request could not be stored",
-                )));
-            }
-            *pending = extra.to_vec();
-            return Ok(());
+        if !push_within(body, got) {
+            return Err(ReadStop::Reply(text_reply(
+                400,
+                Some("body"),
+                "the preview request could not be stored",
+            )));
         }
     }
     Ok(())

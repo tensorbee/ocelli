@@ -1,6 +1,6 @@
 # Feature availability
 
-**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251, F-264, F-259, F-261
+**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251, F-264, F-259, F-261, F-257
 **Last updated:** 2026-12-06
 
 The contract every tier-gated feature declares, and the distinction between a
@@ -283,6 +283,12 @@ not a tier answer. F-288 measured cornerstone3D 5.8.2's ECG viewport on the
 same synthetic records. Its named differences are recorded in
 `docs/lld/oracle.md`, section "ECG waveform comparison, F-288", and in the
 More page's F-265 row, and the comparison adds no tier answer of its own.
+
+F-257 study search is independent of the graphics adapter. Each reading
+cell uses the existing DICOMweb stack renderer for the resolved tier. A
+compatible local viewport can remain visible alongside a remote reading
+cell. A group containing remote geometry has the existing positional-link
+refusal.
 
 F-260 Checks is available on tiers A, B and C. The Checks module reads
 a local Part 10 file in a temporary worker or receives observations

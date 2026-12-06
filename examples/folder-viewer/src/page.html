@@ -114,6 +114,8 @@
   #remote ol { margin: 4px 0 0; padding-left: 18px; color: var(--muted); }
   #remote ol li { overflow-wrap: anywhere; }
   #remote button { overflow-wrap: anywhere; width: 100%; text-align: left; }
+  #prior-study-filter { display: grid; gap: 4px; margin: 8px 0; }
+  #prior-study-filter input { min-width: 0; }
   nav a:hover { color: var(--ink); }
   nav a[aria-current="page"] { color: var(--ink); }
   .icon {
@@ -1060,7 +1062,21 @@
 </header>
 <section id="remote" hidden aria-label="DICOMweb studies">
   <h2>DICOMweb studies</h2>
-  <p id="remote-state"></p>
+  <p id="remote-state" role="status"></p>
+  <button type="button" id="remote-browse-studies">Browse studies</button>
+  <form id="prior-study-filter" autocomplete="off">
+    <label for="prior-patient-id">Patient ID</label>
+    <input id="prior-patient-id" type="text" spellcheck="false">
+    <label for="prior-study-date">Study date or range</label>
+    <input id="prior-study-date" type="text" placeholder="YYYYMMDD or YYYYMMDD-YYYYMMDD" spellcheck="false">
+    <button type="submit" id="prior-search">Search studies</button>
+  </form>
+  <fieldset id="remote-reading-target">
+    <legend>Reading cell</legend>
+    <label><input type="radio" name="reading-cell" value="active" checked> Active cell</label>
+    <label><input type="radio" name="reading-cell" value="current"> Current</label>
+    <label><input type="radio" name="reading-cell" value="prior"> Prior</label>
+  </fieldset>
   <div id="remote-actions" hidden>
     <button type="button" id="remote-display" disabled>Display remote frame</button>
     <button type="button" id="remote-fusion" hidden>Use as fusion overlay</button>
@@ -1069,6 +1085,7 @@
     <button type="button" id="remote-local" hidden>Show local</button>
   </div>
   <ol id="remote-list"></ol>
+  <button type="button" id="prior-next-page" hidden>Next page</button>
   <div id="remote-presets" hidden aria-label="Remote source presets"></div>
 </section>
 <aside id="series">
@@ -2703,7 +2720,7 @@ document.addEventListener("visibilitychange", () => {
     stopPlay();
     for (const vp of viewports) {
       if (vp.videoBound || videoImage(currentImage(vp))) {
-        if (remoteDisplayTarget?.retry && remoteDisplayTarget.vp === vp) remoteRelease();
+        if (remoteDisplayTarget?.retry && remoteDisplayTarget.vp === vp) remoteCancelDisplay(vp);
         vp.loadToken += 1; vp.liveToken += 1; vp.tileToken += 1;
         vp.mainAbort.abort(); vp.prefetchAbort.abort(); vp.tileAbort.abort();
       }
@@ -2750,6 +2767,10 @@ probeRemoteSource();
 
 let remoteProvider = null;
 let remoteProviderPromise = null;
+let remoteBrowseOwner = null;
+let remoteStudyPage = null;
+const PRIOR_STUDY_PAGE_SIZE = 25;
+const PRIOR_STUDY_MAX_OFFSET = 975;
 // The panel's release epoch. A local source chosen while the provider is
 // still loading has no provider to cancel yet, so the epoch is what the
 // studies search that load returns must check before it writes anything.
@@ -2758,15 +2779,14 @@ let remoteEpoch = 0;
 // The Display path takes the staged body exactly once through the provider
 // with it, and a release clears it, so no stale receipt can stage anything.
 let remoteStagedMeta = null;
+let remoteStagedReading = null;
+const remoteReadingSlots = { current: null, prior: null };
 let remoteFetchOwner = null;
-// F-202. One display cohort at a time. The owner names the pair spawn it
-// runs on, the epoch, the captured target viewport and its load token, the
-// identity triple, the frame under display, the facts record the render
-// relay delivered, the remote window choice committed at dispatch, and the
-// deferred result of the Display entry itself. Every callback checks the
-// owner against the epoch, the spawn, the viewport and the load token
-// before any status or DOM write.
-let remoteOwner = null;
+// A settled source belongs to one viewport. A candidate may prepare a
+// separate pair while the viewport keeps its previous physical presentation.
+const remoteOwners = new Map();
+const REMOTE_COMMITTED_CAP = 2;
+const REMOTE_PAIR_CAP = REMOTE_COMMITTED_CAP + 1;
 let remoteDisplayBusy = false;
 let remoteDisplayTarget = null;
 // F-202. The page-owned paired-worker cohorts, keyed by spawn. One spawn
@@ -2776,9 +2796,6 @@ let remoteDisplayTarget = null;
 // next display, page exit destroys every pair.
 const remotePairs = new Map();
 let remoteNextSpawn = 0;
-// The live cohort's pair, kept across a Show local so the workers, ports
-// and canvas are reusable on the next Display. A dead pair is replaced.
-let remoteLastPair = null;
 // The page's decode-RPC allocator for stage, status, release, show and
 // settle correlations. Even ids only, never reused, never wrapped. The
 // frame-decode channel uses the disjoint odd id 2 * intent + 1.
@@ -2793,42 +2810,88 @@ const REMOTE_VIEWPORT = 1;
 // decode stage RPC stays resolvable, so its finalizer can release the
 // generation it actually acquired, and a stale acquired generation is
 // refused by the worker itself, which protects a newer source.
+function remoteCancelDisplay(vp) {
+  const attempt = remoteDisplayTarget;
+  if (!attempt || attempt.vp !== vp) return;
+  attempt.cancel.resolve(null);
+  remoteDisplayTarget = null;
+  remoteDisplayBusy = false;
+  // After first paint the stage is the viewport's committed owner. The
+  // caller retires that owner separately when closing this viewport.
+  if (attempt.owner && remoteOwnerAt(vp) !== attempt.owner) remoteShutdownOwner(attempt.owner);
+  remoteSyncActions();
+  if (remoteOwners.size === 0) remoteState("The DICOMweb panel is idle.");
+}
+
+function remoteRestoreCell(vp) {
+  const owner = remoteOwnerAt(vp);
+  if (owner) {
+    if (remoteHeaders?.owner === owner || remoteHeadersSheet?.vp === vp) remoteHeadersRelease(true, owner);
+    else if (checks.remote?.owner === owner) checksRemoteReleased();
+    remoteShutdownOwner(owner);
+    remoteOwners.delete(vp);
+    if (owner.volumeSource) volumeLeaveRemotePeers(vp, owner.volumeSource);
+  }
+  if (vp.mprRemote) volumeLeaveCell(vp);
+  vp.remoteMprSource = null;
+  if (!vp.remoteDisplayed) return;
+  const dom = vp.dom;
+  if (dom.remoteWrap) {
+    dom.remoteWrap.hidden = true;
+    dom.remoteWrap.replaceChildren();
+  }
+  vp.remoteDisplayed = false;
+  syncStage(vp);
+  layoutViewport(vp);
+  renderInk(vp);
+  paintOverlays(vp);
+  paintEdges(vp);
+  if (vp.cell === activeCell && currentImage(vp)) showIndex(vp, vp.viewIndex);
+}
+
+function remoteReleaseCell(vp) {
+  if (!vp) return;
+  if (remoteFetchOwner?.reading?.vp === vp) remoteFetchOwner = null;
+  if (remoteStagedReading?.vp === vp) {
+    remoteStagedMeta = null;
+    remoteStagedReading = null;
+    remoteProvider?.releaseStaged();
+  }
+  remoteCancelDisplay(vp);
+  remoteRestoreCell(vp);
+  if (vp.cell === activeCell) {
+    syncControls();
+    commitLabels(vp);
+    scheduleHistogram();
+    syncChecksBadge();
+  }
+  scheduleLink();
+  remoteSyncActions();
+  remoteState("The remote reading cell was released.");
+}
+
 function remoteRelease() {
   remoteHeadersRelease(true);
   remoteEpoch += 1;
-  remoteStagedMeta = null;
-  remoteFetchOwner = null;
-  if (remoteDisplayTarget) remoteDisplayTarget.cancel.resolve(null);
-  remoteDisplayBusy = false;
-  remoteDisplayTarget = null;
-  const owner = remoteOwner;
-  remoteOwner = null;
-  if (owner) remoteShutdownOwner(owner);
-  const provider = remoteProvider;
-  if (provider) {
-    provider.cancelPending();
-    provider.releaseStaged();
+  const staged = remoteStagedMeta;
+  const settledBrowse = remoteBrowseOwner?.settled ? remoteBrowseOwner : remoteBrowseOwner?.fallback;
+  remoteClearBrowse();
+  if (settledBrowse && remoteStudyPage?.query === null) {
+    remoteBrowseOwner = settledBrowse;
+  } else {
+    remoteStudyPage = null;
+    document.getElementById("remote-list").replaceChildren();
+  }
+  remoteReadingSlots.current = null;
+  remoteReadingSlots.prior = null;
+  remoteCancelDisplay(remoteDisplayTarget?.vp);
+  if (remoteProvider) {
+    remoteProvider.cancelPending();
+    if (!staged) remoteProvider.releaseStaged();
   }
   for (const vp of viewports) {
     if (vp.mprFusion?.front.remote) volumeFusionLeave(vp, true);
-    if (vp.mprRemote) volumeLeaveCell(vp);
-    vp.remoteMprSource = null;
-    if (!vp.remoteDisplayed) continue;
-    const dom = vp.dom;
-    if (dom.remoteWrap) {
-      dom.remoteWrap.hidden = true;
-      dom.remoteWrap.replaceChildren();
-    }
-    // Normal release returns the local layout and painters to the
-    // cell again, and the local series returns exactly as it was, from the
-    // cache, with no re-open.
-    vp.remoteDisplayed = false;
-    syncStage(vp);
-    layoutViewport(vp);
-    renderInk(vp);
-    paintOverlays(vp);
-    paintEdges(vp);
-    if (vp.cell === activeCell && currentImage(vp)) showIndex(vp, vp.viewIndex);
+    remoteRestoreCell(vp);
   }
   // F-283 D1. The released cells are local sources again, so the link
   // state changed: one schedule covers the whole release, and the next
@@ -2916,89 +2979,238 @@ function remoteShow(rows, label, onPick) {
   list.replaceChildren(...items);
 }
 
-function remoteBackItem() {
+function priorStudyDate(value) {
+  if (value.length !== 8 || !/^[0-9]{8}$/.test(value)) return false;
+  const iso = value.slice(0, 4) + "-" + value.slice(4, 6) + "-" + value.slice(6);
+  const day = new Date(iso + "T00:00:00Z");
+  return Number.isFinite(day.getTime()) && day.toISOString().slice(0, 10) === iso;
+}
+
+function priorStudyFilters(rawId, rawDate) {
+  const patientId = rawId.trim();
+  if (!patientId || Array.from(patientId).length > 64 || /[\\,*?\p{Cc}]/u.test(rawId)) {
+    return { error: "Enter one Patient ID of up to 64 characters." };
+  }
+  const filters = [["PatientID", patientId]];
+  const value = rawDate.trim();
+  if (value) {
+    const [first, last, ...rest] = value.split("-");
+    if (!priorStudyDate(first) || rest.length || (last !== undefined && (!priorStudyDate(last) || first > last))) {
+      return { error: "Enter a date as YYYYMMDD or an ordered range as YYYYMMDD-YYYYMMDD." };
+    }
+    filters.push(["StudyDate", value]);
+  }
+  return { filters };
+}
+
+function remoteClearBrowse() {
+  remoteBrowseOwner?.controller.abort();
+  remoteBrowseOwner = null;
+  remoteFetchOwner = null;
+  if (remoteStagedMeta) {
+    remoteStagedMeta = null;
+    remoteStagedReading = null;
+    remoteProvider?.releaseStaged();
+    remoteSyncActions();
+  }
+  document.getElementById("prior-next-page").hidden = true;
+}
+
+function remoteBeginBrowse(keepRows = false) {
+  const previous = remoteBrowseOwner;
+  const fallback = keepRows ? (previous?.settled ? previous : previous?.fallback) : null;
+  remoteClearBrowse();
+  const attempt = { controller: new AbortController(), epoch: remoteEpoch, pending: true, settled: false, fallback };
+  remoteBrowseOwner = attempt;
+  if (!fallback) document.getElementById("remote-list").replaceChildren();
+  return attempt;
+}
+
+function remoteBrowseCurrent(attempt) {
+  return remoteBrowseOwner === attempt && remoteEpoch === attempt.epoch;
+}
+
+function remoteBrowseSelection(attempt) {
+  // Source release cancels pending requests but leaves a settled, unfiltered
+  // hierarchy usable. A new browse or an edit invalidates its old callbacks.
+  return remoteBrowseOwner === attempt && attempt.settled;
+}
+
+function remoteBackItem(studyPage, attempt) {
   const item = document.createElement("li");
   const button = document.createElement("button");
   button.type = "button";
   button.textContent = "Back to studies";
-  button.addEventListener("click", () => remoteOpenStudies());
+  button.addEventListener("click", () => {
+    if (remoteBrowseSelection(attempt)) remoteOpenStudies(studyPage.query, studyPage.offset);
+  });
   item.appendChild(button);
   return item;
 }
 
-async function remoteOpenStudies() {
-  const epoch = remoteEpoch;
-  let provider = null;
-  try {
-    provider = await remoteProviderFor();
-  } catch (error) {
-    provider = null;
-  }
-  if (epoch !== remoteEpoch) {
-    // A local source was chosen while the provider loaded. Its release
-    // already spoke and its idle line outlives this load, so nothing here
-    // is written over it.
+function priorStudySubmit(event) {
+  event.preventDefault();
+  const patientId = document.getElementById("prior-patient-id").value;
+  const date = document.getElementById("prior-study-date").value;
+  const result = priorStudyFilters(patientId, date);
+  if (result.error) {
+    remoteState(result.error);
     return;
   }
-  if (!provider) {
-    remoteState("The DICOMweb library is not available.");
-    return;
-  }
+  remoteOpenStudies(result.filters);
+}
+
+function priorStudyEdited() {
+  if (!remoteStudyPage?.query) return;
+  remoteClearBrowse();
+  remoteStudyPage = null;
+  document.getElementById("remote-list").replaceChildren();
+  remoteState("Search studies to apply the updated filters.");
+}
+
+async function remoteOpenStudies(query = null, offset = 0) {
+  const attempt = remoteBeginBrowse();
+  const studyPage = { query, offset, epoch: attempt.epoch };
+  remoteStudyPage = studyPage;
   remoteState("Searching studies.");
   try {
-    const result = await provider.searchStudies();
-    remoteShow(result.rows, (row) => row.studyUid, (row) => remoteOpenSeries(row.studyUid));
+    const provider = await remoteProviderFor();
+    if (!remoteBrowseCurrent(attempt)) return;
+    if (!provider) {
+      remoteState("The DICOMweb library is not available.");
+      return;
+    }
+    const signal = attempt.controller.signal;
+    const result = await provider.searchStudies(query ? {
+      filters: query,
+      includeFields: ["00080020"],
+      limit: PRIOR_STUDY_PAGE_SIZE,
+      offset,
+      signal,
+    } : { signal });
+    if (!remoteBrowseCurrent(attempt)) return;
+    if (query && result.rows.length > PRIOR_STUDY_PAGE_SIZE) {
+      remoteState("The DICOMweb service returned too many studies for this page.");
+      return;
+    }
+    const label = query
+      ? (row) => row.studyUid + " · " + (row.studyDate || "Unknown study date")
+      : (row) => row.studyUid;
+    attempt.settled = true;
+    remoteShow(result.rows, label, (row) => {
+      if (remoteBrowseSelection(attempt)) remoteOpenSeries(row.studyUid, studyPage);
+    });
+    document.getElementById("prior-next-page").hidden =
+      !query || result.rows.length < PRIOR_STUDY_PAGE_SIZE || offset >= PRIOR_STUDY_MAX_OFFSET;
     remoteState(result.rows.length ? "Choose a study." : "No studies were found.");
   } catch (error) {
-    remoteError(error);
+    if (remoteBrowseCurrent(attempt)) remoteError(error);
+  } finally {
+    attempt.pending = false;
   }
 }
 
-async function remoteOpenSeries(studyUid) {
+async function remoteOpenSeries(studyUid, studyPage) {
   const provider = remoteProvider;
+  const attempt = remoteBeginBrowse(studyPage.query === null);
   remoteState("Searching series.");
   try {
-    const result = await provider.searchSeries(studyUid);
-    remoteShow(result.rows, (row) => row.seriesUid, (row) => remoteOpenInstances(studyUid, row.seriesUid));
-    document.getElementById("remote-list").prepend(remoteBackItem());
+    const result = await provider.searchSeries(studyUid, { signal: attempt.controller.signal });
+    if (!remoteBrowseCurrent(attempt)) return;
+    attempt.settled = true;
+    remoteShow(result.rows, (row) => row.seriesUid, (row) => {
+      if (remoteBrowseSelection(attempt)) remoteOpenInstances(studyUid, row.seriesUid, studyPage);
+    });
+    document.getElementById("remote-list").prepend(remoteBackItem(studyPage, attempt));
     remoteState(result.rows.length ? "Choose a series." : "No series were found.");
   } catch (error) {
+    if (!remoteBrowseCurrent(attempt)) return;
+    attempt.settled = true;
+    document.getElementById("remote-list").replaceChildren(remoteBackItem(studyPage, attempt));
     remoteError(error);
+  } finally {
+    attempt.pending = false;
   }
 }
 
-async function remoteOpenInstances(studyUid, seriesUid) {
+async function remoteOpenInstances(studyUid, seriesUid, studyPage) {
   const provider = remoteProvider;
+  const attempt = remoteBeginBrowse(studyPage.query === null);
   remoteState("Searching instances.");
   try {
-    const result = await provider.searchInstances(studyUid, seriesUid);
-    remoteShow(result.rows, (row) => row.instanceUid, (row) => remoteFetchInstance(studyUid, seriesUid, row.instanceUid));
-    document.getElementById("remote-list").prepend(remoteBackItem());
+    const result = await provider.searchInstances(studyUid, seriesUid, { signal: attempt.controller.signal });
+    if (!remoteBrowseCurrent(attempt)) return;
+    attempt.settled = true;
+    remoteShow(result.rows, (row) => row.instanceUid, (row) => {
+      if (remoteBrowseSelection(attempt)) remoteFetchInstance(studyUid, seriesUid, row.instanceUid, remoteReadingTarget());
+    });
+    document.getElementById("remote-list").prepend(remoteBackItem(studyPage, attempt));
     remoteState(result.rows.length ? "Choose an instance." : "No instances were found.");
   } catch (error) {
+    if (!remoteBrowseCurrent(attempt)) return;
+    attempt.settled = true;
+    document.getElementById("remote-list").replaceChildren(remoteBackItem(studyPage, attempt));
     remoteError(error);
+  } finally {
+    attempt.pending = false;
   }
 }
 
-async function remoteFetchInstance(studyUid, seriesUid, instanceUid) {
+function remoteReadingTarget() {
+  const role = document.querySelector('input[name="reading-cell"]:checked')?.value;
+  if (role !== "current" && role !== "prior") return null;
+  let shown = shownViewports();
+  let current = shown.includes(remoteReadingSlots.current) ? remoteReadingSlots.current : null;
+  let prior = shown.includes(remoteReadingSlots.prior) ? remoteReadingSlots.prior : null;
+  if (!current && activeViewport() !== prior) current = activeViewport();
+  if (shown.length < 2 && (role === "prior" || !current)) {
+    setLayout(2, 1, null, true);
+    shown = shownViewports();
+  }
+  if (!shown.includes(current)) current = shown.find(vp => vp !== prior) ?? null;
+  if (!shown.includes(prior)) prior = shown.find(vp => vp !== current) ?? null;
+  const vp = role === "current" ? current : prior;
+  if (!vp || vp.dom.cell.hidden) return { role, vp: null };
+  remoteReadingSlots.current = current;
+  if (prior) remoteReadingSlots.prior = prior;
+  return { role, vp };
+}
+
+async function remoteFetchInstance(studyUid, seriesUid, instanceUid, reading = null) {
   const provider = remoteProvider;
   if (!provider) return;
-  if (remoteDisplayTarget?.retry && !remoteOwns(remoteDisplayTarget.vp)) remoteRelease();
-  else if (remoteOwner?.reconstructionRetry) remoteOwner.reconstructionRetry = false;
-  const attempt = {};
+  if (reading && !reading.vp) {
+    remoteState("Choose a visible cell for this study.");
+    return;
+  }
+  const vp = reading?.vp || activeViewport();
+  if (remoteDisplayTarget?.retry && remoteDisplayTarget.vp === vp) remoteCancelDisplay(vp);
+  const owner = remoteOwnerAt(vp);
+  if (owner?.reconstructionRetry) owner.reconstructionRetry = false;
+  const attempt = { reading };
   const epoch = remoteEpoch;
   remoteFetchOwner = attempt;
   remoteStagedMeta = null;
+  remoteStagedReading = null;
   remoteSyncActions();
   remoteState("Fetching the instance.");
   try {
     const metadata = await provider.fetchSelectedInstance({ studyUid, seriesUid, instanceUid });
-    if (remoteFetchOwner !== attempt || remoteEpoch !== epoch || remoteProvider !== provider) return;
+    if (remoteFetchOwner !== attempt || remoteEpoch !== epoch || remoteProvider !== provider) {
+      provider.takeStagedInstance(metadata);
+      return;
+    }
+    remoteFetchOwner = null;
     remoteStagedMeta = metadata;
+    remoteStagedReading = reading;
     remoteState("The remote instance is fetched and validated. Choose Display to show it. The local image is unchanged.");
     remoteSyncActions();
   } catch (error) {
-    if (remoteFetchOwner === attempt && remoteEpoch === epoch) remoteError(error);
+    if (remoteFetchOwner === attempt && remoteEpoch === epoch) {
+      remoteFetchOwner = null;
+      remoteError(error);
+      remoteSyncActions();
+    }
   }
 }
 
@@ -3016,6 +3228,10 @@ function remoteOwns(vp) {
   return Boolean(vp && vp.remoteDisplayed);
 }
 
+function remoteOwnerAt(vp) {
+  return remoteOwners.get(vp) ?? null;
+}
+
 // User-intent gate only. Background painters and promise continuations must
 // use remoteOwns directly, so a stale local reply cannot cancel Display.
 function remoteLocalAction(vp) {
@@ -3025,7 +3241,7 @@ function remoteLocalAction(vp) {
     remoteSyncViewportChrome(vp);
     return false;
   }
-  if (remoteDisplayTarget?.vp === vp) remoteRelease();
+  if (remoteDisplayTarget?.vp === vp) remoteCancelDisplay(vp);
   return true;
 }
 
@@ -3091,7 +3307,7 @@ function remotePrepareActivation(vp) {
 // Shared controls always describe the active cell. A late activation in
 // another cell must not overwrite its scrubber or image counter.
 function remoteSyncViewportChrome(vp) {
-  const owner = remoteOwner;
+  const owner = remoteOwnerAt(vp);
   if (!vp || vp.cell !== activeCell || !remoteOwns(vp) || owner?.vp !== vp) return false;
   const plane = vp.mprRemote?.shown;
   if (plane) syncRemoteMprScrubber(vp);
@@ -3145,18 +3361,69 @@ function remoteNextRpcId() {
   return id;
 }
 
+function remoteReadingActive() {
+  if (remoteDisplayTarget?.role || remoteFetchOwner?.reading || remoteStagedReading) return true;
+  for (const owner of remoteOwners.values()) {
+    if (owner.role) return true;
+  }
+  return false;
+}
+
+function remoteReadingPeer(vp) {
+  const { current, prior } = remoteReadingSlots;
+  const peer = vp === current ? prior : vp === prior ? current : null;
+  return peer && !peer.dom.cell.hidden ? peer : null;
+}
+
+// A local selection may already own the next draw while its old paint is held.
+// Compare both admitted native identities as well as the staged remote owner.
+function remoteReadingConflict(vp, studyUid, localReplacement = false) {
+  if (!studyUid) return false;
+  const peer = remoteReadingPeer(vp);
+  if (!peer) return false;
+  if (localReplacement && remoteDisplayTarget?.vp === peer
+    && remoteDisplayTarget.role && remoteDisplayTarget.studyUid === studyUid) return true;
+  const remoteStudy = remoteOwnerAt(peer)?.identity.studyUid;
+  if (remoteStudy) return remoteStudy === studyUid;
+  if (peer.mprRemote?.shown) return peer.mprRemote.source.identity.studyUid === studyUid;
+  if (localReplacement) return false;
+  if (currentImage(peer)?.info?.studyUid === studyUid) return true;
+  if (peer.mprShownSnap && peer.mprResidency && peer.mprSeriesKey === peer.seriesKey) {
+    const images = seriesOf(peer)?.images;
+    return Boolean(images?.length && images.every(image => image.info?.studyUid === studyUid));
+  }
+  return peer.paintedImage?.info?.studyUid === studyUid;
+}
+
+function remotePendingAt(vp) {
+  return Boolean(vp && (remoteDisplayTarget?.vp === vp || remoteFetchOwner?.reading?.vp === vp
+    || remoteStagedReading?.vp === vp));
+}
+
+function remoteRetryOwner(target) {
+  if (remoteStagedMeta) return null;
+  const pending = remoteDisplayTarget?.retry ? remoteDisplayTarget : null;
+  const owner = pending && (!target || pending.vp === target)
+    ? pending.owner : remoteOwnerAt(target || activeViewport());
+  return owner?.reconstructionRetry && remoteStillOwner(owner, remotePairs.get(owner.spawn)) ? owner : null;
+}
+
 function remoteSyncActions() {
   const actions = document.getElementById("remote-actions");
   const display = document.getElementById("remote-display");
   const local = document.getElementById("remote-local");
-  const owner = remoteOwner;
+  const vp = activeViewport();
+  const retry = remoteRetryOwner();
+  const owner = remoteOwnerAt(vp);
   const remoteOverlay = syncRemoteSegmentationActions();
-  actions.hidden = !remoteStagedMeta && !owner && !remoteDisplayBusy && !remoteOverlay;
-  display.disabled = remoteDisplayBusy || (owner
-    ? !(owner.reconstructionRetry && remoteStillOwner(owner, remotePairs.get(owner.spawn)))
-    : !remoteStagedMeta);
-  document.getElementById("remote-fusion").hidden = !remoteStagedMeta;
-  local.hidden = !owner && !remoteDisplayBusy;
+  actions.hidden = !remoteStagedMeta && !remoteFetchOwner?.reading && remoteOwners.size === 0
+    && !remoteDisplayBusy && !retry && !remoteOverlay;
+  display.disabled = remoteDisplayBusy || (!retry
+    && (!remoteStagedMeta || (!remoteStagedReading && remoteOwners.size > 0)));
+  document.getElementById("remote-fusion").hidden = !remoteStagedMeta || Boolean(remoteStagedReading);
+  local.hidden = remoteReadingActive()
+    ? !owner && !remotePendingAt(vp)
+    : remoteOwners.size === 0 && !remoteDisplayBusy && !retry;
   remoteSyncPresets();
 }
 
@@ -3165,8 +3432,10 @@ function remoteSyncActions() {
 // after a trap. A dead pair is never asked anything again, and the next
 // Display spawns a fresh one.
 function remotePairEnsure() {
-  const previous = remoteLastPair;
-  if (previous && !previous.dead) return previous;
+  for (const pair of remotePairs.values()) {
+    if (!pair.dead && !pair.owner) return pair;
+  }
+  if (remotePairs.size >= REMOTE_PAIR_CAP) return null;
   const spawn = remoteNextSpawn;
   remoteNextSpawn += 1;
   let decode = null;
@@ -3204,7 +3473,7 @@ function remotePairEnsure() {
     decodeGeneration: 0,
     renderGeneration: 0,
     renderIntent: 0,
-    dead: false,
+    dead: false, owner: null,
     showBusy: false,
     batch: null,
     raf: 0,
@@ -3212,7 +3481,6 @@ function remotePairEnsure() {
     odd: new Map()
   };
   remotePairs.set(spawn, pair);
-  remoteLastPair = pair;
   remotePairWire(pair);
   return pair;
 }
@@ -3244,8 +3512,9 @@ function remotePairWire(pair) {
 }
 
 function remoteStillOwner(owner, pair) {
-  return Boolean(pair && !pair.dead && owner && !owner.cancelled && remoteOwner === owner
+  return Boolean(pair && !pair.dead && owner && !owner.cancelled && pair.owner === owner
     && remotePairs.get(owner.spawn) === pair
+    && (remoteOwnerAt(owner.vp) === owner || remoteDisplayTarget?.owner === owner)
     && owner.epoch === remoteEpoch
     && owner.vp && owner.vp.loadToken === owner.loadToken);
 }
@@ -3255,9 +3524,8 @@ function remoteFailOwner(owner, pair, text) {
   owner.reconstructionRetry = false;
   owner.frameFailed = true;
   if (owner.waveform) remoteClearWaveformInput(owner.vp, owner.waveform);
-  if (!owner.vp.remoteDisplayed) {
+  if (remoteOwnerAt(owner.vp) !== owner) {
     remoteShutdownOwner(owner);
-    remoteOwner = null;
   } else if (!owner.done) {
     owner.done = true;
     owner.deferred.resolve(false);
@@ -3270,7 +3538,7 @@ function remoteFailOwner(owner, pair, text) {
 // body exactly once, then stages it to the decoder of the cohort's pair.
 // Every await is followed by the epoch, spawn and viewport-load ownership
 // check before any status or DOM write.
-async function remoteDisplay(target) {
+async function remoteDisplay(target, role = null) {
   const provider = remoteProvider;
   if (!provider) {
     remoteState("The DICOMweb library is not available.");
@@ -3280,18 +3548,18 @@ async function remoteDisplay(target) {
     remoteState("A remote display is already starting.");
     return false;
   }
-  // An offered reconstruction retry keeps the same staged owner and cell.
-  // Choosing another owner still goes through the existing release path.
-  const heldOwner = remoteOwner;
-  const heldPair = heldOwner ? remotePairs.get(heldOwner.spawn) : null;
-  if (heldOwner && (!heldOwner.reconstructionRetry || !remoteStillOwner(heldOwner, heldPair)
-      || (target && target !== heldOwner.vp))) {
-    remoteState("Show local before displaying another remote instance.");
-    return false;
-  }
+  const heldOwner = remoteRetryOwner(target);
   const vp = heldOwner?.vp || target || activeViewport();
   if (!vp || !vp.dom) {
     remoteState("Choose a cell for the remote frame.");
+    return false;
+  }
+  if (!heldOwner && !role && remoteOwners.size > 0) {
+    remoteState("Show local before displaying another remote instance.");
+    return false;
+  }
+  if (!heldOwner && !remoteOwnerAt(vp) && remoteOwners.size >= REMOTE_COMMITTED_CAP) {
+    remoteState("At most two cells can show remote images.");
     return false;
   }
   const expected = remoteStagedMeta;
@@ -3299,15 +3567,30 @@ async function remoteDisplay(target) {
     remoteState("No validated remote instance is staged. Fetch an instance first.");
     return false;
   }
+  const studyUid = heldOwner?.identity?.studyUid ?? expected?.identity.studyUid;
+  if (!heldOwner && role && remoteReadingConflict(vp, studyUid)) {
+    remoteState("That study is already selected in another reading cell.");
+    return false;
+  }
+  for (const owner of remoteOwners.values()) {
+    if (expected && !heldOwner && owner.vp !== vp && owner.identity.studyUid === studyUid) {
+      remoteState("That study is already shown in another reading cell.");
+      return false;
+    }
+  }
+  if (remoteDisplayTarget?.retry && remoteDisplayTarget.owner !== heldOwner) {
+    remoteCancelDisplay(remoteDisplayTarget.vp);
+  }
   const epoch = remoteEpoch;
   const loadToken = vp.loadToken;
-  const attempt = { vp, epoch, loadToken, retry: Boolean(heldOwner), cancel: remoteDeferred() };
+  const attempt = { vp, role: heldOwner?.role || role, studyUid, epoch, loadToken,
+    owner: heldOwner, retry: Boolean(heldOwner), cancel: remoteDeferred() };
   remoteDisplayTarget = attempt;
   remoteDisplayBusy = true;
   remoteSyncActions();
   try {
     if (heldOwner) {
-      if (!remoteSelectFrame(vp, heldOwner.frame)) return false;
+      if (!remoteSelectFrame(vp, heldOwner.frame, heldOwner)) return false;
       heldOwner.done = false;
       heldOwner.deferred = remoteDeferred();
       remoteState("Retrying the remote frame.");
@@ -3333,8 +3616,9 @@ async function remoteDisplay(target) {
       return false;
     }
     remoteStagedMeta = null;
+    remoteStagedReading = null;
     const core = await Promise.race([loadLibrary(), attempt.cancel.promise]);
-    if (epoch !== remoteEpoch || vp.loadToken !== loadToken) {
+    if (remoteDisplayTarget !== attempt || epoch !== remoteEpoch || vp.loadToken !== loadToken) {
       // A local source or load superseded this display while the library
       // loaded. The body was never transferred to a worker and the release
       // already spoke, so nothing further is sent here.
@@ -3353,6 +3637,7 @@ async function remoteDisplay(target) {
       spawn: pair.spawn,
       epoch,
       vp,
+      role,
       loadToken,
       identity,
       core,
@@ -3387,8 +3672,8 @@ async function remoteDisplay(target) {
       cancelled: false,
       deferred: remoteDeferred()
     };
-    if (acquiredSeg || acquiredSegJob) retireAcquiredSeg(vp);
-    remoteOwner = owner;
+    pair.owner = owner;
+    attempt.owner = owner;
     const stageId = remoteNextRpcId();
     if (!stageId) {
       remoteFailOwner(owner, pair, "The remote frame cannot be shown. The request budget is exhausted.");
@@ -3435,7 +3720,7 @@ async function remoteDisplay(target) {
     if (remoteDisplayTarget === attempt) {
       // Keep the existing local-load and layout cancellation owner while an
       // uncommitted attempt waits for the reader to choose Display again.
-      if (!remoteOwner?.reconstructionRetry || remoteOwner.vp.remoteDisplayed) remoteDisplayTarget = null;
+      if (!attempt.owner?.reconstructionRetry || remoteOwnerAt(vp) === attempt.owner) remoteDisplayTarget = null;
       remoteDisplayBusy = false;
       remoteSyncActions();
     }
@@ -3471,7 +3756,7 @@ function remoteCatalogue(owner) {
 
 function remoteSyncPresets() {
   const container = document.getElementById("remote-presets");
-  const owner = remoteOwner;
+  const owner = remoteOwnerAt(activeViewport());
   const rows = owner?.facts?.kind === 0 && owner.vp === activeViewport() ? remoteCatalogue(owner) : [];
   const signature = rows.length ? String(owner.epoch) + ":" + owner.spawn + ":" + owner.presetGeneration : "";
   if (container.dataset.source === signature) return;
@@ -3617,8 +3902,7 @@ function remoteRenderStageReply(pair, owner, reply) {
 // One selection path for initial display and every navigation input. Only the
 // latest target survives to RAF. A show owns an unknown future intent until
 // its own reply arrives, so no new batch is stamped with a guessed intent.
-function remoteSelectFrame(vp, target) {
-  const owner = remoteOwner;
+function remoteSelectFrame(vp, target, owner = remoteOwnerAt(vp)) {
   const pair = owner ? remotePairs.get(owner.spawn) : null;
   if (owner?.sourceKind === 1 && owner.vp === vp && remoteStillOwner(owner, pair)) {
     remoteState("Frame navigation is unavailable on the single-record remote waveform.");
@@ -3646,7 +3930,7 @@ function remoteSelectFrame(vp, target) {
 }
 
 function remoteStepFrame(vp, step) {
-  const owner = remoteOwner;
+  const owner = remoteOwnerAt(vp);
   if (!owner || owner.vp !== vp || !Number.isInteger(step)) return false;
   const from = owner.queuedFrame === null ? owner.frame : owner.queuedFrame;
   return remoteSelectFrame(vp, Math.max(0, Math.min(owner.frames - 1, from + step)));
@@ -3752,7 +4036,7 @@ function remoteDecodeRefusal(pair, assoc, reply) {
   if (reply.code === "reconstruction-busy" && owner.sourceKind === 0) {
     owner.frameFailed = true;
     owner.reconstructionRetry = true;
-    if (!owner.vp.remoteDisplayed && remoteDisplayTarget?.vp === owner.vp) remoteDisplayTarget.retry = true;
+    if (remoteOwnerAt(owner.vp) !== owner && remoteDisplayTarget?.owner === owner) remoteDisplayTarget.retry = true;
     if (!owner.done) {
       owner.done = true;
       owner.deferred.resolve(false);
@@ -3767,7 +4051,7 @@ function remoteDecodeRefusal(pair, assoc, reply) {
 // The render worker's facts relay. It authorizes the paint path for the
 // current show alone: the initial presentation batch and the settle.
 function remoteFactsRelay(pair, reply) {
-  const owner = remoteOwner;
+  const owner = pair.owner;
   if (owner?.sourceKind === 1) return;
   if (!remoteStillOwner(owner, pair) || owner.spawn !== pair.spawn
     || reply.id !== owner.showId || reply.generation !== owner.renderGeneration
@@ -3885,7 +4169,7 @@ function remoteImageRefusalCode(value) {
 }
 
 function remoteWaveformRefused(pair, reply) {
-  const owner = remoteOwner;
+  const owner = pair.owner;
   if (!remoteStillOwner(owner, pair) || owner.sourceKind !== 1
     || !remoteWaveformKeys(reply, ["kind", "generation", "decodeGeneration", "code"])
     || reply.generation !== owner.renderGeneration || reply.decodeGeneration !== owner.decodeGeneration) return;
@@ -3900,7 +4184,7 @@ function remoteWaveformRefused(pair, reply) {
 }
 
 function remoteWaveformRelay(pair, reply) {
-  const owner = remoteOwner;
+  const owner = pair.owner;
   if (!remoteStillOwner(owner, pair) || owner.sourceKind !== 1 || reply.frame !== 0 || owner.frame !== 0
     || reply.id !== owner.showId || reply.generation !== owner.renderGeneration
     || reply.decodeGeneration !== owner.decodeGeneration || !Number.isSafeInteger(reply.intent)
@@ -3946,7 +4230,7 @@ function remoteSendWaveformView(pair, batch) {
       waveform.ui.caliper.textContent = batch.caliper ? remoteWaveformText(waveform, reply.caliper, true) : "";
     }
     owner.waveformPublished = true; owner.publishedFrame = 0;
-    showRemoteFrame(owner.vp);
+    showRemoteFrame(owner.vp, owner);
     if (!owner.done) { owner.done = true; owner.deferred.resolve(true); }
   } });
   remotePost(pair, "render", { kind: "ecg-view", id, generation: batch.generation, intent: batch.intent,
@@ -3957,7 +4241,7 @@ function remoteSendWaveformView(pair, batch) {
 // Geometry choices share the existing pair RAF slot. Physical acknowledgements
 // outlive UI cancellation, while publication still belongs to the current choice.
 function remoteLayoutWaveform(vp) {
-  const owner = remoteOwner, pair = owner ? remotePairs.get(owner.spawn) : null;
+  const owner = remoteOwnerAt(vp), pair = owner ? remotePairs.get(owner.spawn) : null;
   if (!vp || !remoteStillOwner(owner, pair) || owner.vp !== vp || !remoteOwns(vp)
     || owner.sourceKind !== 1 || !owner.waveformPublished || !owner.waveform || owner.frameFailed) return;
   const waveform = owner.waveform, width = vp.dom.cell.clientWidth, height = vp.dom.cell.clientHeight;
@@ -4034,7 +4318,7 @@ function remoteSendWaveformResize(pair, batch) {
     waveform.deviceWidth = reply.deviceWidth; waveform.deviceHeight = reply.deviceHeight;
     if (success) {
       waveform.geometryPending = null;
-      showRemoteFrame(owner.vp);
+      showRemoteFrame(owner.vp, owner);
     } else {
       // Restore only this choice. Identical refused geometry is not retried by
       // incidental layout notifications. A different valid extent can recover.
@@ -4053,8 +4337,8 @@ function remoteSendWaveformResize(pair, batch) {
 function remoteCanvasFault(pair, reply) {
   if (pair.dead || remotePairs.get(pair.spawn) !== pair
     || !remoteWaveformKeys(reply, ["kind", "code"]) || reply.kind !== "canvas-fault" || reply.code !== "waveform-record") return;
-  const owner = remoteOwner, matching = owner && owner.spawn === pair.spawn;
-  if (matching && owner.waveform) remoteClearWaveformInput(owner.vp, owner.waveform);
+  const owner = pair.owner;
+  if (owner?.waveform) remoteClearWaveformInput(owner.vp, owner.waveform);
   pair.dead = true; pair.pending.clear(); pair.odd.clear(); pair.batch = null; pair.showBusy = false;
   if (pair.raf) { cancelAnimationFrame(pair.raf); pair.raf = 0; }
   try { pair.channel.port1.close(); } catch {}
@@ -4062,31 +4346,31 @@ function remoteCanvasFault(pair, reply) {
   try { pair.decode.terminate(); } catch {}
   try { pair.render.terminate(); } catch {}
   remotePairs.delete(pair.spawn);
-  if (!matching) return;
-  // The cell keeps its failure card and neither sheet can use its stage.
-  remoteHeadersRelease(false);
-  owner.frameFailed = true; owner.cancelled = true; owner.choice = null; owner.queuedFrame = null;
-  owner.waveform = null; owner.waveformPublished = false; owner.presets = []; owner.presetGeneration = null;
-  remoteFetchOwner = null; remoteStagedMeta = null;
-  if (remoteProvider) {
-    try { remoteProvider.cancelPending(); } catch {}
-    try { remoteProvider.releaseStaged(); } catch {}
+  if (!owner) return;
+  pair.owner = null;
+  // Only the failed cell's sheets lose their worker stage.
+  if (remoteHeaders?.owner === owner || (remoteOwnerAt(owner.vp) === owner && remoteHeadersSheet?.vp === owner.vp)) {
+    remoteHeadersRelease(false, owner);
   }
+  else if (checks.remote?.owner === owner) checksRemoteReleased(CHECKS_REMOTE_UNAVAILABLE);
+  owner.frameFailed = true; owner.cancelled = true; owner.choice = null; owner.queuedFrame = null;
+  owner.checksTarget = null;
+  owner.waveform = null; owner.waveformPublished = false; owner.presets = []; owner.presetGeneration = null;
   if (!owner.done) { owner.done = true; owner.deferred.resolve(false); }
-  if (owner.vp.remoteDisplayed) {
+  if (remoteOwnerAt(owner.vp) === owner) {
     const card = document.createElement("div"); card.hidden = false; card.setAttribute("role", "alert");
     card.textContent = "The remote waveform canvas is unavailable. Show local, then fetch the source again. waveform-record.";
     Object.assign(card.style, { position: "absolute", inset: "0", display: "grid", placeItems: "center",
       padding: "24px", background: "#101316", color: "#eee" });
     owner.vp.dom.remoteWrap.replaceChildren(card); owner.vp.dom.remoteWrap.hidden = false;
-  } else remoteOwner = null;
+  }
   remoteState("The remote waveform canvas is unavailable. waveform-record. Show local or refetch the source.");
   remoteSyncActions();
 }
 
 // The renderer owns samples. Page input owns only view choices and device points.
 function remoteWaveformInput(vp) {
-  const owner = remoteOwner, pair = owner ? remotePairs.get(owner.spawn) : null;
+  const owner = remoteOwnerAt(vp), pair = owner ? remotePairs.get(owner.spawn) : null;
   return vp && remoteStillOwner(owner, pair) && owner.vp === vp && remoteOwns(vp)
     && owner.sourceKind === 1 && owner.waveformPublished && owner.waveform && !owner.frameFailed
     && (!owner.waveform.geometryPending || owner.waveform.geometryPending.refused)
@@ -4099,7 +4383,7 @@ function remoteWaveformInput(vp) {
 }
 
 function remoteWaveformPoint(vp, waveform, event) {
-  const pair = remotePairs.get(remoteOwner.spawn), box = pair.canvas.getBoundingClientRect();
+  const pair = remotePairs.get(remoteOwnerAt(vp).spawn), box = pair.canvas.getBoundingClientRect();
   if (!(box.width > 0 && box.height > 0)) return null;
   const x = (event.clientX - box.left) * waveform.deviceWidth / box.width;
   const y = (event.clientY - box.top) * waveform.deviceHeight / box.height;
@@ -4120,7 +4404,7 @@ function remoteClearWaveformInput(vp, waveform) {
   waveform.ui = null;
   const controls = document.getElementById("ecg-controls");
   if (controls?.signalOwner === waveform) { controls.hidden = true; controls.replaceChildren(); controls.signalOwner = null; }
-  const owner = remoteOwner, pair = owner ? remotePairs.get(owner.spawn) : null;
+  const owner = remoteOwnerAt(vp), pair = owner ? remotePairs.get(owner.spawn) : null;
   if (owner?.waveform === waveform && pair && !owner.cancelled && owner.waveformPublished) {
     const resize = pair.batch?.kind === "resize" && pair.batch.owner === owner
       && pair.batch.waveform === waveform && pair.batch.geometry === waveform.geometryPending ? pair.batch : null;
@@ -4143,7 +4427,7 @@ function remoteQueueWaveform(vp, waveform, geometry = false) {
   if (remoteWaveformInput(vp) !== waveform) return;
   if (geometry) remoteClearWaveformPoints(vp, waveform);
   if (waveform.geometryPending?.refused) waveform.geometryPending = null;
-  const owner = remoteOwner, pair = remotePairs.get(owner.spawn), view = waveform.view;
+  const owner = remoteOwnerAt(vp), pair = remotePairs.get(owner.spawn), view = waveform.view;
   const choice = remoteNextChoice(owner, pair);
   if (choice === null) return;
   // Snapshot outside RAF. Original current toolbar callbacks remain usable
@@ -4204,11 +4488,12 @@ function remoteWaveformDown(vp, event) {
   const waveform = remoteWaveformInput(vp); if (!waveform || event.button !== 0) return;
   const point = remoteWaveformPoint(vp, waveform, event); if (!point) return;
   event.preventDefault(); remoteClearWaveformPoints(vp, waveform);
-  waveform.gesture = { source: remoteOwner, showId: remoteOwner.showId, intent: remoteOwner.intent,
-    generation: remoteOwner.renderGeneration, decodeGeneration: remoteOwner.decodeGeneration,
+  const owner = remoteOwnerAt(vp);
+  waveform.gesture = { source: owner, showId: owner.showId, intent: owner.intent,
+    generation: owner.renderGeneration, decodeGeneration: owner.decodeGeneration,
     pointer: event.pointerId, point, last: point, start: waveform.view.timeStart,
     offset: waveform.view.amplitudeOffset, span: waveform.view.timeSpan, caliper: Boolean(waveform.caliperEnabled) };
-  try { remotePairs.get(remoteOwner.spawn).canvas.setPointerCapture(event.pointerId); } catch {}
+  try { remotePairs.get(owner.spawn).canvas.setPointerCapture(event.pointerId); } catch {}
   waveform.readoutPoint = point; remoteQueueWaveform(vp, waveform);
 }
 
@@ -4216,8 +4501,9 @@ function remoteWaveformMove(vp, event) {
   const waveform = remoteWaveformInput(vp); if (!waveform) return;
   const gesture = waveform.gesture, point = remoteWaveformPoint(vp, waveform, event); if (!point) return;
   if (!gesture || gesture.pointer !== event.pointerId) { remoteWaveformReadout(vp, event); return; }
-  if (gesture.source !== remoteOwner || gesture.showId !== remoteOwner.showId || gesture.intent !== remoteOwner.intent
-    || gesture.generation !== remoteOwner.renderGeneration || gesture.decodeGeneration !== remoteOwner.decodeGeneration) {
+  const owner = remoteOwnerAt(vp);
+  if (gesture.source !== owner || gesture.showId !== owner.showId || gesture.intent !== owner.intent
+    || gesture.generation !== owner.renderGeneration || gesture.decodeGeneration !== owner.decodeGeneration) {
     remoteClearWaveformPoints(vp, waveform); return;
   }
   gesture.last = point;
@@ -4246,7 +4532,7 @@ function remoteWaveformMove(vp, event) {
 function remoteWaveformUp(vp, event) {
   const waveform = remoteWaveformInput(vp); if (!waveform || waveform.gesture?.pointer !== event.pointerId) return;
   if (event.type === "pointercancel") remoteClearWaveformPoints(vp, waveform);
-  else { remoteWaveformMove(vp, event); waveform.gesture = null; try { remotePairs.get(remoteOwner.spawn).canvas.releasePointerCapture(event.pointerId); } catch {} }
+  else { remoteWaveformMove(vp, event); waveform.gesture = null; try { remotePairs.get(remoteOwnerAt(vp).spawn).canvas.releasePointerCapture(event.pointerId); } catch {} }
   remoteQueueWaveform(vp, waveform);
 }
 
@@ -4381,7 +4667,7 @@ function remoteEndGesture(gesture) {
 }
 
 function remoteLostPointerCapture(event) {
-  const vp = remoteOwner?.vp, waveform = remoteWaveformInput(vp);
+  const vp = activeViewport(), waveform = remoteWaveformInput(vp);
   if (waveform?.gesture?.pointer === event.pointerId) {
     remoteClearWaveformPoints(vp, waveform); remoteQueueWaveform(vp, waveform, false);
   }
@@ -4394,9 +4680,11 @@ function remoteLostPointerCapture(event) {
 }
 
 function remoteVisibilityChanged() {
-  remoteLayoutWaveform(remoteOwner?.vp);
-  if (document.visibilityState === "hidden" && remoteOwner?.waveform) remoteClearWaveformInput(remoteOwner.vp, remoteOwner.waveform);
-  else if (remoteWaveformInput(remoteOwner?.vp)) syncSignalControls();
+  for (const owner of remoteOwners.values()) {
+    remoteLayoutWaveform(owner.vp);
+    if (document.visibilityState === "hidden" && owner.waveform) remoteClearWaveformInput(owner.vp, owner.waveform);
+  }
+  if (document.visibilityState !== "hidden" && remoteWaveformInput(activeViewport())) syncSignalControls();
   if (document.visibilityState === "hidden" && drag?.remote) remoteEndGesture(drag);
 }
 
@@ -4426,7 +4714,7 @@ function remotePointerPoint(vp, pair, x, y) {
 }
 
 function remoteZoomAt(vp, clientX, clientY, factor, gesture) {
-  const owner = remoteOwner;
+  const owner = remoteOwnerAt(vp);
   const pair = owner ? remotePairs.get(owner.spawn) : null;
   if (!owner || owner.vp !== vp || !remoteStillOwner(owner, pair) || !remoteViewReady(vp, owner, pair)) return false;
   const point = remotePointerPoint(vp, pair, clientX, clientY);
@@ -4459,7 +4747,7 @@ function remoteNormalizeWindow(center, width, fn) {
 }
 
 function remotePointerDown(vp, event) {
-  const owner = remoteOwner;
+  const owner = remoteOwnerAt(vp);
   const pair = owner ? remotePairs.get(owner.spawn) : null;
   if (!owner || owner.vp !== vp || !remoteStillOwner(owner, pair) || !remoteViewReady(vp, owner, pair)
     || document.visibilityState === "hidden" || vp.dom.remoteWrap.hidden || drag || grip || move || draft) return;
@@ -4523,7 +4811,7 @@ function remotePointerMove(event) {
 }
 
 function remoteViewAction(vp, action, factor) {
-  const owner = remoteOwner;
+  const owner = remoteOwnerAt(vp);
   const pair = owner ? remotePairs.get(owner.spawn) : null;
   if (!owner || owner.vp !== vp || !pair || !remoteStillOwner(owner, pair)) return;
   if (!remoteViewReady(vp, owner, pair)) return;
@@ -4641,7 +4929,7 @@ function remoteQueueMaskFlag(pair, owner, mask) {
 // publishes once, and a terminal refusal names the failed trial's
 // generation and the mode it restored.
 function remoteChooseInterpolation(vp, mode) {
-  const owner = remoteOwner;
+  const owner = remoteOwnerAt(vp);
   const pair = owner ? remotePairs.get(owner.spawn) : null;
   if (!owner || owner.vp !== vp || !pair || pair.dead || owner.intent === null) {
     refuseInterpolation(vp, "The remote frame is not showing.");
@@ -4668,7 +4956,7 @@ function remoteChooseInterpolation(vp, mode) {
 }
 
 function remoteFlushBatch(pair) {
-  const owner = remoteOwner;
+  const owner = pair.owner;
   if (remoteStillOwner(owner, pair) && owner.queuedFrame !== null) {
     if (pair.showBusy || owner.intent === null) return;
     const target = owner.queuedFrame;
@@ -4817,7 +5105,7 @@ function remoteSettleReply(pair, owner, reply, generation, intent, frame, choice
   }
   owner.publishedFrame = frame;
   owner.publishedFacts = owner.facts;
-  showRemoteFrame(owner.vp);
+  showRemoteFrame(owner.vp, owner);
   if (!owner.done) { owner.done = true; owner.deferred.resolve(true); }
 }
 
@@ -4849,8 +5137,8 @@ function positionRemotePanel() {
 // nothing wrong shows no notice. A remote waveform declares no
 // image frame, so no shutter or overlay applies to it and its corner stays
 // empty.
-function remotePresentationNotice() {
-  const token = remoteOwner?.facts?.presentation;
+function remotePresentationNotice(vp) {
+  const token = remoteOwnerAt(vp)?.facts?.presentation;
   if (typeof token !== "string" || token.length === 0) return "";
   if (token.startsWith("refused-")) {
     return "The overlay and shutter could not be read: " + token.slice("refused-".length) + ".";
@@ -4864,17 +5152,32 @@ function remotePresentationNotice() {
 // At first activation only, a held local one-to-one mode returns to local
 // Fit without cancelling Display or propagating zoom to another cell.
 // Local free cameras, window, selection, rotation and flips stay intact.
-function showRemoteFrame(vp) {
-  const owner = remoteOwner;
+function showRemoteFrame(vp, owner = remoteOwnerAt(vp)) {
   const pair = owner ? remotePairs.get(owner.spawn) : null;
-  if (!owner || !pair || owner.vp !== vp || !pair.canvas || vp.mprRemote?.shown) return;
+  if (!remoteStillOwner(owner, pair) || owner.vp !== vp || !pair.canvas) return;
+  const previous = remoteOwnerAt(vp);
+  const activating = previous !== owner;
+  if (activating) {
+    if (remoteDisplayTarget?.owner !== owner) return;
+    if (owner.role && remoteReadingConflict(vp, owner.identity.studyUid)) {
+      remoteFailOwner(owner, pair, "That study is already selected in another reading cell.");
+      return;
+    }
+    if (vp.mprRemote || mprCell(vp)) volumeLeaveCell(vp);
+    if (acquiredSeg || acquiredSegJob) retireAcquiredSeg(vp);
+    if (previous) {
+      if (remoteHeaders?.owner === previous || remoteHeadersSheet?.vp === vp) remoteHeadersRelease(false, previous);
+      else if (checks.remote?.owner === previous) checksRemoteReleased();
+      remoteShutdownOwner(previous);
+      if (previous.volumeSource) volumeLeaveRemotePeers(vp, previous.volumeSource);
+    }
+    remoteOwners.set(vp, owner);
+  } else if (vp.mprRemote?.shown) return;
   vp.remoteMprSource = owner.sourceKind === 0 && owner.frames === 1 ? owner.volumeSource : null;
   const dom = vp.dom;
   if (dom.remoteWrap.children[0] !== pair.canvas) dom.remoteWrap.replaceChildren(pair.canvas);
   pair.canvas.style.width = Math.max(1, dom.cell.clientWidth) + "px";
   pair.canvas.style.height = Math.max(1, dom.cell.clientHeight) + "px";
-  const activating = !vp.remoteDisplayed;
-  if (activating && mprCell(vp)) volumeLeaveCell(vp);
   if (activating && vp.zoomMode === "one") {
     fitView(vp, { remoteActivation: true, propagate: false });
   }
@@ -4940,7 +5243,7 @@ function remoteReleaseDecodeAt(pair, generation, owner) {
   if (!id) { remotePairPoisoned(pair); return; }
   pair.pending.set(id, { worker: "decode", kind: "release", handle: (reply) => {
     if (reply.ok === true && reply.generation === generation) return;
-    if ((!remoteOwner || remoteOwner === owner) && pair.decodeGeneration === generation) remotePairPoisoned(pair);
+    if ((!pair.owner || pair.owner === owner) && pair.decodeGeneration === generation) remotePairPoisoned(pair);
   } });
   remotePost(pair, "decode", { kind: "release", id, generation });
 }
@@ -4957,7 +5260,7 @@ function remoteReleaseRenderAt(pair, generation, owner) {
   if (!id) { remotePairPoisoned(pair); return; }
   pair.pending.set(id, { worker: "render", kind: "release", handle: (reply) => {
     if (reply.ok === true && reply.generation === generation) return;
-    if ((!remoteOwner || remoteOwner === owner) && pair.renderGeneration === generation) remotePairPoisoned(pair);
+    if ((!pair.owner || pair.owner === owner) && pair.renderGeneration === generation) remotePairPoisoned(pair);
   } });
   remotePost(pair, "render", { kind: "release", id, generation });
 }
@@ -4979,6 +5282,7 @@ function remoteShutdownOwner(owner) {
   owner.presets = []; owner.presetGeneration = null;
   if (drag?.remote && drag.owner === owner) remoteEndGesture(drag);
   owner.cancelled = true;
+  owner.checksTarget = null;
   owner.choice = null;
   owner.queuedFrame = null;
   const pair = remotePairs.get(owner.spawn);
@@ -4990,6 +5294,7 @@ function remoteShutdownOwner(owner) {
     if (pair.raf) { cancelAnimationFrame(pair.raf); pair.raf = 0; }
     remoteReleaseDecode(pair, owner);
     remoteReleaseRender(pair, owner);
+    if (pair.owner === owner) pair.owner = null;
   }
   if (!owner.done) { owner.done = true; owner.deferred.resolve(false); }
 }
@@ -5002,9 +5307,10 @@ function remotePairPoisoned(pair) {
   pair.dead = true;
   pair.pending.clear(); pair.odd.clear(); pair.batch = null;
   if (pair.raf) { cancelAnimationFrame(pair.raf); pair.raf = 0; }
-  const owner = remoteOwner;
-  if (owner && owner.spawn === pair.spawn) {
-    remoteRelease();
+  const owner = pair.owner;
+  if (owner) {
+    if (remoteOwnerAt(owner.vp) === owner) remoteReleaseCell(owner.vp);
+    else remoteShutdownOwner(owner);
     remoteState("The remote workers failed. Fetch the instance and display it again.");
   }
   try { pair.channel.port1.close(); } catch {}
@@ -5017,21 +5323,25 @@ function remotePairPoisoned(pair) {
 // Page exit. Closes the channel ports and terminates the owned workers.
 function remotePairDisposeAll() {
   if (drag?.remote) remoteEndGesture(drag);
-  const owner = remoteOwner;
-  if (owner?.waveform) remoteClearWaveformInput(owner.vp, owner.waveform);
-  remoteEpoch += 1;
-  remoteFetchOwner = null;
-  remoteStagedMeta = null;
-  remoteDisplayBusy = false;
-  if (remoteDisplayTarget) remoteDisplayTarget.cancel.resolve(null);
-  remoteDisplayTarget = null;
-  remoteOwner = null;
-  if (owner) {
+  for (const pair of remotePairs.values()) {
+    const owner = pair.owner;
+    if (!owner) continue;
+    if (owner.waveform) remoteClearWaveformInput(owner.vp, owner.waveform);
     owner.presets = []; owner.presetGeneration = null;
     owner.cancelled = true;
     owner.queuedFrame = null;
     if (!owner.done) { owner.done = true; owner.deferred.resolve(false); }
   }
+  remoteEpoch += 1;
+  remoteFetchOwner = null;
+  remoteStagedMeta = null;
+  remoteStagedReading = null;
+  remoteDisplayBusy = false;
+  if (remoteDisplayTarget) remoteDisplayTarget.cancel.resolve(null);
+  remoteDisplayTarget = null;
+  remoteOwners.clear();
+  remoteClearBrowse();
+  remoteStudyPage = null;
   if (remoteProvider) {
     try { remoteProvider.cancelPending(); } catch {}
     try { remoteProvider.releaseStaged(); } catch {}
@@ -5046,7 +5356,6 @@ function remotePairDisposeAll() {
     try { pair.render.terminate(); } catch {}
   }
   remotePairs.clear();
-  remoteLastPair = null;
   remoteSyncPresets();
 }
 
@@ -5108,8 +5417,24 @@ function remoteRenderReply(pair, data) {
   }
 }
 
+document.getElementById("remote-browse-studies").addEventListener("click", () => remoteOpenStudies());
+document.getElementById("prior-study-filter").addEventListener("submit", priorStudySubmit);
+document.getElementById("prior-patient-id").addEventListener("input", priorStudyEdited);
+document.getElementById("prior-study-date").addEventListener("input", priorStudyEdited);
+document.getElementById("prior-next-page").addEventListener("click", () => {
+  const page = remoteStudyPage;
+  if (page?.query && remoteEpoch === page.epoch && page.offset < PRIOR_STUDY_MAX_OFFSET &&
+      !document.getElementById("prior-next-page").hidden) {
+    remoteOpenStudies(page.query, page.offset + PRIOR_STUDY_PAGE_SIZE);
+  }
+});
 document.getElementById("remote-display").addEventListener("click", () => {
-  remoteDisplay();
+  const reading = remoteStagedReading;
+  if (reading && reading.vp.dom.cell.hidden) {
+    remoteState("The chosen reading cell is no longer visible. Choose the study again.");
+    return;
+  }
+  remoteDisplay(reading?.vp, reading?.role);
 });
 document.getElementById("remote-fusion").addEventListener("click", () => {
   const vp = activeViewport();
@@ -5124,7 +5449,12 @@ document.getElementById("remote-segmentation-clear").addEventListener("click", (
   if (vp && mprSegState(vp)?.remote) changeMprSeg(vp, null, true);
 });
 document.getElementById("remote-local").addEventListener("click", () => {
-  remoteRelease();
+  const vp = activeViewport();
+  if (remoteReadingActive()) {
+    if (remoteOwnerAt(vp) || remotePendingAt(vp)) remoteReleaseCell(vp);
+  } else {
+    remoteRelease();
+  }
 });
 
 document.getElementById("source-dicomweb").addEventListener("click", () => {
@@ -5136,11 +5466,16 @@ document.getElementById("source-dicomweb").addEventListener("click", () => {
     return;
   }
   const section = document.getElementById("remote");
-  if (!section.hidden && remoteDisplayTarget?.retry && !remoteOwns(remoteDisplayTarget.vp)) remoteRelease();
+  if (!section.hidden && remoteDisplayTarget?.retry && remoteDisplayTarget.vp === active
+      && remoteOwnerAt(active) !== remoteDisplayTarget.owner) remoteCancelDisplay(active);
   section.hidden = !section.hidden;
   positionRemotePanel();
   document.getElementById("source-dicomweb").setAttribute("aria-expanded", section.hidden ? "false" : "true");
-  if (!section.hidden && !document.getElementById("remote-list").childElementCount) remoteOpenStudies();
+  if (!section.hidden && !document.getElementById("remote-list").childElementCount && !remoteBrowseOwner?.pending) {
+    const page = remoteStudyPage;
+    if (page?.query && page.epoch === remoteEpoch) remoteOpenStudies(page.query, page.offset);
+    else remoteOpenStudies();
+  }
 });
 for (const button of document.querySelectorAll("[data-open]")) {
   button.addEventListener("click", () => {
@@ -5270,7 +5605,7 @@ document.getElementById("toggle-overlays").addEventListener("click", () => {
     if (vp.signalDisplayed && !remoteOwns(vp)) continue;
     if (mprCell(vp) && (!remoteOwns(vp) || vp.mprRemote?.shown)) continue;
     if (remoteOwns(vp)) {
-      const owner = remoteOwner;
+      const owner = remoteOwnerAt(vp);
       const pair = owner ? remotePairs.get(owner.spawn) : null;
       // F-247, review pass 1 D3. The press goes through the toggle's own
       // send path: it folds into a pending camera replay, waits out a
@@ -5690,7 +6025,7 @@ cellResize.observe(wrap);
 // the cross and the magnifier were placed for the old geometry, so they go
 // until the next pointer move places them again.
 function relayout() {
-  remoteLayoutWaveform(remoteOwner?.vp);
+  for (const owner of remoteOwners.values()) remoteLayoutWaveform(owner.vp);
   positionRemotePanel();
   leavePointer();
   for (const vp of shownViewports()) {
@@ -6332,9 +6667,10 @@ function setTool(next) {
   const vp = activeViewport();
   if (vp?.signalDisplayed && !remoteOwns(vp)) { status.textContent = "Not available on a waveform."; return false; }
   if (remoteOwns(vp) && !vp.mprRemote?.shown) {
-    if (remoteOwner?.sourceKind === 1) { remoteState("Image tools are unavailable on the remote waveform."); return; }
+    const owner = remoteOwnerAt(vp);
+    if (owner?.sourceKind === 1) { remoteState("Image tools are unavailable on the remote waveform."); return; }
     if (next === "wl") {
-      const owner = remoteOwner, pair = owner ? remotePairs.get(owner.spawn) : null;
+      const pair = owner ? remotePairs.get(owner.spawn) : null;
       if (!remoteStillOwner(owner, pair) || owner.vp !== vp) {
         remoteState("Wait for the current remote frame before changing its view."); return;
       }
@@ -6343,7 +6679,8 @@ function setTool(next) {
     }
     if (next !== "pan" && next !== "zoom" && next !== "wl") { remoteState("The " + next + " tool is not available on the remote frame."); return; }
     if (drag?.remote) remoteEndGesture(drag);
-    remoteOwner.tool = next;
+    if (!owner) return;
+    owner.tool = next;
     syncToolButtons();
     return;
   }
@@ -6377,7 +6714,7 @@ function setTool(next) {
 // The tool buttons and the tile button, from the active viewport.
 function syncToolButtons() {
   const vp = activeViewport();
-  const activeTool = remoteOwns(vp) && !vp.mprRemote?.shown ? remoteOwner?.tool : tool;
+  const activeTool = remoteOwns(vp) && !vp.mprRemote?.shown ? remoteOwnerAt(vp)?.tool : tool;
   for (const name of TOOLS) {
     const button = document.getElementById("tool-" + name);
     button.classList.toggle("active", name === activeTool);
@@ -6561,22 +6898,25 @@ async function readFolder(fileList) {
         else failed += 1;
         continue;
       }
+      // The receipt headers already name the native ID. A pagehide or a
+      // folder replacement can now retire it while its JSON is still pending.
+      const nativeId = response.headers.get("X-Ocelli-File") || "";
+      keepId(opened, nativeId);
       try {
         const info = await response.json();
-        if (response.headers.get("X-Ocelli-Held") === "0") filePosts.set(file, "");
-        else filePosts.set(file, response.headers.get("X-Ocelli-File") || "");
-        keepId(opened, response.headers.get("X-Ocelli-File") || "");
-        const id = filePosts.get(file) || "";
+        if (generation !== currentGeneration || opened !== openIds) return;
+        const id = response.headers.get("X-Ocelli-Held") === "0" ? "" : nativeId;
+        filePosts.set(file, id);
         const row = await prepareVideoRow(file, info, id, generation);
-        if (generation !== currentGeneration) return;
+        if (generation !== currentGeneration || opened !== openIds) return;
         found.push(row);
       } catch {
         failed += 1;
       }
     }
   }
-  await Promise.all([worker(), worker(), worker(), worker()]);
-  if (generation !== currentGeneration) return;
+  await Promise.all([worker(), worker(), worker(), worker(), worker(), worker()]);
+  if (generation !== currentGeneration || opened !== openIds) return;
   // F-215. An SR or Key Object Selection is a document, not a series.
   const documents = found.filter((row) => DOCUMENT_CLASSES.includes((row.info || {}).sopClassUid));
   groupSeries(found.filter((row) => !documents.includes(row)));
@@ -6606,7 +6946,7 @@ async function readFolder(fileList) {
   // Whether this open drew its series and is still the current one, so a
   // caller writes its follow-up only for its own open. Every earlier return
   // is a superseded or empty open and resolves undefined.
-  return generation === currentGeneration;
+  return generation === currentGeneration && opened === openIds;
 }
 
 function groupSeries(found) {
@@ -7170,7 +7510,7 @@ function syncRemoteSegmentationActions() {
   const clear = document.getElementById("remote-segmentation-clear");
   const ready = canChangeMprSeg(vp);
   const selected = Boolean(ready && mprSegState(vp)?.remote);
-  apply.hidden = !remoteStagedMeta || !ready || vp.mprMode === "solid";
+  apply.hidden = !remoteStagedMeta || Boolean(remoteStagedReading) || !ready || vp.mprMode === "solid";
   clear.hidden = !selected;
   apply.disabled = clear.disabled = Boolean(acquiredSegJob || remoteDisplayBusy);
   return selected;
@@ -7189,7 +7529,7 @@ async function changeMprSeg(vp, controls, clear) {
   }
   const entry = controls?.rows[Number(controls.file.value)];
   const style = clear ? 0 : remote ? 2 : { fill: 1, outline: 2, both: 3, solid: 4 }[controls.style.value];
-  if (!clear && (!style || (remote ? !remoteStagedMeta : !entry))) return;
+  if (!clear && (!style || (remote ? !remoteStagedMeta || remoteStagedReading : !entry))) return;
   const shown = vp.mprShownSnap;
   const job = {
     vp, mpr: true, generation: vp.mprGeneration, residencyId: vp.mprResidency,
@@ -7596,6 +7936,17 @@ function loadSeries(vp, key) {
     if (vp.tileMode) return paintTiles(vp);
     return pumpMain(vp);
   }
+  // The shown image, resolved once through the wrap `showIndex` applies, so
+  // the stored-default trial is judged on the image the viewport will show.
+  const count = series.images.length;
+  const remembered = positions.get(key);
+  const shownAt = count ? ((Number.isInteger(remembered) ? remembered : 0) % count + count) % count : 0;
+  const next = series.images[shownAt] || series.images[0];
+  const studyUid = next?.info?.studyUid;
+  if (studyUid && remoteReadingConflict(vp, studyUid, true)) {
+    remoteState("That study is already selected in another reading cell.");
+    return;
+  }
   vp.previewReconstructionRetry = null;
   volumeFusionSourceLeaving(vp);
   if (acquiredSeg || acquiredSegJob) retireAcquiredSeg(vp);
@@ -7607,12 +7958,6 @@ function loadSeries(vp, key) {
   releaseVideoCell(vp);
   const replaceRaySource = vp.mprMode === "ray" && vp.seriesKey !== key;
   const previous = currentImage(vp);
-  // The shown image, resolved once through the wrap `showIndex` applies, so
-  // the stored-default trial is judged on the image the viewport will show.
-  const count = series.images.length;
-  const remembered = positions.get(key);
-  const shownAt = count ? ((Number.isInteger(remembered) ? remembered : 0) % count + count) % count : 0;
-  const next = series.images[shownAt] || series.images[0];
   if (previous && next && Boolean(previous.info.colour) !== Boolean(next.info.colour)) vp.invert = false;
   vp.loadToken += 1;
   vp.tileToken += 1;
@@ -7895,12 +8240,12 @@ function syncSignalControls() {
   controls.hidden = false;
   if (controls.signalOwner === owner) return;
   controls.replaceChildren(); controls.signalOwner = owner;
-  const epoch = vp.signalEpoch, source = remote ? remoteOwner : null;
+  const epoch = vp.signalEpoch, source = remote ? remoteOwnerAt(vp) : null;
   const showId = source?.showId, intent = source?.intent;
   const generation = source?.renderGeneration, decodeGeneration = source?.decodeGeneration;
   const ui = { readout: null, caliper: null }; owner.ui = ui;
   const current = () => owner.ui === ui && controls.signalOwner === owner && activeViewport() === vp
-    && (remote ? remoteWaveformInput(vp) === owner && remoteOwner === source && source.showId === showId
+    && (remote ? remoteWaveformInput(vp) === owner && remoteOwnerAt(vp) === source && source.showId === showId
       && source.intent === intent && source.renderGeneration === generation && source.decodeGeneration === decodeGeneration
       : vp.signalEpoch === epoch && signalInputOwner(vp) === owner && remoteLocalAction(vp));
   const clear = () => remote ? remoteClearWaveformPoints(vp, owner) : signalClearCaliper(vp, owner);
@@ -8726,8 +9071,8 @@ function syncDisplayDraw(vp) {
 function updateInterpControl(vp) {
   const dom = vp.dom;
   if (!dom || !dom.interpSelect) return;
-  const remoteImage = remoteOwns(vp) && remoteOwner && remoteOwner.vp === vp
-    && remoteOwner.sourceKind === 0 && remoteOwner.facts;
+  const owner = remoteOwnerAt(vp);
+  const remoteImage = remoteOwns(vp) && owner?.sourceKind === 0 && owner.facts;
   const image = currentImage(vp);
   // An MPR cell's plane is the volume worker's draw, F-203, so the stack
   // route's interpolation control has nothing to act on there and hides.
@@ -9374,7 +9719,7 @@ function markChanged(file) {
     // Before activation a changed local source invalidates the captured
     // load token, so retire Display first, then perform the normal repaint.
     if (remoteOwns(vp)) continue;
-    if (remoteDisplayTarget?.vp === vp) remoteRelease();
+    if (remoteDisplayTarget?.vp === vp) remoteCancelDisplay(vp);
     vp.loadToken += 1;
     showIndex(vp, vp.viewIndex);
   }
@@ -10728,7 +11073,7 @@ function paintOverlays(vp) {
     // this corner on the return to local.
     if (remoteOwns(vp) && !vp.signalDisplayed) {
       corners.br.hidden = false;
-      assignText(corners.br, remotePresentationNotice());
+      assignText(corners.br, remotePresentationNotice(vp));
     } else {
       assignText(corners.br, "");
     }
@@ -11373,7 +11718,7 @@ function syncWindowList() {
 function chooseRow(vp, number) {
   if (vp.signalDisplayed && !remoteOwns(vp)) { status.textContent = "Not available on a waveform."; return false; }
   if (remoteOwns(vp)) {
-    const owner = remoteOwner;
+    const owner = remoteOwnerAt(vp);
     const pair = owner ? remotePairs.get(owner.spawn) : null;
     if (!remoteStillOwner(owner, pair) || owner.vp !== vp) {
       remoteState("Wait for the current remote frame before changing its view."); return;
@@ -11427,7 +11772,7 @@ async function chooseWindow(vp, next, options = {}) {
     if (next && next.preset) {
       let preset;
       if (vp.mprRemote) {
-        const owner = remoteOwner;
+        const owner = remoteOwnerAt(vp);
         if (!vp.mprRemote.shown || !owner || owner.volumeSource !== vp.mprRemote.source ||
             vp !== activeViewport() || (options.owner !== undefined && options.owner !== owner)) return false;
         preset = remoteCatalogue(owner).find((row) => row.id === next.preset);
@@ -11655,7 +12000,7 @@ async function chooseWindow(vp, next, options = {}) {
 // and the local series under the remote frame must return exactly as it
 // was. Invert is not a window choice and stays on remoteViewAction.
 function remoteChooseWindow(vp, next, options = {}) {
-  const owner = remoteOwner;
+  const owner = remoteOwnerAt(vp);
   const pair = owner ? remotePairs.get(owner.spawn) : null;
   if (!owner || owner.vp !== vp || !remoteStillOwner(owner, pair)) return false;
   if (!remoteViewReady(vp, owner, pair)) return false;
@@ -11893,7 +12238,7 @@ function onWheel(event) {
   // F-284 review pass 4, D2, the lead ruling: a sculpt drag holds the
   // view as a move drag does, so the extent captured at the press stays
   // the image's extent for the whole drag.
-  const held = Boolean(draft || move || grip || drag || sculpt || remoteOwner?.waveform?.gesture);
+  const held = Boolean(draft || move || grip || drag || sculpt || remoteOwnerAt(activeViewport())?.waveform?.gesture);
   if (under && under.cell !== activeCell) {
     if (held) {
       event.preventDefault();
@@ -12318,7 +12663,7 @@ function onPointerMove(event) {
     }
     return;
   }
-  const remoteVp = remoteOwner?.vp, waveform = remoteWaveformInput(remoteVp);
+  const remoteVp = activeViewport(), waveform = remoteWaveformInput(remoteVp);
   if (waveform?.gesture?.pointer === event.pointerId) { remoteWaveformMove(remoteVp, event); return; }
   if (drag?.remote) { remotePointerMove(event); return; }
   const signalVp = activeViewport();
@@ -12511,7 +12856,7 @@ function onPointerUp(event) {
     if (wrap.hasPointerCapture(event.pointerId)) wrap.releasePointerCapture(event.pointerId);
     return;
   }
-  const remoteVp = remoteOwner?.vp, waveform = remoteWaveformInput(remoteVp);
+  const remoteVp = activeViewport(), waveform = remoteWaveformInput(remoteVp);
   if (waveform?.gesture?.pointer === event.pointerId) { remoteWaveformUp(remoteVp, event); return; }
   if (drag?.remote) {
     if (drag.id === event.pointerId) remoteEndGesture(drag);
@@ -13363,11 +13708,12 @@ function pointReadout(event) {
   const vp = viewportAt(event.clientX, event.clientY);
   const previousFusion = lastPointer?.fusionCell;
   if (previousFusion !== undefined && previousFusion !== vp?.cell) leavePointer();
-  const waveform = remoteWaveformInput(remoteOwner?.vp);
-  if (waveform && vp !== remoteOwner.vp && waveform.readoutPoint) {
+  const remoteVp = activeViewport();
+  const waveform = remoteWaveformInput(remoteVp);
+  if (waveform && vp !== remoteVp && waveform.readoutPoint) {
     waveform.readoutPoint = null;
     if (waveform.ui) waveform.ui.readout.textContent = "";
-    remoteQueueWaveform(remoteOwner.vp, waveform);
+    remoteQueueWaveform(remoteVp, waveform);
   }
   if (!vp) {
     lastPointer = null;
@@ -16129,14 +16475,13 @@ function openRemoteHeaders(vp) {
   headerSentence = "";
   headerRows = [];
   paintHeaderRows();
+  const owner = remoteOwnerAt(vp);
   const target = checksRemoteTarget(vp);
-  const error = remoteOwner?.vp === vp && remoteOwner.sourceKind === 1
-    ? CHECKS_WAVEFORM : CHECKS_REMOTE_UNAVAILABLE;
+  const error = owner?.sourceKind === 1 ? CHECKS_WAVEFORM : CHECKS_REMOTE_UNAVAILABLE;
   checksOpen(target, vp, token, target ? "" : error);
   openCompare(null);
   remoteHeadersRetire();
   remoteHeadersSheet = { token, vp, painted: false };
-  const owner = remoteOwner;
   const pair = owner ? remotePairs.get(owner.spawn) : null;
   if (!owner || owner.vp !== vp || !remoteStillOwner(owner, pair) || !Number.isSafeInteger(owner.decodeGeneration)) {
     showHeaderMessage(REMOTE_HEADERS_UNREAD);
@@ -16191,7 +16536,7 @@ function remoteHeadersReply(pair, reply) {
   }
   if (request.token !== headerToken) return;
   if (reply.generation !== remoteEpoch) return;
-  const owner = remoteOwner;
+  const owner = pair.owner;
   if (!owner || owner !== request.owner || reply.decodeGeneration !== owner.decodeGeneration) return;
   const identity = owner.identity;
   if (!owner.vp.remoteDisplayed || reply.study !== identity.studyUid
@@ -16218,8 +16563,8 @@ function remoteHeadersReply(pair, reply) {
 // request settles with the sentence, remote rows already shown are replaced
 // by it, so no remote row stays over a cell that is now local, and when
 // `local` is true the Checks section returns to the cell's local file.
-function remoteHeadersRelease(local) {
-  checksRemoteReleased(local ? "" : CHECKS_REMOTE_UNAVAILABLE);
+function remoteHeadersRelease(local, owner = null) {
+  if (!owner || checks.remote?.owner === owner) checksRemoteReleased(local ? "" : CHECKS_REMOTE_UNAVAILABLE);
   remoteHeadersSettle();
   const sheet = remoteHeadersSheet;
   if (!sheet || sheet.token !== headerToken || modal.hidden) return;
@@ -16721,16 +17066,19 @@ function copyCompare(kind) {
 
 // Keep the captured remote target stable across frame presentations.
 function checksRemoteTarget(vp) {
-  const owner = remoteOwner;
+  const owner = remoteOwnerAt(vp);
   const pair = owner && remotePairs.get(owner.spawn);
   if (!owner || owner.vp !== vp || !vp.remoteDisplayed || owner.sourceKind !== 0
     || !Number.isSafeInteger(owner.decodeGeneration) || !remoteStillOwner(owner, pair)) return null;
   const { studyUid: study, seriesUid: series, instanceUid: instance } = owner.identity;
-  const held = checks.remote;
-  if (held && held.owner === owner && held.pair === pair && held.decodeGeneration === owner.decodeGeneration
-    && held.study === study && held.series === series && held.instance === instance) return held;
+  const held = owner.checksTarget;
+  const same = held && held.pair === pair && held.decodeGeneration === owner.decodeGeneration
+    && held.study === study && held.series === series && held.instance === instance;
+  if (same && checks.remote === held) return held;
   checksRemoteReleased();
-  checks.remote = { owner, pair, decodeGeneration: owner.decodeGeneration, study, series, instance, report: null };
+  owner.checksTarget = same ? held
+    : { owner, pair, decodeGeneration: owner.decodeGeneration, study, series, instance, report: null };
+  checks.remote = owner.checksTarget;
   return checks.remote;
 }
 
@@ -17809,11 +18157,12 @@ function openTile(vp, event) {
 
 // Columns and rows each from 1 to MAX_SIDE. A cell the layout hides keeps
 // its record, and its tokens move on so no late frame paints into it.
-function setLayout(columns, rows, mprSource) {
+function setLayout(columns, rows, mprSource, forReading = false) {
   const remote = viewports.find(vp => remoteOwns(vp));
   const sameMprSource = mprSource && remote?.remoteMprSource === mprSource;
-  if (remote && !sameMprSource && !remoteLocalAction(remote)) return;
-  if (remoteDisplayTarget?.vp) remoteLocalAction(remoteDisplayTarget.vp);
+  const reading = forReading || remoteReadingActive();
+  if (remote && !sameMprSource && !reading && !remoteLocalAction(remote)) return;
+  if (remoteDisplayTarget?.vp && !reading) remoteLocalAction(remoteDisplayTarget.vp);
   const width = clamp(Math.floor(Number(columns) || 1), 1, MAX_SIDE);
   const height = clamp(Math.floor(Number(rows) || 1), 1, MAX_SIDE);
   layout = { columns: width, rows: height };
@@ -17824,7 +18173,7 @@ function setLayout(columns, rows, mprSource) {
   wrap.classList.toggle("many", count > 1);
   for (const vp of viewports) {
     const shown = vp.cell < count;
-    if (!shown && remoteOwner?.vp === vp && remoteOwner.waveform) remoteClearWaveformInput(vp, remoteOwner.waveform);
+    if (!shown && (remoteOwnerAt(vp) || remotePendingAt(vp))) remoteReleaseCell(vp);
     if (vp.dom.cell.hidden !== !shown) vp.dom.cell.hidden = !shown;
     if (shown) continue;
     volumeFusionSourceLeaving(vp);
@@ -17905,7 +18254,8 @@ function setActive(cell) {
   const old = viewports[activeCell];
   cancelSegGesture();
   hideSegCursor(old);
-  if (remoteOwner?.vp === old && remoteOwner.waveform) remoteClearWaveformInput(old, remoteOwner.waveform);
+  const remote = remoteOwnerAt(old);
+  if (remote?.waveform) remoteClearWaveformInput(old, remote.waveform);
   stopPlay();
   cancelDraft();
   if (old && !remoteOwns(old) && old.draftWindow) {
@@ -17928,6 +18278,7 @@ function setActive(cell) {
   syncActiveOutline();
   syncControls();
   remoteSyncViewportChrome(viewports[cell]);
+  remoteSyncActions();
   // The new source shows no line of its own, and every other cell's line
   // is now drawn from it.
   clearLine(viewports[cell]);
@@ -18012,6 +18363,10 @@ function closeLinkMenu() {
 }
 
 function setLink(name, on) {
+  if (name === "scroll" && on && shownViewports().some(remoteOwns)) {
+    remoteState("Scroll linking is not available when a viewport shows a remote frame.");
+    return;
+  }
   links[name] = Boolean(on);
   for (const button of linkMenu.querySelectorAll("[data-link]")) {
     const state = links[button.dataset.link];
@@ -20222,7 +20577,7 @@ function volumeFusionSelectRemote(vp) {
   const staged = remoteStagedMeta;
   const identity = staged?.identity;
   const base = vp.mprRemote ? volumeFusionSource(vp)?.identity : seriesOf(vp)?.images[0]?.info;
-  if (!provider || !staged || provider.readStagedInfo() !== staged || !base?.studyUid || !base.seriesUid ||
+  if (!provider || !staged || remoteStagedReading || provider.readStagedInfo() !== staged || !base?.studyUid || !base.seriesUid ||
       !identity?.instanceUid || !identity.seriesUid || identity.studyUid !== base.studyUid ||
       identity.seriesUid === base.seriesUid) {
     volumeSentence("Choose a validated DICOMweb instance from a different series in the base study.");
@@ -21062,6 +21417,14 @@ function volumeStageContinues(vp, generation, reply) {
   if (reply.gpu !== undefined) vp.mprGpu = reply.gpu;
   if (vp.mprRemote) volumeStageRemote(vp, generation);
   else volumeStageSeries(vp, generation);
+}
+
+// A preset can put several planes on the exact source of one reading cell.
+// Retiring its owner also releases those planes, even if a bind is pending.
+function volumeLeaveRemotePeers(ownerViewport, source) {
+  for (const vp of viewports) {
+    if (vp !== ownerViewport && vp.mprRemote?.source === source) volumeLeaveCell(vp);
+  }
 }
 
 function volumeDetachRemote(vp) {
@@ -22383,12 +22746,21 @@ document.getElementById("mpr-preset").addEventListener("click", () => {
   }
   const refusal = volumeEntryRefusal(source);
   if (refusal) { status.textContent = refusal; return; }
+  const occupiedPeers = remoteReadingActive()
+    ? [remoteReadingSlots.current, remoteReadingSlots.prior].filter(vp => vp && vp !== source && !vp.dom.cell.hidden
+      && (vp.paintedImage || vp.mprShownSnap || currentImage(vp)))
+    : [];
+  if (occupiedPeers.some(vp => vp.cell >= modes.length)
+    || viewports.slice(modes.length).some(vp => remoteOwnerAt(vp) || remotePendingAt(vp))) {
+    status.textContent = "The MPR preset would hide a reading cell. Choose a plane in the current layout.";
+    return;
+  }
   if (source.mprFusion) volumeFusionLeave(source, true);
   const key = source.seriesKey;
   setLayout(3, 1, remoteSource);
   for (let cell = 0; cell < modes.length; cell += 1) {
     const vp = viewports[cell];
-    if (!vp) continue;
+    if (!vp || occupiedPeers.includes(vp) || remotePendingAt(vp) || (vp !== source && remoteOwnerAt(vp))) continue;
     if (remoteSource) {
       if (vp.mprRemote?.source !== remoteSource && mprCell(vp)) volumeLeaveCell(vp);
       volumeSetMode(vp, modes[cell], remoteSource);
@@ -22396,7 +22768,7 @@ document.getElementById("mpr-preset").addEventListener("click", () => {
     }
     if (vp.remoteDisplayed) continue;
     if (vp.seriesKey !== key) loadSeries(vp, key);
-    volumeSetMode(vp, modes[cell]);
+    if (vp.seriesKey === key) volumeSetMode(vp, modes[cell]);
   }
 });
 </script>

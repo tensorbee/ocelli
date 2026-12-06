@@ -218,7 +218,7 @@ fn opposite_letters(value: &str) -> String {
 type Day = (u32, u32, u32);
 
 /// Eight ASCII digits naming a real Gregorian day, PS3.5 6.2 DA.
-fn gregorian_date(stored: &str) -> Option<Day> {
+pub(crate) fn gregorian_date(stored: &str) -> Option<Day> {
     if stored.len() != 8 || !stored.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }

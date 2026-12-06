@@ -92,7 +92,7 @@ import { fileURLToPath } from "node:url";
 
 import { ensureViewerBinary, longEl, shortEl, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
-import { startSyntheticDicomweb } from "./dicomweb.mjs";
+import { newRemoteObservationPage, startSyntheticDicomweb } from "./dicomweb.mjs";
 
 const STUDY = "2.25.202001";
 const SERIES = "2.25.202002";
@@ -719,7 +719,7 @@ async function main() {
 async function runLocal(browser, binary, folder, oneFolder, observations) {
   const server = await startViewer(binary);
   try {
-    const page = await browser.newPage({ viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 1 });
+    const page = await newRemoteObservationPage(browser, { viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 1 });
     page.setDefaultTimeout(30000);
     const errors = [];
     page.on("pageerror", (error) => errors.push(error.message));
@@ -2316,7 +2316,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     // AC8. The anisotropic one-to-one at device pixel ratio 1, then 2.
     const dStored = rampD();
     for (const dprOfPage of [1, 2]) {
-      const onePage = await browser.newPage({ viewport: { width: 1100, height: 800 }, deviceScaleFactor: dprOfPage });
+      const onePage = await newRemoteObservationPage(browser, { viewport: { width: 1100, height: 800 }, deviceScaleFactor: dprOfPage });
       onePage.setDefaultTimeout(30000);
       try {
         await onePage.goto(server.url);
@@ -2400,7 +2400,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     // link's one-to-one entry refuses its over-cap target with the same
     // sentence. The G frame's identity target is 70000 by 1000 device
     // pixels, PS3.3 10.7.1.3's spacing order, over the 8192 by 8192 cap.
-    const gPage = await browser.newPage({ viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 1 });
+    const gPage = await newRemoteObservationPage(browser, { viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 1 });
     gPage.setDefaultTimeout(30000);
     const gPreviews = capturePreviews(gPage);
     try {
@@ -2509,7 +2509,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     writeFileSync(join(ac1Folder, "f246-ac1.dcm"),
       part10("2.25.246141", "2.25.246105", "2.25.246106", 4, 1, 2, 2,
         (x, y) => [[0, 100], [200, 255]][y][x]));
-    const ac1Page = await browser.newPage({ viewport: { width: 800, height: 600 }, deviceScaleFactor: 1 });
+    const ac1Page = await newRemoteObservationPage(browser, { viewport: { width: 800, height: 600 }, deviceScaleFactor: 1 });
     ac1Page.setDefaultTimeout(30000);
     try {
       await ac1Page.goto(server.url);
@@ -2571,7 +2571,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     // page-video.test.ts unit row, which holds the visible reply by hand
     // and pins the schedule case by case, so this probabilistic row stays
     // as the admission-order corroboration on the real wire.
-    const orderPage = await browser.newPage({ viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 1 });
+    const orderPage = await newRemoteObservationPage(browser, { viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 1 });
     orderPage.setDefaultTimeout(30000);
     try {
       const orderLog = [];
@@ -2690,7 +2690,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     // page-video.test.ts unit row pins the ordering case by case with a
     // held reply stub, so this row is the real-wire corroboration of the
     // zoom-twice gesture.
-    const rezoomPage = await browser.newPage({ viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 1 });
+    const rezoomPage = await newRemoteObservationPage(browser, { viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 1 });
     rezoomPage.setDefaultTimeout(30000);
     try {
       const rezoomLog = [];
@@ -2929,7 +2929,7 @@ async function runRemote(browser, binary, observations) {
       OCELLI_VIEWER_STUDIES_SERVICE_URL: upstream.url, OCELLI_VIEWER_WADO_URI_URL: upstream.url + "/wado" });
     context = await browser.newContext({ viewport: { width: 1100, height: 800 } });
     await hookWorkerTrials(context);
-    const page = await context.newPage();
+    const page = await newRemoteObservationPage(context);
     page.setDefaultTimeout(30000);
     const errors = [];
     page.on("pageerror", (error) => errors.push(error.message));

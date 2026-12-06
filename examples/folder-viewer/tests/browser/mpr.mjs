@@ -95,6 +95,7 @@
    volumeLayout, volumeProbePixel, volumeRequestProbe, volumeSendResize, volumeSchedule,
    OffscreenCanvas, requestAnimationFrame, PerformanceObserver */
 
+import { newRemoteObservationPage } from "./dicomweb.mjs";
 import { choosePicker } from "./select-picker.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
@@ -327,7 +328,7 @@ const INSTRUMENT = () => {
 };
 
 async function openPage(browser, url, options = {}) {
-  const page = await browser.newPage({ viewport: { width: 1400, height: 900 }, deviceScaleFactor: options.dpr || 1 });
+  const page = await newRemoteObservationPage(browser, { viewport: { width: 1400, height: 900 }, deviceScaleFactor: options.dpr || 1 });
   page.setDefaultTimeout(30000);
   page.on("pageerror", (e) => console.log("pageerror", String(e)));
   await page.addInitScript(INSTRUMENT);
@@ -2616,7 +2617,7 @@ async function observeRemoteMpr(binary, chromium, folder, doubleResize = false) 
     OCELLI_VIEWER_STUDIES_SERVICE_URL: upstream,
     OCELLI_VIEWER_WADO_URI_URL: upstream + "/wado",
   });
-  const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+  const page = await newRemoteObservationPage(browser, { viewport: { width: 1400, height: 900 } });
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   await page.addInitScript(INSTRUMENT);

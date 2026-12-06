@@ -65,7 +65,7 @@ import { fileURLToPath } from "node:url";
 
 import { longEl, shortEl, startViewer, stopViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright } from "./aspect.mjs";
-import { startSyntheticDicomweb } from "./dicomweb.mjs";
+import { newRemoteObservationPage, startSyntheticDicomweb } from "./dicomweb.mjs";
 import { ensureTrapProbe } from "./trap-probe.mjs";
 import { installPagePortObserver } from "./page-port-observer.mjs";
 
@@ -688,7 +688,7 @@ async function main() {
     viewer = await startViewer(binary, { OCELLI_PORT: String(nativePort),
       OCELLI_VIEWER_STUDIES_SERVICE_URL: upstream.url, OCELLI_VIEWER_WADO_URI_URL: upstream.url + "/wado" });
     const { chromium } = await loadPlaywright(); browser = await chromium.launch();
-    const page = await browser.newPage({ viewport: { width: 1100, height: 800 } });
+    const page = await newRemoteObservationPage(browser, { viewport: { width: 1100, height: 800 } });
     page.setDefaultTimeout(30000);
     const errors = [];
     page.on("pageerror", (error) => { errors.push(error.message); console.error("page error", error.message); });
@@ -851,7 +851,7 @@ async function main() {
       "the workers stay usable: the valid instance displays after the refusal");
     // Before any settled draw: a fresh page refuses first and still serves
     // the valid instance afterwards.
-    const first = await browser.newPage({ viewport: { width: 1100, height: 800 } });
+    const first = await newRemoteObservationPage(browser, { viewport: { width: 1100, height: 800 } });
     first.setDefaultTimeout(30000);
     const firstErrors = [];
     first.on("pageerror", (error) => firstErrors.push(error.message));
@@ -1032,7 +1032,7 @@ async function main() {
       // unserved: the page's flag reader only runs behind the arming
       // global, so loading the page with a trap query flag leaves both
       // arming globals undefined.
-      const unarmedTrapPage = await browser.newPage({ viewport: { width: 1100, height: 800 } });
+      const unarmedTrapPage = await newRemoteObservationPage(browser, { viewport: { width: 1100, height: 800 } });
       await unarmedTrapPage.goto(unarmedOrigin + "/?ocelli-test-trap-decode");
       assert.equal(await unarmedTrapPage.evaluate(() =>
         window.__ocelliTestArming === undefined && window.__ocelliTestFlags === undefined), true,
@@ -1093,7 +1093,7 @@ async function main() {
       // respawns both workers, records exactly one new instance fetch,
       // restages and displays.
       {
-        const trapPage = await armedBrowser.newPage({ viewport: { width: 1100, height: 800 } });
+        const trapPage = await newRemoteObservationPage(armedBrowser, { viewport: { width: 1100, height: 800 } });
         trapPage.setDefaultTimeout(30000);
         const trapErrors = [];
         trapPage.on("pageerror", (error) => trapErrors.push(error.message));
@@ -1163,7 +1163,7 @@ async function main() {
       // route is the page's own native instance, and the next Display
       // respawns both workers and rebinds the remote canvas.
       {
-        const trapPage = await armedBrowser.newPage({ viewport: { width: 1100, height: 800 } });
+        const trapPage = await newRemoteObservationPage(armedBrowser, { viewport: { width: 1100, height: 800 } });
         trapPage.setDefaultTimeout(30000);
         const trapErrors = [];
         trapPage.on("pageerror", (error) => trapErrors.push(error.message));
@@ -1482,7 +1482,7 @@ async function main() {
           }
         };
       });
-      const vpage = await sliceV.newPage();
+      const vpage = await newRemoteObservationPage(sliceV);
       vpage.setDefaultTimeout(30000);
       const vErrors = [];
       vpage.on("pageerror", (error) => { vErrors.push(error.message); console.error("page error", error.message); });
@@ -1903,7 +1903,7 @@ async function main() {
       // page's release path poisons the pair on a refusal and terminates the
       // workers before the count could be read.
       {
-        const releasePage = await sliceV.newPage();
+        const releasePage = await newRemoteObservationPage(sliceV);
         releasePage.setDefaultTimeout(30000);
         const releaseErrors = [];
         releasePage.on("pageerror", (error) => { releaseErrors.push(error.message); console.error("page error", error.message); });

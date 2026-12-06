@@ -5,6 +5,7 @@
 // away. The late reply must be discarded with no trace, label or readout
 // published, release then reopen must draw again, and a duplicate release
 // must change nothing. No measurement, security or trap work.
+import { newRemoteObservationPage } from "./dicomweb.mjs";
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createServer } from 'node:net';
@@ -129,7 +130,7 @@ async function main() {
     proxy = await relay(port, nativePort);
     const origin = 'http://127.0.0.1:' + port + '/';
     const { chromium } = await loadPlaywright(); browser = await chromium.launch();
-    const page = await browser.newPage({ viewport: { width: 1100, height: 800 }, deviceScaleFactor: 1 });
+    const page = await newRemoteObservationPage(browser, { viewport: { width: 1100, height: 800 }, deviceScaleFactor: 1 });
     page.setDefaultTimeout(30000);
     const errors = [], closedWorkers = [];
     page.on('pageerror', error => errors.push(error.message));
