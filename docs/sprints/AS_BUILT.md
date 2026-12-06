@@ -7148,3 +7148,52 @@ and benchmarks.
 
 **User-facing documentation.** README, Use and More describe the
 sources, controls, matching Frame of Reference and GPU requirements.
+
+## F-256, Volume appearance in the showcase, completed 2026-12-06
+
+**What was built.** A supported 3D volume offers Flat and Ramp opacity,
+Grayscale and Stops colour, gradient shading, and up to six patient-space
+clip planes. Changing appearance submits one updated draw and keeps the
+uploaded bricks. A refused publication keeps the prior bitmap and
+controls. Selecting a different local series keeps that bitmap until the
+replacement is ready and starts the new series with its own defaults.
+
+**HLD sections implemented.** 7 for rendering tiers, 19 for volume
+representation, and 22 for graph and publication ownership.
+
+**Deviations.** None added. The existing D-07 applies to Tier C.
+
+**Crates / packages modified.** `ocelli-render`, `ocelli-wasm` and the
+folder viewer.
+
+**Tests added.** Numerical ray controls cover opacity and colour
+independence, patient-space clipping and shading. Physical browser
+controls cover appearance refusal, retry, source replacement and
+device recovery. The composed checks include an independent fused
+peer and its actual publication after a rejected ray update.
+
+**Fixture provenance.** The synthetic signed volume and rotated
+anisotropic spacing fixtures use PS3.3 C.7.6.2.1.1 for patient-plane
+geometry. The ray tests derive opacity and premultiplied colour
+independently of the viewer.
+
+**Verification.** Worker `de06488e` passed the 30-gate feature floor,
+approved corpus, registered viewer browser and 27 built WASM boundary
+checks. Integrated source `e4a9e5f` is byte-identical in runtime files to
+the composed native and GPU proof. The physical GPU tests cover
+source replacement on both tiers, WebGL2 addressed rollback and
+fusion peer publication, and WebGPU fusion recovery. See the
+[numbered acceptance record](../../.claude/handoffs/F-256-acceptance.md)
+and [integration review](../../.claude/reviews/F-256-integration-pass-1.md).
+
+**Corpus.** All 145 approved Mac rows verified, including the standing
+shuffled MPEG-2 frame identity control.
+
+**Tier coverage.** Physical WebGPU and ANGLE Metal WebGL2 drew the
+appearance controls. Tier C named the ray refusal and kept the
+existing acquired display. The warm worker timing reported 7.2 ms
+on WebGPU and 7.3 ms on WebGL2 with 100 edits each. Host activity is
+recorded with those observations.
+
+**User-facing documentation.** Product README, Use and More describe
+opacity, colour, shading, clips and their tier availability.
