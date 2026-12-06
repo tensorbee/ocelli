@@ -238,10 +238,13 @@ describe("F256 3D appearance presentation", () => {
     const worker = {};
     const vp = {
       cell: 2, mprGeneration: 4, mprResidency: 9, mprSeriesKey: "original",
-      mprMode: "ray", mprRayFacts: { residencyId: 9 }, mprShownSnap: { mode: "ray" },
+      seriesKey: "original", mprTransferred: true, mprSendSeq: 5,
+      mprMode: "ray", mprRayFacts: { residencyId: 9, generation: 4 }, mprShownSnap: { mode: "ray" },
       mprRayAppearanceFlight: null, mprRayAppearance: null as unknown,
+      dom: { cell: { getBoundingClientRect: () => ({ width: 800, height: 600 }) }, mprRayAppearance: {} },
     };
-    const p = page(["volumeRayAppearanceShown", "volumeSendRayAppearance", "volumeRayAppearanceAction"], {
+    const p = page(["volumeRayAppearanceShown", "volumeSendRayAppearance", "volumeRayAppearanceAction",
+      "showIndex", "volumePrepareCell", "volumeRayReply", "volumeSetMode", "mprCell"], {
       volumeWorker: worker, volumeNextId: 100, volumeViewportSeries: () => 7,
       volumeSend: (message: Record<string, unknown>, _transfer: unknown, settle: (reply: unknown) => void) => {
         messages.push({ message, settle });
@@ -250,6 +253,15 @@ describe("F256 3D appearance presentation", () => {
       volumeRayAppearanceBusy: () => undefined,
       volumeRenderRayAppearance: () => rendered.push(vp.mprRayAppearance),
       volumeRefuseSentence: (reply: unknown) => notices.push(reply),
+      volumeEntryRefusal: () => null, volumeEnsure: () => true,
+      hideFault: () => undefined, volumeSeriesId: () => 7, volumeCellCanvas: () => ({}),
+      syncVolumeBar: () => undefined, window: { devicePixelRatio: 1 },
+      seriesOf: (cell: typeof vp) => ({ key: cell.seriesKey, images: [{}] }),
+      volumeAxisExtent: () => 0, volumeSchedule: () => undefined,
+      volumeLayout: () => undefined, syncStage: () => undefined,
+      paintEdges: () => undefined, paintOverlays: () => undefined, remoteOwns: () => false,
+      volumeRayFit: () => ({}), drag: null, clearCursor: () => undefined,
+      scheduleLink: () => undefined, scheduleHistogram: () => undefined,
     });
     const reply = (id: number, facts: Record<string, unknown> = {}) => ({
       kind: "rayAppearanceFacts", id, ok: true, viewport: 2, generation: 4, residencyId: 9,
@@ -288,6 +300,51 @@ describe("F256 3D appearance presentation", () => {
     expect(vp.mprRayAppearance).toBeNull();
     expect(vp.mprRayAppearanceFlight).toBeNull();
     expect(notices).toEqual([{ name: "ray-not-presented" }, { ok: false, name: "ray-appearance" }]);
+  });
+
+  it("retires the appearance on a same-folder series change before the first different ray", async () => {
+    const { p, vp, messages, notices, rendered, reply } = appearancePage();
+    const clip = { originMm: [10, 20, 30], normal: [0, 0, 1] };
+    expect(p.call("volumeSendRayAppearance", vp, { kind: "clip", planes: [clip] })).toBe(true);
+    messages[0]?.settle(reply(100, { planes: [clip] }));
+    expect(vp.mprRayAppearance).toMatchObject({ planes: [clip] });
+    p.call("volumeSetMode", vp, "axial");
+    p.call("volumeSetMode", vp, "ray");
+    expect(vp.mprGeneration).toBe(4);
+    expect(vp.mprRayAppearance).toMatchObject({ planes: [clip] });
+    expect(await p.call("showIndex", vp, 1)).toBeUndefined();
+    expect(messages).toHaveLength(1);
+    expect(p.call("volumeSendRayAppearance", vp, { kind: "shade", ambient: 0.5, diffuse: 0 })).toBe(true);
+    const sentEdit = messages[1];
+    const oldSnap = vp.mprShownSnap;
+
+    // loadSeries assigns the local key and asks showIndex to replace its
+    // ray source. The canvas is already transferred to the same worker.
+    vp.seriesKey = "different local series";
+    expect(await p.call("showIndex", vp, 0, true)).toBe(true);
+    expect(messages[2]?.message).toMatchObject({ kind: "release", generation: 4 });
+    expect(messages[3]?.message).toMatchObject({ kind: "stage", generation: 5 });
+    expect(vp.mprShownSnap).toBe(oldSnap);
+    expect(vp.mprRayAppearance).toBeNull();
+    expect(vp.mprRayAppearanceFlight).toBeNull();
+    expect(p.call("volumeRayAppearanceShown", vp)).toBe(false);
+
+    // The first accepted new ray still follows a visible ray snapshot.
+    // Even a reused numeric residency cannot re-enable the old controls.
+    vp.mprResidency = 9;
+    vp.mprSeriesKey = vp.seriesKey;
+    expect(p.call("volumeRayAppearanceShown", vp)).toBe(false);
+    p.call("volumeRayReply", vp, 5, vp.mprSendSeq, {
+      ok: true, kind: "rayFacts", generation: 5, residencyId: 9, residentBricks: 1, totalBricks: 1,
+    });
+    expect(p.call("volumeRayAppearanceShown", vp)).toBe(true);
+    expect(rendered.at(-1)).toBeNull();
+    expect(p.call("volumeSendRayAppearance", vp, { kind: "reset" })).toBe(true);
+    const newFlight = vp.mprRayAppearanceFlight;
+    sentEdit?.settle(reply(101, { ambient: 0.5, planes: [clip] }));
+    expect(vp.mprRayAppearance).toBeNull();
+    expect(vp.mprRayAppearanceFlight).toBe(newFlight);
+    expect(notices).toEqual([]);
   });
 
   it("adds a clip only after the matched patient centre and flips only that clip", () => {

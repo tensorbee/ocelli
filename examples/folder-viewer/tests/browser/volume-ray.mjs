@@ -361,6 +361,12 @@ function recordWorkerMessages() {
         window.lifecycleWorker = this;
         this.addEventListener("message", (event) => {
           const { data } = event;
+          if (data.id === window.heldReplacementStageId) {
+            window.heldReplacementStageId = null;
+            window.heldReplacementStage = { worker: this, receive: this.onmessage, data };
+            event.stopImmediatePropagation();
+            return;
+          }
           if (window.holdRayReply === true && data.kind === "rayFacts" && data.id < 100000) {
             window.holdRayReply = false;
             window.heldRayReply = { worker: this, receive: this.onmessage, data };
@@ -399,6 +405,10 @@ function recordWorkerMessages() {
           window.raySent[message.id] = performance.now();
         }
         if (message.kind === "rayAppearance") window.appearanceRequests[message.id] = performance.now();
+        if (window.holdReplacementStage === true && message.kind === "stage" && !message.canvas) {
+          window.holdReplacementStage = false;
+          window.heldReplacementStageId = message.id;
+        }
       }
       return super.postMessage(message, transfer);
     }
@@ -842,6 +852,99 @@ async function appearancePeerRollback(browser, url, folder) {
   }
 }
 
+async function appearanceSeriesReplacement(browser, url, tier) {
+  const folder = mkdtempSync(join(tmpdir(), "ocelli-f256-same-folder-"));
+  try {
+    writeFixture(folder);
+    for (let index = 0; index < 6; index += 1) {
+      writeFileSync(join(folder, `3-${index}.dcm`), signedSlice(3, index, 50, 48));
+    }
+    const { page, adapter } = await setup(browser, url, folder, tier === "B", true);
+    try {
+      await mode(page, "ray");
+      const original = await waitRay(page, 0);
+      assert.equal(observedTier(adapter), tier, JSON.stringify(adapter));
+      const controls = page.locator(APPEARANCE);
+      const add = controls.getByRole("button", { name: "Add clip plane" });
+      await controls.locator("summary").click();
+      await add.click();
+      await page.waitForFunction(() => viewports[0]?.mprRayAppearance?.planes.length === 1);
+      const originalClip = await page.evaluate(() => viewports[0].mprRayAppearance.planes[0]);
+      const clippedPixels = await snapshot(page);
+
+      // An ordinary mode change keeps the same source and its appearance.
+      await mode(page, "axial");
+      await page.waitForFunction(() => viewports[0]?.mprShownSnap?.mode === "axial");
+      await mode(page, "ray");
+      const returned = await waitRay(page, original.id);
+      assert.equal(returned.generation, original.generation);
+      assert.equal(returned.residencyId, original.residencyId);
+      assert.deepEqual(await page.evaluate(() => viewports[0]?.mprRayAppearance?.planes), [originalClip]);
+      const beforeShade = await snapshot(page, undefined, clippedPixels.fingerprint);
+      await controls.locator("summary").click();
+      await page.evaluate(() => { window.holdAppearanceReply = true; });
+      const ambient = controls.locator("[data-ray-ambient]");
+      await ambient.fill("0.5");
+      await ambient.press("Tab");
+      await page.waitForFunction(() => window.heldAppearanceReply?.data.ambient === 0.5);
+      const heldPixels = await snapshot(page, beforeShade.fingerprint);
+
+      // The source stays in the same folder, viewport and worker. Pause the
+      // acknowledged generation marker before staging the new source bytes.
+      await page.evaluate(() => { window.holdReplacementStage = true; });
+      await page.locator("#series-list button", { hasText: "#3" }).first().click();
+      await page.waitForFunction(() => window.heldReplacementStage?.data.ok === true);
+      assert.equal(await controls.isVisible(), false);
+      await snapshot(page, undefined, heldPixels.fingerprint);
+      await page.evaluate(() => {
+        const { worker, receive, data } = window.heldReplacementStage;
+        if (worker !== window.lifecycleWorker || worker !== window.heldAppearanceReply.worker) {
+          throw new Error("the two local sources must share the same worker");
+        }
+        receive.call(worker, new window.MessageEvent("message", { data }));
+        window.heldReplacementStage = null;
+      });
+      const next = await page.waitForFunction((generation) => viewports[0]?.mprRayFacts?.generation > generation
+        && viewports[0].mprRayFacts.residentBricks === viewports[0].mprRayFacts.totalBricks
+        && viewports[0].mprRayFacts, original.generation);
+      const replacement = await next.jsonValue();
+      assert.notEqual(replacement.residencyId, original.residencyId);
+      const replacementPixels = await snapshot(page, heldPixels.fingerprint);
+      await controls.locator("summary").click();
+      assert.equal(await controls.locator("[data-ray-opacity]").inputValue(), "flat");
+      assert.equal(await controls.locator("[data-ray-colour]").inputValue(), "grayscale");
+      assert.equal(await ambient.inputValue(), "1");
+      assert.equal(await controls.locator("[data-ray-diffuse]").inputValue(), "0");
+      assert.equal(await controls.locator("[data-ray-clip-index]").count(), 0);
+      await page.evaluate(() => {
+        const { worker, receive, data } = window.heldAppearanceReply;
+        receive.call(worker, new window.MessageEvent("message", { data }));
+        window.heldAppearanceReply = null;
+      });
+      assert.equal(await page.evaluate(() => viewports[0].mprRayAppearance), null);
+      await snapshot(page, undefined, replacementPixels.fingerprint);
+      await add.click();
+      await page.waitForFunction(() => viewports[0]?.mprRayAppearance?.planes.length === 1);
+      const applied = await page.evaluate(() => viewports[0].mprRayAppearance);
+      const centre = [24.5 * 1.2, 23.5 * 0.8, 5];
+      assert.equal(applied.residencyId, replacement.residencyId);
+      assert.deepEqual(applied.planes, [{ originMm: centre, normal: [0, 0, 1] }]);
+      assert.notDeepEqual(applied.planes, [originalClip]);
+      console.log(JSON.stringify({
+        tier, backend: adapter.filter((line) => /request adapter|adapter ok|device ok|WebGL2/.test(line)),
+        previous: [original.generation, original.residencyId, heldPixels.fingerprint],
+        replacement: [replacement.generation, replacement.residencyId, replacementPixels.fingerprint],
+        previousClip: originalClip.originMm, replacementClip: applied.planes[0].originMm,
+      }));
+      console.log(`F-256 Tier ${tier} same-folder replacement retained the prior bitmap while staging and began with a fresh appearance`);
+    } finally {
+      await page.close();
+    }
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+}
+
 async function sourceChangeDuringDraw(page) {
   const replacement = mkdtempSync(join(tmpdir(), "ocelli-f255-ray-replace-"));
   try {
@@ -1042,6 +1145,11 @@ async function main() {
         await appearancePeerRollback(gpu, server.url, folder);
         return;
       }
+      if (process.argv.includes("--appearance-source-replacement")) {
+        assert.ok(expected === "A" || expected === "B", "select an explicit physical replacement tier");
+        await appearanceSeriesReplacement(gpu, server.url, expected);
+        return;
+      }
       if (process.argv.includes("--appearance-latency")) {
         assert.ok(expected === "A" || expected === "B", "select an explicit physical timing tier");
         await appearanceLatency(gpu, server.url, folder, forceWebGl, expected);
@@ -1069,6 +1177,7 @@ async function main() {
       await appearanceShade(page, applied);
       await appearanceClipRefusal(page, applied);
       await appearanceLifecycle(page, adapter, tier, applied);
+      await appearanceSeriesReplacement(gpu, server.url, tier);
       if (process.argv.includes("--appearance-only")) {
         await sourceChangeDuringDraw(page);
         return;

@@ -6596,6 +6596,7 @@ function loadSeries(vp, key) {
     if (!vp.paintedImage) { selected = null; cancelDraft(); }
   }
   releaseVideoCell(vp);
+  const replaceRaySource = vp.mprMode === "ray" && vp.seriesKey !== key;
   const previous = currentImage(vp);
   // The shown image, resolved once through the wrap `showIndex` applies, so
   // the stored-default trial is judged on the image the viewport will show.
@@ -6640,7 +6641,7 @@ function loadSeries(vp, key) {
   syncStage(vp);
   syncSeriesRows();
   if (!vp.paintedImage) clearLine(vp);
-  const drawing = showIndex(vp, shownAt);
+  const drawing = showIndex(vp, shownAt, replaceRaySource);
   if (trialToken != null) {
     const loadToken = vp.loadToken;
     // Every outcome releases the hold, and a release whose load was
@@ -7237,8 +7238,8 @@ function drawSignal(vp, owner) {
   }
 }
 
-async function showIndex(vp, next) {
-  if (vp?.mprMode === "ray") return;
+async function showIndex(vp, next, replaceRaySource = false) {
+  if (vp?.mprMode === "ray" && !replaceRaySource) return;
   // A remote frame owns this cell: no local navigation runs until
   // remoteRelease clears the field, and the release itself clears it before
   // its own restore repaint.
@@ -7268,7 +7269,7 @@ async function showIndex(vp, next) {
     // A real series replace is one the cell had staged: the trap clears
     // the record, so its recovery is not one and never overwrites the
     // stack image the cell left with, D7.
-    const replaced = Boolean(vp.mprSeriesKey) && vp.mprSeriesKey !== vp.seriesKey;
+    const replaced = replaceRaySource || (Boolean(vp.mprSeriesKey) && vp.mprSeriesKey !== vp.seriesKey);
     const shown = ((next % mprSeries.images.length) + mprSeries.images.length) % mprSeries.images.length;
     if (vp.mprMode === "acquired") {
       const mprCount = mprSeries.images.length;
@@ -7292,13 +7293,6 @@ async function showIndex(vp, next) {
       }
     }
     vp.mprPlaneDirty = true;
-    // D8's ruling: any MPR action after a trap respawns the worker, a
-    // plane change included. A scroll on a cell the trap left with no
-    // residency prepares it, and a cell whose own stage chain is in
-    // flight, or whose canvas this spawn still holds, waits for it.
-    if (!vp.mprResidency && (vp.mprSpawn !== volumeSpawn || !vp.mprTransferred)) {
-      volumePrepareCell(vp);
-    }
     if (replaced) {
       // D7's ruling: the replace takes the new series' shown position as
       // the stack image the cell left with, so the acquired plane opens on
@@ -7307,6 +7301,10 @@ async function showIndex(vp, next) {
       // overwritten with the old series' index.
       vp.mprStackIndex = shown;
       vp.mprPendingStart = true;
+      volumePrepareCell(vp);
+    } else if (!vp.mprResidency && (vp.mprSpawn !== volumeSpawn || !vp.mprTransferred)) {
+      // After a trap, the next MPR action prepares the cell again. A cell
+      // whose canvas still belongs to this worker waits for its stage.
       volumePrepareCell(vp);
     }
     volumeSchedule();
@@ -19048,6 +19046,11 @@ function volumePrepareCell(vp) {
   vp.mprResidency = 0;
   vp.mprFacts = null;
   vp.mprSeriesKey = "";
+  // A new generation has no accepted appearance or outstanding edit.
+  // The previous bitmap can remain until the new source presents.
+  vp.mprRayAppearance = null;
+  vp.mprRayAppearanceFlight = null;
+  syncVolumeBar(vp);
   // D9: the plane box follows the cell, not the hidden stack image's
   // frame, whose fitted box freezes the moment the stack stage hides.
   const frameBox = vp.dom.cell.getBoundingClientRect();
@@ -19480,7 +19483,8 @@ function volumeSetRayControls(vp, controls) {
 
 function volumeRayAppearanceShown(vp) {
   return vp.mprMode === "ray" && vp.mprShownSnap?.mode === "ray"
-    && vp.mprResidency > 0 && vp.mprRayFacts?.residencyId === vp.mprResidency;
+    && vp.mprResidency > 0 && vp.mprRayFacts?.residencyId === vp.mprResidency
+    && vp.mprRayFacts.generation === vp.mprGeneration;
 }
 
 function volumeSendRayAppearance(vp, change, after) {
@@ -19648,6 +19652,7 @@ function volumeRayReply(vp, generation, seq, reply) {
     return;
   }
   const firstRay = vp.mprShownSnap?.mode !== "ray";
+  const newGeneration = vp.mprRayFacts?.generation !== generation;
   vp.mprRayFacts = reply;
   vp.mprShownSnap = { mode: "ray", ray: reply, rotation: 0 };
   vp.mprShownStamp = null;
@@ -19660,10 +19665,8 @@ function volumeRayReply(vp, generation, seq, reply) {
     vp.dom.remoteWrap.hidden = true;
     if (vp.remoteDisplayed) remoteSyncViewportChrome(vp);
   }
-  if (firstRay) {
-    vp.mprSentWidth = 0;
-    if (vp.dom?.mprRayAppearance) volumeRenderRayAppearance(vp);
-  }
+  if (firstRay) vp.mprSentWidth = 0;
+  if ((firstRay || newGeneration) && vp.dom?.mprRayAppearance) volumeRenderRayAppearance(vp);
   volumeLayout(vp);
   syncStage(vp);
   paintEdges(vp);
