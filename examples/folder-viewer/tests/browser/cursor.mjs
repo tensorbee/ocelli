@@ -310,7 +310,7 @@ async function openViewer(page, url, folder) {
 async function cursorLayers(page) {
   return page.evaluate(() => Array.from(document.querySelectorAll(".cell:not([hidden]) .cursor-layer"))
     .map((node) => ({
-      hidden: node.hidden,
+      hidden: node.hasAttribute("hidden") || window.getComputedStyle(node).display === "none",
       children: node.childElementCount,
       lines: Array.from(node.querySelectorAll("line")).map((line) => ({
         x1: Number(line.getAttribute("x1")), y1: Number(line.getAttribute("y1")),
@@ -394,7 +394,7 @@ async function observeStackToStack(url, chromium, folder) {
     await page.mouse.move(box.x + box.width * 0.5, box.y + box.height * 0.5);
     await page.waitForFunction(() => {
       const layer = document.querySelector('.cell[data-cell="1"] .cursor-layer');
-      return Boolean(layer && !layer.hidden && layer.childElementCount > 0);
+      return Boolean(layer && !layer.hasAttribute("hidden") && window.getComputedStyle(layer).display !== "none" && layer.childElementCount > 0);
     }, null, { timeout: 10000 });
     if (seen.requests.length !== 1) problems.push(`the first pointer frame posted ${seen.requests.length} /cursor requests, not 1`);
     const body = seen.requests[0].postData();
@@ -513,7 +513,7 @@ async function observeStackToStack(url, chromium, folder) {
     await page.mouse.move(noteAt.x, noteAt.y);
     await page.waitForFunction(() => {
       const layer = document.querySelector('.cell[data-cell="1"] .cursor-layer');
-      return Boolean(layer && !layer.hidden && layer.childElementCount > 0);
+      return Boolean(layer && !layer.hasAttribute("hidden") && window.getComputedStyle(layer).display !== "none" && layer.childElementCount > 0);
     }, null, { timeout: 10000 });
     const noteHolder = await page.locator('.cell[data-cell="1"]').boundingBox();
     await page.mouse.move(noteHolder.x + noteHolder.width * 0.5, noteHolder.y + noteHolder.height * 0.5);
@@ -564,7 +564,7 @@ async function volumeReadBack(page, cell, clientX, clientY) {
 async function cursorDotClient(page, cell) {
   return page.evaluate((c) => {
     const layer = document.querySelector(`.cell[data-cell="${c}"] .cursor-layer`);
-    const dot = layer && !layer.hidden ? layer.querySelector("circle") : null;
+    const dot = layer && !layer.hasAttribute("hidden") ? layer.querySelector("circle") : null;
     if (!dot) return null;
     const box = document.querySelector(`.cell[data-cell="${c}"]`).getBoundingClientRect();
     return { x: box.left + Number(dot.getAttribute("cx")), y: box.top + Number(dot.getAttribute("cy")) };
@@ -639,7 +639,7 @@ async function observeLifecycle(url, chromium, folder) {
     }
     await page.waitForFunction(() => {
       const layer = document.querySelector('.cell[data-cell="1"] .cursor-layer');
-      return Boolean(layer && !layer.hidden && layer.childElementCount > 0);
+      return Boolean(layer && !layer.hasAttribute("hidden") && window.getComputedStyle(layer).display !== "none" && layer.childElementCount > 0);
     }, null, { timeout: 10000 });
     const shown = await page.evaluate(() => viewports[1].viewIndex);
     if (shown !== second.shown) {
@@ -764,7 +764,7 @@ async function observeLifecycle(url, chromium, folder) {
     await page.mouse.move(draw1.x, draw1.y);
     await page.waitForFunction(() => {
       const layer = document.querySelector('.cell[data-cell="0"] .cursor-layer');
-      return Boolean(layer && !layer.hidden && layer.childElementCount > 0);
+      return Boolean(layer && !layer.hasAttribute("hidden") && window.getComputedStyle(layer).display !== "none" && layer.childElementCount > 0);
     }, null, { timeout: 10000 });
     let release5 = null;
     let held5 = 0;
@@ -784,7 +784,7 @@ async function observeLifecycle(url, chromium, folder) {
     await page.mouse.move(draw1.x, draw1.y);
     await page.waitForFunction(() => {
       const layer = document.querySelector('.cell[data-cell="0"] .cursor-layer');
-      return Boolean(layer && !layer.hidden && layer.childElementCount > 0);
+      return Boolean(layer && !layer.hasAttribute("hidden") && window.getComputedStyle(layer).display !== "none" && layer.childElementCount > 0);
     }, null, { timeout: 10000 });
     // The hold-everything route stacks on the hold-first one, so the dead
     // reply stays inside the first handler while the live one is held here.
@@ -937,7 +937,7 @@ async function observeMprPreset(url, chromium, folder) {
     await page.mouse.move(at.x, at.y);
     await page.waitForFunction(() => {
       const layer = document.querySelector('.cell[data-cell="2"] .cursor-layer');
-      return Boolean(layer && !layer.hidden && layer.childElementCount > 0);
+      return Boolean(layer && !layer.hasAttribute("hidden") && window.getComputedStyle(layer).display !== "none" && layer.childElementCount > 0);
     }, null, { timeout: 15000 });
     const obliqueNote = await cursorNoteOf(page, 2);
     if (obliqueNote !== "This oblique plane does not follow the cursor yet.") {
@@ -1051,7 +1051,7 @@ async function observeMprPreset(url, chromium, folder) {
     await page.evaluate(() => window.__releaseFacts());
     await page.waitForFunction(() => {
       const layer = document.querySelector('.cell[data-cell="1"] .cursor-layer');
-      return Boolean(layer && !layer.hidden && layer.childElementCount > 0);
+      return Boolean(layer && !layer.hasAttribute("hidden") && window.getComputedStyle(layer).display !== "none" && layer.childElementCount > 0);
     }, null, { timeout: 15000 });
     const deferredDot = await cursorDotClient(page, 1);
     const deferredBack = deferredDot ? await volumeReadBack(page, 1, deferredDot.x, deferredDot.y) : null;
@@ -1228,7 +1228,7 @@ async function observeMprPreset(url, chromium, folder) {
     }
     await page.waitForFunction(() => {
       const layer = document.querySelector('.cell[data-cell="1"] .cursor-layer');
-      const dot = layer && !layer.hidden ? layer.querySelector("circle") : null;
+      const dot = layer && !layer.hasAttribute("hidden") ? layer.querySelector("circle") : null;
       if (!dot) return false;
       const box = document.querySelector('.cell[data-cell="1"]').getBoundingClientRect();
       const point = volumePoint(viewports[1], { clientX: box.left + Number(dot.getAttribute("cx")), clientY: box.top + Number(dot.getAttribute("cy")) });
@@ -1378,7 +1378,7 @@ async function observeMixed(url, chromium, folder) {
     await page.mouse.move(edgeAt.x, edgeAt.y);
     await page.waitForFunction(() => {
       const layer = document.querySelector('.cell[data-cell="1"] .cursor-layer');
-      return Boolean(layer && !layer.hidden && layer.childElementCount > 0);
+      return Boolean(layer && !layer.hasAttribute("hidden") && window.getComputedStyle(layer).display !== "none" && layer.childElementCount > 0);
     }, null, { timeout: 15000 });
     const edgeDot = await cursorDotClient(page, 1);
     const edgeBack = edgeDot ? await volumeReadBack(page, 1, edgeDot.x, edgeDot.y) : null;
@@ -1410,7 +1410,7 @@ async function observeMixed(url, chromium, folder) {
     // the moved answer's facts reply is still in flight.
     await page.waitForFunction(() => {
       const layer = document.querySelector('.cell[data-cell="1"] .cursor-layer');
-      const dot = layer && !layer.hidden ? layer.querySelector("circle") : null;
+      const dot = layer && !layer.hasAttribute("hidden") ? layer.querySelector("circle") : null;
       if (!dot) return false;
       const box = document.querySelector('.cell[data-cell="1"]').getBoundingClientRect();
       const point = volumePoint(viewports[1], { clientX: box.left + Number(dot.getAttribute("cx")), clientY: box.top + Number(dot.getAttribute("cy")) });
@@ -1442,7 +1442,7 @@ async function observeMixed(url, chromium, folder) {
     await page.mouse.move(refAt.x, refAt.y);
     await page.waitForFunction(() => {
       const layer = document.querySelector('.cell[data-cell="3"] .cursor-layer');
-      return Boolean(layer && !layer.hidden && layer.childElementCount > 0);
+      return Boolean(layer && !layer.hasAttribute("hidden") && window.getComputedStyle(layer).display !== "none" && layer.childElementCount > 0);
     }, null, { timeout: 15000 });
     let refusalNote = await noteOf(page, 3);
     if (!refusalNote.includes("an MPR mode draws its plane in the volume worker")) {
@@ -1457,7 +1457,7 @@ async function observeMixed(url, chromium, folder) {
     await page.mouse.move(refAt.x, refAt.y);
     await page.waitForFunction(() => {
       const layer = document.querySelector('.cell[data-cell="3"] .cursor-layer');
-      return Boolean(layer && !layer.hidden && layer.childElementCount > 0);
+      return Boolean(layer && !layer.hasAttribute("hidden") && window.getComputedStyle(layer).display !== "none" && layer.childElementCount > 0);
     }, null, { timeout: 15000 });
     const holder = await page.locator('.cell[data-cell="3"]').boundingBox();
     await page.mouse.move(holder.x + holder.width * 0.5, holder.y + holder.height * 0.5);
@@ -1473,7 +1473,7 @@ async function observeMixed(url, chromium, folder) {
     await page.mouse.move(refAt.x, refAt.y);
     await page.waitForFunction(() => {
       const layer = document.querySelector('.cell[data-cell="3"] .cursor-layer');
-      return Boolean(layer && !layer.hidden && layer.childElementCount > 0);
+      return Boolean(layer && !layer.hasAttribute("hidden") && window.getComputedStyle(layer).display !== "none" && layer.childElementCount > 0);
     }, null, { timeout: 15000 });
     await choosePicker(page, page.locator('.cell[data-cell="3"] .mpr-select'), "axial");
     const entered = await cursorLayers(page);
@@ -1485,7 +1485,7 @@ async function observeMixed(url, chromium, folder) {
     await page.mouse.move(refAt.x, refAt.y);
     await page.waitForFunction(() => {
       const layer = document.querySelector('.cell[data-cell="3"] .cursor-layer');
-      return Boolean(layer && !layer.hidden && layer.childElementCount > 0);
+      return Boolean(layer && !layer.hasAttribute("hidden") && window.getComputedStyle(layer).display !== "none" && layer.childElementCount > 0);
     }, null, { timeout: 15000 });
     await choosePicker(page, page.locator('.cell[data-cell="3"] .mpr-select'), "stack");
     await page.waitForFunction(() => !viewports[3].mprMode, null, { timeout: 10000 });
@@ -1509,7 +1509,7 @@ async function observeMixed(url, chromium, folder) {
     await page.mouse.move(settleAt.x, settleAt.y);
     await page.waitForFunction(() => {
       const layer = document.querySelector('.cell[data-cell="2"] .cursor-layer');
-      return Boolean(layer && !layer.hidden && layer.childElementCount > 0);
+      return Boolean(layer && !layer.hasAttribute("hidden") && window.getComputedStyle(layer).display !== "none" && layer.childElementCount > 0);
     }, null, { timeout: 15000 });
     const settleNote = await cursorNoteOf(page, 2);
     if (settleNote !== "This oblique plane does not follow the cursor yet.") {

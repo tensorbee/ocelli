@@ -398,14 +398,30 @@ observations.
   by their renderer keep that specific unavailable state.
 - All tiers name unsupported source or unsettled canvas at invocation.
 
-## Tests, parity and documentation
+## Tests
 
-Appendix B names SR TID 1500 in Adapters. SC, KOS and the selected GSPS
-workflow require its own product evidence. Existing SR/KOS proof remains,
-with checks of the actual one-viewer action. No parity result follows from
-presence of a writer or HLD family row. Update `docs/lld/key-object.md`,
-`docs/lld/dicom-ingest.md`, `docs/lld/feature-availability.md`, More and Use.
-Feed measured user-facing claims to F-294's shared README pass.
+| Kind | Evidence | Fixture source |
+|---|---|---|
+| Rendered SC fixture | AC2 and AC6 check exact pixels, raster extent and source references using the existing native and browser checks. | DICOM PS3.3 A.8.1, C.8.6.1, C.8.6.2, C.12.4 and section 10.3. |
+| GSPS fixture | AC4 and AC9 check the accepted crop, annotation, contrast, polarity and exact restoration. | DICOM PS3.3 A.33.1, C.10.4, C.10.5, C.11.2.1.3.2, C.11.6, C.11.8 and C.11.11. |
+| Integrated browser | AC1 to AC7 use the numbered native and browser routes above. Appendix B identifies SR TID 1500. The selected SC, KOS and GSPS workflows use their own product evidence. | Existing generated and independently decoded fixtures. |
+| Performance | AC8 uses the existing benchmark subjects and ordinary scroll control. | The original synthetic release workloads and comparison bands. |
+
+## LLD impact
+
+Update `docs/lld/dicom-ingest.md` for the scoped GSPS reader and preview,
+`docs/lld/feature-availability.md` for capture tiers and named refusals,
+`docs/lld/key-object.md` for rendered Secondary Capture, and
+`docs/lld/public-api.md` for the Core writer and its options. Keep the
+four topics indexed in `docs/lld/README.md`.
+
+## User-facing documentation impact
+
+Update `examples/folder-viewer/src/more.html` and
+`examples/folder-viewer/src/use.html` for supported capture workflows,
+refusals and the local GSPS subset. Extend the existing document bullet in
+`README.md` to include rendered views and direct detailed instructions to
+the existing Use and More tabs. The package API is described in the LLD.
 
 ## Deviations
 

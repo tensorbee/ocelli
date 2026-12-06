@@ -1666,6 +1666,13 @@ impl Registry {
         Err(GraphError::CapacityExhausted)
     }
 
+    fn bound_surfaces_are_clean(&self) -> bool {
+        self.states
+            .iter()
+            .flatten()
+            .all(|state| !state.surface_bound || !state.dirty.any())
+    }
+
     fn state_mut(&mut self, id: ViewportId) -> Option<&mut SlotState> {
         self.states
             .get_mut(usize::try_from(id.0).unwrap_or(usize::MAX))
@@ -2050,6 +2057,15 @@ impl RenderGraph {
     /// [`GraphError::UnknownViewport`] for an id this graph never issued.
     pub fn dirty(&self, id: ViewportId) -> Result<Dirty, GraphError> {
         self.slot_state(id).map(|state| state.dirty)
+    }
+
+    /// A capture replay can submit only when it owns a settled surface
+    /// and an ordinary tick would leave the other surfaces untouched.
+    #[must_use]
+    pub fn can_replay_volume_capture(&self, id: ViewportId) -> bool {
+        self.slot_state(id).is_ok_and(|state| state.surface_bound)
+            && self.registry.bound_surfaces_are_clean()
+            && self.fusion.as_ref().is_none_or(|view| !view.needs_encode())
     }
 
     /// The sixteen camera floats last stored for this viewport.
@@ -8161,6 +8177,34 @@ mod tests {
         let chosen = Upload::preserving_format(Tier::B, missing);
         assert!(chosen.is_ok());
         assert_ne!(chosen.ok(), Some(wgpu::TextureFormat::Rgba8Unorm));
+    }
+
+    #[test]
+    fn a_dirty_bound_peer_blocks_replay_without_consuming_its_dirt() -> Result<(), super::GraphError>
+    {
+        let mut registry = Registry::new(3);
+        let held = registry.register(Pass::VolumeRaycast(any_volume()), StoredRoute::PreApplied)?;
+        let peer = registry.register(Pass::VolumeRaycast(any_volume()), StoredRoute::PreApplied)?;
+        let _inactive =
+            registry.register(Pass::VolumeRaycast(any_volume()), StoredRoute::PreApplied)?;
+        let held_state = registry
+            .state_mut(held)
+            .ok_or(super::GraphError::UnknownViewport)?;
+        held_state.surface_bound = true;
+        held_state.dirty.clear();
+        let peer_state = registry
+            .state_mut(peer)
+            .ok_or(super::GraphError::UnknownViewport)?;
+        peer_state.surface_bound = true;
+
+        assert!(!registry.bound_surfaces_are_clean());
+        let peer_state = registry
+            .state_mut(peer)
+            .ok_or(super::GraphError::UnknownViewport)?;
+        assert!(peer_state.dirty.any());
+        peer_state.dirty.clear();
+        assert!(registry.bound_surfaces_are_clean());
+        Ok(())
     }
 
     #[test]

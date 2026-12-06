@@ -21,6 +21,7 @@ mod frame_geometry;
 mod frame_index;
 mod frame_open;
 mod frame_presentation;
+mod grayscale_presentation_state;
 mod metadata;
 mod metadata_rows;
 mod multiframe;
@@ -29,6 +30,7 @@ mod overlay;
 mod overlay_part10;
 mod parse;
 mod provider;
+mod rendered_capture;
 mod rt_structure_set;
 mod seg_registration;
 #[cfg(not(target_arch = "wasm32"))]
@@ -76,6 +78,10 @@ pub use frame_presentation::{
     frame_has_modality_lut_sequence, frame_rescale, frame_voi_function, frame_window_slots,
     group_has, resolved_decimals, resolved_slots, resolved_text,
 };
+pub use grayscale_presentation_state::{
+    GrayscalePresentationState, PresentationArea, PresentationGraphic, PresentationStateError,
+    PresentationTarget, read_grayscale_presentation_state,
+};
 pub use metadata::{
     BulkDataUri, InlineBinary, MetadataElement, MetadataError, MetadataSet, MetadataValue,
     NullSlots, PersonName,
@@ -108,6 +114,7 @@ pub use provider::{
     MetadataRequest, ProviderAnswer, ProviderFn, ProviderId, ProviderRegistry,
     ProviderRegistryError, data_set_provider, file_meta_provider,
 };
+pub use rendered_capture::{VolumeCaptureSources, rendered_capture_provenance_json};
 pub use rt_structure_set::{
     RtContour, RtContourKind, RtRoi, RtStructureSet, RtStructureSetError,
     is_rt_structure_set_storage, read_rt_structure_set,

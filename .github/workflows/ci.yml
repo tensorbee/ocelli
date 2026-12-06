@@ -517,6 +517,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install "uv==0.11.19"
+      - run: uv sync --locked
       # F-208 AC14. The folder viewer's displayed aspect is measured in
       # headless Chromium through the benchmark harness's pinned Playwright,
       # so that install is the one made here. The gate builds the viewer in
@@ -531,6 +536,8 @@ jobs:
       # this step's gate invocation, inside the viewer-browser arm, before
       # any suite runs.
       - run: bin/ocelli.sh gate viewer-browser
+        env:
+          OCELLI_PYTHON: ${{ github.workspace }}/.venv/bin/python
 
 # The `guards-deep` JOB used to sit here, gated to push-to-main and
 # workflow_dispatch. The S03 review's ninth pass moved its one step into the

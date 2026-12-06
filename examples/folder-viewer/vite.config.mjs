@@ -21,8 +21,13 @@ export default defineConfig({
   },
   build: {
     rollupOptions: {
-      input: "src/viewer-select.tsx",
-      output: { entryFileNames: "viewer-select.js" },
+      input: {
+        "viewer-select": "src/viewer-select.tsx",
+        "rendered-capture": "src/rendered-capture.ts",
+      },
+      preserveEntrySignatures: "strict",
+      external: ["dcmjs"],
+      output: { entryFileNames: "[name].js", paths: { dcmjs: "/lib/dcmjs.js" } },
       onwarn(warning, warn) {
         if (warning.code === "MODULE_LEVEL_DIRECTIVE" && warning.message.includes('"use client"')) return;
         warn(warning);

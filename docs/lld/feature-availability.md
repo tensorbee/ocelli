@@ -1,6 +1,6 @@
 # Feature availability
 
-**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251, F-264, F-259, F-261, F-257
+**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251, F-264, F-259, F-261, F-257, F-258
 **Last updated:** 2026-12-06
 
 The contract every tier-gated feature declares, and the distinction between a
@@ -377,3 +377,33 @@ tier the run resolves and claim no other.
 There is no fixture or code test in this story because it changes no executable
 behavior. The conditional test rows in the approved plan apply only if stable
 operands are introduced, and they are not introduced.
+
+## Rendered image capture and grayscale presentation
+
+F-258 gives the Documents menu one explicit rendered Secondary Capture
+action. Local stack capture copies the settled image canvas, and a
+remote stack or volume worker sends one completed DICOM document. Tier
+A republishes its exact settled row in the same turn as its capture
+copy, and refuses replay while another bound surface needs a draw.
+Tier B copies the viewport's final per-cell bitmap. Tier C can capture
+the stack and acquired or MPR planes, with slab and 3D unavailable.
+The view's source and successful canvas extent must still match before
+encoding. Video, waveforms, fused views, 3D segmentation surfaces and
+unsettled views have named refusals. Volume capture retains bounded
+source references beside the voxels. Ordinary construction can
+release those references under residency pressure while keeping the
+displayed image. Later explicit capture names the missing reference.
+Detached fusion counts the previously held references toward its
+combined cap and preserves existing owners on budget refusal.
+
+Load document also accepts the scoped Grayscale Softcopy Presentation
+State of the selected local grayscale frame. The same canvas rules
+capture its applied crop, display values and pixel aspect when the exact
+ratio fits DICOM integer storage. Pixel-coordinate graphic ink remains in
+its separate display layer. Reopening a local single-frame grayscale
+Secondary Capture uses its pixel aspect for display fit.
+
+The standing viewer browser gate runs these document controls with
+independent pydicom readback. It exercises CPU volume capture by
+default. Set `OCELLI_F258_TIER=A` or `OCELLI_F258_TIER=B` on an equipped
+host to run that volume control on the actual GPU tier.

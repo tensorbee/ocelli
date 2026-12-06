@@ -31,8 +31,8 @@ use crate::measure::{
 use crate::preview::{
     CornerTokens, PreviewDecodeRefusal, ShutterState, decode_held, decode_held_with_status,
     decode_ticks, headers_json_with_recorded_order, inspect_post, merge_worker_phases, note_lookup,
-    note_write, phases, preview_frame_with_status, profiling, render_held, reset_phases,
-    validate_frame_request,
+    note_write, phases, preview_frame_with_status, profiling, render_grayscale_presentation,
+    render_held, reset_phases, validate_frame_request,
 };
 use crate::preview::{FRAME_LIST_CAP, UID_MAX_CHARS};
 use crate::segmentation::{self, AcquiredSegFrame, BasePreview, NativeSegError};
@@ -49,6 +49,8 @@ const HEADER_CAP: usize = 16 * 1024;
 /// One posted file. A multi-frame object arrives whole, so the cap is one
 /// gibibyte rather than a single decoded frame.
 const BODY_CAP: usize = 1024 * 1024 * 1024;
+const PRESENTATION_STATE_CAP: usize = 4 * 1024 * 1024;
+const PRESENTATION_OVERLAY_CAP: usize = 1024 * 1024;
 /// DICWEB qido route declared-body cap: two mebibytes.
 const DICWEB_QIDO_BODY_CAP: usize = 2 * 1024 * 1024;
 /// DICWEB instance route declared-body cap: thirty-two mebibytes.
@@ -163,6 +165,7 @@ struct Grey {
     row_spacing: Option<String>,
     column_spacing: Option<String>,
     spacing_source: &'static str,
+    pixel_aspect_ratio: Option<[i32; 2]>,
     edge_left: String,
     edge_right: String,
     edge_top: String,
@@ -658,6 +661,9 @@ fn route(
             let reply = acquired_seg_action(viewer, &request);
             retire_request_body(charge, request.body);
             (reply, None)
+        }
+        ("POST", "/presentation-state") => {
+            (presentation_route(viewer, request, stream, charge), None)
         }
         ("POST", "/waveform") => (waveform_route(viewer, request, stream, charge), None),
         ("POST", "/file") => (file_route(viewer, request, charge), None),
@@ -1230,6 +1236,14 @@ fn library_reply_through(
             "text/javascript; charset=utf-8",
             "library",
             "the viewer controls are not built. Run npm run build -w @ocelli/folder-viewer in the repository",
+        ),
+        "/lib/rendered-capture.js" => (
+            Some(LibraryPayload::File(
+                root.join("examples/folder-viewer/dist/rendered-capture.js"),
+            )),
+            "text/javascript; charset=utf-8",
+            "library",
+            "rendered capture is not built. Run npm run build -w @ocelli/folder-viewer in the repository",
         ),
         "/lib/dcmjs.js" => (
             Some(LibraryPayload::File(
@@ -3911,6 +3925,142 @@ fn preview_decode_reply(refusal: PreviewDecodeRefusal) -> Reply {
     }
 }
 
+fn presentation_error(code: &'static str) -> Reply {
+    text_reply(400, Some(code), "the presentation state was refused")
+}
+
+/// Three little-endian u32 fields plus the exact two Part 10 objects.
+fn presentation_inputs(body: &[u8]) -> Result<(&[u8], &[u8], u32), &'static str> {
+    const HEADER: usize = 12;
+    const BAD: &str = "presentation-state-envelope";
+    let word = |at: usize| {
+        body.get(at..at + 4)
+            .and_then(|raw| <[u8; 4]>::try_from(raw).ok())
+            .map(u32::from_le_bytes)
+    };
+    let source_len = word(0)
+        .and_then(|len| usize::try_from(len).ok())
+        .ok_or(BAD)?;
+    let state_len = word(4)
+        .and_then(|len| usize::try_from(len).ok())
+        .ok_or(BAD)?;
+    let frame = word(8).ok_or(BAD)?;
+    if state_len > PRESENTATION_STATE_CAP {
+        return Err("presentation-state-size");
+    }
+    let total = HEADER
+        .checked_add(source_len)
+        .and_then(|len| len.checked_add(state_len))
+        .ok_or(BAD)?;
+    if source_len == 0 || state_len == 0 || body.len() != total {
+        return Err(BAD);
+    }
+    let (source, state) = body
+        .get(HEADER..)
+        .and_then(|rest| rest.split_at_checked(source_len))
+        .ok_or(BAD)?;
+    Ok((source, state, frame))
+}
+
+fn presentation_route(
+    viewer: &Viewer,
+    request: Request,
+    stream: Option<&TcpStream>,
+    charge: &BodyCharge<'_>,
+) -> Reply {
+    if let Err(reason) = presentation_inputs(&request.body) {
+        retire_request_body(charge, request.body);
+        return presentation_error(reason);
+    }
+    let mut live = || stream.is_none_or(peer_open);
+    let Some(permit) = viewer.acquire_decode(None, &mut live) else {
+        retire_request_body(charge, request.body);
+        return busy_reply();
+    };
+    let inflight = viewer.inflight_counter();
+    let Some((reply, body)) = permit.call(move || {
+        let result = presentation_reply(&request.body, inflight);
+        (result, request.body)
+    }) else {
+        return busy_reply();
+    };
+    retire_request_body(charge, body);
+    match reply {
+        Ok(reply) => reply,
+        Err(reason) => presentation_error(reason),
+    }
+}
+
+fn presentation_reply(
+    body: &[u8],
+    inflight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> Result<Reply, &'static str> {
+    use ocelli_dicom::{
+        ParseError, ParseLimits, PresentationGraphic, parse_part10_with_limits,
+        read_grayscale_presentation_state,
+    };
+    const SIZE: &str = "presentation-state-size";
+    let (source, document, frame) = presentation_inputs(body)?;
+    let parsed = parse_part10_with_limits(
+        document,
+        &ParseLimits {
+            decoded_dataset_max: PRESENTATION_STATE_CAP,
+        },
+    )
+    .map_err(|error| match error {
+        ParseError::SizeLimit => SIZE,
+        _ => "presentation-state-part10",
+    })?;
+    let state = read_grayscale_presentation_state(&parsed).map_err(|error| error.code())?;
+    // The overlay travels in the reply body, never in a header. Rust checked
+    // these patient-image pixel-edge coordinates against the exact source.
+    let points = state
+        .graphics()
+        .iter()
+        .map(|graphic| match graphic {
+            PresentationGraphic::Polyline(points) => points.len(),
+            _ => 1,
+        })
+        .sum::<usize>();
+    if points > 32_768 {
+        return Err(SIZE);
+    }
+    let drawn = render_grayscale_presentation(source, frame, &state)?;
+    let graphics: Vec<_> = state
+        .graphics()
+        .iter()
+        .map(|graphic| match graphic {
+            PresentationGraphic::Point(point) => serde_json::json!(["point", point]),
+            PresentationGraphic::Polyline(points) => serde_json::json!(["polyline", points]),
+            PresentationGraphic::Text {
+                anchor,
+                anchor_visible,
+                text,
+            } => serde_json::json!(["text", anchor, anchor_visible, text]),
+        })
+        .collect();
+    let overlay = serde_json::to_vec(&serde_json::json!({
+        "offset": [drawn.area.column, drawn.area.row],
+        "spacing": drawn.area.spacing,
+        "pixelAspectRatio": state.pixel_aspect_ratio(),
+        "graphics": graphics,
+    }))
+    .map_err(|_| SIZE)?;
+    if overlay.len() > PRESENTATION_OVERLAY_CAP {
+        return Err(SIZE);
+    }
+
+    let mut reply = from_preview_with_source(Ok(drawn.preview), Some(drawn.source));
+    let overlay_size = u32::try_from(overlay.len()).map_err(|_| SIZE)?;
+    let extra = overlay.len() + size_of::<u32>();
+    reply.body.try_reserve_exact(extra).map_err(|_| SIZE)?;
+    let charge = InflightCharge::new(inflight, reply.body.capacity()).map_err(|_| SIZE)?;
+    reply.body.extend_from_slice(&overlay);
+    reply.body.extend_from_slice(&overlay_size.to_le_bytes());
+    reply.owner = Some(Box::new(ReplyOwner::Body { _charge: charge }));
+    Ok(reply)
+}
+
 /// Assemble one display reply, F-246. The preview carries the target extent
 /// in its width and height and the source extent beside it.
 fn from_display_preview(result: Result<DisplayPreview, PreviewDecodeRefusal>) -> Reply {
@@ -3948,6 +4098,7 @@ fn from_preview_with_source(
                     row_spacing: preview.facts.row_spacing,
                     column_spacing: preview.facts.column_spacing,
                     spacing_source: preview.facts.spacing_source,
+                    pixel_aspect_ratio: preview.facts.pixel_aspect_ratio,
                     edge_left: preview.facts.edge_left,
                     edge_right: preview.facts.edge_right,
                     edge_top: preview.facts.edge_top,
@@ -4293,6 +4444,9 @@ fn write_reply_by(
             head.push_str("X-Ocelli-Column-Spacing: ");
             head.push_str(column);
             head.push_str("\r\n");
+        }
+        if let Some([row, column]) = grey.pixel_aspect_ratio {
+            head.push_str(&format!("X-Ocelli-Pixel-Aspect-Ratio: {row}:{column}\r\n"));
         }
         head.push_str("X-Ocelli-Spacing-Source: ");
         head.push_str(grey.spacing_source);

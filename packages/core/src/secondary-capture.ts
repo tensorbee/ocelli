@@ -1,16 +1,21 @@
 /**
- * One 8-bit MONOCHROME2 Secondary Capture image.
+ * A single-frame Secondary Capture image from 8-bit display bytes.
  *
  * PS3.3 A.8.1 is the Secondary Capture Image IOD. The SOP class is
  * 1.2.840.10008.5.1.4.1.1.7. C.7.6.3 is the image pixel module.
  * C.8.6.2 Conversion Type is WSD, a workstation capture.
- * The pixel bytes are the caller's display bytes. This writer does not
- * window and it does not copy a patient module.
+ * Both writers use the caller's display bytes directly. The synthetic
+ * writer omits source context. The rendered writer carries the verified
+ * study context and references to the source images.
  */
 
 import dcmjs from "dcmjs";
 
-import { SECONDARY_CAPTURE_REQUEST_KEYS, refuseUnknownOptions } from "./options.js";
+import {
+  RENDERED_SECONDARY_CAPTURE_KEYS,
+  SECONDARY_CAPTURE_REQUEST_KEYS,
+  refuseUnknownOptions,
+} from "./options.js";
 import { part10 } from "./tid1500.js";
 
 const SOP_CLASS = "1.2.840.10008.5.1.4.1.1.7";
@@ -28,6 +33,41 @@ export type SecondaryCaptureImage = {
   columns: number;
   rows: number;
   pixels: Uint8Array;
+};
+
+/** PS3.3 C.7.1.1 and C.7.2.1 Type 2 fields from the source study. */
+export type SecondaryCaptureStudyIdentity = {
+  patientName?: string;
+  patientId?: string;
+  patientBirthDate?: string;
+  patientSex?: string;
+  studyDate?: string;
+  studyTime?: string;
+  referringPhysicianName?: string;
+  studyId?: string;
+  accession?: string;
+};
+
+type CaptureSource = {
+  series: string;
+  sopClass: string;
+  instance: string;
+  referencedFrame?: number;
+};
+
+/** Display bytes and references verified by the owner of one settled capture. */
+export type RenderedSecondaryCapture = {
+  sourceStudy: string;
+  sources: ReadonlyArray<CaptureSource>;
+  series: string;
+  instance: string;
+  columns: number;
+  rows: number;
+  format: "MONOCHROME2" | "RGB";
+  /** Pixel shape as the positive integer vertical:horizontal ratio (0028,0034). */
+  pixelAspectRatio?: readonly [number, number];
+  pixels: Uint8Array;
+  identity: SecondaryCaptureStudyIdentity;
 };
 
 type RecordValue = Record<string, unknown>;
@@ -175,6 +215,179 @@ export function writeSecondaryCapture(request: SecondaryCaptureRequest): Uint8Ar
   refuseUnknownOptions("SecondaryCaptureRequest", request, SECONDARY_CAPTURE_REQUEST_KEYS);
   try {
     return writeImage(request);
+  } catch {
+    return null;
+  }
+}
+
+export const MAX_CAPTURE_PIXELS = 8_388_608;
+const MAX_SOURCE_REFERENCES = 65_535;
+const MAX_IS = 2_147_483_647; // PS3.5 6.2, signed IS.
+const MAX_SHORT_VR_BYTES = 65_534;
+const MAX_UUID_DECIMAL = (1n << 128n) - 1n;
+const SOURCE_KEYS = ["series", "sopClass", "instance", "referencedFrame"] as const;
+const IDENTITY_KEYS = [
+  "patientName", "patientId", "patientBirthDate", "patientSex", "studyDate",
+  "studyTime", "referringPhysicianName", "studyId", "accession",
+] as const satisfies readonly (keyof SecondaryCaptureStudyIdentity)[];
+
+function captureUid(value: unknown): value is string {
+  if (typeof value !== "string" || !dicomUid(value)) return false;
+  const [root, child, ...rest] = value.split(".");
+  return child !== undefined && rest.length > 0 &&
+    (root === "2" || ((root === "0" || root === "1") && Number(child) <= 39));
+}
+
+function newCaptureUid(value: unknown): value is string {
+  return typeof value === "string" && /^2\.25\.(0|[1-9][0-9]{0,38})$/u.test(value) &&
+    BigInt(value.slice(5)) <= MAX_UUID_DECIMAL;
+}
+
+function identityText(value: unknown, limit: number): value is string {
+  return typeof value === "string" && value.length <= limit * 2 &&
+    !/[\\\p{Cc}\p{Cs}]/u.test(value) && Array.from(value).length <= limit;
+}
+
+function personName(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > 386) return false;
+  const groups = value.split("=");
+  return groups.length <= 3 && groups.every((group) =>
+    identityText(group, 64) && group.split("^").length <= 5);
+}
+
+function studyDate(value: unknown): value is string {
+  if (value === "") return true;
+  if (typeof value !== "string" || !/^[0-9]{8}$/u.test(value)) return false;
+  const year = Number(value.slice(0, 4));
+  const month = Number(value.slice(4, 6));
+  const day = Number(value.slice(6, 8));
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  return year > 0 && date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
+function studyIdentity(identity: SecondaryCaptureStudyIdentity): RecordValue | null {
+  refuseUnknownOptions("SecondaryCaptureStudyIdentity", identity, IDENTITY_KEYS);
+  const {
+    patientName = "", patientId = "", patientBirthDate = "", patientSex = "",
+    studyDate: date = "", studyTime = "", referringPhysicianName = "", studyId = "", accession = "",
+  } = identity;
+  if (
+    !personName(patientName) || !identityText(patientId, 64) || !studyDate(patientBirthDate) ||
+    !["", "M", "F", "O"].includes(patientSex) || !studyDate(date) ||
+    typeof studyTime !== "string" ||
+    (studyTime !== "" && !/^(?:[01][0-9]|2[0-3])(?:[0-5][0-9](?:(?:[0-5][0-9]|60)(?:\.[0-9]{1,6})?)?)?$/u.test(studyTime)) ||
+    !personName(referringPhysicianName) || !identityText(studyId, 16) || !identityText(accession, 16)
+  ) {
+    return null;
+  }
+  return {
+    SpecificCharacterSet: "ISO_IR 192",
+    PatientName: patientName,
+    PatientID: patientId,
+    PatientBirthDate: patientBirthDate,
+    PatientSex: patientSex,
+    StudyDate: date,
+    StudyTime: studyTime,
+    ReferringPhysicianName: referringPhysicianName,
+    StudyID: studyId,
+    AccessionNumber: accession,
+  };
+}
+
+function sourceImages(capture: RenderedSecondaryCapture): RecordValue[] | null {
+  if (!Array.isArray(capture.sources) || capture.sources.length < 1 ||
+      capture.sources.length > MAX_SOURCE_REFERENCES) return null;
+
+  const byInstance = new Map<string, {
+    series: string;
+    sopClass: string;
+    frames: Set<number> | null;
+    frameFieldBytes: number;
+  }>();
+  for (const source of capture.sources) {
+    refuseUnknownOptions("RenderedSecondaryCapture source", source, SOURCE_KEYS);
+    const { series, sopClass, instance, referencedFrame: frame } = source;
+    if (!captureUid(series) || !captureUid(sopClass) || !captureUid(instance) ||
+        series === capture.series || series === capture.instance ||
+        instance === capture.series || instance === capture.instance ||
+        (frame !== undefined && (!Number.isInteger(frame) || frame < 1 || frame > MAX_IS))) {
+      return null;
+    }
+    const previous = byInstance.get(instance);
+    if (previous === undefined) {
+      byInstance.set(instance, {
+        series, sopClass,
+        frames: frame === undefined ? null : new Set([frame]),
+        frameFieldBytes: frame === undefined ? 0 : String(frame).length,
+      });
+      continue;
+    }
+    if (previous.series !== series || previous.sopClass !== sopClass ||
+        previous.frames === null || frame === undefined || previous.frames.has(frame)) return null;
+    previous.frameFieldBytes += 1 + String(frame).length;
+    if (previous.frameFieldBytes > MAX_SHORT_VR_BYTES) return null;
+    previous.frames.add(frame);
+  }
+  // C.12.4 uses SOP pairs. PS3.3 10.3 attaches one or more frame numbers to a pair.
+  return Array.from(byInstance, ([instance, source]) => ({
+    ReferencedSOPClassUID: source.sopClass,
+    ReferencedSOPInstanceUID: instance,
+    ...(source.frames === null ? {} : { ReferencedFrameNumber: Array.from(source.frames) }),
+  }));
+}
+
+/** Write the exact packed raster of one settled view as a derived Secondary Capture. */
+export function writeRenderedSecondaryCapture(capture: RenderedSecondaryCapture): Uint8Array | null {
+  refuseUnknownOptions("RenderedSecondaryCapture", capture, RENDERED_SECONDARY_CAPTURE_KEYS);
+  try {
+    const { sourceStudy, series, instance, columns, rows, format, pixels, pixelAspectRatio } = capture;
+    if (pixelAspectRatio !== undefined && (!Array.isArray(pixelAspectRatio) ||
+        pixelAspectRatio.length !== 2 || ![pixelAspectRatio[0], pixelAspectRatio[1]].every((value) =>
+          Number.isInteger(value) && value >= 1 && value <= MAX_IS))) {
+      return null;
+    }
+    const count = pixelCount(columns, rows);
+    const samples = format === "RGB" ? 3 : 1;
+    if (!captureUid(sourceStudy) || !newCaptureUid(series) || !newCaptureUid(instance) ||
+        series === instance || series === sourceStudy || instance === sourceStudy ||
+        (format !== "MONOCHROME2" && format !== "RGB") || !(pixels instanceof Uint8Array) ||
+        count === null || count > MAX_CAPTURE_PIXELS || pixels.length !== count * samples) {
+      return null;
+    }
+    const identity = studyIdentity(capture.identity);
+    const sources = sourceImages(capture);
+    if (identity === null || sources === null) return null;
+    const dataset = {
+      ...identity,
+      SOPClassUID: SOP_CLASS,
+      SOPInstanceUID: instance,
+      StudyInstanceUID: sourceStudy,
+      SeriesInstanceUID: series,
+      SeriesNumber: "",
+      InstanceNumber: 1,
+      PatientOrientation: "",
+      ConversionType: "WSD",
+      ImageType: ["DERIVED", "SECONDARY"],
+      SourceImageSequence: sources,
+      SamplesPerPixel: samples,
+      PhotometricInterpretation: format,
+      ...(samples === 3 ? { PlanarConfiguration: 0 } : {}),
+      Rows: rows,
+      Columns: columns,
+      ...(pixelAspectRatio && pixelAspectRatio[0] !== pixelAspectRatio[1]
+        ? { PixelAspectRatio: Array.from(pixelAspectRatio) } : {}),
+      BitsAllocated: 8,
+      BitsStored: 8,
+      HighBit: 7,
+      PixelRepresentation: 0,
+      // dcmjs writes OB views from their backing buffer's start.
+      PixelData: pixels.byteOffset === 0 && pixels.byteLength === pixels.buffer.byteLength &&
+        pixels.buffer instanceof ArrayBuffer ? pixels : new Uint8Array(exactBuffer(pixels)),
+      _vrMap: { PixelData: "OB" },
+    };
+    return part10(dataset, SOP_CLASS, instance);
   } catch {
     return null;
   }

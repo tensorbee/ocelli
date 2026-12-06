@@ -2706,8 +2706,8 @@ pub fn publish_cpu_color(photometric: u32) -> Result<(), String> {
 /// existing `Session::last_meta` before any draw. The presentation handler
 /// requires this boolean, and an older supplied module that returns
 /// `undefined` is a named code 0 publication error on the shell side. The
-/// other existing publishers keep their unit ABI and discard the helper's
-/// boolean without a forwarding wrapper.
+/// image publishers keep their unit-return API. Its worker also has a
+/// stamped form for an explicitly qualified export.
 ///
 /// The video-worker build carries this export. The render and decode
 /// modules do not compile the export itself, while `CpuShade::Converted`,
@@ -2732,6 +2732,28 @@ pub fn publish_cpu_converted_rgb() -> Result<bool, String> {
 #[wasm_bindgen(js_name = publishCpuInteraction)]
 pub fn publish_cpu_interaction() -> Result<(), String> {
     publish_after(stage_interaction, false).map(|_| ())
+}
+
+/// The remote image worker uses this form to advance its capture stamp
+/// only after an actual blit. The other image publishers keep their API.
+/// Modes 0, 1 and 2 are grayscale, interleaved RGB and a grayscale
+/// interaction preview. A refused or idle draw advances no stamp.
+#[wasm_bindgen(js_name = publishCpuStamped)]
+pub fn publish_cpu_stamped(mode: u32) -> Result<bool, String> {
+    match mode {
+        0 => publish_after(stage_committed, true),
+        1 => publish_after(
+            |session| {
+                session
+                    .select_supported_color(1)
+                    .map_err(|error| error.to_string())?;
+                stage_color(session)
+            },
+            true,
+        ),
+        2 => publish_after(stage_interaction, false),
+        _ => Err("unknown cpu publication mode".to_owned()),
+    }
 }
 
 fn publish_after(

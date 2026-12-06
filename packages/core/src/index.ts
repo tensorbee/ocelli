@@ -269,8 +269,13 @@ export type { DocumentReference, ReportSource, TidGroups, TidSource } from "./ti
 export { readKeyObject, readKeyObjects, writeKeyObject, writeKeyObjects } from "./tid2010.js";
 export type { KeyObjectDocument, KeyObjectRequest, KeyObjects, KeyReference } from "./tid2010.js";
 
-export { readSecondaryCapture, writeSecondaryCapture } from "./secondary-capture.js";
-export type { SecondaryCaptureImage, SecondaryCaptureRequest } from "./secondary-capture.js";
+export { readSecondaryCapture, writeRenderedSecondaryCapture, writeSecondaryCapture } from "./secondary-capture.js";
+export type {
+  RenderedSecondaryCapture,
+  SecondaryCaptureImage,
+  SecondaryCaptureRequest,
+  SecondaryCaptureStudyIdentity,
+} from "./secondary-capture.js";
 
 export { disableElement, dispatchOnElement, enableElement } from "./seam.js";
 export type { ElementSeam, SeamEvent } from "./seam.js";

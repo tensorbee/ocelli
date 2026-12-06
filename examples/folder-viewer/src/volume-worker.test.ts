@@ -1446,6 +1446,149 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     });
   });
 
+  it("discards a volume capture superseded during encoder loading", async () => {
+    const encoderUrl = "/lib/rendered-capture.js";
+    const blob = new Blob(["synthetic document"], { type: "application/dicom" });
+    const encodeRenderedCanvas = vi.fn(() => ({ ok: true, name: "capture-2.25.1.dcm", blob }));
+    let markRequested = () => {};
+    let finishLoading = () => {};
+    const requested = new Promise<void>((resolve) => { markRequested = resolve; });
+    const loading = new Promise<void>((resolve) => { finishLoading = resolve; });
+    vi.doMock(encoderUrl, async () => {
+      markRequested();
+      await loading;
+      return { encodeRenderedCanvas };
+    });
+    const source = vi.fn(() => '{"sourceStudy":"2.25.1"}');
+    const fixture = makeGlue({ volume_capture_provenance: source });
+    try {
+      const realm = await bindCell(fixture);
+      const base = { viewport: 2, generation: 1, series: SERIES };
+      send(realm, { kind: "plane", id: 2, mode: 0, index: 0, horizontal: 0, vertical: 0, ...base });
+      await waitReply(2, "facts");
+      const payload = new Uint8Array(32);
+      new DataView(payload.buffer).setBigUint64(0, BigInt(RESIDENCY), true);
+      fixture.nextRing(ringBytes([{ kind: 6, viewport: 2, payload }]));
+      send(realm, { kind: "status", id: 8 });
+      await until(() => latestEntry((reply) => reply.kind === "events"), "presented source");
+      send(realm, { kind: "capture", id: 3, revision: 2, view: 0, ...base });
+      await requested;
+      send(realm, { kind: "plane", id: 4, mode: 0, index: 1, horizontal: 0, vertical: 0, ...base });
+      await waitReply(4, "facts");
+      fixture.nextRing(ringBytes([{ kind: 6, viewport: 2, payload }]));
+      send(realm, { kind: "status", id: 5 });
+      await until(() => fixture.calls.filter((call) => call === "volume_drain_events").length === 2 ? true : undefined,
+        "second publication");
+      finishLoading();
+
+      expect(await waitReply(3, "capture")).toMatchObject({ ok: false, name: "capture-superseded" });
+      expect(source).not.toHaveBeenCalled();
+      expect(encodeRenderedCanvas).not.toHaveBeenCalled();
+      send(realm, { kind: "capture", id: 6, revision: 4, view: 0, ...base });
+      expect(await waitReply(6, "capture")).toMatchObject({
+        ok: true, publication: 2, revision: 4, residencyId: RESIDENCY, viewport: 2,
+        width: 8, height: 4, blob,
+      });
+      expect(latestEntry((reply) => reply.id === 6)?.transfer).toEqual([]);
+      expect(source).toHaveBeenCalledExactlyOnceWith(RESIDENCY, 2, 0);
+      expect(encodeRenderedCanvas).toHaveBeenCalledTimes(1);
+    } finally {
+      finishLoading();
+      vi.doUnmock(encoderUrl);
+    }
+  });
+
+  it("fences an earlier Ray capture and counts only presented appearance changes", async () => {
+    const encoderUrl = "/lib/rendered-capture.js";
+    const blob = new Blob(["synthetic document"], { type: "application/dicom" });
+    const encodeRenderedCanvas = vi.fn(() => ({ ok: true, name: "capture-2.25.1.dcm", blob }));
+    let markRequested = () => {};
+    let finishLoading = () => {};
+    const requested = new Promise<void>((resolve) => { markRequested = resolve; });
+    const loading = new Promise<void>((resolve) => { finishLoading = resolve; });
+    vi.doMock(encoderUrl, async () => {
+      markRequested();
+      await loading;
+      return { encodeRenderedCanvas };
+    });
+    const source = vi.fn(() => '{"sourceStudy":"2.25.1"}');
+    const draw = (_input: DataView, reply: DataView) => {
+      reply.setBigUint64(4, BigInt(RESIDENCY), true);
+      reply.setFloat64(44, 1, true);
+      [8, 4, 1, 1].forEach((value, lane) => reply.setUint32(52 + lane * 4, value, true));
+      reply.setFloat64(68, 0.5, true);
+      reply.setBigUint64(84, 1n, true);
+      return true;
+    };
+    let presented = true;
+    const recover = vi.fn(async () => 1);
+    const apply = vi.fn((_input: DataView, reply: DataView) => {
+      reply.setUint32(4, RESIDENCY, true);
+      reply.setUint32(8, 1, true);
+      reply.setFloat32(16, 1, true);
+      reply.setUint32(28, Number(presented), true);
+      reply.setBigUint64(64, 2n, true);
+      return true;
+    });
+    try {
+      const realm = await bindCell(makeGlue({
+        volume_draw_rays: draw,
+        volume_ray_appearance: apply,
+        volume_capture_provenance: source,
+        volumeRecover: recover,
+      }));
+      const base = { viewport: 2, generation: 1, series: SERIES };
+      send(realm, { kind: "ray", id: 2, azimuthDeg: 0, elevationDeg: 0, panXmm: 0, panYmm: 0, zoom: 1, ...base });
+      send(realm, { kind: "status", id: 10 });
+      expect(await waitReply(2, "rayFacts")).toMatchObject({ ok: true });
+      send(realm, { kind: "capture", id: 3, revision: 2, view: 3, ...base });
+      await requested;
+
+      const appearance = { kind: "rayAppearance", residencyId: RESIDENCY,
+        change: { kind: "opacity", preset: "ramp" }, ...base };
+      send(realm, { ...appearance, id: 4 });
+      const applied = await waitReply(4, "rayAppearanceFacts");
+      expect(applied).toMatchObject({ ok: true, opacity: "ramp" });
+      expect(applied).not.toHaveProperty("presented");
+      finishLoading();
+      expect(await waitReply(3, "capture")).toMatchObject({ ok: false, name: "capture-superseded" });
+      expect(source).not.toHaveBeenCalled();
+      expect(encodeRenderedCanvas).not.toHaveBeenCalled();
+
+      const expectCurrentCapture = async (id: number, revision: number) => {
+        send(realm, { kind: "capture", id, revision, view: 3, ...base });
+        expect(await waitReply(id, "capture")).toMatchObject({
+          ok: true, publication: 2, revision, residencyId: RESIDENCY, viewport: 2, width: 8, height: 4, blob,
+        });
+      };
+      await expectCurrentCapture(5, 4);
+      presented = false;
+      send(realm, { ...appearance, id: 6 });
+      expect(await waitReply(6, "rayAppearanceFacts")).toMatchObject({ ok: true });
+      await expectCurrentCapture(7, 6);
+
+      apply.mockImplementationOnce((_input, reply) => {
+        reply.setUint32(0, 73, true);
+        return true;
+      });
+      send(realm, { ...appearance, id: 8 });
+      expect(await waitReply(8, "status")).toMatchObject({ ok: false, name: "ray-not-presented" });
+      await expectCurrentCapture(9, 8);
+      expect(source.mock.calls).toEqual(Array.from({ length: 3 }, () => [RESIDENCY, 2, 3]));
+
+      apply.mockImplementationOnce((_input, reply) => {
+        reply.setUint32(0, 32, true);
+        return true;
+      });
+      send(realm, { ...appearance, id: 11 });
+      expect(await waitReply(11, "status")).toMatchObject({ ok: false, name: "device-lost" });
+      expect(recover).toHaveBeenCalledOnce();
+    } finally {
+      finishLoading();
+      vi.doUnmock(encoderUrl);
+    }
+  });
+
   it("forwards no plane fields for a presented event that names no plane, D2", async () => {
     const fixture = makeGlue();
     // The no-plane mode `push_presented` writes when the worker cannot

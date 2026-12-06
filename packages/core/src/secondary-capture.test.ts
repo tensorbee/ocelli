@@ -4,7 +4,9 @@ import dcmjs from "dcmjs";
 
 import {
   readSecondaryCapture,
+  writeRenderedSecondaryCapture,
   writeSecondaryCapture,
+  type RenderedSecondaryCapture,
   type SecondaryCaptureRequest,
 } from "./secondary-capture.js";
 
@@ -148,5 +150,129 @@ describe("Secondary Capture", () => {
     const version = meta["00020001"]?.Value[0];
     expect(Array.from(new Uint8Array(version instanceof ArrayBuffer ? version : new ArrayBuffer(0)))).toEqual([0, 1]);
     expect(typeof meta["00020012"]?.Value[0]).toBe("string");
+  });
+});
+
+const rendered: RenderedSecondaryCapture = {
+  sourceStudy: "1.2.826.0.1.3680043.10.9000.1",
+  sources: [{
+    series: "1.2.826.0.1.3680043.10.9000.2",
+    sopClass: "1.2.840.10008.5.1.4.1.1.2.1",
+    instance: "1.2.826.0.1.3680043.10.9000.3",
+    referencedFrame: 3,
+  }],
+  series: "2.25.8901",
+  instance: "2.25.8902",
+  columns: 3,
+  rows: 1,
+  format: "RGB",
+  pixels: new Uint8Array([99, 7, 21, 51, 5, 17, 42, 250, 30, 2, 99]).subarray(1, -1),
+  identity: { patientName: "Synthétique^Fantôme", studyDate: "20240229", studyTime: "071423.51" },
+};
+
+describe("rendered Secondary Capture", () => {
+  it("writes vertical:horizontal aspect without calibration or a raster change", () => {
+    const plain = writeRenderedSecondaryCapture(rendered);
+    const square = writeRenderedSecondaryCapture({ ...rendered, pixelAspectRatio: [2, 2] });
+    expect(plain).not.toBeNull();
+    expect(square).toEqual(plain);
+
+    for (const pair of [[2, 1], [1, 2]] as const) {
+      const bytes = writeRenderedSecondaryCapture({ ...rendered, pixelAspectRatio: pair });
+      if (bytes === null || plain === null) throw new Error("expected capture");
+      const dataset = natural(bytes);
+      expect((dataset.PixelAspectRatio as number[]).map(Number)).toEqual(pair);
+      expect(dataset.PixelSpacing).toBeUndefined();
+      expect(dataset.ImagerPixelSpacing).toBeUndefined();
+      expect(dataset.ImageOrientationPatient).toBeUndefined();
+      expect(dataset.PixelData).toEqual(natural(plain).PixelData);
+    }
+    expect(writeRenderedSecondaryCapture({ ...rendered, pixelAspectRatio: [0, 1] })).toBeNull();
+    expect(writeRenderedSecondaryCapture({ ...rendered, pixelAspectRatio: [1, 1.5] })).toBeNull();
+    expect(writeRenderedSecondaryCapture({ ...rendered, pixelAspectRatio: [2147483648, 1] })).toBeNull();
+  });
+
+  it("writes the interleaved rendered raster and its frame reference", () => {
+    const bytes = writeRenderedSecondaryCapture(rendered);
+    if (bytes === null) throw new Error("expected bytes");
+    const dataset = natural(bytes);
+    expect(dataset).toMatchObject({
+      SOPClassUID: "1.2.840.10008.5.1.4.1.1.7",
+      SOPInstanceUID: rendered.instance,
+      StudyInstanceUID: rendered.sourceStudy,
+      SeriesInstanceUID: rendered.series,
+      ConversionType: "WSD",
+      ImageType: ["DERIVED", "SECONDARY"],
+      SamplesPerPixel: 3,
+      PhotometricInterpretation: "RGB",
+      PlanarConfiguration: 0,
+      Rows: 1,
+      Columns: 3,
+      StudyDate: "20240229",
+      StudyTime: "071423.51",
+      SourceImageSequence: [{
+        ReferencedSOPClassUID: rendered.sources[0]?.sopClass,
+        ReferencedSOPInstanceUID: rendered.sources[0]?.instance,
+        ReferencedFrameNumber: 3,
+      }],
+    });
+    expect(dataset.ImageOrientationPatient).toBeUndefined();
+    expect(dataset.WindowCenter).toBeUndefined();
+    const stored = dataset.PixelData;
+    const buffer = Array.isArray(stored) ? stored[0] : stored;
+    if (!(buffer instanceof ArrayBuffer)) throw new Error("expected bytes");
+    expect(Array.from(new Uint8Array(buffer))).toEqual([7, 21, 51, 5, 17, 42, 250, 30, 2, 0]);
+  });
+
+  it("groups two frames from the same instance and admits another image", () => {
+    const source = rendered.sources[0]!;
+    const bytes = writeRenderedSecondaryCapture({
+      ...rendered,
+      format: "MONOCHROME2",
+      pixels: new Uint8Array([201, 16, 93]),
+      sources: [
+        source,
+        { ...source, referencedFrame: 5 },
+        { series: source.series, sopClass: source.sopClass, instance: "2.25.8903" },
+      ],
+      identity: {},
+    });
+    if (bytes === null) throw new Error("expected bytes");
+    const dataset = natural(bytes);
+    expect(dataset.SamplesPerPixel).toBe(1);
+    expect(dataset.PlanarConfiguration).toBeUndefined();
+    expect(dataset.SourceImageSequence).toMatchObject([
+      { ReferencedSOPInstanceUID: source.instance, ReferencedFrameNumber: [3, 5] },
+      { ReferencedSOPInstanceUID: "2.25.8903" },
+    ]);
+    expect(dataset.PatientID).toBe("");
+    expect(dataset.PatientOrientation).toBe("");
+  });
+
+  it("refuses invalid provenance, identity or raster before encoding", () => {
+    const source = rendered.sources[0]!;
+    const invalid: Partial<RenderedSecondaryCapture>[] = [
+      { sourceStudy: "2.25.01" },
+      { sources: [] },
+      { sources: [{ ...source, referencedFrame: 0 }] },
+      { sources: [{ ...source, referencedFrame: 2_147_483_648 }] },
+      { sources: [source, source] },
+      { sources: [source, { ...source, referencedFrame: 5, series: "2.25.79" }] },
+      { instance: rendered.series },
+      { instance: source.instance },
+      { series: source.series },
+      { series: "2.25.340282366920938463463374607431768211456" },
+      { columns: 4096, rows: 2049, pixels: new Uint8Array() },
+      { pixels: new Uint8Array(8) },
+      { identity: { patientBirthDate: "20230229" } },
+      { identity: { studyTime: "246012" } },
+      { identity: { accession: "12345678901234567" } },
+      { identity: { patientName: "Synthetic\\Second" } },
+    ];
+    for (const change of invalid) {
+      expect(writeRenderedSecondaryCapture({ ...rendered, ...change })).toBeNull();
+    }
+    expect(() => writeRenderedSecondaryCapture({ ...rendered, unknown: 1 } as RenderedSecondaryCapture))
+      .toThrow("has no option");
   });
 });

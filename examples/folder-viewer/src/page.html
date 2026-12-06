@@ -269,6 +269,23 @@
   .view { image-rendering: pixelated; }
   .ink, .ref-lines { overflow: visible; }
   .ref-lines { pointer-events: none; }
+  .presentation-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+    display: grid;
+    place-items: center;
+    background: #000000;
+  }
+  .presentation-fit { position: relative; overflow: hidden; }
+  .presentation-fit canvas, .presentation-fit svg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }
+  .presentation-fit canvas { image-rendering: pixelated; }
+  .presentation-fit svg { pointer-events: none; }
   /* F-283 slice B. The lens disc floats over the picture and never takes
      the pointer itself, the press is placed by distance in onPointerDown. */
   .lens {
@@ -522,6 +539,10 @@
     transform: translateX(-50%);
     z-index: 5;
     display: flex;
+    flex-wrap: wrap;
+    box-sizing: border-box;
+    width: max-content;
+    max-width: calc(100% - 12px);
     gap: 6px;
     align-items: center;
     padding: 2px 6px;
@@ -529,9 +550,6 @@
     border-radius: 4px;
     font-size: 12px;
     box-sizing: border-box;
-    width: max-content;
-    max-width: calc(100% - 12px);
-    flex-wrap: wrap;
   }
   .fusion-controls:not([hidden]), .fusion-side:not([hidden]) {
     display: flex;
@@ -547,6 +565,12 @@
   }
   .fusion-side label { display: flex; align-items: center; gap: 3px; }
   .fusion-side input[type="checkbox"] { width: auto; }
+  /* Keep the lower stack image available to the cursor and image tools.
+     The Plane picker sits below the top orientation letter in Stack. */
+  .mpr-bar[data-mode="stack"] {
+    top: 30px;
+    bottom: auto;
+  }
   .mpr-bar input {
     width: 5em;
   }
@@ -1386,7 +1410,14 @@
       <button type="button" id="undo-button" disabled>Undo</button>
       <button type="button" id="redo-button" disabled>Redo</button>
       <button type="button" id="save-marks">Save marks</button>
-      <button type="button" id="load-marks">Load marks</button>
+      <details id="documents">
+        <summary>Documents</summary>
+        <div class="row">
+          <button type="button" id="load-marks">Load document</button>
+          <button type="button" id="capture-rendered">Capture rendered image</button>
+          <button type="button" id="clear-presentation">Clear presentation state</button>
+        </div>
+      </details>
     </div>
     <input id="marks-file" type="file" accept=".dcm,application/dicom" multiple hidden>
     <div class="row" id="swatches"></div>
@@ -1789,6 +1820,7 @@ const REMOTE_HEADERS_UNREAD = "the rows could not be read. Display again and reo
 // The SOP classes read as documents and left out of the series list:
 // Enhanced SR, Comprehensive SR, Comprehensive 3D SR and Key Object
 // Selection Document. `DOCUMENT_CLASSES` in mark-documents.mjs is the same list.
+const GSPS_CLASS = "1.2.840.10008.5.1.4.1.1.11.1";
 const DOCUMENT_CLASSES = [
   "1.2.840.10008.5.1.4.1.1.88.22",
   "1.2.840.10008.5.1.4.1.1.88.33",
@@ -2512,6 +2544,8 @@ function blankViewport(cell) {
     // beside paintedImage by adoptGrey and cleared beside it (review pass 6,
     // D2).
     paintedFile: null, paintedImage: null, paintedKey: null, paintedWindowWord: "", videoNotice: "", videoBound: false,
+    paintedRevision: 0, paintedRaster: false, pendingCapture: null,
+    presentationState: null, pendingPresentation: null,
     // F-280, review pass 5 D1. The draw the pump owes after yielding to a
     // choice epoch, set at the yield and cleared by any accepted paint, and
     // the choice epoch of the newest trial whose fetch is in flight, which
@@ -2580,6 +2614,7 @@ function blankViewport(cell) {
     mprCanvas: null, mprSpawn: -1, mprTransferred: false, mprSeriesKey: "",
     mprSentWidth: 0, mprSentHeight: 0, mprSentDpr: 0,
     mprPlaneDirty: false, mprWindowDirty: false, mprResizeDirty: false,
+    mprCaptureSent: null, mprCaptureReplied: null,
     mprProbeDirty: false, mprProbeColumn: -1, mprProbeRow: -1,
     // F-252. The mode and index the last accepted facts reply's plane
     // message carried, the commit rule's record of what the cell shows.
@@ -2652,7 +2687,10 @@ document.getElementById("source-synthetic").addEventListener("click", openSynthe
 // Leaving the page forgets every file this page load posted, in one beacon
 // a closing page still sends.
 window.addEventListener("pagehide", () => {
-  for (const vp of viewports) if (vp.signal || vp.signalRequest || vp.signalDisplayed) retireSignal(vp);
+  for (const vp of viewports) {
+    if (vp.pendingCapture) retireCapture(vp);
+    if (vp.signal || vp.signalRequest || vp.signalDisplayed) retireSignal(vp);
+  }
   closeFolderVideo();
   remotePairDisposeAll();
   // The volume worker's cohort dies with the page, the same rule the
@@ -3245,10 +3283,12 @@ function remoteLocalAction(vp) {
   return true;
 }
 
-// Called after the remote flag is set, before revealing its wrapper. Only
-// this viewport's unfinished local work is retired. Its committed image,
-// camera, window, series, positions and loadToken remain intact.
+// Called after the remote flag is set, before revealing its wrapper.
+// Keep this viewport's local base image, camera, window and position.
 function remotePrepareActivation(vp) {
+  // The presentation belongs to the local source. Retire its request
+  // along with its overlay so no reply can revive it after Show local.
+  if (vp.presentationState || vp.pendingPresentation) retirePresentation(vp);
   if (vp.signal || vp.signalRequest || vp.signalDisplayed) retireSignal(vp, Boolean(vp.signalDisplayed && vp.signal?.readyDone));
   vp.mainAbort.abort();
   vp.prefetchAbort.abort();
@@ -3650,7 +3690,7 @@ async function remoteDisplay(target, role = null) {
       frame: 0,
       frames: 0, selectedFrame: 0, queuedFrame: null, selectionId: 0, frameFailed: false,
       reconstructionRetry: false,
-      publishedFrame: null, publishedFacts: null,
+      publishedFrame: null, publishedFacts: null, captureStamp: null,
       facts: null,
       sourceKind: null, waveform: null, waveformPublished: false,
       remoteWindow: null,
@@ -5105,6 +5145,12 @@ function remoteSettleReply(pair, owner, reply, generation, intent, frame, choice
   }
   owner.publishedFrame = frame;
   owner.publishedFacts = owner.facts;
+  owner.captureStamp = reply.captureSettled === true && reply.captureFrame === frame &&
+    [reply.captureRevision, reply.captureWidth, reply.captureHeight].every((value) =>
+      Number.isSafeInteger(value) && value > 0)
+    ? { generation, intent, frame, choice, revision: reply.captureRevision,
+      width: reply.captureWidth, height: reply.captureHeight }
+    : null;
   showRemoteFrame(owner.vp, owner);
   if (!owner.done) { owner.done = true; owner.deferred.resolve(true); }
 }
@@ -5277,6 +5323,7 @@ function remoteReleaseRender(pair, owner) {
 // reply still reaches its finalizer and releases the generation it actually
 // acquired, while its ownership check keeps it from touching a newer source.
 function remoteShutdownOwner(owner) {
+  if (owner.vp?.pendingCapture?.owner === owner) retireCapture(owner.vp);
   if (owner.waveform) remoteClearWaveformInput(owner.vp, owner.waveform);
   owner.waveform = null; owner.waveformPublished = false;
   owner.presets = []; owner.presetGeneration = null;
@@ -5366,6 +5413,14 @@ function remoteDecodeReply(pair, data) {
   if (reply.kind === "trap") { remotePairPoisoned(pair); return; }
   if (reply.kind === "facts") return;
   if (reply.kind === "metadata") { remoteHeadersReply(pair, reply); return; }
+  if (reply.kind === "captureProvenance") {
+    const entry = pair.pending.get(reply.id);
+    if (entry?.worker === "decode" && entry.kind === "capture-provenance") {
+      pair.pending.delete(reply.id);
+      entry.handle(reply);
+    }
+    return;
+  }
   if (reply.kind === "checks-staged") {
     const entry = pair.pending.get(reply.id);
     if (entry?.worker === "decode" && entry.kind === "checks") {
@@ -5392,6 +5447,14 @@ function remoteRenderReply(pair, data) {
   if (reply.kind === "waveform") { remoteWaveformRelay(pair, reply); return; }
   if (reply.kind === "source-refused") { remoteWaveformRefused(pair, reply); return; }
   if (reply.kind === "canvas-fault") { remoteCanvasFault(pair, reply); return; }
+  if (reply.kind === "capture") {
+    const entry = pair.pending.get(reply.id);
+    if (entry?.worker === "render" && entry.kind === "capture") {
+      pair.pending.delete(reply.id);
+      entry.handle(reply);
+    }
+    return;
+  }
   if (reply.kind === "resize") {
     const entry = pair.pending.get(reply.id);
     if (entry?.worker === "render" && entry.kind === "resize"
@@ -5828,6 +5891,17 @@ document.getElementById("redo-button").addEventListener("click", () => {
   redoAnnotations();
 });
 document.getElementById("save-marks").addEventListener("click", saveMarks);
+document.getElementById("capture-rendered").addEventListener("click", captureRenderedImage);
+document.getElementById("clear-presentation").addEventListener("click", () => {
+  const vp = activeViewport();
+  if (!vp) return;
+  const cleared = retirePresentation(vp);
+  status.textContent = cleared ? "Cleared the presentation state." : "No presentation state is applied.";
+  const image = currentImage(vp);
+  if (cleared && segEditRevision(image, vp) && vp.paintedKey !== cacheKey(image, vp)) {
+    void showIndex(vp, vp.viewIndex);
+  }
+});
 document.getElementById("load-marks").addEventListener("click", () => {
   if (activeViewport()?.signalDisplayed && !remoteOwns(activeViewport())) { status.textContent = "Not available on a waveform."; return; }
   if (!remoteLocalAction(activeViewport())) return;
@@ -5842,7 +5916,7 @@ document.getElementById("marks-file").addEventListener("change", (event) => {
   const input = event.target;
   const files = Array.from(input.files || []);
   input.value = "";
-  if (files.length && remoteLocalAction(activeViewport())) readDocuments(files, currentGeneration, "");
+  if (files.length && remoteLocalAction(activeViewport())) void loadSelectedDocuments(files);
 });
 document.getElementById("edit-text").addEventListener("click", () => {
   const note = findNote(selected);
@@ -5979,7 +6053,8 @@ wrap.addEventListener("wheel", onWheel, { passive: false });
 // including a mark's own handler, and the press itself is not swallowed.
 wrap.addEventListener("pointerdown", activateUnder, true);
 wrap.addEventListener("pointerdown", (event) => {
-  if (event.target === noteInput || viewerPickerTarget(event)) return;
+  if (event.target === noteInput || viewerPickerTarget(event)
+      || event.target?.closest?.(".presentation-overlay")) return;
   const vp = activeViewport();
   // When an editing tool is selected, a mark or its handle must leave the
   // same image point available to the editor.
@@ -6919,7 +6994,7 @@ async function readFolder(fileList) {
   if (generation !== currentGeneration || opened !== openIds) return;
   // F-215. An SR or Key Object Selection is a document, not a series.
   const documents = found.filter((row) => DOCUMENT_CLASSES.includes((row.info || {}).sopClassUid));
-  groupSeries(found.filter((row) => !documents.includes(row)));
+  groupSeries(found.filter((row) => !documents.includes(row) && (row.info || {}).sopClassUid !== GSPS_CLASS));
   refillCompare();
   const skipText = skipped ? " Skipped " + skipped + " files that are not DICOM Part 10." : "";
   const failText = failed ? " " + failed + " files could not be read." : "";
@@ -7005,10 +7080,18 @@ function groupSeries(found) {
   if (masks) showAcquiredSegPicker(masks);
 }
 
+function segEditorPresentationReason(vp, historyStep = null) {
+  const owner = historyStep && viewports[historyStep.owner.cell];
+  return vp?.presentationState || owner?.presentationState
+    ? "Clear the presentation state to edit a segmentation." : "";
+}
+
 function segEditorReason(vp) {
   if (remoteOwns(vp)) return "Segmentation editing is unavailable on DICOMweb frames.";
   if (mprCell(vp)) return "Segmentation editing is unavailable on MPR and 3D views.";
   if (!vp || !currentImage(vp)) return "Open a local acquired image stack to edit a segmentation.";
+  const presentation = segEditorPresentationReason(vp);
+  if (presentation) return presentation;
   if (vp.tileMode || vp.signalDisplayed || videoImage(currentImage(vp)) || !drawable(currentImage(vp).info)) {
     return "Segmentation editing requires one local acquired image.";
   }
@@ -7227,7 +7310,8 @@ function commitAnnotationHistory(next) {
 
 async function runSegEdit(vp, action, view = null, historyStep = null) {
   if (segEditJob || (!historyStep && historyLocked())) return false;
-  if (!historyStep && segEditorReason(vp)) { segNotice.textContent = segEditorReason(vp); return false; }
+  const reason = historyStep ? segEditorPresentationReason(vp, historyStep) : segEditorReason(vp);
+  if (reason) { segNotice.textContent = reason; return false; }
   const session = historyStep?.session || segEditSession(vp);
   const owner = historyStep?.owner || { cell: vp.cell, image: currentImage(vp) };
   if (!session || !owner.image || !segSessionCurrent(session)) return false;
@@ -7237,7 +7321,7 @@ async function runSegEdit(vp, action, view = null, historyStep = null) {
   const seedRevision = session.revision === "0" && acquiredSeg?.series === session.series.key
     && acquiredSeg.kind === "seg-binary" ? acquiredSeg.revision : "";
   const settled = remoteDeferred();
-  const job = { session, settled: settled.promise };
+  const job = { session, cell: owner.cell, settled: settled.promise };
   segEditJob = job;
   syncSegEditor();
   syncHistoryButtons();
@@ -7915,9 +7999,16 @@ async function paintThumbs() {
 }
 
 function greyAspect(facts) {
-  if (!facts || !(facts.row > 0) || !(facts.column > 0) || facts.row === facts.column) return SQUARE_ASPECT;
-  const least = Math.min(facts.row, facts.column);
-  return { x: facts.column / least, y: facts.row / least };
+  const row = facts?.pixelAspectRatio?.[0] ?? facts?.row;
+  const column = facts?.pixelAspectRatio?.[1] ?? facts?.column;
+  if (!(row > 0) || !(column > 0) || row === column) return SQUARE_ASPECT;
+  const least = Math.min(row, column);
+  return { x: column / least, y: row / least };
+}
+
+function validPixelAspectRatio(pair) {
+  return Array.isArray(pair) && pair.length === 2 &&
+    pair.every((value) => Number.isInteger(value) && value >= 1 && value <= 2_147_483_647);
 }
 
 // Opens a series in one viewport at the image last shown for that series.
@@ -10015,6 +10106,8 @@ async function requestGrey(image, options) {
     // A reply that was on its way when the file was found changed carries
     // the old bytes, so no cache keeps it and no viewport paints it.
     if (changedFiles.has(image.file)) throw changedError();
+    const ratio = response.headers.get("X-Ocelli-Pixel-Aspect-Ratio")?.split(":").map(Number);
+    const greyPixelAspectRatio = validPixelAspectRatio(ratio) ? ratio : null;
     return {
       width,
       height,
@@ -10037,6 +10130,7 @@ async function requestGrey(image, options) {
         row: headerNumber(response, "X-Ocelli-Row-Spacing"),
         column: headerNumber(response, "X-Ocelli-Column-Spacing"),
         source: response.headers.get("X-Ocelli-Spacing-Source") || "",
+        pixelAspectRatio: greyPixelAspectRatio,
         left: response.headers.get("X-Ocelli-Edge-Left") || "",
         right: response.headers.get("X-Ocelli-Edge-Right") || "",
         top: response.headers.get("X-Ocelli-Edge-Top") || "",
@@ -10265,6 +10359,8 @@ function drawGrey(vp, grey) {
     return false;
   }
   paintGrey(vp.viewContext, dom.canvas, grey);
+  vp.paintedRevision += 1;
+  vp.paintedRaster = true;
   // F-248. The band repaint stays on both grey draw paths: the live window
   // drag arrives here through applyGrey, and the band moves with the counts
   // unchanged while no ask rides this hook.
@@ -10274,6 +10370,7 @@ function drawGrey(vp, grey) {
 
 function syncStage(vp) {
   const dom = vp.dom;
+  if (vp.presentationState && !presentationOwner(vp, vp.presentationState)) retirePresentation(vp);
   // An MPR cell shows the plane canvas the volume worker draws into, never
   // the stack stage: the stack canvas stays hidden and the dedicated
   // element shows once the worker holds it.
@@ -10697,9 +10794,15 @@ function paintOneToOne(vp, boxW, boxH, screenW, screenH, ox, oy) {
   // repaints the box when it lands.
   const buffer = oneToOneBuffer(vp, screenW, screenH);
   if (buffer) context.putImageData(buffer, ox, oy);
+  vp.paintedRevision += 1;
+  vp.paintedRaster = Boolean(buffer);
 }
 
 function layoutViewport(vp) {
+  if (vp.presentationState) {
+    if (presentationOwner(vp, vp.presentationState)) layoutPresentation(vp, vp.presentationState);
+    else retirePresentation(vp);
+  }
   if (remoteOwns(vp)) { remoteLayoutWaveform(vp); return; }
   if (vp.signal) { queueSignalDraw(vp, vp.signal); return; }
   // An MPR cell's picture is the plane canvas: the page sizes it from the
@@ -10931,6 +11034,8 @@ function layoutViewport(vp) {
       dom.canvas.width = vp.grey.width;
       dom.canvas.height = vp.grey.height;
       paintGrey(vp.viewContext, dom.canvas, vp.grey);
+      vp.paintedRevision += 1;
+      vp.paintedRaster = true;
     }
     vp.oneBacking = false;
     vp.paintOffsetX = 0;
@@ -15749,6 +15854,497 @@ function downloadDocument(written) {
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
+const CAPTURE_REFUSALS = {
+  "capture-extent": "The rendered image is too large or has no drawable extent.",
+  "capture-raster": "The rendered image could not be copied from its canvas.",
+  "capture-aspect": "The presentation pixel aspect cannot be represented in a Secondary Capture.",
+  "capture-source": "The source study or image reference could not be verified for capture.",
+  "capture-superseded": "The view changed before capture. Select a settled image to capture."
+};
+
+function settledLocalCaptureImage(vp) {
+  const image = vp.paintedImage;
+  return image && vp.paintedRaster && image === currentImage(vp) && !vp.owedDraw &&
+    !remoteOwns(vp) && !mprCell(vp) && !vp.signalDisplayed && !vp.signalRequest && !vp.tileMode &&
+    !videoImage(image) && !vp.dom.stage.hidden && vp.paintedFile === image.file &&
+    !changedFiles.has(image.file) && vp.paintedKey === cacheKey(image, vp) ? image : null;
+}
+
+function downloadCapture(capture) {
+  const url = URL.createObjectURL(capture.blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = capture.name;
+  link.hidden = true;
+  document.body.append(link);
+  try {
+    link.click();
+  } finally {
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+}
+
+function retireCapture(vp) {
+  const pending = vp.pendingCapture;
+  vp.pendingCapture = null;
+  if (pending?.pair) {
+    const { pair, id, renderGeneration } = pending;
+    const entry = pair.pending.get(id);
+    pair.pending.delete(id);
+    if (entry?.kind === "capture") {
+      remotePost(pair, "render", { kind: "cancel-capture", id, generation: renderGeneration });
+    }
+  }
+  if (pending?.volume) {
+    const { id, generation } = pending;
+    volumePending.delete(id);
+    volumeSend({ kind: "cancel-capture", id, viewport: vp.cell, generation }, null, null);
+  }
+}
+
+function remoteCaptureSettled(vp, owner, pair, stamp) {
+  if (!stamp || !remoteStillOwner(owner, pair) || owner.vp !== vp || owner.frameFailed ||
+      owner.sourceKind !== 0 || !vp.remoteDisplayed || vp.mprRemote ||
+      owner.captureStamp !== stamp || owner.frame !== stamp.frame ||
+      owner.publishedFrame !== stamp.frame || owner.queuedFrame !== null ||
+      owner.choice !== stamp.choice || owner.renderGeneration !== stamp.generation ||
+      owner.intent !== stamp.intent || pair.showBusy || pair.batch?.owner === owner) return false;
+  for (const entry of pair.pending.values()) {
+    if (entry.owner === owner && (entry.kind === "commands" || entry.kind === "settle")) return false;
+  }
+  return true;
+}
+
+function captureRemoteImage(vp) {
+  const owner = remoteOwnerAt(vp);
+  const pair = owner && remotePairs.get(owner.spawn);
+  const stamp = owner?.captureStamp;
+  if (owner?.sourceKind === 1) {
+    status.textContent = "Rendered capture is unavailable for video and waveforms.";
+    return;
+  }
+  if (!remoteCaptureSettled(vp, owner, pair, stamp)) {
+    status.textContent = "Select a settled image to capture.";
+    return;
+  }
+  const decodeId = remoteNextRpcId();
+  if (!decodeId) { status.textContent = "Rendered capture is unavailable."; return; }
+  const request = { owner, pair, id: decodeId, generation: currentGeneration, renderGeneration: stamp.generation };
+  vp.pendingCapture = request;
+  const current = () => vp.pendingCapture === request && request.generation === currentGeneration &&
+    activeViewport() === vp && remoteCaptureSettled(vp, owner, pair, stamp);
+  const complete = (text) => {
+    if (current()) status.textContent = text;
+    if (vp.pendingCapture === request) retireCapture(vp);
+  };
+  const unavailable = "Rendered capture is unavailable.";
+  const { studyUid: study, seriesUid: series, instanceUid: instance } = owner.identity;
+  pair.pending.set(decodeId, { worker: "decode", kind: "capture-provenance", owner, handle: (reply) => {
+    if (!current()) { complete(unavailable); return; }
+    const source = reply?.provenance?.sources?.[0];
+    const referencedFrame = owner.frames === 1 ? undefined : stamp.frame + 1;
+    if (reply?.kind !== "captureProvenance" || reply.decodeGeneration !== owner.decodeGeneration ||
+        reply.frame !== stamp.frame || reply.provenance?.sourceStudy !== study ||
+        source?.series !== series || source?.instance !== instance || source?.referencedFrame !== referencedFrame) {
+      complete(CAPTURE_REFUSALS["capture-source"]);
+      return;
+    }
+    const id = remoteNextRpcId();
+    if (!id) { complete(unavailable); return; }
+    request.id = id;
+    pair.pending.set(id, { worker: "render", kind: "capture", owner, handle: (encoded) => {
+      if (!current()) { complete(unavailable); return; }
+      if (encoded?.ok !== true || encoded.kind !== "capture" || encoded.generation !== stamp.generation ||
+          encoded.intent !== stamp.intent || encoded.frame !== stamp.frame || encoded.revision !== stamp.revision ||
+          !(encoded.blob instanceof Blob) || encoded.blob.type !== "application/dicom" ||
+          typeof encoded.name !== "string" || !/^capture-2\.25\.[0-9]+\.dcm$/u.test(encoded.name)) {
+        complete(CAPTURE_REFUSALS[encoded?.name] || unavailable);
+        return;
+      }
+      downloadCapture(encoded);
+      complete("Downloaded the rendered image.");
+    } });
+    const { generation, intent, frame, width, height, revision } = stamp;
+    if (!remotePost(pair, "render", { kind: "capture", id, generation, intent, frame, width, height,
+      revision, provenance: reply.provenance })) complete(unavailable);
+  } });
+  if (!remotePost(pair, "decode", { kind: "capture-provenance", id: decodeId,
+    decodeGeneration: owner.decodeGeneration, frame: stamp.frame, study, series, instance })) complete(unavailable);
+}
+
+function settledVolumeCapture(vp) {
+  return Boolean(mprCell(vp) && !vp.mprFusion && vp.mprMode !== "solid" && !vp.mprSegPending &&
+    !vp.mprResizeUnavailable &&
+    vp.mprShownSnap?.mode === vp.mprMode && vp.mprCanvas && vp.mprResidency &&
+    vp.mprSpawn === volumeSpawn && vp.mprCaptureSent !== null &&
+    vp.mprCaptureSent === vp.mprCaptureReplied && !vp.mprPlaneDirty &&
+    !vp.mprWindowDirty && !vp.mprResizeDirty && !vp.dom.mprWrap.hidden &&
+    (vp.mprShownSnap.mode !== "ray" || (vp.mprRayFacts && vp.mprRayFacts.residentBricks === vp.mprRayFacts.totalBricks)) &&
+    (!vp.mprRemote || vp.mprRemote.shown));
+}
+
+function captureVolumeImage(vp) {
+  if (vp.mprFusion) {
+    status.textContent = "Rendered capture is unavailable while this viewport is preparing or displaying fusion.";
+    return;
+  }
+  if (vp.mprMode === "solid") {
+    status.textContent = "Rendered capture is unavailable for 3D segmentation surfaces.";
+    return;
+  }
+  if (!settledVolumeCapture(vp)) {
+    status.textContent = "Select a settled image to capture.";
+    return;
+  }
+  const shown = vp.mprShownSnap;
+  const mode = shown.mode;
+  const view = mode === "ray" ? 3 : shown.slab ? 2 : mode === "acquired" && !shown.acquired ? 0 : 1;
+  const generation = vp.mprGeneration;
+  const residency = vp.mprResidency;
+  const revision = vp.mprCaptureSent;
+  const spawn = volumeSpawn;
+  const canvas = vp.mprCanvas;
+  const id = volumeNextId++;
+  const request = { id, generation, volume: true };
+  vp.pendingCapture = request;
+  const current = () => vp.pendingCapture === request && activeViewport() === vp &&
+    settledVolumeCapture(vp) && vp.mprShownSnap === shown && vp.mprCanvas === canvas &&
+    volumeSpawn === spawn && vp.mprGeneration === generation && vp.mprResidency === residency &&
+    vp.mprCaptureSent === revision;
+  const sent = volumeSend({ kind: "capture", id, generation, revision, view,
+    viewport: vp.cell, series: volumeViewportSeries(vp) }, null, (reply) => {
+    if (current()) {
+      if (reply?.kind === "capture" && reply.ok === true && reply.revision === revision &&
+          reply.residencyId === residency && reply.generation === generation && reply.viewport === vp.cell &&
+          Number.isSafeInteger(reply.publication) && reply.publication > 0 &&
+          Number.isInteger(reply.width) && reply.width > 0 && Number.isInteger(reply.height) && reply.height > 0 &&
+          reply.blob instanceof Blob && reply.blob.type === "application/dicom" &&
+          typeof reply.name === "string" && /^capture-2\.25\.[0-9]+\.dcm$/u.test(reply.name)) {
+        downloadCapture(reply);
+        status.textContent = "Downloaded the rendered image.";
+      } else {
+        status.textContent = CAPTURE_REFUSALS[reply?.name] || "Rendered capture is unavailable.";
+      }
+    }
+    if (vp.pendingCapture === request) vp.pendingCapture = null;
+  });
+  if (!sent && vp.pendingCapture === request) {
+    vp.pendingCapture = null;
+    status.textContent = "Rendered capture is unavailable.";
+  }
+}
+
+async function captureRenderedImage() {
+  const vp = activeViewport();
+  if (!vp) { status.textContent = "Select a settled image to capture."; return; }
+  retireCapture(vp);
+  if (vp.signalDisplayed || vp.signalRequest || (!remoteOwns(vp) && videoImage(currentImage(vp)))) {
+    status.textContent = "Rendered capture is unavailable for video and waveforms.";
+    return;
+  }
+  if (mprCell(vp)) { captureVolumeImage(vp); return; }
+  if (remoteOwns(vp)) { captureRemoteImage(vp); return; }
+  const image = settledLocalCaptureImage(vp);
+  if (!image) { status.textContent = "Select a settled image to capture."; return; }
+  const presentation = vp.presentationState;
+  const pixelAspectRatio = presentation?.pixelAspectRatio;
+  if (presentation && !validPixelAspectRatio(pixelAspectRatio)) {
+    status.textContent = CAPTURE_REFUSALS["capture-aspect"];
+    return;
+  }
+  const canvas = presentation?.canvas || vp.dom.canvas;
+  const request = { generation: currentGeneration, revision: vp.paintedRevision, width: canvas.width, height: canvas.height };
+  vp.pendingCapture = request;
+  const current = () => vp.pendingCapture === request && activeViewport() === vp &&
+    currentGeneration === request.generation && vp.paintedRevision === request.revision &&
+    vp.presentationState === presentation && canvas === (presentation?.canvas || vp.dom.canvas) &&
+    canvas.width === request.width && canvas.height === request.height && settledLocalCaptureImage(vp) === image;
+  try {
+    const owner = await import("/lib/rendered-capture.js");
+    if (!current()) return;
+    const source = markImage(image);
+    const frame = source.frames > 1 ? source.frame + 1 : undefined;
+    if (!Number.isInteger(source.frame) || !Number.isInteger(source.frames) ||
+        source.frame < 0 || source.frame >= source.frames) {
+      status.textContent = CAPTURE_REFUSALS["capture-source"];
+      return;
+    }
+    const result = owner.encodeRenderedCanvas(canvas, {
+      ...(pixelAspectRatio ? { pixelAspectRatio } : {}),
+      sourceStudy: source.study,
+      sources: [{
+        series: source.series,
+        sopClass: source.sopClass,
+        instance: source.sopInstance,
+        ...(frame === undefined ? {} : { referencedFrame: frame })
+      }],
+      identity: {
+        patientName: source.patientName,
+        patientId: source.patientId,
+        studyDate: source.studyDate,
+        studyTime: source.studyTime,
+        accession: source.accession
+      }
+    });
+    if (!current()) return;
+    if (!result.ok) { status.textContent = CAPTURE_REFUSALS[result.name]; return; }
+    downloadCapture(result);
+    status.textContent = "Downloaded the rendered image.";
+  } catch {
+    if (current()) status.textContent = "Rendered capture is unavailable.";
+  } finally {
+    if (vp.pendingCapture === request) vp.pendingCapture = null;
+  }
+}
+
+const GSPS_BYTES_CAP = 4 * 1024 * 1024;
+const GSPS_OVERLAY_CAP = 1024 * 1024;
+const GSPS_META_PREFIX = 16 * 1024;
+const LONG_META_VR = new Set(["OB", "OD", "OF", "OL", "OV", "OW", "SQ", "SV", "UC", "UN", "UR", "UT", "UV"]);
+
+// Only route the selection by its PS3.10 file meta. The native action still
+// validates both datasets, their identities, and the complete presentation.
+function isPresentationDocument(prefix) {
+  if (prefix.byteLength < 140) return false;
+  const record = new DataView(prefix);
+  if (record.getUint32(128) !== 0x4449434d) return false;
+  for (let offset = 132; offset + 8 <= prefix.byteLength;) {
+    if (record.getUint16(offset, true) !== 2) return false;
+    const vr = String.fromCharCode(record.getUint8(offset + 4), record.getUint8(offset + 5));
+    const long = LONG_META_VR.has(vr);
+    if (long && offset + 12 > prefix.byteLength) return false;
+    const length = long ? record.getUint32(offset + 8, true) : record.getUint16(offset + 6, true);
+    const start = offset + (long ? 12 : 8);
+    if (start + length > prefix.byteLength) return false;
+    if (record.getUint16(offset + 2, true) === 2) {
+      if (vr !== "UI" || length !== GSPS_CLASS.length + GSPS_CLASS.length % 2) return false;
+      let index = 0;
+      for (; index < GSPS_CLASS.length; index += 1) {
+        if (record.getUint8(start + index) !== GSPS_CLASS.charCodeAt(index)) return false;
+      }
+      return index === length || record.getUint8(start + index) === 0;
+    }
+    offset = start + length;
+  }
+  return false;
+}
+
+function retirePresentation(vp) {
+  vp.pendingPresentation?.abort.abort();
+  vp.pendingPresentation = null;
+  const applied = vp.presentationState;
+  if (!applied) return false;
+  vp.presentationState = null;
+  applied.root.remove();
+  applied.canvas.width = 0;
+  applied.canvas.height = 0;
+  if (vp.cell === activeCell) syncSegEditor();
+  return true;
+}
+
+function presentationOwner(vp, state) {
+  return currentGeneration === state.generation && vp.paintedImage === state.image &&
+    currentImage(vp) === state.image && !changedFiles.has(state.image.file) &&
+    !remoteOwns(vp) && !mprCell(vp) && !vp.signalDisplayed && !vp.signalRequest && !vp.tileMode;
+}
+
+function layoutPresentation(vp, state) {
+  const scale = fitScale({ dom: vp.dom, rotation: 0, aspectX: state.aspect.x, aspectY: state.aspect.y },
+    state.canvas.width, state.canvas.height);
+  state.fit.style.width = state.canvas.width * state.aspect.x * scale + "px";
+  state.fit.style.height = state.canvas.height * state.aspect.y * scale + "px";
+}
+
+function buildPresentation(vp, request, result) {
+  const { width, height, bytes, offset, aspect, pixelAspectRatio, graphics } = result;
+  const root = document.createElement("div");
+  root.className = "presentation-overlay";
+  root.addEventListener("pointerdown", (event) => {
+    event.stopPropagation();
+    setActive(vp.cell);
+  });
+  const fit = document.createElement("div");
+  fit.className = "presentation-fit";
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("presentation-state-canvas");
+  const image = context.createImageData(width, height);
+  fillGreyImage(image, bytes, 1);
+  context.putImageData(image, 0, 0);
+
+  const ink = document.createElementNS(SVGNS, "svg");
+  ink.setAttribute("aria-label", "Presentation state annotations");
+  ink.setAttribute("viewBox", [offset[0], offset[1], width, height].join(" "));
+  ink.setAttribute("preserveAspectRatio", "none");
+  const appendPoint = ([x, y]) => {
+    const point = document.createElementNS(SVGNS, "circle");
+    point.setAttribute("cx", x);
+    point.setAttribute("cy", y);
+    point.setAttribute("r", "0.12");
+    point.setAttribute("fill", "#ffd75f");
+    ink.append(point);
+  };
+  for (const [kind, geometry, visible, label] of graphics) {
+    if (kind === "point") {
+      appendPoint(geometry);
+    } else if (kind === "polyline") {
+      const line = document.createElementNS(SVGNS, "polyline");
+      line.setAttribute("points", geometry.map((point) => point.join(",")).join(" "));
+      line.setAttribute("stroke", "#ffd75f");
+      line.setAttribute("vector-effect", "non-scaling-stroke");
+      line.setAttribute("fill", "none");
+      ink.append(line);
+    } else {
+      const [x, y] = geometry;
+      const text = document.createElementNS(SVGNS, "text");
+      text.setAttribute("x", x);
+      text.setAttribute("y", y);
+      text.setAttribute("font-size", String(Math.max(0.15, height / 32)));
+      text.setAttribute("fill", "#ffd75f");
+      for (const [index, line] of label.split(/\r\n|\n|\r/u).entries()) {
+        const row = document.createElementNS(SVGNS, "tspan");
+        row.setAttribute("x", x);
+        if (index > 0) row.setAttribute("dy", "1.15em");
+        row.textContent = line;
+        text.append(row);
+      }
+      if (visible) appendPoint(geometry);
+      ink.append(text);
+    }
+  }
+  fit.append(canvas, ink);
+  root.append(fit);
+  const state = { generation: request.generation, image: request.image, root, fit, canvas, aspect, pixelAspectRatio };
+  layoutPresentation(vp, state);
+  return state;
+}
+
+async function readPresentationReply(response, image) {
+  const width = headerNumber(response, "X-Ocelli-Width");
+  const height = headerNumber(response, "X-Ocelli-Height");
+  const columns = headerNumber(response, "X-Ocelli-Source-Width");
+  const rows = headerNumber(response, "X-Ocelli-Source-Height");
+  const total = headerNumber(response, "Content-Length");
+  const count = width * height;
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1 ||
+      columns !== Number(image.info.columns) || rows !== Number(image.info.rows) || count > DISPLAY_TARGET_CAP ||
+      headerNumber(response, "X-Ocelli-Frame") !== image.frame ||
+      headerNumber(response, "X-Ocelli-Channels") !== 1 ||
+      !Number.isInteger(total) || total < count + 4 || total > count + GSPS_OVERLAY_CAP + 4) {
+    throw new Error("presentation-state-reply");
+  }
+  const buffer = await response.arrayBuffer();
+  if (buffer.byteLength !== total || new DataView(buffer).getUint32(total - 4, true) !== total - 4 - count) {
+    throw new Error("presentation-state-reply");
+  }
+  const { offset, spacing, pixelAspectRatio, graphics } = JSON.parse(new TextDecoder("utf-8", { fatal: true })
+    .decode(new Uint8Array(buffer, count, total - count - 4)));
+  const pair = (point) => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite);
+  if (!pair(spacing) || spacing.some((value) => value <= 0) ||
+      (pixelAspectRatio !== null && !validPixelAspectRatio(pixelAspectRatio))) {
+    throw new Error("presentation-state-reply");
+  }
+  const [row, column] = pixelAspectRatio ?? spacing;
+  const aspect = greyAspect({ row, column });
+  if (![width * aspect.x, height * aspect.y].every((value) => Number.isFinite(value) && value > 0)) {
+    throw new Error("presentation-state-reply");
+  }
+  const inImage = (point) => pair(point) && point[0] >= 0 && point[0] <= columns && point[1] >= 0 && point[1] <= rows;
+  if (!pair(offset) || !offset.every(Number.isInteger) || offset[0] < 0 || offset[1] < 0 ||
+      offset[0] + width > columns || offset[1] + height > rows ||
+      !Array.isArray(graphics) || graphics.length > 256 || !graphics.every((record) => {
+        if (!Array.isArray(record)) return false;
+        const [kind, geometry, visible, label] = record;
+        if (kind === "point") return record.length === 2 && inImage(geometry);
+        if (kind === "polyline") return record.length === 2 && Array.isArray(geometry) &&
+          geometry.length >= 2 && geometry.length <= 2048 && geometry.every(inImage);
+        return kind === "text" && record.length === 4 && inImage(geometry) &&
+          typeof visible === "boolean" && typeof label === "string" && label.length <= 1024;
+      })) {
+    throw new Error("presentation-state-reply");
+  }
+  return { width, height, offset, aspect, pixelAspectRatio, graphics, bytes: new Uint8Array(buffer, 0, count) };
+}
+
+async function loadSelectedDocuments(files) {
+  const vp = activeViewport();
+  const generation = currentGeneration;
+  const request = { image: vp && settledLocalCaptureImage(vp), generation, revision: vp?.paintedRevision,
+    abort: new AbortController() };
+  if (vp) {
+    vp.pendingPresentation?.abort.abort();
+    vp.pendingPresentation = request;
+  }
+  const selected = () => generation === currentGeneration && activeViewport() === vp &&
+    (!vp || vp.pendingPresentation === request) && !request.abort.signal.aborted;
+  const current = () => selected() && request.image && vp.paintedRevision === request.revision &&
+    settledLocalCaptureImage(vp) === request.image;
+  try {
+    const checked = await Promise.all(files.map(async (file) => {
+      try { return isPresentationDocument(await file.slice(0, GSPS_META_PREFIX).arrayBuffer()); }
+      catch { return false; }
+    }));
+    if (!checked.some(Boolean)) {
+      if (generation === currentGeneration && !request.abort.signal.aborted) await readDocuments(files, generation, "");
+      return;
+    }
+    if (!selected()) return;
+    if (files.length !== 1) { status.textContent = "Select one presentation state at a time."; return; }
+    if (!current()) { status.textContent = "Select a settled local grayscale image."; return; }
+    const image = request.image;
+    const file = files[0];
+    if (!image.info.monochrome) { status.textContent = "Select a settled local grayscale image."; return; }
+    if (!file.size || file.size > GSPS_BYTES_CAP || image.file.size + file.size + 12 > 1024 * 1024 * 1024) {
+      status.textContent = "The presentation state or source exceeds the viewer limit.";
+      return;
+    }
+    const header = new DataView(new ArrayBuffer(12));
+    header.setUint32(0, image.file.size, true);
+    header.setUint32(4, file.size, true);
+    header.setUint32(8, image.frame, true);
+    const response = await fetch("/presentation-state", {
+      method: "POST",
+      body: new Blob([header, image.file, file], { type: "application/octet-stream" }),
+      signal: request.abort.signal
+    });
+    if (!current()) {
+      void response.body?.cancel().catch(() => {});
+      return;
+    }
+    if (!response.ok) {
+      const name = response.headers.get("X-Ocelli-Error");
+      void response.body?.cancel().catch(() => {});
+      status.textContent = name && /^presentation-state-[a-z0-9-]+$/u.test(name)
+        ? "Presentation state refused (" + name + ")." : "The presentation state was refused.";
+      return;
+    }
+    const decoded = await readPresentationReply(response, image);
+    if (segEditJob?.cell === vp.cell) await segEditJob.settled;
+    if (!current()) return;
+    const next = buildPresentation(vp, request, decoded);
+    if (!current()) return;
+    const previous = vp.presentationState;
+    vp.dom.cell.append(next.root);
+    vp.presentationState = next;
+    cancelSegGesture();
+    hideSegCursor(vp);
+    syncSegEditor();
+    if (previous) {
+      previous.root.remove();
+      previous.canvas.width = 0;
+      previous.canvas.height = 0;
+    }
+    status.textContent = "Applied the presentation state.";
+  } catch {
+    if (current()) status.textContent = "The presentation state could not be applied.";
+  } finally {
+    if (vp?.pendingPresentation === request) vp.pendingPresentation = null;
+  }
+}
+
 async function saveMarks() {
   if (activeViewport()?.signalDisplayed && !remoteOwns(activeViewport())) { status.textContent = "Not available on a waveform."; return; }
   if (!remoteLocalAction(activeViewport())) return;
@@ -18177,6 +18773,7 @@ function setLayout(columns, rows, mprSource, forReading = false) {
     if (vp.dom.cell.hidden !== !shown) vp.dom.cell.hidden = !shown;
     if (shown) continue;
     volumeFusionSourceLeaving(vp);
+    if (vp.pendingCapture) retireCapture(vp);
     releaseVideoCell(vp);
     const oldSignal = vp.signal;
     const heldSignal = oldSignal && vp.signalDisplayed && oldSignal.readyDone && signalCurrent(vp, oldSignal, true) ? oldSignal : null;
@@ -18254,6 +18851,7 @@ function setActive(cell) {
   const old = viewports[activeCell];
   cancelSegGesture();
   hideSegCursor(old);
+  if (old?.pendingCapture) retireCapture(old);
   const remote = remoteOwnerAt(old);
   if (remote?.waveform) remoteClearWaveformInput(old, remote.waveform);
   stopPlay();
@@ -19634,7 +20232,7 @@ function drawCursor(vp, clientX, clientY, ticket) {
     dot.setAttribute("r", "4");
     nodes.push(dot);
     layer.replaceChildren(...nodes);
-    if (layer.hidden) layer.hidden = false;
+    layer.removeAttribute("hidden");
   });
 }
 
@@ -19649,7 +20247,7 @@ function clearCursor(vp) {
   const dom = vp && vp.dom;
   if (dom && dom.cursor) {
     if (dom.cursor.childElementCount) dom.cursor.replaceChildren();
-    if (!dom.cursor.hidden) dom.cursor.hidden = true;
+    dom.cursor.setAttribute("hidden", "");
   }
   if (vp) cursorPending.delete(vp.cell);
   // D3, review pass 2: the cursor's own note goes with the layer, and the
@@ -20283,6 +20881,16 @@ function volumeViewportSeries(vp) {
 function volumeSend(message, transfer, onReply) {
   const worker = volumeWorker;
   if (!worker) return false;
+  switch (message.kind) {
+    case "stage": case "construct": case "plane": case "slab": case "ray":
+    case "window": case "resize": case "release": case "rayAppearance":
+    case "seg-selection": case "solid-camera": case "solid-resize":
+    case "fusion-prepare": case "fusion": case "fusion-release": {
+      const vp = viewports[message.viewport];
+      if (vp?.mprGeneration === message.generation) vp.mprCaptureSent = message.id;
+      break;
+    }
+  }
   if (onReply) volumePending.set(message.id, onReply);
   try {
     worker.postMessage(message, transfer || []);
@@ -20323,6 +20931,12 @@ function volumeReply(message, source) {
   if (message.kind === "trap") { volumeTrap(); return; }
   if (message.kind === "events") { volumeEvents(message.events); return; }
   if (message.kind === "solid-fallback") { volumeSolidFallback(message); return; }
+  if (Number.isInteger(message.viewport) && Number.isSafeInteger(message.id)) {
+    const vp = viewports[message.viewport];
+    if (vp?.mprCaptureSent === message.id && vp.mprGeneration === message.generation) {
+      vp.mprCaptureReplied = message.id;
+    }
+  }
   const resume = Number.isSafeInteger(message.id) ? volumePending.get(message.id) : null;
   if (resume) {
     volumePending.delete(message.id);
@@ -20528,6 +21142,8 @@ function volumeFusionLeave(vp, redraw) {
   if (fusion.front.remote) volumeFusionCancelRemote(fusion);
   volumeFusionRelease(vp, fusion, fusion.serial);
   if (redraw && (fusion.applied || fusion.inFlight)) {
+    vp.mprCaptureSent = null;
+    vp.mprCaptureReplied = null;
     vp.mprPlaneDirty = true;
     if (vp.mprMode === "ray") {
       // Retiring the displayed pair also cancels an unsettled ray trial.
@@ -21230,6 +21846,7 @@ function volumeEnterCell(vp, mode, remoteSource) {
 // because a transferred element cannot get a 2D context again.
 function volumeLeaveCell(vp) {
   if (!mprCell(vp)) return;
+  if (vp.pendingCapture?.volume) retireCapture(vp);
   volumeFusionSourceLeaving(vp);
   if ((vp.mprMode === "ray" || vp.mprMode === "solid") && drag?.volumeRay && drag.cell === vp.cell) drag = null;
   vp.mprRayFacts = null;
@@ -22485,6 +23102,7 @@ function syncVolumeBar(vp) {
   if (dom.mprBar.hidden !== !shown) dom.mprBar.hidden = !shown;
   if (!shown) return;
   const mode = vp.mprMode || "stack";
+  if (dom.mprBar.dataset.mode !== mode) dom.mprBar.dataset.mode = mode;
   const ray = mode === "ray";
   if (dom.mprRayReset) dom.mprRayReset.hidden = !ray && mode !== "solid";
   if (dom.mprRayAppearance) {
@@ -22626,6 +23244,7 @@ function volumeTrap() {
     if (vp.mprFusion?.front.remote) vp.mprFusion.front.controller.abort();
     vp.mprFusion = null;
     if (!mprCell(vp) || !vp.dom) continue;
+    if (vp.pendingCapture?.volume) retireCapture(vp);
     if ((vp.mprMode === "ray" || vp.mprMode === "solid") && drag?.volumeRay && drag.cell === vp.cell) drag = null;
     vp.mprGeneration += 1;
     vp.mprSeg = null;

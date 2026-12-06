@@ -96,6 +96,7 @@
    OffscreenCanvas, requestAnimationFrame, PerformanceObserver */
 
 import { newRemoteObservationPage } from "./dicomweb.mjs";
+import { expectVolumeCapture } from "./documents.mjs";
 import { choosePicker } from "./select-picker.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
@@ -1006,7 +1007,48 @@ async function betweenSlicesCpuResize(page, cell, toggle, position, gpu) {
   console.log("F-261 tier C: a failed resize preserved the old bitmap, accepted resize used one blit, and Window restored authority after rollback refused");
 }
 
-async function betweenSlicesLostResize(page, cell, position, gpu) {
+// The fixture assigns SOP suffixes 1, 2 and 3 at z20, z0 and z10.
+// Derived SourceImageSequence follows the volume's increasing spatial order.
+const FRACTIONAL_SPATIAL_INSTANCES = [2, 3, 1];
+
+function expectFractionalCapture(page, output, seriesNumber, instances) {
+  return expectVolumeCapture(page, output, instances, {
+    study: STUDY, series: `2.25.2619.${seriesNumber}`, nonconstant: false,
+  });
+}
+
+async function refuseFractionalCapture(page) {
+  const button = page.getByRole("button", { name: "Capture rendered image" });
+  if (!(await button.isVisible())) await page.locator("#documents summary").click();
+  let downloads = 0;
+  const countDownload = () => { downloads += 1; };
+  page.on("download", countDownload);
+  await page.evaluate(() => {
+    const original = URL.createObjectURL;
+    let count = 0;
+    URL.createObjectURL = function (blob) {
+      if (blob.type === "application/dicom") count += 1;
+      return original.call(URL, blob);
+    };
+    window.__f258ReadCaptureUrls = () => {
+      URL.createObjectURL = original;
+      return count;
+    };
+  });
+  try {
+    await clearLog(page);
+    await button.click();
+    await page.getByText("Select a settled image to capture.", { exact: true }).waitFor();
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.deepEqual((await log(page)).filter(({ dir, m }) => dir === "out" && m.kind === "capture"), []);
+    assert.equal(downloads, 0);
+  } finally {
+    page.off("download", countDownload);
+    assert.equal(await page.evaluate(() => window.__f258ReadCaptureUrls()), 0);
+  }
+}
+
+async function betweenSlicesLostResize(page, cell, position, gpu, captureOutput) {
   await page.locator("#layout").click();
   await page.getByRole("menuitem", { name: "2 by 1" }).click();
   await pickSeries(page, 1, 1);
@@ -1054,6 +1096,7 @@ async function betweenSlicesLostResize(page, cell, position, gpu) {
   const secondLoss = await refuseBetweenSlicesResize(page, canvas, target, gpu);
   assert.equal(secondLoss.refusal.name, "fractional-resize-unpresented");
   assert.equal(await readout.isVisible(), false);
+  if (captureOutput) await refuseFractionalCapture(page);
   await clearLog(page);
   const invert = page.locator("#invert");
   await invert.click();
@@ -1068,6 +1111,12 @@ async function betweenSlicesLostResize(page, cell, position, gpu) {
   assert.equal(await position.inputValue(), "0.5");
   assert.equal(await readout.textContent(), heldReadout);
   assert.deepEqual(await planeMessages(page), []);
+
+  if (captureOutput) {
+    await expectFractionalCapture(page, captureOutput, 2, FRACTIONAL_SPATIAL_INSTANCES);
+    assert.equal(await planeFingerprint(page, 1), peer);
+    console.log("F-258 Tier B fractional capture refused with no worker request, object URL or download during bitmap loss. Window recovered the same plane and its captured canvas matched all three source instances.");
+  }
 
   const heldWindowed = await planeFingerprint(page, 0);
   const peerExtent = await page.evaluate(() => [viewports[1].mprCanvas.width, viewports[1].mprCanvas.height]);
@@ -1296,7 +1345,7 @@ Object.defineProperty(self.navigator, "gpu", { value: undefined });
 })();
 `;
 
-async function betweenSlicesSpatialOrder(url, chromium, tier = "C") {
+async function betweenSlicesSpatialOrder(url, chromium, tier = "C", captureOutput = null) {
   const folder = mkdtempSync(join(tmpdir(), "ocelli-f261-fractional-"));
   const args = { A: GPU_ARGS, B: BETWEEN_WEBGL_ARGS, C: TIER_C_ARGS }[tier];
   const browser = await chromium.launch({ args });
@@ -1338,6 +1387,7 @@ async function betweenSlicesSpatialOrder(url, chromium, tier = "C") {
         assert.equal(observedGl, tier === "B", JSON.stringify(gpu));
         if (tier === "C") assert.ok(gpu.every((line) => !line.endsWith(" resolved")), JSON.stringify(gpu));
         assert.equal(await toggle.isEnabled(), true);
+        if (captureOutput) await expectFractionalCapture(page, captureOutput, 1, [1]);
       }
       await clearLog(page);
       await toggle.check();
@@ -1356,6 +1406,10 @@ async function betweenSlicesSpatialOrder(url, chromium, tier = "C") {
       // The second series gives 2*101.5-100=103 at c=101.5,w=9.
       // Each is 0.75 of the display range, 191.25 before byte rounding.
       await waitBetweenSlicesByte(page, 191);
+      if (captureOutput && series === 1) {
+        await expectFractionalCapture(page, captureOutput, 1, FRACTIONAL_SPATIAL_INSTANCES);
+        console.log("F-258 acquired and fractional captures matched the canvas and distinguished single-instance from same-study provenance.");
+      }
       if (series === 1) await page.locator("#toggle-cross").click();
       await clearLog(page);
       const box = await canvas.boundingBox();
@@ -1403,7 +1457,7 @@ async function betweenSlicesSpatialOrder(url, chromium, tier = "C") {
       console.log("F-261 tier C: tool refusal, rejected draw recovery, resize, window, source generation and nonuniform IPP asserted");
     } else {
       await betweenSlicesGpuRollback(page, cell, position, tier, gpu);
-      if (tier === "B") await betweenSlicesLostResize(page, cell, position, gpu);
+      if (tier === "B") await betweenSlicesLostResize(page, cell, position, gpu, captureOutput);
     }
     console.log(`F-261 tier ${tier}: display and spatial order, half-step batch, physical byte 191 and both modality probes asserted`);
   } finally {
@@ -2957,6 +3011,15 @@ async function main() {
     }
     if (process.argv.includes("--between-slices-recover-a")) {
       await betweenSlicesGpuRecovery(server.url, chromium);
+      return;
+    }
+    if (process.argv.includes("--fractional-capture-b")) {
+      const output = mkdtempSync(join(tmpdir(), "ocelli-f258-fractional-capture-"));
+      try {
+        await betweenSlicesSpatialOrder(server.url, chromium, "B", output);
+      } finally {
+        rmSync(output, { recursive: true, force: true });
+      }
       return;
     }
     const betweenTier = ["A", "B", "C"].find((tier) =>

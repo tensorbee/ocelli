@@ -47,7 +47,7 @@ Gates
   gate --all             every gate, including the GPU and corpus tiers
 
 Environment
-  OCELLI_PYTHON          interpreter with pydicom for `gate corpus-tests`,
+  OCELLI_PYTHON          interpreter with pydicom for corpus and viewer documents checks,
                          CI override, local default is .venv/bin/python
   OCELLI_AGENT           recorded in the provenance trailer
 USAGE
@@ -67,7 +67,7 @@ GATES=(
   "errors|no|error codes agree across Rust, TypeScript and the registry (HLD 23)"
   "panic|no|the wasm panic record survives the trap and needs no export (HLD 23)"
   "bench|no|the benchmark harness's registry, refusals and pins (E1.6, HLD 26)"
-  "viewer-browser|no|the folder viewer in headless Chromium: aspect.mjs, readout.mjs, link.mjs, view-tools.mjs, forget.mjs, window.mjs, corners.mjs, changed.mjs, marks.mjs, marks-tools.mjs, marks-history.mjs, conformance.mjs, colour.mjs, overlays.mjs, auto.mjs, histogram.mjs, dicomweb.mjs, priors.mjs, one-to-one.mjs, preferences.mjs, window-link.mjs, waveform.mjs, waveform-refusals.mjs, waveform-readouts.mjs, waveform-decimation.mjs, remote-display.mjs, worker.mjs, interpolation.mjs, remote-waveform.mjs at DPR1/2, waveform-boundary.mjs, waveform-geometry.mjs, waveform-painters.mjs, waveform-lifecycle.mjs, metadata.mjs, compare.mjs, mpr.mjs, cursor.mjs, slab.mjs, segmentation.mjs acquired, Tier C MPR and editing, fusion.mjs, volume-ray.mjs and launcher.mjs (F-208, F-209, F-283, F-226, F-213, F-267, F-224, F-215, F-225, F-239, F-227, F-245, F-204, F-205, F-202, F-265, F-248, F-263, F-247, F-280, F-249, F-250, F-284, F-203, F-246, F-252, F-253, F-254, F-255, F-251, F-264, F-257)"
+  "viewer-browser|no|the folder viewer in headless Chromium: aspect.mjs, readout.mjs, link.mjs, view-tools.mjs, forget.mjs, window.mjs, corners.mjs, changed.mjs, marks.mjs, marks-tools.mjs, marks-history.mjs, documents.mjs, conformance.mjs, colour.mjs, overlays.mjs, auto.mjs, histogram.mjs, dicomweb.mjs, priors.mjs, one-to-one.mjs, preferences.mjs, window-link.mjs, waveform.mjs, waveform-refusals.mjs, waveform-readouts.mjs, waveform-decimation.mjs, remote-display.mjs, worker.mjs, interpolation.mjs, remote-waveform.mjs at DPR1/2, waveform-boundary.mjs, waveform-geometry.mjs, waveform-painters.mjs, waveform-lifecycle.mjs, metadata.mjs, compare.mjs, mpr.mjs, cursor.mjs, slab.mjs, segmentation.mjs acquired, Tier C MPR and editing, fusion.mjs, volume-ray.mjs and launcher.mjs (F-208, F-209, F-283, F-226, F-213, F-267, F-224, F-215, F-225, F-239, F-227, F-245, F-204, F-205, F-202, F-265, F-248, F-263, F-247, F-280, F-249, F-250, F-284, F-203, F-246, F-252, F-253, F-254, F-255, F-251, F-264, F-257, F-258)"
   "provenance|no|source-provenance policy, read-blocked projects (HLD C.2.1)"
   "licences|no|one allowlist over Rust, npm and Python manifests"
   "licences-wheels|no|installed Python wheels and the libraries they bundle"
@@ -341,6 +341,11 @@ run_gate() {
                    echo "Run: npm ci" >&2
                    return 1
                  fi
+                 viewer_browser_python="${OCELLI_PYTHON:-$ROOT/.venv/bin/python}"
+                 if ! "$viewer_browser_python" -c 'import numpy, pydicom'; then
+                   echo "Install the viewer Documents check dependencies with uv sync --locked, or set OCELLI_PYTHON." >&2
+                   return 1
+                 fi
                  # These normal-worker consumers use the current tree's Core
                  # leaf modules and the release WASM builds, the render and
                  # volume packs included. A missing asset is an error,
@@ -399,6 +404,11 @@ run_gate() {
                    import { ensureViewerBinary } from "./tools/bench/src/viewer_work.mjs";
                    process.stdout.write(await ensureViewerBinary("release", true));
                  ')" &&
+                 OCELLI_PYTHON="$viewer_browser_python" F258_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/documents.mjs &&
+                 OCELLI_PYTHON="$viewer_browser_python" F258_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/documents.mjs --gsps-browser &&
+                 OCELLI_PYTHON="$viewer_browser_python" F258_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/documents.mjs --remote-capture &&
+                 OCELLI_F258_TIER="${OCELLI_F258_TIER:-C}" OCELLI_PYTHON="$viewer_browser_python" F258_VIEWER_BINARY="$viewer_browser_binary" \
+                   node examples/folder-viewer/tests/browser/documents.mjs --volume-capture &&
                  node examples/folder-viewer/tests/browser/window-link.mjs &&
                  node examples/folder-viewer/tests/browser/window-link.mjs --browser --viewer "$viewer_browser_binary" &&
                  F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform.mjs &&

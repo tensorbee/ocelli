@@ -87,6 +87,7 @@ use web_sys::OffscreenCanvas;
 #[cfg(target_arch = "wasm32")]
 mod ray;
 mod ray_appearance;
+mod retained_capture;
 // The typed MPR provider is independently qualified before the draw bridge.
 mod segmentation;
 
@@ -779,6 +780,8 @@ struct Residency {
     /// that holds stack position `p`, `u32::MAX` where no slice holds it.
     stack_slice: Vec<u32>,
     seg_sources: Option<Vec<segmentation::SourcePlane>>,
+    /// Bounded export references from the very slices placed in this residency.
+    capture_sources: Option<ocelli_dicom::VolumeCaptureSources>,
     /// The series' Frame of Reference UID, PS3.3 C.7.4.1.1.1, from the
     /// grouped candidate. A missing UID already refuses the construct, so
     /// a residency always carries one, and the cursor's UID rule compares
@@ -792,6 +795,23 @@ struct Residency {
     /// page consumes.
     #[cfg(test)]
     sampled: Vec<usize>,
+}
+
+impl Residency {
+    fn capture_source_bytes(&self) -> u64 {
+        self.capture_sources
+            .as_ref()
+            .map_or(0, |sources| sources.heap_bytes() as u64)
+    }
+
+    fn required_bytes(&self) -> u64 {
+        self.bytes - self.capture_source_bytes()
+    }
+
+    fn drop_capture_sources(&mut self) {
+        self.bytes = self.required_bytes();
+        self.capture_sources = None;
+    }
 }
 
 /// The outstanding bulk slot. The ticket, not the address, is the
@@ -2201,11 +2221,15 @@ impl VolumeWorker {
             self.link_cell(viewport, id);
             return Ok(u32::try_from(id).unwrap_or(0));
         }
-        let built = self.build_residency(series, self.residency_budget, retain_seg_sources)?;
+        let mut built = self.build_residency(series, self.residency_budget, retain_seg_sources)?;
         // Choose all victims before dropping any. Refusal keeps the old
-        // residency and the staged bodies available for retry.
-        self.evict_for(built.bytes, viewport)
+        // residency and staged bodies. Only the required volume and its
+        // segmentation geometry can displace another residency.
+        self.evict_for(built.required_bytes(), viewport)
             .map_err(VolumeRefusal::Volume)?;
+        if self.resident_bytes().saturating_add(built.bytes) > self.residency_budget {
+            built.drop_capture_sources();
+        }
         let id = self.install_residency(built, stamp, Some(viewport));
         self.link_cell(viewport, id);
         Ok(u32::try_from(id).unwrap_or(0))
@@ -2350,6 +2374,19 @@ impl VolumeWorker {
         } else {
             None
         };
+        let source_bytes = seg_sources.as_ref().map_or(0, |sources| {
+            sources
+                .capacity()
+                .saturating_mul(size_of::<segmentation::SourcePlane>())
+        });
+        let required = volume
+            .data
+            .len()
+            .checked_add(source_bytes)
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(VolumeRefusal::Decode)?;
+        let capture_budget = usize::try_from(budget.saturating_sub(required)).unwrap_or(usize::MAX);
+        let mut capture_sources: Option<ocelli_dicom::VolumeCaptureSources> = None;
         // Pass 2, one slice at a time in the public order: parse again for
         // the Pixel Data, decode the frame through the one codec edge,
         // native or encapsulated, unpack through the library's one reader,
@@ -2361,6 +2398,14 @@ impl VolumeWorker {
                 .map(|entry| &entry.body)
                 .ok_or(VolumeRefusal::Decode)?;
             let parsed = parse_body(body)?;
+            if sorted == 0 {
+                capture_sources =
+                    ocelli_dicom::VolumeCaptureSources::start(&parsed, slices, capture_budget);
+            } else if let Some(sources) = capture_sources.as_mut()
+                && sources.push(&parsed, capture_budget).is_none()
+            {
+                capture_sources = None;
+            }
             // The plane's initial window reads sorted slice 0's file window
             // and its VOI LUT Function, PS3.3 C.11.2, from the projected
             // headers the plane records came from.
@@ -2451,16 +2496,12 @@ impl VolumeWorker {
             let index = u32::try_from(sorted).map_err(|_| VolumeRefusal::Decode)?;
             volume.place(index, &bytes).map_err(VolumeRefusal::Volume)?;
         }
-        let source_bytes = seg_sources.as_ref().map_or(0, |sources| {
-            sources
-                .capacity()
-                .saturating_mul(size_of::<segmentation::SourcePlane>())
-        });
-        let bytes = volume
-            .data
-            .len()
-            .checked_add(source_bytes)
-            .and_then(|bytes| u64::try_from(bytes).ok())
+        let bytes = required
+            .checked_add(
+                capture_sources
+                    .as_ref()
+                    .map_or(0, |sources| sources.heap_bytes() as u64),
+            )
             .ok_or(VolumeRefusal::Decode)?;
         let dims = volume.dims;
         // The plane's initial window, PS3.3 C.11.2: sorted slice 0's file
@@ -2502,6 +2543,7 @@ impl VolumeWorker {
             dims,
             stack_slice,
             seg_sources,
+            capture_sources,
             // The series' Frame of Reference UID, from the grouped
             // candidate the construct already refuses a missing UID of.
             frame_of_reference: candidate.frame_of_reference.clone(),
@@ -2703,9 +2745,9 @@ impl VolumeWorker {
             .fold(0, u64::saturating_add)
     }
 
-    /// Make room for `needed` bytes among the residencies, evicting the
-    /// least recently used first until the summed residency bytes plus
-    /// `needed` fit the budget.
+    /// Make room for the new required bytes. Optional export references
+    /// cannot determine which ordinary residency is evicted. Only reclaim
+    /// references after the required allocation is known to fit.
     ///
     /// The coordinator ruling on slice C2a review D1: eviction is a cost
     /// the asking cell pays and never one it imposes on another cell, so
@@ -2726,8 +2768,16 @@ impl VolumeWorker {
     /// so a construct that is then refused has evicted nothing and the
     /// refused event is the only event about it.
     fn evict_for(&mut self, needed: u64, viewport: u32) -> Result<(), VolumeError> {
-        let resident = self.resident_bytes();
-        if resident.saturating_add(needed) <= self.residency_budget {
+        if self.resident_bytes().saturating_add(needed) <= self.residency_budget {
+            return Ok(());
+        }
+        let required = self
+            .residencies
+            .iter()
+            .map(Residency::required_bytes)
+            .fold(0, u64::saturating_add);
+        if required.saturating_add(needed) <= self.residency_budget {
+            self.reclaim_optional_capture_sources(needed);
             return Ok(());
         }
         // The candidates, least recently used first. A stable sort keeps
@@ -2745,7 +2795,12 @@ impl VolumeWorker {
                     && residency.holds.iter().all(|held| *held == viewport)
             })
             .map(|(position, residency)| {
-                (position, residency.id, residency.bytes, residency.last_used)
+                (
+                    position,
+                    residency.id,
+                    residency.required_bytes(),
+                    residency.last_used,
+                )
             })
             .collect();
         candidates.sort_by_key(|&(.., last_used)| last_used);
@@ -2757,13 +2812,13 @@ impl VolumeWorker {
         for (index, &(_, _, bytes, _)) in candidates.iter().enumerate() {
             freed = freed.saturating_add(bytes);
             chosen = index + 1;
-            if resident.saturating_sub(freed).saturating_add(needed) <= self.residency_budget {
+            if required.saturating_sub(freed).saturating_add(needed) <= self.residency_budget {
                 break;
             }
         }
-        if resident.saturating_sub(freed).saturating_add(needed) > self.residency_budget {
+        if required.saturating_sub(freed).saturating_add(needed) > self.residency_budget {
             return Err(VolumeError::ResidencyExceeded {
-                bytes: resident.saturating_add(needed),
+                bytes: required.saturating_add(needed),
                 budget: self.residency_budget,
             });
         }
@@ -2776,7 +2831,24 @@ impl VolumeWorker {
             self.residencies.remove(position);
             self.push_evicted(id);
         }
+        self.reclaim_optional_capture_sources(needed);
         Ok(())
+    }
+
+    fn reclaim_optional_capture_sources(&mut self, needed: u64) {
+        let mut total = self.resident_bytes().saturating_add(needed);
+        while total > self.residency_budget {
+            let Some(oldest) = self
+                .residencies
+                .iter_mut()
+                .filter(|residency| residency.capture_sources.is_some())
+                .min_by_key(|residency| residency.last_used)
+            else {
+                break;
+            };
+            total -= oldest.capture_source_bytes();
+            oldest.drop_capture_sources();
+        }
     }
 
     /// An eviction lands an evicted event on the ring, with the residency
@@ -11220,6 +11292,9 @@ mod tests {
         stage_v(11);
         stage_v(12);
         stage_v(13);
+        // Fix the admission budget before either residency acquires optional
+        // capture references. These tests pin the 80-byte voxel owners.
+        with_worker(|worker| worker.set_residency_budget(160));
         let base = volume_construct(11, 0);
         let overlay = volume_construct(12, 1);
         assert_ne!(base, 0);
@@ -11231,7 +11306,6 @@ mod tests {
             // A usual adopt sets the linked cell from that exact resident.
             worker.construct(11, 0)?;
             worker.construct(12, 1)?;
-            worker.set_residency_budget(160);
             let sources = [fusion_source(11, base), fusion_source(12, overlay)];
             let pending = worker.prepare_fusion(0, 5, sources)?;
             assert_eq!(worker.cell_residency(0), Some(u64::from(base)));
@@ -11332,8 +11406,8 @@ mod tests {
         stage_v(25);
         with_worker(|worker| -> Result<(), VolumeRefusal> {
             worker.bind_gpu_cell(0, 640.0, 480.0, 1.0)?;
-            let base = worker.construct(21, 0)?;
             worker.set_residency_budget(160);
+            let base = worker.construct(21, 0)?;
             let staged = [fusion_source(21, base), fusion_source(22, 0)];
             let first = worker.prepare_fusion(0, 11, staged)?;
             worker.commit_fusion(first)?;
@@ -11425,6 +11499,153 @@ mod tests {
             assert_ne!(worker.residency_of_series(33), 0);
             worker.retire_fusion_viewport(0);
             assert_eq!(worker.residency_of_series(33), 0);
+            Ok(())
+        })
+        .ok_or(VolumeRefusal::TableBusy)??;
+        Ok(())
+    }
+
+    fn stage_large_capture_series(series: u32) {
+        for index in 0..5 {
+            stage_slice(
+                series,
+                index,
+                &SliceSpec {
+                    instance: index,
+                    ipp: [0.0, 0.0, f64::from(index) * 2.0],
+                    rows: 32,
+                    columns: 32,
+                    pixel: vec![0; 32 * 32],
+                    ..SliceSpec::default()
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_required_admission_keeps_a_held_peer_before_optional_capture_metadata()
+    -> Result<(), VolumeRefusal> {
+        reset();
+        stage_v(61);
+        stage_v(62);
+        stage_large_capture_series(63);
+        with_worker(|worker| -> Result<(), VolumeRefusal> {
+            let budget = 80 + 5 * 32 * 32;
+            worker.set_residency_budget(budget);
+            worker.bind_gpu_cell(0, 640.0, 480.0, 1.0)?;
+            worker.bind_gpu_cell(1, 640.0, 480.0, 1.0)?;
+            worker.bind_gpu_cell(2, 640.0, 480.0, 1.0)?;
+            let first = worker.construct(61, 0)?;
+            let other = worker.construct(62, 1)?;
+            assert!(
+                worker
+                    .residencies
+                    .iter()
+                    .all(|volume| volume.capture_sources.is_some())
+            );
+            let prior = worker.resident_bytes();
+
+            assert!(matches!(
+                worker.construct(63, 2),
+                Err(VolumeRefusal::Volume(VolumeError::ResidencyExceeded { .. }))
+            ));
+            assert_eq!(worker.resident_bytes(), prior);
+            assert_eq!(worker.cell_residency(0), Some(u64::from(first)));
+            assert_eq!(worker.cell_residency(1), Some(u64::from(other)));
+            assert!(
+                worker
+                    .residencies
+                    .iter()
+                    .all(|volume| volume.capture_sources.is_some())
+            );
+
+            assert!(worker.release(62, 1));
+            let next = worker.construct(63, 2)?;
+            assert_eq!(worker.cell_residency(0), Some(u64::from(first)));
+            assert_eq!(worker.cell_residency(2), Some(u64::from(next)));
+            assert_eq!(worker.resident_bytes(), budget);
+            assert!(
+                worker
+                    .residencies
+                    .iter()
+                    .all(|volume| volume.capture_sources.is_none())
+            );
+            Ok(())
+        })
+        .ok_or(VolumeRefusal::TableBusy)??;
+        Ok(())
+    }
+
+    #[test]
+    fn detached_fusion_refusal_preserves_held_capture_references() -> Result<(), VolumeRefusal> {
+        use super::retained_capture::capture_provenance;
+
+        reset();
+        stage_v(61);
+        stage_large_capture_series(62);
+        stage_v(63);
+        bind_cpu_cells(1, 32.0, 32.0);
+        let budget = 80 + 5 * 32 * 32;
+        with_worker(|worker| worker.set_residency_budget(budget));
+        let base = volume_construct(61, 0);
+        assert_ne!(base, 0);
+        assert_eq!(volume_plane(base, 0, 0, 1.0, 0.0, 0.0), 1);
+        let capture = require(capture_provenance(base, 0, 0), "settled source references");
+
+        with_worker(|worker| -> Result<(), VolumeRefusal> {
+            worker.bind_gpu_cell(1, 640.0, 480.0, 1.0)?;
+            assert_eq!(worker.construct(61, 1)?, base);
+            let prior = worker.resident_bytes();
+            assert!(prior > 80);
+            let source = fusion_source(61, base);
+
+            assert!(matches!(
+                worker.prepare_fusion(1, 1, [source, fusion_source(62, 0)]),
+                Err(VolumeRefusal::Volume(VolumeError::ResidencyExceeded { .. }))
+            ));
+            assert_eq!(worker.resident_bytes(), prior);
+            assert_eq!(worker.residency_of_series(62), 0);
+            assert_eq!(worker.cell_residency(0), Some(u64::from(base)));
+            assert_eq!(worker.cell_residency(1), Some(u64::from(base)));
+
+            let retry = worker.prepare_fusion(1, 1, [source, fusion_source(63, 0)])?;
+            assert!(worker.cancel_fusion(retry));
+            assert_eq!(worker.resident_bytes(), prior);
+            Ok(())
+        })
+        .ok_or(VolumeRefusal::TableBusy)??;
+        assert_eq!(capture_provenance(base, 0, 0), Some(capture));
+        Ok(())
+    }
+
+    #[test]
+    fn fusion_drops_optional_base_metadata_before_constructing_a_tight_overlay()
+    -> Result<(), VolumeRefusal> {
+        reset();
+        stage_v(31);
+        stage_large_capture_series(32);
+        with_worker(|worker| -> Result<(), VolumeRefusal> {
+            let budget = 80 + 5 * 32 * 32;
+            worker.set_residency_budget(budget);
+            worker.bind_gpu_cell(0, 640.0, 480.0, 1.0)?;
+            let base = worker.build_residency(31, budget, false)?;
+            assert!(base.capture_sources.is_some());
+            assert!(matches!(
+                worker.build_residency(32, budget - base.bytes, false),
+                Err(VolumeRefusal::Volume(VolumeError::ResidencyExceeded { .. }))
+            ));
+            drop(base);
+
+            let pair = worker.prepare_fusion(0, 1, [fusion_source(31, 0), fusion_source(32, 0)])?;
+            assert_eq!(worker.resident_bytes(), budget);
+            assert!(
+                worker
+                    .residencies
+                    .iter()
+                    .all(|volume| volume.capture_sources.is_none())
+            );
+            assert!(worker.cancel_fusion(pair));
+            assert_eq!(worker.resident_bytes(), 0);
             Ok(())
         })
         .ok_or(VolumeRefusal::TableBusy)??;
@@ -14903,6 +15124,76 @@ mod tests {
         assert_exact(view.index, 1.0, "the slab's still index");
         assert_eq!(view.threshold, 0, "the 0 mm offset is inside the threshold");
         assert_eq!(view.outside, 0, "the page point is inside the slab grid");
+    }
+
+    #[test]
+    fn capture_references_follow_the_held_cell_and_source_order() -> Result<(), &'static str> {
+        use super::retained_capture::capture_provenance;
+
+        reset();
+        stage_v_reverse(85);
+        bind_cpu_cells(2, 32.0, 32.0);
+        let handle = volume_construct(85, 0);
+        assert_ne!(handle, 0);
+        assert!(
+            capture_provenance(handle, 0, 0).is_none(),
+            "no canvas has presented"
+        );
+        assert_eq!(volume_plane(handle, 0, 0, 1.0, 0.0, 0.0), 1);
+        let acquired = capture_provenance(handle, 0, 0)
+            .ok_or("the acquired cell did not return capture references")?;
+        assert!(acquired.contains(r#""sourceStudy":"2.25.20301""#));
+        assert!(acquired.contains(r#""instance":"2.25.203.1""#));
+        assert_eq!(acquired.matches(r#""instance":"#).count(), 1);
+        assert!(
+            capture_provenance(handle, 1, 0).is_none(),
+            "another cell has no hold"
+        );
+        assert!(
+            capture_provenance(handle + 1, 0, 0).is_none(),
+            "a wrong volume cannot answer"
+        );
+        assert!(
+            capture_provenance(handle, 0, 1).is_none(),
+            "a different view cannot answer"
+        );
+
+        assert_eq!(volume_plane(handle, 0, 1, 2.0, 0.0, 0.0), 1);
+        let reformat = capture_provenance(handle, 0, 1)
+            .ok_or("the reformatted cell did not return capture references")?;
+        assert_eq!(reformat.matches(r#""instance":"#).count(), 5);
+        let ordered = (0..5)
+            .rev()
+            .map(|instance| {
+                reformat
+                    .find(&format!(r#""instance":"2.25.203.{instance}""#))
+                    .ok_or("the reformatted capture omitted a source instance")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        assert!(
+            ordered
+                .iter()
+                .zip(ordered.iter().skip(1))
+                .all(|(one, two)| one < two)
+        );
+        assert!(capture_provenance(handle, 0, 0).is_none());
+
+        assert_eq!(volume_plane(handle, 0, 5, 1.5, 0.0, 0.0), 1);
+        assert_eq!(
+            capture_provenance(handle, 0, 1).as_deref(),
+            Some(reformat.as_str())
+        );
+        assert!(
+            capture_provenance(handle, 0, 0).is_none(),
+            "a between-slice capture cannot name one acquired instance"
+        );
+
+        assert_eq!(volume_release(85, 0), 1);
+        assert!(
+            capture_provenance(handle, 0, 1).is_none(),
+            "a released hold cannot answer"
+        );
+        Ok(())
     }
 
     #[test]

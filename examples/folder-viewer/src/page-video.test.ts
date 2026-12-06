@@ -315,7 +315,7 @@ describe("actual preview consumer guards", () => {
     capture?: (headers: Record<string, string>) => void) {
     const f = fixture(); const posts = new Map([[f.file, "a.b"]]);
     const image = { ...f.image, info };
-    const p = page([...common, "requestGrey", "requestWindowChoice", "readVideoBytes", "headerNumber"], { PLAIN_VIEW: {}, windowView: (_image: unknown, view: unknown) => view,
+    const p = page([...common, "requestGrey", "requestWindowChoice", "readVideoBytes", "headerNumber", "validPixelAspectRatio"], { PLAIN_VIEW: {}, windowView: (_image: unknown, view: unknown) => view,
       effectiveIndex: () => 0, seriesHeader: () => "", superseded: (_view: unknown, _wanted: unknown, _token: unknown, signal?: AbortSignal) => Boolean(signal?.aborted),
       postPreview: async (_image: unknown, headers: Record<string, string>, _signal: unknown, options: { transport: { file: string } }) => {
         options.transport.file = "a.b";
@@ -953,7 +953,7 @@ describe("native reconstruction capacity retry", () => {
     const sentence = { textContent: "" };
     const inflight = new Map();
     const rememberGrey = vi.fn();
-    const p = page([...common, "requestGrey", "requestWindowChoice", "headerNumber", "superseded", "fetchGrey",
+    const p = page([...common, "requestGrey", "requestWindowChoice", "headerNumber", "validPixelAspectRatio", "superseded", "fetchGrey",
       "pumpMain", "loadSeries", "previewReconstructionRetryCurrent", "showSentence", "toolId", "applyGrey", "adoptGrey", "paintTiles"], {
       activeCell: 0, activeViewport: () => vp, currentImage: () => series.images[vp.viewIndex],
       seriesByKey: new Map([["s", series]]), cacheKey: (image: { frame: number }) => `tile-${image.frame}`, drawable: () => true,

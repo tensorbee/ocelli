@@ -29,9 +29,10 @@ use ocelli_codec::{
 use ocelli_core::Stored;
 use ocelli_dicom::{
     CineTiming, DispatchPath, EncapsulatedFrameIndex, FrameGeometry, FrameMaskOutcome,
-    FramePresentationError, FunctionalGroupSource, MetadataElement, MetadataSet, MetadataValue,
-    MultiframeMetadata, OverlayReason, ParseError, SeriesOpenReason, TopLevelFallback,
-    check_conformance, cine_timing, first_usable_window_index, frame_has_modality_lut_sequence,
+    FramePresentationError, FunctionalGroupSource, GrayscalePresentationState, MetadataElement,
+    MetadataSet, MetadataValue, MultiframeMetadata, OverlayReason, ParseError, ParsedDicom,
+    PresentationArea, PresentationTarget, SeriesOpenReason, TopLevelFallback, check_conformance,
+    cine_timing, first_usable_window_index, frame_has_modality_lut_sequence,
     frame_presentation_mask, frame_rescale, frame_voi_function, frame_window_slots, group_has,
     metadata_rows_json_parsed_with_recorded_order, parse_decimal_string, parse_part10,
     resolved_slots,
@@ -53,7 +54,7 @@ use crate::corners::{
     person_name_text,
 };
 use crate::measure::{CalibrationInputs, FactorInput, SpacingInput, choose_spacing};
-use crate::value::{ValueFacts, stored_padding, value_facts};
+use crate::value::{ValueFacts, stored_integer, stored_padding, value_facts};
 
 const ROWS: Tag = Tag(0x0028, 0x0010);
 const COLUMNS: Tag = Tag(0x0028, 0x0011);
@@ -76,6 +77,7 @@ const PRESENTATION_SHAPE: Tag = Tag(0x2050, 0x0020);
 const PRESENTATION_SEQUENCE: Tag = Tag(0x2050, 0x0010);
 const PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
 const PIXEL_SPACING: Tag = Tag(0x0028, 0x0030);
+const PIXEL_ASPECT_RATIO: Tag = Tag(0x0028, 0x0034);
 const IMAGER_PIXEL_SPACING: Tag = Tag(0x0018, 0x1164);
 /// Estimated Radiographic Magnification Factor, PS3.3 C.8.7.5.
 const MAGNIFICATION_FACTOR: Tag = Tag(0x0018, 0x1114);
@@ -311,6 +313,8 @@ pub struct FrameFacts {
     pub column_spacing: Option<String>,
     /// `PixelSpacing`, `ImagerPixelSpacing`, or empty.
     pub spacing_source: &'static str,
+    /// Display-only vertical:horizontal pixel shape for single-frame Secondary Capture.
+    pub pixel_aspect_ratio: Option<[i32; 2]>,
     /// Patient direction at the left edge.
     pub edge_left: String,
     /// Patient direction at the right edge.
@@ -1253,24 +1257,182 @@ where
 {
     let _in_flight = DecodeInFlight::enter();
     note_decode();
+    let (parsed, pixels) = parse_preview_source(bytes)?;
+    finish_decode(&parsed, pixels, frame, native, samples, on_samples, acquire)
+}
+
+fn parse_preview_source(bytes: &[u8]) -> Result<(ParsedDicom, Option<&[u8]>), PreviewError> {
     if let Some((header, range)) = split_pixel_payload(bytes)
         && let Some(pixels) = bytes.get(range)
         && let Ok(parsed) = parse_part10(&header)
         && native_dispatch(parsed.transfer_syntax().dispatch_path())
         && borrowed_pixels_fit(parsed.object(), pixels)
     {
-        return finish_decode(
-            &parsed,
-            Some(pixels),
-            frame,
-            native,
-            samples,
-            on_samples,
-            acquire,
-        );
+        return Ok((parsed, Some(pixels)));
     }
     let parsed = parse_part10(bytes).map_err(part10_error)?;
-    finish_decode(&parsed, None, frame, native, samples, on_samples, acquire)
+    Ok((parsed, None))
+}
+
+pub(crate) struct PresentationPreview {
+    pub(crate) preview: Preview,
+    pub(crate) area: PresentationArea,
+    pub(crate) source: [u32; 2],
+}
+
+pub(crate) fn render_grayscale_presentation(
+    bytes: &[u8],
+    frame: u32,
+    state: &GrayscalePresentationState,
+) -> Result<PresentationPreview, &'static str> {
+    const SOURCE: &str = "presentation-state-source";
+    const REFERENCE: &str = "presentation-state-reference";
+    const PADDING: &str = "presentation-state-padding";
+    const LIMIT: &str = "presentation-state-size";
+    let _in_flight = DecodeInFlight::enter();
+    note_decode();
+    let (parsed, borrowed) = parse_preview_source(bytes).map_err(|_| SOURCE)?;
+    let object = parsed.object();
+    let reference_uid = |tag| {
+        let element = object.element(tag).map_err(|_| REFERENCE)?;
+        if element.vr() != VR::UI || element.value().multiplicity() != 1 {
+            return Err(REFERENCE);
+        }
+        required_text(object, tag).map_err(|_| REFERENCE)
+    };
+    let study = reference_uid(STUDY_UID)?;
+    let series = reference_uid(SERIES_UID)?;
+    let class = reference_uid(SOP_CLASS)?;
+    let instance = reference_uid(SOP_INSTANCE)?;
+    if class
+        != object
+            .meta()
+            .media_storage_sop_class_uid()
+            .trim_end_matches(char::from(0))
+        || instance
+            != object
+                .meta()
+                .media_storage_sop_instance_uid()
+                .trim_end_matches(char::from(0))
+    {
+        return Err(REFERENCE);
+    }
+    // N.2 covers the grayscale values only. This preview cannot preserve a
+    // Supplemental Palette Color LUT while applying the state to that subset.
+    if object.element(Tag(0x0028, 0x140b)).is_ok()
+        || object.element(Tag(0x0028, 0x1101)).is_ok()
+        || object.element(Tag(0x0028, 0x1201)).is_ok()
+    {
+        return Err(SOURCE);
+    }
+    let columns = required_u16(object, COLUMNS).map_err(|_| SOURCE)?;
+    let rows = required_u16(object, ROWS).map_err(|_| SOURCE)?;
+    let area = state
+        .select(PresentationTarget {
+            study: &study,
+            series: &series,
+            class: &class,
+            instance: &instance,
+            frame,
+            frames: frame_count(object).map_err(|_| SOURCE)?,
+            columns,
+            rows,
+            photometric: photometric(object).map_err(|_| SOURCE)?,
+        })
+        .map_err(|reason| reason.code())?;
+    let held = finish_decode(
+        &parsed,
+        borrowed,
+        frame,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        &mut |_| {},
+        &mut |_, _| Vec::new(),
+    )
+    .map_err(|_| SOURCE)?;
+    let packed = held.packed().map_err(|_| SOURCE)?;
+    let count = packed.description.sample_count().map_err(|_| LIMIT)?;
+    let mut samples = Vec::new();
+    samples.try_reserve_exact(count).map_err(|_| LIMIT)?;
+    samples.resize(count, Stored(0.0));
+    packed
+        .description
+        .unpack(&packed.samples, packed.byte_order, &mut samples)
+        .map_err(|_| SOURCE)?;
+    let padding = if object.element(Tag(0x0028, 0x0120)).is_ok()
+        || object.element(Tag(0x0028, 0x0121)).is_ok()
+    {
+        let metadata = project_metadata(object).map_err(|_| PADDING)?;
+        stored_padding(&metadata, &packed.description).map_err(|_| PADDING)?
+    } else {
+        None
+    };
+    let width = usize::from(area.columns);
+    let height = usize::from(area.rows);
+    let mut grey = Vec::new();
+    grey.try_reserve_exact(width * height).map_err(|_| LIMIT)?;
+    let left = usize::from(area.column);
+    let chain = state.chain();
+    for row in samples
+        .chunks_exact(usize::from(columns))
+        .skip(usize::from(area.row))
+        .take(height)
+    {
+        let run = row.get(left..left + width).ok_or(SOURCE)?;
+        for sample in run {
+            // PS3.4 N.2.1.1. Padding is an outside-image background,
+            // decided in stored space before any invert or rescale.
+            let padded = if let Some(padding) = padding {
+                padding.contains(stored_integer(*sample).map_err(|_| PADDING)?)
+            } else {
+                false
+            };
+            grey.push(if padded {
+                0
+            } else {
+                display_byte(chain.apply(*sample).0).map_err(|_| SOURCE)?
+            });
+        }
+    }
+    if grey.len() != width * height {
+        return Err(SOURCE);
+    }
+    let (center, width, function) = chain.voi().window().ok_or(SOURCE)?;
+    let mut preview = finish_preview_with(
+        &held,
+        FrameRequest {
+            frame,
+            invert: chain.inverts(),
+            ..FrameRequest::default()
+        },
+        grey,
+        RenderedWindow {
+            center,
+            width,
+            function,
+            auto: AutoSource::None,
+            index: None,
+            count: 0,
+        },
+        1,
+        false,
+        false,
+        [u32::from(area.columns), u32::from(area.rows)],
+        (0, ShutterState::None),
+    )
+    .map_err(|_| SOURCE)?;
+    // The declared display aspect is carried independently of patient calibration.
+    preview.calibration_source = "";
+    preview.calibration_mm = None;
+    preview.facts.row_spacing = None;
+    preview.facts.column_spacing = None;
+    preview.facts.spacing_source = "";
+    preview.facts.pixel_aspect_ratio = None;
+    Ok(PresentationPreview {
+        preview,
+        area,
+        source: [u32::from(columns), u32::from(rows)],
+    })
 }
 
 struct FrameParts {
@@ -3029,6 +3191,7 @@ impl FrameFacts {
             row_spacing: None,
             column_spacing: None,
             spacing_source: "",
+            pixel_aspect_ratio: None,
             edge_left: String::new(),
             edge_right: String::new(),
             edge_top: String::new(),
@@ -3078,14 +3241,17 @@ fn frame_facts(
     let imager = top_level_pair(metadata, IMAGER_PIXEL_SPACING);
     // A Pixel Spacing that is present but not a pair stays empty. It does not
     // fall through to Imager Pixel Spacing.
-    let (row_spacing, column_spacing, spacing_source) = match pixel {
-        SpacingRead::Pair(row, column) => (Some(row), Some(column), "PixelSpacing"),
-        SpacingRead::Unusable => (None, None, ""),
+    let (row_spacing, column_spacing, spacing_source, pixel_aspect_ratio) = match pixel {
+        SpacingRead::Pair(row, column) => (Some(row), Some(column), "PixelSpacing", None),
+        SpacingRead::Unusable => (None, None, "", None),
         SpacingRead::Absent => {
             if let Some((row, column)) = imager {
-                (Some(row), Some(column), "ImagerPixelSpacing")
+                (Some(row), Some(column), "ImagerPixelSpacing", None)
             } else {
-                (None, None, "")
+                let ratio = (multi.frame_count() == 1)
+                    .then(|| secondary_capture_pixel_aspect(metadata))
+                    .flatten();
+                (None, None, "", ratio)
             }
         }
     };
@@ -3152,6 +3318,7 @@ fn frame_facts(
         row_spacing,
         column_spacing,
         spacing_source,
+        pixel_aspect_ratio,
         edge_left,
         edge_right,
         edge_top,
@@ -3159,6 +3326,23 @@ fn frame_facts(
         edge_source,
         corners,
     })
+}
+
+// PS3.3 C.7.6.3.1.7. This dimensionless pair participates only in fit.
+fn secondary_capture_pixel_aspect(metadata: &MetadataSet) -> Option<[i32; 2]> {
+    let element = metadata.get(PIXEL_ASPECT_RATIO)?;
+    let class = metadata.get(SOP_CLASS)?;
+    if element.vr() != VR::IS || class.semantic_text()?.as_slice() != ["1.2.840.10008.5.1.4.1.1.7"]
+    {
+        return None;
+    }
+    let values = element.semantic_text()?;
+    let [row, column] = values.as_slice() else {
+        return None;
+    };
+    let row = row.parse::<i32>().ok()?;
+    let column = column.parse::<i32>().ok()?;
+    (row > 0 && column > 0).then_some([row, column])
 }
 
 /// Left, right, top and bottom letters and the attribute they came from.
