@@ -7572,3 +7572,70 @@ operator-study evidence through the selected hardware reference route.
 
 **User-facing documentation.** No change. Benchmark usage is documented
 in the benchmark LLD. The product and npm READMEs cover product usage.
+
+## F-242, MPEG-2 video decoded in Rust, completed 2026-12-07
+
+**What was built.** The MPEG-2 benchmark measures native decode and
+physical browser playback on two synthetic clips. The browser scheduler
+keeps accumulated presentation deadlines and can credit time already
+shown on a mounted MPEG-2 canvas at first Play. The converted CPU draw
+writes directly on an exact, settled, one-to-one grid with the standard
+colour byte conversion.
+
+**HLD sections implemented.** 13 for video source ownership, 21 for
+codec dispatch, 23 for playback and raster cost, and 26 for measured
+acceptance.
+
+**Deviations.** D-11 supplies the standing Cornerstone3D 5.8.2 reference
+pin. No new HLD deviation.
+
+**Crates / packages modified.** `ocelli-codec`, `ocelli-render`,
+`ocelli-viewport`, `ocelli-wasm`, `@ocelli/core` and the benchmark
+runner.
+
+**Tests added.** Fake-clock tests cover ordered presentation, the
+first-Play seed, rate and range changes and refused ownership. Rust
+fixtures distinguish the exact converted grid from scaled, shifted,
+filtered, windowed and masked draws. The recorded renderer and viewport
+run passed 412 Rust tests and the actual built library run passed
+94 Chrome checks. The paired SD diagnostic matched all 300 full
+RGBA frame hashes and reduced median raster time from 7.7 to 1.7 ms.
+
+**Fixture provenance.** Both 300-picture clips were generated and
+independently decoded. The sample table and 30-picture closed GOP were
+checked against ITU-T H.262. The grid tests use the pixel centre defined
+by DICOM PS3.3 C.7.6.2.1.1.
+
+**Verification.** The worker floor and corpus commands exited zero on
+2026-12-07 at tree `ce3f4cab809263435e1fc6ba47c6cc8935e0bcf2`.
+The [author acceptance declaration](../../.claude/handoffs/F-242-acceptance.md)
+binds the AC16 to AC18 receipts to measured tree
+`1bdf2e606e11d4ffb4fb7acb3f1728bb4ade2d40`. Both native workloads met
+their decode floors in all three runs. The library's run 2 SD result
+had 250 ordered changes in ten seconds (25.0 fps). Run 1 supplied the
+ordered HD observation with 196 changes (19.6 fps). Run 1's SD miss
+at 24.9 fps and both later HD ordering misses remain in the record.
+Run 3 repeated the ordered SD result. The pinned reference refused
+both originals in all three acquisitions and displayed the H.264
+positive control. Both release video modules stayed within budget.
+
+**Corpus.** All 145 approved Mac manifest entries verified. The
+explicit MPEG-2 corpus identity check passed.
+
+**Tier coverage.** MPEG-2 playback uses the CPU decode and Canvas2D
+presentation path. The selected native and browser measurements
+exercise that path. Dedicated WebGPU and WebGL2 playback measurements
+are n/a.
+
+**LLD updated.** Codecs, build targets, benchmarks and the LLD index.
+
+**User-facing documentation.** The existing README, Use and More
+describe the MPEG-2 playback routes and availability limits.
+Unreleased notes describe the playback change.
+
+**Deviations from the design plan.** None. The approved first-Play
+dwell and one-to-one converted draw addenda govern this implementation.
+
+**Notes for future sessions.** The separate Mac Folder-video invocation
+exited 1 at its portable cache control on the native delivery route.
+F-241's browser-library Main 10 observation remains an open carry.

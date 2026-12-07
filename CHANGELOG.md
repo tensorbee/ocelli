@@ -764,6 +764,7 @@ Repository bootstrap. Nothing is published.
 
 ### Changed
 
+- Browser-library MPEG-2 playback follows the stream's presentation times and draws exactly aligned colour frames directly. The synthetic SD clip reached 25 frames per second in the ten-second Chrome check on the measured Mac.
 - `npm run dev` now starts the folder viewer, the showcase. The React boundary demo moved to `npm run dev:boundary-demo`.
 - Shipped native builds now compile no Metal backend and no objc2 crate, proven per Apple target by the resolved dependency graph, and the desktop reports an explicit no-backend result instead of panicking when no backend is compiled. Development builds keep Metal for the tier A gate.
 - Every public options and request object in `@ocelli/core` now refuses an

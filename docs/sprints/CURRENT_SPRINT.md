@@ -8,7 +8,7 @@
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
 | F-203 | E38.13 | Orthographic and oblique MPR in the single showcase viewer | All | 6w | done |
-| F-242 | E4.12 | MPEG-2 video decoded in Rust | All | 8w | in-progress |
+| F-242 | E4.12 | MPEG-2 video decoded in Rust | All | 8w | done |
 | F-251 | E38.46 | Labelmap, contour and surface segmentation displays in the showcase | All | 5w | done |
 | F-254 | E38.49 | Patient-space multi-volume fusion in the showcase | All | 5w | done |
 | F-255 | E38.50 | Actual 3D volume viewport in the showcase | All | 6w | done |
@@ -49,7 +49,7 @@ These are the close dispositions recorded in the S49 `CURRENT_SPRINT.md` at tag 
 - **F-254** carried by the same operator ruling. Fusion depends on F-203's volume worker, now in the tree, and no F-254 code is in the S49 tree.
 - **F-261** carried by the same operator ruling. No F-261 code is in the S49 tree.
 - **F-264** carried by the same operator ruling. It depends on F-251, carried with it, and no F-264 code is in the S49 tree.
-- **F-242** carried by operator ruling on 2026-12-02. Its decoder, both playback routes and the lazy MPEG-2 module are integrated in S49, and AC16 to AC18 stay open because the `codec.mpeg2_decode` bench subject and the 300-frame MPEG-2 clips they measure do not exist yet. The first S50 task is that subject and its clips.
+- **F-242** the operator carried AC16 to AC18 on 2026-12-02. S49 integrated the decoder, both playback routes and the lazy MPEG-2 module. S50 added the benchmark and its two 300-picture clips. The accepted Chrome operands were the ordered SD observation from run 2 and the ordered HD observation from run 1, using the same release artifacts.
 
 ### F-241 browser Main 10 evidence
 
