@@ -22,23 +22,29 @@ python=${OCELLI_PYTHON:-$repo/.venv/bin/python}
 tree=$(git write-tree)
 node "$harness/workflow-coverage.mjs" --preflight
 
+profile=portable
+if [ "${OCELLI_F262_EQUIPPED:-0}" = 1 ]; then
+  profile=equipped-native
+fi
+
+# Build what the gate consumes before its first consumer. The receipt tests
+# below import the folder viewer's document writer, which loads the built
+# @ocelli/core, and a fresh checkout has no build until this step makes one.
+# The case chain uses these same standing build commands and checks the
+# resulting bytes.
+bin/ocelli.sh viewer-browser-prepare
+if [ "$profile" = equipped-native ]; then
+  bin/ocelli.sh wasm-video
+fi
+
 # Check the fixture and receipt rejection paths before starting the browser.
 node --test "$harness"/*.test.mjs
 "$python" -B "$harness/workflow-commands-test.py"
 
 evidence=$(mktemp -d "${TMPDIR:-/tmp}/ocelli-viewer-workflows.XXXXXXXX")
 printf 'Viewer workflow evidence is in %s\n' "$evidence"
-profile=portable
-if [ "${OCELLI_F262_EQUIPPED:-0}" = 1 ]; then
-  profile=equipped-native
-fi
 
-# Hash the built product before the first observed command. The case chain
-# uses these same standing build commands and checks the resulting bytes.
-bin/ocelli.sh viewer-browser-prepare
-if [ "$profile" = equipped-native ]; then
-  bin/ocelli.sh wasm-video
-fi
+# Hash the built product before the first observed command.
 viewer=$(node --input-type=module -e '
   import { ensureViewerBinary } from "./tools/bench/src/viewer_work.mjs";
   process.stdout.write(await ensureViewerBinary("release", true));
