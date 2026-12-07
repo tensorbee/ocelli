@@ -1,7 +1,7 @@
 # TypeScript packaging
 
-**F-IDs that contributed:** F-003, F-004, F-005, F-021, F-X017, F-035, F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-198, F-217, F-218, F-221, F-228, F-230, F-236, F-237, F-266, F-202
-**Last updated:** 2026-11-28
+**F-IDs that contributed:** F-003, F-004, F-005, F-021, F-X017, F-035, F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-198, F-217, F-218, F-221, F-228, F-230, F-236, F-237, F-266, F-202, F-294
+**Last updated:** 2026-12-05
 
 What `@ocelli/core`, `@ocelli/wasm` and `@ocelli/react` publish, and what proves it.
 
@@ -311,6 +311,15 @@ consumer receives, and every check here is about the second thing.
 | `@ocelli/react` depends on the exact version `@ocelli/core` publishes | A range resolves to whatever the registry happens to have |
 | A project **outside the workspace** installs the real tarballs, imports under `node`, and type-checks under both `bundler` and `node16` | The one that matters. See below |
 | The consumer resolves each unreachable exception at its recorded version. The smoke run imports `@ocelli/core` and requires `dcmjs` under `module.registerHooks`, so both the ESM build and the CommonJS build are resolved. The trace must record `node_modules/dcmjs/build/dcmjs.es.js` and `node_modules/dcmjs/build/dcmjs.js` and must not record a URL under the excepted package. Every other installed `.js`, `.mjs` or `.cjs` file is scanned for the package name as a module specifier in single quotes, double quotes or backticks, including a subpath, a relative `./node_modules/<name>` path, and a relative `../` or `../../` path whose next segment is the package name | An exception that describes this repository's lock rather than the consumer's, a hook that records nothing, or a published file that names the package as a specifier |
+
+The packages gate reads the JavaScript examples from the installed Core
+README. It parses the same application and worker files and resolves their
+public static imports in the outside-workspace install. The check refuses
+dynamic imports and checks re-exports against the same public entry list.
+The browser proof,
+`node packages/core/browser/readme.mjs`, builds those files with Vite
+against local tarballs. It checks the real wasm load, the visible error
+when the request is aborted, and a bounded two-row QIDO response.
 
 ### Why the consumer install is outside the workspace
 

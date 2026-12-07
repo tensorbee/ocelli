@@ -1,0 +1,448 @@
+{
+  "decisions": [
+    {
+      "fid": "F-204",
+      "sprint": "S47",
+      "kind": "workflow",
+      "leaves": [
+        "stack-one-to-one"
+      ]
+    },
+    {
+      "fid": "F-205",
+      "sprint": "S47",
+      "kind": "workflow",
+      "leaves": [
+        "viewer-preferences",
+        "viewer-stored-window-preset"
+      ]
+    },
+    {
+      "fid": "F-235",
+      "sprint": "S47",
+      "kind": "foundation",
+      "reason": "shader modality parity across existing viewport leaves",
+      "authority": "F-262 scope review",
+      "locator": "docs/sprints/BACKLOG.md"
+    },
+    {
+      "fid": "F-266",
+      "sprint": "S47",
+      "kind": "foundation",
+      "reason": "standalone built viewer startup and portable static asset delivery",
+      "authority": "F-262 scope review",
+      "locator": "docs/sprints/BACKLOG.md"
+    },
+    {
+      "fid": "F-267",
+      "sprint": "S47",
+      "kind": "workflow",
+      "leaves": [
+        "stack-acquisition-corners"
+      ]
+    },
+    {
+      "fid": "F-268",
+      "sprint": "S47",
+      "kind": "foundation",
+      "reason": "Rustdoc link/lint integrity",
+      "authority": "F-262 scope review",
+      "locator": "docs/sprints/BACKLOG.md"
+    },
+    {
+      "fid": "F-269",
+      "sprint": "S47",
+      "kind": "foundation",
+      "reason": "vendored JPEG-LS comment and pin provenance",
+      "authority": "F-262 scope review",
+      "locator": "docs/sprints/BACKLOG.md"
+    },
+    {
+      "fid": "F-272",
+      "sprint": "S47",
+      "kind": "foundation",
+      "reason": "oracle command test-output isolation",
+      "authority": "F-262 scope review",
+      "locator": "docs/sprints/BACKLOG.md"
+    },
+    {
+      "fid": "F-248",
+      "sprint": "S48",
+      "kind": "workflow",
+      "leaves": [
+        "histogram-image",
+        "histogram-region"
+      ]
+    },
+    {
+      "fid": "F-249",
+      "sprint": "S48",
+      "kind": "workflow",
+      "leaves": [
+        "headers-local",
+        "headers-remote"
+      ]
+    },
+    {
+      "fid": "F-250",
+      "sprint": "S48",
+      "kind": "workflow",
+      "leaves": [
+        "headers-compare",
+        "headers-explicit-copy"
+      ]
+    },
+    {
+      "fid": "F-263",
+      "sprint": "S48",
+      "kind": "workflow",
+      "leaves": [
+        "roi-measurement-tools",
+        "roi-etdrs-grid",
+        "roi-drag-probe",
+        "measurement-documents-save-reopen"
+      ]
+    },
+    {
+      "fid": "F-265",
+      "sprint": "S48",
+      "kind": "workflow",
+      "leaves": [
+        "ecg-local",
+        "ecg-remote",
+        "ecg-readout-caliper"
+      ]
+    },
+    {
+      "fid": "F-271",
+      "sprint": "S48",
+      "kind": "foundation",
+      "reason": "retained ICC inverse matrix decision",
+      "authority": "F-262 scope review",
+      "locator": "docs/sprints/BACKLOG.md"
+    },
+    {
+      "fid": "F-274",
+      "sprint": "S48",
+      "kind": "workflow",
+      "leaves": [
+        "window-link-numeric"
+      ]
+    },
+    {
+      "fid": "F-275",
+      "sprint": "S48",
+      "kind": "workflow",
+      "leaves": [
+        "auto-window-changed-file"
+      ]
+    },
+    {
+      "fid": "F-279",
+      "sprint": "S48",
+      "kind": "workflow",
+      "leaves": [
+        "window-link-numeric",
+        "window-colour-region"
+      ]
+    },
+    {
+      "fid": "F-280",
+      "sprint": "S48",
+      "kind": "workflow",
+      "leaves": [
+        "window-local-ownership",
+        "window-remote-frame-policy"
+      ]
+    },
+    {
+      "fid": "F-281",
+      "sprint": "S48",
+      "kind": "foundation",
+      "reason": "reproducible WASM path remapping",
+      "authority": "F-262 scope review",
+      "locator": "docs/sprints/BACKLOG.md"
+    },
+    {
+      "fid": "F-282",
+      "sprint": "S48",
+      "kind": "foundation",
+      "reason": "recomposition of dirty layers on shared render target",
+      "authority": "F-262 scope review",
+      "locator": "docs/sprints/BACKLOG.md"
+    },
+    {
+      "fid": "F-202",
+      "sprint": "S49",
+      "kind": "workflow",
+      "leaves": [
+        "remote-worker-display",
+        "remote-worker-release"
+      ]
+    },
+    {
+      "fid": "F-241",
+      "sprint": "S49",
+      "kind": "workflow",
+      "leaves": [
+        "folder-video-avc",
+        "folder-video-hevc"
+      ]
+    },
+    {
+      "fid": "F-245",
+      "sprint": "S49",
+      "kind": "workflow",
+      "leaves": [
+        "dicomweb-browse-hierarchy",
+        "remote-worker-display",
+        "remote-return-local"
+      ]
+    },
+    {
+      "fid": "F-246",
+      "sprint": "S49",
+      "kind": "workflow",
+      "leaves": [
+        "stack-interpolation-nearest-linear"
+      ]
+    },
+    {
+      "fid": "F-247",
+      "sprint": "S49",
+      "kind": "workflow",
+      "leaves": [
+        "dicom-overlay-planes",
+        "dicom-display-shutter"
+      ]
+    },
+    {
+      "fid": "F-252",
+      "sprint": "S49",
+      "kind": "workflow",
+      "leaves": [
+        "patient-cursor-stack",
+        "patient-cursor-mpr"
+      ]
+    },
+    {
+      "fid": "F-253",
+      "sprint": "S49",
+      "kind": "workflow",
+      "leaves": [
+        "mpr-thick-slab"
+      ]
+    },
+    {
+      "fid": "F-270",
+      "sprint": "S49",
+      "kind": "foundation",
+      "reason": "corrected irreversible JPEG 2000 reconstruction",
+      "authority": "F-262 scope review",
+      "locator": "docs/sprints/BACKLOG.md"
+    },
+    {
+      "fid": "F-277",
+      "sprint": "S49",
+      "kind": "workflow",
+      "leaves": [
+        "auto-window-per-image"
+      ]
+    },
+    {
+      "fid": "F-283",
+      "sprint": "S49",
+      "kind": "workflow",
+      "leaves": [
+        "stack-planar-rotation",
+        "stack-magnify-lens",
+        "linked-slice-intersection",
+        "linked-overlay-grid"
+      ]
+    },
+    {
+      "fid": "F-284",
+      "sprint": "S49",
+      "kind": "workflow",
+      "leaves": [
+        "annotation-erase",
+        "annotation-sculpt",
+        "annotation-undo-redo"
+      ]
+    },
+    {
+      "fid": "F-288",
+      "sprint": "S49",
+      "kind": "foundation",
+      "reason": "reference experiment attached to F-265 ECG leaves",
+      "authority": "F-262 scope review",
+      "locator": "docs/sprints/BACKLOG.md"
+    },
+    {
+      "fid": "F-203",
+      "sprint": "S50",
+      "kind": "workflow",
+      "leaves": [
+        "mpr-local",
+        "mpr-dicomweb",
+        "mpr-preset"
+      ]
+    },
+    {
+      "fid": "F-242",
+      "sprint": "S50",
+      "kind": "workflow",
+      "leaves": [
+        "folder-video-mpeg2"
+      ]
+    },
+    {
+      "fid": "F-251",
+      "sprint": "S50",
+      "kind": "workflow",
+      "leaves": [
+        "segmentation-acquired-binary",
+        "segmentation-acquired-contour",
+        "segmentation-acquired-surface",
+        "segmentation-mpr-planar",
+        "segmentation-mpr-opaque-surface",
+        "segmentation-mpr-remote-outline"
+      ]
+    },
+    {
+      "fid": "F-254",
+      "sprint": "S50",
+      "kind": "workflow",
+      "leaves": [
+        "fusion-local-local",
+        "fusion-dicomweb-overlay",
+        "fusion-presentation-controls"
+      ]
+    },
+    {
+      "fid": "F-255",
+      "sprint": "S50",
+      "kind": "workflow",
+      "leaves": [
+        "volume-ray",
+        "volume-ray-camera"
+      ]
+    },
+    {
+      "fid": "F-256",
+      "sprint": "S50",
+      "kind": "workflow",
+      "leaves": [
+        "ray-opacity-colour",
+        "ray-ambient-diffuse",
+        "ray-patient-clipping"
+      ]
+    },
+    {
+      "fid": "F-257",
+      "sprint": "S50",
+      "kind": "workflow",
+      "leaves": [
+        "prior-search",
+        "prior-two-cell-reading",
+        "prior-retire-reopen"
+      ]
+    },
+    {
+      "fid": "F-258",
+      "sprint": "S50",
+      "kind": "workflow",
+      "leaves": [
+        "capture-local-stack",
+        "capture-remote-stack",
+        "capture-volume",
+        "documents-workflow",
+        "gsps-apply-scoped"
+      ]
+    },
+    {
+      "fid": "F-259",
+      "sprint": "S50",
+      "kind": "workflow",
+      "leaves": [
+        "jpegxl-baseline-recompression-folder",
+        "jpegxl-baseline-recompression-dicomweb"
+      ]
+    },
+    {
+      "fid": "F-260",
+      "sprint": "S50",
+      "kind": "workflow",
+      "leaves": [
+        "checks-local",
+        "checks-dicomweb"
+      ]
+    },
+    {
+      "fid": "F-261",
+      "sprint": "S50",
+      "kind": "workflow",
+      "leaves": [
+        "acquired-between-slices",
+        "acquired-between-lifecycle"
+      ]
+    },
+    {
+      "fid": "F-262",
+      "sprint": "S50",
+      "kind": "foundation",
+      "reason": "inventory and reference evidence validation itself",
+      "authority": "F-262 scope review",
+      "locator": "docs/sprints/BACKLOG.md"
+    },
+    {
+      "fid": "F-264",
+      "sprint": "S50",
+      "kind": "workflow",
+      "leaves": [
+        "segmentation-edit-acquired",
+        "segmentation-export-reimport"
+      ]
+    },
+    {
+      "fid": "F-273",
+      "sprint": "S50",
+      "kind": "foundation",
+      "reason": "equipped comparison reference normalization in the benchmark tooling",
+      "authority": "F-262 scope review",
+      "locator": "docs/sprints/BACKLOG.md"
+    },
+    {
+      "fid": "F-276",
+      "sprint": "S50",
+      "kind": "foundation",
+      "reason": "pyramid mean and padding behavior",
+      "authority": "F-262 scope review",
+      "locator": "docs/sprints/BACKLOG.md"
+    },
+    {
+      "fid": "F-278",
+      "sprint": "S50",
+      "kind": "foundation",
+      "reason": "published comparison observation metadata and generator in the benchmark tooling",
+      "authority": "F-262 scope review",
+      "locator": "docs/sprints/BACKLOG.md"
+    },
+    {
+      "fid": "F-294",
+      "sprint": "S50",
+      "kind": "foundation",
+      "reason": "product docs and npm usage",
+      "authority": "F-262 scope review",
+      "locator": "docs/sprints/BACKLOG.md"
+    },
+    {
+      "fid": "F-295",
+      "sprint": "S50",
+      "kind": "foundation",
+      "reason": "synthetic process-footprint investigation and merged worktree cleanup",
+      "authority": "F-262 scope review",
+      "locator": "docs/sprints/BACKLOG.md"
+    }
+  ]
+}

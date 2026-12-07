@@ -53,6 +53,7 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { accessSync, constants, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -964,7 +965,7 @@ async function cleanupOwned(actions, primary = null) {
   if (failures.length) throw new AggregateError(failures, "owned window-link cleanup failed");
 }
 
-function journal(page) {
+function journal(page, shouldCapture) {
   const entries = [];
   const held = [];
   let open = true;
@@ -974,6 +975,17 @@ function journal(page) {
     entry.reply = {};
     for (const [name, value] of Object.entries(response.headers())) {
       if (name.toLowerCase().startsWith("x-ocelli")) entry.reply[name] = value;
+    }
+    if (response.ok() && shouldCapture?.(entry)) {
+      const header = name => entry.headers["x-ocelli-window-" + name];
+      const reply = name => entry.reply["x-ocelli-" + name];
+      const bytes = await response.body();
+      entry.raster = { path: route.request().method() + " /preview", file: entry.headers["x-ocelli-file"],
+        frame: entry.headers["x-ocelli-frame"], requested: [header("center"), header("width"), header("function")],
+        status: entry.status, mime: response.headers()["content-type"],
+        shape: ["width", "height", "channels"].map(name => Number(reply(name))), length: bytes.length,
+        responseFrame: reply("frame"), responded: ["center", "width", "function"].map(name => reply("window-" + name)),
+        pixels: [bytes[16 * 32 + 8], bytes[16 * 32 + 24]], indexed: header("index") != null, preset: header("preset") != null };
     }
     await route.fulfill({ response });
   };
@@ -1064,7 +1076,7 @@ async function settle(page, want) {
   await page.waitForTimeout(150);
 }
 
-async function openCase(page, folders, which, cells, layout) {
+async function openCase(page, folders, which, cells, layout, receipt) {
   await page.reload();
   await page.locator("#folder").setInputFiles(folders[which]);
   await page.waitForFunction(() => /\d+ series\./.test(document.getElementById("status").textContent || ""));
@@ -1077,7 +1089,8 @@ async function openCase(page, folders, which, cells, layout) {
   }
   await page.locator(`.cell[data-cell="${cells[0].cell}"]`).click();
   assert.equal(await page.evaluate(() => activeCell), cells[0].cell, "setup selects the declared source cell");
-  await page.evaluate(() => setLink("window", true));
+  if (receipt) await receipt.reach(page);
+  else await page.evaluate(() => setLink("window", true));
   assert.equal(await page.locator("#link-window").getAttribute("aria-checked"), "true", "window link enabled");
 }
 
@@ -1144,14 +1157,21 @@ const CASES = [
     layout: [2, 1],
     async run(page, ctx) {
       await page.locator('.cell[data-cell="0"]').click();
+      const initial = ctx.receipt && await ctx.captureFrames(page);
       const mark = ctx.journal.entries.length;
       await page.keyboard.press("5");
       await settle(page, { cell: 1, prefix: "WW 1000  WL 200  manual" });
       const id = await fileId(page, "WL-B");
       const sent = previewSince(ctx, mark, id);
+      const last = sent.at(-1);
+      const corner = await cornerLine(page, 1);
+      if (ctx.receipt) {
+        ctx.receipt.settle({ initial, latest: await ctx.captureFrames(page), target: last?.raster,
+          sourceFocus: await page.evaluate(() => activeCell), targetCorner: corner });
+      }
       return {
-        request: sent.length ? sent[sent.length - 1].headers : null,
-        corner: await cornerLine(page, 1),
+        request: last?.headers ?? null,
+        corner,
       };
     },
     problems(obs) {
@@ -1710,15 +1730,17 @@ const CASES = [
   },
 ];
 
-async function observeAll(page, folders) {
-  const ctx = { journal: journal(page) };
+async function observeAll(page, folders, named, receipt) {
+  const ctx = { journal: journal(page, entry => ctx.receipt && entry.kind === "preview" && named.isNumericWindowRequest(entry.headers)),
+    captureFrames: named?.captureNumericWindowFrames };
   const seen = [];
   let primary = null;
   try {
     await ctx.journal.attach();
     for (const item of CASES) {
       try {
-        await openCase(page, folders, item.folder, item.cells, item.layout);
+        ctx.receipt = item.name === "file-row-pair" ? receipt : undefined;
+        await openCase(page, folders, item.folder, item.cells, item.layout, ctx.receipt);
         const observation = await item.run(page, ctx);
         seen.push({ name: item.name, observation, problems: item.problems(observation) });
       } catch (error) {
@@ -1749,20 +1771,24 @@ async function functional(viewer) {
     if (structural.length) throw new Error(`synthetic fixtures failed their own check: ${structural.join("; ")}`);
     const { chromium } = await loadPlaywright();
     server = await startViewer(viewer, { OCELLI_PORT: "0" });
+    const runId = process.env.OCELLI_WORKFLOW_NUMERIC_WINDOW_LINK_RUN;
+    const named = runId ? await import("./numeric-window-link-case-receipts.mjs") : undefined;
+    const receipt = named && await named.createNumericWindowLinkObserver({ runId, viewerUrl: server.url, binary: viewer,
+      assets: JSON.parse(await readFile(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8")) });
     browser = await chromium.launch({ headless: true });
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
     page.setDefaultTimeout(20000);
     const errors = [];
     page.on("pageerror", (error) => errors.push(error.message));
     await page.goto(server.url);
-    const seen = await observeAll(page, folders);
+    const seen = await observeAll(page, folders, named, receipt);
     const problems = seen.flatMap((entry) => entry.problems);
     if (errors.length) problems.push(...errors.map((error) => `browser page error: ${error}`));
     for (const entry of seen) {
       console.log(`${entry.name}: ${entry.problems.length ? `RED (${entry.problems.length})` : "green"}`);
       for (const problem of entry.problems) console.error(`  ${problem}`);
     }
-    result = { cases: seen.length, problems };
+    result = { cases: seen.length, problems, namedResult: receipt && !problems.length ? await receipt.finish() : undefined };
   } catch (error) { primary = { error }; }
   await cleanupOwned([
     async () => { if (browser) await browser.close(); },
@@ -1855,6 +1881,7 @@ async function main() {
     return;
   }
   console.log("window link sends the numeric window: all observed cases green");
+  if (seen.namedResult) console.log(seen.namedResult);
 }
 
 if (process.argv[1] && import.meta.url === (await import("node:url")).pathToFileURL(process.argv[1]).href) {

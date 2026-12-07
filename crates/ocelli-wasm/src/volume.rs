@@ -45,11 +45,14 @@ use std::cell::RefCell;
 
 use crate::decode_support;
 use ocelli_cache::{KIND_EVICTED, KIND_REFUSED, KIND_RELEASED, RingEvent};
-use ocelli_codec::{Capability, FrameDesc, FrameDescInput, PixelDataVr, Registry};
+#[cfg(not(target_arch = "wasm32"))]
+use ocelli_codec::Capability;
+use ocelli_codec::{FrameDesc, FrameDescInput, PixelDataVr, Registry};
 use ocelli_core::{Pt, Stored, World};
 use ocelli_dicom::{
-    DicomwebSource, DispatchPath, MetadataSet, MetadataValue, ParsedDicom, SourceBatch,
-    SourceResponseKind, SourceResponseLimits, Tag, VR, parse_part10, project_metadata,
+    DicomwebSource, DispatchPath, ExpectedInstanceIdentity, MetadataElement, MetadataSet,
+    MetadataValue, ParsedDicom, SourceBatch, SourceResponseKind, SourceResponseLimits, Tag, VR,
+    parse_part10, project_metadata, requested_instance_identity,
 };
 use ocelli_pixel::{
     AutoWindowError, AutoWindowPool, ByteOrder, ImageDimensions, LutChain, ModalityTransform,
@@ -70,9 +73,9 @@ use ocelli_viewport::view::View;
 use ocelli_volume::{
     Follow, FollowRefusal, FrameOfReferenceUid, HeldPlane, ModalityLutKind, ObliquePlane,
     OrthoImage, PlaneName, PlaneRecord, PlaneSample, SlabImage, SlabPlane, Volume, VolumeError,
-    VoxelKind, frame_plane, group_planes, named_hold, named_plane, named_slab_frame,
-    named_slab_reach, oblique_plane, oblique_slab_frame, page_from_index, page_inside,
-    within_display_threshold,
+    VoxelKind, acquired_plane_at, frame_plane, group_planes, named_hold, named_plane,
+    named_slab_frame, named_slab_reach, oblique_plane, oblique_slab_frame, page_from_index,
+    page_inside, within_display_threshold,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -80,6 +83,13 @@ use wasm_bindgen::prelude::wasm_bindgen;
 
 #[cfg(target_arch = "wasm32")]
 use web_sys::OffscreenCanvas;
+
+#[cfg(target_arch = "wasm32")]
+mod ray;
+mod ray_appearance;
+mod retained_capture;
+// The typed MPR provider is independently qualified before the draw bridge.
+mod segmentation;
 
 /// The worker's residency budget, in bytes of assembled volume.
 ///
@@ -141,8 +151,7 @@ pub enum VolumeRefusal {
     /// The GPU device is lost. Plane draws refuse by name and keep each
     /// cell's last plane until the recovery driver rebuilds, AC22.
     DeviceLost,
-    /// The orientation mode is not 0 acquired, 1 axial, 2 sagittal,
-    /// 3 coronal or 4 oblique.
+    /// The plane orientation mode does not name an admitted view.
     PlaneMode,
     /// The ninth cell of the worker's own table, AC23: the bind refuses
     /// before any canvas bind on every tier.
@@ -153,9 +162,7 @@ pub enum VolumeRefusal {
     /// The probed pixel is outside the plane's grid or reads an absent
     /// sample, so no modality value exists for it.
     NoSample,
-    /// A named plane somehow carries an absent sample, AC16's named-plane
-    /// guard. `named_plane` never produces one, so this refuses the draw
-    /// and keeps the last plane.
+    /// A complete-only plane carries an absent sample. Refuse and keep the last plane.
     PlaneIncomplete,
     /// The plane is wider or taller than the device's
     /// `max_texture_dimension_2d` through `Upload::from_extent`, AC12.
@@ -314,6 +321,70 @@ pub enum VolumeRefusal {
     /// the probe refuses by name on a slab cell, as F-203 refuses
     /// per-frame tools on an MPR cell.
     SlabProbe,
+    /// A remote part's Study, Series or SOP Instance UID disagrees with the requested member.
+    RemoteIdentity,
+    /// Another viewport owns the fused view or its pending pair.
+    FusionActive,
+    /// The two source volumes have no shared Frame of Reference.
+    FusionFrame,
+    /// The requested pair no longer belongs to this viewport generation.
+    FusionStale,
+    /// The fusion opacity or preset is outside the supported controls.
+    FusionControls,
+    /// The requested fusion frame did not reach the matching surface.
+    FusionNotPresented,
+    /// The fusion provider cannot use the GPU formats or resources.
+    FusionUnavailable,
+    /// The fusion draw cannot stage its working set within the worker budget.
+    FusionBudget,
+    /// Pending remote bodies would exceed the encoded staging budget.
+    RemoteStageBudget,
+    /// The volume's fitted camera cannot be represented at the target.
+    RayCamera,
+    /// The complete set exceeds the adapter's brick slots or graph rows.
+    RayCapacity,
+    /// The source has no admitted integer volume representation.
+    RayVoxel,
+    /// The candidate ray was not acquired and presented.
+    RayNotPresented,
+    /// A ray appearance tag, preset or shade weight was refused.
+    RayAppearance,
+    /// More clip planes were supplied than one ray admits.
+    RayClipCount,
+    /// A patient clip point or normal is not representable.
+    RayClipNotFinite,
+    /// A patient clip normal has no direction.
+    RayClipZeroNormal,
+    /// No matching held BINARY SEG source.
+    SegSource,
+    /// Bounded overlay storage was refused.
+    SegBudget,
+    /// Two foreground labels cover one indivisible pixel.
+    SegOverlap,
+    /// The cell does not have an admitted orthographic overlay draw.
+    SegMode,
+    /// The selected Part 10 object does not admit native BINARY SEG.
+    SegPart10,
+    /// A used segment has no display recommendation.
+    SegColour,
+    /// The request named a superseded overlay revision.
+    SegRevision,
+    /// An RT contour cannot be drawn in the held plane.
+    SegContour,
+    /// A surface cannot be represented as a cut on the held plane.
+    SegSurface,
+    /// The worker needs to initialize its shared decoder before retrying.
+    CodecPending,
+    /// The overlay declares native FRACTIONAL SEG.
+    SegFractional,
+    /// The overlay declares LABELMAP rather than BINARY SEG.
+    SegLabelmap,
+    /// The current between-slice plane cannot be drawn as a slab.
+    FractionalPlane,
+    /// A requested spatial plane did not produce its matching presentation.
+    PlaneNotPresented,
+    /// A refused fractional resize also lost the old presentation.
+    FractionalResizeUnpresented,
 }
 
 impl VolumeRefusal {
@@ -420,6 +491,38 @@ impl VolumeRefusal {
             Self::SlabCapacity => 65,
             Self::SlabIncomplete => 66,
             Self::SlabProbe => 67,
+            Self::RemoteIdentity => 68,
+            Self::FusionActive => 76,
+            Self::FusionFrame => 77,
+            Self::FusionStale => 78,
+            Self::FusionControls => 79,
+            Self::FusionNotPresented => 80,
+            Self::FusionUnavailable => 81,
+            Self::FusionBudget => 82,
+            Self::RemoteStageBudget => 69,
+            Self::RayCamera => 70,
+            Self::RayCapacity => 71,
+            Self::RayVoxel => 72,
+            Self::RayNotPresented => 73,
+            Self::RayAppearance => 83,
+            Self::RayClipCount => 84,
+            Self::RayClipNotFinite => 85,
+            Self::RayClipZeroNormal => 86,
+            Self::SegSource => 87,
+            Self::SegBudget => 88,
+            Self::SegOverlap => 89,
+            Self::SegMode => 90,
+            Self::SegPart10 => 91,
+            Self::SegColour => 92,
+            Self::SegRevision => 93,
+            Self::SegContour => 94,
+            Self::SegSurface => 95,
+            Self::CodecPending => 96,
+            Self::SegFractional => 97,
+            Self::SegLabelmap => 98,
+            Self::FractionalPlane => 74,
+            Self::PlaneNotPresented => 75,
+            Self::FractionalResizeUnpresented => 99,
         }
     }
 
@@ -506,6 +609,38 @@ impl VolumeRefusal {
             Self::SlabCapacity => "slab-capacity",
             Self::SlabIncomplete => "slab-incomplete",
             Self::SlabProbe => "slab-probe",
+            Self::RemoteIdentity => "remote-identity",
+            Self::FusionActive => "fusion-active",
+            Self::FusionFrame => "fusion-frame-mismatch",
+            Self::FusionStale => "fusion-stale",
+            Self::FusionControls => "fusion-controls",
+            Self::FusionNotPresented => "fusion-not-presented",
+            Self::FusionUnavailable => "fusion-unavailable",
+            Self::FusionBudget => "fusion-budget",
+            Self::RemoteStageBudget => "remote-stage-budget",
+            Self::RayCamera => "ray-camera",
+            Self::RayCapacity => "ray-capacity",
+            Self::RayVoxel => "ray-voxel",
+            Self::RayNotPresented => "ray-not-presented",
+            Self::RayAppearance => "ray-appearance",
+            Self::RayClipCount => "ray-clip-count",
+            Self::RayClipNotFinite => "ray-clip-not-finite",
+            Self::RayClipZeroNormal => "ray-clip-zero-normal",
+            Self::SegSource => "seg-source",
+            Self::SegBudget => "seg-budget",
+            Self::SegOverlap => "seg-overlap",
+            Self::SegMode => "seg-mode",
+            Self::SegPart10 => "seg-part10",
+            Self::SegColour => "seg-colour",
+            Self::SegRevision => "seg-revision",
+            Self::SegContour => "seg-contour",
+            Self::SegSurface => "seg-surface",
+            Self::CodecPending => "volume-codec-pending",
+            Self::SegFractional => "seg-fractional",
+            Self::SegLabelmap => "seg-labelmap",
+            Self::FractionalPlane => "fractional-plane",
+            Self::PlaneNotPresented => "plane-not-presented",
+            Self::FractionalResizeUnpresented => "fractional-resize-unpresented",
         }
     }
 }
@@ -519,47 +654,27 @@ impl VolumeRefusal {
 /// is never echoed.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn resize_surface_refusal(rejection: crate::canvas_rejection::ResizeRejection) -> String {
-    match rejection {
-        crate::canvas_rejection::ResizeRejection::Extent(error) => resize_scale_refusal(error),
-        crate::canvas_rejection::ResizeRejection::ViewportRange => {
-            VolumeRefusal::ViewportRange.name().to_owned()
-        }
-        crate::canvas_rejection::ResizeRejection::TableBusy => {
-            VolumeRefusal::TableBusy.name().to_owned()
-        }
-        crate::canvas_rejection::ResizeRejection::NoSurface => {
-            VolumeRefusal::NoSurface.name().to_owned()
-        }
-        crate::canvas_rejection::ResizeRejection::TierCNoDevice => {
-            VolumeRefusal::TierCNoDevice.name().to_owned()
-        }
-        crate::canvas_rejection::ResizeRejection::Surface(error) => surface_error_refusal(error),
-    }
+    resize_surface_reason(rejection).name().to_owned()
 }
 
-/// The surface cause of a canvas-table resize rejection as its own refusal,
-/// S1's pass 6 ruling: each [`SurfaceError`] names itself, and only the
-/// extent limit is the oversize surface. `NotAttached` is the absent
-/// surface, the same cause the table's own row answer carries.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-fn surface_error_refusal(error: ocelli_render::SurfaceError) -> String {
-    match error {
-        ocelli_render::SurfaceError::ExtentUnavailable => {
-            VolumeRefusal::OversizeSurface.name().to_owned()
-        }
-        ocelli_render::SurfaceError::NotAttached => VolumeRefusal::NoSurface.name().to_owned(),
-        ocelli_render::SurfaceError::EmptyExtent => VolumeRefusal::EmptyExtent.name().to_owned(),
-        ocelli_render::SurfaceError::NoRenderAttachment => {
-            VolumeRefusal::NoRenderAttachment.name().to_owned()
-        }
-        ocelli_render::SurfaceError::NoPresentMode => {
-            VolumeRefusal::NoPresentMode.name().to_owned()
-        }
-        ocelli_render::SurfaceError::NoAlphaMode => VolumeRefusal::NoAlphaMode.name().to_owned(),
-        ocelli_render::SurfaceError::FormatDiffers => {
-            VolumeRefusal::SurfaceFormat.name().to_owned()
-        }
-        ocelli_render::SurfaceError::Create(_) => VolumeRefusal::SurfaceCreate.name().to_owned(),
+fn resize_surface_reason(rejection: crate::canvas_rejection::ResizeRejection) -> VolumeRefusal {
+    use crate::canvas_rejection::ResizeRejection;
+    match rejection {
+        ResizeRejection::Extent(_) => VolumeRefusal::DeviceScale,
+        ResizeRejection::ViewportRange => VolumeRefusal::ViewportRange,
+        ResizeRejection::TableBusy => VolumeRefusal::TableBusy,
+        ResizeRejection::NoSurface => VolumeRefusal::NoSurface,
+        ResizeRejection::TierCNoDevice => VolumeRefusal::TierCNoDevice,
+        ResizeRejection::Surface(error) => match error {
+            ocelli_render::SurfaceError::ExtentUnavailable => VolumeRefusal::OversizeSurface,
+            ocelli_render::SurfaceError::NotAttached => VolumeRefusal::NoSurface,
+            ocelli_render::SurfaceError::EmptyExtent => VolumeRefusal::EmptyExtent,
+            ocelli_render::SurfaceError::NoRenderAttachment => VolumeRefusal::NoRenderAttachment,
+            ocelli_render::SurfaceError::NoPresentMode => VolumeRefusal::NoPresentMode,
+            ocelli_render::SurfaceError::NoAlphaMode => VolumeRefusal::NoAlphaMode,
+            ocelli_render::SurfaceError::FormatDiffers => VolumeRefusal::SurfaceFormat,
+            ocelli_render::SurfaceError::Create(_) => VolumeRefusal::SurfaceCreate,
+        },
     }
 }
 
@@ -588,6 +703,14 @@ struct StagedBody {
     kind: u32,
     /// The multipart boundary, empty for kind 0.
     boundary: String,
+    expected: Option<ExpectedInstanceIdentity>,
+}
+
+struct StagingFraming<'a> {
+    kind: u32,
+    boundary: &'a str,
+    expected: Option<ExpectedInstanceIdentity>,
+    local_claim: u64,
 }
 
 /// One staged instance's slot: its index key, its position in the page's
@@ -606,6 +729,14 @@ struct StagedInstance {
 struct StagedSeries {
     series: u32,
     instances: Vec<StagedInstance>,
+}
+
+impl StagedSeries {
+    fn is_remote(&self) -> bool {
+        self.instances
+            .first()
+            .is_some_and(|slot| slot.body.expected.is_some())
+    }
 }
 
 /// One constructed volume, held by the viewports that asked for it.
@@ -648,6 +779,9 @@ struct Residency {
     /// never sent as the stack position. Entry `p` is the sorted slice
     /// that holds stack position `p`, `u32::MAX` where no slice holds it.
     stack_slice: Vec<u32>,
+    seg_sources: Option<Vec<segmentation::SourcePlane>>,
+    /// Bounded export references from the very slices placed in this residency.
+    capture_sources: Option<ocelli_dicom::VolumeCaptureSources>,
     /// The series' Frame of Reference UID, PS3.3 C.7.4.1.1.1, from the
     /// grouped candidate. A missing UID already refuses the construct, so
     /// a residency always carries one, and the cursor's UID rule compares
@@ -663,6 +797,23 @@ struct Residency {
     sampled: Vec<usize>,
 }
 
+impl Residency {
+    fn capture_source_bytes(&self) -> u64 {
+        self.capture_sources
+            .as_ref()
+            .map_or(0, |sources| sources.heap_bytes() as u64)
+    }
+
+    fn required_bytes(&self) -> u64 {
+        self.bytes - self.capture_source_bytes()
+    }
+
+    fn drop_capture_sources(&mut self) {
+        self.bytes = self.required_bytes();
+        self.capture_sources = None;
+    }
+}
+
 /// The outstanding bulk slot. The ticket, not the address, is the
 /// authorization, in the session's shape. The address is not stored: the
 /// alloc export already returned it, and the page writes through it in
@@ -670,6 +821,36 @@ struct Residency {
 struct Bulk {
     ticket: u32,
     bytes: Vec<u8>,
+    owner: BulkOwner,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BulkOwner {
+    Volume,
+    Segmentation {
+        viewport: u32,
+        handle: u32,
+        expected_revision: u32,
+        style: u32,
+    },
+}
+
+impl Bulk {
+    fn matches_segmentation(
+        &self,
+        viewport: u32,
+        handle: u32,
+        expected_revision: u32,
+        style: u32,
+    ) -> bool {
+        self.owner
+            == BulkOwner::Segmentation {
+                viewport,
+                handle,
+                expected_revision,
+                style,
+            }
+    }
 }
 
 /// The worker's own per-cell capacity, AC23. The ninth cell refuses before
@@ -679,11 +860,13 @@ struct Bulk {
 const CAPACITY: usize = 8;
 
 /// The orientation mode one plane request names: 0 acquired, 1 axial,
-/// 2 sagittal, 3 coronal, 4 oblique.
+/// 2 sagittal, 3 coronal, 4 oblique, 5 acquired at a spatial position.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum PlaneRequest {
     /// One of the named patient planes at an integral still index.
     Named(PlaneName, u32),
+    /// An acquired plane at a position on the physical slice axis.
+    AcquiredSpatial(f64),
     /// The user oblique at two angles in degrees, built over the cell's
     /// current named plane.
     Oblique { horizontal: f64, vertical: f64 },
@@ -691,7 +874,7 @@ pub(crate) enum PlaneRequest {
 
 /// The mode byte a presented event carries when the worker cannot name the
 /// plane it presented, the window tick's present before any plane drew. No
-/// plane request carries it, the modes are 0 to 4, so the page's
+/// plane request carries it, the modes are 0 to 5, so the page's
 /// transcription forwards no plane fields for it.
 const NO_PLANE_MODE: u32 = u32::MAX;
 
@@ -721,6 +904,8 @@ struct GraphDrawn {
 
 thread_local! {
     static GRAPH_DRAWN: std::cell::Cell<Option<GraphDrawn>> =
+        const { std::cell::Cell::new(None) };
+    static GRAPH_PLANE_STAGE: std::cell::Cell<Option<u64>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -808,6 +993,7 @@ struct CellWindow {
 /// presence mask itself is the image's own absent samples, which
 /// `present_cpu_plane` and the plane shader apply after the LUT.
 struct CellPlane {
+    seg_rgba: Option<Vec<u8>>,
     geometry: ObliquePlane,
     image: OrthoImage,
     background: Background,
@@ -1023,6 +1209,16 @@ fn cell_held_bytes(cell: &Cell) -> u64 {
     )
 }
 
+impl Cell {
+    fn held_fractional_stamp(&self) -> Option<PlaneStamp> {
+        let PlaneRequest::AcquiredSpatial(index) = self.request? else {
+            return None;
+        };
+        let stamp = self.held.as_ref()?.stamp;
+        (self.slab.is_none() && stamp == PlaneStamp::new(5, index, 0.0, 0.0)).then_some(stamp)
+    }
+}
+
 /// The tier C draw slot of one cell: the pre-sized raster, the output
 /// bytes the wasm32 glue blits into the cell's canvas, and the
 /// presentation a window or residency change rebuilds before the next
@@ -1033,6 +1229,18 @@ struct CpuSlot {
     bytes: Vec<u8>,
     presentation: Option<Presentation>,
     presentation_stale: bool,
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+enum CpuResizePass {
+    Candidate,
+    Restore,
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+enum CpuResizeRefusal {
+    Untouched(VolumeRefusal),
+    Disturbed(VolumeRefusal),
 }
 
 /// The plane facts one successful plane leaves behind for its reply, the
@@ -1415,11 +1623,16 @@ pub(crate) fn tier_c_resize_steps(
     steps
 }
 
+mod fusion;
+
+use self::fusion::FusionPairs;
+
 /// The volume worker's state. One worker, one wasm instance, one thread.
 struct VolumeWorker {
     bulk: Option<Bulk>,
     staged: Vec<StagedSeries>,
     residencies: Vec<Residency>,
+    fusion: FusionPairs,
     /// The worker's own per-cell table, `CAPACITY` slots indexed by
     /// viewport, AC23.
     cells: Vec<Option<Cell>>,
@@ -1487,6 +1700,10 @@ struct VolumeWorker {
 /// request and window, the plane it holds, and its tier C slot when the
 /// worker drew it on the CPU surface.
 struct Cell {
+    seg_selection: Option<segmentation::OverlaySelection>,
+    seg_revision: u32,
+    #[cfg(target_arch = "wasm32")]
+    solid: Option<segmentation::SolidSelection>,
     viewport: u32,
     /// The residency id the cell draws from, 0 until a construct links one.
     residency: u64,
@@ -1515,6 +1732,10 @@ struct Cell {
     /// request and cleared by the next plane request, which moves the cell
     /// back to its plane row.
     slab: Option<CellSlab>,
+    #[cfg(target_arch = "wasm32")]
+    ray: Option<ray::AppliedRay>,
+    #[cfg(target_arch = "wasm32")]
+    ray_appearance: ray_appearance::RayAppearance,
     /// The dimensions of the slab stamp the graph still holds for the
     /// cell, ruling D5, `None` until an admitted slab request. A plane
     /// request does not clear it, the same lifetime as the graph's
@@ -1554,6 +1775,7 @@ impl VolumeWorker {
             bulk: None,
             staged: Vec::new(),
             residencies: Vec::new(),
+            fusion: FusionPairs::default(),
             cells: {
                 let mut cells = Vec::new();
                 cells.resize_with(CAPACITY, || None);
@@ -1725,13 +1947,71 @@ impl VolumeWorker {
         let Ok(size) = usize::try_from(len) else {
             return 0;
         };
-        let bytes = vec![0_u8; size];
+        self.install_bulk(vec![0_u8; size], BulkOwner::Volume)
+    }
+
+    fn alloc_segmentation(
+        &mut self,
+        viewport: u32,
+        handle: u32,
+        expected_revision: u32,
+        style: u32,
+        len: u32,
+    ) -> Result<u32, VolumeRefusal> {
+        let overlay_space =
+            self.seg_allocation_space(viewport, handle, expected_revision, style)?;
+        if len == 0 {
+            return Err(VolumeRefusal::SegPart10);
+        }
+        if self.bulk.is_some() {
+            return Err(VolumeRefusal::SegBudget);
+        }
+        let resident = self
+            .residencies
+            .iter()
+            .try_fold(0_u64, |total, residency| total.checked_add(residency.bytes))
+            .ok_or(VolumeRefusal::SegBudget)?;
+        let residency_space = self
+            .residency_budget
+            .checked_sub(resident)
+            .ok_or(VolumeRefusal::SegBudget)?;
+        let available = overlay_space.min(usize::try_from(residency_space).unwrap_or(usize::MAX));
+        let size = usize::try_from(len).map_err(|_| VolumeRefusal::SegBudget)?;
+        if size > available {
+            return Err(VolumeRefusal::SegBudget);
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(size)
+            .map_err(|_| VolumeRefusal::SegBudget)?;
+        if bytes.capacity() > available {
+            return Err(VolumeRefusal::SegBudget);
+        }
+        bytes.resize(size, 0);
+        let owner = BulkOwner::Segmentation {
+            viewport,
+            handle,
+            expected_revision,
+            style,
+        };
+        let address = self.install_bulk(bytes, owner);
+        if address == 0 {
+            return Err(VolumeRefusal::SegBudget);
+        }
+        Ok(address)
+    }
+
+    fn install_bulk(&mut self, bytes: Vec<u8>, owner: BulkOwner) -> u32 {
         let address = self.address_for(&bytes);
         if address == 0 {
             return 0;
         }
         let ticket = self.fresh_ticket();
-        self.bulk = Some(Bulk { ticket, bytes });
+        self.bulk = Some(Bulk {
+            ticket,
+            bytes,
+            owner,
+        });
         address
     }
 
@@ -1784,10 +2064,6 @@ impl VolumeWorker {
     /// the legitimate-replacement rule of decode's stage, so a series'
     /// staged set never holds a repeated index and the set cannot refuse
     /// one at construct.
-    // The stack position is S3's staging argument, so the call grows by
-    // one and the argument list reaches eight, the graph registration's
-    // own shape.
-    #[allow(clippy::too_many_arguments)]
     fn stage(
         &mut self,
         ticket: u32,
@@ -1795,9 +2071,14 @@ impl VolumeWorker {
         series: u32,
         instance: u32,
         stack: u32,
-        kind: u32,
-        boundary: &str,
+        framing: StagingFraming<'_>,
     ) -> bool {
+        let StagingFraming {
+            kind,
+            boundary,
+            expected,
+            local_claim,
+        } = framing;
         if kind > 1 || (kind == 1 && boundary.is_empty()) {
             return false;
         }
@@ -1805,21 +2086,38 @@ impl VolumeWorker {
             let Some(bulk) = self.bulk.as_ref() else {
                 return false;
             };
-            if ticket == 0 || ticket != bulk.ticket {
+            if ticket == 0 || ticket != bulk.ticket || bulk.owner != BulkOwner::Volume {
                 return false;
             }
             if bulk.bytes.len() != usize::try_from(len).unwrap_or(usize::MAX) {
                 return false;
             }
         }
+        let is_remote = expected.is_some();
+        if let Err(refusal) = self.check_local_fusion_stage(series, instance, len, local_claim) {
+            self.last_refusal = refusal.code();
+            return false;
+        }
+        if let Some(set) = self.staged.iter().find(|set| set.series == series)
+            && set.is_remote() != is_remote
+        {
+            self.last_refusal = VolumeRefusal::RemoteIdentity.code();
+            return false;
+        }
+        if is_remote && !self.remote_stage_fits(series, instance, len) {
+            self.last_refusal = VolumeRefusal::RemoteStageBudget.code();
+            return false;
+        }
         let bulk = match self.bulk.take() {
             Some(bulk) => bulk,
             None => return false,
         };
+        self.last_refusal = 0;
         let body = StagedBody {
             bytes: bulk.bytes,
             kind,
             boundary: boundary.to_owned(),
+            expected,
         };
         match self.staged.iter_mut().find(|set| set.series == series) {
             Some(set) => match set
@@ -1849,6 +2147,28 @@ impl VolumeWorker {
         true
     }
 
+    fn remote_stage_fits(&self, series: u32, instance: u32, len: u32) -> bool {
+        let other_bytes = self
+            .staged
+            .iter()
+            .filter(|set| set.is_remote())
+            .flat_map(|set| {
+                set.instances
+                    .iter()
+                    .filter(move |slot| set.series != series || slot.index != instance)
+            })
+            .map(|slot| u64::try_from(slot.body.bytes.len()).unwrap_or(u64::MAX))
+            .fold(u64::from(len), u64::saturating_add);
+        other_bytes <= self.residency_budget
+    }
+
+    fn discard_remote_stage(&mut self, series: u32) -> bool {
+        let before = self.staged.len();
+        self.staged
+            .retain(|set| set.series != series || !set.is_remote());
+        self.staged.len() != before
+    }
+
     /// Construct the staged set of one series key, or refuse by name.
     ///
     /// A construct for a series whose residency already exists adopts that
@@ -1867,6 +2187,18 @@ impl VolumeWorker {
     /// resident beside the volume and the same indices can be staged
     /// again after a release or an eviction.
     fn construct(&mut self, series: u32, viewport: u32) -> Result<u32, VolumeRefusal> {
+        self.construct_with_seg_sources(series, viewport, false)
+    }
+
+    fn construct_with_seg_sources(
+        &mut self,
+        series: u32,
+        viewport: u32,
+        retain_seg_sources: bool,
+    ) -> Result<u32, VolumeRefusal> {
+        if self.owns_local_fusion_stage(series) {
+            return Err(VolumeRefusal::FusionStale);
+        }
         // A construct is a use of the series' residency, whichever path
         // answers, so the stamp is drawn once here and the eviction reads
         // it least-recently-used first.
@@ -1889,34 +2221,71 @@ impl VolumeWorker {
             self.link_cell(viewport, id);
             return Ok(u32::try_from(id).unwrap_or(0));
         }
-        let Some(position) = self.staged.iter().position(|set| set.series == series) else {
-            return Err(VolumeRefusal::NotStaged);
-        };
-        let Some(staged) = self.staged.get(position) else {
-            return Err(VolumeRefusal::NotStaged);
-        };
+        let mut built = self.build_residency(series, self.residency_budget, retain_seg_sources)?;
+        // Choose all victims before dropping any. Refusal keeps the old
+        // residency and staged bodies. Only the required volume and its
+        // segmentation geometry can displace another residency.
+        self.evict_for(built.required_bytes(), viewport)
+            .map_err(VolumeRefusal::Volume)?;
+        if self.resident_bytes().saturating_add(built.bytes) > self.residency_budget {
+            built.drop_capture_sources();
+        }
+        let id = self.install_residency(built, stamp, Some(viewport));
+        self.link_cell(viewport, id);
+        Ok(u32::try_from(id).unwrap_or(0))
+    }
+
+    fn build_residency(
+        &self,
+        series: u32,
+        budget: u64,
+        retain_seg_sources: bool,
+    ) -> Result<Residency, VolumeRefusal> {
+        let staged = self
+            .staged
+            .iter()
+            .find(|set| set.series == series)
+            .ok_or(VolumeRefusal::NotStaged)?;
+        if retain_seg_sources && staged.is_remote() {
+            return Err(VolumeRefusal::SegSource);
+        }
         // Pass 1, headers only, one instance at a time: parse, project,
         // refuse a multiframe source, refuse a syntax the registry does
         // not register, and extract the plane record. No samples exist
         // yet, so no decode has run.
         let mut records = Vec::new();
+        #[cfg(not(target_arch = "wasm32"))]
         let mut registry: Option<Registry> = None;
+        #[cfg(target_arch = "wasm32")]
+        let registry = None;
         for staged in &staged.instances {
             let body = &staged.body;
             let parsed = parse_body(body)?;
             if parsed.transfer_syntax().dispatch_path() == DispatchPath::Encapsulated {
-                // The coordinator ruling on D2: volume_construct decodes
-                // compressed transfer syntaxes, parsing and decoding as the
-                // plan says. The registry is built once per construct, and
-                // only when an encapsulated instance needs it, and a
-                // syntax it does not register refuses by name before any
-                // decode.
-                if registry.is_none() {
-                    registry = Some(decode_support::build_registry().map_err(map_codec_support)?);
+                #[cfg(target_arch = "wasm32")]
+                match crate::volume_decode_bridge::codec_availability(
+                    parsed.transfer_syntax().uid(),
+                ) {
+                    1 => {}
+                    2 => return Err(VolumeRefusal::CodecPending),
+                    _ => return Err(VolumeRefusal::UnsupportedSyntax),
                 }
-                let built = registry.as_ref().ok_or(VolumeRefusal::Decode)?;
-                if built.capability(parsed.transfer_syntax().uid()) != Capability::Available {
-                    return Err(VolumeRefusal::UnsupportedSyntax);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    // The coordinator ruling on D2: volume_construct decodes
+                    // compressed transfer syntaxes, parsing and decoding as the
+                    // plan says. The registry is built once per construct, and
+                    // only when an encapsulated instance needs it, and a
+                    // syntax it does not register refuses by name before any
+                    // decode.
+                    if registry.is_none() {
+                        registry =
+                            Some(decode_support::build_registry().map_err(map_codec_support)?);
+                    }
+                    let built = registry.as_ref().ok_or(VolumeRefusal::Decode)?;
+                    if built.capability(parsed.transfer_syntax().uid()) != Capability::Available {
+                        return Err(VolumeRefusal::UnsupportedSyntax);
+                    }
                 }
             }
             let metadata = project_metadata(&parsed).map_err(|_| VolumeRefusal::Attribute)?;
@@ -1925,10 +2294,9 @@ impl VolumeWorker {
         }
         // The header-computed size check runs here, over the plane-only
         // records, and refuses ResidencyExceeded before any decode runs.
-        // It reads the same budget field eviction enforces, so the size
-        // refusal and the eviction agree on what fits.
-        let candidate =
-            group_planes(records, self.residency_budget).map_err(VolumeRefusal::Volume)?;
+        // Ordinary construction allows the full per-series budget here.
+        // A fusion candidate reserves only the room left by its owners.
+        let candidate = group_planes(records, budget).map_err(VolumeRefusal::Volume)?;
         let mut volume =
             Volume::assemble_planes(candidate.clone()).map_err(VolumeRefusal::Volume)?;
         // S3, the lead ruling after slice C2b review pass 3: the staged
@@ -2001,6 +2369,24 @@ impl VolumeWorker {
         // the branch that needs it. A failed frame leaves the pool
         // unchanged, the pool's own contract, and is skipped.
         let mut auto_pool: Option<AutoWindowPool> = None;
+        let mut seg_sources = if retain_seg_sources {
+            segmentation::source_storage(slices)
+        } else {
+            None
+        };
+        let source_bytes = seg_sources.as_ref().map_or(0, |sources| {
+            sources
+                .capacity()
+                .saturating_mul(size_of::<segmentation::SourcePlane>())
+        });
+        let required = volume
+            .data
+            .len()
+            .checked_add(source_bytes)
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(VolumeRefusal::Decode)?;
+        let capture_budget = usize::try_from(budget.saturating_sub(required)).unwrap_or(usize::MAX);
+        let mut capture_sources: Option<ocelli_dicom::VolumeCaptureSources> = None;
         // Pass 2, one slice at a time in the public order: parse again for
         // the Pixel Data, decode the frame through the one codec edge,
         // native or encapsulated, unpack through the library's one reader,
@@ -2012,6 +2398,14 @@ impl VolumeWorker {
                 .map(|entry| &entry.body)
                 .ok_or(VolumeRefusal::Decode)?;
             let parsed = parse_body(body)?;
+            if sorted == 0 {
+                capture_sources =
+                    ocelli_dicom::VolumeCaptureSources::start(&parsed, slices, capture_budget);
+            } else if let Some(sources) = capture_sources.as_mut()
+                && sources.push(&parsed, capture_budget).is_none()
+            {
+                capture_sources = None;
+            }
             // The plane's initial window reads sorted slice 0's file window
             // and its VOI LUT Function, PS3.3 C.11.2, from the projected
             // headers the plane records came from.
@@ -2020,11 +2414,20 @@ impl VolumeWorker {
                 slice_zero_window = window_pair_of(&metadata);
                 slice_zero_function = voi_function_of(&metadata);
             }
-            let description = candidate
+            let record = candidate
                 .records
                 .get(arrival)
-                .map(|record| record.description)
                 .ok_or(VolumeRefusal::Decode)?;
+            let description = record.description;
+            if let Some(sources) = &mut seg_sources {
+                if let Some(source) =
+                    segmentation::SourcePlane::read(&parsed, record.plane, &volume)
+                {
+                    sources.push(source);
+                } else {
+                    seg_sources = None;
+                }
+            }
             let containers = decode_slice_frame(&parsed, &description, registry.as_ref())?;
             let count = description
                 .sample_count()
@@ -2093,25 +2496,14 @@ impl VolumeWorker {
             let index = u32::try_from(sorted).map_err(|_| VolumeRefusal::Decode)?;
             volume.place(index, &bytes).map_err(VolumeRefusal::Volume)?;
         }
-        let bytes = u64::try_from(volume.data.len()).map_err(|_| VolumeRefusal::Decode)?;
-        // The coordinator ruling on slice C2a review D1: eviction runs
-        // only here, on a successful construct after the last slice is
-        // placed, so a construct refusal still leaves the resident state
-        // untouched and the decode never pays for a volume that a later
-        // refusal would strand. The ruling's own refusal: when even all
-        // the evictable residencies together free too little, the
-        // construct refuses ResidencyExceeded by name and evicts
-        // nothing, keeping the staged set for the retry.
-        self.evict_for(bytes, viewport)
-            .map_err(VolumeRefusal::Volume)?;
-        let id = u64::from(self.next_residency_id);
-        self.next_residency_id = next_nonzero(self.next_residency_id);
-        // The assembled volume's extents, D8's reply.
+        let bytes = required
+            .checked_add(
+                capture_sources
+                    .as_ref()
+                    .map_or(0, |sources| sources.heap_bytes() as u64),
+            )
+            .ok_or(VolumeRefusal::Decode)?;
         let dims = volume.dims;
-        // The plan's ownership ruling: the series' staged slots drop after
-        // its successful construct. A refusal above returned early and kept
-        // them for the retry.
-        self.staged.remove(position);
         // The plane's initial window, PS3.3 C.11.2: sorted slice 0's file
         // window with its VOI LUT Function when present, LINEAR when that
         // element is absent, otherwise the automatic window under
@@ -2138,36 +2530,60 @@ impl VolumeWorker {
                     function: VoiFunction::LinearExact,
                 }),
         };
-        self.residencies.push(Residency {
+        Ok(Residency {
             series,
-            id,
+            id: 0,
             volume,
-            holds: vec![viewport],
+            holds: Vec::new(),
             bytes,
-            last_used: stamp,
+            last_used: 0,
             modality: series_modality,
             photometric: series_photometric,
             initial_window,
             dims,
             stack_slice,
+            seg_sources,
+            capture_sources,
             // The series' Frame of Reference UID, from the grouped
             // candidate the construct already refuses a missing UID of.
             frame_of_reference: candidate.frame_of_reference.clone(),
             #[cfg(test)]
             sampled,
-        });
-        self.link_cell(viewport, id);
-        Ok(u32::try_from(id).unwrap_or(0))
+        })
+    }
+
+    fn install_residency(
+        &mut self,
+        mut residency: Residency,
+        stamp: u64,
+        viewport: Option<u32>,
+    ) -> u64 {
+        let id = u64::from(self.next_residency_id);
+        self.next_residency_id = next_nonzero(self.next_residency_id);
+        residency.id = id;
+        residency.last_used = stamp;
+        residency.holds = viewport.map_or_else(Vec::new, |viewport| vec![viewport]);
+        self.staged.retain(|set| set.series != residency.series);
+        self.residencies.push(residency);
+        id
     }
 
     /// Construct, and land a refused event on the ring when the construct
     /// refuses. The handle or 0, the export's own answer.
-    fn construct_or_refuse(&mut self, series: u32, viewport: u32) -> u32 {
-        let outcome = self.construct(series, viewport);
+    fn construct_or_refuse(&mut self, series: u32, viewport: u32, retain_seg_sources: bool) -> u32 {
+        let outcome = if retain_seg_sources {
+            self.construct_with_seg_sources(series, viewport, true)
+        } else {
+            self.construct(series, viewport)
+        };
         match outcome {
             Ok(handle) => {
                 self.record_refusal(None, None);
                 handle
+            }
+            Err(VolumeRefusal::CodecPending) => {
+                self.record_refusal(Some(VolumeRefusal::CodecPending), None);
+                0
             }
             Err(refusal) => {
                 self.record_refusal(Some(refusal.clone()), None);
@@ -2223,11 +2639,59 @@ impl VolumeWorker {
         let Some(hold) = residency.holds.iter().position(|held| *held == viewport) else {
             return false;
         };
-        residency.holds.remove(hold);
         let id = residency.id;
+        #[cfg(target_arch = "wasm32")]
+        if let Some(cell) = self
+            .cells
+            .get_mut(usize::try_from(viewport).unwrap_or(usize::MAX))
+            .and_then(Option::as_mut)
+            && cell.residency == id
+        {
+            if cell.ray.is_some() && crate::canvas::volume_release_ray_row(viewport).is_err() {
+                return false;
+            }
+            cell.ray = None;
+            cell.ray_appearance = ray_appearance::RayAppearance::default();
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(cell) = self
+            .cells
+            .get_mut(usize::try_from(viewport).unwrap_or(usize::MAX))
+            .and_then(Option::as_mut)
+            && cell.residency == id
+            && cell.solid.is_some()
+        {
+            if crate::canvas::volume_release_solid_row(viewport).is_err() {
+                return false;
+            }
+            cell.solid = None;
+        }
+        if let Some(cell) = self
+            .cells
+            .get_mut(usize::try_from(viewport).unwrap_or(usize::MAX))
+            .and_then(Option::as_mut)
+            && cell.residency == id
+        {
+            #[cfg(target_arch = "wasm32")]
+            if cell.cpu.is_none() && cell.seg_selection.is_some() {
+                let _ = crate::canvas::with_volume_graph(viewport, |graph, _, _, id| {
+                    graph.release_ortho_overlay(id);
+                    Ok(())
+                });
+            }
+            cell.seg_selection = None;
+            cell.seg_revision = 0;
+            if let Some(plane) = cell.held.as_mut() {
+                plane.seg_rgba = None;
+            }
+        }
+        residency.holds.remove(hold);
         let last = residency.holds.is_empty();
-        if last {
+        if last && !self.fusion.pins(id) {
             self.residencies.remove(position);
+        }
+        if self.cell_residency(viewport) == Some(id) {
+            self.retire_fusion_viewport(viewport);
         }
         self.push_released(viewport, id);
         true
@@ -2274,9 +2738,16 @@ impl VolumeWorker {
         });
     }
 
-    /// Make room for `needed` bytes among the residencies, evicting the
-    /// least recently used first until the summed residency bytes plus
-    /// `needed` fit the budget.
+    fn resident_bytes(&self) -> u64 {
+        self.residencies
+            .iter()
+            .map(|residency| residency.bytes)
+            .fold(0, u64::saturating_add)
+    }
+
+    /// Make room for the new required bytes. Optional export references
+    /// cannot determine which ordinary residency is evicted. Only reclaim
+    /// references after the required allocation is known to fit.
     ///
     /// The coordinator ruling on slice C2a review D1: eviction is a cost
     /// the asking cell pays and never one it imposes on another cell, so
@@ -2297,10 +2768,16 @@ impl VolumeWorker {
     /// so a construct that is then refused has evicted nothing and the
     /// refused event is the only event about it.
     fn evict_for(&mut self, needed: u64, viewport: u32) -> Result<(), VolumeError> {
-        let resident = self.residencies.iter().fold(0_u64, |total, residency| {
-            total.saturating_add(residency.bytes)
-        });
-        if resident.saturating_add(needed) <= self.residency_budget {
+        if self.resident_bytes().saturating_add(needed) <= self.residency_budget {
+            return Ok(());
+        }
+        let required = self
+            .residencies
+            .iter()
+            .map(Residency::required_bytes)
+            .fold(0, u64::saturating_add);
+        if required.saturating_add(needed) <= self.residency_budget {
+            self.reclaim_optional_capture_sources(needed);
             return Ok(());
         }
         // The candidates, least recently used first. A stable sort keeps
@@ -2313,9 +2790,17 @@ impl VolumeWorker {
             // `all` over an empty `holds` is true, so a residency no
             // viewport holds is a candidate beside one only the
             // constructing viewport holds.
-            .filter(|(_, residency)| residency.holds.iter().all(|held| *held == viewport))
+            .filter(|(_, residency)| {
+                !self.fusion.pins(residency.id)
+                    && residency.holds.iter().all(|held| *held == viewport)
+            })
             .map(|(position, residency)| {
-                (position, residency.id, residency.bytes, residency.last_used)
+                (
+                    position,
+                    residency.id,
+                    residency.required_bytes(),
+                    residency.last_used,
+                )
             })
             .collect();
         candidates.sort_by_key(|&(.., last_used)| last_used);
@@ -2327,13 +2812,13 @@ impl VolumeWorker {
         for (index, &(_, _, bytes, _)) in candidates.iter().enumerate() {
             freed = freed.saturating_add(bytes);
             chosen = index + 1;
-            if resident.saturating_sub(freed).saturating_add(needed) <= self.residency_budget {
+            if required.saturating_sub(freed).saturating_add(needed) <= self.residency_budget {
                 break;
             }
         }
-        if resident.saturating_sub(freed).saturating_add(needed) > self.residency_budget {
+        if required.saturating_sub(freed).saturating_add(needed) > self.residency_budget {
             return Err(VolumeError::ResidencyExceeded {
-                bytes: resident.saturating_add(needed),
+                bytes: required.saturating_add(needed),
                 budget: self.residency_budget,
             });
         }
@@ -2346,7 +2831,24 @@ impl VolumeWorker {
             self.residencies.remove(position);
             self.push_evicted(id);
         }
+        self.reclaim_optional_capture_sources(needed);
         Ok(())
+    }
+
+    fn reclaim_optional_capture_sources(&mut self, needed: u64) {
+        let mut total = self.resident_bytes().saturating_add(needed);
+        while total > self.residency_budget {
+            let Some(oldest) = self
+                .residencies
+                .iter_mut()
+                .filter(|residency| residency.capture_sources.is_some())
+                .min_by_key(|residency| residency.last_used)
+            else {
+                break;
+            };
+            total -= oldest.capture_source_bytes();
+            oldest.drop_capture_sources();
+        }
     }
 
     /// An eviction lands an evicted event on the ring, with the residency
@@ -2420,6 +2922,10 @@ impl VolumeWorker {
         }
         let raster = CpuRaster::open(css_width, css_height, dpr).map_err(VolumeRefusal::Raster)?;
         let cell = Cell {
+            seg_selection: None,
+            seg_revision: 0,
+            #[cfg(target_arch = "wasm32")]
+            solid: None,
             viewport,
             residency: 0,
             base: PlaneName::Axial,
@@ -2429,6 +2935,10 @@ impl VolumeWorker {
             drawn: None,
             facts: None,
             slab: None,
+            #[cfg(target_arch = "wasm32")]
+            ray: None,
+            #[cfg(target_arch = "wasm32")]
+            ray_appearance: ray_appearance::RayAppearance::default(),
             slab_stamp: None,
             generation: 0,
             css_width,
@@ -2486,6 +2996,10 @@ impl VolumeWorker {
         self.ensure_gpu_bindable(viewport)?;
         let index = usize::try_from(viewport).map_err(|_| VolumeRefusal::Capacity)?;
         let cell = Cell {
+            seg_selection: None,
+            seg_revision: 0,
+            #[cfg(target_arch = "wasm32")]
+            solid: None,
             viewport,
             residency: 0,
             base: PlaneName::Axial,
@@ -2495,6 +3009,10 @@ impl VolumeWorker {
             drawn: None,
             facts: None,
             slab: None,
+            #[cfg(target_arch = "wasm32")]
+            ray: None,
+            #[cfg(target_arch = "wasm32")]
+            ray_appearance: ray_appearance::RayAppearance::default(),
             slab_stamp: None,
             generation: 0,
             css_width,
@@ -2627,6 +3145,121 @@ impl VolumeWorker {
         Ok(())
     }
 
+    /// Build and draw an independent fractional CPU slot before changing the
+    /// visible canvas. The copy callback commits or restores the bitmap.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    fn resize_fractional_cpu(
+        &mut self,
+        viewport: u32,
+        [width, height, dpr]: [f64; 3],
+        [columns, rows]: [u32; 2],
+        old_image_bytes: usize,
+        mut publish: impl FnMut(CpuResizePass, &[u8]) -> Result<(), CpuResizeRefusal>,
+    ) -> Result<(), VolumeRefusal> {
+        let index = self.cell_index(viewport)?;
+        let cell = self
+            .cells
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .ok_or(VolumeRefusal::NoCell)?;
+        let previous = cell.cpu.as_ref().ok_or(VolumeRefusal::TierCNoDevice)?;
+        let stamp = cell
+            .held_fractional_stamp()
+            .ok_or(VolumeRefusal::PlaneNotPresented)?;
+        let plane = cell.held.as_ref().ok_or(VolumeRefusal::PlaneNotPresented)?;
+        let residency = self
+            .residencies
+            .iter()
+            .find(|residency| residency.id == cell.residency)
+            .ok_or(VolumeRefusal::UnknownResidency)?;
+        let candidate_bytes = usize::try_from(columns)
+            .ok()
+            .zip(usize::try_from(rows).ok())
+            .and_then(|(width, height)| width.checked_mul(height))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .filter(|&bytes| bytes > 0)
+            .ok_or(VolumeRefusal::TierCExtent)?;
+
+        // Both the previous and candidate Rust output and managed ImageData
+        // stay live until publication. Bound these RGBA allocations under
+        // the standing volume byte ceiling before preparing either new copy.
+        let fits = |capacity: usize| {
+            previous
+                .bytes
+                .capacity()
+                .checked_add(old_image_bytes)
+                .and_then(|old| old.checked_add(capacity))
+                .and_then(|live| live.checked_add(candidate_bytes))
+                .and_then(|live| u64::try_from(live).ok())
+                .is_some_and(|live| live <= VOLUME_RESIDENCY_BYTES)
+        };
+        if !fits(candidate_bytes) {
+            return Err(VolumeRefusal::TierCExtent);
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(candidate_bytes)
+            .map_err(|_| VolumeRefusal::Raster(ocelli_render::RasterError::ScratchAllocation))?;
+        if !fits(bytes.capacity()) {
+            return Err(VolumeRefusal::TierCExtent);
+        }
+        let raster = CpuRaster::open(width, height, dpr).map_err(VolumeRefusal::Raster)?;
+        if raster.device() != [columns, rows] {
+            return Err(VolumeRefusal::TierCExtent);
+        }
+        let mut candidate = CpuSlot {
+            raster,
+            bytes,
+            presentation: None,
+            presentation_stale: false,
+        };
+        present_cpu_slot(
+            &mut candidate,
+            width,
+            height,
+            cell.window.as_ref(),
+            &residency.modality,
+            residency.photometric,
+            plane,
+        )?;
+        match publish(CpuResizePass::Candidate, &candidate.bytes) {
+            Ok(()) => {}
+            Err(CpuResizeRefusal::Untouched(refusal)) => return Err(refusal),
+            Err(CpuResizeRefusal::Disturbed(refusal)) => {
+                // Copying candidate bytes into an ImageData before a failed
+                // blit elsewhere may have changed that buffer. Draw from
+                // the still-accepted plane and window into the old box.
+                let restored = cell.drawn == Some(stamp)
+                    && cell.cpu.as_mut().is_some_and(|slot| {
+                        present_cpu_slot(
+                            slot,
+                            cell.css_width,
+                            cell.css_height,
+                            cell.window.as_ref(),
+                            &residency.modality,
+                            residency.photometric,
+                            plane,
+                        )
+                        .is_ok()
+                            && publish(CpuResizePass::Restore, &slot.bytes).is_ok()
+                    });
+                if !restored {
+                    cell.drawn = None;
+                    return Err(VolumeRefusal::FractionalResizeUnpresented);
+                }
+                return Err(refusal);
+            }
+        }
+
+        let id = cell.residency;
+        cell.css_width = width;
+        cell.css_height = height;
+        cell.dpr = dpr;
+        cell.cpu = Some(candidate);
+        self.report_drawn(viewport, id, Some(index), DrawnFrame::Slot(stamp));
+        Ok(())
+    }
+
     /// The seam's tier C publish step, D2: re-present the held plane into
     /// the slot's bytes at the raster's current extent and answer whether a
     /// plane was drawn. The resize's worker step resizes the raster and
@@ -2648,6 +3281,9 @@ impl VolumeWorker {
         if index >= CAPACITY {
             return;
         }
+        if self.cell_residency(viewport).is_some_and(|held| held != id) {
+            self.retire_fusion_viewport(viewport);
+        }
         let Some(cell) = self.cells.get_mut(index).and_then(Option::as_mut) else {
             return;
         };
@@ -2659,10 +3295,24 @@ impl VolumeWorker {
             .iter()
             .find(|residency| residency.id == id)
             .and_then(|residency| residency.initial_window);
+        #[cfg(target_arch = "wasm32")]
+        if cell.solid.take().is_some() {
+            let _ = crate::canvas::volume_release_solid_row(viewport);
+        }
+        #[cfg(target_arch = "wasm32")]
+        if cell.cpu.is_none() && cell.seg_selection.is_some() {
+            let _ = crate::canvas::with_volume_graph(viewport, |graph, _, _, id| {
+                graph.release_ortho_overlay(id);
+                Ok(())
+            });
+        }
         cell.residency = id;
+        cell.seg_selection = None;
+        cell.seg_revision = 0;
         cell.window = initial;
         cell.request = None;
         cell.held = None;
+        cell.drawn = None;
         cell.facts = None;
         // D5's lead ruling after slice 4 review pass 1: a series replace
         // clears the old series' slab and its stamp mirror, so the old
@@ -2692,6 +3342,9 @@ impl VolumeWorker {
                 reason = "the construct has already replaced the residency, so a busy table's release refusal leaves the state the next slab interaction repairs, and the construct's own answer carries no second error channel"
             )]
             crate::canvas::volume_release_slab_row(viewport);
+            cell.ray = None;
+            cell.ray_appearance = ray_appearance::RayAppearance::default();
+            let _ = crate::canvas::volume_release_ray_row(viewport);
         }
     }
 
@@ -2764,6 +3417,14 @@ impl VolumeWorker {
             if cell.residency != id {
                 return Err(VolumeRefusal::WrongResidency);
             }
+            if mode == 5 {
+                if self.fusion.owns_viewport(viewport) {
+                    return Err(VolumeRefusal::FusionActive);
+                }
+                if cell.slab.is_some() {
+                    return Err(VolumeRefusal::FractionalPlane);
+                }
+            }
             #[cfg(target_arch = "wasm32")]
             if cell.cpu.is_none() && glue::device_lost() {
                 return Err(VolumeRefusal::DeviceLost);
@@ -2780,6 +3441,20 @@ impl VolumeWorker {
             .get(position)
             .ok_or(VolumeRefusal::UnknownResidency)?;
         let request = mapped_request(residency, mode, index, horizontal, vertical)?;
+        let cell = self
+            .cells
+            .get(cell_index)
+            .and_then(Option::as_ref)
+            .ok_or(VolumeRefusal::NoCell)?;
+        if matches!(request, PlaneRequest::AcquiredSpatial(_)) {
+            if cell.seg_selection.is_some() {
+                return Err(VolumeRefusal::SegMode);
+            }
+            #[cfg(target_arch = "wasm32")]
+            if cell.solid.is_some() {
+                return Err(VolumeRefusal::SegMode);
+            }
+        }
         let (geometry, image, background) = {
             let volume = self
                 .residencies
@@ -2816,8 +3491,14 @@ impl VolumeWorker {
         // ruling: it lives in `CellPlane` beside the image it names, so a
         // re-show draws and reports the same plane.
         let camera = plane_camera(css_width, css_height, &image);
-        let stamp = PlaneStamp::new(mode, index, horizontal, vertical);
+        let stamp = if matches!(request, PlaneRequest::AcquiredSpatial(_)) {
+            PlaneStamp::new(mode, index, 0.0, 0.0)
+        } else {
+            PlaneStamp::new(mode, index, horizontal, vertical)
+        };
+        let seg_rgba = self.seg_plane(cell, residency, &geometry, &image)?;
         let cell_plane = CellPlane {
+            seg_rgba,
             geometry,
             image,
             background,
@@ -2884,6 +3565,19 @@ impl VolumeWorker {
         // draw attempt, so the record answers only the draw whose tick ran.
         self.draw_nonce = self.draw_nonce.wrapping_add(1);
         let draw = self.draw_nonce;
+        #[cfg(target_arch = "wasm32")]
+        let needs_rollback = self
+            .cells
+            .get(prep.cell_index)
+            .and_then(Option::as_ref)
+            .is_some_and(|cell| {
+                cell.cpu.is_none()
+                    && (matches!(prep.request, PlaneRequest::AcquiredSpatial(_))
+                        || matches!(cell.request, Some(PlaneRequest::AcquiredSpatial(_))))
+            });
+        #[cfg(target_arch = "wasm32")]
+        let attempted = prep.cell_plane.stamp;
+        GRAPH_PLANE_STAGE.with(|stage| stage.set(None));
         let outcome = {
             let Some(cell) = self.cells.get_mut(prep.cell_index).and_then(Option::as_mut) else {
                 return Err((VolumeRefusal::NoCell, id));
@@ -2925,6 +3619,8 @@ impl VolumeWorker {
                             prep.dpr,
                             draw,
                             prep.cell_plane.stamp,
+                            prep.cell_plane.seg_rgba.as_deref(),
+                            needs_rollback,
                         )
                     }
                     #[cfg(not(target_arch = "wasm32"))]
@@ -2943,7 +3639,7 @@ impl VolumeWorker {
                 }
             }
         };
-        match outcome {
+        let result = match outcome {
             Ok(drew) => self.commit_plane_drawn(
                 viewport,
                 id,
@@ -2955,7 +3651,60 @@ impl VolumeWorker {
                 draw,
             ),
             Err(refusal) => Err((refusal, id)),
+        };
+        #[cfg(target_arch = "wasm32")]
+        if needs_rollback
+            && GRAPH_PLANE_STAGE.with(|stage| stage.take()) == Some(draw)
+            && result.is_err()
+        {
+            self.restore_plane_attempt(
+                viewport,
+                prep.cell_index,
+                attempted,
+                &prep.modality,
+                prep.photometric,
+            );
         }
+        result
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn restore_plane_attempt(
+        &mut self,
+        viewport: u32,
+        cell_index: usize,
+        attempted: PlaneStamp,
+        modality: &ModalityTransform,
+        photometric: PhotometricInterpretation,
+    ) {
+        // A later generic tick must never present a rejected upload, even
+        // if the same surface also refuses the rollback's acquisition.
+        glue::discard_plane_attempt(viewport, attempted);
+        let Some(cell) = self.cells.get(cell_index).and_then(Option::as_ref) else {
+            return;
+        };
+        let (Some(plane), Some(window)) = (cell.held.as_ref(), cell.window.as_ref()) else {
+            return;
+        };
+        let Ok(chain) = chain_of(modality, photometric, window) else {
+            return;
+        };
+        self.draw_nonce = self.draw_nonce.wrapping_add(1);
+        let draw = self.draw_nonce;
+        let _ = glue::show_plane(
+            viewport,
+            &plane.image,
+            plane.background,
+            Some(chain),
+            true,
+            plane_camera(cell.css_width, cell.css_height, &plane.image),
+            cell.dpr,
+            draw,
+            plane.stamp,
+            plane.seg_rgba.as_deref(),
+            true,
+        );
+        let _ = take_graph_drawn(draw);
     }
 
     /// The plane draw's success arm, the cell state the draw commits and
@@ -2987,27 +3736,56 @@ impl VolumeWorker {
         draw: u64,
     ) -> Result<(), (VolumeRefusal, u64)> {
         let stamp = cell_plane.stamp;
+        let Some(cell) = self.cells.get_mut(cell_index).and_then(Option::as_mut) else {
+            return Err((VolumeRefusal::NoCell, id));
+        };
+        let frame = drew.then(|| {
+            if cell.cpu.is_some() {
+                DrawnFrame::Slot(stamp)
+            } else {
+                DrawnFrame::Gpu(take_graph_drawn(draw))
+            }
+        });
+        if matches!(request, PlaneRequest::AcquiredSpatial(_))
+            || matches!(cell.request, Some(PlaneRequest::AcquiredSpatial(_)))
         {
-            let Some(cell) = self.cells.get_mut(cell_index).and_then(Option::as_mut) else {
-                return Err((VolumeRefusal::NoCell, id));
+            let matching = match frame.as_ref() {
+                Some(DrawnFrame::Slot(actual)) => *actual == stamp,
+                Some(DrawnFrame::Gpu(actual)) => {
+                    actual.stamp == Some(stamp) && actual.slab_thickness.is_none()
+                }
+                None => false,
             };
-            cell.request = Some(request);
-            if let PlaneRequest::Named(name, _) = request {
-                cell.base = name;
+            if !matching {
+                return Err((VolumeRefusal::PlaneNotPresented, id));
             }
-            cell.held = Some(cell_plane);
-            cell.facts = Some(facts);
-            // A plane request moves the cell back to its plane row,
-            // F-253's mode switching: the held slab's worker state
-            // clears, while the staged stamp's dimensions stay, the
-            // same lifetime as the graph's `slot.slab` binding, which
-            // the surface handover does not drop, ruling D5, so a
-            // slab over this plane still charges the clone. The
-            // surface handover itself is slice 4's `move_surface`.
-            cell.slab = None;
-            if cell.cpu.is_none() {
-                cell.needs_chain = false;
-            }
+        }
+        cell.request = Some(request);
+        match request {
+            PlaneRequest::Named(name, _) => cell.base = name,
+            PlaneRequest::AcquiredSpatial(_) => cell.base = PlaneName::Acquired,
+            PlaneRequest::Oblique { .. } => {}
+        }
+        cell.held = Some(cell_plane);
+        cell.facts = Some(facts);
+        // A plane request moves the cell back to its plane row,
+        // F-253's mode switching: the held slab's worker state
+        // clears, while the staged stamp's dimensions stay, the
+        // same lifetime as the graph's `slot.slab` binding, which
+        // the surface handover does not drop, ruling D5, so a
+        // slab over this plane still charges the clone. The
+        // surface handover itself is slice 4's `move_surface`.
+        cell.slab = None;
+        #[cfg(target_arch = "wasm32")]
+        if cell.ray.take().is_some() {
+            let _ = crate::canvas::volume_release_ray_row(viewport);
+        }
+        #[cfg(target_arch = "wasm32")]
+        if cell.solid.take().is_some() {
+            let _ = crate::canvas::volume_release_solid_row(viewport);
+        }
+        if cell.cpu.is_none() {
+            cell.needs_chain = false;
         }
         // The presented event follows a drawn frame, S1's pass 8
         // ruling: every drawn frame lands one, and a draw whose
@@ -3025,18 +3803,7 @@ impl VolumeWorker {
         // report never sees it. The caller passes the decision's
         // inputs, never a report it could filter, S1's pass 10
         // ruling, and the push is `report_drawn`'s alone.
-        if drew {
-            let frame = if self
-                .cells
-                .get(cell_index)
-                .and_then(Option::as_ref)
-                .map(|cell| cell.cpu.is_some())
-                .unwrap_or(false)
-            {
-                DrawnFrame::Slot(stamp)
-            } else {
-                DrawnFrame::Gpu(take_graph_drawn(draw))
-            };
+        if let Some(frame) = frame {
             self.report_drawn(viewport, id, Some(cell_index), frame);
         }
         Ok(())
@@ -3148,6 +3915,10 @@ impl VolumeWorker {
             if cell.residency != id {
                 return Err((VolumeRefusal::WrongResidency, id));
             }
+            #[cfg(target_arch = "wasm32")]
+            if cell.solid.is_some() {
+                return Err((VolumeRefusal::SegMode, id));
+            }
         }
         let window = parse_window(centre, width, invert, function).map_err(|r| (r, id))?;
         let residency = self
@@ -3170,13 +3941,27 @@ impl VolumeWorker {
                 return Err((VolumeRefusal::NoCell, id));
             };
             let previous = cell.window;
+            // A presented ray retains its base request and plane. Window
+            // follows the visible ray row while that row owns the canvas.
+            #[cfg(target_arch = "wasm32")]
+            let ray_owns_surface = cell.ray.is_some();
+            #[cfg(not(target_arch = "wasm32"))]
+            let ray_owns_surface = false;
+            let fractional = if cell.cpu.is_none()
+                && !ray_owns_surface
+                && let Some(stamp) = cell.held_fractional_stamp()
+            {
+                Some((previous.ok_or((VolumeRefusal::Window, id))?, stamp))
+            } else {
+                None
+            };
             cell.window = Some(window);
             if let Some(slot) = cell.cpu.as_mut() {
                 slot.presentation_stale = true;
             }
-            (previous, cell.cpu.is_some())
+            (previous, cell.cpu.is_some(), fractional)
         };
-        let (previous, cpu) = previous;
+        let (previous, cpu, fractional) = previous;
         if cpu {
             // The tier C slot re-presents its held plane with the new
             // presentation, no re-reslice. A cell with no plane yet only
@@ -3194,12 +3979,21 @@ impl VolumeWorker {
                 // the plane the cell's canvas last presented, D2's lead
                 // ruling after slice D review pass 7. Tier C never draws a
                 // slab, so the payload thickness is 0.0, F-253's rule.
-                let drawn = self.cell_drawn(viewport);
-                self.push_presented(viewport, id, drawn, None);
+                let fractional = self
+                    .cells
+                    .get(cell_index)
+                    .and_then(Option::as_ref)
+                    .and_then(Cell::held_fractional_stamp);
+                if let Some(stamp) = fractional {
+                    self.report_drawn(viewport, id, Some(cell_index), DrawnFrame::Slot(stamp));
+                } else {
+                    let drawn = self.cell_drawn(viewport);
+                    self.push_presented(viewport, id, drawn, None);
+                }
             }
         } else {
             #[cfg(target_arch = "wasm32")]
-            match glue::set_window(viewport, &modality, photometric, &window) {
+            match glue::set_window(viewport, &modality, photometric, &window, fractional) {
                 Ok((drew, report, state)) => {
                     // The uniform updated and the tick ran. The presented
                     // event follows a tick that drew this viewport's frame,
@@ -3208,7 +4002,7 @@ impl VolumeWorker {
                     // closure, D1's lead ruling after slice D review pass
                     // 10, routed through the one push decision every drawn
                     // frame shares, S1's pass 10 ruling.
-                    if drew {
+                    if drew && state.holds() != crate::surface_state::SurfaceRow::Ray {
                         self.report_drawn(viewport, id, Some(cell_index), DrawnFrame::Gpu(report));
                     }
                     // D1's lead ruling after slice 4 review pass 1: while
@@ -3229,7 +4023,7 @@ impl VolumeWorker {
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let _ = (&modality, photometric, &window);
+                let _ = (&modality, photometric, &window, fractional);
             }
         }
         Ok(())
@@ -3318,6 +4112,12 @@ impl VolumeWorker {
             ))?;
             if cell.residency != id {
                 return Err((VolumeRefusal::WrongResidency, id, None));
+            }
+            if mode == 5 || matches!(cell.request, Some(PlaneRequest::AcquiredSpatial(_))) {
+                return Err((VolumeRefusal::FractionalPlane, id, None));
+            }
+            if cell.seg_selection.is_some() {
+                return Err((VolumeRefusal::SegMode, id, None));
             }
             // AC11 and Q2: a tier C cell holds no device image, so every
             // blend at a thickness above 0 refuses by name and the cell
@@ -3570,6 +4370,14 @@ impl VolumeWorker {
                 row_patient: admission.row_patient,
                 column_patient: admission.column_patient,
             });
+            #[cfg(target_arch = "wasm32")]
+            if cell.ray.take().is_some() {
+                let _ = crate::canvas::volume_release_ray_row(viewport);
+            }
+            #[cfg(target_arch = "wasm32")]
+            if cell.solid.take().is_some() {
+                let _ = crate::canvas::volume_release_solid_row(viewport);
+            }
             // The staged stamp's dimensions, what the next admission's
             // clone term reads and what the graph's `slot.slab` now holds,
             // ruling D5.
@@ -3758,6 +4566,11 @@ impl VolumeWorker {
             return Err(VolumeRefusal::SlabProbe);
         }
         let held = cell.held.as_ref().ok_or(VolumeRefusal::NoSample)?;
+        if matches!(cell.request, Some(PlaneRequest::AcquiredSpatial(_)))
+            && cell.drawn != Some(held.stamp)
+        {
+            return Err(VolumeRefusal::PlaneNotPresented);
+        }
         if column >= held.image.width || row >= held.image.height {
             return Err(VolumeRefusal::NoSample);
         }
@@ -3946,6 +4759,13 @@ impl VolumeWorker {
                 });
             }
             PlaneRequest::Named(name, spatial) => (name, spatial),
+            PlaneRequest::AcquiredSpatial(_) => {
+                return Ok(CursorTargetRecord::refused(
+                    cell.residency,
+                    Some(read.stamp),
+                    CursorStatus::FractionalFixed,
+                ));
+            }
         };
         let Some(spatial) = cursor_held_index(residency, name, spatial) else {
             return Ok(CursorTargetRecord::refused(
@@ -4025,6 +4845,35 @@ impl VolumeWorker {
         Some(facts.encode(max_thickness_mm))
     }
 
+    /// Read the spatial position of the matching acquired publication.
+    fn acquired_facts(&self, handle: u32, viewport: u32) -> Option<[f64; 5]> {
+        let cell = self.cells.get(self.cell_index(viewport).ok()?)?.as_ref()?;
+        if cell.residency != u64::from(handle) || cell.slab.is_some() {
+            return None;
+        }
+        let held = cell.held.as_ref()?;
+        if cell.drawn != Some(held.stamp) {
+            return None;
+        }
+        let spatial = match cell.request? {
+            PlaneRequest::Named(PlaneName::Acquired, index) => f64::from(index),
+            PlaneRequest::AcquiredSpatial(index) => index,
+            _ => return None,
+        };
+        let volume = &self
+            .residencies
+            .iter()
+            .find(|entry| entry.id == cell.residency)?
+            .volume;
+        let origin = held.geometry.origin;
+        let projected_mm = volume
+            .direction
+            .z_axis
+            .dot([origin.x, origin.y, origin.z].into());
+        let facts = [spatial, origin.x, origin.y, origin.z, projected_mm];
+        facts.iter().copied().all(f64::is_finite).then_some(facts)
+    }
+
     /// One tier C cell's presented bytes, the wasm32 blit's source.
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn cpu_bytes(&self, viewport: u32) -> Vec<u8> {
@@ -4082,6 +4931,7 @@ impl VolumeWorker {
     /// own, D1's pass 10 ruling, so the re-show draws and reports the same
     /// plane.
     pub(crate) fn reshow_entries(&mut self) -> Vec<ReshowEntry> {
+        self.retire_unapplied_fusion_for_recovery();
         let live: Vec<u64> = self.residencies.iter().map(|r| r.id).collect();
         let mut entries = Vec::new();
         for index in 0..CAPACITY {
@@ -4122,6 +4972,9 @@ impl VolumeWorker {
                 blend: held.blend,
             });
             cell.generation = cell.generation.wrapping_add(1);
+            if cell.cpu.is_none() && matches!(request, PlaneRequest::AcquiredSpatial(_)) {
+                cell.drawn = None;
+            }
             entries.push(ReshowEntry {
                 viewport: cell.viewport,
                 residency: cell.residency,
@@ -4155,6 +5008,10 @@ impl VolumeWorker {
             return Err(VolumeRefusal::UnknownResidency);
         };
         let index = self.cell_index(entry.viewport)?;
+        let fractional = matches!(entry.request, PlaneRequest::AcquiredSpatial(_));
+        if fractional {
+            self.check_fractional_reshow(entry)?;
+        }
         // The residency was found by `position` above, so the `get` always
         // answers, but the workspace denies `indexing_slicing`, so the read
         // goes through `get` and names the refusal it cannot reach.
@@ -4180,19 +5037,26 @@ impl VolumeWorker {
         // after slice 3b review pass 6: the re-showed facts record
         // computes it when a reply is built, the same rule the plane draw
         // applies, and nothing is stored here.
-        let facts = plane_facts(
-            entry.residency,
-            entry.viewport,
-            &geometry,
-            &image,
-            Some(&window),
-        );
-        {
+        if !fractional {
+            let cell = self
+                .cells
+                .get(index)
+                .and_then(Option::as_ref)
+                .ok_or(VolumeRefusal::NoCell)?;
+            let seg_rgba = self.seg_plane(cell, residency, &geometry, &image)?;
+            let facts = plane_facts(
+                entry.residency,
+                entry.viewport,
+                &geometry,
+                &image,
+                Some(&window),
+            );
             let Some(cell) = self.cells.get_mut(index).and_then(Option::as_mut) else {
                 return Err(VolumeRefusal::NoCell);
             };
             cell.request = Some(entry.request);
             cell.held = Some(CellPlane {
+                seg_rgba,
                 geometry,
                 image: image.clone(),
                 background,
@@ -4224,6 +5088,24 @@ impl VolumeWorker {
             dpr,
             stamp: entry.stamp,
         })
+    }
+
+    fn check_fractional_reshow(&self, entry: &ReshowEntry) -> Result<(), VolumeRefusal> {
+        let index = self.cell_index(entry.viewport)?;
+        let cell = self
+            .cells
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or(VolumeRefusal::NoCell)?;
+        if cell.generation != entry.generation || cell.residency != entry.residency {
+            return Err(VolumeRefusal::WrongResidency);
+        }
+        if cell.request != Some(entry.request)
+            || cell.held.as_ref().map(|plane| plane.stamp) != Some(entry.stamp)
+        {
+            return Err(VolumeRefusal::PlaneNotPresented);
+        }
+        Ok(())
     }
 
     /// Re-admit one slab entry's request against the current ceilings, the
@@ -4589,6 +5471,11 @@ fn parse_request(
             horizontal,
             vertical,
         }),
+        5 if index.is_finite() && index >= 0.0 => Ok(PlaneRequest::AcquiredSpatial(index)),
+        5 => Err(VolumeRefusal::Volume(VolumeError::PlaneOutOfRange {
+            axis: 2,
+            index,
+        })),
         _ => Err(VolumeRefusal::PlaneMode),
     }
 }
@@ -4645,20 +5532,9 @@ fn resolve_plane(
     base: PlaneName,
     request: PlaneRequest,
 ) -> Result<(ObliquePlane, OrthoImage, Background), VolumeRefusal> {
-    match request {
-        PlaneRequest::Named(name, index) => {
-            let plane = named_plane(volume, name, index).map_err(VolumeRefusal::Volume)?;
-            let geometry = ObliquePlane {
-                origin: plane.origin,
-                row: plane.row,
-                column: plane.column,
-                columns: plane.image.width,
-                rows: plane.image.height,
-                column_mm: plane.image.column_mm,
-                row_mm: plane.image.row_mm,
-            };
-            Ok((geometry, plane.image, Background::Refuse))
-        }
+    let plane = match request {
+        PlaneRequest::Named(name, index) => named_plane(volume, name, index),
+        PlaneRequest::AcquiredSpatial(index) => acquired_plane_at(volume, index),
         PlaneRequest::Oblique {
             horizontal,
             vertical,
@@ -4668,9 +5544,20 @@ fn resolve_plane(
             let image = volume
                 .reslice_oblique(geometry)
                 .map_err(VolumeRefusal::Volume)?;
-            Ok((geometry, image, Background::Mask))
+            return Ok((geometry, image, Background::Mask));
         }
     }
+    .map_err(VolumeRefusal::Volume)?;
+    let geometry = ObliquePlane {
+        origin: plane.origin,
+        row: plane.row,
+        column: plane.column,
+        columns: plane.image.width,
+        rows: plane.image.height,
+        column_mm: plane.image.column_mm,
+        row_mm: plane.image.row_mm,
+    };
+    Ok((geometry, plane.image, Background::Refuse))
 }
 
 // ---------------------------------------------------------------------------
@@ -4847,6 +5734,7 @@ fn resolve_slab(
                 background: Background::Mask,
             })
         }
+        PlaneRequest::AcquiredSpatial(_) => Err(VolumeRefusal::FractionalPlane),
     }
 }
 
@@ -4949,6 +5837,9 @@ fn admit_slab(
             Some(reach)
         }
         PlaneRequest::Oblique { .. } => None,
+        PlaneRequest::AcquiredSpatial(_) => {
+            return Err(refused(VolumeRefusal::FractionalPlane, None));
+        }
     };
     // The refusal's maximum, computed before the checks that carry it,
     // D1's lead ruling after slice 3b review pass 4: a refusal leaves the
@@ -5087,6 +5978,7 @@ fn slab_shown_max(
             Err(_) => return 0.0,
         },
         PlaneRequest::Oblique { .. } => steps_pre,
+        PlaneRequest::AcquiredSpatial(_) => return 0.0,
     };
     let computed = volume.slab_thickness_for(plane, steps).unwrap_or(0.0);
     computed.max(held_thickness)
@@ -5278,6 +6170,16 @@ fn present_cpu_slot(
         &mut slot.bytes,
     )
     .map_err(map_ortho)?;
+    if let Some(rgba) = &plane.seg_rgba {
+        ocelli_render::blend_cpu_plane_overlay(
+            &slot.raster,
+            &view,
+            &plane.image,
+            rgba,
+            &mut slot.bytes,
+        )
+        .map_err(map_ortho)?;
+    }
     Ok(())
 }
 
@@ -5575,6 +6477,8 @@ enum CursorStatus {
     /// The held geometry, the hold or the spacing cannot locate or follow
     /// the point.
     Degenerate,
+    /// A between-slice target cannot be moved onto a whole slice by a link.
+    FractionalFixed,
 }
 
 impl CursorStatus {
@@ -5587,6 +6491,7 @@ impl CursorStatus {
             Self::ObliqueFixedCentre => 3,
             Self::FrameOfReference => 4,
             Self::Degenerate => 5,
+            Self::FractionalFixed => 6,
         }
     }
 }
@@ -5886,7 +6791,13 @@ fn parse_body(body: &StagedBody) -> Result<ParsedDicom, VolumeRefusal> {
             };
             match DicomwebSource.consume_borrowed(&body.bytes, &kind, &limits) {
                 Ok(SourceBatch::Instances(mut instances)) => match instances.pop() {
-                    Some(parsed) if instances.is_empty() => Ok(parsed),
+                    Some(parsed) if instances.is_empty() => {
+                        if let Some(expected) = &body.expected {
+                            requested_instance_identity(parsed.object(), expected)
+                                .map_err(|_| VolumeRefusal::RemoteIdentity)?;
+                        }
+                        Ok(parsed)
+                    }
                     _ => Err(VolumeRefusal::Parse),
                 },
                 _ => Err(VolumeRefusal::Parse),
@@ -5993,6 +6904,12 @@ fn photometric_of(metadata: &MetadataSet) -> Result<PhotometricInterpretation, V
     }
 }
 
+const FRAME_OF_REFERENCE_UID: Tag = Tag(0x0020, 0x0052);
+
+fn semantic_frame_uid(element: &MetadataElement) -> Option<&str> {
+    element.semantic_text()?.into_iter().next()
+}
+
 /// Extract one instance's header-only plane record from its projection.
 ///
 /// The geometry, the modality transform attributes and the duplicate-index
@@ -6059,9 +6976,8 @@ fn plane_record(metadata: &MetadataSet) -> Result<PlaneRecord, VolumeRefusal> {
         ocelli_pixel::PixelError::InvalidPixelSpacing,
     )?;
     let frame_of_reference = metadata
-        .get(Tag(0x0020, 0x0052))
-        .and_then(|element| element.semantic_text())
-        .and_then(|values| values.first().map(|value| (*value).to_string()))
+        .get(FRAME_OF_REFERENCE_UID)
+        .and_then(semantic_frame_uid)
         .unwrap_or_default();
     let modality_lut = if metadata.get(MODALITY_LUT_SEQUENCE).is_some() {
         ModalityLutKind::Sequence
@@ -6077,12 +6993,12 @@ fn plane_record(metadata: &MetadataSet) -> Result<PlaneRecord, VolumeRefusal> {
         spacing,
         u32::from(rows),
         u32::from(columns),
-        &frame_of_reference,
+        frame_of_reference,
         &description,
     )
     .map_err(VolumeRefusal::Volume)?;
     Ok(PlaneRecord {
-        frame_of_reference: FrameOfReferenceUid(frame_of_reference.clone()),
+        frame_of_reference: FrameOfReferenceUid(frame_of_reference.to_owned()),
         plane,
         description,
         rescale_slope,
@@ -6148,7 +7064,7 @@ fn frame_desc(
 fn decode_slice_frame(
     parsed: &ParsedDicom,
     description: &StoredPixelDescription,
-    registry: Option<&Registry>,
+    _registry: Option<&Registry>,
 ) -> Result<Vec<u8>, VolumeRefusal> {
     let element = parsed
         .object()
@@ -6157,21 +7073,34 @@ fn decode_slice_frame(
     let desc = frame_desc(description, element.vr())?;
     match parsed.transfer_syntax().dispatch_path() {
         DispatchPath::Encapsulated => {
-            let registry = registry.ok_or(VolumeRefusal::Decode)?;
             let uid = parsed.transfer_syntax().uid();
-            let encoded = decode_support::cache_encoded_frames(parsed, 1)
-                .map_err(map_codec_support)?
-                .ok_or(VolumeRefusal::Decode)?;
-            let range = encoded.ranges.first().ok_or(VolumeRefusal::Decode)?;
-            let encoded = encoded
-                .bytes
-                .get(range.clone())
-                .ok_or(VolumeRefusal::Decode)?;
-            let mut frame = vec![0_u8; desc.output_len()];
-            registry
-                .decode(uid, encoded, &desc, &mut frame)
-                .map_err(|_| VolumeRefusal::Decode)?;
-            Ok(frame)
+            #[cfg(target_arch = "wasm32")]
+            {
+                let index = ocelli_dicom::EncapsulatedFrameIndex::from_parsed(parsed, 1)
+                    .map_err(|_| VolumeRefusal::Decode)?;
+                let fragments = index
+                    .frame_fragments(0)
+                    .map_err(|_| VolumeRefusal::Decode)?;
+                crate::volume_decode_bridge::decode_frame(uid, fragments, &desc)
+                    .ok_or(VolumeRefusal::Decode)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let encoded = decode_support::cache_encoded_frames(parsed, 1)
+                    .map_err(map_codec_support)?
+                    .ok_or(VolumeRefusal::Decode)?;
+                let range = encoded.ranges.first().ok_or(VolumeRefusal::Decode)?;
+                let encoded = encoded
+                    .bytes
+                    .get(range.clone())
+                    .ok_or(VolumeRefusal::Decode)?;
+                let registry = _registry.ok_or(VolumeRefusal::Decode)?;
+                let mut frame = vec![0_u8; desc.output_len()];
+                registry
+                    .decode(uid, encoded, &desc, &mut frame)
+                    .map_err(|_| VolumeRefusal::Decode)?;
+                Ok(frame)
+            }
         }
         path => {
             let decoder = decode_support::native_decoder(path).map_err(map_codec_support)?;
@@ -6245,6 +7174,33 @@ pub fn volume_alloc(len: u32) -> u32 {
     with_worker(|worker| worker.alloc(len)).unwrap_or(0)
 }
 
+/// Reserve Part 10 bytes for the exact live overlay selection.
+/// A refused request leaves both the bulk slot and the presented overlay held.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_alloc_segmentation))]
+#[must_use]
+pub fn volume_alloc_segmentation(
+    viewport: u32,
+    handle: u32,
+    expected_revision: u32,
+    style: u32,
+    len: u32,
+) -> u32 {
+    with_worker(|worker| {
+        let outcome = worker.alloc_segmentation(viewport, handle, expected_revision, style, len);
+        match outcome {
+            Ok(address) => {
+                worker.record_refusal(None, None);
+                address
+            }
+            Err(refusal) => {
+                worker.record_refusal(Some(refusal), None);
+                0
+            }
+        }
+    })
+    .unwrap_or(0)
+}
+
 /// Lifetime ticket for the outstanding allocation. `0` when there is none.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_bulk_ticket))]
 #[must_use]
@@ -6282,10 +7238,63 @@ pub fn volume_stage(
     kind: u32,
     boundary: &str,
 ) -> u32 {
-    let staged =
-        with_worker(|worker| worker.stage(ticket, len, series, instance, stack, kind, boundary))
-            .unwrap_or(false);
+    let framing = StagingFraming {
+        kind,
+        boundary,
+        expected: None,
+        local_claim: 0,
+    };
+    let staged = with_worker(|worker| worker.stage(ticket, len, series, instance, stack, framing))
+        .unwrap_or(false);
     u32::from(staged)
+}
+
+/// Stage a remote multipart response, with a requested identity consisting of
+/// study, series and SOP Instance UID separated by line feeds. A refusal
+/// records its own status and keeps the write ticket for the caller.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_stage_remote))]
+#[must_use]
+pub fn volume_stage_remote(
+    ticket: u32,
+    len: u32,
+    series: u32,
+    instance: u32,
+    stack: u32,
+    boundary: &str,
+    identity: &str,
+) -> u32 {
+    let mut parts = identity.splitn(4, '\n');
+    let expected = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(study), Some(series_uid), Some(sop), None) => {
+            ExpectedInstanceIdentity::try_new(study, series_uid, sop).ok()
+        }
+        _ => None,
+    };
+    let staged = with_worker(|worker| {
+        let Some(expected) = expected else {
+            worker.record_refusal(Some(VolumeRefusal::RemoteIdentity), None);
+            return false;
+        };
+        let framing = StagingFraming {
+            kind: 1,
+            boundary,
+            expected: Some(expected),
+            local_claim: 0,
+        };
+        // A framing or ticket refusal belongs to this request. Stage can
+        // override this default when it checks a cohort or its budget.
+        worker.record_refusal(Some(VolumeRefusal::Parse), None);
+        worker.stage(ticket, len, series, instance, stack, framing)
+    })
+    .unwrap_or(false);
+    u32::from(staged)
+}
+
+/// Discard only the pending remote bodies for this series cohort.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_discard_remote_stage))]
+#[must_use]
+pub fn volume_discard_remote_stage(series: u32) -> u32 {
+    u32::from(with_worker(|worker| worker.discard_remote_stage(series)).unwrap_or(false))
 }
 
 /// Construct the staged set of one series key and add the calling
@@ -6298,7 +7307,7 @@ pub fn volume_stage(
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_construct))]
 #[must_use]
 pub fn volume_construct(series: u32, viewport: u32) -> u32 {
-    with_worker(|worker| worker.construct_or_refuse(series, viewport)).unwrap_or(0)
+    with_worker(|worker| worker.construct_or_refuse(series, viewport, false)).unwrap_or(0)
 }
 
 /// Release one viewport's hold on one series' residency. Returns 1 when a
@@ -6377,8 +7386,9 @@ fn volume_write_bulk(ticket: u32, bytes: &[u8]) -> bool {
 }
 
 /// Request one plane of the residency `handle` for one cell: mode 0
-/// acquired, 1 axial, 2 sagittal, 3 coronal, 4 oblique, the still index or
-/// the two oblique angles in degrees as `f64`. Returns 1 on a drawn plane
+/// acquired, 1 axial, 2 sagittal, 3 coronal, 4 oblique and 5 acquired at
+/// a spatial index. The index or oblique angles in degrees are `f64`.
+/// Returns 1 on a drawn plane
 /// and 0 on a refusal, which lands a refused event carrying the refusal
 /// code and the residency id, and keeps the cell's last drawn plane. The
 /// facts reply rides `volume_facts`.
@@ -6617,6 +7627,18 @@ pub fn volume_cursor_point(x: f64, y: f64, z: f64, frame: &str, targets: &[u32])
 pub fn volume_facts(viewport: u32) -> Vec<u8> {
     with_worker(|worker| worker.facts(viewport))
         .unwrap_or(None)
+        .unwrap_or_default()
+}
+
+/// Return the matching acquired plane's spatial index, LPS origin and
+/// projected slice position as five little-endian f64 values. An empty
+/// record means the current residency and cell have no matching draw.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_acquired_facts))]
+#[must_use]
+pub fn volume_acquired_facts(handle: u32, viewport: u32) -> Vec<u8> {
+    with_worker(|worker| worker.acquired_facts(handle, viewport))
+        .flatten()
+        .map(|facts| facts.into_iter().flat_map(f64::to_le_bytes).collect())
         .unwrap_or_default()
 }
 
@@ -6920,6 +7942,7 @@ fn draw_plane_order(
     dpr: f64,
     draw: u64,
     stamp: PlaneStamp,
+    segmentation: Option<&[u8]>,
 ) -> Result<bool, VolumeRefusal> {
     if let Some(chain) = voi {
         graph.set_voi(ctx, id, chain).map_err(graph_refusal)?;
@@ -6932,10 +7955,16 @@ fn draw_plane_order(
     graph
         .show_ortho(ctx, adapter, id, image, background, Some(stamp))
         .map_err(map_ortho)?;
+    GRAPH_PLANE_STAGE.with(|stage| stage.set(Some(draw)));
     graph
         .set_view(ctx, id, camera, dpr)
         .map_err(graph_refusal)?;
-    let outcome = graph.tick(ctx);
+    let outcome = match segmentation {
+        Some(bytes) => graph
+            .draw_ortho_overlay(ctx, id, stamp, Some(bytes))
+            .map_err(graph_refusal)?,
+        None => graph.tick(ctx),
+    };
     if outcome == FrameOutcome::DeviceLost {
         return Err(VolumeRefusal::DeviceLost);
     }
@@ -7063,6 +8092,66 @@ mod glue {
         error.name().to_owned()
     }
 
+    fn resize_ray_canvas(
+        viewport: u32,
+        canvas: &OffscreenCanvas,
+        [width, height, dpr]: [f64; 3],
+        extent: (u32, u32),
+        handle: u32,
+        request: [f64; 5],
+    ) -> Result<(), String> {
+        if device_lost() {
+            return Err(refusal_string(VolumeRefusal::DeviceLost));
+        }
+        let target = [extent.0, extent.1];
+        let configure = |width, height, dpr| {
+            crate::canvas::resize_offscreen_canvas_checked(viewport, canvas, width, height, dpr)
+                .map_err(resize_surface_refusal)
+        };
+        with_worker(|worker| {
+            let index = worker.cell_index(viewport).map_err(refusal_string)?;
+            let cell = worker
+                .cells
+                .get(index)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| refusal_string(VolumeRefusal::NoCell))?;
+            let (old_width, old_height, old_dpr) = (cell.css_width, cell.css_height, cell.dpr);
+            if worker.gpu_extent(viewport) == Some(extent)
+                && crate::canvas::with_volume_named_row(
+                    viewport,
+                    crate::surface_state::SurfaceRow::Ray,
+                    |graph, _ctx, _adapter, row| Ok(graph.volume_ray_surface_settled(row, target)),
+                )
+                .map_err(refusal_string)?
+            {
+                return worker
+                    .resize_cell(viewport, width, height, dpr)
+                    .map_err(refusal_string);
+            }
+            worker
+                .preflight_ray_resize(viewport, target)
+                .map_err(refusal_string)?;
+            configure(width, height, dpr)?;
+            worker
+                .resize_cell(viewport, width, height, dpr)
+                .map_err(refusal_string)?;
+            let drawn = worker.reshow_ray(viewport, handle, request);
+            if drawn.is_err() {
+                // A valid extent can still fail to acquire or publish. Restore
+                // the old box even on device loss so recovery fits the last
+                // applied camera. A live device can redraw that bitmap now.
+                worker
+                    .resize_cell(viewport, old_width, old_height, old_dpr)
+                    .map_err(refusal_string)?;
+                if !device_lost() && configure(old_width, old_height, old_dpr).is_ok() {
+                    let _ = worker.reshow_ray(viewport, handle, request);
+                }
+            }
+            drawn.map_err(refusal_string)
+        })
+        .ok_or_else(|| "the volume worker is busy".to_owned())?
+    }
+
     /// One recovery step's plane re-show, the Reshow step's own path and
     /// the slab step's fallback, AC18: the entry's plane re-resolves and
     /// draws, and the presented event follows a tick that drew this
@@ -7094,6 +8183,14 @@ mod glue {
                 } else {
                     reshow_gpu(&draw).await.map_err(refusal_string)?
                 };
+                if matches!(entry.request, super::PlaneRequest::AcquiredSpatial(_)) {
+                    if !drew || report.stamp != Some(entry.stamp) || report.slab_thickness.is_some()
+                    {
+                        discard_plane_attempt(entry.viewport, entry.stamp);
+                        return Err(refusal_string(VolumeRefusal::PlaneNotPresented));
+                    }
+                    worker_result(|worker| worker.check_fractional_reshow(entry))?;
+                }
                 if drew {
                     // The re-show redrew the cell's own held plane, and the
                     // event names that plane, routed through the one push
@@ -7210,6 +8307,16 @@ mod glue {
         css_height: f64,
         dpr: f64,
     ) -> Result<u32, String> {
+        if with_worker(|worker| {
+            usize::try_from(viewport)
+                .ok()
+                .and_then(|index| worker.cells.get(index))
+                .and_then(Option::as_ref)
+                .is_some_and(|cell| cell.solid.is_some())
+        }) == Some(true)
+        {
+            return Err(refusal_string(VolumeRefusal::SegMode));
+        }
         let tier = crate::canvas::resolved_tier().await;
         if tier == "C" {
             // S1, review pass 5: the tier C resize's extent step names its
@@ -7217,6 +8324,17 @@ mod glue {
             // answered for the free text this map_err used to produce.
             let extent = ocelli_render::device_extent(css_width, css_height, dpr)
                 .map_err(tier_c_extent_refusal)?;
+            if worker_result(|worker| {
+                resize_fractional_cpu_canvas(
+                    worker,
+                    viewport,
+                    &canvas,
+                    [css_width, css_height, dpr],
+                    [extent.0, extent.1],
+                )
+            })? {
+                return Ok(0);
+            }
             // N2, the lead ruling after slice C2b review pass 3: the
             // branch runs exactly the seam's steps in the seam's order, so
             // the canvas bitmap clears only after the worker's resize
@@ -7284,7 +8402,7 @@ mod glue {
             // negative ratio does not borrow the bind's device-open, and
             // neither the worker's cell nor the canvas table's bitmap is
             // moved by a resize that cannot carry its input.
-            ocelli_render::device_extent(css_width, css_height, dpr)
+            let extent = ocelli_render::device_extent(css_width, css_height, dpr)
                 .map_err(resize_scale_refusal)?;
             // D1, review pass 4, and S1, review pass 6: the canvas table's
             // own rejection text, the surface reconfigure's wgpu text among
@@ -7300,6 +8418,27 @@ mod glue {
                 )
                 .map_err(resize_surface_refusal)
             };
+            let ray_request = with_worker(|worker| worker.active_ray_request(viewport)).flatten();
+            if let Some((handle, request)) = ray_request {
+                resize_ray_canvas(
+                    viewport,
+                    &canvas,
+                    [css_width, css_height, dpr],
+                    extent,
+                    handle,
+                    request,
+                )?;
+                return Ok(1);
+            }
+            // A ray leaves its base plane retained, so only a cell without
+            // an active ray can resize through that ordinary plane.
+            if with_worker(|worker| {
+                resize_fractional_plane(worker, viewport, &canvas, [css_width, css_height, dpr])
+            })
+            .ok_or_else(|| "the volume worker is busy".to_owned())??
+            {
+                return Ok(1);
+            }
             if tier == "B" {
                 // Validate the cell before admitting its shared layout. A
                 // refused layout must also retain the worker's old box.
@@ -7328,6 +8467,7 @@ mod glue {
                     .unwrap_or(None);
             let (drew, report) = crate::canvas::with_volume_surface_row(
                 viewport,
+                crate::canvas::SurfacePublication::Ordinary,
                 |graph, ctx, _adapter, id, _state| {
                     if let Some(camera) = camera {
                         graph
@@ -7371,6 +8511,160 @@ mod glue {
         }
     }
 
+    fn resize_fractional_cpu_canvas(
+        worker: &mut super::VolumeWorker,
+        viewport: u32,
+        canvas: &OffscreenCanvas,
+        css_box: [f64; 3],
+        [width, height]: [u32; 2],
+    ) -> Result<bool, VolumeRefusal> {
+        let index = worker.cell_index(viewport)?;
+        let cell = worker
+            .cells
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or(VolumeRefusal::NoCell)?;
+        if !matches!(cell.request, Some(super::PlaneRequest::AcquiredSpatial(_))) {
+            return Ok(false);
+        }
+        PUBLICATIONS.with(|table| {
+            use super::{CpuResizePass, CpuResizeRefusal};
+
+            let mut table = table
+                .try_borrow_mut()
+                .map_err(|_| VolumeRefusal::TableBusy)?;
+            let slot = table.get_mut(index).ok_or(VolumeRefusal::NoCell)?;
+            let previous = slot.as_ref().ok_or(VolumeRefusal::NoSurface)?;
+            let old_extent = [canvas.width(), canvas.height()];
+            let old_bytes = previous.pixels.length() as usize;
+            worker.resize_fractional_cpu(
+                viewport,
+                css_box,
+                [width, height],
+                old_bytes,
+                |pass, bytes| match pass {
+                    CpuResizePass::Candidate => {
+                        let candidate =
+                            make_publication(canvas, [width, height]).map_err(|_| {
+                                CpuResizeRefusal::Untouched(VolumeRefusal::Raster(
+                                    ocelli_render::RasterError::Unavailable,
+                                ))
+                            })?;
+                        load_publication(&candidate, bytes).map_err(CpuResizeRefusal::Untouched)?;
+                        set_cpu_bitmap_extent(canvas, [width, height]);
+                        if let Err(refusal) = put_publication(&candidate) {
+                            set_cpu_bitmap_extent(canvas, old_extent);
+                            return Err(CpuResizeRefusal::Disturbed(refusal));
+                        }
+                        *slot = Some(candidate);
+                        Ok(())
+                    }
+                    CpuResizePass::Restore => {
+                        let previous =
+                            slot.as_ref()
+                                .filter(|stored| stored.extent == old_extent)
+                                .ok_or(CpuResizeRefusal::Disturbed(VolumeRefusal::NoSurface))?;
+                        load_publication(previous, bytes).map_err(CpuResizeRefusal::Disturbed)?;
+                        put_publication(previous).map_err(CpuResizeRefusal::Disturbed)
+                    }
+                },
+            )?;
+            Ok(true)
+        })
+    }
+
+    fn set_cpu_bitmap_extent(canvas: &OffscreenCanvas, [width, height]: [u32; 2]) {
+        // Assigning an unchanged axis also clears canvas pixels.
+        if canvas.width() != width {
+            canvas.set_width(width);
+        }
+        if canvas.height() != height {
+            canvas.set_height(height);
+        }
+    }
+
+    fn resize_fractional_plane(
+        worker: &mut super::VolumeWorker,
+        viewport: u32,
+        canvas: &OffscreenCanvas,
+        [width, height, dpr]: [f64; 3],
+    ) -> Result<bool, String> {
+        let index = worker.cell_index(viewport).map_err(refusal_string)?;
+        let cell = worker
+            .cells
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| refusal_string(VolumeRefusal::NoCell))?;
+        if !matches!(cell.request, Some(super::PlaneRequest::AcquiredSpatial(_))) {
+            return Ok(false);
+        }
+        let plane = cell
+            .held
+            .as_ref()
+            .ok_or_else(|| refusal_string(VolumeRefusal::PlaneNotPresented))?;
+        if device_lost() {
+            return Err(refusal_string(VolumeRefusal::DeviceLost));
+        }
+        let residency = cell.residency;
+        let previous = [cell.css_width, cell.css_height, cell.dpr];
+        let resize = |[width, height, dpr]: [f64; 3]| {
+            crate::canvas::resize_offscreen_canvas_checked(viewport, canvas, width, height, dpr)
+                .map_err(resize_surface_refusal)
+        };
+        let redraw = |[width, height, dpr]: [f64; 3]| {
+            let camera = super::plane_camera(width, height, &plane.image);
+            crate::canvas::with_volume_surface_row(
+                viewport,
+                crate::canvas::SurfacePublication::Fractional,
+                |graph, ctx, _, id, _| {
+                    graph
+                        .set_view(ctx, id, camera, dpr)
+                        .map_err(graph_refusal)?;
+                    let outcome = graph.tick(ctx);
+                    if outcome == FrameOutcome::DeviceLost {
+                        return Err(VolumeRefusal::DeviceLost);
+                    }
+                    let frame = super::held_frame(graph, id);
+                    if !super::tick_presented(graph, id, outcome)
+                        || frame.stamp != Some(plane.stamp)
+                        || frame.slab_thickness.is_some()
+                    {
+                        return Err(VolumeRefusal::PlaneNotPresented);
+                    }
+                    Ok(frame)
+                },
+            )
+            .map_err(refusal_string)
+        };
+        let target = [width, height, dpr];
+        resize(target)?;
+        let frame = match redraw(target) {
+            Ok(frame) => frame,
+            Err(refusal) => {
+                if let Err(rollback) = resize(previous).and_then(|()| redraw(previous)) {
+                    // The last accepted request remains available for a
+                    // retry, but a lost bitmap no longer backs its facts.
+                    if let Some(cell) = worker.cells.get_mut(index).and_then(Option::as_mut) {
+                        cell.drawn = None;
+                    }
+                    let device_loss = VolumeRefusal::DeviceLost.name();
+                    if refusal == device_loss || rollback == device_loss || device_lost() {
+                        // The worker must attempt recovery, but this cell has
+                        // no presented plane until a rebuild draws it again.
+                        return Err("fractional-resize-device-lost".to_owned());
+                    }
+                    return Err(refusal_string(VolumeRefusal::FractionalResizeUnpresented));
+                }
+                return Err(refusal);
+            }
+        };
+        worker
+            .resize_cell(viewport, width, height, dpr)
+            .map_err(refusal_string)?;
+        worker.report_redraw(viewport, residency, DrawnFrame::Gpu(frame));
+        Ok(true)
+    }
+
     /// The recovery driver, AC22: read the device state, decide, and on a
     /// rebuild run the driver plan's steps, review D3: the recovered
     /// resources install, each GPU cell's surface re-attaches from the
@@ -7394,9 +8688,15 @@ mod glue {
             ),
             RecoveryAction::Rebuild => {
                 let recovered = crate::canvas::volume_recover_device().await?;
-                let entries = with_worker(|worker| Some(worker.reshow_entries()))
-                    .unwrap_or(None)
-                    .unwrap_or_default();
+                let rays = with_worker(|worker| worker.take_active_rays()).unwrap_or_default();
+                let entries = with_worker(|worker| {
+                    let mut entries = worker.reshow_entries();
+                    if let Some(fused) = worker.fusion_recovery_viewport() {
+                        entries.retain(|entry| entry.viewport != fused);
+                    }
+                    entries
+                })
+                .unwrap_or_default();
                 let surfaces = with_worker(|worker| Some(worker.gpu_surfaces()))
                     .unwrap_or(None)
                     .unwrap_or_default();
@@ -7533,6 +8833,15 @@ mod glue {
                         }
                     }
                 }
+                with_worker(super::VolumeWorker::reshow_solids);
+                for (viewport, handle, request) in rays {
+                    with_worker(|worker| {
+                        if let Err(refusal) = worker.reshow_ray(viewport, handle, request) {
+                            worker.push_refused(viewport, refusal, u64::from(handle));
+                        }
+                    });
+                }
+                worker_result(super::VolumeWorker::reshow_fusion)?;
                 Ok(1)
             }
         }
@@ -7567,24 +8876,28 @@ mod glue {
                     ocelli_render::RasterError::Unavailable,
                 ));
             };
-            if publication.pixels.length() as usize != bytes.len() {
-                return Err(VolumeRefusal::Raster(ocelli_render::RasterError::Length));
-            }
-            publication.pixels.copy_from(bytes);
-            // The `web_sys_unstable_apis` cfg resolves `put_image_data` to
-            // the integer form; the render build compiles the float form.
-            #[cfg(not(web_sys_unstable_apis))]
-            let blitted = publication
-                .context
-                .put_image_data(&publication.image, 0.0, 0.0)
-                .map_err(|_| VolumeRefusal::Raster(ocelli_render::RasterError::Unavailable));
-            #[cfg(web_sys_unstable_apis)]
-            let blitted = publication
-                .context
-                .put_image_data(&publication.image, 0, 0)
-                .map_err(|_| VolumeRefusal::Raster(ocelli_render::RasterError::Unavailable));
-            blitted
+            load_publication(publication, bytes)?;
+            put_publication(publication)
         })
+    }
+
+    fn load_publication(publication: &Publication, bytes: &[u8]) -> Result<(), VolumeRefusal> {
+        if publication.pixels.length() as usize != bytes.len() {
+            return Err(VolumeRefusal::Raster(ocelli_render::RasterError::Length));
+        }
+        publication.pixels.copy_from(bytes);
+        Ok(())
+    }
+
+    fn put_publication(publication: &Publication) -> Result<(), VolumeRefusal> {
+        // The unstable web-sys binding uses integer coordinates.
+        #[cfg(not(web_sys_unstable_apis))]
+        let blitted = publication
+            .context
+            .put_image_data(&publication.image, 0.0, 0.0);
+        #[cfg(web_sys_unstable_apis)]
+        let blitted = publication.context.put_image_data(&publication.image, 0, 0);
+        blitted.map_err(|_| VolumeRefusal::Raster(ocelli_render::RasterError::Unavailable))
     }
 
     /// One publication's recorded extent, the tier C resize's rebuild
@@ -7603,7 +8916,7 @@ mod glue {
         })
     }
 
-    fn retain(viewport: u32, canvas: &OffscreenCanvas, extent: [u32; 2]) -> Result<(), String> {
+    fn make_publication(canvas: &OffscreenCanvas, extent: [u32; 2]) -> Result<Publication, String> {
         if extent[0] == 0 || extent[1] == 0 {
             return Err("the volume canvas extent is zero".to_owned());
         }
@@ -7621,6 +8934,16 @@ mod glue {
         let pixels = value
             .dyn_into::<Uint8ClampedArray>()
             .map_err(|_| "the volume image data is not a clamped array".to_owned())?;
+        Ok(Publication {
+            context,
+            image,
+            pixels,
+            extent,
+        })
+    }
+
+    fn retain(viewport: u32, canvas: &OffscreenCanvas, extent: [u32; 2]) -> Result<(), String> {
+        let publication = make_publication(canvas, extent)?;
         PUBLICATIONS.with(|table| {
             let Ok(mut table) = table.try_borrow_mut() else {
                 return Err("the volume publication table is busy".to_owned());
@@ -7632,12 +8955,7 @@ mod glue {
             else {
                 return Err("the viewport index is outside the table".to_owned());
             };
-            *slot = Some(Publication {
-                context,
-                image,
-                pixels,
-                extent,
-            });
+            *slot = Some(publication);
             Ok(())
         })
     }
@@ -7676,6 +8994,8 @@ mod glue {
         dpr: f64,
         draw: u64,
         stamp: PlaneStamp,
+        segmentation: Option<&[u8]>,
+        own_publication: bool,
     ) -> Result<bool, VolumeRefusal> {
         // The chain is the prepare's answer, the Window refusal it raised
         // for a GPU cell with no window, S1's lead ruling after slice 4
@@ -7686,24 +9006,49 @@ mod glue {
         // through `show_ortho` unchanged. A cell already on its plane row
         // moves nothing, the table's own check, so this is a no-op on the
         // plane path that never held a slab.
-        crate::canvas::volume_move_surface(viewport, false)?;
-        crate::canvas::with_volume_graph(viewport, |graph, ctx, adapter, id| {
-            // S1's lead ruling after slice 4 review pass 2: the draw order
-            // is the one host-compiled function, here and in the GPU rows.
-            draw_plane_order(
-                graph,
-                ctx,
-                adapter,
-                id,
-                image,
-                background,
-                needs_chain.then_some(&chain),
-                camera,
-                dpr,
-                draw,
-                stamp,
-            )
-        })
+        let plan = crate::canvas::volume_move_surface(viewport, false)?;
+        let drawn = crate::canvas::with_volume_graph_publication(
+            viewport,
+            own_publication,
+            |graph, ctx, adapter, id| {
+                // S1's lead ruling after slice 4 review pass 2: the draw order
+                // is the one host-compiled function, here and in the GPU rows.
+                draw_plane_order(
+                    graph,
+                    ctx,
+                    adapter,
+                    id,
+                    image,
+                    background,
+                    needs_chain.then_some(&chain),
+                    camera,
+                    dpr,
+                    draw,
+                    stamp,
+                    segmentation,
+                )
+            },
+        );
+        use crate::surface_state::SurfaceRow;
+        if let Some(restore @ (SurfaceRow::Ray | SurfaceRow::Solid)) = plan.refusal_restores()
+            && !matches!(drawn, Ok(true))
+        {
+            let _ = crate::canvas::volume_move_surface_to(viewport, restore);
+            let refusal = if restore == SurfaceRow::Ray {
+                VolumeRefusal::RayNotPresented
+            } else {
+                VolumeRefusal::SegSurface
+            };
+            return drawn.and(Err(refusal));
+        }
+        drawn
+    }
+
+    pub(super) fn discard_plane_attempt(viewport: u32, stamp: PlaneStamp) {
+        let _ = crate::canvas::with_volume_graph_publication(viewport, true, |graph, _, _, id| {
+            graph.discard_ortho_upload(id, stamp);
+            Ok(())
+        });
     }
 
     /// The tiers A and B window change: the uniform updates through
@@ -7723,6 +9068,7 @@ mod glue {
         modality: &ModalityTransform,
         photometric: PhotometricInterpretation,
         window: &CellWindow,
+        fractional: Option<(CellWindow, PlaneStamp)>,
     ) -> Result<(bool, super::GpuFrame, crate::surface_state::SurfaceState), VolumeRefusal> {
         let chain = chain_of(modality, photometric, window)?;
         if device_lost() {
@@ -7731,28 +9077,62 @@ mod glue {
         // F-253: a window change on a slab cell calls `set_voi` on the row
         // holding the surface, the slab row, and ticks. A plane cell's
         // surface row is its plane row, the accessor's own answer.
-        crate::canvas::with_volume_surface_row(viewport, |graph, ctx, _adapter, id, state| {
-            graph.set_voi(ctx, id, &chain).map_err(graph_refusal)?;
-            let outcome = graph.tick(ctx);
-            if outcome == FrameOutcome::DeviceLost {
-                return Err(VolumeRefusal::DeviceLost);
-            }
-            let drew = super::tick_presented(graph, id, outcome);
-            let report = if drew {
-                // The tick redrew the identity the row the surface holds
-                // carries, the plane's or the slab's, so the report reads
-                // the graph's held identity, never the cell's last
-                // presented copy, D1's pass 10 ruling, with F-253's
-                // thickness read from `held_slab` after the tick.
-                super::held_frame(graph, id)
-            } else {
-                super::GpuFrame {
-                    stamp: None,
-                    slab_thickness: None,
-                }
-            };
-            Ok((drew, report, state))
-        })
+        let publication = if fractional.is_some() {
+            crate::canvas::SurfacePublication::Fractional
+        } else {
+            crate::canvas::SurfacePublication::Ordinary
+        };
+        let draw = |chain| {
+            crate::canvas::with_volume_surface_row(
+                viewport,
+                publication,
+                |graph, ctx, _adapter, id, state| {
+                    if fractional.is_some()
+                        && state.holds() != crate::surface_state::SurfaceRow::Plane
+                    {
+                        return Err(VolumeRefusal::PlaneNotPresented);
+                    }
+                    graph.set_voi(ctx, id, chain).map_err(graph_refusal)?;
+                    let outcome = graph.tick(ctx);
+                    if outcome == FrameOutcome::DeviceLost {
+                        return Err(VolumeRefusal::DeviceLost);
+                    }
+                    let drew = super::tick_presented(graph, id, outcome);
+                    let report = if drew {
+                        // The tick redrew the identity the row the surface holds
+                        // carries, the plane's or the slab's, so the report reads
+                        // the graph's held identity, never the cell's last
+                        // presented copy, D1's pass 10 ruling, with F-253's
+                        // thickness read from `held_slab` after the tick.
+                        super::held_frame(graph, id)
+                    } else {
+                        super::GpuFrame {
+                            stamp: None,
+                            slab_thickness: None,
+                        }
+                    };
+                    if let Some((_, stamp)) = fractional
+                        && (!drew || report.stamp != Some(stamp) || report.slab_thickness.is_some())
+                    {
+                        return Err(VolumeRefusal::PlaneNotPresented);
+                    }
+                    Ok((drew, report, state))
+                },
+            )
+        };
+        // Compute the accepted chain before writing either uniform. A
+        // failed addressed publication must leave that chain in the graph
+        // so the next same-cell or peer tick cannot show the refused window.
+        let previous = fractional
+            .map(|(window, _)| chain_of(modality, photometric, &window))
+            .transpose()?;
+        let outcome = draw(&chain);
+        if outcome.is_err()
+            && let Some(previous) = previous
+        {
+            let _ = draw(&previous);
+        }
+        outcome
     }
 
     /// The slab draw's GPU arm, slice 4's seam: the cell's slab row
@@ -7812,8 +9192,22 @@ mod glue {
                 draw,
             )
         });
+        use crate::surface_state::SurfaceRow;
         match drawn {
-            Ok(presented) => Ok(presented),
+            Ok(false) => {
+                if let Some(restore @ (SurfaceRow::Ray | SurfaceRow::Solid)) =
+                    plan.refusal_restores()
+                {
+                    let _ = crate::canvas::volume_move_surface_to(viewport, restore);
+                    return Err(if restore == SurfaceRow::Ray {
+                        VolumeRefusal::RayNotPresented
+                    } else {
+                        VolumeRefusal::SegSurface
+                    });
+                }
+                Ok(false)
+            }
+            Ok(true) => Ok(true),
             Err(refusal) => {
                 // D3's lead ruling after slice 4 review pass 1: the move
                 // back asks the machine's `refusal_restores`, which names
@@ -7823,8 +9217,8 @@ mod glue {
                 // state table's "Refusal keeps the last drawn slab", so
                 // the canvas keeps the drawn slab instead of ticking a
                 // stale plane.
-                if plan.refusal_restores().is_some() {
-                    let _ = crate::canvas::volume_move_surface(viewport, false);
+                if let Some(restore) = plan.refusal_restores() {
+                    let _ = crate::canvas::volume_move_surface_to(viewport, restore);
                 }
                 Err(refusal)
             }
@@ -7877,44 +9271,60 @@ mod glue {
         let extent = with_worker(|worker| worker.gpu_extent(draw.viewport))
             .unwrap_or(None)
             .unwrap_or((0, 0));
-        crate::canvas::with_volume_graph(draw.viewport, |graph, ctx, adapter, id| {
-            graph
-                .reconfigure_surface(ctx, adapter, id, extent)
-                .map_err(graph_refusal)?;
-            let drew = draw_plane_order(
-                graph,
-                ctx,
-                adapter,
-                id,
-                &draw.image,
-                draw.background,
-                Some(&draw.chain),
-                // D4: the re-shown plane draws fitted to the cell, the
-                // same camera the live draw ran.
-                super::plane_camera(draw.css_width, draw.css_height, &draw.image),
-                draw.dpr,
-                // The re-show reports through its own held read below, so
-                // the order's nonce record rides under 0, a nonce no live
-                // draw attempt takes, the live path's nonces
-                // pre-incrementing from zero.
-                0,
-                draw.stamp,
-            )?;
-            let report = if drew {
-                // The tick redrew the identity the graph holds, so the
-                // report reads the graph's held identity, never the entry's
-                // stamp, D1's pass 10 ruling: a reshow draws and reports
-                // the same plane, with F-253's thickness read from
-                // `held_slab` after the tick.
-                super::held_frame(graph, id)
-            } else {
-                super::GpuFrame {
-                    stamp: None,
-                    slab_thickness: None,
-                }
-            };
-            Ok((drew, report))
+        with_worker(|worker| {
+            let index = worker.cell_index(draw.viewport)?;
+            let segmentation = worker
+                .cells
+                .get(index)
+                .and_then(Option::as_ref)
+                .and_then(|cell| cell.held.as_ref())
+                .filter(|plane| plane.stamp == draw.stamp)
+                .and_then(|plane| plane.seg_rgba.as_deref());
+            crate::canvas::with_volume_graph_publication(
+                draw.viewport,
+                draw.stamp.mode() == 5,
+                |graph, ctx, adapter, id| {
+                    graph
+                        .reconfigure_surface(ctx, adapter, id, extent)
+                        .map_err(graph_refusal)?;
+                    let drew = draw_plane_order(
+                        graph,
+                        ctx,
+                        adapter,
+                        id,
+                        &draw.image,
+                        draw.background,
+                        Some(&draw.chain),
+                        // D4: the re-shown plane draws fitted to the cell, the
+                        // same camera the live draw ran.
+                        super::plane_camera(draw.css_width, draw.css_height, &draw.image),
+                        draw.dpr,
+                        // The re-show reports through its own held read below, so
+                        // the order's nonce record rides under 0, a nonce no live
+                        // draw attempt takes, the live path's nonces
+                        // pre-incrementing from zero.
+                        0,
+                        draw.stamp,
+                        segmentation,
+                    )?;
+                    let report = if drew {
+                        // The tick redrew the identity the graph holds, so the
+                        // report reads the graph's held identity, never the entry's
+                        // stamp, D1's pass 10 ruling: a reshow draws and reports
+                        // the same plane, with F-253's thickness read from
+                        // `held_slab` after the tick.
+                        super::held_frame(graph, id)
+                    } else {
+                        super::GpuFrame {
+                            stamp: None,
+                            slab_thickness: None,
+                        }
+                    };
+                    Ok((drew, report))
+                },
+            )
         })
+        .ok_or(VolumeRefusal::NoCell)?
     }
 
     // One render-graph error as the graph refusal it is, the name and
@@ -8063,7 +9473,7 @@ mod tests {
         out.extend(group.to_le_bytes());
         out.extend(element.to_le_bytes());
         out.extend(vr.as_bytes());
-        if ["OB", "OW", "SQ"].contains(&vr) {
+        if ["OB", "OF", "OL", "OW", "SQ"].contains(&vr) {
             out.extend([0, 0]);
             let len = u32::try_from(value.len()).unwrap_or_else(|_| unreachable!("tiny fixture"));
             out.extend(len.to_le_bytes());
@@ -8264,6 +9674,8 @@ mod tests {
         };
         file.extend(text(0x0008, 0x0016, "UI", CT_IMAGE_STORAGE));
         file.extend(text(0x0008, 0x0018, "UI", &instance_uid));
+        file.extend(text(0x0020, 0x000D, "UI", "2.25.20301"));
+        file.extend(text(0x0020, 0x000E, "UI", "2.25.20302"));
         file.extend(text(0x0020, 0x0032, "DS", &ipp_text));
         file.extend(text(0x0020, 0x0037, "DS", spec.iop));
         if !spec.drop_frame_of_reference {
@@ -8404,6 +9816,902 @@ mod tests {
         stage(series, instance, instance, &slice_file(spec), 0, "");
     }
 
+    #[test]
+    fn registered_mpr_labelmap_uses_held_sop_and_spatial_order() {
+        use super::segmentation::{AlignedSegmentation, SEGMENTATION_BYTES, SegRefusal};
+        use ocelli_dicom::{
+            BinarySeg, BinarySegDerivation, BinarySegFrame, BinarySegReference, BinarySegSegment,
+            FrameGeometry, FunctionalGroupSource, MultiframeMetadata,
+        };
+        use std::num::NonZeroU32;
+
+        reset();
+        let series = 252;
+        for (idx, z) in [(2, 10.0), (0, 0.0), (1, 5.0)] {
+            stage_slice(
+                series,
+                idx,
+                &SliceSpec {
+                    instance: idx,
+                    ipp: [0.0, 0.0, z],
+                    columns: 4,
+                    pixel: vec![100; 8],
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        let worker_result =
+            with_worker(|worker| worker.construct_with_seg_sources(series, 0, true));
+        let handle = require(
+            require(worker_result, "worker exists").ok(),
+            "source construct",
+        );
+        let shape = slice_file(&SliceSpec {
+            instance: 251,
+            ipp: [0.8, 0.4, 5.0],
+            spacing: "1.6\\0.8",
+            ..SliceSpec::default()
+        });
+        let parsed = require(parse_part10(&shape).ok(), "synthetic mask geometry Part 10");
+        let metadata = require(project_metadata(&parsed).ok(), "synthetic mask metadata");
+        let multi = require(
+            MultiframeMetadata::new(&metadata).ok(),
+            "synthetic mask frame",
+        );
+        let geometry = require(
+            FrameGeometry::derive(&multi, 0).ok(),
+            "offset rectangular mask",
+        );
+        let mut seg = BinarySeg {
+            sop_instance_uid: "2.25.251.100".to_owned(),
+            frame_of_reference_uid: FRAME_OF_REFERENCE.to_owned(),
+            rows: 2,
+            columns: 3,
+            segments: vec![BinarySegSegment {
+                number: 1,
+                label: "synthetic white".to_owned(),
+                recommended_cielab: Some([65535, 32896, 32896]),
+            }],
+            frames: vec![BinarySegFrame {
+                geometry,
+                segment_number: 1,
+                segment_source: FunctionalGroupSource::PerFrame(0),
+                derivation: Some(BinarySegDerivation {
+                    source: FunctionalGroupSource::PerFrame(0),
+                    references: vec![BinarySegReference {
+                        sop_class_uid: CT_IMAGE_STORAGE.to_owned(),
+                        sop_instance_uid: "2.25.203.1".to_owned(),
+                        frame_numbers: Some(vec![NonZeroU32::MIN]),
+                    }],
+                }),
+                labels: vec![0, 1, 0, 0, 1, 0],
+            }],
+        };
+        require(
+            with_worker(|worker| {
+                let held = require(
+                    worker
+                        .residencies
+                        .iter()
+                        .find(|resident| resident.id == u64::from(handle)),
+                    "held residency",
+                );
+                let sources = require(
+                    held.seg_sources.as_deref(),
+                    "exact retired source identities",
+                );
+                let aligned = require(
+                    AlignedSegmentation::prepare(
+                        &seg,
+                        &held.frame_of_reference.0,
+                        sources,
+                        SEGMENTATION_BYTES,
+                    )
+                    .ok(),
+                    "registered selected source SOP",
+                );
+                assert!(aligned.retained_bytes() > size_of::<AlignedSegmentation>());
+                let oblique = ObliquePlane {
+                    origin: Pt::new(1.6, 0.0, 0.0),
+                    row: [0.6, 0.8, 0.0].into(),
+                    column: [0.0, 0.0, 1.0].into(),
+                    columns: 2,
+                    rows: 3,
+                    column_mm: 1.0,
+                    row_mm: 5.0,
+                };
+                let mut image = require(
+                    held.volume.reslice_oblique(oblique).ok(),
+                    "real oblique samples",
+                );
+                assert_eq!(
+                    aligned.sample_plane(&held.volume, sources, &oblique, &image, 11),
+                    Err(SegRefusal::Budget)
+                );
+                let grid = require(
+                    aligned
+                        .sample_plane(&held.volume, sources, &oblique, &image, 12)
+                        .ok(),
+                    "exact oblique budget",
+                );
+                assert_eq!(grid.indices, [0, 0, 1, 1, 0, 0]);
+                let absent = require(
+                    image.samples.get_mut(3),
+                    "second pixel on the SEG's source plane",
+                );
+                *absent = PlaneSample::Absent;
+                let grid = require(
+                    aligned
+                        .sample_plane(&held.volume, sources, &oblique, &image, 12)
+                        .ok(),
+                    "resliced absence",
+                );
+                assert_eq!(grid.indices, [0, 0, 1, 0, 0, 0]);
+                assert!(worker.staged.iter().all(|staged| staged.series != series));
+
+                seg.frame_of_reference_uid = "2.25.251.1".to_owned();
+                assert!(matches!(
+                    AlignedSegmentation::prepare(
+                        &seg,
+                        &held.frame_of_reference.0,
+                        sources,
+                        SEGMENTATION_BYTES
+                    ),
+                    Err(SegRefusal::Registration)
+                ));
+            }),
+            "worker remains held",
+        );
+    }
+
+    fn synthetic_overlay_sequence(tag: [u16; 2], attrs: &[Vec<u8>]) -> Vec<u8> {
+        let data = attrs.concat();
+        let mut item = [0xfe, 0xff, 0x00, 0xe0].to_vec();
+        item.extend(u32::try_from(data.len()).unwrap_or(u32::MAX).to_le_bytes());
+        item.extend(data);
+        el(tag[0], tag[1], "SQ", &item)
+    }
+
+    fn synthetic_mpr_seg(z: &str) -> Vec<u8> {
+        let class = "1.2.840.10008.5.1.4.1.1.66.4";
+        let instance = "2.25.251.100";
+        let meta = [
+            el(0x0002, 1, "OB", &[0, 1]),
+            text(0x0002, 2, "UI", class),
+            text(0x0002, 3, "UI", instance),
+            text(0x0002, 0x0010, "UI", EXPLICIT_LE),
+        ]
+        .concat();
+        let mut file = vec![0; 128];
+        file.extend(b"DICM");
+        file.extend(el(
+            0x0002,
+            0,
+            "UL",
+            &u32::try_from(meta.len()).unwrap_or(u32::MAX).to_le_bytes(),
+        ));
+        file.extend(meta);
+        file.extend(
+            [
+                text(0x0008, 0x0016, "UI", class),
+                text(0x0008, 0x0018, "UI", instance),
+                text(0x0020, 0x000d, "UI", "2.25.251.90"),
+                text(0x0020, 0x000e, "UI", "2.25.251.91"),
+                text(0x0020, 0x0052, "UI", FRAME_OF_REFERENCE),
+                us(0x0028, 0x0002, 1),
+                text(0x0028, 0x0004, "CS", "MONOCHROME2"),
+                text(0x0028, 0x0008, "IS", "1"),
+                us(0x0028, 0x0010, 2),
+                us(0x0028, 0x0011, 3),
+                us(0x0028, 0x0100, 1),
+                us(0x0028, 0x0101, 1),
+                us(0x0028, 0x0102, 0),
+                us(0x0028, 0x0103, 0),
+                text(0x0062, 0x0001, "CS", "BINARY"),
+                synthetic_overlay_sequence(
+                    [0x0062, 0x0002],
+                    &[
+                        us(0x0062, 0x0004, 1),
+                        text(0x0062, 0x0005, "LO", "synthetic white"),
+                        el(0x0062, 0x000d, "US", &[255, 255, 128, 128, 128, 128]),
+                    ],
+                ),
+                synthetic_overlay_sequence(
+                    [0x5200, 0x9230],
+                    &[
+                        synthetic_overlay_sequence(
+                            [0x0008, 0x9124],
+                            &[synthetic_overlay_sequence(
+                                [0x0008, 0x2112],
+                                &[
+                                    text(0x0008, 0x1150, "UI", CT_IMAGE_STORAGE),
+                                    text(0x0008, 0x1155, "UI", "2.25.203.1"),
+                                    text(0x0008, 0x1160, "IS", "1"),
+                                ],
+                            )],
+                        ),
+                        synthetic_overlay_sequence(
+                            [0x0020, 0x9113],
+                            &[text(0x0020, 0x0032, "DS", &format!("0.8\\0.4\\{z}"))],
+                        ),
+                        synthetic_overlay_sequence(
+                            [0x0020, 0x9116],
+                            &[text(0x0020, 0x0037, "DS", "1\\0\\0\\0\\1\\0")],
+                        ),
+                        synthetic_overlay_sequence(
+                            [0x0028, 0x9110],
+                            &[text(0x0028, 0x0030, "DS", "1.6\\0.8")],
+                        ),
+                        synthetic_overlay_sequence([0x0062, 0x000a], &[us(0x0062, 0x000b, 1)]),
+                    ],
+                ),
+                el(0x7fe0, 0x0010, "OB", &[0x12, 0]),
+            ]
+            .concat(),
+        );
+        file
+    }
+
+    fn synthetic_rt_structure(frame: &str, kind: &str, points: &str) -> Vec<u8> {
+        let class = "1.2.840.10008.5.1.4.1.1.481.3";
+        let instance = "2.25.251.120";
+        let meta = [
+            el(0x0002, 1, "OB", &[0, 1]),
+            text(0x0002, 2, "UI", class),
+            text(0x0002, 3, "UI", instance),
+            text(0x0002, 0x0010, "UI", EXPLICIT_LE),
+        ]
+        .concat();
+        let mut file = vec![0; 128];
+        file.extend(b"DICM");
+        file.extend(el(
+            0x0002,
+            0,
+            "UL",
+            &u32::try_from(meta.len()).unwrap_or(u32::MAX).to_le_bytes(),
+        ));
+        file.extend(meta);
+        file.extend(
+            [
+                text(0x0008, 0x0016, "UI", class),
+                text(0x0008, 0x0018, "UI", instance),
+                text(0x0020, 0x000d, "UI", "2.25.251.90"),
+                text(0x0020, 0x000e, "UI", "2.25.251.91"),
+                synthetic_overlay_sequence(
+                    [0x3006, 0x0020],
+                    &[
+                        text(0x3006, 0x0022, "IS", "7"),
+                        text(0x3006, 0x0024, "UI", frame),
+                    ],
+                ),
+                synthetic_overlay_sequence(
+                    [0x3006, 0x0039],
+                    &[
+                        text(0x3006, 0x002a, "IS", "255\\0\\0"),
+                        synthetic_overlay_sequence(
+                            [0x3006, 0x0040],
+                            &[
+                                text(0x3006, 0x0042, "CS", kind),
+                                text(0x3006, 0x0046, "IS", "4"),
+                                text(0x3006, 0x0050, "DS", points),
+                            ],
+                        ),
+                        text(0x3006, 0x0084, "IS", "7"),
+                    ],
+                ),
+            ]
+            .concat(),
+        );
+        file
+    }
+
+    fn synthetic_mpr_surface(frame: &str, points: &[[f32; 3]], indices: &[u32]) -> Vec<u8> {
+        let class = "1.2.840.10008.5.1.4.1.1.66.5";
+        let instance = "2.25.251.150";
+        let ul = |tag, value: u32| el(0x0066, tag, "UL", &value.to_le_bytes());
+        let meta = [
+            el(0x0002, 1, "OB", &[0, 1]),
+            text(0x0002, 2, "UI", class),
+            text(0x0002, 3, "UI", instance),
+            text(0x0002, 0x0010, "UI", EXPLICIT_LE),
+        ]
+        .concat();
+        let mut file = vec![0; 128];
+        file.extend(b"DICM");
+        file.extend(el(
+            0x0002,
+            0,
+            "UL",
+            &u32::try_from(meta.len()).unwrap_or(u32::MAX).to_le_bytes(),
+        ));
+        file.extend(meta);
+        let points_bytes: Vec<u8> = points
+            .iter()
+            .flatten()
+            .flat_map(|lane| lane.to_le_bytes())
+            .collect();
+        let index_bytes: Vec<u8> = indices.iter().flat_map(|lane| lane.to_le_bytes()).collect();
+        let lab = [65535_u16, 32896, 32896].map(u16::to_le_bytes).concat();
+        file.extend(
+            [
+                text(0x0008, 0x0016, "UI", class),
+                text(0x0008, 0x0018, "UI", instance),
+                text(0x0020, 0x000d, "UI", "2.25.251.90"),
+                text(0x0020, 0x000e, "UI", "2.25.251.91"),
+                text(0x0020, 0x0052, "UI", frame),
+                synthetic_overlay_sequence(
+                    [0x0062, 2],
+                    &[
+                        us(0x0062, 4, 1),
+                        ul(0x2a, 1),
+                        synthetic_overlay_sequence([0x0066, 0x2b], &[ul(0x2c, 1)]),
+                    ],
+                ),
+                ul(1, 1),
+                synthetic_overlay_sequence(
+                    [0x0066, 2],
+                    &[
+                        us(0x0062, 0x000c, 65535),
+                        el(0x0062, 0x000d, "US", &lab),
+                        ul(3, 1),
+                        el(0x0066, 0x000c, "FL", &0.5_f32.to_le_bytes()),
+                        text(0x0066, 0x000d, "CS", "SURFACE"),
+                        synthetic_overlay_sequence(
+                            [0x0066, 0x0011],
+                            &[
+                                ul(0x15, u32::try_from(points.len()).unwrap_or(0)),
+                                el(0x0066, 0x0016, "OF", &points_bytes),
+                            ],
+                        ),
+                        synthetic_overlay_sequence(
+                            [0x0066, 0x0013],
+                            &[el(0x0066, 0x0041, "OL", &index_bytes)],
+                        ),
+                    ],
+                ),
+            ]
+            .concat(),
+        );
+        file
+    }
+
+    #[test]
+    fn requested_wado_overlays_match_local_mpr_pixels_and_preserve_the_live_revision() {
+        use super::segmentation::{
+            volume_change_remote_segmentation, volume_change_segmentation,
+            volume_construct_seg_sources,
+        };
+
+        reset();
+        let series = 256;
+        for (source, z) in [(2, 10.0), (0, 0.0), (1, 5.0)] {
+            stage_slice(
+                series,
+                source,
+                &SliceSpec {
+                    instance: source,
+                    ipp: [0.0, 0.0, z],
+                    columns: 4,
+                    rows: 3,
+                    pixel: vec![100; 12],
+                    window: Some(("128", "256")),
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_eq!(
+            with_worker(|worker| worker.bind_cpu_cell(0, 8.0, 6.0, 1.0)),
+            Some(Ok(()))
+        );
+        let handle = volume_construct_seg_sources(series, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_plane(handle, 0, 0, 1.0, 0.0, 0.0), 1);
+        let shown = || {
+            require(
+                with_worker(|worker| {
+                    let cell = require(worker.cells.first().and_then(Option::as_ref), "cell");
+                    let slot = require(cell.cpu.as_ref(), "CPU pixels");
+                    (cell.seg_revision, slot.bytes.clone())
+                }),
+                "worker",
+            )
+        };
+        let alloc = |body: &[u8], style, revision| {
+            let len = u32::try_from(body.len()).unwrap_or(u32::MAX);
+            assert_ne!(
+                volume_alloc_segmentation(0, handle, revision, style, len),
+                0
+            );
+            let ticket = volume_bulk_ticket();
+            assert!(volume_write_bulk(ticket, body));
+            (ticket, len)
+        };
+        let b = "overlay-part";
+        let rect = "0\\0\\5\\3.2\\0\\5\\3.2\\1.6\\5\\0\\1.6\\5";
+        let triangle = [[0.0, 0.0, 5.0], [3.2, 0.0, 5.0], [0.0, 1.6, 5.0]];
+        let base = shown().1;
+        let mut revision = 0;
+        for (body, instance, style) in [
+            (synthetic_mpr_seg("5"), "2.25.251.100", 1),
+            (
+                synthetic_rt_structure(FRAME_OF_REFERENCE, "CLOSED_PLANAR", rect),
+                "2.25.251.120",
+                2,
+            ),
+            (
+                synthetic_mpr_surface(FRAME_OF_REFERENCE, &triangle, &[1, 2, 3]),
+                "2.25.251.150",
+                2,
+            ),
+        ] {
+            let (ticket, len) = alloc(&body, style, revision);
+            revision += 1;
+            assert_eq!(
+                volume_change_segmentation(0, handle, revision - 1, ticket, len, style),
+                revision
+            );
+            let local = shown();
+            assert_ne!(local.1, base);
+            let requested_body = multipart(b, &body);
+            let descriptor = format!("{b}\n2.25.251.90\n2.25.251.91\n{instance}");
+            let wrong_request = format!("{b}\n2.25.251.90\n2.25.251.99\n{instance}");
+            let (ticket, len) = alloc(&requested_body, style, revision);
+            assert_eq!(
+                volume_change_remote_segmentation(
+                    0,
+                    handle,
+                    revision,
+                    ticket,
+                    len,
+                    style,
+                    &wrong_request
+                ),
+                0
+            );
+            assert_eq!(volume_refusal_code(), VolumeRefusal::RemoteIdentity.code());
+            assert_eq!(volume_bulk_ticket(), 0);
+            assert_eq!(shown(), local);
+
+            let (ticket, len) = alloc(&requested_body, style, revision);
+            assert_eq!(
+                volume_change_remote_segmentation(
+                    0,
+                    handle,
+                    revision - 1,
+                    ticket,
+                    len,
+                    style,
+                    &descriptor
+                ),
+                0
+            );
+            assert_eq!(shown(), local);
+            assert_eq!(volume_release_bulk(ticket), 1);
+
+            let (ticket, len) = alloc(&requested_body, style, revision);
+            revision += 1;
+            assert_eq!(
+                volume_change_remote_segmentation(
+                    0,
+                    handle,
+                    revision - 1,
+                    ticket,
+                    len,
+                    style,
+                    &descriptor
+                ),
+                revision
+            );
+            assert_eq!(shown(), (revision, local.1));
+        }
+        assert_eq!(
+            volume_change_segmentation(0, handle, revision, 0, 0, 0),
+            revision + 1
+        );
+        assert_eq!(shown().1, base);
+    }
+
+    #[test]
+    fn native_worker_draws_surface_cuts_on_the_exact_held_plane_and_preserves_refused_pixels() {
+        use super::segmentation::volume_change_segmentation;
+        reset();
+        let series = 255;
+        for (source, z) in [(2, 3.5), (0, 0.0), (1, 1.75)] {
+            stage_slice(
+                series,
+                source,
+                &SliceSpec {
+                    instance: source,
+                    ipp: [0.0, 0.0, z],
+                    rows: 4,
+                    columns: 4,
+                    spacing: "1\\1",
+                    pixel: vec![100; 16],
+                    window: Some(("128", "256")),
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_eq!(
+            with_worker(|worker| worker.bind_cpu_cell(0, 4.0, 4.0, 1.0)),
+            Some(Ok(()))
+        );
+        let handle = volume_construct(series, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_plane(handle, 0, 0, 1.0, 0.0, 0.0), 1);
+        let shown = || {
+            require(
+                with_worker(|worker| {
+                    let cell = require(
+                        worker.cells.first().and_then(Option::as_ref),
+                        "bound surface cell",
+                    );
+                    let slot = require(cell.cpu.as_ref(), "surface CPU slot");
+                    slot.bytes.clone()
+                }),
+                "active worker",
+            )
+        };
+        let select_for = |viewport, frame, points: &[[f32; 3]], indices: &[u32], revision| {
+            let data = synthetic_mpr_surface(frame, points, indices);
+            let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+            assert_ne!(
+                volume_alloc_segmentation(viewport, handle, revision, 2, len),
+                0
+            );
+            let ticket = volume_bulk_ticket();
+            assert!(volume_write_bulk(ticket, &data));
+            volume_change_segmentation(viewport, handle, revision, ticket, len, 2)
+        };
+        let select = |frame, points: &[[f32; 3]], indices: &[u32], revision| {
+            select_for(0, frame, points, indices, revision)
+        };
+        let base = shown();
+        let triangle = [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [0.0, 4.0, 3.5]];
+        let square = [
+            [0.0, 0.0, 1.75],
+            [3.0, 0.0, 1.75],
+            [3.0, 3.0, 1.75],
+            [0.0, 3.0, 1.75],
+        ];
+        let cut = |selected: &[usize]| -> Vec<u8> {
+            (0..16)
+                .flat_map(|index| {
+                    let grey = if selected.contains(&index) { 178 } else { 100 };
+                    [grey, grey, grey, 255]
+                })
+                .collect()
+        };
+        assert_eq!(base, cut(&[]));
+        assert_eq!(select(FRAME_OF_REFERENCE, &triangle, &[1, 2, 3], 0), 1);
+        assert_eq!(shown(), cut(&[8, 9, 10]));
+        assert_eq!(volume_plane(handle, 0, 5, 1.5, 0.0, 0.0), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegMode.code());
+        assert_eq!(shown(), cut(&[8, 9, 10]));
+        assert_eq!(select("2.25.251.200", &triangle, &[1, 2, 3], 1), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegSource.code());
+        assert_eq!(shown(), cut(&[8, 9, 10]));
+        assert_eq!(select(FRAME_OF_REFERENCE, &triangle, &[1, 0, 3], 1), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegSurface.code());
+        assert_eq!(shown(), cut(&[8, 9, 10]));
+        assert_eq!(volume_plane(handle, 0, 0, 2.0, 0.0, 0.0), 1);
+        assert_eq!(shown(), base);
+        assert_eq!(volume_plane(handle, 0, 0, 1.0, 0.0, 0.0), 1);
+        assert_eq!(shown(), cut(&[8, 9, 10]));
+
+        // The square's shared diagonal is never covered. Common corners
+        // use one alpha blend, so each boundary channel is 178, not 217.
+        assert_eq!(
+            select(FRAME_OF_REFERENCE, &square, &[1, 2, 3, 1, 3, 4], 1),
+            2
+        );
+        assert_eq!(shown(), cut(&[0, 1, 2, 3, 4, 7, 8, 11, 12, 13, 14, 15]));
+        assert_eq!(volume_change_segmentation(0, handle, 2, 0, 0, 0), 3);
+        assert_eq!(shown(), base);
+
+        assert_eq!(
+            with_worker(|worker| worker.bind_cpu_cell(1, 5.0, 5.0, 1.0)),
+            Some(Ok(()))
+        );
+        assert_eq!(volume_construct(series, 1), handle);
+        assert_eq!(volume_plane(handle, 1, 1, 1.0, 0.0, 0.0), 1);
+        // A horizontal 90-degree turn about the axial right axis places
+        // the plane at y=1.5, with patient x right and patient z down.
+        // It crosses this triangle at z=1.75 and x=0.2..2.2. The 5-by-5
+        // millimetre grid starts at x=-0.5, making this row 2 columns 1..3.
+        assert_eq!(volume_plane(handle, 1, 4, 0.0, 90.0, 0.0), 1);
+        let tilted = [[0.2, 0.0, 0.0], [4.2, 0.0, 0.0], [0.2, 3.0, 3.5]];
+        assert_eq!(select_for(1, FRAME_OF_REFERENCE, &tilted, &[1, 2, 3], 0), 1);
+        let actual = require(
+            with_worker(|worker| {
+                let cell = require(
+                    worker.cells.get(1).and_then(Option::as_ref),
+                    "second bound surface cell",
+                );
+                let slot = require(cell.cpu.as_ref(), "turned surface CPU slot");
+                slot.bytes
+                    .chunks_exact(4)
+                    .enumerate()
+                    .filter_map(|(index, pixel)| (pixel == [178, 178, 178, 255]).then_some(index))
+                    .collect::<Vec<_>>()
+            }),
+            "active worker",
+        );
+        assert_eq!(actual, [11, 12, 13]);
+        assert_eq!(shown(), base);
+
+        // A separate cell may hold the same volume at a fractional plane.
+        // Uploading a segmentation to that cell refuses before any bulk slot.
+        assert_eq!(
+            with_worker(|worker| worker.bind_cpu_cell(2, 4.0, 4.0, 1.0)),
+            Some(Ok(()))
+        );
+        assert_eq!(volume_construct(series, 2), handle);
+        assert_eq!(volume_plane(handle, 2, 5, 1.5, 0.0, 0.0), 1);
+        assert_eq!(volume_alloc_segmentation(2, handle, 0, 2, 32), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegMode.code());
+        assert_eq!(shown(), base);
+    }
+
+    #[test]
+    fn native_worker_keeps_rt_ring_and_transverse_cut_in_the_held_patient_plane() {
+        use super::segmentation::volume_change_segmentation;
+        reset();
+        let series = 254;
+        for (source, z) in [(2, 10.0), (0, 0.0), (1, 5.0)] {
+            stage_slice(
+                series,
+                source,
+                &SliceSpec {
+                    instance: source,
+                    ipp: [0.0, 0.0, z],
+                    columns: 4,
+                    rows: 3,
+                    pixel: vec![100; 12],
+                    window: Some(("128", "256")),
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_eq!(
+            with_worker(|worker| worker.bind_cpu_cell(0, 8.0, 6.0, 1.0)),
+            Some(Ok(()))
+        );
+        let handle = volume_construct(series, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_plane(handle, 0, 0, 1.0, 0.0, 0.0), 1);
+        let selection = |frame, kind, points, revision| {
+            let data = synthetic_rt_structure(frame, kind, points);
+            let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+            assert_ne!(volume_alloc_segmentation(0, handle, revision, 2, len), 0);
+            let ticket = volume_bulk_ticket();
+            assert!(volume_write_bulk(ticket, &data));
+            volume_change_segmentation(0, handle, revision, ticket, len, 2)
+        };
+        let displayed = || {
+            require(
+                with_worker(|worker| {
+                    let cell = require(
+                        worker.cells.first().and_then(Option::as_ref),
+                        "bound RT cell",
+                    );
+                    let slot = require(cell.cpu.as_ref(), "drawable CPU slot");
+                    slot.bytes.clone()
+                }),
+                "active worker",
+            )
+        };
+        let samples = || {
+            require(
+                with_worker(|worker| {
+                    let cell = require(
+                        worker.cells.first().and_then(Option::as_ref),
+                        "bound RT cell",
+                    );
+                    let plane = require(cell.held.as_ref(), "held RT plane");
+                    let rgba = require(plane.seg_rgba.as_ref(), "held RT overlay");
+                    rgba.chunks_exact(4)
+                        .map(|pixel| u8::from(pixel == [255, 0, 0, 255]))
+                        .collect::<Vec<_>>()
+                }),
+                "active worker",
+            )
+        };
+        let rect = "0\\0\\5\\3.2\\0\\5\\3.2\\1.6\\5\\0\\1.6\\5";
+        let base = displayed();
+        assert_eq!(selection(FRAME_OF_REFERENCE, "CLOSED_PLANAR", rect, 0), 1);
+        assert_eq!(samples(), [1, 1, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0]);
+        let shown = displayed();
+        assert_ne!(shown, base);
+        assert!(shown.chunks_exact(4).any(|pixel| pixel == [255, 0, 0, 255]));
+        assert_eq!(selection("2.25.251.200", "CLOSED_PLANAR", rect, 1), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegSource.code());
+        assert_eq!(displayed(), shown);
+        assert_eq!(
+            selection(FRAME_OF_REFERENCE, "CLOSEDPLANAR_XOR", rect, 1),
+            0
+        );
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegContour.code());
+        assert_eq!(displayed(), shown);
+
+        let nonplanar = "0\\0\\5\\3.2\\0\\5\\3.2\\1.6\\5\\0\\1.6\\6";
+        assert_eq!(
+            selection(FRAME_OF_REFERENCE, "CLOSED_PLANAR", nonplanar, 1),
+            0
+        );
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegContour.code());
+        assert_eq!(displayed(), shown);
+
+        let repeated = "0\\0\\5\\3.2\\0\\5\\3.2\\1.6\\5\\0\\1.6\\5\\-0\\0\\5";
+        assert_eq!(
+            selection(FRAME_OF_REFERENCE, "CLOSED_PLANAR", repeated, 1),
+            0
+        );
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegContour.code());
+        assert_eq!(displayed(), shown);
+
+        let retraced = "0\\0\\5\\3.2\\1.6\\5\\1.6\\.8\\5\\3.2\\3.2\\5\\0\\1.6\\5";
+        assert_eq!(
+            selection(FRAME_OF_REFERENCE, "CLOSED_PLANAR", retraced, 1),
+            0
+        );
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegContour.code());
+        assert_eq!(displayed(), shown);
+
+        let crossed = "0\\0\\5\\3.2\\1.6\\5\\0\\1.6\\5\\3.2\\0\\5";
+        assert_eq!(
+            selection(FRAME_OF_REFERENCE, "CLOSED_PLANAR", crossed, 1),
+            0
+        );
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegContour.code());
+        assert_eq!(displayed(), shown);
+
+        // Sagittal x=1.6 intersects from y=0 to y=1.6 at patient z=5.
+        assert_eq!(volume_plane(handle, 0, 2, 1.0, 0.0, 0.0), 1);
+        assert_eq!(samples(), [0, 0, 0, 1, 1, 1, 0, 0, 0]);
+        // The parallel sagittal x=4.8 misses despite the shared z=5.
+        assert_eq!(volume_plane(handle, 0, 2, 3.0, 0.0, 0.0), 1);
+        assert_eq!(samples(), [0; 9]);
+        assert_eq!(volume_plane(handle, 0, 0, 1.0, 0.0, 0.0), 1);
+        assert_eq!(displayed(), shown);
+        assert_eq!(volume_change_segmentation(0, handle, 1, 0, 0, 0), 2);
+        assert_eq!(displayed(), base);
+    }
+
+    #[test]
+    fn native_worker_draws_and_clears_admitted_seg_without_replacing_the_base_on_refusal() {
+        use super::segmentation::{volume_change_segmentation, volume_construct_seg_sources};
+        reset();
+        let series = 253;
+        for (source, z) in [(2, 10.0), (0, 0.0), (1, 5.0)] {
+            stage_slice(
+                series,
+                source,
+                &SliceSpec {
+                    instance: source,
+                    ipp: [0.0, 0.0, z],
+                    columns: 4,
+                    pixel: vec![100; 8],
+                    window: Some(("128", "256")),
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        let bound = with_worker(|worker| worker.bind_cpu_cell(0, 8.0, 2.0, 1.0));
+        assert_eq!(bound, Some(Ok(())));
+        let handle = volume_construct_seg_sources(series, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_plane(handle, 0, 0, 1.0, 0.0, 0.0), 1);
+        let snapshot = || {
+            require(
+                with_worker(|worker| {
+                    let cell = require(worker.cells.first().and_then(Option::as_ref), "bound cell");
+                    let slot = require(cell.cpu.as_ref(), "native CPU pixels");
+                    slot.bytes.clone()
+                }),
+                "worker exists",
+            )
+        };
+        let select = |z: &str, revision| {
+            let data = synthetic_mpr_seg(z);
+            let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+            assert_ne!(volume_alloc_segmentation(0, handle, revision, 1, len), 0);
+            let ticket = volume_bulk_ticket();
+            assert!(volume_write_bulk(ticket, &data));
+            volume_change_segmentation(0, handle, revision, ticket, len, 1)
+        };
+        let base = snapshot();
+        assert_eq!(base, [100, 100, 100, 255].repeat(16));
+        assert_eq!(select("5", 0), 1);
+        let with_overlay = snapshot();
+        assert_eq!(
+            with_overlay,
+            [
+                [100, 100, 100, 255],
+                [100, 100, 100, 255],
+                [178, 178, 178, 255],
+                [178, 178, 178, 255],
+                [100, 100, 100, 255],
+                [100, 100, 100, 255],
+                [100, 100, 100, 255],
+                [100, 100, 100, 255],
+            ]
+            .repeat(2)
+            .concat()
+        );
+        assert_eq!(select("0", 1), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegSource.code());
+        assert_eq!(snapshot(), with_overlay);
+        let data = synthetic_mpr_seg("5");
+        let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+        let (overlay_remaining, resident) = require(
+            with_worker(|worker| {
+                let remaining = require(worker.seg_space().ok(), "overlay workspace");
+                let bytes = worker
+                    .residencies
+                    .iter()
+                    .map(|entry| entry.bytes)
+                    .sum::<u64>();
+                (u32::try_from(remaining).unwrap_or(0), bytes)
+            }),
+            "bound volume worker",
+        );
+        assert!(overlay_remaining > len);
+        assert!(resident + u64::from(overlay_remaining) < VOLUME_RESIDENCY_BYTES);
+        assert_eq!(
+            volume_alloc_segmentation(0, handle, 1, 1, overlay_remaining + 1),
+            0
+        );
+        assert_eq!(volume_bulk_ticket(), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegBudget.code());
+        assert_eq!(snapshot(), with_overlay);
+
+        let allocation_limit = resident + u64::from(len);
+        with_worker(|worker| worker.set_residency_budget(allocation_limit - 1));
+        assert_eq!(volume_alloc_segmentation(0, handle, 0, 1, len), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegRevision.code());
+        assert_eq!(volume_alloc_segmentation(0, handle, 1, 1, len), 0);
+        assert_eq!(volume_bulk_ticket(), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegBudget.code());
+        assert_eq!(snapshot(), with_overlay);
+
+        with_worker(|worker| worker.set_residency_budget(allocation_limit));
+        assert_ne!(volume_alloc_segmentation(0, handle, 1, 1, len), 0);
+        let ticket = volume_bulk_ticket();
+        assert!(volume_write_bulk(ticket, &data));
+        assert_eq!(volume_alloc_segmentation(0, handle, 1, 1, len), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegBudget.code());
+        assert_eq!(volume_bulk_ticket(), ticket);
+        assert_eq!(volume_stage(ticket, len, series, 0, 0, 0, ""), 0);
+        assert_eq!(volume_change_segmentation(0, handle, 1, ticket, len, 2), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegPart10.code());
+        assert_eq!(volume_bulk_ticket(), ticket);
+        assert_eq!(volume_release_bulk(ticket), 1);
+        assert_eq!(snapshot(), with_overlay);
+        with_worker(|worker| worker.set_residency_budget(VOLUME_RESIDENCY_BYTES));
+        assert_eq!(volume_change_segmentation(0, handle, 0, 0, 0, 0), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::SegRevision.code());
+        assert_eq!(snapshot(), with_overlay);
+        assert_eq!(volume_plane(handle, 0, 0, 2.0, 0.0, 0.0), 1);
+        assert_eq!(snapshot(), base);
+        assert_eq!(volume_plane(handle, 0, 0, 1.0, 0.0, 0.0), 1);
+        assert_eq!(snapshot(), with_overlay);
+        assert_eq!(volume_change_segmentation(0, handle, 1, 0, 0, 0), 2);
+        assert_eq!(snapshot(), base);
+        assert_eq!(select("5", 2), 3);
+        assert_eq!(
+            with_worker(|worker| worker.bind_cpu_cell(1, 8.0, 2.0, 1.0)),
+            Some(Ok(()))
+        );
+        assert_eq!(volume_construct_seg_sources(series, 1), handle);
+        assert_eq!(volume_release(series, 0), 1);
+        assert_eq!(volume_change_segmentation(0, handle, 0, 0, 0, 0), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::WrongResidency.code());
+        assert_eq!(volume_construct_seg_sources(series, 0), handle);
+        assert_eq!(volume_plane(handle, 0, 0, 1.0, 0.0, 0.0), 1);
+        assert_eq!(snapshot(), base);
+    }
+
     /// The plan's AC1 fixture, Tests row 1: three axial slices, IOP
     /// `1\0\0\0\1\0`, PixelSpacing `0.8\1.6` (adjacent rows 0.8, adjacent
     /// columns 1.6, PS3.3 Table C.7-10), IPP of slice k `(0, 0, 10k)`,
@@ -8508,6 +10816,840 @@ mod tests {
     /// Volume V under the fixture's own Frame of Reference UID.
     fn stage_v(series: u32) {
         stage_v_uid(series, FRAME_OF_REFERENCE);
+    }
+
+    fn fusion_source(series: u32, handle: u32) -> super::fusion::FusionSource {
+        super::fusion::FusionSource {
+            series,
+            handle,
+            claim: 0,
+        }
+    }
+
+    #[test]
+    fn fusion_point_samples_each_decoded_source_at_one_held_patient_location()
+    -> Result<(), VolumeRefusal> {
+        reset();
+        // PS3.3 C.7.6.2.1.1. Pixel (1,0) on the acquired base plane is
+        // (1,0,2), halfway in both overlay column and slice coordinates.
+        for (series, spacing, step, slices) in [
+            (
+                11,
+                "0.5\\1",
+                2.0,
+                vec![[5; 4], [1, 1, 3, 4], [5; 4], [5; 4], [5; 4], [5; 4]],
+            ),
+            (
+                12,
+                "1\\2",
+                4.0,
+                vec![[10, 20, 30, 40], [50, 60, 70, 80], [90, 100, 110, 120]],
+            ),
+        ] {
+            for (instance, pixel) in (0_u32..).zip(slices) {
+                stage_slice(
+                    series,
+                    instance,
+                    &SliceSpec {
+                        instance,
+                        ipp: [0.0, 0.0, f64::from(instance) * step],
+                        pixel: pixel.to_vec(),
+                        rows: 2,
+                        columns: 2,
+                        spacing,
+                        spacing_between_slices: Some("5"),
+                        slope: "2",
+                        intercept: "100",
+                        ..SliceSpec::default()
+                    },
+                );
+            }
+        }
+        with_worker(|worker| {
+            worker.bind_gpu_cell(0, 4.0, 4.0, 1.0)?;
+            let base = worker.construct(11, 0)?;
+            let ticket =
+                worker.prepare_fusion(0, 1, [fusion_source(11, base), fusion_source(12, 0)])?;
+            worker.commit_fusion(ticket)?;
+            let base = worker
+                .residencies
+                .iter()
+                .find(|source| source.series == 11)
+                .ok_or(VolumeRefusal::UnknownResidency)?;
+            let plane = ocelli_volume::plane_from_named(&base.volume, PlaneName::Acquired, 1)
+                .map_err(VolumeRefusal::Volume)?;
+            for (pixel, point, values) in [
+                ([0, 0], Pt::new(0.0, 0.0, 2.0), [1.0_f32, 30.0_f32]),
+                ([1, 0], Pt::new(1.0, 0.0, 2.0), [1.0, 35.0]),
+                ([0, 1], Pt::new(0.0, 0.5, 2.0), [3.0, 40.0]),
+                ([1, 1], Pt::new(1.0, 0.5, 2.0), [4.0, 45.0]),
+            ] {
+                let result = worker.sample_fusion_point(ticket, &plane, pixel)?;
+                assert_eq!(result.patient, point);
+                assert_eq!(
+                    result
+                        .stored
+                        .map(|value| value.map(|stored| stored.0.to_bits())),
+                    values.map(|value| Some(value.to_bits()))
+                );
+            }
+            for outside in [[2, 0], [0, 2]] {
+                assert!(matches!(
+                    worker.sample_fusion_point(ticket, &plane, outside),
+                    Err(VolumeRefusal::NoSample)
+                ));
+            }
+            let plane = ocelli_volume::plane_from_named(&base.volume, PlaneName::Acquired, 5)
+                .map_err(VolumeRefusal::Volume)?;
+            let result = worker.sample_fusion_point(ticket, &plane, [1, 0])?;
+            assert_eq!(result.patient, Pt::new(1.0, 0.0, 10.0));
+            assert_eq!(
+                result
+                    .stored
+                    .map(|value| value.map(|stored| stored.0.to_bits())),
+                [Some(5.0_f32.to_bits()), None]
+            );
+            Ok(())
+        })
+        .ok_or(VolumeRefusal::TableBusy)?
+    }
+
+    #[test]
+    fn fusion_frame_identity_precedes_detached_geometry() -> Result<(), VolumeRefusal> {
+        use super::fusion::stage::{
+            volume_fusion_cancel_local, volume_fusion_claim_local, volume_fusion_stage_local,
+        };
+
+        for remote in [false, true] {
+            reset();
+            stage_v(11);
+            stage_v(15);
+            with_worker(|worker| {
+                worker.bind_gpu_cell(0, 4.0, 4.0, 1.0)?;
+                worker.bind_gpu_cell(1, 4.0, 4.0, 1.0)
+            })
+            .ok_or(VolumeRefusal::TableBusy)??;
+            let base = volume_construct(11, 0);
+            let peer = volume_construct(15, 1);
+            assert_ne!(base, 0);
+            assert_ne!(peer, 0);
+            let back = fusion_source(11, base);
+            for (series, frame, missing_tail) in [
+                (12, "2.25.777", false),
+                (13, FRAME_OF_REFERENCE, true),
+                (14, FRAME_OF_REFERENCE, false),
+            ] {
+                let claim = if remote {
+                    0
+                } else {
+                    let claim = volume_fusion_claim_local(0, 7, series);
+                    assert_ne!(claim, 0);
+                    claim
+                };
+                for index in 0..2_u32 {
+                    let file = slice_file(&SliceSpec {
+                        instance: index,
+                        ipp: [0.0, 0.0, f64::from(index) * 2.0],
+                        frame_of_reference: frame,
+                        drop_frame_of_reference: missing_tail && index == 1,
+                        // PS3.3 C.7.6.2.1.1. Two individually valid
+                        // orientations, but a mixed axial/coronal volume.
+                        iop: if index == 0 {
+                            "1\\0\\0\\0\\1\\0"
+                        } else {
+                            "1\\0\\0\\0\\0\\1"
+                        },
+                        ..SliceSpec::default()
+                    });
+                    let body = if remote {
+                        multipart(BOUNDARY, &file)
+                    } else {
+                        file
+                    };
+                    let len = u32::try_from(body.len()).map_err(|_| VolumeRefusal::Decode)?;
+                    assert_ne!(volume_alloc(len), 0);
+                    let bulk = volume_bulk_ticket();
+                    assert!(volume_write_bulk(bulk, &body));
+                    let staged = if remote {
+                        let identity = format!("2.25.20301\n2.25.20302\n2.25.203.{index}");
+                        volume_stage_remote(bulk, len, series, index, index, BOUNDARY, &identity)
+                    } else {
+                        volume_fusion_stage_local(bulk, len, series, index, index, claim)
+                    };
+                    assert_eq!(staged, 1);
+                }
+                let front = super::fusion::FusionSource {
+                    series,
+                    handle: 0,
+                    claim,
+                };
+                let actual = with_worker(|worker| worker.prepare_fusion(0, 7, [back, front]))
+                    .ok_or(VolumeRefusal::TableBusy)?;
+                if series == 14 {
+                    assert!(
+                        matches!(
+                            actual,
+                            Err(VolumeRefusal::Volume(VolumeError::NotOneVolume))
+                        ),
+                        "same-frame control must reach the geometry refusal: {actual:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(actual, Err(VolumeRefusal::FusionFrame)),
+                        "remote={remote} series={series} wrong refusal: {actual:?}"
+                    );
+                }
+                assert_eq!(volume_residency(series), 0);
+                assert_eq!(volume_residency(11), base);
+                assert_eq!(volume_residency(15), peer);
+                assert_eq!(staged_count(series), Some(2));
+                if remote {
+                    assert_eq!(volume_discard_remote_stage(series), 1);
+                } else {
+                    assert!(volume_fusion_cancel_local(0, 7, series, claim));
+                }
+                assert_eq!(staged_count(series), None);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fusion_local_stage_requires_exact_claim_without_affecting_ordinary_or_remote_bytes()
+    -> Result<(), VolumeRefusal> {
+        use super::fusion::stage::{
+            volume_fusion_cancel_local, volume_fusion_claim_local, volume_fusion_stage_local,
+        };
+
+        reset();
+        stage_v(11);
+        stage_v(12);
+        let remote_len = 5;
+        assert_ne!(volume_alloc(remote_len), 0);
+        let remote_ticket = volume_bulk_ticket();
+        let remote_identity = "2.25.20301\n2.25.20302\n2.25.203.0";
+        assert_eq!(
+            volume_stage_remote(
+                remote_ticket,
+                remote_len,
+                13,
+                0,
+                0,
+                BOUNDARY,
+                remote_identity
+            ),
+            1
+        );
+        with_worker(|worker| {
+            worker.bind_gpu_cell(0, 4.0, 4.0, 1.0)?;
+            worker.bind_gpu_cell(1, 4.0, 4.0, 1.0)
+        })
+        .ok_or(VolumeRefusal::TableBusy)??;
+        let base = volume_construct(11, 0);
+        assert_ne!(base, 0);
+        for used in [0, 11, 12, 13] {
+            assert_eq!(volume_fusion_claim_local(0, 3, used), 0);
+            assert_eq!(volume_refusal_code(), VolumeRefusal::WrongResidency.code());
+        }
+        let claim = volume_fusion_claim_local(0, 3, 14);
+        assert_ne!(claim, 0);
+        assert_eq!(volume_fusion_claim_local(1, 3, 15), 0);
+        assert_eq!(volume_fusion_claim_local(0, 2, 15), 0);
+        for index in 0..3_u32 {
+            let file = slice_file(&SliceSpec {
+                instance: index,
+                ipp: [0.0, 0.0, f64::from(index) * 2.0],
+                ..SliceSpec::default()
+            });
+            let len = u32::try_from(file.len()).unwrap_or(u32::MAX);
+            assert_ne!(volume_alloc(len), 0);
+            let bulk = volume_bulk_ticket();
+            assert!(volume_write_bulk(bulk, &file));
+            assert_eq!(volume_stage(bulk, len, 14, index, index, 0, ""), 0);
+            assert_eq!(
+                volume_stage_remote(bulk, len, 14, index, index, BOUNDARY, remote_identity),
+                0
+            );
+            assert_eq!(
+                volume_fusion_stage_local(bulk, len, 14, index, index, claim + 1),
+                0
+            );
+            assert_eq!(volume_bulk_ticket(), bulk);
+            assert_eq!(
+                volume_fusion_stage_local(bulk, len, 14, index, index, claim),
+                1
+            );
+        }
+        assert_eq!(volume_construct(14, 0), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::FusionStale.code());
+        assert_eq!(volume_discard_remote_stage(14), 0);
+        assert!(!volume_fusion_cancel_local(1, 3, 14, claim));
+        assert!(!volume_fusion_cancel_local(0, 2, 14, claim));
+        let back = fusion_source(11, base);
+        let front = super::fusion::FusionSource {
+            series: 14,
+            handle: 0,
+            claim,
+        };
+        with_worker(|worker| {
+            assert!(matches!(
+                worker.prepare_fusion(0, 3, [back, fusion_source(14, 0)]),
+                Err(VolumeRefusal::FusionStale)
+            ));
+            assert!(matches!(
+                worker.prepare_fusion(0, 2, [back, front]),
+                Err(VolumeRefusal::FusionStale)
+            ));
+            let ticket = worker.prepare_fusion(0, 3, [back, front])?;
+            worker.commit_fusion(ticket)
+        })
+        .ok_or(VolumeRefusal::TableBusy)??;
+        assert_ne!(volume_residency(14), 0);
+        assert!(!volume_fusion_cancel_local(0, 3, 14, claim));
+        let abandoned = volume_fusion_claim_local(0, 3, 15);
+        assert_ne!(abandoned, 0);
+        assert_ne!(volume_alloc(1), 0);
+        assert_eq!(
+            volume_fusion_stage_local(volume_bulk_ticket(), 1, 15, 0, 0, abandoned),
+            1
+        );
+        assert!(volume_fusion_cancel_local(0, 3, 15, abandoned));
+        assert!(!volume_fusion_cancel_local(0, 3, 15, abandoned));
+        assert_eq!(volume_construct(15, 0), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::NotStaged.code());
+        assert_eq!(volume_residency(11), base);
+        assert_ne!(volume_residency(14), 0);
+        assert_ne!(volume_construct(12, 1), 0);
+        assert_eq!(volume_discard_remote_stage(13), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn fusion_local_stage_replacement_refunds_bytes_and_stale_claim_cannot_cancel_retry()
+    -> Result<(), VolumeRefusal> {
+        use super::fusion::stage::{
+            volume_fusion_cancel_local, volume_fusion_claim_local, volume_fusion_stage_local,
+        };
+
+        reset();
+        with_worker(|worker| {
+            worker.residency_budget = 4;
+            worker.bind_gpu_cell(0, 4.0, 4.0, 1.0)
+        })
+        .ok_or(VolumeRefusal::TableBusy)??;
+        let abandoned = volume_fusion_claim_local(0, 1, 20);
+        let peer = volume_fusion_claim_local(0, 1, 21);
+        assert_ne!(abandoned, 0);
+        assert_ne!(peer, 0);
+        assert_ne!(volume_alloc(4), 0);
+        assert_eq!(
+            volume_fusion_stage_local(volume_bulk_ticket(), 4, 20, 0, 0, abandoned),
+            1
+        );
+        assert_ne!(volume_alloc(1), 0);
+        let held_bulk = volume_bulk_ticket();
+        assert_eq!(volume_fusion_stage_local(held_bulk, 1, 21, 0, 0, peer), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::FusionBudget.code());
+        let newer = volume_fusion_claim_local(0, 2, 22);
+        assert_ne!(newer, 0);
+        assert_eq!(volume_fusion_stage_local(held_bulk, 1, 22, 0, 0, newer), 1);
+        let retry = volume_fusion_claim_local(0, 2, 20);
+        assert_ne!(retry, abandoned);
+        assert_ne!(retry, 0);
+        assert!(!volume_fusion_cancel_local(0, 2, 20, abandoned));
+        with_worker(|worker| worker.retire_fusion_viewport(0)).ok_or(VolumeRefusal::TableBusy)?;
+        assert!(!volume_fusion_cancel_local(0, 2, 20, retry));
+        assert_eq!(volume_construct(22, 0), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::NotStaged.code());
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_retires_encoded_fusion_leases_before_any_cell_is_reshown()
+    -> Result<(), VolumeRefusal> {
+        use super::fusion::stage::{
+            volume_fusion_cancel_local, volume_fusion_claim_local, volume_fusion_stage_local,
+        };
+
+        reset();
+        for series in [11, 12, 15] {
+            stage_v(series);
+        }
+        let remote_len = 5;
+        assert_ne!(volume_alloc(remote_len), 0);
+        assert_eq!(
+            volume_stage_remote(
+                volume_bulk_ticket(),
+                remote_len,
+                16,
+                0,
+                0,
+                BOUNDARY,
+                "2.25.20301\n2.25.20302\n2.25.203.0"
+            ),
+            1
+        );
+        let base = with_worker(|worker| {
+            worker.bind_gpu_cell(0, 4.0, 4.0, 1.0)?;
+            let base = worker.construct(11, 0)?;
+            let ticket =
+                worker.prepare_fusion(0, 7, [fusion_source(11, base), fusion_source(12, 0)])?;
+            worker.commit_fusion(ticket)?;
+            Ok(base)
+        })
+        .ok_or(VolumeRefusal::TableBusy)??;
+        let front = volume_residency(12);
+        assert_ne!(front, 0);
+        let claims = [13, 14].map(|series| {
+            let claim = volume_fusion_claim_local(0, 7, series);
+            assert_ne!(claim, 0);
+            assert_ne!(volume_alloc(1), 0);
+            assert_eq!(
+                volume_fusion_stage_local(volume_bulk_ticket(), 1, series, 0, 0, claim),
+                1
+            );
+            (series, claim)
+        });
+        with_worker(|worker| {
+            assert!(
+                worker.reshow_entries().is_empty(),
+                "the bound cell has no ordinary held plane yet"
+            );
+            assert!(worker.fusion.pins(u64::from(base)));
+            assert!(worker.fusion.pins(u64::from(front)));
+            assert_eq!(worker.cell_residency(0), Some(u64::from(base)));
+        })
+        .ok_or(VolumeRefusal::TableBusy)?;
+        for (series, claim) in claims {
+            assert!(!volume_fusion_cancel_local(0, 7, series, claim));
+            assert_eq!(volume_construct(series, 1), 0);
+            assert_eq!(volume_refusal_code(), VolumeRefusal::NotStaged.code());
+            assert_ne!(volume_alloc(1), 0);
+            let bulk = volume_bulk_ticket();
+            assert_eq!(volume_fusion_stage_local(bulk, 1, series, 0, 0, claim), 0);
+            assert_eq!(volume_refusal_code(), VolumeRefusal::FusionStale.code());
+            assert_eq!(volume_release_bulk(bulk), 1);
+            let retry = volume_fusion_claim_local(0, 7, series);
+            assert_ne!(retry, 0);
+            assert_ne!(retry, claim);
+            with_worker(|worker| {
+                let retired = super::fusion::FusionSource {
+                    series,
+                    handle: 0,
+                    claim,
+                };
+                assert!(matches!(
+                    worker.prepare_fusion(0, 7, [fusion_source(11, base), retired]),
+                    Err(VolumeRefusal::FusionStale)
+                ));
+            })
+            .ok_or(VolumeRefusal::TableBusy)?;
+            assert!(volume_fusion_cancel_local(0, 7, series, retry));
+        }
+        assert_eq!(volume_residency(11), base);
+        assert_eq!(volume_residency(12), front);
+        assert_ne!(volume_construct(15, 1), 0);
+        assert_eq!(volume_discard_remote_stage(16), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn fusion_recovery_releases_pending_pair_and_preserves_committed_pins()
+    -> Result<(), VolumeRefusal> {
+        reset();
+        for series in [17, 18, 19] {
+            stage_v(series);
+        }
+        with_worker(|worker| -> Result<(), VolumeRefusal> {
+            worker.bind_gpu_cell(0, 640.0, 480.0, 1.0)?;
+            let base = worker.construct(17, 0)?;
+            let back = fusion_source(17, base);
+            let active = worker.prepare_fusion(0, 8, [back, fusion_source(18, 0)])?;
+            worker.commit_fusion(active)?;
+            let held = worker.residency_of_series(18);
+            assert_ne!(held, 0);
+            let pending = worker.prepare_fusion(0, 9, [back, fusion_source(19, 0)])?;
+            assert_ne!(worker.residency_of_series(19), 0);
+
+            worker.reshow_entries();
+            assert_eq!(worker.residency_of_series(19), 0);
+            assert!(!worker.cancel_fusion(pending));
+            assert_eq!(worker.residency_of_series(17), base);
+            assert_eq!(worker.residency_of_series(18), held);
+            assert_eq!(worker.cell_residency(0), Some(u64::from(base)));
+            assert!(worker.cancel_fusion(active));
+            assert_eq!(worker.residency_of_series(18), 0);
+            Ok(())
+        })
+        .ok_or(VolumeRefusal::TableBusy)??;
+        Ok(())
+    }
+
+    #[test]
+    fn fusion_pair_pins_both_sources_without_taking_an_ordinary_cell() -> Result<(), VolumeRefusal>
+    {
+        reset();
+        stage_v(11);
+        stage_v(12);
+        stage_v(13);
+        // Fix the admission budget before either residency acquires optional
+        // capture references. These tests pin the 80-byte voxel owners.
+        with_worker(|worker| worker.set_residency_budget(160));
+        let base = volume_construct(11, 0);
+        let overlay = volume_construct(12, 1);
+        assert_ne!(base, 0);
+        assert_ne!(overlay, 0);
+
+        with_worker(|worker| -> Result<(), VolumeRefusal> {
+            worker.bind_gpu_cell(0, 640.0, 480.0, 1.0)?;
+            worker.bind_gpu_cell(1, 640.0, 480.0, 1.0)?;
+            // A usual adopt sets the linked cell from that exact resident.
+            worker.construct(11, 0)?;
+            worker.construct(12, 1)?;
+            let sources = [fusion_source(11, base), fusion_source(12, overlay)];
+            let pending = worker.prepare_fusion(0, 5, sources)?;
+            assert_eq!(worker.cell_residency(0), Some(u64::from(base)));
+            assert_eq!(worker.cell_residency(1), Some(u64::from(overlay)));
+            assert_eq!(
+                worker.prepare_fusion(1, 9, sources),
+                Err(VolumeRefusal::FusionActive)
+            );
+            worker.commit_fusion(pending)?;
+            assert!(worker.release(12, 1));
+            assert_eq!(worker.residency_of_series(12), overlay);
+            assert!(matches!(
+                worker.construct(13, 0),
+                Err(VolumeRefusal::Volume(VolumeError::ResidencyExceeded { .. }))
+            ));
+            assert_eq!(worker.residency_of_series(11), base);
+            assert!(worker.cancel_fusion(pending));
+            assert_eq!(worker.residency_of_series(12), 0);
+            assert_eq!(worker.residency_of_series(11), base);
+            assert!(!worker.cancel_fusion(pending));
+            assert!(worker.construct(13, 0).is_ok());
+            Ok(())
+        })
+        .ok_or(VolumeRefusal::TableBusy)??;
+        Ok(())
+    }
+
+    #[test]
+    fn fractional_plane_and_fusion_admit_only_one_owner_of_the_same_viewport()
+    -> Result<(), VolumeRefusal> {
+        reset();
+        stage_slab_series(11, 5, 2.0);
+        stage_v(12);
+        stage_v(13);
+        with_worker(|worker| {
+            worker.bind_gpu_cell(0, 4.0, 4.0, 1.0)?;
+            worker.bind_gpu_cell(1, 4.0, 4.0, 1.0)?;
+            let base = worker.construct(11, 0)?;
+            assert_eq!(worker.construct(11, 1)?, base);
+            let pair = [fusion_source(11, base), fusion_source(12, 0)];
+            let ticket = worker.prepare_fusion(0, 1, pair)?;
+            let check = |worker: &super::VolumeWorker| {
+                assert!(matches!(
+                    worker.prepare_plane_draw(base, 0, 5, 0.5, 0.0, 0.0),
+                    Err(VolumeRefusal::FusionActive)
+                ));
+                assert!(worker.prepare_plane_draw(base, 1, 5, 0.5, 0.0, 0.0).is_ok());
+            };
+            check(worker);
+            worker.commit_fusion(ticket)?;
+            check(worker);
+            assert!(worker.cancel_fusion(ticket));
+            assert_eq!(worker.residency_of_series(12), 0);
+            assert_eq!(
+                worker.prepare_fusion(0, 2, pair),
+                Err(VolumeRefusal::NotStaged)
+            );
+            let retry = [fusion_source(11, base), fusion_source(13, 0)];
+
+            let present = |worker: &mut super::VolumeWorker, mode, position, nonce| {
+                let prep = worker.prepare_plane_draw(base, 0, mode, position, 0.0, 0.0)?;
+                super::record_graph_drawn(nonce, prep.cell_plane.stamp, None);
+                worker
+                    .commit_plane_drawn(
+                        0,
+                        u64::from(base),
+                        prep.cell_index,
+                        prep.request,
+                        prep.cell_plane,
+                        prep.facts,
+                        true,
+                        nonce,
+                    )
+                    .map_err(|(refusal, _)| refusal)
+            };
+            present(worker, 5, 0.5, 1)?;
+            assert_eq!(
+                worker.prepare_fusion(0, 2, retry),
+                Err(VolumeRefusal::FractionalPlane)
+            );
+            assert_eq!(worker.residency_of_series(13), 0);
+            present(worker, 0, 1.0, 2)?;
+            worker.prepare_fusion(0, 2, retry)?;
+            assert_ne!(worker.residency_of_series(13), 0);
+            Ok(())
+        })
+        .ok_or(VolumeRefusal::TableBusy)?
+    }
+
+    #[test]
+    fn fusion_detached_replacement_refuses_atomically_and_releases_exact_tickets()
+    -> Result<(), VolumeRefusal> {
+        reset();
+        stage_v(21);
+        stage_v(22);
+        stage_v_uid(23, "2.25.9876");
+        stage_v(24);
+        stage_v(25);
+        with_worker(|worker| -> Result<(), VolumeRefusal> {
+            worker.bind_gpu_cell(0, 640.0, 480.0, 1.0)?;
+            worker.set_residency_budget(160);
+            let base = worker.construct(21, 0)?;
+            let staged = [fusion_source(21, base), fusion_source(22, 0)];
+            let first = worker.prepare_fusion(0, 11, staged)?;
+            worker.commit_fusion(first)?;
+            let overlay = worker.residency_of_series(22);
+
+            assert!(matches!(
+                worker.prepare_fusion(0, 12, [staged[0], fusion_source(24, 0)]),
+                Err(VolumeRefusal::Volume(VolumeError::ResidencyExceeded { .. }))
+            ));
+            assert_eq!(worker.residency_of_series(24), 0);
+            assert_eq!(worker.residency_of_series(22), overlay);
+            assert_eq!(worker.cell_residency(0), Some(u64::from(base)));
+
+            worker.set_residency_budget(400);
+            assert_eq!(
+                worker.prepare_fusion(0, 12, [staged[0], fusion_source(23, 0)]),
+                Err(VolumeRefusal::FusionFrame)
+            );
+            assert_eq!(worker.residency_of_series(23), 0);
+            assert_eq!(
+                worker.prepare_fusion(0, 12, [staged[0], fusion_source(22, base)]),
+                Err(VolumeRefusal::WrongResidency)
+            );
+            let pending = worker.prepare_fusion(0, 12, [staged[0], fusion_source(24, 0)])?;
+            let cancelled = worker.residency_of_series(24);
+            assert_ne!(cancelled, 0);
+            assert_ne!(cancelled, overlay);
+            assert_eq!(worker.commit_fusion(first), Err(VolumeRefusal::FusionStale));
+            assert!(worker.cancel_fusion(pending));
+            assert_eq!(worker.residency_of_series(24), 0);
+            assert_eq!(worker.residency_of_series(22), overlay);
+            assert_eq!(
+                worker.prepare_fusion(0, 11, staged),
+                Err(VolumeRefusal::FusionStale)
+            );
+            assert_eq!(
+                worker.commit_fusion(pending),
+                Err(VolumeRefusal::FusionStale)
+            );
+
+            let replacement = worker.prepare_fusion(0, 12, [staged[0], fusion_source(25, 0)])?;
+            worker.commit_fusion(replacement)?;
+            assert_eq!(worker.residency_of_series(22), 0);
+            assert_ne!(worker.residency_of_series(25), 0);
+            assert!(worker.release(21, 0));
+            assert_eq!(worker.residency_of_series(21), 0);
+            assert_eq!(worker.residency_of_series(25), 0);
+            assert!(!worker.cancel_fusion(replacement));
+            Ok(())
+        })
+        .ok_or(VolumeRefusal::TableBusy)??;
+        Ok(())
+    }
+
+    #[test]
+    fn fusion_pair_budgets_two_detached_sources_and_deduplicates_shared_storage()
+    -> Result<(), VolumeRefusal> {
+        reset();
+        stage_v(31);
+        stage_v(32);
+        stage_v(33);
+        with_worker(|worker| -> Result<(), VolumeRefusal> {
+            worker.bind_gpu_cell(0, 640.0, 480.0, 1.0)?;
+            worker.bind_cpu_cell(1, 640.0, 480.0, 1.0)?;
+            let both = [fusion_source(31, 0), fusion_source(32, 0)];
+            assert_eq!(
+                worker.prepare_fusion(1, 1, both),
+                Err(VolumeRefusal::TierCUnavailable)
+            );
+            worker.set_residency_budget(159);
+            assert!(matches!(
+                worker.prepare_fusion(0, 1, both),
+                Err(VolumeRefusal::Volume(VolumeError::ResidencyExceeded { .. }))
+            ));
+            assert_eq!(worker.residency_of_series(31), 0);
+            assert_eq!(worker.residency_of_series(32), 0);
+            worker.set_residency_budget(160);
+            let exact = worker.prepare_fusion(0, 1, both)?;
+            assert_ne!(worker.residency_of_series(31), 0);
+            assert_ne!(worker.residency_of_series(32), 0);
+            assert_eq!(worker.cell_residency(0), Some(0));
+            assert!(worker.cancel_fusion(exact));
+            assert_eq!(worker.residency_of_series(31), 0);
+            assert_eq!(worker.residency_of_series(32), 0);
+
+            worker.set_residency_budget(80);
+            let shared = worker.prepare_fusion(0, 2, [fusion_source(33, 0); 2])?;
+            worker.commit_fusion(shared)?;
+            assert_ne!(worker.residency_of_series(33), 0);
+            worker.retire_fusion_viewport(0);
+            assert_eq!(worker.residency_of_series(33), 0);
+            Ok(())
+        })
+        .ok_or(VolumeRefusal::TableBusy)??;
+        Ok(())
+    }
+
+    fn stage_large_capture_series(series: u32) {
+        for index in 0..5 {
+            stage_slice(
+                series,
+                index,
+                &SliceSpec {
+                    instance: index,
+                    ipp: [0.0, 0.0, f64::from(index) * 2.0],
+                    rows: 32,
+                    columns: 32,
+                    pixel: vec![0; 32 * 32],
+                    ..SliceSpec::default()
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_required_admission_keeps_a_held_peer_before_optional_capture_metadata()
+    -> Result<(), VolumeRefusal> {
+        reset();
+        stage_v(61);
+        stage_v(62);
+        stage_large_capture_series(63);
+        with_worker(|worker| -> Result<(), VolumeRefusal> {
+            let budget = 80 + 5 * 32 * 32;
+            worker.set_residency_budget(budget);
+            worker.bind_gpu_cell(0, 640.0, 480.0, 1.0)?;
+            worker.bind_gpu_cell(1, 640.0, 480.0, 1.0)?;
+            worker.bind_gpu_cell(2, 640.0, 480.0, 1.0)?;
+            let first = worker.construct(61, 0)?;
+            let other = worker.construct(62, 1)?;
+            assert!(
+                worker
+                    .residencies
+                    .iter()
+                    .all(|volume| volume.capture_sources.is_some())
+            );
+            let prior = worker.resident_bytes();
+
+            assert!(matches!(
+                worker.construct(63, 2),
+                Err(VolumeRefusal::Volume(VolumeError::ResidencyExceeded { .. }))
+            ));
+            assert_eq!(worker.resident_bytes(), prior);
+            assert_eq!(worker.cell_residency(0), Some(u64::from(first)));
+            assert_eq!(worker.cell_residency(1), Some(u64::from(other)));
+            assert!(
+                worker
+                    .residencies
+                    .iter()
+                    .all(|volume| volume.capture_sources.is_some())
+            );
+
+            assert!(worker.release(62, 1));
+            let next = worker.construct(63, 2)?;
+            assert_eq!(worker.cell_residency(0), Some(u64::from(first)));
+            assert_eq!(worker.cell_residency(2), Some(u64::from(next)));
+            assert_eq!(worker.resident_bytes(), budget);
+            assert!(
+                worker
+                    .residencies
+                    .iter()
+                    .all(|volume| volume.capture_sources.is_none())
+            );
+            Ok(())
+        })
+        .ok_or(VolumeRefusal::TableBusy)??;
+        Ok(())
+    }
+
+    #[test]
+    fn detached_fusion_refusal_preserves_held_capture_references() -> Result<(), VolumeRefusal> {
+        use super::retained_capture::capture_provenance;
+
+        reset();
+        stage_v(61);
+        stage_large_capture_series(62);
+        stage_v(63);
+        bind_cpu_cells(1, 32.0, 32.0);
+        let budget = 80 + 5 * 32 * 32;
+        with_worker(|worker| worker.set_residency_budget(budget));
+        let base = volume_construct(61, 0);
+        assert_ne!(base, 0);
+        assert_eq!(volume_plane(base, 0, 0, 1.0, 0.0, 0.0), 1);
+        let capture = require(capture_provenance(base, 0, 0), "settled source references");
+
+        with_worker(|worker| -> Result<(), VolumeRefusal> {
+            worker.bind_gpu_cell(1, 640.0, 480.0, 1.0)?;
+            assert_eq!(worker.construct(61, 1)?, base);
+            let prior = worker.resident_bytes();
+            assert!(prior > 80);
+            let source = fusion_source(61, base);
+
+            assert!(matches!(
+                worker.prepare_fusion(1, 1, [source, fusion_source(62, 0)]),
+                Err(VolumeRefusal::Volume(VolumeError::ResidencyExceeded { .. }))
+            ));
+            assert_eq!(worker.resident_bytes(), prior);
+            assert_eq!(worker.residency_of_series(62), 0);
+            assert_eq!(worker.cell_residency(0), Some(u64::from(base)));
+            assert_eq!(worker.cell_residency(1), Some(u64::from(base)));
+
+            let retry = worker.prepare_fusion(1, 1, [source, fusion_source(63, 0)])?;
+            assert!(worker.cancel_fusion(retry));
+            assert_eq!(worker.resident_bytes(), prior);
+            Ok(())
+        })
+        .ok_or(VolumeRefusal::TableBusy)??;
+        assert_eq!(capture_provenance(base, 0, 0), Some(capture));
+        Ok(())
+    }
+
+    #[test]
+    fn fusion_drops_optional_base_metadata_before_constructing_a_tight_overlay()
+    -> Result<(), VolumeRefusal> {
+        reset();
+        stage_v(31);
+        stage_large_capture_series(32);
+        with_worker(|worker| -> Result<(), VolumeRefusal> {
+            let budget = 80 + 5 * 32 * 32;
+            worker.set_residency_budget(budget);
+            worker.bind_gpu_cell(0, 640.0, 480.0, 1.0)?;
+            let base = worker.build_residency(31, budget, false)?;
+            assert!(base.capture_sources.is_some());
+            assert!(matches!(
+                worker.build_residency(32, budget - base.bytes, false),
+                Err(VolumeRefusal::Volume(VolumeError::ResidencyExceeded { .. }))
+            ));
+            drop(base);
+
+            let pair = worker.prepare_fusion(0, 1, [fusion_source(31, 0), fusion_source(32, 0)])?;
+            assert_eq!(worker.resident_bytes(), budget);
+            assert!(
+                worker
+                    .residencies
+                    .iter()
+                    .all(|volume| volume.capture_sources.is_none())
+            );
+            assert!(worker.cancel_fusion(pair));
+            assert_eq!(worker.resident_bytes(), 0);
+            Ok(())
+        })
+        .ok_or(VolumeRefusal::TableBusy)??;
+        Ok(())
     }
 
     /// The same volume with the page's stack order reversed: the slice at
@@ -8854,6 +11996,133 @@ mod tests {
         })
         .unwrap_or(None)
         .unwrap_or_default()
+    }
+
+    #[test]
+    fn fractional_tier_c_resize_commits_once_or_restores_its_previous_publication() {
+        use super::{CpuResizePass, CpuResizeRefusal};
+
+        reset();
+        for k in 0..3_u32 {
+            stage_slice(
+                21,
+                k,
+                &SliceSpec {
+                    instance: k,
+                    ipp: [0.0, 0.0, f64::from(k) * 10.0],
+                    rows: 3,
+                    columns: 4,
+                    pixel: ac1_pixels(k),
+                    window: Some(("11", "4")),
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        bind_cpu_cells(2, 4.0, 3.0);
+        let handle = volume_construct(21, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_construct(21, 1), handle);
+        assert_eq!(volume_plane(handle, 0, 5, 0.5, 0.0, 0.0), 1);
+        assert_eq!(volume_plane(handle, 1, 0, 0.0, 0.0, 0.0), 1);
+        let pixels = cell_bytes(0);
+        let peer = cell_bytes(1);
+        let retained = cell_sample_bits(0);
+        let facts = require(
+            with_worker(|worker| worker.acquired_facts(handle, 0)).flatten(),
+            "accepted fractional facts",
+        );
+        let box_of = || {
+            require(
+                with_worker(|worker| {
+                    let cell = worker.cells.first()?.as_ref()?;
+                    Some([cell.css_width, cell.css_height, cell.dpr])
+                })
+                .flatten(),
+                "accepted CSS box",
+            )
+        };
+        let old_box = box_of();
+        let new_box = [8.0, 6.0, 1.0];
+        let extent = [8, 6];
+        let refusal = VolumeRefusal::Raster(ocelli_render::RasterError::Unavailable);
+        let _ = drained_events();
+
+        let untouched = with_worker(|worker| {
+            worker.resize_fractional_cpu(0, new_box, extent, pixels.len(), |pass, _| {
+                assert!(matches!(pass, CpuResizePass::Candidate));
+                Err(CpuResizeRefusal::Untouched(refusal.clone()))
+            })
+        });
+        assert_eq!(untouched, Some(Err(refusal.clone())));
+        assert_eq!(box_of().map(f64::to_bits), old_box.map(f64::to_bits));
+        assert_eq!(cell_bytes(0), pixels);
+
+        for restored in [true, false] {
+            let mut order = Vec::new();
+            let result = with_worker(|worker| {
+                worker.resize_fractional_cpu(0, new_box, extent, pixels.len(), |pass, bytes| {
+                    match pass {
+                        CpuResizePass::Candidate => {
+                            order.push("candidate");
+                            assert_eq!(bytes.len(), 8 * 6 * 4);
+                            Err(CpuResizeRefusal::Disturbed(refusal.clone()))
+                        }
+                        CpuResizePass::Restore => {
+                            order.push("restore");
+                            assert_eq!(bytes, pixels);
+                            if restored {
+                                Ok(())
+                            } else {
+                                Err(CpuResizeRefusal::Disturbed(refusal.clone()))
+                            }
+                        }
+                    }
+                })
+            });
+            let expected = if restored {
+                refusal.clone()
+            } else {
+                VolumeRefusal::FractionalResizeUnpresented
+            };
+            assert_eq!(result, Some(Err(expected)));
+            assert_eq!(order, ["candidate", "restore"]);
+            assert_eq!(box_of().map(f64::to_bits), old_box.map(f64::to_bits));
+            assert_eq!(cell_bytes(1), peer);
+            assert!(drained_events().is_empty());
+            assert_eq!(
+                with_worker(|worker| worker.acquired_facts(handle, 0)),
+                Some(restored.then_some(facts))
+            );
+        }
+        assert_eq!(
+            with_worker(|worker| worker.probe(handle, 0, 0, 0)),
+            Some(Err(VolumeRefusal::PlaneNotPresented))
+        );
+
+        assert_eq!(volume_window(handle, 0, 11.0, 4.0, 1, 0), 1);
+        assert_ne!(cell_bytes(0), pixels);
+        assert_eq!(
+            with_worker(|worker| worker.acquired_facts(handle, 0)),
+            Some(Some(facts))
+        );
+        assert_eq!(drained_events().len(), 1);
+        let mut copied = 0;
+        assert_eq!(
+            with_worker(|worker| {
+                worker.resize_fractional_cpu(0, new_box, extent, pixels.len(), |pass, bytes| {
+                    assert!(matches!(pass, CpuResizePass::Candidate));
+                    assert_eq!(bytes.len(), 8 * 6 * 4);
+                    copied += 1;
+                    Ok(())
+                })
+            }),
+            Some(Ok(()))
+        );
+        assert_eq!(copied, 1);
+        assert_eq!(box_of().map(f64::to_bits), new_box.map(f64::to_bits));
+        assert_eq!(drained_events().len(), 1);
+        assert_eq!(cell_sample_bits(0), retained);
+        assert_eq!(cell_bytes(1), peer);
     }
 
     /// One viewport's held plane's sample bits, the evidence a window
@@ -9701,6 +12970,192 @@ mod tests {
         );
         assert_ne!(volume_construct(12, 1), 0);
         assert!(drained_events().is_empty());
+    }
+
+    #[test]
+    fn remote_stage_names_each_refusal_and_keeps_the_write_ticket() {
+        reset();
+        assert_eq!(volume_construct(12, 1), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::NotStaged.code());
+        let len = 5;
+        assert_ne!(volume_alloc(len), 0);
+        let ticket = volume_bulk_ticket();
+        let expected = "2.25.20301\n2.25.20302\n2.25.203.0";
+        for malformed in ["2..25.1\n2.25.20302\n2.25.203.0", "2.25.20301\n2.25.20302"] {
+            assert_eq!(
+                volume_stage_remote(ticket, len, 12, 0, 0, BOUNDARY, malformed),
+                0
+            );
+            assert_eq!(volume_refusal_code(), VolumeRefusal::RemoteIdentity.code());
+            assert_eq!(volume_bulk_ticket(), ticket);
+        }
+        for (size, boundary) in [(len, ""), (len - 1, BOUNDARY)] {
+            assert_eq!(
+                volume_stage_remote(ticket, size, 12, 0, 0, boundary, expected),
+                0
+            );
+            assert_eq!(volume_refusal_code(), VolumeRefusal::Parse.code());
+            assert_eq!(volume_bulk_ticket(), ticket);
+        }
+        assert_eq!(
+            volume_stage_remote(ticket, len, 12, 0, 0, BOUNDARY, expected),
+            1
+        );
+        assert_eq!(volume_refusal_code(), 0);
+        assert_eq!(volume_bulk_ticket(), 0);
+    }
+
+    #[test]
+    fn a_remote_slice_with_another_sop_uid_cannot_build_the_requested_volume() {
+        // PS3.5 9.1 and PS3.3 C.12.1. The second complete slice has the
+        // same dimensions and spacing, but its SOP UID ends in .2 while
+        // the request is for .1. Geometry alone would admit it.
+        reset();
+        for (index, actual) in [(0, 0), (1, 2)] {
+            let bytes = multipart(
+                BOUNDARY,
+                &slice_file(&SliceSpec {
+                    instance: actual,
+                    ipp: [0.0, 0.0, 10.0 * f64::from(index)],
+                    ..SliceSpec::default()
+                }),
+            );
+            let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+            assert_ne!(volume_alloc(len), 0);
+            let ticket = volume_bulk_ticket();
+            assert!(volume_write_bulk(ticket, &bytes));
+            let expected = format!("2.25.20301\n2.25.20302\n2.25.203.{index}");
+            assert_eq!(
+                volume_stage_remote(ticket, len, 12, index, index, BOUNDARY, &expected),
+                1
+            );
+        }
+        assert_eq!(volume_construct(12, 1), 0, "wrong SOP UID built a volume");
+        assert_eq!(volume_refusal_code(), VolumeRefusal::RemoteIdentity.code());
+        assert_eq!(volume_residency(12), 0);
+        assert_eq!(volume_discard_remote_stage(12), 1);
+        assert_eq!(volume_discard_remote_stage(12), 0);
+    }
+
+    #[test]
+    fn remote_parent_identity_and_boundary_refusals_allow_a_valid_retry() {
+        // PS3.3 C.12.1 and C.7.3.1 identify the requested study, series
+        // and SOP independently of the compatible plane geometry.
+        for (study, series_uid, supplied_boundary, refusal) in [
+            (
+                "2.25.999",
+                "2.25.20302",
+                BOUNDARY,
+                VolumeRefusal::RemoteIdentity,
+            ),
+            (
+                "2.25.20301",
+                "2.25.999",
+                BOUNDARY,
+                VolumeRefusal::RemoteIdentity,
+            ),
+            (
+                "2.25.20301",
+                "2.25.20302",
+                "wrong-boundary",
+                VolumeRefusal::Parse,
+            ),
+        ] {
+            reset();
+            for index in 0..2 {
+                let bytes = multipart(
+                    BOUNDARY,
+                    &slice_file(&SliceSpec {
+                        instance: index,
+                        ipp: [0.0, 0.0, 10.0 * f64::from(index)],
+                        ..SliceSpec::default()
+                    }),
+                );
+                let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                assert_ne!(volume_alloc(len), 0);
+                let ticket = volume_bulk_ticket();
+                assert!(volume_write_bulk(ticket, &bytes));
+                let expected = format!("{study}\n{series_uid}\n2.25.203.{index}");
+                assert_eq!(
+                    volume_stage_remote(
+                        ticket,
+                        len,
+                        12,
+                        index,
+                        index,
+                        supplied_boundary,
+                        &expected
+                    ),
+                    1
+                );
+            }
+            assert_eq!(volume_construct(12, 1), 0);
+            assert_eq!(volume_refusal_code(), refusal.code());
+            assert_eq!(volume_residency(12), 0);
+            assert_eq!(volume_discard_remote_stage(12), 1);
+            for index in 0..2 {
+                let bytes = multipart(
+                    BOUNDARY,
+                    &slice_file(&SliceSpec {
+                        instance: index,
+                        ipp: [0.0, 0.0, 10.0 * f64::from(index)],
+                        ..SliceSpec::default()
+                    }),
+                );
+                let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                assert_ne!(volume_alloc(len), 0);
+                let ticket = volume_bulk_ticket();
+                assert!(volume_write_bulk(ticket, &bytes));
+                let expected = format!("2.25.20301\n2.25.20302\n2.25.203.{index}");
+                assert_eq!(
+                    volume_stage_remote(ticket, len, 12, index, index, BOUNDARY, &expected),
+                    1
+                );
+            }
+            assert_ne!(volume_construct(12, 1), 0);
+            assert_eq!(volume_discard_remote_stage(12), 0);
+            assert_ne!(volume_residency(12), 0);
+        }
+    }
+
+    #[test]
+    fn remote_staging_budget_is_aggregate_and_discard_preserves_local_bytes() {
+        reset();
+        with_worker(|worker| worker.set_residency_budget(8));
+        stage(90, 0, 0, &[1, 2], 0, "");
+        let stage_remote = |series, index| {
+            let bytes = [3, 4, 5, 6];
+            assert_ne!(volume_alloc(4), 0);
+            let ticket = volume_bulk_ticket();
+            assert!(volume_write_bulk(ticket, &bytes));
+            let expected = format!("2.25.20301\n2.25.20302\n2.25.203.{index}");
+            volume_stage_remote(ticket, 4, series, index, index, BOUNDARY, &expected)
+        };
+        assert_eq!(stage_remote(91, 0), 1);
+        assert_eq!(stage_remote(92, 0), 1);
+        // Replacement charges only its new bytes. A distinct cohort
+        // would need twelve bytes and must leave the current bulk owned.
+        assert_eq!(stage_remote(91, 0), 1);
+        assert_eq!(stage_remote(93, 0), 0);
+        assert_eq!(
+            volume_refusal_code(),
+            VolumeRefusal::RemoteStageBudget.code()
+        );
+        let rejected = volume_bulk_ticket();
+        assert_ne!(rejected, 0);
+        assert_eq!(volume_release_bulk(rejected), 1);
+        assert_eq!(volume_discard_remote_stage(90), 0);
+        assert_eq!(volume_discard_remote_stage(91), 1);
+        assert_eq!(volume_discard_remote_stage(91), 0);
+        assert_eq!(stage_remote(93, 0), 1);
+        assert_eq!(
+            with_worker(|worker| worker
+                .staged
+                .iter()
+                .map(|set| set.series)
+                .collect::<Vec<_>>()),
+            Some(vec![90, 92, 93])
+        );
     }
 
     #[test]
@@ -11672,6 +15127,76 @@ mod tests {
     }
 
     #[test]
+    fn capture_references_follow_the_held_cell_and_source_order() -> Result<(), &'static str> {
+        use super::retained_capture::capture_provenance;
+
+        reset();
+        stage_v_reverse(85);
+        bind_cpu_cells(2, 32.0, 32.0);
+        let handle = volume_construct(85, 0);
+        assert_ne!(handle, 0);
+        assert!(
+            capture_provenance(handle, 0, 0).is_none(),
+            "no canvas has presented"
+        );
+        assert_eq!(volume_plane(handle, 0, 0, 1.0, 0.0, 0.0), 1);
+        let acquired = capture_provenance(handle, 0, 0)
+            .ok_or("the acquired cell did not return capture references")?;
+        assert!(acquired.contains(r#""sourceStudy":"2.25.20301""#));
+        assert!(acquired.contains(r#""instance":"2.25.203.1""#));
+        assert_eq!(acquired.matches(r#""instance":"#).count(), 1);
+        assert!(
+            capture_provenance(handle, 1, 0).is_none(),
+            "another cell has no hold"
+        );
+        assert!(
+            capture_provenance(handle + 1, 0, 0).is_none(),
+            "a wrong volume cannot answer"
+        );
+        assert!(
+            capture_provenance(handle, 0, 1).is_none(),
+            "a different view cannot answer"
+        );
+
+        assert_eq!(volume_plane(handle, 0, 1, 2.0, 0.0, 0.0), 1);
+        let reformat = capture_provenance(handle, 0, 1)
+            .ok_or("the reformatted cell did not return capture references")?;
+        assert_eq!(reformat.matches(r#""instance":"#).count(), 5);
+        let ordered = (0..5)
+            .rev()
+            .map(|instance| {
+                reformat
+                    .find(&format!(r#""instance":"2.25.203.{instance}""#))
+                    .ok_or("the reformatted capture omitted a source instance")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        assert!(
+            ordered
+                .iter()
+                .zip(ordered.iter().skip(1))
+                .all(|(one, two)| one < two)
+        );
+        assert!(capture_provenance(handle, 0, 0).is_none());
+
+        assert_eq!(volume_plane(handle, 0, 5, 1.5, 0.0, 0.0), 1);
+        assert_eq!(
+            capture_provenance(handle, 0, 1).as_deref(),
+            Some(reformat.as_str())
+        );
+        assert!(
+            capture_provenance(handle, 0, 0).is_none(),
+            "a between-slice capture cannot name one acquired instance"
+        );
+
+        assert_eq!(volume_release(85, 0), 1);
+        assert!(
+            capture_provenance(handle, 0, 1).is_none(),
+            "a released hold cannot answer"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn the_cursor_moves_an_acquired_target_in_stack_terms() {
         // AC11, the acquired mapping. The series is staged in reverse:
         // the slice at stack position p carries IPP (0, 0, 2 (4 - p)), so
@@ -12893,6 +16418,159 @@ mod tests {
                 "",
             );
         }
+    }
+
+    #[test]
+    fn between_slices_recovery_requires_the_live_residency_generation_and_stamp() {
+        reset();
+        stage_position_series(35, &[1, 2, 0]);
+        bind_cpu_cells(1, 2.0, 2.0);
+        let handle = volume_construct(35, 0);
+        assert_eq!(volume_plane(handle, 0, 5, 0.5, 0.0, 0.0), 1);
+        let before = volume_acquired_facts(handle, 0);
+        assert_eq!(before.len(), 40);
+        assert_eq!(
+            with_worker(|worker| {
+                let entry = require(worker.reshow_entries().first().copied(), "one shown plane");
+                let stale_generation = ReshowEntry {
+                    generation: entry.generation.wrapping_sub(1),
+                    ..entry
+                };
+                assert!(matches!(
+                    worker.reshow_draw(&stale_generation),
+                    Err(VolumeRefusal::WrongResidency)
+                ));
+                let stale_stamp = ReshowEntry {
+                    stamp: PlaneStamp::new(5, 1.5, 0.0, 0.0),
+                    ..entry
+                };
+                assert!(matches!(
+                    worker.reshow_draw(&stale_stamp),
+                    Err(VolumeRefusal::PlaneNotPresented)
+                ));
+                let draw = worker
+                    .reshow_draw(&entry)
+                    .unwrap_or_else(|error| unreachable!("current fractional recovery: {error:?}"));
+                assert_eq!(draw.stamp, PlaneStamp::new(5, 0.5, 0.0, 0.0));
+                true
+            }),
+            Some(true)
+        );
+        assert_eq!(volume_acquired_facts(handle, 0), before);
+    }
+
+    #[test]
+    fn between_slices_draws_physical_order_and_refuses_replacement() {
+        // PS3.3 C.7.6.2.1.1. Spatial z is 0, 10, 20, with stored values
+        // 1, 2, 3. Stack starts at spatial 2, whereas spatial 0.5 is z=5.
+        reset();
+        stage_position_series(35, &[1, 2, 0]);
+        bind_cpu_cells(1, 2.0, 2.0);
+        let handle = volume_construct(35, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_plane(handle, 0, 0, 0.0, 0.0, 0.0), 1);
+        let (_, whole_value, whole_point) = decoded_probe(&volume_probe(handle, 0, 0, 0));
+        assert_eq!(whole_value.to_bits(), 3.0_f32.to_bits());
+        assert_eq!(whole_point[2].to_bits(), 20.0_f64.to_bits());
+        let whole_facts = volume_acquired_facts(handle, 0);
+        assert_eq!(whole_facts.len(), 40);
+        assert_eq!(le_f64(&whole_facts, 0).to_bits(), 2.0_f64.to_bits());
+        assert_eq!(le_f64(&whole_facts, 32).to_bits(), 20.0_f64.to_bits());
+        for (index, number, position) in
+            [(0.0, 1.0_f32, 0.0_f64), (2.0, 3.0, 20.0), (0.5, 1.5, 5.0)]
+        {
+            assert_eq!(volume_plane(handle, 0, 5, index, 0.0, 0.0), 1);
+            let (_, value, point) = decoded_probe(&volume_probe(handle, 0, 0, 0));
+            assert_eq!(value.to_bits(), number.to_bits());
+            assert_eq!(
+                point.map(f64::to_bits),
+                [0.0, 0.0, position].map(f64::to_bits)
+            );
+        }
+        let held = volume_probe(handle, 0, 0, 0);
+        let held_facts = volume_acquired_facts(handle, 0);
+        assert_eq!(held_facts.len(), 40);
+        assert_eq!(le_f64(&held_facts, 0).to_bits(), 0.5_f64.to_bits());
+        assert_eq!(le_f64(&held_facts, 24).to_bits(), 5.0_f64.to_bits());
+        assert_eq!(le_f64(&held_facts, 32).to_bits(), 5.0_f64.to_bits());
+        assert!(volume_acquired_facts(handle + 1, 0).is_empty());
+        let _ = drained_events();
+        for index in [-1.0, 2.5, f64::NAN, f64::INFINITY] {
+            assert_eq!(volume_plane(handle, 0, 5, index, 0.0, 0.0), 0);
+            assert_eq!(
+                volume_refusal_code(),
+                VolumeRefusal::Volume(VolumeError::PlaneOutOfRange { axis: 2, index }).code(),
+            );
+            assert_eq!(volume_probe(handle, 0, 0, 0), held);
+            assert_eq!(volume_acquired_facts(handle, 0), held_facts);
+        }
+        assert_eq!(volume_slab(handle, 0, 0, 0.0, 0.0, 0.0, 1.0, 0), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::FractionalPlane.code());
+        let cursor = volume_cursor_cell(handle, 0, 0, 0, &[0]);
+        let target = cursor_target(&cursor, 0);
+        assert_eq!(target.mode, 5);
+        assert_eq!(target.status, super::CursorStatus::FractionalFixed.code());
+        assert_eq!(volume_probe(handle, 0, 0, 0), held);
+
+        with_worker(|worker| {
+            let residency = worker
+                .residencies
+                .iter_mut()
+                .find(|volume| volume.id == u64::from(handle));
+            let volume = &mut require(residency, "the fixture volume").volume;
+            volume.present = ocelli_volume::SlicePresence::new(volume.dims[2]);
+            volume.present.set(0);
+        });
+        assert_eq!(volume_plane(handle, 0, 5, 0.75, 0.0, 0.0), 0);
+        assert_eq!(volume_refusal_code(), VolumeRefusal::PlaneIncomplete.code());
+        assert_eq!(volume_probe(handle, 0, 0, 0), held);
+        assert_eq!(volume_plane(handle, 0, 5, 0.0, 0.0, 0.0), 1);
+    }
+
+    #[test]
+    fn between_slices_gpu_state_commits_only_after_its_matching_draw() {
+        reset();
+        let handle = slab_residency(36, 3, 10.0);
+        draw_plane_leg(handle, 0, 0.0);
+        let held = volume_probe(handle, 0, 0, 0);
+        let requested = PlaneStamp::new(5, 0.5, 0.0, 0.0);
+        let old = PlaneStamp::new(0, 0.0, 0.0, 0.0);
+        let apply = |drew, reported| {
+            with_worker(|worker| {
+                let prep = require(
+                    worker.prepare_plane_draw(handle, 0, 5, 0.5, 0.0, 0.0).ok(),
+                    "the fractional draw prepares",
+                );
+                if let Some((nonce, actual)) = reported {
+                    super::record_graph_drawn(nonce, actual, None);
+                }
+                worker.commit_plane_drawn(
+                    0,
+                    u64::from(handle),
+                    prep.cell_index,
+                    prep.request,
+                    prep.cell_plane,
+                    prep.facts,
+                    drew,
+                    10,
+                )
+            })
+        };
+        for (drew, reported) in [
+            (false, None),
+            (true, Some((9, requested))),
+            (true, Some((10, old))),
+        ] {
+            assert_eq!(
+                apply(drew, reported),
+                Some(Err((VolumeRefusal::PlaneNotPresented, u64::from(handle))))
+            );
+            assert_eq!(volume_probe(handle, 0, 0, 0), held);
+        }
+        assert_eq!(apply(true, Some((10, requested))), Some(Ok(())));
+        let (_, number, point) = decoded_probe(&volume_probe(handle, 0, 0, 0));
+        assert_eq!(number.to_bits(), 0.5_f32.to_bits());
+        assert_eq!(point[2].to_bits(), 5.0_f64.to_bits());
     }
 
     #[test]
@@ -15939,6 +19617,42 @@ mod tests {
             VolumeRefusal::SlabCapacity => codes.push(VolumeRefusal::SlabCapacity.code()),
             VolumeRefusal::SlabIncomplete => codes.push(VolumeRefusal::SlabIncomplete.code()),
             VolumeRefusal::SlabProbe => codes.push(VolumeRefusal::SlabProbe.code()),
+            VolumeRefusal::RemoteIdentity => codes.push(VolumeRefusal::RemoteIdentity.code()),
+            VolumeRefusal::FusionActive => codes.push(VolumeRefusal::FusionActive.code()),
+            VolumeRefusal::FusionFrame => codes.push(VolumeRefusal::FusionFrame.code()),
+            VolumeRefusal::FusionStale => codes.push(VolumeRefusal::FusionStale.code()),
+            VolumeRefusal::FusionControls => codes.push(VolumeRefusal::FusionControls.code()),
+            VolumeRefusal::FusionNotPresented => {
+                codes.push(VolumeRefusal::FusionNotPresented.code())
+            }
+            VolumeRefusal::FusionUnavailable => codes.push(VolumeRefusal::FusionUnavailable.code()),
+            VolumeRefusal::FusionBudget => codes.push(VolumeRefusal::FusionBudget.code()),
+            VolumeRefusal::RemoteStageBudget => codes.push(VolumeRefusal::RemoteStageBudget.code()),
+            VolumeRefusal::RayCamera => codes.push(VolumeRefusal::RayCamera.code()),
+            VolumeRefusal::RayCapacity => codes.push(VolumeRefusal::RayCapacity.code()),
+            VolumeRefusal::RayVoxel => codes.push(VolumeRefusal::RayVoxel.code()),
+            VolumeRefusal::RayNotPresented => codes.push(VolumeRefusal::RayNotPresented.code()),
+            VolumeRefusal::RayAppearance => codes.push(VolumeRefusal::RayAppearance.code()),
+            VolumeRefusal::RayClipCount => codes.push(VolumeRefusal::RayClipCount.code()),
+            VolumeRefusal::RayClipNotFinite => codes.push(VolumeRefusal::RayClipNotFinite.code()),
+            VolumeRefusal::RayClipZeroNormal => codes.push(VolumeRefusal::RayClipZeroNormal.code()),
+            VolumeRefusal::SegSource => codes.push(VolumeRefusal::SegSource.code()),
+            VolumeRefusal::SegBudget => codes.push(VolumeRefusal::SegBudget.code()),
+            VolumeRefusal::SegOverlap => codes.push(VolumeRefusal::SegOverlap.code()),
+            VolumeRefusal::SegMode => codes.push(VolumeRefusal::SegMode.code()),
+            VolumeRefusal::SegPart10 => codes.push(VolumeRefusal::SegPart10.code()),
+            VolumeRefusal::SegColour => codes.push(VolumeRefusal::SegColour.code()),
+            VolumeRefusal::SegRevision => codes.push(VolumeRefusal::SegRevision.code()),
+            VolumeRefusal::SegContour => codes.push(VolumeRefusal::SegContour.code()),
+            VolumeRefusal::SegSurface => codes.push(VolumeRefusal::SegSurface.code()),
+            VolumeRefusal::CodecPending => codes.push(VolumeRefusal::CodecPending.code()),
+            VolumeRefusal::SegFractional => codes.push(VolumeRefusal::SegFractional.code()),
+            VolumeRefusal::SegLabelmap => codes.push(VolumeRefusal::SegLabelmap.code()),
+            VolumeRefusal::FractionalPlane => codes.push(VolumeRefusal::FractionalPlane.code()),
+            VolumeRefusal::PlaneNotPresented => codes.push(VolumeRefusal::PlaneNotPresented.code()),
+            VolumeRefusal::FractionalResizeUnpresented => {
+                codes.push(VolumeRefusal::FractionalResizeUnpresented.code());
+            }
             VolumeRefusal::Volume(_) => {}
         }
     }
@@ -16133,6 +19847,38 @@ mod tests {
             VolumeRefusal::SlabCapacity,
             VolumeRefusal::SlabIncomplete,
             VolumeRefusal::SlabProbe,
+            VolumeRefusal::RemoteIdentity,
+            VolumeRefusal::FusionActive,
+            VolumeRefusal::FusionFrame,
+            VolumeRefusal::FusionStale,
+            VolumeRefusal::FusionControls,
+            VolumeRefusal::FusionNotPresented,
+            VolumeRefusal::FusionUnavailable,
+            VolumeRefusal::FusionBudget,
+            VolumeRefusal::RemoteStageBudget,
+            VolumeRefusal::RayCamera,
+            VolumeRefusal::RayCapacity,
+            VolumeRefusal::RayVoxel,
+            VolumeRefusal::RayNotPresented,
+            VolumeRefusal::RayAppearance,
+            VolumeRefusal::RayClipCount,
+            VolumeRefusal::RayClipNotFinite,
+            VolumeRefusal::RayClipZeroNormal,
+            VolumeRefusal::SegSource,
+            VolumeRefusal::SegBudget,
+            VolumeRefusal::SegOverlap,
+            VolumeRefusal::SegMode,
+            VolumeRefusal::SegPart10,
+            VolumeRefusal::SegColour,
+            VolumeRefusal::SegRevision,
+            VolumeRefusal::SegContour,
+            VolumeRefusal::SegSurface,
+            VolumeRefusal::CodecPending,
+            VolumeRefusal::SegFractional,
+            VolumeRefusal::SegLabelmap,
+            VolumeRefusal::FractionalPlane,
+            VolumeRefusal::PlaneNotPresented,
+            VolumeRefusal::FractionalResizeUnpresented,
         ] {
             push_outer_code(&mut codes, &token);
         }
@@ -16765,6 +20511,7 @@ mod tests {
             };
             cell.request = Some(request);
             cell.held = Some(CellPlane {
+                seg_rgba: None,
                 geometry,
                 image,
                 background,
@@ -16852,6 +20599,7 @@ mod tests {
             prep.dpr,
             0,
             stamp,
+            None,
         )
         .unwrap_or_else(|error| unreachable!("the plane draw draws: {error:?}"));
         assert!(presented, "the plane draw ticks");
@@ -17103,6 +20851,7 @@ mod tests {
                     0,
                     request,
                     CellPlane {
+                        seg_rgba: None,
                         geometry,
                         image,
                         background,
@@ -17828,6 +21577,7 @@ mod tests {
             1.0,
             1,
             PlaneStamp::new(1, 2.0, 0.0, 0.0),
+            None,
         );
         assert!(matches!(held, Ok(true)), "the held plane draws: {held:?}");
         let [red, green, blue, _alpha] = read_target_bytes(&context, &target);
@@ -17859,6 +21609,7 @@ mod tests {
             1.0,
             2,
             PlaneStamp::new(3, 0.0, 0.0, 0.0),
+            None,
         );
         assert!(
             matches!(refused, Err(VolumeRefusal::PlaneIncomplete)),
@@ -18199,6 +21950,7 @@ mod tests {
             1.0,
             1,
             draw.stamp,
+            None,
         );
         assert!(
             matches!(presented, Ok(true)),
@@ -18689,6 +22441,7 @@ mod tests {
             };
             cell.request = Some(request);
             cell.held = Some(CellPlane {
+                seg_rgba: None,
                 geometry,
                 image,
                 background,

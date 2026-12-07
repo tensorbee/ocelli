@@ -48,11 +48,15 @@ export function videoSeekIndices(frames, seed = 0x241) {
 }
 
 /** A wrong physical frame is a named miss, never a faster successful seek. */
-export function foldVideoSeeks(observations) {
+export function foldVideoSeeks(observations, seededFrames) {
   if (!Array.isArray(observations) || observations.length !== 50) throw new Error("video seeks require all fifty observations");
   for (const row of observations) {
     if (!Number.isSafeInteger(row.requested) || row.requested < 0 || !Number.isSafeInteger(row.observed) || row.observed < 0 ||
         !Number.isFinite(row.elapsed_ms) || row.elapsed_ms < 0) throw new Error("video seek observation is invalid");
+  }
+  if (seededFrames !== undefined &&
+      videoSeekIndices(seededFrames).some((index, at) => observations[at].requested !== index)) {
+    throw new Error("video seeks do not match the seeded sequence");
   }
   const misses = observations.filter((row) => row.requested !== row.observed).map((row) => ({ ...row, reason: "presented-frame-mismatch" }));
   if (misses.length) return { status: "identity-miss", median_ms: null, p95_ms: null, misses };

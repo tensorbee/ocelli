@@ -81,6 +81,10 @@ use ocelli_dicom::{
     metadata_rows_json_parsed_with_pixel_lengths, palette_color_lut, project_metadata,
     requested_instance_identity,
 };
+#[cfg(any(test, not(target_arch = "wasm32")))]
+use ocelli_dicom::{
+    ParseError, ParseLimits, check_conformance_json_bounded, parse_part10_with_limits,
+};
 use ocelli_pixel::{
     ByteOrder, ColorTransform, DecodedLayout, DecodedPhotometric, DisplayScale, IccError,
     IccProfile, IccTransform, ImageDimensions, ModalityTransform, PhotometricInterpretation,
@@ -193,6 +197,8 @@ pub enum RemoteError {
     TooLarge,
     /// The codec registry or the frame decode refused the pixels.
     Decode,
+    /// All JPEG XL reconstruction workspaces are in use. Retry this frame.
+    ReconstructionBusy,
     /// The requested frame index is outside the declared frame count.
     Frame,
     /// A VOI LUT Sequence is present, so windowing is refused,
@@ -228,6 +234,7 @@ impl RemoteError {
             Self::UnsupportedSyntax => "unsupported-syntax",
             Self::TooLarge => "too-large",
             Self::Decode => "decode",
+            Self::ReconstructionBusy => "reconstruction-busy",
             Self::Frame => "frame",
             Self::VoiLut => "voi-lut",
             Self::ModalityLut => "modality-lut",
@@ -248,6 +255,32 @@ impl From<FramePresentationError> for RemoteError {
             FramePresentationError::Window => Self::Attribute,
             _ => Self::Attribute,
         }
+    }
+}
+
+/// Refusals from the browser conformance report lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChecksError {
+    /// An input or source refusal shared with the decode route.
+    Source(RemoteError),
+    /// The report exceeds its findings or output byte limit.
+    ReportBudget,
+}
+
+impl ChecksError {
+    /// The stable refusal code for a Checks request.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Source(error) => error.code(),
+            Self::ReportBudget => "report-budget",
+        }
+    }
+}
+
+impl From<RemoteError> for ChecksError {
+    fn from(error: RemoteError) -> Self {
+        Self::Source(error)
     }
 }
 
@@ -515,6 +548,20 @@ struct Staged {
     facts_address: u32,
 }
 
+// The waveform, headers, checks and frame requests name the same retained
+// source identity. Keep one comparison so each route applies the same rule.
+#[inline(never)]
+pub(crate) fn matches_staged_identity(
+    expected: &ExpectedInstanceIdentity,
+    study: &str,
+    series: &str,
+    instance: &str,
+) -> bool {
+    expected.study_uid == study
+        && expected.series_uid == series
+        && expected.instance_uid == instance
+}
+
 /// Exactly one native source kind can be retained by this route.
 enum StagedSource {
     Image(Box<Staged>),
@@ -549,6 +596,11 @@ pub struct StagedDecode {
     metadata_rows: Option<String>,
     /// The row JSON's address, 0 when none is held.
     metadata_address: u32,
+    /// One diagnostic result independent of input, metadata and frame wire.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    check_report: Option<String>,
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    check_address: u32,
     /// Host-side address counter. On wasm32 the addresses are real.
     #[cfg(not(target_arch = "wasm32"))]
     next_address: u32,
@@ -566,6 +618,10 @@ impl StagedDecode {
             parse_count: 0,
             metadata_rows: None,
             metadata_address: 0,
+            #[cfg(any(test, not(target_arch = "wasm32")))]
+            check_report: None,
+            #[cfg(any(test, not(target_arch = "wasm32")))]
+            check_address: 0,
             #[cfg(not(target_arch = "wasm32"))]
             next_address: 0,
             next_ticket: 0,
@@ -697,13 +753,17 @@ impl StagedDecode {
         let object = parsed.object();
         requested_instance_identity(object, &expected).map_err(|_| RemoteError::WrongUid)?;
         if remote_waveform::is_waveform(object) {
-            let result = remote_waveform::prepare(object, expected, parse_count);
-            // The retained source cannot keep the multipart body, boundary,
-            // parsed object or the provider's calibrated temporary vector.
-            drop(parsed);
+            #[cfg(not(target_arch = "wasm32"))]
+            let waveform = remote_waveform::prepare(object, expected, parse_count);
+            #[cfg(target_arch = "wasm32")]
+            let waveform = StagedWaveform {
+                parsed: Some(Box::new(parsed)),
+                expected,
+            };
             drop(kind);
             self.slot = None;
-            let waveform = result?;
+            #[cfg(not(target_arch = "wasm32"))]
+            let waveform = waveform?;
             self.parse_count = parse_count;
             self.staged = Some(StagedSource::Waveform(waveform));
             return Ok(1);
@@ -909,9 +969,132 @@ impl StagedDecode {
         let staged = self.staged.take();
         self.parse_count = 0;
         let _ = self.release_metadata();
+        #[cfg(any(test, not(target_arch = "wasm32")))]
+        let _ = self.release_checks();
         let slot = self.slot.take();
         let dropped = staged.is_some() || slot.is_some();
         u32::from(dropped)
+    }
+
+    /// Consume the matching input slot and check its Part 10 data set.
+    ///
+    /// This local job is independent of any staged remote source. A valid
+    /// reservation is consumed even when parsing or report creation refuses.
+    ///
+    /// # Errors
+    ///
+    /// Returns a named slot, parse, or report budget refusal.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub fn checks_part10(&mut self, ticket: u32, len: u32) -> Result<u32, ChecksError> {
+        if self.staged.is_some() || self.check_report.is_some() {
+            return Err(RemoteError::Staged.into());
+        }
+        let size = usize::try_from(len).map_err(|_| RemoteError::Staged)?;
+        match self.slot.as_ref() {
+            Some(slot) if ticket != 0 && slot.ticket == ticket && slot.body.len() == size => {}
+            _ => return Err(RemoteError::Staged.into()),
+        }
+        let slot = self.slot.take().ok_or(RemoteError::Staged)?;
+        let parsed = parse_part10_with_limits(
+            &slot.body,
+            &ParseLimits {
+                decoded_dataset_max: usize::try_from(MAX_STAGED_BYTES).unwrap_or(usize::MAX),
+            },
+        )
+        .map_err(|error| {
+            if error == ParseError::SizeLimit {
+                RemoteError::TooLarge
+            } else {
+                RemoteError::NotPart10
+            }
+        })?;
+        drop(slot);
+        let report =
+            check_conformance_json_bounded(&parsed, None).map_err(|_| ChecksError::ReportBudget)?;
+        self.store_checks(report)
+    }
+
+    /// Check the retained parse after proving the exact staged identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns a named source, identity, or report budget refusal.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub fn checks_staged(
+        &mut self,
+        study: &str,
+        series: &str,
+        instance: &str,
+    ) -> Result<u32, ChecksError> {
+        let staged = match self.staged.as_ref() {
+            Some(StagedSource::Image(staged)) => staged,
+            Some(StagedSource::Waveform(_)) => return Err(RemoteError::NotImage.into()),
+            None => return Err(RemoteError::NotStaged.into()),
+        };
+        if !matches_staged_identity(&staged.expected, study, series, instance) {
+            return Err(RemoteError::WrongUid.into());
+        }
+        if self.check_report.is_some() {
+            return Err(RemoteError::Staged.into());
+        }
+        let report = check_conformance_json_bounded(&staged.parsed, Some(staged.pixel))
+            .map_err(|_| ChecksError::ReportBudget)?;
+        self.store_checks(report)
+    }
+
+    /// Export the bounded DICOM provenance for one exact staged image frame.
+    /// Only an explicit capture asks for this, and no pixel bytes enter the reply.
+    pub fn capture_provenance(
+        &self,
+        study: &str,
+        series: &str,
+        instance: &str,
+        frame: u32,
+    ) -> Result<String, RemoteError> {
+        let staged = match self.staged.as_ref() {
+            Some(StagedSource::Image(staged)) => staged,
+            Some(StagedSource::Waveform(_)) => return Err(RemoteError::NotImage),
+            None => return Err(RemoteError::NotStaged),
+        };
+        if staged.expected.study_uid != study
+            || staged.expected.series_uid != series
+            || staged.expected.instance_uid != instance
+        {
+            return Err(RemoteError::WrongUid);
+        }
+        if frame >= staged.frames {
+            return Err(RemoteError::Frame);
+        }
+        ocelli_dicom::rendered_capture_provenance_json(
+            &staged.parsed,
+            &staged.expected,
+            frame,
+            staged.frames,
+        )
+        .ok_or(RemoteError::Attribute)
+    }
+
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    fn store_checks(&mut self, report: String) -> Result<u32, ChecksError> {
+        let len = u32::try_from(report.len()).map_err(|_| ChecksError::ReportBudget)?;
+        self.check_address = self.address_for(report.as_bytes());
+        self.check_report = Some(report);
+        Ok(len)
+    }
+
+    /// The report bytes' address, or zero when no report is held.
+    #[must_use]
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub const fn checks_ptr(&self) -> u32 {
+        self.check_address
+    }
+
+    /// Retire the report after copying it out. A repeated release returns zero.
+    #[must_use]
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub fn release_checks(&mut self) -> u32 {
+        self.check_address = 0;
+        u32::from(self.check_report.take().is_some())
     }
 
     /// F-249. Walk the staged instance's kept object into the row JSON.
@@ -947,10 +1130,7 @@ impl StagedDecode {
             Some(StagedSource::Waveform(_)) => return Err(RemoteError::NotImage),
             None => return Err(RemoteError::NotStaged),
         };
-        if staged.expected.study_uid != study
-            || staged.expected.series_uid != series
-            || staged.expected.instance_uid != instance
-        {
+        if !matches_staged_identity(&staged.expected, study, series, instance) {
             return Err(RemoteError::WrongUid);
         }
         let lengths = PixelValueLengths {
@@ -1010,6 +1190,8 @@ impl StagedDecode {
     /// [`RemoteError::VoiLut`], [`RemoteError::ModalityLut`],
     /// [`RemoteError::UnsupportedSyntax`], [`RemoteError::Decode`], or
     /// [`RemoteError::Attribute`], each preserving the staged instance.
+    /// [`RemoteError::ReconstructionBusy`] also preserves the last decoded
+    /// facts, samples, mask and display aspect for a retry.
     pub fn decode_staged(
         &mut self,
         frame: u32,
@@ -1017,9 +1199,11 @@ impl StagedDecode {
         series: &str,
         instance: &str,
     ) -> Result<u32, RemoteError> {
-        if let Some(staged) = self.staged.as_mut().and_then(StagedSource::image_mut) {
-            staged.aspect_ready = false;
-        }
+        let aspect_ready = self
+            .staged
+            .as_mut()
+            .and_then(StagedSource::image_mut)
+            .is_some_and(|staged| std::mem::take(&mut staged.aspect_ready));
         {
             let staged = self
                 .staged
@@ -1029,10 +1213,7 @@ impl StagedDecode {
             // The retained triple was validated before staging. Exact
             // comparison also refuses malformed foreign strings, without
             // allocating three new UID owners for every frame step.
-            if staged.expected.study_uid != study
-                || staged.expected.series_uid != series
-                || staged.expected.instance_uid != instance
-            {
+            if !matches_staged_identity(&staged.expected, study, series, instance) {
                 return Err(RemoteError::WrongUid);
             }
             if frame >= staged.frames {
@@ -1073,7 +1254,12 @@ impl StagedDecode {
             encoded.as_ref(),
             staged.native_words.as_deref().map_err(|error| *error)?,
             &mut staged.frame_bytes,
-        )?;
+        )
+        .inspect_err(|&error| {
+            if error == RemoteError::ReconstructionBusy {
+                staged.aspect_ready = aspect_ready;
+            }
+        })?;
 
         // Unpack through the library's one mask-and-sign-extend reader,
         // PS3.3 C.7.6.3.
@@ -1365,6 +1551,7 @@ impl StagedDecode {
     /// Requalify the held waveform's identity and return its existing length.
     /// # Errors
     /// waveform-none without a waveform, wrong-uid for a different identity.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn waveform_staged(
         &self,
         study: &str,
@@ -1379,6 +1566,7 @@ impl StagedDecode {
 
     /// Address of the current waveform, otherwise0. Native hosts use a token.
     #[must_use]
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn waveform_ptr(&self) -> u32 {
         match &self.staged {
             Some(StagedSource::Waveform(waveform)) => waveform.address(),
@@ -1388,6 +1576,7 @@ impl StagedDecode {
 
     /// Borrow the exact retained wire for a native consumer, without a copy.
     #[must_use]
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn waveform_record(&self) -> &[u8] {
         match &self.staged {
             Some(StagedSource::Waveform(waveform)) => &waveform.record,
@@ -1512,10 +1701,6 @@ fn prepare_instance(
         representation,
     )
     .map_err(|_| RemoteError::Attribute)?;
-    let description = StoredPixelDescription::new(dimensions, layout, stored_bits);
-    let stored_count = description
-        .sample_count()
-        .map_err(|_| RemoteError::Attribute)?;
     let pixels = usize::from(rows)
         .checked_mul(usize::from(columns))
         .ok_or(RemoteError::Attribute)?;
@@ -1574,17 +1759,14 @@ fn prepare_instance(
     let mut registry = None;
     let (decoded_photometric, decoded_layout) = if path == DispatchPath::Encapsulated {
         let built = decode_support::build_registry().map_err(map_codec_support)?;
-        let decoded_photometric = match built
-            .decode_photometric_interpretation(uid, &desc)
-            .map_err(|_| RemoteError::UnsupportedSyntax)?
-        {
+        let decoder = built
+            .decoder(uid)
+            .map_err(|_| RemoteError::UnsupportedSyntax)?;
+        let decoded_photometric = match decoder.decode_photometric_interpretation(&desc) {
             DecodePhotometricInterpretation::Preserved => DecodedPhotometric::Preserved,
             DecodePhotometricInterpretation::Rgb => DecodedPhotometric::Rgb,
         };
-        let decoded_layout = match built
-            .decode_sample_layout(uid, &desc)
-            .map_err(|_| RemoteError::UnsupportedSyntax)?
-        {
+        let decoded_layout = match decoder.decode_sample_layout(&desc) {
             DecodeSampleLayout::Preserved => DecodedLayout::Preserved,
             DecodeSampleLayout::Interleaved => DecodedLayout::Interleaved,
         };
@@ -1593,6 +1775,26 @@ fn prepare_instance(
     } else {
         (DecodedPhotometric::Preserved, DecodedLayout::Preserved)
     };
+
+    // Native 4:2:2 counts stored pairs. For compressed colour that the
+    // decoder expands to RGB, count the dense output, including odd widths.
+    // Keep the source layout for colour resolution below.
+    let unpack_layout = if decoded_photometric == DecodedPhotometric::Rgb
+        && photometric != PhotometricInterpretation::Rgb
+    {
+        SampleLayout::new(
+            3,
+            PhotometricInterpretation::Rgb,
+            Some(PlanarConfiguration::Interleaved),
+        )
+        .map_err(|_| RemoteError::Attribute)?
+    } else {
+        layout
+    };
+    let description = StoredPixelDescription::new(dimensions, unpack_layout, stored_bits);
+    let stored_count = description
+        .sample_count()
+        .map_err(|_| RemoteError::Attribute)?;
 
     // Stage 4 for colour and palette, built once: the palette LUT, the
     // resolved colour space, the display scale, and the F-240 ICC subset.
@@ -1714,8 +1916,14 @@ fn decode_frame(
         let range = frames.ranges.get(frame_index).ok_or(RemoteError::Frame)?;
         let encoded = frames.bytes.get(range.clone()).ok_or(RemoteError::Decode)?;
         registry
-            .decode(uid, encoded, desc, frame_bytes)
-            .map_err(|_| RemoteError::Decode)?;
+            .decode_with_status(uid, encoded, desc, frame_bytes)
+            .map_err(|error| {
+                if error == ocelli_codec::DecodeRefusal::ReconstructionBusy {
+                    RemoteError::ReconstructionBusy
+                } else {
+                    RemoteError::Decode
+                }
+            })?;
         Ok(ContentId::of(instance_uid.as_bytes(), uid.as_bytes(), encoded).0)
     } else {
         // PS3.5 8.1.1 and 8.1.2: the declared Pixel Data VR discriminates the
@@ -2096,7 +2304,7 @@ const fn next_nonzero(current: u32) -> u32 {
 mod exports {
     use std::cell::RefCell;
 
-    use wasm_bindgen::prelude::wasm_bindgen;
+    use wasm_bindgen::prelude::{JsValue, wasm_bindgen};
 
     use super::{RemoteError, StagedDecode};
 
@@ -2160,16 +2368,57 @@ mod exports {
             .map_err(refused)
     }
 
-    #[wasm_bindgen(js_name = waveform_staged)]
-    pub fn waveform_staged(study: &str, series: &str, instance: &str) -> Result<u32, String> {
-        with(|staged| staged.waveform_staged(study, series, instance))
-            .ok_or_else(|| refused(RemoteError::WaveformNone))?
-            .map_err(refused)
-    }
-
-    #[wasm_bindgen(js_name = waveform_ptr)]
-    pub fn waveform_ptr() -> u32 {
-        with(|staged| staged.waveform_ptr()).unwrap_or(0)
+    #[wasm_bindgen]
+    pub fn waveform_project_staged(
+        study: &str,
+        series: &str,
+        instance: &str,
+        receive: &js_sys::Function,
+    ) -> Result<u32, JsValue> {
+        with(|route| {
+            let Some(super::StagedSource::Waveform(source)) = route.staged.as_mut() else {
+                return Err(JsValue::from_str("waveform-none"));
+            };
+            if !super::matches_staged_identity(&source.expected, study, series, instance) {
+                return Err(JsValue::from_str("wrong-uid"));
+            }
+            let parsed = source
+                .parsed
+                .take()
+                .ok_or_else(|| JsValue::from_str("waveform-none"))?;
+            let mut error = None;
+            let completed = ocelli_dicom::project_waveform(parsed.object(), |kind, tag, part| {
+                let address = super::buffer_address(part);
+                let length = u32::try_from(part.len()).unwrap_or(0);
+                match receive.call4(
+                    &JsValue::UNDEFINED,
+                    &kind.into(),
+                    &tag.into(),
+                    &address.into(),
+                    &length.into(),
+                ) {
+                    Ok(value) => value.as_bool() == Some(true),
+                    Err(thrown) => {
+                        error = Some(thrown);
+                        false
+                    }
+                }
+            });
+            if let Some(error) = error {
+                return Err(error);
+            }
+            if !completed {
+                return Err(JsValue::from_str("waveform-record"));
+            }
+            let parse_count = route.parse_count;
+            if parse_count != 1 {
+                return Err(JsValue::from_str("waveform-record"));
+            }
+            let big_endian = parsed.transfer_syntax().dispatch_path()
+                == ocelli_dicom::DispatchPath::ExplicitVrBigEndian;
+            Ok((parse_count << 1) | u32::from(big_endian))
+        })
+        .ok_or_else(|| JsValue::from_str("waveform-none"))?
     }
 
     #[wasm_bindgen(js_name = stage_presets_json)]
@@ -2234,6 +2483,65 @@ mod exports {
     #[wasm_bindgen(js_name = mask_len)]
     pub fn mask_len() -> u32 {
         with(|staged| staged.mask_len()).unwrap_or(0)
+    }
+
+    #[wasm_bindgen]
+    pub fn checks_project_staged(
+        study: &str,
+        series: &str,
+        instance: &str,
+        receive: &js_sys::Function,
+    ) -> Result<(), JsValue> {
+        with(|route| {
+            let image = match route.staged.as_ref() {
+                Some(super::StagedSource::Image(image)) => image,
+                Some(super::StagedSource::Waveform(_)) => {
+                    return Err(refused(RemoteError::NotImage).into());
+                }
+                None => return Err(refused(RemoteError::NotStaged).into()),
+            };
+            if !super::matches_staged_identity(&image.expected, study, series, instance) {
+                return Err(refused(RemoteError::WrongUid).into());
+            }
+            let mut thrown = None;
+            ocelli_dicom::project_conformance(&image.parsed, image.pixel, |kind, packet| {
+                let pointer = super::buffer_address(packet);
+                let Ok(length) = u32::try_from(packet.len()) else {
+                    return false;
+                };
+                match receive.call3(
+                    &JsValue::UNDEFINED,
+                    &kind.into(),
+                    &pointer.into(),
+                    &length.into(),
+                ) {
+                    Ok(value) => value.as_bool() == Some(true),
+                    Err(error) => {
+                        thrown = Some(error);
+                        false
+                    }
+                }
+            })
+            .map_err(|_| JsValue::from_str("report-budget"))?;
+            if let Some(error) = thrown {
+                Err(error)
+            } else {
+                Ok(())
+            }
+        })
+        .ok_or_else(|| JsValue::from_str("not-staged"))?
+    }
+
+    #[wasm_bindgen(js_name = capture_provenance)]
+    pub fn capture_provenance(
+        study: &str,
+        series: &str,
+        instance: &str,
+        frame: u32,
+    ) -> Result<String, String> {
+        with(|staged| staged.capture_provenance(study, series, instance, frame))
+            .ok_or_else(|| refused(RemoteError::NotStaged))?
+            .map_err(refused)
     }
 
     #[wasm_bindgen(js_name = metadata)]
@@ -2332,6 +2640,7 @@ mod metadata_tests {
     const SERIES: &str = "2.25.249002";
     const INSTANCE: &str = "2.25.2490003";
     const BOUNDARY: &str = "ocelli-f249-remote";
+    const CT: &str = "1.2.840.10008.5.1.4.1.1.2";
     const SOP: &str = "1.2.840.10008.5.1.4.1.1.7";
     const EXPLICIT_LE: &str = "1.2.840.10008.1.2.1";
     const RLE: &str = "1.2.840.10008.1.2.5";
@@ -2378,14 +2687,10 @@ mod metadata_tests {
         bytes
     }
 
-    /// A 1 by 2, 8-bit MONOCHROME2 Part 10 file. `pixel` is the complete
-    /// encoded Pixel Data element. With `out_of_order` the patient name
-    /// follows the image pixel module, so the data set is not in ascending
-    /// tag order, PS3.5 7.1.
-    fn part10(syntax: &str, out_of_order: bool, pixel: &[u8]) -> Vec<u8> {
+    fn part10_header(sop: &str, syntax: &str, out_of_order: bool) -> Vec<u8> {
         let meta = [
             el(2, 1, "OB", &[0, 1]),
-            text(2, 2, "UI", SOP),
+            text(2, 2, "UI", sop),
             text(2, 3, "UI", INSTANCE),
             text(2, 0x10, "UI", syntax),
             text(2, 0x12, "UI", "2.25.249099"),
@@ -2396,7 +2701,7 @@ mod metadata_tests {
         let meta_len = u32::try_from(meta.len()).unwrap_or_else(|_| unreachable!("tiny fixture"));
         file.extend(el(2, 0, "UL", &meta_len.to_le_bytes()));
         file.extend(meta);
-        file.extend(text(8, 0x16, "UI", SOP));
+        file.extend(text(8, 0x16, "UI", sop));
         file.extend(text(8, 0x18, "UI", INSTANCE));
         file.extend(text(8, 0x60, "CS", "OT"));
         if !out_of_order {
@@ -2404,6 +2709,15 @@ mod metadata_tests {
         }
         file.extend(text(0x20, 0x0d, "UI", STUDY));
         file.extend(text(0x20, 0x0e, "UI", SERIES));
+        file
+    }
+
+    /// A 1 by 2, 8-bit MONOCHROME2 Part 10 file. `pixel` is the complete
+    /// encoded Pixel Data element. With `out_of_order` the patient name
+    /// follows the image pixel module, so the data set is not in ascending
+    /// tag order, PS3.5 7.1.
+    fn part10(sop: &str, syntax: &str, out_of_order: bool, pixel: &[u8]) -> Vec<u8> {
+        let mut file = part10_header(sop, syntax, out_of_order);
         file.extend(us(2, 1));
         file.extend(text(0x28, 4, "CS", "MONOCHROME2"));
         file.extend(us(0x10, 1));
@@ -2424,7 +2738,12 @@ mod metadata_tests {
 
     /// Native OB, the two stored samples 3 and 7, PS3.5 8.1.1.
     fn native_file(out_of_order: bool) -> Vec<u8> {
-        part10(EXPLICIT_LE, out_of_order, &el(0x7fe0, 0x10, "OB", &[3, 7]))
+        part10(
+            SOP,
+            EXPLICIT_LE,
+            out_of_order,
+            &el(0x7fe0, 0x10, "OB", &[3, 7]),
+        )
     }
 
     /// RLE Lossless, PS3.5 G.5's single-segment header and G.3's two-byte
@@ -2440,7 +2759,7 @@ mod metadata_tests {
         pixel.extend(item(&[]));
         pixel.extend(item(&fragment));
         pixel.extend([0xfe, 0xff, 0xdd, 0xe0, 0, 0, 0, 0]);
-        part10(RLE, out_of_order, &pixel)
+        part10(SOP, RLE, out_of_order, &pixel)
     }
 
     fn multipart(file: &[u8]) -> Vec<u8> {
@@ -2452,6 +2771,34 @@ mod metadata_tests {
         body.extend(file);
         body.extend(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
         body
+    }
+
+    #[test]
+    fn capture_provenance_is_bounded_to_exact_retained_image_and_frame()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut staged = stage(&native_file(false));
+        let json = staged
+            .capture_provenance(STUDY, SERIES, INSTANCE, 0)
+            .map_err(RemoteError::code)?;
+        assert!(json.contains(&format!(r#""sourceStudy":"{STUDY}""#)));
+        assert!(json.contains(&format!(r#""instance":"{INSTANCE}""#)));
+        assert!(json.contains(&format!(r#""patientName":"{SENTINEL}""#)));
+        assert!(json.contains(r#""patientBirthDate":"""#));
+        assert!(!json.contains("referencedFrame"));
+        assert_eq!(
+            staged.capture_provenance(STUDY, SERIES, "2.25.100", 0),
+            Err(RemoteError::WrongUid)
+        );
+        assert_eq!(
+            staged.capture_provenance(STUDY, SERIES, INSTANCE, 1),
+            Err(RemoteError::Frame)
+        );
+        assert!(staged.release_body() > 0);
+        assert_eq!(
+            staged.capture_provenance(STUDY, SERIES, INSTANCE, 0),
+            Err(RemoteError::NotStaged)
+        );
+        Ok(())
     }
 
     fn stage(file: &[u8]) -> StagedDecode {
@@ -2472,6 +2819,183 @@ mod metadata_tests {
             Ok(1)
         );
         route
+    }
+
+    const JPEG_BASELINE: &str = "1.2.840.10008.1.2.4.50";
+
+    fn compressed_colour_file(
+        syntax: &str,
+        photometric: &str,
+        rows: u16,
+        columns: u16,
+        encoded: &[u8],
+    ) -> Vec<u8> {
+        let mut file = part10_header(SOP, syntax, false);
+        file.extend(us(2, 3));
+        file.extend(text(0x28, 4, "CS", photometric));
+        file.extend(us(6, 0));
+        file.extend(us(0x10, rows));
+        file.extend(us(0x11, columns));
+        file.extend(us(0x100, 8));
+        file.extend(us(0x101, 8));
+        file.extend(us(0x102, 7));
+        file.extend(us(0x103, 0));
+        file.extend([0xe0, 0x7f, 0x10, 0, b'O', b'B', 0, 0, 255, 255, 255, 255]);
+        file.extend(item(&[]));
+        file.extend(item(encoded));
+        file.extend([0xfe, 0xff, 0xdd, 0xe0, 0, 0, 0, 0]);
+        file
+    }
+
+    #[test]
+    fn encapsulated_ybr_full_422_unpacks_the_decoders_interleaved_rgb() {
+        const JPEG: &[u8] =
+            include_bytes!("../../ocelli-codec/tests/fixtures/jpeg_baseline_rgb.jpg");
+        const SIZE: u32 = 64 * 96 * 3 * 4;
+
+        // PS3.3 C.7.6.3.1.2 describes the subsampled source. The baseline
+        // decoder has already returned three interleaved RGB samples per pixel.
+        let mut rgb = stage(&compressed_colour_file(JPEG_BASELINE, "RGB", 64, 96, JPEG));
+        let mut ybr = stage(&compressed_colour_file(
+            JPEG_BASELINE,
+            "YBR_FULL_422",
+            64,
+            96,
+            JPEG,
+        ));
+        assert_eq!(rgb.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(SIZE));
+        assert_eq!(ybr.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(SIZE));
+        assert_eq!(ybr.samples(), rgb.samples());
+        assert_eq!(ybr.parse_count(), 1);
+        assert!(ybr.metadata(STUDY, SERIES, INSTANCE).is_ok());
+        assert!(ybr.metadata_rows().contains("YBR_FULL_422"));
+        assert_eq!(ybr.release_body(), 1);
+        assert_eq!(ybr.release_body(), 0);
+    }
+
+    #[test]
+    fn encapsulated_ybr_full_422_resolves_odd_widths_for_baseline_and_recompression() {
+        const JPEG_RECOMPRESSION: &str = "1.2.840.10008.1.2.4.111";
+        const JPEG: &[u8] =
+            include_bytes!("../../ocelli-codec/tests/fixtures/synthetic-odd-ybr-422.jpg");
+        const JXL: &[u8] =
+            include_bytes!("../../ocelli-codec/tests/fixtures/synthetic-odd-ybr-422.jxl");
+        const SIZE: u32 = 3 * 7 * 3 * 4;
+
+        // PS3.3 C.7.6.3.1.2 and PS3.5 Table 8.2.15-1. The original
+        // baseline JPEG is genuinely 4:2:2. Both codecs expand every pixel.
+        let mut baseline = stage(&compressed_colour_file(
+            JPEG_BASELINE,
+            "YBR_FULL_422",
+            3,
+            7,
+            JPEG,
+        ));
+        let mut restored = stage(&compressed_colour_file(
+            JPEG_RECOMPRESSION,
+            "YBR_FULL_422",
+            3,
+            7,
+            JXL,
+        ));
+        assert_eq!(baseline.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(SIZE));
+        assert_eq!(restored.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(SIZE));
+        assert_eq!(restored.samples(), baseline.samples());
+        assert_eq!(restored.parse_count(), 1);
+        assert!(restored.metadata(STUDY, SERIES, INSTANCE).is_ok());
+        assert!(restored.metadata_rows().contains("YBR_FULL_422"));
+        assert_eq!(restored.release_body(), 1);
+    }
+
+    #[test]
+    fn checks_part10_consumes_only_its_own_reservation_and_reuses_the_route() {
+        let mut route = StagedDecode::new();
+        // Malformed Part 10 bytes refuse without entering WADO or frame decode.
+        let address = route.alloc(4);
+        assert_ne!(address, 0);
+        let ticket = route.bulk_ticket();
+        assert_eq!(
+            route.checks_part10(ticket.saturating_add(1), 4),
+            Err(RemoteError::Staged.into())
+        );
+        assert_eq!(
+            route.checks_part10(ticket, 3),
+            Err(RemoteError::Staged.into())
+        );
+        assert_eq!(route.bulk_ticket(), ticket);
+        assert_eq!(
+            route.checks_part10(ticket, 4),
+            Err(RemoteError::NotPart10.into())
+        );
+        assert_eq!(route.bulk_ticket(), 0);
+        assert_eq!(route.checks_ptr(), 0);
+
+        let file = native_file(false);
+        let len = u32::try_from(file.len()).unwrap_or_else(|_| unreachable!("tiny fixture"));
+        let address = route.alloc(len);
+        assert_ne!(address, 0);
+        let ticket = route.bulk_ticket();
+        route
+            .bulk_mut(address)
+            .unwrap_or_else(|| unreachable!("admitted slot"))
+            .copy_from_slice(&file);
+        let report_len = route
+            .checks_part10(ticket, len)
+            .unwrap_or_else(|_| unreachable!("valid report"));
+        assert_eq!(route.bulk_ticket(), 0);
+        assert_ne!(route.checks_ptr(), 0);
+        assert!(route.staged.is_none());
+        let report = route
+            .check_report
+            .as_ref()
+            .unwrap_or_else(|| unreachable!("accepted report"));
+        let parsed = parse_part10(&file).unwrap_or_else(|_| unreachable!("valid fixture"));
+        assert_eq!(report_len, u32::try_from(report.len()).unwrap_or(0));
+        assert_eq!(report, &ocelli_dicom::check_conformance(&parsed).to_json());
+        assert_eq!(route.release_checks(), 1);
+        assert_eq!(route.release_checks(), 0);
+        assert_eq!(route.checks_ptr(), 0);
+    }
+
+    #[test]
+    fn checks_staged_preserves_the_file_report_and_independent_metadata() {
+        // An acquired CT frame with native OB pixels. PS3.3 C.7.6.3's
+        // Pixel Data is still present after staging retains only its record.
+        let file = part10(CT, EXPLICIT_LE, false, &el(0x7fe0, 0x10, "OB", &[3, 7]));
+        let parsed = parse_part10(&file).unwrap_or_else(|_| unreachable!("valid fixture"));
+        let expected = ocelli_dicom::check_conformance(&parsed).to_json();
+        let mut route = stage(&file);
+        assert!(route.metadata(STUDY, SERIES, INSTANCE).is_ok());
+        let meta_address = route.metadata_ptr();
+        let rows = route.metadata_rows().to_owned();
+        let original_facts = kept(&route).facts.clone();
+        for (study, series, instance) in [
+            ("2.25.9", SERIES, INSTANCE),
+            (STUDY, "2.25.9", INSTANCE),
+            (STUDY, SERIES, "2.25.9"),
+        ] {
+            assert_eq!(
+                route.checks_staged(study, series, instance),
+                Err(RemoteError::WrongUid.into())
+            );
+            assert_eq!(route.checks_ptr(), 0);
+        }
+        for _ in 0..2 {
+            assert!(route.checks_staged(STUDY, SERIES, INSTANCE).is_ok());
+            assert_ne!(route.checks_ptr(), 0);
+            assert_eq!(route.check_report.as_deref(), Some(expected.as_str()));
+            assert_eq!(route.metadata_ptr(), meta_address);
+            assert_eq!(route.metadata_rows(), rows);
+            assert_eq!(kept(&route).facts, original_facts);
+            assert_eq!(route.parse_count, 1);
+            assert_eq!(route.release_checks(), 1);
+        }
+        assert_eq!(route.release_body(), 1);
+        assert_eq!(
+            route.checks_staged(STUDY, SERIES, INSTANCE),
+            Err(RemoteError::NotStaged.into())
+        );
+        assert_eq!(route.checks_ptr(), 0);
     }
 
     fn kept(route: &StagedDecode) -> &Staged {

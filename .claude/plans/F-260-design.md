@@ -1,14 +1,13 @@
 # F-260, Browser-owned DICOM conformance checks in the showcase
 
-**Status**: draft
+**Status**: approved
 **Epic ref**: E38.55
 **Sprint**: S50
 **Estimate**: 4w
 
 Scheduling and one-viewer scope were authorized by the operator on 2026-11-08.
-The estimate is a provisional lead engineering estimate, not measured capacity
-or a calendar promise. This draft is intake for the normal pre-implementation
-design round, not authorization to skip its API and numerical review.
+The estimate is a provisional lead engineering estimate. The implementation
+design below records the scope and acceptance conditions.
 
 ## Normative source, transcribed
 
@@ -93,109 +92,146 @@ pub struct Event {
 
 ## What the specification does not cover
 
-The HLD specifies the library boundary and capability families, not the
-complete control placement, browser fixture inventory or final module split.
-This draft selects the scheduled scope below. Detailed signatures, new command
-codes and any new numerical rule must be transcribed from the applicable HLD
-and DICOM/ICC standards before implementation, never inferred from a demo.
-No tolerance or new deviation is approved by this planning change.
+F-225 owns the rule inventory, ordering, reported fields and traversal depth.
+F-260 defines browser transport and request lifetime. Existing local image
+rendering may still use the folder process. Report generation uses its served
+static decode wasm build and requires no report endpoint. There is no new
+conformance guarantee and no client-built dictionary.
 
 ## Problem and reproducer
 
-At source tree `4a3c0132b8040f5393b038366b7202404d5a2bd9`, open the
-folder viewer and attempt this story's first acceptance action below.
-The existing library capability is absent from, incomplete in, or split across
-the user-facing applications. The More audit identifies the exact gap.
-F-225 browser-only generation remainder. It does not widen the rule set or convert the report into a DICOM conformance guarantee.
+Open the synthetic F-225 CT fixture in the folder viewer and let the checks
+timer expire. The client calls `POST /conformance`. A DICOMweb image shows
+`CHECKS_REMOTE` even when its decode worker still has the parsed instance.
+If the report endpoint is unavailable the browser's displayed image can
+remain valid but the checker cannot run.
 
 ## Scope, API and compatibility
 
-Concrete existing providers: `ocelli-dicom check_conformance and @ocelli/core report reader`.
-Reuse them and the current source, viewport, annotation and cache identities.
-Expose the actual result in the same canonical viewer that opens local data
-and DICOMweb sources. A separate demo, a text-only panel, a formula re-created
-in JavaScript or a screen control disconnected from the provider is refused
-as an implementation of this story. Existing S46 workflows remain reachable.
-The final module and public signature selection is part of design completion,
-not an invented signature asserted to exist today.
+Keep `ocelli_dicom::check_conformance(&ParsedDicom).to_json()` available
+with its existing native contract. Both browser entry points use the same
+rule walk with an explicit report budget.
+Keep `POST /conformance` for existing clients and native evidence. Remove it
+from the folder viewer's report path. Keep the current lazy check scheduling,
+report scope language, Type 1/1C/2 and scoped VR/VM checks, deterministic
+finding ordering and structured `readConformanceReport` validation.
+
+Add two closed worker message forms to `decode-worker.js`.
+
+```typescript
+type ChecksPart10 = {
+  kind: "checks-part10";
+  id: number;
+  body: ArrayBuffer;
+};
+type ChecksStaged = {
+  kind: "checks-staged";
+  id: number;
+  decodeGeneration: number;
+  study: string;
+  series: string;
+  instance: string;
+};
+```
+
+Both success replies carry the correlation id and bounded validated
+`report` string. A staged success echoes the generation and identity.
+Refusals use stable error codes and no parser text. A transient local checks
+worker uses existing decode assets and an owned File-to-ArrayBuffer
+transfer, so a local source check cannot cancel or consume current remote
+display state. `ChecksStaged` goes to the already-bound decode worker for
+the active remote image. Its generation and exact tuple are required
+before any report call. A waveform whose staged parse has already been
+released displays a specific unavailable reason. Subsequent report work
+does not prevent display.
 
 ## Consumer and provider map
 
-| Consumer / entry point | Provider | Policy and visible output |
-|------------------------|----------|---------------------------|
-| Canonical viewer action | ocelli-dicom check_conformance and @ocelli/core report reader | Selected source and viewport produce the actual result |
-| Existing local folder and browser worker modes | Current source/cache/render owners | Same action vocabulary, explicit capability limits |
-| More matrix and permanent workflow test | Actual reachable feature inventory | Qualified status and reproducible evidence |
+| Consumer and entry point | Concrete provider | Context and observable output |
+|--------------------------|-------------------|-------------------------------|
+| Local Headers badge and Checks sheet | `page.html` `pumpChecks`, `fetchChecks`, `paintChecks`, isolated local checks worker | One report per accepted File object/open generation, and no conformance API call to the folder server |
+| DICOMweb Headers badge and Checks sheet | Existing decode worker owner plus `StagedDecode` kept parse in `ocelli-wasm/src/remote.rs` | In-scope report for the exact active instance, shared by its frames |
+| Direct native endpoint | `conformance_route` and `preview::conformance_json` | Existing HTTP results remain available |
+| Report shape and scope | `packages/core/src/conformance.ts` and generated types | Rust remains the rule source, the browser rejects malformed or oversized replies |
 
-## State transitions and invariants
+## State transitions, ownership and budget
 
-| Start and event | Committed result | Refusal and preserved state |
-|-----------------|------------------|-----------------------------|
-| Valid source, action selected | Publish only the current source/viewport generation | Keep prior usable view on refusal |
-| Source, frame or mode changes while work is pending | Cancel or discard stale result before any visible commit | No old result or document leaks into the new source |
-| Repeated action, release, retry | Same declared semantics with owned resources released once | No duplicate download, handlers or stale actor |
+| Input and starting state | Commit | Refusal and recovery |
+|--------------------------|--------|----------------------|
+| Quiet selected local file | Lazily load assets, capture open generation and File object, then transfer compressed bytes | Refuse absent worker or input beyond existing decode admission byte limit before reading it |
+| Quiet selected remote image | Ask its pair to inspect the stage's existing parse, with current handle generation plus triple | Stale, released, non-image or poisoned worker replies cannot change current status, pixels or staged state |
+| Report completes with the original request in flight | Validate then store under stable source identity. Badge and sheet update only when their current identity matches | Keep previous independent checks. Clear stale UI for the current source when it has no report |
+| File, source, viewport or page switches | Cancel File reads where possible and invalidate request identity immediately | A late completion may populate the same still-open file cache only when its open generation remains valid. It cannot publish another target's count |
+| Worker fails or source closes | Drop pending report and dispose the owner once. Valid retry resolves a fresh owner | Existing image and headers stay usable and no stale badge remains |
 
-## Ownership, commit and recovery
+Give the transient local job one outstanding input slot with the existing
+decode byte ceiling. Use the same ticketed allocate/copy/consume pattern
+as remote stage in the independent worker instance. Parsing delegates to
+`parse_part10`, and successful output copy uses the existing bulk helper
+before release in a finally block. Bound staged findings to at most
+4,096 entries and report JSON to 2 MiB. Stop rule collection at the first
+excess entry and apply the byte cap while serializing through the same
+formatter used by `to_json`. The resulting named refusal carries no
+truncated report. A valid report at or below the budgets retains native
+ordering and content. Preserve separate input and accepted result lifetimes.
+Remote reuses the kept parse and never reparses multipart. Tests check
+parse counts and that a stale request leaves the current image stage and
+metadata result intact. Neither path calls a pixel decoder to check a file.
 
-The current viewer owns DOM, selected tool and source identity. The core owns
-pixel arithmetic, geometry, decoder output and the render surface. Buffers are
-prepared outside the render loop. Pending work carries source and viewport
-selection generations, not a reused address. Successful validation and draw
-or completed document construction is the visible commit point. A refusal
-before it preserves the last usable image, configuration and selection.
-Tests must inject failure after staging and before publication and then retry.
+The local report deliberately uses the pre-display parser rather than the
+remote stage admission. The exact F-225 reproducer has a missing/empty SOP
+Instance UID and could not pass authenticated WADO identity binding. That
+failure cannot stand in for metadata validation of the selected file.
 
 ## Numbered acceptance inventory
 
-| ID | Trigger and expected behaviour | Permanent observation | Wrong implementation rejected | Stage |
-|----|--------------------------------|-----------------------|-------------------------------|-------|
-| AC1 | Open the exact F-225 synthetic reproducer through the browser worker and show the same four checked findings without the local server | Named real browser workflow `f-260-primary` in the canonical viewer | Text, stub or detached demo counted as usable | integrated browser |
-| AC2 | Keep report values private, enforce sequence depth, and label checked-module limitations on supported and unsupported IODs | Independent hand/spec or pinned oracle fixture through the actual consumer | Shared wrong formula or a label-only control | implementation and integrated |
-| AC3 | A new source during an old report cancels stale results, and an unavailable checker never leaves a stale badge | Negative and recovery browser case `f-260-refusal-retry` | Partial commit, silent substitution or stale result | integrated browser |
-| AC4 | Repeat the action, change viewport, source and frame while pending, release and reopen | Lifecycle case `f-260-ownership` with actual surface/document identity | A settled cache or late reply bypasses validation | integrated browser |
-| AC5 | Existing S46 mono, colour, ICC, links, marks, presets and conformance still work | Current permanent suites on the final stacked source | New control breaks another source or viewport kind | integration |
-| AC6 | A, B and C each produce the declared result or precise unavailable reason | Actual capable tier observation and declared forced-refusal control | Missing tier branch or counterfeit CPU fallback | external where hardware required |
-| AC7 | More status and comparison row name the usable workflow, limits and evidence | Single-viewer feature inventory and source-pinned matrix | Library-only status passed off as viewer availability | integration |
-| AC8 | Changed hot path retains the required release performance evidence | Existing named benchmark subjects before/after and raw observations | Debug timing, unrun measurement or changed tolerance claimed green | external if hot path changed |
+| ID | Trigger and expected behaviour | Test and wrong implementation rejected | Stage |
+|----|--------------------------------|----------------------------------------|-------|
+| AC1 | Browser computes the four F-225 findings for its exact local CT reproducer with the report endpoint disabled | Extend `tests/browser/conformance.mjs` with `f-260-primary`. Block and count requests to `/conformance`, observe real worker bootstrap and generated report, exact named rows and unchanged selected canvas | integrated browser |
+| AC2 | Report is value-free and depth-limited with an out-of-scope IOD | Use the existing F-225 rule suite and synthetic nested findings with a sentinel outside the traversal cap. Check report against the existing native checker and scope sentence. A parser response or unbounded walk would disclose sentinel text or emit a deeper row | implementation and integrated browser |
+| AC3 | An older report completing after a new file, source or viewport does not update current state | `f-260-refusal-retry` delays a real report, verifies no stale badge after replacement, then observes a subsequent valid report | integrated browser |
+| AC4 | Exact valid staged request returns a report over the kept parse and repeats without affecting display | Extend F-249's remote Headers browser case `metadata.mjs` with `f-260-staged` for a WADO-identity-valid synthetic image carrying two VR violations. Wrong tuple/generation and released stage refuse. A spy on normal worker messages establishes parse count and no extra image fetch | built wasm and integrated browser |
+| AC5 | Native report clients and existing local/remote metadata display retain behavior | `bin/ocelli.sh test ocelli-dicom --test conformance`, decode-worker protocol tests, `conformance.mjs`, `metadata.mjs`, `remote-display.mjs` | integrated |
+| AC6 | A, B and C use the same checker and support named unavailable states | No adapter is required for the checker. Browser control refuses the static wasm asset, asserts visible Checks failure and independent Headers/canvas state | integrated browser |
+| AC7 | More and Use describe locally generated checked findings and exact exceptions | Link to the genuine Checks action, source mode and governing module list | integration |
+| AC8 | Checking remains quiet during opening/scrolling and never enters frame decode | Browser scheduling case tests one quiet request after the existing delay, while opening, during burst scroll and after return to a cached image. Run affected F-202/F-225 release hot-path subjects if their timed path changes | integrated browser and equipped evidence if timed path changes |
 
-## Approach and dependencies
+## Dependencies, write ownership and verification
 
-Reuse `ocelli-dicom check_conformance and @ocelli/core report reader`. First write the independent synthetic fixture and
-browser action/refusal controls, then connect the smallest real consumer,
-then challenge a lifecycle combination the initial test did not cover.
-Dependencies: F-202, F-225, F-234. Same-sprint dependencies must be done before the consumer starts, as
-`/start-feature` requires. A source review or partial checkpoint does not
-satisfy that precondition. No shared page, renderer,
-provider or ledger file has concurrent writers. Browser and GPU observations
-use one allocated resource slot. Root coordinates complete source unions.
-
-## Verification and evidence reuse
-
-Use focused unit and named browser selectors while implementing. Run the
-required feature profile only on the final staged integration tree, then
-record exact source, binary, selected tests, direct exits and observations.
-A final plan, metadata, status or provider change invalidates prior evidence.
-Use `viewer.open`, `viewer.first_image`, `viewer.window_step`,
-`viewer.scroll_rate` and `viewer.resident_memory` when their paths change.
-Add an instrument before claiming a new performance axis. A missing host or
-benchmark is open evidence, not acceptance. The sprint profile runs once at
-sprint close under the current workflow.
+Prerequisites are F-202, F-225 and F-234. Edits are in `decode-worker.js`,
+`crates/ocelli-wasm/src/remote.rs` and the page's long-lived report
+controller, their tests, and user-facing copy. The decode worker and
+`page.html` overlap F-203 and other showcase stories. Perform the build
+and browser runs serially. During implementation, run
+`bin/ocelli.sh check ocelli-wasm`, the focused Rust and TypeScript protocol
+suites, `bin/ocelli.sh wasm-decode` and the named browser cases against
+the current release viewer. The integrated feature profile includes the
+full gate and exact built-artifact evidence. Asset or report-helper changes
+invalidate earlier report observations.
 
 ## Boundary and tier
 
-- wasm-bindgen: only `ocelli-wasm` if this slice needs an export.
-- Pixels across the wasm boundary: no. The worker owns its real surface.
-- Render-loop allocation: none. Reuse pre-sized provider and viewport buffers.
-- unsafe: none outside the existing two allowed files, and none planned here.
-- Tier A (WebGPU): Use the existing provider on this tier.
-- Tier B (WebGL2): Use the existing provider on this tier.
-- Tier C (CPU): Use the existing CPU provider or report its precise unsupported mode. Attribute-only, persistence and document operations are rendering-tier independent.
+- wasm-bindgen: new report exports live in `ocelli-wasm` only.
+- Pixels across the boundary: none. Report JSON contains findings and declared scope.
+- Render-loop allocation: none. Report buffers belong to quiet diagnostics work.
+- unsafe: none.
+- Tier A (WebGPU): checker runs independently of graphics adapter.
+- Tier B (WebGL2): same checker and report format.
+- Tier C (CPU): same checker and report format.
 
-## Open questions for implementation design
+## Tests and parity surface
 
-Complete the concrete module/API and numerical transcription against the
-applicable standards before code begins. Establish the named fixture and
-actual consumer selector, and resolve any provider gap found by the inventory
-without silently expanding another story's completion claim. These are draft
-design tasks within this assigned sprint, not an unscheduled backlog escape.
-The scope, one-viewer requirement and sprint allocation are already decided.
+Use the existing F-225 fixture, with expected VR and Type findings specified
+independently of the checker, and a WADO-valid derivative for staged
+identity and release controls. The reports are Ocelli diagnostics beyond
+the named Appendix B renderer/tool rows. Retain the inspected source or
+measured comparison needed to make a claim about the selected reference.
+
+## Deviations and documentation
+
+No new deviation. Update `docs/lld/dicom-ingest.md`,
+`docs/lld/feature-availability.md`, More and Use. Feed verified claims to F-294's README pass.
+
+## Open questions
+
+No material operator decision remains for the scheduled browser checker.

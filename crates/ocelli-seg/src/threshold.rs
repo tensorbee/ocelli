@@ -51,7 +51,7 @@ pub struct ThresholdRoi {
 /// How many samples the threshold covered and how many of those changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThresholdCoverage {
-    /// Samples inside the shape and inside the value span.
+    /// Eligible samples inside both the shape and the value span.
     pub covered: u32,
     /// Samples whose stored number differed from `segment`.
     pub changed: u32,
@@ -83,6 +83,37 @@ pub fn threshold_roi(
     values: &[f64],
     roi: ThresholdRoi,
 ) -> Result<ThresholdCoverage, ThresholdError> {
+    threshold_roi_inner(grid, values, None, roi)
+}
+
+/// Paint an ROI only at positions admitted by `eligible`.
+///
+/// The mask has one entry per value. Masked-out positions are skipped before
+/// reading their values and do not contribute to coverage. A refusal leaves
+/// the grid unchanged.
+///
+/// # Errors
+///
+/// The same errors as [`threshold_roi`], plus [`ThresholdError::Degenerate`]
+/// when the mask and value buffer lengths differ.
+pub fn threshold_roi_masked(
+    grid: &mut LabelGrid,
+    values: &[f64],
+    eligible: &[bool],
+    roi: ThresholdRoi,
+) -> Result<ThresholdCoverage, ThresholdError> {
+    if eligible.len() != values.len() {
+        return Err(ThresholdError::Degenerate);
+    }
+    threshold_roi_inner(grid, values, Some(eligible), roi)
+}
+
+fn threshold_roi_inner(
+    grid: &mut LabelGrid,
+    values: &[f64],
+    eligible: Option<&[bool]>,
+    roi: ThresholdRoi,
+) -> Result<ThresholdCoverage, ThresholdError> {
     match roi.shape {
         ThresholdShape::Rectangle {
             min_x,
@@ -97,7 +128,7 @@ pub fn threshold_roi(
             if span_inverted(min_x, max_x) || span_inverted(min_y, max_y) {
                 return Err(ThresholdError::Degenerate);
             }
-            paint(grid, values, roi.start, roi.end, roi.segment, |x, y| {
+            paint(grid, values, eligible, roi, |x, y| {
                 index_in_span(x, min_x, max_x) && index_in_span(y, min_y, max_y)
             })
         }
@@ -115,7 +146,7 @@ pub fn threshold_roi(
             let Some(radius_sq) = squared_radius(radius) else {
                 return Err(ThresholdError::Frame);
             };
-            paint(grid, values, roi.start, roi.end, roi.segment, |x, y| {
+            paint(grid, values, eligible, roi, |x, y| {
                 disk_contains(center_x, center_y, radius_sq, x, y)
             })
         }
@@ -125,11 +156,16 @@ pub fn threshold_roi(
 fn paint(
     grid: &mut LabelGrid,
     values: &[f64],
-    start: f64,
-    end: f64,
-    segment: u16,
+    eligible: Option<&[bool]>,
+    roi: ThresholdRoi,
     inside: impl Fn(u32, u32) -> bool,
 ) -> Result<ThresholdCoverage, ThresholdError> {
+    let ThresholdRoi {
+        start,
+        end,
+        segment,
+        ..
+    } = roi;
     if !start.is_finite() || !end.is_finite() {
         return Err(ThresholdError::Frame);
     }
@@ -165,6 +201,9 @@ fn paint(
             let Ok(index) = usize::try_from(offset) else {
                 return Err(ThresholdError::Degenerate);
             };
+            if eligible.is_some_and(|mask| mask.get(index) == Some(&false)) {
+                continue;
+            }
             let Some(value) = values.get(index).copied() else {
                 return Err(ThresholdError::Degenerate);
             };

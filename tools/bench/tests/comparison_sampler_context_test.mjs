@@ -54,7 +54,10 @@ async function fixture(mode='success',platform='darwin') {
     if(state.mode==='product-coverage') return {stdout:block(10)+block(20)};
     if(state.mode==='product-values') return {stdout:block(10,0)+block(11)+block(20)};
     if(state.mode==='bad-peak') return {stdout:block(10,10,9)+block(11)+block(20)};
-    return {stdout:ids.map(pid=>block(pid)).join('')};
+    const footprint=state.productFootprint??10;
+    const stdout=ids.map(pid=>block(pid,footprint,Math.max(20,footprint))).join('');
+    if(state.beforeProductReply) await state.beforeProductReply();
+    return {stdout};
   };
   state.launchSide = async(side,context) => {
     const actor={side,browser,server:side==='ocelli'?{pid:20}:null,navigated:false,closed:false,
@@ -117,13 +120,62 @@ test('actual successful sampler retains receipts and original command arguments'
   const f=await fixture();
   try {
     const result=await f.module.startProcessSampler(f.browser,20,99).stop();
-    assert.deepEqual(Object.keys(result).sort(),['figures','infrastructure','sample_times_ms','samples']);
+    assert.deepEqual(Object.keys(result).sort(),['figures','infrastructure','inventories','sample_start_times_ms','sample_times_ms','samples']);
+    assert.deepEqual(result.inventories,[[10,11,20]]);
     assert.deepEqual(result.figures,{sampled_peak:30,sum_of_peaks:60});
     assert.deepEqual(result.samples,[[[10,{footprint:10,peak:20}],[11,{footprint:10,peak:20}],[20,{footprint:10,peak:20}]]]);
     assert.deepEqual(result.infrastructure,[[[99,{footprint:10,peak:20}]]]);
     assert.equal(result.sample_times_ms.length,1);assert(Number.isFinite(result.sample_times_ms[0]));
     assert.equal(f.state.productCalls,1);assert.equal(f.state.infraCalls,1);
   } finally {await f.close();}
+});
+
+test('actual sampler phase barrier waits for a complete cohort and preserves failure context',async()=>{
+  const f=await fixture();
+  try {
+    const sampler=f.module.startProcessSampler(f.browser,20,99);
+    const at=sampler.now();
+    await sampler.sampleAfter(at);
+    await assert.rejects(sampler.sampleAfter(NaN),/invalid sample clock/);
+    const result=await sampler.stop();
+    assert(result.sample_start_times_ms.some(time=>time>=at));
+    assert(result.inventories.every(ids=>JSON.stringify(ids)==='[10,11,20]'));
+    await assert.rejects(sampler.sampleAfter(result.sample_times_ms.at(-1)+1),/did not obtain/);
+  } finally {await f.close();}
+  const failed=await fixture('product-tool');
+  try {
+    const sampler=failed.module.startProcessSampler(failed.browser,20,99);
+    await assert.rejects(sampler.sampleAfter(sampler.now()),error=>{safe(error,'product-tool','output-limit');return true;});
+    await assert.rejects(sampler.stop(),error=>{safe(error,'product-tool','output-limit');return true;});
+  } finally {await failed.close();}
+});
+
+test('an in-flight pre-phase collection cannot qualify the post-phase barrier',async()=>{
+  const f=await fixture();
+  let captureStarted,release;
+  const captured=new Promise(resolve=>{captureStarted=resolve;});
+  const deferred=new Promise(resolve=>{release=resolve;});
+  let first=true;
+  f.state.beforeProductReply=async()=>{if(first){first=false;captureStarted();await deferred;}};
+  try {
+    const sampler=f.module.startProcessSampler(f.browser,20,99);
+    await captured;
+    const boundary=sampler.now();
+    f.state.productFootprint=500;
+    let accepted=false;
+    const waiting=sampler.sampleAfter(boundary).then(()=>{accepted=true;});
+    release();
+    await new Promise(resolve=>setTimeout(resolve,60));
+    assert.equal(accepted,false,'a late reply still contains the pre-phase bytes');
+    await waiting;
+    const result=await sampler.stop();
+    assert(result.sample_start_times_ms[0]<boundary);
+    assert(result.sample_times_ms[0]>=boundary);
+    const selected=result.sample_start_times_ms.findIndex(at=>at>=boundary);
+    assert(selected>0);
+    assert.equal(result.samples[0][0][1].footprint,10);
+    assert.equal(result.samples[selected][0][1].footprint,500);
+  } finally {release?.();await f.close();}
 });
 
 test('actual colour consumer propagates sampler stage and closes its actor',async()=>{

@@ -68,6 +68,7 @@ pub enum CoordinateError {
 struct IndexMaps {
     to_canvas: Transform<Index, Canvas>,
     to_index: Transform<Canvas, Index>,
+    unit_grid: bool,
 }
 
 /// Pan, zoom, rotation, flip, spacing and the index shift of one stack view.
@@ -420,6 +421,25 @@ impl View {
         Ok(self.index_maps(columns, rows)?.to_index)
     }
 
+    /// The canvas-to-index map and whether each CSS pixel centre is the
+    /// matching source texel centre, in the same row and column order.
+    ///
+    /// The grid match requires an exact unit basis and zero image-corner
+    /// translation in the f64 map. A raster must qualify its own device
+    /// scale and extent before treating pixel indices as source indices.
+    ///
+    /// # Errors
+    ///
+    /// [`CoordinateError::Singular`] on the same maps as [`Self::canvas_to_index`].
+    pub fn canvas_to_index_with_grid_match(
+        &self,
+        columns: u32,
+        rows: u32,
+    ) -> Result<(Transform<Canvas, Index>, bool), CoordinateError> {
+        let maps = self.index_maps(columns, rows)?;
+        Ok((maps.to_index, maps.unit_grid))
+    }
+
     /// Voxel index to canvas CSS pixels. The same half-texel rule as
     /// [`Self::canvas_to_index`].
     ///
@@ -509,9 +529,16 @@ impl View {
         if !probe.x.is_finite() || !probe.y.is_finite() || !probe.z.is_finite() {
             return Err(CoordinateError::Singular);
         }
+        let unit_grid = p.to_bits() == 1.0_f64.to_bits()
+            && u.to_bits() == 1.0_f64.to_bits()
+            && q.abs().to_bits() == 0
+            && r.abs().to_bits() == 0
+            && image_x.abs().to_bits() == 0
+            && image_y.abs().to_bits() == 0;
         Ok(IndexMaps {
             to_canvas: forward,
             to_index: back,
+            unit_grid,
         })
     }
 

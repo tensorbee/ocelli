@@ -1,7 +1,7 @@
 # The golden corpus
 
-**F-IDs that contributed:** F-009, F-013, F-014, F-016, F-026, F-030, F-X006, F-X007, F-X012, F-X013, F-217, F-229, F-239, F-244, F-243, F-240, F-241, F-242
-**Last updated:** 2026-12-05
+**F-IDs that contributed:** F-009, F-013, F-014, F-016, F-026, F-030, F-X006, F-X007, F-X012, F-X013, F-217, F-229, F-239, F-244, F-243, F-240, F-241, F-242, F-259
+**Last updated:** 2026-12-06
 
 The corpus is the input every later correctness claim is measured on. It lives
 outside git under ignored `corpus/data` behind `corpus/manifest.tsv`, which is
@@ -525,12 +525,14 @@ uncompressed sources by `np.array_equal` in
 because the sources are `scripts/corpus_synth.py`'s ramps. The two `.112`
 rows sit under the worst-pixel bound test, the XYB row against its own
 recorded ceiling and with a required non-zero error, so an encoder that
-silently returned its source would fail it. `syntax/jpegxl_recompression_rgb8.dcm`
-declares no decode route: its read-back is the unavailable refusal naming
-`jxl-jbr` 0.2.1 `src/reconstruct.rs:457`, and
-`test_jpegxl_recompression_is_unavailable` asserts the row is a real `.111`
-file whose route refuses. The generator checks `jpegxl_decode_jpeg` restores
-the transcoded fragment byte-identically before the row is written.
+silently returned its source would fail it. The
+`syntax/jpegxl_recompression_rgb8.dcm` row uses
+`imagecodecs.jpegxl_decode_jpeg` to restore the original baseline JPEG
+fragment. The corpus check compares the restored 936 bytes with the
+approved `.50` companion before decoding the restored JPEG to RGB.
+Both entries carry the same normalized decoded digest in
+`corpus/decode-digests.tsv`. Their original Part 10 digests remain in
+the manifest.
 
 `DECODED_WITH` records imagecodecs 2026.10.10 and the libjpeg-turbo version
 `jpeg8_version()` reports.

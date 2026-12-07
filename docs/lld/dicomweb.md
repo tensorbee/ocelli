@@ -1,13 +1,28 @@
 # DICOMweb
 
-**F-IDs that contributed:** F-021, F-101, F-198, F-230, F-224, F-245, F-249, F-202
-**Last updated:** 2026-12-04
+**F-IDs that contributed:** F-021, F-101, F-198, F-230, F-224, F-245, F-249, F-202, F-257
+**Last updated:** 2026-12-06
 
 The DICOMweb path has two explicit owners. `@ocelli/core` owns HTTP fetch,
 authentication injection, status handling, content negotiation, and
 cancellation. `ocelli-dicom` owns a transport-neutral response contract,
 DICOM JSON projection, multipart parsing, and Part 10 parsing. No Rust source
 type performs I/O and no TypeScript code interprets DICOM metadata.
+
+## Study search in the showcase
+
+The DICOMweb panel passes the entered literal Patient ID and optional
+closed Study Date filter to `DicomwebProvider.searchStudies`. It requests at
+most 25 rows in one call and stops at 1,000 rows. The exact same filter is
+captured across pages until the user edits or replaces it. Each request
+checks its own abort controller and the workspace epoch before publication.
+A completed unfiltered list can remain selectable after a source release.
+
+The native QIDO projection emits a validated calendar `studyDate` for a
+single DICOM DA value. The TypeScript provider validates the exact optional
+field before exposing it to the viewer. Empty or absent dates show as
+unknown. An invalid date refuses the result. The displayed rows identify
+the study by UID. The panel uses the entered ID only for the search.
 
 ## Endpoint scope
 
@@ -267,10 +282,12 @@ top of `remoteRelease` shows D6 at once for a pending request and drops a late
 reply. When the open sheet shows remote rows, `remoteRelease` empties
 `headerRows`, shows D6 in their place, points Checks at the cell's local file
 and returns the badge through `syncChecksBadge`, so no remote row stays over a
-cell that is now local. A trap on the owner's pair runs `remoteRelease`, so an
-open sheet shows D6, Headers opened afterwards paints its local rows and posts
-nothing to the decode worker, and the next Display respawns the pair, the
-sheet showing remote rows again. `closeModal` clears `remoteHeadersSheet` and
+cell that is now local. A trap on a committed owner's pair releases that
+viewport and its derived remote MPR planes. A trap during an uncommitted
+replacement shuts down the candidate and keeps the held source. After the
+committed viewport is released, its open sheet shows D6 and Headers opens
+local rows until the next successful Display. `closeModal` clears
+`remoteHeadersSheet` and
 so does the local `openHeaders`. The token check in `remoteHeadersRelease` is
 kept, so a release never acts on a sheet record from an earlier sheet: a trap
 on another cell's pair leaves an open local sheet and its Checks unchanged.
@@ -279,12 +296,18 @@ The page keeps no trap flag, because
 `remoteHeadersRelease(false)`, the sheet half of that path, so a pending
 request settles with D6 while the failure card, the owner and the remote cell
 stay, Checks keeping its remote sentence, because the cell is still remote.
-While an owner exists,
-`remoteDisplay` returns without acting with "Show local before displaying
-another remote instance.", so the one-pair invariant no longer rests on the
-button's disabled state. `paintRemoteChecks` writes the Checks refusal
-sentence for a remote cell and `syncChecksBadge` hides the Checks badge while
-the active cell is remote, and a release restores both to the local cell's.
+The Active cell action keeps the single-source handoff. The Current and
+Prior actions admit two committed owners. Each is keyed to its own
+viewport, with a third pair available during a replacement. The page
+routes frame and diagnostic replies by their captured pair and generation.
+Closing a role consumes a late body for that role without cancelling the
+surviving volume source. A remote display checks both the admitted local
+selection and the held image in the opposite role before starting and before
+first publication. A local replacement checks any committed or starting remote
+study in the opposite role. The MPR preset preserves occupied reading roles
+outside its source even when it starts from a third cell. Each live owner can
+retain its bounded Checks report.
+The visible badge and the pending job follow the selected Checks target.
 A released remote cell with no local image never reads "Checking." but
 returns Checks to its state before any file was shown, with no rows, the
 table hidden and scope, modules and message empty. The new state

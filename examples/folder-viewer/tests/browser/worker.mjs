@@ -59,20 +59,21 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import http from "node:http";
 import { fileURLToPath } from "node:url";
 
 import { longEl, shortEl, startViewer, stopViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright } from "./aspect.mjs";
-import { startSyntheticDicomweb } from "./dicomweb.mjs";
+import { newRemoteObservationPage, startSyntheticDicomweb } from "./dicomweb.mjs";
 import { ensureTrapProbe } from "./trap-probe.mjs";
 import { installPagePortObserver } from "./page-port-observer.mjs";
 
 const STUDY = "2.25.203001";
 const SERIES = "2.25.203002";
 const QUADRANTS = "2.25.203003";
-const JXL = "2.25.203004";
+const ENCAPSULATED_UNCOMPRESSED = "2.25.203004";
 const MASKED = "2.25.203005";
 const ICC_PLAIN = "2.25.203006";
 const ICC_GAMMA = "2.25.203007";
@@ -127,20 +128,17 @@ function quadrantImage(uid) {
   ]);
 }
 
-// F-202 AC8. A monochrome instance whose transfer syntax is JPEG XL JPEG
-// Recompression, PS3.5 Annex A's 1.2.840.10008.1.2.4.111, known to the
-// registry and unregistered in this build. PS3.5 A.4 and 7.5: an
-// encapsulated transfer syntax carries Pixel Data as an undefined-length OB
-// with an empty Basic Offset Table item, one fragment and the sequence end.
-// The fragment bytes are never read: the refusal happens at the decode
-// worker's stage-time registry lookup.
-function jpegXlImage(uid) {
+// F-202 AC8. PS3.5 A.4.11 defines Encapsulated Uncompressed Explicit VR
+// Little Endian. The Part 10 parser recognises it and the image codec
+// registry has no decoder. Send one 2 by 2 frame in one fragment, with
+// all four unsigned 16-bit samples in native little-endian order.
+function unavailableEncapsulatedUncompressedImage(uid) {
   const sop = "1.2.840.10008.5.1.4.1.1.7";
   const meta = Buffer.concat([
     longEl(2, 1, "OB", Buffer.from([0, 1])),
     shortEl(2, 2, "UI", text(sop, true)),
     shortEl(2, 3, "UI", text(uid, true)),
-    shortEl(2, 0x10, "UI", text("1.2.840.10008.1.2.4.111", true)),
+    shortEl(2, 0x10, "UI", text("1.2.840.10008.1.2.1.98", true)),
     shortEl(2, 0x12, "UI", text("2.25.203", true))
   ]);
   const groupLength = Buffer.alloc(4); groupLength.writeUInt32LE(meta.length);
@@ -153,7 +151,7 @@ function jpegXlImage(uid) {
   const pixel = Buffer.concat([
     Buffer.from([0xe0, 0x7f, 0x10, 0x00]), Buffer.from("OB"), Buffer.from([0, 0]),
     Buffer.from([0xff, 0xff, 0xff, 0xff]),
-    item(Buffer.alloc(0)), item(Buffer.alloc(16)),
+    item(Buffer.alloc(0)), item(Buffer.concat([100, 200, 300, 400].map(u16))),
     Buffer.from([0xfe, 0xff, 0xdd, 0xe0]), Buffer.from([0, 0, 0, 0])
   ]);
   return Buffer.concat([
@@ -163,7 +161,7 @@ function jpegXlImage(uid) {
     shortEl(0x20, 0xd, "UI", text(STUDY, true)), shortEl(0x20, 0xe, "UI", text(SERIES, true)),
     shortEl(0x28, 2, "US", u16(1)), shortEl(0x28, 4, "CS", text("MONOCHROME2")),
     shortEl(0x28, 8, "IS", text("1")),
-    shortEl(0x28, 0x10, "US", u16(64)), shortEl(0x28, 0x11, "US", u16(64)),
+    shortEl(0x28, 0x10, "US", u16(2)), shortEl(0x28, 0x11, "US", u16(2)),
     shortEl(0x28, 0x100, "US", u16(16)), shortEl(0x28, 0x101, "US", u16(16)),
     shortEl(0x28, 0x102, "US", u16(15)), shortEl(0x28, 0x103, "US", u16(0)),
     shortEl(0x28, 0x1052, "DS", text("0")), shortEl(0x28, 0x1053, "DS", text("1")),
@@ -671,12 +669,17 @@ async function dragBy(page, dx, dy) {
 async function main() {
   const binary = process.env.F202_VIEWER_BINARY;
   if (!binary) throw new Error("F202_VIEWER_BINARY must name the separately built normal viewer");
+  const maskRun = process.env.OCELLI_WORKFLOW_REMOTE_MASK_RUN;
+  if (maskRun) assert.equal(binary, process.env.OCELLI_WORKFLOW_RECEIPTS_BINARY);
+  const masks = maskRun && await import("./remote-mask-case-receipts.mjs");
+  const releaseRun = process.env.OCELLI_WORKFLOW_REMOTE_RELEASE_RUN;
+  const releaseAdapter = releaseRun && await import("./remote-worker-release-case-receipts.mjs");
   const port = await freePort(), origin = `http://127.0.0.1:${port}`;
   // The armed server's page origin is allocated before the upstream, whose
   // CORS answers both relay origins.
   const armedRelayPort = await freePort(), armedOrigin = `http://127.0.0.1:${armedRelayPort}`;
   const upstream = await startSyntheticDicomweb({ origin, origins: [origin, armedOrigin], study: STUDY, series: SERIES,
-    instances: [{ uid: QUADRANTS, part10: quadrantImage(QUADRANTS) }, { uid: JXL, part10: jpegXlImage(JXL) },
+    instances: [{ uid: QUADRANTS, part10: quadrantImage(QUADRANTS) }, { uid: ENCAPSULATED_UNCOMPRESSED, part10: unavailableEncapsulatedUncompressedImage(ENCAPSULATED_UNCOMPRESSED) },
       { uid: MASKED, part10: maskedMultiFrameImage(MASKED) },
       { uid: ICC_PLAIN, part10: colourBandImage(ICC_PLAIN) },
       { uid: ICC_GAMMA, part10: colourBandImage(ICC_GAMMA, iccFixture("gamma1")) },
@@ -690,11 +693,16 @@ async function main() {
   try {
     viewer = await startViewer(binary, { OCELLI_PORT: String(nativePort),
       OCELLI_VIEWER_STUDIES_SERVICE_URL: upstream.url, OCELLI_VIEWER_WADO_URI_URL: upstream.url + "/wado" });
+    const releaseReceipt = releaseAdapter && await releaseAdapter.createRemoteWorkerReleaseReceipt({ runId: releaseRun,
+      viewerUrl: origin, binary, assets: JSON.parse(await readFile(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8")) });
+    const maskReceipt = masks && await masks.createRemoteMaskObserver({ runId: maskRun, invocation: "worker/default",
+      viewerUrl: origin, binary, assets: JSON.parse(await readFile(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8")) });
     const { chromium } = await loadPlaywright(); browser = await chromium.launch();
-    const page = await browser.newPage({ viewport: { width: 1100, height: 800 } });
+    const page = await newRemoteObservationPage(browser, { viewport: { width: 1100, height: 800 } });
     page.setDefaultTimeout(30000);
     const errors = [];
     page.on("pageerror", (error) => { errors.push(error.message); console.error("page error", error.message); });
+    maskReceipt?.listen(page);
     await page.goto(origin);
     await installPageInboundWrap(page);
     await page.click("#source-dicomweb");
@@ -826,8 +834,8 @@ async function main() {
     console.log(`remote batch supersession: suspended ${JSON.stringify(flushes.suspended)}, dispatched ${JSON.stringify(flushes.dispatched)}, window ${JSON.stringify(window_)}, pixels ${JSON.stringify(pixels)}`);
     console.log("the held remote batch never dispatches after a newer choice on the same viewport");
 
-    // F-202 AC8. A staged instance whose transfer syntax is JPEG XL JPEG
-    // Recompression refuses `unsupported-syntax` by name, the workers stay
+    // F-202 AC8. A staged encapsulated uncompressed instance refuses
+    // `unsupported-syntax` by name, the workers stay
     // usable, and a following valid instance displays. The page's
     // stage-refusal sentence names the decode route's own refusal code
     // (review pass 1, D1), and the code itself is read from the reply the
@@ -838,7 +846,7 @@ async function main() {
     // settled, so the release and the refusal run after a settled draw.
     await watchStageRefusalCodes(page);
     await page.click("#remote-local"); await state(page, "The DICOMweb panel is idle.");
-    await page.locator("#remote-list button", { hasText: JXL }).click();
+    await page.locator("#remote-list button", { hasText: ENCAPSULATED_UNCOMPRESSED }).click();
     await state(page, FETCHED);
     await page.click("#remote-display");
     await state(page, refusal);
@@ -854,7 +862,7 @@ async function main() {
       "the workers stay usable: the valid instance displays after the refusal");
     // Before any settled draw: a fresh page refuses first and still serves
     // the valid instance afterwards.
-    const first = await browser.newPage({ viewport: { width: 1100, height: 800 } });
+    const first = await newRemoteObservationPage(browser, { viewport: { width: 1100, height: 800 } });
     first.setDefaultTimeout(30000);
     const firstErrors = [];
     first.on("pageerror", (error) => firstErrors.push(error.message));
@@ -863,7 +871,7 @@ async function main() {
     await first.click("#source-dicomweb");
     await first.locator("#remote-list button", { hasText: STUDY }).click();
     await first.locator("#remote-list button", { hasText: SERIES }).click();
-    await first.locator("#remote-list button", { hasText: JXL }).click();
+    await first.locator("#remote-list button", { hasText: ENCAPSULATED_UNCOMPRESSED }).click();
     await state(first, FETCHED);
     await first.click("#remote-display");
     await state(first, refusal);
@@ -878,7 +886,7 @@ async function main() {
     assert.deepEqual(await remotePixels(first), [0, 64, 128, 255],
       "the workers stay usable before any draw: the valid instance displays");
     assert.deepEqual(firstErrors, []);
-    console.log("AC8: the JPEG XL stage refusal names no fallback draw and the valid instance displays before and after a settled draw:", JSON.stringify(refusal));
+    console.log("AC8: the encapsulated uncompressed stage refusal names no fallback draw and the valid instance displays before and after a settled draw:", JSON.stringify(refusal));
 
     // -----------------------------------------------------------------
     // F-202 AC22 and AC23, the browser ICC reads. The decode side applies
@@ -1035,7 +1043,7 @@ async function main() {
       // unserved: the page's flag reader only runs behind the arming
       // global, so loading the page with a trap query flag leaves both
       // arming globals undefined.
-      const unarmedTrapPage = await browser.newPage({ viewport: { width: 1100, height: 800 } });
+      const unarmedTrapPage = await newRemoteObservationPage(browser, { viewport: { width: 1100, height: 800 } });
       await unarmedTrapPage.goto(unarmedOrigin + "/?ocelli-test-trap-decode");
       assert.equal(await unarmedTrapPage.evaluate(() =>
         window.__ocelliTestArming === undefined && window.__ocelliTestFlags === undefined), true,
@@ -1096,7 +1104,7 @@ async function main() {
       // respawns both workers, records exactly one new instance fetch,
       // restages and displays.
       {
-        const trapPage = await armedBrowser.newPage({ viewport: { width: 1100, height: 800 } });
+        const trapPage = await newRemoteObservationPage(armedBrowser, { viewport: { width: 1100, height: 800 } });
         trapPage.setDefaultTimeout(30000);
         const trapErrors = [];
         trapPage.on("pageerror", (error) => trapErrors.push(error.message));
@@ -1166,7 +1174,7 @@ async function main() {
       // route is the page's own native instance, and the next Display
       // respawns both workers and rebinds the remote canvas.
       {
-        const trapPage = await armedBrowser.newPage({ viewport: { width: 1100, height: 800 } });
+        const trapPage = await newRemoteObservationPage(armedBrowser, { viewport: { width: 1100, height: 800 } });
         trapPage.setDefaultTimeout(30000);
         const trapErrors = [];
         trapPage.on("pageerror", (error) => trapErrors.push(error.message));
@@ -1366,6 +1374,8 @@ async function main() {
     // the toolbar whatever the pair's press history.
     const toggleActive = () => page.evaluate(() =>
       document.getElementById("toggle-overlays").classList.contains("active"));
+    await maskReceipt?.paint(page);
+    await maskReceipt?.reach(page);
     await page.click("#toggle-overlays");
     await page.waitForFunction(() => {
       const canvas = activeViewport().dom.remoteWrap.querySelector("canvas");
@@ -1379,6 +1389,7 @@ async function main() {
     assert.equal(await toggleActive(), false, "the overlay toggle reads off");
     assert.deepEqual(await remotePixels(page), [0, 64, 128, 255],
       "frame 0 draws unmasked with the toggle off");
+    await maskReceipt?.paint(page);
     await page.locator("#scrub").focus();
     await page.keyboard.press("ArrowRight");
     await page.waitForFunction(() => remoteOwner?.publishedFrame === 1
@@ -1386,11 +1397,13 @@ async function main() {
     assert.equal(await toggleActive(), false, "the toggle still reads off on the fresh frame");
     assert.deepEqual(await remotePixels(page), [0, 64, 128, 255],
       "the fresh non-resident frame draws unmasked with the toggle off");
+    await maskReceipt?.paint(page);
     await page.keyboard.press("ArrowLeft");
     await page.waitForFunction(() => remoteOwner?.publishedFrame === 0);
     assert.equal(await toggleActive(), false, "the toggle still reads off after the return");
     assert.deepEqual(await remotePixels(page), [0, 64, 128, 255],
       "the resident return draws unmasked with the toggle off");
+    await maskReceipt?.paint(page);
     // The block leaves the state it found: the toggle pressed back on and
     // read on before the AC15 arm below, so that case's re-display is a
     // masked stage whose drawn pixels answer the armed tamper, not the
@@ -1408,6 +1421,7 @@ async function main() {
     assert.equal(await toggleActive(), true, "the overlay toggle reads on again");
     assert.deepEqual(await remotePixels(page), [255, 64, 128, 255],
       "the resident frame's settled draw re-applies the mask with the toggle on");
+    await maskReceipt?.paint(page);
 
     // AC15. An omitted mask buffer on a new frame message leaves the new
     // frame unmasked: the re-display restages again and decodes frame 0,
@@ -1485,7 +1499,7 @@ async function main() {
           }
         };
       });
-      const vpage = await sliceV.newPage();
+      const vpage = await newRemoteObservationPage(sliceV);
       vpage.setDefaultTimeout(30000);
       const vErrors = [];
       vpage.on("pageerror", (error) => { vErrors.push(error.message); console.error("page error", error.message); });
@@ -1872,8 +1886,10 @@ async function main() {
       await state(vpage, SHOWN);
       await vpage.waitForFunction(() => remoteOwner?.publishedFrame === 0
         && remoteOwner?.publishedFacts !== null && remoteOwner?.publishedFacts !== undefined);
+      if (releaseReceipt) await releaseReceipt.reach(vpage, renderWorker, await remotePixels(vpage));
       await vpage.click("#remote-local");
       await state(vpage, IDLE);
+      if (releaseReceipt) await releaseReceipt.complete(vpage, renderWorker);
       await vpage.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy);
       assert.deepEqual(await localCanvasBytes(vpage), beforeBytes,
         "the handback did not repaint the local image byte-for-byte");
@@ -1906,7 +1922,7 @@ async function main() {
       // page's release path poisons the pair on a refusal and terminates the
       // workers before the count could be read.
       {
-        const releasePage = await sliceV.newPage();
+        const releasePage = await newRemoteObservationPage(sliceV);
         releasePage.setDefaultTimeout(30000);
         const releaseErrors = [];
         releasePage.on("pageerror", (error) => { releaseErrors.push(error.message); console.error("page error", error.message); });
@@ -1960,7 +1976,9 @@ async function main() {
       }
 
       assert.deepEqual(vErrors, []);
+      if (releaseReceipt) await releaseReceipt.finish();
     } finally { await sliceV.close(); }
+    await maskReceipt?.finish(upstream.requests);
   } finally {
     try { if (browser) await browser.close(); }
     finally {

@@ -8393,14 +8393,16 @@ def _advisory_scope_padded(box: Sandbox) -> None:
         'scope = "unreachable "')
 
 
-def _unreachable_trace_snippet(record_entry: bool) -> str:
+def _package_consumer_snippet(record_entry: bool, *, readme_failed: bool = False) -> str:
     """`check_consumer` over a synthetic directory, installer and tsc stubbed.
 
     The refused run writes a trace that records neither dcmjs build. The
     control writes one that records both. Both are otherwise a healthy
     consumer, so the only refusal is a missing URL. Deleting the
     `unreachable_problems` call inside `check_consumer` leaves the refused
-    run with nothing to print.
+    run with nothing to print. The README case gives the snippet checker a
+    nonzero exit in an otherwise healthy consumer and requires it to survive
+    through the package gate.
     """
     line = (
         "file:///tmp/consumer/node_modules/dcmjs/build/dcmjs.es.js\n"
@@ -8429,6 +8431,8 @@ def _unreachable_trace_snippet(record_entry: bool) -> str:
         "    if cmd[:3] == ['node', '--import', './trace.mjs']:\n"
         f"        (cwd / 'trace-urls.txt').write_text({line!r})\n"
         "        return CompletedProcess(cmd, 0, 'ok\\n', '')\n"
+        "    if cmd[0] == 'node' and cmd[1].endswith('/browser/readme.mjs') and cmd[2] == '--check':\n"
+        f"        return CompletedProcess(cmd, {int(readme_failed)}, '', 'missing main.js example')\n"
         "    if cmd and cmd[0] == 'node':\n"
         "        return CompletedProcess(cmd, 0, '', '')\n"
         "    return CompletedProcess(cmd, 1, '', 'unexpected command')\n"
@@ -11077,8 +11081,13 @@ GUARDS: tuple[Guard, ...] = (
                 "a provenance record with undeclared changes, a wrong "
                 "packaged VCS revision, and workspace wiring that is not the "
                 "exact path and version. F-281 also refuses built wasm package "
-                "files retaining builder-home, cargo, toolchain or checkout paths.",
+                "files retaining builder-home, cargo, toolchain or checkout paths. "
+                "For F-259, workspace or lock identity drift in the pinned "
+                "reconstruction packages, a changed inventory, an unrecorded "
+                "file, or bytes differing from their reviewed pin.",
         claims=("*",),
+        covered_by=("scripts/tests/test_pin_and_size_check.py "
+                    "(ReconstructionVendors, run by the wasm gate)",),
         probes=(
             Probe("pins.wasm-home-path", None,
                   python_snippet("wasm path leak", _wasm_paths_input(True)),
@@ -11726,7 +11735,7 @@ GUARDS: tuple[Guard, ...] = (
         file="scripts/decode_graph_check.py",
         gate="wasm",
         spec="HLD 15.2, deviation D-27, deviation D-33, deviation D-35, "
-             "story F-110, story F-202",
+             "story F-110, story F-202, story F-259",
         refuses="A decode build that links any wgpu crate, Naga, the "
                 "renderer or the viewport, a decode-worker feature set that "
                 "is not exactly F-202's ocelli-dicom, ocelli-codec, "
@@ -11755,8 +11764,13 @@ GUARDS: tuple[Guard, ...] = (
                 "a backend the shipped set keeps, a manifest whose `metal` "
                 "forwarding to wgpu is missing from the crates D-33 ships, "
                 "wasm-opt turned off, and a workspace resolve that enables a "
-                "native backend on wasm32 or drops one on the host.",
+                "native backend on wasm32 or drops one on the host. F-259 also "
+                "requires independently resolved Checks and waveform graphs "
+                "with the parser, no packages outside their approved set, "
+                "and activation only through their named parser-only features.",
         claims=("*",),
+        covered_by=("scripts/tests/test_decode_graph_check.py "
+                    "(LazyDicomReaders, run by the wasm gate)",),
         probes=(
             Probe(
                 "decode-graph.decode-worker-dep", None,
@@ -11860,9 +11874,10 @@ GUARDS: tuple[Guard, ...] = (
                     "bad = d.check_features(manifest)\n"
                     "print('\\n'.join(bad))\n"
                     "sys.exit(1 if bad else 0)\n"),
-                "volume-worker must enable exactly the F-203 volume edges "
-                "render-worker, ocelli-volume, ocelli-dicom, ocelli-codec, "
-                "ocelli-pixel and ocelli-codec/image, and nothing else",
+                "volume-worker must enable exactly the F-203 and F-251 edges "
+                "render-worker, ocelli-volume, ocelli-seg, ocelli-dicom, ocelli-codec, "
+                "ocelli-pixel, ocelli-codec/image, web-sys/WebGl2RenderingContext "
+                "and web-sys/WebGlSync, and nothing else",
                 level=1,
                 control=python_snippet(
                     "decode_graph_check.check_features, healthy",
@@ -15172,9 +15187,11 @@ GUARDS: tuple[Guard, ...] = (
                     "scripts/tests/test_video_corpus.py "
                     "(run by the `corpus-tests` gate)"),
         limit="The count moved from 43 to 46 with F-229's three decode-digest "
-              "refusals for a known syntax that has no decoder: a `.111` row "
-              "routed to a decoder, a `.111` row carrying a decode digest, and "
-              "an available row routed to the unavailable refusal. Each is "
+              "refusals for a known syntax that has no decoder: an unavailable "
+              "row routed to a decoder, an unavailable row carrying a decode "
+              "digest, and an available row routed to the unavailable refusal. "
+              "The tests supply a stub unavailable syntax after F-259 added "
+              "JPEG XL JPEG Recompression to the available routes. Each is "
               "covered by `UnavailableDecodeDigests` in "
               "`scripts/tests/test_corpus_check.py` rather than by a sandbox "
               "probe, because the function imports "
@@ -15252,7 +15269,8 @@ GUARDS: tuple[Guard, ...] = (
         gate="corpus-tests",
         spec="`corpus/README.md`, the generator's recorded tool versions",
         refuses="A manifest whose header is not the recorded column set, and "
-                "a `--case` naming a case the generator does not have.",
+                "a `--case` naming a case the generator does not have, and "
+                "an F-242 MPEG-2 benchmark pool with unrelated DICOM input.",
         claims=("*",),
         covered_by=("scripts/tests/test_corpus_synth.py "
                     "(run by the `corpus-tests` gate)",
@@ -15302,7 +15320,9 @@ GUARDS: tuple[Guard, ...] = (
               "in `scripts/tests/test_video_synth.py`. The fourth is the "
               "`video_manifest_rows` return, which builds the manifest rows "
               "and is caught by the scan's return-list shape rather than "
-              "being a refusal of its own.",
+              "being a refusal of its own. F-242 adds a separate MPEG-2 "
+              "benchmark pool. Its test supplies an H.264 file in the "
+              "pool and requires refusal before encoder acquisition.",
     ),
     Guard(
         id="video-synth",
@@ -15338,7 +15358,10 @@ GUARDS: tuple[Guard, ...] = (
                 "outside the supported set and a MONOCHROME2 photometric "
                 "outside the four MPEG-2 video syntaxes, a program stream "
                 "with no MPEG-2 pack header, and a decoded interlaced field "
-                "parity that differs from the source levels. Every refusal "
+                "parity that differs from the source levels. F-242 adds a "
+                "benchmark with no reordered B pictures, an interlaced "
+                "picture, or fewer closed headers than random-access points. "
+                "Every refusal "
                 "in both sets is driven by the sentence tables in "
                 "`scripts/tests/test_video_synth.py`.",
         claims=("*",),
@@ -16021,7 +16044,8 @@ GUARDS: tuple[Guard, ...] = (
                 "do not hash to. The consumer "
                 "proof must pin a render-only export on the root entry and "
                 "its absence on ./decode, so a staging edit that swaps the "
-                "two modules is refused.",
+                "two modules is refused. Packed README examples must parse "
+                "as JavaScript and import through the public package entries.",
         claims=("*",),
         probes=(
             Probe(
@@ -16202,17 +16226,31 @@ GUARDS: tuple[Guard, ...] = (
                 "packages.unreachable-trace", None,
                 python_snippet(
                     "package_check.check_consumer, trace misses dcmjs",
-                    _unreachable_trace_snippet(False)),
+                    _package_consumer_snippet(False)),
                 "does not record dcmjs/build/dcmjs.es.js",
                 level=1,
                 control=python_snippet(
                     "package_check.check_consumer, trace records dcmjs",
-                    _unreachable_trace_snippet(True)),
+                    _package_consumer_snippet(True)),
                 note="A synthetic consumer whose trace does not record the "
                      "dcmjs ES entry or the CommonJS build the smoke run "
                      "must load. The installer and the typecheck are stubbed. "
                      "The call is check_consumer, so deleting "
                      "unreachable_problems from it turns this probe red."),
+            Probe(
+                "packages.readme-examples", None,
+                python_snippet(
+                    "package_check.check_consumer, rejected README snippet",
+                    _package_consumer_snippet(True, readme_failed=True)),
+                "the packed core README JavaScript examples fail",
+                level=1,
+                control=python_snippet(
+                    "package_check.check_consumer, accepted README snippets",
+                    _package_consumer_snippet(True)),
+                note="The snippet check refuses an otherwise healthy package "
+                     "consumer. The real packages gate reads the installed "
+                     "README, and the browser proof runs its code outside "
+                     "the workspace."),
             Probe(
                 "packages.smoke-requires-dcmjs", None,
                 python_snippet(
@@ -18584,7 +18622,10 @@ GUARDS: tuple[Guard, ...] = (
         refuses="A run that reached no row, a decode that produced nothing, a "
                 "frame that never presented, a read-back still showing the "
                 "sentinel, a volume that did not load, and the environment "
-                "refusals that keep the rasteriser honest.",
+                "refusals that keep the rasteriser honest. The opt-in stable "
+                "reference also refuses incomplete invocation, drift in the "
+                "approved corpus or policies, and mismatched built, served "
+                "or browser-reported reference identity.",
         claims=("*",),
         covered_by=("tools/oracle/src/faults.mjs (23 injected faults, replayed "
                     "by tools/oracle/tests/faults.mjs on every `oracle` gate)",
@@ -18599,7 +18640,12 @@ GUARDS: tuple[Guard, ...] = (
               "catalogue still carries faults, that each still names the "
               "message fragment proving its own boundary, that "
               "tools/oracle/run.mjs still reaches the runner, and that the "
-              "count has not shrunk below the recorded 23.",
+              "count has not shrunk below the recorded 23. F-262 grew the "
+              "runner census from 22 to 34 sites. The argument suite drives "
+              "the stable-mode admission refusals. The opted-in full "
+              "development capture checks dataset, policy, build, served "
+              "assets and browser identity at their actual acquisition "
+              "boundaries. Those checks do not extend the fault inventory.",
     ),
     Guard(
         id="oracle.page",
@@ -18871,10 +18917,13 @@ GUARDS: tuple[Guard, ...] = (
         file="tools/bench/run.mjs",
         gate="bench",
         spec="HLD section 26, and `docs/lld/benchmarks.md`",
-        refuses="An argument the harness does not accept, and a runner for a "
+        refuses="An argument the harness does not accept, an undeclared "
+                "publication class or an operator-study route without the "
+                "reference variant and hardware renderer, and a runner for a "
                 "subject whose story is not in progress or done.",
         claims=("*",),
         covered_by=("tools/bench/tests/run_test.mjs (run by the `bench` gate)",
+                    "tools/bench/tests/comparison_memory_test.mjs",
                     "tools/bench/tests/comparison_video_test.mjs (run by the "
                     "`bench` gate)"),
         probes=(
@@ -18921,7 +18970,9 @@ GUARDS: tuple[Guard, ...] = (
               "missing fixture root and the require-compare-cornerstone "
               "refusal the video options joined, are driven by the two "
               "probes here and by the video mode tests in "
-              "comparison_video_test.mjs.",
+              "comparison_video_test.mjs. The scalar variant tests in "
+              "run_test.mjs reject an unknown label and an explicit variant "
+              "on every nonscalar route, with the ordinary stock control.",
     ),
     Guard(
         id="codec.wasm-runner",
@@ -19096,7 +19147,7 @@ GUARDS: tuple[Guard, ...] = (
         id="bench.viewer-work",
         file="tools/bench/src/viewer_work.mjs",
         gate="bench",
-        spec="F-216 design, the folder viewer subjects",
+        spec="F-216 design, the folder viewer subjects, and F-295's private memory marker",
         refuses="A viewer measurement that has no samples, a Part 10 element "
                 "whose length does not match its VR, a page that does not "
                 "expose the timed hooks, a scroll that delivered too few keys "
@@ -19127,8 +19178,10 @@ GUARDS: tuple[Guard, ...] = (
             "a restart left the gone sentence on the page",
             "the restart did not re-post the file",
             r"/preview carried a body \$ times while the file was held",
+            "invalid synthetic memory frame index",
         ),
-        covered_by=("tools/bench/tests/viewer_work_test.mjs",),
+        covered_by=("tools/bench/tests/viewer_work_test.mjs",
+                    "tools/bench/tests/comparison_memory_test.mjs"),
     ),
     Guard(
         id="bench.viewer-mpr-work",
@@ -19143,7 +19196,9 @@ GUARDS: tuple[Guard, ...] = (
              "machinery at the held thickness. The slice 6 fix round adds "
              "the core-module precondition, the worker-trap early ends, the "
              "slab wait's stale early end, the named tier C self-test "
-             "outcome and the per-sample tier rows",
+             "outcome and the per-sample tier rows. F-261 AC12 adds the "
+             "opt-in release pair over identical synthetic inputs, "
+             "physical tier, live plane owner and artefacts",
         refuses="A geometric slice without its stack index or without one "
                 "256 by 256 16-bit pixel block, a page that does not expose "
                 "the volume route's functions, a page with no plane control, "
@@ -19162,7 +19217,12 @@ GUARDS: tuple[Guard, ...] = (
                 "or slab posts fall outside a serial step, a self test "
                 "whose first plane never completed or whose steps do not "
                 "match the issued three, and a workload series the "
-                "residency budget cannot hold.",
+                "residency budget cannot hold. The acquired pair also "
+                "refuses an unmatched or repeated plane, a replaced "
+                "owner, a warm plane outside the synthetic series, "
+                "unreadable served artefacts, a different series file "
+                "set, a requested or reported debug profile, an unknown "
+                "or mixed tier, or changed artefacts or fixture bytes.",
         claims=(
             "a geometric slice needs its stack index",
             "a geometric slice needs one 256 by 256 16-bit pixel block",
@@ -19189,6 +19249,17 @@ GUARDS: tuple[Guard, ...] = (
             r"the page recorded \$ slab posts outside a serial step",
             r"the self test recorded \$ step samples, issued 3",
             r"the self test recorded an invalid step sample: \$",
+            r"mode \$ at \$ did not consume exactly one plane: \$",
+            r"mode \$ at \$ did not match the posted and consumed plane identity",
+            r"mode \$ at \$ replaced the warm plane owner: \$",
+            "the warm plane does not belong to the synthetic acquired series",
+            r"the viewer could not serve \$",
+            "the acquired workload does not have its exact synthetic series files",
+            "the between-slices variant requires the release viewer",
+            "the viewer process did not report release",
+            r"mode \$ page resolved tier \$ against the run tier \$",
+            "the viewer or its volume artifacts changed during the paired run",
+            "the synthetic acquired series changed during the paired run",
             # The three waits throw the pure failure builders' messages, so
             # the throw sites carry no words this scan can read and take the
             # fallback identity. The ordinals are per file and sorted by
@@ -19224,7 +19295,10 @@ GUARDS: tuple[Guard, ...] = (
               "the stale discard, the trap and the ok check that keeps an "
               "unaccepted reply from ending it as success, and the step "
               "wait's row pins the ending event's hand-off to the failure "
-              "builder over a stub page.",
+              "builder over a stub page. Acquired-pair Node controls "
+              "refuse unmatched or repeated steps and warm-owner changes. "
+              "The paired process, served artefact, series-file and "
+              "host-tier checks belong to live acquisition.",
     ),
     Guard(
         id="bench.viewer-cursor-work",
@@ -20001,22 +20075,25 @@ GUARDS: tuple[Guard, ...] = (
         id="bench.comparison",
         file="tools/bench/src/comparison.mjs",
         gate="bench",
-        spec="`.claude/plans/F-223-design.md`, the comparison mode's pure "
-             "functions, and HLD section 26",
+        spec="F-223, F-273 and F-278 comparison validation and HLD section 26",
         refuses="A comparison.json that disagrees with the code's vocabulary, "
                 "a statistic summarised over a partial sample, a process "
                 "inventory that changed between snapshots, a workload "
                 "selected by path or by first found, a footprint text with "
                 "no parsable process, and a published record carrying a key "
                 "the closed schema does not define or a value of the wrong "
-                "type.",
+                "type, including an invalid UTC instant, undeclared input "
+                "class, unproven operator-study route or invalid host conditions.",
         claims=("*",),
         covered_by=("tools/bench/tests/comparison_test.mjs",),
         limit="The runtime composition adds seven refusal sites: closed "
               "condition insertion, duplicate-condition rejection, paired "
               "cold/warm labels and the typed memory upper-bound child. "
               "Permanent literal fixtures cover missing, unknown, duplicate "
-              "and wrong-sample cases, with unchanged statistic thresholds.",
+              "and wrong-sample cases, with unchanged statistic thresholds. "
+              "F-273's comparison tests exercise the closed record, exact "
+              "asset and actor inventories, informative precheck and the "
+              "read-only legacy renderer.",
     ),
     Guard(
         id="bench.colour-frame",
@@ -20087,12 +20164,13 @@ GUARDS: tuple[Guard, ...] = (
         id="bench.comparison-runtime",
         file="tools/bench/src/comparison_run.mjs",
         gate="bench",
-        spec="F-223 equipped comparison lifecycle, clocks and privacy",
+        spec="F-223, F-273 and F-278 equipped comparison lifecycle, clocks and privacy",
         refuses="Missing inputs or pinned tools, invalid observed clocks, "
                 "unobserved pixels or process inventories, malformed comparator "
                 "verdicts or incoherent process exit/output channels, different browser "
                 "identities, failed trials, source changes, private output, "
-                "invalid publication and incomplete resource cleanup.",
+                "invalid publication, undeclared input class or unsupported "
+                "operator-study route, and incomplete resource cleanup.",
         claims=("*",),
         probes=(
             Probe(
@@ -20130,8 +20208,14 @@ GUARDS: tuple[Guard, ...] = (
                      "split_hld's."),
         ),
         covered_by=("tools/bench/tests/comparison_run_test.mjs",
-                    "tools/bench/tests/comparison_page_test.mjs"),
-        limit="Permanent Node controls exercise clock origins, per-side trial "
+                    "tools/bench/tests/comparison_page_test.mjs",
+                    "tools/bench/tests/comparison_memory_test.mjs",
+                    "tools/bench/tests/comparison_sampler_context_test.mjs"),
+        limit="F-295 synthetic selector, phase clock and cohort refusals have "
+              "permanent memory and sampler-context tests. Release predicates "
+              "have opted-in real-browser controls. No floor-only run claims "
+              "host footprint or real release evidence. "
+              "Permanent Node controls exercise clock origins, per-side trial "
               "counts, privacy, failed CT preconditions, signal cleanup, "
               "retained environment and invalid-publication refusals, and "
               "setup-only CPU coherence retries through actual orchestration. "
@@ -20151,7 +20235,9 @@ GUARDS: tuple[Guard, ...] = (
               "refusal fired, and no equipped timing acceptance follows. "
               "The video mode's missing fixture root is probed in this "
               "harness through the real controller, which refuses before it "
-              "acquires anything.",
+              "acquires anything. F-273's controlled runner and browser "
+              "cases cover the staged build identity, displayed-route "
+              "observations, refusal persistence and owned page setup.",
     ),
 
     # -- the F-241 video benchmark subjects --------------------------------
@@ -20163,7 +20249,8 @@ GUARDS: tuple[Guard, ...] = (
         refuses="An identity read from anything but an opaque actual canvas "
                 "pixel or a marker without its neutral witness, a seek "
                 "definition outside a safe frame count and seed, a seek fold "
-                "without all fifty observations or with an invalid one, and "
+                "without all fifty observations, with an invalid one, or "
+                "whose valid-looking requests bypass F-242's seeded order, and "
                 "a cine fold without its full ten-second window or with an "
                 "invalid presentation row.",
         claims=("*",),
@@ -20284,7 +20371,8 @@ GUARDS: tuple[Guard, ...] = (
                        "page never showed."),
         ),
         covered_by=("tools/bench/tests/video_playback_metrics_test.mjs "
-                    "(run by the `bench` gate)",),
+                    "(run by the `bench` gate)",
+                    "tools/bench/tests/mpeg2_bench_test.mjs (seeded order)"),
     ),
     Guard(
         id="bench.video-fixture",
@@ -20990,6 +21078,40 @@ GUARDS: tuple[Guard, ...] = (
               "only in an authorized acquisition.",
     ),
     Guard(
+        id="bench.mpeg2-runner",
+        file="tools/bench/src/runners/codec_mpeg2_decode.mjs",
+        gate="bench",
+        spec="F-242 AC16 through AC18, synthetic MPEG-2 benchmark admission",
+        refuses="A mismatched descriptor, GOP or independent gold identity, "
+                "unqualified fixture provenance or bytes, a native result "
+                "from an unqualified executable session, invalid timing "
+                "or an incorrectly presented seek, and a browser version "
+                "that changes mid-observation.",
+        claims=("*",),
+        covered_by=("tools/bench/tests/mpeg2_bench_test.mjs (bench gate)",),
+        limit="The CPU controls exercise mismatched workload, missing or "
+              "wrong physical identities and wrong native source receipts. "
+              "Hosted process lifecycle, build, sampled RSS and browser "
+              "version checks run during an explicit release acquisition.",
+    ),
+    Guard(
+        id="bench.mpeg2-browser",
+        file="tools/bench/src/mpeg2_bench_browser.mjs",
+        gate="bench",
+        spec="F-242 AC17 and AC18, production library and pinned reference",
+        refuses="A cine without its physical seed or full interval, absent "
+                "fixture delivery, wrong worker frame count or canvas "
+                "identity, an unqualified local H.264 control, or a "
+                "different Chrome version across the two sides.",
+        claims=("*",),
+        covered_by=("tools/bench/tests/mpeg2_bench_test.mjs (bench gate)",
+                    "tools/bench/tests/comparison_video_test.mjs (bench gate)"),
+        limit="The CPU controls reject bad cine inputs and exercise the "
+              "actual reference page's File and media-error lifecycle. "
+              "The native worker, Chrome canvas and local H.264 positive "
+              "control require the explicit built browser acquisition.",
+    ),
+    Guard(
         id="bench.video-runner",
         file="tools/bench/src/runners/viewer_video_playback.mjs",
         gate="bench",
@@ -21155,7 +21277,8 @@ GUARDS: tuple[Guard, ...] = (
                 "with no open viewport, a viewport whose video element did "
                 "not start playing, an identity reader the harness never "
                 "installed, a viewport with no visible canvas, and a canvas "
-                "smaller than the identity marker and its neutral witness.",
+                "smaller than the identity marker and its neutral witness, "
+                "or an F-242 local-file observation with no File selected.",
         claims=("*",),
         probes=(
             Probe("bench.video-page.play-not-open",
@@ -21210,7 +21333,7 @@ GUARDS: tuple[Guard, ...] = (
         ),
         covered_by=("tools/bench/tests/comparison_video_test.mjs "
                     "(run by the `bench` gate)",),
-        limit="All five refusals are reached without a browser. Two, the "
+        limit="All six refusals are reached without a browser. Two, the "
               "accepted identity reader the page never received and the "
               "video element that never started playing, are driven red in "
               "plain Node by `comparison_video_test.mjs`, which runs the "
@@ -21219,7 +21342,8 @@ GUARDS: tuple[Guard, ...] = (
               "presented identity with no visible canvas and a canvas "
               "smaller than the marker, are probed here through the same "
               "kind of realm. The equipped comparison runs drive the real "
-              "page itself.",
+              "page itself. F-242 also tests missing File selection and "
+              "the local media error path in the same labelled realm.",
     ),
     Guard(
         id="oracle.comparison-voi-adapter",
@@ -21235,6 +21359,32 @@ GUARDS: tuple[Guard, ...] = (
               "selectors, existing arrays, unknown strings and absent values. "
               "The separate browser control observes the real next-frame "
               "commit. No package source or default budget is changed.",
+    ),
+    Guard(
+        id="oracle.comparison-build-variant",
+        file="tools/oracle/build-page.mjs",
+        gate="bench",
+        spec="F-273 stock and selected reference build identity",
+        refuses="A comparison variant outside stock and reference.",
+        claims=("*",),
+        covered_by=("tools/bench/tests/comparison_page_test.mjs",),
+        limit="The tests use controlled builds and exact manifest identity. "
+              "An equipped study needs the reviewed browser acquisition.",
+    ),
+    Guard(
+        id="oracle.comparison-reference-loader",
+        file="tools/oracle/page/reference_loader.mjs",
+        gate="bench",
+        spec="F-273 scalar admission, modality ownership and exact pixel views",
+        refuses="Duplicate installation, an unsupported stored or display "
+                "domain, invalid raw rescale, wrong image ownership, an "
+                "inconsistent view, repeated scaling or nonfinite samples.",
+        claims=("*",),
+        covered_by=("tools/bench/tests/reference_loader_component_test.mjs",
+                    "tools/bench/tests/comparison_page_test.mjs"),
+        limit="The component controls use synthetic input and a delegate. "
+              "The explicit browser checks bind the actual upload, rendered "
+              "pixels and current visible image on the pinned reference.",
     ),
     Guard(
         id="oracle.comparison-page",
@@ -21253,6 +21403,21 @@ GUARDS: tuple[Guard, ...] = (
               "The page refusals need the equipped browser and synthetic "
               "functional checks, not a floor-only Node test. Positive actual "
               "canvas capture does not demonstrate every defensive refusal.",
+    ),
+    Guard(
+        id="bench.synthetic-memory",
+        file="tools/bench/src/comparison_memory.mjs",
+        gate="bench",
+        spec="F-295 AC1 and AC2, complete matched synthetic process cohorts",
+        refuses="A missing product process, absent workload phase, invalid "
+                "sample interval, unconfirmed release or changed browser identity.",
+        claims=("*",),
+        covered_by=("tools/bench/tests/comparison_memory_test.mjs",),
+        limit="Permanent controls use explicit fictional process receipts and "
+              "exercise the actual controller with injected acquisition. Real "
+              "browser execution and macOS footprint collection remain separate "
+              "acceptance evidence. No synthetic result qualifies the held "
+              "equipped comparison.",
     ),
     Guard(
         id="bench.colour-comparison",
@@ -21288,6 +21453,41 @@ GUARDS: tuple[Guard, ...] = (
               "export what the probe imports. Constructing that state needs a "
               "broken wasm-pack build and its generated artefact, neither of "
               "which exists in the tracked disposable sandbox.",
+    ),
+
+    # -- F-262 workflow qualification --------------------------------------
+    Guard(
+        id="video.portable-scrubber-fixtures",
+        file="scripts/mpeg2_scrubber_fixtures.py",
+        gate="corpus-tests",
+        spec="F-262 AC4 and the hosted CPU addendum, portable synthetic ES "
+             "and TS Scrubber inputs",
+        refuses="An MPEG-2 Scrubber fixture whose workload, presentation "
+                "markers, Part 10 fields, encapsulated bytes, source hashes, "
+                "output hashes, independent probe, encoder versions or final "
+                "manifest disagree with the verified fixture pair.",
+        claims=("*",),
+        covered_by=("scripts/tests/test_video_corpus.py",),
+        limit="The standing corpus-tests suite drives case-definition drift "
+              "and swapped independent markers without encoding. The full "
+              "portable preparation separately verifies positive ES and TS "
+              "files and records the real generator and decoder identities. "
+              "The pure tests do not drive every I/O refusal individually.",
+    ),
+    Guard(
+        id="oracle.stable-reference-build",
+        file="tools/oracle/build-stable-page.mjs",
+        gate="oracle",
+        spec="F-262 AC7, isolated pinned-development reference identity",
+        refuses="A reference whose lock, profile manifest, installed package "
+                "versions, codec assets, dependency paths or worker decoder "
+                "graph differ from the declared development profile.",
+        claims=("*",),
+        covered_by=("tools/oracle/tests/args_test.mjs",),
+        limit="The argument suite drives the lock refusal before any build "
+              "output can be created. Inspecting positive package, binary "
+              "and worker-graph identity requires the explicit isolated "
+              "reference install. The incumbent reference is unaffected.",
     ),
 
     # -- declared out of scope, with the reason -----------------------------
@@ -21362,6 +21562,24 @@ GUARDS: tuple[Guard, ...] = (
                "repository. `content.spike-output` guards the output "
                "DIRECTORY, which is not a backstop for these refusals, so "
                "nothing watches them go red.",
+    ),
+    Guard(
+        id="bench.viewer-fusion-work",
+        file="tools/bench/src/viewer_fusion_work.mjs",
+        gate="bench",
+        spec="F-254 AC16, matching page-applied replies for prepared first "
+             "frames and serial warmed opacity changes on an equipped tier",
+        refuses="An overlapping fusion timing request, or an acquisition "
+                "that has no qualified figure for the requested tier.",
+        claims=(
+            "a fusion timing request is already unresolved",
+            "F-254 unqualified acquisition",
+        ),
+        covered_by=("tools/bench/tests/viewer_fusion_work_test.mjs",),
+        limit="The overlap control executes the actual page-evaluation "
+              "callback in an isolated realm. The figure control drives "
+              "the production result boundary with valid and invalid "
+              "sample groups. Equipped tier durations run separately.",
     ),
 )
 

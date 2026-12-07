@@ -1,0 +1,3576 @@
+{
+  "workflows": [
+    {
+      "workflow": "stack-acquisition-corners",
+      "moreRow": "stack-viewing",
+      "features": [
+        "F-267"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No qualifying CPU result is recorded for this route in this inventory."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Read acquisition facts in the image corners",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#toggle-corners",
+      "cases": [
+        {
+          "invocation": "corners/default",
+          "case": "acquired-corner-keeps-painted-frame-facts",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/corners.mjs",
+          "providerScope": "stack-ui-canvas"
+        }
+      ]
+    },
+    {
+      "workflow": "window-colour-region",
+      "moreRow": "image-colour",
+      "features": [
+        "F-279"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "available",
+          "reason": "The tested Folder RGB frame used its luminance region to adjust the CPU preview.",
+          "evidence": {
+            "invocation": "colour/default",
+            "case": "folder-rgb-region-native-canvas",
+            "source": "local"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Window a local colour image from a region",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#tool-wlregion",
+      "cases": [
+        {
+          "invocation": "colour/default",
+          "case": "folder-rgb-region-native-canvas",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/colour.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "roi-measurement-tools",
+      "moreRow": "measurements-roi",
+      "features": [
+        "F-263"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "available",
+          "reason": "The tested Folder Circle ROI displayed the native CPU measurement and region statistics.",
+          "evidence": {
+            "invocation": "marks-tools/default",
+            "case": "folder-circle-native-statistics",
+            "source": "local"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Place and read local measurements",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#tool-circle",
+      "cases": [
+        {
+          "invocation": "marks-tools/default",
+          "case": "folder-circle-native-statistics",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/marks-tools.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "roi-etdrs-grid",
+      "moreRow": "measurements-roi",
+      "features": [
+        "F-263"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No qualifying CPU result is recorded for this route in this inventory."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Place an ETDRS grid",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#tool-etdrs",
+      "cases": [
+        {
+          "invocation": "marks-tools/default",
+          "case": "folder-etdrs-held-svg-and-readout",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/marks-tools.mjs",
+          "providerScope": "etdrs-ui-svg"
+        }
+      ]
+    },
+    {
+      "workflow": "roi-drag-probe",
+      "moreRow": "measurements-roi",
+      "features": [
+        "F-263"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No qualifying CPU result is recorded for this route in this inventory."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Read pixels with the drag probe",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#tool-dragprobe",
+      "cases": [
+        {
+          "invocation": "marks-tools/default",
+          "case": "folder-drag-probe-visible-native-values",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/marks-tools.mjs",
+          "providerScope": "native-value-ui"
+        }
+      ]
+    },
+    {
+      "workflow": "stack-planar-rotation",
+      "moreRow": "measurements-roi",
+      "features": [
+        "F-283"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No qualifying CPU result is recorded for this route in this inventory."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Rotate a local acquired image in its plane",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#tool-rotate-planar",
+      "cases": [
+        {
+          "invocation": "view-tools/default",
+          "case": "folder-acquired-planar-rotation",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/view-tools.mjs",
+          "providerScope": "stack-ui-canvas"
+        }
+      ]
+    },
+    {
+      "workflow": "stack-magnify-lens",
+      "moreRow": "measurements-roi",
+      "features": [
+        "F-283"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No qualifying CPU result is recorded for this route in this inventory."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Place a magnifying lens on a local image",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#toggle-lens",
+      "cases": [
+        {
+          "invocation": "view-tools/folder-lens",
+          "case": "folder-acquired-lens-place-invert-remove",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/view-tools.mjs",
+          "providerScope": "stack-ui-canvas"
+        }
+      ]
+    },
+    {
+      "workflow": "linked-slice-intersection",
+      "moreRow": "measurements-roi",
+      "features": [
+        "F-283"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No qualifying CPU result is recorded for this route in this inventory."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Show the intersection of local image planes",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#toggle-sliceinter",
+      "cases": [
+        {
+          "invocation": "view-tools/default",
+          "case": "folder-linked-slice-intersection",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/view-tools.mjs",
+          "providerScope": "native-link-svg"
+        }
+      ]
+    },
+    {
+      "workflow": "linked-overlay-grid",
+      "moreRow": "measurements-roi",
+      "features": [
+        "F-283"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No qualifying CPU result is recorded for this route in this inventory."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Show the overlay grid",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#toggle-overlaygrid",
+      "cases": [
+        {
+          "invocation": "view-tools/default",
+          "case": "folder-linked-overlay-grid",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/view-tools.mjs",
+          "providerScope": "native-link-svg"
+        }
+      ]
+    },
+    {
+      "workflow": "annotation-erase",
+      "moreRow": "measurements-roi",
+      "features": [
+        "F-284"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No qualifying CPU result is recorded for this route in this inventory."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Erase a local image annotation",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#tool-eraser",
+      "cases": [
+        {
+          "invocation": "marks-history/default",
+          "case": "folder-annotation-erase-and-restore",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/marks-history.mjs",
+          "providerScope": "folder-annotation-svg"
+        }
+      ]
+    },
+    {
+      "workflow": "annotation-sculpt",
+      "moreRow": "measurements-roi",
+      "features": [
+        "F-284"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No qualifying CPU result is recorded for this route in this inventory."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Sculpt a local image contour",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#tool-sculpt",
+      "cases": [
+        {
+          "invocation": "marks-history/default",
+          "case": "folder-contour-sculpt-history",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/marks-history.mjs",
+          "providerScope": "folder-annotation-svg"
+        }
+      ]
+    },
+    {
+      "workflow": "annotation-undo-redo",
+      "moreRow": "measurements-roi",
+      "features": [
+        "F-284"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No qualifying CPU result is recorded for this route in this inventory."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Undo and redo local annotation changes",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#undo-button",
+      "cases": [
+        {
+          "invocation": "marks-history/default",
+          "case": "folder-annotation-undo-redo-chronology",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/marks-history.mjs",
+          "providerScope": "folder-annotation-svg"
+        }
+      ]
+    },
+    {
+      "workflow": "stack-one-to-one",
+      "moreRow": "one-to-one-viewing",
+      "features": [
+        "F-204"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No qualifying CPU result is recorded for this route in this inventory."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "View one stored pixel at one device pixel",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#one-to-one",
+      "cases": [
+        {
+          "invocation": "one-to-one/default",
+          "case": "local-stack-one-to-one-square-pixels",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/one-to-one.mjs",
+          "providerScope": "stack-ui-canvas"
+        }
+      ]
+    },
+    {
+      "workflow": "stack-interpolation-nearest-linear",
+      "moreRow": "display-interpolation",
+      "features": [
+        "F-246"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb",
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "available",
+          "reason": "Nearest and Linear were observed on CPU for local and DICOMweb stacks. The DICOMweb stack kept Linear on the next frame.",
+          "evidence": {
+            "invocation": "interpolation/default",
+            "case": "dicomweb-linear-frame-publication",
+            "source": "dicomweb"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Choose Nearest or Linear for a stack",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": ".cell[data-cell=\"0\"] viewer-select:has(.interp-select) button[role=\"combobox\"]",
+      "cases": [
+        {
+          "invocation": "interpolation/default",
+          "case": "dicomweb-linear-frame-publication",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/interpolation.mjs",
+          "tier": "C"
+        },
+        {
+          "invocation": "interpolation/default",
+          "case": "folder-linear-and-nearest",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/interpolation.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "acquired-between-slices",
+      "moreRow": "between-slice-viewing",
+      "features": [
+        "F-261"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb",
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "available",
+          "reason": "An admitted DICOMweb stack blended adjacent planes on WebGPU. The local Tier A route remains unmeasured.",
+          "evidence": {
+            "invocation": "mpr/default",
+            "case": "remote-acquired-between-slices",
+            "source": "dicomweb"
+          }
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No WebGL2 result is qualified for this route."
+        },
+        "C": {
+          "state": "available",
+          "reason": "An admitted local stack blended adjacent planes on CPU. The DICOMweb Tier C route remains unmeasured.",
+          "evidence": {
+            "invocation": "mpr/default",
+            "case": "local-acquired-between-slices",
+            "source": "local"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Blend adjacent acquired planes",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "[data-between-slices]",
+      "cases": [
+        {
+          "invocation": "mpr/default",
+          "case": "remote-acquired-between-slices",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/mpr.mjs",
+          "tier": "A"
+        },
+        {
+          "invocation": "mpr/default",
+          "case": "local-acquired-between-slices",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/mpr.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "acquired-between-lifecycle",
+      "moreRow": "between-slice-viewing",
+      "features": [
+        "F-261"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No qualifying CPU result is recorded for this route in this inventory."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Retain between-slice state across view changes",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "[data-between-slices-position]",
+      "cases": [
+        {
+          "invocation": "mpr/default",
+          "case": "folder-between-slices-position-lifecycle",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/mpr.mjs",
+          "providerScope": "folder-mpr-lifecycle"
+        }
+      ]
+    },
+    {
+      "workflow": "dicom-overlay-planes",
+      "moreRow": "dicom-overlays-shutters",
+      "features": [
+        "F-247"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb",
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "available",
+          "reason": "The tested Folder and DICOMweb CPU stacks showed and hid the overlay on the addressed frames.",
+          "evidence": {
+            "invocation": "worker/default",
+            "case": "dicomweb-overlay-resident-and-fresh-toggle",
+            "source": "dicomweb"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Show and hide DICOM overlay planes",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#toggle-overlays",
+      "cases": [
+        {
+          "invocation": "worker/default",
+          "case": "dicomweb-overlay-resident-and-fresh-toggle",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/worker.mjs",
+          "tier": "C"
+        },
+        {
+          "invocation": "overlays/default",
+          "case": "local-overlay-same-frame-toggle-and-frame-step",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/overlays.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "dicom-display-shutter",
+      "moreRow": "dicom-overlays-shutters",
+      "features": [
+        "F-247"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb",
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "available",
+          "reason": "The tested Folder and DICOMweb CPU images showed, hid and restored the shutter.",
+          "evidence": {
+            "invocation": "remote-display/default",
+            "case": "dicomweb-shutter-toggle-and-invert",
+            "source": "dicomweb"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Show and hide a DICOM display shutter",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#toggle-overlays",
+      "cases": [
+        {
+          "invocation": "remote-display/default",
+          "case": "dicomweb-shutter-toggle-and-invert",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/remote-display.mjs",
+          "tier": "C"
+        },
+        {
+          "invocation": "overlays/default",
+          "case": "local-shutter-toggle-and-invert",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/overlays.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "patient-cursor-stack",
+      "moreRow": "linked-patient-cursor",
+      "features": [
+        "F-252"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No WebGPU result is qualified for this route."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No WebGL2 result is qualified for this route."
+        },
+        "C": {
+          "state": "available",
+          "reason": "The local CPU canvas settled on the matching slice and showed the cursor.",
+          "evidence": {
+            "invocation": "cursor/default",
+            "case": "local-stack-patient-cursor",
+            "source": "local"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Follow the patient point on a local stack",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#toggle-cursor",
+      "cases": [
+        {
+          "invocation": "cursor/default",
+          "case": "local-stack-patient-cursor",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/cursor.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "patient-cursor-mpr",
+      "moreRow": "linked-patient-cursor",
+      "features": [
+        "F-252"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "available",
+          "reason": "On the tested local CPU preset, an axial patient point moved both linked planes and drew their crosshairs.",
+          "evidence": {
+            "invocation": "cursor/default",
+            "case": "local-mpr-axial-point-to-two-named-planes",
+            "source": "local"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Follow the patient point on a local MPR plane",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#toggle-cursor",
+      "cases": [
+        {
+          "invocation": "cursor/default",
+          "case": "local-mpr-axial-point-to-two-named-planes",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/cursor.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "histogram-image",
+      "moreRow": "image-histogram",
+      "features": [
+        "F-248"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No qualifying CPU result is recorded for this route in this inventory."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "View an image histogram",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#toggle-inspector",
+      "cases": [
+        {
+          "invocation": "histogram/default",
+          "case": "local-image-histogram-follow-frame",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/histogram.mjs",
+          "providerScope": "native-histogram-panel"
+        }
+      ]
+    },
+    {
+      "workflow": "histogram-region",
+      "moreRow": "image-histogram",
+      "features": [
+        "F-248"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No qualifying CPU result is recorded for this route in this inventory."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "View a region histogram",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#tool-rect",
+      "cases": [
+        {
+          "invocation": "histogram/default",
+          "case": "local-rectangle-histogram-delete",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/histogram.mjs",
+          "providerScope": "native-histogram-panel"
+        }
+      ]
+    },
+    {
+      "workflow": "ecg-local",
+      "moreRow": "waveform-viewing",
+      "features": [
+        "F-265"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "not-applicable",
+          "reason": "The local ECG chart uses Canvas2D."
+        },
+        "B": {
+          "state": "not-applicable",
+          "reason": "The local ECG chart uses Canvas2D."
+        },
+        "C": {
+          "state": "not-applicable",
+          "reason": "The local ECG chart uses Canvas2D."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "View a local ECG waveform",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#series-list button:has(.meta > span:text-is(\"Trace synthetic\"))",
+      "cases": [
+        {
+          "invocation": "waveform/default",
+          "case": "local-ecg-three-lane-chart",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/waveform.mjs",
+          "providerScope": "waveform-ui"
+        }
+      ]
+    },
+    {
+      "workflow": "ecg-remote",
+      "moreRow": "waveform-viewing",
+      "features": [
+        "F-265"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb"
+      ],
+      "tiers": {
+        "A": {
+          "state": "not-applicable",
+          "reason": "The DICOMweb ECG chart is a waveform display outside the image rendering tiers."
+        },
+        "B": {
+          "state": "not-applicable",
+          "reason": "The DICOMweb ECG chart is a waveform display outside the image rendering tiers."
+        },
+        "C": {
+          "state": "not-applicable",
+          "reason": "The DICOMweb ECG chart is a waveform display outside the image rendering tiers."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "View a DICOMweb ECG waveform",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#remote-display",
+      "cases": [
+        {
+          "invocation": "remote-waveform/dpr-1",
+          "case": "dicomweb-ecg-three-lane-chart",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/remote-waveform.mjs",
+          "providerScope": "waveform-ui"
+        }
+      ]
+    },
+    {
+      "workflow": "ecg-readout-caliper",
+      "moreRow": "waveform-viewing",
+      "features": [
+        "F-265"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb",
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "not-applicable",
+          "reason": "The waveform readout and Caliper operate on the ECG chart outside the image rendering tiers."
+        },
+        "B": {
+          "state": "not-applicable",
+          "reason": "The waveform readout and Caliper operate on the ECG chart outside the image rendering tiers."
+        },
+        "C": {
+          "state": "not-applicable",
+          "reason": "The waveform readout and Caliper operate on the ECG chart outside the image rendering tiers."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Read calibrated ECG points and intervals",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#ecg-controls button:text-is(\"Caliper\")",
+      "cases": [
+        {
+          "invocation": "remote-waveform/dpr-1",
+          "case": "dicomweb-calibrated-hover",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/remote-waveform.mjs",
+          "providerScope": "waveform-ui"
+        },
+        {
+          "invocation": "remote-waveform/dpr-1",
+          "case": "dicomweb-ecg-native-caliper",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/remote-waveform.mjs",
+          "providerScope": "waveform-ui"
+        },
+        {
+          "invocation": "waveform-readouts/default",
+          "case": "folder-skewed-calibrated-hover",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/waveform-readouts.mjs",
+          "providerScope": "waveform-ui"
+        },
+        {
+          "invocation": "waveform/default",
+          "case": "local-ecg-held-record-caliper",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/waveform.mjs",
+          "providerScope": "waveform-ui"
+        }
+      ]
+    },
+    {
+      "workflow": "mpr-dicomweb",
+      "moreRow": "multiplanar-reconstruction",
+      "features": [
+        "F-203"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb"
+      ],
+      "tiers": {
+        "A": {
+          "state": "available",
+          "reason": "The sagittal plane appeared on the WebGPU canvas with the DICOMweb source held.",
+          "evidence": {
+            "invocation": "mpr/default",
+            "case": "remote-acquired-sagittal-plane",
+            "source": "dicomweb"
+          }
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No WebGL2 result is qualified for this route."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No CPU result is qualified for this route."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Open a DICOMweb series in MPR",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": ".cell.active .mpr-bar viewer-select:has(.mpr-select) button[role=\"combobox\"]",
+      "cases": [
+        {
+          "invocation": "mpr/default",
+          "case": "remote-acquired-sagittal-plane",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/mpr.mjs",
+          "tier": "A"
+        }
+      ]
+    },
+    {
+      "workflow": "mpr-local",
+      "moreRow": "multiplanar-reconstruction",
+      "features": [
+        "F-203"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "available",
+          "reason": "The WebGPU worker drew the Coronal plane from the tested local stack.",
+          "evidence": {
+            "invocation": "mpr/default",
+            "case": "folder-coronal-six-fitted-pixels",
+            "source": "local"
+          }
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No qualifying CPU result is recorded for this route in this inventory."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Open a local series in MPR",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": ".cell.active .mpr-bar viewer-select:has(.mpr-select) button[role=\"combobox\"]",
+      "cases": [
+        {
+          "invocation": "mpr/default",
+          "case": "folder-coronal-six-fitted-pixels",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/mpr.mjs",
+          "tier": "A"
+        }
+      ]
+    },
+    {
+      "workflow": "mpr-preset",
+      "moreRow": "multiplanar-reconstruction",
+      "features": [
+        "F-203"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb",
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "available",
+          "reason": "The DICOMweb preset presented all three named planes on the tested WebGPU route.",
+          "evidence": {
+            "invocation": "mpr/default",
+            "case": "dicomweb-mpr-preset-three-planes",
+            "source": "dicomweb"
+          }
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "available",
+          "reason": "The Folder preset presented all three named planes on the tested CPU route.",
+          "evidence": {
+            "invocation": "mpr/default",
+            "case": "folder-mpr-preset-three-planes",
+            "source": "local"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Open the MPR preset",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#mpr-preset",
+      "cases": [
+        {
+          "invocation": "mpr/default",
+          "case": "dicomweb-mpr-preset-three-planes",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/mpr.mjs",
+          "tier": "A"
+        },
+        {
+          "invocation": "mpr/default",
+          "case": "folder-mpr-preset-three-planes",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/mpr.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "mpr-thick-slab",
+      "moreRow": "thick-slab-viewing",
+      "features": [
+        "F-253"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb",
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "available",
+          "reason": "All four blends were observed on compatible local and DICOMweb WebGPU axial volumes.",
+          "evidence": {
+            "invocation": "slab/remote-four-blends",
+            "case": "dicomweb-axial-four-blends",
+            "source": "dicomweb"
+          }
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "unavailable",
+          "reason": "A forced local CPU check preserved the centre plane and refused thickness above 0 mm. The DICOMweb route is unmeasured.",
+          "refusal": "tier-c-unavailable",
+          "evidence": {
+            "invocation": "slab/default",
+            "case": "local-axial-thick-slab-unavailable",
+            "source": "local"
+          },
+          "evidenceMode": "forced-refusal"
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Change slab thickness and blend",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": ".mpr-thickness",
+      "cases": [
+        {
+          "invocation": "slab/remote-four-blends",
+          "case": "dicomweb-axial-four-blends",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/slab.mjs",
+          "tier": "A"
+        },
+        {
+          "invocation": "slab/default",
+          "case": "local-axial-four-blends",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/slab.mjs",
+          "tier": "A"
+        },
+        {
+          "invocation": "slab/default",
+          "case": "local-axial-thick-slab-unavailable",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/slab.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "fusion-local-local",
+      "moreRow": "volume-fusion",
+      "features": [
+        "F-254"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "available",
+          "reason": "Two resident local series fused on WebGPU.",
+          "evidence": {
+            "invocation": "fusion/configured-tier",
+            "case": "local-two-cell-fusion",
+            "source": "local"
+          }
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "Ordinary Tier B remains unmeasured. Local fusion passed on physical WebGL2 with WebGPU disabled for the check."
+        },
+        "C": {
+          "state": "unavailable",
+          "reason": "A forced CPU check refused fusion and kept the acquired image.",
+          "refusal": "tier-c-unavailable",
+          "evidence": {
+            "invocation": "fusion/configured-tier",
+            "case": "local-two-cell-fusion",
+            "source": "local"
+          },
+          "evidenceMode": "forced-refusal"
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Fuse two local series",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": ".cell[data-cell=\"0\"] viewer-select:has(.fusion-overlay) button[role=\"combobox\"]",
+      "cases": [
+        {
+          "invocation": "fusion/configured-tier",
+          "case": "local-two-cell-fusion",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/fusion.mjs",
+          "tier": "A"
+        },
+        {
+          "invocation": "fusion/configured-tier",
+          "case": "local-two-cell-fusion",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/fusion.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "fusion-presentation-controls",
+      "moreRow": "volume-fusion",
+      "features": [
+        "F-254"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "available",
+          "reason": "Changing opacity repainted the fusion on WebGPU.",
+          "evidence": {
+            "invocation": "fusion/configured-tier",
+            "case": "local-fusion-opacity-published",
+            "source": "local"
+          }
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "Ordinary Tier B remains unmeasured. Changing opacity repainted the fusion on physical WebGL2 with WebGPU disabled for the check."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No CPU result is qualified for this route."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Change local fusion opacity",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "input[aria-label=\"Fusion overlay opacity\"]",
+      "cases": [
+        {
+          "invocation": "fusion/configured-tier",
+          "case": "local-fusion-opacity-published",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/fusion.mjs",
+          "tier": "A"
+        }
+      ]
+    },
+    {
+      "workflow": "fusion-dicomweb-overlay",
+      "moreRow": "volume-fusion",
+      "features": [
+        "F-254"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb"
+      ],
+      "tiers": {
+        "A": {
+          "state": "available",
+          "reason": "The DICOMweb overlay fused with its local base on WebGPU.",
+          "evidence": {
+            "invocation": "fusion/direct-remote",
+            "case": "dicomweb-overlay-on-local-base",
+            "source": "dicomweb"
+          }
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No qualifying CPU result is recorded for this route in this inventory."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Fuse a DICOMweb overlay onto a local volume",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#remote-fusion",
+      "cases": [
+        {
+          "invocation": "fusion/direct-remote",
+          "case": "dicomweb-overlay-on-local-base",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/fusion.mjs",
+          "tier": "A"
+        }
+      ]
+    },
+    {
+      "workflow": "volume-ray",
+      "moreRow": "volume-rendering",
+      "features": [
+        "F-255"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb",
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "available",
+          "reason": "Local and DICOMweb 3D entry both settled on WebGPU.",
+          "evidence": {
+            "invocation": "volume-ray/default",
+            "case": "remote-volume-ray",
+            "source": "dicomweb"
+          }
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No WebGL2 result is qualified for this route."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No CPU result is qualified for this route."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Open a volume in the 3D view",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": ".cell.active .mpr-bar viewer-select:has(.mpr-select) button[role=\"combobox\"]",
+      "cases": [
+        {
+          "invocation": "volume-ray/default",
+          "case": "remote-volume-ray",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/volume-ray.mjs",
+          "tier": "A"
+        },
+        {
+          "invocation": "volume-ray/default",
+          "case": "local-volume-ray",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/volume-ray.mjs",
+          "tier": "A"
+        }
+      ]
+    },
+    {
+      "workflow": "volume-ray-camera",
+      "moreRow": "volume-rendering",
+      "features": [
+        "F-255"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "available",
+          "reason": "Each gesture repainted the same WebGPU volume. Reset restored the fitted bitmap.",
+          "evidence": {
+            "invocation": "volume-ray/default",
+            "case": "local-volume-ray-camera",
+            "source": "local"
+          }
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No WebGL2 result is qualified for this route."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No CPU result is qualified for this route."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Move and reset the local 3D camera",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": ".cell[data-cell=\"0\"] .mpr-plane",
+      "cases": [
+        {
+          "invocation": "volume-ray/default",
+          "case": "local-volume-ray-camera",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/volume-ray.mjs",
+          "tier": "A"
+        }
+      ]
+    },
+    {
+      "workflow": "ray-opacity-colour",
+      "moreRow": "volume-appearance",
+      "features": [
+        "F-256"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "available",
+          "reason": "Local WebGPU showed the Ramp and RGB Stops changes and restored the original bitmap.",
+          "evidence": {
+            "invocation": "volume-ray/default",
+            "case": "local-ray-opacity-ramp-stops",
+            "source": "local"
+          }
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No qualifying CPU result is recorded for this route in this inventory."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Change 3D opacity and colour",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": ".cell[data-cell=\"0\"] [data-volume-appearance] viewer-select:has([data-ray-opacity]) button[role=\"combobox\"]",
+      "cases": [
+        {
+          "invocation": "volume-ray/default",
+          "case": "local-ray-opacity-ramp-stops",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/volume-ray.mjs",
+          "tier": "A"
+        }
+      ]
+    },
+    {
+      "workflow": "ray-ambient-diffuse",
+      "moreRow": "volume-appearance",
+      "features": [
+        "F-256"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "available",
+          "reason": "Local WebGPU darkened the canvas when Ambient changed. A separate calibrated gradient changed with Diffuse at 0.25 and 0.5 and restored when Diffuse returned to zero.",
+          "evidence": {
+            "invocation": "volume-ray/default",
+            "case": "local-ray-independent-ambient-and-diffuse",
+            "source": "local"
+          }
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No qualifying CPU result is recorded for this route in this inventory."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Adjust 3D ambient and diffuse shading",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": ".cell[data-cell=\"0\"] [data-volume-appearance] [data-ray-ambient]",
+      "cases": [
+        {
+          "invocation": "volume-ray/default",
+          "case": "local-ray-independent-ambient-and-diffuse",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/volume-ray.mjs",
+          "tier": "A"
+        }
+      ]
+    },
+    {
+      "workflow": "ray-patient-clipping",
+      "moreRow": "volume-appearance",
+      "features": [
+        "F-256"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "available",
+          "reason": "Local WebGPU showed the patient-space clip, flipped it and restored the unclipped bitmap.",
+          "evidence": {
+            "invocation": "volume-ray/default",
+            "case": "local-ray-patient-clip-flip-remove",
+            "source": "local"
+          }
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No qualifying CPU result is recorded for this route in this inventory."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Clip a local 3D volume in patient space",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": ".cell[data-cell=\"0\"] [data-volume-appearance] [data-ray-control=\"add\"]",
+      "cases": [
+        {
+          "invocation": "volume-ray/default",
+          "case": "local-ray-patient-clip-flip-remove",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/volume-ray.mjs",
+          "tier": "A"
+        }
+      ]
+    },
+    {
+      "workflow": "segmentation-acquired-binary",
+      "moreRow": "segmentation-display",
+      "features": [
+        "F-251"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No WebGPU result is qualified for this route."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No WebGL2 result is qualified for this route."
+        },
+        "C": {
+          "state": "available",
+          "reason": "Fill and clear were observed on the native CPU canvas.",
+          "evidence": {
+            "invocation": "segmentation/default",
+            "case": "acquired-binary-fill-clear",
+            "source": "local"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Acquired BINARY SEG",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#acquired-seg-apply",
+      "cases": [
+        {
+          "invocation": "segmentation/default",
+          "case": "acquired-binary-fill-clear",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/segmentation.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "segmentation-mpr-planar",
+      "moreRow": "segmentation-display",
+      "features": [
+        "F-251"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No WebGPU result is qualified for this route."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No WebGL2 result is qualified for this route."
+        },
+        "C": {
+          "state": "available",
+          "reason": "Outline and clear were observed on the CPU plane.",
+          "evidence": {
+            "invocation": "segmentation/mpr-planar-tier-c",
+            "case": "mpr-planar-rt-outline-clear",
+            "source": "local"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Planar RT Structure Set outlines",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#acquired-seg-apply",
+      "cases": [
+        {
+          "invocation": "segmentation/mpr-planar-tier-c",
+          "case": "mpr-planar-rt-outline-clear",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/segmentation.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "segmentation-acquired-contour",
+      "moreRow": "segmentation-display",
+      "features": [
+        "F-251"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "available",
+          "reason": "The CPU canvas drew the referenced local contours and restored the base after Clear.",
+          "evidence": {
+            "invocation": "segmentation/rt-acquired",
+            "case": "acquired-rt-outline-clear",
+            "source": "local"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Display RT Structure Set contours on an acquired stack",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#acquired-seg-apply",
+      "cases": [
+        {
+          "invocation": "segmentation/rt-acquired",
+          "case": "acquired-rt-outline-clear",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/segmentation.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "segmentation-acquired-surface",
+      "moreRow": "segmentation-display",
+      "features": [
+        "F-251"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "available",
+          "reason": "The local CPU canvas showed the outline, cleared off plane, restored it on return and cleared it on command.",
+          "evidence": {
+            "invocation": "segmentation/surface-acquired",
+            "case": "acquired-surface-outline-clear",
+            "source": "local"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Display a Surface Segmentation outline on an acquired stack",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#acquired-seg-apply",
+      "cases": [
+        {
+          "invocation": "segmentation/surface-acquired",
+          "case": "acquired-surface-outline-clear",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/segmentation.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "segmentation-mpr-opaque-surface",
+      "moreRow": "segmentation-display",
+      "features": [
+        "F-251"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "available",
+          "reason": "The selected physical WebGPU path drew the admitted opaque surface on the local volume.",
+          "evidence": {
+            "invocation": "segmentation/surface3d-tier-a",
+            "case": "local-opaque-surface-front-back-clear",
+            "source": "local"
+          }
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No qualifying CPU result is recorded for this route in this inventory."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Show opaque surfaces in MPR",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#acquired-seg-apply",
+      "cases": [
+        {
+          "invocation": "segmentation/surface3d-tier-a",
+          "case": "local-opaque-surface-front-back-clear",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/segmentation.mjs",
+          "tier": "A"
+        }
+      ]
+    },
+    {
+      "workflow": "segmentation-mpr-remote-outline",
+      "moreRow": "segmentation-display",
+      "features": [
+        "F-251"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb"
+      ],
+      "tiers": {
+        "A": {
+          "state": "available",
+          "reason": "A matching DICOMweb SEG outline drew and cleared on the tested local axial WebGPU plane.",
+          "evidence": {
+            "invocation": "segmentation/remote-segmentation",
+            "case": "dicomweb-seg-outline-local-axial",
+            "source": "dicomweb"
+          }
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No qualifying CPU result is recorded for this route in this inventory."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Outline a DICOMweb segmentation on a local MPR plane",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#remote-segmentation",
+      "cases": [
+        {
+          "invocation": "segmentation/remote-segmentation",
+          "case": "dicomweb-seg-outline-local-axial",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/segmentation.mjs",
+          "tier": "A"
+        }
+      ]
+    },
+    {
+      "workflow": "segmentation-edit-acquired",
+      "moreRow": "segmentation-editing",
+      "features": [
+        "F-264"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No WebGPU result is qualified for this route."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No WebGL2 result is qualified for this route."
+        },
+        "C": {
+          "state": "available",
+          "reason": "Edits and undo settled on a local CPU canvas.",
+          "evidence": {
+            "invocation": "segmentation/editing",
+            "case": "acquired-edit-brush-history",
+            "source": "local"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Edit a local acquired segmentation",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#seg-edit-tool",
+      "cases": [
+        {
+          "invocation": "segmentation/editing",
+          "case": "acquired-edit-brush-history",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/segmentation.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "segmentation-export-reimport",
+      "moreRow": "segmentation-editing",
+      "features": [
+        "F-264"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No WebGPU result is qualified for this route."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No WebGL2 result is qualified for this route."
+        },
+        "C": {
+          "state": "available",
+          "reason": "The native export and reopened overlay were observed on the local CPU canvas.",
+          "evidence": {
+            "invocation": "segmentation/editing",
+            "case": "native-seg-export-reimport-seeded-edit",
+            "source": "local"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Export and reopen a BINARY SEG",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#seg-export",
+      "cases": [
+        {
+          "invocation": "segmentation/editing",
+          "case": "native-seg-export-reimport-seeded-edit",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/segmentation.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "prior-search",
+      "moreRow": "prior-study-reading",
+      "features": [
+        "F-257"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb"
+      ],
+      "tiers": {
+        "A": {
+          "state": "not-applicable",
+          "reason": "The search case does not draw through a GPU tier."
+        },
+        "B": {
+          "state": "not-applicable",
+          "reason": "The search case does not draw through a GPU tier."
+        },
+        "C": {
+          "state": "not-applicable",
+          "reason": "The search case does not draw an image."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Prior search and paging",
+        "reason": "No paired search and paging observation is qualified."
+      },
+      "control": "#prior-search",
+      "cases": [
+        {
+          "invocation": "priors/default",
+          "case": "prior-filter-pages",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/priors.mjs",
+          "providerScope": "query-ui"
+        }
+      ]
+    },
+    {
+      "workflow": "prior-two-cell-reading",
+      "moreRow": "prior-study-reading",
+      "features": [
+        "F-257"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No WebGPU drawing observation is qualified for this route."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No WebGL2 drawing observation is qualified for this route."
+        },
+        "C": {
+          "state": "available",
+          "reason": "Current and Prior settled in separate DICOMweb cells on the CPU canvas.",
+          "evidence": {
+            "invocation": "priors/default",
+            "case": "prior-two-cells",
+            "source": "dicomweb"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Independent Current and Prior displays",
+        "reason": "No paired two-cell reading observation is qualified."
+      },
+      "control": "#remote-display",
+      "cases": [
+        {
+          "invocation": "priors/default",
+          "case": "prior-two-cells",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/priors.mjs",
+          "tier": "C",
+          "providerScope": "remote-stack"
+        }
+      ]
+    },
+    {
+      "workflow": "prior-retire-reopen",
+      "moreRow": "prior-study-reading",
+      "features": [
+        "F-257"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No WebGPU release and reopen observation is qualified for this route."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No WebGL2 release and reopen observation is qualified for this route."
+        },
+        "C": {
+          "state": "available",
+          "reason": "Closing the prior display released it, and reopening settled on the CPU canvas.",
+          "evidence": {
+            "invocation": "priors/default",
+            "case": "prior-held-release-reopen",
+            "source": "dicomweb"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Prior release and reopen",
+        "reason": "No paired release and reopen observation is qualified."
+      },
+      "control": "#remote-local",
+      "cases": [
+        {
+          "invocation": "priors/default",
+          "case": "prior-held-release-reopen",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/priors.mjs",
+          "tier": "C",
+          "providerScope": "remote-stack"
+        }
+      ]
+    },
+    {
+      "workflow": "dicomweb-browse-hierarchy",
+      "moreRow": "dicomweb-sources",
+      "features": [
+        "F-245"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb"
+      ],
+      "tiers": {
+        "A": {
+          "state": "not-applicable",
+          "reason": "Searching and selecting a DICOMweb result does not use a raster renderer."
+        },
+        "B": {
+          "state": "not-applicable",
+          "reason": "Searching and selecting a DICOMweb result does not use a raster renderer."
+        },
+        "C": {
+          "state": "not-applicable",
+          "reason": "Searching and selecting a DICOMweb result does not use a raster renderer."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Browse the DICOMweb hierarchy",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#source-dicomweb",
+      "cases": [
+        {
+          "invocation": "dicomweb/default",
+          "case": "dicomweb-unfiltered-hierarchy",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/dicomweb.mjs",
+          "providerScope": "dicomweb-query-ui"
+        }
+      ]
+    },
+    {
+      "workflow": "remote-return-local",
+      "moreRow": "dicomweb-sources",
+      "features": [
+        "F-245"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "available",
+          "reason": "The tested DICOMweb CPU display returned to the held Synthetic image with matching canvas pixels.",
+          "evidence": {
+            "invocation": "remote-display/default",
+            "case": "dicomweb-cpu-show-local-to-held-synthetic",
+            "source": "dicomweb"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Return from a remote display to the local image",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#remote-local",
+      "cases": [
+        {
+          "invocation": "remote-display/default",
+          "case": "dicomweb-cpu-show-local-to-held-synthetic",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/remote-display.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "headers-local",
+      "moreRow": "metadata-headers",
+      "features": [
+        "F-249"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "not-applicable",
+          "reason": "Reading and searching DICOM attributes does not depend on a raster renderer."
+        },
+        "B": {
+          "state": "not-applicable",
+          "reason": "Reading and searching DICOM attributes does not depend on a raster renderer."
+        },
+        "C": {
+          "state": "not-applicable",
+          "reason": "Reading and searching DICOM attributes does not depend on a raster renderer."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Read and search local instance attributes",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#headers",
+      "cases": [
+        {
+          "invocation": "metadata/default",
+          "case": "folder-held-headers-search",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/metadata.mjs",
+          "providerScope": "headers-read-ui"
+        }
+      ]
+    },
+    {
+      "workflow": "headers-remote",
+      "moreRow": "metadata-headers",
+      "features": [
+        "F-249"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb"
+      ],
+      "tiers": {
+        "A": {
+          "state": "not-applicable",
+          "reason": "Reading and searching the retained DICOM attributes does not depend on a raster renderer."
+        },
+        "B": {
+          "state": "not-applicable",
+          "reason": "Reading and searching the retained DICOM attributes does not depend on a raster renderer."
+        },
+        "C": {
+          "state": "not-applicable",
+          "reason": "Reading and searching the retained DICOM attributes does not depend on a raster renderer."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Read and search DICOMweb instance attributes",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#headers",
+      "cases": [
+        {
+          "invocation": "metadata/default",
+          "case": "dicomweb-retained-headers-search",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/metadata.mjs",
+          "providerScope": "headers-read-ui"
+        }
+      ]
+    },
+    {
+      "workflow": "headers-compare",
+      "moreRow": "metadata-comparison",
+      "features": [
+        "F-250"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "not-applicable",
+          "reason": "Comparing the displayed attributes does not use a raster renderer."
+        },
+        "B": {
+          "state": "not-applicable",
+          "reason": "Comparing the displayed attributes does not use a raster renderer."
+        },
+        "C": {
+          "state": "not-applicable",
+          "reason": "Comparing the displayed attributes does not use a raster renderer."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Compare attributes in two local instances",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "viewer-select:has(#compare-b) button[role=\"combobox\"]",
+      "cases": [
+        {
+          "invocation": "compare/default",
+          "case": "local-held-files-compare",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/compare.mjs",
+          "providerScope": "header-compare-ui"
+        }
+      ]
+    },
+    {
+      "workflow": "headers-explicit-copy",
+      "moreRow": "metadata-comparison",
+      "features": [
+        "F-250"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "not-applicable",
+          "reason": "Copying the comparison text does not use a raster renderer."
+        },
+        "B": {
+          "state": "not-applicable",
+          "reason": "Copying the comparison text does not use a raster renderer."
+        },
+        "C": {
+          "state": "not-applicable",
+          "reason": "Copying the comparison text does not use a raster renderer."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Copy a displayed attributes comparison",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#copy-comparison",
+      "cases": [
+        {
+          "invocation": "compare/default",
+          "case": "local-explicit-copy",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/compare.mjs",
+          "providerScope": "header-compare-ui"
+        }
+      ]
+    },
+    {
+      "workflow": "viewer-preferences",
+      "moreRow": "viewer-settings",
+      "features": [
+        "F-205"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "not-applicable",
+          "reason": "Saving and reopening a preference does not depend on a raster renderer."
+        },
+        "B": {
+          "state": "not-applicable",
+          "reason": "Saving and reopening a preference does not depend on a raster renderer."
+        },
+        "C": {
+          "state": "not-applicable",
+          "reason": "Saving and reopening a preference does not depend on a raster renderer."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Save viewer preferences",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "viewer-select:has(#mouse-profile) button[role=\"combobox\"]",
+      "cases": [
+        {
+          "invocation": "preferences/default",
+          "case": "local-preferences-restart-origin",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/preferences.mjs",
+          "providerScope": "preferences-ui"
+        }
+      ]
+    },
+    {
+      "workflow": "viewer-stored-window-preset",
+      "moreRow": "viewer-settings",
+      "features": [
+        "F-205"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "available",
+          "reason": "The stored Lung preset produced the expected CPU preview and canvas pixels on the tested local frame.",
+          "evidence": {
+            "invocation": "preferences/default",
+            "case": "local-stored-lung-native-paint",
+            "source": "local"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Recall a stored window preset",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "viewer-select:has(#default-preset) button[role=\"combobox\"]",
+      "cases": [
+        {
+          "invocation": "preferences/default",
+          "case": "local-stored-lung-native-paint",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/preferences.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "measurement-documents-save-reopen",
+      "moreRow": "sr-measurements-key-images",
+      "features": [
+        "F-263"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "not-applicable",
+          "reason": "Saving and reopening the tested SR restores its annotations independently of the image renderer."
+        },
+        "B": {
+          "state": "not-applicable",
+          "reason": "Saving and reopening the tested SR restores its annotations independently of the image renderer."
+        },
+        "C": {
+          "state": "not-applicable",
+          "reason": "Saving and reopening the tested SR restores its annotations independently of the image renderer."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Save and reopen local measurements",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#save-marks",
+      "cases": [
+        {
+          "invocation": "marks/default",
+          "case": "synthetic-held-sr-save-and-reopen-length",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/marks.mjs",
+          "providerScope": "documents-ui"
+        }
+      ]
+    },
+    {
+      "workflow": "capture-local-stack",
+      "moreRow": "rendered-capture-documents",
+      "features": [
+        "F-258"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No WebGPU result is qualified for this route."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No WebGL2 result is qualified for this route."
+        },
+        "C": {
+          "state": "available",
+          "reason": "Both monochrome and RGB were observed on the native CPU canvas.",
+          "evidence": {
+            "invocation": "documents/default",
+            "case": "local-mono-and-rgb-exact-capture",
+            "source": "local"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Local stack Secondary Capture",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#capture-rendered",
+      "cases": [
+        {
+          "invocation": "documents/default",
+          "case": "local-mono-and-rgb-exact-capture",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/documents.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "capture-remote-stack",
+      "moreRow": "rendered-capture-documents",
+      "features": [
+        "F-258"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No WebGPU result is qualified for this route."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No WebGL2 result is qualified for this route."
+        },
+        "C": {
+          "state": "available",
+          "reason": "The captured pixels matched the settled DICOMweb CPU canvas.",
+          "evidence": {
+            "invocation": "documents/remote-capture",
+            "case": "remote-stack-exact-capture",
+            "source": "dicomweb"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "DICOMweb stack Secondary Capture",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#capture-rendered",
+      "cases": [
+        {
+          "invocation": "documents/remote-capture",
+          "case": "remote-stack-exact-capture",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/documents.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "capture-volume",
+      "moreRow": "rendered-capture-documents",
+      "features": [
+        "F-258"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb",
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "available",
+          "reason": "The DICOMweb export matched the WebGPU-rendered plane and 3D view.",
+          "evidence": {
+            "invocation": "documents/remote-volume-capture",
+            "case": "dicomweb-volume-axial-ray-dicom",
+            "source": "dicomweb"
+          }
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No WebGL2 result is qualified for this route."
+        },
+        "C": {
+          "state": "available",
+          "reason": "The captured pixels and held source matched the CPU axial plane.",
+          "evidence": {
+            "invocation": "documents/volume-capture",
+            "case": "local-volume-exact-capture",
+            "source": "local"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Volume-view DICOM Secondary Capture",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#capture-rendered",
+      "cases": [
+        {
+          "invocation": "documents/remote-volume-capture",
+          "case": "dicomweb-volume-axial-ray-dicom",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/documents.mjs",
+          "tier": "A"
+        },
+        {
+          "invocation": "documents/volume-capture",
+          "case": "local-volume-exact-capture",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/documents.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "documents-workflow",
+      "moreRow": "rendered-capture-documents",
+      "features": [
+        "F-258"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "not-applicable",
+          "reason": "The saved document and reopened marks were checked independently of the raster provider."
+        },
+        "B": {
+          "state": "not-applicable",
+          "reason": "The saved document and reopened marks were checked independently of the raster provider."
+        },
+        "C": {
+          "state": "not-applicable",
+          "reason": "The saved document and reopened marks were checked independently of the raster provider."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "SR and KOS save and reopen",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#load-marks",
+      "cases": [
+        {
+          "invocation": "documents/default",
+          "case": "local-sr-kos-save-reopen",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/documents.mjs",
+          "providerScope": "documents-ui"
+        }
+      ]
+    },
+    {
+      "workflow": "remote-worker-display",
+      "moreRow": "remote-worker-viewing",
+      "features": [
+        "F-202",
+        "F-245"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "available",
+          "reason": "The CPU worker drew the first frame of the staged Enhanced CT instance in the tested DICOMweb case.",
+          "evidence": {
+            "invocation": "remote-display/default",
+            "case": "dicomweb-worker-first-enhanced-ct-frame",
+            "source": "dicomweb"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Display a frame through the DICOMweb workers",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#remote-display",
+      "cases": [
+        {
+          "invocation": "remote-display/default",
+          "case": "dicomweb-worker-first-enhanced-ct-frame",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/remote-display.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "remote-worker-release",
+      "moreRow": "remote-worker-viewing",
+      "features": [
+        "F-202"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "available",
+          "reason": "Show local retired both worker leases and released one resident CPU render surface in the tested DICOMweb case.",
+          "evidence": {
+            "invocation": "worker/default",
+            "case": "dicomweb-cpu-retire-matched-worker-owners",
+            "source": "dicomweb"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Close a worker-owned remote display",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#remote-local",
+      "cases": [
+        {
+          "invocation": "worker/default",
+          "case": "dicomweb-cpu-retire-matched-worker-owners",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/worker.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "folder-video-avc",
+      "moreRow": "dicom-video",
+      "features": [
+        "F-241"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No qualifying CPU result is recorded for this route in this inventory."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Play local AVC video",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#scrub",
+      "cases": [
+        {
+          "invocation": "video/native-scrubber",
+          "case": "video_h264_mp4",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/video.mjs",
+          "providerScope": "native-platform-video"
+        },
+        {
+          "invocation": "video/native-scrubber",
+          "case": "video_h264_ts",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/video.mjs",
+          "providerScope": "native-platform-video"
+        }
+      ]
+    },
+    {
+      "workflow": "folder-video-hevc",
+      "moreRow": "dicom-video",
+      "features": [
+        "F-241"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No qualifying CPU result is recorded for this route in this inventory."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Play local HEVC video",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#scrub",
+      "cases": [
+        {
+          "invocation": "video/native-scrubber",
+          "case": "video_hevc_main_mp4",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/video.mjs",
+          "providerScope": "native-platform-video"
+        },
+        {
+          "invocation": "video/native-scrubber",
+          "case": "video_hevc_main_ts",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/video.mjs",
+          "providerScope": "native-platform-video"
+        }
+      ]
+    },
+    {
+      "workflow": "folder-video-mpeg2",
+      "moreRow": "dicom-video",
+      "features": [
+        "F-242"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "No qualifying CPU result is recorded for this route in this inventory."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Play local MPEG-2 video",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#scrub",
+      "cases": [
+        {
+          "invocation": "view-tools/default",
+          "case": "folder-mpeg2-es-scrubber",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/view-tools.mjs",
+          "providerScope": "folder-native-mpeg2"
+        },
+        {
+          "invocation": "view-tools/default",
+          "case": "folder-mpeg2-ts-scrubber",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/view-tools.mjs",
+          "providerScope": "folder-native-mpeg2"
+        }
+      ]
+    },
+    {
+      "workflow": "window-link-numeric",
+      "moreRow": "numeric-window-link",
+      "features": [
+        "F-274",
+        "F-279"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "available",
+          "reason": "The tested Folder CPU target displayed the copied numeric window on its held image.",
+          "evidence": {
+            "invocation": "window-link/physical-browser",
+            "case": "file-row-pair-native-canvas",
+            "source": "local"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Link numeric window and level",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#link-window",
+      "cases": [
+        {
+          "invocation": "window-link/physical-browser",
+          "case": "file-row-pair-native-canvas",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/window-link.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "auto-window-changed-file",
+      "moreRow": "changed-file-automatic-window",
+      "features": [
+        "F-275"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "available",
+          "reason": "Reopening the folder after a change recalculated the CPU window from the admitted series frames.",
+          "evidence": {
+            "invocation": "auto/default",
+            "case": "folder-rewrite-reopen-pooled-window",
+            "source": "local"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Update automatic window after a local file changes",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#source-folder",
+      "cases": [
+        {
+          "invocation": "auto/default",
+          "case": "folder-rewrite-reopen-pooled-window",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/auto.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "auto-window-per-image",
+      "moreRow": "per-image-automatic-window",
+      "features": [
+        "F-277"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "available",
+          "reason": "The tested Folder frame used its individual CPU window when its series window was unavailable.",
+          "evidence": {
+            "invocation": "auto/default",
+            "case": "folder-native-per-image-cache-fallback",
+            "source": "local"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Use automatic windowing on an individual image",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#source-folder",
+      "cases": [
+        {
+          "invocation": "auto/default",
+          "case": "folder-native-per-image-cache-fallback",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/auto.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "window-local-ownership",
+      "moreRow": "viewer-window-ownership",
+      "features": [
+        "F-280"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "available",
+          "reason": "The new local slice kept the latest Window Level choice after the older CPU preview request ended.",
+          "evidence": {
+            "invocation": "window/default",
+            "case": "folder-window-owned-across-slice",
+            "source": "local"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Retain the active local window choice",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#tool-wl",
+      "cases": [
+        {
+          "invocation": "window/default",
+          "case": "folder-window-owned-across-slice",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/window.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "window-remote-frame-policy",
+      "moreRow": "viewer-window-ownership",
+      "features": [
+        "F-280"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "available",
+          "reason": "The CPU renderer used each frame\u2019s window when stepping through the tested Enhanced CT stack and returning to a cached frame.",
+          "evidence": {
+            "invocation": "remote-display/default",
+            "case": "dicomweb-window-policy-cold-0-1-resident-0",
+            "source": "dicomweb"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Apply window policy while stepping a remote stack",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#scrub",
+      "cases": [
+        {
+          "invocation": "remote-display/default",
+          "case": "dicomweb-window-policy-cold-0-1-resident-0",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/remote-display.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "checks-local",
+      "moreRow": "dicom-conformance-checks",
+      "features": [
+        "F-260"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "not-applicable",
+          "reason": "Headers Checks reports findings independently of the raster provider."
+        },
+        "B": {
+          "state": "not-applicable",
+          "reason": "Headers Checks reports findings independently of the raster provider."
+        },
+        "C": {
+          "state": "not-applicable",
+          "reason": "Headers Checks reports findings independently of the raster provider."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Check a local instance",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#headers",
+      "cases": [
+        {
+          "invocation": "conformance/default",
+          "case": "local-checks-four-findings",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/conformance.mjs",
+          "providerScope": "checks-ui"
+        }
+      ]
+    },
+    {
+      "workflow": "checks-dicomweb",
+      "moreRow": "dicom-conformance-checks",
+      "features": [
+        "F-260"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb"
+      ],
+      "tiers": {
+        "A": {
+          "state": "not-applicable",
+          "reason": "Headers Checks reports findings independently of the raster provider."
+        },
+        "B": {
+          "state": "not-applicable",
+          "reason": "Headers Checks reports findings independently of the raster provider."
+        },
+        "C": {
+          "state": "not-applicable",
+          "reason": "Headers Checks reports findings independently of the raster provider."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Check the retained DICOMweb instance",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#headers",
+      "cases": [
+        {
+          "invocation": "metadata/default",
+          "case": "dicomweb-retained-checks-two-findings",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/metadata.mjs",
+          "providerScope": "checks-ui"
+        }
+      ]
+    },
+    {
+      "workflow": "jpegxl-baseline-recompression-dicomweb",
+      "moreRow": "jpeg-xl-viewing",
+      "features": [
+        "F-259"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No WebGPU result is qualified for this route."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No WebGL2 result is qualified for this route."
+        },
+        "C": {
+          "state": "available",
+          "reason": "The selected DICOMweb frame settled on the CPU canvas with the expected pixels.",
+          "evidence": {
+            "invocation": "jpegxl-reconstruction/default",
+            "case": "dicomweb-jpegxl-111-baseline-canvas",
+            "source": "dicomweb"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "View a recompressed JPEG Baseline frame",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#remote-display",
+      "cases": [
+        {
+          "invocation": "jpegxl-reconstruction/default",
+          "case": "dicomweb-jpegxl-111-baseline-canvas",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/jpegxl-reconstruction.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "jpegxl-baseline-recompression-folder",
+      "moreRow": "jpeg-xl-viewing",
+      "features": [
+        "F-259"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "available",
+          "reason": "Folder opened the native directory chooser. The selected monochrome and RGB frames settled on the CPU canvas with the expected pixels.",
+          "evidence": {
+            "invocation": "jpegxl-reconstruction/default",
+            "case": "folder-jpegxl-111-baseline-canvas",
+            "source": "local"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "View a recompressed JPEG Baseline frame from a local folder",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#source-folder",
+      "cases": [
+        {
+          "invocation": "jpegxl-reconstruction/default",
+          "case": "folder-jpegxl-111-baseline-canvas",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/jpegxl-reconstruction.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "gsps-apply-scoped",
+      "moreRow": "presentation-state-provenance",
+      "features": [
+        "F-258"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No WebGPU result is qualified for this route."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No WebGL2 result is qualified for this route."
+        },
+        "C": {
+          "state": "available",
+          "reason": "The applied presentation, captured pixels and cleared image were observed on the CPU canvas.",
+          "evidence": {
+            "invocation": "documents/gsps-browser",
+            "case": "gsps-local-apply-capture-clear",
+            "source": "local"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Single-target grayscale presentation state",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#load-marks",
+      "cases": [
+        {
+          "invocation": "documents/gsps-browser",
+          "case": "gsps-local-apply-capture-clear",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/documents.mjs",
+          "tier": "C"
+        }
+      ]
+    }
+  ],
+  "referenceProfiles": []
+}

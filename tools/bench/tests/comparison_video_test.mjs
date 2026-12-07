@@ -622,6 +622,42 @@ function referenceRealm({ animate = true } = {}) {
   return { sandbox, viewport, calls };
 }
 
+test("reference local-file input refuses when no File was selected", async () => {
+  const { sandbox } = referenceRealm();
+  sandbox.document.getElementById = () => ({ files: [] });
+  await assert.rejects(sandbox.window.__videoBench.openLocal(25, 300, 1000), /no selected File/);
+});
+
+test("reference observes the actual local media error before pinned open can hang", async () => {
+  const { sandbox, viewport } = referenceRealm();
+  const selected = {};
+  const revoked = [];
+  const listeners = new Map();
+  sandbox.document.getElementById = () => ({ files: [selected] });
+  sandbox.URL = {
+    createObjectURL: (file) => { assert.equal(file, selected); return "blob:fixture"; },
+    revokeObjectURL: (url) => revoked.push(url),
+  };
+  sandbox.setTimeout = (callback) => { void callback; return 1; };
+  sandbox.clearTimeout = () => {};
+  viewport.videoElement.addEventListener = (event, listener) => listeners.set(event, listener);
+  viewport.videoElement.removeEventListener = (event, listener) => {
+    assert.equal(listeners.get(event), listener);
+    listeners.delete(event);
+  };
+  viewport.setVideoURL = (url) => {
+    assert.equal(url, "blob:fixture");
+    viewport.videoElement.error = { code: 4 };
+    viewport.videoElement.readyState = 0;
+    listeners.get("error")();
+    return new Promise(() => {});
+  };
+  const outcome = await sandbox.window.__videoBench.openLocal(25, 300, 1000);
+  assert.deepEqual({ ...outcome }, { kind: "media-error", code: 4, readyState: 0, publications: 0 });
+  assert.deepEqual(revoked, ["blob:fixture"]);
+  assert.equal(listeners.size, 0);
+});
+
 function installAcceptedReader(sandbox) {
   runInNewContext(
     videoInstallScript(presentedVideoIdentity.toString(), videoReadIdentity.toString()),

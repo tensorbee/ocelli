@@ -8,6 +8,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
+  acquiredStepOf,
   commitSlabThickness,
   ensureMprWorkload,
   figureFromSamples,
@@ -1347,5 +1348,87 @@ test("the MPR workload writer produces the series it declares, in a temporary di
     assert.equal(workload.volumeBytes, MPR_VOLUME_BYTES);
   } finally {
     await rm(workload.dir, { recursive: true, force: true });
+  }
+});
+
+
+test("the acquired pair times mode 0 and mode 5 only from post to matched consumption", () => {
+  const owner = { worker: 1, series: 2, seriesKey: `uid:${MPR_SERIES_UID}`, viewport: 0, generation: 2, residency: 11 };
+  const events = (mode, index) => [
+    { dir: "in", kind: "status", ok: false, at: 1 },
+    { dir: "out", kind: "plane", mode, index, id: 3, ...owner, at: 5 },
+    { dir: "in", kind: "facts", id: 3, ok: true, at: 8 },
+    { dir: "in", kind: "consumed", id: 3, ok: true, consumed: true,
+      mode, index, ...owner, acquiredIndex: index, at: 12 },
+  ];
+  const warm = acquiredStepOf(events(0, 48), 1, 0, 48).owner;
+  for (const [mode, index] of [[0, 49], [5, 48.5], [5, 49]]) {
+    assert.deepEqual(acquiredStepOf(events(mode, index), 1, mode, index, warm), {
+      start: 5, end: 12, ms: 7, valid: true, reason: null, owner,
+    });
+  }
+  const mistakenRoute = events(0, 49);
+  refuses(() => acquiredStepOf(mistakenRoute, 1, 5, 49, warm), "plane identity");
+  const wrongPhysicalIndex = events(5, 48.5);
+  wrongPhysicalIndex[3].acquiredIndex = 49;
+  refuses(() => acquiredStepOf(wrongPhysicalIndex, 1, 5, 48.5, warm), "plane identity");
+  const extraPost = events(5, 48.5);
+  extraPost.splice(2, 0, { ...extraPost[1], id: 4, at: 6 });
+  refuses(() => acquiredStepOf(extraPost, 1, 5, 48.5, warm), '"unmatchedPosts":1');
+
+  for (const [field, value] of Object.entries({
+    worker: 2, series: 3, seriesKey: "uid:2.25.2169000109", generation: 3, residency: 12,
+  })) {
+    const differentReply = events(5, 48.5);
+    differentReply[3][field] = value;
+    refuses(() => acquiredStepOf(differentReply, 1, 5, 48.5, warm), "plane identity");
+    // A replacement can be self-consistent within one timed step and
+    // still be disqualified because that step changed the warm owner.
+    differentReply[1][field] = value;
+    refuses(() => acquiredStepOf(differentReply, 1, 5, 48.5, warm), `replaced the warm plane owner: ${field}`);
+  }
+});
+
+test("the paired hooks qualify the actual Worker delivering the plane reply", () => {
+  const outgoingWorker = {};
+  const replacementWorker = {};
+  const seriesKey = `uid:${MPR_SERIES_UID}`;
+  const vp = { mprFacts: {}, mprSeriesKey: seriesKey, mprResidency: 11 };
+  const page = {
+    volumeSend() {},
+    volumeReply(reply) {
+      this.volumePlaneReply(vp, 2, { mode: "acquired", index: reply.index }, reply);
+    },
+    volumePlaneReply(cell, _generation, drawn) {
+      cell.mprFacts = {};
+      cell.mprShownStamp = { mode: 0, index: drawn.index };
+    },
+    volumeSlabReply() {},
+  };
+  globalThis.window = page;
+  globalThis.volumeWorker = outgoingWorker;
+  globalThis.viewports = [vp];
+  globalThis.volumeSeriesIds = new Map([[seriesKey, 2]]);
+  try {
+    installMprHooks(true);
+    function step(id, index, incomingWorker) {
+      const baseline = page.__mprEvents.length;
+      page.volumeSend({ kind: "plane", id, index, generation: 2, mode: 0, viewport: 0, series: 2 });
+      page.volumeReply({ kind: "facts", id, index, generation: 2, viewport: 0, residencyId: 11, ok: true },
+        incomingWorker);
+      return baseline;
+    }
+    const warmStart = step(1, 48, outgoingWorker);
+    const warm = acquiredStepOf(page.__mprEvents, warmStart, 0, 48).owner;
+    const wrongWorker = step(2, 49, replacementWorker);
+    refuses(() => acquiredStepOf(page.__mprEvents, wrongWorker, 0, 49, warm), "plane identity");
+    globalThis.volumeWorker = replacementWorker;
+    const newOwner = step(3, 50, replacementWorker);
+    refuses(() => acquiredStepOf(page.__mprEvents, newOwner, 0, 50, warm), "replaced the warm plane owner: worker");
+  } finally {
+    delete globalThis.window;
+    delete globalThis.volumeWorker;
+    delete globalThis.viewports;
+    delete globalThis.volumeSeriesIds;
   }
 });

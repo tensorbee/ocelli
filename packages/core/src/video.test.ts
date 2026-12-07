@@ -71,15 +71,19 @@ vi.mock("./video-dicomweb.js", async (importOriginal) => {
 });
 
 /** One 60-frame stream's metadata, in the worker's own JSON form. */
-function metadataJson(samples = 60, timescale: number | null = 25): Uint8Array {
+function metadataJson(
+  samples = 60,
+  timescale: number | null = 25,
+  pts = Array.from({ length: samples }, (_, index) => (timescale === null ? 0 : index)),
+  codec: string | null = "avc1.640029",
+): Uint8Array {
   // The presentation times are in the stream's own timescale, so 25 fps at
   // timescale 25 is one unit per frame: a 40 millisecond delta.
-  const pts = Array.from({ length: samples }, (_, index) => (timescale === null ? 0 : index));
   return new TextEncoder().encode(
     JSON.stringify({
       samples,
       container: "mp4",
-      codec: "avc1.640029",
+      codec,
       codedWidth: 64,
       codedHeight: 64,
       visibleWidth: 64,
@@ -128,6 +132,7 @@ class FakeWorker {
    * default, D3's ready-then-refusal control.
    */
   openRefusal: { code: number; error: string } | null = null;
+  openMetadata = metadataJson();
   /**
    * The private resize acknowledgement outcome. The default acks every
    * resize as a changed extent that published; null leaves the resize
@@ -227,7 +232,7 @@ class FakeWorker {
         intent: request.intent,
         ok: true,
         epoch: 1,
-        metadata: metadataJson(),
+        metadata: this.openMetadata,
       });
       return;
     }
@@ -1452,6 +1457,277 @@ function canvasStub(geometry?: () => { width: number; height: number }): HTMLCan
   } as unknown as HTMLCanvasElement;
 }
 
+describe("first play of a mounted MPEG-2 seed", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function mounted(openMetadata = metadataJson(4, 25, [0, 1, 3, 4], null), uid: string = VIDEO_MPEG2_TRANSFER_SYNTAX_UIDS[0]) {
+    const worker = new FakeWorker();
+    worker.openMetadata = openMetadata;
+    const doc = Object.assign(new EventTarget(), { visibilityState: "visible" });
+    const add = vi.spyOn(doc, "addEventListener");
+    const remove = vi.spyOn(doc, "removeEventListener");
+    const visibility = vi.fn(() => true);
+    const canvas = Object.assign(canvasStub(), { ownerDocument: doc, isConnected: true, checkVisibility: visibility });
+    const video = await loadVideo(LOAD_OPTIONS(canvas, {
+      worker: () => worker as unknown as Worker,
+      mpeg2ModuleUrl: "/wasm/mpeg2/ocelli_wasm.js",
+      stream: { ...STREAM, uid },
+    }));
+    const frames = () => worker.requests.flatMap(row => row.type === "show" ? [row.index] : []);
+    return { video, worker, canvas, doc, add, remove, visibility, frames };
+  }
+
+  it.each([20, 40, 200])("caps %sms of accepted seed time and keeps the irregular next PTS gap", async dwell => {
+    const { video, frames, add, remove, visibility } = await mounted();
+    const events = vi.fn();
+    video.onFrame(events);
+    try {
+      await video.setFrame(0);
+      await vi.advanceTimersByTimeAsync(dwell);
+      expect(frames()).toEqual([0]);
+      expect(visibility).toHaveBeenCalledWith({
+        opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true,
+      });
+      expect(add).toHaveBeenCalledTimes(1);
+      video.play();
+      expect(remove).toHaveBeenCalledWith(...add.mock.calls[0]!);
+      if (dwell === 20) {
+        await vi.advanceTimersByTimeAsync(19);
+        expect(frames()).toEqual([0]);
+      }
+      await vi.advanceTimersByTimeAsync(dwell === 20 ? 1 : 0);
+      expect(frames()).toEqual([0, 1]);
+      expect(video.lateFrames).toBe(0);
+      expect(events.mock.calls.map(([event]) => event.index)).toEqual([0, 1]);
+      await vi.advanceTimersByTimeAsync(79);
+      expect(frames()).toEqual([0, 1]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(frames()).toEqual([0, 1, 2]);
+
+      video.pause();
+      await vi.advanceTimersByTimeAsync(100);
+      video.play();
+      await vi.advanceTimersByTimeAsync(39);
+      expect(frames()).toEqual([0, 1, 2]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(frames()).toEqual([0, 1, 2, 3]);
+      expect(add).toHaveBeenCalledTimes(1);
+    } finally {
+      video.close();
+    }
+  });
+
+  it.each(["hidden", "visibility event", "detached", "missing check", "throwing check", "new document", "rate", "range", "resize", "show", "presentation", "open", "new canvas effect"] as const)(
+    "falls back to ordinary first-frame timing when the seed has %s",
+    async boundary => {
+      const { video, worker, canvas, doc, visibility, frames } = await mounted();
+      try {
+        await video.setFrame(0);
+        await vi.advanceTimersByTimeAsync(50);
+        switch (boundary) {
+          case "hidden": doc.visibilityState = "hidden"; break;
+          case "visibility event": doc.dispatchEvent(new Event("visibilitychange")); break;
+          case "detached": Object.defineProperty(canvas, "isConnected", { value: false }); break;
+          case "missing check": Object.defineProperty(canvas, "checkVisibility", { value: undefined }); break;
+          case "throwing check": visibility.mockImplementation(() => { throw new Error("no observation"); }); break;
+          case "new document": Object.defineProperty(canvas, "ownerDocument", {
+            value: Object.assign(new EventTarget(), { visibilityState: "visible" }),
+          }); break;
+          case "rate": video.setPlaybackRate(2); break;
+          case "range": video.setFrameRange([0, 2]); break;
+          case "resize": worker.resizeOutcome = null; video.resize(96, 96, 1); break;
+          case "show": worker.outcomes.set(3, { ok: true }); void video.setFrame(3).catch(() => {}); break;
+          case "presentation": void video.setPresentation({ invert: true }).catch(() => {}); break;
+          case "open": worker.holdOpens = true; void video.open(STREAM).catch(() => {}); break;
+          case "new canvas effect": video.resize(96, 96, 1); break;
+        }
+        video.play();
+        const before = frames();
+        await vi.advanceTimersByTimeAsync(boundary === "rate" ? 19 : 39);
+        expect(frames()).toEqual(before);
+        expect(video.shownIndex).toBe(0);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(frames()).toEqual([...before, 1]);
+      } finally {
+        video.close();
+      }
+    },
+  );
+
+  it.each(["show", "open", "resize", "presentation"] as const)(
+    "retires dwell on a current %s failure that keeps the seed",
+    async failure => {
+      const { video, worker, remove, frames } = await mounted();
+      try {
+        await video.setFrame(0);
+        await vi.advanceTimersByTimeAsync(50);
+        switch (failure) {
+          case "show": {
+            worker.outcomes.set(2, { ok: false, code: 0, error: "show refused" });
+            const show = video.setFrame(2);
+            worker.answer(2);
+            await expect(show).rejects.toMatchObject({ code: 0 });
+            break;
+          }
+          case "open": {
+            worker.openRefusal = { code: 0, error: "open refused" };
+            await expect(video.open(STREAM)).rejects.toMatchObject({ code: 0 });
+            break;
+          }
+          case "resize": {
+            worker.resizeOutcome = { ok: false, changed: false, error: "resize refused" };
+            video.resize(96, 96, 1);
+            break;
+          }
+          case "presentation": {
+            const settled = video.setPresentation({ invert: true });
+            await vi.advanceTimersByTimeAsync(0);
+            worker.respond({
+              type: "presentationSettled", id: worker.heldPresentations[0]!.id,
+              ok: false, code: 0, error: "presentation refused", presentation: null, events: null,
+            });
+            await expect(settled).rejects.toMatchObject({ code: 0 });
+            break;
+          }
+        }
+        expect(video.shownIndex).toBe(0);
+        const before = frames();
+        video.play();
+        await vi.advanceTimersByTimeAsync(39);
+        expect(frames()).toEqual(before);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(frames()).toEqual([...before, 1]);
+        expect(remove).toHaveBeenCalledTimes(1);
+      } finally {
+        video.close();
+      }
+    },
+  );
+
+  it("a retired failed open does not remove a new adopted source's seed", async () => {
+    const { video, worker, frames } = await mounted();
+    try {
+      worker.holdOpens = true;
+      const retired = video.open(STREAM);
+      const replacement = video.open({ ...STREAM, uid: VIDEO_MPEG2_TRANSFER_SYNTAX_UIDS[0] });
+      const [oldOpen, newOpen] = worker.heldOpens;
+      worker.workerAcceptedEpoch = 2;
+      worker.respond({
+        type: "opened", id: newOpen!.id, intent: newOpen!.intent, ok: true,
+        epoch: worker.workerAcceptedEpoch, metadata: worker.openMetadata,
+      });
+      await replacement;
+      await video.setFrame(0);
+      await vi.advanceTimersByTimeAsync(40);
+      worker.respond({
+        type: "opened", id: oldOpen!.id, intent: oldOpen!.intent, ok: false, code: 0, error: "old refusal",
+      });
+      await expect(retired).rejects.toMatchObject({ code: 0 });
+      video.play();
+      expect(frames()).toEqual([0, 1]);
+    } finally {
+      video.close();
+    }
+  });
+
+  it("does not credit a seed for a different source or without finite positive PTS", async () => {
+    for (const [meta, uid] of [
+      [metadataJson(4, 25, [0, 1, 3, 4], null), STREAM.uid],
+      [metadataJson(4, null, undefined, null), VIDEO_MPEG2_TRANSFER_SYNTAX_UIDS[0]],
+      [metadataJson(4, 25, [0, 0, 3, 4], null), VIDEO_MPEG2_TRANSFER_SYNTAX_UIDS[0]],
+    ] as const) {
+      const { video, add, frames } = await mounted(meta, uid);
+      try {
+        await video.setFrame(0);
+        if (uid === STREAM.uid) expect(add).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(50);
+        video.play();
+        // An uncredited run starts by awaiting its seed even with zero PTS gap.
+        expect(frames()).toEqual([0]);
+      } finally {
+        video.close();
+      }
+    }
+  });
+
+  it("refuses an old shown revision and retires the observation on replacement", async () => {
+    const { video, worker, add, remove, frames } = await mounted();
+    try {
+      video.resize(96, 96, 1);
+      worker.outcomes.set(0, { ok: true });
+      const stale = video.setFrame(0);
+      worker.answer(0, null, { canvasRevision: 0, presentedIndex: 0 });
+      await stale;
+      expect(add).not.toHaveBeenCalled();
+      worker.outcomes.delete(0);
+      await video.setFrame(0);
+      expect(add).toHaveBeenCalledTimes(1);
+      const stream = { ...STREAM, uid: VIDEO_MPEG2_TRANSFER_SYNTAX_UIDS[0] };
+      worker.holdOpens = true;
+      const replacement = video.open(stream);
+      const open = worker.heldOpens[0]!;
+      worker.workerAcceptedEpoch = 2;
+      worker.respond({
+        type: "opened", id: open.id, intent: open.intent, ok: true,
+        epoch: worker.workerAcceptedEpoch, metadata: worker.openMetadata,
+      });
+      await replacement;
+      expect(remove).toHaveBeenCalledWith(...add.mock.calls[0]!);
+      expect(video.shownIndex).toBeNull();
+      await video.setFrame(0);
+      await vi.advanceTimersByTimeAsync(40);
+      video.play();
+      expect(frames()).toEqual([0, 0, 0, 1]);
+      expect(add).toHaveBeenCalledTimes(2);
+      expect(remove).toHaveBeenCalledTimes(2);
+    } finally {
+      video.close();
+    }
+  });
+
+  it("does not take a dwell shortcut from the end of the active range", async () => {
+    const { video, frames } = await mounted();
+    try {
+      video.setFrameRange([0, 1]);
+      video.setLoop(true);
+      await video.setFrame(1);
+      await vi.advanceTimersByTimeAsync(60);
+      video.play();
+      await vi.advanceTimersByTimeAsync(39);
+      expect(frames()).toEqual([1]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(frames()).toEqual([1, 0]);
+    } finally {
+      video.close();
+    }
+  });
+
+  it("starts normally without a seed and does not recredit at a loop wrap", async () => {
+    const { video, frames } = await mounted();
+    try {
+      video.setLoop(true);
+      video.setFrameRange([0, 1]);
+      video.play();
+      expect(frames()).toEqual([0]);
+      await vi.advanceTimersByTimeAsync(39);
+      expect(frames()).toEqual([0]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(frames()).toEqual([0, 1]);
+      await vi.advanceTimersByTimeAsync(39);
+      expect(frames()).toEqual([0, 1]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(frames()).toEqual([0, 1, 0]);
+    } finally {
+      video.close();
+    }
+  });
+});
+
 /**
  * Swaps in a stubbed owned-worker constructor for one run, so a load's
  * cleanup on the worker it built is observable. A customizer may throw to
@@ -2591,6 +2867,80 @@ describe("cine at the stream's own presentation times", () => {
     expect(video.shownIndex).toBe(1);
   });
 
+  it("keeps accumulated PTS deadlines when worker service fits the next interval", async () => {
+    const worker = new FakeWorker();
+    worker.outcomes.set(1, { ok: true });
+    worker.outcomes.set(2, { ok: true });
+    const video = await opened(worker);
+    try {
+      video.play();
+      await vi.advanceTimersByTimeAsync(40);
+      expect(worker.requests.filter(request => request.type === "show").map(request => request.index)).toEqual([0, 1]);
+      // A 10ms worker service belongs inside the 40ms stream period.
+      // Independent deadlines are 40, 80 and 120ms, rather than 40, 90, 140.
+      await vi.advanceTimersByTimeAsync(10);
+      worker.answer(1);
+      await vi.advanceTimersByTimeAsync(30);
+      expect(worker.requests.filter(request => request.type === "show").map(request => request.index)).toEqual([0, 1, 2]);
+      await vi.advanceTimersByTimeAsync(10);
+      worker.answer(2);
+      await vi.advanceTimersByTimeAsync(30);
+      expect(video.shownIndex).toBe(3);
+    } finally {
+      video.close();
+    }
+  });
+
+  it("an overrun resumes without a full extra PTS wait or a catch-up burst", async () => {
+    const worker = new FakeWorker();
+    worker.outcomes.set(1, { ok: true });
+    const video = await opened(worker);
+    try {
+      video.play();
+      await vi.advanceTimersByTimeAsync(110);
+      expect(video.shownIndex).toBe(0);
+      worker.answer(1);
+      await vi.advanceTimersByTimeAsync(0);
+      // Frame1 took 70ms, beyond frame2's nominal 80ms deadline.
+      // Frame2 is admitted immediately at110ms, then frame3 at150ms.
+      expect(worker.requests.filter(request => request.type === "show").map(request => request.index)).toEqual([0, 1, 2]);
+      expect(video.lateFrames).toBe(1);
+      await vi.advanceTimersByTimeAsync(39);
+      expect(video.shownIndex).toBe(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(video.shownIndex).toBe(3);
+    } finally {
+      video.close();
+    }
+  });
+
+  it("nonzero worker service preserves the PTS cadence across a loop boundary", async () => {
+    const worker = new FakeWorker();
+    const video = await opened(worker);
+    try {
+      video.setFrameRange([0, 1]);
+      video.setLoop(true);
+      video.play();
+      await vi.advanceTimersByTimeAsync(0);
+      worker.outcomes.set(0, { ok: true });
+      worker.outcomes.set(1, { ok: true });
+      await vi.advanceTimersByTimeAsync(40);
+      await vi.advanceTimersByTimeAsync(10);
+      worker.answer(1);
+      await vi.advanceTimersByTimeAsync(30);
+      // Two PTS units per cycle, not two draws plus their worker times.
+      expect(worker.requests.filter(request => request.type === "show").map(request => request.index))
+        .toEqual([0, 1, 0]);
+      await vi.advanceTimersByTimeAsync(10);
+      worker.answer(0);
+      await vi.advanceTimersByTimeAsync(30);
+      expect(worker.requests.filter(request => request.type === "show").map(request => request.index))
+        .toEqual([0, 1, 0, 1]);
+    } finally {
+      video.close();
+    }
+  });
+
   it("doubles the rate by re-anchoring, so the next frame is due in half the delta", async () => {
     const worker = new FakeWorker();
     const video = await opened(worker);
@@ -2670,7 +3020,12 @@ describe("cine at the stream's own presentation times", () => {
   it("counts a late show and never skips a frame silently", async () => {
     const worker = new FakeWorker();
     worker.outcomes.set(1, { ok: true });
+    // Hold the overdue successor too, so its independent publication can
+    // be observed after frame1 rather than in the same fake-clock tick.
+    worker.outcomes.set(2, { ok: true });
     const video = await opened(worker);
+    const frames: number[] = [];
+    video.onFrame(event => frames.push(event.index));
     video.play();
     await vi.advanceTimersByTimeAsync(0);
     expect(video.shownIndex).toBe(0);
@@ -2684,7 +3039,13 @@ describe("cine at the stream's own presentation times", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(video.shownIndex).toBe(1);
     expect(video.lateFrames).toBe(1);
+    expect(frames).toEqual([0, 1]);
+    worker.answer(2);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(frames).toEqual([0, 1, 2]);
+    video.pause();
     worker.outcomes.delete(1);
+    worker.outcomes.delete(2);
   });
 });
 

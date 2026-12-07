@@ -233,6 +233,18 @@
       "note": "An increase is worse. The reply is three bytes per pixel with X-Ocelli-Channels: 3 and no alpha. Each workload runs in its own viewer process, because two held 8192 by 8192 frames would exceed one held budget together, and the 16-bit ICC workload cannot be held under the default 256 MiB at all: its 384 MiB encoded and 384 MiB decoded samples are why F-240's amendment authorises an explicit 512 MiB for that child alone, recorded as requested and actual. The row is registered before measurement: AC31 runs bin/ocelli.sh bench viewer.colour_frame on the F-216 host when the colour viewer lands, and no baseline is recorded until then. F-240 AC15's ICC cases run through this same subject and the recorded value stays the untagged 8-bit RGB median, so the F-239 figure is comparable across the extension."
     },
     {
+      "id": "codec.mpeg2_decode",
+      "title": "MPEG-2 release decode, physical worker playback and local-file comparison",
+      "definition_hld": "23-performance-rules.md section 26, 18-codec-registry.md section 21",
+      "definition": "Decode both synthetic 300-frame MPEG-2 Main Profile transport streams at 720 by 576 and 25 per second, and 1920 by 1080 and 30 per second, with closed 30-picture groups and reordered pictures. Qualify both streams and physical identities before measuring. The scalar is native SD frames per second. Detail retains HD native throughput, the median and p95 of 50 seeded physical seeks per size, native process RSS sampled every 20 ms, Chrome stable library physical frame changes and late count over ten seconds, and the pinned reference's local-file disposition. Native SD and HD and Chrome SD must keep their stream rates. Chrome HD has no numerical floor. A named reference media refusal is a measured disposition, and an unexplained timeout is incomplete.",
+      "unit": "frames_per_second",
+      "dimensions": ["host", "profile", "clip", "browser"],
+      "tiers": ["n/a"],
+      "subject_story": "F-242",
+      "feeds": [],
+      "note": "Native throughput is codec-only, in release. Library and reference detail use separately qualified actual canvas output from the same input. No standing regression baseline."
+    },
+    {
       "id": "viewer.video_playback",
       "title": "Video playback of the folder viewer on synthetic DICOM clips, timed against each stream's own presentation timing",
       "definition_hld": "23-performance-rules.md section 26, 18-codec-registry.md",
@@ -303,6 +315,30 @@
       "subject_story": "F-252",
       "feeds": ["F-252"],
       "note": "An increase is worse. The workload is the runner's own series, written by geometricCtPart10 in tools/bench/src/viewer_mpr_work.mjs: 128 axial slices of 256 by 256 16-bit pixels, 16,777,216 bytes assembled, well inside the volume worker's 268,435,456-byte VOLUME_RESIDENCY_BYTES, in the same Frame of Reference UID PS3.3 C.7.4.1.1.1 names as the 8-slice sagittal stack series the stack-pair subject's exchanges cross. No corpus data in git: the runner writes the series to a fresh temporary directory and removes it. The recorded value is one figure, the median of the MPR preset's own samples, and the recorded detail carries the volume worker's own tier, the samples and the median beside it. The runner lands in this story while it is in progress, as scripts/bench_check.py allows, and no figure is recorded until the end-of-sprint idle-host batch, where viewer.scroll_rate and viewer.mpr_plane_step are re-measured beside it. A headless launch resolves tier C, so this runner fills only the C row, and the A and B rows wait for a run on a host that resolves them."
+    },
+    {
+      "id": "viewer.fusion_first_frame",
+      "title": "Prepared paired volumes to the first applied fusion frame",
+      "definition_hld": "23-performance-rules.md section 26",
+      "definition": "Starts at the active page's initial fusion draw post for two already prepared local 16-bit synthetic CT and PET residencies. Ends when the same generation, ticket, source pair and fitted extent are applied by the real page handler. A matching fact alone cannot qualify a frame the page discarded. Five fresh pages use the same source geometry and extent per tier. Wrong-tier, refused and unapplied attempts are invalid and recorded. The figure is the median of the five valid samples on one independently observed release tier.",
+      "unit": "ms",
+      "dimensions": ["host", "profile", "series", "tier"],
+      "tiers": ["A", "B"],
+      "subject_story": "F-254",
+      "feeds": ["F-254"],
+      "note": "Report the two equipped tier observations separately. No threshold or comparative claim is defined."
+    },
+    {
+      "id": "viewer.fusion_opacity_step",
+      "title": "One warmed opacity change to its applied fusion frame",
+      "definition_hld": "23-performance-rules.md section 26",
+      "definition": "Starts at the active page's fusion draw post after one changed opacity on a warmed paired plane and ends when the same generation, ticket, source pair, fitted extent and opacity are applied. Use the same local 16-bit CT/PET geometry as viewer.fusion_first_frame. Issue twelve ordered opacity changes per page over five fresh pages. Each step waits for the prior matched applied result and keeps the sample planes, source and extent. Wrong-tier, refused and unapplied attempts are invalid and recorded. The figure is the median of the 60 valid steps on one independently observed release tier.",
+      "unit": "ms",
+      "dimensions": ["host", "profile", "series", "tier"],
+      "tiers": ["A", "B"],
+      "subject_story": "F-254",
+      "feeds": ["F-254"],
+      "note": "Never accept a wrong-tier value or a hidden CPU result. No threshold or comparative claim is defined."
     },
     {
       "id": "viewer.slab_step",

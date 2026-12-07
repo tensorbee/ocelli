@@ -196,6 +196,26 @@ export function tierSentence(browser) {
     `${browser.renderer}. The browser ran ${mode}.`;
 }
 
+export const INPUT_CLASSES = ["synthetic-controlled", "operator-study"];
+
+/** Render the declared input provenance and UTC day of a published run. */
+export function observationSentence(inputClass, date) {
+  if (!INPUT_CLASSES.includes(inputClass)) {
+    throw new Error("the observation sentence needs a declared input class");
+  }
+  if (typeof date !== "string" || date.length === 0) {
+    throw new Error("the observation sentence needs the observation date");
+  }
+  if (inputClass === "synthetic-controlled") {
+    return "The figures are a synthetic controlled observation, taken on " +
+      `${date} under the host conditions recorded in this page. They are ` +
+      "not the equipped acceptance's observation.";
+  }
+  return "The figures are an operator-study observation on the selected-" +
+    `reference route, taken on ${date} under the host conditions recorded ` +
+    "in this page.";
+}
+
 /**
  * What the numbers do not show, fixed, rendered as its own section. The
  * published record carries this list and `publishedRecord` refuses a run
@@ -1094,7 +1114,73 @@ function refuseUnknownKeys(record, allowed, label) {
  * @param {object} run the ignored record
  * @returns {object} the published record
  */
-export function publishedRecord(run) {
+/** Project an existing legacy record for a read-only renderer. */
+export function legacyComparisonRecordForReading(run) {
+  assertLegacyComparison(run);
+  return comparisonFields(run);
+}
+
+/** Project a publishable scalar record using independently verified run bindings. */
+export function publishedRecord(run, bindings) {
+  requireObject(run, "the run record");
+  if (run.state !== undefined && run.state !== "measured") {
+    throw new Error("a scalar publication requires a measured comparison");
+  }
+  const scalar = validateScalarComparisonRecord(run, { ...bindings, complete: true });
+  const published = comparisonFields(run);
+  if (!published.pair_verdict.passes || published.pair_verdict.low_information ||
+    published.workloads["pseudo-ct"].state !== "selected") {
+    throw new Error("a scalar publication requires a passing informative pixel precheck");
+  }
+  const observation = publicationObservation(run, scalar.run_provenance, published.browser);
+  return { ...published, ...scalar, ...observation };
+}
+
+function publicationObservation(run, provenance, browser) {
+  for (const key of ["started", "input_class", "conditions"]) {
+    if (run[key] === undefined) {
+      throw new Error(`the run record carries no ${key}, which the published schema requires`);
+    }
+  }
+  if (!canonicalUtcInstant(run.started)) {
+    throw new Error("the run record's started is not an instant the ISO-8601 Z form admits");
+  }
+  return { observation_date: run.started.slice(0, 10),
+    ...observationFields(run.input_class, run.conditions, provenance, browser) };
+}
+
+function canonicalUtcInstant(value) {
+  const form = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
+  if (typeof value !== "string" || !form.test(value)) return false;
+  const instant = new Date(value);
+  return !Number.isNaN(instant.getTime()) && instant.toISOString() === value;
+}
+
+function observationFields(input_class, conditions, provenance, browser) {
+  if (!INPUT_CLASSES.includes(input_class)) {
+    throw new Error("the run record's input_class is not a declared input class, and a page that names its observation names the class the run actually was");
+  }
+  if (input_class === "operator-study") {
+    if (provenance.variant !== "reference") {
+      throw new Error("the run record declares the operator-study input class without run_provenance naming the reference variant, and the operator-study sentence names the selected-reference route");
+    }
+    if (browser?.software !== false) {
+      throw new Error("the run record declares the operator-study input class with browser.software true, and the operator-study sentence names the selected-reference route");
+    }
+  }
+  requireExactKeys(conditions, ["load_average", "free_memory_bytes"], "the conditions block");
+  const { load_average, free_memory_bytes } = conditions;
+  if (!Array.isArray(load_average) || load_average.length !== 3 ||
+      !Array.from(load_average).every(value => Number.isFinite(value) && value >= 0)) {
+    throw new Error("the conditions block's load_average needs three finite non-negative values");
+  }
+  if (!Number.isSafeInteger(free_memory_bytes) || free_memory_bytes < 0) {
+    throw new Error("the conditions block's free_memory_bytes needs a non-negative integer count");
+  }
+  return { input_class, conditions: { load_average: [...load_average], free_memory_bytes } };
+}
+
+function comparisonFields(run) {
   requireObject(run, "the run record");
   const required = ["machine", "versions", "browser", "defaults", "workloads",
     "metrics", "pair_verdict", "architecture", "not_shown",
@@ -1520,7 +1606,7 @@ function measurementSection(metrics) {
         "cornerstone3D median | cornerstone3D p25 to p75 | ratio | trials |",
     );
     lines.push("| --- | --- | --- | --- | --- | --- | --- |");
-    const notes = [];
+    const notes = new Set();
     for (const [workloadId, sides] of Object.entries(workloads)) {
       const a = sides[OCELLI];
       const b = sides[CORNERSTONE];
@@ -1542,10 +1628,10 @@ function measurementSection(metrics) {
         const upperRatio = separated(upperA, upperB) ? ratioText(upperA.median, upperB.median) : `no separation at ${upperA.n} trials`;
         lines.push(`| ${workload}, sum of per-process peaks upper bound | ${formatCell(unit, upperA, "median")} | ${formatSpread(unit, upperA)} | ${formatCell(unit, upperB, "median")} | ${formatSpread(unit, upperB)} | ${upperRatio} | ${upperA.n} |`);
       }
-      notes.push(...measurementNotes(metricId, workloadId, a));
-      notes.push(...measurementNotes(metricId, workloadId, b));
+      for (const note of measurementNotes(metricId, workloadId, a)) notes.add(note);
+      for (const note of measurementNotes(metricId, workloadId, b)) notes.add(note);
     }
-    if (notes.length > 0) {
+    if (notes.size > 0) {
       lines.push("", ...notes);
     }
     lines.push("");
@@ -1553,7 +1639,7 @@ function measurementSection(metrics) {
   return lines;
 }
 
-function machineSection(machine) {
+function machineSection(machine, conditions) {
   return [
     "## The machine",
     "",
@@ -1562,6 +1648,11 @@ function machineSection(machine) {
       `(${(machine.memory_bytes / 1048576).toFixed(1)} MiB)`,
     `- operating system: ${machine.platform} ${machine.release} ` +
       `(${machine.arch})`,
+    ...(conditions ? [
+      `- load average at the run: ${conditions.load_average.map(value => value.toFixed(2)).join(", ")}`,
+      `- free memory at the run: ${conditions.free_memory_bytes} bytes ` +
+        `(${(conditions.free_memory_bytes / 1048576).toFixed(1)} MiB)`,
+    ] : []),
     "",
   ];
 }
@@ -1690,7 +1781,9 @@ function inputIdentityLine(identity) {
  * @param {boolean} refused whether the run's state is `refused_pixels`
  * @returns {string[]}
  */
-function sharedBody(record, refused) {
+function sharedBody(record, refused, summary = false) {
+  const published = summary && record.format === SCALAR_COMPARISON_FORMAT;
+  const conditions = summary && !published ? undefined : record.conditions;
   const firstParagraph = record.browser?.software
     ? `${record.architecture} The run was made with --software, which ` +
       "permits a SwiftShader renderer, and the renderer the pages " +
@@ -1701,8 +1794,10 @@ function sharedBody(record, refused) {
     "",
     ACKNOWLEDGEMENT,
     "",
+    ...(published && record.observation_date !== undefined
+      ? [observationSentence(record.input_class, record.observation_date), ""] : []),
     ...(record.browser ? [tierSentence(record.browser), ""] : []),
-    ...(record.machine ? machineSection(record.machine) : []),
+    ...(record.machine ? machineSection(record.machine, conditions) : []),
     ...(record.versions ? versionsSection(record.versions) : []),
     ...(record.defaults ? defaultsSection(record.defaults) : []),
     ...(record.workloads ? workloadsSection(record.workloads) : []),
@@ -1726,12 +1821,20 @@ function sharedBody(record, refused) {
  * @returns {string} the markdown
  */
 export function renderSummary(published) {
+  assertReadableComparison(published);
+  if (published.format === SCALAR_COMPARISON_FORMAT && published.observation_date !== undefined) {
+    const date = published.observation_date;
+    if (typeof date !== "string" || !canonicalUtcInstant(`${date}T00:00:00.000Z`)) {
+      throw new Error("the summary's observation_date is not a UTC calendar date");
+    }
+    observationFields(published.input_class, published.conditions, published.run_provenance, published.browser);
+  }
   return [
     SUMMARY_HEADER,
     "",
     "# Comparative cost of the local folder viewer and cornerstone3D 5.8.2",
     "",
-    ...sharedBody(published, false),
+    ...sharedBody(published, false, true),
   ].join("\n");
 }
 
@@ -1745,7 +1848,7 @@ export function renderSummary(published) {
  * @returns {string} the plain report
  */
 export function renderReport(run) {
-  requireObject(run, "the run record");
+  assertReadableComparison(run);
   if (typeof run.architecture !== "string" || run.architecture.length === 0) {
     throw new Error("the plain report requires the architecture text");
   }
@@ -1792,4 +1895,287 @@ export function otherBrowserJobs(psText, ownPids) {
     }
   }
   return jobs.size;
+}
+
+export const SCALAR_COMPARISON_FORMAT = "f273-comparison-v1";
+
+const HEX40 = /^[0-9a-f]{40}$/;
+const HEX64 = /^[0-9a-f]{64}$/;
+const PROVENANCE_KEYS = [
+  "variant", "source_head", "index_tree", "working_sha256",
+  "provider_source_sha256", "package_lock_sha256", "viewer_binary_sha256",
+  "comparator_binary_sha256", "assets", "manifest_sha256", "input_identity",
+];
+const COMPONENT_BYTES = Object.freeze({
+  Uint8Array: 1,
+  Int8Array: 1,
+  Uint8ClampedArray: 1,
+  Int16Array: 2,
+  Uint16Array: 2,
+  Int32Array: 4,
+  Uint32Array: 4,
+  Float32Array: 4,
+  Float64Array: 8,
+});
+const CURRENT_KEYS = [
+  "dtype", "rows", "columns", "byte_size", "components", "applied_count",
+  "success", "image_flags", "frame_flags", "storage",
+];
+const ROUTE_KEYS = [
+  "route_version", "installed", "requested_target", "requested_pre_scale",
+];
+const OBSERVATION_KEYS = [
+  "side", "metric", "workload", "condition", "trial_index", "reference_state",
+];
+const CALIBRATION_METRIC = "pixel_precheck";
+const CALIBRATION_WORKLOADS = ["synthetic-ct", "pseudo-ct"];
+const VARIANTS = {
+  stock: {
+    route_version: "stock-5.8.2", installed: false,
+    requested_target: null, requested_pre_scale: null,
+  },
+  reference: {
+    route_version: "f273-reference-v1", installed: true,
+    requested_target: "Float32Array", requested_pre_scale: false,
+  },
+};
+
+function requireExactKeys(record, keys, label) {
+  requireObject(record, label);
+  if (Object.keys(record).length !== keys.length ||
+    keys.some((key) => !Object.prototype.propertyIsEnumerable.call(record, key))) {
+    throw new Error(`${label} does not carry exactly the closed schema keys`);
+  }
+}
+
+function requireHex(value, pattern, label) {
+  if (typeof value !== "string" || !pattern.test(value)) {
+    throw new Error(`${label} is not the required lower-hex identity`);
+  }
+}
+
+function assertLegacyComparison(run) {
+  requireObject(run, "the run record");
+  if (["format", "run_provenance", "route_observations"].some((key) =>
+    Object.hasOwn(run, key))) {
+    throw new Error("the run record is not an unformatted legacy comparison");
+  }
+}
+
+function assertReadableComparison(run) {
+  requireObject(run, "the run record");
+  if (run.format === SCALAR_COMPARISON_FORMAT) {
+    scalarFacts(run);
+  } else {
+    assertLegacyComparison(run);
+  }
+}
+
+function validateRunProvenance(provenance, declaredInputIdentity, assetNames) {
+  requireExactKeys(provenance, PROVENANCE_KEYS, "the run provenance");
+  if (typeof provenance.variant !== "string" || !Object.hasOwn(VARIANTS, provenance.variant)) {
+    throw new Error("the run provenance variant is outside the closed schema");
+  }
+  for (const key of ["source_head", "index_tree"]) {
+    requireHex(provenance[key], HEX40, `the run provenance ${key}`);
+  }
+  for (const key of [
+    "working_sha256", "provider_source_sha256", "package_lock_sha256",
+    "viewer_binary_sha256", "comparator_binary_sha256", "manifest_sha256",
+    "input_identity",
+  ]) {
+    requireHex(provenance[key], HEX64, `the run provenance ${key}`);
+  }
+  if (provenance.input_identity !== declaredInputIdentity) {
+    throw new Error("the run provenance input_identity must equal the run input identity");
+  }
+  if (!Array.isArray(provenance.assets) || provenance.assets.length === 0) {
+    throw new Error("the run provenance assets must be a non-empty array");
+  }
+  const names = new Set();
+  const assets = [];
+  for (const asset of provenance.assets) {
+    requireExactKeys(asset, ["name", "sha256"], "a provenance asset");
+    if (typeof asset.name !== "string" ||
+      !/^[A-Za-z0-9_-]+(?:[./][A-Za-z0-9_-]+)*$/.test(asset.name) ||
+      names.has(asset.name)) {
+      throw new Error("provenance asset names must be unique relative build paths");
+    }
+    requireHex(asset.sha256, HEX64, "a provenance asset sha256");
+    names.add(asset.name);
+    assets.push(Object.freeze({ name: asset.name, sha256: asset.sha256 }));
+  }
+  if (assetNames !== undefined && (!Array.isArray(assetNames) ||
+    assetNames.length !== names.size || new Set(assetNames).size !== names.size ||
+    assetNames.some((name) => !names.has(name)))) {
+    throw new Error("the run provenance assets do not match the declared build inventory");
+  }
+  return Object.freeze({ ...provenance, assets: Object.freeze(assets) });
+}
+
+function validateFlags(flags, reference) {
+  requireExactKeys(flags, ["enabled", "scaled"], "scalar reference state flags");
+  for (const value of [flags.enabled, flags.scaled]) {
+    if (reference ? value !== true : value !== null && typeof value !== "boolean") {
+      throw new Error("scalar reference state flags do not match the required variant");
+    }
+  }
+  return Object.freeze({ ...flags });
+}
+
+/** Check the actual browser route and current object for one approved phase. */
+export function validateScalarReferenceState(state, variant, phase) {
+  if (typeof variant !== "string" || !Object.hasOwn(VARIANTS, variant) ||
+    !["ready", "committed"].includes(phase)) {
+    throw new Error("scalar reference state requires a known variant and phase");
+  }
+  requireExactKeys(state, ["phase", "installed_route", "current"], "scalar reference state");
+  if (state.phase !== phase) {
+    throw new Error("scalar reference state phase does not match the required phase");
+  }
+  const installed = state.installed_route;
+  requireExactKeys(installed, ROUTE_KEYS, "scalar reference state installed_route");
+  if (ROUTE_KEYS.some((key) => installed[key] !== VARIANTS[variant][key])) {
+    throw new Error("scalar reference state installed_route does not match the required variant");
+  }
+  const installed_route = Object.freeze({ ...installed });
+  const current = state.current;
+  if (phase === "ready") {
+    if (current !== null) throw new Error("scalar reference state ready current must be null");
+    return Object.freeze({ phase, installed_route, current: null });
+  }
+  requireExactKeys(current, CURRENT_KEYS, "scalar reference state current");
+  const reference = variant === "reference";
+  if (typeof current.dtype !== "string" || !Object.hasOwn(COMPONENT_BYTES, current.dtype) ||
+    (reference && current.dtype !== "Float32Array")) {
+    throw new Error("scalar reference state dtype does not match the required variant");
+  }
+  if (![current.rows, current.columns, current.byte_size].every((value) =>
+    Number.isSafeInteger(value) && value > 0) ||
+    !(reference ? current.components === 1 : [1, 3, 4].includes(current.components)) ||
+    current.byte_size !== current.rows * current.columns * current.components * COMPONENT_BYTES[current.dtype]) {
+    throw new Error("scalar reference state byte_size or pixel-view shape is invalid");
+  }
+  if (current.applied_count !== Number(reference) || current.success !== reference ||
+    current.storage !== "unobserved") {
+    throw new Error("scalar reference state applied_count, success or storage is invalid");
+  }
+  return Object.freeze({
+    phase,
+    installed_route,
+    current: Object.freeze({
+      ...current,
+      image_flags: validateFlags(current.image_flags, reference),
+      frame_flags: validateFlags(current.frame_flags, reference),
+    }),
+  });
+}
+
+function scalarFacts(run, assetNames) {
+  requireObject(run, "the run record");
+  if (run.format !== SCALAR_COMPARISON_FORMAT) {
+    throw new Error("scalar comparison requires format f273-comparison-v1");
+  }
+  const run_provenance = validateRunProvenance(run.run_provenance, run.input_identity, assetNames);
+  if (!Array.isArray(run.route_observations)) {
+    throw new Error("scalar comparison requires a route_observations array");
+  }
+  const seen = new Set();
+  const route_observations = [];
+  for (const row of run.route_observations) {
+    requireExactKeys(row, OBSERVATION_KEYS, "a scalar route observation");
+    const key = `${row.metric}/${row.workload}/${row.condition}`;
+    const measured = METRIC_IDS.includes(row.metric) && row.metric !== "session_cpu" &&
+      WORKLOAD_LABELS.includes(row.workload) && ["cold", "warm"].includes(row.condition);
+    const calibration = row.metric === CALIBRATION_METRIC &&
+      CALIBRATION_WORKLOADS.includes(row.workload) && row.condition === "precheck" &&
+      row.trial_index === 0;
+    if (row.side !== CORNERSTONE || (!measured && !calibration) ||
+      !Number.isSafeInteger(row.trial_index) || row.trial_index < 0) {
+      throw new Error("a scalar route observation does not name a declared actor");
+    }
+    const attempt = `${key}/${row.trial_index}`;
+    if (seen.has(attempt)) throw new Error("a scalar route observation repeats an actor");
+    seen.add(attempt);
+    route_observations.push(Object.freeze({
+      ...row,
+      reference_state: validateScalarReferenceState(row.reference_state,
+        run_provenance.variant, row.metric === "page_ready" ? "ready" : "committed"),
+    }));
+  }
+  return { format: SCALAR_COMPARISON_FORMAT, run_provenance,
+    route_observations: Object.freeze(route_observations) };
+}
+
+function declaredActors(run, variant, definition, complete) {
+  const actors = new Map();
+  const metricKeys = new Set();
+  if (complete && WORKLOAD_IDS.some((id) => !WORKLOAD_STATES.includes(run.workloads?.[id]?.state))) {
+    throw new Error("a scalar comparison is missing declared workload dispositions");
+  }
+  const calibrationWorkload = variant === "stock" &&
+    run.workloads?.["synthetic-ct"]?.state === "selected" ? "synthetic-ct" : "pseudo-ct";
+  if (run.workloads?.[calibrationWorkload]?.state === "selected") {
+    actors.set(`${CALIBRATION_METRIC}/${calibrationWorkload}/precheck`, 1);
+  } else if (complete) {
+    throw new Error("scalar comparison is missing its selected calibration workload");
+  }
+  if (complete && variant === "reference" &&
+      WORKLOAD_IDS.some((id) => run.workloads[id].state !== "selected")) {
+    throw new Error("a complete scalar reference comparison requires all declared workloads to be selected");
+  }
+  for (const metric of definition.metrics) {
+    const workloads = metric.workloads.length ? metric.workloads : [SESSION_WORKLOAD];
+    for (const workload of workloads) {
+      for (const condition of ["cold", "warm"]) {
+        const label = `${workload}/${condition}`;
+        const key = `${metric.id}/${label}`;
+        metricKeys.add(key);
+        const applicable = metric[condition].state === "yes" &&
+          !(workload !== SESSION_WORKLOAD && run.workloads?.[workload]?.state === "unavailable") &&
+          !(workload === SESSION_WORKLOAD && metric.id !== "page_ready" &&
+            (run.machine?.platform !== "darwin" || ["pseudo-full", "pseudo-ct", "pseudo-dx"]
+              .some((id) => run.workloads?.[id]?.state !== "selected")));
+        if (applicable && metric.id !== "session_cpu") actors.set(key, metric.n);
+        if (!complete) continue;
+        const cell = run.metrics?.[metric.id]?.[label];
+        for (const side of SIDES) {
+          if (applicable
+            ? cell?.[side]?.state !== "measured" || cell[side].n !== metric.n
+            : cell?.[side]?.state !== "unavailable") {
+            throw new Error("a scalar metric cell does not match the declared trial inventory");
+          }
+        }
+      }
+    }
+  }
+  if (complete) {
+    for (const [metric, cells] of Object.entries(run.metrics)) {
+      if (Object.keys(cells).some((label) => !metricKeys.has(`${metric}/${label}`))) {
+        throw new Error("a scalar metric cell falls outside the declared trial inventory");
+      }
+    }
+  }
+  return actors;
+}
+
+/** Validate actor membership using the independently loaded comparison and build declarations. */
+export function validateScalarComparisonRecord(run, { definition, assetNames, complete = true } = {}) {
+  if (!Array.isArray(assetNames) || assetNames.length === 0 || !definition?.metrics?.length) {
+    throw new Error("scalar comparison requires the declared trial and build inventories");
+  }
+  const facts = scalarFacts(run, assetNames);
+  const actors = declaredActors(run, facts.run_provenance.variant, definition, complete);
+  let expectedCount = 0;
+  for (const count of actors.values()) expectedCount += count;
+  for (const { metric, workload, condition, trial_index } of facts.route_observations) {
+    const n = actors.get(`${metric}/${workload}/${condition}`);
+    if (n === undefined || trial_index >= n) {
+      throw new Error("a scalar route observation falls outside the declared trial inventory");
+    }
+  }
+  if (complete && facts.route_observations.length !== expectedCount) {
+    throw new Error("scalar comparison is missing declared route observations");
+  }
+  return facts;
 }

@@ -6847,3 +6847,859 @@ feature-availability, corpus, build-targets and benchmarks.
 
 **User-facing documentation.** README, Use and More describe the actual
 producer, the supported paths and the named refusals.
+
+## F-295, Comparative viewer memory investigation and retired worktree cleanup, completed 2026-12-05
+
+**What was built.** The benchmark harness measures both viewers on the same
+synthetic CT stack. It checks actual settled canvas pixels before and after
+window changes and counts the full product process cohorts. The report
+records observed memory and cache ownership, and identifies measurements
+for encoded input, browser grey variants and post-release residency.
+One clean archived checkout was removed after its merged HEAD and local
+inventory were verified. Its metadata and patches remain in the archive.
+
+**HLD sections implemented.** 20, cache and allocation, 26, performance
+measurement, and 27.2, synthetic fixture verification.
+
+**Deviations.** D-11 supplies the existing reference pin.
+
+**Crates / packages modified.** Benchmark comparison runner and reference
+benchmark page. The collector reads the existing native folder viewer census.
+
+**Tests added.** Receipt, phase-boundary and cache-release controls verify
+complete process samples, matched environments, visible scroll pixels and
+recovery after release. Isolated checks distinguish stale canvas contents
+from a valid later window redraw. Five actual comparison browser cases and
+32 explicit release benchmark controls passed.
+
+**Fixture provenance.** The synthetic 1,693-frame CT stack uses physical
+frame markers with PS3.3 C.11.2.1.2.1 LINEAR values. Retired checkout
+eligibility comes from the Git ancestry and recorded directory inventory.
+
+**Verification.** Two complete Mac acquisitions supplied three pairs each,
+with exact pixel prechecks and matched final frame identities. The measured
+cohorts, source identities and observed host conditions are linked by
+receipt digest in `docs/lld/benchmarks.md`. The completion commit records
+the exact feature-profile result.
+
+**Corpus.** The feature profile uses the manifest-verified Mac corpus.
+The comparative measurement itself uses generated CT only.
+
+**Tier coverage.** The Ocelli folder CPU canvas and pinned Cornerstone3D
+WebGL path were measured on Chromium with Apple Metal.
+
+**LLD updated.** `docs/lld/benchmarks.md`.
+
+**User-facing documentation.** The benchmark guide records reproduction
+steps, the observed phase figures and their scope.
+
+## F-203, Orthographic and oblique MPR in the single showcase viewer, completed 2026-12-05
+
+**What was built.** S49 delivered local orthographic and oblique planes.
+S50 adds bounded DICOMweb series retrieval and stages the matching instances
+through the same volume worker, reusing the displayed instance. The
+acquired frame stays visible until a matching plane presents. A refused
+plane or slab leaves the last accepted image and controls available.
+
+**HLD sections implemented.** 13, source and render boundaries, 16,
+patient-space geometry, 20, allocation, and 38.13, showcase MPR.
+
+**Deviations.** D-07 applies to tier availability.
+
+**Crates / packages modified.** `ocelli-wasm`, `@ocelli/core` and the
+folder viewer.
+
+**Tests added.** Provider identity, bounded staging, candidate lifetime
+and stale reply controls. Built browser cases cover the shared module,
+remote and local entry, plane probes, controls and named refusals.
+
+**Fixture provenance.** Synthetic DICOM series follow PS3.3 C.7.6.2.1.1,
+with spacing, orientation and instance ordering checked separately.
+
+**Verification.** AC15 and AC26 passed on the worker on macOS. Chromium
+with Metal exercised the MPR and slab suites, and the rebuilt wasm
+boundary passed 27 cases. The worker's 30 feature-floor gates and corpus
+passed. Independent pass 5 cleared. Integration `01251959` reconciled
+the README against the F-294 product and package documentation.
+
+**Corpus.** The Mac corpus matched all 145 manifest rows. The remote
+browser tests use synthetic fixtures.
+
+**Tier coverage.** Actual remote MPR was exercised on the Metal WebGPU
+path. Local worker controls cover the CPU plane and named tier refusals.
+The physical adapter-loss recovery path remains unobserved, as recorded
+in the historical AC22 evidence.
+
+**LLD updated.** Viewport, cache and feature availability.
+
+**User-facing documentation.** Root README, Use and More cover the
+remote entry and the supported source and rendering paths.
+
+## F-276, Pyramid means across differing rescales and padding, completed 2026-12-05
+
+**What was built.** Each level averages stored level-zero samples and
+excludes integer DICOM padding before weighting. A box that spans different
+slope or intercept values refuses and preserves the prior levels and bricks.
+
+**HLD sections implemented.** 19, volume storage, and 30, pyramid levels.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-volume`.
+
+**Tests added.** The pyramid suite covers raw and padded means,
+mixed-rescale refusal, multi-level brick access, atomicity and retries.
+
+**Fixture provenance.** Hand-computed synthetic examples apply the padding
+and rescale rules of PS3.3 C.7.5.1.1.2 and C.11.1.
+
+**Verification.** The 42 pyramid cases, volume and pixel suites, Clippy
+and the wasm32 compile passed. Independent pass 3 rejected an isolated
+padding mutation and cleared the restored implementation. All 30 floor
+gates and corpus passed on the Mac worker. Integrated in `ecadf796`.
+
+**Corpus.** The Mac corpus matched all 145 manifest rows. Provider acceptance
+uses the hand-computed synthetic fixtures.
+
+**Tier coverage.** The provider has no render-tier branch. Native tests and
+the wasm32 compile cover the changed provider.
+
+**LLD updated.** Volumes.
+
+**User-facing documentation.** No change because the provider has no new
+viewer control or availability change.
+
+## F-294, Product-only README and runnable JavaScript usage in npm packages, completed 2026-12-05
+
+**What was built.** The root README documents Ocelli features and usage.
+The packages include JavaScript examples for the supported entry points,
+including module worker startup and a bounded DICOMweb study query.
+
+**HLD sections implemented.** Package preflight in `docs/RELEASE.md`
+and the approved S50 documentation scope.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `@ocelli/core`, `@ocelli/wasm`,
+`@ocelli/react` and package verification.
+
+**Tests added.** Packed external consumers run the shipped entry points.
+Chromium runs the README startup and the bounded query, including the named
+missing-module failure.
+
+**Fixture provenance.** The README browser proof uses two synthetic
+DICOMweb study rows. No pixel arithmetic.
+
+**Verification.** All 30 floor gates and corpus passed on the Mac worker.
+The three consumers installed the packed tarballs, and the Chromium
+consumer verified both startup outcomes and two returned studies.
+Independent pass 5 cleared. The worker integrated in `e20f49f5`.
+
+**Corpus.** The Mac corpus matched all 145 manifest rows. The README
+consumer tests use synthetic input.
+
+**Tier coverage.** Package resolution and worker startup have no rendering
+tier requirement. The worker bootstrap was exercised in Chromium.
+
+**LLD updated.** Packaging.
+
+**User-facing documentation.** Root README and the three package READMEs.
+
+## F-260, Browser-owned DICOM conformance checks, completed 2026-12-05
+
+**What was built.** Browser Checks runs the shared Rust rules through the
+decode wasm. A temporary worker reads the selected local file. The bound
+decode worker checks the exact staged DICOMweb image and reuses the
+parsed instance. Quiet work waits for frame publication, and the report
+budget returns its own refusal. Native report callers retain the existing
+endpoint.
+
+**HLD sections implemented.** 7, tier declarations, 17, worker data
+boundaries, and 26, work on the display path.
+
+**Deviations.** None added.
+
+**Crates / packages modified.** `ocelli-dicom`, `ocelli-wasm` and the
+folder viewer.
+
+**Tests added.** Native and built wasm checks cover retained parse, exact
+identity, release and capped reports. Browser controls cover local startup,
+missing decode assets, stale work, remote metadata and actual changes
+through the remote scrubber. The image worker vocabulary keeps its
+existing error set.
+
+**Fixture provenance.** Synthetic DICOM rows exercise the existing
+F-225 rules from PS3.3, PS3.5 and PS3.6. No pixel arithmetic changed.
+
+**Verification.** The Mac worker passed all 30 floor gates and corpus on
+`722f6d99`. Chromium passed conformance, metadata and remote display
+after rebuilding the release assets. The exact integration `de5571d8`
+passed the policy checks and 387 focused viewer and worker cases.
+
+**Corpus.** All 145 approved Mac corpus rows verified.
+
+**Tier coverage.** The report uses the same decode worker on A, B and C.
+The browser cases exercise its normal route and named unavailable states.
+
+**LLD updated.** DICOM ingest and feature availability.
+
+**User-facing documentation.** Use and More describe the Checks panel,
+the local and remote routes and the available report scope.
+
+## F-255, Actual 3D volume viewport, completed 2026-12-05
+
+**What was built.** The folder viewer adds a 3D Volume choice for a
+supported local or bounded DICOMweb series. The volume worker fits an
+orthographic camera and draws a composite ray through resident bricks.
+The cell supports orbit, pan, zoom and reset. The viewport reports
+partial residency and keeps the previous usable display when admission
+or publication fails.
+
+**HLD sections implemented.** 7 for tier declaration, 15 for the
+resource budget and 19 for volume rendering.
+
+**Deviations.** None added.
+
+**Crates / packages modified.** `ocelli-render`, `ocelli-wasm` and the
+folder viewer.
+
+**Tests added.** The raycast controls cover signed and unsigned samples,
+opacity and missing bricks, anisotropic geometry and camera recovery.
+Browser controls exercise the GPU resource limit, resize rollback,
+device recovery, source replacement, remote entry and return to Stack.
+
+**Fixture provenance.** Generated signed and unsigned DICOM stacks with
+plane geometry from PS3.3 C.7.6.2.1.1. The native cases also use hand
+computed rays and opacity.
+
+**Verification.** The reviewed worker `6287114a` and exact integrated
+source passed the feature floor, corpus and registered viewer-browser
+gate. The independent review cleared AC1 through AC8. The native Metal
+suite passed all 19 live raycast cases. In each physical browser tier
+the median was 0.7 ms across 100 warm movements measured from request
+post to matching worker reply, with one submit and no repeat brick upload.
+
+**Corpus.** All 145 approved Mac rows verified.
+
+**Tier coverage.** Physical WebGPU and ANGLE Metal WebGL2 drew the
+fixture. The forced CPU tier reported the named 3D refusal and kept
+the acquired display.
+
+**LLD updated.** Render graph, viewport, volumes and feature availability.
+
+**User-facing documentation.** README, Use and More describe the 3D
+viewport, its controls, supported sources and tier limits.
+
+## F-254, Patient-space multi-volume fusion, completed 2026-12-06
+
+**What was built.** The folder viewer fuses two supported volumes in
+one orthographic cell. The series share a DICOM Frame of Reference
+UID. A directly selected DICOMweb overlay must be a different series
+in the same study, with either a folder or DICOMweb base. The base
+plane defines the fitted rectangle and patient points. Each volume
+has its own window, invert and palette, and overlay opacity changes
+reuse the sampled planes. The probe reports stored values for both
+sources at one patient point. A named refusal retains the usable
+image and committed controls.
+
+**HLD sections implemented.** 7 for rendering tiers, 19 for volume
+representation, 22 for render graph ownership and 26 for batched
+render updates.
+
+**Deviations.** None added. The existing D-07 applies to Tier C.
+
+**Crates / packages modified.** `ocelli-volume`, `ocelli-render`,
+`ocelli-wasm`, the folder viewer and the benchmark harness.
+
+**Tests added.** Native and browser tests cover frame identity before
+geometry, exact physical spacing, independently windowed samples,
+opacity, missing samples, fitted probes, source lifetime, resize
+rollback, and device loss. The integrated fixture also exercises a
+refused then retried switch from fusion to 3D beside an ordinary
+viewport.
+
+**Fixture provenance.** Synthetic CT-like and PET-like Part 10
+series use PS3.3 C.7.6.2.1.1 for plane geometry. The paired fixture
+checks the four fitted pixel values and the four stored overlay
+values independently of the viewer.
+
+**Verification.** Reviewed worker `f9f162f1` passed the feature floor
+and corpus. The registered viewer-browser gate passed at `b33cfbe8`
+before its review-only successor. Integrated source `775d4d8c` adds
+the completed 3D composition. On both physical GPU tiers, refused 3D
+publication preserved the exact fused and peer pixels. The retry
+presented 3D before releasing the former fused pair. See the
+[numbered acceptance record](../../.claude/reviews/F-254-acceptance.md)
+and [clearing review](../../.claude/reviews/F-254-independent-combined-pass-2.md).
+
+**Corpus.** All 145 approved Mac rows verified, including the standing
+shuffled MPEG-2 frame identity control.
+
+**Tier coverage.** Physical WebGPU and ANGLE Metal WebGL2 drew the
+fixture. Forced Tier C refused before staging. Native controls
+covered unsupported fusion formats. Direct observations of an
+otherwise-compatible GPU with an unsupported fusion format and
+physical WebGL2 device recreation remain unavailable. The approved
+AC16 alternative records missing qualified idle-host observations
+for both registered timing subjects.
+
+**LLD updated.** Volumes, render graph, viewport, feature availability
+and benchmarks.
+
+**User-facing documentation.** README, Use and More describe the
+sources, controls, matching Frame of Reference and GPU requirements.
+
+## F-256, Volume appearance in the showcase, completed 2026-12-06
+
+**What was built.** A supported 3D volume offers Flat and Ramp opacity,
+Grayscale and Stops colour, gradient shading, and up to six patient-space
+clip planes. Changing appearance submits one updated draw and keeps the
+uploaded bricks. A refused publication keeps the prior bitmap and
+controls. Selecting a different local series keeps that bitmap until the
+replacement is ready and starts the new series with its own defaults.
+
+**HLD sections implemented.** 7 for rendering tiers, 19 for volume
+representation, and 22 for graph and publication ownership.
+
+**Deviations.** None added. The existing D-07 applies to Tier C.
+
+**Crates / packages modified.** `ocelli-render`, `ocelli-wasm` and the
+folder viewer.
+
+**Tests added.** Numerical ray controls cover opacity and colour
+independence, patient-space clipping and shading. Physical browser
+controls cover appearance refusal, retry, source replacement and
+device recovery. The composed checks include an independent fused
+peer and its actual publication after a rejected ray update.
+
+**Fixture provenance.** The synthetic signed volume and rotated
+anisotropic spacing fixtures use PS3.3 C.7.6.2.1.1 for patient-plane
+geometry. The ray tests derive opacity and premultiplied colour
+independently of the viewer.
+
+**Verification.** Worker `de06488e` passed the 30-gate feature floor,
+approved corpus, registered viewer browser and 27 built WASM boundary
+checks. Integrated source `e4a9e5f` is byte-identical in runtime files to
+the composed native and GPU proof. The physical GPU tests cover
+source replacement on both tiers, WebGL2 addressed rollback and
+fusion peer publication, and WebGPU fusion recovery. See the
+[numbered acceptance record](../../.claude/reviews/F-256-acceptance.md)
+and [integration review](../../.claude/reviews/F-256-integration-pass-1.md).
+
+**Corpus.** All 145 approved Mac rows verified, including the standing
+shuffled MPEG-2 frame identity control.
+
+**Tier coverage.** Physical WebGPU and ANGLE Metal WebGL2 drew the
+appearance controls. Tier C named the ray refusal and kept the
+existing acquired display. The warm worker timing reported 7.2 ms
+on WebGPU and 7.3 ms on WebGL2 with 100 edits each. Host activity is
+recorded with those observations.
+
+**User-facing documentation.** Product README, Use and More describe
+opacity, colour, shading, clips and their tier availability.
+
+## F-251, Segmentation display in the showcase, completed 2026-12-06
+
+**What was built.** The folder viewer draws native BINARY SEG, RT Structure
+Set and admitted triangle-based Surface Segmentation on local acquired
+stacks and compatible local MPR planes. Source references and patient
+coordinates determine alignment. An admitted Surface Segmentation can
+open as an opaque 3D mesh on WebGPU or WebGL2. A compatible selected
+DICOMweb segmentation can outline a local MPR plane. An invalid or
+unavailable replacement preserves the current view.
+
+**HLD sections implemented.** 7 for rendering tiers, 19 for patient-space
+volume representation, 22 for the render graph and 26 for frame updates.
+
+**Deviations.** None added. The existing D-07 applies to the Tier C
+3D refusal.
+
+**Crates / packages modified.** `ocelli-dicom`, `ocelli-seg`,
+`ocelli-render`, `ocelli-wasm` and the folder viewer.
+
+**Tests added.** Tests cover source-frame conflicts, continuous BINARY
+bits, categorical outline, CIELab and alpha, contour cuts, oblique
+surface projection, mesh depth, selection limits, stale replies and
+release. The registered browser suite checks acquired display and the
+CPU MPR route through the release viewer. Equipped controls exercise
+actual WebGPU and WebGL2 and read the published canvas pixels.
+
+**Fixture provenance.** Synthetic Part 10 inputs use PS3.3 C.7.6.2.1.1
+for image-plane geometry, C.8.20 for Segmentation, C.8.8.6 for ROI
+contours and PS3.5 section 8.2 for least-significant-bit-first order.
+Independent fixtures check actual DICOM values and expected pixel
+locations before the viewer accepts them.
+
+**Verification.** Verified worker `1fdd90ca` and integrated `cab4875f`
+have the same source tree. All 30 floor gates, the approved corpus,
+the full registered Chromium suite, 27 built boundary cases and the
+explicit CPU canvas check passed. See the
+[numbered acceptance record](../../.claude/reviews/F-251-acceptance.md)
+and the [clearing review](../../.claude/reviews/F-251-independent-pass-3.md).
+
+**Corpus.** All 145 approved Mac corpus files verified and the
+standing shuffled MPEG-2 frame identity check passed.
+
+**Tier coverage.** WebGPU, ANGLE Metal WebGL2 and CPU drew the planar
+fixtures and accepted the same computed stroke and blend samples. The
+CPU path named its opaque 3D refusal. Matched native and RLE release
+measurements used the prescribed Apple M4 Max. The paired runs retain
+observed VM and scanner activity. The volume and shared decode modules
+were within their existing caps.
+
+**LLD updated.** Viewport, render graph, cache and feature availability.
+
+**User-facing documentation.** Product README, Use and More describe
+stack and MPR overlays, compatible DICOMweb selection, opaque 3D,
+zero slab thickness and the named format and tier limits.
+
+## F-264, Segmentation editing and DICOM interchange in the showcase, completed 2026-12-06
+
+**What was built.** The folder viewer edits working BINARY segmentation on
+an admitted local acquired stack. It uses the acquired-frame patient
+transform, shares chronological history with annotations, and can
+download the committed mask as DICOM SEG. Sphere and between-slice
+operations require aligned frames and uniform projected IPP steps.
+The export reports source-number remapping and skipped uncoloured
+segments.
+
+**HLD sections implemented.** 16 for typed coordinates, 19 for image
+geometry and 22 for viewer input and publication.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-dicom`, `ocelli-pixel`,
+`ocelli-seg` and the folder viewer.
+
+**Tests added.** Native route controls check the two patient transforms,
+the projected footprint, threshold values, shared history, retirement
+and BINARY interchange. The browser suite exercises the visible editor,
+export, reimport and named unavailable paths.
+
+**Fixture provenance.** Synthetic sources and masks use PS3.3
+C.7.6.2.1.1 for image-plane geometry, C.7.6.16 for functional groups
+and C.8.20 for Segmentation. The W6 reference checks continuous
+least-significant-bit-first encoding under PS3.5 section 8.2. Pydicom,
+DCMTK and the existing F-251 provider independently read the emitted
+objects.
+
+**Verification.** The independently reviewed feature tree `b0693328`
+passed the 30 floor gates and approved corpus. The registered Chromium
+suite, explicit CPU canvas and the physical editing and reimport scopes
+passed. The integration changed only the earlier F-251 delivery records
+relative to verified implementation `31b5728b`. See the
+[numbered acceptance record](../../.claude/reviews/F-264-acceptance.md)
+and the [clearing review](../../.claude/reviews/F-264-independent-pass-3.md).
+
+**Corpus.** All 145 approved Mac files verified, and the standing
+shuffled MPEG-2 frame identity check passed.
+
+**Tier coverage.** WebGPU, Metal WebGL2 and CPU exercised the same
+native edit and export route. MPR and DICOMweb entry gave named
+unavailable answers while preserving their own display paths.
+
+**LLD updated.** Feature availability and its index.
+
+**User-facing documentation.** Use and More describe local editing,
+shared history, export and reimport. The root README links to the
+viewer usage guidance.
+
+## F-259, JPEG XL JPEG Recompression decoding in the showcase, completed 2026-12-06
+
+**What was built.** Local Folder and DICOMweb routes restore supported
+8-bit Baseline JPEG streams from `.111` and decode them through the
+existing JPEG path. The reconstruction route checks its individual
+capacity limits and shared live account before allocating backing
+storage. The remote decoder counts the actual RGB output, including
+odd-width compressed colour. The browser loads separate Checks and
+remote waveform modules when the corresponding workflow is opened.
+
+**HLD sections implemented.** 15 for release modules, 21 for decoder
+registration, 23 for the shared hot path and 26 for release measurements.
+
+**Deviations.** D-21 and D-28 record bounded reconstruction allocations
+and the exact provider inventory.
+
+**Crates / packages modified.** `ocelli-codec`, `ocelli-dicom`,
+`ocelli-wasm`, their pinned providers and the folder viewer.
+
+**Tests added.** Exact original restoration, handed-off resource
+ownership, valid one-byte-short admission, public native Checks,
+odd-width compressed colour, physical publication and stale-reply
+controls. The dedicated release example measures the four JPEG
+companions and independently checks the complete decoded bytes.
+
+**Fixture provenance.** Approved synthetic JPEG Baseline companions and
+lossless JPEG XL recompressions carry exact encoded SHA-256 digests.
+libjxl restored the original JPEG. DCMTK and libjpeg-turbo independently
+agreed on the colour values in the generated 7 by 3 4:2:2 companion.
+The framework uses PS3.3 C.7.6.3 and PS3.5 A.4 and 8.2.15.
+
+**Verification.** Worker `a597e1a7` passed the 30 floor gates and
+approved corpus. The canonical integration `743354e9` matches
+the reviewed browser and runtime composition. Both matched release arms
+ran the five unchanged subjects, with load recorded. See the
+[numbered acceptance record](../../.claude/reviews/F-259-acceptance.md)
+and [clearing review](../../.claude/reviews/F-259-independent-pass-3.md).
+
+**Corpus.** All 145 approved Mac files verified. The standing shuffled
+MPEG-2 frame identity control passed. The 5.8.2 reference absence remains
+recorded for JPEG XL.
+
+**Tier coverage.** The same checked native and browser decode paths drew
+matching physical canvases across the three recorded browser capability
+configurations. The remote stack renderer uses the shared CPU path.
+
+**LLD updated.** Codecs, corpus, DICOM ingest, build targets, feature
+availability, benchmarks and guards.
+
+**User-facing documentation.** Product README, Use and More describe
+supported images, local and DICOMweb routes and named limits.
+
+## F-261, Fractional between-slice stack sampling in the showcase, completed 2026-12-06
+
+**What was built.** Between slices in Acquired MPR steps by half-slices
+along the physical slice axis of an admitted monochrome volume. The
+volume worker starts from the visible acquired plane and reports the
+applied index, position in millimetres and patient origin. Windowing,
+resize and the value probe use the held fractional plane. Disabling
+the control restores the previous acquired image.
+
+**HLD sections implemented.** 7 for capability tiers, 19 for volume
+geometry and reslicing, and 26 for grouped input and measured stepping.
+
+**Deviations.** No new HLD deviation. The existing volume spacing and
+named refusal rules apply to fractional sampling.
+
+**Crates / packages modified.** `ocelli-volume`, `ocelli-render`,
+`ocelli-wasm`, the folder viewer and the benchmark harness.
+
+**Tests added.** Hand-computed spatial interpolation, bounded endpoint
+and missing-neighbour controls, and real browser readback and probe
+checks. The browser cases exercise coalesced movement, incompatible tools,
+refused and retried publication, resize, device recovery and source
+replacement, including independent segmentation and fusion peers.
+
+**Fixture provenance.** Synthetic stacks exercise deliberately different
+display and spatial orders, nonuniform positions, and non-unit spacing.
+The patient-space witnesses derive from DICOM PS3.3 C.7.6.2.1.1. The
+window byte derives from the PS3.3 C.11.2.1.2 LINEAR rule.
+
+**Verification.** Reconciled candidate `8a926f87` passed all 30 floor
+gates and the approved corpus. Independent pass 3 cleared its coexistence
+scope and the later documentation correction. The selected quiet-host
+acquisition used one frozen release and the same synthetic workload in
+tiers A, B and C. The final worker is `1da0285c` and the
+canonical integration is `762772f9`. See the
+[numbered acceptance record](../../.claude/reviews/F-261-acceptance.md)
+and [clearing review](../../.claude/reviews/F-261-independent-pass-3.md).
+
+**Corpus.** On `8a926f87`, all 145 approved Mac manifest files verified.
+The same 145 files verified on the final integrated feature tree.
+
+**Tier coverage.** WebGPU and WebGL2 use the volume fragment path.
+Tier C uses the volume CPU canvas. Physical readback and provider
+receipts name the combined and standalone source trees separately.
+The registered suite passed on the identical production tree. The final
+explicit browser selectors passed for A, B and C, including the
+segmentation and fusion coexistence checks.
+
+**LLD updated.** Viewport, volumes, feature availability and benchmarks.
+
+**User-facing documentation.** README, Use and More describe the acquired
+workflow, supported tiers and the limits on slab, fusion, overlay and
+cursor movement.
+
+## F-257, Prior-study search and side-by-side reading in the showcase, completed 2026-12-06
+
+**What was built.** Search the configured DICOMweb service by
+study filters and date range. The Current
+and Prior actions display independently owned images in two visible
+cells. A role change retires only that source and its derived planes.
+An established current-study MPR remains visible when its Prior opens
+or closes. Mixed-source positions require the existing geometry check.
+Local folder intake retains a bounded number of upload and decode
+requests while a replacement retires old registrations.
+
+**HLD sections implemented.** 7 for renderer tiers, 13 for the DICOMweb
+source extension, 19 for volume geometry, 20 for bounded allocation and
+26 for measured viewer behavior.
+
+**Deviations.** No new HLD deviation.
+
+**Crates / packages modified.** `@ocelli/core` and the folder viewer.
+
+**Tests added.** QIDO search validation, search dispositions, replacement
+and release ownership, local native intake and the real Priors browser
+suite. Browser controls cover exact frames and pixels, remote MPR
+coexistence and a delayed native response across simulated persisted page transitions.
+
+**Fixture provenance.** Generated Part 10 stacks and exact request
+identities use DICOM PS3.3 C.7.6.2.1.1 for plane geometry.
+
+**Verification.** See the [numbered acceptance record](../../.claude/reviews/F-257-acceptance.md).
+The recorded quiet repeat passed all four existing local timing limits.
+An earlier valid run on the same staged tree missed the first-image limit
+and remains in the evidence archive.
+
+**Corpus.** All 145 approved Mac manifest entries verified.
+
+**Tier coverage.** The real Current and Prior stack pair used the
+existing browser CPU stack path. The integrated remote MPR, fusion and
+segmentation tests report their actual providers and named refusals.
+
+**LLD updated.** DICOMweb, viewport, feature availability and cache.
+
+**User-facing documentation.** README, Use and More document the
+supported search, the two independent reading roles and geometry limits.
+
+## F-258, Rendered exports and grayscale presentation states, completed 2026-12-06
+
+**What was built.** Documents saves a settled image view as a DICOM
+Secondary Capture. Supported local stacks, DICOMweb stacks and admitted
+volume views retain their visible bitmap extent and exact source
+references. Documents also saves and reopens existing mark reports and
+key images. A matching local grayscale image can apply and clear a
+supported GSPS presentation, including crop, contrast, polarity and
+PIXEL graphics.
+
+**HLD sections implemented.** 7 for renderer tiers, 16 for typed
+coordinates and source geometry, and 26 for request-only capture and
+measured viewer behavior.
+
+**Deviations.** D-07 renderer tier declarations and D-13 lower-bound
+correction apply. No new HLD deviation.
+
+**Crates / packages modified.** `ocelli-dicom`, `ocelli-render`,
+`ocelli-wasm`, `@ocelli/core` and the folder viewer.
+
+**Tests added.** Independent readback and exact raster tests for
+monochrome and RGB with multiframe source references. Physical browser checks
+cover local and remote capture, owned volume outputs, GSPS apply and
+clear, writer refusal, late replies, and ordinary scrolling.
+
+**Fixture provenance.** The generated test objects use DICOM PS3.3
+A.8.1, C.8.6 and C.12.4 for Secondary Capture. The synthetic GSPS
+control uses PS3.3 C.10.4 and C.10.5 for display area and graphics,
+C.11.6 for polarity, C.11.8 for softcopy VOI and C.11.11 for the
+referenced image. An independent reader checks the stored objects.
+
+**Verification.** The [numbered acceptance record](../../.claude/reviews/F-258-acceptance.md)
+binds the full browser gate, ten focused selectors including the native
+GSPS check, six supplemental browser cases and the qualified four-subject
+quiet comparison to the runtime they exercised.
+The final feature profile and integration identities are recorded
+separately.
+
+**Corpus.** All 145 approved Mac manifest entries verified.
+
+**Tier coverage.** Local and DICOMweb stack capture use their observed
+Canvas2D paths. Acquired planes and ordinary MPR also passed on the
+CPU tier. WebGPU and WebGL2 produced the documented volume exports
+and named unsupported or unsettled sources. Scoped local GSPS preserves
+the base image across refusal, clear and source changes.
+
+**LLD updated.** DICOM ingest, feature availability, key objects and
+public API.
+
+**User-facing documentation.** README introduces rendered documents.
+Use and More describe the source and tier limits and the local GSPS
+workflow.
+
+
+## F-273, Reference scalar normalization for the equipped comparison, completed 2026-12-07
+
+**What was built.** The selected benchmark reference validates the
+grayscale image metadata and scales the decoded Float32 view once.
+The untimed CT midpoint check compares the same painted frame in both
+viewers. The timed actors report value-free facts about their displayed
+image and the exact reference build.
+
+**HLD sections implemented.** 25 and 26 for differential pixels and the
+paired viewer benchmark.
+
+**Deviations.** D-04 applies to browser evidence outside the CI floor.
+D-11 pins the standing reference. D-13 governs the existing pixel
+comparison.
+
+**Crates / packages modified.** Benchmark runner and oracle page.
+
+**Tests added.** Synthetic browser and component controls establish
+scalar range, affine order, raw LUT refusal, the exact WebGL upload,
+Core cache ownership and typed reference refusal. Wrong registration,
+omitted affine and doubled affine each failed their physical predicate.
+
+**Fixture provenance.** Synthetic fixtures use DICOM PS3.5 section 8.1.1
+and PS3.3 sections C.11.1 and C.11.2.1.2.2. The private equipped input
+includes the approved public TCIA DX file and the approved local set.
+
+**Tier coverage.** The equipped reference used Metal WebGL and the
+candidate used its native Canvas2D path. CPU reference rendering
+refuses. The paired acquisition completed its seven metric groups.
+
+**LLD updated.** Benchmarks, oracle build and the LLD index.
+
+**User-facing documentation.** No change. This internal benchmark is
+documented in the benchmark LLD. The README covers product usage.
+
+
+## F-278, Comparison page states what it is, completed 2026-12-07
+
+**What was built.** The scalar benchmark validates the declared input class
+before acquisition and validates the observation instant and host conditions
+before publication. The generated comparison describes the observation and
+prints repeated measurement notes once per section.
+
+**HLD sections implemented.** 26 for measured benchmark reporting.
+
+**Deviations.** None.
+
+**Crates / packages modified.** Benchmark runner and report generator.
+
+**Tests added.** UTC date boundaries, class and route validation,
+measurement note deduplication, legacy rendering, prepared publication
+and early refusals. The operator-authorized fresh local generation also
+verified the production output on the approved study set.
+
+**Fixture provenance.** The component fixtures use literal synthetic run
+records. The equipped acquisition reused the F-273 approved input identity.
+No pixel arithmetic changed.
+
+**Tier coverage.** Tooling verification and locally generated equipped
+operator-study evidence through the selected hardware reference route.
+
+**LLD updated.** Benchmarks and the LLD index.
+
+**User-facing documentation.** No change. Benchmark usage is documented
+in the benchmark LLD. The product and npm READMEs cover product usage.
+
+## F-242, MPEG-2 video decoded in Rust, completed 2026-12-07
+
+**What was built.** The MPEG-2 benchmark measures native decode and
+physical browser playback on two synthetic clips. The browser scheduler
+keeps accumulated presentation deadlines and can credit time already
+shown on a mounted MPEG-2 canvas at first Play. The converted CPU draw
+writes directly on an exact, settled, one-to-one grid with the standard
+colour byte conversion.
+
+**HLD sections implemented.** 13 for video source ownership, 21 for
+codec dispatch, 23 for playback and raster cost, and 26 for measured
+acceptance.
+
+**Deviations.** D-11 supplies the standing Cornerstone3D 5.8.2 reference
+pin. No new HLD deviation.
+
+**Crates / packages modified.** `ocelli-codec`, `ocelli-render`,
+`ocelli-viewport`, `ocelli-wasm`, `@ocelli/core` and the benchmark
+runner.
+
+**Tests added.** Fake-clock tests cover ordered presentation, the
+first-Play seed, rate and range changes and refused ownership. Rust
+fixtures distinguish the exact converted grid from scaled, shifted,
+filtered, windowed and masked draws. The recorded renderer and viewport
+run passed 412 Rust tests and the actual built library run passed
+94 Chrome checks. The paired SD diagnostic matched all 300 full
+RGBA frame hashes and reduced median raster time from 7.7 to 1.7 ms.
+
+**Fixture provenance.** Both 300-picture clips were generated and
+independently decoded. The sample table and 30-picture closed GOP were
+checked against ITU-T H.262. The grid tests use the pixel centre defined
+by DICOM PS3.3 C.7.6.2.1.1.
+
+**Verification.** The worker floor and corpus commands exited zero on
+2026-12-07 at tree `ce3f4cab809263435e1fc6ba47c6cc8935e0bcf2`.
+The [author acceptance declaration](../../.claude/reviews/F-242-acceptance.md)
+binds the AC16 to AC18 receipts to measured tree
+`1bdf2e606e11d4ffb4fb7acb3f1728bb4ade2d40`. Both native workloads met
+their decode floors in all three runs. The library's run 2 SD result
+had 250 ordered changes in ten seconds (25.0 fps). Run 1 supplied the
+ordered HD observation with 196 changes (19.6 fps). Run 1's SD miss
+at 24.9 fps and both later HD ordering misses remain in the record.
+Run 3 repeated the ordered SD result. The pinned reference refused
+both originals in all three acquisitions and displayed the H.264
+positive control. Both release video modules stayed within budget.
+
+The integrated delivery tree `2a425c90293e2b7ad9a9d7132e2e7375131e846f`
+passed the feature floor and corpus verification. Its third composed
+release run reached 250 ordered SD changes and 196 ordered HD changes
+in the same invocation. The two preceding runs recorded 249 SD
+changes. The [benchmark LLD](../lld/benchmarks.md#f-216-host-observations-on-the-integrated-delivery-tree-2026-12-07)
+records the composed artifacts, exact receipts and host observations.
+
+**Corpus.** All 145 approved Mac manifest entries verified. The
+explicit MPEG-2 corpus identity check passed.
+
+**Tier coverage.** MPEG-2 playback uses the CPU decode and Canvas2D
+presentation path. The selected native and browser measurements
+exercise that path. Dedicated WebGPU and WebGL2 playback measurements
+are n/a.
+
+**LLD updated.** Codecs, build targets, benchmarks and the LLD index.
+
+**User-facing documentation.** The existing README, Use and More
+describe the MPEG-2 playback routes and availability limits.
+Unreleased notes describe the playback change.
+
+**Deviations from the design plan.** None. The approved first-Play
+dwell and one-to-one converted draw addenda govern this implementation.
+
+**Notes for future sessions.** The separate Mac Folder-video invocation
+exited 1 at its portable cache control on the native delivery route.
+F-241's browser-library Main 10 observation remains an open carry.
+
+## F-262, one-viewer feature inventory, parity matrix and standing workflow gate, completed 2026-12-07
+
+**What was built.** More links 76 workflows to Images and describes their
+sources, rendering tiers and reference evidence. The staged catalogue
+joins each delivered workflow to an enabled control, a registered browser
+case and its observed route. The full equipped gate qualifies GPU cases
+and the native macOS terminal Scrubber. Hosted CI checks the complete
+static inventory and runs the CPU scope with a verified synthetic fixture
+manifest.
+
+**HLD sections implemented.** Sections 7, 11 and 26 and Appendix B.
+
+**Deviations.** D-04 keeps physical GPU evidence on the equipped host.
+D-07 names unmeasured or unavailable tiers and D-11 retains
+Cornerstone3D 5.8.2 as the standing reference.
+
+**Crates / packages modified.** Folder viewer More and Use, browser
+verification, the CI workflow, the oracle reference and comparison
+tools, and the portable MPEG-2 fixture generator.
+
+**Tests added.** Named browser actions cover the delivered workflows.
+Focused controls reject missing cases and receipts, stale product
+bindings, incorrect source and tier declarations, and substituted
+native requests or pixels. Both reference profiles reject missing
+views and wrong synthetic frame identities.
+
+**Fixture provenance.** The browser uses existing synthetic cases and
+approved local fixtures. The MPEG-2 hosted inputs reuse the project
+encoder and writer, and the manifest binds the independently decoded
+60 identities for each input. Reference comparison uses the 145-entry
+approved corpus. The alternating latency run uses generated marked CT.
+
+**Verification.** Static, raw browser, settled inventory and reference
+receipts bind the exact product they exercise. Current reference and
+latency results are in the oracle LLD. Closures and stage identities are
+recorded in the sprint run and verification ledgers.
+
+**Corpus.** Both profiles attempted the same 145 approved manifest
+entries and four volume subjects. All 133 shared view outcomes and
+qualifiers matched. 5.28.0 added seven unmeasured JPEG XL views and
+returned coverage-loss under the existing policy.
+
+**Tier coverage.** The inventory verifies the applicable observed
+WebGPU, WebGL2 and CPU outcomes or records a named limitation in that
+scope. The hosted CPU run keeps device-only outcomes explicit. The
+macOS Folder AVC and Main 8 HEVC command and the two native MPEG-2
+Scrubber cases are tierless.
+
+**LLD updated.** Feature availability, the oracle and the LLD index.
+
+**User-facing documentation.** More lists the linked product workflows
+and their evidence. Use explains where readers find those details.
+
+**Notes for future sessions.** Browser-library HEVC Main 10 remains open.
+The 5.28.0 development comparison keeps its original judgement policy
+and remains outside the standing oracle.

@@ -33,7 +33,7 @@ const LIFECYCLE = ["remoteTestTrapArm", "remoteWaveformView", "remoteLayoutWavef
   "remotePairEnsure", "remotePost", "remotePairWire", "remoteStillOwner", "remoteFailOwner", "remoteDisplay",
   "remoteParsePresets", "remoteCatalogue", "remoteSyncPresets", "remoteChoosePreset", "remoteNormalizeWindow", "remoteWindowCandidate", "chooseRow", "typingTarget", "oneToOneView", "togglePlay", "remoteStageReply", "remoteStageRender", "remoteRenderStageReply", "remoteSelectFrame", "remoteStepFrame", "remoteScheduleBatch", "remoteFrameCurrent", "remoteRecoverIntent", "remoteShowFrame", "remoteShowReply",
   "remoteDecodeRefusal", "remoteFactsRelay", "remoteWindowFromFacts", "requestWindowChoice", "remoteRequestWindow", "remoteIccNotice", "remoteIccKindName", "remoteInitialPresentation", "remoteReplayView", "remoteViewAction", "remoteViewReady",
-  "remoteEndGesture", "remoteLostPointerCapture", "remoteVisibilityChanged", "remotePointerCurrent", "remotePointerPoint", "remoteZoomAt", "remotePointerDown", "remotePointerMove", "onPointerDown", "onPointerMove", "onPointerUp", "pointerMode", "setTool", "viewportAt", "pointReadout",
+  "remoteEndGesture", "remoteLostPointerCapture", "remoteVisibilityChanged", "remotePointerCurrent", "remotePointerPoint", "remoteZoomAt", "remotePointerDown", "remotePointerMove", "onPointerDown", "onPointerMove", "onPointerUp", "beginSegGesture", "moveSegGesture", "endSegGesture", "hideSegCursor", "cancelSegGesture", "pointerMode", "setTool", "viewportAt", "pointReadout",
   "remoteNextChoice", "remoteQueueBatch", "remoteQueueMaskFlag", "remoteFlushBatch", "remoteSettle", "remoteSettleReply", "showRemoteFrame", "fitView", "resetView", "zoomCentre",
   // F-246. The selector's remote trial path and its refusal handling.
   "remoteChooseInterpolation",
@@ -46,7 +46,7 @@ const LIFECYCLE = ["remoteTestTrapArm", "remoteWaveformView", "remoteLayoutWavef
   "cursorPendingPaint", "scheduleCursor", "clearCursor",
   "clearImageLines", "syncRefLayer", "hideLineNodes", "mprCell", "countLinkSources", "clearLinkCapSentence",
   "remotePresentationNotice",
-  "chooseWindow", "remoteChooseWindow", "honourOwedDraw"];
+  "chooseWindow", "remoteChooseWindow", "honourOwedDraw", "setLayout"];
 
 interface FakeNode {
   hidden: boolean;
@@ -151,7 +151,7 @@ interface FakePair {
 }
 
 interface PageDom {
-  cell: { clientWidth: number; clientHeight: number; getBoundingClientRect(): { left: number; top: number; width: number; height: number } };
+  cell: { hidden: boolean; clientWidth: number; clientHeight: number; getBoundingClientRect(): { left: number; top: number; width: number; height: number } };
   remoteWrap: FakeNode;
   corners: Record<"tl" | "tr" | "bl" | "br", FakeNode>;
   edges: Record<"left" | "right" | "top" | "bottom", FakeNode>;
@@ -170,7 +170,7 @@ function fixtureViewport(overrides: Record<string, unknown> = {}) {
   corners.tl.hidden = false;
   corners.tl.textContent = "local";
   const dom = {
-    cell: { clientWidth: 400, clientHeight: 300, getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 300, right: 400, bottom: 300 }) },
+    cell: { hidden: false, clientWidth: 400, clientHeight: 300, getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 300, right: 400, bottom: 300 }) },
     remoteWrap: fakeNode(),
     canvas: fakeCanvas(),
     stage: fakeNode(),
@@ -208,6 +208,9 @@ interface Harness {
 }
 
 function page(names: string[], globals: Record<string, unknown> = {}): Harness {
+  if (names.includes("remoteSyncActions")) {
+    names = [...new Set([...names, "remoteRetryOwner", "syncRemoteSegmentationActions", "canChangeMprSeg", "mprSegState"])];
+  }
   const raf: (() => void)[] = [];
   const elements = new Map<string, FakeNode>();
   const nodeFor = (id: string) => {
@@ -229,6 +232,8 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
     visibilityState: "visible"
   };
   const context = createContext({
+    acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null,
+    segEditGesture: null, segEditJob: null, syncSegEditor: vi.fn(), retireSegFile: vi.fn(),
     Error, Number, Map, Set, Promise, Object, Array, String, Boolean, Math, JSON, BigInt, TextEncoder, performance: {now:()=>1000},
     AbortController,
     Worker: FakePort,
@@ -272,14 +277,20 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
     remoteProvider: null,
     remoteEpoch: 0,
     remoteStagedMeta: null,
+    remoteStagedReading: null,
+    remoteReadingSlots: { current: null, prior: null },
+    remoteStudyPage: null,
+    remoteBrowseOwner: null,
     remoteFetchOwner: null,
     remoteOwner: null,
     remoteDisplayBusy: false,
     remoteDisplayTarget: null,
     remoteNextSpawn: 0,
     remoteNextRpc: 2,
-    remoteLastPair: null,
+    remoteOwners: new Map(),
     remotePairs: new Map(),
+    REMOTE_COMMITTED_CAP: 2,
+    REMOTE_PAIR_CAP: 3,
     REMOTE_VIEWPORT: 1,
     activeViewport: () => (context.viewports as Record<string, unknown>[])[context.activeCell as number],
     syncStage: vi.fn(),
@@ -298,7 +309,10 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
     paintValue: vi.fn(),
     requestValue: vi.fn(),
     leavePointerFor: vi.fn(),
-    checksShown: vi.fn(),
+    checks: { sheet: null },
+    checksShown: vi.fn(), checksRemoteTarget: vi.fn(), checksRemoteReleased: vi.fn(),
+    checksRemoteActivity: vi.fn(),
+    checksClose: vi.fn(), CHECKS_REMOTE_UNAVAILABLE: "staged image unavailable",
     paintPrefsNote: vi.fn(),
     noteChanged: vi.fn(),
     probeActive: vi.fn(),
@@ -306,6 +320,7 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
     cancelDraft: vi.fn(),
     clearAllLines: vi.fn(),
     scheduleLink: vi.fn(),
+    volumeFusionSourceLeaving: vi.fn(),
     releaseVideoCell: vi.fn(),
     closeFolderVideo: vi.fn(),
     copyZoom: vi.fn(),
@@ -315,6 +330,29 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
     // F-249. The Headers sheet's remote branch and the badge the remote paths resync.
     remoteHeaders: null, remoteHeadersSheet: null, remoteHeadersSettle: vi.fn(), remoteHeadersRelease: vi.fn(), remoteHeadersReply: vi.fn(), syncChecksBadge: vi.fn(),
     ...globals
+  });
+  const owners = context.remoteOwners as Map<unknown, unknown>;
+  const pairs = context.remotePairs as Map<number, FakePair & { owner?: unknown }>;
+  const selectedCell = () => (context.viewports as unknown[])[context.activeCell as number];
+  const oldOwner = context.remoteOwner as { vp?: unknown; spawn?: number } | null;
+  if (oldOwner) owners.set(oldOwner.vp ?? selectedCell(), oldOwner);
+  // Existing single-source cases observe their candidate before first paint
+  // and their committed owner afterwards. Both values come from page state.
+  Object.defineProperty(context, "remoteOwner", {
+    get() {
+      const attempt = context.remoteDisplayTarget as { owner?: { cancelled?: boolean } } | null;
+      if (attempt?.owner && !attempt.owner.cancelled) return attempt.owner;
+      return owners.get(selectedCell()) ?? owners.values().next().value ?? null;
+    },
+    set(owner: { vp?: unknown; spawn?: number } | null) {
+      if (!owner) {
+        owners.delete(selectedCell());
+        return;
+      }
+      owners.set(owner.vp ?? selectedCell(), owner);
+      const pair = typeof owner.spawn === "number" ? pairs.get(owner.spawn) : null;
+      if (pair) pair.owner = owner;
+    },
   });
   const scaleSizes = parsed.statements.find(node => ts.isVariableStatement(node)
     && node.declarationList.declarations.some(d => ts.isIdentifier(d.name) && d.name.text === "SCALE_SIZES"));
@@ -328,9 +366,10 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
         "cursorPending", "cursorState", "cursorFrame",
         "CURSOR_OBLIQUE_WORDS", "CURSOR_EDGE_WORDS"].includes(d.name.text))) runInContext(node.getText(parsed), context);
   }
-  for (const name of new Set(["remoteSyncPresets", "remoteCatalogue", "positionRemotePanel", "remoteOwns", "remoteState", "remoteError", "blankViewport", "fileSerial", "drawable", "autoWords", "iccWarning", "turnedOrFlipped",
+  for (const name of new Set(["remoteSyncPresets", "remoteCatalogue", "positionRemotePanel", "remoteOwns", "remoteOwnerAt", "remoteReadingActive", "remoteReadingPeer", "remoteReadingConflict", "remotePendingAt", "remoteState", "remoteError", "remoteClearBrowse",
+    "remoteCancelDisplay", "remoteRestoreCell", "remoteReleaseCell", "volumeLeaveRemotePeers", "blankViewport", "fileSerial", "drawable", "autoWords", "iccWarning", "turnedOrFlipped",
     // F-246. The selector state paintOverlays and the lifecycle resync.
-    "updateInterpControl", "setViewerSelect", ...names])) {
+    "updateInterpControl", "setViewerSelect", "syncVolumeBar", "mprCell", ...names])) {
     const text = functions.get(name);
     if (!text) throw new Error("missing actual page function " + name);
     runInContext(text, context);
@@ -341,7 +380,7 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
     const text = statement.getText(parsed);
     if (text === 'playButton.addEventListener("click", togglePlay);' && context.togglePlay) { context.playButton = nodeFor("play"); runInContext(text, context); }
     if (text.startsWith("for (const name of TOOLS)")) runInContext(text, context);
-    if (/^document\.getElementById\("(?:reset|fit|rotate|flip-h|flip-v|source-dicomweb|invert|one-to-one|toggle-overlays)"\)\.addEventListener\("click",/.test(text)) runInContext(text, context);
+    if (/^document\.getElementById\("(?:reset|fit|rotate|flip-h|flip-v|source-dicomweb|remote-local|invert|one-to-one|toggle-overlays)"\)\.addEventListener\("click",/.test(text)) runInContext(text, context);
   }
   return {
     context: context as Record<string, unknown>,
@@ -359,8 +398,7 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
     pair() {
       const owner = context.remoteOwner as { spawn: number } | null;
       const pairs = context.remotePairs as Map<number, FakePair>;
-      const live = context.remoteLastPair as FakePair | null;
-      const pair = live && (!owner || pairs.get(owner.spawn) === live) ? live : owner ? pairs.get(owner.spawn) : null;
+      const pair = owner ? pairs.get(owner.spawn) : Array.from(pairs.values()).at(-1);
       if (!pair) throw new Error("no live remote pair");
       return pair;
     }
@@ -447,6 +485,137 @@ async function published(overrides: Record<string, unknown> = {}) {
   expect(vp.remoteDisplayed).toBe(true);
   return { h, vp, provider, pair, showId, settleId, oddId };
 }
+
+describe("independent remote reading cells", () => {
+  it("refuses a remote Prior for the painted local Current study before taking its staged body", async () => {
+    const current = fixtureViewport({ paintedImage: { info: { studyUid: META.identity.studyUid } } });
+    const prior = fixtureViewport({ cell: 1 });
+    domOf(current).cell.hidden = false;
+    const { h, provider } = fullHarness({ viewports: [current, prior], remoteReadingSlots: { current, prior } });
+
+    expect(await h.call<Promise<boolean>>("remoteDisplay", prior, "prior")).toBe(false);
+    expect(h.state.textContent).toBe("That study is already selected in another reading cell.");
+    expect(provider.takeStagedInstance).not.toHaveBeenCalled();
+    expect(h.context.remoteStagedMeta).toBe(META);
+    expect(current.paintedImage).toEqual({ info: { studyUid: META.identity.studyUid } });
+  });
+
+  it("reserves an admitted local Current whose next draw has not settled", async () => {
+    const current = fixtureViewport({ paintedImage: { info: { studyUid: "2.25.257" } } });
+    const prior = fixtureViewport({ cell: 1 });
+    domOf(current).cell.hidden = false;
+    const { h, provider } = fullHarness({ viewports: [current, prior], remoteReadingSlots: { current, prior },
+      currentImage: (vp: unknown) => vp === current ? { info: META.identity } : null });
+
+    expect(await h.call<Promise<boolean>>("remoteDisplay", prior, "prior")).toBe(false);
+    expect(h.state.textContent).toBe("That study is already selected in another reading cell.");
+    expect(provider.takeStagedInstance).not.toHaveBeenCalled();
+    expect(current.paintedImage).toEqual({ info: { studyUid: "2.25.257" } });
+  });
+
+  it.each(["committed", "starting"])("holds the local Current against a %s remote Prior of the proposed study", (phase) => {
+    const current = fixtureViewport({ seriesKey: "held", paintedImage: { info: { studyUid: "2.25.257" } } });
+    const prior = fixtureViewport({ cell: 1 });
+    domOf(prior).cell.hidden = false;
+    const retireFusion = vi.fn();
+    const h = page(["loadSeries"], {
+      viewports: [current, prior], remoteReadingSlots: { current, prior },
+      remoteOwners: new Map(phase === "committed" ? [[prior, { identity: META.identity }]] : []),
+      remoteDisplayTarget: phase === "starting" ? { vp: prior, role: "prior", studyUid: META.identity.studyUid } : null,
+      seriesByKey: new Map([["proposed", { images: [{ info: META.identity }] }]]), positions: new Map(),
+      volumeFusionSourceLeaving: retireFusion,
+    });
+
+    h.call("loadSeries", current, "proposed");
+    expect(h.state.textContent).toBe("That study is already selected in another reading cell.");
+    expect(current.seriesKey).toBe("held");
+    expect(current.paintedImage).toEqual({ info: { studyUid: "2.25.257" } });
+    expect(retireFusion).not.toHaveBeenCalled();
+  });
+
+  it("retires a Prior admission without releasing Current or accepting the late stage", async () => {
+    const current = await published();
+    const currentOwner = current.h.call("remoteOwnerAt", current.vp);
+    const prior = fixtureViewport({ cell: 1 });
+    (current.h.context.viewports as unknown[]).push(prior);
+    current.h.context.remoteStagedMeta = {
+      ...META,
+      identity: { studyUid: "2.25.10", seriesUid: "2.25.11", instanceUid: "2.25.12" },
+    };
+    current.h.context.loadLibrary = async () => ({ packCommands });
+    const pending = current.h.call<Promise<boolean>>("remoteDisplay", prior, "prior");
+    await vi.waitFor(() => expect((current.h.context.remoteDisplayTarget as { owner?: unknown })?.owner).toBeTruthy());
+    const staged = current.h.pair();
+    const stage = staged.decode.first("stage")!;
+    expect(staged).not.toBe(current.pair);
+    expect(current.h.call("remoteOwnerAt", prior)).toBeNull();
+
+    const third = fixtureViewport({ cell: 2 });
+    (current.h.context.viewports as unknown[]).push(third);
+    current.h.context.activeCell = third.cell;
+    current.h.call("remoteSyncActions");
+    expect(current.h.localButton.hidden).toBe(true);
+    current.h.localButton.click();
+    expect(current.h.context.remoteDisplayTarget).toBeTruthy();
+    expect(current.h.call("remoteOwnerAt", current.vp)).toBe(currentOwner);
+
+    current.h.context.activeCell = prior.cell;
+    current.h.call("remoteSyncActions");
+    expect(current.h.localButton.hidden).toBe(false);
+    current.h.localButton.click();
+    expect(await pending).toBe(false);
+    staged.decode.deliver({ kind: "status", id: stage.id, ok: true, staged: true, sourceKind: 0,
+      poisoned: false, generation: 8, frames: 1, presets: [] });
+
+    expect(current.h.call("remoteOwnerAt", current.vp)).toBe(currentOwner);
+    expect(current.h.call("remoteOwnerAt", prior)).toBeNull();
+    expect(current.vp.remoteDisplayed).toBe(true);
+    expect(prior.remoteDisplayed).toBe(false);
+    expect(current.pair.decode.kinds()).not.toContain("release");
+    expect(current.provider.cancelled).toBe(0);
+  });
+
+  it("retires a pending Prior fetch when its cell closes through layout", async () => {
+    const current = await published();
+    const before = current.h.call("remoteOwnerAt", current.vp);
+    const prior = fixtureViewport({ cell: 1 });
+    const cells = [current.vp, prior];
+    let returnBody!: (body: unknown) => void;
+    const fetchSelectedInstance = vi.fn(() => new Promise(resolve => { returnBody = resolve; }));
+    Object.assign(current.provider, { fetchSelectedInstance });
+    Object.assign(current.h.context, {
+      viewports: cells,
+      shownViewports: () => cells.filter(cell => !domOf(cell).cell.hidden),
+      MAX_SIDE: 3,
+      clamp: (value: number, lower: number, upper: number) => Math.min(Math.max(value, lower), upper),
+      layout: { columns: 2, rows: 1 },
+      wrap: { style: { setProperty: vi.fn() }, classList: { toggle: vi.fn() } },
+      ensureViewport: vi.fn(), leavePointer: vi.fn(), fillCells: vi.fn(), relayout: vi.fn(),
+      syncActiveOutline: vi.fn(), markPicker: vi.fn(),
+    });
+    const reading = { role: "prior", vp: prior };
+    const validated = { ...META, identity: { studyUid: "2.25.12", seriesUid: "2.25.13", instanceUid: "2.25.14" } };
+    const inflight = current.h.call<Promise<void>>("remoteFetchInstance", "2.25.12", "2.25.13", "2.25.14", reading);
+    expect(fetchSelectedInstance).toHaveBeenCalledOnce();
+
+    current.h.call("setLayout", 1, 1);
+    expect(domOf(prior).cell.hidden).toBe(true);
+    expect(current.h.context.remoteFetchOwner).toBeNull();
+    current.h.call("setLayout", 2, 1, null, true);
+    expect(domOf(prior).cell.hidden).toBe(false);
+    returnBody(validated);
+    await inflight;
+
+    expect(current.provider.takeStagedInstance).toHaveBeenLastCalledWith(validated);
+    expect(current.h.context.remoteStagedMeta).toBeNull();
+    expect(current.h.context.remoteStagedReading).toBeNull();
+    expect(current.h.state.textContent).not.toContain("fetched and validated");
+    expect(current.provider.cancelled).toBe(0);
+    expect(current.h.call("remoteOwnerAt", current.vp)).toBe(before);
+    expect(current.vp.remoteDisplayed).toBe(true);
+    expect(prior.remoteDisplayed).toBe(false);
+  });
+});
 
 describe("the one-shot test arming flags", () => {
   it("arms once, then disarms every later stage, and stays absent on an unarmed page", () => {
@@ -1097,6 +1266,7 @@ describe("local asynchronous work across remote activation and release", () => {
       openIds: new Set(), thumbFiles: new Map(), thumbBitmaps: new Map(),
       dropFileGrey: vi.fn(), showsFile: () => true, shownViewports: () => [run.vp],
       showIndex, noteChanged: vi.fn() });
+    runInContext(functions.get("volumeFusionForgetFile")!, run.h.context);
     runInContext(functions.get("markChanged")!, run.h.context);
     return showIndex;
   }
@@ -1170,7 +1340,7 @@ function scrollStep(message: Record<string, unknown>): number {
   expect(view.getUint32(4, true)).toBe(4);
   return view.getInt32(8, true);
 }
-function settleRemoteFrame(run: Awaited<ReturnType<typeof published>>, frame: number, intent: number, center: number, frames: number, via = "decode", camera: Parameters<typeof replayGold>[0] = {}) {
+function settleRemoteFrame(run: Pick<Awaited<ReturnType<typeof published>>, "h" | "pair">, frame: number, intent: number, center: number, frames: number, via = "decode", camera: Parameters<typeof replayGold>[0] = {}) {
   const show = lastRemoteMessage(run.pair.render, "show");
   run.pair.render.deliver({ kind: "facts", id: show.id, generation: 7, intent, frame, via,
     facts: { ...FACTS, frames, windowCenter: center } });
@@ -1471,6 +1641,101 @@ async function coldFrameOne() {
   run.pair.render.deliver({ kind: "status", id: show.id, ok: true, resident: false, generation: 7, intent: 6, frame: 1 });
   return { ...run, frameShow: show };
 }
+
+describe("remote reconstruction Busy Display retry", () => {
+  it("offers Display again before first paint and retries the captured source without staging twice", async () => {
+    const run = await decoding();
+    const painted = run.vp.paintedImage;
+    const load = run.vp.loadToken;
+    const owner = run.h.context.remoteOwner;
+    run.pair.decode.deliver({ kind: "status", id: run.oddId, ok: false, code: "reconstruction-busy" });
+    expect(await run.work).toBe(false);
+    expect(run.h.displayButton.disabled).toBe(false);
+    expect(run.h.state.textContent).toContain("Choose Display to retry");
+    expect(run.vp.paintedImage).toBe(painted);
+    expect(run.vp.loadToken).toBe(load);
+    expect(domOf(run.vp).remoteWrap.hidden).toBe(true);
+    expect(run.h.context.remoteOwner).toBe(owner);
+    expect(run.pair.decode.kinds()).toEqual(["stage", "decode"]);
+    expect(run.pair.render.kinds()).toEqual(["stage", "commands", "show"]);
+
+    const retry = run.h.call<Promise<boolean>>("remoteDisplay");
+    expect(run.h.displayButton.disabled).toBe(true);
+    selectBeforeShow(run.h, run.pair);
+    const show = lastRemoteMessage(run.pair.render, "show");
+    expect(show.id).not.toBe(run.showId);
+    expect(show.frame).toBe(0);
+    run.pair.render.deliver({ kind: "facts", id: run.showId, generation: 7, intent: 5, frame: 0, facts: FACTS });
+    expect(domOf(run.vp).remoteWrap.hidden).toBe(true);
+    run.pair.render.deliver({ kind: "status", id: show.id, ok: true, resident: false, generation: 7, intent: 6, frame: 0 });
+    expect(lastRemoteMessage(run.pair.decode, "decode")).toEqual({ kind: "decode", id: 13, generation: 3,
+      frame: 0, study: "2.25.1", series: "2.25.2", instance: "2.25.3" });
+    settleRemoteFrame(run, 0, 6, 40, 1);
+    expect(await retry).toBe(true);
+    expect(run.vp.remoteDisplayed).toBe(true);
+    expect(run.provider.takes).toBe(1);
+    expect(run.pair.decode.kinds()).toEqual(["stage", "decode", "decode"]);
+  });
+
+  it("keeps the prior committed frame and uses a new show identity for a settled Display retry", async () => {
+    const run = await coldFrameOne();
+    const owner = run.h.context.remoteOwner as Record<string, unknown>;
+    const facts = owner.publishedFacts;
+    const wrapper = domOf(run.vp).remoteWrap;
+    const canvas = wrapper.children[0];
+    run.pair.decode.deliver({ kind: "status", id: 13, ok: false, code: "reconstruction-busy" });
+    expect(run.h.displayButton.disabled).toBe(false);
+    expect(owner.publishedFrame).toBe(0);
+    expect(owner.publishedFacts).toBe(facts);
+    expect(wrapper.children[0]).toBe(canvas);
+    expect(wrapper.hidden).toBe(false);
+
+    const retry = run.h.call<Promise<boolean>>("remoteDisplay");
+    selectBeforeShow(run.h, run.pair);
+    const show = lastRemoteMessage(run.pair.render, "show");
+    expect(show).toMatchObject({ frame: 1, generation: 7 });
+    expect(show.id).not.toBe(run.frameShow.id);
+    run.pair.decode.deliver({ kind: "status", id: 13, ok: false, code: "reconstruction-busy" });
+    expect(run.h.displayButton.disabled).toBe(true);
+    expect(owner.publishedFacts).toBe(facts);
+    run.pair.render.deliver({ kind: "status", id: show.id, ok: true, resident: false, generation: 7, intent: 7, frame: 1 });
+    expect(lastRemoteMessage(run.pair.decode, "decode")).toMatchObject({ id: 15, generation: 3, frame: 1 });
+    settleRemoteFrame(run, 1, 7, 2000, 2);
+    expect(await retry).toBe(true);
+    expect(owner.publishedFrame).toBe(1);
+    expect(wrapper.children[0]).toBe(canvas);
+    expect(run.provider.takes).toBe(1);
+  });
+
+  it.each(["local", "replacement", "replacement during retry"] as const)("releases an initial Busy on %s supersession", async (kind) => {
+    const run = await decoding();
+    run.pair.decode.deliver({ kind: "status", id: run.oddId, ok: false, code: "reconstruction-busy" });
+    expect(await run.work).toBe(false);
+    expect(run.h.displayButton.disabled).toBe(false);
+
+    if (kind === "local") {
+      expect(run.h.call("remoteLocalAction", run.vp)).toBe(true);
+      expect(run.h.displayButton.disabled).toBe(true);
+    } else {
+      const retry = kind === "replacement during retry" ? run.h.call<Promise<boolean>>("remoteDisplay") : null;
+      const replacement = { ...META, identity: { ...META.identity, instanceUid: "2.25.4" } };
+      const fetch = vi.fn(async () => replacement);
+      Object.assign(run.provider, { fetchSelectedInstance: fetch });
+      await run.h.call<Promise<void>>("remoteFetchInstance", "2.25.1", "2.25.2", "2.25.4");
+      if (retry) expect(await retry).toBe(false);
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(run.h.context.remoteStagedMeta).toBe(replacement);
+      expect(run.h.displayButton.disabled).toBe(false);
+    }
+    expect(run.h.context.remoteOwner).toBeNull();
+    expect(domOf(run.vp).remoteWrap.hidden).toBe(true);
+    expect(run.pair.decode.first("release")?.generation).toBe(3);
+    expect(run.pair.render.first("release")?.generation).toBe(7);
+    const prior = run.h.state.textContent;
+    run.pair.decode.deliver({ kind: "status", id: run.oddId, ok: false, code: "reconstruction-busy" });
+    expect(run.h.state.textContent).toBe(prior);
+  });
+});
 
 describe("single-use facts authority and presentation publication barrier", () => {
   it("posts no settle for refused presentation, keeps old publication and accepts a qualified retry", async () => {
@@ -2435,6 +2700,50 @@ describe("remote pointer camera inputs", () => {
     expect(h.context.tool).toBe("wl");
   });
 
+  it("sends Invert to the presented remote MPR with its initial window", () => {
+    const mprRemote = { shown: true, invert: false };
+    const vp = fixtureViewport({ remoteDisplayed: true, mprRemote, mprMode: "acquired", mprResidency: 7,
+      mprGeneration: 3, mprWindow: { center: 40, width: 400, fn: "LINEAR" }, invert: false });
+    const owner = { vp, remoteInvert: false };
+    const volumeSend = vi.fn();
+    const volumeSchedule = vi.fn();
+    const h = page(["remoteLocalAction", "mprCell", "volumeSendWindow", "volumeWindowMessage", "volumeWindowFnWire"], {
+      viewports: [vp], remoteOwner: owner, volumeViewportSeries: () => 11, volumeNextId: 1,
+      volumeSend, volumeSchedule, paintOverlays: vi.fn(),
+    });
+    click({ h }, "invert");
+    expect(volumeSend).toHaveBeenCalledExactlyOnceWith({
+      kind: "window", id: 1, generation: 3, series: 11, viewport: 0,
+      centre: 40, width: 400, invert: 1, function: 0,
+    }, null, null);
+    expect(volumeSchedule).toHaveBeenCalledTimes(1);
+    expect(mprRemote.invert).toBe(true);
+    expect(owner.remoteInvert).toBe(false);
+    expect(vp.invert).toBe(false);
+  });
+
+  it("windows the presented MPR from the current remote preset catalogue", async () => {
+    const volumeSource = {};
+    const vp = fixtureViewport({ remoteDisplayed: true, mprMode: "axial",
+      mprRemote: { shown: true, source: volumeSource } });
+    const owner = { vp, volumeSource, spawn: 1, decodeGeneration: 3, presetGeneration: 3,
+      presets: [{ id: "bone", center: 700, width: 2000 }] };
+    const volumeSendWindow = vi.fn();
+    const currentImage = vi.fn();
+    const h = page(["mprCell", "chooseWindow"], {
+      viewports: [vp], remoteOwner: owner, windowNotice: "",
+      remotePairs: new Map([[1, { decodeGeneration: 3 }]]), remoteStillOwner: () => true,
+      setWindowNotice: vi.fn(),
+      volumeSendWindow, volumeSchedule: vi.fn(), currentImage,
+    });
+    expect(await h.call("chooseWindow", vp, { preset: "bone" }, { owner: { ...owner } })).toBe(false);
+    expect(volumeSendWindow).not.toHaveBeenCalled();
+    expect(await h.call("chooseWindow", vp, { preset: "bone" }, { owner })).toBe(true);
+    expect(vp.overrideWindow).toEqual({ center: 700, width: 2000, fn: "LINEAR", from: "preset" });
+    expect(volumeSendWindow).toHaveBeenCalledExactlyOnceWith(vp);
+    expect(currentImage).not.toHaveBeenCalled();
+  });
+
 });
 
 
@@ -3343,23 +3652,22 @@ describe("remote ECG resize cohort lifetime", () => {
   it("leaves Checks in its no-file state when a remote cell with no local image is released", () => {
     // F-249 lead amendment after review pass 3, N3: a cell with no local
     // image has no file to check, so the release must not write "Checking.".
-    const h = page(["remoteHeadersRelease", "remoteHeadersSettle"]);
+    const h = page(["remoteHeadersRelease", "remoteHeadersSettle", "checksOpen", "checksNow", "paintChecks"]);
     const message = fakeNode(), wrap = fakeNode(), rows = fakeNode();
-    message.textContent = "Conformance checks run on local files. This frame comes from the DICOMweb server.";
-    const checks = { sheet: null };
-    const paintChecks = vi.fn(), checksNow = vi.fn(), shown = vi.fn();
+    message.textContent = "A prior remote Checks result.";
+    const checks = { sheet: null, failure: null };
+    const pumpChecks = vi.fn(), shown = vi.fn();
     const vp = { cell: 1 };
     Object.assign(h.context, { remoteHeaders: null, remoteHeadersSheet: { token: 3, vp, painted: true }, headerToken: 3,
-      modal: { hidden: false }, headerRows: [{}], checks, paintChecks, checksNow, displayedImage: () => null,
-      showHeaderMessage: shown, REMOTE_HEADERS_UNREAD: "unread", checksRows: rows, checksWrap: wrap,
+      modal: { hidden: false }, headerRows: [{}], checks, pumpChecks, checksResult: () => null, displayedImage: () => null,
+      activeViewport: () => vp, showHeaderMessage: shown, REMOTE_HEADERS_UNREAD: "unread", checksRows: rows, checksWrap: wrap,
       checksScope: fakeNode(), checksModules: fakeNode(), checksMessage: message });
     h.call("remoteHeadersRelease", true);
     expect(shown).toHaveBeenCalledWith("unread");
-    expect(paintChecks).not.toHaveBeenCalled();
-    expect(checksNow).not.toHaveBeenCalled();
+    expect(pumpChecks).not.toHaveBeenCalled();
     expect(message.textContent).toBe("");
     expect(wrap.hidden).toBe(true);
-    expect(checks.sheet).toBeNull();
+    expect(checks.sheet).toMatchObject({ target: null, vp, token: 3 });
     expect(h.context.remoteHeadersSheet).toBeNull();
   });
 
@@ -3511,16 +3819,18 @@ describe("remote ECG resize cross-owner isolation",()=>{
 
   it("retires a failed old pair without touching the owner or fetch of another pair",async()=>{
     const run=await interactiveWaveform(),oldOwner=run.h.context.remoteOwner as Record<string,unknown>;
-    run.h.context.remoteLastPair=null;const next=run.h.call<FakePair>("remotePairEnsure");
+    const next=run.h.call<FakePair>("remotePairEnsure");
     const vp=fixtureViewport({cell:1,remoteDisplayed:true});
     const waveform={...(oldOwner.waveform as Record<string,unknown>),spawn:next.spawn};
     const owner={...oldOwner,spawn:next.spawn,vp,waveform};run.h.context.remoteOwner=owner;
+    (run.h.context.viewports as unknown[]).push(vp);
+    run.h.context.activeCell = vp.cell;
     const fetch={};run.h.context.remoteFetchOwner=fetch;run.h.context.remoteStagedMeta=META;
     run.pair.render.deliver({kind:"canvas-fault",code:"waveform-record"});
     expect(run.pair.dead).toBe(true);expect(next.dead).toBe(false);
     expect(run.h.context.remoteOwner).toBe(owner);expect(owner.waveform).toBe(waveform);
     expect(run.h.context.remoteFetchOwner).toBe(fetch);expect(run.h.context.remoteStagedMeta).toBe(META);
-    expect(run.h.call("remotePairEnsure")).toBe(next);
+    expect((run.h.context.remotePairs as Map<number, FakePair>).get(next.spawn)).toBe(next);
   });
 });
 
@@ -3602,5 +3912,197 @@ describe("F-283 N1 the actual link reason sentences",()=>{
     // property, so the map is read in the context, not off it.
     const keys=runInContext("Object.keys(LINK_REASON_WORDS)",context) as string[];
     expect(keys.sort()).toEqual(["degenerate","frame-of-reference","mpr","no-plane","not-coplanar","parallel","remote"]);
+  });
+});
+
+describe("Checks page ownership", () => {
+  it("waits for the current remote frame and restarts the quiet delay on a new selection", async () => {
+    const owner = { vp: {}, frames: 13, frame: 0, queuedFrame: null as number | null, publishedFrame: 0 };
+    const pair = { showBusy: false, batch: null, odd: new Map(), pending: new Map() };
+    const target = { owner, pair, report: null };
+    const checks = { remote: target, shown: target, due: null, timer: null, token: 1, job: null };
+    const timers: (() => void)[] = [];
+    const fetchChecks = vi.fn(async () => ({ report: { findings: [] } }));
+    const h = page(["remoteSelectFrame", "checksRemoteActivity", "checksWait", "checksDue", "checksBusy",
+      "pumpChecks", "checksResult"], {
+      checks, remoteOwner: owner, remotePairs: new Map([[undefined, pair]]),
+      remoteStillOwner: () => true, remoteNextChoice: () => 1, remoteScheduleBatch: vi.fn(),
+      checksRemoteCurrent: () => true, syncChecksBadge: vi.fn(), fetchChecks, currentGeneration: 1,
+      setTimeout: (callback: () => void) => { timers.push(callback); return timers.length; },
+      clearTimeout: vi.fn(), filePostsOpen: 0, thumbRuns: 0, CHECKS_DELAY_MS: 300,
+    });
+    h.call("checksWait");
+    expect(h.call("remoteSelectFrame", owner.vp, 12)).toBe(true);
+    expect(owner.queuedFrame).toBe(12);
+    expect(checks.token).toBe(2);
+    timers.shift()?.();
+    expect(fetchChecks).not.toHaveBeenCalled();
+    timers.shift()?.();
+    expect(fetchChecks).not.toHaveBeenCalled();
+
+    owner.queuedFrame = null;
+    owner.frame = 12;
+    pair.showBusy = true;
+    timers.shift()?.();
+    expect(fetchChecks).not.toHaveBeenCalled();
+    pair.showBusy = false;
+    timers.shift()?.();
+    expect(fetchChecks).not.toHaveBeenCalled();
+    owner.publishedFrame = 12;
+    h.call("checksRemoteActivity", owner);
+    timers.shift()?.();
+    expect(fetchChecks).not.toHaveBeenCalled();
+    timers.shift()?.();
+    expect(fetchChecks).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(target.report).toEqual({ report: { findings: [] } }));
+  });
+
+  it("checks the remote quiet token again after loading the report reader", async () => {
+    const owner = { queuedFrame: null as number | null, frame: 0, publishedFrame: 0 };
+    const target = { owner, pair: { showBusy: false } };
+    const checks = { remote: target, token: 2 };
+    const checksStaged = vi.fn(async () => ({ report: "{}" }));
+    const checksReaderModule = Promise.resolve({ readConformanceReport: () => ({ ok: true, report: { findings: [] } }) });
+    const h = page(["fetchChecks", "checksBusy"], {
+      checks, checksStaged, checksReaderModule, filePostsOpen: 0, thumbRuns: 0,
+      CHECKS_MAX_BYTES: 2 * 1024 * 1024, CHECKS_MAX_FINDINGS: 4096,
+    });
+    const signal = new AbortController().signal;
+    const readyToPost = () => checks.token === 2 && !h.call("checksBusy", target);
+    const automatic = h.call<Promise<unknown>>("fetchChecks", target, true, () => true, signal, readyToPost);
+    checks.token = 3;
+    owner.queuedFrame = 12;
+    await expect(automatic).resolves.toEqual({ deferred: true });
+    expect(checksStaged).not.toHaveBeenCalled();
+    await expect(h.call<Promise<unknown>>("fetchChecks", target, true, () => true, signal, () => true))
+      .resolves.toEqual({ report: { findings: [] } });
+    expect(checksStaged).toHaveBeenCalledTimes(1);
+  });
+
+  it("upgrades the pending report when Headers explicitly requests the same target", async () => {
+    const owner = { queuedFrame: null as number | null, frame: 0, publishedFrame: 0, frameFailed: false };
+    const target = { owner, pair: { showBusy: false }, report: null };
+    const checks = { remote: target, shown: target, token: 2, due: { target, explicit: false }, job: null, timer: 0 };
+    const checksStaged = vi.fn(async () => ({ report: "{}" }));
+    let ready: () => void = () => undefined;
+    const checksReaderModule = new Promise(resolve => {
+      ready = () => resolve({ readConformanceReport: () => ({ ok: true, report: { findings: [] } }) });
+    });
+    const h = page(["pumpChecks", "checksBusy", "checksResult", "fetchChecks", "checksNow"], {
+      checks, checksStaged, checksReaderModule, currentGeneration: 1, checksRemoteCurrent: () => true,
+      filePostsOpen: 0, thumbRuns: 0, CHECKS_MAX_BYTES: 2 * 1024 * 1024, CHECKS_MAX_FINDINGS: 4096,
+    });
+    const automatic = h.call<Promise<void>>("pumpChecks");
+    h.call("checksNow", target);
+    owner.queuedFrame = 12;
+    checks.token = 3;
+    ready();
+    await automatic;
+    expect(checksStaged).toHaveBeenCalledTimes(1);
+    expect(target.report).toEqual({ report: { findings: [] } });
+    owner.queuedFrame = null;
+    owner.frame = 12;
+    owner.frameFailed = true;
+    expect(h.call("checksBusy", target)).toBe(false);
+  });
+
+  it("uses one selected-instance request with exact echo and retires only its own pending entry", async () => {
+    const postMessage = vi.fn();
+    const pair = { dead: false, pending: new Map(), decode: { postMessage } };
+    const owner = {};
+    const target = { owner, pair, decodeGeneration: 54, study: "2.25.1", series: "2.25.2", instance: "2.25.3" };
+    const h = page(["checksStaged", "remoteDecodeReply"], {
+      remoteNextRpcId: () => 8, checksRemoteCurrent: () => true,
+    });
+    const metadata = { worker: "decode", kind: "metadata", handle: vi.fn() };
+    pair.pending.set(6, metadata);
+    const start = (signal: AbortSignal) => h.call<Promise<unknown>>("checksStaged", target, signal);
+    const deliver = (reply: Record<string, unknown>) => h.call("remoteDecodeReply", pair, reply);
+    const reply = { kind: "checks-staged", id: 8, decodeGeneration: 54,
+      study: "2.25.1", series: "2.25.2", instance: "2.25.3", report: "{}" };
+
+    const first = start(new AbortController().signal);
+    expect(postMessage).toHaveBeenCalledExactlyOnceWith({
+      kind: "checks-staged", id: 8, decodeGeneration: 54,
+      study: "2.25.1", series: "2.25.2", instance: "2.25.3",
+    });
+    deliver({ ...reply, id: 6 });
+    expect(pair.pending.get(6)).toBe(metadata);
+    expect(pair.pending.has(8)).toBe(true);
+    deliver({ ...reply, decodeGeneration: 53 });
+    await expect(first).resolves.toBeNull();
+    expect(pair.pending.has(8)).toBe(false);
+
+    const second = start(new AbortController().signal);
+    deliver(reply);
+    await expect(second).resolves.toEqual(reply);
+
+    const controller = new AbortController();
+    const retired = start(controller.signal);
+    controller.abort();
+    deliver(reply);
+    await expect(retired).resolves.toBeNull();
+    expect(pair.pending.get(6)).toBe(metadata);
+    expect(metadata.handle).not.toHaveBeenCalled();
+  });
+
+  it("retires a transient local worker immediately and ignores its captured late callback", async () => {
+    const file = { size: 4 };
+    const body = new ArrayBuffer(file.size);
+    const terminated = vi.fn();
+    const postMessage = vi.fn();
+    let resolveWorker: (worker: WorkerProbe) => void = () => undefined;
+    const constructed = new Promise<WorkerProbe>((resolve) => { resolveWorker = resolve; });
+    const spawn = vi.fn<(url: string, options: WorkerOptions, worker: WorkerProbe) => void>();
+    class WorkerProbe {
+      onmessage: ((event: { data: unknown }) => void) | null = null;
+      postMessage = postMessage;
+      terminate = terminated;
+      constructor(url: string, options: WorkerOptions) {
+        spawn(url, options, this);
+        resolveWorker(this);
+      }
+    }
+    const h = page(["checksPart10"], {
+      checksReadFile: () => Promise.resolve(body), checksNextId: 1,
+      Worker: WorkerProbe, changedFiles: new WeakSet(),
+    });
+    const controller = new AbortController();
+    const result = h.call<Promise<unknown>>("checksPart10", file, () => !controller.signal.aborted, controller.signal);
+    const worker = await constructed;
+    expect(spawn).toHaveBeenCalledExactlyOnceWith("/decode-worker.js", { type: "module" }, worker);
+    expect(postMessage).toHaveBeenCalledExactlyOnceWith({ kind: "checks-part10", id: 1, body }, [body]);
+    const late = worker.onmessage;
+    expect(late).toBeTypeOf("function");
+    controller.abort();
+    late?.({ data: { kind: "checks-part10", id: 1, report: "{}" } });
+    await expect(result).resolves.toBeNull();
+    expect(terminated).toHaveBeenCalledTimes(1);
+  });
+
+  it("caches a late same-open result under its file without repainting a newer viewport", async () => {
+    const first = {}, second = {};
+    type Result = { report: { findings: unknown[] } };
+    let finish: (result: Result) => void = () => undefined;
+    const pendingResult = new Promise<Result>((resolve) => { finish = resolve; });
+    const checks = { reports: new Map(), remote: null, job: null, shown: first, due: { target: first, explicit: false },
+      sheet: { target: first }, token: 1 };
+    const syncChecksBadge = vi.fn(), paintChecks = vi.fn();
+    const h = page(["pumpChecks", "checksResult", "checksBusy"], {
+      checks, syncChecksBadge, paintChecks, fetchChecks: () => pendingResult,
+      openFiles: new WeakSet([first, second]), changedFiles: new WeakSet(), currentGeneration: 7,
+      filePostsOpen: 0, thumbRuns: 0, CHECKS_CAP: 512,
+    });
+    const pending = h.call<Promise<void>>("pumpChecks");
+    checks.shown = second;
+    checks.sheet = { target: second };
+    const result = { report: { findings: [{}] } };
+    finish(result);
+    await pending;
+    expect(checks.reports.get(first)).toBe(result);
+    expect(checks.reports.has(second)).toBe(false);
+    expect(syncChecksBadge).not.toHaveBeenCalled();
+    expect(paintChecks).not.toHaveBeenCalled();
+    expect(checks.job).toBeNull();
   });
 });

@@ -188,8 +188,7 @@ mechanisms cannot drift. A third copy in this file can, and the line above said
 "the floor plus `corpus` and `oracle`" from S02 until S11 added a second GPU
 gate, at which point it was wrong without anything noticing.
 
-**There are now two gates that need a GPU**, and `oracle` is no longer the only
-one. `gpu` was added by F-037 and runs every `#[ignore]`d test in
+The `gpu` gate was added by F-037 and runs every `#[ignore]`d test in
 `ocelli-render`. F-X003 adds the ignored native oracle candidate proof in
 `ocelli-oracle::gpu_candidate`. F-203 adds the ignored volume worker GPU
 rows in `ocelli-wasm` under the `volume-worker` feature. All three selections
@@ -221,6 +220,19 @@ weakening of anything CI does. A machine with no adapter resolves tier C, and
 the tests there report that they did not apply and pass, which is D-07's honesty
 rule rather than a gate pretending to have run.
 
+### Equipped viewer verification
+
+For `gate --sprint` and `gate --all`, use an equipped Mac with a qualified
+GPU, the approved local corpus and the Chrome stable build approved for
+the native video check. Export `OCELLI_F262_EQUIPPED=1` and set
+`OCELLI_F262_CHROME_VERSION` to the approved four-part version. The
+viewer gate checks that version against the installed browser.
+
+The standalone `gate viewer-browser` runs the portable browser scope when
+equipped mode is unset. Ubuntu CI runs `gate viewer-browser-hosted` for the
+CPU scope with verified synthetic fixtures. Both scopes leave native and
+device evidence to the equipped verification.
+
 ### Everything runs natively, and there is no container path
 
 Ocelli needs wasm32 builds, a real GPU for WebGPU and a browser for the
@@ -246,8 +258,7 @@ Three mechanisms carry the load instead, and all three are mechanical:
    the commit's tree, and fails on a red or missing corpus record. This costs
    no GPU and cannot be satisfied by intention.
 
-`/release` additionally requires `--require-corpus`, so a release is the one
-moment the GPU tier is not optional.
+`/release` additionally requires `--require-corpus`.
 
 ## Voice rules
 

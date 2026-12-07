@@ -8,7 +8,8 @@
 use glam::DVec3;
 use ocelli_core::{Pt, World};
 
-use crate::{OrthoPlane, Volume};
+use crate::ortho::{named_axes, named_index_in_range, named_origin_index};
+use crate::{OrthoPlane, PlaneName, Volume, VolumeError};
 
 /// One plane both volumes are sampled on.
 ///
@@ -89,6 +90,42 @@ pub fn plane_from_ortho(volume: &Volume, plane: OrthoPlane) -> Option<FusionPlan
         row_mm,
         width,
         height,
+    })
+}
+
+/// Build the patient grid of a named view without reslicing either volume.
+/// `index` is the physical index along the view's fixed volume axis. The
+/// orientation matches [`crate::named_plane`], including display flips and
+/// transposition. Both volumes can then be sampled at the same patient points.
+///
+/// # Errors
+///
+/// [`VolumeError::PlaneOutOfRange`] when `index` is outside the fixed axis
+/// or a flipped display axis has no extent.
+pub fn plane_from_named(
+    volume: &Volume,
+    name: PlaneName,
+    index: u32,
+) -> Result<FusionPlane, VolumeError> {
+    let axes = named_axes(volume, name);
+    named_index_in_range(volume, axes.still, index)?;
+    let origin = volume.voxel_world(named_origin_index(&axes, f64::from(index))?);
+    Ok(FusionPlane {
+        origin,
+        row_dir: (
+            axes.row_direction.x,
+            axes.row_direction.y,
+            axes.row_direction.z,
+        ),
+        column_dir: (
+            axes.column_direction.x,
+            axes.column_direction.y,
+            axes.column_direction.z,
+        ),
+        column_mm: axes.column_mm,
+        row_mm: axes.row_mm,
+        width: axes.width,
+        height: axes.height,
     })
 }
 

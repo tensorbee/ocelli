@@ -6,9 +6,9 @@
 use std::error::Error;
 
 use ocelli_codec::{
-    Capability, CodecError, DecodePhotometricInterpretation, DecodeSampleLayout, Decoder,
-    FrameDesc, FrameDescInput, JpegXlDecoder, PixelDataVr, PixelRepresentation, Registry,
-    quantise_lossy_sample, register_jpegxl_decoders,
+    Capability, CodecError, DecodePhotometricInterpretation, DecodeRefusal, DecodeSampleLayout,
+    Decoder, FrameDesc, FrameDescInput, JpegXlDecoder, PixelDataVr, PixelRepresentation, Registry,
+    quantise_lossy_sample, register_jpeg_decoders, register_jpegxl_decoders,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -88,32 +88,84 @@ fn jpegxl_lossless_rgb8_matches_the_reference() -> TestResult {
 }
 
 const JPEGXL_RECOMPRESSION: &str = "1.2.840.10008.1.2.4.111";
+const JPEG_BASELINE: &str = "1.2.840.10008.1.2.4.50";
 
 #[test]
-fn jpegxl_recompression_is_unavailable() -> TestResult {
-    // AC7b. PS3.5 A.4.12 names `.111`. `jxl-jbr` 0.2.1 `src/reconstruct.rs:457`
-    // panics with `expect("is_last not found")` in the DHT branch, so the UID
-    // stays known and no decoder is registered. Intact bytes, the bit flip
-    // that used to reach that expect, and a one-byte prefix all return
-    // `KnownUnavailable` and leave `out` untouched. None of them is passed
-    // to `jxl-oxide`.
+fn jpegxl_recompression_matches_its_original_baseline() -> TestResult {
+    // PS3.5 A.4.12 and 8.2.15. The tracked .111 inputs were made from
+    // these exact baseline JPEGs. Compare every advertised output sample
+    // over both registry decode entry points.
     let mut registry = Registry::new();
+    register_jpeg_decoders(&mut registry)?;
     register_jpegxl_decoders(&mut registry)?;
     assert_eq!(
         registry.capability(JPEGXL_RECOMPRESSION),
-        Capability::KnownUnavailable
+        Capability::Available
     );
-    let desc = colour(ROWS, COLUMNS, 8, 8, "YBR_FULL_422")?;
-    let intact = include_bytes!("fixtures/jpegxl_recompression.jxl");
-    assert_unavailable(&registry, intact, &desc)?;
-    let mut flipped = intact.to_vec();
-    let byte = flipped
-        .get_mut(100)
-        .ok_or("recompression fixture shorter than 101")?;
-    *byte ^= 1 << 7;
-    assert_unavailable(&registry, &flipped, &desc)?;
-    let prefix = intact.get(..1).ok_or("empty recompression fixture")?;
-    assert_unavailable(&registry, prefix, &desc)
+    let rgb = colour(ROWS, COLUMNS, 8, 8, "RGB")?;
+    let mono = mono(288, 512, 8, 8)?;
+    for (desc, original, recompressed, photometric) in [
+        (
+            &rgb,
+            include_bytes!("fixtures/jpeg_baseline_rgb.jpg").as_slice(),
+            include_bytes!("fixtures/jpegxl_recompression.jxl").as_slice(),
+            DecodePhotometricInterpretation::Rgb,
+        ),
+        (
+            &mono,
+            include_bytes!("fixtures/synthetic-multigroup.jpg").as_slice(),
+            include_bytes!("fixtures/synthetic-multigroup.jxl").as_slice(),
+            DecodePhotometricInterpretation::Preserved,
+        ),
+    ] {
+        let mut expected = vec![0x5a; desc.output_len()];
+        let mut direct = vec![0xa5; desc.output_len()];
+        let mut detailed = vec![0xa5; desc.output_len()];
+        registry.decode(JPEG_BASELINE, original, desc, &mut expected)?;
+        registry.decode(JPEGXL_RECOMPRESSION, recompressed, desc, &mut direct)?;
+        registry.decode_with_status(JPEGXL_RECOMPRESSION, recompressed, desc, &mut detailed)?;
+        assert_eq!(direct, expected);
+        assert_eq!(detailed, expected);
+        assert_eq!(
+            registry.decode_photometric_interpretation(JPEGXL_RECOMPRESSION, desc)?,
+            photometric
+        );
+        assert_eq!(
+            registry.decode_sample_layout(JPEGXL_RECOMPRESSION, desc)?,
+            DecodeSampleLayout::Interleaved
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn jpegxl_recompression_refuses_a_different_declared_extent_and_short_output() -> TestResult {
+    // The encoded RGB frame is unchanged. The declaration and output
+    // capacity are independent controls, and neither should commit pixels.
+    let mut registry = Registry::new();
+    register_jpegxl_decoders(&mut registry)?;
+    let source = include_bytes!("fixtures/jpegxl_recompression.jxl");
+    let declared = colour(ROWS - 1, COLUMNS, 8, 8, "RGB")?;
+    let mut output = vec![0xa5; declared.output_len()];
+    assert_eq!(
+        registry.decode_with_status(JPEGXL_RECOMPRESSION, source, &declared, &mut output),
+        Err(DecodeRefusal::Codec(CodecError::InvalidCodestream))
+    );
+    assert!(output.iter().all(|&sample| sample == 0xa5));
+
+    let exact = colour(ROWS, COLUMNS, 8, 8, "RGB")?;
+    let expected = exact.output_len();
+    let actual = expected - 1;
+    let mut short_output = vec![0xa5; actual];
+    assert_eq!(
+        registry.decode_with_status(JPEGXL_RECOMPRESSION, source, &exact, &mut short_output),
+        Err(DecodeRefusal::Codec(CodecError::OutputLength {
+            expected,
+            actual
+        }))
+    );
+    assert!(short_output.iter().all(|&sample| sample == 0xa5));
+    Ok(())
 }
 
 #[test]
@@ -1659,21 +1711,6 @@ fn exercise(
     }
 }
 
-fn assert_unavailable(registry: &Registry, src: &[u8], desc: &FrameDesc) -> TestResult {
-    let mut out = vec![0xa5; desc.output_len()];
-    let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        registry.decode(JPEGXL_RECOMPRESSION, src, desc, &mut out)
-    }));
-    match decoded {
-        Ok(result) => assert_eq!(result, Err(CodecError::KnownUnavailable)),
-        Err(_) => return Err("a .111 decode panicked".into()),
-    }
-    if out.iter().any(|byte| *byte != 0xa5) {
-        return Err("unavailable decode changed the output".into());
-    }
-    Ok(())
-}
-
 fn flip_one(source: &[u8], state: &mut u64) -> Result<Vec<u8>, Box<dyn Error>> {
     let len = u64::try_from(source.len()).map_err(|_| "fixture length")?;
     if len == 0 {
@@ -1798,4 +1835,85 @@ fn frame(
         photometric_interpretation: photometric_interpretation.to_owned(),
         pixel_data_vr: PixelDataVr::Ob,
     })?)
+}
+
+#[test]
+fn recompression_dependency_restores_exact_original_jpeg()
+-> Result<(), Box<dyn Error + Send + Sync>> {
+    // PS3.5 8.2.15: .111 preserves the original JPEG encoding, rather than
+    // only its rendered raster. The generator independently checks this
+    // byte identity through libjxl before writing the synthetic fixture.
+    // Qualification probe only. Registry admission still requires the
+    // separately bounded production route on native and wasm.
+    let source = include_bytes!("fixtures/jpegxl_recompression.jxl");
+    let original = include_bytes!("fixtures/jpeg_baseline_rgb.jpg");
+    let image = jxl_oxide::JxlImage::builder().read(source.as_slice())?;
+    let mut restored = Vec::new();
+    image.reconstruct_jpeg(&mut restored)?;
+    assert_eq!(restored, original);
+    Ok(())
+}
+
+#[test]
+fn reconstruction_grid_limit_refuses_before_writing_jpeg()
+-> Result<(), Box<dyn Error + Send + Sync>> {
+    let source = include_bytes!("fixtures/jpegxl_recompression.jxl");
+    let original = include_bytes!("fixtures/jpeg_baseline_rgb.jpg");
+    let maximum = 2 * 1024 * 1024;
+    let tracker = jxl_oxide::AllocTracker::with_limit(maximum);
+    let image = jxl_oxide::JxlImage::builder()
+        .alloc_tracker(tracker.clone())
+        .read(source.as_slice())?;
+
+    // Tighten the same tracker after loading the frame. Find the largest
+    // successful debit by restoring each probe immediately, so the test can
+    // require the observed allocation boundary on either pointer width.
+    let (mut fits, mut fails) = (0, maximum + 1);
+    while fails - fits > 1 {
+        let debit = fits + (fails - fits) / 2;
+        if tracker.shrink_limit(debit).is_ok() {
+            tracker.expand_limit(debit);
+            fits = debit;
+        } else {
+            fails = debit;
+        }
+    }
+    let available = fits;
+
+    let (mut accepted, mut refused) = (0, available + 1);
+    while refused - accepted > 1 {
+        let debit = accepted + (refused - accepted) / 2;
+        tracker.shrink_limit(debit)?;
+        let result = image.reconstruct_jpeg(std::io::sink());
+        tracker.expand_limit(debit);
+        if result.is_ok() {
+            accepted = debit;
+        } else {
+            refused = debit;
+        }
+    }
+
+    assert!(
+        refused <= available,
+        "reconstruction did not need grid storage"
+    );
+    let mut jpeg = Vec::new();
+    tracker.shrink_limit(accepted)?;
+    image.reconstruct_jpeg(&mut jpeg)?;
+    tracker.expand_limit(accepted);
+    assert_eq!(jpeg, original);
+
+    let mut sentinel = vec![0x5a; 8];
+    tracker.shrink_limit(refused)?;
+    let outcome = image.reconstruct_jpeg(&mut sentinel);
+    tracker.expand_limit(refused);
+    let error = outcome.err().ok_or("one-byte-short grid budget accepted")?;
+    assert!(matches!(
+        error.downcast_ref::<jxl_jbr::Error>(),
+        Some(jxl_jbr::Error::LimitExceeded)
+    ));
+    assert_eq!(sentinel, [0x5a; 8]);
+    // Neither the successful call nor the refusal can leave a grid charge.
+    tracker.shrink_limit(available)?;
+    Ok(())
 }

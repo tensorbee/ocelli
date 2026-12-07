@@ -70,13 +70,15 @@
 // box's visible part, inset one device pixel from the cell edges.
 
 import { Buffer } from "node:buffer";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { ensureViewerBinary, longEl, shortEl, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
+import { observeImagesControl } from "./rendered-workflows.mjs";
+import { createOneToOneReceipt, oneToOneControl, oneToOnePixelDigest } from "./one-to-one-case-receipts.mjs";
 
 const VIEWPORT = { width: 1600, height: 1000 };
 const EXTENT_EPSILON = 0.5;
@@ -664,7 +666,54 @@ export function originProblems(readings) {
 // fixture B again at ratio 2 after a pan drag of 40 device pixels, observed
 // again after the move. Each crop is taken at the observed painted origin,
 // an exact integer device offset in the shot.
-export async function observePixels(url, chromium, folder) {
+async function nativePaint(page, mode, after = 0) {
+  const state = await page.waitForFunction(({ mode, after }) => {
+    const vp = activeViewport();
+    const image = vp.paintedImage;
+    const canvas = vp.dom.canvas;
+    const paint = vp.viewContext;
+    if (vp.zoomMode !== mode || !vp.paintedRaster || vp.paintedRevision <= after ||
+        !image || image !== currentImage(vp) || remoteOwns(vp) || vp.mprMode || vp.tileMode ||
+        !(paint instanceof window.CanvasRenderingContext2D) || paint.canvas !== canvas ||
+        !canvas.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return null;
+    return {
+      mode: vp.zoomMode,
+      revision: vp.paintedRevision,
+      identity: [image.file.name, image.info.seriesUid, image.info.sopInstanceUid, vp.viewIndex],
+    };
+  }, { mode, after });
+  try { return await state.jsonValue(); } finally { await state.dispose(); }
+}
+
+async function observeSquarePixelAction(browser, url, folder) {
+  return withPage(browser, 2, async page => {
+    await openFolder(page, url, folder);
+    await page.click("#toggle-corners");
+    const before = await nativePaint(page, "fit");
+    const control = await observeImagesControl(page, url, page, oneToOneControl);
+    await page.getByRole("button", { name: "One to one", exact: true }).and(page.locator(oneToOneControl)).click();
+    const after = await nativePaint(page, "one", before.revision);
+    await page.mouse.move(2, 2);
+    const fixture = FIXTURES.p;
+    const crop = await capturePixels(page, fixture.columns, fixture.rows);
+    const problems = byteProblems("one-to-one toolbar fixture P", crop, fixture.bytes, fixture.columns);
+    if (problems.length) throw new Error(problems.join("\n"));
+    const frame = await view(page);
+    const final = await nativePaint(page, "one", before.revision);
+    if (JSON.stringify(before.identity) !== JSON.stringify(after.identity) ||
+        JSON.stringify(after.identity) !== JSON.stringify(final.identity)) {
+      throw new Error("one-to-one changed the painted local fixture");
+    }
+    return { control, witness: {
+      provider: "native-canvas-2d", identity: after.identity,
+      modes: [before.mode, frame.mode], revisions: [before.revision, final.revision],
+      dpr: frame.dpr, extent: [frame.paintW, frame.paintH],
+      pixelCount: crop.grey.length, pixelSha256: oneToOnePixelDigest(crop.grey),
+    } };
+  });
+}
+
+export async function observePixels(url, chromium, folder, recordSquarePixels) {
   const browser = await chromium.launch({ headless: true });
   const readings = [];
   try {
@@ -700,6 +749,7 @@ export async function observePixels(url, chromium, folder) {
       await page.mouse.move(2, 2);
       readings.push({ name: "pixels midpan fixture B", got: await capturePixels(page, 129, 65) });
     });
+    if (recordSquarePixels) recordSquarePixels(await observeSquarePixelAction(browser, url, folder));
     return readings;
   } finally {
     await browser.close();
@@ -2124,7 +2174,9 @@ async function main() {
     return;
   }
   const { chromium } = await loadPlaywright();
-  const binary = await ensureViewerBinary("release", true);
+  const runId = process.env.OCELLI_WORKFLOW_RECEIPTS_RUN;
+  const binary = runId ? process.env.OCELLI_WORKFLOW_RECEIPTS_BINARY : await ensureViewerBinary("release", true);
+  if (!binary) throw new Error("one-to-one receipts require the bound release viewer");
   const server = await startViewer(binary);
   const folder = mkdtempSync(join(tmpdir(), "ocelli-f204-"));
   let restore;
@@ -2144,11 +2196,14 @@ async function main() {
     throw error;
   }
   let seen;
+  let packet, physical;
   try {
+    const receipt = runId ? await createOneToOneReceipt({ runId, binary, url: server.url,
+      assets: JSON.parse(readFileSync(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8")) }) : null;
     seen = {
       extents: await observeExtents(server.url, chromium, folder),
       origins: await observeOrigins(server.url, chromium, folder),
-      pixels: await observePixels(server.url, chromium, folder),
+      pixels: await observePixels(server.url, chromium, folder, receipt ? value => { physical = value; } : undefined),
       coverage: await observeCoverage(server.url, chromium, folder),
       pannedEdge: await observePannedEdge(server.url, chromium, folder),
       middleCell: await observeMiddleCell(server.url, chromium, folder),
@@ -2168,6 +2223,7 @@ async function main() {
       panKeeps: await observePanKeeps(server.url, chromium, folder),
       entryCentring: await observeEntryCentring(server.url, chromium, folder),
     };
+    if (receipt) packet = await receipt(physical);
   } finally {
     await stopByPid(server.pid);
     rmSync(folder, { recursive: true, force: true });
@@ -2216,6 +2272,7 @@ async function main() {
     process.exitCode = 1;
     return;
   }
+  if (packet) console.log(packet);
   console.log("one stored pixel is one device pixel in the mode, byte for byte in screenshots at every square pixel byte row case, with the anisotropic rows one device row per stored row, in the pinned Chromium under emulated ratios");
 }
 

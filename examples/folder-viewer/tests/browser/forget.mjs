@@ -1,3 +1,4 @@
+/* global requestAnimationFrame, restoredSource */
 // F-226 AC13 to AC15. The local process forgets the folder the page left.
 //
 //   left     folder A of four files is opened and drawn, then folder B of
@@ -658,6 +659,61 @@ export async function observeRestore(url, chromium, folders) {
   }
 }
 
+// Hold the browser's JSON consumption after the native file ID arrives.
+// A persisted restore uploads the same File object under a fresh native ID.
+async function observeRetiredIntakeJson(url, chromium, folder) {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await page.goto(url);
+    await page.evaluate(() => {
+      const json = window.Response.prototype.json;
+      window.__f257Intake = { release: null };
+      window.Response.prototype.json = function(...args) {
+        const response = json.apply(this, args);
+        const held = window.__f257Intake;
+        if (!this.url.endsWith("/file") || held.release) return response;
+        held.id = this.headers.get("X-Ocelli-File");
+        if (!held.id) return response;
+        held.file = restoredSource.files[0];
+        return new Promise(resolve => { held.release = () => { resolve(response); }; });
+      };
+    });
+    await page.locator("#folder").setInputFiles(folder);
+    await page.waitForFunction(() => Boolean(window.__f257Intake.release));
+    const old = await page.evaluate(() => window.__f257Intake.id);
+    const forgotten = page.waitForResponse(beaconReply);
+    if (!await dispatchBounded(page, "pagehide")) throw new Error("intake pagehide did not answer");
+    await forgotten;
+    if (!await dispatchBounded(page, "pageshow")) throw new Error("intake pageshow did not answer");
+    await page.waitForFunction(() => {
+      const held = window.__f257Intake;
+      const id = filePosts.get(held.file);
+      return id && id !== held.id && activeViewport()?.paintedImage?.file === held.file;
+    });
+    const witness = () => page.evaluate(() => {
+      const held = window.__f257Intake;
+      const canvas = activeViewport().dom.canvas;
+      const pixel = Array.from(canvas.getContext("2d").getImageData(canvas.width >> 1, canvas.height >> 1, 1, 1).data);
+      return { sameFile: restoredSource.files[0] === held.file, id: filePosts.get(held.file), pixel };
+    });
+    const before = await witness();
+    if (!before.sameFile || before.pixel[3] !== 255 || await previewStatus(url, old) !== 410) {
+      throw new Error("intake restore did not admit a physical frame and retire the old native ID");
+    }
+    await page.evaluate(async () => {
+      window.__f257Intake.release();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    const after = await witness();
+    if (JSON.stringify(after) !== JSON.stringify(before) || await previewStatus(url, after.id) !== 200) {
+      throw new Error("retired intake JSON changed the restored source or its physical frame");
+    }
+  } finally {
+    await browser.close();
+  }
+}
+
 async function withViewer(binary, body) {
   const server = await startViewer(binary);
   try {
@@ -690,6 +746,8 @@ async function main() {
     seen.leave = await withViewer(binary, (url) => observeLeave(url, chromium, folders));
     console.log(`leave: ${seen.leave.held} files and frames held after the page navigated away`);
     seen.restore = await withViewer(binary, (url) => observeRestore(url, chromium, folders));
+    await withViewer(binary, (url) => observeRetiredIntakeJson(url, chromium, folders.lateA));
+    console.log("restore: delayed inspection JSON kept the freshly registered file and physical canvas");
     console.log(`restore: the second page held ${seen.restore.other}, after the pagehide ${seen.restore.afterHide}, ${seen.restore.postsBetween} posts between the events, the pageshow re-posted ${seen.restore.reposts}, then ${seen.restore.afterShow} held, drew ${seen.restore.drew}, synthetic re-posted ${seen.restore.synthetic.reposts} of ${seen.restore.synthetic.slices} under "${seen.restore.synthetic.status}", previews held ${seen.restore.synthetic.previewHeld}, answering ${seen.restore.synthetic.answering}`);
   } finally {
     rmSync(root, { recursive: true, force: true });

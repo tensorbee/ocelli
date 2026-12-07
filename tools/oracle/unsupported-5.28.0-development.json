@@ -1,0 +1,148 @@
+{
+  "$notes": [
+    "Private proposal from the full developmental census. Qualification and pin approval are pending."
+  ],
+  "cornerstone3DVersion": "5.28.0",
+  "entries": [
+    {
+      "transferSyntax": "1.2.840.10008.1.2.1",
+      "feature": "Photometric Interpretation YBR_FULL_422 in an uncompressed instance",
+      "boundary": "read-back",
+      "errorContains": "every pixel of the frame is rgba(0,0,0,255)",
+      "rows": [
+        "synthetic/us_ybr_full_422.dcm"
+      ],
+      "why": "Both pinned stable observations reported the same boundary and diagnostic for this synthetic row."
+    },
+    {
+      "transferSyntax": "1.2.840.10008.1.2.1.99",
+      "feature": "Deflated Explicit VR Little Endian",
+      "boundary": "decoded",
+      "errorContains": "loadImageFromNaturalizedMetadata: no pixel data in NATURALIZED for imageId dicomfile:",
+      "rows": [
+        "syntax/deflated_explicit_vr_le.dcm"
+      ],
+      "why": "Both pinned stable observations reported no naturalized pixel data at decode. The browser assigned a different image number on each pass."
+    },
+    {
+      "transferSyntax": "1.2.840.10008.1.2.4.102",
+      "feature": "Encapsulated video on the stack oracle image loader",
+      "boundary": "decoded",
+      "errorContains": "No decoder for transfer syntax 1.2.840.10008.1.2.4.102",
+      "rows": [
+        "synthetic/video_h264_mp4.dcm"
+      ],
+      "why": "Both pinned stable observations reported the same boundary and diagnostic for this synthetic row."
+    },
+    {
+      "transferSyntax": "1.2.840.10008.1.2.4.102.1",
+      "feature": "Encapsulated video on the stack oracle image loader",
+      "boundary": "decoded",
+      "errorContains": "No decoder for transfer syntax 1.2.840.10008.1.2.4.102.1",
+      "rows": [
+        "synthetic/video_h264_ts.dcm"
+      ],
+      "why": "Both pinned stable observations reported the same boundary and diagnostic for this synthetic row."
+    },
+    {
+      "transferSyntax": "1.2.840.10008.1.2.4.107",
+      "feature": "Encapsulated video on the stack oracle image loader",
+      "boundary": "decoded",
+      "errorContains": "No decoder for transfer syntax 1.2.840.10008.1.2.4.107",
+      "rows": [
+        "synthetic/video_hevc_main_mp4.dcm"
+      ],
+      "why": "Both pinned stable observations reported the same boundary and diagnostic for this synthetic row."
+    },
+    {
+      "transferSyntax": "1.2.840.10008.1.2.4.107",
+      "feature": "Encapsulated video on the stack oracle image loader",
+      "boundary": "decoded",
+      "errorContains": "No decoder for transfer syntax 1.2.840.10008.1.2.4.107",
+      "rows": [
+        "synthetic/video_hevc_main_ts.dcm"
+      ],
+      "why": "Both pinned stable observations reported the same boundary and diagnostic for this synthetic row."
+    },
+    {
+      "transferSyntax": "1.2.840.10008.1.2.4.108",
+      "feature": "Encapsulated video on the stack oracle image loader",
+      "boundary": "decoded",
+      "errorContains": "No decoder for transfer syntax 1.2.840.10008.1.2.4.108",
+      "rows": [
+        "synthetic/video_hevc_main10_mp4.dcm"
+      ],
+      "why": "Both pinned stable observations reported the same boundary and diagnostic for this synthetic row."
+    },
+    {
+      "transferSyntax": "1.2.840.10008.1.2.4.108",
+      "feature": "Encapsulated video on the stack oracle image loader",
+      "boundary": "decoded",
+      "errorContains": "No decoder for transfer syntax 1.2.840.10008.1.2.4.108",
+      "rows": [
+        "synthetic/video_hevc_main10_ts.dcm"
+      ],
+      "why": "Both pinned stable observations reported the same boundary and diagnostic for this synthetic row."
+    },
+    {
+      "transferSyntax": "1.2.840.10008.1.2.4.100",
+      "feature": "Encapsulated video on the stack oracle image loader",
+      "boundary": "decoded",
+      "errorContains": "No decoder for transfer syntax 1.2.840.10008.1.2.4.100",
+      "rows": [
+        "synthetic/video_mpeg2_es.dcm"
+      ],
+      "why": "Both pinned stable observations reported the same boundary and diagnostic for this synthetic row."
+    },
+    {
+      "transferSyntax": "1.2.840.10008.1.2.4.100.1",
+      "feature": "Encapsulated video on the stack oracle image loader",
+      "boundary": "decoded",
+      "errorContains": "No decoder for transfer syntax 1.2.840.10008.1.2.4.100.1",
+      "rows": [
+        "synthetic/video_mpeg2_ts.dcm"
+      ],
+      "why": "Both pinned stable observations reported the same boundary and diagnostic for this synthetic row."
+    },
+    {
+      "transferSyntax": "1.2.840.10008.1.2.4.100",
+      "feature": "Encapsulated video on the stack oracle image loader",
+      "boundary": "decoded",
+      "errorContains": "No decoder for transfer syntax 1.2.840.10008.1.2.4.100",
+      "rows": [
+        "synthetic/video_mpeg2_es_interlaced.dcm"
+      ],
+      "why": "Both pinned stable observations reported the same boundary and diagnostic for this synthetic row."
+    },
+    {
+      "transferSyntax": "1.2.840.10008.1.2.4.100",
+      "feature": "Encapsulated video on the stack oracle image loader",
+      "boundary": "decoded",
+      "errorContains": "No decoder for transfer syntax 1.2.840.10008.1.2.4.100",
+      "rows": [
+        "synthetic/video_mpeg2_es_fields.dcm"
+      ],
+      "why": "Both pinned stable observations reported the same boundary and diagnostic for this synthetic row."
+    },
+    {
+      "transferSyntax": "1.2.840.10008.1.2.4.100",
+      "feature": "Encapsulated video on the stack oracle image loader",
+      "boundary": "decoded",
+      "errorContains": "No decoder for transfer syntax 1.2.840.10008.1.2.4.100",
+      "rows": [
+        "synthetic/video_mpeg2_ps.dcm"
+      ],
+      "why": "Both pinned stable observations reported the same boundary and diagnostic for this synthetic row."
+    },
+    {
+      "transferSyntax": "1.2.840.10008.1.2.4.100",
+      "feature": "Encapsulated video on the stack oracle image loader",
+      "boundary": "decoded",
+      "errorContains": "No decoder for transfer syntax 1.2.840.10008.1.2.4.100",
+      "rows": [
+        "synthetic/video_mpeg2_es_mono2.dcm"
+      ],
+      "why": "Both pinned stable observations reported the same boundary and diagnostic for this synthetic row."
+    }
+  ]
+}

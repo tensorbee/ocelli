@@ -1330,8 +1330,8 @@ def encode_jpegxl_cases(directory: Path) -> None:
     dataset. That file carries DerivationDescription, and this producer
     must not. `.111` is also absent from `LOSSY_TRANSFER_SYNTAXES`, so the
     Lossy Image Compression attributes stay absent. The imagecodecs
-    round trip below only checks that the fixture is a real recompression.
-    Ocelli refuses the row as unavailable.
+    round trip below checks that the fixture restores the original JPEG.
+    The read-back test also checks the reconstructed JPEG's decoded samples.
 
     imagecodecs accepts photometric RGB and GRAY. Its XYB colour-space
     value produced the same bytes as RGB on these ramps, so the XYB row is
@@ -2025,6 +2025,24 @@ def write_benchmark_video(out: Path, workload: str) -> Path:
     return target
 
 
+def write_benchmark_mpeg2(out: Path, workload: str) -> Path:
+    """Stage independently checked benchmark inputs, outside the corpus."""
+    import json
+    case = video_synth.MPEG2_BENCH_WORKLOADS[workload]
+    stem = f"mpeg2_{workload}"
+    target = out / "dicom" / f"{stem}.dcm"
+    permitted = {f"mpeg2_{name}.dcm" for name in video_synth.MPEG2_BENCH_WORKLOADS}
+    if target.parent.exists() and any(path.name not in permitted or not path.is_file()
+                                      for path in target.parent.iterdir()):
+        raise ValueError("MPEG-2 benchmark DICOM input directory is not isolated")
+    clip = out / "stream" / f"{stem}.ts"
+    gold = generate_corpus_clip(clip, case)
+    write_video_instance(target, clip.read_bytes(), case)
+    gold.update(workload=workload, dicom_sha256=digest(target), writer_sha256=digest(Path(__file__)))
+    clip.with_suffix(".gold.json").write_text(json.dumps(gold, indent=2, sort_keys=True) + "\n")
+    return target
+
+
 def generate(out: Path) -> Path:
     """Write the whole synthetic layer under `out`, replacing what is there."""
     require_encoders()
@@ -2403,8 +2421,15 @@ def main() -> int:
                         help="print the names --case accepts")
     parser.add_argument("--comparison-colour", choices=tuple(COMPARISON_COLOUR_CASES),
                         help="write one controlled colour comparison dataset, requires --out")
-    parser.add_argument("--benchmark-video", choices=tuple(video_synth.WORKLOADS))
+    benchmarks = parser.add_mutually_exclusive_group()
+    benchmarks.add_argument("--benchmark-video", choices=tuple(video_synth.WORKLOADS))
+    benchmarks.add_argument("--benchmark-mpeg2", choices=tuple(video_synth.MPEG2_BENCH_WORKLOADS))
     args = parser.parse_args()
+    if args.benchmark_mpeg2:
+        if not args.out or any((args.case, args.manifest_rows, args.write_manifest, args.tool_versions, args.list_cases, args.comparison_colour)):
+            parser.error("--benchmark-mpeg2 requires --out and no corpus mode")
+        print(write_benchmark_mpeg2(Path(args.out).expanduser(), args.benchmark_mpeg2))
+        return 0
     if args.benchmark_video:
         if not args.out or any((args.case, args.manifest_rows, args.write_manifest, args.tool_versions, args.list_cases, args.comparison_colour)):
             parser.error("--benchmark-video requires --out and no corpus mode")

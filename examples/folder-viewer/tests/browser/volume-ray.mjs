@@ -1,0 +1,1401 @@
+/* global remoteOwnerAt */
+// F-255 controls on the canonical viewer and the actual volume-worker canvas.
+/* global cells, residencyHandleOf, requireExport */
+import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ensureViewerBinary, longEl, median, shortEl, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
+import { loadPlaywright, stopByPid } from "./aspect.mjs";
+import { GPU_ARGS, GPU_COUNT_WRAP, TIER_C_ARGS } from "./gpu_env.mjs";
+import { choosePicker } from "./select-picker.mjs";
+import { isEntryPoint } from "../../../../tools/bench/src/paths.mjs";
+
+const CELL = '.cell[data-cell="0"]';
+const CANVAS = `${CELL} .mpr-plane`;
+const APPEARANCE = `${CELL} [data-volume-appearance]`;
+const STACK = `${CELL} .stage canvas.view`;
+const CT = "1.2.840.10008.5.1.4.1.1.2";
+const WEBGL_COUNT_WRAP = `
+(() => {
+  const get = self.OffscreenCanvas.prototype.getContext;
+  self.OffscreenCanvas.prototype.getContext = function (kind, ...args) {
+    const result = get.call(this, kind, ...args);
+    if (kind === "webgl2" && result) {
+      const debug = result.getExtension("WEBGL_debug_renderer_info");
+      const renderer = debug ? result.getParameter(debug.UNMASKED_RENDERER_WEBGL) : result.getParameter(result.RENDERER);
+      console.log("[gpucount] WebGL2 " + renderer);
+      console.log("[gpucount] GL sampled " + result.getParameter(result.MAX_TEXTURE_IMAGE_UNITS));
+      const upload = result.texSubImage3D;
+      result.texSubImage3D = function (...uploadArgs) {
+        console.log("[gpucount] brick upload");
+        return upload.apply(this, uploadArgs);
+      };
+    }
+    return result;
+  };
+})();
+`;
+const WEBGPU_LIMIT_WRAP = `
+(() => {
+  if (!self.GPUAdapter || !self.GPUQueue) return;
+  const request = self.GPUAdapter.prototype.requestDevice;
+  self.GPUAdapter.prototype.requestDevice = async function (...args) {
+    const device = await request.apply(this, args);
+    console.log("[gpucount] limits " + device.limits.maxSampledTexturesPerShaderStage + " " + device.limits.maxBindingsPerBindGroup);
+    return device;
+  };
+  const upload = self.GPUQueue.prototype.writeTexture;
+  self.GPUQueue.prototype.writeTexture = function (destination, ...args) {
+    if (destination.texture.dimension === "3d") console.log("[gpucount] brick upload");
+    return upload.call(this, destination, ...args);
+  };
+})();
+`;
+const FORCE_WEBGL_WRAP = `
+Object.defineProperty(self.navigator, "gpu", { value: undefined });
+console.log("[gpucount] WebGPU disabled for the explicit WebGL2 observation");
+`;
+
+// The fixture chooses the recoverable notification while still destroying
+// the old physical device. The worker must open a real replacement device.
+const LIFECYCLE_WRAP = `
+(() => {
+  if (!self.GPUAdapter) return;
+  const request = self.GPUAdapter.prototype.requestDevice;
+  let active = null;
+  const channel = new BroadcastChannel("ocelli-f255-synthetic-loss");
+  channel.onmessage = () => {
+    if (!active) return;
+    const { device, inject } = active;
+    active = null;
+    inject({ reason: "unknown", message: "Synthetic notification for the F-255 recovery control" });
+    device.destroy();
+    channel.postMessage("delivered");
+  };
+  self.GPUAdapter.prototype.requestDevice = async function (descriptor) {
+    const device = await request.call(this, descriptor);
+    if (descriptor?.label !== "ocelli device") return device;
+    const original = device.lost;
+    let inject;
+    const notice = new Promise((resolve) => { inject = resolve; });
+    Object.defineProperty(device, "lost", { value: Promise.race([notice, original]) });
+    active = { device, inject };
+    console.log("[gpucount] lifecycle physical volume device");
+    return device;
+  };
+})();
+`;
+
+async function rayLifecycle(page, adapter, tier, applied) {
+  const original = await snapshot(page);
+  const repeat = await postLifecycleRequest(page, {
+    kind: "ray", azimuthDeg: applied.azimuthDeg, elevationDeg: applied.elevationDeg,
+    panXmm: applied.panXmm, panYmm: applied.panYmm, zoom: applied.zoom,
+  });
+  assert.equal(repeat.kind, "rayFacts");
+  assert.equal(repeat.submissions, applied.submissions, "the same applied camera does not redraw");
+  assert.equal(repeat.brickUploads, applied.brickUploads);
+  assert.equal((await snapshot(page, undefined, original.fingerprint)).fingerprint, original.fingerprint);
+
+  const refused = await postLifecycleRequest(page, { kind: "resize", width: 65_536, height: 720, dpr: 1 });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.name, "oversize-surface");
+  assert.equal((await snapshot(page, undefined, original.fingerprint)).fingerprint, original.fingerprint);
+  assert.equal(await page.locator(`${CELL} .mpr-select`).inputValue(), "ray");
+
+  await page.setViewportSize({ width: 1_080, height: 805 });
+  const resizedHandle = await page.waitForFunction(([id, width, height]) => window.rayReplies.find((reply) =>
+    reply.id > id && reply.id < 100_000 && reply.kind === "rayFacts" && (reply.width !== width || reply.height !== height)),
+  [applied.id, applied.width, applied.height]);
+  const resized = await resizedHandle.jsonValue();
+  assert.equal(resized.brickUploads, applied.brickUploads, "resize does not upload immutable bricks");
+  assert.equal(resized.residencyId, applied.residencyId);
+  const reshaped = await snapshot(page);
+  console.log(JSON.stringify({ lifecycle: tier, repeat: repeat.submissions, resized: [resized.width, resized.height], brickUploads: resized.brickUploads }));
+
+  if (tier !== "A") return resized;
+  const opens = adapter.filter((line) => line.includes("lifecycle physical volume device")).length;
+  assert.equal(opens, 1, "the settled ray is on the original physical device");
+  await page.evaluate(() => new Promise((resolve, reject) => {
+    const channel = new window.BroadcastChannel("ocelli-f255-synthetic-loss");
+    const timeout = setTimeout(() => {
+      channel.close();
+      reject(new Error("the volume worker did not acknowledge the loss control"));
+    }, 30_000);
+    channel.onmessage = ({ data }) => {
+      if (data !== "delivered") return;
+      clearTimeout(timeout);
+      channel.close();
+      resolve();
+    };
+    channel.postMessage("retire device");
+  }));
+  await drag(page, 35, -16);
+  const recoveredHandle = await page.waitForFunction((id) => window.rayReplies.find((reply) =>
+    reply.id > id && reply.id < 100_000 && reply.kind === "rayFacts" && reply.azimuthDeg !== 0 && reply.residentBricks === reply.totalBricks), resized.id);
+  const recovered = await recoveredHandle.jsonValue();
+  assert.equal(recovered.residencyId, resized.residencyId);
+  assert.equal(adapter.filter((line) => line.includes("lifecycle physical volume device")).length, opens + 1);
+  assert.equal(recovered.brickUploads - resized.brickUploads, recovered.totalBricks,
+    "a replacement GPU receives exactly the complete ray's brick set");
+  await snapshot(page, reshaped.fingerprint);
+  console.log(JSON.stringify({ lifecycle: "physical WebGPU rebuild with injected recoverable notification and destroyed original device", recovered }));
+  return recovered;
+}
+
+function lateResizeControl() {
+  let pendingRefusals = 0;
+  let observeCopy = false;
+  const arm = new globalThis.BroadcastChannel("ocelli-f255-resize-control");
+  arm.onmessage = ({ data }) => {
+    if (data?.kind !== "refuse resize") return;
+    pendingRefusals = data.count;
+    observeCopy = true;
+    arm.postMessage("armed");
+  };
+  const fail = () => {
+    if (pendingRefusals > 0) {
+      pendingRefusals -= 1;
+      console.log("[gpucount] refused one valid resize surface acquisition or publication");
+      throw new Error("synthetic surface acquisition or publication refusal");
+    }
+  };
+  if (globalThis.navigator.gpu) {
+    const get = globalThis.GPUCanvasContext.prototype.getCurrentTexture;
+    globalThis.GPUCanvasContext.prototype.getCurrentTexture = function () {
+      fail();
+      return get.call(this);
+    };
+  } else {
+    const owners = new WeakMap();
+    let planned = [];
+    globalThis.addEventListener("message", ({ data }) => {
+      if (data?.kind === "stage" && data.canvas instanceof globalThis.OffscreenCanvas) {
+        owners.set(data.canvas, data.viewport);
+      }
+    });
+    const transaction = new globalThis.BroadcastChannel("ocelli-f256-publication-control");
+    transaction.onmessage = ({ data }) => {
+      if (!Array.isArray(data)) return;
+      planned = data;
+      transaction.postMessage("armed");
+    };
+    const draw = globalThis.OffscreenCanvasRenderingContext2D.prototype.drawImage;
+    globalThis.OffscreenCanvasRenderingContext2D.prototype.drawImage = function (...args) {
+      fail();
+      const owner = owners.get(this.canvas);
+      const tracing = planned.length > 0;
+      if (tracing && owner === planned[0]) {
+        planned.shift();
+        console.log(`[gpucount] F-256 publication refused viewport ${owner}`);
+        throw new Error("synthetic per-cell publication refusal");
+      }
+      const result = draw.apply(this, args);
+      if (tracing) console.log(`[gpucount] F-256 publication copied viewport ${owner}`);
+      if (observeCopy) {
+        observeCopy = false;
+        console.log("[gpucount] shared ray publication copied real pixels");
+      }
+      return result;
+    };
+  }
+}
+
+async function rayResizeRollback(page, adapter, tier, repeat = "single") {
+  const failures = repeat === "single" ? 1 : 2;
+  const latestRequest = await page.evaluate(() => window.lifecycleRay.id);
+  const previous = await snapshot(page);
+  await drag(page, 35, -16);
+  const applied = await waitRay(page, latestRequest, true, "orbit");
+  const held = await snapshot(page, previous.fingerprint);
+  const bitmapExtent = () => page.locator(CANVAS).evaluate((canvas) => [canvas.width, canvas.height]);
+  const originalExtent = await bitmapExtent();
+  const refusalCount = () => adapter.filter((line) => line.includes("refused one valid resize surface acquisition")).length;
+  const refusalsBefore = refusalCount();
+  await page.evaluate((count) => new Promise((resolve, reject) => {
+    const channel = new window.BroadcastChannel("ocelli-f255-resize-control");
+    const timeout = setTimeout(() => {
+      channel.close();
+      reject(new Error("the volume worker did not acknowledge the surface control"));
+    }, 10_000);
+    channel.onmessage = ({ data }) => {
+      if (data !== "armed") return;
+      clearTimeout(timeout);
+      channel.close();
+      resolve();
+    };
+    channel.postMessage({ kind: "refuse resize", count });
+  }), failures);
+  const changed = { kind: "resize", width: applied.width + 30, height: applied.height + 40, dpr: 1 };
+  const refused = await postLifecycleRequest(page, changed);
+  assert.equal(refused.ok, false);
+  assert.equal(refused.name, tier === "A" ? "ray-not-presented" : "graph-refused");
+  assert.equal(refusalCount(), refusalsBefore + failures);
+  // Let OffscreenCanvas commit the worker's last frame before comparing.
+  // This direct control posts no additional camera or resize in the gap.
+  await page.evaluate(() => new Promise((resolve) => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve))));
+  assert.deepEqual(await bitmapExtent(), originalExtent, "a late resize refusal restores the held bitmap extent");
+  if (failures === 1) await snapshot(page, undefined, held.fingerprint);
+  const copyCount = () => adapter.filter((line) => line.includes("publication copied real pixels")).length;
+  if (repeat === "resize") {
+    const before = copyCount();
+    const sameExtent = await postLifecycleRequest(page,
+      { kind: "resize", width: originalExtent[0], height: originalExtent[1], dpr: 1 });
+    assert.equal(sameExtent.ok, true);
+    assert.equal(copyCount(), before + 1, "equal size still requires publication after both attempted copies refused");
+    await snapshot(page, undefined, held.fingerprint);
+  }
+  const copiesBefore = copyCount();
+  const heldCamera = await postLifecycleRequest(page, {
+    kind: "ray", azimuthDeg: applied.azimuthDeg, elevationDeg: applied.elevationDeg,
+    panXmm: applied.panXmm, panYmm: applied.panYmm, zoom: applied.zoom,
+  });
+  assert.equal(heldCamera.kind, "rayFacts");
+  assert.deepEqual([heldCamera.width, heldCamera.height], originalExtent,
+    "a camera request after resize refusal still fits the held extent");
+  assert.equal(heldCamera.brickUploads, applied.brickUploads);
+  if (failures > 1) {
+    const extraCopy = repeat === "camera" ? 1 : 0;
+    assert.equal(copyCount(), copiesBefore + extraCopy,
+      "an identical camera must republish when dirty and stay clean after a successful resize retry");
+    await snapshot(page, undefined, held.fingerprint);
+  }
+  const retry = await postLifecycleRequest(page, changed);
+  assert.equal(retry.ok, true, "the same admitted extent remains eligible on retry");
+  const latest = await postLifecycleRequest(page, {
+    kind: "ray", azimuthDeg: applied.azimuthDeg, elevationDeg: applied.elevationDeg,
+    panXmm: applied.panXmm, panYmm: applied.panYmm, zoom: applied.zoom,
+  });
+  assert.equal(latest.width, changed.width);
+  assert.equal(latest.height, changed.height);
+  assert.equal(latest.azimuthDeg, applied.azimuthDeg);
+  assert.equal(latest.elevationDeg, applied.elevationDeg);
+  assert.equal(latest.residencyId, applied.residencyId);
+  assert.equal(latest.brickUploads, applied.brickUploads);
+  await snapshot(page);
+  console.log(JSON.stringify({ lateResize: "restored bitmap and admitted retry", failures, repeat, originalExtent, target: [latest.width, latest.height] }));
+}
+
+async function postLifecycleRequest(page, fields) {
+  const id = await page.evaluate((fields) => {
+    const id = window.lifecycleId++;
+    const latest = fields.viewport === undefined ? window.lifecycleRay : window.rayInputs[fields.viewport];
+    if (!latest) throw new Error("the requested viewport has no observed ray input");
+    window.lifecycleWorker.postMessage({ generation: latest.generation, viewport: latest.viewport, id,
+      ...(["ray", "window", "rayAppearance"].includes(fields.kind) ? { series: latest.series } : {}), ...fields });
+    window.lifecycleWorker.postMessage({ kind: "status", id: window.lifecycleId++ });
+    return id;
+  }, fields);
+  const reply = await page.waitForFunction((id) => window.lifecycleReplies[id], id);
+  return reply.jsonValue();
+}
+
+function padded(value, pad = " ") {
+  return Buffer.from(value.length % 2 ? value + pad : value, "ascii");
+}
+
+function u16(value) {
+  const bytes = Buffer.alloc(2);
+  bytes.writeUInt16LE(value);
+  return bytes;
+}
+
+function signedSlice(series, index, width, height) {
+  const uid = `2.25.2550${series}.${index + 1}`;
+  const ui = (group, el, value) => shortEl(group, el, "UI", padded(value, "\0"));
+  const ds = (group, el, value) => shortEl(group, el, "DS", padded(value));
+  const is = (group, el, value) => shortEl(group, el, "IS", padded(String(value)));
+  const cs = (group, el, value) => shortEl(group, el, "CS", padded(value));
+  const us = (el, value) => shortEl(0x0028, el, "US", u16(value));
+  const meta = Buffer.concat([
+    longEl(0x0002, 0x0001, "OB", Buffer.from([0, 1])),
+    ui(0x0002, 0x0002, CT), ui(0x0002, 0x0003, uid),
+    ui(0x0002, 0x0010, "1.2.840.10008.1.2.1"), ui(0x0002, 0x0012, "2.25.255"),
+  ]);
+  const length = Buffer.alloc(4);
+  length.writeUInt32LE(meta.length);
+  const pixels = Buffer.alloc(width * height * 2);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const bright = index >= 2 && x > index * 2 && x < 38 && y > 5 && y + index < height - 3;
+      const medium = x > 45 && y < 17;
+      pixels.writeInt16LE(bright ? 210 : medium ? 45 : -110, 2 * (y * width + x));
+    }
+  }
+  return Buffer.concat([
+    Buffer.alloc(128), Buffer.from("DICM"), shortEl(0x0002, 0x0000, "UL", length), meta,
+    ui(0x0008, 0x0016, CT), ui(0x0008, 0x0018, uid), cs(0x0008, 0x0060, "CT"),
+    ui(0x0020, 0x000d, "2.25.25500"), ui(0x0020, 0x000e, `2.25.2550${series}`),
+    is(0x0020, 0x0011, series), is(0x0020, 0x0013, index + 1),
+    ui(0x0020, 0x0052, "2.25.255000"),
+    ds(0x0020, 0x0032, `0\\0\\${2 * index}`), ds(0x0020, 0x0037, "1\\0\\0\\0\\1\\0"),
+    us(0x0002, 1), cs(0x0028, 0x0004, "MONOCHROME2"), us(0x0010, height), us(0x0011, width),
+    ds(0x0028, 0x0030, "0.8\\1.2"), us(0x0100, 16), us(0x0101, 16), us(0x0102, 15), us(0x0103, 1),
+    ds(0x0028, 0x1050, "80"), ds(0x0028, 0x1051, "320"), cs(0x0028, 0x1056, "LINEAR_EXACT"),
+    ds(0x0028, 0x1052, "0"), ds(0x0028, 0x1053, "1"), longEl(0x7fe0, 0x0010, "OW", pixels),
+  ]);
+}
+
+function writeFixture(folder) {
+  for (let index = 0; index < 8; index += 1) {
+    writeFileSync(join(folder, `1-${index}.dcm`), signedSlice(1, index, 65, 40));
+  }
+}
+
+function recordWorkerMessages() {
+  const NativeWorker = window.Worker;
+  let volumeWorkerCount = 0;
+  window.rayReplies = [];
+  window.appearanceReplies = [];
+  window.appearanceRequests = {};
+  window.lifecycleId = 100000;
+  window.lifecycleReplies = {};
+  window.raySent = {};
+  window.rayInputs = {};
+  window.volumeTrace = [];
+  window.Worker = class extends NativeWorker {
+    constructor(url, options) {
+      super(url, options);
+      this.isVolume = String(url).includes("volume-worker.js");
+      if (this.isVolume) {
+        this.volumeWorkerNumber = ++volumeWorkerCount;
+        window.lifecycleWorker = this;
+        this.addEventListener("message", (event) => {
+          const { data } = event;
+          if (data.id === window.heldReplacementStageId) {
+            window.heldReplacementStageId = null;
+            window.heldReplacementStage = { worker: this, receive: this.onmessage, data };
+            event.stopImmediatePropagation();
+            return;
+          }
+          if (window.holdRayReply === true && data.kind === "rayFacts" && data.id < 100000) {
+            window.holdRayReply = false;
+            window.heldRayReply = { worker: this, receive: this.onmessage, data };
+            event.stopImmediatePropagation();
+            return;
+          }
+          if (window.holdAppearanceReply === true && data.kind === "rayAppearanceFacts" && data.id < 100000) {
+            window.holdAppearanceReply = false;
+            window.heldAppearanceReply = { worker: this, receive: this.onmessage, data };
+            event.stopImmediatePropagation();
+            return;
+          }
+          if (window.volumeTrace.length < 500) window.volumeTrace.push(["in", data.kind, data.id, data.ok, data.name]);
+          if (data.id >= 100000) window.lifecycleReplies[data.id] = data;
+          if (data.kind === "facts") window.planeReady = true;
+          if (Object.hasOwn(window.appearanceRequests, data.id)) {
+            const request = window.appearanceRequests[data.id];
+            const elapsedMs = performance.now() - request.started;
+            delete window.appearanceRequests[data.id];
+            window.appearanceReplies.push({ ...data, workerNumber: this.volumeWorkerNumber, elapsedMs,
+              series: request.series, operation: request.operation });
+            if (window.appearanceReplies.length > 32) window.appearanceReplies.shift();
+          }
+          if (!Object.hasOwn(window.raySent, data.id)) return;
+          window.rayReplies.push({ ...data, workerNumber: this.volumeWorkerNumber, elapsedMs: performance.now() - window.raySent[data.id] });
+        });
+      }
+    }
+
+    postMessage(message, transfer) {
+      if (this.isVolume) {
+        if (window.volumeTrace.length < 500) window.volumeTrace.push(["out", message.kind, message.id]);
+        if (message.kind === "ray") {
+          if (message.id < 100000) {
+            window.lifecycleRay = message;
+            window.rayInputs[message.viewport] = message;
+          }
+          window.raySent[message.id] = performance.now();
+        }
+        if (message.kind === "rayAppearance") window.appearanceRequests[message.id] = {
+          started: performance.now(), series: message.series, operation: message.change.kind,
+        };
+        if (window.holdReplacementStage === true && message.kind === "stage" && !message.canvas) {
+          window.holdReplacementStage = false;
+          window.heldReplacementStageId = message.id;
+        }
+      }
+      return super.postMessage(message, transfer);
+    }
+  };
+}
+
+function observedTier(adapter) {
+  if (adapter.some((line) => line.includes("device ok"))) return "A";
+  if (adapter.some((line) => line.includes("WebGL2") && !/swiftshader|llvmpipe|software/i.test(line))) return "B";
+  return "C";
+}
+
+// Receipt mode asks the actual worker after the accepted publication. Its
+// cached tier shares the same cell and residency as the painted ray.
+function installRayProviderProbe() {
+  globalThis.__f262RayProvider = async ({ viewport, generation, series, residency }) => {
+    const cell = cells.get(viewport);
+    if (!cell || cell.generation !== generation || cell.captureResidency !== residency ||
+      residencyHandleOf(series) !== residency) return null;
+    const tier = await requireExport("resolvedTier")();
+    if (cells.get(viewport) !== cell || cell.generation !== generation || cell.captureResidency !== residency) return null;
+    return { viewport, generation, series, residency, tier };
+  };
+}
+
+async function setup(browser, url, folder, forceWebGl = false, lifecycle = false, named = null) {
+  const page = await browser.newPage({ viewport: { width: 920, height: 700 } });
+  page.setDefaultTimeout(30_000);
+  await page.addInitScript(recordWorkerMessages);
+  const adapter = [];
+  const errors = [];
+  page.on("console", (message) => {
+    if (message.text().startsWith("[gpucount] ")) adapter.push(message.text());
+    else if (message.type() === "error") errors.push(message.text());
+  });
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.route("**/volume-worker.js", async (route) => {
+    const response = await route.fetch();
+    const source = await response.text();
+    named?.verifyWorker(source);
+    const provider = named ? `
+;(${installRayProviderProbe.toString()})();
+` : "";
+    await route.fulfill({
+      response,
+      body: GPU_COUNT_WRAP + WEBGL_COUNT_WRAP + WEBGPU_LIMIT_WRAP
+        + (forceWebGl ? FORCE_WEBGL_WRAP : lifecycle ? LIFECYCLE_WRAP : "")
+        + (lifecycle ? `(${lateResizeControl.toString()})();` : "") + source + provider,
+    });
+  });
+  await page.goto(url);
+  await page.locator("#folder").setInputFiles(folder);
+  await page.locator("#series-list button", { hasText: "#1" }).first().click();
+  await page.locator(`${CELL} .mpr-select`).waitFor({ state: "attached" });
+  return { page, adapter, errors };
+}
+
+async function mode(page, value) {
+  await choosePicker(page, page.locator(`${CELL} .mpr-select`), value);
+}
+
+async function waitRay(page, after, ready = true, change = null) {
+  const handle = await page.waitForFunction(([id, complete, change]) => window.rayReplies.find((reply) => {
+    if (reply.id <= id || reply.kind !== "rayFacts" || (complete && reply.residentBricks !== reply.totalBricks)) return false;
+    if (change === "orbit") return reply.azimuthDeg !== 0 && reply.elevationDeg !== 0;
+    if (change === "pan") return reply.panXmm !== 0 && reply.panYmm !== 0;
+    if (change === "zoom") return reply.zoom > 1;
+    if (change === "fit") return reply.zoom === 1 && reply.azimuthDeg === 0 && reply.elevationDeg === 0 && reply.panXmm === 0 && reply.panYmm === 0;
+    if (typeof change === "number") return reply.azimuthDeg !== change;
+    return true;
+  }), [after, ready, change]);
+  return handle.jsonValue();
+}
+
+async function snapshot(page, different, same, selector = CANVAS, camera = null) {
+  const result = await page.waitForFunction(({ selector, different, same, camera }) => {
+    const shown = document.querySelector(selector);
+    if (!shown || !shown.width || !shown.height) return null;
+    const copy = document.createElement("canvas");
+    copy.width = 72;
+    copy.height = 72;
+    const pixels = copy.getContext("2d", { willReadFrequently: true });
+    pixels.drawImage(shown, 0, 0, 72, 72);
+    const bitmap = pixels.getImageData(0, 0, 72, 72).data;
+    let fingerprint = 5381;
+    let brightest = 0;
+    let redPixels = 0;
+    for (let at = 0; at < bitmap.length; at += 4) {
+      if (camera?.appearanceId !== undefined && bitmap[at] > 64 && bitmap[at + 1] === 0 && bitmap[at + 2] === 0) redPixels += 1;
+      fingerprint = ((fingerprint * 33) ^ bitmap[at]) >>> 0;
+      brightest = Math.max(brightest, bitmap[at]);
+    }
+    if (!brightest || fingerprint === different || (same !== undefined && fingerprint !== same)) return null;
+    if (!camera) return { fingerprint, brightest };
+    const view = viewports[0];
+    const appearance = camera.appearanceId !== undefined;
+    const published = view.mprShownSnap?.mode === "ray" && (appearance ? view.mprRayAppearance : view.mprShownSnap.ray);
+    const replies = appearance ? window.appearanceReplies : window.rayReplies;
+    const raw = published && replies.find(reply => reply.id === published.id);
+    if (!raw || raw.ok !== true || view.mprPlaneDirty || view.mprResizeDirty ||
+      !shown.getClientRects().length || !shown.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return null;
+    if (appearance && (raw.id !== camera.appearanceId || view.mprRayAppearanceFlight)) return null;
+    if (!appearance && (window.rayInputs[0]?.id !== raw.id || window.rayInputs[0].kind !== "ray" ||
+      raw.id < camera.minimumId || view.mprRayFacts?.id !== raw.id)) return null;
+    const series = appearance ? raw.series : window.rayInputs[0].series;
+    let calibrated;
+    if (camera.centrePixel) {
+      // Read the actual centre backing pixel directly, with no 72px scaling.
+      const centre = document.createElement("canvas");
+      centre.width = 1;
+      centre.height = 1;
+      const context = centre.getContext("2d", { willReadFrequently: true });
+      const point = [Math.floor(shown.width / 2), Math.floor(shown.height / 2)];
+      context.drawImage(shown, ...point, 1, 1, 0, 0, 1, 1);
+      const applied = view.mprShownSnap.ray;
+      calibrated = { point, rgba: Array.from(context.getImageData(0, 0, 1, 1).data),
+        cameraState: [applied.azimuthDeg, applied.elevationDeg, applied.panXmm, applied.panYmm, applied.zoom] };
+    }
+    return { fingerprint, brightest, ...(appearance && { redPixels }), extent: [shown.width, shown.height],
+      viewport: raw.viewport, generation: view.mprGeneration, series, residency: view.mprResidency,
+      local: !view.mprRemote && !view.remoteDisplayed && currentImage(view)?.info?.seriesUid === "2.25.25501",
+      gpu: view.mprGpu, raw, ...(calibrated && { calibrated }) };
+  }, { selector, different, same, camera });
+  return result.jsonValue();
+}
+
+async function drag(page, dx, dy, button = "left") {
+  const box = await page.locator(CANVAS).boundingBox();
+  assert.ok(box, "the actual volume canvas is visible");
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down({ button });
+  await page.mouse.move(box.x + box.width / 2 + dx, box.y + box.height / 2 + dy);
+  await page.mouse.up({ button });
+}
+
+async function addressedRayProvider(page, frame) {
+  const workers = page.workers().filter(worker => new URL(worker.url()).pathname === "/volume-worker.js");
+  const { viewport, generation, series, residency } = frame;
+  const provider = workers.length === 1 ? await workers[0].evaluate(address =>
+    globalThis.__f262RayProvider?.(address) ?? null, { viewport, generation, series, residency }).catch(() => null) : null;
+  return { provider, workers: workers.length };
+}
+
+async function orbitPanZoom(page, adapter, expected, named = null) {
+  await page.evaluate((selector) => {
+    const progress = document.querySelector(selector);
+    window.partialBricks = null;
+    const observer = new MutationObserver(() => {
+      if (!progress.hidden && progress.textContent) {
+        window.partialBricks = progress.textContent;
+        observer.disconnect();
+      }
+    });
+    observer.observe(progress, { attributes: true, attributeFilter: ["hidden"], childList: true });
+  }, `${CELL} .mpr-ray-progress`);
+  await named?.reach(page, "entry");
+  await mode(page, "ray");
+  const partial = await waitRay(page, 0, false);
+  let applied = await waitRay(page, partial.id);
+  assert.equal(partial.residentBricks, 1);
+  assert.equal(applied.totalBricks, 2);
+  assert.equal(await page.evaluate(() => window.partialBricks), "Volume bricks 1 of 2");
+  await page.locator(`${CELL} .mpr-ray-progress`).waitFor({ state: "hidden" });
+  assert.equal(applied.brickUploads, partial.brickUploads + 1);
+  assert.deepEqual([applied.azimuthDeg, applied.elevationDeg, applied.panXmm, applied.panYmm, applied.zoom], [0, 0, 0, 0, 1]);
+  const captured = (minimumId, different, same) =>
+    snapshot(page, different, same, CANVAS, named ? { minimumId } : null);
+  const fitted = await captured(applied.id);
+  await named?.reach(page, "camera");
+  assert.ok(fitted.brightest > 0, "the visible worker canvas contains image pixels");
+  if (expected === "A") assert.ok(adapter.some((line) => line.includes("device ok")), JSON.stringify(adapter));
+  if (expected === "B") {
+    assert.ok(!adapter.some((line) => line.includes("device ok")), JSON.stringify(adapter));
+    assert.ok(adapter.some((line) => line.includes("WebGL2") && !/swiftshader|llvmpipe|software/i.test(line)), JSON.stringify(adapter));
+  }
+  const warmUploads = applied.brickUploads;
+  await drag(page, 57, 25);
+  applied = await waitRay(page, applied.id, true, "orbit");
+  assert.ok(applied.azimuthDeg !== 0 && applied.elevationDeg !== 0);
+  const orbited = await captured(applied.id, fitted.fingerprint);
+  assert.notEqual(orbited.fingerprint, fitted.fingerprint, "orbit visibly changes the rendered volume");
+  await drag(page, 29, -18, "right");
+  applied = await waitRay(page, applied.id, true, "pan");
+  assert.ok(applied.panXmm !== 0 && applied.panYmm !== 0);
+  const panned = await captured(applied.id, orbited.fingerprint);
+  assert.notEqual(panned.fingerprint, orbited.fingerprint, "pan visibly moves image pixels");
+  await page.mouse.wheel(0, -180);
+  applied = await waitRay(page, applied.id, true, "zoom");
+  assert.ok(applied.zoom > 1);
+  const zoomed = await captured(applied.id, panned.fingerprint);
+  assert.notEqual(zoomed.fingerprint, panned.fingerprint, "zoom visibly changes the image");
+  await page.getByRole("button", { name: "Reset view" }).click();
+  applied = await waitRay(page, applied.id, true, "fit");
+  assert.deepEqual([applied.azimuthDeg, applied.elevationDeg, applied.panXmm, applied.panYmm, applied.zoom], [0, 0, 0, 0, 1]);
+  assert.equal(applied.brickUploads, warmUploads);
+  const reset = await captured(applied.id, undefined, fitted.fingerprint);
+  assert.equal(reset.fingerprint, fitted.fingerprint);
+  if (named) {
+    named.settle({ fitted, orbited, panned, zoomed, reset,
+      ...await addressedRayProvider(page, reset), adapter: [...adapter] });
+  }
+  return applied;
+}
+
+async function refusal(page, name) {
+  await page.waitForFunction((expected) => window.rayReplies.some((reply) => reply.ok === false && reply.name === expected), name);
+  assert.equal(await page.locator(`${CELL} .mpr-select`).inputValue(), "stack");
+  assert.equal(await page.locator(CANVAS).isVisible(), false);
+}
+
+async function appearanceAction(page, action, refusalName) {
+  const before = await page.evaluate(() => window.appearanceReplies.findLast((reply) => reply.id < 100000)?.id ?? 0);
+  await action();
+  const handle = await page.waitForFunction((id) => window.appearanceReplies.find((reply) => reply.id > id && reply.id < 100000), before);
+  const reply = await handle.jsonValue();
+  if (refusalName) assert.match(reply.name ?? "", refusalName);
+  else assert.equal(reply.kind, "rayAppearanceFacts", JSON.stringify(reply));
+  return reply;
+}
+
+function appearanceSnapshot(page, named, reply, different, same) {
+  return snapshot(page, different, same, CANVAS, named ? { appearanceId: reply.id } : null);
+}
+
+async function appearanceTransfer(page, applied, named = null, adapter = []) {
+  const controls = page.locator(APPEARANCE);
+  await controls.locator("summary").click();
+  const before = await snapshot(page);
+  const opacity = controls.locator("[data-ray-opacity]");
+  await named?.reach(page, "transfer");
+  const ramp = await appearanceAction(page, () => choosePicker(page, opacity, "ramp"));
+  assert.equal(ramp.opacity, "ramp");
+  assert.equal(ramp.colour, "grayscale");
+  assert.equal(ramp.brickUploads, applied.brickUploads);
+  const rampPaint = await appearanceSnapshot(page, named, ramp, before.fingerprint);
+  const flat = await appearanceAction(page, () => choosePicker(page, opacity, "flat"));
+  assert.equal(flat.submissions, ramp.submissions + 1);
+  const flatPaint = await appearanceSnapshot(page, named, flat, undefined, before.fingerprint);
+
+  // The near-entry background stores -110, so moving the window centre
+  // to -110 makes its display index 128 where Stops has pure red.
+  const window = await postLifecycleRequest(page, { kind: "window", centre: -110, width: 320, invert: 0, function: 1 });
+  assert.equal(window.ok, true);
+  await named?.reach(page, "colour");
+  const stops = await appearanceAction(page, () => choosePicker(page, controls.locator("[data-ray-colour]"), "stops"));
+  assert.equal(stops.colour, "stops");
+  assert.equal(stops.opacity, "flat");
+  assert.equal(stops.brickUploads, applied.brickUploads);
+  const red = await page.waitForFunction((selector) => {
+    const visible = document.querySelector(selector);
+    if (!visible?.width || !visible.height) return false;
+    const target = document.createElement("canvas");
+    target.width = 72;
+    target.height = 72;
+    const ctx = target.getContext("2d", { willReadFrequently: true });
+    ctx.drawImage(visible, 0, 0, 72, 72);
+    const pixels = ctx.getImageData(0, 0, 72, 72).data;
+    for (let at = 0; at < pixels.length; at += 4) {
+      if (pixels[at] > 64 && pixels[at + 1] === 0 && pixels[at + 2] === 0) return true;
+    }
+    return false;
+  }, CANVAS);
+  assert.equal(await red.jsonValue(), true);
+  const stopsPaint = named && await appearanceSnapshot(page, named, stops);
+  const defaults = await appearanceAction(page, () => controls.getByRole("button", { name: "Reset appearance" }).click());
+  assert.equal(defaults.colour, "grayscale");
+  assert.equal(defaults.opacity, "flat");
+  const restored = await postLifecycleRequest(page, { kind: "window", centre: 80, width: 320, invert: 0, function: 1 });
+  assert.equal(restored.ok, true);
+  const resetPaint = await appearanceSnapshot(page, named, defaults, undefined, before.fingerprint);
+  if (named) named.settleAppearance("transfer", { baseline: before, ramp: rampPaint, flat: flatPaint,
+    stops: stopsPaint, reset: resetPaint, ...await addressedRayProvider(page, resetPaint), adapter: [...adapter] });
+  console.log("F-256 physical Ramp/Flat and post-VOI Stops passed");
+}
+
+async function appearanceShade(page, applied, named = null, adapter = []) {
+  const controls = page.locator(APPEARANCE);
+  const baseline = await snapshot(page);
+  const ambient = controls.locator("[data-ray-ambient]");
+  await named?.reach(page, "ambient");
+  const shaded = await appearanceAction(page, async () => {
+    await ambient.fill("0.5");
+    await ambient.press("Tab");
+  });
+  assert.equal(shaded.ambient, 0.5);
+  assert.equal(shaded.diffuse, 0);
+  assert.equal(shaded.brickUploads, applied.brickUploads);
+  const dark = await appearanceSnapshot(page, named, shaded, baseline.fingerprint);
+  assert.ok(dark.brightest < baseline.brightest);
+  const repeat = await postLifecycleRequest(page, { kind: "rayAppearance", residencyId: applied.residencyId,
+    change: { kind: "shade", ambient: 0.5, diffuse: 0 } });
+  assert.equal(repeat.kind, "rayAppearanceFacts");
+  assert.equal(repeat.submissions, shaded.submissions);
+  assert.equal(repeat.brickUploads, shaded.brickUploads);
+  const reset = await appearanceAction(page, () => controls.getByRole("button", { name: "Reset appearance" }).click());
+  const restored = await appearanceSnapshot(page, named, reset, undefined, baseline.fingerprint);
+  if (named) named.settleAppearance("ambient", { baseline, dark, restored, repeat,
+    ...await addressedRayProvider(page, restored), adapter: [...adapter] });
+  console.log("F-256 physical shading and idle repeat passed");
+}
+
+async function appearanceDiffuse(page, named, adapter) {
+  const controls = page.locator(APPEARANCE);
+  const capture = reply => snapshot(page, undefined, undefined, CANVAS,
+    { appearanceId: reply.id, centrePixel: true });
+  const setNumber = (input, value) => appearanceAction(page, async () => {
+    await input.fill(value);
+    await input.press("Tab");
+  });
+  const baseline = await snapshot(page);
+  await appearanceAction(page, () => controls.getByRole("button", { name: "Add clip plane" }).click());
+  // The fitted ray looks along +Z at x=32, y=19 or 20. A +Z clip at
+  // 13 mm keeps only slice 7 at 14 mm. It and the previous slice store
+  // 210 along this ray and in its x/y neighbours. Its out-of-volume next
+  // neighbour supplies zero. The central difference is (0, 0, -52.5)
+  // and the camera headlight faces -Z, so their unit dot product is one.
+  const clip = controls.getByRole("spinbutton", { name: "Clip 1 Point (mm) Z" });
+  const calibrated = await capture(await setNumber(clip, "13"));
+  const ambient = controls.locator("[data-ray-ambient]");
+  const diffuse = controls.locator("[data-ray-diffuse]");
+  await named.reach(page, "gradientAmbient");
+  const dark = await capture(await setNumber(ambient, "0.5"));
+  await named.reach(page, "diffuse");
+  const quarter = await capture(await setNumber(diffuse, "0.25"));
+  const lit = await capture(await setNumber(diffuse, "0.5"));
+  const off = await capture(await setNumber(diffuse, "0"));
+  const restored = await capture(await appearanceAction(page, () => controls.getByRole("button", { name: "Reset appearance" }).click()));
+  named.settleAppearance("diffuse", { baseline, calibrated, dark, quarter, lit, off, restored,
+    ...await addressedRayProvider(page, restored), adapter: [...adapter] });
+}
+
+async function appearanceLatency(browser, url, folder, forceWebGl, tier) {
+  const acquisitions = [];
+  for (let repetition = 0; repetition < 5; repetition += 1) {
+    const { page, adapter, errors } = await setup(browser, url, folder, forceWebGl, true);
+    try {
+      await mode(page, "ray");
+      const applied = await waitRay(page, 0);
+      const identity = ({ viewport, generation, residencyId, workerNumber }) =>
+        [viewport, generation, residencyId, workerNumber];
+      assert.equal(applied.residentBricks, applied.totalBricks);
+      assert.equal(applied.totalBricks, 2);
+      if (tier === "A") assert.ok(adapter.some((line) => line.includes("device ok")), JSON.stringify(adapter));
+      if (tier === "B") {
+        assert.ok(!adapter.some((line) => line.includes("device ok")), JSON.stringify(adapter));
+        assert.ok(adapter.some((line) => line.includes("WebGL2") && !/swiftshader|llvmpipe|software/i.test(line)), JSON.stringify(adapter));
+      }
+      const baseline = await snapshot(page);
+      const controls = page.locator(APPEARANCE);
+      await controls.locator("summary").click();
+      const opacity = controls.locator("[data-ray-opacity]");
+      let previous = await appearanceAction(page, () => choosePicker(page, opacity, "ramp"));
+      assert.deepEqual(identity(previous), identity(applied));
+      const ramp = await snapshot(page, baseline.fingerprint);
+      const samples = [];
+      for (let step = 0; step < 20; step += 1) {
+        const preset = step % 2 === 0 ? "flat" : "ramp";
+        const next = await appearanceAction(page, () => choosePicker(page, opacity, preset));
+        assert.deepEqual(identity(next), identity(applied));
+        assert.equal(next.opacity, preset);
+        assert.equal(next.colour, "grayscale");
+        assert.equal(next.submissions, previous.submissions + 1);
+        assert.equal(next.brickUploads, applied.brickUploads);
+        assert.ok(Number.isFinite(next.elapsedMs) && next.elapsedMs >= 0);
+        samples.push({ id: next.id, preset, submissions: next.submissions, elapsedMs: next.elapsedMs });
+        previous = next;
+      }
+      await snapshot(page, undefined, ramp.fingerprint);
+      assert.deepEqual(errors, []);
+      acquisitions.push({ identity: identity(applied), brickUploads: applied.brickUploads, samples });
+    } finally {
+      await page.close();
+    }
+  }
+  const times = acquisitions.flatMap(({ samples }) => samples.map(({ elapsedMs }) => elapsedMs));
+  console.log(JSON.stringify({ subject: "ray appearance", tier, medianMs: median(times), acquisitions }));
+}
+
+async function appearanceClipRefusal(page, applied, named = null, adapter = []) {
+  const controls = page.locator(APPEARANCE);
+  const baseline = await snapshot(page);
+  await named?.reach(page, "clip");
+  const clipped = await appearanceAction(page, () => controls.getByRole("button", { name: "Add clip plane" }).click());
+  assert.equal(clipped.brickUploads, applied.brickUploads);
+  assert.deepEqual(clipped.centre, [32 * 1.2, 19.5 * 0.8, 7]);
+  assert.deepEqual(clipped.planes, [{ originMm: clipped.centre, normal: [0, 0, 1] }]);
+  const kept = await appearanceSnapshot(page, named, clipped, baseline.fingerprint);
+  const flipped = await appearanceAction(page, () => controls.getByRole("button", { name: "Flip kept side" }).click());
+  assert.deepEqual(flipped.planes[0].normal, [0, 0, -1]);
+  assert.equal(flipped.submissions, clipped.submissions + 1);
+  const other = await appearanceSnapshot(page, named, flipped, kept.fingerprint);
+  const normal = controls.getByRole("spinbutton", { name: "Clip 1 Normal Z" });
+  const refusalReply = await appearanceAction(page, async () => {
+    await normal.fill("0");
+    await normal.press("Tab");
+  }, /^ray-clip-zero-normal$/);
+  const held = await appearanceSnapshot(page, named, flipped, undefined, other.fingerprint);
+  assert.equal(await normal.inputValue(), "-1");
+  const bad = await postLifecycleRequest(page, { kind: "rayAppearance", residencyId: applied.residencyId,
+    change: { kind: "clip", planes: [...flipped.planes, ...Array(6).fill(flipped.planes[0])] } });
+  assert.equal(bad.name, "ray-clip-count");
+  const nonfinite = await postLifecycleRequest(page, { kind: "rayAppearance", residencyId: applied.residencyId,
+    change: { kind: "clip", planes: [{ ...flipped.planes[0], originMm: [NaN, 0, 0] }] } });
+  assert.equal(nonfinite.name, "ray-clip-not-finite");
+  await snapshot(page, undefined, other.fingerprint);
+  const removed = await appearanceAction(page, () => controls.getByRole("button", { name: "Remove clip" }).click());
+  assert.deepEqual(removed.planes, []);
+  assert.equal(removed.brickUploads, applied.brickUploads);
+  const restored = await appearanceSnapshot(page, named, removed, undefined, baseline.fingerprint);
+  if (named) named.settleAppearance("clip", { baseline, kept, other, held, restored, refusal: refusalReply.name,
+    ...await addressedRayProvider(page, restored), adapter: [...adapter] });
+  console.log("F-256 physical patient clips, refusals and removal passed");
+  return removed;
+}
+
+async function appearanceLifecycle(page, adapter, tier, applied) {
+  const controls = page.locator(APPEARANCE);
+  const baseline = await snapshot(page);
+  const count = () => adapter.filter((line) => line.includes("refused one valid resize surface acquisition")).length;
+  const before = count();
+  await page.evaluate(() => new Promise((resolve, reject) => {
+    const channel = new window.BroadcastChannel("ocelli-f255-resize-control");
+    const timeout = setTimeout(() => {
+      channel.close();
+      reject(new Error("failed to arm the appearance surface refusal"));
+    }, 10_000);
+    channel.onmessage = ({ data }) => {
+      if (data !== "armed") return;
+      clearTimeout(timeout);
+      channel.close();
+      resolve();
+    };
+    channel.postMessage({ kind: "refuse resize", count: 1 });
+  }));
+  const opacity = controls.locator("[data-ray-opacity]");
+  await appearanceAction(page, () => choosePicker(page, opacity, "ramp"),
+    tier === "A" ? /^ray-not-presented$/ : /^graph-refused$/);
+  assert.equal(count(), before + 1);
+  assert.equal(await opacity.inputValue(), "flat");
+  await snapshot(page, undefined, baseline.fingerprint);
+  // Keep the stored near-entry background away from display 128, where
+  // Flat and Ramp have almost the same opacity.
+  const changedWindow = await postLifecycleRequest(page, { kind: "window", centre: 40, width: 320, invert: 0, function: 1 });
+  assert.equal(changedWindow.ok, true);
+  const windowPixels = await snapshot(page, baseline.fingerprint);
+  const retry = await appearanceAction(page, () => choosePicker(page, opacity, "ramp"));
+  assert.equal(retry.opacity, "ramp");
+  assert.equal(retry.brickUploads, applied.brickUploads);
+  await snapshot(page, windowPixels.fingerprint);
+  await appearanceAction(page, () => choosePicker(page, opacity, "flat"));
+  const restoredWindow = await postLifecycleRequest(page, { kind: "window", centre: 80, width: 320, invert: 0, function: 1 });
+  assert.equal(restoredWindow.ok, true);
+  await snapshot(page, undefined, baseline.fingerprint);
+
+  const ambient = controls.locator("[data-ray-ambient]");
+  const shade = await appearanceAction(page, async () => {
+    await ambient.fill("0.5");
+    await ambient.press("Tab");
+  });
+  assert.equal(shade.ambient, 0.5);
+  assert.equal(shade.opacity, "flat");
+  const dark = await snapshot(page, baseline.fingerprint);
+  assert.ok(dark.brightest < baseline.brightest);
+  await controls.locator("summary").click();
+  const rebuilt = await rayLifecycle(page, adapter, tier, { ...applied, submissions: shade.submissions });
+  const same = await postLifecycleRequest(page, { kind: "rayAppearance", residencyId: rebuilt.residencyId,
+    change: { kind: "shade", ambient: 0.5, diffuse: 0 } });
+  assert.equal(same.kind, "rayAppearanceFacts");
+  assert.equal(same.ambient, 0.5);
+  assert.equal(same.submissions, rebuilt.submissions, "resize or recovery retained the committed shade");
+  assert.equal(same.brickUploads, rebuilt.brickUploads);
+  await controls.locator("summary").click();
+  await appearanceAction(page, () => controls.getByRole("button", { name: "Reset appearance" }).click());
+  await controls.locator("summary").click();
+  console.log(`F-256 changed and restored physical ray appearance on tier ${tier}`);
+}
+
+async function armAppearancePublication(page, failures) {
+  await page.evaluate((owners) => new Promise((resolve, reject) => {
+    const channel = new window.BroadcastChannel("ocelli-f256-publication-control");
+    const timeout = setTimeout(() => {
+      channel.close();
+      reject(new Error("the worker did not arm per-cell publication refusals"));
+    }, 10_000);
+    channel.onmessage = ({ data }) => {
+      if (data !== "armed") return;
+      clearTimeout(timeout);
+      channel.close();
+      resolve();
+    };
+    channel.postMessage(owners);
+  }), failures);
+}
+
+async function appearancePeerRollback(browser, url, folder) {
+  const { page, adapter } = await setup(browser, url, folder, true, true);
+  const peer = '.cell[data-cell="1"]';
+  const peerCanvas = `${peer} .mpr-plane`;
+  try {
+    await page.getByRole("button", { name: "Layout" }).click();
+    await page.getByRole("menuitem", { name: "2 by 1", exact: true }).click();
+    await page.locator(peer).click();
+    await page.locator("#series-list button", { hasText: "#1" }).first().click();
+    await mode(page, "ray");
+    await choosePicker(page, page.locator(`${peer} .mpr-select`), "ray");
+    await page.waitForFunction(() => [0, 1].every((viewport) => window.rayReplies.some((reply) =>
+      reply.viewport === viewport && reply.kind === "rayFacts" && reply.totalBricks === reply.residentBricks)));
+    assert.equal(observedTier(adapter), "B", JSON.stringify(adapter));
+    const before = await snapshot(page);
+    const peerBefore = await snapshot(page, undefined, undefined, peerCanvas);
+    const publication = () => adapter.filter((line) => line.startsWith("[gpucount] F-256 publication "));
+    await armAppearancePublication(page, [1]);
+    // Fail the peer's current frame publication. It still holds its prior
+    // bitmap and the shared graph must include it on the next submission.
+    const peerEdit = await postLifecycleRequest(page, {
+      kind: "window", viewport: 1, centre: 80, width: 320, invert: 1, function: 1,
+    });
+    assert.equal(peerEdit.ok, false);
+    assert.match(peerEdit.name, /^graph-refused$/);
+    assert.match(publication().at(-1), /refused viewport 1$/);
+    await snapshot(page, undefined, peerBefore.fingerprint, peerCanvas);
+
+    const cut = publication().length;
+    await armAppearancePublication(page, [1, 0]);
+    const controls = page.locator(APPEARANCE);
+    await controls.locator("summary").click();
+    const opacity = controls.locator("[data-ray-opacity]");
+    await appearanceAction(page, () => choosePicker(page, opacity, "ramp"), /^graph-refused$/);
+    const copies = publication().slice(cut);
+    assert.match(copies.find((line) => /refused viewport 1$/.test(line)), /refused viewport 1$/);
+    assert.match(copies.find((line) => /refused viewport 0$/.test(line)), /refused viewport 0$/);
+    assert.equal(await opacity.inputValue(), "flat");
+    // OffscreenCanvas presentation follows browser frames, so the trace
+    // also rejects a provisional successful copy even if never sampled.
+    console.log(JSON.stringify({ appearanceRollback: copies }));
+    assert.equal(copies.some((line) => /copied viewport 0$/.test(line)), false);
+    await snapshot(page, undefined, before.fingerprint);
+
+    // Repeating the committed default repairs any lingering dirty row.
+    // A subsequent valid edit must produce different real target pixels.
+    const flat = await appearanceAction(page, () => controls.getByRole("button", { name: "Reset appearance" }).click());
+    assert.equal(flat.opacity, "flat");
+    await snapshot(page, undefined, before.fingerprint);
+    const ramp = await appearanceAction(page, () => choosePicker(page, opacity, "ramp"));
+    assert.equal(ramp.submissions, flat.submissions + 1);
+    assert.equal(ramp.brickUploads, flat.brickUploads);
+    await snapshot(page, before.fingerprint);
+    console.log("F-256 Tier B peer and rollback refusals kept the exact target bitmap, then admitted retry");
+  } finally {
+    await page.close();
+  }
+}
+
+async function appearanceSeriesReplacement(browser, url, tier) {
+  const folder = mkdtempSync(join(tmpdir(), "ocelli-f256-same-folder-"));
+  try {
+    writeFixture(folder);
+    for (let index = 0; index < 6; index += 1) {
+      writeFileSync(join(folder, `3-${index}.dcm`), signedSlice(3, index, 50, 48));
+    }
+    const { page, adapter } = await setup(browser, url, folder, tier === "B", true);
+    try {
+      await mode(page, "ray");
+      const original = await waitRay(page, 0);
+      assert.equal(observedTier(adapter), tier, JSON.stringify(adapter));
+      const controls = page.locator(APPEARANCE);
+      const add = controls.getByRole("button", { name: "Add clip plane" });
+      await controls.locator("summary").click();
+      await add.click();
+      await page.waitForFunction(() => viewports[0]?.mprRayAppearance?.planes.length === 1);
+      const originalClip = await page.evaluate(() => viewports[0].mprRayAppearance.planes[0]);
+      const clippedPixels = await snapshot(page);
+
+      // An ordinary mode change keeps the same source and its appearance.
+      await mode(page, "axial");
+      await page.waitForFunction(() => viewports[0]?.mprShownSnap?.mode === "axial");
+      await mode(page, "ray");
+      const returned = await waitRay(page, original.id);
+      assert.equal(returned.generation, original.generation);
+      assert.equal(returned.residencyId, original.residencyId);
+      assert.deepEqual(await page.evaluate(() => viewports[0]?.mprRayAppearance?.planes), [originalClip]);
+      const beforeShade = await snapshot(page, undefined, clippedPixels.fingerprint);
+      await controls.locator("summary").click();
+      await page.evaluate(() => { window.holdAppearanceReply = true; });
+      const ambient = controls.locator("[data-ray-ambient]");
+      await ambient.fill("0.5");
+      await ambient.press("Tab");
+      await page.waitForFunction(() => window.heldAppearanceReply?.data.ambient === 0.5);
+      const heldPixels = await snapshot(page, beforeShade.fingerprint);
+
+      // The source stays in the same folder, viewport and worker. Pause the
+      // acknowledged generation marker before staging the new source bytes.
+      await page.evaluate(() => { window.holdReplacementStage = true; });
+      await page.locator("#series-list button", { hasText: "#3" }).first().click();
+      await page.waitForFunction(() => window.heldReplacementStage?.data.ok === true);
+      assert.equal(await controls.isVisible(), false);
+      await snapshot(page, undefined, heldPixels.fingerprint);
+      await page.evaluate(() => {
+        const { worker, receive, data } = window.heldReplacementStage;
+        if (worker !== window.lifecycleWorker || worker !== window.heldAppearanceReply.worker) {
+          throw new Error("the two local sources must share the same worker");
+        }
+        receive.call(worker, new window.MessageEvent("message", { data }));
+        window.heldReplacementStage = null;
+      });
+      const next = await page.waitForFunction((generation) => viewports[0]?.mprRayFacts?.generation > generation
+        && viewports[0].mprRayFacts.residentBricks === viewports[0].mprRayFacts.totalBricks
+        && viewports[0].mprRayFacts, original.generation);
+      const replacement = await next.jsonValue();
+      assert.notEqual(replacement.residencyId, original.residencyId);
+      const replacementPixels = await snapshot(page, heldPixels.fingerprint);
+      await controls.locator("summary").click();
+      assert.equal(await controls.locator("[data-ray-opacity]").inputValue(), "flat");
+      assert.equal(await controls.locator("[data-ray-colour]").inputValue(), "grayscale");
+      assert.equal(await ambient.inputValue(), "1");
+      assert.equal(await controls.locator("[data-ray-diffuse]").inputValue(), "0");
+      assert.equal(await controls.locator("[data-ray-clip-index]").count(), 0);
+      await page.evaluate(() => {
+        const { worker, receive, data } = window.heldAppearanceReply;
+        receive.call(worker, new window.MessageEvent("message", { data }));
+        window.heldAppearanceReply = null;
+      });
+      assert.equal(await page.evaluate(() => viewports[0].mprRayAppearance), null);
+      await snapshot(page, undefined, replacementPixels.fingerprint);
+      await add.click();
+      await page.waitForFunction(() => viewports[0]?.mprRayAppearance?.planes.length === 1);
+      const applied = await page.evaluate(() => viewports[0].mprRayAppearance);
+      const centre = [24.5 * 1.2, 23.5 * 0.8, 5];
+      assert.equal(applied.residencyId, replacement.residencyId);
+      assert.deepEqual(applied.planes, [{ originMm: centre, normal: [0, 0, 1] }]);
+      assert.notDeepEqual(applied.planes, [originalClip]);
+      console.log(JSON.stringify({
+        tier, backend: adapter.filter((line) => /request adapter|adapter ok|device ok|WebGL2/.test(line)),
+        previous: [original.generation, original.residencyId, heldPixels.fingerprint],
+        replacement: [replacement.generation, replacement.residencyId, replacementPixels.fingerprint],
+        previousClip: originalClip.originMm, replacementClip: applied.planes[0].originMm,
+      }));
+      console.log(`F-256 Tier ${tier} same-folder replacement retained the prior bitmap while staging and began with a fresh appearance`);
+    } finally {
+      await page.close();
+    }
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+}
+
+async function sourceChangeDuringDraw(page) {
+  const replacement = mkdtempSync(join(tmpdir(), "ocelli-f255-ray-replace-"));
+  try {
+    for (let index = 0; index < 6; index += 1) {
+      writeFileSync(join(replacement, `3-${index}.dcm`), signedSlice(3, index, 50, 48));
+    }
+    await page.locator(`${APPEARANCE} summary`).click();
+    await page.evaluate(() => { window.holdAppearanceReply = true; });
+    const ambient = page.locator(`${APPEARANCE} [data-ray-ambient]`);
+    await ambient.fill("0.75");
+    await ambient.press("Tab");
+    await page.waitForFunction(() => window.heldAppearanceReply?.data.ambient === 0.75);
+    await page.evaluate(() => { window.holdRayReply = true; });
+    await drag(page, 44, -17);
+    const held = await page.waitForFunction(() => window.heldRayReply?.data);
+    const old = await held.jsonValue();
+    assert.equal(old.kind, "rayFacts");
+    assert.equal(old.ok, true);
+
+    await page.locator("#folder").setInputFiles(replacement);
+    await page.locator("#series-list button", { hasText: "#3" }).first().click();
+    await page.waitForFunction(() => viewports[0]?.imageWidth === 50);
+    await snapshot(page, undefined, undefined, STACK);
+    await mode(page, "ray");
+    const replacementRay = await page.waitForFunction((retiredId) => {
+      if (window.lifecycleWorker === window.heldRayReply.worker) return null;
+      return window.rayReplies.find((reply) => reply.id > retiredId && reply.kind === "rayFacts"
+        && reply.workerNumber === window.lifecycleWorker.volumeWorkerNumber
+        && reply.residentBricks === reply.totalBricks);
+    }, old.id);
+    const current = await replacementRay.jsonValue();
+    assert.equal(current.totalBricks, 1);
+    const visible = await snapshot(page);
+
+    await page.evaluate(() => {
+      const { worker, receive, data } = window.heldRayReply;
+      if (worker === window.lifecycleWorker) throw new Error("the replacement must own a different volume worker");
+      receive.call(worker, new window.MessageEvent("message", { data }));
+      window.heldRayReply = null;
+      const appearance = window.heldAppearanceReply;
+      if (appearance.worker !== worker) throw new Error("the stale appearance must belong to the retired worker");
+      appearance.receive.call(worker, new window.MessageEvent("message", { data: appearance.data }));
+      window.heldAppearanceReply = null;
+    });
+    assert.equal((await snapshot(page, undefined, visible.fingerprint)).fingerprint, visible.fingerprint);
+    const presented = await page.evaluate(() => viewports[0]?.mprRayFacts);
+    assert.equal(presented.generation, current.generation);
+    assert.ok(presented.id >= current.id);
+    assert.equal(await page.evaluate(() => viewports[0]?.mprRayAppearance), null);
+    console.log("A delayed actual ray reply from the retired folder preserved the replacement volume and pixels");
+  } finally {
+    rmSync(replacement, { recursive: true, force: true });
+  }
+}
+
+async function rayAdmission(page, folder, adapter, tier) {
+  const line = tier === "A"
+    ? adapter.findLast((entry) => entry.startsWith("[gpucount] limits "))
+    : adapter.findLast((entry) => entry.startsWith("[gpucount] GL sampled "));
+  assert.ok(line, `missing device limits in ${JSON.stringify(adapter)}`);
+  const [sampled, bindings = Number.MAX_SAFE_INTEGER] = line.split(" ").slice(tier === "A" ? 2 : 3).map(Number);
+  const slots = Math.min(sampled - 2, bindings - 1);
+  assert.ok(Number.isSafeInteger(slots) && slots >= 2, line);
+  const brickColumns = Math.min(32, slots + 1);
+  const brickRows = Math.ceil((slots + 1) / brickColumns);
+  const width = (brickColumns - 1) * 64 + 1;
+  const height = (brickRows - 1) * 64 + 1;
+  const oversized = mkdtempSync(join(folder, "capacity-"));
+  for (let index = 0; index < 3; index += 1) {
+    writeFileSync(join(oversized, `2-${index}.dcm`), signedSlice(2, index, width, height));
+  }
+  await page.locator("#folder").setInputFiles(oversized);
+  await page.locator("#series-list button", { hasText: "#2" }).first().click();
+  await page.waitForFunction((columns) => viewports[0]?.imageWidth === columns, width);
+  const acquired = await snapshot(page, undefined, undefined, STACK);
+  const uploads = adapter.filter((entry) => entry.includes("brick upload")).length;
+  console.log(`Trying ${brickColumns * brickRows} bricks over the ${slots}-slot budget from ${line}`);
+  await mode(page, "ray");
+  try {
+    await refusal(page, "ray-capacity");
+  } catch (error) {
+    const state = await page.evaluate(() => ({
+      status: document.getElementById("status")?.textContent,
+      mode: viewports[0]?.mprMode, residency: viewports[0]?.mprResidency,
+      replies: window.rayReplies.slice(-4), trace: window.volumeTrace.slice(-24),
+    }));
+    throw new Error(`capacity fixture did not collect its refusal: ${JSON.stringify(state)}`, { cause: error });
+  }
+  assert.equal((await snapshot(page, undefined, acquired.fingerprint, STACK)).fingerprint, acquired.fingerprint);
+  assert.equal(adapter.filter((entry) => entry.includes("brick upload")).length, uploads);
+  console.log(`The ${brickColumns * brickRows}-brick source exceeded ${slots} measured slots and kept the acquired image without uploading a brick`);
+}
+
+async function remoteRayState(page) {
+  const accepted = await page.waitForFunction(() => {
+    const view = viewports[0];
+    const owner = remoteOwnerAt(view);
+    if (!owner || !view.remoteDisplayed || owner.publishedFrame !== owner.frame || owner.frameFailed) return null;
+    const { studyUid, seriesUid, instanceUid } = owner.identity;
+    return { identity: [studyUid, seriesUid, instanceUid, owner.frame],
+      ownership: [owner.spawn, owner.epoch, owner.loadToken],
+      sameVolumeSource: Boolean(view.mprRemote?.shown && view.mprRemote.source === owner.volumeSource) };
+  });
+  return accepted.jsonValue();
+}
+
+async function remoteRay(binary, browser, folder, forceWebGl, named) {
+  const upstream = "http://127.0.0.1:8401/dicom-web";
+  const study = "2.25.25500";
+  const series = "2.25.25501";
+  const studiesUrl = `${upstream}/studies`;
+  const seriesUrl = `${studiesUrl}/${study}/series`;
+  const instancesUrl = `${seriesUrl}/${series}/instances`;
+  const selected = `${series}.1`;
+  const server = await startViewer(binary, {
+    OCELLI_VIEWER_STUDIES_SERVICE_URL: upstream,
+    OCELLI_VIEWER_WADO_URI_URL: `${upstream}/wado`,
+  });
+  let release;
+  let started;
+  const held = new Promise((resolve) => { release = resolve; });
+  const staging = new Promise((resolve) => { started = resolve; });
+  let page, adapter;
+  try {
+    ({ page, adapter } = await setup(browser, server.url, folder, forceWebGl, false, named));
+    await page.route(`${upstream}/**`, async (route) => {
+      const url = new URL(route.request().url());
+      const path = url.origin + url.pathname;
+      const headers = { "access-control-allow-origin": new URL(server.url).origin };
+      const ui = (value) => ({ vr: "UI", Value: [value] });
+      const json = (rows) => route.fulfill({ headers, contentType: "application/dicom+json", json: rows });
+      if (path === studiesUrl) return json([{ "0020000D": ui(study) }]);
+      if (path === seriesUrl) return json([{ "0020000D": ui(study), "0020000E": ui(series) }]);
+      if (path === instancesUrl) {
+        const offset = Number(url.searchParams.get("offset") || 0);
+        return json(Array.from({ length: Math.max(0, 8 - offset) }, (_, position) => ({
+          "0020000D": ui(study), "0020000E": ui(series), "00080018": ui(`${series}.${offset + position + 1}`),
+        })));
+      }
+      const prefix = `${instancesUrl}/${series}.`;
+      const index = Number(path.slice(prefix.length)) - 1;
+      if (!path.startsWith(prefix) || !Number.isInteger(index) || index < 0 || index >= 8) {
+        return route.fulfill({ headers, status: 404 });
+      }
+      if (index !== 0) { started(); await held; }
+      const boundary = "ocelli-ray-fixture";
+      const part = signedSlice(1, index, 65, 40);
+      const body = Buffer.concat([
+        Buffer.from(`--${boundary}\r\nContent-Type: application/dicom\r\nContent-Location: ${path}\r\nContent-Length: ${part.length}\r\n\r\n`),
+        part, Buffer.from(`\r\n--${boundary}--\r\n`),
+      ]);
+      return route.fulfill({ headers, contentType: `multipart/related; type="application/dicom"; boundary=${boundary}`, body });
+    });
+    await page.locator("#source-dicomweb").click();
+    for (const identity of [study, series, selected]) await page.locator("#remote-list button", { hasText: identity }).click();
+    await page.waitForFunction(() => document.getElementById("remote-state")?.textContent.startsWith("The remote instance is fetched and validated."));
+    await page.locator("#remote-display").click();
+    const acquired = page.locator(`${CELL} .remote-wrap`);
+    await acquired.waitFor();
+    const before = named && await remoteRayState(page);
+    const acquiredCanvas = `${CELL} .remote-wrap canvas`;
+    const beforePixels = named && await snapshot(page, undefined, undefined, acquiredCanvas);
+    if (named) await named.reachRemote(page, server.url);
+    await mode(page, "ray");
+    await Promise.race([staging, new Promise((_, reject) => {
+      AbortSignal.timeout(30_000).addEventListener("abort", () => reject(new Error("the ray did not request remaining remote instances")), { once: true });
+    })]);
+    assert.equal(await acquired.isVisible(), true);
+    assert.equal(await page.locator(CANVAS).isVisible(), false);
+    const heldState = named && await remoteRayState(page);
+    const heldPixels = named && await snapshot(page, undefined, beforePixels.fingerprint, acquiredCanvas);
+    release();
+    const applied = await waitRay(page, 0);
+    assert.equal(applied.totalBricks, 2);
+    const painted = named ? await snapshot(page, undefined, undefined, CANVAS, { minimumId: applied.id })
+      : await snapshot(page);
+    assert.equal(await acquired.isVisible(), false);
+    const ray = named && await remoteRayState(page);
+    const witnessedProvider = named && await addressedRayProvider(page, painted);
+    await mode(page, "stack");
+    await acquired.waitFor();
+    assert.equal(await page.locator(CANVAS).isVisible(), false);
+    if (named) {
+      const restored = await remoteRayState(page);
+      const restoredPixels = await snapshot(page, undefined, beforePixels.fingerprint, acquiredCanvas);
+      await named.settleRemote({ before, held: heldState, ray, restored, beforePixels, heldPixels, restoredPixels,
+        painted, ...witnessedProvider, adapter }, server.url);
+    }
+    console.log("A bounded remote ray took the surface after presentation and returned to its acquired source");
+  } finally {
+    release?.();
+    if (page) await page.close();
+    await stopByPid(server.pid);
+  }
+}
+
+async function main() {
+  const expected = process.env.OCELLI_F255_TIER;
+  const runId = process.env.OCELLI_WORKFLOW_RECEIPTS_RUN;
+  const hosted = process.env.OCELLI_F262_HOSTED_RAY_CPU;
+  if (hosted !== undefined) assert(hosted === "1" && runId, "hosted CPU ray requires its bound named invocation");
+  if (runId) assert(process.env.F255_VIEWER_BINARY && process.argv.length === 2 && !expected,
+    "named ray receipt needs the pinned release and unforced registered invocation");
+  const { chromium } = await loadPlaywright();
+  const binary = process.env.F255_VIEWER_BINARY ?? await ensureViewerBinary("release", true);
+  const folder = mkdtempSync(join(tmpdir(), "ocelli-f255-ray-"));
+  const server = await startViewer(binary);
+  const webgl = [
+    "--use-gl=angle", process.platform === "darwin" ? "--use-angle=metal" : "--use-angle=vulkan",
+    "--ignore-gpu-blocklist",
+  ];
+  const forceWebGl = expected === "B";
+  try {
+    let named;
+    if (runId) {
+      const { createVolumeRayObserver } = await import("./volume-ray-case-receipts.mjs");
+      const { observeImagesControl } = await import("./rendered-workflows.mjs");
+      const assets = JSON.parse(readFileSync(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8"));
+      named = await createVolumeRayObserver({ runId, binary, viewerUrl: server.url, assets, observeControl: observeImagesControl });
+    }
+    writeFixture(folder);
+    const cpu = await chromium.launch({ args: TIER_C_ARGS });
+    try {
+      const { page, adapter } = await setup(cpu, server.url, folder);
+      await mode(page, "ray");
+      await refusal(page, "tier-c-unavailable");
+      assert.equal(await page.locator(APPEARANCE).isVisible(), false);
+      assert.ok(adapter.length > 0, "the worker installed the adapter observation");
+      assert.equal(observedTier(adapter), "C", JSON.stringify(adapter));
+      console.log("Tier C refused 3D and kept the acquired display");
+    } finally {
+      await cpu.close();
+    }
+    if (hosted) {
+      await named.finishUnmeasured({ hostedCpu: true });
+      return;
+    }
+    const gpu = await chromium.launch({ args: forceWebGl ? webgl : GPU_ARGS });
+    try {
+      if (process.argv.includes("--appearance-peer-rollback")) {
+        assert.equal(expected, "B", "the shared publication check needs physical WebGL2");
+        await appearancePeerRollback(gpu, server.url, folder);
+        return;
+      }
+      if (process.argv.includes("--appearance-source-replacement")) {
+        assert.ok(expected === "A" || expected === "B", "select an explicit physical replacement tier");
+        await appearanceSeriesReplacement(gpu, server.url, expected);
+        return;
+      }
+      if (process.argv.includes("--appearance-latency")) {
+        assert.ok(expected === "A" || expected === "B", "select an explicit physical timing tier");
+        await appearanceLatency(gpu, server.url, folder, forceWebGl, expected);
+        return;
+      }
+      const { page, adapter, errors } = await setup(gpu, server.url, folder, forceWebGl, true, named);
+      await mode(page, "axial");
+      try {
+        await page.waitForFunction(() => window.planeReady === true ||
+          window.volumeTrace.some(([direction, kind, , ok]) => direction === "in" && (kind === "trap" || ok === false)));
+        assert.equal(await page.evaluate(() => window.planeReady), true);
+      } catch (error) {
+        const trace = await page.evaluate(() => window.volumeTrace.slice(-20));
+        throw new Error(`volume startup: ${JSON.stringify({ adapter, errors, trace })}`, { cause: error });
+      }
+      const tier = observedTier(adapter);
+      if (expected) assert.equal(tier, expected, JSON.stringify(adapter));
+      if (!expected && tier === "C") {
+        console.log("No qualifying GPU tier was requested. Tier C evidence acquired independently.");
+        await named?.finishUnmeasured();
+        return;
+      }
+      await mode(page, "stack");
+      const applied = await orbitPanZoom(page, adapter, expected ?? tier, named);
+      await appearanceTransfer(page, applied, named, adapter);
+      await appearanceShade(page, applied, named, adapter);
+      await appearanceClipRefusal(page, applied, named, adapter);
+      if (named) await appearanceDiffuse(page, named, adapter);
+      await appearanceLifecycle(page, adapter, tier, applied);
+      await appearanceSeriesReplacement(gpu, server.url, tier);
+      if (process.argv.includes("--appearance-only")) {
+        await sourceChangeDuringDraw(page);
+        return;
+      }
+      await rayResizeRollback(page, adapter, tier);
+      if (tier === "B") {
+        await appearancePeerRollback(gpu, server.url, folder);
+        for (const repeat of ["camera", "resize"]) {
+          const trial = await setup(gpu, server.url, folder, forceWebGl, true);
+          try {
+            await mode(trial.page, "ray");
+            await waitRay(trial.page, 0);
+            await rayResizeRollback(trial.page, trial.adapter, tier, repeat);
+          } finally {
+            await trial.page.close();
+          }
+        }
+      }
+      console.log(`Applied orbit, pan, zoom and reset with physical pixels (${expected ?? tier})`);
+      await sourceChangeDuringDraw(page);
+      await mode(page, "stack");
+      await rayAdmission(page, folder, adapter, expected ?? tier);
+      await remoteRay(binary, gpu, folder, forceWebGl, named);
+      await named?.finish();
+      if (process.argv.includes("--latency")) {
+        const samples = [];
+        for (let repetition = 0; repetition < 5; repetition += 1) {
+          const warm = await setup(gpu, server.url, folder, forceWebGl);
+          try {
+            await mode(warm.page, "ray");
+            let applied = await waitRay(warm.page, 0);
+            const uploads = applied.brickUploads;
+            for (let step = 0; step < 20; step += 1) {
+              await drag(warm.page, 7, 1);
+              const next = await waitRay(warm.page, applied.id, true, applied.azimuthDeg);
+              assert.equal(next.brickUploads, uploads);
+              assert.equal(next.submissions, applied.submissions + 1);
+              samples.push(next.elapsedMs);
+              applied = next;
+            }
+          } finally {
+            await warm.page.close();
+          }
+        }
+        console.log(JSON.stringify({ tier: expected ?? tier, medianMs: median(samples), samples }));
+      }
+    } finally {
+      await gpu.close();
+    }
+  } finally {
+    await stopByPid(server.pid);
+    rmSync(folder, { recursive: true, force: true });
+  }
+}
+
+export { drag, mode, observedTier, setup, writeFixture };
+
+if (isEntryPoint(import.meta.url)) await main();

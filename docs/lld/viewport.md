@@ -1,7 +1,7 @@
 # Viewport
 
-**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253
-**Last updated:** 2026-12-04
+**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257
+**Last updated:** 2026-12-06
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
 `RenderGraph::set_view` uploads the CSS matrix `View::camera_matrix` returns
@@ -211,6 +211,15 @@ the GPU route: the stack pass takes its mode from F-194's
 spare lane `scale.y`, and the folder viewer's display route does not drive
 that setter.
 
+A DICOMweb reading cell owns its selected instance and worker pair by
+viewport identity. The workspace admits two committed cells and one staged
+replacement. Replies resolve against the pair that produced them. The
+commit swaps the surface after its matching physical presentation. The
+other cell retains its camera, window, selected frame and remote MPR
+residency. Closing a reading cell retires its own generation. The ordinary
+workspace release retires every remote source. Position linking keeps the
+existing compatible-local-geometry requirement.
+
 Two rules beside the commit block complete the record. The tile rule stated
 beside the page's AC15 skip paints a settled tile once: a tile whose drawn
 key already names the state it would draw is left alone, and that invariant
@@ -343,6 +352,28 @@ facts, full limits and full feature set match the resolved candidate's, and
 the tier resolves once per worker, the adapter `resolvedTier` kept stored for
 the open, so a GPU bind never runs a second detection.
 
+Local and DICOMweb series use that same worker. A remote cohort is shared
+by its waiting cells, independently of their canvas generations. The selected
+instance's retained multipart snapshot is staged once, and missing instances
+are retrieved against the complete bounded inventory. Every body carries its
+expected Study, Series and SOP Instance UID through the bulk adapter. The
+worker validates those identities before geometry and decode. A remote stack
+remains visible until the matching first presented plane, and a failed entry
+returns to that stack. Leaving the final recipient aborts retrieval and drops
+only that cohort's pending bytes. A new remote Display retires a previous local
+MPR hold before its plane controls can target the new source.
+
+## Between-slice acquired MPR
+
+A cell holds the ordinary acquired stack index while its Between slices
+control sends an independent spatial index in half-slice steps. The worker
+supplies the seed from the shown acquired plane. Inputs share the existing
+plane send slot. The readout takes its index, patient origin and projected
+position from the matching worker reply. The ordinary index comes back
+when the control is cleared. A source handover clears both the pending
+request and the displayed snapshot. Stack interpolation retains its own
+selector and lifetime.
+
 ## Thick slab
 
 `RenderGraph::show_slab` takes a host `SlabImage` from
@@ -362,6 +393,57 @@ The showcase offers MIP, MinIP and average at a nonzero thickness. At
 zero it draws the ordinary MPR plane. Tier C refuses a slab by name and
 keeps the last drawn plane. The page restores the drawn snapshot and its
 planar turn when the newest plane or slab request is refused.
+
+## Segmentation display in the folder viewer
+
+The local acquired path keys its overlay to the stack view and uses the
+selected frame's source identity and affine. The local MPR path keys
+the selection to the cell generation, resident source and overlay
+revision. A fetched DICOMweb overlay binds the same revision with its
+requested Study, Series and SOP Instance UIDs. Raster labels use the
+categorical grid in patient space.
+Contour and mesh intersections use the displayed patient plane. The
+3D mesh uses the local volume cell's orbit, pan, zoom and resize
+controls. A refused or stale replacement preserves the accepted view.
+
+## Volume camera in the folder viewer
+
+The 3D row shares the volume worker's cell and source generation with the
+plane and slab. A request carries azimuth and elevation in degrees,
+image-plane pan in millimetres and a positive zoom. The worker fits the
+camera at the current device extent. The visible surface moves only
+after the ray row and its initial brick set have been staged. A refused
+draw restores the prior surface owner. Camera facts name the applied
+residency and frame. The viewport uses that identity to discard a late
+reply after the source changes.
+
+**3D appearance** belongs to the committed 3D cell. Its volume worker
+request carries the cell generation, series and residency plus one
+tagged change. The page keeps the previous controls until the
+matching worker reply confirms presentation. The worker holds the full
+applied set and restores it before a subsequent draw if a staged
+change is refused. Resize and device rebind use that same set for the
+retained cell and residency. A new residency or **Reset appearance**
+starts with Flat opacity, Grayscale, ambient 1, diffuse 0 and no clips.
+A camera reset leaves appearance alone. Stack and MPR own their own
+display controls and window state.
+
+## Fusion pane
+
+A settled acquired or named MPR plane can own the single fused row. It
+keeps the base plane's spatial grid and fits the output by physical
+spacing. The base and overlay controls each have a window, function,
+invert, opacity and palette. Only a reply for the current generation,
+source pair and ticket can publish controls and readiness. Its result
+includes each source's absent-sample count and the fitted device rectangle.
+
+A pointer probe maps its fitted output pixel to a patient position and
+reports the available stored values independently. Named refusals keep the
+last applied controls. A refused resize retains the committed extent for
+retry. Close releases the pair and re-shows the base plane. If a local
+member file is found changed and forgotten, the page releases the exact
+pair, withdraws its probes and retires the affected plane owner. A
+detached overlay's retirement leaves the ordinary base available.
 
 ## Slice sync
 

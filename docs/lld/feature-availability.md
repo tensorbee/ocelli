@@ -1,12 +1,15 @@
 # Feature availability
 
-**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253
-**Last updated:** 2026-12-05
+**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251, F-264, F-259, F-261, F-257, F-258, F-262
+**Last updated:** 2026-12-07
 
 The contract every tier-gated feature declares, and the distinction between a
-working primary path, a declared fallback and an unavailable feature. This is
-a documentation contract today. It does not introduce a feature registry,
-stable feature number, tier number or boundary payload.
+working primary path, a declared fallback and an unavailable feature. The
+showcase catalogue in `examples/folder-viewer/tests/browser/workflows.json`
+links each delivered scope to its More row, Images control, source, tier
+disposition and named browser case. The browser gate checks the catalogue
+and the page served by the same release viewer. No runtime feature IDs or
+boundary payloads are added.
 
 HLD section 7 says every feature declares the tier it needs. Section 31 says a
 tier-A kernel declares a CPU or worker fallback, or marks its feature
@@ -31,10 +34,14 @@ of any of them.
 | `VoiParams::from_chain` | F-041 in `ocelli-render` | The first feature-level refusal of this shape: a chain driven by a Modality LUT Sequence or a VOI LUT Sequence has no HLD section 18.4 uniform to be expressed in, so the GPU path is `Unavailable` and tier C is `Available` through `LutChain::map_into`. The two error variants name WHICH stage, because a caller reporting the feature unavailable has to say |
 | `CpuRaster` | F-X003 in `ocelli-render` | Tier C stack drawing. Monochrome uses `LutChain` and the preset tables. Palette and RGB use `ColorTransform` for a supported space. The native CPU colour path supports F-240's matrix/TRC ICC subset. `RenderGraph::new` still returns `TierCUnavailable`. Representative-host interactive and idle acceptance remains unmeasured |
 | Overlay planes and display shutters | F-193 and F-247 in `ocelli-dicom`, `ocelli-pixel` and `ocelli-render` | The reader and the frame's display mask are tier-independent. The mask applies after the whole LUT chain through the same CPU raster and the same preview post-pass on tiers A, B and C, so the answer is identical and there is no GPU mask pass. The remote route draws the frame's presentation mask too: the decode route builds it with the same `frame_presentation_mask` decision and transfers the wire, and the render worker accepts it beside the frame after the frame commit, with the page's toggle owning whether it applies. cornerstone3D 5.8.2 parses the overlay plane module as metadata and draws neither overlays nor shutters, which is a named divergence and not a parity claim. The overlay and shutter release comparison is recorded in the F-247 AC19 columns of the controlled-results table in [Benchmarks](benchmarks.md). Window step moved below its existing band and colour frame has no registered band |
+| Folder viewer Fusion | F-254 in the folder viewer and private volume worker | One acquired or named MPR cell with a pair of monochrome volumes that share a nonempty Frame of Reference UID. Local and DICOMweb sources can supply either side. Tiers A and B require a preserving float sample format and an `Rgba16Float` window target. Tier C refuses before sampling. Registration and a CPU substitute are unavailable |
 | `RenderGraph::show_fusion` | F-056 in `ocelli-render` | Two volumes that share a frame of reference. Tier A and tier B draw them when a preserving float sample format and the `Rgba16Float` window target can be bound. Otherwise the bind returns `FusionError::Unavailable` and writes no CPU image. Tier C returns `FusionError::TierCUnavailable` before a sample is read and writes no CPU image |
 | Volume ray `VOLUME_3D` | F-X005 in `ocelli-render` | Tier A and tier B run the existing fragment ray. Tier C returns `TierCUnavailable` from `volume_ray_admission` before a sample is read and writes no colour buffer. There is no CPU ray |
+| Orthographic volume camera | F-255 in `ocelli-render` and the volume worker | Tier A uses a WebGPU cell surface. Tier B uses the WebGL2 worker surface with its own texture-slot and target limits. The worker checks the complete ready set before staging a ray row. Tier C reports `tier-c-unavailable` before allocating any ray bricks and keeps the previous display. |
+| 3D appearance | F-256 in the folder viewer and volume worker | A committed 3D cell on tier A or B offers Flat or Ramp opacity, Grayscale or RGB Stops, ambient and diffuse shade, and up to six patient-space clips. A refused change keeps the last accepted appearance. Tier C keeps its previous view and leaves these controls unavailable. |
 | CPU MPR `present_cpu_plane` | F-X004 in `ocelli-render` | Tier C copies `Volume::reslice` and `Volume::reslice_oblique` samples into `CpuRaster`. Under `Background::Refuse` an absent sample or a raster refusal writes nothing. Under `Background::Mask` the absent texels enter the raster as the placeholder value and the background is applied after `raster_into` from the raster's own source-to-device mapping, so each mapped absent texel draws display byte 0 under any window and under invert. Tier A and tier B stay on `present_plane`, whose `Background::Refuse` keeps the F-X004 refusal. A linear stack mode is refused before the plane is read and is not drawn as nearest. Selecting linear after a nearest orthographic upload is refused, the mode stays nearest, and the lane is not written. There is no second interpolant and no CPU ray. A missing SIMD measurement is not a passed timing row |
 | Showcase MPR slabs | F-253 in `ocelli-volume`, `ocelli-render` and the folder viewer | Tiers A and B draw MIP, MinIP and average through the GPU volume worker. Tier C reports the slab unavailable and keeps the current plane. Thickness zero uses the ordinary MPR plane on every tier. |
+| Between-slice acquired MPR | F-261 in the folder viewer and volume worker | Tiers A and B use the volume fragment path. Tier C uses the CPU plane canvas. The control is available for supported local and DICOMweb volumes. Slab requests and cursor target movement refuse while the fractional plane is held. |
 | Composite `SegOverlay` | F-063, F-064, F-065 and F-066 in `ocelli-seg` and `ocelli-render` | Tier A and tier B upload `present_labelmap`, `present_contour` or `present_surface` bytes and a copy shader draws them. The viewport stores one representation. A new overlay starts as labelmap. A mismatch uploads nothing. Tier C is those presenters and the enum. `show_labelmap`, `show_contour`, `show_surface` and `RenderGraph::new` return unavailable before a GPU image. The contour stroke does not fill and it keeps the LUT alpha. The surface covers pixel centres and keeps the LUT alpha |
 | Labelmap edge projection | F-067 in `ocelli-seg` and `ocelli-render` | Tier A and tier B compile `SegOverlay` plus `LabelmapEdgeProjection` on the existing labelmap copy shader. `show_labelmap` uploads outline without fill. `intersect_contour` runs on every tier and cuts one contour by a patient Z plane. Tier C `show_labelmap` returns unavailable before the grid is read. Slab, volume and stack have no edge body and do not draw composite in its place. `show_contour` and `show_surface` return unavailable for this blend |
 
@@ -169,6 +176,37 @@ typed context in-process and must not encode ad hoc integers into the record.
 See [errors.md](errors.md) for the code registry and current absence of a live
 producer.
 
+## Segmentation display
+
+Local acquired stacks and orthographic or oblique MPR display admitted
+BINARY SEG, RTSTRUCT contours and surface outlines. Physical Tier A
+WebGPU and Tier B WebGL2 can display an admitted opaque triangle mesh.
+Tier C keeps planar display and reports that the 3D surface is
+unavailable. An admitted DICOMweb overlay can outline a compatible
+local MPR plane. A refused replacement preserves the accepted view.
+
+## Segmentation editing and interchange
+
+| Feature | Tier A | Tier B | Tier C |
+|---------|--------|--------|--------|
+| Working BINARY segmentation on an admitted local acquired stack | Available | Available | Available |
+
+The native viewer owns the labelmap, source-frame mapping, composed
+preview and DICOM SEG export in every tier. Fit, pan and ordinary zoom
+in Nearest use the acquired-frame geometry for editing. The editor gives a named
+unavailable answer in the one-to-one display, DICOMweb, MPR and 3D
+views. RT Structure Set and Surface Segmentation have read-only
+display controls.
+
+The sphere brush, sphere eraser and between-slice interpolation
+require aligned in-plane grids and uniform projected IPP steps. Two-dimensional edits use
+their acquired frame. The BINARY export uses each contributing
+frame's own IPP, source reference and Slice Thickness. It reports
+skipped segments without a display colour and maps source segment
+numbers to the exported SEG's consecutive numbers. The same
+annotation history controls visit committed segmentation edits and
+marks in order.
+
 ## Ownership of the remaining work
 
 | Work | Owner |
@@ -237,9 +275,10 @@ name, since a held remote frame carries no local mark document to edit.
 
 The F-265 waveform route declares the same answer in every tier. The local
 route reads and calibrates in the native process and draws on the page's 2D
-canvas. The remote route, which waited on F-202 and is delivered, stages the
-WFM1 record through the decode worker and draws the same way in the render
-worker. Neither path resolves an adapter, requests a GPU device or runs a
+canvas. For a remote waveform, the decode worker loads the waveform
+module and sends it observations from the accepted parse. That module
+produces the WFM1 record the render worker draws. A missing waveform
+module produces a named load refusal. Neither path resolves an adapter, requests a GPU device or runs a
 compute shader, so ECG display is available on tier A, tier B and tier C
 alike, and the GPU-less CI browser job draws the same traces as an equipped
 host. A waveform that the reader refuses is a named `waveform-` refusal,
@@ -247,6 +286,21 @@ not a tier answer. F-288 measured cornerstone3D 5.8.2's ECG viewport on the
 same synthetic records. Its named differences are recorded in
 `docs/lld/oracle.md`, section "ECG waveform comparison, F-288", and in the
 More page's F-265 row, and the comparison adds no tier answer of its own.
+
+F-257 study search is independent of the graphics adapter. Each reading
+cell uses the existing DICOMweb stack renderer for the resolved tier. A
+compatible local viewport can remain visible alongside a remote reading
+cell. A group containing remote geometry has the existing positional-link
+refusal.
+
+F-260 Checks is available on tiers A, B and C. The Checks module reads
+a local Part 10 file in a temporary worker or receives observations
+from the DICOMweb image's retained parse in its decode worker. These
+requests run without a graphics adapter. A released remote waveform
+parse, missing worker or Checks assets, or an exceeded report limit
+produces a named Checks refusal. The report's
+scope and worker ownership are described in
+[DICOM ingest](dicom-ingest.md#browser-checks).
 
 F-241 uses the same CPU colour conversion on every tier. The browser
 library relies on WebCodecs for H.264 and HEVC, with playback depending
@@ -279,7 +333,7 @@ as a source. MPR cells rotate through the volume worker's camera, and a
 turned plane is fitted whole in its cell.
 
 F-203's orthographic and oblique MPR in the showcase declares its three tier
-states on the local route in phase 1. Tier A and tier B are `Available`
+states on local and bounded DICOMweb series. Tier A and tier B are `Available`
 through `RenderGraph::show_ortho` and the shared stack pass, the presence
 mask beside the texture in the same upload. On wasm32 the device opens on a
 fresh adapter the browser answers with, refused unless the fresh adapter's
@@ -288,9 +342,12 @@ the tier resolves once per worker, so an MPR cell's bind never runs a second
 detection. Tier C is `Available` through `present_cpu_plane` into the cell's
 own slot, with the same named-plane and oblique answers the F-X004 contract
 declares. A sheared or tilted stack is refused as a volume source before any
-plane is read, on every tier. The DICOMweb remote route is phase 2: a series
-a remote frame owns refuses MPR by name, and moving that wording to
-available is owned by F-203 phase 2. The two bench subjects
+plane is read, on every tier. A displayed single-frame DICOMweb image can
+enter MPR through the same volume worker. The route validates complete
+instance membership and each returned identity, keeps at most two upstream
+operations live, and reuses the selected instance without fetching it again.
+A malformed or over-budget series keeps the remote stack visible and permits
+a new entry. The two bench subjects
 `viewer.mpr_first_plane` and `viewer.mpr_plane_step` are registered in
 `tools/bench/subjects.json`, and no timing is claimed.
 
@@ -323,3 +380,50 @@ tier the run resolves and claim no other.
 There is no fixture or code test in this story because it changes no executable
 behavior. The conditional test rows in the approved plan apply only if stable
 operands are introduced, and they are not introduced.
+
+## Rendered image capture and grayscale presentation
+
+F-258 gives the Documents menu one explicit rendered Secondary Capture
+action. Local stack capture copies the settled image canvas, and a
+remote stack or volume worker sends one completed DICOM document. Tier
+A republishes its exact settled row in the same turn as its capture
+copy, and refuses replay while another bound surface needs a draw.
+Tier B copies the viewport's final per-cell bitmap. Tier C can capture
+the stack and acquired or MPR planes, with slab and 3D unavailable.
+The view's source and successful canvas extent must still match before
+encoding. Video, waveforms, fused views, 3D segmentation surfaces and
+unsettled views have named refusals. Volume capture retains bounded
+source references beside the voxels. Ordinary construction can
+release those references under residency pressure while keeping the
+displayed image. Later explicit capture names the missing reference.
+Detached fusion counts the previously held references toward its
+combined cap and preserves existing owners on budget refusal.
+
+Load document also accepts the scoped Grayscale Softcopy Presentation
+State of the selected local grayscale frame. The same canvas rules
+capture its applied crop, display values and pixel aspect when the exact
+ratio fits DICOM integer storage. Pixel-coordinate graphic ink remains in
+its separate display layer. Reopening a local single-frame grayscale
+Secondary Capture uses its pixel aspect for display fit.
+
+The standing viewer browser gate runs these document controls with
+independent pydicom readback. It exercises CPU volume capture by
+default. Set `OCELLI_F258_TIER=A` or `OCELLI_F258_TIER=B` on an equipped
+host to run that volume control on the actual GPU tier.
+
+## Showcase workflow verification
+
+Each More leaf declares a source and named action tied to its permanent
+browser case. The preflight checks all declarations against the staged
+allocations and exact registered scripts before launch. The inventory
+then verifies the direct command log, before and after release assets,
+enabled control and settled result, and reads the More page served by
+the same release viewer.
+
+The hosted Ubuntu scope runs CPU and tierless workflows and records
+which named GPU outcomes remain unmeasured. It uses locally generated
+MPEG-2 ES and TS fixtures with an independently verified 60-frame
+manifest. The equipped macOS scope requires the complete set of physical
+GPU cases and a separate native AVC and Main 8 HEVC Scrubber receipt. Its
+MPEG-2 Scrubber input comes from the approved corpus. Browser-library
+Main 10 remains a separate open qualification.

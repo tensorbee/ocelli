@@ -43,6 +43,7 @@ const STATE = {
   frames: 0,
   fps: 0,
   draws: 0,
+  localUrl: null,
 };
 
 window.__videoBench = {
@@ -64,7 +65,7 @@ window.__videoBench = {
    * setVideoURL, so the clock starts immediately before that call and the
    * first-paint marker resets with it.
    */
-  async open(url, fps, frames) {
+  async open(url, fps, frames, beforeSource) {
     const element = document.getElementById("viewport");
     if (!STATE.engine) {
       STATE.engine = new RenderingEngine(VIEWPORT_ID);
@@ -87,6 +88,7 @@ window.__videoBench = {
     viewport.setFrameRange([1, frames]);
     STATE.openStartedAt = performance.now();
     STATE.firstPaintAt = null;
+    beforeSource?.(viewport.videoElement);
     await viewport.setVideoURL(url);
     const canvas = viewport.canvas;
     canvas.style.width = `${viewport.videoWidth}px`;
@@ -97,6 +99,48 @@ window.__videoBench = {
     STATE.openedAt = performance.now();
     STATE.openDurationMs = STATE.openedAt - STATE.openStartedAt;
     return { videoWidth: viewport.videoWidth, videoHeight: viewport.videoHeight };
+  },
+  /** Test the original File through the same pinned viewport. Unlike the
+   * served URL route, the expected outcome can be an actual media error.
+   */
+  async openLocal(fps, frames, timeoutMs) {
+    const file = document.getElementById("local-video").files[0];
+    if (!file) throw new Error("the local-file reference has no selected File");
+    this.releaseLocal();
+    const url = globalThis.URL.createObjectURL(file);
+    const baseline = STATE.draws;
+    let timer, detach;
+    const failure = new Promise((resolve) => {
+      const observe = (video) => {
+        const onError = () => resolve({
+          kind: "media-error", code: video.error?.code ?? null,
+          readyState: video.readyState, publications: STATE.draws - baseline,
+        });
+        video.addEventListener("error", onError, { once: true });
+        detach = () => video.removeEventListener("error", onError);
+      };
+      const opening = this.open(url, fps, frames, observe).then(
+        (metadata) => ({ kind: "opened", metadata }),
+        () => ({ kind: "open-failed" }),
+      );
+      timer = globalThis.setTimeout(() => resolve({ kind: "timeout" }), timeoutMs);
+      opening.then(resolve);
+    });
+    try {
+      const result = await failure;
+      if (result.kind === "opened") STATE.localUrl = url;
+      return result;
+    } finally {
+      globalThis.clearTimeout(timer);
+      detach?.();
+      if (STATE.localUrl !== url) globalThis.URL.revokeObjectURL(url);
+    }
+  },
+  releaseLocal() {
+    if (STATE.localUrl === null) return;
+    STATE.viewport?.pause();
+    globalThis.URL.revokeObjectURL(STATE.localUrl);
+    STATE.localUrl = null;
   },
   /** One seeded seek. cornerstone3D's frame numbers are 1-based. */
   async seek(zeroBased, timeoutMs) {

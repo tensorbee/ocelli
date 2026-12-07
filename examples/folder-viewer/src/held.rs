@@ -1188,6 +1188,8 @@ pub struct Viewer {
     serial: AtomicU64,
     cache_bytes: usize,
     native_platform_video: bool,
+    acquired_seg: Mutex<crate::segmentation::AcquiredSegWire>,
+    seg_edits: Mutex<crate::seg_edit::EditSessions>,
     cache: CacheHandle,
     recycle_tx: Sender<Vec<u8>>,
     permits: PermitPool,
@@ -1288,7 +1290,13 @@ impl Viewer {
     /// [`Self::server`] so those allocations stay on two workers.
     #[must_use]
     pub fn new(config: ViewerConfig) -> Self {
-        Self::with_connection_cap(config, CONNECTION_CAP)
+        Self::with_seg_edit_budget(config, crate::seg_edit::DEFAULT_EDIT_BYTES)
+    }
+
+    /// Create a viewer with an explicit native segmentation working-set budget.
+    #[must_use]
+    pub fn with_seg_edit_budget(config: ViewerConfig, seg_edit_budget: usize) -> Self {
+        Self::with_cap_and_seg_edit_budget(config, CONNECTION_CAP, seg_edit_budget)
     }
 
     /// The process server. Request bodies are allocated and freed on the `P`
@@ -1311,6 +1319,14 @@ impl Viewer {
     /// A viewer with an explicit connection cap. Zero refuses every connection.
     #[must_use]
     pub fn with_connection_cap(config: ViewerConfig, cap: usize) -> Self {
+        Self::with_cap_and_seg_edit_budget(config, cap, crate::seg_edit::DEFAULT_EDIT_BYTES)
+    }
+
+    fn with_cap_and_seg_edit_budget(
+        config: ViewerConfig,
+        cap: usize,
+        seg_edit_budget: usize,
+    ) -> Self {
         let mut idle = Vec::with_capacity(PERMITS);
         for _ in 0..PERMITS {
             idle.push(Workspace::default());
@@ -1321,6 +1337,8 @@ impl Viewer {
             serial: AtomicU64::new(0),
             cache_bytes: config.cache_bytes,
             native_platform_video: false,
+            acquired_seg: Mutex::default(),
+            seg_edits: Mutex::new(crate::seg_edit::EditSessions::new(seg_edit_budget)),
             cache: CacheHandle {
                 inner: Arc::new(Mutex::new(CacheState {
                     lru: Lru::new(CacheTier::Decoded, config.cache_bytes),
@@ -2085,6 +2103,8 @@ impl Viewer {
         drop(state);
         // Posted bytes go back to the worker that allocated them, outside the lock.
         drop(posted);
+        self.acquired_seg().release_forgotten(self);
+        self.seg_edits().release_forgotten(self);
         forgotten
     }
 
@@ -2101,6 +2121,8 @@ impl Viewer {
         let (forgotten, posted) = state.forget_ids(&ids);
         drop(state);
         drop(posted);
+        self.acquired_seg().release_forgotten(self);
+        self.seg_edits().release_forgotten(self);
         forgotten
     }
 
@@ -2225,6 +2247,39 @@ impl Viewer {
             }
             Some(Held::Frame(_)) | None => Ok(None),
         }
+    }
+
+    /// Verify overlay bytes and exact live source frames under one cache lock.
+    /// The callback must only commit already staged state and may not take a
+    /// cache lock. A removed FileId is never reused.
+    pub(crate) fn with_posted_seg_files<T>(
+        &self,
+        page: Option<PageToken>,
+        commit: impl FnOnce(&mut dyn FnMut((FileId, Option<u32>)) -> bool) -> T,
+    ) -> T {
+        let mut state = self.lock_cache();
+        commit(&mut |(id, frame)| {
+            page.is_none_or(|token| state.pages.get(&id) == Some(&token))
+                && (matches!(state.lru.get(&HeldKey::File(id)), Some(Held::File(_)))
+                    || frame.is_some_and(|frame| {
+                        matches!(state.lru.get(&HeldKey::Frame(id, frame)), Some(Held::Frame(frame)) if frame.seg_source.is_some())
+                    }))
+        })
+    }
+
+    pub(crate) fn held_seg_frame(&self, id: FileId, frame: u32) -> Option<Arc<CachedFrame>> {
+        match self.lock_cache().lru.get(&HeldKey::Frame(id, frame)) {
+            Some(Held::Frame(frame)) if frame.seg_source.is_some() => Some(Arc::clone(frame)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn seg_edits(&self) -> MutexGuard<'_, crate::seg_edit::EditSessions> {
+        lock_mutex(&self.seg_edits)
+    }
+
+    pub(crate) fn acquired_seg(&self) -> MutexGuard<'_, crate::segmentation::AcquiredSegWire> {
+        lock_mutex(&self.acquired_seg)
     }
 
     pub(crate) fn file_bytes(&self, id: FileId) -> Option<Arc<PostedBytes>> {
@@ -3150,6 +3205,7 @@ mod tests {
         let layout = SampleLayout::new(1, PhotometricInterpretation::Monochrome2, None)
             .map_err(|_| "layout was refused".to_owned())?;
         Ok(HeldFrame {
+            seg_source: None,
             pixels: HeldPixels::Packed(crate::preview::PackedPixels {
                 samples,
                 description: StoredPixelDescription::new(dimensions, layout, bits),
@@ -3242,10 +3298,21 @@ mod tests {
             .value
             .as_ref()
             .map_err(|error| format!("slice 0 has no value facts: {}", error.code()))?;
+        let source = frame
+            .seg_source
+            .as_deref()
+            .ok_or("no SEG source geometry")?;
+        let export = source.export.as_deref().ok_or("no SEG export metadata")?;
         let expected = frame.packed().map_err(|_| "not packed")?.samples.capacity()
             + size_of::<HeldFrame>()
             + size_of::<crate::value::ValueFacts>()
-            + facts.unit_capacity();
+            + facts.unit_capacity()
+            + size_of::<crate::preview::SegSourceEvidence>()
+            + source.sop_class.capacity()
+            + source.sop_instance.capacity()
+            + source.reference_system.capacity()
+            + size_of::<crate::segmentation::ExportSource>()
+            + export.strings_bytes();
         let held = Held::Frame(Arc::new(CachedFrame::plain(frame)));
         if held.bytes() != expected {
             return Err(format!(
@@ -4822,6 +4889,7 @@ mod video_slot_tests {
         let layout = SampleLayout::new(1, PhotometricInterpretation::Monochrome2, None)
             .map_err(|_| "layout")?;
         let frame = HeldFrame {
+            seg_source: None,
             pixels: HeldPixels::Packed(crate::preview::PackedPixels {
                 samples: vec![0, 0],
                 description: StoredPixelDescription::new(dimensions, layout, bits),

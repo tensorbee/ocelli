@@ -1,7 +1,7 @@
 # Render graph
 
-**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253
-**Last updated:** 2026-12-04
+**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253, F-255, F-254, F-256, F-251
+**Last updated:** 2026-12-06
 
 HLD section 22's graph and scheduler, made into `crates/ocelli-render::graph`.
 
@@ -292,21 +292,35 @@ before a cut and before a stamp write. A grid product that does not fit in
 `ProgressReport` returns `present_count` and `dims[2]`. `sync_volume` takes
 the same `&ResolvedAdapter` `upload_brick` already requires.
 
+## Solid segmentation surfaces
+
+The volume graph stages the selected triangle vertices, indices and
+depth attachment before its next tick. The mesh uses the volume
+camera's patient transform and an opaque depth-tested draw. The
+worker retains the accepted mesh through a refused replacement.
+MPR uses the same admitted triangle geometry for plane cuts.
+Tier C can present planar overlays and answers a named refusal for
+a solid mesh.
+
 ## Volume ray
 
 **The composite volume ray compiles beside the stack.** The key is
-`VolumeRaycast`, composite, and the tier. Tier A and tier B use one fragment
-module. `VOI_WGSL` is included once. The ray entry has one `texture_3d<u32>`
-binding per brick slot and a `texture_2d<u32>` residency texture on the next
-binding. Its width is fixed at the first bind from the longest volume axis.
+`VolumeRaycast`, composite, and the tier. Tier A and tier B share the
+fragment logic and `VOI_WGSL`. Two variants specialize the brick declarations
+at initialization. Unsigned bricks use `texture_3d<u32>` and signed `R16Sint`
+bricks use `texture_3d<i32>`. The texture sample converts to `f32` before
+the folded modality table. Both variants keep a `texture_2d<u32>` fixed-axis
+residency binding after the brick slots. Its width is fixed at the first bind
+from the longest volume axis.
 A later bind that needs a longer axis is `CapacityExhausted` and the previous
 binding stays. A width above the device `max_texture_dimension_2d` is
 `RayUnavailable` before the texture is created and the previous binding stays.
 There is no compute entry and no storage buffer. MIP and the other volume
 blends stay uncompiled. `request_outcome` for those keys is `Unavailable`.
 
-**The integral is front to back on voxel centres.** A step whose residency
-flag is 0 is skipped before the brick is read. Display colour comes from the
+**The integral is front to back.** The fixed-axis walk skips a step whose
+residency flag is 0. The camera walk checks the ready brick coordinates
+before either walk reads the sample's stored value. Display colour comes from the
 existing VOI uniform, whose stage 1 reads the folded modality table the ray
 composes at group 0 binding 2. Opacity is a 256-entry uniform at group 0 binding 4. The bytes are
 1024. A uniform array stride is 16, so the shader packs them as 64 `vec4`
@@ -323,8 +337,9 @@ and does not upload a brick. A non-finite weight, or a weight outside 0 to 1,
 is refused and the previous weights stay. The normal is the central difference
 of stored samples in millimetres. A neighbour outside the volume or outside
 the same brick contributes 0. Spacing is the last three words of the 48-byte
-ray header. The light is the unit walk axis toward the near end, and that end
-is the decreasing index. Shade is ambient when the gradient length is 0.
+ray header. The fixed-axis light keeps its decreasing-index direction.
+Camera light points toward the eye in the volume's physical basis. Shade
+is ambient when the gradient length is 0.
 Otherwise it is `ambient + diffuse * max(0, dot(n, light))`. The shaded value
 is `colour * shade`. Transfer opacity is not multiplied by the shade. Colour
 and alpha accumulate `(1 - A) * colour * shade * alpha` and `(1 - A) * alpha`.
@@ -355,6 +370,42 @@ This story does not return a CPU vector of ray colours. F-X005 owns that path.
 **One submit per frame still holds.** The ray bind group is encoded only
 when the viewport has been bound. `set_voi` writes the same thirty-two bytes
 for a volume viewport. The ray pass does not accept `set_view`.
+
+`VolumeRayCamera::fit` constructs the patient-space orthographic camera
+against the device pixel extent and the volume's physical dimensions.
+`set_volume_ray_camera` writes a 96-byte uniform after verifying that the
+camera matches the bound volume and target. An equal update writes nothing
+and leaves the row clean. A prospective extent can be checked before
+reconfiguring the surface. A ray intersects voxel-centred bounds and walks
+the positive-length intervals, advancing all axes tied at a crossing.
+For opacity `a`, chord length `d` in millimetres and minimum voxel spacing
+`s`, the ray uses `1 - pow(1 - a, d / s)` and preserves the exact zero and
+one endpoints. Fixed-axis callers keep the per-voxel integral.
+
+The worker checks the complete candidate's brick count against the graph's
+actual compiled slots before staging. At most one new ready brick enters
+each applied loading frame. A missing brick contributes neither colour nor
+opacity. Row retirement removes unbound keys for the former residency and
+keeps keys that another ray row still samples.
+
+The orthographic ray binds a 16-byte mode record and 1024 bytes of
+packed RGBA8 entries at row creation. RGB Stops uses the shared
+`ColourLut` preset and indexes it after VOI. Grayscale keeps the
+continuous VOI result. Opacity reads the same post-VOI index
+independently, and gradient shade affects RGB while leaving opacity
+unchanged. Clip planes keep the nonnegative patient-space half-space,
+including centres on the boundary.
+
+`set_volume_ray_appearance` validates the complete opacity, colour,
+shade and clip candidate before writing. It writes only changed
+uniforms. An equal update leaves a clean row clean. A changed
+appearance enters the same graph tick and surface publication as the
+camera. It introduces no brick upload or buffer allocation in the tick.
+On WebGL2, the worker copies submitted peer rows first and the edited
+appearance cell last, at its existing bitmap size. A refused peer copy
+leaves the edited bitmap untouched. The previous uniforms are restored
+before a later draw, and a refused copy leaves the submitted rows dirty
+for retry.
 
 ## Thick slab
 
@@ -421,6 +472,19 @@ A lost device is `Unavailable` and is not a frame mismatch. The sample
 planes use the preserving float format a slab upload would choose. When
 that format or the `Rgba16Float` window target cannot be bound, the bind
 returns `FusionError::Unavailable` and writes no CPU image.
+
+The folder viewer uses `show_fusion_viewport` for a concrete viewport row.
+The base grid gives the fitted device rectangle. Each input has its own
+sample and presence planes, LUT chain, palette and opacity. The graph
+keys sampling by the exact pair and target plane. Opacity changes reuse
+those sample textures. An equal settled request skips the draw.
+
+Tier A renders to the cell surface. Tier B draws in the shared atlas and
+copies into the destination cell. The live worker reports readiness and
+per-side absent counts after presentation. A late acquisition or copy
+refusal keeps the committed pair and visual controls. A valid retry can
+restore the same extent without sampling or uploading the inputs again.
+Recoverable WebGPU loss rebuilds the committed row from its retained pair.
 
 ## Tier C colour bytes, F-239
 

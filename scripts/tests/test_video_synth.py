@@ -18,6 +18,15 @@ class VideoFixtureTests(unittest.TestCase):
         self.assertEqual(video.WORKLOADS["hd"], dict(width=1920, height=1080, frames=300, rate=30, gop=30))
         self.assertEqual(video.WORKLOADS["sd"], dict(width=720, height=576, frames=250, rate=25, gop=30))
 
+    def test_mpeg2_benchmark_encodes_the_requested_profile_level_and_reordering(self):
+        case = dict(codec="mpeg2", depth=8, width=1920, height=1080, rate=30,
+                    frames=300, gop=30, container="mpegts", mpeg2_level=4, b_frames=2)
+        argv = video.corpus_encoder_command(case, Path("benchmark.ts"))
+        self.assertEqual(argv[argv.index("-profile:v") + 1], "4")
+        self.assertEqual(argv[argv.index("-level:v") + 1], "4")
+        self.assertEqual(argv[argv.index("-bf") + 1], "2")
+        self.assertIn("+cgop+bitexact", argv)
+
     def test_all_three_hundred_independent_pixel_identities(self):
         # 0 and256 must differ. A modulo256 source or reader fails this row.
         for number in range(300):
@@ -583,6 +592,33 @@ class CorpusProbeTests(unittest.TestCase):
     def field_case(self):
         return next(case for case in video.VIDEO_CASES if case.get("scan") == "interlaced-field")
 
+    def test_mpeg2_benchmark_probe_requires_b_pictures_progressive_and_each_group(self):
+        import json
+        from types import SimpleNamespace
+
+        case = video.MPEG2_BENCH_WORKLOADS["sd"]
+        observed = json.loads(self.payload(case, case["frames"]))
+        observed["format"]["format_name"] = "mpegts"
+        for index, frame in enumerate(observed["frames"]):
+            frame["key_frame"] = int(index % 30 == 0)
+            frame["pict_type"] = "I" if frame["key_frame"] else "B"
+            frame["interlaced_frame"] = 0
+        # H.262 6.2.2.6 and Table 6-11. Header marker bit 12 and closed bit 25.
+        group = bytes.fromhex("000001b800080040")
+        cases = (
+            ({**observed, "frames": [{**frame, "pict_type": "P"} for frame in observed["frames"]]}, group * 10, "reordered B"),
+            ({**observed, "frames": [{**observed["frames"][0], "interlaced_frame": 1}, *observed["frames"][1:]]}, group * 10, "progressive pictures"),
+            (observed, group * 9, "group headers differ"),
+        )
+        for input_, elementary, message in cases:
+            responses = [SimpleNamespace(stdout=json.dumps(input_)), SimpleNamespace(stdout=elementary)]
+            with mock.patch.object(video.subprocess, "run", side_effect=responses):
+                with self.assertRaisesRegex(ValueError, message):
+                    video.probe_corpus_clip(Path("labelled.ts"), case)
+        responses = [SimpleNamespace(stdout=json.dumps(observed)), SimpleNamespace(stdout=group * 10)]
+        with mock.patch.object(video.subprocess, "run", side_effect=responses):
+            self.assertEqual(video.probe_corpus_clip(Path("labelled.ts"), case)["closed_gop_count"], 10)
+
     def test_field_picture_case_accepts_all_intra_frames_and_bare_name_argv(self):
         from types import SimpleNamespace
         case = self.field_case()
@@ -834,6 +870,24 @@ class BenchmarkWriterCompositionTests(unittest.TestCase):
                 namespace["write_benchmark_video"](root, "hd")
             self.assertEqual(calls, [])
             self.assertFalse((root / "stream").exists())
+
+    def test_mpeg2_cannot_mix_a_different_dicom_pool(self):
+        import ast
+
+        source = SOURCE.with_name("corpus_synth.py")
+        function = next(node for node in ast.parse(source.read_text()).body
+                        if isinstance(node, ast.FunctionDef) and node.name == "write_benchmark_mpeg2")
+        generate = mock.Mock(side_effect=AssertionError("encoder must not start"))
+        namespace = {"Path": Path, "video_synth": video, "generate_corpus_clip": generate,
+                     "__file__": str(source)}
+        exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"), namespace)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "dicom").mkdir()
+            (root / "dicom" / "video_sd.dcm").write_bytes(b"labelled unrelated H.264 input")
+            with self.assertRaisesRegex(ValueError, "input directory is not isolated"):
+                namespace["write_benchmark_mpeg2"](root, "sd")
+            generate.assert_not_called()
 
     def test_wrapper_failure_does_not_publish_a_wrapped_digest(self):
         import json

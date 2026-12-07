@@ -44,8 +44,11 @@ use wgpu::util::DeviceExt;
 use crate::brick_upload::{BrickResidency, BrickUploadError, brick_format};
 use crate::caps::Tier;
 use crate::clip::{CLIP_UNIFORM_BYTES, ClipList, PatientFrame};
-use crate::colour::{ColourLut, ColourParams};
-use crate::fusion::{self, FusionError, FusionGpu, FusionRequest};
+use crate::colour::{ColourLut, ColourParams, RAY_COLOUR_BYTES, VolumeRayColour};
+use crate::fusion::{
+    self, FusionError, FusionGpu, FusionPresentation, FusionRequest, FusionSurfacePass,
+    FusionViewportError, FusionViewportStamp, FusionViewportTarget,
+};
 use crate::gpu::{GpuContext, Recovered, SurfaceError, first_render_attachment};
 use crate::interpolation::Interpolation;
 pub use crate::labelmap::LabelmapDrawError;
@@ -53,6 +56,7 @@ use crate::opacity::{OpacityPreset, OpacityTable};
 use crate::ortho::{self, Background, OrthoError, PlaneStamp};
 use crate::probe::ResolvedAdapter;
 use crate::progressive::{self, ProgressError, ProgressReport};
+use crate::ray_camera::{RayCameraUniform, RayGeometry, VolumeRayCamera};
 use crate::shade::{ShadeWeights, spacing_mm_ok};
 use crate::slab::{self, SlabError};
 use crate::voi::{
@@ -60,6 +64,10 @@ use crate::voi::{
     check_container, fill_modality_table,
 };
 use crate::volume_surface::VolumeSurface;
+use crate::{
+    SolidSurfaceCamera, SolidSurfaceDepth, SolidSurfaceError, SolidSurfaceMesh,
+    SolidSurfacePipeline, SolidSurfaceRow,
+};
 
 /// HLD section 22 listed stack, volume raycast and segmentation overlay.
 /// F-054 adds the thick slab.
@@ -72,6 +80,8 @@ pub enum Pass {
     Slab(SlabPass),
     /// A segmentation overlay, scheduled after its stack pass.
     SegOverlay(SegPass),
+    /// An opaque patient-space surface on its own 3D image target.
+    SolidSurface,
 }
 
 impl Pass {
@@ -82,6 +92,7 @@ impl Pass {
             Self::VolumeRaycast(_) => PassKind::VolumeRaycast,
             Self::Slab(_) => PassKind::Slab,
             Self::SegOverlay(_) => PassKind::SegOverlay,
+            Self::SolidSurface => PassKind::SolidSurface,
         }
     }
 
@@ -92,6 +103,7 @@ impl Pass {
             Self::VolumeRaycast(pass) => pass.blend,
             Self::Slab(pass) => pass.blend,
             Self::SegOverlay(pass) => pass.blend,
+            Self::SolidSurface => BlendMode::Composite,
         }
     }
 }
@@ -274,6 +286,8 @@ pub enum PassKind {
     Slab,
     /// The segmentation overlay pass.
     SegOverlay,
+    /// The opaque indexed 3D surface pass.
+    SolidSurface,
 }
 
 /// A viewport identity. An index would transpose silently at a call site and
@@ -384,6 +398,9 @@ pub enum GraphError {
     /// `set_representation` was called on a stack, a slab or a volume.
     #[error("this viewport is not a segmentation overlay")]
     NotOverlay,
+    /// A shown orthographic plane, matching overlay extent or byte-blend target is missing.
+    #[error("the overlay does not match a held orthographic plane and supported blend target")]
+    OrthoOverlayUnavailable,
     /// A VOI chain with no section 18.4 uniform.
     #[error("{0}")]
     Voi(#[from] VoiParamsError),
@@ -429,10 +446,13 @@ pub enum GraphError {
     /// not draw a subset of the bricks the caller passed.
     #[error("the ready brick count does not fit the sampled-texture limit")]
     SampledTextureLimit,
-    /// The ray has no brick, the flags do not match the axis, or the brick
-    /// format is not an unsigned integer container.
-    #[error("the volume ray has no unsigned brick and matching residency flags")]
+    /// The ray has no brick, the flags do not match the axis, or its format
+    /// or geometry cannot be drawn.
+    #[error("the volume ray has no matching integer bricks and geometry")]
     RayUnavailable,
+    /// The camera does not fit the bound volume and current device extent.
+    #[error("the volume ray camera does not fit the bound volume and target")]
+    RayCameraUnavailable,
     /// More than six clip planes.
     #[error("a volume ray accepts at most six clip planes")]
     ClipCount,
@@ -463,6 +483,12 @@ pub enum GraphError {
     /// a second surface would bind to one canvas.
     #[error("this viewport already holds an attached surface")]
     SurfaceAlreadyBound,
+    /// The viewport does not own a compatible opaque surface target.
+    #[error("the solid surface does not match this viewport's target")]
+    SolidSurfaceUnavailable,
+    /// The staged mesh or its camera was refused.
+    #[error("{0}")]
+    SolidSurface(#[from] SolidSurfaceError),
 }
 
 /// Preferred stored-sample format. The constant stays `R32Float`.
@@ -760,6 +786,27 @@ fn device_to_image(at : vec4<f32>) -> vec4<f32> {
 }
 ";
 
+const ORTHO_OVERLAY_WGSL: &str = r"
+@group(1) @binding(0) var overlay : texture_2d<f32>;
+
+@vertex
+fn vs_main(@builtin(vertex_index) index : u32) -> @builtin(position) vec4<f32> {
+    let u = f32((index << 1u) & 2u);
+    let v = f32(index & 2u);
+    return vec4<f32>(u * 2.0 - 1.0, v * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) at : vec4<f32>) -> @location(0) vec4<f32> {
+    let mapped = device_to_image(at);
+    let dims = textureDimensions(overlay);
+    if (mapped.x < 0.0 || mapped.y < 0.0 || mapped.x >= f32(dims.x) || mapped.y >= f32(dims.y)) {
+        discard;
+    }
+    return textureLoad(overlay, vec2<i32>(mapped.xy), 0);
+}
+";
+
 /// The fragment entry appended to `VOI_WGSL` at module build.
 ///
 /// Group 0 binding 0 is section 18.4's and stays reserved by `voi.wgsl`.
@@ -1018,11 +1065,16 @@ const RAYCAST_WGSL: &str = include_str!("../shaders/raycast.wgsl");
 /// bricks does not fit. The window functions stay the F-041 text. The ray
 /// entry has no compute and no storage buffer.
 pub fn volume_ray_module(slots: u32) -> String {
+    ray_module_for(slots, false)
+}
+
+fn ray_module_for(slots: u32, signed: bool) -> String {
     let array_slots = slots.max(1);
+    let element = if signed { "i32" } else { "u32" };
     let mut bindings = String::new();
     for index in 0..slots {
         bindings.push_str(&format!(
-            "@group(1) @binding({index}) var brick_{index} : texture_3d<u32>;\n"
+            "@group(1) @binding({index}) var brick_{index} : texture_3d<{element}>;\n"
         ));
     }
     let residency = slots;
@@ -1032,7 +1084,7 @@ pub fn volume_ray_module(slots: u32) -> String {
     let mut cases = String::new();
     for index in 0..slots {
         cases.push_str(&format!(
-            "case {index}u: {{ return textureLoad(brick_{index}, coord, 0).r; }}\n        "
+            "case {index}u: {{ return f32(textureLoad(brick_{index}, coord, 0).r); }}\n        "
         ));
     }
     format!("{VOI_WGSL}{TABLE_INDEX_WGSL}{RAYCAST_WGSL}")
@@ -1201,12 +1253,8 @@ struct SlotState {
     colour: Option<HeldColour>,
     /// Column-major CSS camera. Identity until `set_view`.
     camera: [f32; 16],
-    /// Opacity table for a volume ray. Flat until `set_opacity`.
-    opacity: OpacityTable,
-    /// Shade weights for a volume ray. Unlit until `set_shade`.
-    shade: ShadeWeights,
-    /// Clip planes for a volume ray. Empty until `set_clip_planes`.
-    clip: ClipList,
+    /// The volume ray controls retained across a ray binding rebuild.
+    ray_appearance: RayAppearance,
     /// Patient frame copied by a successful `bind_volume_ray`.
     frame: PatientFrame,
     /// Device pixels per CSS pixel uploaded beside the CSS camera.
@@ -1272,7 +1320,9 @@ fn route_decision(pass: &Pass, route: StoredRoute) -> Result<(), RouteError> {
         return Ok(());
     }
     match pass {
-        Pass::Slab(_) | Pass::SegOverlay(_) => Err(RouteError::PassRefusesTable),
+        Pass::Slab(_) | Pass::SegOverlay(_) | Pass::SolidSurface => {
+            Err(RouteError::PassRefusesTable)
+        }
         Pass::Stack(_) | Pass::VolumeRaycast(_) => check_container(route),
     }
 }
@@ -1313,6 +1363,10 @@ fn ray_route_agrees(declared: StoredRoute, format: wgpu::TextureFormat) -> bool 
         },
         wgpu::TextureFormat::R16Uint => StoredRoute::Tabled {
             first: 0,
+            count: 65_536,
+        },
+        wgpu::TextureFormat::R16Sint => StoredRoute::Tabled {
+            first: -32_768,
             count: 65_536,
         },
         _ => return false,
@@ -1373,8 +1427,11 @@ struct GpuSlot {
     ray: Option<VolumeRayBinding>,
     /// Slab value texture, mask and bind groups. Absent until [`RenderGraph::show_slab`].
     slab: Option<SlabBinding>,
+    /// The optional RGBA overlay for the exact held orthographic plane.
+    ortho_overlay: Option<(PlaneStamp, wgpu::BindGroup)>,
     /// Presented labelmap. Absent until [`RenderGraph::show_labelmap`].
     labelmap: Option<crate::labelmap::LabelmapBinding>,
+    solid_surface: Option<SolidSurfaceRow>,
 }
 
 /// Slab bind groups for one viewport. Created at `show_slab`, not inside a tick.
@@ -1465,14 +1522,39 @@ pub struct VolumeRaySource<'a> {
     pub direction: [[f64; 3]; 3],
 }
 
+/// Complete appearance retained when a ray's GPU binding is replaced.
+#[derive(Clone, Copy)]
+struct RayAppearance {
+    opacity: OpacityTable,
+    colour: VolumeRayColour,
+    shade: ShadeWeights,
+    clip: ClipList,
+}
+
+impl Default for RayAppearance {
+    fn default() -> Self {
+        Self {
+            opacity: OpacityTable::preset(OpacityPreset::Flat),
+            colour: VolumeRayColour::Grayscale,
+            shade: ShadeWeights::unlit(),
+            clip: ClipList::empty(),
+        }
+    }
+}
+
 /// Ray resources for one volume viewport. Created at bind, not inside a tick.
 struct VolumeRayBinding {
     capacity: u32,
     residency: wgpu::Texture,
     params: wgpu::Buffer,
+    camera: wgpu::Buffer,
+    camera_state: Option<VolumeRayCamera>,
+    geometry: RayGeometry,
+    signed: bool,
     /// 1024 bytes. Created at bind. `set_opacity` writes it and does not
     /// replace it.
     opacity: wgpu::Buffer,
+    colour: wgpu::Buffer,
     /// 16 bytes. Created at bind. `set_shade` writes it and does not
     /// replace it.
     shade: wgpu::Buffer,
@@ -1573,9 +1655,7 @@ impl Registry {
                     held_slab: None,
                     stored_uploaded: false,
                     surface_bound: false,
-                    opacity: OpacityTable::preset(OpacityPreset::Flat),
-                    shade: ShadeWeights::unlit(),
-                    clip: ClipList::empty(),
+                    ray_appearance: RayAppearance::default(),
                     frame: PatientFrame::identity(),
                 });
                 return Ok(ViewportId(
@@ -1584,6 +1664,13 @@ impl Registry {
             }
         }
         Err(GraphError::CapacityExhausted)
+    }
+
+    fn bound_surfaces_are_clean(&self) -> bool {
+        self.states
+            .iter()
+            .flatten()
+            .all(|state| !state.surface_bound || !state.dirty.any())
     }
 
     fn state_mut(&mut self, id: ViewportId) -> Option<&mut SlotState> {
@@ -1608,16 +1695,102 @@ struct CompiledGraph {
     uniform_layout: wgpu::BindGroupLayout,
     source_layout: wgpu::BindGroupLayout,
     volume_uniform_layout: wgpu::BindGroupLayout,
-    volume_source_layout: wgpu::BindGroupLayout,
+    ray_sources: [RayPipeline; 2],
     slab_uniform_layout: wgpu::BindGroupLayout,
     slab_source_layout: wgpu::BindGroupLayout,
+    ortho_overlay_pipeline: Option<wgpu::RenderPipeline>,
     labelmap_layout: wgpu::BindGroupLayout,
     /// `texture_3d` bindings compiled into the volume shader.
     brick_slots: u32,
-    /// 1×1×1 stand-in for a brick slot the ready set does not use.
-    ray_dummy: wgpu::Texture,
     keys: Vec<CompiledKey>,
     pipelines: Vec<wgpu::RenderPipeline>,
+}
+
+struct RayPipeline {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    /// 1×1×1 stand-in for a brick slot the ready set does not use.
+    dummy: wgpu::Texture,
+}
+
+impl RayPipeline {
+    fn compile(
+        device: &wgpu::Device,
+        slots: u32,
+        uniforms: &wgpu::BindGroupLayout,
+        color: wgpu::TextureFormat,
+        signed: bool,
+    ) -> Self {
+        let sample_type = if signed {
+            wgpu::TextureSampleType::Sint
+        } else {
+            wgpu::TextureSampleType::Uint
+        };
+        let texture_binding = |binding, view_dimension, sample_type| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type,
+                view_dimension,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let mut entries: Vec<_> = (0..slots)
+            .map(|binding| texture_binding(binding, wgpu::TextureViewDimension::D3, sample_type))
+            .collect();
+        entries.push(texture_binding(
+            slots,
+            wgpu::TextureViewDimension::D2,
+            wgpu::TextureSampleType::Uint,
+        ));
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ocelli volume ray source"),
+            entries: &entries,
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ocelli volume ray"),
+            bind_group_layouts: &[Some(uniforms), Some(&layout)],
+            immediate_size: 0,
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ocelli volume ray"),
+            source: wgpu::ShaderSource::Wgsl(ray_module_for(slots, signed).into()),
+        });
+        let pipeline = fragment_pipeline(
+            device,
+            &pipeline_layout,
+            &module,
+            color,
+            "ocelli volume ray composite",
+            &[],
+            None,
+        );
+        let format = if signed {
+            wgpu::TextureFormat::R16Sint
+        } else {
+            wgpu::TextureFormat::R8Uint
+        };
+        let dummy = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ocelli ray empty brick"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        Self {
+            layout,
+            pipeline,
+            dummy,
+        }
+    }
 }
 
 fn fragment_pipeline(
@@ -1627,6 +1800,7 @@ fn fragment_pipeline(
     format: wgpu::TextureFormat,
     label: &str,
     constants: &[(&str, f64)],
+    blend: Option<wgpu::BlendState>,
 ) -> wgpu::RenderPipeline {
     let stage = wgpu::PipelineCompilationOptions {
         constants,
@@ -1650,7 +1824,7 @@ fn fragment_pipeline(
             compilation_options: stage,
             targets: &[Some(wgpu::ColorTargetState {
                 format,
-                blend: None,
+                blend,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
@@ -1712,14 +1886,14 @@ pub struct RenderGraph {
     uniform_layout: wgpu::BindGroupLayout,
     source_layout: wgpu::BindGroupLayout,
     volume_uniform_layout: wgpu::BindGroupLayout,
-    volume_source_layout: wgpu::BindGroupLayout,
+    ray_sources: [RayPipeline; 2],
     slab_uniform_layout: wgpu::BindGroupLayout,
     slab_source_layout: wgpu::BindGroupLayout,
+    ortho_overlay_pipeline: Option<wgpu::RenderPipeline>,
     labelmap_layout: wgpu::BindGroupLayout,
+    solid_surface: Option<SolidSurfacePipeline>,
     /// Brick bindings the volume shader was compiled with.
     brick_slots: u32,
-    /// Kept alive so unused brick slots in a bind group stay valid.
-    ray_dummy: wgpu::Texture,
     format: wgpu::TextureFormat,
     tier: Tier,
     submissions: u64,
@@ -1746,6 +1920,8 @@ pub struct RenderGraph {
     /// This is not a [`Pass`]. A viewport with no fusion binding keeps its
     /// stack pipeline. The tick encodes this view in the same encoder.
     fusion: Option<FusionGpu>,
+    fusion_surface: Option<FusionSurfacePass>,
+    fusion_revision: u64,
     /// Viewport indices whose `surface_bound` flag a grouping fixture
     /// placed without an attached surface. The tick's grouping assert
     /// exempts exactly these, because the fixture seam is the plan's own
@@ -1777,6 +1953,7 @@ impl RenderGraph {
                 key.blend == COMPILED_BLEND || key.blend == BlendMode::LabelmapEdgeProjection
             }
             PassKind::Slab => slab::slab_blend_code(key.blend).is_some(),
+            PassKind::SolidSurface => key.tier != Tier::Cpu && key.blend == COMPILED_BLEND,
         }
     }
 
@@ -1882,6 +2059,15 @@ impl RenderGraph {
         self.slot_state(id).map(|state| state.dirty)
     }
 
+    /// A capture replay can submit only when it owns a settled surface
+    /// and an ordinary tick would leave the other surfaces untouched.
+    #[must_use]
+    pub fn can_replay_volume_capture(&self, id: ViewportId) -> bool {
+        self.slot_state(id).is_ok_and(|state| state.surface_bound)
+            && self.registry.bound_surfaces_are_clean()
+            && self.fusion.as_ref().is_none_or(|view| !view.needs_encode())
+    }
+
     /// The sixteen camera floats last stored for this viewport.
     ///
     /// Registration stores the identity. [`RenderGraph::set_view`] replaces
@@ -1940,6 +2126,28 @@ impl RenderGraph {
         self.bricks.extent_of(key)
     }
 
+    /// Actual capacity of the precompiled ray pipelines for one ready set.
+    #[must_use]
+    pub fn volume_ray_brick_slots(&self) -> u32 {
+        self.brick_slots
+    }
+
+    /// Release a retired source's unbound bricks, including an upload
+    /// whose candidate binding refused. Other rows keep their ready keys.
+    pub fn release_unused_volume_ray_bricks(&mut self, volume: VolumeId) {
+        let gpu = &self.gpu;
+        let keep = |key: &BrickKey| {
+            key.volume != volume
+                || gpu
+                    .iter()
+                    .flatten()
+                    .filter_map(|slot| slot.ray.as_ref())
+                    .any(|ray| ray.keys.contains(key))
+        };
+        self.bricks.retain(keep);
+        self.brick_stamps.retain(|key, _| keep(key));
+    }
+
     /// The colour format the pipelines were compiled for.
     ///
     /// A surface whose first renderable format differs from this is refused
@@ -1965,7 +2173,7 @@ impl RenderGraph {
             return Err(GraphError::TierCUnavailable);
         }
         let compiled = Self::compile(ctx, tier, format);
-        let restored = u32::try_from(compiled.pipelines.len()).unwrap_or(0);
+        let restored = u32::try_from(compiled.pipelines.len()).unwrap_or(0) + 1;
         ctx.register_graph_resources(restored);
         let mut gpu = Vec::new();
         gpu.resize_with(capacity, || None);
@@ -1987,12 +2195,13 @@ impl RenderGraph {
             uniform_layout: compiled.uniform_layout,
             source_layout: compiled.source_layout,
             volume_uniform_layout: compiled.volume_uniform_layout,
-            volume_source_layout: compiled.volume_source_layout,
+            ray_sources: compiled.ray_sources,
             slab_uniform_layout: compiled.slab_uniform_layout,
             slab_source_layout: compiled.slab_source_layout,
+            ortho_overlay_pipeline: compiled.ortho_overlay_pipeline,
             labelmap_layout: compiled.labelmap_layout,
+            solid_surface: None,
             brick_slots: compiled.brick_slots,
-            ray_dummy: compiled.ray_dummy,
             format,
             tier,
             submissions: 0,
@@ -2003,9 +2212,42 @@ impl RenderGraph {
             bricks: BrickResidency::new(),
             brick_stamps: BTreeMap::new(),
             fusion: None,
+            fusion_surface: None,
+            fusion_revision: 0,
             #[cfg(test)]
             test_surface_exemptions: Vec::new(),
         })
+    }
+
+    /// Create a volume graph with its opaque surface pipeline installed.
+    /// Ordinary stack graphs continue to use [`Self::new`].
+    ///
+    /// # Errors
+    /// Refuses tier C, which has no GPU surface renderer.
+    pub fn new_with_solid_surfaces(
+        ctx: &mut GpuContext,
+        capacity: usize,
+        format: wgpu::TextureFormat,
+    ) -> Result<Self, GraphError> {
+        let mut graph = Self::new(ctx, capacity, format)?;
+        graph.install_solid_surface_pipeline(ctx);
+        let restored = u32::try_from(graph.pipelines.len()).unwrap_or(0) + 1;
+        ctx.register_graph_resources(restored);
+        Ok(graph)
+    }
+
+    fn install_solid_surface_pipeline(&mut self, ctx: &GpuContext) {
+        let pipeline = SolidSurfacePipeline::new(ctx.device(), self.format);
+        self.keys.push(CompiledKey {
+            key: PipelineKey {
+                pass: PassKind::SolidSurface,
+                blend: COMPILED_BLEND,
+                tier: self.tier,
+            },
+            family: PipelineFamily::Fragment,
+        });
+        self.pipelines.push(pipeline.fragment_pipeline());
+        self.solid_surface = Some(pipeline);
     }
 
     fn compile(ctx: &GpuContext, tier: Tier, format: wgpu::TextureFormat) -> CompiledGraph {
@@ -2018,25 +2260,6 @@ impl RenderGraph {
             source: wgpu::ShaderSource::Wgsl(source.into()),
         });
         let brick_slots = brick_slot_count(&device.limits());
-        let ray_source = volume_ray_module(brick_slots);
-        let ray_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ocelli volume ray"),
-            source: wgpu::ShaderSource::Wgsl(ray_source.into()),
-        });
-        let ray_dummy = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ocelli ray empty brick"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D3,
-            format: wgpu::TextureFormat::R8Uint,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
         let uniform_binding = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -2053,7 +2276,7 @@ impl RenderGraph {
         // keeps the VOI uniform at binding 0, the route at 1, its table at
         // 2, ray params at binding 3, the 256-entry opacity table at
         // binding 4, the shade weights at binding 5 and the clip planes at
-        // binding 6. It does not take the colour table or the camera.
+        // binding 6, then the orthographic ray grid at binding 7.
         //
         // `textureLoad` has no sampler. A non-filterable float binding accepts
         // the stored float formats and `Rgba8Unorm`.
@@ -2088,41 +2311,21 @@ impl RenderGraph {
                     uniform_binding(4),
                     uniform_binding(5),
                     uniform_binding(6),
+                    uniform_binding(7),
+                    uniform_binding(8),
                 ],
             });
         let source_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ocelli graph source"),
             entries: &[texture_binding(0), texture_binding(1), texture_binding(2)],
         });
-        let uint_texture = |binding, view_dimension| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Uint,
-                view_dimension,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let mut volume_entries = Vec::new();
-        for binding in 0..brick_slots {
-            volume_entries.push(uint_texture(binding, wgpu::TextureViewDimension::D3));
-        }
-        volume_entries.push(uint_texture(brick_slots, wgpu::TextureViewDimension::D2));
-        let volume_source_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("ocelli volume ray source"),
-                entries: &volume_entries,
-            });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ocelli render graph"),
             bind_group_layouts: &[Some(&uniform_layout), Some(&source_layout)],
             immediate_size: 0,
         });
-        let volume_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ocelli volume ray"),
-            bind_group_layouts: &[Some(&volume_uniform_layout), Some(&volume_source_layout)],
-            immediate_size: 0,
+        let ray_sources = [false, true].map(|signed| {
+            RayPipeline::compile(device, brick_slots, &volume_uniform_layout, format, signed)
         });
         let stack_key = CompiledKey {
             key: PipelineKey {
@@ -2147,14 +2350,7 @@ impl RenderGraph {
             format,
             "ocelli render graph composite",
             &[],
-        );
-        let ray_pipeline = fragment_pipeline(
-            device,
-            &volume_layout,
-            &ray_module,
-            format,
-            "ocelli volume ray composite",
-            &[],
+            None,
         );
         let slab_source = slab::slab_module();
         let slab_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -2196,7 +2392,7 @@ impl RenderGraph {
             immediate_size: 0,
         });
         let mut keys = vec![stack_key, volume_key];
-        let mut pipelines = vec![pipeline, ray_pipeline];
+        let mut pipelines = vec![pipeline, ray_sources[0].pipeline.clone()];
         for (key, code) in slab::slab_compile_list(tier) {
             let label = match key.blend {
                 BlendMode::Composite => "ocelli slab composite",
@@ -2217,6 +2413,7 @@ impl RenderGraph {
                 format,
                 label,
                 &constants,
+                None,
             ));
         }
         let labelmap_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2248,6 +2445,7 @@ impl RenderGraph {
             format,
             "ocelli labelmap composite",
             &[],
+            None,
         ));
         // The edge key is a second pipeline on the same copy shader.
         // The presented bytes are already outline-only. Slab, volume and
@@ -2267,17 +2465,44 @@ impl RenderGraph {
             format,
             "ocelli labelmap edge",
             &[],
+            None,
         ));
+        let ortho_overlay_pipeline = if matches!(
+            format,
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
+        ) {
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ocelli orthographic overlay"),
+                bind_group_layouts: &[Some(&uniform_layout), Some(&labelmap_layout)],
+                immediate_size: 0,
+            });
+            let source = [CAMERA_WGSL, ORTHO_OVERLAY_WGSL].concat();
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ocelli orthographic overlay"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+            Some(fragment_pipeline(
+                device,
+                &layout,
+                &shader,
+                format,
+                "ocelli orthographic overlay",
+                &[],
+                Some(wgpu::BlendState::ALPHA_BLENDING),
+            ))
+        } else {
+            None
+        };
         CompiledGraph {
             uniform_layout,
             source_layout,
             volume_uniform_layout,
-            volume_source_layout,
+            ray_sources,
             slab_uniform_layout,
             slab_source_layout,
+            ortho_overlay_pipeline,
             labelmap_layout,
             brick_slots,
-            ray_dummy,
             keys,
             pipelines,
         }
@@ -2308,6 +2533,14 @@ impl RenderGraph {
         pass: Pass,
         route: StoredRoute,
     ) -> Result<ViewportId, GraphError> {
+        if matches!(pass, Pass::SolidSurface) {
+            if self.solid_surface.is_none() {
+                return Err(GraphError::SolidSurfaceUnavailable);
+            }
+            if self.registry.states.iter().all(Option::is_some) {
+                return Err(GraphError::CapacityExhausted);
+            }
+        }
         route_decision(&pass, route).map_err(|_| GraphError::RouteInvalid)?;
         let voi = voi_of(&pass);
         // The slot is created before the registry is occupied, so a failed
@@ -2371,6 +2604,9 @@ impl RenderGraph {
         pass: Pass,
         route: StoredRoute,
     ) -> Result<ViewportId, UploadError> {
+        if matches!(pass, Pass::SolidSurface) {
+            return Err(UploadError::RouteInvalid);
+        }
         route_decision(&pass, route).map_err(|_| UploadError::RouteInvalid)?;
         let format = selected_stored_format(adapter.wgpu_adapter(), self.tier)?;
         let upload = Upload::from_extent(
@@ -2550,7 +2786,9 @@ impl RenderGraph {
             stored,
             ray: None,
             slab: None,
+            ortho_overlay: None,
             labelmap: None,
+            solid_surface: None,
         })
     }
 
@@ -2591,6 +2829,7 @@ impl RenderGraph {
         if !self.registry.remove(id) {
             return Err(GraphError::UnknownViewport);
         }
+        self.clear_fusion_viewport(id);
         let index = usize::try_from(id.0).unwrap_or(usize::MAX);
         if let Some(volume_surface) = &mut self.volume_surface {
             volume_surface.remove_row(id);
@@ -2735,6 +2974,20 @@ impl RenderGraph {
             .as_ref()?
             .rect(cell, &self.frame_passes)?;
         Some([rect.x, rect.y, rect.width, rect.height])
+    }
+
+    /// Keep submitted shared-surface rows eligible to draw when copying the
+    /// private frame to the visible canvases failed. A repeated camera must
+    /// publish that frame before it can report success.
+    pub fn retry_volume_publication(&mut self) {
+        if self.volume_surface.is_none() {
+            return;
+        }
+        for (state, &drew) in self.registry.states.iter_mut().zip(&self.frame_passes) {
+            if let Some(state) = state.as_mut().filter(|state| drew && state.surface_bound) {
+                state.dirty.camera = true;
+            }
+        }
     }
 
     /// Reconfigure a bound surface to `extent` and drop its previous texture.
@@ -3226,7 +3479,7 @@ impl RenderGraph {
                 Pass::Stack(stack) => stack.voi = params,
                 Pass::VolumeRaycast(volume) => volume.voi = params,
                 Pass::Slab(slab) => slab.voi = params,
-                Pass::SegOverlay(_) => {}
+                Pass::SegOverlay(_) | Pass::SolidSurface => {}
             }
             state.dirty.voi = true;
         }
@@ -3647,6 +3900,9 @@ impl RenderGraph {
             state.orthographic = false;
         }
         self.apply_upload_decision(ctx, id, &decision, token)?;
+        // A fresh base upload must stage its own mask, even when two
+        // sources happen to use the same plane request.
+        self.release_ortho_overlay(id);
         Ok(())
     }
 
@@ -4028,7 +4284,13 @@ impl RenderGraph {
         } = source;
         let ready_bricks = u32::try_from(bricks.len()).map_err(|_| GraphError::RayUnavailable)?;
         volume_ray_admission(self.tier, ready_bricks, sampled_limit)?;
-        if !spacing_mm_ok(spacing_mm) {
+        if !spacing_mm_ok(spacing_mm)
+            || dims.contains(&0)
+            || dims
+                .into_iter()
+                .try_fold(0i32, |sum, dim| sum.checked_add(i32::try_from(dim).ok()?))
+                .is_none()
+        {
             return Err(GraphError::RayUnavailable);
         }
         let Some(frame) = PatientFrame::try_new(origin_mm, direction) else {
@@ -4037,15 +4299,13 @@ impl RenderGraph {
         if ready_bricks > self.brick_slots {
             return Err(GraphError::SampledTextureLimit);
         }
-        let (axis, from_far, opacity, shade, clip, declared) = {
+        let (axis, from_far, appearance, declared) = {
             let state = self.slot_state(id)?;
             match &state.pass {
                 Pass::VolumeRaycast(volume) => (
                     volume.axis,
                     volume.from_far,
-                    state.opacity,
-                    state.shade,
-                    state.clip,
+                    state.ray_appearance,
                     state.route,
                 ),
                 _ => return Err(GraphError::RayUnavailable),
@@ -4093,7 +4353,12 @@ impl RenderGraph {
                 return Err(GraphError::RayUnavailable);
             };
             let format = texture.format();
-            if format != wgpu::TextureFormat::R8Uint && format != wgpu::TextureFormat::R16Uint {
+            if !matches!(
+                format,
+                wgpu::TextureFormat::R8Uint
+                    | wgpu::TextureFormat::R16Uint
+                    | wgpu::TextureFormat::R16Sint
+            ) {
                 return Err(GraphError::RayUnavailable);
             }
             if let Some(held) = brick_format
@@ -4120,6 +4385,19 @@ impl RenderGraph {
         if !ray_route_agrees(declared, brick_format) {
             return Err(GraphError::RayUnavailable);
         }
+        let signed = brick_format == wgpu::TextureFormat::R16Sint;
+        let [unsigned_source, signed_source] = &self.ray_sources;
+        let pipeline = if signed {
+            signed_source
+        } else {
+            unsigned_source
+        };
+        let geometry = RayGeometry {
+            dims,
+            spacing_mm,
+            origin_mm,
+            direction,
+        };
         let needed = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
         let residency_features = adapter
             .wgpu_adapter()
@@ -4190,7 +4468,7 @@ impl RenderGraph {
                 ..Default::default()
             }));
         }
-        let dummy_view = self.ray_dummy.create_view(&wgpu::TextureViewDescriptor {
+        let dummy_view = pipeline.dummy.create_view(&wgpu::TextureViewDescriptor {
             label: Some("ocelli ray empty brick"),
             dimension: Some(wgpu::TextureViewDimension::D3),
             ..Default::default()
@@ -4216,22 +4494,52 @@ impl RenderGraph {
             contents: &uniform,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let opacity_bytes = opacity.uniform_bytes();
+        let slot = self
+            .gpu
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or(GraphError::ViewportNotRebound)?;
+        let target = self.ray_target(id, slot);
+        let retained = slot
+            .ray
+            .as_ref()
+            .and_then(|bound| bound.camera_state)
+            .and_then(|camera| {
+                camera
+                    .uniform(geometry, target)
+                    .map(|uniform| (camera, uniform))
+            });
+        let camera_uniform: RayCameraUniform =
+            retained.map_or_else(bytemuck::Zeroable::zeroed, |(_, uniform)| uniform);
+        let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ocelli ray camera"),
+            contents: bytemuck::bytes_of(&camera_uniform),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let opacity_bytes = appearance.opacity.uniform_bytes();
         let opacity_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ocelli ray opacity"),
             contents: &opacity_bytes,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let shade_bytes = shade.uniform_bytes();
+        let shade_bytes = appearance.shade.uniform_bytes();
         let shade_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ocelli ray shade"),
             contents: &shade_bytes,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let clip_bytes = clip.uniform_bytes(&frame);
+        let clip_bytes = appearance.clip.uniform_bytes(&frame);
         let clip_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ocelli ray clip"),
             contents: &clip_bytes,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let colour_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ocelli ray colour"),
+            contents: appearance
+                .colour
+                .uniform_bytes()
+                .map_err(|_| GraphError::ColourUnavailable)?,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let bind_uniform = {
@@ -4272,6 +4580,14 @@ impl RenderGraph {
                         binding: 6,
                         resource: clip_buffer.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: camera_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: colour_buffer.as_entire_binding(),
+                    },
                 ],
             })
         };
@@ -4301,7 +4617,7 @@ impl RenderGraph {
         });
         let bind_source = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ocelli volume ray source"),
-            layout: &self.volume_source_layout,
+            layout: &pipeline.layout,
             entries: &source_entries,
         });
         let slot = self
@@ -4314,7 +4630,12 @@ impl RenderGraph {
             capacity,
             residency,
             params: params_buffer,
+            camera: camera_buffer,
+            camera_state: retained.map(|(camera, _)| camera),
+            geometry,
+            signed,
             opacity: opacity_buffer,
+            colour: colour_buffer,
             shade: shade_buffer,
             clip: clip_buffer,
             bind_uniform,
@@ -4327,6 +4648,7 @@ impl RenderGraph {
         if binding.residency.size().width != binding.capacity
             || binding.params.size() != uniform_bytes
             || binding.opacity.size() != 1024
+            || binding.colour.size() != u64::try_from(RAY_COLOUR_BYTES).unwrap_or(u64::MAX)
             || binding.shade.size() != 16
             || binding.clip.size() != u64::try_from(CLIP_UNIFORM_BYTES).unwrap_or(u64::MAX)
         {
@@ -4338,6 +4660,401 @@ impl RenderGraph {
             state.dirty.data = true;
         }
         Ok(())
+    }
+
+    fn ray_target(&self, id: ViewportId, slot: &GpuSlot) -> [u32; 2] {
+        let shared = self
+            .volume_surface
+            .as_ref()
+            .and_then(|surface| surface.color(id));
+        let attached = self
+            .surfaces
+            .get(usize::try_from(id.0).unwrap_or(usize::MAX))
+            .and_then(Option::as_ref);
+        if let Some(shared) = shared {
+            let size = shared.texture().size();
+            return [size.width, size.height];
+        }
+        if let Some(attached) = attached {
+            return [attached.width, attached.height];
+        }
+        let size = slot.target.texture().size();
+        [size.width, size.height]
+    }
+
+    /// Validate and stage a 3D mesh beside this row's accepted mesh.
+    /// `available` excludes other resource owners. The row's current
+    /// retained bytes are charged here until candidate admission succeeds.
+    ///
+    /// # Errors
+    /// Refuses unsupported tiers, incompatible targets, invalid geometry,
+    /// and a candidate that cannot fit alongside the previous row.
+    pub fn show_solid_surface(
+        &mut self,
+        ctx: &GpuContext,
+        id: ViewportId,
+        camera: &SolidSurfaceCamera,
+        meshes: &[SolidSurfaceMesh<'_>],
+        available: usize,
+    ) -> Result<(), GraphError> {
+        let index = self.solid_surface_target(id, camera.extent)?;
+        let slot = self
+            .gpu
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .ok_or(GraphError::ViewportNotRebound)?;
+        let previous = slot
+            .solid_surface
+            .as_ref()
+            .map_or(0, SolidSurfaceRow::retained_bytes);
+        let available = available
+            .checked_sub(previous)
+            .ok_or(SolidSurfaceError::Budget)?;
+        let pipeline = self
+            .solid_surface
+            .as_ref()
+            .ok_or(GraphError::SolidSurfaceUnavailable)?;
+        let prepared = pipeline.stage(ctx.device(), camera, meshes, available)?;
+        slot.solid_surface = Some(prepared);
+        if let Some(state) = self.registry.state_mut(id) {
+            state.dirty.data = true;
+        }
+        Ok(())
+    }
+
+    /// Update this row's camera uniform for the next graph submission.
+    ///
+    /// # Errors
+    /// Refuses a missing surface or a camera that needs a different resize
+    /// or patient pivot.
+    pub fn set_solid_surface_camera(
+        &mut self,
+        ctx: &GpuContext,
+        id: ViewportId,
+        camera: &SolidSurfaceCamera,
+    ) -> Result<(), GraphError> {
+        let index = self.solid_surface_target(id, camera.extent)?;
+        let row = self
+            .gpu
+            .get(index)
+            .and_then(Option::as_ref)
+            .and_then(|slot| slot.solid_surface.as_ref())
+            .ok_or(GraphError::SolidSurfaceUnavailable)?;
+        row.set_camera(ctx.queue(), camera)?;
+        if let Some(state) = self.registry.state_mut(id) {
+            state.dirty.camera = true;
+        }
+        Ok(())
+    }
+
+    /// Prepare a depth attachment before moving a live surface to its new size.
+    ///
+    /// # Errors
+    /// Refuses the device extent or a depth allocation beyond the remaining budget.
+    pub fn prepare_solid_surface_depth(
+        ctx: &GpuContext,
+        extent: [u32; 2],
+        available: usize,
+    ) -> Result<SolidSurfaceDepth, GraphError> {
+        SolidSurfaceDepth::prepare(ctx.device(), extent, available).map_err(Into::into)
+    }
+
+    /// Install the prepared depth while retaining the previous depth for rollback.
+    ///
+    /// # Errors
+    /// Refuses an unbound row or an attachment that does not fit its new camera.
+    pub fn replace_solid_surface_depth(
+        &mut self,
+        ctx: &GpuContext,
+        id: ViewportId,
+        depth: SolidSurfaceDepth,
+        camera: &SolidSurfaceCamera,
+    ) -> Result<SolidSurfaceDepth, GraphError> {
+        let index = self.solid_surface_target(id, camera.extent)?;
+        let row = self
+            .gpu
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .and_then(|slot| slot.solid_surface.as_mut())
+            .ok_or(GraphError::SolidSurfaceUnavailable)?;
+        let old = row.replace_depth(depth, ctx.queue(), camera)?;
+        if let Some(state) = self.registry.state_mut(id) {
+            state.dirty.camera = true;
+        }
+        Ok(old)
+    }
+
+    /// Logical mesh bytes retained by this viewport on the live device.
+    #[must_use]
+    pub fn solid_surface_bytes(&self, id: ViewportId) -> Option<usize> {
+        self.gpu
+            .get(usize::try_from(id.0).ok()?)
+            .and_then(Option::as_ref)?
+            .solid_surface
+            .as_ref()
+            .map(SolidSurfaceRow::retained_bytes)
+    }
+
+    /// Stage a volume surface before registering its placeholder row.
+    /// This lets an invalid or over-budget mesh refuse before any
+    /// placeholder initialization writes enter the queue.
+    ///
+    /// # Errors
+    /// Refuses a missing row or pipeline, an incompatible extent, a full
+    /// graph, or any mesh or allocation refusal from the solid provider.
+    pub fn prepare_volume_solid(
+        &self,
+        ctx: &GpuContext,
+        prior: ViewportId,
+        camera: &SolidSurfaceCamera,
+        meshes: &[SolidSurfaceMesh<'_>],
+        available: usize,
+    ) -> Result<SolidSurfaceRow, GraphError> {
+        if self.registry.states.iter().all(Option::is_some) {
+            return Err(GraphError::CapacityExhausted);
+        }
+        let slot = self
+            .gpu
+            .get(usize::try_from(prior.0).map_err(|_| GraphError::UnknownViewport)?)
+            .and_then(Option::as_ref)
+            .ok_or(GraphError::ViewportNotRebound)?;
+        if self.ray_target(prior, slot) != camera.extent {
+            return Err(GraphError::SolidSurfaceUnavailable);
+        }
+        self.solid_surface
+            .as_ref()
+            .ok_or(GraphError::SolidSurfaceUnavailable)?
+            .stage(ctx.device(), camera, meshes, available)
+            .map_err(Into::into)
+    }
+
+    /// Put a prepared volume surface in a fresh row, before moving the target
+    /// from the row against which the surface was prepared.
+    ///
+    /// # Errors
+    /// Refuses a missing slot, a non-solid pass, or an already staged solid.
+    pub fn install_volume_solid(
+        &mut self,
+        id: ViewportId,
+        prepared: SolidSurfaceRow,
+    ) -> Result<(), GraphError> {
+        if self.slot_state(id)?.pass.kind() != PassKind::SolidSurface {
+            return Err(GraphError::SolidSurfaceUnavailable);
+        }
+        let slot = self
+            .gpu
+            .get_mut(usize::try_from(id.0).map_err(|_| GraphError::UnknownViewport)?)
+            .and_then(Option::as_mut)
+            .ok_or(GraphError::ViewportNotRebound)?;
+        if slot.solid_surface.is_some() {
+            return Err(GraphError::SolidSurfaceUnavailable);
+        }
+        slot.solid_surface = Some(prepared);
+        Ok(())
+    }
+
+    /// Logical device resources and queued initial upload staging for the
+    /// volume solid row's two unit placeholders and generic graph slot.
+    /// Includes a conservative aligned staging row for each texture write.
+    #[must_use]
+    pub fn solid_surface_placeholder_cost(&self) -> Option<(usize, usize)> {
+        let target = usize::try_from(self.format.block_copy_size(None)?).ok()?;
+        let uniforms = size_of::<VoiParams>()
+            + size_of::<ModalityRoute>()
+            + size_of::<ColourParams>()
+            + size_of::<DeviceCamera>();
+        // R32Float source, R32Float modality, RGBA8 colour, and R8 mask.
+        let retained = target.checked_add(uniforms + 4 + 4 + 4 + 1)?;
+        let copy_row = usize::try_from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT).ok()?;
+        Some((retained, uniforms.checked_add(copy_row.checked_mul(2)?)?))
+    }
+
+    /// Solid mesh device bytes and their possible mapped upload copies.
+    /// CPU draw descriptors are excluded when a row is removed.
+    #[must_use]
+    pub fn solid_surface_queue_bytes(&self, id: ViewportId) -> Option<(usize, usize)> {
+        self.gpu
+            .get(usize::try_from(id.0).ok()?)?
+            .as_ref()?
+            .solid_surface
+            .as_ref()
+            .map(SolidSurfaceRow::queue_bytes)
+    }
+
+    /// Uniform bytes written by one camera change of this solid.
+    #[must_use]
+    pub fn solid_surface_camera_upload_bytes(&self, id: ViewportId) -> Option<usize> {
+        self.gpu
+            .get(usize::try_from(id.0).ok()?)?
+            .as_ref()?
+            .solid_surface
+            .as_ref()?
+            .camera_upload_bytes()
+    }
+
+    /// Count present solid rows from the graph, including a row which has yet
+    /// to receive its mesh. The canvas owns every unit placeholder in this
+    /// graph. A provisional row still occupies its bytes if rollback refuses.
+    #[must_use]
+    pub fn volume_solid_active_bytes(&self) -> Option<usize> {
+        let (placeholder, _) = self.solid_surface_placeholder_cost()?;
+        self.registry
+            .states
+            .iter()
+            .enumerate()
+            .filter(|(_, state)| {
+                state
+                    .as_ref()
+                    .is_some_and(|state| state.pass.kind() == PassKind::SolidSurface)
+            })
+            .try_fold(0_usize, |total, (index, _)| {
+                // Recovery keeps a registration until reattach removes
+                // it. The dead device's GPU slot is already gone.
+                let Some(slot) = self.gpu.get(index).and_then(Option::as_ref) else {
+                    return Some(total);
+                };
+                let mesh = slot
+                    .solid_surface
+                    .as_ref()
+                    .map_or(0, SolidSurfaceRow::retained_bytes);
+                total.checked_add(placeholder)?.checked_add(mesh)
+            })
+    }
+
+    fn solid_surface_target(&self, id: ViewportId, extent: [u32; 2]) -> Result<usize, GraphError> {
+        if self.tier == Tier::Cpu {
+            return Err(GraphError::TierCUnavailable);
+        }
+        let state = self.slot_state(id)?;
+        let index = usize::try_from(id.0).map_err(|_| GraphError::UnknownViewport)?;
+        let slot = self
+            .gpu
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or(GraphError::ViewportNotRebound)?;
+        if state.pass.kind() != PassKind::SolidSurface
+            || self.ray_target(id, slot) != extent
+            || (!state.surface_bound
+                && slots_on_texture(&self.registry, &self.gpu, slot.target.texture())
+                    .any(|other| other != index))
+        {
+            return Err(GraphError::SolidSurfaceUnavailable);
+        }
+        Ok(index)
+    }
+
+    /// Set the fitted orthographic ray grid for a bound volume.
+    ///
+    /// A valid repeat skips the write and leaves the row clean. An accepted
+    /// change writes only the fixed camera uniform and dirties that row.
+    ///
+    /// # Errors
+    ///
+    /// Returns a named refusal for an unknown viewport, a missing ray,
+    /// or a camera that cannot represent the bound geometry and extent.
+    pub fn set_volume_ray_camera(
+        &mut self,
+        ctx: &GpuContext,
+        id: ViewportId,
+        camera: VolumeRayCamera,
+    ) -> Result<(), GraphError> {
+        let state = self.slot_state(id)?;
+        if !matches!(state.pass, Pass::VolumeRaycast(_)) {
+            return Err(GraphError::RayUnavailable);
+        }
+        let index = usize::try_from(id.0).unwrap_or(usize::MAX);
+        let slot = self
+            .gpu
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or(GraphError::ViewportNotRebound)?;
+        let target = self.ray_target(id, slot);
+        let ray = self
+            .gpu
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .and_then(|slot| slot.ray.as_mut())
+            .ok_or(GraphError::RayUnavailable)?;
+        let uniform = camera
+            .uniform(ray.geometry, target)
+            .ok_or(GraphError::RayCameraUnavailable)?;
+        if ray.camera_state == Some(camera) {
+            return Ok(());
+        }
+        ctx.queue()
+            .write_buffer(&ray.camera, 0, bytemuck::bytes_of(&uniform));
+        ray.camera_state = Some(camera);
+        if let Some(state) = self.registry.state_mut(id) {
+            state.dirty.camera = true;
+        }
+        Ok(())
+    }
+
+    /// Orthographic camera retained by the current ray binding, if present.
+    #[must_use]
+    pub fn held_volume_ray_camera(&self, id: ViewportId) -> Option<VolumeRayCamera> {
+        let index = usize::try_from(id.0).ok()?;
+        self.gpu.get(index)?.as_ref()?.ray.as_ref()?.camera_state
+    }
+
+    /// Is the ray's configured surface already presenting the requested
+    /// extent? A failed copy keeps its row dirty even when the camera and
+    /// dimensions match.
+    #[must_use]
+    pub fn volume_ray_surface_settled(&self, id: ViewportId, extent: [u32; 2]) -> bool {
+        self.volume_ray_surface_matches(id, extent)
+            && self.slot_state(id).is_ok_and(|state| !state.dirty.any())
+    }
+
+    /// Check the ray camera and configured surface extent before a write.
+    /// A dirty row can still own the target and be eligible for a retry.
+    #[must_use]
+    pub fn volume_ray_surface_matches(&self, id: ViewportId, extent: [u32; 2]) -> bool {
+        let index = usize::try_from(id.0).unwrap_or(usize::MAX);
+        self.slot_state(id).is_ok_and(|state| state.surface_bound)
+            && self
+                .held_volume_ray_camera(id)
+                .is_some_and(|camera| camera.extent == extent)
+            && self
+                .gpu
+                .get(index)
+                .and_then(Option::as_ref)
+                .is_some_and(|slot| self.ray_target(id, slot) == extent)
+    }
+
+    /// Test a ray camera against a prospective target before resizing the
+    /// surface. This leaves both the current binding and its camera alone.
+    #[must_use]
+    pub fn volume_ray_camera_fits(
+        &self,
+        id: ViewportId,
+        camera: &VolumeRayCamera,
+        target: [u32; 2],
+    ) -> bool {
+        let index = usize::try_from(id.0).unwrap_or(usize::MAX);
+        self.gpu
+            .get(index)
+            .and_then(Option::as_ref)
+            .and_then(|slot| slot.ray.as_ref())
+            .is_some_and(|ray| camera.uniform(ray.geometry, target).is_some())
+    }
+
+    /// Select display colour for a bound volume ray. An equal selection is
+    /// idle. A change writes only the preallocated colour uniform.
+    ///
+    /// # Errors
+    /// [`GraphError::TierCUnavailable`] on tier C, or the viewport, binding
+    /// or preset refusal before writing any bytes.
+    pub fn set_volume_ray_colour(
+        &mut self,
+        ctx: &GpuContext,
+        id: ViewportId,
+        colour: VolumeRayColour,
+    ) -> Result<(), GraphError> {
+        self.update_ray_appearance(ctx, id, |next| {
+            next.colour = colour;
+            Ok(())
+        })
     }
 
     /// Write the opacity uniform for a bound volume ray.
@@ -4368,52 +5085,10 @@ impl RenderGraph {
         id: ViewportId,
         table: &OpacityTable,
     ) -> Result<(), GraphError> {
-        if self.tier == Tier::Cpu {
-            return Err(GraphError::TierCUnavailable);
-        }
-        let index = usize::try_from(id.0).unwrap_or(usize::MAX);
-        let is_volume = {
-            let state = self
-                .registry
-                .states
-                .get(index)
-                .and_then(Option::as_ref)
-                .ok_or(GraphError::UnknownViewport)?;
-            matches!(state.pass, Pass::VolumeRaycast(_))
-        };
-        if !is_volume {
-            return Err(GraphError::PassHasNoUniform);
-        }
-        if self.gpu.get(index).and_then(Option::as_ref).is_none() {
-            return Err(GraphError::ViewportNotRebound);
-        }
-        if self
-            .gpu
-            .get(index)
-            .and_then(Option::as_ref)
-            .and_then(|slot| slot.ray.as_ref())
-            .is_none()
-        {
-            return Err(GraphError::RayUnavailable);
-        }
-        if self.slot_state(id)?.opacity.same(table) {
-            return Ok(());
-        }
-        let bytes = table.uniform_bytes();
-        {
-            let ray = self
-                .gpu
-                .get(index)
-                .and_then(Option::as_ref)
-                .and_then(|slot| slot.ray.as_ref())
-                .ok_or(GraphError::RayUnavailable)?;
-            ctx.queue().write_buffer(&ray.opacity, 0, &bytes);
-        }
-        if let Some(state) = self.registry.state_mut(id) {
-            state.opacity = *table;
-            state.dirty.data = true;
-        }
-        Ok(())
+        self.update_ray_appearance(ctx, id, |next| {
+            next.opacity = *table;
+            Ok(())
+        })
     }
 
     /// Write the shade uniform for a bound volume ray.
@@ -4446,52 +5121,10 @@ impl RenderGraph {
         id: ViewportId,
         weights: &ShadeWeights,
     ) -> Result<(), GraphError> {
-        if self.tier == Tier::Cpu {
-            return Err(GraphError::TierCUnavailable);
-        }
-        let index = usize::try_from(id.0).unwrap_or(usize::MAX);
-        let is_volume = {
-            let state = self
-                .registry
-                .states
-                .get(index)
-                .and_then(Option::as_ref)
-                .ok_or(GraphError::UnknownViewport)?;
-            matches!(state.pass, Pass::VolumeRaycast(_))
-        };
-        if !is_volume {
-            return Err(GraphError::PassHasNoUniform);
-        }
-        if self.gpu.get(index).and_then(Option::as_ref).is_none() {
-            return Err(GraphError::ViewportNotRebound);
-        }
-        if self
-            .gpu
-            .get(index)
-            .and_then(Option::as_ref)
-            .and_then(|slot| slot.ray.as_ref())
-            .is_none()
-        {
-            return Err(GraphError::RayUnavailable);
-        }
-        if self.slot_state(id)?.shade.same(weights) {
-            return Ok(());
-        }
-        let bytes = weights.uniform_bytes();
-        {
-            let ray = self
-                .gpu
-                .get(index)
-                .and_then(Option::as_ref)
-                .and_then(|slot| slot.ray.as_ref())
-                .ok_or(GraphError::RayUnavailable)?;
-            ctx.queue().write_buffer(&ray.shade, 0, &bytes);
-        }
-        if let Some(state) = self.registry.state_mut(id) {
-            state.shade = *weights;
-            state.dirty.data = true;
-        }
-        Ok(())
+        self.update_ray_appearance(ctx, id, |next| {
+            next.shade = *weights;
+            Ok(())
+        })
     }
 
     /// Write the clip uniform for a bound volume ray.
@@ -4525,53 +5158,85 @@ impl RenderGraph {
         id: ViewportId,
         planes: &[crate::clip::ClipPlane],
     ) -> Result<(), GraphError> {
+        self.update_ray_appearance(ctx, id, |next| {
+            next.clip = ClipList::from_planes(planes).map_err(clip_error)?;
+            Ok(())
+        })
+    }
+
+    /// Update the complete appearance of one bound volume ray. All values
+    /// are admitted before any write. Equal settings do not dirty the row.
+    ///
+    /// # Errors
+    /// The same viewport, binding, tier, colour and clip refusals as the
+    /// individual setters. A refusal leaves every previous uniform held.
+    pub fn set_volume_ray_appearance(
+        &mut self,
+        ctx: &GpuContext,
+        id: ViewportId,
+        opacity: &OpacityTable,
+        colour: VolumeRayColour,
+        shade: &ShadeWeights,
+        planes: &[crate::clip::ClipPlane],
+    ) -> Result<(), GraphError> {
+        self.update_ray_appearance(ctx, id, |next| {
+            *next = RayAppearance {
+                opacity: *opacity,
+                colour,
+                shade: *shade,
+                clip: ClipList::from_planes(planes).map_err(clip_error)?,
+            };
+            Ok(())
+        })
+    }
+
+    fn update_ray_appearance(
+        &mut self,
+        ctx: &GpuContext,
+        id: ViewportId,
+        edit: impl FnOnce(&mut RayAppearance) -> Result<(), GraphError>,
+    ) -> Result<(), GraphError> {
         if self.tier == Tier::Cpu {
             return Err(GraphError::TierCUnavailable);
         }
-        let index = usize::try_from(id.0).unwrap_or(usize::MAX);
-        let is_volume = {
-            let state = self
-                .registry
-                .states
-                .get(index)
-                .and_then(Option::as_ref)
-                .ok_or(GraphError::UnknownViewport)?;
-            matches!(state.pass, Pass::VolumeRaycast(_))
-        };
-        if !is_volume {
+        let state = self.slot_state(id)?;
+        if !matches!(state.pass, Pass::VolumeRaycast(_)) {
             return Err(GraphError::PassHasNoUniform);
         }
-        if self.gpu.get(index).and_then(Option::as_ref).is_none() {
-            return Err(GraphError::ViewportNotRebound);
-        }
-        if self
+        let slot = self
             .gpu
-            .get(index)
+            .get(usize::try_from(id.0).unwrap_or(usize::MAX))
             .and_then(Option::as_ref)
-            .and_then(|slot| slot.ray.as_ref())
-            .is_none()
-        {
-            return Err(GraphError::RayUnavailable);
-        }
-        let accepted = ClipList::from_planes(planes).map_err(clip_error)?;
-        if self.slot_state(id)?.clip.same(&accepted) {
+            .ok_or(GraphError::ViewportNotRebound)?;
+        let ray = slot.ray.as_ref().ok_or(GraphError::RayUnavailable)?;
+        let previous = state.ray_appearance;
+        let mut next = previous;
+        edit(&mut next)?;
+        let opacity_changed = !previous.opacity.same(&next.opacity);
+        let shade_changed = !previous.shade.same(&next.shade);
+        let clip_changed = !previous.clip.same(&next.clip);
+        let colour = (previous.colour != next.colour)
+            .then(|| next.colour.uniform_bytes())
+            .transpose()
+            .map_err(|_| GraphError::ColourUnavailable)?;
+        if !opacity_changed && !shade_changed && !clip_changed && colour.is_none() {
             return Ok(());
         }
-        let bytes = {
-            let frame = self.slot_state(id)?.frame;
-            accepted.uniform_bytes(&frame)
-        };
-        {
-            let ray = self
-                .gpu
-                .get(index)
-                .and_then(Option::as_ref)
-                .and_then(|slot| slot.ray.as_ref())
-                .ok_or(GraphError::RayUnavailable)?;
-            ctx.queue().write_buffer(&ray.clip, 0, &bytes);
+        let queue = ctx.queue();
+        if opacity_changed {
+            queue.write_buffer(&ray.opacity, 0, &next.opacity.uniform_bytes());
+        }
+        if shade_changed {
+            queue.write_buffer(&ray.shade, 0, &next.shade.uniform_bytes());
+        }
+        if clip_changed {
+            queue.write_buffer(&ray.clip, 0, &next.clip.uniform_bytes(&state.frame));
+        }
+        if let Some(bytes) = colour {
+            queue.write_buffer(&ray.colour, 0, bytes);
         }
         if let Some(state) = self.registry.state_mut(id) {
-            state.clip = accepted;
+            state.ray_appearance = next;
             state.dirty.data = true;
         }
         Ok(())
@@ -4692,6 +5357,115 @@ impl RenderGraph {
         Ok(())
     }
 
+    /// Redraw the exact held orthographic plane and blend a prepared RGBA mask
+    /// through its current fitted camera. Supplying no mask clears the layer.
+    ///
+    /// The previous overlay binding is restored if this viewport did not
+    /// draw. The mask stays attached to this plane for window and camera draws.
+    ///
+    /// # Errors
+    ///
+    /// The plane, target or mask extent could not be bound.
+    pub fn draw_ortho_overlay(
+        &mut self,
+        ctx: &GpuContext,
+        id: ViewportId,
+        stamp: PlaneStamp,
+        bytes: Option<&[u8]>,
+    ) -> Result<FrameOutcome, GraphError> {
+        let state = self.slot_state(id)?;
+        if !state.orthographic || state.held_plane != Some(stamp) {
+            return Err(GraphError::OrthoOverlayUnavailable);
+        }
+        let extent = state.stored.ok_or(GraphError::OrthoOverlayUnavailable)?;
+        let index = usize::try_from(id.0).unwrap_or(usize::MAX);
+        if viewport_is_stale(&self.registry, &self.gpu, index) {
+            return Err(GraphError::OrthoOverlayUnavailable);
+        }
+        let slot = self
+            .gpu
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .ok_or(GraphError::ViewportNotRebound)?;
+        let binding = if let Some(bytes) = bytes {
+            let row = extent
+                .width()
+                .checked_mul(4)
+                .ok_or(GraphError::OrthoOverlayUnavailable)?;
+            if u64::from(row) * u64::from(extent.height()) != bytes.len() as u64
+                || self.ortho_overlay_pipeline.is_none()
+            {
+                return Err(GraphError::OrthoOverlayUnavailable);
+            }
+            let device = ctx.device();
+            let size = wgpu::Extent3d {
+                width: extent.width(),
+                height: extent.height(),
+                depth_or_array_layers: 1,
+            };
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("ocelli orthographic overlay"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            ctx.queue().write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: None,
+                },
+                size,
+            );
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ocelli orthographic overlay"),
+                layout: &self.labelmap_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                }],
+            });
+            Some((stamp, bind))
+        } else {
+            None
+        };
+        let previous = std::mem::replace(&mut slot.ortho_overlay, binding);
+        if let Some(state) = self.registry.state_mut(id) {
+            state.dirty.segmentation = true;
+        }
+        let outcome = self.tick(ctx);
+        if (!matches!(outcome, FrameOutcome::Submitted { .. })
+            || !self.frame_passes.get(index).copied().unwrap_or(false))
+            && let Some(slot) = self.gpu.get_mut(index).and_then(Option::as_mut)
+        {
+            slot.ortho_overlay = previous;
+        }
+        Ok(outcome)
+    }
+
+    /// Drop the optional mask when its volume cell releases the plane.
+    pub fn release_ortho_overlay(&mut self, id: ViewportId) {
+        if let Some(slot) = self
+            .gpu
+            .get_mut(usize::try_from(id.0).unwrap_or(usize::MAX))
+            .and_then(Option::as_mut)
+        {
+            slot.ortho_overlay = None;
+        }
+    }
+
     /// The identity of the plane the stored texture last uploaded, what
     /// `show_ortho` stored beside it, D2's lead ruling after slice D review
     /// pass 9. The draw report reads this back after the tick, so the report
@@ -4707,6 +5481,16 @@ impl RenderGraph {
             .get(usize::try_from(id.0).unwrap_or(usize::MAX))
             .and_then(Option::as_ref)
             .and_then(|state| state.held_plane)
+    }
+
+    /// Make a rejected orthographic upload ineligible for later frames.
+    pub fn discard_ortho_upload(&mut self, id: ViewportId, stamp: PlaneStamp) {
+        if let Some(state) = self.registry.state_mut(id)
+            && state.held_plane == Some(stamp)
+        {
+            state.stored_uploaded = false;
+            state.held_plane = None;
+        }
     }
 
     /// Upload one host slab and select its compiled blend.
@@ -5265,14 +6049,17 @@ impl RenderGraph {
         self.uniform_layout = compiled.uniform_layout;
         self.source_layout = compiled.source_layout;
         self.volume_uniform_layout = compiled.volume_uniform_layout;
-        self.volume_source_layout = compiled.volume_source_layout;
+        self.ray_sources = compiled.ray_sources;
         self.slab_uniform_layout = compiled.slab_uniform_layout;
         self.slab_source_layout = compiled.slab_source_layout;
         self.labelmap_layout = compiled.labelmap_layout;
+        self.ortho_overlay_pipeline = compiled.ortho_overlay_pipeline;
         self.brick_slots = compiled.brick_slots;
-        self.ray_dummy = compiled.ray_dummy;
         self.keys = compiled.keys;
         self.pipelines = compiled.pipelines;
+        if self.solid_surface.is_some() {
+            self.install_solid_surface_pipeline(ctx);
+        }
         // Every per-viewport object was created on the dead device: the
         // uniform buffers, both bind groups, the stored-sample texture, the
         // colour table texture, the labelmap texture and the caller's views
@@ -5303,6 +6090,7 @@ impl RenderGraph {
             *slot = None;
         }
         self.fusion = None;
+        self.fusion_surface = None;
         self.volume_surface = None;
         self.bricks.clear();
         self.brick_stamps.clear();
@@ -5404,9 +6192,30 @@ impl RenderGraph {
             }),
             "surface grouping: an attached surface must be marked bound and a marked bound viewport must have an attached surface"
         );
+        let fusion_row = self
+            .fusion_surface
+            .as_ref()
+            .and_then(|pass| usize::try_from(pass.target.viewport.0).ok());
+        let fusion_due = self.fusion.as_ref().is_some_and(FusionGpu::needs_encode);
+        let fusion_copy = fusion_row.filter(|&index| {
+            self.fusion_surface.as_ref().is_some_and(|pass| {
+                self.fusion_surface_extent(pass.target.viewport) == Some(pass.target.extent)
+                    && (fusion_due
+                        || pass.drawn != Some(pass.stamp)
+                        || self
+                            .registry
+                            .states
+                            .get(index)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|state| state.dirty.any()))
+            })
+        });
         let mut first_unavailable: Option<ViewportId> = None;
         let mut any_encodable = false;
         for (index, state) in self.registry.states.iter().enumerate() {
+            if fusion_row == Some(index) {
+                continue;
+            }
             let Some(state) = state else { continue };
             if !state.dirty.any() || (self.volume_surface.is_some() && !state.surface_bound) {
                 continue;
@@ -5425,8 +6234,8 @@ impl RenderGraph {
                 first_unavailable = Some(ViewportId(u32::try_from(index).unwrap_or(u32::MAX)));
             }
         }
-        let fusion_due = self.fusion.as_ref().is_some_and(|view| view.needs_encode());
-        if !any_encodable && !fusion_due {
+        let detached_fusion_due = fusion_row.is_none() && fusion_due;
+        if !any_encodable && fusion_copy.is_none() && !detached_fusion_due {
             // No encoder is created for a frame that cannot encode, so
             // nothing unfinished is dropped.
             return match first_unavailable {
@@ -5443,9 +6252,9 @@ impl RenderGraph {
         };
         if self.volume_surface.is_none() {
             self.mark_shared_targets();
-            self.acquire_dirty_surfaces();
+            self.acquire_dirty_surfaces(fusion_row, fusion_copy);
         }
-        self.encode_frame(ctx, first_unavailable, shared_frame)
+        self.encode_frame(ctx, first_unavailable, shared_frame, fusion_copy)
     }
 
     fn discard_frame_textures(&mut self) {
@@ -5518,7 +6327,7 @@ impl RenderGraph {
     /// Success and Suboptimal are both drawable. Every other status drops the
     /// result, which discards it, and leaves the slot empty so the encode
     /// skips that viewport without clearing its dirt.
-    fn acquire_dirty_surfaces(&mut self) {
+    fn acquire_dirty_surfaces(&mut self, fusion_row: Option<usize>, fusion_copy: Option<usize>) {
         self.discard_frame_textures();
         let tier = self.tier;
         let RenderGraph {
@@ -5531,7 +6340,12 @@ impl RenderGraph {
             ..
         } = self;
         for index in 0..registry.states.len() {
-            if !viewport_encodable(registry, gpu, pipelines, keys, tier, index) {
+            let acquire = if fusion_row == Some(index) {
+                fusion_copy == Some(index)
+            } else {
+                viewport_encodable(registry, gpu, pipelines, keys, tier, index)
+            };
+            if !acquire {
                 continue;
             }
             let Some(attached) = surfaces.get(index).and_then(Option::as_ref) else {
@@ -5553,6 +6367,7 @@ impl RenderGraph {
         ctx: &GpuContext,
         first_unavailable: Option<ViewportId>,
         shared_frame: Option<wgpu::SurfaceTexture>,
+        fusion_copy: Option<usize>,
     ) -> FrameOutcome {
         let tier = self.tier;
         let RenderGraph {
@@ -5563,11 +6378,18 @@ impl RenderGraph {
             frame_passes,
             volume_surface,
             pipelines,
+            ray_sources,
+            ortho_overlay_pipeline,
+            solid_surface,
             keys,
             submissions,
             fusion,
+            fusion_surface,
             ..
         } = self;
+        let fusion_row = fusion_surface
+            .as_ref()
+            .and_then(|pass| usize::try_from(pass.target.viewport.0).ok());
         let mut encoder = ctx
             .device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -5576,6 +6398,9 @@ impl RenderGraph {
         frame_passes.fill(false);
         let mut encoded: u32 = 0;
         for index in 0..registry.states.len() {
+            if fusion_row == Some(index) {
+                continue;
+            }
             let (key, state) = {
                 let Some(state) = registry.states.get(index).and_then(Option::as_ref) else {
                     continue;
@@ -5650,7 +6475,25 @@ impl RenderGraph {
                 surface.color(ViewportId(u32::try_from(index).unwrap_or(u32::MAX)))
             });
             let view = shared_view.or(surface_view.as_ref()).unwrap_or(caller);
-            {
+            if key.pass == PassKind::SolidSurface {
+                let (Some(pipeline), Some(row)) =
+                    (solid_surface.as_ref(), slot.solid_surface.as_ref())
+                else {
+                    continue;
+                };
+                let size = view.texture().size();
+                if row.extent() != [size.width, size.height]
+                    || (!bound
+                        && slots_on_texture(registry, gpu, slot.target.texture())
+                            .any(|other| other != index))
+                {
+                    continue;
+                }
+                pipeline.encode(&mut encoder, view, row);
+                if let Some(begun) = frame_passes.get_mut(index) {
+                    *begun = true;
+                }
+            } else {
                 if let Some(begun) = frame_passes.get_mut(index) {
                     *begun = true;
                 }
@@ -5668,12 +6511,18 @@ impl RenderGraph {
                     ..Default::default()
                 });
                 if !stale {
-                    pass.set_pipeline(pipeline);
-                    if let Some(ray) = slot
+                    let ray = slot
                         .ray
                         .as_ref()
-                        .filter(|_| key.pass == PassKind::VolumeRaycast)
-                    {
+                        .filter(|_| key.pass == PassKind::VolumeRaycast);
+                    let [_, signed] = ray_sources;
+                    let pipeline = if ray.is_some_and(|bound| bound.signed) {
+                        &signed.pipeline
+                    } else {
+                        pipeline
+                    };
+                    pass.set_pipeline(pipeline);
+                    if let Some(ray) = ray {
                         pass.set_bind_group(0, &ray.bind_uniform, &[]);
                         pass.set_bind_group(1, &ray.bind_source, &[]);
                     } else if let Some(slab) =
@@ -5692,6 +6541,16 @@ impl RenderGraph {
                         pass.set_bind_group(1, &slot.bind_source, &[]);
                     }
                     pass.draw(0..3, 0..1);
+                    if let (Some(pipeline), Some((stamp, bind))) =
+                        (ortho_overlay_pipeline.as_ref(), slot.ortho_overlay.as_ref())
+                        && state.orthographic
+                        && state.held_plane == Some(*stamp)
+                    {
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(0, &slot.bind_uniform, &[]);
+                        pass.set_bind_group(1, bind, &[]);
+                        pass.draw(0..3, 0..1);
+                    }
                 }
             }
             encoded += 1;
@@ -5700,10 +6559,44 @@ impl RenderGraph {
             }
         }
         let mut fusion_passes = 0_u32;
-        if let Some(view) = fusion.as_mut()
-            && view.needs_encode()
-        {
-            fusion_passes = view.encode(&mut encoder);
+        let mut drawn_fusion = false;
+        if let Some(view) = fusion.as_mut() {
+            if let Some(copy) = fusion_surface.as_ref() {
+                if let Some(index) = fusion_copy {
+                    let attached =
+                        frame_textures
+                            .get(index)
+                            .and_then(Option::as_ref)
+                            .map(|frame| {
+                                frame
+                                    .texture
+                                    .create_view(&wgpu::TextureViewDescriptor::default())
+                            });
+                    let shared = volume_surface
+                        .as_ref()
+                        .and_then(|surface| surface.color(copy.target.viewport));
+                    if let Some(target) = shared.or(attached.as_ref()).filter(|target| {
+                        let size = target.texture().size();
+                        [size.width, size.height] == copy.target.extent
+                    }) {
+                        if view.needs_encode() {
+                            fusion_passes = view.encode(&mut encoder);
+                        }
+                        copy.encode(&mut encoder, target);
+                        if let Some(drew) = frame_passes.get_mut(index) {
+                            *drew = true;
+                        }
+                        if let Some(state) = registry.states.get_mut(index).and_then(Option::as_mut)
+                        {
+                            state.dirty.clear();
+                        }
+                        drawn_fusion = true;
+                        encoded += 1;
+                    }
+                }
+            } else if view.needs_encode() {
+                fusion_passes = view.encode(&mut encoder);
+            }
         }
         if encoded == 0 && fusion_passes == 0 {
             for held in frame_textures.iter_mut() {
@@ -5731,6 +6624,9 @@ impl RenderGraph {
             if let Some(texture) = held.take() {
                 ctx.queue().present(texture);
             }
+        }
+        if drawn_fusion && let Some(copy) = fusion_surface.as_mut() {
+            copy.drawn = Some(copy.stamp);
         }
         FrameOutcome::Submitted {
             viewports: encoded,
@@ -5765,20 +6661,181 @@ impl RenderGraph {
         adapter: &ResolvedAdapter,
         request: &FusionRequest<'_>,
     ) -> Result<(), FusionError> {
-        if matches!(ctx.state(), crate::gpu::DeviceState::Lost(_)) {
+        if self.fusion_surface.is_some() {
             return Err(FusionError::Unavailable);
         }
-        let decision = {
-            let view = self.fusion.as_ref();
-            let dirty = view.map(|view| view.dirty()).unwrap_or(Dirty::full());
-            let stamp = view.map(|view| view.stamp());
-            let uid = view.and_then(|view| view.uid());
-            fusion::decide(self.tier, request, dirty, stamp.as_ref(), uid)
+        self.stage_fusion(ctx, adapter, request, None)
+            .map_err(|error| match error {
+                FusionViewportError::Fusion(error) => error,
+                _ => FusionError::Unavailable,
+            })
+    }
+
+    /// Stage fusion for a cell that already owns a configured GPU surface.
+    ///
+    /// The copy runs in the same submission as the two fusion passes. A
+    /// failed acquisition leaves the stamp pending and the old pixels held.
+    /// The source ids identify two immutable resident lifetimes in back,
+    /// then front order. Replace an id whenever that volume changes.
+    /// `budget_bytes` is the worker's available allowance after accounting
+    /// for its resident sources.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FusionViewportError`] for a conflicting cell, absent surface, invalid
+    /// extent or fusion input that the existing provider cannot stage.
+    pub fn show_fusion_viewport(
+        &mut self,
+        ctx: &GpuContext,
+        adapter: &ResolvedAdapter,
+        target: FusionViewportTarget,
+        source_ids: [u64; 2],
+        request: &FusionRequest<'_>,
+        budget_bytes: u64,
+    ) -> Result<FusionViewportStamp, FusionViewportError> {
+        if self.tier == Tier::Cpu {
+            return Err(FusionError::TierCUnavailable.into());
+        }
+        if self
+            .fusion_surface
+            .as_ref()
+            .is_some_and(|held| held.target.viewport != target.viewport)
+        {
+            return Err(FusionViewportError::InUse);
+        }
+        if self.fusion_surface_extent(target.viewport) != Some(target.extent) {
+            return Err(FusionViewportError::Surface);
+        }
+        let rect = target.fitted_rect(request.plane)?;
+        let held_stamp = self.fusion.as_ref().map(FusionGpu::stamp);
+        let replaces_texture = self
+            .fusion
+            .as_ref()
+            .is_none_or(|held| !held.matches_extent(request.plane));
+        self.stage_fusion(ctx, adapter, request, Some((source_ids, budget_bytes)))?;
+        let view = self.fusion.as_ref().ok_or(FusionError::Unavailable)?;
+        if let Some(held) = self.fusion_surface.as_ref()
+            && held.target == target
+            && held_stamp == Some(view.stamp())
+        {
+            return Ok(held.stamp);
+        }
+        self.fusion_revision = self.fusion_revision.wrapping_add(1);
+        let stamp = FusionViewportStamp(self.fusion_revision);
+        if let Some(held) = self.fusion_surface.as_mut() {
+            if replaces_texture {
+                held.replace_source(ctx, view.output());
+            }
+            held.target = target;
+            held.stamp = stamp;
+            held.rect = rect;
+        } else {
+            self.fusion_surface = Some(FusionSurfacePass::new(
+                ctx,
+                self.format,
+                target,
+                stamp,
+                rect,
+                view.output(),
+            ));
+        }
+        Ok(stamp)
+    }
+
+    /// The fitted rectangle for the exact graph presentation stamp.
+    ///
+    /// The WebGL2 worker also confirms its private surface copy before
+    /// publishing a reply. A failed copy dirties the row for another tick.
+    #[must_use]
+    pub fn presented_fusion_rect(&self, stamp: FusionViewportStamp) -> Option<[f32; 4]> {
+        self.presented_fusion_facts(stamp).map(|facts| facts.rect)
+    }
+
+    /// The rectangle and source absence counts for the exact presented grid.
+    ///
+    /// The WebGL2 caller confirms its private surface copy before reporting
+    /// these facts outside the graph.
+    #[must_use]
+    pub fn presented_fusion_facts(&self, stamp: FusionViewportStamp) -> Option<FusionPresentation> {
+        let pass = self.fusion_surface.as_ref()?;
+        if pass.stamp != stamp
+            || pass.drawn != Some(stamp)
+            || self.fusion_surface_extent(pass.target.viewport) != Some(pass.target.extent)
+            || self.slot_state(pass.target.viewport).ok()?.dirty.any()
+        {
+            return None;
+        }
+        Some(FusionPresentation {
+            rect: pass.rect,
+            absent: self.fusion.as_ref()?.absent(),
+        })
+    }
+
+    /// Release the fusion binding if this row owns it.
+    pub fn clear_fusion_viewport(&mut self, viewport: ViewportId) {
+        if self
+            .fusion_surface
+            .as_ref()
+            .is_some_and(|pass| pass.target.viewport == viewport)
+        {
+            self.fusion_surface = None;
+            self.fusion = None;
+            if let Some(state) = self.registry.state_mut(viewport) {
+                state.dirty.camera = true;
+            }
+        }
+    }
+
+    fn fusion_surface_extent(&self, viewport: ViewportId) -> Option<[u32; 2]> {
+        if !self.slot_state(viewport).ok()?.surface_bound {
+            return None;
+        }
+        if let Some(surface) = self.volume_surface.as_ref() {
+            let size = surface.color(viewport)?.texture().size();
+            return Some([size.width, size.height]);
+        }
+        let index = usize::try_from(viewport.0).ok()?;
+        let surface = self.surfaces.get(index)?.as_ref()?;
+        Some([surface.width, surface.height])
+    }
+
+    fn stage_fusion(
+        &mut self,
+        ctx: &GpuContext,
+        adapter: &ResolvedAdapter,
+        request: &FusionRequest<'_>,
+        viewport: Option<([u64; 2], u64)>,
+    ) -> Result<(), FusionViewportError> {
+        if matches!(ctx.state(), crate::gpu::DeviceState::Lost(_)) {
+            return Err(FusionError::Unavailable.into());
+        }
+        let view = self.fusion.as_ref();
+        let dirty = view.map_or_else(Dirty::full, FusionGpu::dirty);
+        let stamp = view.map(FusionGpu::stamp);
+        let uid = view.and_then(FusionGpu::uid);
+        let sources = viewport.map(|(ids, _)| ids);
+        let next = match fusion::decide(self.tier, request, dirty, stamp.as_ref(), uid, sources) {
+            fusion::Decision::Refuse(error) => return Err(error.into()),
+            fusion::Decision::Idle => None,
+            fusion::Decision::Encode(stamp) => Some(stamp),
         };
-        match decision {
-            fusion::Decision::Refuse(err) => Err(err),
-            fusion::Decision::Idle => Ok(()),
-            fusion::Decision::Encode(stamp) => fusion::stage(
+        if let Some((_, limit)) = viewport {
+            let max = ctx.device().limits().max_texture_dimension_2d;
+            if !fusion::plane_fits_limit(request.plane.width, request.plane.height, max) {
+                return Err(FusionError::Unavailable.into());
+            }
+            let required = fusion::viewport_bytes(
+                adapter,
+                self.tier,
+                view,
+                self.format,
+                request.plane,
+                next.as_deref(),
+            )?;
+            fusion::admit_viewport_bytes(required, limit)?;
+        }
+        if let Some(stamp) = next {
+            fusion::stage(
                 ctx,
                 adapter,
                 self.tier,
@@ -5786,8 +6843,9 @@ impl RenderGraph {
                 self.format,
                 request,
                 *stamp,
-            ),
+            )?;
         }
+        Ok(())
     }
 
     /// How many times a fusion bind uploaded volume samples.
@@ -5843,6 +6901,7 @@ fn gpu_binding_ready(kind: PassKind, state: &SlotState, slot: Option<&GpuSlot>) 
         PassKind::VolumeRaycast => slot.and_then(|slot| slot.ray.as_ref()).is_some(),
         PassKind::Slab => slot.and_then(|slot| slot.slab.as_ref()).is_some(),
         PassKind::SegOverlay => slot.and_then(|slot| slot.labelmap.as_ref()).is_some(),
+        PassKind::SolidSurface => slot.and_then(|slot| slot.solid_surface.as_ref()).is_some(),
         PassKind::Stack => state.stored.is_none() || state.stored_uploaded,
     }
 }
@@ -5871,7 +6930,7 @@ fn viewport_is_stale(registry: &Registry, gpu: &[Option<GpuSlot>], index: usize)
                 None => false,
             }
         }
-        PassKind::VolumeRaycast => false,
+        PassKind::VolumeRaycast | PassKind::SolidSurface => false,
         _ => state.content_stale,
     }
 }
@@ -5977,7 +7036,7 @@ fn voi_of(pass: &Pass) -> VoiParams {
         Pass::Stack(stack) => stack.voi,
         Pass::VolumeRaycast(volume) => volume.voi,
         Pass::Slab(slab) => slab.voi,
-        Pass::SegOverlay(_) => VoiParams {
+        Pass::SegOverlay(_) | Pass::SolidSurface => VoiParams {
             center: 0.0,
             width: 1.0,
             slope: 1.0,
@@ -6682,6 +7741,38 @@ fn write_stored_samples(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn both_raycast_shaders_validate_the_packed_colour_uniform() -> Result<(), String> {
+        use wgpu::naga::{TypeInner, front::wgsl, valid};
+
+        for signed in [false, true] {
+            let source = super::ray_module_for(4, signed);
+            let shader = wgsl::parse_str(&source).map_err(|error| error.emit_to_string(&source))?;
+            valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
+                .validate(&shader)
+                .map_err(|error| error.to_string())?;
+            let uniform = shader.global_variables.iter().find_map(|(_, variable)| {
+                variable
+                    .binding
+                    .as_ref()
+                    .filter(|binding| binding.group == 0 && binding.binding == 8)
+                    .map(|_| &shader.types[variable.ty].inner)
+            });
+            let Some(TypeInner::Struct { members, span }) = uniform else {
+                return Err("ray colour uniform is missing".to_owned());
+            };
+            assert_eq!(usize::try_from(*span).ok(), Some(super::RAY_COLOUR_BYTES));
+            assert_eq!(
+                members
+                    .iter()
+                    .map(|member| member.offset)
+                    .collect::<Vec<_>>(),
+                [0, 16]
+            );
+        }
+        Ok(())
+    }
+
     use super::{
         CompiledKey, Dirty, Registry, SlotState, aligned_row_bytes, gpu_binding_ready,
         pipeline_index, slab_mask_bytes, slab_value_bytes,
@@ -7086,6 +8177,34 @@ mod tests {
         let chosen = Upload::preserving_format(Tier::B, missing);
         assert!(chosen.is_ok());
         assert_ne!(chosen.ok(), Some(wgpu::TextureFormat::Rgba8Unorm));
+    }
+
+    #[test]
+    fn a_dirty_bound_peer_blocks_replay_without_consuming_its_dirt() -> Result<(), super::GraphError>
+    {
+        let mut registry = Registry::new(3);
+        let held = registry.register(Pass::VolumeRaycast(any_volume()), StoredRoute::PreApplied)?;
+        let peer = registry.register(Pass::VolumeRaycast(any_volume()), StoredRoute::PreApplied)?;
+        let _inactive =
+            registry.register(Pass::VolumeRaycast(any_volume()), StoredRoute::PreApplied)?;
+        let held_state = registry
+            .state_mut(held)
+            .ok_or(super::GraphError::UnknownViewport)?;
+        held_state.surface_bound = true;
+        held_state.dirty.clear();
+        let peer_state = registry
+            .state_mut(peer)
+            .ok_or(super::GraphError::UnknownViewport)?;
+        peer_state.surface_bound = true;
+
+        assert!(!registry.bound_surfaces_are_clean());
+        let peer_state = registry
+            .state_mut(peer)
+            .ok_or(super::GraphError::UnknownViewport)?;
+        assert!(peer_state.dirty.any());
+        peer_state.dirty.clear();
+        assert!(registry.bound_surfaces_are_clean());
+        Ok(())
     }
 
     #[test]

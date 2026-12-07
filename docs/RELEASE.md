@@ -87,8 +87,9 @@ changelog means one of the two is lying and there is no way to tell which.
 2. The branch is the active `sprint/sNN`, the tree is clean, and the tag does
    not already exist locally or on `origin`.
 3. `bin/ocelli.sh gate --all` is green at this exact HEAD, **including the
-   corpus and the oracle**. A release is the one moment the GPU tier is not
-   optional, and `DEVIATIONS.md` D-04 moves that gate off CI precisely on the
+   corpus and the oracle**, with
+   [equipped viewer verification](../.claude/WORKFLOW.md#equipped-viewer-verification).
+   Deviation D-04 moves the GPU and corpus verification off CI on the
    understanding that it still runs here.
 4. `python3 scripts/verify_ledger.py check-commit HEAD --require-corpus`
    passes, so the evidence is in the commit and not only in someone's memory.

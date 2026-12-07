@@ -189,6 +189,15 @@ export interface SessionVolumeExports extends WasmMemory {
     kind: number,
     boundary: string,
   ): number;
+  volume_stage_remote?(
+    ticket: number,
+    len: number,
+    series: number,
+    instance: number,
+    stack: number,
+    boundary: string,
+    identity: string,
+  ): number;
 }
 
 /**
@@ -205,6 +214,7 @@ export interface VolumeInstanceStaging {
   readonly stack: number;
   readonly kind: 0 | 1;
   readonly boundary?: string;
+  readonly expected?: readonly [study: string, series: string, sop: string];
 }
 
 /**
@@ -236,14 +246,19 @@ export function writeVolumeInstance(
     }
     boundary = staging.boundary;
   }
+  if (staging.expected !== undefined && (staging.kind !== 1 || !wasm.volume_stage_remote)) {
+    throw new OcelliError("InvalidValue", "remote volume staging is unavailable for this request");
+  }
   const ptr = wasm.volume_alloc(bytes.byteLength);
   if (!ptr) throw new OcelliError("AllocationRefused", "volume allocation refused");
   const ticket = wasm.volume_bulk_ticket();
   try {
     new Uint8Array(wasm.memory.buffer, ptr, bytes.byteLength).set(bytes);
-    const staged = wasm.volume_stage(
-      ticket, bytes.byteLength, series, instance, stack, staging.kind, boundary,
-    );
+    const staged = staging.expected !== undefined && wasm.volume_stage_remote
+      ? wasm.volume_stage_remote(
+        ticket, bytes.byteLength, series, instance, stack, boundary, staging.expected.join("\n"),
+      )
+      : wasm.volume_stage(ticket, bytes.byteLength, series, instance, stack, staging.kind, boundary);
     if (!staged) throw new OcelliError("CommitRefused", "volume staging refused");
   } catch (error) { wasm.volume_release_bulk(ticket); throw error; }
 }

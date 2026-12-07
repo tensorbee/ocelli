@@ -28,7 +28,9 @@
 // goes red. The other rows assert the nodes the reply reached, the reasons
 // beside the toggled viewport's notices and the status line.
 
+import assert from "node:assert/strict";
 import { choosePicker } from "./select-picker.mjs";
+import { createFolderRotationReceipt, observeFolderRotationFrame, observeFolderRotationPreview } from "./folder-rotation-case-receipts.mjs";
 import { Buffer } from "node:buffer";
 import http from "node:http";
 import net from "node:net";
@@ -39,7 +41,7 @@ import { fileURLToPath } from "node:url";
 
 import { ensureViewerBinary, longEl, shortEl, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
-import { startSyntheticDicomweb } from "./dicomweb.mjs";
+import { newRemoteObservationPage, startSyntheticDicomweb } from "./dicomweb.mjs";
 
 const FRAME_OF_REFERENCE = "2.25.283000";
 const FETCHED = "The remote instance is fetched and validated. Choose Display to show it. The local image is unchanged.";
@@ -439,18 +441,27 @@ function segmentHolds(words) {
       || (Math.abs(parts[1] - CUT_Y1) <= 1e-9 && Math.abs(parts[3] - CUT_Y0) <= 1e-9));
 }
 
-async function cutGeometry(page, url, folder) {
+async function cutGeometry(page, url, folder, receipt) {
   const link = intercept(page);
   await openLocal(page, url, folder, 2, 2, [], 2);
   await clickCell(page, 0);
-  await page.locator("#toggle-sliceinter").click();
-  await page.waitForFunction(cutVisible, 0, { timeout: 10000 });
-  const cut = await observe(page, 0);
-  await page.locator("#toggle-overlaygrid").click();
-  await page.waitForFunction(gridVisible, 0, { timeout: 10000 });
-  const grid = await observe(page, 0);
+  const rows = {};
+  const click = async (purpose) => {
+    const isCut = purpose === "cut";
+    await page.locator(isCut ? "#toggle-sliceinter" : "#toggle-overlaygrid").click();
+    await page.waitForFunction(isCut ? cutVisible : gridVisible, 0, { timeout: 10000 });
+    rows[purpose] = await observe(page, 0);
+  };
+  if (receipt) {
+    const { waitForHeldGeometry } = await import("./linked-geometry-case-receipts.mjs");
+    await waitForHeldGeometry(page);
+    await receipt.run(page, click);
+  } else {
+    await click("cut");
+    await click("grid");
+  }
   void link;
-  return { cut, grid };
+  return rows;
 }
 
 /** AC3 row 2: two toggled cells beside two more, four cut lines in one body. */
@@ -1004,11 +1015,20 @@ async function greyIdentity(page, url, folder) {
 // scroll down adding 10 without scrolling the frame, a held one-to-one
 // mode refuses entry at a non-quadrant angle and exits to Fit with the
 // named sentence, and the normalised 270 re-enters one to one.
-async function planarRotate(page, url) {
-  await page.goto(url);
-  await page.locator("#source-synthetic").click();
+async function planarRotate(page, url, folder, receipt, packets) {
+  const responses = [];
+  if (receipt) page.on("response", response => {
+    const address = new URL(response.url());
+    if (address.origin === new URL(url).origin && address.pathname === "/preview") responses.push(response);
+  });
+  if (folder) await openLocal(page, url, folder, 1, 1, [[0, 1]], 1);
+  else {
+    await page.goto(url);
+    await page.locator("#source-synthetic").click();
+  }
   await page.waitForFunction(() => viewports.some((vp) => vp.paintedImage), null, { timeout: 20000 });
   await page.waitForTimeout(400);
+  const before = receipt && await observeFolderRotationFrame(page);
   // A pre-rotation length whose label must survive the turn unchanged.
   await page.locator("#tool-length").click();
   const centre = await page.evaluate(() => {
@@ -1029,6 +1049,7 @@ async function planarRotate(page, url) {
     const words = [...viewports[0].dom.ink.querySelectorAll("text")].map((node) => node.textContent);
     return words.find((one) => one && one.trim()) ?? "";
   });
+  await receipt?.reach(page);
   await page.locator("#tool-rotate-planar").click();
   // The AC1 drag, relative to the cell centre so the sweep is the AC's
   // (473, 200) to (473, 100) around (300, 200), that is (+173, 0) to
@@ -1046,6 +1067,7 @@ async function planarRotate(page, url) {
     letters: ["left", "right", "top", "bottom"].map((side) => viewports[0].dom.edges[side].hidden),
     labelAfter: [...viewports[0].dom.ink.querySelectorAll("text")].map((node) => node.textContent).find((one) => one && one.trim()) ?? "",
   }));
+  const dragged = receipt && await observeFolderRotationFrame(page);
   // The wheel, two bursts of 120: 10 degrees each, scroll down adding 10,
   // and the frame under the pointer does not scroll.
   const indexBefore = await page.evaluate(() => viewports[0].viewIndex);
@@ -1055,6 +1077,7 @@ async function planarRotate(page, url) {
   await page.mouse.wheel(0, 120);
   await page.waitForTimeout(150);
   const wheeled = await page.evaluate(() => ({ rotation: viewports[0].rotation, viewIndex: viewports[0].viewIndex }));
+  const settledWheel = receipt && await observeFolderRotationFrame(page);
   // One to one refuses at 350, a non-quadrant angle, with the named sentence.
   await page.locator("#one-to-one").click();
   await page.waitForTimeout(150);
@@ -1096,6 +1119,7 @@ async function planarRotate(page, url) {
   // AC1. The re-entered mode's drawn bytes: the -90 drag lands on the
   // normalised 270 through the round and mod, and the mode must draw the
   // same pixels a direct 270 draws, reached without the sweep.
+  const quadrant = receipt && await observeFolderRotationFrame(page, true);
   const reenteredPixels = await page.evaluate(() => {
     const vp = viewports[0];
     return Array.from(vp.dom.canvas.getContext("2d").getImageData(0, 0, vp.dom.canvas.width, vp.dom.canvas.height).data);
@@ -1116,7 +1140,16 @@ async function planarRotate(page, url) {
     const vp = viewports[0];
     return Array.from(vp.dom.canvas.getContext("2d").getImageData(0, 0, vp.dom.canvas.width, vp.dom.canvas.height).data);
   });
-  return { labelBefore, rotated, indexBefore, wheeled, refused, atQuadrant, held, exited, at270, reentered, reenteredPixels, direct, directEntered, directPixels };
+  const result = { labelBefore, rotated, indexBefore, wheeled, refused, atQuadrant, held, exited, at270,
+    reentered, reenteredPixels, direct, directEntered, directPixels };
+  if (receipt) {
+    assert.deepEqual(planarRotationProblems(result), []);
+    const native = await observeFolderRotationPreview(responses, before);
+    await receipt.finish({ before, dragged, wheeled: settledWheel, quadrant, native,
+      metrics: { cssTurn: "counter-clockwise-30", labelRetained: true, refusal: "multiple of 90",
+        wheelKeepsFrame: true, direct270Equal: true } }, packet => packets.push(packet));
+  }
+  return result;
 }
 
 // F-283 slice B, AC2 and lead ruling 1. The plain magnifier's general
@@ -1958,6 +1991,52 @@ async function mprTurnFitRows(page, url, folder) {
   return { turnedAxial, changed, fits };
 }
 
+function planarRotationProblems(rot) {
+  const found = [];
+  if (Math.abs(rot.rotated.rotation - 330) > 0.5) {
+    found.push(`AC1: the drag left rotation ${rot.rotated.rotation}, not 330 within half a degree`);
+  }
+  const matrix = rot.rotated.stage.match(/matrix\(([^)]+)\)/);
+  const b = matrix ? Number(matrix[1].split(",")[1]) : NaN;
+  if (!(Math.abs(b + 0.5) <= 1e-6)) {
+    found.push(`AC1: the stage transform at 330 degrees reads ${rot.rotated.stage}, not a 30 degree counter-clockwise turn`);
+  }
+  if (!rot.rotated.letters.every((hidden) => hidden)) {
+    found.push(`AC1: the corner letters did not all hide under the non-zero rotation: ${rot.rotated.letters}`);
+  }
+  if (!rot.rotated.labelAfter || rot.rotated.labelAfter !== rot.labelBefore) {
+    found.push(`AC1: the pre-rotation length label changed from ${rot.labelBefore} to ${rot.rotated.labelAfter}`);
+  }
+  if (rot.wheeled.rotation !== 350) {
+    found.push(`AC1: two wheel bursts left rotation ${rot.wheeled.rotation}, not 350 with 10 degrees a burst`);
+  }
+  if (rot.wheeled.viewIndex !== rot.indexBefore) {
+    found.push(`AC1: the wheel scrolled the frame from index ${rot.indexBefore} to ${rot.wheeled.viewIndex} while the rotate tool is active`);
+  }
+  if (rot.refused.mode !== "fit" || !rot.refused.reason.includes("multiple of 90")) {
+    found.push(`AC1: one to one at 350 degrees gave mode ${rot.refused.mode} with reason ${rot.refused.reason}, not Fit with the rotation sentence`);
+  }
+  if (rot.atQuadrant !== 0) found.push(`AC1: the wheel from 350 did not land on the normalised 0 (${rot.atQuadrant})`);
+  if (rot.held.mode !== "one" || !rot.held.backing) {
+    found.push(`AC1: one to one did not enter at the quadrant (mode ${rot.held.mode}, backing ${rot.held.backing})`);
+  }
+  if (rot.exited.mode !== "fit" || rot.exited.rotation !== 330 || !rot.exited.reason.includes("multiple of 90")) {
+    found.push(`AC1: the held mode did not exit to Fit at 330 with the sentence (mode ${rot.exited.mode}, rotation ${rot.exited.rotation}, reason ${rot.exited.reason})`);
+  }
+  if (rot.at270.rotation !== 270) found.push(`AC1: the drag to the -90 direction left ${rot.at270.rotation}, not the normalised 270`);
+  if (rot.reentered.mode !== "one" || rot.reentered.rotation !== 270 || !rot.reentered.backing) {
+    found.push(`AC1: one to one did not re-enter at the normalised 270 (mode ${rot.reentered.mode}, rotation ${rot.reentered.rotation}, backing ${rot.reentered.backing})`);
+  }
+  if (rot.direct !== 270 || rot.directEntered.mode !== "one" || !rot.directEntered.backing) {
+    found.push(`AC1: the direct 270 gave rotation ${rot.direct} with mode ${rot.directEntered.mode} and backing ${rot.directEntered.backing}, not one to one at 270`);
+  }
+  if (rot.reenteredPixels.length !== rot.directPixels.length
+    || rot.reenteredPixels.some((byte, at) => byte !== rot.directPixels[at])) {
+    found.push("AC1: the re-entered one to one at the normalised 270 does not draw the same pixels as a direct 270");
+  }
+  return found;
+}
+
 function problems(rows) {
   const found = [];
   const r1 = rows.oneHolder;
@@ -2237,48 +2316,7 @@ function problems(rows) {
   if (!r8.afterUnchanged) found.push("AC6: removing the toggles changed the drawn grey bytes");
   if (r8.requestAdapter) found.push("AC6: the page names requestAdapter");
   // F-283 slice B, AC1.
-  const rot = rows.planarRotate;
-  if (Math.abs(rot.rotated.rotation - 330) > 0.5) {
-    found.push(`AC1: the drag left rotation ${rot.rotated.rotation}, not 330 within half a degree`);
-  }
-  const matrix = rot.rotated.stage.match(/matrix\(([^)]+)\)/);
-  const b = matrix ? Number(matrix[1].split(",")[1]) : NaN;
-  if (!(Math.abs(b + 0.5) <= 1e-6)) {
-    found.push(`AC1: the stage transform at 330 degrees reads ${rot.rotated.stage}, not a 30 degree counter-clockwise turn`);
-  }
-  if (!rot.rotated.letters.every((hidden) => hidden)) {
-    found.push(`AC1: the corner letters did not all hide under the non-zero rotation: ${rot.rotated.letters}`);
-  }
-  if (!rot.rotated.labelAfter || rot.rotated.labelAfter !== rot.labelBefore) {
-    found.push(`AC1: the pre-rotation length label changed from ${rot.labelBefore} to ${rot.rotated.labelAfter}`);
-  }
-  if (rot.wheeled.rotation !== 350) {
-    found.push(`AC1: two wheel bursts left rotation ${rot.wheeled.rotation}, not 350 with 10 degrees a burst`);
-  }
-  if (rot.wheeled.viewIndex !== rot.indexBefore) {
-    found.push(`AC1: the wheel scrolled the frame from index ${rot.indexBefore} to ${rot.wheeled.viewIndex} while the rotate tool is active`);
-  }
-  if (rot.refused.mode !== "fit" || !rot.refused.reason.includes("multiple of 90")) {
-    found.push(`AC1: one to one at 350 degrees gave mode ${rot.refused.mode} with reason ${rot.refused.reason}, not Fit with the rotation sentence`);
-  }
-  if (rot.atQuadrant !== 0) found.push(`AC1: the wheel from 350 did not land on the normalised 0 (${rot.atQuadrant})`);
-  if (rot.held.mode !== "one" || !rot.held.backing) {
-    found.push(`AC1: one to one did not enter at the quadrant (mode ${rot.held.mode}, backing ${rot.held.backing})`);
-  }
-  if (rot.exited.mode !== "fit" || rot.exited.rotation !== 330 || !rot.exited.reason.includes("multiple of 90")) {
-    found.push(`AC1: the held mode did not exit to Fit at 330 with the sentence (mode ${rot.exited.mode}, rotation ${rot.exited.rotation}, reason ${rot.exited.reason})`);
-  }
-  if (rot.at270.rotation !== 270) found.push(`AC1: the drag to the -90 direction left ${rot.at270.rotation}, not the normalised 270`);
-  if (rot.reentered.mode !== "one" || rot.reentered.rotation !== 270 || !rot.reentered.backing) {
-    found.push(`AC1: one to one did not re-enter at the normalised 270 (mode ${rot.reentered.mode}, rotation ${rot.reentered.rotation}, backing ${rot.reentered.backing})`);
-  }
-  if (rot.direct !== 270 || rot.directEntered.mode !== "one" || !rot.directEntered.backing) {
-    found.push(`AC1: the direct 270 gave rotation ${rot.direct} with mode ${rot.directEntered.mode} and backing ${rot.directEntered.backing}, not one to one at 270`);
-  }
-  if (rot.reenteredPixels.length !== rot.directPixels.length
-    || rot.reenteredPixels.some((byte, at) => byte !== rot.directPixels[at])) {
-    found.push("AC1: the re-entered one to one at the normalised 270 does not draw the same pixels as a direct 270");
-  }
+  found.push(...planarRotationProblems(rows.planarRotate));
   // D5. AC2 and lead ruling 1: the plain magnifier's general branch at a
   // non-quadrant rotation.
   const magRow = rows.magRotated;
@@ -2556,9 +2594,89 @@ function relay(port, nativePort) {
   });
 }
 
-async function main() {
+async function folderLens() {
+  const runId = process.env.OCELLI_WORKFLOW_RECEIPTS_RUN;
+  const boundBinary = process.env.OCELLI_WORKFLOW_RECEIPTS_BINARY;
+  if (runId) assert(boundBinary, "named Folder Lens needs the frozen release viewer");
+  const binary = runId ? boundBinary : await ensureViewerBinary("release", true);
+  const { folderFixture, folderLensControl, folderLensReceipt, nativeFolderLensPreviews, observeFolderLens,
+    verifyFolderLens } = await import("./folder-lens-case-receipts.mjs");
+  const { observeImagesControl } = await import("./rendered-workflows.mjs");
   const { chromium } = await loadPlaywright();
-  const binary = await ensureViewerBinary("release", true);
+  const folder = mkdtempSync(join(tmpdir(), "ocelli-f283-folder-lens-"));
+  let viewer, browser;
+  try {
+    writeFileSync(join(folder, folderFixture), volumeSlice(0));
+    viewer = await startViewer(binary);
+    const receipt = runId && await folderLensReceipt({ runId, binary, viewerUrl: viewer.url,
+      assets: JSON.parse(readFileSync(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8")) });
+    browser = await chromium.launch({ headless: true });
+    const page = await newRemoteObservationPage(browser, { viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 2 });
+    const responses = [];
+    page.on("response", response => {
+      const address = new URL(response.url());
+      if (address.origin === new URL(viewer.url).origin && address.pathname === "/preview") responses.push(response);
+    });
+    await page.goto(viewer.url);
+    const folderControl = await observeImagesControl(page, viewer.url, page, "#source-folder");
+    const [chooser] = await Promise.all([page.waitForEvent("filechooser"), page.locator("#source-folder").click()]);
+    await chooser.setFiles(folder);
+    await page.locator("#series-list button", { hasText: "#1" }).waitFor({ state: "visible" });
+    await page.waitForFunction(() => Boolean(activeViewport().paintedImage), null, { timeout: 20000 });
+    // The ordinary lens fixture uses unrotated scale 1 so source samples
+    // have an independent analytic mapping. This only sets the view scale.
+    await page.evaluate(() => {
+      const vp = activeViewport();
+      vp.zoomMode = "free";
+      vp.scale = 1;
+      layoutViewport(vp);
+    });
+    const ready = await observeFolderLens(page, "ready");
+    await page.locator("#tool-length").click();
+    await choosePicker(page, page.locator("#lens-factor"), "2");
+    const control = await observeImagesControl(page, viewer.url, page, folderLensControl);
+    await page.locator(folderLensControl).click();
+    const armed = { pressed: await page.locator(folderLensControl).getAttribute("aria-pressed"),
+      armed: await page.evaluate(() => activeViewport().lensArmed) };
+    const at = await page.evaluate(() => imageToClient(activeViewport(), { x: 14.5, y: 16.5 }));
+    await page.mouse.click(Math.round(at.x), Math.round(at.y));
+    const placed = await observeFolderLens(page, "placed");
+    await page.locator("#invert").click();
+    const inverted = await observeFolderLens(page, "inverted", placed);
+    await page.locator(folderLensControl).click();
+    const removed = await observeFolderLens(page, "removed", inverted);
+    const previews = await nativeFolderLensPreviews(responses, placed);
+    const witness = { folderControl, control, ready, armed, placed, inverted, removed, previews };
+    if (receipt) await receipt.finish(witness);
+    else verifyFolderLens(witness);
+  } finally {
+    try { await browser?.close(); }
+    finally {
+      try { if (viewer) await stopByPid(viewer.pid); }
+      finally { rmSync(folder, { recursive: true, force: true }); }
+    }
+  }
+}
+
+async function main() {
+  if (process.argv.includes("--folder-lens")) {
+    assert.deepEqual(process.argv.slice(2), ["--folder-lens"]);
+    await folderLens();
+    return;
+  }
+  const { chromium } = await loadPlaywright();
+  const runId = process.env.OCELLI_WORKFLOW_RECEIPTS_RUN;
+  const boundBinary = process.env.OCELLI_WORKFLOW_RECEIPTS_BINARY;
+  const mpeg2Scrubber = process.env.OCELLI_F262_MPEG2_SCRUBBER;
+  if (mpeg2Scrubber !== undefined) {
+    assert.equal(mpeg2Scrubber, "1");
+    assert(runId, "MPEG-2 named cases require the frozen view-tools/default run");
+  }
+  if (runId) {
+    assert.deepEqual(process.argv.slice(2), []);
+    assert(boundBinary, "named linked geometry needs the frozen release viewer");
+  }
+  const binary = runId ? boundBinary : await ensureViewerBinary("release", true);
   const folder = mkdtempSync(join(tmpdir(), "ocelli-f283-"));
   const localServer = await startViewer(binary);
   const remotePort = await freePort();
@@ -2578,12 +2696,19 @@ async function main() {
   const proxy = await relay(remotePort, nativePort);
   const browser = await chromium.launch({ headless: true });
   const rows = {};
+  let receipt;
+  const packets = [];
   try {
+    if (runId) {
+      const { createLinkedObserver } = await import("./linked-geometry-case-receipts.mjs");
+      receipt = createLinkedObserver(runId, binary,
+        JSON.parse(readFileSync(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8")), localServer.url);
+    }
     writeFolder(folder);
     // Each scenario runs on its own page, closed when its row is taken, so
     // a scenario's pending loads never compete with the next one's.
     const run = async (scenario, options) => {
-      const page = await browser.newPage({ viewport: { width: 1600, height: 1000 }, ...options });
+      const page = await newRemoteObservationPage(browser, { viewport: { width: 1600, height: 1000 }, ...options });
       page.on("pageerror", (error) => console.error("page error", error.message));
       page.on("console", (message) => { if (message.type() === "error") console.error("console", message.text()); });
       try {
@@ -2611,7 +2736,7 @@ async function main() {
     console.log(`AC18: imageless outlined cell, body ref ${rows.imagelessActive.body.refLines} cut ${rows.imagelessActive.body.cutCells}, local cell keeps cut ${rows.imagelessActive.cell0.cut}`);
     const geometryFolder = mkdtempSync(join(tmpdir(), "ocelli-f283-geo-"));
     writeGeometryFolder(geometryFolder);
-    rows.cutGeometry = await run((page) => cutGeometry(page, localServer.url, geometryFolder));
+    rows.cutGeometry = await run((page) => cutGeometry(page, localServer.url, geometryFolder, receipt));
     rmSync(geometryFolder, { recursive: true, force: true });
     console.log(`D1: cut ${rows.cutGeometry.cut.cutLines.at(-1)?.[1]?.join(" | ")}, grid ${rows.cutGeometry.grid.gridLines.at(-1)?.join(" | ")}`);
     const volumeFolder = mkdtempSync(join(tmpdir(), "ocelli-f283-volume-"));
@@ -2685,6 +2810,30 @@ async function main() {
     if (!acFindings.some((line) => ac14Prefixes.some((prefix) => line.startsWith(prefix)))) {
       console.log(`AC14: the view controls hold on an F-203 MPR cell, rotate ${rows.mprControls.rotated.rotation} through the stage transform, the lens and the two toggles refusing by name with no request and no worker message sent`);
     }
+    if (receipt && acFindings.length === 0 && !process.exitCode) {
+      await receipt.finish(packet => packets.push(packet));
+      const rotationFolder = mkdtempSync(join(tmpdir(), "ocelli-f283-folder-rotate-"));
+      try {
+        writeVolumeFolder(rotationFolder);
+        const rotation = await createFolderRotationReceipt({ runId, binary, viewerUrl: localServer.url,
+          assets: JSON.parse(readFileSync(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8")) });
+        await run(page => planarRotate(page, localServer.url, rotationFolder, rotation, packets), { deviceScaleFactor: 1 });
+      } finally {
+        rmSync(rotationFolder, { recursive: true, force: true });
+      }
+      if (mpeg2Scrubber) {
+        const { observeMpeg2Scrubbers } = await import("./mpeg2-scrubber-case-receipts.mjs");
+        await observeMpeg2Scrubbers({ runId, binary, url: localServer.url, run,
+          assets: JSON.parse(readFileSync(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8")),
+          mpeg2Assets: JSON.parse(readFileSync(process.env.OCELLI_F262_MPEG2_ASSETS, "utf8")),
+          fixtureRoot: process.env.OCELLI_F262_MPEG2_FIXTURES, fixtureAuthority: {
+            mode: process.env.OCELLI_F262_MPEG2_FIXTURE_AUTHORITY,
+            profile: process.env.OCELLI_F262_MPEG2_FIXTURE_PROFILE,
+            sha256: process.env.OCELLI_F262_MPEG2_FIXTURE_AUTHORITY_SHA256,
+            manifestPath: process.env.OCELLI_F262_MPEG2_FIXTURE_MANIFEST,
+          } }, packet => packets.push(packet));
+      }
+    }
   } finally {
     await browser.close();
     await stopByPid(localServer.pid);
@@ -2699,6 +2848,7 @@ async function main() {
     process.exitCode = 1;
     return;
   }
+  for (const packet of packets) console.log(packet);
   console.log("view tools: slice intersection, the overlay grid, the shared hide paths, the refusals, planar rotate and the lens hold");
 }
 

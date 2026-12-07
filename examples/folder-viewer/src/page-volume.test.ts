@@ -27,7 +27,7 @@
 import { readFileSync } from "node:fs";
 import { createContext, runInContext } from "node:vm";
 import * as ts from "typescript";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 const html = readFileSync(new URL("./page.html", import.meta.url), "utf8");
 const source = html.slice(html.lastIndexOf("<script>") + 8, html.lastIndexOf("</script>"));
@@ -39,12 +39,30 @@ const constants = new Map(declarations
   .map(node => [node.name.getText(parsed), node.getText(parsed)]));
 
 function page(names: string[], globals: Record<string, unknown> = {}) {
-  const context = createContext({ Error, Number, Map, Set, Array, Object, Promise, JSON, Math, Boolean, String, isNaN, parseInt, parseFloat, ...globals });
+  if (names.some(name => [
+    "showIndex", "syncRemoteMprScrubber", "volumeSetMode", "volumeThicknessCommit", "volumeTrap",
+    "volumeFusionEnter", "volumeFusionSync", "syncVolumeBar",
+  ].includes(name))) {
+    names = [...new Set([...names, "volumeBetweenOwns"])];
+  }
+  if (names.some(name => ["volumeBetweenToggle", "syncVolumeBar"].includes(name))) {
+    names = [...new Set([...names, "volumeFusionOwns", "volumeSegOwns", "mprSegState"])];
+  }
+  if (names.includes("volumeSeriesId")) names = [...names, "volumeNextSeriesId"];
+  if (names.includes("changeMprSeg")) names = [...new Set([...names, "canChangeMprSeg", "volumeBetweenOwns"])];
+  if (names.some(name => ["volumeConstructCell", "volumeSendPlane", "volumeSendWindow", "volumeSendProbe", "volumeLeaveCell"].includes(name))) {
+    names = [...new Set([...names, "volumeViewportSeries"])];
+  }
+  if (names.some(name => ["loadSeries", "volumeSetMode", "volumeLeaveCell", "volumePrepareCell"].includes(name))) {
+    names = [...new Set([...names, "volumeFusionSourceLeaving", "volumeFusionLeave"])];
+  }
+  if (names.includes("onPointerDown")) names = [...new Set([...names, "beginSegGesture"])];
+  const context = createContext({ remoteOwners: new Map(), remoteOwnerAt: () => null, remoteReadingActive: () => false, remotePendingAt: () => false, Error, AbortController, Number, Map, Set, Array, Object, Promise, JSON, Math, Boolean, String, isNaN, parseInt, parseFloat, viewports: [], activeCell: -1, retireSegFile: vi.fn(), segEditGesture: null, segEditJob: null, syncSegEditor: vi.fn(), cancelSegGesture: vi.fn(), hideSegCursor: vi.fn(), acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null, remoteConfigSettled: true, remoteStagedMeta: null, remoteStagedReading: null, ...globals });
   for (const [name, text] of constants) {
-    if (names.includes(name) && name.startsWith("VOLUME_")) runInContext(text, context);
+    if (names.includes(name) && /^(VOLUME|FUSION)_/.test(name)) runInContext(text, context);
   }
   for (const name of names) {
-    if (!name.startsWith("VOLUME_")) {
+    if (!/^(VOLUME|FUSION)_/.test(name)) {
       const text = functions.get(name) ?? constants.get(name);
       if (!text) throw new Error("missing actual page function " + name);
       runInContext(text, context);
@@ -55,6 +73,764 @@ function page(names: string[], globals: Record<string, unknown> = {}) {
     return fn(...args);
   } };
 }
+
+describe("F251 MPR segmentation publication", () => {
+  it("offers Surface Segmentation as an overlay and isolates its outline style", () => {
+    const surface = { file: { name: "mesh.dcm" }, info: { overlayKind: "surface", seriesUid: "1.2.3" } };
+    const binary = { file: { name: "mask.dcm" }, info: { overlayKind: "seg-binary" } };
+    const acquired = {
+      file: { name: "slice.dcm" }, info: { seriesUid: "1.2.4", frames: 1, modality: "CT" },
+    };
+    const series = new Map<string, unknown>();
+    let offered: unknown;
+    const picker = {
+      rows: [binary, surface], binaryStyle: "both",
+      file: { value: "1", disabled: false }, style: { value: "both", disabled: false },
+      apply: { disabled: false }, clear: { disabled: false },
+    };
+    const p = page(["groupSeries", "numeric", "syncAcquiredSegPicker", "mprCell"], {
+      FRAME_LIST_CAP: 100, seriesList: [], seriesByKey: series, drawable: () => true,
+      videoImage: () => false, showAcquiredSegPicker: (rows: unknown) => { offered = rows; },
+      activeViewport: () => null, acquiredSegControls: picker,
+    });
+    p.call("groupSeries", [acquired, surface, binary]);
+    expect([...series.keys()]).toEqual(["uid:1.2.4"]);
+    expect(offered).toEqual([surface, binary]);
+    p.call("syncAcquiredSegPicker");
+    expect(picker.style).toEqual({ value: "outline", disabled: true });
+    picker.file.value = "0";
+    p.call("syncAcquiredSegPicker");
+    expect(picker.style).toEqual({ value: "both", disabled: false });
+  });
+
+  it("changes the accepted revision only for the current cell, generation and residency", async () => {
+    const vp = {
+      cell: 2, mprMode: "oblique", mprGeneration: 3, mprResidency: 7,
+      mprFacts: { width: 4 }, mprShownSnap: { mode: "oblique" },
+      mprSeg: { selected: true, generation: 3, residencyId: 7, revision: 4 },
+    };
+    const buffer = new ArrayBuffer(5);
+    const controls = {
+      rows: [{ file: { size: 5, arrayBuffer: async () => buffer } }],
+      file: { value: "0" }, style: { value: "both" }, notice: { textContent: "" },
+    };
+    let response: ((value: unknown) => void) | undefined;
+    let sent: unknown;
+    let transferred: unknown;
+    const betweenOwnership: unknown[] = [];
+    const p = page(["changeMprSeg", "mprSegState", "mprCell", "volumeSegOwns"], {
+      syncVolumeBar: (target: unknown) => {
+        expect(target).toBe(vp);
+        betweenOwnership.push(p.call("volumeSegOwns", target));
+      },
+      acquiredSegControls: controls, volumeNextId: 1, remoteOwns: () => false,
+      volumeViewportSeries: () => 5, syncAcquiredSegPicker: () => undefined, volumeSchedule: () => undefined,
+      volumeSend: (message: unknown, transfer: unknown, reply: (value: unknown) => void) => {
+        sent = message;
+        transferred = transfer;
+        response = reply;
+        return true;
+      },
+    });
+    const request = p.call("changeMprSeg", vp, controls, false);
+    await vi.waitFor(() => expect(response).toBeTypeOf("function"));
+    expect(sent).toMatchObject({
+      kind: "seg-selection", viewport: 2, generation: 3, residencyId: 7,
+      series: 5, expectedRevision: 4, style: 3, buffer,
+    });
+    expect(transferred).toEqual([buffer]);
+    response?.({ ok: false, name: "seg-source" });
+    await request;
+    expect(vp.mprSeg.revision).toBe(4);
+    expect(controls.notice.textContent).toContain("seg-source");
+    expect(betweenOwnership).toEqual([true, true]);
+
+    const cleared = p.call("changeMprSeg", vp, controls, true);
+    expect(sent).toMatchObject({ style: 0, expectedRevision: 4 });
+    expect(transferred).toBeNull();
+    response?.({ ok: true, viewport: 2, generation: 3, residencyId: 7, series: 5, segRevision: 5 });
+    await cleared;
+    expect(vp.mprSeg).toMatchObject({ revision: 5, selected: false });
+    expect(betweenOwnership.slice(-2)).toEqual([true, false]);
+
+    response = undefined;
+    const afterReplace = p.call("changeMprSeg", vp, controls, false);
+    await vi.waitFor(() => expect(response).toBeTypeOf("function"));
+    vp.mprGeneration += 1;
+    (response as typeof response | ((value: unknown) => void))?.({
+      ok: true, viewport: 2, generation: 3, residencyId: 7, series: 5, segRevision: 6,
+    });
+    await afterReplace;
+    expect(p.call("mprSegState", vp)).toBeNull();
+    expect(vp.mprSeg.revision).toBe(5);
+    expect(betweenOwnership.slice(-2)).toEqual([true, false]);
+
+    response = undefined;
+    const applied = p.call("changeMprSeg", vp, controls, false);
+    await vi.waitFor(() => expect(response).toBeTypeOf("function"));
+    expect(sent).toMatchObject({ generation: 4, expectedRevision: 0, style: 3 });
+    (response as typeof response | ((value: unknown) => void))?.({
+      ok: true, viewport: 2, generation: 4, residencyId: 7, series: 5, segRevision: 1,
+    });
+    await applied;
+    expect(vp.mprSeg).toMatchObject({ selected: true, generation: 4, residencyId: 7, revision: 1 });
+    expect(betweenOwnership).toEqual([true, true, true, false, true, false, true, true]);
+  });
+
+  it("applies camera and resize receipts only to the current opaque surface", () => {
+    const control = { azimuthDeg: 180, elevationDeg: 0, panXmm: 2, panYmm: 0, zoom: 1.5 };
+    const state = { generation: 3, residencyId: 7, revision: 4, solid: true, box: [200, 200] };
+    const vp = {
+      cell: 2, mprMode: "solid", mprGeneration: 3, mprResidency: 7, mprSeg: state,
+      mprShownSnap: { mode: "solid", controls: null, ray: {} },
+    };
+    const messages: unknown[] = [];
+    const callbacks: Array<(reply: unknown) => void> = [];
+    const layout = vi.fn();
+    const p = page(["volumeSendSolid", "mprSegState"], {
+      volumeNextId: 10, volumeViewportSeries: () => 5, volumeLayout: layout,
+      volumeSend: (message: unknown, _transfer: unknown, callback: (reply: unknown) => void) => {
+        messages.push(message);
+        callbacks.push(callback);
+        return true;
+      },
+    });
+    const accepted = {
+      ok: true, viewport: 2, generation: 3, series: 5,
+      residencyId: 7, segRevision: 4, millimetresPerPixel: 0.2,
+    };
+    p.call("volumeSendSolid", vp, "solid-camera", control);
+    p.call("volumeSendSolid", vp, "solid-camera", { ...control, zoom: 2 });
+    callbacks.shift()?.({ ...accepted, id: 10 });
+    expect(vp.mprShownSnap.controls).toBeNull();
+    callbacks.shift()?.({ ...accepted, id: 11 });
+    expect(vp.mprShownSnap.controls).toMatchObject({ zoom: 2 });
+    expect(messages[1]).toMatchObject({
+      kind: "solid-camera", viewport: 2, generation: 3, series: 5,
+      residencyId: 7, expectedRevision: 4, zoom: 2,
+    });
+    p.call("volumeSendSolid", vp, "solid-resize", { width: 330, height: 250, dpr: 2 });
+    callbacks.shift()?.({ ...accepted, id: 12 });
+    expect(layout).toHaveBeenCalledOnce();
+    expect(state.box).toEqual([330, 250]);
+    p.call("volumeSendSolid", vp, "solid-resize", { width: 600, height: 250, dpr: 2 });
+    vp.mprGeneration += 1;
+    callbacks.shift()?.({ ...accepted, id: 13 });
+    expect(layout).toHaveBeenCalledOnce();
+    expect(state.box).toEqual([330, 250]);
+  });
+
+  it("preserves a replacement surface when an older recovery fallback arrives", () => {
+    const plane = { mode: "acquired", index: 0, rotation: 0 };
+    const solid = { mode: "solid", rotation: 0 };
+    const selection = { generation: 3, residencyId: 7, revision: 5, selected: true, solid: true, plane };
+    const vp = {
+      cell: 2, mprMode: "solid", mprGeneration: 3, mprResidency: 7,
+      mprSeg: selection, mprShownSnap: solid,
+    };
+    const restore = vi.fn();
+    const status = { textContent: "" };
+    const p = page(["volumeSolidFallback", "mprSegState", "mprCell"], {
+      viewports: [null, null, vp], volumeViewportSeries: () => 5, volumeRefusalRestore: restore, status,
+    });
+    const fallback = { viewport: 2, generation: 3, series: 5, residencyId: 7, segRevision: 5 };
+    p.call("volumeSolidFallback", { ...fallback, generation: 2 });
+    p.call("volumeSolidFallback", { ...fallback, segRevision: 4 });
+    expect(vp.mprShownSnap).toBe(solid);
+    expect(selection.selected).toBe(true);
+    expect(restore).not.toHaveBeenCalled();
+    p.call("volumeSolidFallback", fallback);
+    expect(vp.mprShownSnap).toBe(plane);
+    expect(selection.selected).toBe(false);
+    expect(restore).toHaveBeenCalledWith(vp);
+    expect(status.textContent).toContain("orthographic plane is shown");
+  });
+});
+
+describe("F255 3D volume presentation", () => {
+  it.each(["resolve", "reject"])("a retired file read cannot %s into the replacement stage", async (settle) => {
+    let settleOld!: (bytes: ArrayBuffer) => void;
+    let clearOld!: (error: Error) => void;
+    let settleNew!: (bytes: ArrayBuffer) => void;
+    const oldFile = { arrayBuffer: () => new Promise<ArrayBuffer>((resolve, reject) => {
+      settleOld = resolve;
+      clearOld = reject;
+    }) };
+    const newFile = { arrayBuffer: () => new Promise<ArrayBuffer>((resolve) => { settleNew = resolve; }) };
+    const stages = new Map();
+    const waiters = new Map();
+    const constructed: number[] = [];
+    const notices: string[] = [];
+    const p = page(["volumeStageSeries", "volumeDispose", "mprCell"], {
+      volumeRaf: 0, volumeWorker: null, volumeClearRemoteCohorts: () => undefined, volumePending: new Map(),
+      volumeStagedKeys: stages, volumeStageWaiters: waiters, volumeSeriesIds: new Map(),
+      seriesOf: (vp: { file: unknown }) => ({ images: [{ file: vp.file }] }),
+      volumeStagePlan: () => [{ instance: 0, stack: 0 }], volumeSeriesId: () => 5, volumeNextId: 1,
+      volumeSend: (_message: unknown, _transfer: unknown, reply: (value: unknown) => void) => reply({ ok: true }),
+      volumeConstructCell: (vp: { cell: number }) => constructed.push(vp.cell),
+      volumeSentence: (message: string) => notices.push(message),
+    });
+    const cell = (cell: number, file: unknown, generation: number) => ({ cell, mprGeneration: generation, mprMode: "ray", seriesKey: "same", file });
+    const retired = cell(0, oldFile, 1);
+    p.call("volumeStageSeries", retired, 1);
+    p.call("volumeDispose");
+    retired.mprGeneration += 1;
+    p.call("volumeStageSeries", cell(1, newFile, 3), 3);
+    p.call("volumeStageSeries", cell(2, newFile, 4), 4);
+    if (settle === "resolve") settleOld(new ArrayBuffer(1));
+    else clearOld(new Error("retired read"));
+    await Promise.resolve();
+    expect(waiters.get("same")).toHaveLength(1);
+    expect(notices).toEqual([]);
+    settleNew(new ArrayBuffer(1));
+    await Promise.resolve();
+    expect(constructed).toEqual([1, 2]);
+  });
+
+  it.each(["before bytes", "before acknowledgment"])("a joined ray finishes when the first cell leaves %s", async (when) => {
+    let resolveRead!: (bytes: ArrayBuffer) => void;
+    let acknowledge!: (reply: { ok: boolean }) => void;
+    const file = { arrayBuffer: () => new Promise<ArrayBuffer>((resolve) => { resolveRead = resolve; }) };
+    const sent: { viewport: number; generation: number }[] = [];
+    const constructed: number[] = [];
+    const p = page(["volumeStageSeries", "mprCell"], {
+      volumeStagedKeys: new Map(), volumeStageWaiters: new Map(),
+      seriesOf: () => ({ images: [{ file }] }), volumeStagePlan: () => [{ instance: 0, stack: 0 }],
+      volumeSeriesId: () => 5, volumeNextId: 1,
+      volumeSend: (message: { viewport: number; generation: number }, _bytes: unknown, reply: typeof acknowledge) => {
+        sent.push(message);
+        acknowledge = reply;
+      },
+      volumeConstructCell: (vp: { cell: number }) => constructed.push(vp.cell),
+    });
+    const owner = { cell: 0, mprMode: "ray", seriesKey: "same", mprGeneration: 4 };
+    const joined = { ...owner, cell: 1, mprGeneration: 7 };
+    const leave = () => { owner.mprMode = "stack"; owner.mprGeneration += 1; };
+    p.call("volumeStageSeries", owner, 4);
+    p.call("volumeStageSeries", joined, 7);
+    if (when === "before bytes") leave();
+    resolveRead(new ArrayBuffer(1));
+    await Promise.resolve();
+    expect(sent).toMatchObject([when === "before bytes" ? { viewport: 1, generation: 7 } : { viewport: 0, generation: 4 }]);
+    if (when === "before acknowledgment") leave();
+    acknowledge({ ok: true });
+    expect(constructed).toEqual([1]);
+  });
+
+  it("ignores both messages and errors delivered by a retired worker", () => {
+    const workers: Array<{ onerror?: () => void; onmessage?: (event: unknown) => void; terminate: () => void }> = [];
+    const accepted: unknown[] = [];
+    let traps = 0;
+    const p = page(["volumeEnsure", "volumeDispose"], {
+      volumeWorker: null, volumeSpawn: 0, volumeRaf: 0,
+      volumeSeriesIds: new Map(), volumeStagedKeys: new Map(), volumeStageWaiters: new Map(), volumePending: new Map(),
+      volumeClearRemoteCohorts: () => undefined,
+      volumeTrap: () => { traps += 1; }, volumeReply: (message: unknown) => accepted.push(message),
+      Worker: class {
+        constructor() { workers.push(this); }
+        terminate() { /* the queued test events can still be delivered */ }
+      },
+    });
+    p.call("volumeEnsure");
+    const old = workers.at(0);
+    p.call("volumeDispose");
+    old?.onmessage?.({ data: "disposed" });
+    p.call("volumeEnsure");
+    old?.onerror?.();
+    old?.onmessage?.({ data: "replaced" });
+    workers.at(1)?.onmessage?.({ data: "current" });
+    expect(accepted).toEqual(["current"]);
+    expect(traps).toBe(0);
+  });
+
+  it("queues release behind an unacknowledged local construct", () => {
+    const messages: Record<string, unknown>[] = [];
+    let constructed: ((value: unknown) => void) | undefined;
+    const vp = { cell: 0, seriesKey: "old", mprMode: "ray", mprGeneration: 7, mprResidency: 0, dom: {} };
+    const noop = () => undefined;
+    const p = page(["volumeConstructCell", "volumeLeaveCell", "mprCell"], {
+      drag: null, volumeSeriesId: () => 5, volumeNextId: 1, activeCell: 0,
+      clearCursor: noop, syncStage: noop, paintEdges: noop, paintOverlays: noop,
+      scheduleLink: noop, scheduleHistogram: noop, volumeSchedule: noop, currentImage: () => null,
+      volumeSend: (message: Record<string, unknown>, _transfer: unknown, reply: (value: unknown) => void) => {
+        messages.push(message);
+        if (message.kind === "construct") constructed = reply;
+      },
+    });
+    p.call("volumeConstructCell", vp, 7);
+    p.call("volumeLeaveCell", vp);
+    constructed?.({ ok: true, residencyId: 9 });
+    expect(messages).toMatchObject([{ kind: "construct", series: 5, generation: 7 }, { kind: "release", series: 5, generation: 7 }]);
+    expect(vp.mprResidency).toBe(0);
+  });
+
+  it("clears only the matching ray drag when capture is lost", () => {
+    const held = { id: 3, volumeRay: true };
+    const p = page(["volumeLostPointerCapture"], { drag: held });
+    p.call("volumeLostPointerCapture", { pointerId: 4 });
+    expect(p.context.drag).toBe(held);
+    p.call("volumeLostPointerCapture", { pointerId: 3 });
+    expect(p.context.drag).toBeNull();
+  });
+
+  it("takes the surface only for the latest matching generation, camera and volume", () => {
+    const vp = {
+      mprMode: "ray", mprGeneration: 3, mprSendSeq: 5, mprResidency: 7,
+      mprRemote: { shown: false }, mprShownSnap: null, mprPlaneDirty: false,
+      remoteDisplayed: true, dom: { remoteWrap: { hidden: false } },
+    };
+    let shown = 0;
+    let scheduled = 0;
+    const p = page(["volumeRayReply"], {
+      syncStage: () => { shown += 1; }, volumeSchedule: () => { scheduled += 1; },
+      remoteSyncViewportChrome: () => undefined, volumeLayout: () => undefined,
+      paintEdges: () => undefined, paintOverlays: () => undefined,
+    });
+    const reply = { ok: true, kind: "rayFacts", residencyId: 7, residentBricks: 1, totalBricks: 2 };
+    p.call("volumeRayReply", vp, 2, 5, reply);
+    p.call("volumeRayReply", vp, 3, 4, reply);
+    expect(vp.mprRemote.shown).toBe(false);
+    expect(vp.dom.remoteWrap.hidden).toBe(false);
+    expect(shown).toBe(0);
+    p.call("volumeRayReply", vp, 3, 5, reply);
+    expect(vp.mprRemote.shown).toBe(true);
+    expect(vp.dom.remoteWrap.hidden).toBe(true);
+    expect(vp.mprShownSnap).toMatchObject({ mode: "ray", ray: reply });
+    expect(vp.mprPlaneDirty).toBe(true);
+    expect(scheduled).toBe(1);
+  });
+
+  it("keeps an acquired image outside the 3D surface when the initial ray refuses", () => {
+    const vp = { mprMode: "ray", mprGeneration: 3, mprSendSeq: 5, mprResidency: 7, mprShownSnap: null };
+    const replies: unknown[] = [];
+    let returned = 0;
+    const p = page(["volumeRayReply"], {
+      volumeLeaveCell: () => { returned += 1; },
+      volumeRefuseSentence: (reply: unknown) => replies.push(reply),
+    });
+    const refused = { ok: false, name: "ray-capacity", residencyId: 7 };
+    p.call("volumeRayReply", vp, 3, 4, refused);
+    expect(returned).toBe(0);
+    p.call("volumeRayReply", vp, 3, 5, refused);
+    expect(returned).toBe(1);
+    expect(replies).toEqual([refused]);
+  });
+});
+
+describe("F256 3D appearance presentation", () => {
+  function appearancePage() {
+    const messages: Array<{ message: Record<string, unknown>; settle: (reply: unknown) => void }> = [];
+    const notices: unknown[] = [];
+    const rendered: unknown[] = [];
+    const worker = {};
+    const vp = {
+      cell: 2, mprGeneration: 4, mprResidency: 9, mprSeriesKey: "original",
+      seriesKey: "original", mprTransferred: true, mprSendSeq: 5,
+      mprMode: "ray", mprRayFacts: { residencyId: 9, generation: 4 }, mprShownSnap: { mode: "ray" },
+      mprRayAppearanceFlight: null, mprRayAppearance: null as unknown,
+      dom: { cell: { getBoundingClientRect: () => ({ width: 800, height: 600 }) }, mprRayAppearance: {} },
+    };
+    const p = page(["volumeRayAppearanceShown", "volumeSendRayAppearance", "volumeRayAppearanceAction",
+      "showIndex", "volumePrepareCell", "volumeRayReply", "volumeSetMode", "mprCell"], {
+      volumeWorker: worker, volumeNextId: 100, volumeViewportSeries: () => 7,
+      volumeSend: (message: Record<string, unknown>, _transfer: unknown, settle: (reply: unknown) => void) => {
+        messages.push({ message, settle });
+        return true;
+      },
+      volumeRayAppearanceBusy: () => undefined,
+      volumeRenderRayAppearance: () => rendered.push(vp.mprRayAppearance),
+      volumeRefuseSentence: (reply: unknown) => notices.push(reply),
+      volumeEntryRefusal: () => null, volumeEnsure: () => true,
+      hideFault: () => undefined, volumeSeriesId: () => 7, volumeCellCanvas: () => ({}),
+      syncVolumeBar: () => undefined, window: { devicePixelRatio: 1 },
+      seriesOf: (cell: typeof vp) => ({ key: cell.seriesKey, images: [{}] }),
+      volumeAxisExtent: () => 0, volumeSchedule: () => undefined,
+      volumeLayout: () => undefined, syncStage: () => undefined,
+      paintEdges: () => undefined, paintOverlays: () => undefined, remoteOwns: () => false,
+      volumeRayFit: () => ({}), drag: null, clearCursor: () => undefined,
+      scheduleLink: () => undefined, scheduleHistogram: () => undefined,
+    });
+    const reply = (id: number, facts: Record<string, unknown> = {}) => ({
+      kind: "rayAppearanceFacts", id, ok: true, viewport: 2, generation: 4, residencyId: 9,
+      opacity: "flat", colour: "grayscale", ambient: 1, diffuse: 0, planes: [], centre: [10, 20, 30],
+      ...facts,
+    });
+    return { p, vp, messages, notices, rendered, reply };
+  }
+
+  it("commits only the exact appearance reply and leaves the held ray on refusal or source change", () => {
+    const { p, vp, messages, notices, rendered, reply } = appearancePage();
+    const presentation = vp.mprShownSnap;
+    const colour = { kind: "colour", preset: "stops" };
+    expect(p.call("volumeSendRayAppearance", vp, colour)).toBe(true);
+    expect(p.call("volumeSendRayAppearance", vp, { kind: "reset" })).toBe(false);
+    expect(messages[0]?.message).toEqual({ kind: "rayAppearance", id: 100, generation: 4,
+      viewport: 2, series: 7, residencyId: 9, change: colour });
+    expect(vp.mprRayAppearance).toBeNull();
+    expect(rendered.at(-1)).toBeNull();
+    messages[0]?.settle(reply(101, { colour: "stops" }));
+    expect(vp.mprRayAppearance).toBeNull();
+    expect(notices).toEqual([{ name: "ray-not-presented" }]);
+    expect(p.call("volumeSendRayAppearance", vp, colour)).toBe(true);
+    const applied = reply(101, { colour: "stops" });
+    messages[1]?.settle(applied);
+    expect(vp.mprRayAppearance).toBe(applied);
+    expect(p.call("volumeSendRayAppearance", vp, { kind: "shade", ambient: 0.5, diffuse: 0 })).toBe(true);
+    messages[2]?.settle({ ok: false, name: "ray-appearance" });
+    expect(rendered.at(-1)).toBe(applied);
+    expect(vp.mprShownSnap).toBe(presentation);
+    expect(p.call("volumeSendRayAppearance", vp, { kind: "reset" })).toBe(true);
+    vp.mprSeriesKey = "replacement";
+    vp.mprGeneration += 1;
+    vp.mprRayAppearance = null;
+    messages[3]?.settle(reply(103));
+    expect(vp.mprRayAppearance).toBeNull();
+    expect(vp.mprRayAppearanceFlight).toBeNull();
+    expect(notices).toEqual([{ name: "ray-not-presented" }, { ok: false, name: "ray-appearance" }]);
+  });
+
+  it("retires the appearance on a same-folder series change before the first different ray", async () => {
+    const { p, vp, messages, notices, rendered, reply } = appearancePage();
+    const clip = { originMm: [10, 20, 30], normal: [0, 0, 1] };
+    expect(p.call("volumeSendRayAppearance", vp, { kind: "clip", planes: [clip] })).toBe(true);
+    messages[0]?.settle(reply(100, { planes: [clip] }));
+    expect(vp.mprRayAppearance).toMatchObject({ planes: [clip] });
+    p.call("volumeSetMode", vp, "axial");
+    p.call("volumeSetMode", vp, "ray");
+    expect(vp.mprGeneration).toBe(4);
+    expect(vp.mprRayAppearance).toMatchObject({ planes: [clip] });
+    expect(await p.call("showIndex", vp, 1)).toBeUndefined();
+    expect(messages).toHaveLength(1);
+    expect(p.call("volumeSendRayAppearance", vp, { kind: "shade", ambient: 0.5, diffuse: 0 })).toBe(true);
+    const sentEdit = messages[1];
+    const oldSnap = vp.mprShownSnap;
+
+    // loadSeries assigns the local key and asks showIndex to replace its
+    // ray source. The canvas is already transferred to the same worker.
+    vp.seriesKey = "different local series";
+    expect(await p.call("showIndex", vp, 0, true)).toBe(true);
+    expect(messages[2]?.message).toMatchObject({ kind: "release", generation: 4 });
+    expect(messages[3]?.message).toMatchObject({ kind: "stage", generation: 5 });
+    expect(vp.mprShownSnap).toBe(oldSnap);
+    expect(vp.mprRayAppearance).toBeNull();
+    expect(vp.mprRayAppearanceFlight).toBeNull();
+    expect(p.call("volumeRayAppearanceShown", vp)).toBe(false);
+
+    // The first accepted new ray still follows a visible ray snapshot.
+    // Even a reused numeric residency cannot re-enable the old controls.
+    vp.mprResidency = 9;
+    vp.mprSeriesKey = vp.seriesKey;
+    expect(p.call("volumeRayAppearanceShown", vp)).toBe(false);
+    p.call("volumeRayReply", vp, 5, vp.mprSendSeq, {
+      ok: true, kind: "rayFacts", generation: 5, residencyId: 9, residentBricks: 1, totalBricks: 1,
+    });
+    expect(p.call("volumeRayAppearanceShown", vp)).toBe(true);
+    expect(rendered.at(-1)).toBeNull();
+    expect(p.call("volumeSendRayAppearance", vp, { kind: "reset" })).toBe(true);
+    const newFlight = vp.mprRayAppearanceFlight;
+    sentEdit?.settle(reply(101, { ambient: 0.5, planes: [clip] }));
+    expect(vp.mprRayAppearance).toBeNull();
+    expect(vp.mprRayAppearanceFlight).toBe(newFlight);
+    expect(notices).toEqual([]);
+  });
+
+  it("adds a clip only after the matched patient centre and flips only that clip", () => {
+    const { p, vp, messages, reply } = appearancePage();
+    const action = (kind: string) => ({ closest: () => ({ dataset: { rayControl: kind },
+      closest: () => ({ dataset: { rayClipIndex: "0" } }) }) });
+    p.call("volumeRayAppearanceAction", vp, action("add"));
+    expect(messages[0]?.message.change).toEqual({ kind: "reset" });
+    expect(messages).toHaveLength(1);
+    messages[0]?.settle(reply(100));
+    const clip = { originMm: [10, 20, 30], normal: [0, 0, 1] };
+    expect(messages[1]?.message.change).toEqual({ kind: "clip", planes: [clip] });
+    messages[1]?.settle(reply(101, { planes: [clip] }));
+    p.call("volumeRayAppearanceAction", vp, action("flip"));
+    expect(messages[2]?.message.change).toEqual({ kind: "clip", planes: [{ ...clip, normal: [0, 0, -1] }] });
+    expect(vp.mprRayAppearance).toMatchObject({ planes: [clip] });
+  });
+});
+
+describe("F203 remote MPR admission", () => {
+  const identity = { studyUid: "2.25.20301", seriesUid: "2.25.20302", instanceUid: "2.25.203.2" };
+
+  function inventory(pages: Array<Array<Record<string, unknown>>>) {
+    const staged: Array<{ identity: { instanceUid: string }; body: ArrayBuffer }> = [];
+    const requested: Array<{ instanceUid: string }> = [];
+    const offsets: number[] = [];
+    const controller = new AbortController();
+    const body = new Uint8Array([7, 8, 9]).buffer;
+    const source = {
+      identity, boundary: "remote-slices", body,
+      provider: {
+        searchVolumeInstances: (_study: string, _series: string, options: { offset: number }) => {
+          offsets.push(options.offset);
+          return Promise.resolve({ rows: pages.shift() ?? [] });
+        },
+        retrieveVolumeSlices: async (identities: Array<{ instanceUid: string }>, _signal: AbortSignal,
+          stage: (slice: { identity: unknown; body: ArrayBuffer; boundary: string }) => Promise<void>) => {
+          requested.push(...identities);
+          for (const identity of identities) await stage({ identity, body: body.slice(0), boundary: "remote-slices" });
+        },
+      },
+    };
+    const cohort = { source, controller, cells: new Map(), selectedIndex: null, ready: false };
+    const p = page(["volumeFetchRemoteCohort", "volumeRetrieveRemoteCohort"], {
+      volumeStageRemoteSlice: (_cohort: unknown, slice: typeof staged[number]) => {
+        staged.push(slice);
+        return Promise.resolve();
+      },
+    });
+    return { p, cohort, staged, requested, offsets, body };
+  }
+
+  it("captures terminal pagination and stable source order without fetching the selected instance twice", async () => {
+    const observation = inventory([
+      [{ instanceUid: "2.25.203.3" }, { instanceUid: identity.instanceUid }],
+      [{ instanceUid: "2.25.203.1" }], [],
+    ]);
+    await observation.p.call("volumeFetchRemoteCohort", observation.cohort);
+    expect(observation.offsets).toEqual([0, 2, 3]);
+    expect(observation.cohort.selectedIndex).toBe(1);
+    expect(observation.requested.map(row => row.instanceUid)).toEqual(["2.25.203.1", "2.25.203.3"]);
+    expect(observation.staged).toHaveLength(3);
+    const selected = observation.staged.at(0);
+    if (!selected) throw new Error("selected slice was not staged");
+    expect(selected.body).not.toBe(observation.body);
+    expect(new Uint8Array(selected.body)).toEqual(new Uint8Array(observation.body));
+    expect(observation.cohort.ready).toBe(true);
+  });
+
+  it.each([
+    { name: "repeated page", pages: [[{ instanceUid: identity.instanceUid }], [{ instanceUid: identity.instanceUid }]] },
+    { name: "missing displayed SOP", pages: [[{ instanceUid: "2.25.203.1" }, { instanceUid: "2.25.203.3" }], []] },
+    { name: "wrong parent study", pages: [[{ instanceUid: identity.instanceUid, returnedStudyUid: "2.25.999" }]] },
+    { name: "wrong parent series", pages: [[{ instanceUid: identity.instanceUid, returnedSeriesUid: "2.25.999" }]] },
+    { name: "more than 2048 unique instances", pages: [Array.from({ length: 2049 }, (_, index) => ({ instanceUid: `2.25.203.${index}` }))] },
+  ])("refuses $name before staging or fetching missing slices", async ({ pages }) => {
+    const observation = inventory(pages);
+    await expect(observation.p.call("volumeFetchRemoteCohort", observation.cohort)).rejects.toHaveProperty("refusal");
+    expect(observation.staged).toEqual([]);
+    expect(observation.requested).toEqual([]);
+    expect(observation.cohort.ready).toBe(false);
+  });
+
+  it.each(["displayed", "selected"])("names the %s image in a single-slice refusal without staging", async (kind) => {
+    const observation = inventory([[{ instanceUid: identity.instanceUid }], []]);
+    const source = { ...observation.cohort.source, body: kind === "displayed" ? observation.body : undefined };
+    const cohort = { ...observation.cohort, source };
+    const route = kind === "displayed" ? "volumeFetchRemoteCohort" : "volumeRetrieveRemoteCohort";
+    await expect(observation.p.call(route, cohort)).rejects.toEqual({
+      refusal: `The DICOMweb series needs at least two slices including the ${kind} image.`,
+    });
+    expect(observation.offsets).toEqual([0, 1]);
+    expect(observation.staged).toEqual([]);
+    expect(observation.requested).toEqual([]);
+    expect(cohort.ready).toBe(false);
+  });
+
+  it("ends the previous local MPR before activating a remote stack in the same cell", () => {
+    const canvas = { style: {} };
+    const source = {};
+    const vp = {
+      cell: 0, mprMode: "axial" as string | null, remoteDisplayed: false,
+      zoomMode: "fit", dom: {
+        cell: { clientWidth: 200, clientHeight: 150 },
+        remoteWrap: { children: [canvas], hidden: true },
+      },
+    };
+    let released = 0;
+    const owner = { spawn: 1, vp, sourceKind: 0, frames: 1, volumeSource: source, epoch: 0 };
+    const p = page(["showRemoteFrame", "mprCell", "remoteOwnerAt", "remoteStillOwner"], {
+      remoteOwners: new Map(), remoteDisplayTarget: { owner }, remoteEpoch: 0,
+      remotePairs: new Map([[1, { canvas, owner }]]), activeCell: -1,
+      volumeLeaveCell: (cell: typeof vp) => { released += 1; cell.mprMode = null; },
+      syncVolumeBar: () => undefined, scheduleLink: () => undefined,
+      syncChecksBadge: () => undefined, remotePrepareActivation: () => undefined,
+      document: { getElementById: () => ({ hidden: false }) },
+      positionRemotePanel: () => undefined, remoteSyncViewportChrome: () => undefined,
+      remoteState: () => undefined, remoteIccNotice: () => "",
+      paintOverlays: () => undefined, paintEdges: () => undefined,
+      clearLine: () => undefined, remoteSyncActions: () => undefined,
+    });
+    p.call("showRemoteFrame", vp, owner);
+    expect(released).toBe(1);
+    expect(vp.mprMode).toBeNull();
+    expect(vp.remoteDisplayed).toBe(true);
+    // An ordinary repaint of the same remote owner releases no other hold.
+    p.call("showRemoteFrame", vp, owner);
+    expect(released).toBe(1);
+  });
+
+  it("keeps the remote stack visible until the matching first presented plane", () => {
+    const vp = {
+      cell: 0, mprMode: "axial", mprGeneration: 3, mprResidency: 7,
+      mprRemote: { shown: false }, mprFacts: null, mprEntryWindow: null,
+      mprShownSnap: null, mprDrawnSlab: false, mprDrawnThickness: 0,
+      dom: { remoteWrap: { hidden: false } },
+    };
+    let synced = 0;
+    const p = page(["volumePlaneReply", "volumeEvents", "mprCell", "volumeModeWire", "volumeWindowFnName"], {
+      viewports: [vp], valueState: { cell: -1 }, activeCell: -1,
+      syncStage: () => { synced += 1; },
+      volumeLayout: () => undefined, paintEdges: () => undefined,
+      paintOverlays: () => undefined, syncVolumeBar: () => undefined,
+      volumeSchedule: () => undefined,
+    });
+    const drawn = { mode: "axial", index: 2, horizontal: 0, vertical: 0, thickness: 0, seq: 1 };
+    p.call("volumePlaneReply", vp, 3, drawn, {
+      ok: true, residencyId: 7, width: 48, height: 32,
+      columnMm: 1.5, rowMm: 2, windowCentre: 40, windowWidth: 400,
+    });
+    expect(vp.mprRemote.shown).toBe(false);
+    expect(vp.dom.remoteWrap.hidden).toBe(false);
+    const presented = { kind: "presented", viewport: 0, residency: 7,
+      mode: 1, index: 2, horizontal: 0, vertical: 0, slabThickness: 0 };
+    p.call("volumeEvents", [{ ...presented, residency: 6 }, { ...presented, index: 1 }]);
+    expect(vp.mprRemote.shown).toBe(false);
+    p.call("volumeEvents", [presented]);
+    expect(vp.mprRemote.shown).toBe(true);
+    expect(vp.dom.remoteWrap.hidden).toBe(true);
+    expect(synced).toBe(1);
+    p.call("volumeEvents", [presented]);
+    expect(synced).toBe(1);
+  });
+
+  it.each(["volumePlaneReply", "volumeSlabReply"])(
+    "%s leaves a newer remote opening eligible after an older refusal",
+    (callback) => {
+      const remote = { shown: false, cohort: {} };
+      const acquired = { hidden: false };
+      const vp = {
+        cell: 0, mprMode: "axial" as string | null, mprGeneration: 3, mprSendSeq: 2,
+        mprResidency: 7, mprRemote: remote as typeof remote | null, dom: { remoteWrap: acquired },
+      };
+      const refusals: unknown[] = [];
+      const p = page([callback, "mprCell", "volumeEvents", "volumeModeWire", "volumeWindowFnName"], {
+        activeCell: -1, viewports: [vp], valueState: { cell: -1 },
+        volumeLeaveCell: (cell: typeof vp) => { cell.mprRemote = null; cell.mprMode = null; },
+        volumeRefuseSentence: (reply: unknown) => { refusals.push(reply); },
+        volumeRefusalRestore: () => undefined,
+        syncStage: () => undefined, volumeLayout: () => undefined,
+        paintEdges: () => undefined, paintOverlays: () => undefined,
+        syncVolumeBar: () => undefined, volumeSchedule: () => undefined,
+      });
+      const refused = { ok: false, name: "out-of-bounds" };
+      p.call(callback, vp, 3, { seq: 1 }, refused);
+      expect(vp.mprRemote).toBe(remote);
+      expect(vp.mprMode).toBe("axial");
+      expect(acquired.hidden).toBe(false);
+      expect(refusals).toEqual([]);
+
+      const thickness = callback === "volumeSlabReply" ? 10 : 0;
+      p.call(callback, vp, 3, { mode: "axial", index: 2, seq: 2, horizontal: 0, vertical: 0, thickness },
+        { ok: true, residencyId: 7, width: 48, height: 32, windowCentre: 40, windowWidth: 400 });
+      p.call("volumeEvents", [{ kind: "presented", viewport: 0, residency: 7,
+        mode: 1, index: 2, horizontal: 0, vertical: 0, slabThickness: thickness }]);
+      expect(remote.shown).toBe(true);
+      expect(acquired.hidden).toBe(true);
+
+      const opening = { ...vp, mprRemote: { shown: false, cohort: {} }, dom: { remoteWrap: { hidden: false } } };
+      p.call(callback, opening, 3, { seq: 2 }, refused);
+      expect(opening.mprRemote).toBeNull();
+      expect(opening.mprMode).toBeNull();
+      expect(opening.dom.remoteWrap.hidden).toBe(false);
+      expect(refusals).toEqual([refused]);
+    },
+  );
+
+  it("restores the active remote scrubber when its requested slab is refused", () => {
+    const scrubber = { value: "0", max: "31", disabled: false };
+    const counter = { textContent: "9 / 32 plane" };
+    const snapshot = { mode: "sagittal", index: 8, horizontal: 0, vertical: 0, thickness: 10,
+      blend: 0, facts: {}, rotation: 0 };
+    const vp = {
+      cell: 1, mprGeneration: 3, mprSendSeq: 2, mprResidency: 7, mprRemote: { shown: true },
+      mprExtents: [32, 32, 5], mprMode: "sagittal", mprIndex: 0, viewIndex: 0, mprShownSnap: snapshot,
+    };
+    const p = page(["volumeSlabReply", "volumeRefusalRestore", "syncRemoteMprScrubber",
+      "volumeAxisExtent", "volumeModeWire", "mprCell"], {
+      activeCell: 1, scrubber, counter, volumeLayout: () => undefined, paintEdges: () => undefined,
+      paintOverlays: () => undefined, syncVolumeBar: () => undefined, volumeRefuseSentence: () => undefined,
+    });
+
+    p.call("volumeSlabReply", vp, 3, { seq: 2 }, { ok: false, name: "slab-incomplete" });
+    expect(vp.mprIndex).toBe(8);
+    expect(vp.mprShownSnap).toBe(snapshot);
+    expect(scrubber).toEqual({ value: "8", max: "31", disabled: false });
+    expect(counter.textContent).toBe("9 / 32 plane");
+  });
+
+  it("names a local-series replacement refusal while preserving shown remote MPR", () => {
+    const notices: string[] = [];
+    const vp = { remoteDisplayed: true, mprRemote: { shown: true }, mprMode: "axial", mprResidency: 7, seriesKey: "old-local" };
+    const p = page(["loadSeries", "remoteOwns"], {
+      remoteState: (notice: string) => { notices.push(notice); },
+      remoteSyncViewportChrome: () => undefined,
+      seriesByKey: { get: () => { throw new Error("a refused replacement must not look up local series"); } },
+    });
+    p.call("loadSeries", vp, "new-local");
+    expect(notices).toEqual(["Show local before opening a local series."]);
+    expect(vp).toMatchObject({ remoteDisplayed: true, mprMode: "axial", mprResidency: 7, seriesKey: "old-local" });
+  });
+
+  it("admits the MPR preset layout only for the displayed remote source", () => {
+    const source = {};
+    const remote = { remoteDisplayed: true, remoteMprSource: source };
+    let refusals = 0;
+    const p = page(["setLayout"], {
+      viewports: [remote], remoteOwns: () => true,
+      remoteLocalAction: () => { refusals += 1; return false; },
+      remoteDisplayTarget: null, MAX_SIDE: 3, layout: {},
+      clamp: (value: number, low: number, high: number) => Math.min(high, Math.max(low, value)),
+      ensureViewport: () => { throw new Error("layout admission reached"); },
+    });
+    expect(() => p.call("setLayout", 3, 1, source)).toThrow("layout admission reached");
+    expect(refusals).toBe(0);
+    expect(() => p.call("setLayout", 3, 1, {})).not.toThrow();
+    expect(refusals).toBe(1);
+    expect(() => p.call("setLayout", 3, 1)).not.toThrow();
+    expect(refusals).toBe(2);
+  });
+
+  it("gives remote cohorts distinct numeric identities without retaining their encoded sources in the ID map", () => {
+    const sourceA = { body: new ArrayBuffer(4) };
+    const sourceB = { body: new ArrayBuffer(4) };
+    const a = { mprRemote: { source: sourceA, cohort: null } };
+    const b = { mprRemote: { source: sourceB, cohort: null } };
+    const p = page(["volumeStageRemote", "volumeRemoteCohorts", "volumeSeriesId", "volumeSeriesIds"], {
+      volumeFetchRemoteCohort: () => new Promise<void>(() => undefined),
+    });
+    const localId = p.call("volumeSeriesId", "local-series");
+    p.call("volumeStageRemote", a, 1);
+    p.call("volumeStageRemote", b, 1);
+    const cohorts = p.context.volumeRemoteCohorts as Map<unknown, { series: number }>;
+    expect(new Set([localId, cohorts.get(sourceA)?.series, cohorts.get(sourceB)?.series]).size).toBe(3);
+    expect([...((p.context.volumeSeriesIds as Map<unknown, number>).keys())]).toEqual(["local-series"]);
+    expect(p.call("volumeSeriesId", "local-series")).toBe(localId);
+  });
+
+  it("keeps a shared cohort alive until the last waiting cell leaves", () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const source = {};
+    const a = { mprRemote: null as unknown };
+    const b = { mprRemote: null as unknown };
+    const cohort = { source, series: 31, controller: new AbortController(), cells: new Map([[a, 1], [b, 2]]) };
+    a.mprRemote = { cohort };
+    b.mprRemote = { cohort };
+    const p = page(["volumeDetachRemote", "volumeNextId", "volumeRemoteCohorts"], {
+      volumeSend: (message: Record<string, unknown>) => { sent.push(message); },
+    });
+    (p.context.volumeRemoteCohorts as Map<unknown, unknown>).set(source, cohort);
+    p.call("volumeDetachRemote", a);
+    expect(cohort.controller.signal.aborted).toBe(false);
+    expect(sent).toEqual([]);
+    p.call("volumeDetachRemote", b);
+    expect(cohort.controller.signal.aborted).toBe(true);
+    expect(sent).toMatchObject([{ kind: "remote-discard", series: 31 }]);
+    expect((p.context.volumeRemoteCohorts as Map<unknown, unknown>).size).toBe(0);
+  });
+});
 
 describe("F203 slice D page halves", () => {
   it("maps the five plane modes to the worker's wire codes", () => {
@@ -249,6 +1025,119 @@ describe("F203 slice D page halves", () => {
     expect(sent[0]).toMatchObject({ kind: "resize", width: 968, height: 363, dpr: 2 });
   });
 
+  it("hides a lost fractional resize until a matching retry presents its retained position", () => {
+    type Reply = { ok: boolean; name?: string };
+    const replies: Array<(reply: Reply) => void> = [];
+    const syncBar = vi.fn();
+    const clearPointer = vi.fn();
+    const refuse = vi.fn();
+    const scrubber = { disabled: false, max: "0", value: "0" };
+    const counter = { textContent: "" };
+    const p = page(["volumeSendResize", "volumeResizeAvailability", "volumeNextId", "syncRemoteMprScrubber", "volumeAxisExtent"], {
+      activeCell: 0, scrubber, counter, mprCell: () => true,
+      volumeSend: (_message: unknown, _transfer: unknown, reply: (reply: Reply) => void) => {
+        replies.push(reply);
+      },
+      syncVolumeBar: syncBar,
+      leavePointerFor: clearPointer,
+      volumeRefuseSentence: refuse,
+    });
+    const acquired = { spatialIndex: 0.5, slicePositionMm: 5, origin: [11, 13, 5] };
+    const stamp = { mode: 5, index: 0.5 };
+    const canvas = { style: { visibility: "" } };
+    const vp = {
+      cell: 0, mprGeneration: 1, mprSentWidth: 250, mprSentHeight: 200, mprSentDpr: 1,
+      mprShownSnap: { mode: "acquired", index: 1, acquired }, mprShownStamp: stamp, mprCanvas: canvas,
+      mprPublicationReplyId: 0, mprResizeUnavailable: false,
+      mprRemote: { shown: true }, mprExtents: [2, 2, 3],
+    };
+    p.call("syncRemoteMprScrubber", vp);
+    expect(counter.textContent).toBe("2 / 3 plane");
+    const heldScrubber = { ...scrubber };
+    p.call("volumeSendResize", vp);
+    replies.shift()?.({ ok: false, name: "graph-refused" });
+    expect(canvas.style.visibility).toBe("");
+    expect(vp.mprShownStamp).toEqual(stamp);
+    expect(syncBar).not.toHaveBeenCalled();
+
+    Object.assign(vp, { mprSentWidth: 250, mprSentHeight: 200, mprSentDpr: 1 });
+    p.call("volumeSendResize", vp);
+    p.call("volumeSendResize", vp);
+    const lateReply = replies.shift();
+    replies.shift()?.({ ok: false, name: "fractional-resize-unpresented" });
+    lateReply?.({ ok: true });
+    expect(canvas.style.visibility).toBe("hidden");
+    expect(vp.mprResizeUnavailable).toBe(true);
+    expect(vp.mprShownStamp).toBeNull();
+    expect(vp.mprShownSnap).toEqual({ mode: "acquired", index: 1, acquired });
+    expect(counter.textContent).toBe("MPR plane unavailable.");
+    expect(scrubber).toEqual(heldScrubber);
+    p.call("syncRemoteMprScrubber", vp);
+    expect(counter.textContent).toBe("MPR plane unavailable.");
+    expect([vp.mprSentWidth, vp.mprSentHeight, vp.mprSentDpr]).toEqual([0, 0, 0]);
+    expect(clearPointer).toHaveBeenCalledOnce();
+    expect(syncBar).toHaveBeenCalledOnce();
+    expect(refuse).toHaveBeenLastCalledWith({ ok: false, name: "fractional-resize-unpresented" });
+
+    Object.assign(vp, { mprSentWidth: 250, mprSentHeight: 200, mprSentDpr: 1 });
+    p.call("volumeSendResize", vp);
+    p.call("volumeSendResize", vp);
+    const lateRefusal = replies.shift();
+    replies.shift()?.({ ok: true });
+    lateRefusal?.({ ok: false, name: "fractional-resize-unpresented" });
+    expect(canvas.style.visibility).toBe("");
+    expect(vp.mprResizeUnavailable).toBe(false);
+    expect(vp.mprShownStamp).toEqual(stamp);
+    expect(counter.textContent).toBe("2 / 3 plane");
+    expect(scrubber).toEqual(heldScrubber);
+    expect(syncBar).toHaveBeenCalledTimes(2);
+  });
+
+  it("restores a lost fractional canvas only on the exact addressed window presentation", () => {
+    type WindowReply = Record<string, unknown>;
+    const pending: Array<{ id: number; reply: (reply: WindowReply) => void }> = [];
+    const refresh = vi.fn();
+    const p = page(["volumeSendWindow", "volumeResizeAvailability", "volumeNextId", "volumeWindowMessage", "volumeWindowFnWire"], {
+      activeCell: 0, paintOverlays: vi.fn(), syncVolumeBar: refresh, syncRemoteMprScrubber: vi.fn(),
+      volumeSend: (message: { id: number }, _transfer: unknown, reply: (reply: WindowReply) => void) => {
+        pending.push({ id: message.id, reply });
+      },
+    });
+    const acquired = { spatialIndex: 0.5, slicePositionMm: 5, origin: [11, 13, 5] };
+    const canvas = { style: { visibility: "hidden" } };
+    const vp = {
+      cell: 0, mprGeneration: 1, mprResidency: 7, mprPublicationReplyId: 0, mprResizeUnavailable: true,
+      mprShownSnap: { acquired }, mprShownStamp: null, mprWindow: { center: 101, width: 29, fn: "LINEAR" },
+      mprCanvas: canvas, mprRemote: { cohort: { series: 5 }, shown: true },
+    };
+    const send = () => {
+      p.call("volumeSendWindow", vp);
+      const request = pending.shift();
+      if (!request) throw new Error("the window did not post");
+      return request;
+    };
+    const offer = (request: ReturnType<typeof send>, patch: WindowReply) => {
+      request.reply({ id: request.id, ok: true, generation: 1, viewport: 0, residencyId: 7, acquired, ...patch });
+    };
+    const stale = send();
+    vp.mprPublicationReplyId = stale.id + 1;
+    offer(stale, {});
+    offer(send(), { acquired: undefined });
+    offer(send(), { residencyId: 8 });
+    offer(send(), { generation: 2 });
+    offer(send(), { acquired: { ...acquired, origin: [11, 13, 8] } });
+    expect(vp.mprResizeUnavailable).toBe(true);
+    expect(canvas.style.visibility).toBe("hidden");
+    expect(refresh).not.toHaveBeenCalled();
+    const valid = send();
+    offer(valid, {});
+    expect(vp.mprPublicationReplyId).toBe(valid.id);
+    expect(vp.mprResizeUnavailable).toBe(false);
+    expect(vp.mprShownStamp).toEqual({ mode: 5, index: 0.5 });
+    expect(canvas.style.visibility).toBe("");
+    expect(refresh).toHaveBeenCalledOnce();
+  });
+
   it("fits a quarter-turned non-square plane through the turned extents", () => {
     // D1, review pass 2: the fit goes through rotatedExtents the way the
     // stack route's fitScale does, so a quarter turn of a non-square plane
@@ -359,7 +1248,7 @@ describe("F203 slice D page halves", () => {
       ["updateInterpControl", "setViewerSelect", "mprCell"],
       {
         remoteOwns: () => false,
-        remoteOwner: null,
+        remoteOwnerAt: () => null,
         currentImage: () => ({ info: {} }),
       },
     );
@@ -479,6 +1368,29 @@ describe("F203 slice D page halves", () => {
     p2.call("onPointerDown", event);
     expect((p2.context.status as { textContent: string }).textContent).toBe("");
     expect(runInContext("draft && draft.kind", p2.context)).toBe("length");
+  });
+
+  it("starts a remote plane W/L drag from its applied window without a local frame window", async () => {
+    const vp = { cell: 0, mprMode: "axial", remoteDisplayed: true, mprRemote: { shown: true },
+      mprWindow: { center: 59, width: 400, fn: "LINEAR" }, mprWindowDirty: false };
+    let scheduled = 0;
+    const p = page(["onPointerDown", "viewerPickerTarget", "mprCell", "isDraw", "DRAW", "dragWindow", "knownFunction", "scheduleLive"], {
+      activeViewport: () => vp, viewportAt: () => vp, remoteOwns: () => true,
+      remoteLocalAction: () => true, displayedImage: () => null,
+      currentWindowText: () => "", pointerMode: () => "wl", lensPressMode: () => "",
+      sculpt: null, draft: null, tool: "wl", selected: null, drag: null,
+      wrap: { setPointerCapture: () => undefined },
+      SHAPES: [], CLICK_SHAPES: [], NAV: ["wl"], paintMarks: () => undefined,
+      renderInk: () => undefined, volumeSchedule: () => { scheduled += 1; },
+    });
+    p.call("onPointerDown", { button: 0, pointerId: 7, clientX: 20, clientY: 30,
+      target: { closest: () => null }, preventDefault: () => undefined });
+    expect(runInContext("drag && [drag.originCenter, drag.originWidth]", p.context)).toEqual([59, 400]);
+    await p.call("scheduleLive", vp);
+    expect(vp.mprWindowDirty).toBe(true);
+    expect(scheduled).toBe(1);
+    Object.assign(vp, { overrideWindow: { center: 41, width: 430, fn: "LINEAR" } });
+    expect(p.call("dragWindow", vp)).toEqual({ center: 41, width: 430, fn: "LINEAR" });
   });
 
   it("schedules the histogram on an MPR entry, leave and mode change", () => {
@@ -794,12 +1706,13 @@ describe("F203 slice D page halves", () => {
     expect(p.call("volumeProbePixel", null, rect, 1, 1)).toBeNull();
   });
 
-  it("refuses the MPR entry on a remote-owned cell before anything loads", () => {
+  it("admits a held single-frame remote source and refuses a remote cell without one", () => {
     const p = page(["volumeEntryRefusal"]);
     const remote = { remoteDisplayed: true, mprMode: null, seriesKey: "s1" };
     expect(p.call("volumeEntryRefusal", remote)).toBe(
-      "MPR is not available for a DICOMweb series yet.",
+      "MPR requires a single-frame DICOMweb image with a held source.",
     );
+    expect(p.call("volumeEntryRefusal", { ...remote, remoteMprSource: {} })).toBeNull();
     const empty = { remoteDisplayed: false, mprMode: null, seriesKey: "" };
     expect(p.call("volumeEntryRefusal", empty)).toBe(
       "Open a series in the cell before entering an MPR mode.",
@@ -842,7 +1755,7 @@ describe("F203 slice D page halves", () => {
     // hidden or shown, learns of the trap and shows its named refusal.
     let prepared = 0;
     const p = page(
-      ["volumeTrap", "mprCell", "clearCursor", "cursorPending", "cursorState",
+      ["volumeTrap", "volumeClearRemoteCohorts", "volumeRemoteCohorts", "mprCell", "clearCursor", "cursorPending", "cursorState",
         "volumeCursorQueued", "cursorFlight",
         "CURSOR_OBLIQUE_WORDS", "CURSOR_EDGE_WORDS"],
       {
@@ -1534,6 +2447,23 @@ describe("F253 slice 5 page halves", () => {
     expect(slabCell.mprDrawnThickness).toBe(0);
   });
 
+  it("refreshes remote segmentation actions only after the drawn slab flag changes", () => {
+    const vp = { cell: 0, mprResidency: 9, mprDrawnSlab: false, mprDrawnThickness: 0 };
+    const syncRemoteSegmentationActions = vi.fn(() => vp.mprDrawnSlab);
+    const p = page(["volumeEvents"], {
+      activeCell: 0, viewports: [vp], remoteConfig: {}, mprCell: () => true,
+      syncRemoteSegmentationActions, volumeSchedule: () => undefined,
+      syncVolumeBar: () => undefined, valueState: { cell: -1, column: -1, row: -1 },
+    });
+    const presented = { kind: "presented", viewport: 0, residency: 9 };
+    p.call("volumeEvents", [
+      { ...presented, slabThickness: 4 },
+      { ...presented, slabThickness: 6 },
+      { ...presented, slabThickness: 0 },
+    ]);
+    expect(syncRemoteSegmentationActions.mock.results.map(result => result.value)).toEqual([true, false]);
+  });
+
   it("re-reads the other cells when the held slab's charge changes at an equal thickness, D2 of slice 5 review pass 2", () => {
     // D2's ruling: the shared admission charge is the held slab's stamp
     // width times height times sample count, which moves with the series,
@@ -1624,5 +2554,1049 @@ describe("F253 slice 5 page halves", () => {
     p.call("volumeEvents", [{ kind: "presented", viewport: 0, residency: 12, slabThickness: 0 }]);
     expect(otherCell.mprMaxDirty).toBe(true);
     expect(scheduled).toBe(6);
+  });
+});
+
+describe("F254 settled fusion sources", () => {
+  function setup(files: Array<{ arrayBuffer: () => Promise<ArrayBuffer> }> = [], remoteGlobals: Record<string, unknown> = {}) {
+    const makeView = (cell: number, seriesKey: string, residency: number) => ({
+      cell, seriesKey, mprSeriesKey: seriesKey, mprSpawn: 2, mprGeneration: 3 + cell,
+      mprResidency: residency, mprMode: "axial", mprShownStamp: { mode: 1, index: 4 },
+      mprShownSnap: { seq: 6 }, mprSendSeq: 6, mprFacts: { width: 32, height: 16 },
+      mprWindow: { center: cell ? 35 : 2, width: 2, fn: "LINEAR" },
+      mprSentWidth: 300, mprSentHeight: 220, mprSentDpr: 1,
+      mprFusion: null as null | { applied: Record<string, Record<string, number>> | null; presentation: unknown },
+      mprPlaneDirty: false, dom: { fusionBar: {} },
+    });
+    const base = makeView(0, "base", 11);
+    const overlay = makeView(1, "overlay", 13);
+    const messages: Array<{ message: Record<string, unknown>; transfer: unknown; done: ((reply: unknown) => void) | null }> = [];
+    const schedule = vi.fn();
+    const layout = vi.fn();
+    const ordinaryPlane = vi.fn();
+    const refuse = vi.fn();
+    const syncFusion = vi.fn();
+    const paintValue = vi.fn();
+    const valueState = { generation: 0, cell: -1, column: -1, row: -1, shown: "", shownColumn: -1, shownRow: -1 };
+    const resetValue = () => { valueState.generation += 1; valueState.shown = ""; };
+    const worker = {};
+    const folder = { key: "folder", images: files.map((file) => ({ file })) };
+    let nextDetached = 27;
+    const fileWindow = vi.fn(() => ({ center: 35, width: 2, fn: "LINEAR" }));
+    const p = page([
+      "volumeFusionSource", "volumeFusionRemoteCohort", "volumeFusionSourceCurrent", "volumeFusionCurrent",
+      "volumeFusionForgetFile", "volumeFusionPair", "volumeFusionMatches",
+      "volumeFusionRelease", "volumeFusionLeave", "volumeFusionSourceLeaving", "volumeFusionEnter", "volumeFusionPrepare",
+      "volumeFusionStageLocal", "volumeFusionCancelLocal", "volumeFusionKeepLocal", "volumeFusionLocalPost", "volumeStagePlan",
+      "volumeFusionSelectRemote", "volumeFusionStageRemote", "volumeFusionCancelRemote",
+      "volumeRetrieveRemoteCohort", "volumeStageRemoteSlice", "volumeRemoteRefusal",
+      "volumeFusionControl", "volumeFusionSetting", "volumeFusionAppearanceEquals", "volumeFusionRestoreAppearance",
+      "FUSION_APPEARANCE_FIELDS", "volumeFusionPresentation", "volumeFusionFlush", "volumeFlush", "mprCell", "volumeWindowMessage", "volumeWindowFnWire",
+      "volumeFusionSameExtent",
+      "volumeFusionQueueProbe", "volumeFusionProbeSelected", "volumeFusionSendProbe",
+    ], {
+      volumeWorker: worker, volumeSpawn: 2, volumeNextId: 1,
+      volumeSeriesIds: new Map([["base", 5], ["overlay", 7]]),
+      volumeSeriesId: () => nextDetached++, seriesByKey: new Map([["folder", folder]]),
+      PLAIN_VIEW: {}, changedFiles: new Set(),
+      fileWindowNumbers: fileWindow,
+      viewports: [base, overlay], shownViewports: () => [base, overlay], cellShown: () => true,
+      volumeSend: (message: Record<string, unknown>, transfer: unknown, done: ((reply: unknown) => void) | null) => {
+        messages.push({ message, transfer, done });
+        return true;
+      },
+      volumeSchedule: schedule, volumeLayout: layout, volumeRefuseSentence: refuse,
+      volumeCursorQueued: null, volumeSendPlane: ordinaryPlane, cursorState: { ticket: 0 }, leavePointerFor: vi.fn(),
+      paintValue, valueState, resetValue,
+      volumeSentence: vi.fn(), syncVolumeBar: vi.fn(), volumeFusionSync: syncFusion, clearCursor: vi.fn(), ...remoteGlobals,
+    });
+    const pair = { back: { series: 5, residencyId: 11 }, front: { series: 7, residencyId: 13 } };
+    const serial = 0xfedc_ba98_7654_3210n;
+    const prepared = { kind: "fusionPrepared", id: 1, viewport: 0, generation: 3, ok: true, serial, ...pair };
+    const drawn = { ...prepared, kind: "fusionFacts", id: 2, mode: 1, index: 4, width: 2, height: 2,
+      rect: [0, 35, 300, 150], ready: true, absentBack: 0, absentFront: 0 };
+    return { p, base, overlay, messages, layout, refuse, syncFusion, prepared, drawn, serial, pair, ordinaryPlane, fileWindow,
+      paintValue, valueState };
+  }
+
+  function displayedRemote(base: ReturnType<typeof setup>["base"]) {
+    const source = { identity: { studyUid: "2.25.254.1", seriesUid: "2.25.254.2", instanceUid: "2.25.254.3" } };
+    const cohort = { source, controller: new AbortController(), cells: new Map([[base, base.mprGeneration]]), ready: true, series: 51 };
+    const remote = { source, cohort, shown: true, invert: true };
+    Object.assign(base, { remoteDisplayed: true, mprRemote: remote });
+    return remote;
+  }
+
+  it("requires a planar fusion base even while a ray still holds its earlier plane stamp", () => {
+    const sentence = vi.fn();
+    const { p, base, overlay, messages } = setup([], { volumeSentence: sentence });
+    base.mprMode = "ray";
+    p.call("volumeFusionEnter", base, overlay);
+    expect(base.mprFusion).toBeNull();
+    expect(messages).toEqual([]);
+    expect(sentence).toHaveBeenCalledWith("Choose an acquired or named MPR plane as the fusion base.");
+
+    base.mprMode = "axial";
+    p.call("volumeFusionEnter", base, overlay);
+    expect(messages[0]?.message).toMatchObject({ kind: "fusion-prepare", viewport: base.cell });
+  });
+
+  it.each(["accepted", "refused", "retired"])("keeps fusion until the current 3D trial is %s", (outcome) => {
+    const oldFacts = { width: 32, height: 16 };
+    const fusion = { applied: { back: {}, front: {} }, front: {}, serial: 13n };
+    const base = {
+      cell: 0, dom: { fusionBar: {} }, mprMode: "axial", mprGeneration: 3,
+      mprResidency: 11, mprSendSeq: 5, mprFacts: oldFacts, mprFusion: fusion,
+      mprShownSnap: { mode: "axial", index: 4, horizontal: 0, vertical: 0,
+        thickness: 0, blend: 0, facts: oldFacts, rotation: 0 },
+    };
+    const release = vi.fn();
+    const refuse = vi.fn();
+    const noChange = () => undefined;
+    const p = page(["volumeSetMode", "volumeRayReply", "volumeRefusalRestore"], {
+      viewports: [base], activeCell: 0, drag: null, mprCell: () => true,
+      volumeRayFit: () => ({ zoom: 1 }), volumeAxisExtent: () => 1,
+      volumeModeWire: () => 1, volumeFusionRelease: release, volumeRefuseSentence: refuse,
+      clearCursor: noChange, volumeLayout: noChange, syncStage: noChange,
+      paintEdges: noChange, paintOverlays: noChange, scheduleLink: noChange,
+      scheduleHistogram: noChange, volumeSchedule: noChange, syncVolumeBar: noChange,
+    });
+    p.call("volumeSetMode", base, "ray");
+    expect(base.mprMode).toBe("ray");
+    expect(base.mprFusion).toBe(fusion);
+    expect(release).not.toHaveBeenCalled();
+    Object.assign(base, { mprPlaneDirty: false });
+
+    const failed = { ok: false, kind: "rayFacts", name: "ray-budget" };
+    const drawn = { ok: true, kind: "rayFacts", residencyId: 11, residentBricks: 1, totalBricks: 1 };
+
+    p.call("volumeRayReply", base, 2, base.mprSendSeq, drawn);
+    expect(base.mprFusion).toBe(fusion);
+    expect(release).not.toHaveBeenCalled();
+    if (outcome === "retired") {
+      const trial = base.mprSendSeq;
+      p.call("volumeFusionLeave", base, true);
+      expect(base).toMatchObject({ mprMode: "axial", mprFusion: null, mprPlaneDirty: true });
+      expect(base.mprFacts).toBe(oldFacts);
+      expect(release).toHaveBeenCalledExactlyOnceWith(base, fusion, 13n);
+      p.call("volumeRayReply", base, 3, trial, drawn);
+      expect(base).toMatchObject({ mprMode: "axial", mprFusion: null, mprPlaneDirty: true });
+      return;
+    }
+    const accepted = outcome === "accepted";
+    p.call("volumeRayReply", base, 3, base.mprSendSeq, accepted ? drawn : failed);
+    if (accepted) {
+      expect(base.mprMode).toBe("ray");
+      expect(base.mprFusion).toBeNull();
+      expect(release).toHaveBeenCalledExactlyOnceWith(base, fusion, 13n);
+      expect(refuse).not.toHaveBeenCalled();
+    } else {
+      expect(base.mprMode).toBe("axial");
+      expect(base.mprFacts).toBe(oldFacts);
+      expect(base.mprFusion).toBe(fusion);
+      expect(release).not.toHaveBeenCalled();
+      expect(refuse).toHaveBeenCalledExactlyOnceWith(failed);
+    }
+  });
+
+  it.each(["base", "overlay"])("does not pair a live %s with a pending between-slice selection", (source) => {
+    const sentence = vi.fn();
+    const { p, base, overlay, messages } = setup([], { volumeRefuseSentence: sentence });
+    Object.assign(source === "base" ? base : overlay, { mprBetween: { index: null } });
+
+    p.call("volumeFusionEnter", base, overlay);
+    expect(base.mprFusion).toBeNull();
+    expect(messages).toEqual([]);
+    expect(sentence).toHaveBeenCalledExactlyOnceWith({ name: "fractional-plane" });
+  });
+
+  it("refreshes the linked overlay's controls when the pair claims and releases it", () => {
+    const syncVolumeBar = vi.fn();
+    const { p, base, overlay } = setup([], { syncVolumeBar });
+    Object.assign(overlay.dom, { mprBar: {} });
+    p.call("volumeFusionEnter", base, overlay);
+    expect(syncVolumeBar.mock.calls).toEqual([[base], [overlay]]);
+    syncVolumeBar.mockClear();
+
+    p.call("volumeFusionLeave", base, false);
+    expect(syncVolumeBar.mock.calls).toEqual([[base], [overlay]]);
+  });
+
+  it("uses the committed remote source and rejects a late pair after an exact cohort replacement", () => {
+    const { p, base, overlay, messages, prepared, serial } = setup();
+    const remote = displayedRemote(base);
+    p.call("volumeFusionEnter", base, overlay);
+    const pair = { back: { series: 51, residencyId: 11 }, front: { series: 7, residencyId: 13 } };
+    expect(messages[0]?.message).toEqual({ kind: "fusion-prepare", id: 1, viewport: 0, generation: 3, ...pair });
+    remote.cohort = { ...remote.cohort };
+    messages[0]?.done?.({ ...prepared, ...pair });
+    expect(messages[1]?.message).toEqual({ kind: "fusion-release", id: 2, viewport: 0, generation: 3, serial });
+    expect(messages).toHaveLength(2);
+    expect(base.mprFusion).toBeNull();
+    expect(base.mprResidency).toBe(11);
+
+    p.call("volumeFusionEnter", base, overlay);
+    messages[2]?.done?.({ ...prepared, id: 3, ...pair });
+    p.call("volumeFusionFlush", base);
+    expect(messages[3]?.message).toMatchObject({ kind: "fusion", serial,
+      back: { ...pair.back, centre: 2, width: 2, invert: 1 }, front: { ...pair.front, centre: 35, invert: 0 } });
+  });
+
+  it.each(["opening", "aborted", "stale membership"])("refuses a remote base with %s before allocating the pair", (variant) => {
+    const { p, base, overlay, messages } = setup();
+    const remote = displayedRemote(base);
+    if (variant === "opening") remote.shown = false;
+    else if (variant === "aborted") remote.cohort.controller.abort();
+    else remote.cohort.cells.set(base, base.mprGeneration + 1);
+    p.call("volumeFusionEnter", base, overlay);
+    expect(messages).toEqual([]);
+    expect(base.mprFusion).toBeNull();
+    expect(base.mprResidency).toBe(11);
+  });
+
+  it("refuses a folder copy of the held remote series before reading its bytes", () => {
+    const file = { arrayBuffer: vi.fn() };
+    const identity = { studyUid: "2.25.254.1", seriesUid: "2.25.254.2" };
+    const copy = { key: "copy", images: [{ file, info: identity }] };
+    const { p, base, messages } = setup([], { seriesByKey: new Map([["copy", copy]]) });
+    displayedRemote(base);
+    p.call("volumeFusionEnter", base, null, "copy");
+    expect(messages).toEqual([]);
+    expect(file.arrayBuffer).not.toHaveBeenCalled();
+    expect(base.mprFusion).toBeNull();
+  });
+
+  it("validates a directly selected remote overlay against the held remote base rather than its hidden folder metadata", () => {
+    const selected = { identity: { studyUid: "2.25.254.1", seriesUid: "2.25.254.4", instanceUid: "2.25.254.5" } };
+    const provider = { readStagedInfo: () => selected, searchVolumeInstances: vi.fn(() => new Promise(() => undefined)) };
+    const { p, base, messages } = setup([], {
+      remoteProvider: provider, remoteEpoch: 8, remoteStagedMeta: selected,
+      seriesOf: () => ({ images: [{ info: { studyUid: "2.25.999", seriesUid: "2.25.999.1" } }] }),
+    });
+    displayedRemote(base);
+    p.call("volumeFusionSelectRemote", base);
+    expect(provider.searchVolumeInstances).toHaveBeenCalledWith("2.25.254.1", "2.25.254.4", expect.objectContaining({ offset: 0 }));
+    p.call("volumeFusionLeave", base, true);
+    expect(messages).toEqual([{ message: { kind: "remote-discard", id: 1, series: 27 }, transfer: null, done: null }]);
+  });
+
+  it("keeps the prior fit on a stale resize receipt and accepts the same preferred box on a matched retry", () => {
+    const { p, base, overlay, messages, prepared, drawn } = setup();
+    p.call("volumeFusionEnter", base, overlay);
+    messages[0]?.done?.(prepared);
+    p.call("volumeFusionFlush", base);
+    messages[1]?.done?.(drawn);
+    const fusion = base.mprFusion as unknown as { extent: unknown; preferredExtent: unknown; presentation: unknown };
+    const initial = fusion.presentation;
+    const preferred = { width: 220, height: 180, dpr: 2 };
+    fusion.preferredExtent = preferred;
+    p.call("volumeFusionFlush", base);
+    expect(messages[2]?.message).toMatchObject({ kind: "fusion", extent: preferred });
+    messages[2]?.done?.({ ...drawn, id: 3, extent: [440, 361] });
+    expect(fusion.presentation).toBe(initial);
+    expect(fusion.extent).toEqual({ width: 300, height: 220, dpr: 1 });
+    expect(base.mprSentWidth).toBe(300);
+    fusion.preferredExtent = preferred;
+    p.call("volumeFusionFlush", base);
+    expect(messages[3]?.message).toMatchObject({ kind: "fusion", extent: preferred });
+    messages[3]?.done?.({ ...drawn, id: 4, extent: [440, 360] });
+    expect(fusion.extent).toEqual(preferred);
+    expect(fusion.presentation).not.toBe(initial);
+    expect(base.mprSentWidth).toBe(220);
+    expect(overlay.mprSentWidth).toBe(300);
+    expect(base.mprPlaneDirty).toBe(false);
+  });
+
+  it("does not queue a duplicate layout during an in-flight resize and can offer it afterward", () => {
+    const extent = { width: 220, height: 110, dpr: 1 };
+    const fusion = { applied: {}, aspect: 2, extent: { width: 300, height: 150, dpr: 1 },
+      resizeInFlight: extent as typeof extent | null, preferredExtent: null };
+    const layout = vi.fn();
+    const p = page(["volumeLayout", "volumeFusionSameExtent"], {
+      window: { devicePixelRatio: 1 }, volumeSchedule: layout, leavePointerFor: vi.fn(),
+    });
+    const vp = { mprFusion: fusion, mprCanvas: { style: {} }, dom: { cell: { getBoundingClientRect: () => extent } } };
+    p.call("volumeLayout", vp);
+    expect(fusion.preferredExtent).toBeNull();
+    expect(layout).not.toHaveBeenCalled();
+    fusion.resizeInFlight = null;
+    p.call("volumeLayout", vp);
+    expect(fusion.preferredExtent).toEqual(extent);
+    expect(layout).toHaveBeenCalledOnce();
+  });
+
+  it("retrieves a panel-selected DICOMweb overlay without consuming its body or relinking the base", async () => {
+    const identity = { studyUid: "2.25.254.1", seriesUid: "2.25.254.3", instanceUid: "2.25.254.5" };
+    const other = { ...identity, instanceUid: "2.25.254.4" };
+    const staged = { identity };
+    const provider = {
+      readStagedInfo: vi.fn(() => staged), takeStagedInstance: vi.fn(),
+      searchVolumeInstances: vi.fn((_study: string, _series: string, { offset }: { offset: number }) =>
+        Promise.resolve({ rows: offset ? [] : [identity, other] })),
+      retrieveVolumeSlices: vi.fn(async (instances: (typeof identity)[], _signal: AbortSignal,
+        publish: (entry: { identity: typeof identity; body: ArrayBuffer; boundary: string }) => Promise<void>) => {
+        for (const identity of instances) await publish({ identity, body: new ArrayBuffer(4), boundary: "bounded" });
+      }),
+    };
+    const { p, base, messages, prepared, serial } = setup([], {
+      remoteProvider: provider, remoteEpoch: 8, remoteStagedMeta: staged,
+      seriesOf: () => ({ images: [{ info: { studyUid: identity.studyUid, seriesUid: "2.25.254.2" } }] }),
+    });
+    p.call("volumeFusionSelectRemote", base);
+    for (const [index, identified] of [other, identity].entries()) {
+      const id = index + 1;
+      await vi.waitFor(() => expect(messages[index]?.message).toMatchObject({ kind: "remote-bytes", id,
+        index, series: 27, expected: [identified.studyUid, identified.seriesUid, identified.instanceUid] }));
+      messages[index]?.done?.({ kind: "status", id, ok: true, series: 27, index });
+    }
+    await vi.waitFor(() => expect(messages[2]?.message).toEqual({ kind: "fusion-prepare", id: 3, viewport: 0,
+      generation: 3, initialFrontWindow: true, back: { series: 5, residencyId: 11 }, front: { series: 27, residencyId: 0 } }));
+    expect(provider.takeStagedInstance).not.toHaveBeenCalled();
+    const window = { centre: 35, width: 2, invert: 0, function: 2 };
+    messages[2]?.done?.({ ...prepared, id: 3, front: { series: 27, residencyId: 43 }, initialFrontWindow: window });
+    p.call("volumeFusionFlush", base);
+    expect(messages[3]?.message).toMatchObject({ kind: "fusion", serial,
+      back: { series: 5, residencyId: 11, centre: 2 }, front: { series: 27, residencyId: 43, ...window } });
+    expect(base.mprResidency).toBe(11);
+  });
+
+  it.each(["wrong study", "same series", "retired panel stage"])("refuses %s before remote fusion staging", (variant) => {
+    const identity = { studyUid: "2.25.254.1", seriesUid: "2.25.254.3", instanceUid: "2.25.254.5" };
+    const staged = { identity };
+    const provider = { readStagedInfo: () => variant === "retired panel stage" ? null : staged };
+    const sentence = vi.fn();
+    const { p, base, messages } = setup([], {
+      remoteProvider: provider, remoteEpoch: 8, remoteStagedMeta: staged, volumeSentence: sentence,
+      seriesOf: () => ({ images: [{ info: {
+        studyUid: variant === "wrong study" ? "2.25.254.2" : identity.studyUid,
+        seriesUid: variant === "same series" ? identity.seriesUid : "2.25.254.2",
+      } }] }),
+    });
+    p.call("volumeFusionSelectRemote", base);
+    expect(messages).toEqual([]);
+    expect(base.mprFusion).toBeNull();
+    expect(sentence).toHaveBeenCalledOnce();
+  });
+
+  it("cancels only the detached DICOMweb stage when the base leaves before inventory returns", async () => {
+    const identity = { studyUid: "2.25.254.1", seriesUid: "2.25.254.3", instanceUid: "2.25.254.5" };
+    const staged = { identity };
+    let admit: (reply: { rows: (typeof identity)[] }) => void = () => undefined;
+    const pending = new Promise<{ rows: (typeof identity)[] }>((resolve) => { admit = resolve; });
+    const provider = {
+      readStagedInfo: () => staged,
+      searchVolumeInstances: vi.fn<(study: string, series: string, options: { signal: AbortSignal }) => typeof pending>(() => pending),
+      retrieveVolumeSlices: vi.fn(),
+    };
+    const { p, base, messages } = setup([], {
+      remoteProvider: provider, remoteEpoch: 8, remoteStagedMeta: staged,
+      seriesOf: () => ({ images: [{ info: { studyUid: identity.studyUid, seriesUid: "2.25.254.2" } }] }),
+    });
+    p.call("volumeFusionSelectRemote", base);
+    const signal = provider.searchVolumeInstances.mock.calls[0]?.[2].signal;
+    expect(signal?.aborted).toBe(false);
+    p.call("volumeFusionLeave", base, true);
+    expect(signal?.aborted).toBe(true);
+    admit({ rows: [identity, { ...identity, instanceUid: "2.25.254.4" }] });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(messages.map(({ message }) => message)).toEqual([{ kind: "remote-discard", id: 1, series: 27 }]);
+    expect(provider.retrieveVolumeSlices).not.toHaveBeenCalled();
+    expect(base.mprResidency).toBe(11);
+    expect(base.mprPlaneDirty).toBe(false);
+  });
+
+  it("claims, writes and consumes the exact detached key without relinking the settled base", async () => {
+    const buffers = [new ArrayBuffer(3), new ArrayBuffer(5)];
+    const files = buffers.map((buffer) => ({ arrayBuffer: vi.fn(() => Promise.resolve(buffer)) }));
+    const { p, base, overlay, messages, serial, prepared, drawn } = setup(files);
+    const owner = { viewport: 0, generation: 3, series: 27 };
+    const claim = 0x1234_5678_9abc_def0n;
+    p.call("volumeFusionEnter", base, null, "folder");
+    expect(messages[0]?.message).toEqual({ kind: "fusion-local-claim", id: 1, ...owner });
+    expect(files[0]?.arrayBuffer).not.toHaveBeenCalled();
+    messages[0]?.done?.({ kind: "status", id: 1, ok: true, ...owner, claim });
+    for (const [index, buffer] of buffers.entries()) {
+      const id = index + 2;
+      await vi.waitFor(() => expect(messages[index + 1]?.message).toEqual({
+        kind: "fusion-local-bytes", id, ...owner, claim, index, buffer,
+      }));
+      expect(messages[index + 1]?.transfer).toEqual([buffer]);
+      if (index === 0) expect(files[1]?.arrayBuffer).not.toHaveBeenCalled();
+      messages[index + 1]?.done?.({ kind: "status", id, ok: true, ...owner, claim, index });
+    }
+    await vi.waitFor(() => expect(messages[3]?.message).toEqual({
+      kind: "fusion-prepare", id: 4, viewport: 0, generation: 3,
+      back: { series: 5, residencyId: 11 }, front: { series: 27, residencyId: 0, claim },
+    }));
+    const front = { series: 27, residencyId: 43 };
+    messages[3]?.done?.({ ...prepared, id: 4, front });
+    p.call("volumeFusionFlush", base);
+    expect(messages[4]?.message).toMatchObject({ kind: "fusion", id: 5, serial,
+      front: { ...front, centre: 35, width: 2 }, back: { series: 5, residencyId: 11 } });
+    expect(messages[4]?.message.front).not.toHaveProperty("claim");
+    messages[4]?.done?.({ ...drawn, id: 5, front });
+    expect(base.mprFusion?.applied?.front).toMatchObject({ centre: 35, width: 2 });
+    expect(base.mprResidency).toBe(11);
+    expect(overlay.mprResidency).toBe(13);
+    p.call("volumeFusionLeave", base, true);
+    expect(messages[5]?.message).toEqual({ kind: "fusion-release", id: 6, viewport: 0, generation: 3, serial });
+    expect(messages).toHaveLength(6);
+  });
+
+  it("cancels an old claim received after abandoning the source and advancing the generation", async () => {
+    const file = { arrayBuffer: vi.fn(() => Promise.resolve(new ArrayBuffer(3))) };
+    const { p, base, messages } = setup([file]);
+    p.call("volumeFusionEnter", base, null, "folder");
+    p.call("volumeFusionLeave", base, true);
+    base.mprGeneration = 4;
+    p.call("volumeFusionEnter", base, null, "folder");
+    expect(messages[1]?.message).toEqual({ kind: "fusion-local-claim", id: 2, viewport: 0, generation: 4, series: 28 });
+    messages[0]?.done?.({ kind: "status", id: 1, ok: true, viewport: 0, generation: 3, series: 27, claim: 89n });
+    await vi.waitFor(() => expect(messages[2]?.message).toEqual({
+      kind: "fusion-local-cancel", id: 3, viewport: 0, generation: 3, series: 27, claim: 89n,
+    }));
+    expect(file.arrayBuffer).not.toHaveBeenCalled();
+    expect(base.mprFusion).not.toBeNull();
+  });
+
+  it("cancels a known lease while a file read is in progress and drops its late bytes", async () => {
+    let resolveRead: ((buffer: ArrayBuffer) => void) | undefined;
+    const held = new Promise<ArrayBuffer>((resolve) => { resolveRead = resolve; });
+    const file = { arrayBuffer: vi.fn(() => held) };
+    const { p, base, messages } = setup([file]);
+    p.call("volumeFusionEnter", base, null, "folder");
+    messages[0]?.done?.({ kind: "status", id: 1, ok: true, viewport: 0, generation: 3, series: 27, claim: 89n });
+    await vi.waitFor(() => expect(file.arrayBuffer).toHaveBeenCalledTimes(1));
+    p.call("volumeFusionLeave", base, true);
+    expect(messages[1]?.message).toEqual({ kind: "fusion-local-cancel", id: 2, viewport: 0, generation: 3, series: 27, claim: 89n });
+    resolveRead?.(new ArrayBuffer(3));
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(messages).toHaveLength(2);
+  });
+
+  it("releases the exact prepared ticket if cancellation races native claim consumption", async () => {
+    const buffer = new ArrayBuffer(3);
+    const { p, base, messages, prepared, serial } = setup([{ arrayBuffer: () => Promise.resolve(buffer) }]);
+    const owner = { viewport: 0, generation: 3, series: 27 };
+    p.call("volumeFusionEnter", base, null, "folder");
+    messages[0]?.done?.({ kind: "status", id: 1, ok: true, ...owner, claim: 89n });
+    await vi.waitFor(() => expect(messages[1]?.message.kind).toBe("fusion-local-bytes"));
+    messages[1]?.done?.({ kind: "status", id: 2, ok: true, ...owner, claim: 89n, index: 0 });
+    await vi.waitFor(() => expect(messages[2]?.message.kind).toBe("fusion-prepare"));
+    p.call("volumeFusionLeave", base, true);
+    expect(messages[3]?.message).toEqual({ kind: "fusion-local-cancel", id: 4, ...owner, claim: 89n });
+    messages[2]?.done?.({ ...prepared, id: 3, front: { series: 27, residencyId: 43 } });
+    expect(messages[4]?.message).toEqual({ kind: "fusion-release", id: 5, viewport: 0, generation: 3, serial });
+    expect(messages).toHaveLength(5);
+    expect(base.mprFusion).toBeNull();
+  });
+
+  it("handles an unavailable detached claim before reading a file or asking for its window", async () => {
+    const file = { arrayBuffer: vi.fn(() => Promise.resolve(new ArrayBuffer(3))) };
+    const { p, base, messages, fileWindow, refuse } = setup([file]);
+    p.call("volumeFusionEnter", base, null, "folder");
+    const rejection = { kind: "status", id: 1, ok: false, name: "tier-c-unavailable" };
+    messages[0]?.done?.(rejection);
+    await vi.waitFor(() => expect(refuse).toHaveBeenCalledExactlyOnceWith(rejection));
+    expect(fileWindow).not.toHaveBeenCalled();
+    expect(file.arrayBuffer).not.toHaveBeenCalled();
+    expect(messages).toHaveLength(1);
+    expect(base.mprFusion).toBeNull();
+  });
+
+  it("cancels a detached claim on a refused write and keeps the prior ordinary plane", async () => {
+    const buffer = new ArrayBuffer(3);
+    const { p, base, messages, layout, refuse } = setup([{ arrayBuffer: () => Promise.resolve(buffer) }]);
+    const owner = { viewport: 0, generation: 3, series: 27 };
+    p.call("volumeFusionEnter", base, null, "folder");
+    messages[0]?.done?.({ kind: "status", id: 1, ok: true, ...owner, claim: 89n });
+    await vi.waitFor(() => expect(messages[1]?.message.kind).toBe("fusion-local-bytes"));
+    const rejection = { kind: "status", id: 2, ok: false, name: "fusion-budget" };
+    messages[1]?.done?.(rejection);
+    await vi.waitFor(() => expect(messages[2]?.message).toEqual({ kind: "fusion-local-cancel", id: 3, ...owner, claim: 89n }));
+    expect(base.mprFusion).toBeNull();
+    expect(base.mprFacts).toEqual({ width: 32, height: 16 });
+    expect(layout).not.toHaveBeenCalled();
+    expect(refuse).toHaveBeenCalledExactlyOnceWith(rejection);
+    expect(messages).toHaveLength(3);
+  });
+
+  it("names oblique fusion refusal before staging and preserves the held geometry", () => {
+    const file = { arrayBuffer: vi.fn() };
+    const detached = { key: "folder", images: [{ file }] };
+    const { p, base, messages, refuse, syncFusion, layout } = setup([], {
+      seriesByKey: new Map([["folder", detached]]),
+    });
+    Object.assign(base, { mprMode: "oblique", mprShownStamp: { mode: 4, index: 4 } });
+    const stamp = base.mprShownStamp;
+    const facts = base.mprFacts;
+    p.call("volumeFusionEnter", base, null, "folder");
+    expect(refuse).toHaveBeenCalledExactlyOnceWith({ name: "fusion-geometry" });
+    expect(syncFusion).toHaveBeenCalledExactlyOnceWith(base);
+    expect(messages).toEqual([]);
+    expect(file.arrayBuffer).not.toHaveBeenCalled();
+    expect(layout).not.toHaveBeenCalled();
+    expect(base.mprFusion).toBeNull();
+    expect(base.mprShownStamp).toBe(stamp);
+    expect(base.mprFacts).toBe(facts);
+    expect(base.mprResidency).toBe(11);
+  });
+
+  it("adopts both held sources without staging or constructing and waits for exact applied facts", () => {
+    const { p, base, overlay, messages, layout, prepared, drawn, serial, pair } = setup();
+    p.call("volumeFusionEnter", base, overlay);
+    expect(messages[0]?.message).toEqual({ kind: "fusion-prepare", id: 1, viewport: 0, generation: 3, ...pair });
+    expect(p.call("volumeFusionFlush", base)).toBe(true);
+    expect(messages).toHaveLength(1);
+    messages[0]?.done?.(prepared);
+    expect(base.mprFusion?.applied).toBeNull();
+    p.call("volumeFusionSetting", base, "front", "opacity", 0.25);
+    p.call("volumeFusionSetting", base, "front", "opacity", 0.75);
+    expect(p.call("volumeFusionFlush", base)).toBe(true);
+    expect(messages[1]?.message).toEqual({
+      kind: "fusion", id: 2, viewport: 0, generation: 3, serial, mode: 1, index: 4,
+      back: { ...pair.back, centre: 2, width: 2, opacity: 1, invert: 0, function: 0, preset: 0 },
+      front: { ...pair.front, centre: 35, width: 2, opacity: 0.75, invert: 0, function: 0, preset: 0 },
+    });
+    expect(layout).not.toHaveBeenCalled();
+    messages[1]?.done?.(drawn);
+    expect(base.mprFusion?.applied).toMatchObject({ back: { opacity: 1 }, front: { opacity: 0.75 } });
+    expect(layout).toHaveBeenCalledExactlyOnceWith(base);
+    expect(overlay.mprResidency).toBe(13);
+    expect(overlay.mprFusion).toBeNull();
+    p.call("volumeFusionSourceLeaving", overlay);
+    expect(base.mprFusion).toBeNull();
+    expect(base.mprPlaneDirty).toBe(true);
+    expect(messages[2]?.message).toEqual({ kind: "fusion-release", id: 3, viewport: 0, generation: 3, serial });
+  });
+
+  it("releases only the fused pair when its linked local overlay file is forgotten", () => {
+    const forgotten = {};
+    const unrelated = {};
+    const leaveCell = vi.fn();
+    const records = new Map([
+      ["overlay", { images: [{ file: {} }, { file: forgotten }] }],
+      ["base", { images: [{ file: unrelated }] }],
+    ]);
+    const { p, base, overlay, messages, prepared, drawn, serial } = setup([], {
+      seriesByKey: records, volumeLeaveCell: leaveCell,
+    });
+    const remote = displayedRemote(base);
+    const pair = { back: { series: 51, residencyId: 11 }, front: { series: 7, residencyId: 13 } };
+    p.call("volumeFusionEnter", base, overlay);
+    messages[0]?.done?.({ ...prepared, ...pair });
+    p.call("volumeFusionFlush", base);
+    messages[1]?.done?.({ ...drawn, ...pair });
+    const held = base.mprFusion;
+    expect(held?.presentation).toBeTruthy();
+
+    p.call("volumeFusionForgetFile", unrelated);
+    expect(base.mprFusion).toBe(held);
+    expect(messages).toHaveLength(2);
+    expect(leaveCell).not.toHaveBeenCalled();
+
+    p.call("volumeFusionForgetFile", forgotten);
+    expect(base.mprFusion).toBeNull();
+    expect(base.mprPlaneDirty).toBe(true);
+    expect(messages[2]?.message).toEqual({ kind: "fusion-release", id: 3, viewport: 0, generation: 3, serial });
+    expect(leaveCell).toHaveBeenCalledExactlyOnceWith(overlay);
+    expect(base).toMatchObject({ mprRemote: remote, mprResidency: 11 });
+  });
+
+  it("batches the two sets of actual control values into one draw and idles on a wire-equal repeat", () => {
+    const { p, base, overlay, messages, prepared, drawn, pair } = setup();
+    p.call("volumeFusionEnter", base, overlay);
+    messages[0]?.done?.(prepared);
+    const control = (side: string, field: string, values: object, type = "change") =>
+      p.call("volumeFusionControl", base, { dataset: { fusionSide: side } }, {
+        type, target: { dataset: { fusionField: field }, ...values },
+      });
+    control("back", "centre", { type: "number", valueAsNumber: 12.3 }, "input");
+    control("back", "centre", { type: "number", valueAsNumber: 12.3 });
+    control("back", "width", { type: "number", valueAsNumber: 9 });
+    control("back", "function", { tagName: "SELECT", value: "1" });
+    control("back", "opacity", { type: "range", valueAsNumber: 0.7 }, "input");
+    control("front", "centre", { type: "number", valueAsNumber: -4 });
+    control("front", "function", { tagName: "SELECT", value: "2" });
+    control("front", "invert", { type: "checkbox", checked: true });
+    control("front", "preset", { tagName: "SELECT", value: "1" });
+    expect(messages).toHaveLength(1);
+    p.call("volumeFusionFlush", base);
+    expect(messages).toHaveLength(2);
+    expect(messages[1]?.message).toMatchObject({
+      back: { ...pair.back, centre: 12.3, width: 9, function: 1, opacity: 0.7, invert: 0, preset: 0 },
+      front: { ...pair.front, centre: -4, width: 2, function: 2, opacity: 0.5, invert: 1, preset: 1 },
+    });
+    messages[1]?.done?.(drawn);
+    control("back", "centre", { type: "number", valueAsNumber: Math.fround(12.3) });
+    control("front", "preset", { tagName: "SELECT", value: "0" });
+    control("front", "preset", { tagName: "SELECT", value: "1" });
+    p.call("volumeFusionFlush", base);
+    expect(messages).toHaveLength(2);
+  });
+
+  it("restores rejected controls without dropping new edits queued during the refusal", () => {
+    const { p, base, overlay, messages, prepared, drawn, refuse, syncFusion } = setup();
+    p.call("volumeFusionEnter", base, overlay);
+    messages[0]?.done?.(prepared);
+    p.call("volumeFusionFlush", base);
+    messages[1]?.done?.(drawn);
+    const confirmed = base.mprFusion?.applied;
+    p.call("volumeFusionSetting", base, "back", "width", 0);
+    p.call("volumeFusionSetting", base, "front", "preset", 1);
+    p.call("volumeFusionFlush", base);
+    expect(messages[2]?.message).toMatchObject({ back: { width: 0 }, front: { preset: 1 } });
+    p.call("volumeFusionSetting", base, "back", "centre", 8);
+    p.call("volumeFusionSetting", base, "front", "invert", 1);
+    p.call("volumeFusionFlush", base);
+    expect(messages).toHaveLength(3);
+    const rejected = { kind: "status", id: 3, viewport: 0, generation: 3, ok: false, name: "window" };
+    messages[2]?.done?.(rejected);
+    expect(refuse).toHaveBeenCalledExactlyOnceWith(rejected);
+    expect(base.mprFusion?.applied).toBe(confirmed);
+    expect(syncFusion).toHaveBeenCalledExactlyOnceWith(base, { back: ["width"], front: ["preset"] });
+    p.call("volumeFusionFlush", base);
+    expect(messages[3]?.message).toMatchObject({ back: { centre: 8, width: 2 }, front: { invert: 1, preset: 0 } });
+    messages[3]?.done?.({ ...drawn, id: 4 });
+    expect(base.mprFusion?.applied).toMatchObject({ back: { centre: 8, width: 2 }, front: { invert: 1, preset: 0 } });
+  });
+
+  it("maps the pointer through the fused backing rectangle and excludes its letterbox and linked cursor", () => {
+    const p = page(["volumePoint", "volumeUnturnPoint", "volumeTurnAbout", "cursorSourceKind", "cursorTargetKind"], {
+      cellShown: () => true,
+    });
+    const vp = {
+      cell: 0, rotation: 0, mprFacts: { width: 32, height: 32 },
+      mprCanvas: { width: 400, height: 200, offsetLeft: 10, offsetTop: 10, offsetWidth: 200, offsetHeight: 100 },
+      dom: { cell: { getBoundingClientRect: () => ({ left: 15, top: 20, width: 220, height: 120 }) } },
+      mprFusion: { presentation: { width: 2, height: 2, rect: [100, 50, 200, 100] } },
+    };
+    expect(p.call("volumePoint", vp, { clientX: 150, clientY: 67.5 })).toEqual({ x: 1.5, y: 0.5, width: 2, height: 2 });
+    expect(p.call("volumePoint", vp, { clientX: 74.9, clientY: 67.5 })).toBeNull();
+    expect(p.call("volumePoint", vp, { clientX: 175, clientY: 67.5 })).toBeNull();
+    expect(p.call("cursorSourceKind", vp)).toBeNull();
+    expect(p.call("cursorTargetKind", vp, 1)).toBeNull();
+  });
+
+  it("sends only the latest fusion pixel per frame and formats the exact scalar reply", () => {
+    const { p, base, overlay, messages, prepared, drawn, pair, serial, paintValue, valueState } = setup();
+    p.call("volumeFusionEnter", base, overlay);
+    messages[0]?.done?.(prepared);
+    p.call("volumeFusionFlush", base);
+    messages[1]?.done?.(drawn);
+    p.call("volumeFusionQueueProbe", base, 2, 0);
+    p.call("volumeFusionQueueProbe", base, 0, 0);
+    p.call("volumeFusionQueueProbe", base, 1, 0);
+    expect(messages).toHaveLength(2);
+    p.call("volumeFusionFlush", base);
+    const identity = { viewport: 0, generation: 3, serial, mode: 1, index: 4, column: 1, row: 0, ...pair };
+    expect(messages[2]?.message).toEqual({ kind: "fusion-probe", id: 3, ...identity });
+    messages[2]?.done?.({ kind: "fusionProbe", id: 3, ok: true, ...identity, point: [1, 0, 2], backValue: 1, frontValue: 35 });
+    expect(valueState).toMatchObject({ shown: "Base 1  Overlay 35  (1.00, 0.00, 2.00)", shownColumn: 1, shownRow: 0 });
+    expect(paintValue).toHaveBeenCalledTimes(1);
+    p.call("volumeFusionQueueProbe", base, 1, 0);
+    p.call("volumeFusionFlush", base);
+    expect(messages).toHaveLength(3);
+  });
+
+  it("drops old or mismatched probes and shows named refusals only for the current selection", () => {
+    const { p, base, overlay, messages, prepared, drawn, pair, serial, paintValue, valueState } = setup();
+    p.call("volumeFusionEnter", base, overlay);
+    messages[0]?.done?.(prepared);
+    p.call("volumeFusionFlush", base);
+    messages[1]?.done?.(drawn);
+    const probe = { viewport: 0, generation: 3, serial, mode: 1, index: 4, ...pair,
+      kind: "fusionProbe", ok: true, point: [1, 0, 2], backValue: 1, frontValue: null };
+    p.call("volumeFusionQueueProbe", base, 1, 0);
+    p.call("volumeFusionFlush", base);
+    p.call("volumeFusionQueueProbe", base, 0, 1);
+    p.call("volumeFusionFlush", base);
+    messages[2]?.done?.({ ...probe, id: 3, column: 1, row: 0 });
+    messages[3]?.done?.({ ...probe, id: 4, column: 0, row: 1, front: { ...pair.front, residencyId: 99 } });
+    expect(paintValue).not.toHaveBeenCalled();
+    p.call("volumeFusionQueueProbe", base, 1, 1);
+    p.call("volumeFusionFlush", base);
+    messages[4]?.done?.({ ...probe, id: 5, column: 1, row: 1 });
+    expect(valueState.shown).toBe("Base 1  Overlay absent  (1.00, 0.00, 2.00)");
+    p.call("volumeFusionQueueProbe", base, 0, 0);
+    p.call("volumeFusionFlush", base);
+    messages[5]?.done?.({ kind: "status", id: 6, ok: false, viewport: 0, generation: 3, name: "fusion-not-presented" });
+    expect(valueState).toMatchObject({ shown: "fusion-not-presented", shownColumn: 0, shownRow: 0 });
+    p.call("volumeFusionQueueProbe", base, 0, 1);
+    p.call("volumeFusionFlush", base);
+    overlay.mprGeneration += 1;
+    messages[6]?.done?.({ ...probe, id: 7, column: 0, row: 1 });
+    expect(valueState.shown).toBe("");
+    expect(paintValue).toHaveBeenCalledTimes(2);
+  });
+
+  it("accepts full absence as ready and refuses invalid coverage while retaining committed facts", () => {
+    const { p, base, overlay, messages, prepared, drawn, refuse } = setup();
+    p.call("volumeFusionEnter", base, overlay);
+    messages[0]?.done?.(prepared);
+    p.call("volumeFusionFlush", base);
+    messages[1]?.done?.({ ...drawn, absentFront: 4 });
+    const getPresented = () => base.mprFusion?.presentation;
+    const held = getPresented();
+    expect(held).toEqual({ ready: true, width: 2, height: 2, rect: [0, 35, 300, 150], absentBack: 0, absentFront: 4 });
+    p.call("volumeFusionSetting", base, "front", "opacity", 0.25);
+    p.call("volumeFusionFlush", base);
+    messages[2]?.done?.({ ...drawn, id: 3, absentFront: 5 });
+    expect(refuse).toHaveBeenCalledExactlyOnceWith({ name: "fusion-not-presented" });
+    expect(getPresented()).toBe(held);
+    expect(p.call("volumeFusionPresentation", { ...drawn, ready: false })).toBeNull();
+    expect(p.call("volumeFusionPresentation", { ...drawn, absentBack: 0.5 })).toBeNull();
+  });
+
+  it("keeps keyboard navigation on the fusion opacity and invert inputs", () => {
+    const p = page(["typingTarget"]);
+    for (const type of ["range", "checkbox"]) {
+      const target = { tagName: "INPUT", type, hasAttribute: (name: string) => name === "data-fusion-field" };
+      expect(p.call("typingTarget", { target })).toBe(true);
+      expect(p.call("typingTarget", { target: { tagName: "INPUT", type } })).toBe(false);
+    }
+  });
+
+  it("flushes fusion and the companion ordinary plane in the same frame", () => {
+    const { p, base, overlay, messages, ordinaryPlane, prepared } = setup();
+    p.call("volumeFusionEnter", base, overlay);
+    messages[0]?.done?.(prepared);
+    base.mprPlaneDirty = true;
+    overlay.mprPlaneDirty = true;
+    p.call("volumeFlush");
+    expect(messages.map(({ message }) => message.kind)).toEqual(["fusion-prepare", "fusion", "status"]);
+    expect(ordinaryPlane).toHaveBeenCalledExactlyOnceWith(overlay);
+    expect(base.mprPlaneDirty).toBe(true);
+    expect(overlay.mprPlaneDirty).toBe(false);
+  });
+
+  it("only releases a late prepare ticket back to its original worker and generation", () => {
+    const { p, base, overlay, messages, prepared, serial } = setup();
+    p.call("volumeFusionEnter", base, overlay);
+    p.call("volumeFusionLeave", base, true);
+    expect(messages).toHaveLength(1);
+    messages[0]?.done?.(prepared);
+    expect(messages[1]?.message).toEqual({ kind: "fusion-release", id: 2, viewport: 0, generation: 3, serial });
+    expect(base.mprFusion).toBeNull();
+
+    const switched = setup();
+    switched.p.call("volumeFusionEnter", switched.base, switched.overlay);
+    switched.p.context.volumeWorker = {};
+    switched.messages[0]?.done?.(switched.prepared);
+    expect(switched.messages).toHaveLength(1);
+    expect(switched.base.mprFusion).toBeNull();
+  });
+
+  it("refuses mismatched draw facts and preserves the unchanged ordinary view", () => {
+    const { p, base, overlay, messages, layout, refuse, prepared, drawn } = setup();
+    p.call("volumeFusionEnter", base, overlay);
+    messages[0]?.done?.(prepared);
+    p.call("volumeFusionFlush", base);
+    messages[1]?.done?.({ ...drawn, front: { series: 7, residencyId: 14 } });
+    expect(base.mprFusion).toBeNull();
+    expect(base.mprFacts).toEqual({ width: 32, height: 16 });
+    expect(layout).not.toHaveBeenCalled();
+    expect(refuse).toHaveBeenCalledExactlyOnceWith({ name: "fusion-not-presented" });
+    expect(messages[2]?.message.kind).toBe("fusion-release");
+  });
+});
+
+describe("F251 and F261 mode ownership", () => {
+  it("keeps the selected or in-flight overlay on its own cell", () => {
+    const send = vi.fn(() => true);
+    const refuse = vi.fn();
+    const view = {
+      cell: 0, mprMode: "acquired", mprGeneration: 4, mprResidency: 11,
+      mprExtents: [4, 4, 6], mprFacts: {}, mprThicknessMm: 0, mprIndex: 1,
+      mprShownStamp: { mode: 0, index: 1 }, mprShownSnap: { mode: "acquired" },
+      mprBetween: null as null | { index: number | null },
+      mprSeg: { selected: true, generation: 4, residencyId: 11 } as null | {
+        selected: boolean; generation: number; residencyId: number;
+      },
+    };
+    const peer = { ...view, cell: 1, mprResidency: 12, mprSeg: null };
+    const p = page(["volumeBetweenToggle", "volumeAxisExtent", "canChangeMprSeg", "volumeBetweenOwns"], {
+      volumeSend: send, volumeRefuseSentence: refuse, syncVolumeBar: vi.fn(), clearCursor: vi.fn(),
+      viewports: [view, peer], volumeNextId: 1, volumeViewportSeries: () => 13, remoteOwns: () => false,
+    });
+
+    p.call("volumeBetweenToggle", view, true);
+    expect(refuse).toHaveBeenLastCalledWith({ name: "seg-mode" });
+    expect(view.mprBetween).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+
+    view.mprSeg = null;
+    p.context.acquiredSegJob = { mpr: true, vp: view, generation: 4, residencyId: 11 };
+    p.call("volumeBetweenToggle", view, true);
+    expect(refuse).toHaveBeenCalledTimes(2);
+    expect(view.mprBetween).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+
+    p.call("volumeBetweenToggle", peer, true);
+    expect(send).toHaveBeenCalledOnce();
+    expect(peer.mprBetween).toEqual({ index: null });
+    expect(p.call("canChangeMprSeg", peer)).toBe(false);
+    expect(p.call("canChangeMprSeg", view)).toBe(true);
+
+    p.context.acquiredSegJob = { mpr: true, vp: view, generation: 3, residencyId: 11 };
+    p.call("volumeBetweenToggle", view, true);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(view.mprBetween).toEqual({ index: null });
+    expect(p.call("canChangeMprSeg", view)).toBe(false);
+  });
+});
+
+describe("F261 acquired spatial controls", () => {
+  it.each(["base", "overlay"])("keeps Between slices out of the %s of a pending fusion pair", (role) => {
+    const send = vi.fn();
+    const refuse = vi.fn();
+    const view = {
+      cell: 0, mprMode: "acquired", mprResidency: 11, mprExtents: [4, 4, 6],
+      mprThicknessMm: 0, mprIndex: 1, mprShownStamp: { mode: 0, index: 1 },
+      mprBetween: null, mprFusion: role === "base" ? { applied: null } : null,
+    };
+    const linked = { mprFusion: role === "overlay" ? { applied: null, front: { vp: view } } : null };
+    const p = page(["volumeBetweenToggle", "volumeAxisExtent"], {
+      volumeSend: send, volumeRefuseSentence: refuse, syncVolumeBar: vi.fn(), viewports: [view, linked],
+    });
+    p.call("volumeBetweenToggle", view, true);
+    expect(view.mprBetween).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+    expect(refuse).toHaveBeenCalledExactlyOnceWith({ name: "fractional-plane" });
+  });
+
+  it("waits for the exact worker seed and keeps the whole stack position", () => {
+    const sent: Array<{
+      message: Record<string, unknown>;
+      done: (reply: Record<string, unknown>) => void;
+    }> = [];
+    const schedule = vi.fn();
+    const p = page([
+      "volumeBetweenToggle", "volumeBetweenPosition", "volumeBetweenStep",
+      "volumePlaneFields", "volumeModeWire", "volumeAxisExtent", "volumeBetweenOwns",
+    ], {
+      volumeNextId: 1, volumeViewportSeries: () => 12,
+      volumeSend: (message: Record<string, unknown>, _transfer: unknown, done: typeof sent[number]["done"]) => {
+        sent.push({ message, done });
+        return true;
+      },
+      syncVolumeBar: vi.fn(), volumeSchedule: schedule,
+      clearCursor: vi.fn(), volumeRefuseSentence: vi.fn(),
+      clamp: (value: number, min: number, max: number) => Math.min(max, Math.max(min, value)),
+    });
+    const vp = {
+      cell: 1, mprMode: "acquired", mprIndex: 0, viewIndex: 0,
+      mprGeneration: 11, mprResidency: 14, mprExtents: [4, 4, 6],
+      mprThicknessMm: 0, mprShownStamp: { mode: 0, index: 0 },
+      mprBetween: null, mprPlaneDirty: false,
+    };
+    p.call("volumeBetweenToggle", vp, true);
+    expect(sent[0]?.message).toEqual({
+      kind: "acquired-facts", id: 1, generation: 11, series: 12, viewport: 1,
+    });
+    expect(p.call("volumePlaneFields", vp)).toBeNull();
+    const seed = { ok: true, generation: 11, residencyId: 14, viewport: 1, acquired: { spatialIndex: 2 } };
+    sent[0]?.done({ ...seed, residencyId: 13 });
+    expect(p.call("volumePlaneFields", vp)).toMatchObject({ mode: 0, index: 0 });
+    p.call("volumeBetweenToggle", vp, true);
+    sent[0]?.done(seed);
+    expect(p.call("volumePlaneFields", vp)).toBeNull();
+    sent[1]?.done(seed);
+    expect(p.call("volumePlaneFields", vp)).toEqual({ mode: 5, index: 2, horizontal: 0, vertical: 0 });
+    for (let notch = 0; notch < 4; notch += 1) p.call("volumeBetweenStep", vp, -1);
+    expect(p.call("volumePlaneFields", vp)).toMatchObject({ mode: 5, index: 0 });
+    p.call("volumeBetweenStep", vp, -1);
+    expect(p.call("volumePlaneFields", vp)).toMatchObject({ mode: 5, index: 0 });
+    p.call("volumeBetweenToggle", vp, false);
+    expect(p.call("volumePlaneFields", vp)).toMatchObject({ mode: 0, index: 0 });
+    expect(vp.viewIndex).toBe(0);
+  });
+
+  it.each([
+    ["active", false, { mprBetween: { index: null }, mprShownSnap: { mode: "acquired" } }],
+    ["active", false, { mprBetween: null, mprShownSnap: { mode: "acquired", acquired: { spatialIndex: 0.5 } } }],
+    ["peer", false, { mprBetween: { index: null }, mprShownSnap: { mode: "acquired" } }],
+    ["peer", false, { mprBetween: null, mprShownSnap: { mode: "acquired", acquired: { spatialIndex: 0.5 } } }],
+    ["peer", true, { mprBetween: null, mprShownSnap: { mode: "acquired", acquired: { spatialIndex: 0.5 } } }],
+  ] as const)("refuses the real MPR preset before changing a fractional %s (remote preset: %s)", (owner, remote, fractional) => {
+    const remoteSource = remote ? {} : undefined;
+    const source = { seriesKey: "base", remoteMprSource: remoteSource };
+    const otherCell = { seriesKey: "other", remoteDisplayed: remote };
+    const held = owner === "active" ? source : otherCell;
+    Object.assign(held, fractional);
+    const refuse = vi.fn();
+    const layout = vi.fn();
+    const load = vi.fn((viewport: typeof otherCell, key: string) => { viewport.seriesKey = key; });
+    const setMode = vi.fn();
+    const leave = vi.fn();
+    let click: (() => void) | undefined;
+    const p = page(["volumeBetweenOwns"], {
+      activeViewport: () => source, volumeEntryRefusal: () => null,
+      volumeRefuseSentence: refuse, setLayout: layout, loadSeries: load, volumeSetMode: setMode,
+      mprCell: (vp: unknown) => vp === otherCell, volumeLeaveCell: leave,
+      remoteReadingActive: () => false,
+      viewports: [source, otherCell],
+      document: { getElementById: (id: string) => {
+        expect(id).toBe("mpr-preset");
+        return { addEventListener: (event: string, handler: () => void) => {
+          expect(event).toBe("click");
+          click = handler;
+        } };
+      } },
+    });
+    const registration = parsed.statements.find((node) => ts.isExpressionStatement(node) &&
+      node.getText(parsed).startsWith('document.getElementById("mpr-preset").addEventListener'));
+    expect(registration).toBeDefined();
+    runInContext(registration!.getText(parsed), p.context);
+    expect(click).toBeTypeOf("function");
+    click?.();
+    expect(refuse).toHaveBeenCalledExactlyOnceWith({ name: "fractional-plane" });
+    expect(layout).not.toHaveBeenCalled();
+    expect(load).not.toHaveBeenCalled();
+    expect(setMode).not.toHaveBeenCalled();
+    expect(leave).not.toHaveBeenCalled();
+
+    // The same public handler still enters the normal preset after the
+    // whole-frame reply replaces the fractional snapshot.
+    Object.assign(held, { mprBetween: null, mprShownSnap: { mode: "acquired" } });
+    click?.();
+    expect(layout).toHaveBeenCalledExactlyOnceWith(3, 1, remoteSource);
+    if (remote) {
+      expect(load).not.toHaveBeenCalled();
+      expect(leave).toHaveBeenCalledExactlyOnceWith(otherCell);
+      expect(setMode.mock.calls).toEqual([[source, "axial", remoteSource], [otherCell, "sagittal", remoteSource]]);
+    } else {
+      expect(load).toHaveBeenCalledExactlyOnceWith(otherCell, "base");
+      expect(leave).not.toHaveBeenCalled();
+      expect(setMode.mock.calls).toEqual([[source, "axial"], [otherCell, "sagittal"]]);
+    }
+    expect(refuse).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps both reading roles intact when a third cell starts the MPR preset", () => {
+    const current = { cell: 0, seriesKey: "held", paintedImage: {}, dom: { cell: { hidden: false } } };
+    const prior = { cell: 1, remoteDisplayed: true, dom: { cell: { hidden: false } } };
+    const source = { cell: 2, seriesKey: "third" };
+    const loadSeries = vi.fn();
+    const volumeSetMode = vi.fn();
+    let click: (() => void) | undefined;
+    const p = page(["volumeBetweenOwns"], {
+      activeViewport: () => source, volumeEntryRefusal: () => null,
+      setLayout: vi.fn(), loadSeries, volumeSetMode,
+      remoteReadingSlots: { current, prior }, remoteReadingActive: () => true,
+      remoteOwnerAt: (vp: unknown) => vp === prior ? {} : null,
+      currentImage: () => null, viewports: [current, prior, source],
+      document: { getElementById: () => ({ addEventListener: (_name: string, handler: () => void) => { click = handler; } }) },
+    });
+    const registration = parsed.statements.find((node) => ts.isExpressionStatement(node) &&
+      node.getText(parsed).startsWith('document.getElementById("mpr-preset").addEventListener'));
+    expect(registration).toBeDefined();
+    runInContext(registration!.getText(parsed), p.context);
+    expect(click).toBeTypeOf("function");
+    click?.();
+    expect(loadSeries).not.toHaveBeenCalled();
+    expect(volumeSetMode).toHaveBeenCalledExactlyOnceWith(source, "coronal");
+  });
+
+  it("keeps the newest accepted facts across old fractional and whole successes in the same generation", () => {
+    const layout = vi.fn();
+    const refuse = vi.fn();
+    const p = page(["volumePlaneReply", "volumeModeWire", "volumeWindowFnName", "mprCell"], {
+      activeCell: 0, volumeRefuseSentence: refuse, volumeLayout: layout,
+      syncVolumeBar: vi.fn(), paintEdges: vi.fn(), paintOverlays: vi.fn(),
+    });
+    const vp = {
+      cell: 1, mprGeneration: 11, mprResidency: 14, mprMode: "acquired", mprSendSeq: 8,
+      mprShownStamp: { mode: 0, index: 0 }, mprShownSnap: { seq: 3 },
+    };
+    const complete = (seq: number, spatialIndex?: number) => {
+      const reply = {
+        ok: true, generation: 11, viewport: 1, residencyId: 14, width: 48,
+        ...(spatialIndex === undefined ? {} : {
+          acquired: { spatialIndex, origin: [11, 13, spatialIndex * 10], slicePositionMm: spatialIndex * 10 },
+        }),
+      };
+      p.call("volumePlaneReply", vp, 11, { mode: "acquired", index: 0, seq, spatialIndex }, reply);
+    };
+    complete(4, 0.5);
+    expect(vp.mprShownSnap).toMatchObject({ seq: 4, acquired: { spatialIndex: 0.5 } });
+    complete(6, 1.5);
+    expect(vp.mprShownStamp).toEqual({ mode: 5, index: 1.5 });
+    const newer = vp.mprShownSnap;
+    complete(5, 1);
+    complete(2);
+    expect(vp.mprShownSnap).toBe(newer);
+    expect(vp.mprShownStamp).toEqual({ mode: 5, index: 1.5 });
+    complete(7);
+    expect(vp.mprShownStamp).toEqual({ mode: 0, index: 0 });
+    expect(vp.mprShownSnap).toMatchObject({ seq: 7 });
+    const whole = vp.mprShownSnap;
+    complete(6, 1.5);
+    expect(vp.mprShownSnap).toBe(whole);
+    expect(layout).toHaveBeenCalledTimes(3);
+    expect(refuse).not.toHaveBeenCalled();
+  });
+
+  it("ignores an older slab success after newer fractional facts in the same generation", () => {
+    const layout = vi.fn();
+    const refuse = vi.fn();
+    const p = page(["volumePlaneReply", "volumeSlabReply", "volumeModeWire", "volumeWindowFnName", "mprCell"], {
+      activeCell: 0, volumeRefuseSentence: refuse, volumeLayout: layout,
+      syncVolumeBar: vi.fn(), paintEdges: vi.fn(), paintOverlays: vi.fn(),
+    });
+    const vp = {
+      cell: 1, mprMode: "acquired", mprGeneration: 11, mprResidency: 14, mprSendSeq: 8,
+      mprShownStamp: { mode: 0, index: 0 }, mprShownSnap: { seq: 4 },
+    };
+    const reply = { ok: true, generation: 11, viewport: 1, residencyId: 14, width: 48 };
+    const acquired = { spatialIndex: 0.5, origin: [11, 13, 5], slicePositionMm: 5 };
+    p.call("volumePlaneReply", vp, 11, { mode: "acquired", index: 0, seq: 6, spatialIndex: 0.5 }, { ...reply, acquired });
+    const held = vp.mprShownSnap;
+    const slab = { mode: "acquired", index: 0, thickness: 5, slab: true };
+    p.call("volumeSlabReply", vp, 11, { ...slab, seq: 5 }, { ...reply, sampleCount: 3 });
+    expect(vp.mprShownStamp).toEqual({ mode: 5, index: 0.5 });
+    expect(vp.mprShownSnap).toBe(held);
+    expect(layout).toHaveBeenCalledTimes(1);
+
+    // A newer slab is still accepted even while one more request is pending.
+    p.call("volumeSlabReply", vp, 11, { ...slab, seq: 7 }, { ...reply, sampleCount: 3 });
+    expect(vp.mprShownStamp).toEqual({ mode: 0, index: 0 });
+    expect(vp.mprShownSnap).toMatchObject({ seq: 7, slab: true, facts: { sampleCount: 3 } });
+    expect(layout).toHaveBeenCalledTimes(2);
+    expect(refuse).not.toHaveBeenCalled();
+  });
+
+  it("publishes the physical facts only for the matching fractional draw", () => {
+    const refuse = vi.fn();
+    const restore = vi.fn();
+    const p = page(["volumePlaneReply", "volumeModeWire", "volumeWindowFnName", "mprCell"], {
+      activeCell: 0, volumeRefuseSentence: refuse, volumeRefusalRestore: restore,
+      syncVolumeBar: vi.fn(), volumeLayout: vi.fn(), paintEdges: vi.fn(), paintOverlays: vi.fn(),
+    });
+    const vp = {
+      cell: 1, mprMode: "acquired", mprGeneration: 11, mprResidency: 14, mprSendSeq: 3,
+      mprPlaneDirty: false, mprShownStamp: { mode: 0, index: 0 },
+      mprShownSnap: { mode: "acquired", index: 0 },
+    };
+    const drawn = { mode: "acquired", index: 0, seq: 3, spatialIndex: 0.5 };
+    const actual = {
+      ok: true, generation: 11, residencyId: 14, viewport: 1,
+      acquired: { spatialIndex: 0.5, origin: [10, 20, 35], slicePositionMm: 35 },
+    };
+    for (const refused of [
+      { ...actual, viewport: 2 },
+      { ...actual, generation: 10 },
+      { ...actual, acquired: { ...actual.acquired, spatialIndex: 0.25 } },
+    ]) {
+      p.call("volumePlaneReply", vp, 11, drawn, refused);
+      expect(vp.mprShownStamp).toEqual({ mode: 0, index: 0 });
+    }
+    expect(restore).toHaveBeenCalledTimes(3);
+    vp.mprPlaneDirty = true;
+    p.call("volumePlaneReply", vp, 11, drawn, { ok: false, name: "fractional-plane" });
+    expect(restore).toHaveBeenCalledTimes(3);
+    p.call("volumePlaneReply", vp, 11, drawn, actual);
+    expect(vp.mprShownStamp).toEqual({ mode: 5, index: 0.5 });
+    expect(vp.mprShownSnap).toMatchObject({ index: 0, acquired: actual.acquired });
   });
 });

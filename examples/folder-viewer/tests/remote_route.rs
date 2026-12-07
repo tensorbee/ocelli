@@ -1304,12 +1304,13 @@ fn the_icc_kind_codes_are_one_to_fifteen_in_the_local_classification_s_order() {
 fn the_page_refusal_codes_name_the_rust_table_and_the_worker_set() {
     /// The canonical order restated from `RemoteError::code`'s image arms,
     /// PS3.3 C.11 refusals and the route's own disposition codes.
-    const CANONICAL: [&str; 12] = [
+    const CANONICAL: [&str; 13] = [
         "wrong-uid",
         "not-part10",
         "unsupported-syntax",
         "too-large",
         "decode",
+        "reconstruction-busy",
         "frame",
         "voi-lut",
         "modality-lut",
@@ -1345,18 +1346,7 @@ fn the_page_refusal_codes_name_the_rust_table_and_the_worker_set() {
             Some(&code[..end])
         })
         .collect();
-    assert_eq!(native.len(), 12, "twelve image arms in RemoteError::code");
-    for (index, code) in native.iter().enumerate() {
-        assert_eq!(
-            *code,
-            CANONICAL
-                .get(index)
-                .copied()
-                .unwrap_or_else(|| unreachable!("twelve canonical codes")),
-            "RemoteError::code's arm at position {}",
-            index + 1
-        );
-    }
+    assert_eq!(native, CANONICAL, "RemoteError::code image arms");
 
     let worker = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/decode-worker.js"),
@@ -1384,7 +1374,13 @@ fn the_page_refusal_codes_name_the_rust_table_and_the_worker_set() {
         .map(|at| from + at)
         .unwrap_or_else(|| unreachable!("remoteImageRefusalCode's list closes"));
     let page_codes = quoted_strings(&page[from..to]);
-    assert_eq!(page_codes, native, "the page's list is the native table");
+    // JPEG XL can claim a tracker only during decode. The worker forwards
+    // its Busy reply to the page's frame retry path, outside this stage list.
+    let stage_codes: Vec<_> = native
+        .into_iter()
+        .filter(|&code| code != "reconstruction-busy")
+        .collect();
+    assert_eq!(page_codes, stage_codes, "the page's stage refusal list");
 }
 
 /// Every double-quoted span in the slice, in order, so a list written one

@@ -203,6 +203,7 @@ const PUBLISHED: readonly string[] = [
   "writeKeyObjects",
   // ./secondary-capture.js, F-196
   "readSecondaryCapture",
+  "writeRenderedSecondaryCapture",
   "writeSecondaryCapture",
   // ./seam.js, F-105
   "disableElement",

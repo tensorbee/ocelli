@@ -4,7 +4,7 @@
 //! not written to a log, and a response does not repeat a path. One connection
 //! may carry several requests. Bytes past one body stay available for the next.
 
-use std::io::{Read, Write};
+use std::io::{IoSlice, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock};
@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use ocelli_pixel::{AutoWindowBasis, AutoWindowPool, VoiFunction};
 
 use crate::cursor::{CURSOR_NUMBER_CHARS, POINT_WORD, cursor_json};
+use crate::display::preview_display_frame_with_status;
 use crate::held::{
     BodyPermit, CacheHandle, CachedFrame, FileId, Flight, GreyClaim, GreyGate, GreyHome,
     GreyWaiter, KEPT_INSPECT_CAP, PageToken, PreviewSource, SharedBytes, Viewer, ViewerConfig,
@@ -28,25 +29,28 @@ use crate::measure::{
     parse_spline_body, region_extent, region_json, spline_json_with_scratch,
 };
 use crate::preview::{
-    CornerTokens, ShutterState, decode_held, decode_ticks, headers_json_with_recorded_order,
-    inspect_post, merge_worker_phases, note_lookup, note_write, phases, profiling, render_held,
-    reset_phases, validate_frame_request,
+    CornerTokens, PreviewDecodeRefusal, ShutterState, decode_held, decode_held_with_status,
+    decode_ticks, headers_json_with_recorded_order, inspect_post, merge_worker_phases, note_lookup,
+    note_write, phases, preview_frame_with_status, profiling, render_grayscale_presentation,
+    render_held, reset_phases, validate_frame_request,
 };
 use crate::preview::{FRAME_LIST_CAP, UID_MAX_CHARS};
+use crate::segmentation::{self, AcquiredSegFrame, BasePreview, NativeSegError};
 use crate::series_window::{Folded, SeriesRefusal, fold, series_window};
 use crate::value::value_json_with_scratch;
 use crate::video_upload::{self, OwnedBuffer};
 use crate::{
     CompareError, DisplayPreview, DisplayRequest, DisplayRequestError, FrameRequest, ImagePoint,
     Preview, PreviewError, SLICES, compare_json, conformance_json, headers_json, inspect_json,
-    preview_display_frame, preview_frame, slice, window_function_from_token,
-    window_preset_from_token,
+    slice, window_function_from_token, window_preset_from_token,
 };
 
 const HEADER_CAP: usize = 16 * 1024;
 /// One posted file. A multi-frame object arrives whole, so the cap is one
 /// gibibyte rather than a single decoded frame.
 const BODY_CAP: usize = 1024 * 1024 * 1024;
+const PRESENTATION_STATE_CAP: usize = 4 * 1024 * 1024;
+const PRESENTATION_OVERLAY_CAP: usize = 1024 * 1024;
 /// DICWEB qido route declared-body cap: two mebibytes.
 const DICWEB_QIDO_BODY_CAP: usize = 2 * 1024 * 1024;
 /// DICWEB instance route declared-body cap: thirty-two mebibytes.
@@ -161,6 +165,7 @@ struct Grey {
     row_spacing: Option<String>,
     column_spacing: Option<String>,
     spacing_source: &'static str,
+    pixel_aspect_ratio: Option<[i32; 2]>,
     edge_left: String,
     edge_right: String,
     edge_top: String,
@@ -230,6 +235,16 @@ enum ReplyOwner {
     Library(std::sync::Arc<[u8]>),
     Body {
         _charge: InflightCharge,
+    },
+    Segmentation {
+        _reservation: InflightCharge,
+        _inflight: InflightCharge,
+    },
+    SegExport {
+        skipped: String,
+        mapping: String,
+        _reservation: InflightCharge,
+        _inflight: InflightCharge,
     },
     UnsupportedMatrix(u16),
     /// The static structure name an MPEG-2 decode refused, F-242.
@@ -594,7 +609,7 @@ fn connection_session(
             // The write is done or failed, so the grey goes home and its
             // claim with it.
             home.restore_grey(std::mem::take(&mut reply.body));
-        } else if reply.grey.is_some() {
+        } else if reply.grey.is_some() && reply.owner.is_none() {
             viewer.recycle_grey(std::mem::take(&mut reply.body));
         }
         written?;
@@ -632,6 +647,24 @@ fn route(
             (reply, None)
         }
         ("POST", "/preview") => preview_route(viewer, request, stream, charge),
+        ("POST", "/seg-edit") => {
+            let reply = seg_edit_action(viewer, &request, stream);
+            retire_request_body(charge, request.body);
+            (reply, None)
+        }
+        ("POST", "/seg-export") => {
+            let reply = seg_edit_export(viewer, &request);
+            retire_request_body(charge, request.body);
+            (reply, None)
+        }
+        ("POST", "/overlay/acquired") => {
+            let reply = acquired_seg_action(viewer, &request);
+            retire_request_body(charge, request.body);
+            (reply, None)
+        }
+        ("POST", "/presentation-state") => {
+            (presentation_route(viewer, request, stream, charge), None)
+        }
         ("POST", "/waveform") => (waveform_route(viewer, request, stream, charge), None),
         ("POST", "/file") => (file_route(viewer, request, charge), None),
         ("POST", "/value") => {
@@ -1027,9 +1060,10 @@ static LIBRARY_BYTES: std::sync::LazyLock<std::sync::Mutex<LibraryBytes>> =
 /// The first serves `packages/core/dist/<name>.js` only when `<name>` is in
 /// [`LIBRARY_FILES`], and the file read is named by the listed constant, not
 /// by the request. The second serves dcmjs's ES build, which the SR modules
-/// of `@ocelli/core` import. Six fixed build assets are also read by their
+/// of `@ocelli/core` import. The WASM package assets are also read by their
 /// literal paths: the render module from `crates/ocelli-wasm/pkg`, the
-/// decode module from `crates/ocelli-wasm/pkg-decode`, the video module
+/// decode module from `crates/ocelli-wasm/pkg-decode`, the checks module
+/// from `crates/ocelli-wasm/pkg-checks`, the video module
 /// from `crates/ocelli-wasm/pkg-video` and the volume module from
 /// `crates/ocelli-wasm/pkg-volume`, each as its `ocelli_wasm.js` glue and
 /// `ocelli_wasm_bg.wasm` binary. Any other path
@@ -1119,6 +1153,38 @@ fn library_reply_through(
             "wasm",
             decode_missing,
         ),
+        "/lib/ocelli-wasm-checks/ocelli_wasm.js" => (
+            Some(LibraryPayload::File(
+                root.join("crates/ocelli-wasm/pkg-checks/ocelli_wasm.js"),
+            )),
+            "text/javascript; charset=utf-8",
+            "wasm",
+            "the checks module build is not on disk. Run bin/ocelli.sh wasm-checks in the repository",
+        ),
+        "/lib/ocelli-wasm-checks/ocelli_wasm_bg.wasm" => (
+            Some(LibraryPayload::File(
+                root.join("crates/ocelli-wasm/pkg-checks/ocelli_wasm_bg.wasm"),
+            )),
+            "application/wasm",
+            "wasm",
+            "the checks module build is not on disk. Run bin/ocelli.sh wasm-checks in the repository",
+        ),
+        "/lib/ocelli-wasm-waveform/ocelli_wasm.js" => (
+            Some(LibraryPayload::File(
+                root.join("crates/ocelli-wasm/pkg-waveform/ocelli_wasm.js"),
+            )),
+            "text/javascript; charset=utf-8",
+            "wasm",
+            "the waveform module build is not on disk. Run bin/ocelli.sh wasm-waveform in the repository",
+        ),
+        "/lib/ocelli-wasm-waveform/ocelli_wasm_bg.wasm" => (
+            Some(LibraryPayload::File(
+                root.join("crates/ocelli-wasm/pkg-waveform/ocelli_wasm_bg.wasm"),
+            )),
+            "application/wasm",
+            "wasm",
+            "the waveform module build is not on disk. Run bin/ocelli.sh wasm-waveform in the repository",
+        ),
         "/lib/ocelli-video/ocelli_wasm.js" => (
             Some(LibraryPayload::File(
                 root.join("crates/ocelli-wasm/pkg-video/ocelli_wasm.js"),
@@ -1170,6 +1236,14 @@ fn library_reply_through(
             "text/javascript; charset=utf-8",
             "library",
             "the viewer controls are not built. Run npm run build -w @ocelli/folder-viewer in the repository",
+        ),
+        "/lib/rendered-capture.js" => (
+            Some(LibraryPayload::File(
+                root.join("examples/folder-viewer/dist/rendered-capture.js"),
+            )),
+            "text/javascript; charset=utf-8",
+            "library",
+            "rendered capture is not built. Run npm run build -w @ocelli/folder-viewer in the repository",
         ),
         "/lib/dcmjs.js" => (
             Some(LibraryPayload::File(
@@ -1537,6 +1611,267 @@ fn waveform_reply(
     }
 }
 
+fn seg_edit_refusal(error: crate::seg_edit::EditError) -> Reply {
+    let (status, token) = error.disposition();
+    text_reply(status, Some(token), &error.to_string())
+}
+
+fn seg_edit_action(viewer: &Viewer, request: &Request, stream: Option<&TcpStream>) -> Reply {
+    use crate::seg_edit::EditError;
+    let Some(page) = request.page else {
+        return seg_edit_refusal(EditError::Request);
+    };
+    if request.file_id.is_some() || request.body.len() > crate::seg_edit::REQUEST_MAX {
+        return seg_edit_refusal(EditError::Request);
+    }
+    match viewer
+        .seg_edits()
+        .edit(viewer, page, &request.body, |source, budget| {
+            let held = match viewer.preview_source(source.file, source.frame) {
+                PreviewSource::Gone => return Err(EditError::Stale),
+                PreviewSource::VideoRequired => return Err(EditError::Mode),
+                PreviewSource::Hit(held) => held,
+                PreviewSource::Shared(bytes) => {
+                    decode_for_value(viewer, source.file, source.frame, bytes, stream)
+                        .map_err(|_| EditError::Modality)?
+                        .ok_or(EditError::Mode)?
+                }
+            };
+            let facts = held.value.as_ref().map_err(|_| EditError::Modality)?;
+            if facts.unit() == "unspecified" {
+                return Err(EditError::Modality);
+            }
+            let length = usize::try_from(u64::from(held.width) * u64::from(held.height))
+                .map_err(|_| EditError::Budget)?;
+            let mut values = budget.vec(length)?;
+            let mut eligible = budget.vec(length)?;
+            for row in 0..held.height {
+                for column in 0..held.width {
+                    let stored = crate::value::stored_at(&held, column, row)
+                        .map_err(|_| EditError::Modality)?;
+                    let padded = if let Some(padding) = facts.padding() {
+                        padding.contains(
+                            crate::value::stored_integer(stored)
+                                .map_err(|_| EditError::Modality)?,
+                        )
+                    } else {
+                        false
+                    };
+                    eligible.push(!padded);
+                    values.push(if padded {
+                        0.0
+                    } else {
+                        f64::from(facts.modality.apply(stored).0)
+                    });
+                }
+            }
+            Ok(crate::seg_edit::ThresholdInput { values, eligible })
+        }) {
+        Ok(bytes) => bare(200, "application/json", bytes),
+        Err(error) => seg_edit_refusal(error),
+    }
+}
+
+fn seg_edit_export(viewer: &Viewer, request: &Request) -> Reply {
+    use crate::seg_edit::EditError;
+    let Some(page) = request.page else {
+        return seg_edit_refusal(EditError::Request);
+    };
+    if request.file_id.is_some() || request.body.len() > crate::seg_edit::REQUEST_MAX {
+        return seg_edit_refusal(EditError::Request);
+    }
+    match viewer.seg_edits().export(viewer, page, &request.body) {
+        Ok(snapshot) => {
+            let mut reply = if snapshot.missing_colour {
+                text_reply(
+                    400,
+                    Some("seg-export-missing-colour"),
+                    "seg-export-missing-colour",
+                )
+            } else {
+                bare(200, "application/dicom", snapshot.bytes)
+            };
+            reply.owner = Some(Box::new(ReplyOwner::SegExport {
+                skipped: snapshot.skipped,
+                mapping: snapshot.mapping,
+                _reservation: snapshot.reservation,
+                _inflight: snapshot.inflight,
+            }));
+            reply
+        }
+        Err(error) => seg_edit_refusal(error),
+    }
+}
+
+fn acquired_seg_action(viewer: &Viewer, request: &Request) -> Reply {
+    let Some(page) = request.page else {
+        return acquired_seg_refusal(NativeSegError::Request);
+    };
+    if request.file_id.is_some() || request.body.len() > segmentation::ACTION_MAX {
+        return acquired_seg_refusal(NativeSegError::Request);
+    }
+    match viewer.acquired_seg().act(viewer, page, &request.body) {
+        Ok(revision) => bare(
+            200,
+            "application/json",
+            format!(r#"{{"revision":"{revision}"}}"#).into_bytes(),
+        ),
+        Err(error) => acquired_seg_refusal(error),
+    }
+}
+
+fn acquired_seg_refusal(error: NativeSegError) -> Reply {
+    let (status, token) = match error {
+        NativeSegError::Gone => (410, "seg-gone"),
+        NativeSegError::Stale => (409, "seg-stale"),
+        NativeSegError::Owner => (409, "seg-owner"),
+        NativeSegError::Budget | NativeSegError::Allocation => (413, "seg-budget"),
+        NativeSegError::Colour => (400, "seg-colour"),
+        NativeSegError::Target => (400, "seg-target"),
+        NativeSegError::Surface => (400, "seg-surface"),
+        NativeSegError::Contour => (400, "seg-contour"),
+        NativeSegError::Import(ocelli_dicom::BinarySegError::Fractional) => (400, "seg-fractional"),
+        NativeSegError::Import(ocelli_dicom::BinarySegError::Labelmap) => (400, "seg-labelmap"),
+        NativeSegError::Import(
+            ocelli_dicom::BinarySegError::Budget | ocelli_dicom::BinarySegError::Allocation,
+        )
+        | NativeSegError::Registration(
+            ocelli_dicom::BinarySegRegistrationError::Budget
+            | ocelli_dicom::BinarySegRegistrationError::Allocation,
+        ) => (413, "seg-budget"),
+        NativeSegError::Registration(_) | NativeSegError::SourceIdentity => (400, "seg-source"),
+        _ => (400, "seg-request"),
+    };
+    text_reply(status, Some(token), &error.to_string())
+}
+
+fn preview_acquired_seg(
+    viewer: &Viewer,
+    request: &Request,
+    stream: Option<&TcpStream>,
+) -> (Reply, Option<GreyHome>) {
+    let (Some(file), Some(page), Some(Ok(revision))) =
+        (request.file_id, request.page, request.display.acquired_seg)
+    else {
+        return (acquired_seg_refusal(NativeSegError::Request), None);
+    };
+    let headers = &request.display;
+    if headers.mode.is_some()
+        || headers.width.is_some()
+        || headers.height.is_some()
+        || headers.unusable
+    {
+        return (acquired_seg_refusal(NativeSegError::Target), None);
+    }
+    let source = AcquiredSegFrame {
+        file,
+        frame: request.frame.frame,
+    };
+    if let Err(error) = viewer.acquired_seg().verify(viewer, page, revision, source) {
+        return (acquired_seg_refusal(error), None);
+    }
+    let (mut reply, home) = preview_held(viewer, file, request.frame, headers, stream);
+    let Some(grey) = reply.grey.as_mut() else {
+        return (reply, home);
+    };
+    // The ordinary renderer has already applied its F-247 mask.
+    let outcome = viewer.acquired_seg().draw(
+        viewer,
+        page,
+        revision,
+        source,
+        BasePreview {
+            width: grey.width,
+            height: grey.height,
+            channels: grey.channels,
+            bytes: &reply.body,
+        },
+    );
+    match outcome {
+        Ok(Some(drawn)) => {
+            let previous = std::mem::replace(&mut reply.body, drawn.bytes);
+            restore_acquired_base(viewer, home, previous);
+            grey.channels = 3;
+            reply.owner = Some(Box::new(ReplyOwner::Segmentation {
+                _reservation: drawn.reservation,
+                _inflight: drawn.inflight,
+            }));
+            (reply, None)
+        }
+        Ok(None) => (reply, home),
+        Err(error) => {
+            restore_acquired_base(viewer, home, reply.body);
+            (acquired_seg_refusal(error), None)
+        }
+    }
+}
+
+fn preview_seg_edit(
+    viewer: &Viewer,
+    request: &Request,
+    stream: Option<&TcpStream>,
+) -> (Reply, Option<GreyHome>) {
+    use crate::seg_edit::EditError;
+    let (Some(file), Some(page), Some(Ok(revision))) =
+        (request.file_id, request.page, request.display.seg_edit)
+    else {
+        return (seg_edit_refusal(EditError::Request), None);
+    };
+    let headers = &request.display;
+    if headers.mode.is_some()
+        || headers.width.is_some()
+        || headers.height.is_some()
+        || headers.acquired_seg.is_some()
+        || headers.unusable
+    {
+        return (seg_edit_refusal(EditError::Mode), None);
+    }
+    let source = AcquiredSegFrame {
+        file,
+        frame: request.frame.frame,
+    };
+    let (mut reply, home) = preview_held(viewer, file, request.frame, headers, stream);
+    let Some(grey) = reply.grey.as_mut() else {
+        return (reply, home);
+    };
+    match viewer.seg_edits().draw(
+        viewer,
+        page,
+        revision,
+        source,
+        BasePreview {
+            width: grey.width,
+            height: grey.height,
+            channels: grey.channels,
+            bytes: &reply.body,
+        },
+    ) {
+        Ok(Some(drawn)) => {
+            let previous = std::mem::replace(&mut reply.body, drawn.bytes);
+            restore_acquired_base(viewer, home, previous);
+            grey.channels = 3;
+            reply.owner = Some(Box::new(ReplyOwner::Segmentation {
+                _reservation: drawn.reservation,
+                _inflight: drawn.inflight,
+            }));
+            (reply, None)
+        }
+        Ok(None) => (reply, home),
+        Err(error) => {
+            restore_acquired_base(viewer, home, reply.body);
+            (seg_edit_refusal(error), None)
+        }
+    }
+}
+
+fn restore_acquired_base(viewer: &Viewer, home: Option<GreyHome>, bytes: Vec<u8>) {
+    if let Some(home) = home {
+        home.restore_grey(bytes);
+    } else {
+        viewer.recycle_grey(bytes);
+    }
+}
+
 fn preview_route(
     viewer: &Viewer,
     request: Request,
@@ -1553,6 +1888,16 @@ fn preview_route(
             ),
             None,
         );
+    }
+    if request.display.seg_edit.is_some() {
+        let result = preview_seg_edit(viewer, &request, stream);
+        retire_request_body(charge, request.body);
+        return result;
+    }
+    if request.display.acquired_seg.is_some() {
+        let result = preview_acquired_seg(viewer, &request, stream);
+        retire_request_body(charge, request.body);
+        return result;
     }
     if let Some(id) = request.file_id {
         return preview_held(viewer, id, request.frame, &request.display, stream);
@@ -1574,10 +1919,15 @@ fn preview_route(
             }
         };
         let mut reply = match display {
-            Some(display) => {
-                from_display_preview(preview_display_frame(&body, request.frame, display))
-            }
-            None => from_preview(preview_frame(&body, request.frame)),
+            Some(display) => from_display_preview(preview_display_frame_with_status(
+                &body,
+                request.frame,
+                display,
+            )),
+            None => match preview_frame_with_status(&body, request.frame) {
+                Ok(preview) => from_preview_with_source(Ok(preview), None),
+                Err(refusal) => preview_decode_reply(refusal),
+            },
         };
         if reply.status == 200 {
             reply.source = Some("body");
@@ -1625,6 +1975,7 @@ fn preview_route(
     };
     let work = match outcome {
         PooledOutcome::Ready(work) => work,
+        PooledOutcome::ReconstructionBusy => return (reconstruction_busy_reply(), None),
         PooledOutcome::Congested(congested) => {
             debug_assert_eq!(congested.place.grey_len(), congested.grey_len());
             let place = congested.place;
@@ -1764,7 +2115,7 @@ fn pooled_body_preview(
     let mut samples = Vec::new();
     let mut sample_charge = 0_usize;
     let decoded = with_decode_workspace(|workspace| {
-        decode_held(
+        decode_held_with_status(
             body.as_slice(),
             request.frame,
             &mut workspace.native,
@@ -1812,9 +2163,13 @@ fn pooled_body_preview(
             if sample_charge > 0 {
                 Viewer::release_counter(inflight, sample_charge);
             }
+            if error == PreviewDecodeRefusal::ReconstructionBusy {
+                cache.recycle_sample_buffer(samples);
+                return PooledOutcome::ReconstructionBusy;
+            }
             PooledOutcome::Ready(Box::new(PooledWork {
                 gone: false,
-                preview: Err(error),
+                preview: Err(error.into()),
                 source: None,
                 claim: None,
                 fresh: false,
@@ -1967,6 +2322,8 @@ impl RenderInput {
 
 /// What one decode worker job returned.
 enum PooledOutcome {
+    /// The decode refused before any frame could enter the cache.
+    ReconstructionBusy,
     /// The grey cap admitted the render, or the frame failed before it, and
     /// the reply is ready.
     Ready(Box<PooledWork>),
@@ -2216,6 +2573,7 @@ fn preview_held_on_worker(
         };
         let work = match outcome {
             PooledOutcome::Ready(work) => work,
+            PooledOutcome::ReconstructionBusy => return (reconstruction_busy_reply(), None),
             PooledOutcome::Congested(congested) => {
                 debug_assert_eq!(congested.place.grey_len(), congested.grey_len());
                 let place = congested.place;
@@ -2338,7 +2696,7 @@ fn pooled_preview(
             let mut samples = Vec::new();
             let mut sample_charge = 0_usize;
             let decoded = with_decode_workspace(|workspace| {
-                decode_held(
+                decode_held_with_status(
                     bytes.as_slice(),
                     request.frame,
                     &mut workspace.native,
@@ -2384,9 +2742,12 @@ fn pooled_preview(
                     if sample_charge > 0 {
                         Viewer::release_counter(inflight, sample_charge);
                     }
+                    if error == PreviewDecodeRefusal::ReconstructionBusy {
+                        return PooledOutcome::ReconstructionBusy;
+                    }
                     PooledOutcome::Ready(Box::new(PooledWork {
                         gone: false,
-                        preview: Err(error),
+                        preview: Err(error.into()),
                         source: None,
                         claim: None,
                         fresh: false,
@@ -2478,7 +2839,7 @@ fn preview_held(
             let mut samples = Vec::new();
             let mut sample_charge = 0_usize;
             let cache = viewer.cache_handle();
-            let decoded = decode_held(
+            let decoded = decode_held_with_status(
                 &bytes,
                 request.frame,
                 &mut workspace.native,
@@ -2520,7 +2881,11 @@ fn preview_held(
                     if sample_charge > 0 {
                         viewer.leave_inflight(sample_charge);
                     }
-                    Err(error)
+                    if error == PreviewDecodeRefusal::ReconstructionBusy {
+                        loan.note_growth();
+                        return (reconstruction_busy_reply(), None);
+                    }
+                    Err(error.into())
                 }
             }
         }
@@ -3545,16 +3910,163 @@ fn parse_forget_ids(body: &[u8]) -> Option<Vec<FileId>> {
     Some(ids)
 }
 
-fn from_preview(result: Result<Preview, PreviewError>) -> Reply {
-    from_preview_with_source(result, None)
+fn reconstruction_busy_reply() -> Reply {
+    text_reply(
+        503,
+        Some("reconstruction-busy"),
+        "all JPEG XL reconstruction workspaces are in use",
+    )
+}
+
+fn preview_decode_reply(refusal: PreviewDecodeRefusal) -> Reply {
+    match refusal {
+        PreviewDecodeRefusal::Preview(error) => error_reply(error),
+        PreviewDecodeRefusal::ReconstructionBusy => reconstruction_busy_reply(),
+    }
+}
+
+fn presentation_error(code: &'static str) -> Reply {
+    text_reply(400, Some(code), "the presentation state was refused")
+}
+
+/// Three little-endian u32 fields plus the exact two Part 10 objects.
+fn presentation_inputs(body: &[u8]) -> Result<(&[u8], &[u8], u32), &'static str> {
+    const HEADER: usize = 12;
+    const BAD: &str = "presentation-state-envelope";
+    let word = |at: usize| {
+        body.get(at..at + 4)
+            .and_then(|raw| <[u8; 4]>::try_from(raw).ok())
+            .map(u32::from_le_bytes)
+    };
+    let source_len = word(0)
+        .and_then(|len| usize::try_from(len).ok())
+        .ok_or(BAD)?;
+    let state_len = word(4)
+        .and_then(|len| usize::try_from(len).ok())
+        .ok_or(BAD)?;
+    let frame = word(8).ok_or(BAD)?;
+    if state_len > PRESENTATION_STATE_CAP {
+        return Err("presentation-state-size");
+    }
+    let total = HEADER
+        .checked_add(source_len)
+        .and_then(|len| len.checked_add(state_len))
+        .ok_or(BAD)?;
+    if source_len == 0 || state_len == 0 || body.len() != total {
+        return Err(BAD);
+    }
+    let (source, state) = body
+        .get(HEADER..)
+        .and_then(|rest| rest.split_at_checked(source_len))
+        .ok_or(BAD)?;
+    Ok((source, state, frame))
+}
+
+fn presentation_route(
+    viewer: &Viewer,
+    request: Request,
+    stream: Option<&TcpStream>,
+    charge: &BodyCharge<'_>,
+) -> Reply {
+    if let Err(reason) = presentation_inputs(&request.body) {
+        retire_request_body(charge, request.body);
+        return presentation_error(reason);
+    }
+    let mut live = || stream.is_none_or(peer_open);
+    let Some(permit) = viewer.acquire_decode(None, &mut live) else {
+        retire_request_body(charge, request.body);
+        return busy_reply();
+    };
+    let inflight = viewer.inflight_counter();
+    let Some((reply, body)) = permit.call(move || {
+        let result = presentation_reply(&request.body, inflight);
+        (result, request.body)
+    }) else {
+        return busy_reply();
+    };
+    retire_request_body(charge, body);
+    match reply {
+        Ok(reply) => reply,
+        Err(reason) => presentation_error(reason),
+    }
+}
+
+fn presentation_reply(
+    body: &[u8],
+    inflight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> Result<Reply, &'static str> {
+    use ocelli_dicom::{
+        ParseError, ParseLimits, PresentationGraphic, parse_part10_with_limits,
+        read_grayscale_presentation_state,
+    };
+    const SIZE: &str = "presentation-state-size";
+    let (source, document, frame) = presentation_inputs(body)?;
+    let parsed = parse_part10_with_limits(
+        document,
+        &ParseLimits {
+            decoded_dataset_max: PRESENTATION_STATE_CAP,
+        },
+    )
+    .map_err(|error| match error {
+        ParseError::SizeLimit => SIZE,
+        _ => "presentation-state-part10",
+    })?;
+    let state = read_grayscale_presentation_state(&parsed).map_err(|error| error.code())?;
+    // The overlay travels in the reply body, never in a header. Rust checked
+    // these patient-image pixel-edge coordinates against the exact source.
+    let points = state
+        .graphics()
+        .iter()
+        .map(|graphic| match graphic {
+            PresentationGraphic::Polyline(points) => points.len(),
+            _ => 1,
+        })
+        .sum::<usize>();
+    if points > 32_768 {
+        return Err(SIZE);
+    }
+    let drawn = render_grayscale_presentation(source, frame, &state)?;
+    let graphics: Vec<_> = state
+        .graphics()
+        .iter()
+        .map(|graphic| match graphic {
+            PresentationGraphic::Point(point) => serde_json::json!(["point", point]),
+            PresentationGraphic::Polyline(points) => serde_json::json!(["polyline", points]),
+            PresentationGraphic::Text {
+                anchor,
+                anchor_visible,
+                text,
+            } => serde_json::json!(["text", anchor, anchor_visible, text]),
+        })
+        .collect();
+    let overlay = serde_json::to_vec(&serde_json::json!({
+        "offset": [drawn.area.column, drawn.area.row],
+        "spacing": drawn.area.spacing,
+        "pixelAspectRatio": state.pixel_aspect_ratio(),
+        "graphics": graphics,
+    }))
+    .map_err(|_| SIZE)?;
+    if overlay.len() > PRESENTATION_OVERLAY_CAP {
+        return Err(SIZE);
+    }
+
+    let mut reply = from_preview_with_source(Ok(drawn.preview), Some(drawn.source));
+    let overlay_size = u32::try_from(overlay.len()).map_err(|_| SIZE)?;
+    let extra = overlay.len() + size_of::<u32>();
+    reply.body.try_reserve_exact(extra).map_err(|_| SIZE)?;
+    let charge = InflightCharge::new(inflight, reply.body.capacity()).map_err(|_| SIZE)?;
+    reply.body.extend_from_slice(&overlay);
+    reply.body.extend_from_slice(&overlay_size.to_le_bytes());
+    reply.owner = Some(Box::new(ReplyOwner::Body { _charge: charge }));
+    Ok(reply)
 }
 
 /// Assemble one display reply, F-246. The preview carries the target extent
 /// in its width and height and the source extent beside it.
-fn from_display_preview(result: Result<DisplayPreview, PreviewError>) -> Reply {
+fn from_display_preview(result: Result<DisplayPreview, PreviewDecodeRefusal>) -> Reply {
     match result {
         Ok(drawn) => from_preview_with_source(Ok(drawn.preview), Some(drawn.source)),
-        Err(error) => error_reply(error),
+        Err(error) => preview_decode_reply(error),
     }
 }
 
@@ -3586,6 +4098,7 @@ fn from_preview_with_source(
                     row_spacing: preview.facts.row_spacing,
                     column_spacing: preview.facts.column_spacing,
                     spacing_source: preview.facts.spacing_source,
+                    pixel_aspect_ratio: preview.facts.pixel_aspect_ratio,
                     edge_left: preview.facts.edge_left,
                     edge_right: preview.facts.edge_right,
                     edge_top: preview.facts.edge_top,
@@ -3748,8 +4261,8 @@ struct DeadlineWriter<'a> {
     deadline: Instant,
 }
 
-impl Write for DeadlineWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+impl DeadlineWriter<'_> {
+    fn apply_remaining_timeout(&self) -> std::io::Result<()> {
         let left = self.deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(std::io::Error::new(
@@ -3757,7 +4270,30 @@ impl Write for DeadlineWriter<'_> {
                 "the reply was not written by its deadline",
             ));
         }
-        self.stream.set_write_timeout(Some(left))?;
+        self.stream.set_write_timeout(Some(left))
+    }
+
+    /// Send a small file-inspection reply without copying its header or body.
+    fn write_small_reply(&mut self, header: &[u8], body: &[u8]) -> std::io::Result<()> {
+        debug_assert!(header.len().saturating_add(body.len()) <= WRITE_CHUNK);
+        let mut parts = [IoSlice::new(header), IoSlice::new(body)];
+        let mut remaining = parts.as_mut_slice();
+        while !remaining.is_empty() {
+            self.apply_remaining_timeout()?;
+            match self.stream.write_vectored(remaining) {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(written) => IoSlice::advance_slices(&mut remaining, written),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Write for DeadlineWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.apply_remaining_timeout()?;
         // A send that keeps moving bytes keeps its timeout alive, so one
         // large send can outlive the deadline. A bounded send cannot.
         let chunk = bytes.get(..bytes.len().min(WRITE_CHUNK)).unwrap_or(bytes);
@@ -3818,6 +4354,16 @@ fn write_reply_by(
     if let Some(code) = reply.error {
         head.push_str("X-Ocelli-Error: ");
         head.push_str(code);
+        head.push_str("\r\n");
+    }
+    if let Some(ReplyOwner::SegExport {
+        skipped, mapping, ..
+    }) = reply.owner.as_deref()
+    {
+        head.push_str("X-Ocelli-Seg-Skipped: ");
+        head.push_str(skipped);
+        head.push_str("\r\nX-Ocelli-Seg-Map: ");
+        head.push_str(mapping);
         head.push_str("\r\n");
     }
     if let Some(ReplyOwner::UnsupportedMatrix(matrix)) = reply.owner.as_deref() {
@@ -3899,6 +4445,9 @@ fn write_reply_by(
             head.push_str(column);
             head.push_str("\r\n");
         }
+        if let Some([row, column]) = grey.pixel_aspect_ratio {
+            head.push_str(&format!("X-Ocelli-Pixel-Aspect-Ratio: {row}:{column}\r\n"));
+        }
         head.push_str("X-Ocelli-Spacing-Source: ");
         head.push_str(grey.spacing_source);
         head.push_str("\r\n");
@@ -3970,9 +4519,16 @@ fn write_reply_by(
         head.push_str("\r\n");
     }
     head.push_str("\r\n");
+    let body = reply.bytes();
+    // Only successful file inspection replies carry a held flag.
+    if reply.status == 200
+        && reply.held_flag.is_some()
+        && head.len().saturating_add(body.len()) <= WRITE_CHUNK
+    {
+        return stream.write_small_reply(head.as_bytes(), body);
+    }
     stream.write_all(head.as_bytes())?;
-    stream.write_all(reply.bytes())?;
-    Ok(())
+    stream.write_all(body)
 }
 
 fn read_header_bytes(stream: &mut TcpStream, pending: &mut Vec<u8>) -> Result<usize, ReadStop> {
@@ -4185,6 +4741,29 @@ fn read_request_charged(
                 413,
                 "application/json",
                 br#"{"code":"AllocationRefused"}"#.to_vec(),
+            )));
+        }
+        Some(value) if parsed.display.acquired_seg.is_some() && value > 0 => {
+            return Err(ReadStop::Reply(acquired_seg_refusal(
+                NativeSegError::Request,
+            )));
+        }
+        Some(value)
+            if (parsed.path == "/seg-edit" || parsed.path == "/seg-export")
+                && value > crate::seg_edit::REQUEST_MAX =>
+        {
+            return Err(ReadStop::Reply(seg_edit_refusal(
+                crate::seg_edit::EditError::Budget,
+            )));
+        }
+        Some(value) if parsed.display.seg_edit.is_some() && value > 0 => {
+            return Err(ReadStop::Reply(seg_edit_refusal(
+                crate::seg_edit::EditError::Request,
+            )));
+        }
+        Some(value) if parsed.path == "/overlay/acquired" && value > segmentation::ACTION_MAX => {
+            return Err(ReadStop::Reply(acquired_seg_refusal(
+                NativeSegError::Budget,
             )));
         }
         Some(value) if parsed.path == "/link" && value > LINK_BODY_CAP => {
@@ -4608,9 +5187,13 @@ fn fill_prepared<R: Read>(
             "the preview request could not be stored",
         )));
     }
-    let mut chunk = [0_u8; 8192];
+    // Larger reads reduce socket calls during folder import. Stop at the body
+    // boundary so this scratch buffer cannot enlarge the pending next request.
+    let mut chunk = [0_u8; 32 * 1024];
     while body.len() < declared {
-        let n = stream.read(&mut chunk).map_err(ReadStop::Io)?;
+        let limit = (declared - body.len()).min(chunk.len());
+        let (target, _) = chunk.split_at_mut(limit);
+        let n = stream.read(target).map_err(ReadStop::Io)?;
         if n == 0 {
             return Err(ReadStop::Reply(text_reply(
                 400,
@@ -4618,43 +5201,18 @@ fn fill_prepared<R: Read>(
                 "the preview request ended early",
             )));
         }
-        let Some(got) = chunk.get(..n) else {
+        let Some(got) = target.get(..n) else {
             return Err(ReadStop::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "read",
             )));
         };
-        let need = declared - body.len();
-        if got.len() <= need {
-            if !push_within(body, got) {
-                return Err(ReadStop::Reply(text_reply(
-                    400,
-                    Some("body"),
-                    "the preview request could not be stored",
-                )));
-            }
-        } else {
-            let Some(take) = got.get(..need) else {
-                return Err(ReadStop::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "read",
-                )));
-            };
-            let Some(extra) = got.get(need..) else {
-                return Err(ReadStop::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "read",
-                )));
-            };
-            if !push_within(body, take) {
-                return Err(ReadStop::Reply(text_reply(
-                    400,
-                    Some("body"),
-                    "the preview request could not be stored",
-                )));
-            }
-            *pending = extra.to_vec();
-            return Ok(());
+        if !push_within(body, got) {
+            return Err(ReadStop::Reply(text_reply(
+                400,
+                Some("body"),
+                "the preview request could not be stored",
+            )));
         }
     }
     Ok(())
@@ -5398,6 +5956,22 @@ fn parse_header(header: &str) -> Result<HeaderParts, Reply> {
                 "1" => false,
                 _ => return Err(header_unusable()),
             };
+        } else if path == "/preview" && name.eq_ignore_ascii_case("x-ocelli-seg-edit") {
+            display.seg_edit = Some(if display.seg_edit.is_none() {
+                segmentation::revision(text)
+                    .filter(|&value| value > 0)
+                    .ok_or(())
+            } else {
+                Err(())
+            });
+        } else if path == "/preview" && name.eq_ignore_ascii_case("x-ocelli-acquired-seg") {
+            display.acquired_seg = Some(if display.acquired_seg.is_none() {
+                segmentation::revision(text)
+                    .filter(|&value| value > 0)
+                    .ok_or(())
+            } else {
+                Err(())
+            });
         } else if name.eq_ignore_ascii_case("x-ocelli-interpolation") {
             if display.mode.is_some() {
                 display.unusable = true;
@@ -5435,6 +6009,8 @@ fn parse_header(header: &str) -> Result<HeaderParts, Reply> {
 /// route, the way `PointsHeader` is `/value`'s alone.
 #[derive(Debug, Default)]
 struct DisplayHeaders {
+    seg_edit: Option<Result<u64, ()>>,
+    acquired_seg: Option<Result<u64, ()>>,
     mode: Option<u32>,
     width: Option<u32>,
     height: Option<u32>,
@@ -5724,6 +6300,7 @@ impl From<DicwebHeaderError> for DicwebRefusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::preview_frame;
 
     #[test]
     fn f245_dicweb_route_native_header_cap() -> Result<(), String> {
@@ -7392,7 +7969,7 @@ mod tests {
         }
     }
 
-    /// A root holding synthetic render and decode module builds under their
+    /// A root holding synthetic module builds under their
     /// fixed pkg directories. Plain non-DICOM fixture bytes only.
     fn f202_worker_asset_root(name: &str, built: bool) -> Result<std::path::PathBuf, String> {
         let root = std::env::temp_dir().join(format!(
@@ -7404,6 +7981,10 @@ mod tests {
             let render = root.join("crates/ocelli-wasm/pkg");
             let decode = root.join("crates/ocelli-wasm/pkg-decode");
             let volume = root.join("crates/ocelli-wasm/pkg-volume");
+            let checks = root.join("crates/ocelli-wasm/pkg-checks");
+            let waveform = root.join("crates/ocelli-wasm/pkg-waveform");
+            std::fs::create_dir_all(&waveform).map_err(|error| error.to_string())?;
+            std::fs::create_dir_all(&checks).map_err(|error| error.to_string())?;
             std::fs::create_dir_all(&render).map_err(|error| error.to_string())?;
             std::fs::create_dir_all(&decode).map_err(|error| error.to_string())?;
             std::fs::create_dir_all(&volume).map_err(|error| error.to_string())?;
@@ -7425,6 +8006,26 @@ mod tests {
             std::fs::write(
                 decode.join("ocelli_wasm_bg.wasm"),
                 b"synthetic decode binary fixture",
+            )
+            .map_err(|error| error.to_string())?;
+            std::fs::write(
+                checks.join("ocelli_wasm.js"),
+                b"// synthetic checks glue fixture\n",
+            )
+            .map_err(|error| error.to_string())?;
+            std::fs::write(
+                checks.join("ocelli_wasm_bg.wasm"),
+                b"synthetic checks binary fixture",
+            )
+            .map_err(|error| error.to_string())?;
+            std::fs::write(
+                waveform.join("ocelli_wasm.js"),
+                b"// synthetic waveform glue fixture\n",
+            )
+            .map_err(|error| error.to_string())?;
+            std::fs::write(
+                waveform.join("ocelli_wasm_bg.wasm"),
+                b"synthetic waveform binary fixture",
             )
             .map_err(|error| error.to_string())?;
             std::fs::write(
@@ -7749,8 +8350,7 @@ mod tests {
 
     #[test]
     fn f202_worker_asset_normal_build_assets_serve_their_fixed_pairs() -> Result<(), String> {
-        // The four fixed build assets are read from the two pkg directories
-        // by their literal paths, with the glue and binary content types.
+        // Each pair has a fixed directory, literal paths, and distinct MIME types.
         let root = f202_worker_asset_root("built", true)?;
         let checked = (|| {
             for (path, bytes, mime) in [
@@ -7772,6 +8372,26 @@ mod tests {
                 (
                     "/lib/ocelli-wasm-decode/ocelli_wasm_bg.wasm",
                     b"synthetic decode binary fixture".as_slice(),
+                    "application/wasm",
+                ),
+                (
+                    "/lib/ocelli-wasm-checks/ocelli_wasm.js",
+                    b"// synthetic checks glue fixture\n".as_slice(),
+                    "text/javascript; charset=utf-8",
+                ),
+                (
+                    "/lib/ocelli-wasm-checks/ocelli_wasm_bg.wasm",
+                    b"synthetic checks binary fixture".as_slice(),
+                    "application/wasm",
+                ),
+                (
+                    "/lib/ocelli-wasm-waveform/ocelli_wasm.js",
+                    b"// synthetic waveform glue fixture\n".as_slice(),
+                    "text/javascript; charset=utf-8",
+                ),
+                (
+                    "/lib/ocelli-wasm-waveform/ocelli_wasm_bg.wasm",
+                    b"synthetic waveform binary fixture".as_slice(),
                     "application/wasm",
                 ),
             ] {
@@ -7808,6 +8428,22 @@ mod tests {
                 (
                     "/lib/ocelli-wasm-decode/ocelli_wasm_bg.wasm",
                     "bin/ocelli.sh wasm-decode",
+                ),
+                (
+                    "/lib/ocelli-wasm-checks/ocelli_wasm.js",
+                    "bin/ocelli.sh wasm-checks",
+                ),
+                (
+                    "/lib/ocelli-wasm-checks/ocelli_wasm_bg.wasm",
+                    "bin/ocelli.sh wasm-checks",
+                ),
+                (
+                    "/lib/ocelli-wasm-waveform/ocelli_wasm.js",
+                    "bin/ocelli.sh wasm-waveform",
+                ),
+                (
+                    "/lib/ocelli-wasm-waveform/ocelli_wasm_bg.wasm",
+                    "bin/ocelli.sh wasm-waveform",
                 ),
             ] {
                 let reply = library_reply(&root, path, false);
@@ -9706,7 +10342,7 @@ mod tests {
             stalls.push(stall);
             std::thread::sleep(Duration::from_millis(100));
         }
-        // The decodes and renders are done long before this point.
+        // Sample the outstanding replies while the clients still refuse to read.
         std::thread::sleep(Duration::from_secs(2));
         for _ in 0..20 {
             let census = viewer.memory_census();
@@ -9731,7 +10367,12 @@ mod tests {
         // A second file, posted now, has no decoded frame yet. Its preview
         // decodes and then meets the full cap. While it waits, its frame is
         // in the cache and nothing it decoded is in flight.
-        let before = viewer.memory_census();
+        let before = census_until(
+            &viewer,
+            Duration::from_secs(5),
+            "the original stalls filled the grey cap and settled",
+            |census| census.grey_replies == cap && census.frames != 0 && census.inflight == 0,
+        )?;
         let fresh_posted = post_bytes(addr, &file)?;
         let fresh_id = header_value(&fresh_posted, "X-Ocelli-File")
             .ok_or("the second file id was missing")?
@@ -9740,22 +10381,22 @@ mod tests {
         let started = std::time::Instant::now();
         let late = send_late(addr, &headers)?;
         let late_fresh = send_late(addr, &preview_headers(&fresh_id))?;
-        let mut waited = None;
-        for _ in 0..100 {
-            std::thread::sleep(Duration::from_millis(50));
-            let census = viewer.memory_census();
-            if census.frames > before.frames {
-                waited = Some(census);
-                break;
-            }
-        }
-        let waiting = waited.ok_or("the second frame never reached the cache")?;
+        // A cache insertion can be visible before its worker releases the
+        // in-flight sample charge. Observe both parts of the settled state.
+        census_until(
+            &viewer,
+            Duration::from_secs(5),
+            "the fresh frame cached without charge while the grey cap stayed full",
+            |census| {
+                census.frames > before.frames && census.grey_replies == cap && census.inflight == 0
+            },
+        )?;
         std::thread::sleep(Duration::from_millis(300));
         let waiting_now = viewer.memory_census();
-        if waiting_now.inflight != before.inflight || waiting.inflight != before.inflight {
+        if waiting_now.grey_replies != cap || waiting_now.inflight != 0 {
             return Err(format!(
-                "a waiting preview kept {} bytes in flight, against {} before",
-                waiting_now.inflight, before.inflight
+                "a waiting preview held {} of {cap} reply bytes and {} in-flight bytes",
+                waiting_now.grey_replies, waiting_now.inflight
             ));
         }
         // Capacity frees only once the stalled writes fail.

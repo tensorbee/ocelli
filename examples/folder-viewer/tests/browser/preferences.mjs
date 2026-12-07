@@ -32,8 +32,9 @@
 // patient attributes, and are removed afterwards. `bin/ocelli.sh gate
 // viewer-browser` runs it.
 
-/* global getComputedStyle */
+/* global getComputedStyle, mprCell, File */
 
+import { createPreferencesRun } from "./preferences-case-receipts.mjs";
 import { choosePicker } from "./select-picker.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
@@ -1228,7 +1229,38 @@ function listenerAfterOwnKeptWriteProblems(seen) {
 // file window, scrolling keeps it, play sends no preset header after Reset
 // and only preset headers while the default is applied. The hold cases
 // cover the first paint, the cache hit, tile mode and a superseding load.
-async function observeStoredDefault(url, browser, folders) {
+async function samplePresetPaint(page, response) {
+  assert.equal(response.status(), 200);
+  const request = response.request();
+  const posted = request.headers();
+  const headers = response.headers();
+  const pixels = await response.body();
+  const canvas = await page.evaluate(file => {
+    const viewport = activeViewport();
+    const image = currentImage(viewport);
+    const cell = document.querySelector(".cell.active");
+    const surface = cell?.querySelector("canvas.view");
+    const context = surface?.getContext("2d");
+    if (!context || !surface.checkVisibility() || !image || viewport.paintedImage !== image) return null;
+    const pixel = (column) => Array.from(context.getImageData(column, 16, 1, 1).data);
+    return {
+      local: image.file instanceof File && !remoteOwns(viewport) && !mprCell(viewport),
+      sameHeldFile: Boolean(file && filePosts.get(image.file) === file),
+      frame: image.frame, extent: [surface.width, surface.height],
+      corner: cell.querySelector(".overlay.br").textContent.split("\n")[0], soft: pixel(24), lung: pixel(8),
+    };
+  }, posted["x-ocelli-file"]);
+  return { canvas, native: {
+    request: request.method() + " " + new URL(request.url()).pathname,
+    preset: posted["x-ocelli-window-preset"], sameHeldFile: canvas?.sameHeldFile,
+    frame: headers["x-ocelli-frame"], extent: [Number(headers["x-ocelli-width"]), Number(headers["x-ocelli-height"])],
+    channels: Number(headers["x-ocelli-channels"]), bytes: pixels.length,
+    centre: Number(headers["x-ocelli-window-center"]), width: Number(headers["x-ocelli-window-width"]),
+    voiFunction: headers["x-ocelli-window-function"], soft: pixels[536], lung: pixels[520],
+  } };
+}
+
+async function observeStoredDefault(url, browser, folders, receipts) {
   const seen = {};
   // The applied default, Reset, scroll and play. Four slices, so a step can
   // reach a frame the prefetch has not covered and play's own fetch is
@@ -1312,13 +1344,20 @@ async function observeStoredDefault(url, browser, folders) {
     await settle(page, "Window 1");
     await page.keyboard.press("ArrowDown");
     await settle(page, "Window 1");
+    await receipts?.reach("preset", page, url);
     await choosePicker(page, page.locator("#default-preset"), "lung");
+    const choice = receipts && {
+      selected: await page.locator("#default-preset").inputValue(),
+      stored: JSON.parse((await stored(page)).document)?.defaultPreset,
+    };
+    let heldRequest;
     let release;
     const gate = new Promise((resolve) => { release = resolve; });
     let armed = true;
     await page.route("**/preview", (route) => {
       if (armed && route.request().headers()["x-ocelli-window-preset"]) {
         armed = false;
+        heldRequest = route.request();
         return gate.then(() => route.continue());
       }
       return route.continue();
@@ -1327,9 +1366,14 @@ async function observeStoredDefault(url, browser, folders) {
     await page.locator("#series-list button", { hasText: "#1" }).first().click();
     await page.waitForTimeout(700);
     const held = await page.evaluate((b) => ({ before: b, paints: window.__paints, labels: window.__paintLabels.slice(b) }), before);
+    const native = receipts && heldRequest && page.waitForResponse(response => response.request() === heldRequest);
     release();
     await settle(page, "Lung");
     const released = await page.evaluate((b) => ({ paints: window.__paints, labels: window.__paintLabels.slice(b) }), before);
+    if (receipts) {
+      assert.ok(native, "the stored Lung request never reached the registered hold");
+      receipts.settle("preset", { ...choice, held, released, ...(await samplePresetPaint(page, await native)) });
+    }
     return { held, released };
   });
   // AC7. The stored default's trial held, a reader's number key during the
@@ -2042,7 +2086,7 @@ function wholeOriginProblems(seen) {
 
 // AC7 and AC8. A real server restart and a real browser relaunch keep the
 // choices on one origin, and a second port is a different origin.
-async function observePersistence(chromium, binary, folders, upstream) {
+async function observePersistence(chromium, binary, folders, upstream, receipts) {
   const port = await freePort();
   const second = await freePort();
   const origin = `http://127.0.0.1:${port}`;
@@ -2057,6 +2101,9 @@ async function observePersistence(chromium, binary, folders, upstream) {
     const context = await chromium.launchPersistentContext(userData, { headless: true, viewport: { width: 1400, height: 900 } });
     const page = await context.newPage();
     await page.goto(origin);
+    const initialOrigin = receipts && new URL(page.url()).origin;
+    await receipts?.bind(origin);
+    await receipts?.reach("persistence", page, origin);
     await choosePicker(page, page.locator("#mouse-profile"), "window-left");
     await setRate(page, 7);
     await choosePicker(page, page.locator("#default-preset"), "bone");
@@ -2073,6 +2120,8 @@ async function observePersistence(chromium, binary, folders, upstream) {
     const secondContext = await chromium.launchPersistentContext(userData, { headless: true, viewport: { width: 1400, height: 900 } });
     const again = await secondContext.newPage();
     await again.goto(origin);
+    const restartedOrigin = receipts && new URL(again.url()).origin;
+    await receipts?.bind(origin);
     const restored = await again.evaluate(() => ({
       profile: document.getElementById("mouse-profile").value,
       rate: document.getElementById("fps").value,
@@ -2088,6 +2137,8 @@ async function observePersistence(chromium, binary, folders, upstream) {
     });
     const elsewhere = await secondContext.newPage();
     await elsewhere.goto(`http://127.0.0.1:${second}`);
+    const separateOrigin = receipts && new URL(elsewhere.url()).origin;
+    if (receipts) await receipts.bind(separateOrigin);
     const fresh = await elsewhere.evaluate(() => ({
       profile: document.getElementById("mouse-profile").value,
       rate: document.getElementById("fps").value,
@@ -2110,6 +2161,16 @@ async function observePersistence(chromium, binary, folders, upstream) {
       problems.push(`the second origin shows ${JSON.stringify(fresh)}, not the defaults`);
     }
     if (fresh.document !== null) problems.push(`the second origin holds a document: ${fresh.document}`);
+    if (receipts && !problems.length) {
+      const { tool, ...restoredValues } = restored;
+      receipts.settle("persistence", {
+        sameOrigin: restartedOrigin === initialOrigin,
+        differentSecondOrigin: separateOrigin !== initialOrigin,
+        restartedNativeProcess: restarted.pid !== server.pid,
+        reopenedBrowserProfile: secondContext !== context,
+        stored: JSON.parse(kept), restored: { ...restoredValues, windowToolShown: tool.includes("tool-wl") }, fresh,
+      });
+    }
     return problems;
   } catch (error) {
     problems.push(`the persistence case failed: ${error.message}`);
@@ -2120,9 +2181,10 @@ async function observePersistence(chromium, binary, folders, upstream) {
 }
 
 async function main() {
+  const receipts = await createPreferencesRun();
   const { chromium } = await loadPlaywright();
   const browser = await chromium.launch({ headless: true });
-  const binary = await ensureViewerBinary("release", true);
+  const binary = receipts?.binary ?? await ensureViewerBinary("release", true);
   const root = mkdtempSync(join(tmpdir(), "ocelli-f205-"));
   const problems = [];
   const port = await freePort();
@@ -2141,6 +2203,7 @@ async function main() {
     OCELLI_VIEWER_WADO_URI_URL: `${upstream.url}/wado`,
   });
   try {
+    await receipts?.bind(origin);
     const exact = await observeExactDocument(origin, browser, folders);
     console.log(`AC1: ${exact.document}`);
     problems.push(...exactDocumentProblems(exact));
@@ -2189,7 +2252,7 @@ async function main() {
     problems.push(...listenerAfterOwnKeptWriteProblems(afterOwnKept));
     console.log("D1: a kept write before the failed one is the listener's baseline, for the rate and the profile");
 
-    const storedDefault = await observeStoredDefault(origin, browser, folders);
+    const storedDefault = await observeStoredDefault(origin, browser, folders, receipts);
     problems.push(...storedDefaultProblems(storedDefault));
     console.log("AC10: the default applies once, the hold gates every paint site");
     console.log(`AC7: the reader's first label ${JSON.stringify(storedDefault.reader.released.labels[0])}, corner ${JSON.stringify(storedDefault.reader.corner.corner)}`);
@@ -2213,7 +2276,7 @@ async function main() {
     await verifyTheme(origin, browser, folders);
     console.log("The Light/Dark switch preserves the image, persists per origin and refreshes other tabs");
 
-    problems.push(...(await observePersistence(chromium, binary, folders, upstream)));
+    problems.push(...(await observePersistence(chromium, binary, folders, upstream, receipts)));
     console.log("AC7 and AC8: the choices survive a restart and a relaunch, the second origin does not");
   } finally {
     await browser.close();
@@ -2226,6 +2289,7 @@ async function main() {
     process.exitCode = 1;
     return;
   }
+  await receipts?.finish();
   console.log("the viewer keeps five validated choices, names every refusal, and stores nothing else");
 }
 

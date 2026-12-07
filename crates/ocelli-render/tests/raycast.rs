@@ -20,8 +20,9 @@ use ocelli_pixel::{
 use ocelli_render::{
     BlendMode, ClipPlane, FrameOutcome, GraphError, OpacityError, OpacityPreset, OpacityTable,
     Pass, PassKind, PipelineFamily, PipelineKey, RayAxis, RenderGraph, ShadeError, ShadeWeights,
-    StoredRoute, Tier, VOI_WGSL, ViewportId, VoiParams, VolumeBrick, VolumePass, VolumeRaySource,
-    sampled_texture_limit, volume_ray_admission, volume_ray_module,
+    StoredRoute, Tier, VOI_WGSL, ViewportId, VoiParams, VolumeBrick, VolumePass, VolumeRayCamera,
+    VolumeRayCameraError, VolumeRaySource, sampled_texture_limit, volume_ray_admission,
+    volume_ray_module,
 };
 use ocelli_volume::{Level, SlicePresence, Volume, VoxelKind, VoxelStore};
 
@@ -330,6 +331,106 @@ fn empty_volume(dims: [u32; 3]) -> Volume {
     }
 }
 
+// The camera expectations are exact. Signed zero represents the same
+// displacement in either direction.
+fn camera_lane_bits(value: f64) -> u64 {
+    if value.classify() == std::num::FpCategory::Zero {
+        0
+    } else {
+        value.to_bits()
+    }
+}
+
+#[test]
+fn the_volume_camera_uses_the_rotated_patient_axes_for_mm_pan() -> Result<(), VolumeRayCameraError>
+{
+    let mut volume = empty_volume([4, 3, 2]);
+    // PS3.3 C.7.6.2.1.1. The IOP row is +Y, the column +Z, and the
+    // projected slice step +X. Pixel Spacing 2\0.5 means columns are 0.5 mm
+    // apart. The midpoint at index (1.5, 1, 0.5) is (7, -0.25, 13) mm.
+    volume.spacing = [0.5, 2.0, 3.0];
+    if let Some(level) = volume.levels.first_mut() {
+        level.spacing = volume.spacing;
+    }
+    volume.direction = DMat3::from_cols_array(&[0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]);
+    volume.origin = Pt::new(5.5, -1.0, 11.0);
+    let extent = [8, 4];
+    let fitted = VolumeRayCamera::fit(&volume, extent, 0.0, 0.0, [0.0, 0.0], 1.0)?;
+    let column = VolumeRayCamera::fit(&volume, extent, 0.0, 0.0, [0.5, 0.0], 1.0)?;
+    let row = VolumeRayCamera::fit(&volume, extent, 0.0, 0.0, [0.0, 2.0], 1.0)?;
+    assert_eq!(fitted.centre_world, Pt::new(7.0, -0.25, 13.0));
+    assert_eq!(column.centre_world, Pt::new(7.0, 0.25, 13.0));
+    assert_eq!(row.centre_world, Pt::new(7.0, -0.25, 15.0));
+    assert_eq!(fitted.extent, extent);
+    assert_eq!(
+        fitted.direction_per_mm.map(camera_lane_bits),
+        [0.0, 0.0, 1.0 / 3.0].map(camera_lane_bits)
+    );
+    assert_eq!(
+        (column.first_voxel.x - fitted.first_voxel.x).to_bits(),
+        1.0_f64.to_bits()
+    );
+    assert_eq!(
+        (row.first_voxel.y - fitted.first_voxel.y).to_bits(),
+        1.0_f64.to_bits()
+    );
+    Ok(())
+}
+
+#[test]
+fn the_volume_camera_starts_rays_at_device_pixel_centres() -> Result<(), VolumeRayCameraError> {
+    let volume = empty_volume([2, 2, 2]);
+    let extent = [8, 4];
+    let camera = VolumeRayCamera::fit(&volume, extent, 0.0, 0.0, [0.0, 0.0], 1.0)?;
+    let radius = 3.0_f64.sqrt();
+    let step = radius / 2.0;
+    // A 2 mm cube lies in a sphere of radius sqrt(3) mm. Its diameter
+    // fits the short side. In the 8 by 4 device grid, the first centre is
+    // 3.5 columns left and 1.5 rows up from the image midpoint.
+    assert_eq!(
+        camera.column_step.map(camera_lane_bits),
+        [step, 0.0, 0.0].map(camera_lane_bits)
+    );
+    assert_eq!(
+        camera.row_step.map(camera_lane_bits),
+        [0.0, step, 0.0].map(camera_lane_bits)
+    );
+    assert_eq!(
+        camera.first_voxel,
+        Pt::new(0.5 - 3.5 * step, 0.5 - 1.5 * step, 0.5 - radius)
+    );
+    let zoomed = VolumeRayCamera::fit(&volume, extent, 360.0, 0.0, [0.0, 0.0], 2.0)?;
+    assert_eq!(
+        zoomed.column_step.map(camera_lane_bits),
+        [step / 2.0, 0.0, 0.0].map(camera_lane_bits)
+    );
+    assert_eq!(
+        zoomed.direction_per_mm.map(camera_lane_bits),
+        camera.direction_per_mm.map(camera_lane_bits)
+    );
+    Ok(())
+}
+
+#[test]
+fn the_volume_camera_refuses_unusable_controls_and_extents() {
+    let volume = empty_volume([2, 2, 2]);
+    let extent = [8, 4];
+    for elevation in [-90.0, 90.0, f64::NAN] {
+        assert!(VolumeRayCamera::fit(&volume, extent, 0.0, elevation, [0.0, 0.0], 1.0).is_err());
+    }
+    for zoom in [0.0, -1.0, f64::INFINITY] {
+        assert!(VolumeRayCamera::fit(&volume, extent, 0.0, 0.0, [0.0, 0.0], zoom).is_err());
+    }
+    assert!(VolumeRayCamera::fit(&volume, [0, 4], 0.0, 0.0, [0.0, 0.0], 1.0).is_err());
+    let mut sheared = empty_volume([2, 2, 2]);
+    sheared.direction =
+        DMat3::from_cols_array_2d(&[[1.0, 0.0, 0.0], [0.2, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    assert_eq!(
+        VolumeRayCamera::fit(&sheared, extent, 0.0, 0.0, [0.0; 2], 1.0),
+        Err(VolumeRayCameraError::Geometry)
+    );
+}
+
 fn key_at(id: u64, brick: [u32; 3]) -> BrickKey {
     BrickKey {
         volume: VolumeId(id),
@@ -469,6 +570,414 @@ fn open_ray() -> Option<RayFixture> {
         graph,
         limit,
     })
+}
+
+fn camera_row(
+    fixture: &mut RayFixture,
+    volume: &Volume,
+    route: StoredRoute,
+    chain: &LutChain,
+) -> Result<(ViewportId, wgpu::Texture), Box<dyn std::error::Error>> {
+    fixture
+        .graph
+        .sync_volume(&fixture.context, &fixture.adapter, VolumeId(1), volume)?;
+    let (view, texture) = target(fixture.context.device());
+    let source = dummy_source(fixture.context.device());
+    let viewport = fixture.graph.register(
+        &fixture.context,
+        view,
+        source,
+        Pass::VolumeRaycast(VolumePass {
+            blend: BlendMode::Composite,
+            voi: params(chain),
+            axis: RayAxis::Slice,
+            from_far: false,
+        }),
+        route,
+    )?;
+    let keys: Vec<_> = volume
+        .ready_bricks()
+        .iter()
+        .map(|coord| key_at(1, *coord))
+        .collect();
+    let bricks: Vec<_> = keys
+        .iter()
+        .map(|key| VolumeBrick {
+            key,
+            coord: key.brick,
+        })
+        .collect();
+    // This row has no acquired-axis residency. The camera must use the ready
+    // brick list, including when the last brick lies beyond an absent one.
+    let flags = vec![0; usize::try_from(volume.dims[2])?];
+    fixture.graph.bind_volume_ray(
+        &fixture.context,
+        &fixture.adapter,
+        viewport,
+        VolumeRaySource {
+            bricks: &bricks,
+            edge: volume.brick_grid().edge,
+            dims: volume.dims,
+            flags: &flags,
+            sampled_limit: fixture.limit,
+            spacing_mm: spacing_of(volume),
+            origin_mm: [volume.origin.x, volume.origin.y, volume.origin.z],
+            direction: direction_of(volume),
+        },
+    )?;
+    Ok((viewport, texture))
+}
+
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn ray_stops_reads_display_index_without_changing_alpha_or_reuploading()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ocelli_render::colour::VolumeRayColour;
+
+    let mut fixture = open_ray().ok_or("expected a real GPU adapter")?;
+    let mut volume = empty_volume([1, 1, 1]);
+    volume.place(0, &[64])?;
+    let route = StoredRoute::Tabled {
+        first: 0,
+        count: 256,
+    };
+    // Stored 64 maps to 127.5, so the existing display index is 128.
+    let (row, texture) = camera_row(&mut fixture, &volume, route, &exact_chain(64.0, 255.0))?;
+    let camera = VolumeRayCamera::fit(&volume, [1, 1], 0.0, 0.0, [0.0; 2], 1.0)?;
+    fixture
+        .graph
+        .set_volume_ray_camera(&fixture.context, row, camera)?;
+    let drawn = FrameOutcome::Submitted {
+        viewports: 1,
+        passes: 1,
+    };
+    assert_eq!(fixture.graph.tick(&fixture.context), drawn);
+    let baseline = read_pixel(&fixture.context, &texture);
+    assert_ray(baseline, 0.25, 0.5);
+    let uploads = fixture.graph.brick_uploads();
+    let writes = fixture.graph.uploads();
+    let submissions = fixture.graph.submissions();
+    let invalid = ClipPlane {
+        origin_mm: ORIGIN_MM,
+        normal: [0.0; 3],
+    };
+    assert!(matches!(
+        fixture.graph.set_volume_ray_appearance(
+            &fixture.context,
+            row,
+            &OpacityTable::preset(OpacityPreset::Ramp),
+            VolumeRayColour::Stops,
+            &ShadeWeights::unlit(),
+            &[invalid]
+        ),
+        Err(GraphError::ClipZeroNormal)
+    ));
+    assert_eq!(fixture.graph.tick(&fixture.context), FrameOutcome::Noop);
+    assert_eq!(
+        read_pixel(&fixture.context, &texture).map(f32::to_bits),
+        baseline.map(f32::to_bits)
+    );
+    fixture
+        .graph
+        .set_volume_ray_colour(&fixture.context, row, VolumeRayColour::Stops)?;
+    assert_eq!(fixture.graph.tick(&fixture.context), drawn);
+    let rgb = read_pixel(&fixture.context, &texture);
+    assert_eq!(
+        rgb.map(f32::to_bits),
+        [0.5_f32, 0.0, 0.0, 0.5].map(f32::to_bits)
+    );
+    fixture
+        .graph
+        .set_volume_ray_colour(&fixture.context, row, VolumeRayColour::Stops)?;
+    assert_eq!(fixture.graph.tick(&fixture.context), FrameOutcome::Noop);
+    fixture
+        .graph
+        .set_volume_ray_colour(&fixture.context, row, VolumeRayColour::Grayscale)?;
+    assert_eq!(fixture.graph.tick(&fixture.context), drawn);
+    assert_eq!(
+        read_pixel(&fixture.context, &texture).map(f32::to_bits),
+        baseline.map(f32::to_bits)
+    );
+    assert_eq!(fixture.graph.submissions(), submissions + 2);
+    assert_eq!(fixture.graph.brick_uploads(), uploads);
+    assert_eq!(fixture.graph.uploads(), writes);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn volume_camera_draws_both_directions_without_reuploading()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut fixture = open_ray().ok_or("expected a real GPU adapter")?;
+    let mut volume = empty_volume([2, 2, 2]);
+    volume.place(0, &[0; 4])?;
+    volume.place(1, &[200; 4])?;
+    let route = StoredRoute::Tabled {
+        first: 0,
+        count: 256,
+    };
+    let (row, texture) = camera_row(&mut fixture, &volume, route, &exact_chain(127.5, 255.0))?;
+    let uploads = fixture.graph.brick_uploads();
+    let writes = fixture.graph.uploads();
+    for (azimuth, colour) in [(0.0, 50.0 / 255.0), (180.0, 100.0 / 255.0)] {
+        let camera = VolumeRayCamera::fit(&volume, [1, 1], azimuth, 0.0, [0.0; 2], 1.0)?;
+        fixture
+            .graph
+            .set_volume_ray_camera(&fixture.context, row, camera)?;
+        let submissions = fixture.graph.submissions();
+        assert_eq!(
+            fixture.graph.tick(&fixture.context),
+            FrameOutcome::Submitted {
+                viewports: 1,
+                passes: 1
+            }
+        );
+        assert_eq!(fixture.graph.submissions(), submissions + 1);
+        assert_ray(read_pixel(&fixture.context, &texture), colour, 0.75);
+        fixture
+            .graph
+            .set_volume_ray_camera(&fixture.context, row, camera)?;
+        let bad_extent = VolumeRayCamera::fit(&volume, [2, 1], azimuth, 0.0, [0.0; 2], 1.0)?;
+        assert!(matches!(
+            fixture
+                .graph
+                .set_volume_ray_camera(&fixture.context, row, bad_extent),
+            Err(GraphError::RayCameraUnavailable)
+        ));
+        assert_eq!(fixture.graph.tick(&fixture.context), FrameOutcome::Noop);
+        assert_eq!(fixture.graph.submissions(), submissions + 1);
+        assert_eq!(fixture.graph.brick_uploads(), uploads);
+        assert_eq!(fixture.graph.uploads(), writes);
+        assert_ray(read_pixel(&fixture.context, &texture), colour, 0.75);
+    }
+
+    let camera = VolumeRayCamera::fit(&volume, [1, 1], 0.0, 0.0, [0.0; 2], 1.0)?;
+    fixture
+        .graph
+        .set_volume_ray_camera(&fixture.context, row, camera)?;
+    fixture.graph.set_opacity(
+        &fixture.context,
+        row,
+        &OpacityTable::preset(OpacityPreset::Ramp),
+    )?;
+    assert_eq!(
+        fixture.graph.tick(&fixture.context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+    let alpha = 200.0_f32 / 255.0;
+    assert_ray(read_pixel(&fixture.context, &texture), alpha * alpha, alpha);
+    assert_eq!(fixture.graph.brick_uploads(), uploads);
+    assert_eq!(fixture.graph.uploads(), writes);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn volume_camera_changes_diffuse_direction_at_fixed_alpha() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut fixture = open_ray().ok_or("expected a real GPU adapter")?;
+    let mut volume = empty_volume([1, 1, 3]);
+    volume.place(0, &[100])?;
+    volume.place(1, &[255])?;
+    volume.place(2, &[0])?;
+    let route = StoredRoute::Tabled {
+        first: 0,
+        count: 256,
+    };
+    let (row, texture) = camera_row(&mut fixture, &volume, route, &exact_chain(127.5, 255.0))?;
+    // Clip the near and far centres from the integral. Their stored values
+    // still give the visible white centre a -50 per mm gradient along z.
+    let planes = [
+        ClipPlane {
+            origin_mm: [0.0, 0.0, 0.5],
+            normal: [0.0, 0.0, 1.0],
+        },
+        ClipPlane {
+            origin_mm: [0.0, 0.0, 1.5],
+            normal: [0.0, 0.0, -1.0],
+        },
+    ];
+    fixture
+        .graph
+        .set_clip_planes(&fixture.context, row, &planes)?;
+    let uploads = fixture.graph.brick_uploads();
+    let writes = fixture.graph.uploads();
+    let drawn = FrameOutcome::Submitted {
+        viewports: 1,
+        passes: 1,
+    };
+    let diffuse = diffuse_only();
+    fixture.graph.set_shade(&fixture.context, row, &diffuse)?;
+    for (azimuth, colour) in [(0.0, 0.5), (180.0, 0.0)] {
+        let camera = VolumeRayCamera::fit(&volume, [1, 1], azimuth, 0.0, [0.0; 2], 1.0)?;
+        fixture
+            .graph
+            .set_volume_ray_camera(&fixture.context, row, camera)?;
+        assert_eq!(fixture.graph.tick(&fixture.context), drawn);
+        assert_ray(read_pixel(&fixture.context, &texture), colour, 0.5);
+    }
+    let submissions = fixture.graph.submissions();
+    fixture.graph.set_shade(&fixture.context, row, &diffuse)?;
+    assert_eq!(fixture.graph.tick(&fixture.context), FrameOutcome::Noop);
+    fixture
+        .graph
+        .set_shade(&fixture.context, row, &ShadeWeights::unlit())?;
+    assert_eq!(fixture.graph.tick(&fixture.context), drawn);
+    assert_ray(read_pixel(&fixture.context, &texture), 0.5, 0.5);
+    assert_eq!(fixture.graph.submissions(), submissions + 1);
+    assert_eq!(fixture.graph.brick_uploads(), uploads);
+    assert_eq!(fixture.graph.uploads(), writes);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn volume_camera_keeps_the_rotated_patient_clip_boundary() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut fixture = open_ray().ok_or("expected a real GPU adapter")?;
+    let mut volume = empty_volume([3, 1, 1]);
+    volume.origin = Pt::new(10.0, 20.0, 30.0);
+    volume.direction = DMat3::from_cols(glam::DVec3::Y, glam::DVec3::Z, glam::DVec3::X);
+    // The single slice is 6 mm thick. A 1.5 × 2 × 6 mm extent gives
+    // a 6.5 mm fitted diameter and exact half-millimetre ray chords.
+    volume.spacing = [0.5, 2.0, 6.0];
+    volume
+        .levels
+        .first_mut()
+        .ok_or("expected the base fixture level")?
+        .spacing = volume.spacing;
+    volume.place(0, &[20, 120, 200])?;
+    let route = StoredRoute::Tabled {
+        first: 0,
+        count: 256,
+    };
+    let (row, texture) = camera_row(&mut fixture, &volume, route, &exact_chain(127.5, 255.0))?;
+    let camera = VolumeRayCamera::fit(&volume, [1, 1], 90.0, 0.0, [0.0; 2], 1.0)?;
+    fixture
+        .graph
+        .set_volume_ray_camera(&fixture.context, row, camera)?;
+
+    // Column centres lie at patient y=20, 20.5 and 21 mm. Both directions
+    // keep the middle centre. The 0.5 mm chords have exactly flat alpha.
+    for (direction_y, colour) in [(1.0, 110.0 / 255.0), (-1.0, 40.0 / 255.0)] {
+        let plane = ClipPlane {
+            origin_mm: [10.0, 20.5, 30.0],
+            normal: [0.0, direction_y, 0.0],
+        };
+        fixture
+            .graph
+            .set_clip_planes(&fixture.context, row, &[plane])?;
+        assert_eq!(
+            fixture.graph.tick(&fixture.context),
+            FrameOutcome::Submitted {
+                viewports: 1,
+                passes: 1
+            }
+        );
+        assert_ray(read_pixel(&fixture.context, &texture), colour, 0.75);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn volume_camera_corner_ties_have_no_zero_length_neighbours()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut fixture = open_ray().ok_or("expected a real GPU adapter")?;
+    let mut volume = empty_volume([2, 1, 2]);
+    volume.place(0, &[255, 0])?;
+    volume.place(1, &[0, 255])?;
+    let route = StoredRoute::Tabled {
+        first: 0,
+        count: 256,
+    };
+    let (row, texture) = camera_row(&mut fixture, &volume, route, &exact_chain(127.5, 255.0))?;
+    let camera = VolumeRayCamera::fit(&volume, [1, 1], 45.0, 0.0, [0.0; 2], 1.0)?;
+    fixture
+        .graph
+        .set_volume_ray_camera(&fixture.context, row, camera)?;
+    assert_eq!(
+        fixture.graph.tick(&fixture.context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+    let expected = 1.0_f32 - 0.5_f32.powf(2.0 * std::f32::consts::SQRT_2);
+    let pixel = read_pixel(&fixture.context, &texture);
+    assert_ray(pixel, expected, pixel[0]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn volume_camera_signed_samples_do_not_zero_extend() -> Result<(), Box<dyn std::error::Error>> {
+    let dims = [1, 1, 1];
+    for (kind, first, colour) in [(VoxelKind::I16, -32_768, 0.0), (VoxelKind::U16, 0, 0.5)] {
+        let mut fixture = open_ray().ok_or("expected a real GPU adapter")?;
+        let mut volume = empty_volume(dims);
+        volume.voxel = kind;
+        volume.data = VoxelStore::new(dims, kind);
+        volume.place(0, &u16::MAX.to_le_bytes())?;
+        let route = StoredRoute::Tabled {
+            first,
+            count: 65_536,
+        };
+        let (row, texture) = camera_row(&mut fixture, &volume, route, &exact_chain(0.0, 2.0))?;
+        let camera = VolumeRayCamera::fit(&volume, [1, 1], 0.0, 0.0, [0.0; 2], 1.0)?;
+        fixture
+            .graph
+            .set_volume_ray_camera(&fixture.context, row, camera)?;
+        assert_eq!(
+            fixture.graph.tick(&fixture.context),
+            FrameOutcome::Submitted {
+                viewports: 1,
+                passes: 1
+            }
+        );
+        assert_ray(read_pixel(&fixture.context, &texture), colour, 0.5);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn volume_camera_walks_through_an_absent_brick_without_accumulating_it()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut fixture = open_ray().ok_or("expected a real GPU adapter")?;
+    // The first 128-slice U8 brick is absent. Only the last 1-slice brick
+    // is ready. Sampling synthetic zero in the missing brick would consume
+    // the transmittance before the last actual sample and turn it black.
+    let mut volume = empty_volume([1, 1, 129]);
+    volume.place(128, &[255])?;
+    assert_eq!(volume.ready_bricks(), vec![[0, 0, 1]]);
+    let route = StoredRoute::Tabled {
+        first: 0,
+        count: 256,
+    };
+    let (row, texture) = camera_row(&mut fixture, &volume, route, &exact_chain(127.5, 255.0))?;
+    let camera = VolumeRayCamera::fit(&volume, [1, 1], 0.0, 0.0, [0.0; 2], 1.0)?;
+    fixture
+        .graph
+        .set_volume_ray_camera(&fixture.context, row, camera)?;
+    assert_eq!(
+        fixture.graph.tick(&fixture.context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+    assert_ray(read_pixel(&fixture.context, &texture), 0.5, 0.5);
+    let key = key_at(1, [0, 0, 1]);
+    fixture.graph.release_unused_volume_ray_bricks(VolumeId(1));
+    assert!(fixture.graph.brick_texture(&key).is_some());
+    fixture.graph.remove(row)?;
+    fixture.graph.release_unused_volume_ray_bricks(VolumeId(1));
+    assert!(fixture.graph.brick_texture(&key).is_none());
+    Ok(())
 }
 
 fn place_pair(first: u8, second: u8) -> Volume {
@@ -1561,4 +2070,237 @@ fn a_refused_plane_list_keeps_the_clipped_colour() {
     );
     assert_eq!(fixture.graph.tick(&fixture.context), FrameOutcome::Noop);
     assert_eq!(fixture.graph.brick_uploads(), before);
+}
+
+#[test]
+fn solid_surface_depth_tracks_the_camera_not_patient_z() -> Result<(), VolumeRayCameraError> {
+    let volume = empty_volume([4, 3, 2]);
+    let low = Pt::new(10.0, 20.0, 30.0);
+    let high = Pt::new(14.0, 24.0, 32.0);
+    // Extent lengths 4, 4 and 2 mm give a 6 mm enclosing diameter.
+    // A 12 by 6 target fits this at one millimetre per device pixel.
+    let first = VolumeRayCamera::fit(&volume, [12, 6], 0.0, 0.0, [0.0, 0.0], 1.0)?
+        .fit_solid_surface(low, high)?;
+    let turned = VolumeRayCamera::fit(&volume, [12, 6], 180.0, 0.0, [0.0, 0.0], 1.0)?
+        .fit_solid_surface(low, high)?;
+    assert_eq!(first.pivot, Pt::new(12.0, 22.0, 31.0));
+    assert_eq!(turned.pivot, first.pivot);
+    let [
+        [right_x, _, _, _],
+        [_, up_y, _, _],
+        [_, _, forward_z, depth_origin],
+    ] = first.clip_rows;
+    let [
+        [turned_x, _, _, _],
+        [_, turned_y, _, _],
+        [_, _, turned_z, turned_origin],
+    ] = turned.clip_rows;
+    assert!(within_two_ulp(right_x, 1.0 / 6.0));
+    assert!(within_two_ulp(up_y, -1.0 / 3.0));
+    assert!(within_two_ulp(turned_x, -1.0 / 6.0));
+    assert_eq!(turned_y.to_bits(), up_y.to_bits());
+    let forward_near = depth_origin - forward_z;
+    let forward_far = depth_origin + forward_z;
+    let reversed_near = turned_origin + turned_z;
+    let reversed_far = turned_origin - turned_z;
+    assert!(forward_near > 0.0 && forward_far < 1.0);
+    assert!(forward_near < forward_far && reversed_near < reversed_far);
+    assert!(within_two_ulp(forward_near, reversed_near));
+    assert!(within_two_ulp(forward_far, reversed_far));
+
+    let panned = VolumeRayCamera::fit(&volume, [12, 6], 0.0, 0.0, [1.0, -1.0], 2.0)?
+        .fit_solid_surface(low, high)?;
+    let [[x, _, _, pan_x], [_, y, _, pan_y], [_, _, z, origin]] = panned.clip_rows;
+    assert!(within_two_ulp(x, 1.0 / 3.0));
+    assert!(within_two_ulp(y, -2.0 / 3.0));
+    assert!(within_two_ulp(pan_x, -1.0 / 3.0));
+    assert!(within_two_ulp(pan_y, -2.0 / 3.0));
+    assert_eq!(
+        [z, origin].map(f32::to_bits),
+        [forward_z, depth_origin].map(f32::to_bits)
+    );
+    assert_eq!(panned.pivot, first.pivot);
+    Ok(())
+}
+
+#[test]
+fn solid_surface_camera_refuses_unusable_bounds() -> Result<(), VolumeRayCameraError> {
+    let volume = empty_volume([4, 3, 2]);
+    let camera = VolumeRayCamera::fit(&volume, [12, 6], 0.0, 0.0, [0.0, 0.0], 1.0)?;
+    let point = Pt::new(1.0, 2.0, 3.0);
+    assert_eq!(
+        camera.fit_solid_surface(point, point),
+        Err(VolumeRayCameraError::SurfaceBounds)
+    );
+    assert_eq!(
+        camera.fit_solid_surface(point, Pt::new(0.0, 4.0, 5.0)),
+        Err(VolumeRayCameraError::SurfaceBounds)
+    );
+    assert_eq!(
+        camera.fit_solid_surface(point, Pt::new(f64::INFINITY, 4.0, 5.0)),
+        Err(VolumeRayCameraError::SurfaceBounds)
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn solid_surface_gpu_depth_exchanges_opaque_faces_after_orbit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_, context) = session().ok_or("expected a real GPU adapter")?;
+    let (target, texture) = target(context.device());
+    let pipeline = ocelli_render::SolidSurfacePipeline::new(context.device(), texture.format());
+    let low = Pt::new(-1.0, -1.0, 30.0);
+    let high = Pt::new(1.0, 1.0, 32.0);
+    let red = [low, Pt::new(1.0, -1.0, 30.0), Pt::new(0.0, 1.0, 30.0)];
+    let green = [
+        Pt::new(-1.0, -1.0, 32.0),
+        Pt::new(1.0, -1.0, 32.0),
+        Pt::new(0.0, 1.0, 32.0),
+    ];
+    let mesh = |vertices, linear_rgb| ocelli_render::SolidSurfaceMesh {
+        vertices,
+        triangles: &[[0, 1, 2]],
+        linear_rgb,
+    };
+    let volume = empty_volume([4, 3, 2]);
+    let fit = |degrees| {
+        VolumeRayCamera::fit(&volume, [1, 1], degrees, 0.0, [0.0; 2], 1.0)?
+            .fit_solid_surface(low, high)
+    };
+    let initial = fit(0.0)?;
+    // Keep the draw order fixed. The green triangle is submitted last
+    // even when it is farther away than the opaque red triangle.
+    let row = pipeline.stage(
+        context.device(),
+        &initial,
+        &[mesh(&red, [1.0, 0.0, 0.0]), mesh(&green, [0.0, 1.0, 0.0])],
+        4096,
+    )?;
+    let retained = row.retained_bytes();
+    for (degrees, expected) in [
+        (0.0, [1.0_f32, 0.0, 0.0, 1.0]),
+        (180.0, [0.0, 1.0, 0.0, 1.0]),
+    ] {
+        row.set_camera(context.queue(), &fit(degrees)?)?;
+        let mut encoder = context
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        pipeline.encode(&mut encoder, &target, &row);
+        context.queue().submit(std::iter::once(encoder.finish()));
+        assert_eq!(
+            read_pixel(&context, &texture).map(f32::to_bits),
+            expected.map(f32::to_bits)
+        );
+        assert_eq!(row.retained_bytes(), retained);
+    }
+    Ok(())
+}
+
+#[test]
+fn solid_surface_graph_pipeline_is_opaque_on_gpu_tiers_only() {
+    for (tier, available) in [(Tier::A, true), (Tier::B, true), (Tier::Cpu, false)] {
+        let mut key = PipelineKey {
+            pass: PassKind::SolidSurface,
+            blend: BlendMode::Composite,
+            tier,
+        };
+        assert_eq!(
+            RenderGraph::pipeline_family_compiled(&key, PipelineFamily::Fragment),
+            available
+        );
+        assert!(!RenderGraph::pipeline_family_compiled(
+            &key,
+            PipelineFamily::Compute
+        ));
+        key.blend = BlendMode::Mip;
+        assert!(!RenderGraph::pipeline_compiled(&key));
+    }
+}
+
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn solid_surface_graph_keeps_peer_and_old_pixels_after_a_refused_replacement()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_, mut context) = session().ok_or("expected a real GPU adapter")?;
+    let (colour, texture) = target(context.device());
+    let (peer_colour, peer_texture) = target(context.device());
+    let mut graph = RenderGraph::new_with_solid_surfaces(&mut context, 2, texture.format())?;
+    let row = graph.register(
+        &context,
+        colour,
+        dummy_source(context.device()),
+        Pass::SolidSurface,
+        StoredRoute::PreApplied,
+    )?;
+    let peer = graph.register(
+        &context,
+        peer_colour,
+        dummy_source(context.device()),
+        Pass::SolidSurface,
+        StoredRoute::PreApplied,
+    )?;
+    let low = Pt::new(-1.0, -1.0, 30.0);
+    let high = Pt::new(1.0, 1.0, 32.0);
+    let front = [low, Pt::new(1.0, -1.0, 30.0), Pt::new(0.0, 1.0, 30.0)];
+    let far = [
+        Pt::new(-1.0, -1.0, 32.0),
+        Pt::new(1.0, -1.0, 32.0),
+        Pt::new(0.0, 1.0, 32.0),
+    ];
+    let mesh = |vertices, linear_rgb| ocelli_render::SolidSurfaceMesh {
+        vertices,
+        triangles: &[[0, 1, 2]],
+        linear_rgb,
+    };
+    let primary = [mesh(&front, [1.0, 0.0, 0.0]), mesh(&far, [0.0, 1.0, 0.0])];
+    let blue = [mesh(&front, [0.0, 0.0, 1.0])];
+    let volume = empty_volume([4, 3, 2]);
+    let fit = |degrees| {
+        VolumeRayCamera::fit(&volume, [1, 1], degrees, 0.0, [0.0; 2], 1.0)?
+            .fit_solid_surface(low, high)
+    };
+    let initial = fit(0.0)?;
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Unavailable { viewport: row }
+    );
+    graph.show_solid_surface(&context, row, &initial, &primary, 4096)?;
+    graph.show_solid_surface(&context, peer, &initial, &blue, 4096)?;
+    let start = graph.submissions();
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 2,
+            passes: 2
+        }
+    );
+    assert_eq!(graph.submissions(), start + 1);
+    let bits = |texture| read_pixel(&context, texture).map(f32::to_bits);
+    let red = [1.0_f32, 0.0, 0.0, 1.0].map(f32::to_bits);
+    let green = [0.0_f32, 1.0, 0.0, 1.0].map(f32::to_bits);
+    let blue = [0.0_f32, 0.0, 1.0, 1.0].map(f32::to_bits);
+    assert_eq!(bits(&texture), red);
+    assert_eq!(bits(&peer_texture), blue);
+    let bytes = graph.solid_surface_bytes(row).ok_or("absent surface row")?;
+    assert_eq!(
+        graph.show_solid_surface(&context, row, &initial, &primary, bytes),
+        Err(GraphError::SolidSurface(
+            ocelli_render::SolidSurfaceError::Budget
+        ))
+    );
+    assert_eq!(graph.tick(&context), FrameOutcome::Noop);
+    assert_eq!(bits(&texture), red);
+    graph.set_solid_surface_camera(&context, row, &fit(180.0)?)?;
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+    assert_eq!(graph.solid_surface_bytes(row), Some(bytes));
+    assert_eq!(bits(&texture), green);
+    assert_eq!(bits(&peer_texture), blue);
+    Ok(())
 }

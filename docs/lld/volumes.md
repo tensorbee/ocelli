@@ -1,7 +1,7 @@
 # Volumes
 
-**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253
-**Last updated:** 2026-12-04
+**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276, F-255, F-254, F-261
+**Last updated:** 2026-12-06
 
 HLD section 19's volume, made into `crates/ocelli-volume`. Spacing comes from
 `ImagePositionPatient` projected on the slice normal, DICOM PS3.3
@@ -132,23 +132,42 @@ Admission, eviction and pressure are `Lru`'s, on the decoded tier.
 
 Level 0 is full resolution at offset 0. `Volume::append_level` copies
 caller-supplied bytes onto the end of the same store and pushes the next
-`Level`. It does not downsample, and it is still the only place a level's
-spacing is written.
+`Level`. It does not downsample. Appended and generated levels use the same
+spacing calculation.
 
 `Volume::downsample_level` builds one coarser level and
-`Volume::generate_pyramid` builds all of them. Every level is computed
-straight from level 0, never from the level above it, with an exact-overlap
-box filter: each level 0 voxel counts by how much of it falls inside the
-child voxel, summed in integers. On an even axis that is the 2 by 2 by 2
-average. The domain is the stored container value. Integer means round to
-nearest with ties away from zero, and F32 means are taken in f64 and
-narrowed once. Level k has `max(1, ceil(D0 / 2^k))` on each axis, and
-generation stops after the first level that fits in one brick of the edge
-`BrickGrid::new` chooses. Both refuse an incomplete level 0 with
-`SliceNotPresent` and leave the volume unchanged. `generate_pyramid`
-replaces any levels above 0 that a caller appended. A successful `place`
-drops every level above 0, so a coarse level never outlives the level 0
-bytes it came from.
+`Volume::generate_pyramid` builds all of them. Both require an explicit
+`PyramidSource::Raw` or `PyramidSource::Dicom`. Every generated level
+reads level 0 with the exact-overlap box filter. Integer means round to
+nearest with ties away from zero. F32 means accumulate in f64 and narrow
+once. Level k has `max(1, ceil(D0 / 2^k))` on each axis. Generation ends
+at the first one-brick level.
+
+DICOM callers supply one `PyramidSlice` per level zero slice in spatial
+order. When facts come from retrieval order, use `Volume::order` to
+permute them before generation. A Modality LUT Sequence refuses.
+Each child slab requires all covered source slices to agree on the
+affine coefficients, bit for bit, per the volume's existing agreement
+rule. Slabs that sample disjoint slices can keep different rescales.
+PS3.3 C.11.1 gives the affine transform under which filtering the
+stored values is equivalent before output rounding. Any downstream
+modality transform for a derived slice must use the agreed coefficients
+for that slice's source slab.
+
+The DICOM source also carries each slice's inclusive padding bounds in
+stored units, as in PS3.3 C.7.5.1.1.2. Either endpoint order is accepted.
+A padding sample and its overlap weight are both left out of the mean.
+An integer box with no usable sample returns `PyramidError::AllPadding`.
+An empty F32 box retains its canonical NaN. Derived samples can equal an
+input padding code and should be consumed without reapplying the
+source padding tags.
+
+An incomplete source returns `PyramidError::Volume` carrying
+`VolumeError::SliceNotPresent`. Metadata, shape and sample refusals leave
+the prior axis and its bytes usable. `generate_pyramid` stages a
+complete coarse suffix before replacing any prior coarse levels. A
+successful `place` drops those levels so they never outlive the samples
+they came from.
 
 `Volume::cut_level_brick` cuts a brick from any stored level against that
 level's own grid, and level 0 still goes through `cut_ready_brick`.
@@ -157,8 +176,8 @@ coordinates as `(c + 0.5) * D0 / Dk - 0.5` on each axis, and returns its
 input unchanged on an axis whose dimension equals level 0's. A level 1
 voxel 0 sits at level 0 index 0.5. Nothing outside this crate calls these
 yet. F-120 is the first consumer. An F32 coarser level leaves NaN and both
-infinities out of each mean and divides by the overlap weight of the finite
-samples only. A box with no finite sample is written as the NaN `0x7fc0_0000`,
+infinities out of each mean and divides by the overlap weight of the retained
+finite samples. A box with no retained finite sample is written as the NaN `0x7fc0_0000`,
 and a mean that narrows to negative zero is written as positive zero.
 `level_voxel_to_level0` takes no mean, so a non-finite centre follows IEEE
 arithmetic. Opacity correction is F-121.
@@ -364,6 +383,18 @@ resolved still axis, or a zero dimension there, is
 applies, so a hold and a reslice of the same named cell accept the same
 indexes.
 
+## Acquired spatial planes
+
+`acquired_plane_at(volume, index)` accepts an f64 on the physical slice axis.
+It uses the acquired orientation and trilinear reslice. A missing neighbour
+with nonzero weight yields an absent sample. The volume worker's private
+plane mode 5 preserves that index through windowing, resize and recovery.
+The worker commits when the requested residency and draw stamp match the
+CPU or GPU publication. Its separate fixed f64 record carries the applied
+spatial index, patient origin and projection onto the slice normal. Modes
+0 through 4 keep their existing units. The facts and ring records keep
+their existing layouts.
+
 ## The user oblique
 
 `oblique_plane(volume, base, horizontal_degrees, vertical_degrees)`
@@ -521,6 +552,21 @@ Two volumes are drawn together only when the caller passes the same
 trailing space is a different string. The volume still does not store the
 UID. There is no SUV and no patient weight.
 
+## Orthographic volume camera
+
+The renderer fits the physical voxel box to the device extent and keeps
+the fitted scale across orbit angles. The volume basis maps the camera
+right, down and forward axes to patient millimetres. Pan uses the first
+two axes in millimetres. Every device pixel starts its own parallel ray
+at the pixel centre. Its parameter stays in patient millimetres after
+the conversion to continuous voxel indices.
+
+The volume worker starts this route from the immutable F-203 residency.
+It checks the entire level-0 brick count against the adapter's compiled
+ray slots before uploading. Subsequent requests advance GPU residency,
+and the camera only samples complete bricks that the graph has bound.
+The worker's applied facts report resident and total bricks separately.
+
 ## Tiers A, B and C
 
 Not applicable for A and B as a device path. The volume is host memory and
@@ -530,6 +576,23 @@ longer than the device's reported 3D limit. The pinned tier B floor for that lim
 256, which is the size a brick edge of 128 is guaranteed to fit. This crate
 does not clamp the reported limit and does not apply the check. Tier C
 assembles the same volume, because there is no device path to diverge from.
+
+## Live fusion volume ownership
+
+The folder viewer pairs two monochrome volumes whose nonempty Frame of
+Reference UIDs agree. It samples each provider at the patient position of
+the base plane independently. A detached folder overlay is admitted through
+a claimed staging lease. A DICOMweb overlay uses bounded membership and
+instance staging with encoded source identity checks. The fusion worker
+checks the top-level Frame of Reference UID on every staged member before
+volume geometry or pixel decode. An already held volume supplies its
+admitted frame identity without another staging pass.
+
+The worker pins the exact resolved pair for the live viewport and checks
+the generation and ticket on updates, probes and release. Pending detached
+work can be canceled independently of the committed pair. An absent
+sample retains its own mask and yields no stored value in a probe. A
+present stored zero applies the source's own LUT chain.
 
 ## What this does not do
 

@@ -265,6 +265,19 @@ pub fn stack_selection_reason(sidecar: &Value) -> Option<&'static str> {
     if color == Some(true) || photometric == "RGB" {
         return Some("colour-not-scored");
     }
+    // The JPEG XL decoder supplies interleaved RGB for the XYB fixture
+    // even when the reference image's legacy color flag is false.
+    if photometric == "XYB" {
+        let is_jpegxl = sidecar
+            .pointer("/row/transferSyntax")
+            .and_then(Value::as_str)
+            == Some("1.2.840.10008.1.2.4.112");
+        return Some(if is_jpegxl && samples == Some(3) {
+            "colour-not-scored"
+        } else {
+            "photometric-unsupported"
+        });
+    }
     if photometric != "MONOCHROME1" && photometric != "MONOCHROME2" {
         return Some("photometric-unsupported");
     }
@@ -2645,6 +2658,47 @@ mod tests {
             stack_selection_reason(&classified("RGB", 3, true, false)),
             Some("colour-not-scored")
         );
+    }
+
+    #[test]
+    fn jpegxl_xyb_takes_the_colour_path_even_with_a_false_reference_flag()
+    -> Result<(), &'static str> {
+        let mut sidecar = classified("XYB", 3, false, false);
+        assert_eq!(
+            stack_selection_reason(&sidecar),
+            Some("photometric-unsupported")
+        );
+        sidecar
+            .get_mut("row")
+            .and_then(serde_json::Value::as_object_mut)
+            .ok_or("fixture row is missing")?
+            .insert(
+                "transferSyntax".to_owned(),
+                json!("1.2.840.10008.1.2.4.111"),
+            );
+        *sidecar
+            .pointer_mut("/image/color")
+            .ok_or("fixture colour flag is missing")? = json!(true);
+        assert_eq!(stack_selection_reason(&sidecar), Some("colour-not-scored"));
+        *sidecar
+            .pointer_mut("/image/color")
+            .ok_or("fixture colour flag is missing")? = json!(false);
+        assert_eq!(
+            stack_selection_reason(&sidecar),
+            Some("photometric-unsupported")
+        );
+        *sidecar
+            .pointer_mut("/row/transferSyntax")
+            .ok_or("fixture transfer syntax is missing")? = json!("1.2.840.10008.1.2.4.112");
+        assert_eq!(stack_selection_reason(&sidecar), Some("colour-not-scored"));
+        *sidecar
+            .pointer_mut("/attributes/samplesPerPixel")
+            .ok_or("fixture sample count is missing")? = json!(1);
+        assert_eq!(
+            stack_selection_reason(&sidecar),
+            Some("photometric-unsupported")
+        );
+        Ok(())
     }
 
     #[test]

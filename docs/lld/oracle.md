@@ -1,7 +1,7 @@
 # The oracle, reference half
 
-**F-IDs that contributed:** F-010, F-012, F-013, F-014, F-X006, F-X007, F-X008, F-X009, F-X012, F-X013, F-X003, F-026, F-X021, F-229, F-239, F-240, F-244, F-272, F-288
-**Last updated:** 2026-11-24
+**F-IDs that contributed:** F-010, F-012, F-013, F-014, F-X006, F-X007, F-X008, F-X009, F-X012, F-X013, F-X003, F-026, F-X021, F-229, F-239, F-240, F-244, F-272, F-288, F-273, F-262
+**Last updated:** 2026-12-07
 
 HLD section 11 names cornerstone3D as the reference the differential harness
 measures against, and decision D7 makes the oracle the thing that exists before
@@ -55,6 +55,7 @@ evidence of anything on its own.
 | `tools/oracle/package.json` | the pins, with the reasoning per group in `$pins` |
 | `tools/oracle/run.mjs` | the driver, and the whole gate |
 | `tools/oracle/build-page.mjs` | esbuild, into `page/dist` |
+| `tools/oracle/build-stable-page.mjs` | isolated builder for the pinned 5.28.0 development role |
 | `tools/oracle/page/app.mjs` | the stack render page, `window.__oracle` |
 | `tools/oracle/page/volume.mjs` | the volume and MPR render page, `window.__oracleVolume` |
 | `tools/oracle/src/` | the reference half's `.mjs` modules: paths, manifest, params, voi, geometry, volume, sidecar, output, pins, server, unsupported, faults, metadata-sources. The comparator's Rust sits beside them, its binary under `src/bin/` |
@@ -64,6 +65,7 @@ evidence of anything on its own.
 | `tools/oracle/unsupported.json` | committed, what 5.8.2 cannot render |
 | `tools/oracle/volume-params.json` | committed, the volume subjects and the volume pass's own parameters |
 | `tools/oracle/volume-truth.json` | committed, what is TRUE of each subject, and where 5.8.2 disagrees |
+| `tools/oracle/*-5.28.0-development.json` | source refusals and volume truth for the pinned development role |
 | `tools/oracle/metadata-truth.json` | committed PS3.3 truth for named synthetic metadata, display values and geometry fixtures |
 | `tools/oracle/out/` | ignored, and refused by the pre-commit hook |
 
@@ -1282,6 +1284,39 @@ longer fire, and `.claude/WORKFLOW.md`, `.claude/commands/verify.md` and
 `.claude/commands/close-sprint.md` are corrected in the same change. A dead
 exception is a live misreading.
 
+### F-262 development reference
+
+D-11 keeps 5.8.2 as the reference for `bin/ocelli.sh gate oracle` and the
+sprint comparison. F-262 adds an explicit 5.28.0 development role for the
+approved AC7 comparison.
+
+```bash
+node tools/oracle/run.mjs --strict-stable-development \
+  --stable-install "$stable_install" --out "$fresh_output"
+```
+
+Run this from the product root with the approved, separately installed
+5.28.0 dependency tree and a fresh output path. The builder checks the
+installation lock, five Cornerstone packages, the decoder worker and codec
+assets before bundling. The runner uses the full approved manifest and four
+volume subjects with the same render parameters as 5.8.2. It checks the
+development role's declared source refusals and volume truth, uses both
+determinism passes and verifies the hashes of the assets served to the page
+before and after capture. Each development page also supplies a fresh
+WebGL2 pixel readback and an orientation witness.
+
+The development `run.json` records the build and policy digests. The
+pydicom cross-read binds its checks to that policy. The fault self-test
+included in this run exercises the incumbent 5.8.2 route. The existing
+Folder Reference build continues to use its own manifest and installed pin.
+
+For the AC7 comparison, generate a candidate from each reference output
+with the same release `ocelli-compare` binary, then retain both gate reports.
+The current native candidate uses the colour path for a three-sample Lossy
+JPEG XL (`.112`) row with JPEG XL XYB photometric interpretation even if the
+reference sidecar has a false colour flag. This dispatch preserves the
+existing colour scoring policy.
+
 ## Prerequisites
 
 ```bash
@@ -1445,6 +1480,17 @@ The comparison's one-frame CT agreement precondition and cost measurements do
 not replace a rendered oracle corpus or its comparator gate. See the dedicated
 mode in `docs/lld/benchmarks.md`.
 
+For the scalar comparison, `buildPage({ dist, variant })` binds the stock
+or selected reference route when it builds the bench entry. It writes
+`variant-manifest.json` after hashing the declared assets. The controller
+hashes the manifest separately from the assets it describes. The selected
+reference page installs its loader after the pinned DICOM image loader and
+before loading images. The route admits supported grayscale input with a
+matched top-level transform and applies that transform once to the admitted
+`Float32Array` view. Observation follows the currently displayed image. A
+failed selected frame records a fixed refusal and retains any image already
+on display.
+
 ### Shared palette reader in the native candidate
 
 The native current-view producer calls `ocelli_dicom::palette_color_lut`.
@@ -1509,3 +1555,29 @@ per record with the measured rows beside the hand-computed expectations
 cited from the pinned source. The measured statements themselves live in the
 F-288 plan's comparison table and the F-265 row of the showcase's More page,
 not here.
+
+### S50 development reference disposition
+
+On exact Ocelli tree `04e7cb675a619de0201c8462b0a52f45eef2a05a`,
+both pinned reference profiles attempted all 145 manifest entries and four
+volume subjects. The 5.8.2 arm captured 124 stack views and nine volume
+reformats. Its candidate gate passed all 74 judged views, with 59
+unmeasured and no absent views. The 5.28.0 development arm captured 131
+stack views and nine reformats. All 133 common views kept the same
+verdict and qualifiers. Four additional monochrome JPEG XL views were
+weak, and three additional RGB JPEG XL views lacked a stated threshold.
+The development gate returned coverage-loss. D-11 retains 5.8.2.
+
+The same-source wrong-frame and missing-view controls rejected in both
+arms. The alternate-frame control changed only the intended synthetic
+multiframe outcome. All comparison thresholds and classification rules
+were held fixed.
+
+The alternating latency run used a separate 1,693-image marked synthetic
+CT on the Apple M4 Max and Chromium 151.0.7922.34 with the Metal ANGLE
+renderer. Both physical pixel prechecks passed. Each arm had nine timed
+observations after its warmups and shared the input identity and viewer
+build. Median first and next completion times in milliseconds were
+24.7 and 12.6 for 5.8.2, 24.2 and 13.8 for 5.28.0, and 13.9 and 5.4
+for Ocelli. The host sampler qualified both timings. These are the
+observations for this workload and host.

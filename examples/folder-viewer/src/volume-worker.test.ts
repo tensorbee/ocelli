@@ -262,6 +262,12 @@ function makeGlue(overrides: Record<string, unknown> = {}): GlueFixture {
       calls.push(`volume_alloc:${len}`);
       return SLOT_PTR;
     },
+    volume_alloc_segmentation: (
+      viewport: number, handle: number, revision: number, style: number, len: number,
+    ) => {
+      calls.push(`volume_alloc_segmentation:${viewport}:${handle}:${revision}:${style}:${len}`);
+      return SLOT_PTR;
+    },
     volume_bulk_ticket: () => {
       calls.push("volume_bulk_ticket");
       return ticket;
@@ -312,6 +318,7 @@ function makeGlue(overrides: Record<string, unknown> = {}): GlueFixture {
       calls.push(`volume_cursor_point:${x}:${y}:${z}:${frame}:${targets.join(",")}`);
       return cursorRecord(1);
     },
+    volume_acquired_facts: () => new Uint8Array(),
     volume_facts: (viewport: number) => {
       calls.push(`volume_facts:${viewport}`);
       return factsRecord(viewport);
@@ -511,6 +518,447 @@ async function bindCell(
   return realm;
 }
 
+const FUSION_SERIAL = 0xfedc_ba98_7654_3210n;
+const FUSION_BACK = { series: 9, residencyId: 13 };
+const FUSION_FRONT = { series: 10, residencyId: 29 };
+
+function fusionRunningRequest() {
+  return {
+    kind: "fusion", id: 3, viewport: 2, generation: 1, serial: FUSION_SERIAL, mode: 2, index: 7,
+    back: { ...FUSION_BACK, centre: -10, width: 20, opacity: 0.25, invert: 1, function: 2, preset: 0 },
+    front: { ...FUSION_FRONT, centre: 101.5, width: 9, opacity: 0.75, invert: 0, function: 0, preset: 1 },
+  };
+}
+
+function writeFusionTicket(reply: DataView, serial = FUSION_SERIAL) {
+  reply.setUint32(0, 0, true);
+  reply.setBigUint64(4, serial, true);
+  reply.setUint32(12, FUSION_BACK.residencyId, true);
+  reply.setUint32(16, FUSION_FRONT.residencyId, true);
+}
+
+function writeFusionFacts(reply: DataView, serial = FUSION_SERIAL) {
+  writeFusionTicket(reply, serial);
+  reply.setUint32(20, 48, true);
+  reply.setUint32(24, 32, true);
+  for (const [index, lane] of [2.5, 3, 72, 48].entries()) reply.setFloat32(28 + index * 4, lane, true);
+  reply.setBigUint64(44, 5n, true);
+  reply.setBigUint64(52, 0x1_0000_0007n, true);
+  reply.setUint32(60, 1, true);
+  reply.setBigUint64(64, 3n, true);
+  reply.setBigUint64(72, 1536n, true);
+}
+
+function fusionResidency(series: number): number {
+  if (series === FUSION_BACK.series) return FUSION_BACK.residencyId;
+  if (series === FUSION_FRONT.series) return FUSION_FRONT.residencyId;
+  return 0;
+}
+
+it("qualifies a detached remote overlay's native initial window without altering the existing prepare record", async () => {
+  const prepare = vi.fn((request: DataView, reply: DataView) => {
+    expect(request.byteLength).toBe(24);
+    expect(request.getUint32(20, true)).toBe(0);
+    expect(reply.byteLength).toBe(40);
+    writeFusionTicket(reply);
+    reply.setUint32(20, 1, true);
+    reply.setFloat32(24, -25, true);
+    reply.setFloat32(28, 1.5, true);
+    reply.setUint32(32, 0, true);
+    reply.setUint32(36, 2, true);
+    return true;
+  });
+  const realm = await bindCell(makeGlue({ volume_fusion_prepare: prepare, volume_residency: fusionResidency }));
+  const request = { kind: "fusion-prepare", id: 30, viewport: 2, generation: 1, initialFrontWindow: true, back: FUSION_BACK };
+  send(realm, { ...request, front: { ...FUSION_FRONT, residencyId: 0 } });
+  expect(await waitReply(30, "fusionPrepared")).toMatchObject({ ok: true, serial: FUSION_SERIAL,
+    back: FUSION_BACK, front: FUSION_FRONT, initialFrontWindow: { centre: -25, width: 1.5, invert: 0, function: 2 } });
+  send(realm, { ...request, id: 31, front: FUSION_FRONT });
+  expect(await waitReply(31, "status")).toMatchObject({ ok: false, code: "InvalidValue" });
+  expect(prepare).toHaveBeenCalledOnce();
+});
+
+describe("the private F-254 fusion worker adapter", () => {
+  it("keeps the lost fusion draw refused and delays later draws until recovery completes", async () => {
+    let rebuilt: (value: number) => void = () => undefined;
+    const rebuilding = new Promise<number>((resolve) => { rebuilt = resolve; });
+    const recover = vi.fn(() => rebuilding);
+    const draw = vi.fn((request: DataView, reply: DataView) => {
+      expect(request.byteLength).toBe(80);
+      if (draw.mock.calls.length === 1) reply.setUint32(0, 32, true);
+      else writeFusionFacts(reply);
+      return true;
+    });
+    const realm = await bindCell(makeGlue({ volume_fusion_draw: draw, volumeRecover: recover, volume_residency: fusionResidency }));
+    const request = fusionRunningRequest();
+    send(realm, { ...request, id: 20 });
+    await vi.waitFor(() => expect(recover).toHaveBeenCalledOnce());
+    send(realm, { ...request, id: 21 });
+    await realSleep(0);
+    expect(draw).toHaveBeenCalledOnce();
+    rebuilt(1);
+    expect(await waitReply(20, "status")).toMatchObject({ ok: false, name: "device-lost", viewport: 2, generation: 1 });
+    expect(await waitReply(21, "fusionFacts")).toMatchObject({ ok: true, serial: FUSION_SERIAL });
+    expect(draw).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves the named device refusal if recovery itself is unavailable", async () => {
+    const recover = vi.fn(async () => { throw new Error("Device recreation is unavailable"); });
+    const draw = vi.fn((request: DataView, reply: DataView) => {
+      expect(request.byteLength).toBe(80);
+      reply.setUint32(0, 32, true);
+      return true;
+    });
+    const realm = await bindCell(makeGlue({ volume_fusion_draw: draw, volumeRecover: recover, volume_residency: fusionResidency }));
+    send(realm, fusionRunningRequest());
+    expect(await waitReply(3, "status")).toMatchObject({ ok: false, name: "device-lost" });
+    expect(latestReply(3, "fusionFacts")).toBeUndefined();
+    expect(recover).toHaveBeenCalledOnce();
+    expect(draw).toHaveBeenCalledOnce();
+  });
+
+  it("correlates the native physical extent and rejects mismatched resize facts", async () => {
+    const draw = vi.fn((request: DataView, reply: DataView) => {
+      expect(request.byteLength).toBe(104);
+      expect(reply.byteLength).toBe(88);
+      expect([80, 88, 96].map((at) => request.getFloat64(at, true))).toEqual([420, 310, 1.5]);
+      writeFusionFacts(reply);
+      reply.setUint32(80, draw.mock.calls.length === 1 ? 629 : 630, true);
+      reply.setUint32(84, 465, true);
+      return true;
+    });
+    const realm = await bindCell(makeGlue({ volume_fusion_draw: draw, volume_residency: fusionResidency }));
+    const resize = { kind: "fusion", viewport: 2, generation: 1, serial: FUSION_SERIAL, mode: 2, index: 7,
+      back: { ...FUSION_BACK, centre: -10, width: 20, opacity: 0.25, invert: 1, function: 2, preset: 0 },
+      front: { ...FUSION_FRONT, centre: 101.5, width: 9, opacity: 0.75, invert: 0, function: 0, preset: 1 },
+      extent: { width: 420, height: 310, dpr: 1.5 } };
+    send(realm, { ...resize, id: 20 });
+    expect(await waitReply(20, "status")).toMatchObject({ ok: false, name: "fusion-not-presented" });
+    send(realm, { ...resize, id: 21 });
+    expect(await waitReply(21, "fusionFacts")).toMatchObject({ ok: true, serial: FUSION_SERIAL, extent: [630, 465] });
+    send(realm, { ...resize, id: 22, extent: { ...resize.extent, viewport: 1 } });
+    expect(await waitReply(22, "status")).toMatchObject({ ok: false, code: "UnknownOption" });
+    expect(draw).toHaveBeenCalledTimes(2);
+  });
+
+  it("packs exact little-endian records and returns correlated applied facts and lossless release", async () => {
+    const prepare = vi.fn((request: DataView, reply: DataView) => {
+      expect(request.byteLength).toBe(24);
+      expect(reply.byteLength).toBe(20);
+      expect([0, 4, 8, 12, 16, 20].map((at) => request.getUint32(at, true))).toEqual([2, 1, 9, 13, 10, 0]);
+      writeFusionTicket(reply);
+      return true;
+    });
+    const draw = vi.fn((request: DataView, reply: DataView) => {
+      expect(request.byteLength).toBe(80);
+      expect(reply.byteLength).toBe(80);
+      expect([0, 4, 16, 20, 24, 28].map((at) => request.getUint32(at, true))).toEqual([2, 1, 13, 29, 2, 7]);
+      expect(request.getBigUint64(8, true)).toBe(FUSION_SERIAL);
+      expect([32, 36, 40, 56, 60, 64].map((at) => request.getFloat32(at, true))).toEqual([-10, 20, 0.25, 101.5, 9, 0.75]);
+      expect([44, 48, 52, 68, 72, 76].map((at) => request.getUint32(at, true))).toEqual([1, 2, 0, 0, 0, 1]);
+      writeFusionFacts(reply);
+      return true;
+    });
+    const release = vi.fn(() => true);
+    const realm = await bindCell(makeGlue({
+      volume_fusion_prepare: prepare, volume_fusion_draw: draw,
+      volume_fusion_release: release, volume_residency: fusionResidency,
+    }));
+    send(realm, { kind: "fusion-prepare", id: 2, viewport: 2, generation: 1,
+      back: FUSION_BACK, front: { ...FUSION_FRONT, residencyId: 0 } });
+    const pair = { ok: true, viewport: 2, generation: 1, serial: FUSION_SERIAL, back: FUSION_BACK, front: FUSION_FRONT };
+    expect(await waitReply(2, "fusionPrepared")).toEqual({ kind: "fusionPrepared", id: 2, ...pair });
+    send(realm, fusionRunningRequest());
+    expect(await waitReply(3, "fusionFacts")).toEqual({ kind: "fusionFacts", id: 3, ...pair,
+      mode: 2, index: 7, width: 48, height: 32, rect: [2.5, 3, 72, 48], sampleUploads: 5n, submissions: 0x1_0000_0007n,
+      ready: true, absentBack: 3, absentFront: 1536 });
+    send(realm, { kind: "fusion-release", id: 4, viewport: 2, generation: 1, serial: FUSION_SERIAL });
+    expect(await waitReply(4, "status")).toEqual({
+      kind: "status", id: 4, ok: true, viewport: 2, generation: 1, released: true,
+    });
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(draw).toHaveBeenCalledTimes(1);
+    expect(release).toHaveBeenCalledExactlyOnceWith(2, 1, 0x7654_3210, 0xfedc_ba98);
+  });
+
+  it("refuses malformed envelopes, stale generations and unrelated series before drawing", async () => {
+    const draw = vi.fn(() => true);
+    const realm = await bindCell(makeGlue({ volume_fusion_draw: draw, volume_residency: fusionResidency }));
+    const valid = fusionRunningRequest();
+    const badRequests = [
+      [{ ...valid, id: 10, buffer: new ArrayBuffer(4) }, "UnknownOption"],
+      [{ ...valid, id: 11, front: { ...valid.front, buffer: new ArrayBuffer(4) } }, "UnknownOption"],
+      [{ ...valid, id: 12, serial: Number(valid.serial) }, "InvalidValue"],
+      [{ ...valid, id: 13, front: { ...valid.front, centre: Number.MAX_VALUE } }, "InvalidValue"],
+      [{ ...valid, id: 14, generation: 0 }, "InvalidValue"],
+      [{ ...valid, id: 15, front: { ...valid.front, series: valid.back.series } }, "wrong-residency"],
+      [{ ...valid, id: 16, front: { ...valid.front, residencyId: 0 } }, "InvalidValue"],
+      [{ ...valid, id: 17, mode: 4 }, "InvalidValue"],
+      [{ ...valid, id: 18, front: { ...valid.front, claim: FUSION_SERIAL } }, "UnknownOption"],
+    ] as const;
+    for (const [request, name] of badRequests) {
+      send(realm, request);
+      expect(await waitReply(request.id, "status")).toMatchObject({ ok: false, name });
+    }
+    expect(draw).not.toHaveBeenCalled();
+  });
+
+  it("returns one exact fusion grid point and keeps absent source values distinct", async () => {
+    const probe = vi.fn((request: DataView, reply: DataView) => {
+      expect(request.byteLength).toBe(40);
+      expect(reply.byteLength).toBe(72);
+      expect([0, 4, 16, 20, 24, 28, 32, 36].map((at) => request.getUint32(at, true)))
+        .toEqual([2, 1, 13, 29, 0, 1, 1, 0]);
+      expect(request.getBigUint64(8, true)).toBe(FUSION_SERIAL);
+      writeFusionTicket(reply);
+      reply.setUint32(24, 1, true);
+      reply.setUint32(28, 1, true);
+      reply.setUint32(36, 3, true);
+      reply.setFloat64(40, 1, true);
+      reply.setFloat64(56, 2, true);
+      reply.setFloat32(64, 1, true);
+      reply.setFloat32(68, 35, true);
+      return true;
+    });
+    const realm = await bindCell(makeGlue({ volume_fusion_probe: probe, volume_residency: fusionResidency }));
+    const address = { viewport: 2, generation: 1, serial: FUSION_SERIAL,
+      mode: 0, index: 1, column: 1, row: 0, back: FUSION_BACK, front: FUSION_FRONT };
+    send(realm, { kind: "fusion-probe", id: 27, ...address });
+    expect(await waitReply(27, "fusionProbe")).toEqual({
+      kind: "fusionProbe", id: 27, ok: true, ...address, point: [1, 0, 2], backValue: 1, frontValue: 35,
+    });
+    probe.mockImplementationOnce((request, reply) => {
+      expect(request.getUint32(32, true)).toBe(1);
+      writeFusionTicket(reply);
+      reply.setUint32(24, 1, true);
+      reply.setUint32(28, 1, true);
+      reply.setUint32(36, 1, true);
+      reply.setFloat64(40, 1, true);
+      reply.setFloat64(56, 2, true);
+      reply.setFloat32(64, 1, true);
+      reply.setFloat32(68, 35, true);
+      return true;
+    });
+    send(realm, { kind: "fusion-probe", id: 28, ...address });
+    expect(await waitReply(28, "fusionProbe")).toMatchObject({ ok: true, backValue: 1, frontValue: null });
+    probe.mockImplementationOnce((_request, reply) => {
+      writeFusionTicket(reply);
+      reply.setUint32(24, 1, true);
+      reply.setUint32(28, 2, true);
+      return true;
+    });
+    send(realm, { kind: "fusion-probe", id: 29, ...address });
+    expect(await waitReply(29, "status")).toMatchObject({ ok: false, code: 80, name: "fusion-not-presented" });
+    expect(latestReply(29, "fusionProbe")).toBeUndefined();
+    send(realm, { kind: "fusion-probe", id: 30, ...address, front: { ...address.front, residencyId: 0 } });
+    expect(await waitReply(30, "status")).toMatchObject({ ok: false, name: "InvalidValue" });
+    expect(probe).toHaveBeenCalledTimes(3);
+  });
+
+  it("stages exact detached local bytes and sends the claim only in an extended prepare record", async () => {
+    let finish: () => void = () => {};
+    const initialize = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
+    const decodeUrl = "/lib/ocelli-wasm-decode/ocelli_wasm.js";
+    vi.doMock(decodeUrl, () => ({
+      default: initialize,
+      volumeCodecAvailable: () => true,
+      beginVolumeFrame: () => true,
+      appendVolumeFragment: () => true,
+      decodeVolumeFrame: () => true,
+      copyVolumeFrame: () => true,
+      discardVolumeFrame: () => {},
+    }));
+    const claim = vi.fn(() => FUSION_SERIAL);
+    const stage = vi.fn(() => 1);
+    const prepare = vi.fn((request: DataView, reply: DataView) => {
+      expect(request.byteLength).toBe(40);
+      expect(reply.byteLength).toBe(20);
+      expect([0, 4, 8, 12, 16, 20].map((at) => request.getUint32(at, true))).toEqual([2, 1, 9, 13, 10, 0]);
+      expect(request.getBigUint64(24, true)).toBe(0n);
+      expect(request.getBigUint64(32, true)).toBe(FUSION_SERIAL);
+      writeFusionTicket(reply);
+      return true;
+    });
+    prepare.mockImplementationOnce((_request, reply) => {
+      reply.setUint32(0, 96, true);
+      return true;
+    });
+    const ordinary = vi.fn(() => 1);
+    const fixture = makeGlue({ volume_fusion_claim_local: claim, volume_fusion_stage_local: stage,
+      volume_fusion_prepare: prepare, volume_stage: ordinary, volume_residency: fusionResidency });
+    const realm = await bindCell(fixture);
+    const owner = { viewport: 2, generation: 1, series: FUSION_FRONT.series };
+    send(realm, { kind: "fusion-local-claim", id: 30, ...owner });
+    expect(await waitReply(30, "status")).toEqual({ kind: "status", id: 30, ok: true, ...owner, claim: FUSION_SERIAL });
+    send(realm, { kind: "fusion-local-bytes", id: 31, ...owner, claim: FUSION_SERIAL,
+      index: 5, buffer: new Uint8Array([4, 8, 12]).buffer });
+    expect(await waitReply(31, "status")).toEqual({ kind: "status", id: 31, ok: true, ...owner, claim: FUSION_SERIAL, index: 5 });
+    expect(claim).toHaveBeenCalledExactlyOnceWith(2, 1, 10);
+    expect(stage).toHaveBeenCalledExactlyOnceWith(77, 3, 10, 5, 5, FUSION_SERIAL);
+    expect(Array.from(new Uint8Array(fixture.backing, SLOT_PTR, 3))).toEqual([4, 8, 12]);
+    expect(ordinary).not.toHaveBeenCalled();
+    try {
+      send(realm, { kind: "fusion-prepare", id: 32, viewport: 2, generation: 1,
+        back: FUSION_BACK, front: { series: owner.series, residencyId: 0, claim: FUSION_SERIAL } });
+      await until(() => initialize.mock.calls.length === 1 ? true : undefined, "fusion decoder initialization");
+      expect(latestReply(32, "status")).toBeUndefined();
+      expect(latestReply(32, "fusionPrepared")).toBeUndefined();
+      expect(prepare).toHaveBeenCalledTimes(1);
+      finish();
+      expect(await waitReply(32, "fusionPrepared")).toEqual({ kind: "fusionPrepared", id: 32, ok: true,
+        viewport: 2, generation: 1, serial: FUSION_SERIAL, back: FUSION_BACK, front: FUSION_FRONT });
+      expect(prepare).toHaveBeenCalledTimes(2);
+      expect(stage).toHaveBeenCalledTimes(1);
+    } finally {
+      finish();
+      vi.doUnmock(decodeUrl);
+    }
+    prepare.mockImplementationOnce((request, reply) => {
+      expect(request.byteLength).toBe(40);
+      expect(request.getBigUint64(24, true)).toBe(FUSION_SERIAL - 1n);
+      expect(request.getBigUint64(32, true)).toBe(0n);
+      writeFusionTicket(reply);
+      return true;
+    });
+    send(realm, { kind: "fusion-prepare", id: 45, viewport: 2, generation: 1,
+      back: { ...FUSION_BACK, residencyId: 0, claim: FUSION_SERIAL - 1n }, front: FUSION_FRONT });
+    expect(await waitReply(45, "fusionPrepared")).toMatchObject({ ok: true, back: FUSION_BACK, front: FUSION_FRONT });
+  });
+
+  it("refuses stale local writes before byte allocation and still forwards the old lease for cleanup", async () => {
+    const claim = vi.fn(() => FUSION_SERIAL);
+    const stage = vi.fn(() => 1);
+    let removed = false;
+    const cancel = vi.fn((viewport: number, generation: number, series: number, serial: bigint) => {
+      if (removed || viewport !== 2 || generation !== 1 || series !== 10 || serial !== FUSION_SERIAL) return false;
+      removed = true;
+      return true;
+    });
+    const fixture = makeGlue({ volume_fusion_claim_local: claim, volume_fusion_stage_local: stage,
+      volume_fusion_cancel_local: cancel });
+    const realm = await bindCell(fixture);
+    const owner = { viewport: 2, generation: 1, series: 10 };
+    send(realm, { kind: "fusion-local-claim", id: 33, ...owner });
+    expect(await waitReply(33, "status")).toMatchObject({ ok: true, claim: FUSION_SERIAL });
+    send(realm, { kind: "stage", id: 34, viewport: 2, generation: 2 });
+    expect(await waitReply(34, "status")).toMatchObject({ ok: true, generation: 2 });
+    send(realm, { kind: "fusion-local-bytes", id: 35, ...owner, claim: FUSION_SERIAL,
+      index: 0, buffer: new ArrayBuffer(4) });
+    expect(await waitReply(35, "status")).toMatchObject({ ok: false, name: "InvalidValue", generation: 2 });
+    expect(stage).not.toHaveBeenCalled();
+    expect(fixture.calls.some((call) => call.startsWith("volume_alloc:"))).toBe(false);
+    for (const [id, token, removed] of [[36, FUSION_SERIAL + 1n, false], [37, FUSION_SERIAL, true],
+      [38, FUSION_SERIAL, false]] as const) {
+      send(realm, { kind: "fusion-local-cancel", id, ...owner, claim: token });
+      expect(await waitReply(id, "status")).toEqual({ kind: "status", id, ok: true, ...owner, claim: token, removed });
+    }
+    expect(cancel.mock.calls).toEqual([[2, 1, 10, FUSION_SERIAL + 1n], [2, 1, 10, FUSION_SERIAL],
+      [2, 1, 10, FUSION_SERIAL]]);
+  });
+
+  it("preserves named local stage refusal, releases the bulk ticket and rejects invalid optional claims", async () => {
+    const claim = vi.fn(() => 0n);
+    const stage = vi.fn(() => 0);
+    const prepare = vi.fn(() => true);
+    const fixture = makeGlue({ volume_fusion_claim_local: claim, volume_fusion_stage_local: stage,
+      volume_fusion_prepare: prepare });
+    const realm = await bindCell(fixture);
+    const owner = { viewport: 2, generation: 1, series: 10 };
+    fixture.setRefusal(31);
+    send(realm, { kind: "fusion-local-claim", id: 39, ...owner });
+    expect(await waitReply(39, "status")).toMatchObject({ ok: false, code: 31, name: "wrong-residency" });
+    fixture.setRefusal(82);
+    const bytes = { kind: "fusion-local-bytes", ...owner, index: 0, buffer: new ArrayBuffer(4) };
+    send(realm, { ...bytes, id: 40, claim: FUSION_SERIAL });
+    expect(await waitReply(40, "status")).toMatchObject({ ok: false, code: 82, name: "fusion-budget" });
+    expect(fixture.calls).toContain("volume_release_bulk:77");
+    const pair = { kind: "fusion-prepare", viewport: 2, generation: 1, back: FUSION_BACK };
+    const invalid = [
+      { ...bytes, id: 41, claim: 0n },
+      { ...bytes, id: 42, claim: 1n << 64n },
+      { ...pair, id: 43, front: { ...FUSION_FRONT, claim: FUSION_SERIAL } },
+      { ...pair, id: 44, front: { ...FUSION_FRONT, residencyId: 0, claim: Number(FUSION_SERIAL) } },
+    ];
+    for (const request of invalid) {
+      send(realm, request);
+      expect(await waitReply(request.id, "status")).toMatchObject({ ok: false, name: "InvalidValue" });
+    }
+    expect(stage).toHaveBeenCalledTimes(1);
+    expect(prepare).not.toHaveBeenCalled();
+  });
+
+  it("preserves named native refusals, rejects unmatched success and never promotes a stale release", async () => {
+    let result = 82;
+    const draw = vi.fn((_request: DataView, reply: DataView) => {
+      writeFusionFacts(reply, FUSION_SERIAL - 1n);
+      reply.setUint32(0, result, true);
+      return true;
+    });
+    const prepare = vi.fn((_request: DataView, reply: DataView) => {
+      reply.setUint32(0, 77, true);
+      return true;
+    });
+    const release = vi.fn(() => false);
+    const realm = await bindCell(makeGlue({ volume_fusion_prepare: prepare, volume_fusion_draw: draw,
+      volume_fusion_release: release, volume_residency: fusionResidency }));
+    send(realm, { kind: "fusion-prepare", id: 20, viewport: 2, generation: 1, back: FUSION_BACK, front: FUSION_FRONT });
+    expect(await waitReply(20, "status")).toMatchObject({ ok: false, code: 77, name: "fusion-frame-mismatch" });
+    send(realm, { ...fusionRunningRequest(), id: 21 });
+    expect(await waitReply(21, "status")).toMatchObject({ ok: false, code: 82, name: "fusion-budget" });
+    result = 0;
+    send(realm, { ...fusionRunningRequest(), id: 22 });
+    expect(await waitReply(22, "status")).toMatchObject({ ok: false, code: 80, name: "fusion-not-presented" });
+    expect(latestReply(22, "fusionFacts")).toBeUndefined();
+    send(realm, { kind: "fusion-release", id: 23, viewport: 2, generation: 1, serial: FUSION_SERIAL });
+    expect(await waitReply(23, "status")).toMatchObject({ ok: false, code: 78, name: "fusion-stale" });
+  });
+
+  it("refuses missing readiness or impossible absence counts for the exact matched draw", async () => {
+    const draw = vi.fn((_request: DataView, reply: DataView) => {
+      writeFusionFacts(reply);
+      return true;
+    });
+    const realm = await bindCell(makeGlue({ volume_fusion_draw: draw, volume_residency: fusionResidency }));
+    for (const [id, alter] of [
+      [80, (reply: DataView) => reply.setUint32(60, 0, true)],
+      [81, (reply: DataView) => reply.setUint32(60, 2, true)],
+      [82, (reply: DataView) => reply.setBigUint64(64, 1537n, true)],
+      [83, (reply: DataView) => reply.setBigUint64(72, 0xffff_ffff_ffff_ffffn, true)],
+    ] as const) {
+      draw.mockImplementationOnce((_request, reply) => {
+        writeFusionFacts(reply);
+        alter(reply);
+        return true;
+      });
+      send(realm, { ...fusionRunningRequest(), id });
+      expect(await waitReply(id, "status")).toMatchObject({ ok: false, code: 80, name: "fusion-not-presented" });
+      expect(latestReply(id, "fusionFacts")).toBeUndefined();
+    }
+    send(realm, { ...fusionRunningRequest(), id: 84 });
+    expect(await waitReply(84, "fusionFacts")).toMatchObject({
+      ok: true, ready: true, absentBack: 3, absentFront: 1536,
+    });
+  });
+
+  it("reuses fixed views and refuses a skipped write instead of recycling the last applied facts", async () => {
+    const draw = vi.fn((_request: DataView, reply: DataView) => {
+      writeFusionFacts(reply);
+      return true;
+    });
+    const realm = await bindCell(makeGlue({ volume_fusion_draw: draw, volume_residency: fusionResidency }));
+    send(realm, { ...fusionRunningRequest(), id: 24 });
+    expect(await waitReply(24, "fusionFacts")).toMatchObject({ ok: true, width: 48 });
+    draw.mockImplementationOnce(() => true);
+    send(realm, { ...fusionRunningRequest(), id: 25 });
+    expect(await waitReply(25, "status")).toMatchObject({ ok: false, code: 80, name: "fusion-not-presented" });
+    expect(draw.mock.calls[1]?.[0]).toBe(draw.mock.calls[0]?.[0]);
+    expect(draw.mock.calls[1]?.[1]).toBe(draw.mock.calls[0]?.[1]);
+    draw.mockImplementationOnce(() => false);
+    send(realm, { ...fusionRunningRequest(), id: 26 });
+    expect(await waitReply(26, "status")).toMatchObject({ ok: false, code: 81, name: "fusion-unavailable" });
+  });
+});
+
 describe("the volume worker's message contract, F-203 slice D", () => {
   it("refuses an unknown own key the F-230 way and an unknown kind by name", async () => {
     const fixture = makeGlue();
@@ -614,6 +1062,40 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     expect(fixture.calls).toContain(`volume_stage:77:2:${SERIES}:0:0:1:sep`);
   });
 
+  it("stages remote bytes with all requested UIDs and discards only the named cohort", async () => {
+    const staged = vi.fn(() => 1);
+    const discarded = vi.fn(() => 1);
+    const fixture = makeGlue({ volume_stage_remote: staged, volume_discard_remote_stage: discarded });
+    const realm = await boot(fixture);
+    send(realm, {
+      kind: "remote-bytes", id: 71, series: SERIES, index: 2,
+      boundary: "remote-boundary", buffer: new Uint8Array([4, 5, 6]).buffer,
+      expected: ["2.25.20301", "2.25.20302", "2.25.203.2"],
+    });
+    expect(await waitReply(71, "status")).toMatchObject({ ok: true, series: SERIES, index: 2 });
+    expect(staged).toHaveBeenCalledExactlyOnceWith(
+      77, 3, SERIES, 2, 2, "remote-boundary", "2.25.20301\n2.25.20302\n2.25.203.2",
+    );
+    expect(Array.from(new Uint8Array(fixture.backing, SLOT_PTR, 3))).toEqual([4, 5, 6]);
+    send(realm, { kind: "remote-discard", id: 72, series: SERIES });
+    expect(await waitReply(72, "status")).toMatchObject({ ok: true, series: SERIES, removed: 1 });
+    expect(discarded).toHaveBeenCalledExactlyOnceWith(SERIES);
+    expect(fixture.calls.some(call => call.startsWith("volume_release:"))).toBe(false);
+  });
+
+  it("names remote staging budget refusal and releases the unconsumed ticket", async () => {
+    const fixture = makeGlue({ volume_stage_remote: () => 0 });
+    fixture.setRefusal(69);
+    const realm = await boot(fixture);
+    send(realm, {
+      kind: "remote-bytes", id: 73, series: SERIES, index: 2,
+      boundary: "remote-boundary", buffer: new Uint8Array([4, 5, 6]).buffer,
+      expected: ["2.25.20301", "2.25.20302", "2.25.203.2"],
+    });
+    expect(await waitReply(73, "status")).toMatchObject({ ok: false, code: 69, name: "remote-stage-budget" });
+    expect(fixture.calls).toContain("volume_release_bulk:77");
+  });
+
   it("answers a refused stage by its code and releases the captured ticket", async () => {
     const fixture = makeGlue({
       volume_stage: () => 0,
@@ -642,6 +1124,269 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     });
     expect(fixture.calls).toContain(`volume_construct:${SERIES}:2`);
   });
+
+  it.each([true, false])("keeps pending codec initialization inside the volume worker (%s)", async (available) => {
+    const attempts: Array<[number, number]> = [];
+    const fixture = makeGlue({
+      volume_construct: (series: number, viewport: number) => {
+        attempts.push([series, viewport]);
+        fixture.setRefusal(attempts.length <= (available ? 1 : 2) ? 96 : 0);
+        return attempts.length <= (available ? 1 : 2) ? 0 : RESIDENCY;
+      },
+    });
+    const realm = await bindCell(fixture);
+    let finish: (value: boolean) => void = () => {};
+    const gate = new Promise<boolean>((resolve) => { finish = resolve; });
+    const initialize = vi.fn()
+      .mockImplementationOnce(async () => {
+        if (!await gate) throw new Error("fixture startup failure");
+      })
+      .mockResolvedValue(undefined);
+    const decodeUrl = "/lib/ocelli-wasm-decode/ocelli_wasm.js";
+    vi.doMock(decodeUrl, () => ({
+      default: initialize,
+      volumeCodecAvailable: () => true,
+      beginVolumeFrame: () => true,
+      appendVolumeFragment: () => true,
+      decodeVolumeFrame: () => true,
+      copyVolumeFrame: () => true,
+      discardVolumeFrame: () => {},
+    }));
+    try {
+      send(realm, { kind: "construct", id: 9, generation: 1, series: SERIES, viewport: 2 });
+      await until(() => initialize.mock.calls.length === 1 ? true : undefined, "decoder initialization");
+      expect(latestReply(9, "status")).toBeUndefined();
+      expect(attempts).toEqual([[SERIES, 2]]);
+      finish(available);
+      const reply = await waitReply(9, "status");
+      if (available) {
+        expect(reply).toMatchObject({ ok: true, residencyId: RESIDENCY, generation: 1 });
+        expect(attempts).toEqual([[SERIES, 2], [SERIES, 2]]);
+      } else {
+        expect(reply).toMatchObject({ ok: false, name: "decode" });
+        expect(attempts).toEqual([[SERIES, 2]]);
+        send(realm, { kind: "construct", id: 10, generation: 1, series: SERIES, viewport: 2 });
+        expect(await waitReply(10, "status")).toMatchObject({ ok: true, residencyId: RESIDENCY, generation: 1 });
+        expect(initialize).toHaveBeenCalledTimes(2);
+        expect(attempts).toEqual([[SERIES, 2], [SERIES, 2], [SERIES, 2]]);
+      }
+    } finally {
+      finish(false);
+      vi.doUnmock(decodeUrl);
+    }
+  });
+
+  it("stages an exact SEG selection and returns its accepted revision", async () => {
+    const fixture: GlueFixture = makeGlue({
+      volume_construct_seg_sources: (series: number, viewport: number) => {
+        fixture.calls.push(`volume_construct_seg_sources:${series}:${viewport}`);
+        return RESIDENCY;
+      },
+      volume_change_segmentation: (...fields: [number, number, number, number, number, number]) => {
+        fixture.calls.push(`volume_change_segmentation:${fields.join(":")}`);
+        return fields[2] + 1;
+      },
+    });
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "construct", id: 9, generation: 1, series: SERIES, viewport: 2, segSources: true,
+    });
+    expect(await waitReply(9, "status")).toMatchObject({ ok: true, residencyId: RESIDENCY });
+    expect(fixture.calls).toContain(`volume_construct_seg_sources:${SERIES}:2`);
+    const selection = {
+      kind: "seg-selection", generation: 1, series: SERIES, viewport: 2,
+      residencyId: RESIDENCY, expectedRevision: 0, style: 3,
+      buffer: new Uint8Array([1, 2, 3]).buffer,
+    };
+    send(realm, { ...selection, id: 10 });
+    expect(await waitReply(10, "status")).toMatchObject({
+      ok: true, residencyId: RESIDENCY, generation: 1, segRevision: 1,
+    });
+    expect(fixture.calls).toContain("volume_change_segmentation:2:7:0:77:3:3");
+    expect(Array.from(new Uint8Array(fixture.backing, SLOT_PTR, 3))).toEqual([1, 2, 3]);
+    send(realm, { ...selection, id: 11, residencyId: 8 });
+    expect(await waitReply(11, "status")).toMatchObject({ ok: false, name: "wrong-residency" });
+    send(realm, { ...selection, id: 12, generation: 2 });
+    expect(await waitReply(12, "status")).toMatchObject({ ok: false, code: "InvalidValue" });
+    expect(fixture.calls.filter((call) => call.startsWith("volume_alloc_segmentation:"))).toEqual([
+      "volume_alloc_segmentation:2:7:0:3:3",
+    ]);
+    expect(fixture.calls).not.toContain("volume_alloc:3");
+    send(realm, { ...selection, id: 13, style: 0, expectedRevision: 1, buffer: undefined });
+    expect(await waitReply(13, "status")).toMatchObject({ ok: true, segRevision: 2 });
+    expect(fixture.calls).toContain("volume_change_segmentation:2:7:1:0:0:0");
+  });
+
+  it("binds a remote overlay to the worker's exact cell and staged DICOMweb instance", async () => {
+    const local = vi.fn(() => 1);
+    const remote = vi.fn(() => 1);
+    const fixture = makeGlue({
+      volume_change_segmentation: local,
+      volume_change_remote_segmentation: remote,
+    });
+    const realm = await bindCell(fixture);
+    const expected = ["2.25.301", "2.25.301.1", "2.25.301.1.1"];
+    const request = {
+      kind: "seg-selection", id: 93, viewport: 2, series: SERIES, generation: 1,
+      residencyId: RESIDENCY, expectedRevision: 0, style: 2,
+      buffer: new Uint8Array([2, 4, 8]).buffer,
+      remote: { boundary: "fixture", expected },
+    };
+    send(realm, request);
+    expect(await waitReply(93, "status")).toMatchObject({ ok: true, residencyId: RESIDENCY, segRevision: 1 });
+    expect(remote).toHaveBeenCalledExactlyOnceWith(2, RESIDENCY, 0, 77, 3, 2, ["fixture", ...expected].join("\n"));
+    expect(local).not.toHaveBeenCalled();
+    expect(Array.from(new Uint8Array(fixture.backing, SLOT_PTR, 3))).toEqual([2, 4, 8]);
+    send(realm, { ...request, id: 94, expectedRevision: 1, residencyId: 8 });
+    expect(await waitReply(94, "status")).toMatchObject({ ok: false, name: "wrong-residency" });
+    expect(remote).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns the allocation refusal and keeps the accepted solid selection", async () => {
+    let refuseAllocation = false;
+    const fixture: GlueFixture = makeGlue({
+      volume_alloc_segmentation: (
+        viewport: number, handle: number, revision: number, style: number, len: number,
+      ) => {
+        fixture.calls.push(`overlay-alloc:${viewport}:${handle}:${revision}:${style}:${len}`);
+        fixture.setRefusal(refuseAllocation ? 88 : 0);
+        return refuseAllocation ? 0 : SLOT_PTR;
+      },
+      volume_change_segmentation: (
+        _viewport: number, _handle: number, revision: number,
+      ) => {
+        fixture.calls.push(`overlay-change:${revision}`);
+        return revision + 1;
+      },
+      volume_move_solid_surface: (_viewport: number, _handle: number, revision: number) => {
+        fixture.calls.push(`overlay-camera:${revision}`);
+        return revision === 1;
+      },
+      volume_solid_surface_scale: () => 0.125,
+    });
+    const realm = await bindCell(fixture);
+    const identity = { viewport: 2, generation: 1, series: SERIES, residencyId: RESIDENCY };
+    const select = (id: number, expectedRevision: number) => send(realm, {
+      ...identity, kind: "seg-selection", id, expectedRevision, style: 4,
+      buffer: new Uint8Array([1, 2, 3]).buffer,
+    });
+    select(20, 0);
+    expect(await waitReply(20, "status")).toMatchObject({ ok: true, segRevision: 1 });
+    refuseAllocation = true;
+    select(21, 1);
+    expect(await waitReply(21, "status")).toMatchObject({
+      ok: false, code: 88, name: "seg-budget", residencyId: RESIDENCY,
+    });
+    expect(fixture.calls.filter((call) => call.startsWith("overlay-change:"))).toEqual(["overlay-change:0"]);
+    expect(fixture.calls.filter((call) => call === "volume_bulk_ticket")).toHaveLength(1);
+    expect(fixture.calls).not.toContain("volume_release_bulk:77");
+    send(realm, {
+      ...identity, kind: "solid-camera", id: 22, expectedRevision: 1,
+      azimuthDeg: 180, elevationDeg: 0, panXmm: 0, panYmm: 0, zoom: 1,
+    });
+    expect(await waitReply(22, "status")).toMatchObject({ ok: true, segRevision: 1 });
+    expect(fixture.calls).toContain("overlay-camera:1");
+    refuseAllocation = false;
+    select(23, 1);
+    expect(await waitReply(23, "status")).toMatchObject({ ok: true, segRevision: 2 });
+    expect(fixture.calls.filter((call) => call.startsWith("overlay-alloc:"))).toEqual([
+      "overlay-alloc:2:7:0:4:3", "overlay-alloc:2:7:1:4:3", "overlay-alloc:2:7:1:4:3",
+    ]);
+    expect(fixture.calls).not.toContain("volume_alloc:3");
+  });
+
+  it("checks solid camera and resize identity before entering the native publication", async () => {
+    const fixture = makeGlue({
+      volume_move_solid_surface: (viewport: number, handle: number, revision: number, inputs: Float64Array) => {
+        fixture.calls.push(`solid-camera:${viewport}:${handle}:${revision}:${inputs.join(":")}`);
+        return revision === 5;
+      },
+      volume_resize_solid_surface: (
+        viewport: number, handle: number, revision: number, _canvas: OffscreenCanvas,
+        width: number, height: number, dpr: number,
+      ) => {
+        fixture.calls.push(`solid-resize:${viewport}:${handle}:${revision}:${width}:${height}:${dpr}`);
+        return revision === 5;
+      },
+      volume_solid_surface_scale: () => 0.125,
+    });
+    fixture.setRefusal(93);
+    const realm = await bindCell(fixture);
+    const identity = { viewport: 2, generation: 1, series: SERIES, residencyId: RESIDENCY, expectedRevision: 5 };
+    const camera = { kind: "solid-camera", azimuthDeg: 180, elevationDeg: 5, panXmm: 1, panYmm: 2, zoom: 1.5 };
+    const resize = { kind: "solid-resize", width: 450, height: 200, dpr: 2 };
+    send(realm, { ...identity, ...camera, id: 8, generation: 2 });
+    expect(await waitReply(8, "status")).toMatchObject({ ok: false, code: "InvalidValue" });
+    send(realm, { ...identity, ...resize, id: 9, residencyId: 8 });
+    expect(await waitReply(9, "status")).toMatchObject({ ok: false, name: "wrong-residency" });
+    expect(fixture.calls.filter((call) => call.startsWith("solid-"))).toHaveLength(0);
+    send(realm, { ...identity, ...camera, id: 10, expectedRevision: 4 });
+    expect(await waitReply(10, "status")).toMatchObject({ ok: false, name: "seg-revision" });
+    send(realm, { ...identity, ...camera, id: 11 });
+    expect(await waitReply(11, "status")).toMatchObject({ ok: true, segRevision: 5, millimetresPerPixel: 0.125 });
+    send(realm, { ...identity, ...resize, id: 12 });
+    expect(await waitReply(12, "status")).toMatchObject({ ok: true, segRevision: 5, millimetresPerPixel: 0.125 });
+    expect(fixture.calls.filter((call) => call.startsWith("solid-"))).toEqual([
+      "solid-camera:2:7:4:180:5:1:2:1.5",
+      "solid-camera:2:7:5:180:5:1:2:1.5",
+      "solid-resize:2:7:5:450:200:2",
+    ]);
+  });
+
+  it.each([true, false])("checks the solid recovery publication before retrying the camera (%s)", async (restored) => {
+    let recovering = false;
+    const fixture = makeGlue({
+      volume_change_segmentation: () => 5,
+      volume_move_solid_surface: () => {
+        fixture.calls.push("solid-camera");
+        fixture.setRefusal(32);
+        return recovering;
+      },
+      volume_solid_surface_scale: () => !recovering || restored ? 0.125 : 0,
+      volumeRecover: async () => {
+        fixture.calls.push("recover");
+        recovering = true;
+        return 1;
+      },
+    });
+    const realm = await bindCell(fixture);
+    const identity = { viewport: 2, generation: 1, series: SERIES, residencyId: RESIDENCY, expectedRevision: 4 };
+    send(realm, { ...identity, kind: "seg-selection", id: 8, style: 4, buffer: new Uint8Array([1, 2, 3]).buffer });
+    expect(await waitReply(8, "status")).toMatchObject({ ok: true, segRevision: 5, millimetresPerPixel: 0.125 });
+    send(realm, {
+      ...identity, kind: "solid-camera", id: 9, expectedRevision: 5,
+      azimuthDeg: 180, elevationDeg: 0, panXmm: 0, panYmm: 0, zoom: 1,
+    });
+    const reply = await waitReply(9, "status");
+    const outcome = fixture.calls.filter((call) => call === "solid-camera" || call === "recover");
+    if (restored) {
+      expect(outcome).toEqual(["solid-camera", "recover", "solid-camera"]);
+      expect(reply).toMatchObject({ ok: true, segRevision: 5, millimetresPerPixel: 0.125 });
+    } else {
+      expect(outcome).toEqual(["solid-camera", "recover"]);
+      expect(reply).toMatchObject({ ok: false, name: "device-lost" });
+      expect(latestEntry((message) => message.kind === "solid-fallback")?.message).toMatchObject({
+        viewport: 2, generation: 1, series: SERIES, residencyId: RESIDENCY, segRevision: 5,
+      });
+    }
+  });
+
+  it.each([[93, "seg-revision"], [94, "seg-contour"], [95, "seg-surface"]])(
+    "preserves native overlay refusal %d while releasing the captured ticket", async (code, name) => {
+    const fixture = makeGlue({ volume_change_segmentation: () => 0 });
+    fixture.setRefusal(code);
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "seg-selection", id: 9, generation: 1, series: SERIES, viewport: 2,
+      residencyId: RESIDENCY, expectedRevision: 5, style: 1,
+      buffer: new Uint8Array([1, 2, 3]).buffer,
+    });
+    expect(await waitReply(9, "status")).toMatchObject({
+      ok: false, code, name, generation: 1, residencyId: RESIDENCY,
+    });
+    expect(fixture.calls).toContain("volume_release_bulk:77");
+    },
+  );
 
   it("answers a refused construct by the code the failed call recorded", async () => {
     const fixture = makeGlue({
@@ -699,6 +1444,149 @@ describe("the volume worker's message contract, F-203 slice D", () => {
       mode: 4, index: 16, horizontal: -30, vertical: 15,
       slabThickness: 4,
     });
+  });
+
+  it("discards a volume capture superseded during encoder loading", async () => {
+    const encoderUrl = "/lib/rendered-capture.js";
+    const blob = new Blob(["synthetic document"], { type: "application/dicom" });
+    const encodeRenderedCanvas = vi.fn(() => ({ ok: true, name: "capture-2.25.1.dcm", blob }));
+    let markRequested = () => {};
+    let finishLoading = () => {};
+    const requested = new Promise<void>((resolve) => { markRequested = resolve; });
+    const loading = new Promise<void>((resolve) => { finishLoading = resolve; });
+    vi.doMock(encoderUrl, async () => {
+      markRequested();
+      await loading;
+      return { encodeRenderedCanvas };
+    });
+    const source = vi.fn(() => '{"sourceStudy":"2.25.1"}');
+    const fixture = makeGlue({ volume_capture_provenance: source });
+    try {
+      const realm = await bindCell(fixture);
+      const base = { viewport: 2, generation: 1, series: SERIES };
+      send(realm, { kind: "plane", id: 2, mode: 0, index: 0, horizontal: 0, vertical: 0, ...base });
+      await waitReply(2, "facts");
+      const payload = new Uint8Array(32);
+      new DataView(payload.buffer).setBigUint64(0, BigInt(RESIDENCY), true);
+      fixture.nextRing(ringBytes([{ kind: 6, viewport: 2, payload }]));
+      send(realm, { kind: "status", id: 8 });
+      await until(() => latestEntry((reply) => reply.kind === "events"), "presented source");
+      send(realm, { kind: "capture", id: 3, revision: 2, view: 0, ...base });
+      await requested;
+      send(realm, { kind: "plane", id: 4, mode: 0, index: 1, horizontal: 0, vertical: 0, ...base });
+      await waitReply(4, "facts");
+      fixture.nextRing(ringBytes([{ kind: 6, viewport: 2, payload }]));
+      send(realm, { kind: "status", id: 5 });
+      await until(() => fixture.calls.filter((call) => call === "volume_drain_events").length === 2 ? true : undefined,
+        "second publication");
+      finishLoading();
+
+      expect(await waitReply(3, "capture")).toMatchObject({ ok: false, name: "capture-superseded" });
+      expect(source).not.toHaveBeenCalled();
+      expect(encodeRenderedCanvas).not.toHaveBeenCalled();
+      send(realm, { kind: "capture", id: 6, revision: 4, view: 0, ...base });
+      expect(await waitReply(6, "capture")).toMatchObject({
+        ok: true, publication: 2, revision: 4, residencyId: RESIDENCY, viewport: 2,
+        width: 8, height: 4, blob,
+      });
+      expect(latestEntry((reply) => reply.id === 6)?.transfer).toEqual([]);
+      expect(source).toHaveBeenCalledExactlyOnceWith(RESIDENCY, 2, 0);
+      expect(encodeRenderedCanvas).toHaveBeenCalledTimes(1);
+    } finally {
+      finishLoading();
+      vi.doUnmock(encoderUrl);
+    }
+  });
+
+  it("fences an earlier Ray capture and counts only presented appearance changes", async () => {
+    const encoderUrl = "/lib/rendered-capture.js";
+    const blob = new Blob(["synthetic document"], { type: "application/dicom" });
+    const encodeRenderedCanvas = vi.fn(() => ({ ok: true, name: "capture-2.25.1.dcm", blob }));
+    let markRequested = () => {};
+    let finishLoading = () => {};
+    const requested = new Promise<void>((resolve) => { markRequested = resolve; });
+    const loading = new Promise<void>((resolve) => { finishLoading = resolve; });
+    vi.doMock(encoderUrl, async () => {
+      markRequested();
+      await loading;
+      return { encodeRenderedCanvas };
+    });
+    const source = vi.fn(() => '{"sourceStudy":"2.25.1"}');
+    const draw = (_input: DataView, reply: DataView) => {
+      reply.setBigUint64(4, BigInt(RESIDENCY), true);
+      reply.setFloat64(44, 1, true);
+      [8, 4, 1, 1].forEach((value, lane) => reply.setUint32(52 + lane * 4, value, true));
+      reply.setFloat64(68, 0.5, true);
+      reply.setBigUint64(84, 1n, true);
+      return true;
+    };
+    let presented = true;
+    const recover = vi.fn(async () => 1);
+    const apply = vi.fn((_input: DataView, reply: DataView) => {
+      reply.setUint32(4, RESIDENCY, true);
+      reply.setUint32(8, 1, true);
+      reply.setFloat32(16, 1, true);
+      reply.setUint32(28, Number(presented), true);
+      reply.setBigUint64(64, 2n, true);
+      return true;
+    });
+    try {
+      const realm = await bindCell(makeGlue({
+        volume_draw_rays: draw,
+        volume_ray_appearance: apply,
+        volume_capture_provenance: source,
+        volumeRecover: recover,
+      }));
+      const base = { viewport: 2, generation: 1, series: SERIES };
+      send(realm, { kind: "ray", id: 2, azimuthDeg: 0, elevationDeg: 0, panXmm: 0, panYmm: 0, zoom: 1, ...base });
+      send(realm, { kind: "status", id: 10 });
+      expect(await waitReply(2, "rayFacts")).toMatchObject({ ok: true });
+      send(realm, { kind: "capture", id: 3, revision: 2, view: 3, ...base });
+      await requested;
+
+      const appearance = { kind: "rayAppearance", residencyId: RESIDENCY,
+        change: { kind: "opacity", preset: "ramp" }, ...base };
+      send(realm, { ...appearance, id: 4 });
+      const applied = await waitReply(4, "rayAppearanceFacts");
+      expect(applied).toMatchObject({ ok: true, opacity: "ramp" });
+      expect(applied).not.toHaveProperty("presented");
+      finishLoading();
+      expect(await waitReply(3, "capture")).toMatchObject({ ok: false, name: "capture-superseded" });
+      expect(source).not.toHaveBeenCalled();
+      expect(encodeRenderedCanvas).not.toHaveBeenCalled();
+
+      const expectCurrentCapture = async (id: number, revision: number) => {
+        send(realm, { kind: "capture", id, revision, view: 3, ...base });
+        expect(await waitReply(id, "capture")).toMatchObject({
+          ok: true, publication: 2, revision, residencyId: RESIDENCY, viewport: 2, width: 8, height: 4, blob,
+        });
+      };
+      await expectCurrentCapture(5, 4);
+      presented = false;
+      send(realm, { ...appearance, id: 6 });
+      expect(await waitReply(6, "rayAppearanceFacts")).toMatchObject({ ok: true });
+      await expectCurrentCapture(7, 6);
+
+      apply.mockImplementationOnce((_input, reply) => {
+        reply.setUint32(0, 73, true);
+        return true;
+      });
+      send(realm, { ...appearance, id: 8 });
+      expect(await waitReply(8, "status")).toMatchObject({ ok: false, name: "ray-not-presented" });
+      await expectCurrentCapture(9, 8);
+      expect(source.mock.calls).toEqual(Array.from({ length: 3 }, () => [RESIDENCY, 2, 3]));
+
+      apply.mockImplementationOnce((_input, reply) => {
+        reply.setUint32(0, 32, true);
+        return true;
+      });
+      send(realm, { ...appearance, id: 11 });
+      expect(await waitReply(11, "status")).toMatchObject({ ok: false, name: "device-lost" });
+      expect(recover).toHaveBeenCalledOnce();
+    } finally {
+      finishLoading();
+      vi.doUnmock(encoderUrl);
+    }
   });
 
   it("forwards no plane fields for a presented event that names no plane, D2", async () => {
@@ -759,6 +1647,43 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     expect(fixture.calls.filter((call) => call === "volume_drain_events")).toHaveLength(1);
   });
 
+  it("keeps acquired display order separate from held spatial facts", async () => {
+    const acquiredFacts = new Uint8Array(40);
+    const view = new DataView(acquiredFacts.buffer);
+    const store = (index: number, originZ: number) => {
+      [index, 10, 20, originZ, originZ].forEach((value, slot) => view.setFloat64(slot * 8, value, true));
+    };
+    const read = vi.fn(() => acquiredFacts);
+    const fixture = makeGlue({ volume_acquired_facts: read });
+    const realm = await bindCell(fixture);
+    const request = { kind: "plane", generation: 1, series: SERIES, viewport: 2, horizontal: 0, vertical: 0 };
+
+    store(2, 20);
+    send(realm, { ...request, id: 81, mode: 0, index: 0 });
+    expect(await waitReply(81, "facts")).not.toHaveProperty("acquired");
+    expect(read).not.toHaveBeenCalled();
+    expect(fixture.calls).toContain(`volume_plane:${RESIDENCY}:2:0:0:0:0`);
+    send(realm, { kind: "acquired-facts", id: 82, generation: 1, series: SERIES, viewport: 2 });
+    expect(await waitReply(82, "acquiredFacts")).toMatchObject({
+      ok: true, residencyId: RESIDENCY, generation: 1,
+      acquired: { spatialIndex: 2, origin: [10, 20, 20], slicePositionMm: 20 },
+    });
+
+    store(0.5, 5);
+    send(realm, { ...request, id: 83, mode: 5, index: 0.5 });
+    expect(await waitReply(83, "facts")).toMatchObject({
+      ok: true, residencyId: RESIDENCY, generation: 1,
+      acquired: { spatialIndex: 0.5, origin: [10, 20, 5], slicePositionMm: 5 },
+    });
+    expect(fixture.calls).toContain(`volume_plane:${RESIDENCY}:2:5:0.5:0:0`);
+    expect(read).toHaveBeenNthCalledWith(2, RESIDENCY, 2);
+
+    send(realm, { ...request, id: 84, mode: 5, index: 0.75 });
+    expect(await waitReply(84, "status")).toMatchObject({
+      ok: false, code: 75, name: "plane-not-presented", residencyId: RESIDENCY, generation: 1,
+    });
+  });
+
   it("answers a refused plane by the code the failed call recorded", async () => {
     const fixture = makeGlue({
       volume_plane: () => 0,
@@ -794,6 +1719,191 @@ describe("the volume worker's message contract, F-203 slice D", () => {
       `volume_slab:${RESIDENCY}:2:1:2:0:0:4.8:2`,
     );
     expect(fixture.calls).toContain("volume_slab_facts:2");
+  });
+
+  it("batches two applied ray cameras on the frame boundary", async () => {
+    const record = new Uint8Array(184);
+    const view = new DataView(record.buffer);
+    for (const [offset, azimuth] of [[0, 330], [92, 45]] as const) {
+      view.setBigUint64(offset + 4, BigInt(RESIDENCY), true);
+      [azimuth, 18, 1.5, -3, 2].forEach((value, index) => view.setFloat64(offset + 12 + index * 8, value, true));
+      [600, 400, 1, 4].forEach((value, index) => view.setUint32(offset + 52 + index * 4, value, true));
+      view.setFloat64(offset + 68, 0.5, true);
+      view.setBigUint64(offset + 76, 5n, true);
+      view.setBigUint64(offset + 84, 9n, true);
+    }
+    const calls: number[][] = [];
+    const views: { input: DataView; output: DataView }[] = [];
+    const fixture = makeGlue({ volume_draw_rays: (input: DataView, output: DataView, count: number) => {
+      views.push({ input, output });
+      for (let row = 0; row < count; row += 1) {
+        const at = row * 48;
+        calls.push([
+          input.getUint32(at, true), input.getUint32(at + 4, true),
+          ...Array.from({ length: 5 }, (_, index) => input.getFloat64(at + 8 + index * 8, true)),
+        ]);
+      }
+      new Uint8Array(output.buffer).set(record.subarray(0, count * 92));
+      if (views.length === 2) output.setFloat64(12, input.getFloat64(8, true), true);
+      return true;
+    } });
+    const realm = await bindCell(fixture);
+    send(realm, stageMessage({ id: 12, viewport: 3 }));
+    await waitReply(12, "status");
+    const request = {
+      kind: "ray", id: 21, generation: 1, series: SERIES, viewport: 2,
+      azimuthDeg: -30, elevationDeg: 18, panXmm: 1.5, panYmm: -3, zoom: 2,
+    };
+    send(realm, request);
+    send(realm, { ...request, id: 22, viewport: 3, azimuthDeg: 45 });
+    send(realm, { kind: "status", id: 23 });
+    const first = await waitReply(21, "rayFacts");
+    expect(first).toMatchObject({
+      ok: true, generation: 1, residencyId: RESIDENCY, viewport: 2,
+      azimuthDeg: 330, elevationDeg: 18, panXmm: 1.5, panYmm: -3, zoom: 2,
+      width: 600, height: 400, residentBricks: 1, totalBricks: 4,
+      millimetresPerPixel: 0.5, brickUploads: 5, submissions: 9,
+    });
+    expect(await waitReply(22, "rayFacts")).toMatchObject({ ok: true, viewport: 3, azimuthDeg: 45, submissions: 9 });
+    send(realm, { ...request, id: 25, azimuthDeg: 63 });
+    send(realm, { kind: "status", id: 26 });
+    expect(await waitReply(25, "rayFacts")).toMatchObject({ ok: true, azimuthDeg: 63 });
+    expect(first).toMatchObject({ azimuthDeg: 330 });
+    expect(views[1]?.input).toBe(views[0]?.input);
+    expect(views[1]?.output).toBe(views[0]?.output);
+    send(realm, { ...request, id: 24, generation: 0 });
+    expect(await waitReply(24, "status")).toMatchObject({ ok: false, generation: 1 });
+    expect(calls).toEqual([
+      [RESIDENCY, 2, -30, 18, 1.5, -3, 2], [RESIDENCY, 3, 45, 18, 1.5, -3, 2],
+      [RESIDENCY, 2, 63, 18, 1.5, -3, 2],
+    ]);
+  });
+
+  it("returns the ray's named refusal ahead of any drained ring event", async () => {
+    const fixture = makeGlue({ volume_draw_rays: (_input: DataView, output: DataView) => {
+      fixture.calls.push("volume_draw_rays");
+      output.setUint32(0, 71, true);
+      return true;
+    } });
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "ray", id: 21, generation: 1, series: SERIES, viewport: 2,
+      azimuthDeg: 0, elevationDeg: 0, panXmm: 0, panYmm: 0, zoom: 1,
+    });
+    send(realm, { kind: "status", id: 22 });
+    expect(await waitReply(21, "status")).toMatchObject({
+      ok: false, code: 71, name: "ray-capacity", residencyId: RESIDENCY, generation: 1,
+    });
+    expect(fixture.calls.slice(-2)).toEqual(["volume_draw_rays", "volume_drain_events"]);
+  });
+
+  it("packs the six-plane appearance boundary and publishes only matched surface facts", async () => {
+    const planes = Array.from({ length: 6 }, (_, index) => ({
+      originMm: [10, 20 + index / 2, 30], normal: [0, index % 2 ? -1 : 1, 0],
+    }));
+    const apply = vi.fn((input: DataView, output: DataView) => {
+      expect(input.byteLength).toBe(304);
+      expect(output.byteLength).toBe(360);
+      expect([0, 4, 8, 12].map((at) => input.getUint32(at, true))).toEqual([2, RESIDENCY, 3, 6]);
+      output.setUint32(4, RESIDENCY, true);
+      output.setUint32(8, 1, true);
+      output.setUint32(12, 1, true);
+      output.setFloat32(16, 0.25, true);
+      output.setFloat32(20, 0.75, true);
+      output.setUint32(24, 6, true);
+      output.setFloat64(32, 10.5, true);
+      output.setFloat64(40, 20.5, true);
+      output.setFloat64(48, 30.5, true);
+      output.setBigUint64(56, 5n, true);
+      output.setBigUint64(64, 0x1_0000_0007n, true);
+      for (const [index, plane] of planes.entries()) {
+        for (const [lane, value] of [...plane.originMm, ...plane.normal].entries()) {
+          expect(input.getFloat64(16 + index * 48 + lane * 8, true)).toBe(value);
+          output.setFloat64(72 + index * 48 + lane * 8, value, true);
+        }
+      }
+      return true;
+    });
+    const draw = vi.fn(() => true);
+    const realm = await bindCell(makeGlue({ volume_ray_appearance: apply, volume_draw_rays: draw }));
+    const request = { kind: "rayAppearance", id: 51, viewport: 2, generation: 1, series: SERIES,
+      residencyId: RESIDENCY, change: { kind: "clip", planes } };
+    send(realm, request);
+    expect(await waitReply(51, "rayAppearanceFacts")).toEqual({ kind: "rayAppearanceFacts", id: 51,
+      ok: true, viewport: 2, generation: 1, residencyId: RESIDENCY, opacity: "ramp", colour: "stops",
+      ambient: 0.25, diffuse: 0.75, planes, centre: [10.5, 20.5, 30.5], brickUploads: 5, submissions: 0x1_0000_0007 });
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(draw).not.toHaveBeenCalled();
+    apply.mockImplementationOnce(() => true);
+    send(realm, { ...request, id: 52 });
+    expect(await waitReply(52, "status")).toMatchObject({ ok: false, name: "wrong-residency" });
+  });
+
+  it("rejects stale and malformed appearance commands before native writes and names native refusal", async () => {
+    const apply = vi.fn((_input: DataView, output: DataView) => {
+      output.setUint32(0, 86, true);
+      return true;
+    });
+    const realm = await bindCell(makeGlue({ volume_ray_appearance: apply }));
+    const request = { kind: "rayAppearance", viewport: 2, generation: 1, series: SERIES, residencyId: RESIDENCY };
+    const invalid = [
+      [{ ...request, id: 53, change: { kind: "reset", extra: true } }, "UnknownOption"],
+      [{ ...request, id: 54, generation: 0, change: { kind: "reset" } }, "InvalidValue"],
+      [{ ...request, id: 55, residencyId: RESIDENCY + 1, change: { kind: "reset" } }, "wrong-residency"],
+      [{ ...request, id: 56, change: { kind: "clip", planes: Array(7).fill({}) } }, "ray-clip-count"],
+      [{ ...request, id: 57, change: { kind: "shade", ambient: Infinity, diffuse: 0.5 } }, "ray-appearance"],
+      [{ ...request, id: 58, change: { kind: "clip", planes: [{ originMm: [NaN, 0, 0], normal: [1, 0, 0] }] } }, "ray-clip-not-finite"],
+    ] as const;
+    for (const [message, name] of invalid) {
+      send(realm, message);
+      expect(await waitReply(message.id, "status")).toMatchObject({ ok: false, name });
+    }
+    expect(apply).not.toHaveBeenCalled();
+    send(realm, { ...request, id: 59, change: { kind: "clip", planes: [{ originMm: [1, 2, 3], normal: [0, 0, 0] }] } });
+    expect(await waitReply(59, "status")).toMatchObject({ ok: false, code: 86, name: "ray-clip-zero-normal" });
+    expect(apply).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([true, false])("replays the same admitted ray controls after recovery, ready %s", async (ready) => {
+    const lost = new Uint8Array(92);
+    new DataView(lost.buffer).setUint32(0, 32, true);
+    const drawn = new Uint8Array(92);
+    const data = new DataView(drawn.buffer);
+    data.setBigUint64(4, BigInt(RESIDENCY), true);
+    data.setFloat64(12, 45, true);
+    data.setFloat64(44, 2, true);
+    const frames: number[][] = [];
+    const views: { input: DataView; output: DataView }[] = [];
+    let recoveries = 0;
+    const fixture = makeGlue({
+      volume_draw_rays: (input: DataView, output: DataView, count: number) => {
+        expect(count).toBe(1);
+        views.push({ input, output });
+        frames.push([
+          input.getUint32(0, true), input.getUint32(4, true),
+          ...Array.from({ length: 5 }, (_, index) => input.getFloat64(8 + index * 8, true)),
+        ]);
+        new Uint8Array(output.buffer).set(recoveries && ready ? drawn : lost);
+        return recoveries === 0 || ready;
+      },
+      volumeRecover: async () => { recoveries += 1; return 1; },
+    });
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "ray", id: 21, generation: 1, series: SERIES, viewport: 2,
+      azimuthDeg: 45, elevationDeg: 0, panXmm: 0, panYmm: 0, zoom: 2,
+    });
+    send(realm, { kind: "status", id: 22 });
+    if (ready) {
+      expect(await waitReply(21, "rayFacts")).toMatchObject({ ok: true, azimuthDeg: 45, zoom: 2 });
+    } else {
+      expect(await waitReply(21, "status")).toMatchObject({ ok: false, code: 32 });
+    }
+    expect(recoveries).toBe(1);
+    expect(views[1]?.input).toBe(views[0]?.input);
+    expect(views[1]?.output).not.toBe(views[0]?.output);
+    const expected = [RESIDENCY, 2, 45, 0, 0, 0, 2];
+    expect(frames).toEqual([expected, expected]);
   });
 
   it("refuses a slab by the code the failed call recorded, carrying the requested frame's maximum", async () => {
@@ -1131,6 +2241,104 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     expect(JSON.stringify(refused)).not.toContain("consumed");
   });
 
+  it("recovers from a device loss before the next operation and keeps the resize refused", async () => {
+    const order: string[] = [];
+    let lost = true;
+    const fixture = makeGlue({
+      resizeVolumeCanvas: async () => {
+        order.push("resize");
+        if (lost) throw "device-lost";
+        return 1;
+      },
+      volumeRecover: async () => {
+        order.push("recover");
+        lost = false;
+        return 1;
+      },
+    });
+    const realm = await bindCell(fixture);
+    const fields = { kind: "resize", generation: 1, viewport: 2, width: 16, height: 8, dpr: 2 };
+    send(realm, { ...fields, id: 62 });
+    send(realm, { ...fields, id: 63 });
+    expect(await waitReply(62, "status")).toMatchObject({ ok: false, code: 32, name: "device-lost" });
+    expect(await waitReply(63, "status")).toMatchObject({ ok: true, gpu: 1 });
+    expect(order).toEqual(["resize", "recover", "resize"]);
+  });
+
+  it.each([
+    ["rebuilt", 1, "device-lost", 32],
+    ["still unavailable", 0, "fractional-resize-unpresented", 99],
+    ["rebuild refused", null, "fractional-resize-unpresented", 99],
+  ])("correlates a late fractional resize loss after recovery %s", async (_case, result, name, code) => {
+    const order: string[] = [];
+    const fixture = makeGlue({
+      resizeVolumeCanvas: async () => {
+        order.push("resize");
+        if (order.length === 1) throw "fractional-resize-device-lost";
+        return 1;
+      },
+      volumeRecover: async () => {
+        order.push("recover");
+        if (result === null) throw new Error("the replacement device refused");
+        return result;
+      },
+    });
+    const realm = await bindCell(fixture);
+    const fields = { kind: "resize", generation: 1, viewport: 2, width: 16, height: 8, dpr: 2 };
+    send(realm, { ...fields, id: 62 });
+    send(realm, { ...fields, id: 63 });
+    expect(await waitReply(62, "status")).toMatchObject({ ok: false, name, code, viewport: 2, generation: 1 });
+    expect(await waitReply(63, "status")).toMatchObject({ ok: true, gpu: 1 });
+    expect(order).toEqual(["resize", "recover", "resize"]);
+  });
+
+  it("attaches current held facts only to a window that restores a refused fractional resize", async () => {
+    const record = new Uint8Array(40);
+    const view = new DataView(record.buffer);
+    [0.5, 11, 13, 5, 5].forEach((value, index) => view.setFloat64(index * 8, value, true));
+    const acquired = vi.fn().mockReturnValueOnce(new Uint8Array()).mockReturnValue(record);
+    const fixture = makeGlue({
+      volume_acquired_facts: acquired,
+      resizeVolumeCanvas: async () => { throw "fractional-resize-unpresented"; },
+    });
+    const realm = await bindCell(fixture);
+    const window = { kind: "window", generation: 1, series: SERIES, viewport: 2,
+      centre: 101, width: 29, invert: 0, function: 0 };
+    send(realm, { ...window, id: 51 });
+    expect(await waitReply(51, "status")).not.toHaveProperty("acquired");
+    expect(acquired).not.toHaveBeenCalled();
+    send(realm, { kind: "resize", id: 52, generation: 1, viewport: 2, width: 16, height: 8, dpr: 2 });
+    expect(await waitReply(52, "status")).toMatchObject({ ok: false, code: 99 });
+    send(realm, { ...window, id: 53 });
+    expect(await waitReply(53, "status")).not.toHaveProperty("acquired");
+    send(realm, { ...window, id: 54 });
+    expect(await waitReply(54, "status")).toMatchObject({
+      ok: true, viewport: 2, generation: 1, residencyId: RESIDENCY,
+      acquired: { spatialIndex: 0.5, origin: [11, 13, 5], slicePositionMm: 5 },
+    });
+    send(realm, { ...window, id: 55 });
+    expect(await waitReply(55, "status")).not.toHaveProperty("acquired");
+    expect(acquired).toHaveBeenCalledTimes(2);
+    expect(acquired).toHaveBeenCalledWith(RESIDENCY, 2);
+  });
+
+  it("retires the fractional window proof when a replacement generation stages", async () => {
+    const acquired = vi.fn(() => new Uint8Array());
+    const fixture = makeGlue({
+      volume_acquired_facts: acquired,
+      resizeVolumeCanvas: async () => { throw "fractional-resize-unpresented"; },
+    });
+    const realm = await bindCell(fixture);
+    send(realm, { kind: "resize", id: 52, generation: 1, viewport: 2, width: 16, height: 8, dpr: 2 });
+    expect(await waitReply(52, "status")).toMatchObject({ ok: false, code: 99 });
+    send(realm, stageMessage({ id: 53, viewport: 2, generation: 2, canvas: undefined }));
+    expect(await waitReply(53, "status")).toMatchObject({ ok: true, generation: 2 });
+    send(realm, { kind: "window", id: 54, generation: 2, series: SERIES, viewport: 2,
+      centre: 101, width: 29, invert: 0, function: 0 });
+    expect(await waitReply(54, "status")).toMatchObject({ ok: true, generation: 2 });
+    expect(acquired).not.toHaveBeenCalled();
+  });
+
   it("answers a resize rejection the vocabulary does not name with device-open", async () => {
     // D1, review pass 4: the resize is the next message on the same canvas
     // the bind drew through, so the canvas table's own rejection text, the
@@ -1174,6 +2382,7 @@ describe("the volume worker's message contract, F-203 slice D", () => {
       ["no-alpha-mode", 56],
       ["surface-format", 57],
       ["surface-create", 58],
+      ["fractional-resize-unpresented", 99],
     ];
     for (const [index, [name, code]] of names.entries()) {
       const fixture = makeGlue({

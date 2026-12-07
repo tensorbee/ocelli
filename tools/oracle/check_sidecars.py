@@ -254,7 +254,7 @@ def _compare_metadata_sources(
                 f"{_show(row_path, value)}")
 
 
-def _coverage(sidecars: dict) -> list[str]:
+def _coverage(sidecars: dict, expected_assertions: dict) -> list[str]:
     """The expectation table still ASSERTS every case the corpus renders.
 
     Naming a row is not covering it. A row can sit in EXPECTED with five
@@ -271,7 +271,7 @@ def _coverage(sidecars: dict) -> list[str]:
         }
         covered = {
             json.dumps(sidecars[path]["attributes"].get(field))
-            for path, expected in EXPECTED.items()
+            for path, expected in expected_assertions.items()
             if field in expected
             and path in sidecars
             and sidecars[path].get("attributes")
@@ -293,7 +293,7 @@ def _dot(a, b) -> float:
     return sum(x * y for x, y in zip(a, b))
 
 
-def _check_volume_sidecars(volumes: dict, partial: bool) -> list[str]:
+def _check_volume_sidecars(volumes: dict, partial: bool, truth_path: Path = VOLUME_TRUTH) -> list[str]:
     """Cross-read every volume sidecar's per-member geometry with pydicom.
 
     The stack partition already checks the pixel-module attributes of the same
@@ -308,7 +308,7 @@ def _check_volume_sidecars(volumes: dict, partial: bool) -> list[str]:
     """
     problems: list[str] = []
     declared = json.loads(VOLUME_PARAMS.read_text())
-    truth = json.loads(VOLUME_TRUTH.read_text())
+    truth = json.loads(truth_path.read_text())
     subjects = {entry["id"]: entry for entry in declared["subjects"]}
     orientations = declared["orientations"]
 
@@ -541,6 +541,8 @@ def main() -> int:
              "value the corpus renders, and a sidecar for every declared "
              "reformat. Every per-sidecar comparison and every fixture "
              "assertion still runs.")
+    parser.add_argument("--development-unsupported", type=Path)
+    parser.add_argument("--development-volume-truth", type=Path)
     args = parser.parse_args()
     if args.self_test:
         return _self_test()
@@ -578,7 +580,21 @@ def main() -> int:
         if index == 0 or not line:
             continue
         manifest_rows.append(line.split("\t")[0])
-    unsupported = json.loads(UNSUPPORTED.read_text())
+    unsupported = json.loads((args.development_unsupported or UNSUPPORTED).read_text())
+    if bool(args.development_unsupported) != bool(args.development_volume_truth):
+        parser.error("developmental cross-read requires both policies")
+    if args.development_unsupported:
+        from hashlib import sha256
+        run = json.loads((out / "run.json").read_text())
+        volume_bytes = args.development_volume_truth.read_bytes()
+        volume_policy = json.loads(volume_bytes)
+        if (run.get("qualification") != "developmental-strict-reference"
+                or unsupported.get("cornerstone3DVersion") != "5.28.0"
+                or volume_policy.get("cornerstone3DVersion") != "5.28.0"
+                or sha256(volume_bytes).hexdigest() != run.get("volumeTruthSha256")
+                or sha256(args.development_unsupported.read_bytes()).hexdigest()
+                != run.get("unsupportedSha256")):
+            parser.error("developmental cross-read policies disagree with the run record")
     claimed = {row for entry in unsupported["entries"] for row in entry["rows"]}
     expected_rows = set(manifest_rows) - claimed
     if not args.partial:
@@ -593,7 +609,7 @@ def main() -> int:
         print(f"FAIL: no stack sidecars in {out}")
         return 1
 
-    problems.extend(_check_volume_sidecars(volumes, args.partial))
+    problems.extend(_check_volume_sidecars(volumes, args.partial, args.development_volume_truth or VOLUME_TRUTH))
 
     compared = 0
     for row_path, sidecar in sorted(sidecars.items()):
@@ -625,8 +641,17 @@ def main() -> int:
                     f"sidecar and {_show(row_path, expected)} in the file")
         compared += 1
 
+    expected_assertions = EXPECTED
+    if args.development_unsupported:
+        # corpus_synth.py imports the unsigned RGB8 reference and sets
+        # PhotometricInterpretation to XYB before JPEG XL encapsulation.
+        expected_assertions = {**EXPECTED, "syntax/jpegxl_xyb_rgb8.dcm": {
+            "photometricInterpretation": "XYB", "bitsAllocated": 8,
+            "bitsStored": 8, "highBit": 7, "samplesPerPixel": 3,
+            "pixelRepresentation": 0,
+        }}
     fixtures = 0
-    for row_path, expected in sorted(EXPECTED.items()):
+    for row_path, expected in sorted(expected_assertions.items()):
         sidecar = sidecars.get(row_path)
         if sidecar is None:
             if not args.partial:
@@ -685,7 +710,7 @@ def main() -> int:
     # asserts photometricInterpretation on no MONOCHROME2 row, when it does, on
     # a row that run did not render.
     if not args.partial:
-        problems.extend(_coverage(sidecars))
+        problems.extend(_coverage(sidecars, expected_assertions))
 
     if problems:
         print("FAIL: oracle sidecar metadata")

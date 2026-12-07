@@ -1,17 +1,17 @@
 //! JPEG XL transfer-syntax adapters, DICOM PS3.5 A.4.12.
 //!
-//! `.110` is lossless only. `.112` renders the codestream. `.111` is a known
-//! syntax and no decoder is registered for it. `jxl-jbr` 0.2.1
-//! `src/reconstruct.rs:457` panics with `expect("is_last not found")` in the
-//! DHT branch of JPEG reconstruction, so no path here calls `reconstruct_jpeg`
-//! or any other `jxl-jbr` entry point. Integer grids are read sample by
-//! sample. A float grid is quantised by [`quantise_lossy_sample`].
-//! `ImageStream::write_to_buffer` is not used, because a 12-bit stored value
-//! would be rescaled into the full `u16` range.
+//! `.110` is lossless only. `.112` renders the codestream. Both raster
+//! adapters read integer grids sample by sample and quantise float grids
+//! with [`quantise_lossy_sample`]. `ImageStream::write_to_buffer` would rescale
+//! a 12-bit stored value into the full `u16` range.
 //!
-//! Allocation is bounded by [`ALLOC_LIMIT_NUMERATOR`] times the descriptor's
-//! output length. The numerator is the measured peak ratio, doubled. The
-//! measurement is recorded on that constant. Before any parsing, a container
+//! `.111` follows a separate reconstruction path. It restores the original
+//! JPEG under a shared first-phase allocation limit, then sends it to the
+//! JPEG Baseline decoder under the separate second-phase limit.
+//!
+//! The raster adapters bound allocation by [`ALLOC_LIMIT_NUMERATOR`] times
+//! the descriptor's output length. The numerator is twice the measured peak
+//! ratio over the tracked fixtures. Before a raster input reaches the parser, a container
 //! is stripped to its codestream by [`crate::jpegxl_icc`], a header that
 //! declares an embedded ICC profile or extra channels is refused, and any
 //! header that cannot be read to those fields is refused. Two bounds sit
@@ -36,11 +36,11 @@ use crate::{
 };
 
 const JPEGXL_LOSSLESS_UID: &str = "1.2.840.10008.1.2.4.110";
-/// JPEG XL JPEG Recompression. Known, and left unregistered.
+/// JPEG XL JPEG Recompression, UID `.111`.
 ///
-/// `jxl-jbr` 0.2.1 `src/reconstruct.rs:457` is an unconditional
-/// `expect("is_last not found")` in the DHT branch. Under `panic = "abort"`
-/// that ends the process. [`register_jpegxl_decoders`] does not claim this UID.
+/// [`register_jpegxl_decoders`] claims this UID for the bounded baseline
+/// profile. The decoder preserves original JPEG bytes and applies the same
+/// baseline sample decode used for `.50`.
 const JPEGXL_RECOMPRESSION_UID: &str = "1.2.840.10008.1.2.4.111";
 const JPEGXL_UID: &str = "1.2.840.10008.1.2.4.112";
 const LOSSLESS_UIDS: &[&str] = &[JPEGXL_LOSSLESS_UID];
@@ -95,14 +95,10 @@ impl JpegXlDecoder {
     }
 }
 
-/// Register the JPEG XL Lossless and JPEG XL adapters atomically.
+/// Register the three JPEG XL adapters atomically.
 ///
-/// JPEG XL JPEG Recompression stays [`Capability::KnownUnavailable`]. The
-/// reason is `jxl-jbr` 0.2.1 `src/reconstruct.rs:457`, the same shape as
-/// Deflated Explicit VR Little Endian staying unclaimed in
-/// [`crate::register_native_and_rle_decoders`]. Preflight still requires the
-/// UID to be in the catalogue, and it runs before either adapter is
-/// registered. No byte of a `.111` frame is passed to `jxl-oxide`.
+/// JPEG XL JPEG Recompression admits the bounded baseline JPEG profile.
+/// The registry and both raster adapters retain their independent paths.
 ///
 /// # Errors
 ///
@@ -119,7 +115,8 @@ pub fn register_jpegxl_decoders(registry: &mut Registry) -> Result<(), RegistryE
         }
     }
     registry.register(Arc::new(JpegXlDecoder::lossless()))?;
-    registry.register(Arc::new(JpegXlDecoder::general()))
+    registry.register(Arc::new(JpegXlDecoder::general()))?;
+    registry.register_jpegxl_recompression()
 }
 
 /// Quantise one lossy float sample into the stored domain.
@@ -211,7 +208,7 @@ impl Decoder for JpegXlDecoder {
     }
 }
 
-fn allocation_limit(desc: &FrameDesc) -> Result<usize, CodecError> {
+pub(super) fn allocation_limit(desc: &FrameDesc) -> Result<usize, CodecError> {
     desc.output_len()
         .checked_mul(ALLOC_LIMIT_NUMERATOR)
         .ok_or(CodecError::DecoderFailure)
@@ -431,7 +428,7 @@ fn load_rest(image: &mut JxlImage, src: &[u8], mut offset: usize) -> Result<usiz
 /// One trailing `0x00` is the DICOM even-length pad when the consumed length
 /// is odd. Anything else is trailing data. A bare codestream parser may
 /// consume bytes past the codestream, and those bytes are not detectable here.
-fn refuse_trailing(trailing: &[u8], consumed: usize) -> Result<(), CodecError> {
+pub(super) fn refuse_trailing(trailing: &[u8], consumed: usize) -> Result<(), CodecError> {
     if trailing.is_empty() || (consumed % 2 == 1 && trailing == [0]) {
         Ok(())
     } else {

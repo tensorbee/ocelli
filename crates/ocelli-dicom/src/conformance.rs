@@ -5,12 +5,15 @@
 //! conforms to DICOM.
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::ops::ControlFlow;
 
 use dicom_core::VR;
 use dicom_core::dictionary::{DataDictionary, DataDictionaryEntry, VirtualVr};
 use dicom_core::value::{PrimitiveValue, Value};
 use dicom_object::{InMemDicomObject, StandardDataDictionary, Tag};
 
+use crate::metadata_rows::RecordedPixel;
 use crate::parse::ParsedDicom;
 use crate::parse_decimal_string;
 
@@ -25,6 +28,9 @@ pub const CONFORMANCE_SCOPE: &str = "This report checks the rules it lists and n
 
 /// DICOM edition the quoted rules were read from.
 pub const CONFORMANCE_EDITION: &str = "2026d";
+
+const BROWSER_FINDING_LIMIT: usize = 4_096;
+const BROWSER_JSON_LIMIT: usize = 2 * 1024 * 1024;
 
 const IS_MIN: i64 = -2_147_483_648;
 const IS_MAX: i64 = 2_147_483_647;
@@ -467,29 +473,129 @@ impl ConformanceReport {
     /// in the order above.
     #[must_use]
     pub fn to_json(&self) -> String {
-        json_object(&[
-            ("scope", json_string(CONFORMANCE_SCOPE)),
-            ("edition", json_string(CONFORMANCE_EDITION)),
-            ("rules", rules_json()),
-            ("modules", modules_json(&self.modules)),
-            (
-                "counts",
-                json_object(&[
-                    ("elements", json_u32(self.elements)),
-                    ("notCheckedUn", json_u32(self.not_checked_un)),
-                ]),
-            ),
-            ("findings", findings_json(&self.findings)),
-        ])
+        let mut json = String::new();
+        let result = self.write_json(|part| {
+            json.push_str(part);
+            Ok::<(), Infallible>(())
+        });
+        match result {
+            Ok(()) => json,
+            Err(never) => match never {},
+        }
+    }
+
+    fn write_json<E>(&self, mut write: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
+        let mut prefix = String::from("{");
+        append_json_pairs(
+            &mut prefix,
+            &[
+                ("scope", json_string(CONFORMANCE_SCOPE)),
+                ("edition", json_string(CONFORMANCE_EDITION)),
+                ("rules", rules_json()),
+                ("modules", modules_json(&self.modules)),
+                (
+                    "counts",
+                    json_object(&[
+                        ("elements", json_u32(self.elements)),
+                        ("notCheckedUn", json_u32(self.not_checked_un)),
+                    ]),
+                ),
+            ],
+        );
+        prefix.push_str(",\"findings\":[");
+        write(&prefix)?;
+        for (index, finding) in self.findings.iter().enumerate() {
+            if index > 0 {
+                write(",")?;
+            }
+            write(&finding_json(finding))?;
+        }
+        write("]}")
+    }
+
+    fn bounded_json(&self, max_bytes: usize) -> Result<String, ConformanceReportLimit> {
+        let mut json = String::new();
+        self.write_json(|part| {
+            if part.len() > max_bytes - json.len() {
+                return Err(ConformanceReportLimit::JsonBytes);
+            }
+            json.push_str(part);
+            Ok(())
+        })?;
+        Ok(json)
     }
 }
 
 /// Check one parsed Part 10 object. Infallible. Does not modify `parsed`.
 #[must_use]
 pub fn check_conformance(parsed: &ParsedDicom) -> ConformanceReport {
-    let mut state = State::default();
-    walk(parsed.object(), &mut state, &[]);
-    state.finish()
+    let (state, modules) = inspect(parsed, usize::MAX, None);
+    state.finish(modules)
+}
+
+/// Limit that prevented a complete browser conformance report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConformanceReportLimit {
+    /// The checker encountered a finding beyond its count limit.
+    Findings,
+    /// The JSON would exceed its UTF-8 byte limit.
+    JsonBytes,
+}
+
+/// Check an existing parse and return the same JSON as the native report,
+/// with a maximum of 4,096 findings and 2 MiB of UTF-8 output.
+/// Pass the stage record when the decode route has emptied the top-level
+/// OB or OW Pixel Data value. Other values are read from the parse.
+///
+/// # Errors
+///
+/// Returns the first exceeded limit without returning a partial report.
+pub fn check_conformance_json_bounded(
+    parsed: &ParsedDicom,
+    staged_pixel: Option<RecordedPixel>,
+) -> Result<String, ConformanceReportLimit> {
+    let (state, modules) = inspect(parsed, BROWSER_FINDING_LIMIT, staged_pixel);
+    if state.finding_limit_exceeded {
+        return Err(ConformanceReportLimit::Findings);
+    }
+    state.finish(modules).bounded_json(BROWSER_JSON_LIMIT)
+}
+
+fn inspect(
+    parsed: &ParsedDicom,
+    max_findings: usize,
+    staged_pixel: Option<RecordedPixel>,
+) -> (State, ModuleScope) {
+    let mut state = State {
+        max_findings,
+        ..State::default()
+    };
+    let _: ControlFlow<()> = observe_dataset(
+        parsed.object(),
+        staged_pixel,
+        &mut Vec::new(),
+        &mut |observation| {
+            check_observation(&mut state, observation);
+            if state.finding_limit_exceeded {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        },
+    );
+    let modules = finish_observations(&mut state);
+    (state, modules)
+}
+
+fn finish_observations(state: &mut State) -> ModuleScope {
+    let modules = module_scope(state.sop_class.as_deref());
+    if !state.finding_limit_exceeded
+        && let ModuleScope::Evaluated { .. } = modules
+    {
+        let iod = iod_of(state.sop_class.as_deref());
+        state.apply_presence(iod);
+    }
+    modules
 }
 
 struct Iod {
@@ -543,6 +649,8 @@ const IODS: &[Iod] = &[
 
 #[derive(Default)]
 struct State {
+    max_findings: usize,
+    finding_limit_exceeded: bool,
     findings: Vec<ConformanceFinding>,
     elements: u32,
     not_checked_un: u32,
@@ -558,11 +666,7 @@ struct State {
 }
 
 impl State {
-    fn finish(mut self) -> ConformanceReport {
-        let modules = module_scope(self.sop_class.as_deref());
-        if let ModuleScope::Evaluated { .. } = modules {
-            self.apply_presence(iod_of(self.sop_class.as_deref()));
-        }
+    fn finish(mut self, modules: ModuleScope) -> ConformanceReport {
         self.findings.sort_by(|left, right| {
             left.path
                 .cmp(&right.path)
@@ -684,6 +788,10 @@ impl State {
         value: Option<u32>,
         measure: Measure,
     ) {
+        if self.findings.len() >= self.max_findings {
+            self.finding_limit_exceeded = true;
+            return;
+        }
         self.findings.push(ConformanceFinding {
             tag,
             keyword: keyword_of(tag),
@@ -792,74 +900,147 @@ fn keyword_of(tag: Tag) -> Option<&'static str> {
         .map(DataDictionaryEntry::alias)
 }
 
-fn walk(object: &InMemDicomObject<StandardDataDictionary>, state: &mut State, path: &[PathStep]) {
+struct Observation<'a, T> {
+    tag: Tag,
+    vr: VR,
+    path: &'a [PathStep],
+    blank: bool,
+    multiplicity: u32,
+    header_len: Option<u32>,
+    samples_per_pixel: Option<u16>,
+    text: T,
+}
+
+fn observe_dataset<B>(
+    object: &InMemDicomObject<StandardDataDictionary>,
+    staged_pixel: Option<RecordedPixel>,
+    path: &mut Vec<PathStep>,
+    emit: &mut impl FnMut(Observation<'_, std::slice::Iter<'_, String>>) -> ControlFlow<B>,
+) -> ControlFlow<B> {
     for element in object {
         let tag = element.header().tag;
         let vr = element.vr();
-        state.elements = state.elements.saturating_add(1);
         let root = path.is_empty();
+        let value = element.value();
+        let mut observation = Observation {
+            tag,
+            vr,
+            path,
+            blank: value_is_blank(vr, value),
+            multiplicity: 0,
+            header_len: None,
+            samples_per_pixel: None,
+            text: [].iter(),
+        };
         if vr == VR::UN {
-            state.not_checked_un = state.not_checked_un.saturating_add(1);
-            if root {
-                state.root.insert(tag, value_is_blank(vr, element.value()));
-            }
+            emit(observation)?;
             continue;
         }
-        if !vr_matches(vr, tag) {
-            state.push(tag, path, ConformanceRule::VrMismatch, None, Measure::None);
+        if root
+            && tag == TAG_PIXEL_DATA
+            && let Some(pixel) = staged_pixel
+        {
+            observation.multiplicity = pixel.vm();
+            observation.blank = observation.multiplicity == 0;
+            emit(observation)?;
+            continue;
         }
-        match element.value() {
+        match value {
+            Value::Primitive(primitive) => {
+                if root
+                    && tag == TAG_SPP
+                    && let PrimitiveValue::U16(values) = primitive
+                    && values.len() == 1
+                {
+                    observation.samples_per_pixel = values.first().copied();
+                }
+                if !observation.blank {
+                    observation.multiplicity = value_count(vr, primitive);
+                    observation.header_len = element.header().len.get();
+                    observation.text = text_parts(primitive).unwrap_or_default().iter();
+                }
+                emit(observation)?;
+            }
+            Value::PixelSequence(_) => {
+                observation.multiplicity = 1;
+                emit(observation)?;
+            }
             Value::Sequence(sequence) => {
-                let blank = sequence.items().is_empty();
-                if root {
-                    state.root.insert(tag, blank);
-                }
-                if blank {
-                    continue;
-                }
-                check_vm(state, tag, path, 1);
+                observation.multiplicity = u32::from(!observation.blank);
+                emit(observation)?;
                 for (index, item) in sequence.items().iter().enumerate() {
                     let number = u32::try_from(index.saturating_add(1)).unwrap_or(u32::MAX);
-                    let mut nested = path.to_vec();
-                    nested.push(PathStep {
+                    path.push(PathStep {
                         sequence: tag,
                         item: number,
                     });
-                    walk(item, state, &nested);
+                    let result = observe_dataset(item, None, path, emit);
+                    path.pop();
+                    result?;
                 }
-            }
-            Value::PixelSequence(_) => {
-                if root {
-                    state.root.insert(tag, false);
-                }
-                check_vm(state, tag, path, 1);
-            }
-            Value::Primitive(primitive) => {
-                let blank = primitive_blank_value(vr, primitive);
-                if root {
-                    state.root.insert(tag, blank);
-                    note_root_facts(state, tag, primitive, blank);
-                }
-                if blank {
-                    continue;
-                }
-                let count = value_count(vr, primitive);
-                check_vm(state, tag, path, count);
-                check_binary_length(state, tag, path, vr, element.header().len.get());
-                check_text(state, tag, path, vr, primitive);
             }
         }
     }
+    ControlFlow::Continue(())
 }
 
-fn note_root_facts(state: &mut State, tag: Tag, primitive: &PrimitiveValue, blank: bool) {
-    if tag == TAG_SOP_CLASS
-        && !blank
-        && let Some(parts) = text_parts(primitive)
-    {
-        // PS3.5 6.2. Keep the Value Field. Readers remove one trailing NULL
-        // from the last value and from nowhere else.
-        let field = parts.join("\\");
+fn check_observation<T>(state: &mut State, observation: Observation<'_, T>)
+where
+    T: Clone + ExactSizeIterator,
+    T::Item: AsRef<str>,
+{
+    let Observation {
+        tag,
+        vr,
+        path,
+        blank,
+        multiplicity,
+        header_len,
+        samples_per_pixel,
+        text,
+    } = observation;
+    state.elements = state.elements.saturating_add(1);
+    if vr == VR::UN {
+        state.not_checked_un = state.not_checked_un.saturating_add(1);
+        if path.is_empty() {
+            state.root.insert(tag, blank);
+        }
+        return;
+    }
+    if !vr_matches(vr, tag) {
+        state.push(tag, path, ConformanceRule::VrMismatch, None, Measure::None);
+        if state.finding_limit_exceeded {
+            return;
+        }
+    }
+    if path.is_empty() {
+        state.root.insert(tag, blank);
+        note_root_facts(state, tag, text.clone(), blank, samples_per_pixel);
+    }
+    if blank {
+        return;
+    }
+    check_vm(state, tag, path, multiplicity);
+    check_binary_length(state, tag, path, vr, header_len);
+    if !state.finding_limit_exceeded {
+        check_text(state, tag, path, vr, text);
+    }
+}
+
+fn note_root_facts<T>(state: &mut State, tag: Tag, text: T, blank: bool, samples: Option<u16>)
+where
+    T: Clone + ExactSizeIterator,
+    T::Item: AsRef<str>,
+{
+    if tag == TAG_SOP_CLASS && !blank && text.len() != 0 {
+        // The Value Field retains the original terminal padding.
+        let mut field = String::new();
+        for (index, part) in text.clone().enumerate() {
+            if index > 0 {
+                field.push('\\');
+            }
+            field.push_str(part.as_ref());
+        }
         if ui_field_values(&field)
             .iter()
             .any(|value| !value.is_empty())
@@ -867,30 +1048,339 @@ fn note_root_facts(state: &mut State, tag: Tag, primitive: &PrimitiveValue, blan
             state.sop_class = Some(field);
         }
     }
-    if tag == TAG_CHARSET
-        && !blank
-        && let Some(parts) = text_parts(primitive)
-    {
-        if let Some(text) = parts.first() {
-            let code = text.trim_matches(' ');
-            state.utf8 = code == "ISO_IR 192";
+    if tag == TAG_CHARSET && !blank && text.len() != 0 {
+        if let Some(first) = text.clone().next() {
+            state.utf8 = first.as_ref().trim_matches(' ') == "ISO_IR 192";
         }
-        state.iso2022 = parts
-            .iter()
-            .any(|part| part.trim_matches(' ').starts_with("ISO 2022"));
+        state.iso2022 = text
+            .clone()
+            .any(|part| part.as_ref().trim_matches(' ').starts_with("ISO 2022"));
     }
     if tag == TAG_SPP
-        && let PrimitiveValue::U16(values) = primitive
-        && values.len() == 1
+        && let Some(samples) = samples
     {
-        state.spp = values.first().copied();
+        state.spp = Some(samples);
     }
     if tag == TAG_PHOTOMETRIC
         && !blank
-        && let Some(text) = first_text(primitive)
+        && let Some(first) = text.clone().next()
     {
-        state.photometric = Some(text.trim_matches(' ').to_owned());
+        state.photometric = Some(first.as_ref().trim_matches(' ').to_owned());
     }
+}
+
+/// Largest ordinary parsed source admitted to the browser report path.
+#[doc(hidden)]
+pub const MAX_CONFORMANCE_INPUT_BYTES: usize = 64 * 1024 * 1024;
+
+/// A borrowed fragment crossing the module boundary has bounded size.
+#[doc(hidden)]
+pub const MAX_CONFORMANCE_FRAGMENT_BYTES: usize = 64 * 1024;
+
+// A dataset byte can contribute up to four UTF-8 bytes after text decode,
+// or four bytes of per-value framing when it is a value delimiter.
+// The small element/path prefix is separate from the dataset payload.
+const MAX_PROJECTED_ELEMENT_BYTES: usize =
+    4 * MAX_CONFORMANCE_INPUT_BYTES + 24 + 8 * crate::parse::MAX_SEQUENCE_DEPTH;
+
+/// Conformance observations could not be relayed from the kept parse.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub enum ConformanceProjectionError {
+    Budget,
+    Wire,
+}
+
+/// Relay bounded fragments from one element of the accepted staged object.
+/// A false callback ends the walk after the consumer reached its finding cap.
+#[doc(hidden)]
+pub fn project_conformance(
+    parsed: &ParsedDicom,
+    staged_pixel: RecordedPixel,
+    mut consume: impl FnMut(u32, &[u8]) -> bool,
+) -> Result<(), ConformanceProjectionError> {
+    let mut packet = Vec::new();
+    let outcome = observe_dataset(
+        parsed.object(),
+        Some(staged_pixel),
+        &mut Vec::new(),
+        &mut |observation| match write_observation(&mut packet, observation, &mut consume) {
+            Ok(true) => ControlFlow::Continue(()),
+            Ok(false) => ControlFlow::Break(Ok(())),
+            Err(error) => ControlFlow::Break(Err(error)),
+        },
+    );
+    match outcome {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(result) => result,
+    }
+}
+
+fn write_observation(
+    packet: &mut Vec<u8>,
+    observation: Observation<'_, std::slice::Iter<'_, String>>,
+    consume: &mut impl FnMut(u32, &[u8]) -> bool,
+) -> Result<bool, ConformanceProjectionError> {
+    use ConformanceProjectionError::Budget;
+    let capacity = observation
+        .text
+        .clone()
+        .try_fold(
+            24_usize
+                .checked_add(observation.path.len().checked_mul(8).ok_or(Budget)?)
+                .ok_or(Budget)?,
+            |total, part| total.checked_add(4)?.checked_add(part.len()),
+        )
+        .filter(|capacity| *capacity <= MAX_PROJECTED_ELEMENT_BYTES)
+        .ok_or(Budget)?;
+    packet.clear();
+    packet
+        .try_reserve_exact(capacity.min(MAX_CONFORMANCE_FRAGMENT_BYTES))
+        .map_err(|_| Budget)?;
+    packet.extend(observation.tag.0.to_le_bytes());
+    packet.extend(observation.tag.1.to_le_bytes());
+    packet.extend(VR::to_string(observation.vr).as_bytes());
+    packet.push(u8::from(observation.blank));
+    packet.push(0);
+    packet.extend(observation.multiplicity.to_le_bytes());
+    packet.extend(observation.header_len.unwrap_or(u32::MAX).to_le_bytes());
+    packet.extend(
+        observation
+            .samples_per_pixel
+            .map_or(u32::MAX, u32::from)
+            .to_le_bytes(),
+    );
+    packet.extend(
+        u16::try_from(observation.path.len())
+            .map_err(|_| Budget)?
+            .to_le_bytes(),
+    );
+    packet.extend(0_u16.to_le_bytes());
+    for step in observation.path {
+        packet.extend(step.sequence.0.to_le_bytes());
+        packet.extend(step.sequence.1.to_le_bytes());
+        packet.extend(step.item.to_le_bytes());
+    }
+    if capacity <= MAX_CONFORMANCE_FRAGMENT_BYTES {
+        for part in observation.text {
+            packet.extend(u32::try_from(part.len()).map_err(|_| Budget)?.to_le_bytes());
+            packet.extend(part.as_bytes());
+        }
+        return Ok(consume(0, packet));
+    }
+
+    let announced = u32::try_from(capacity).map_err(|_| Budget)?.to_le_bytes();
+    if !consume(1, &announced) {
+        return Ok(false);
+    }
+    for part in observation.text {
+        let size = u32::try_from(part.len()).map_err(|_| Budget)?.to_le_bytes();
+        if !write_projection_fragments(packet, &size, consume)
+            || !write_projection_fragments(packet, part.as_bytes(), consume)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(packet.is_empty() || consume(2, packet))
+}
+
+fn write_projection_fragments(
+    packet: &mut Vec<u8>,
+    mut bytes: &[u8],
+    consume: &mut impl FnMut(u32, &[u8]) -> bool,
+) -> bool {
+    while !bytes.is_empty() {
+        let count = (MAX_CONFORMANCE_FRAGMENT_BYTES - packet.len()).min(bytes.len());
+        let (fragment, left) = bytes.split_at(count);
+        packet.extend(fragment);
+        bytes = left;
+        if packet.len() == MAX_CONFORMANCE_FRAGMENT_BYTES {
+            if !consume(2, packet) {
+                return false;
+            }
+            packet.clear();
+        }
+    }
+    true
+}
+
+/// A one-request browser conformance consumer for the separate WASM module.
+#[doc(hidden)]
+pub struct ProjectedConformance {
+    state: State,
+    path: Vec<PathStep>,
+    fragmented: Option<(usize, Vec<u8>)>,
+}
+
+impl Default for ProjectedConformance {
+    fn default() -> Self {
+        Self {
+            state: State {
+                max_findings: BROWSER_FINDING_LIMIT,
+                ..State::default()
+            },
+            path: Vec::new(),
+            fragmented: None,
+        }
+    }
+}
+
+impl ProjectedConformance {
+    /// Consume one fragment. False means the complete report is over budget.
+    ///
+    /// # Errors
+    /// Refuses invalid fragment shape or temporary workspace capacity.
+    pub fn observe(
+        &mut self,
+        kind: u32,
+        fragment: &[u8],
+    ) -> Result<bool, ConformanceProjectionError> {
+        let wire = ConformanceProjectionError::Wire;
+        let budget = ConformanceProjectionError::Budget;
+        if fragment.len() > MAX_CONFORMANCE_FRAGMENT_BYTES {
+            return Err(wire);
+        }
+        match kind {
+            0 if self.fragmented.is_none() => self.check_packet(fragment),
+            1 if self.fragmented.is_none() => {
+                let size = u32::from_le_bytes(fragment.try_into().map_err(|_| wire)?) as usize;
+                if !(MAX_CONFORMANCE_FRAGMENT_BYTES < size && size <= MAX_PROJECTED_ELEMENT_BYTES) {
+                    return Err(wire);
+                }
+                let mut owner = Vec::new();
+                owner.try_reserve_exact(size).map_err(|_| budget)?;
+                self.fragmented = Some((size, owner));
+                Ok(true)
+            }
+            2 if !fragment.is_empty() => {
+                let (size, owner) = self.fragmented.as_mut().ok_or(wire)?;
+                if fragment.len() > *size - owner.len() {
+                    return Err(wire);
+                }
+                owner.extend(fragment);
+                if owner.len() < *size {
+                    return Ok(true);
+                }
+                let (_, packet) = self.fragmented.take().ok_or(wire)?;
+                self.check_packet(&packet)
+            }
+            _ => Err(wire),
+        }
+    }
+
+    fn check_packet(&mut self, packet: &[u8]) -> Result<bool, ConformanceProjectionError> {
+        let wire = ConformanceProjectionError::Wire;
+        let budget = ConformanceProjectionError::Budget;
+        let tag = |bytes: [u8; 4]| {
+            let [a, b, c, d] = bytes;
+            Tag(u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]))
+        };
+        let mut rest = packet;
+        let element_tag = tag(take::<4>(&mut rest).ok_or(wire)?);
+        let vr = VR::from_binary(take::<2>(&mut rest).ok_or(wire)?).ok_or(wire)?;
+        let [blank, reserved] = take::<2>(&mut rest).ok_or(wire)?;
+        if blank > 1 || reserved != 0 {
+            return Err(wire);
+        }
+        let multiplicity = u32::from_le_bytes(take::<4>(&mut rest).ok_or(wire)?);
+        let len = u32::from_le_bytes(take::<4>(&mut rest).ok_or(wire)?);
+        let spp = u32::from_le_bytes(take::<4>(&mut rest).ok_or(wire)?);
+        let depth = usize::from(u16::from_le_bytes(take::<2>(&mut rest).ok_or(wire)?));
+        if take::<2>(&mut rest).ok_or(wire)? != [0, 0] || depth > crate::parse::MAX_SEQUENCE_DEPTH {
+            return Err(wire);
+        }
+        self.path.clear();
+        self.path.try_reserve_exact(depth).map_err(|_| budget)?;
+        for _ in 0..depth {
+            let sequence = tag(take::<4>(&mut rest).ok_or(wire)?);
+            let item = u32::from_le_bytes(take::<4>(&mut rest).ok_or(wire)?);
+            if item == 0 {
+                return Err(wire);
+            }
+            self.path.push(PathStep { sequence, item });
+        }
+        let text = ProjectedText::new(rest).ok_or(wire)?;
+        check_observation(
+            &mut self.state,
+            Observation {
+                tag: element_tag,
+                vr,
+                path: &self.path,
+                blank: blank != 0,
+                multiplicity,
+                header_len: (len != u32::MAX).then_some(len),
+                samples_per_pixel: u16::try_from(spp).ok(),
+                text,
+            },
+        );
+        Ok(!self.state.finding_limit_exceeded)
+    }
+
+    /// Produce the same complete bounded browser report as the native walk.
+    ///
+    /// # Errors
+    /// Returns the first exceeded report limit.
+    pub fn finish(mut self) -> Result<String, ConformanceReportLimit> {
+        if self.fragmented.is_some() || self.state.finding_limit_exceeded {
+            return Err(ConformanceReportLimit::Findings);
+        }
+        let modules = finish_observations(&mut self.state);
+        if self.state.finding_limit_exceeded {
+            return Err(ConformanceReportLimit::Findings);
+        }
+        self.state.finish(modules).bounded_json(BROWSER_JSON_LIMIT)
+    }
+}
+
+/// Validated variable-length strings borrowed from one observation.
+#[derive(Clone)]
+struct ProjectedText<'a> {
+    remaining: &'a [u8],
+    count: usize,
+}
+
+impl<'a> ProjectedText<'a> {
+    fn new(bytes: &'a [u8]) -> Option<Self> {
+        let mut remaining = bytes;
+        let mut count = 0;
+        while !remaining.is_empty() {
+            projected_part(&mut remaining)?;
+            count += 1;
+        }
+        Some(Self {
+            remaining: bytes,
+            count,
+        })
+    }
+}
+
+impl<'a> Iterator for ProjectedText<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let text = projected_part(&mut self.remaining)?;
+        self.count -= 1;
+        Some(text)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.count, Some(self.count))
+    }
+}
+
+impl ExactSizeIterator for ProjectedText<'_> {}
+
+fn projected_part<'a>(bytes: &mut &'a [u8]) -> Option<&'a str> {
+    let size = u32::from_le_bytes(take::<4>(bytes)?) as usize;
+    let (value, remaining) = bytes.split_at_checked(size)?;
+    *bytes = remaining;
+    std::str::from_utf8(value).ok()
+}
+
+fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
+    let (field, remainder) = bytes.split_first_chunk()?;
+    *bytes = remainder;
+    Some(*field)
 }
 
 fn value_is_blank<I, P>(vr: VR, value: &Value<I, P>) -> bool {
@@ -908,7 +1398,10 @@ fn value_is_blank<I, P>(vr: VR, value: &Value<I, P>) -> bool {
 /// Data Element Value and do not satisfy Type 1.
 fn primitive_blank_value(vr: VR, primitive: &PrimitiveValue) -> bool {
     match text_parts(primitive) {
-        Some(parts) => field_values(vr, parts).iter().all(|value| value.is_empty()),
+        Some(parts) => parts.split_last().is_none_or(|(last, earlier)| {
+            earlier.iter().all(String::is_empty)
+                && last.strip_suffix(pad_char(vr)).unwrap_or(last).is_empty()
+        }),
         None => primitive.multiplicity() == 0,
     }
 }
@@ -919,12 +1412,6 @@ fn value_count(vr: VR, primitive: &PrimitiveValue) -> u32 {
     // The walk skips a blank primitive before this is called, so the
     // measured count of a checked element is never 0 today.
     crate::metadata_rows::primitive_vm(vr, primitive)
-}
-
-fn first_text(primitive: &PrimitiveValue) -> Option<&str> {
-    text_parts(primitive)
-        .and_then(|parts| parts.first())
-        .map(String::as_str)
 }
 
 fn text_parts(primitive: &PrimitiveValue) -> Option<&[String]> {
@@ -1008,22 +1495,32 @@ fn binary_width(vr: VR) -> Option<u32> {
     }
 }
 
-fn check_text(state: &mut State, tag: Tag, path: &[PathStep], vr: VR, primitive: &PrimitiveValue) {
-    let Some(parts) = text_parts(primitive) else {
-        return;
-    };
+fn check_text(
+    state: &mut State,
+    tag: Tag,
+    path: &[PathStep],
+    vr: VR,
+    parts: impl ExactSizeIterator<Item = impl AsRef<str>>,
+) {
     let total = u32::try_from(parts.len()).unwrap_or(u32::MAX);
     // PS3.5 6.2 and 6.4. The parser has already split on backslash. One
     // function removes the pad from the last value. One part is the whole
     // field, so `valid_ui` applies that function.
     let one_ui = vr == VR::UI && parts.len() == 1;
-    let values = field_values(vr, parts);
-    for (index, part) in parts.iter().enumerate() {
+    for (index, part) in parts.enumerate() {
+        let part = part.as_ref();
+        if state.finding_limit_exceeded {
+            return;
+        }
         let number = u32::try_from(index.saturating_add(1)).unwrap_or(u32::MAX);
         let last_of_many = total > 1 && number == total;
         // PS3.5 6.4. A value of a multi-valued string may be empty. It is
         // still counted by multiplicity, and no grammar describes it.
-        let value = values.get(index).copied().unwrap_or(part.as_str());
+        let value = if number == total {
+            part.strip_suffix(pad_char(vr)).unwrap_or(part)
+        } else {
+            part
+        };
         if value.is_empty() {
             continue;
         }
@@ -1329,15 +1826,6 @@ fn repertoire_body(vr: VR, raw: &str) -> &str {
 fn ui_field_values(field: &str) -> Vec<&str> {
     let mut values: Vec<&str> = field.split('\\').collect();
     strip_field_pad(&mut values, '\0');
-    values
-}
-
-/// PS3.5 6.2 and 6.4. The values of a split character string Value Field,
-/// with at most one trailing pad removed from the last value only. The pad
-/// is NULL for UI and SPACE otherwise.
-fn field_values(vr: VR, parts: &[String]) -> Vec<&str> {
-    let mut values: Vec<&str> = parts.iter().map(String::as_str).collect();
-    strip_field_pad(&mut values, pad_char(vr));
     values
 }
 
@@ -1996,11 +2484,6 @@ fn modules_json(modules: &ModuleScope) -> String {
     }
 }
 
-fn findings_json(findings: &[ConformanceFinding]) -> String {
-    let rows = findings.iter().map(finding_json).collect::<Vec<_>>();
-    json_array(&rows)
-}
-
 fn finding_json(finding: &ConformanceFinding) -> String {
     let path = finding
         .path
@@ -2098,6 +2581,12 @@ fn json_array(items: &[String]) -> String {
 
 fn json_object(pairs: &[(&str, String)]) -> String {
     let mut out = String::from("{");
+    append_json_pairs(&mut out, pairs);
+    out.push('}');
+    out
+}
+
+fn append_json_pairs(out: &mut String, pairs: &[(&str, String)]) {
     for (index, (key, value)) in pairs.iter().enumerate() {
         if index > 0 {
             out.push(',');
@@ -2106,8 +2595,6 @@ fn json_object(pairs: &[(&str, String)]) -> String {
         out.push(':');
         out.push_str(value);
     }
-    out.push('}');
-    out
 }
 
 fn tag_text(tag: Tag) -> String {

@@ -35,6 +35,7 @@
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
+import { CONFORMANCE_SCOPE } from "../../../packages/core/src/conformance.js";
 
 /** The exact leaf URLs the worker imports, and the glue URL it lazy-loads. */
 const BULK_URL = "/lib/ocelli-core/bulk.js";
@@ -43,6 +44,9 @@ const LOAD_URL = "/lib/ocelli-core/load.js";
 const OPTIONS_URL = "/lib/ocelli-core/options.js";
 const ERROR_URL = "/lib/ocelli-core/ocelli-error.js";
 const GLUE_URL = "/lib/ocelli-wasm-decode/ocelli_wasm.js";
+const WAVEFORM_GLUE_URL = "/lib/ocelli-wasm-waveform/ocelli_wasm.js";
+const CHECKS_GLUE_URL = "/lib/ocelli-wasm-checks/ocelli_wasm.js";
+const CONFORMANCE_URL = "/lib/ocelli-core/conformance.js";
 
 /** The worker module, imported through a plain string variable so the raw
  * JavaScript file needs no declaration stub in this slice. */
@@ -135,7 +139,8 @@ interface GlueConfig {
   bulkTicket?: () => number;
   stagePresets?: () => unknown;
   stageKind?: () => unknown;
-  waveformStaged?: (study: string, series: string, instance: string) => number;
+  waveformFinish?: () => number;
+  waveformGetPointer?: () => number;
   waveformPointer?: number;
   waveformBytes?: Uint8Array;
   aspectRecord?: Uint8Array;
@@ -263,11 +268,6 @@ function makeGlue(config: GlueConfig = {}): GlueFixture {
         return config.frames ?? FRAMES;
       }),
     stage_kind: () => { calls.push("stage_kind"); return config.stageKind === undefined ? 0 : config.stageKind(); },
-    waveform_staged: (study: string, series: string, instance: string) => {
-      calls.push("waveform_staged");
-      return config.waveformStaged ? config.waveformStaged(study, series, instance) : (config.waveformBytes?.byteLength ?? 12);
-    },
-    waveform_ptr: () => { calls.push("waveform_ptr"); return config.waveformPointer ?? 24576; },
     stage_presets_json: () => {
       calls.push("stage_presets_json");
       return config.stagePresets === undefined ? "[]" : config.stagePresets();
@@ -335,7 +335,7 @@ function realmSelf(): WorkerRealm {
 /** The per-test collector the stubbed realm's postMessage pushes into. */
 let selfPosts: SelfPost[] = [];
 
-async function boot(glue: Record<string, unknown>, pendingLibrary?: (realm: WorkerRealm) => void, generationSeed?: number): Promise<WorkerRealm> {
+async function boot(glue: Record<string, unknown>, pendingLibrary?: (realm: WorkerRealm) => void, generationSeed?: number, checks: Record<string, unknown> = {}): Promise<WorkerRealm> {
   vi.resetModules();
   selfPosts = [];
   vi.doMock(BULK_URL, async () => {
@@ -347,6 +347,9 @@ async function boot(glue: Record<string, unknown>, pendingLibrary?: (realm: Work
   vi.doMock(OPTIONS_URL, async () => await vi.importActual("../../../packages/core/src/options.js"));
   vi.doMock(ERROR_URL, async () => await vi.importActual("../../../packages/core/src/ocelli-error.js"));
   vi.doMock(GLUE_URL, () => glue);
+  vi.doMock(WAVEFORM_GLUE_URL, () => waveformOwners.get(glue) ?? {});
+  vi.doMock(CHECKS_GLUE_URL, () => checks);
+  vi.doMock(CONFORMANCE_URL, async () => await vi.importActual("../../../packages/core/src/conformance.js"));
   vi.stubGlobal("self", {
     onmessage: null,
     postMessage: (message: unknown, transfer?: Transferable[]) => {
@@ -444,9 +447,10 @@ async function waitRefusal(code: string, id?: number): Promise<Record<string, un
 async function bootStaged(
   fixture: GlueFixture,
   id = 1,
+  checks?: Record<string, unknown>,
 ): Promise<{ realm: WorkerRealm; port: unknown; portCalls: PortCall[] }> {
   const made = makePort();
-  const realm = await boot(fixture.glue);
+  const realm = await boot(fixture.glue, undefined, undefined, checks);
   send(realm, stageMessage({ id, port: made.port }));
   const reply = await waitReply(id, "status");
   expect(reply.ok).toBe(true);
@@ -863,6 +867,43 @@ describe("the decode worker's port and lifecycle", () => {
     await waitReply(6, "facts");
     expect(second.calls).toHaveLength(0);
     expect(made.calls.length).toBe(4);
+  });
+
+  it("keeps the source and facts after reconstruction workspace contention", async () => {
+    const fixture = makeGlue();
+    const decode = fixture.glue.decode_staged as (frame: number) => number;
+    let busy = false;
+    fixture.glue.decode_staged = (frame: number) => {
+      if (busy) {
+        fixture.calls.push(`decode_staged:${frame}`);
+        throw "reconstruction-busy";
+      }
+      return decode(frame);
+    };
+    const { realm, portCalls } = await bootStaged(fixture);
+    const request = { kind: "decode", generation: 1, frame: 0, ...DECODE_IDENTITY };
+    send(realm, { ...request, id: 2 });
+    const applied = await waitReply(2, "facts");
+    const publications = portCalls.length;
+    const calls = fixture.calls.length;
+
+    busy = true;
+    send(realm, { ...request, id: 3 });
+    expect(await waitRefusal("reconstruction-busy", 3)).toEqual({
+      kind: "status", id: 3, ok: false, code: "reconstruction-busy",
+    });
+    expect(fixture.calls.slice(calls)).toEqual(["decode_staged:0"]);
+    expect(portCalls).toHaveLength(publications);
+
+    send(realm, { kind: "facts", id: 4, frame: 0 });
+    expect(await waitReply(4, "facts")).toEqual({ ...applied, id: 4 });
+    send(realm, { kind: "status", id: 5 });
+    expect(await waitReply(5, "status")).toMatchObject({ staged: true, poisoned: false, generation: 1 });
+
+    busy = false;
+    send(realm, { ...request, id: 6 });
+    expect(await waitReply(6, "facts")).toEqual({ ...applied, id: 6 });
+    expect(portCalls).toHaveLength(publications + 2);
   });
 
   it("answers a status request with plain bounded state", async () => {
@@ -1449,7 +1490,44 @@ it("rejects unknown wire codes, stale perframe identity and nonunit fallback met
 });
 
 const WAVEFORM_STAGE_CODES = ["waveform-record", "waveform-class", "waveform-groups", "waveform-interpretation", "waveform-channels", "waveform-count", "waveform-too-large", "waveform-truncated", "waveform-extra", "waveform-frequency", "waveform-skew", "waveform-bits-stored", "waveform-sign-bits", "waveform-calibration", "waveform-vr"];
-function waveformGlue(config: GlueConfig = {}) { return makeGlue({ frames: 1, stageKind: () => 1, ...config }); }
+const waveformOwners = new WeakMap<Record<string, unknown>, Record<string, unknown>>();
+function waveformGlue(config: GlueConfig = {}) {
+  const fixture = makeGlue({ frames: 1, stageKind: () => 1, ...config });
+  const memory = { buffer: new ArrayBuffer(MEMORY_BYTES) };
+  const bytes = config.waveformBytes ?? Uint8Array.from([87,70,77,49,4,0,0,0,32,32,32,32]);
+  new Uint8Array(memory.buffer, 24576, bytes.length).set(bytes);
+  const calls: string[] = [];
+  const module = {
+    default: () => ({ memory }),
+    install_panic_hook: () => {},
+    waveform_start: () => { calls.push("waveform_start"); return true; },
+    waveform_feed: (kind: number, tag: number, fragment: Uint8Array) => {
+      calls.push("waveform_feed");
+      expect([kind, tag, ...fragment]).toEqual([0, 1, 12, 34]);
+      return true;
+    },
+    waveform_finish: (parseCount: number, bigEndian: boolean) => {
+      calls.push("waveform_finish"); expect(parseCount).toBe(1); expect(bigEndian).toBe(false);
+      return config.waveformFinish?.() ?? bytes.length;
+    },
+    waveform_ptr: () => {
+      calls.push("waveform_ptr");
+      return config.waveformGetPointer?.() ?? config.waveformPointer ?? 24576;
+    },
+    release_waveform: () => { calls.push("release_waveform"); return 1; },
+  };
+  fixture.glue.waveform_project_staged = (study: string, series: string, instance: string,
+      receive: (kind: number, tag: number, pointer: number, length: number) => boolean) => {
+    expect({ study, series, instance }).toEqual(DECODE_IDENTITY);
+    fixture.calls.push("waveform_project_staged");
+    const source = fixture.glue.memory as { buffer: ArrayBuffer };
+    new Uint8Array(source.buffer, SLOT_PTR, 2).set([12, 34]);
+    expect(receive(0, 1, SLOT_PTR, 2)).toBe(true);
+    return 2;
+  };
+  waveformOwners.set(fixture.glue, module);
+  return { ...fixture, waveformCalls: calls, waveformMemory: memory, waveformModule: module };
+}
 function decodeMessage(id: number, generation = 1, overrides: Record<string, unknown> = {}) {
   return { kind: "decode", id, generation, frame: 0, ...DECODE_IDENTITY, ...overrides };
 }
@@ -1457,9 +1535,7 @@ function decodeMessage(id: number, generation = 1, overrides: Record<string, unk
 describe("native-owned waveform decoder source", () => {
   it("transfers one fresh bounded record only to the port and requalifies UIDs on later requests", async () => {
     const bytes = Uint8Array.from([87,70,77,49,4,0,0,0,32,32,32,32]);
-    const fixture = waveformGlue({ waveformBytes: bytes, waveformStaged: (_s, _r, instance) => {
-      if (instance !== IDENTITY.instance) throw "wrong-uid"; return bytes.byteLength;
-    } });
+    const fixture = waveformGlue({ waveformBytes: bytes });
     const { realm, portCalls } = await bootStaged(fixture);
     expect(await waitReply(1, "status")).toMatchObject({ sourceKind: 1, frames: 1, generation: 1, presets: [] });
     send(realm, decodeMessage(11)); await vi.waitFor(() => expect(portCalls).toHaveLength(1));
@@ -1467,12 +1543,12 @@ describe("native-owned waveform decoder source", () => {
     expect(Object.keys(held.message).sort()).toEqual(["buffer", "decodeGeneration", "frame", "id", "kind"]);
     expect(held.message).toMatchObject({ kind: "waveform", id: 11, frame: 0, decodeGeneration: 1 });
     expect(held.transfer).toEqual([held.message.buffer]); expect(new Uint8Array(held.message.buffer as ArrayBuffer)).toEqual(bytes);
-    new Uint8Array((fixture.glue.memory as { buffer: ArrayBuffer }).buffer, 24576, bytes.length).fill(99);
+    new Uint8Array(fixture.waveformMemory.buffer, 24576, bytes.length).fill(99);
     expect(new Uint8Array(held.message.buffer as ArrayBuffer)).toEqual(bytes);
     send(realm, decodeMessage(13, 1, { instance: "2.25.999" })); await waitRefusal("wrong-uid", 13);
     send(realm, decodeMessage(15)); expect(await waitReply(15, "status")).toMatchObject({ ok: true, sourceKind: 1, generation: 1 });
-    expect(portCalls).toHaveLength(1); expect(fixture.calls.filter(c => c === "waveform_staged")).toHaveLength(3);
-    expect(fixture.calls.filter(c => c === "waveform_ptr")).toHaveLength(1);
+    expect(portCalls).toHaveLength(1); expect(fixture.calls.filter(c => c === "waveform_project_staged")).toHaveLength(1);
+    expect(fixture.waveformCalls.filter(c => c === "waveform_ptr")).toHaveLength(1);
     expect(fixture.calls.some(c => c.startsWith("decode_staged") || c === "facts_ptr" || c.startsWith("display_aspect"))).toBe(false);
     expect(selfPosts.every(entry => !containsBuffer(entry.message) && entry.transfer === undefined)).toBe(true);
   });
@@ -1494,19 +1570,112 @@ describe("native-owned waveform decoder source", () => {
     const before = fixture.calls.length; send(realm, decodeMessage(9, 1, { frame: 1 })); await waitRefusal("frame", 9); expect(fixture.calls).toHaveLength(before);
     send(realm, decodeMessage(11)); await waitRefusal("decode", 11); expect(made.calls).toHaveLength(0);
     send(realm, decodeMessage(13)); await vi.waitFor(() => expect(made.calls).toHaveLength(1));
-    expect(fixture.calls.filter(c => c === "waveform_ptr")).toHaveLength(2);
+    expect(fixture.waveformCalls.filter(c => c === "waveform_ptr")).toHaveLength(2);
   });
 
-  it("cleans every exact known native waveform-stage refusal without fake native release or stale ticket", async () => {
+  it("cleans every exact known optional waveform-stage refusal and the parsed source without a stale ticket", async () => {
     for (const code of WAVEFORM_STAGE_CODES) {
       let first = true;
-      const fixture = waveformGlue({ stageBody: () => { if (first) { first = false; throw code; } return 1; } });
+      const fixture = waveformGlue({ waveformFinish: () => { if (first) { first = false; throw code; } return 12; } });
       const realm = await boot(fixture.glue); send(realm, stageMessage()); await waitRefusal(code, 1);
       send(realm, releaseMessage({ id: 2, generation: 0 })); expect(await waitReply(2, "status")).toMatchObject({ released: false, staged: false });
-      expect(fixture.calls).not.toContain("release_body");
+      expect(fixture.calls.filter(c => c === "release_body")).toHaveLength(1);
+      expect(fixture.waveformCalls.filter(c => c === "release_waveform")).toHaveLength(1);
       send(realm, stageMessage({ id: 3 })); expect(await waitReply(3, "status")).toMatchObject({ sourceKind: 1, generation: 1 });
       expect(fixture.calls.some(c => c.startsWith("release_bulk"))).toBe(false);
     }
+  });
+
+  it("rolls back a pending waveform when its optional module fails to load and admits a fresh retry", async () => {
+    const fixture = waveformGlue();
+    const retry = { ...fixture.waveformModule };
+    fixture.waveformModule.default = () => { throw new Error("synthetic optional load failure"); };
+    vi.doMock(WAVEFORM_GLUE_URL + "#1", () => retry);
+    const realm = await boot(fixture.glue);
+    send(realm, stageMessage()); await waitRefusal("CoreLoadFailed", 1);
+    expect(fixture.calls).toContain("release_body");
+    expect(fixture.calls).not.toContain("waveform_project_staged");
+    expect(fixture.waveformCalls).toEqual([]);
+    send(realm, { kind: "status", id: 2 });
+    expect(await waitReply(2, "status")).toMatchObject({ staged: false, generation: 0, poisoned: false });
+    send(realm, stageMessage({ id: 3 }));
+    expect(await waitReply(3, "status")).toMatchObject({ staged: true, generation: 1, sourceKind: 1 });
+    expect(fixture.waveformCalls).toEqual(["waveform_start", "waveform_feed", "waveform_finish"]);
+    vi.doUnmock(WAVEFORM_GLUE_URL + "#1");
+  });
+
+  it("retries an unconfirmed optional release after the ordinary stage marker is retired", async () => {
+    const fixture = waveformGlue();
+    const { realm, portCalls } = await bootStaged(fixture);
+    let releases = 0;
+    fixture.waveformModule.release_waveform = () => ++releases === 1 ? 0 : 1;
+    send(realm, releaseMessage({ id: 2 }));
+    await waitRefusal("ExportUnavailable", 2);
+    send(realm, decodeMessage(9));
+    await waitRefusal("wrong-uid", 9);
+    expect(portCalls).toEqual([]);
+    send(realm, releaseMessage({ id: 3 }));
+    expect(await waitReply(3, "status")).toMatchObject({ released: true, staged: false });
+    send(realm, releaseMessage({ id: 4 }));
+    expect(await waitReply(4, "status")).toMatchObject({ released: false });
+    expect(releases).toBe(2);
+    expect(fixture.calls.filter(c => c === "release_body")).toHaveLength(1);
+    send(realm, stageMessage({ id: 5 }));
+    expect(await waitReply(5, "status")).toMatchObject({ staged: true, generation: 2, sourceKind: 1 });
+  });
+
+  it("keeps a body-only waveform exclusive until its optional release is confirmed", async () => {
+    const fixture = waveformGlue();
+    const report = JSON.stringify({
+      scope: CONFORMANCE_SCOPE, edition: "2026d",
+      modules: { evaluated: false, sopClass: null, sopClassNote: null },
+      counts: { elements: 4, notCheckedUn: 0 }, findings: [],
+    });
+    const reportBytes = new TextEncoder().encode(report);
+    const memory = { buffer: new ArrayBuffer(MEMORY_BYTES) };
+    new Uint8Array(memory.buffer, 24576, reportBytes.length).set(reportBytes);
+    let checksLoaded = 0, releases = 0;
+    const checks = {
+      default: () => { checksLoaded++; return { memory }; }, install_panic_hook: () => {},
+      checks_alloc: () => SLOT_PTR, checks_ticket: () => TICKET,
+      checks_part10: () => reportBytes.length, checks_ptr: () => 24576,
+      release_checks: () => 1,
+    };
+    const realm = await boot(fixture.glue, undefined, undefined, checks);
+    send(realm, stageMessage());
+    expect(await waitReply(1, "status")).toMatchObject({ staged: true, sourceKind: 1 });
+    fixture.waveformModule.release_waveform = () => ++releases === 1 ? 0 : 1;
+    send(realm, releaseMessage({ id: 2 }));
+    await waitRefusal("ExportUnavailable", 2);
+    send(realm, { kind: "checks-part10", id: 3, body: new ArrayBuffer(8) });
+    await vi.waitFor(() => {
+      expect(selfPosts.find(post => post.message.id === 3)?.message)
+        .toEqual({ id: 3, kind: "status", ok: false, code: "staged" });
+    });
+    expect(checksLoaded).toBe(0);
+
+    send(realm, releaseMessage({ id: 4 }));
+    expect(await waitReply(4, "status")).toMatchObject({ released: true });
+    send(realm, { kind: "checks-part10", id: 5, body: new ArrayBuffer(8) });
+    expect(await waitReply(5, "checks-part10")).toEqual({ kind: "checks-part10", id: 5, report });
+    expect(checksLoaded).toBe(1);
+  });
+
+  it("waits for committed optional retirement before allocating a replacement waveform", async () => {
+    const fixture = waveformGlue();
+    const { realm } = await bootStaged(fixture);
+    let releases = 0;
+    fixture.waveformModule.release_waveform = () => ++releases === 1 ? 0 : 1;
+    const countAlloc = () => fixture.calls.filter(c => c.startsWith("alloc:")).length;
+    const before = countAlloc();
+    send(realm, stageMessage({ id: 2 }));
+    await waitRefusal("ExportUnavailable", 2);
+    expect(countAlloc()).toBe(before);
+    send(realm, stageMessage({ id: 3 }));
+    expect(await waitReply(3, "status")).toMatchObject({ staged: true, generation: 2, sourceKind: 1 });
+    expect(countAlloc()).toBe(before + 1);
+    expect(releases).toBe(2);
+    expect(fixture.calls.filter(c => c === "release_body")).toHaveLength(1);
   });
 
   it("preserves nativeOwned after provisional waveform readiness cleanup returns0, then confirms release1", async () => {
@@ -1548,34 +1717,50 @@ describe("native-owned waveform decoder source", () => {
     send(realm, releaseMessage({ id: 6, generation: 4294967295 })); expect(await waitReply(6, "status")).toMatchObject({ released: false });
   });
 
-  it("poisons a waveform getter RuntimeError without any cleanup export afterwards", async () => {
-    const fixture = waveformGlue({ waveformStaged: () => { throw new WebAssembly.RuntimeError("synthetic unit failure"); } });
-    const { realm } = await bootStaged(fixture); send(realm, decodeMessage(11)); await waitTrap(1);
-    const before = fixture.calls.slice(); send(realm, releaseMessage({ id: 3 })); await waitTrap(2); expect(fixture.calls).toEqual(before);
-    expect(fixture.calls).not.toContain("waveform_ptr"); expect(fixture.calls).not.toContain("release_body");
+  it("isolates a waveform getter stop and still releases the ordinary stage marker", async () => {
+    const fixture = waveformGlue({ waveformGetPointer: () => { throw new WebAssembly.RuntimeError("synthetic unit failure"); } });
+    const { realm } = await bootStaged(fixture); send(realm, decodeMessage(11)); await waitRefusal("CoreLoadFailed", 11);
+    send(realm, releaseMessage({ id: 3 }));
+    expect(await waitReply(3, "status")).toMatchObject({ released: true, staged: false, poisoned: false });
+    expect(fixture.waveformCalls).not.toContain("release_waveform");
+    expect(fixture.calls.filter(c => c === "release_body")).toHaveLength(1);
   });
 });
 
 describe("bounded waveform wire copying", () => {
-  it("reads the fresh memory buffer after native UID export rather than a cached pre-export view", async () => {
+  it("reads the optional owner's fresh memory after reading the record address", async () => {
     const expected = Uint8Array.from([87,70,77,49,4,0,0,0,32,32,32,32]);
-    const fixture = waveformGlue({ waveformStaged: () => {
+    const fixture = waveformGlue({ waveformGetPointer: () => {
       const replacement = new ArrayBuffer(MEMORY_BYTES * 2);
       new Uint8Array(replacement, 24576, expected.length).set(expected);
-      (fixture.glue.memory as { buffer: ArrayBuffer }).buffer = replacement;
-      return expected.length;
+      fixture.waveformMemory.buffer = replacement;
+      return 24576;
     } });
     const { realm, portCalls } = await bootStaged(fixture); send(realm, decodeMessage(11));
     await vi.waitFor(() => expect(portCalls).toHaveLength(1)); expect(new Uint8Array(portCalls[0]!.message.buffer as ArrayBuffer)).toEqual(expected);
   });
 
-  it("refuses every invalid scalar range before copying or consuming transfer", async () => {
-    const cases: [number, number][] = [[0,24576], [-1,24576], [NaN,24576], [67108865,24576], [12,0], [12,4294967296], [12,MEMORY_BYTES - 4]];
-    for (const [length, pointer] of cases) {
+  it("refuses every invalid length before stage publication and accepts a normal same-source retry", async () => {
+    for (const length of [0, -1, NaN, 67108865]) {
       let size = length;
-      const fixture = waveformGlue({ waveformStaged: () => size, waveformPointer: pointer });
-      const { realm, portCalls } = await bootStaged(fixture); send(realm, decodeMessage(11)); await waitRefusal("waveform-record", 11); expect(portCalls).toHaveLength(0);
-      size = 12; fixture.glue.waveform_ptr = () => 24576;
+      const fixture = waveformGlue({ waveformFinish: () => size });
+      const realm = await boot(fixture.glue);
+      send(realm, stageMessage()); await waitRefusal("waveform-record", 1);
+      expect(fixture.waveformCalls).not.toContain("waveform_ptr");
+      size = 12;
+      send(realm, stageMessage({ id: 2 }));
+      expect(await waitReply(2, "status")).toMatchObject({ generation: 1, sourceKind: 1 });
+    }
+  });
+
+  it("rejects invalid optional record addresses without consuming the transfer and allows a retry", async () => {
+    for (const pointer of [0, 4294967296, MEMORY_BYTES - 4]) {
+      let address = pointer;
+      const fixture = waveformGlue({ waveformGetPointer: () => address });
+      const { realm, portCalls } = await bootStaged(fixture);
+      send(realm, decodeMessage(11)); await waitRefusal("waveform-record", 11);
+      expect(portCalls).toHaveLength(0);
+      address = 24576;
       send(realm, decodeMessage(13)); await vi.waitFor(() => expect(portCalls).toHaveLength(1));
     }
   });
@@ -1856,5 +2041,182 @@ describe("the decode worker's metadata rows", () => {
     expect(await waitRefusal("attribute", 5)).toEqual({ kind: "status", ok: false, code: "attribute", id: 5 });
     expect(fixture.calls.slice(afterStage)).toEqual(["metadata", "metadata_ptr", "release_metadata", "facts_ptr"]);
     expect(selfPosts.some((entry) => entry.message.kind === "metadata")).toBe(false);
+  });
+});
+
+describe("the decode worker's conformance report", () => {
+  const REPORT_PTR = 32768;
+  const REPORT = JSON.stringify({
+    scope: CONFORMANCE_SCOPE, edition: "2026d",
+    modules: { evaluated: false, sopClass: null, sopClassNote: null },
+    counts: { elements: 4, notCheckedUn: 0 },
+    findings: [],
+  });
+  const BODY = new Uint8Array([1, 3, 7, 9]);
+
+  const PACKET = new Uint8Array([31, 37, 41]);
+
+  function mockReport(raw = REPORT, length?: number) {
+    const buffer = new ArrayBuffer(65536);
+    const bytes = new TextEncoder().encode(raw);
+    new Uint8Array(buffer, REPORT_PTR, bytes.length).set(bytes);
+    const calls: string[] = [];
+    const glue = {
+      default: () => ({ memory: { buffer } }),
+      install_panic_hook: () => {},
+      checks_alloc: (size: number) => {
+        calls.push(`checks_alloc:${size}`);
+        return SLOT_PTR;
+      },
+      checks_ticket: () => {
+        calls.push("checks_ticket");
+        return TICKET;
+      },
+      checks_part10: (ticket: number, len: number) => {
+        calls.push("checks_part10");
+        expect(ticket).toBe(TICKET);
+        expect(len).toBe(BODY.length);
+        expect(new Uint8Array(buffer, SLOT_PTR, len)).toEqual(BODY);
+        return bytes.length;
+      },
+      checks_start: () => {
+        calls.push("checks_start");
+        return true;
+      },
+      checks_observe: (kind: number, packet: Uint8Array) => {
+        calls.push("checks_observe");
+        expect(kind).toEqual(0);
+        expect(packet).toEqual(PACKET);
+        return true;
+      },
+      checks_finish: () => {
+        calls.push("checks_finish");
+        return length ?? bytes.length;
+      },
+      checks_ptr: () => {
+        calls.push("checks_ptr");
+        return REPORT_PTR;
+      },
+      release_checks: () => {
+        calls.push("release_checks");
+        return 1;
+      },
+    };
+    return { calls, glue };
+  }
+
+  function mockProjection(fixture: GlueFixture) {
+    fixture.glue.checks_project_staged = (study: string, series: string, instance: string, receive: (kind: number, ptr: number, len: number) => boolean) => {
+      fixture.calls.push("checks_project_staged");
+      if (study !== IDENTITY.study || series !== IDENTITY.series || instance !== IDENTITY.instance) throw "wrong-uid";
+      const memory = fixture.glue.memory as { buffer: ArrayBuffer };
+      new Uint8Array(memory.buffer, SLOT_PTR, PACKET.length).set(PACKET);
+      expect(receive(0, SLOT_PTR, PACKET.length)).toBe(true);
+    };
+  }
+
+  it("consumes the local body in the lazy report module and never loads the decoder", async () => {
+    const fixture = makeGlue();
+    const reporter = mockReport();
+    const realm = await boot(fixture.glue, undefined, undefined, reporter.glue);
+    expect(reporter.calls).toEqual([]);
+    for (const id of [10, 11]) {
+      send(realm, { kind: "checks-part10", id, body: BODY.buffer });
+      expect(await waitReply(id, "checks-part10")).toEqual({ kind: "checks-part10", id, report: REPORT });
+    }
+    const actions = [`checks_alloc:${BODY.length}`, "checks_ticket", "checks_part10", "checks_ptr", "release_checks"];
+    expect(reporter.calls).toEqual([...actions, ...actions]);
+    expect(fixture.inits()).toBe(0);
+  });
+
+  it("keeps a staged source intact across stale checks, refused identity, and a borrowed observation", async () => {
+    const fixture = makeGlue();
+    const reporter = mockReport();
+    mockProjection(fixture);
+    const { realm, portCalls } = await bootStaged(fixture, 1, reporter.glue);
+    const initial = fixture.calls.length;
+    const request = { kind: "checks-staged", decodeGeneration: 1, ...DECODE_IDENTITY };
+    send(realm, { ...request, id: 9, decodeGeneration: 0 });
+    await waitRefusal("InvalidValue", 9);
+    send(realm, { kind: "checks-part10", id: 10, body: BODY.buffer });
+    await waitRefusal("staged", 10);
+    expect(fixture.calls.slice(initial)).toEqual([]);
+    expect(reporter.calls).toEqual([]);
+    send(realm, { ...request, id: 11, instance: "2.25.19" });
+    await waitRefusal("wrong-uid", 11);
+    send(realm, { ...request, id: 12 });
+    expect(await waitReply(12, "checks-staged")).toEqual({ ...request, id: 12, report: REPORT });
+    expect(fixture.calls.slice(initial)).toEqual(["checks_project_staged", "checks_project_staged"]);
+    expect(reporter.calls).toEqual([
+      "checks_start", "release_checks",
+      "checks_start", "checks_observe", "checks_finish", "checks_ptr", "release_checks",
+    ]);
+    expect(portCalls).toEqual([]);
+    send(realm, { kind: "release", id: 13, generation: 1 });
+    await waitReply(13, "status");
+    const released = fixture.calls.length;
+    send(realm, { ...request, id: 14 });
+    await waitRefusal("not-staged", 14);
+    expect(fixture.calls.slice(released)).toEqual([]);
+  });
+
+  it("refuses over-budget and malformed native results and frees each held report", async () => {
+    for (const [raw, length, code] of [
+      [REPORT, 2 * 1024 * 1024 + 1, "report-budget"],
+      ["{", 1, "attribute"],
+    ] as const) {
+      const fixture = makeGlue();
+      const reporter = mockReport(raw, length);
+      mockProjection(fixture);
+      const { realm } = await bootStaged(fixture, 1, reporter.glue);
+      send(realm, { kind: "checks-staged", id: 9, decodeGeneration: 1, ...DECODE_IDENTITY });
+      await waitRefusal(code, 9);
+      expect(reporter.calls.slice(-2)).toEqual(length === 1 ? ["checks_ptr", "release_checks"] : ["checks_finish", "release_checks"]);
+    }
+  });
+
+  it("forwards the report budget refusal only from a Checks request", async () => {
+    const fixture = makeGlue({ decodeStaged: () => { throw "report-budget"; } });
+    const reporter = mockReport();
+    mockProjection(fixture);
+    reporter.glue.checks_finish = () => { throw "report-budget"; };
+    const { realm, portCalls } = await bootStaged(fixture, 1, reporter.glue);
+    send(realm, { kind: "decode", id: 9, generation: 1, frame: 0, ...DECODE_IDENTITY });
+    await waitRefusal("decode", 9);
+    send(realm, { kind: "checks-staged", id: 10, decodeGeneration: 1, ...DECODE_IDENTITY });
+    await waitRefusal("report-budget", 10);
+    expect(portCalls).toEqual([]);
+  });
+
+  it("retries a stopped optional Checks module without retiring the staged decoder", async () => {
+    const fixture = makeGlue();
+    mockProjection(fixture);
+    const stopped = mockReport();
+    stopped.glue.checks_observe = () => { throw new WebAssembly.RuntimeError("optional checker stopped"); };
+    const retry = mockReport();
+    vi.doMock(CHECKS_GLUE_URL + "#1", () => retry.glue);
+    const { realm } = await bootStaged(fixture, 1, stopped.glue);
+    const request = { kind: "checks-staged", decodeGeneration: 1, ...DECODE_IDENTITY };
+    send(realm, { ...request, id: 9 });
+    await waitRefusal("CoreLoadFailed", 9);
+    expect(stopped.calls).toEqual(["checks_start"]);
+    send(realm, { ...request, id: 10 });
+    expect(await waitReply(10, "checks-staged")).toEqual({ ...request, id: 10, report: REPORT });
+    expect(retry.calls).toEqual(["checks_start", "checks_observe", "checks_finish", "checks_ptr", "release_checks"]);
+    expect(fixture.inits()).toBe(1);
+    expect(fixture.calls).not.toContain("release_body");
+    vi.doUnmock(CHECKS_GLUE_URL + "#1");
+  });
+
+  it("refuses invalid request fields and a released stage without loading the decoder", async () => {
+    const fixture = makeGlue();
+    const realm = await boot(fixture.glue);
+    send(realm, { kind: "checks-part10", id: 1, body: BODY });
+    await waitRefusal("InvalidValue", 1);
+    send(realm, { kind: "checks-part10", id: 2, body: BODY.buffer, study: "2.25.4" });
+    await waitRefusal("UnknownOption", 2);
+    send(realm, { kind: "checks-staged", id: 3, decodeGeneration: 0, ...DECODE_IDENTITY });
+    await waitRefusal("not-staged", 3);
+    expect(fixture.inits()).toBe(0);
   });
 });

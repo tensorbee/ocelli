@@ -31,33 +31,17 @@
 //   reset     a second open of the series forgets the first open's reports
 //   library   with the library build answering 404 the section reads the
 //             library sentence, the badge stays hidden, nothing is asked
-//   failed    a failed request leaves the badge hidden, the section reads
-//             "the checks could not be read", the headers table still fills
-//   gone      a /conformance that always answers 410 is asked twice, by id
-//             and then by body, with no `POST /file`, then never again
-//   held      the first reply is held while a second folder opens, and the
-//             second open's reproducer is still asked for and shows 4
-//   aborted   an abandoned open leaves no half state, and a stale check
-//             whose held /conformance request ends aborted after a further
-//             open is dropped by the generation check, the loop reads the
-//             new open's due and its report is still asked for. The base
-//             row's null-entry observation is retired: no async step
-//             remains between the loop's generation capture and the
-//             refusal that returns null, because the loop tests openFiles
-//             immediately before it captures the generation and every
-//             file of an open is posted and its id cached before the
-//             first check can run, so the /file post that could refuse
-//             across an open never happens
-//   colour    an RGB reproducer draws its literal three-channel pixel, and
-//             the badge reads 4 without the sheet being opened
-//   refused   the same for a reproducer whose Pixel Data is too short
+//   failed    a missing decode wasm gives a fixed refusal. Headers and the
+//             drawn frame remain usable, and an explicit retry succeeds
+//   held      hold a real worker report while opening a different folder.
+//             Its retired callback cannot change the new badge or sheet
+//   colour    RGB draws its literal channels and produces the same report
+//   refused   the report still appears when Pixel Data is too short
 //
-// Without the library build, `npm run build`, the local process does not
-// serve `@ocelli/core`. Then only the unbuilt step runs: the section reads
-// the library sentence, the badge stays hidden, nothing is asked for and the
-// frame is drawn. CI runs that branch. Which branch ran is printed.
+// Without the conformance reader build the unbuilt branch verifies the
+// named refusal, the canvas and native Headers before any worker starts.
 //
-// It starts the viewer with OCELLI_PORT=0, reads the URL it prints and stops
+//// It starts the viewer with OCELLI_PORT=0, reads the URL it prints and stops
 // it by its PID, through tools/bench's pinned Playwright.
 // `bin/ocelli.sh gate viewer-browser` runs it after marks.mjs.
 
@@ -69,6 +53,7 @@ import { fileURLToPath } from "node:url";
 
 import { ensureViewerBinary, longEl, shortEl, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
+import { createChecksRun } from "./checks-case-receipts.mjs";
 
 // The scope sentence, read from the tracked mirror of `ocelli-dicom`'s
 // constant, so this check needs no library build.
@@ -82,8 +67,7 @@ const CT = "1.2.840.10008.5.1.4.1.1.2";
 const FILES = 6;
 const DELAY_MS = 300;
 const LIBRARY_SENTENCE = "The checks need the library build. Run npm run build in the repository, then start the viewer again.";
-const DCMJS_SENTENCE = "The checks need dcmjs, which the library imports. Run npm ci in the repository, then start the viewer again.";
-const UNREAD = "the checks could not be read";
+const DECODER_SENTENCE = "The Checks decoder is unavailable. Try opening Headers again.";
 const EXPECTED_ROWS = [
   ["(0008,0018)", "SOPInstanceUID", "TYPE1-EMPTY", "PS3.5 7.4.1"],
   ["(0008,0060)", "Modality", "TYPE1-EMPTY", "PS3.5 7.4.1"],
@@ -193,34 +177,54 @@ function writeFolder(folder) {
   for (let instance = 1; instance <= FILES; instance += 1) {
     writeFileSync(join(folder, "series", `c${instance}.dcm`), ctFile(instance, instance === 1));
   }
+  mkdirSync(join(folder, "valid"));
+  writeFileSync(join(folder, "valid", "valid.dcm"), ctFile(2, false));
   for (const variant of ["colour", "refused"]) {
     mkdirSync(join(folder, variant));
     writeFileSync(join(folder, variant, `${variant}.dcm`), ctFile(1, true, variant));
   }
 }
 
-// Before the page's own script, so every `/conformance` fetch and every
-// paint of cell 0 is seen. The wrapper reads the page's `filePostsOpen` and
-// `thumbRuns` when it is called, by which time the page script has declared
-// them.
+// Observe the real worker and transfers before the page's script runs.
 function instrument() {
-  window.__checks = { asked: [], paints: [] };
+  const trace = { asked: [], replies: [], paints: [], forbidden: 0, hold: false, held: null };
+  window.__checks = trace;
+  const OriginalWorker = window.Worker;
+  window.Worker = class extends OriginalWorker {
+    constructor(url, options) {
+      super(url, options);
+      this.addEventListener("message", (event) => {
+        if (!this.checksEntry) return;
+        trace.replies.push({ kind: event.data?.kind, id: event.data?.id, code: event.data?.code });
+        if (event.data?.kind === "checks-part10" && trace.hold) {
+          event.stopImmediatePropagation();
+          const callback = this.onmessage;
+          trace.held = () => callback.call(this, event);
+        }
+      });
+    }
+    postMessage(message, transfer) {
+      if (message.kind !== "checks-part10") return super.postMessage(message, transfer);
+      const entry = {
+        kind: message.kind, id: message.id, at: performance.now(), files: filePostsOpen, thumbs: thumbRuns,
+        bytes: message.body.byteLength, detached: false, terminated: 0,
+      };
+      this.checksEntry = entry;
+      trace.asked.push(entry);
+      super.postMessage(message, transfer);
+      entry.detached = message.body.byteLength === 0;
+    }
+    terminate() {
+      if (this.checksEntry) this.checksEntry.terminated += 1;
+      return super.terminate();
+    }
+  };
   const original = window.fetch.bind(window);
   window.fetch = (input, init) => {
     const url = typeof input === "string" ? input : input.url;
     if (url === "/conformance" || url.endsWith("/conformance")) {
-      const entry = {
-        at: performance.now(),
-        files: filePostsOpen,
-        thumbs: thumbRuns,
-        file: checks.due ? checks.due.name : null,
-        form: init && init.headers && init.headers["X-Ocelli-File"] ? "id" : "body",
-        status: 0,
-      };
-      window.__checks.asked.push(entry);
-      const answered = original(input, init);
-      answered.then((response) => { entry.status = response.status; }, () => { entry.status = -1; });
-      return answered;
+      trace.forbidden += 1;
+      return Promise.reject(new Error("viewer conformance endpoint is blocked"));
     }
     return original(input, init);
   };
@@ -235,6 +239,7 @@ async function openPage(browser, url, folder, setup) {
   const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
   page.setDefaultTimeout(20000);
   await page.addInitScript(instrument);
+  await page.route("**/conformance", (route) => route.abort());
   if (setup) await setup(page);
   await page.goto(url);
   await page.locator("#folder").setInputFiles(folder);
@@ -246,46 +251,10 @@ async function openPage(browser, url, folder, setup) {
   return page;
 }
 
-/**
- * F-284 review pass 1, D4. Bound a wait for a request or a page state, so a
- * premise the flow broke is a red row named by `name` in seconds and never
- * a hang. The losing promise's rejection is drained, because a race leaves
- * it unobserved and Node treats an unhandled rejection as a crash.
- */
-async function bounded(name, promise, ms = 15000) {
-  let timer;
-  const deadline = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(name)), ms); });
-  promise.catch(() => {});
-  try {
-    return await Promise.race([promise, deadline]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-/**
- * Reports asked for. A report is one id-form request, followed by one
- * body-form request only when the id form answered 410. Any other body-form
- * request is a problem, because every file of the open has an id.
- */
-export function reportCount(asked, problems, name) {
-  let count = 0;
-  for (let index = 0; index < asked.length; index += 1) {
-    const entry = asked[index];
-    if (entry.form === "id") {
-      count += 1;
-      continue;
-    }
-    const before = asked[index - 1];
-    if (!before || before.form !== "id" || before.status !== 410 || before.file !== entry.file) {
-      problems.push(`${name}: a body-form request did not follow a 410 for the same file, ${JSON.stringify(asked)}`);
-    }
-  }
-  return count;
-}
-
 const seen = (page) => page.evaluate(() => ({
   asked: window.__checks.asked.slice(),
+  replies: window.__checks.replies.slice(),
+  forbidden: window.__checks.forbidden,
   paints: window.__checks.paints.slice(),
   badge: document.getElementById("headers-badge").hidden ? null : document.getElementById("headers-badge").textContent,
 }));
@@ -331,17 +300,16 @@ async function observeUnbuilt(browser, url, folder, problems, notes, expected) {
   await page.close();
 }
 
-export async function observeChecks(url, chromium, folder) {
+export async function observeChecks(url, chromium, folder, receipt = null) {
   const problems = [];
   const notes = [];
-  const built = (await fetch(new URL("lib/ocelli-core/index.js", url))).ok;
-  const dcmjs = (await fetch(new URL("lib/dcmjs.js", url))).ok;
+  const built = (await fetch(new URL("lib/ocelli-core/conformance.js", url))).ok;
   // The series, and beside it one folder per fault case.
   const series = join(folder, "series");
   const browser = await chromium.launch({ headless: true });
   try {
-    if (!built || !dcmjs) {
-      await observeUnbuilt(browser, url, series, problems, notes, built ? DCMJS_SENTENCE : LIBRARY_SENTENCE);
+    if (!built) {
+      await observeUnbuilt(browser, url, series, problems, notes, LIBRARY_SENTENCE);
       return { problems, notes, served: false, chromium: browser.version() };
     }
     // open, sheet, scroll, back
@@ -349,15 +317,21 @@ export async function observeChecks(url, chromium, folder) {
     await page.waitForFunction(() => !document.getElementById("headers-badge").hidden, null, { timeout: 10000 }).catch(() => {});
     let state = await seen(page);
     if (state.badge !== "4") problems.push(`open: the badge reads ${state.badge}, not 4`);
-    const opened = reportCount(state.asked, problems, "open");
+    const opened = state.asked.length;
     if (opened !== 1) problems.push(`open: ${opened} reports were asked for, not 1, ${JSON.stringify(state.asked)}`);
     const first = state.asked[0];
+    const initialReply = state.replies[0];
+    const reportBadge = Number(state.badge);
     if (first) {
+      if (!first.detached || first.bytes < 1 || first.terminated !== 1 || state.replies[0]?.kind !== "checks-part10") {
+        problems.push(`f-260-primary: missing successful worker transfer and termination ${JSON.stringify(first)}`);
+      }
       if (first.files !== 0 || first.thumbs !== 0) problems.push(`open: asked with ${first.files} file posts and ${first.thumbs} thumbnail runs open`);
       const after = first.at - state.paints[0];
       notes.push(`open: asked ${after.toFixed(0)} ms after the first paint`);
       if (!(after >= DELAY_MS)) problems.push(`open: asked ${after.toFixed(0)} ms after the first paint, under ${DELAY_MS}`);
     }
+    if (receipt) await receipt.reach(page);
     const shown = await sheet(page);
     if (shown.scope !== CONFORMANCE_SCOPE) problems.push(`sheet: the scope line is "${shown.scope}"`);
     if (!shown.modules.startsWith("CT Image, PS3.3 A.3.3.")) problems.push(`sheet: the module line is "${shown.modules}"`);
@@ -377,7 +351,7 @@ export async function observeChecks(url, chromium, folder) {
     if (state.asked.length !== asked) problems.push(`scroll: ${state.asked.length - asked} requests were sent during the steps`);
     await page.waitForTimeout(1200);
     state = await seen(page);
-    const rested = reportCount(state.asked.slice(asked), problems, "scroll");
+    const rested = state.asked.length - asked;
     if (rested !== 1) problems.push(`scroll: ${rested} reports were asked for after the steps, not 1, ${JSON.stringify(state.asked)}`);
     else {
       const at = state.asked[asked].at;
@@ -415,7 +389,7 @@ export async function observeChecks(url, chromium, folder) {
       }, counter);
       await page.waitForTimeout(900);
       const after = (await seen(page)).asked.slice(before);
-      const count = reportCount(after, problems, "busy");
+      const count = after.length;
       if (count !== 1) problems.push(`busy: ${count} reports were asked for once ${counter} was zero, not 1`);
     }
     // reset. A new open forgets every report the last open kept. Pass 1 N4.
@@ -423,10 +397,19 @@ export async function observeChecks(url, chromium, folder) {
     await page.locator("#folder").setInputFiles(series);
     const kept = await page.evaluate(() => checks.reports.size);
     if (kept !== 0) problems.push(`reset: ${kept} reports of the last open were kept after a new open`);
+    const serverChecksRequests = (await seen(page)).forbidden;
+    if (serverChecksRequests) problems.push("f-260-primary: the viewer called the blocked /conformance endpoint");
+    if (receipt) receipt.settle({
+      request: first?.kind ?? null, reply: initialReply?.kind ?? null,
+      matchedReply: first !== undefined && Number.isSafeInteger(first.id) && first.id === initialReply?.id,
+      requests: opened, completedLocalTransfer: first?.detached === true && first.bytes > 0,
+      workerTerminations: first?.terminated ?? 0, reportBadge,
+      findings: rows.map(([tag, , rule]) => [tag, rule]), serverChecksRequests,
+    });
     await page.close();
 
     // library
-    const missing = await openPage(browser, url, series, (target) => target.route("**/lib/ocelli-core/index.js", (route) => route.fulfill({
+    const missing = await openPage(browser, url, series, (target) => target.route("**/lib/ocelli-core/conformance.js", (route) => route.fulfill({
       status: 404,
       headers: { "X-Ocelli-Error": "library" },
       body: "the library build is not on disk",
@@ -439,183 +422,50 @@ export async function observeChecks(url, chromium, folder) {
     if (state.asked.length !== 0) problems.push(`library: ${state.asked.length} reports were asked for`);
     await missing.close();
 
-    // failed
-    const failing = await openPage(browser, url, series, (target) => target.route("**/conformance", (route) => route.abort()));
-    await failing.waitForTimeout(800);
+    let missingWasm = true;
+    let blocked = 0;
+    const failing = await openPage(browser, url, series, (target) => target.route(
+      "**/lib/ocelli-wasm-checks/ocelli_wasm_bg.wasm", (route) => {
+        if (!missingWasm) return route.continue();
+        blocked += 1;
+        return route.abort();
+      },
+    ));
+    await failing.waitForFunction(() => window.__checks.replies.some((reply) => reply.code === "CoreLoadFailed"));
+    const firstPixel = await failing.evaluate(() => [...document.querySelector(
+      '.cell[data-cell="0"] canvas.view').getContext("2d").getImageData(0, 0, 1, 1).data]);
     const failed = await sheet(failing);
     state = await seen(failing);
-    if (failed.message !== UNREAD) problems.push(`failed: the section reads "${failed.message}"`);
-    if (state.badge !== null) problems.push(`failed: the badge reads ${state.badge}`);
-    if (!(failed.headerRows > 1)) problems.push("failed: the headers table did not fill");
+    if (!blocked || failed.message !== DECODER_SENTENCE || failed.headerRows <= 1 || state.badge !== null || state.forbidden) {
+      problems.push(`f-260-refusal-retry: missing WASM did not preserve the independent page: ${failed.message}`);
+    }
+    missingWasm = false;
+    const retry = await sheet(failing);
+    const retriedPixel = await failing.evaluate(() => [...document.querySelector(
+      '.cell[data-cell="0"] canvas.view').getContext("2d").getImageData(0, 0, 1, 1).data]);
+    if (retry.message !== "4 findings." || JSON.stringify(firstPixel) !== JSON.stringify(retriedPixel)) {
+      problems.push("f-260-refusal-retry: reopening Headers did not recover the report with the existing pixels");
+    }
     await failing.close();
 
-    // gone
-    let posts = 0;
-    const going = await openPage(browser, url, series, async (target) => {
-      await target.route("**/conformance", (route) => route.fulfill({
-        status: 410,
-        headers: { "X-Ocelli-Error": "file-gone" },
-        body: "the file is no longer held by this process",
+    const holding = await openPage(browser, url, series, async (target) => {
+      await target.addInitScript(() => document.addEventListener("DOMContentLoaded", () => {
+        window.__checks.hold = true;
       }));
-      target.on("request", (request) => {
-        if (request.method() === "POST" && new URL(request.url()).pathname === "/file") posts += 1;
-      });
     });
-    const posted = posts;
-    await going.waitForTimeout(1500);
-    state = await seen(going);
-    // Before the sheet opens, because `/headers` posts a file again on its
-    // own 410, which is F-216's rule for that route.
-    if (posts !== posted) problems.push(`gone: ${posts - posted} files were posted again`);
-    const gone = await sheet(going);
-    const forms = state.asked.map((entry) => `${entry.form} ${entry.status}`).join(", ");
-    if (forms !== "id 410, body 410") problems.push(`gone: the requests were ${forms}, not one by id and one by body`);
-    if (gone.message !== UNREAD) problems.push(`gone: the section reads "${gone.message}"`);
-    if (state.badge !== null) problems.push(`gone: the badge reads ${state.badge}`);
-    await going.close();
-
-    // held. The first reply is held while a second folder is opened, so the
-    // new open's request comes due while the old one is out. The new open's
-    // reproducer must still be asked for and show 4.
-    let release = () => {};
-    const held = new Promise((resolve) => { release = resolve; });
-    let holdNext = true;
-    const holding = await openPage(browser, url, series, (target) => target.route("**/conformance", async (route) => {
-      if (holdNext) {
-        holdNext = false;
-        await held;
-      }
-      await route.continue();
-    }));
-    await holding.waitForFunction(() => window.__checks.asked.length > 0);
-    const reopenedAt = await holding.evaluate(() => performance.now());
-    await holding.locator("#folder").setInputFiles(series);
-    await holding.waitForFunction((at) => window.__checks.paints.some((paint) => paint > at), reopenedAt);
-    await holding.waitForTimeout(800);
-    release();
-    await holding.waitForFunction(() => !document.getElementById("headers-badge").hidden, null, { timeout: 6000 }).catch(() => {});
+    await holding.waitForFunction(() => window.__checks.held !== null);
+    await holding.evaluate(() => { window.__checks.hold = false; });
+    await holding.locator("#folder").setInputFiles(join(folder, "valid"));
+    await holding.waitForFunction(() => window.__checks.asked.length === 2
+      && window.__checks.replies.filter((reply) => reply.kind === "checks-part10").length === 2);
+    await holding.evaluate(() => { window.__checks.held(); });
+    const current = await sheet(holding);
     state = await seen(holding);
-    // A report starts with its id-form request. The held report's own
-    // body-form follow-up is also sent after the second open, so it is not
-    // counted.
-    const fresh = state.asked.filter((entry) => entry.at > reopenedAt && entry.form === "id");
-    if (state.badge !== "4") problems.push(`held: the badge reads ${state.badge} after a second open, not 4, ${JSON.stringify(state.asked)}`);
-    if (fresh.length !== 1) problems.push(`held: ${fresh.length} reports were asked for the second open, not 1, ${JSON.stringify(state.asked)}`);
-    await holding.close();
-
-    // aborted. F-284 review pass 1, D4. The library import is held at
-    // folder open now, so the observation holds it there, where the new
-    // flow actually makes it, and an abandoned open still leaves no half
-    // state. The first open waits for the held import. A second folder is
-    // chosen while the first is still out, so the first open is abandoned
-    // on the same import, and releasing it lets only the second open
-    // proceed: one read, one paint wave, one report for it, and the check
-    // loop idle afterwards.
-    let releaseImport = () => {};
-    const importHeld = new Promise((resolve) => { releaseImport = resolve; });
-    let importing = false;
-    const aborted = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
-    aborted.setDefaultTimeout(20000);
-    await aborted.addInitScript(instrument);
-    await aborted.route("**/lib/ocelli-core/index.js", async (route) => {
-      importing = true;
-      await importHeld;
-      await route.continue();
-    });
-    // F-284 review pass 2, D1, the lead ruling. The stale check's request
-    // is the check's own /conformance POST, the async step the checks loop
-    // still waits inside, and it is held once and released as a failure
-    // after a further open has come due, so the loop's left-generation
-    // `continue` is what hands the loop to the new open's report.
-    let holdChecks = null;
-    await aborted.route("**/conformance", async (route) => {
-      if (holdChecks) {
-        const held = holdChecks;
-        holdChecks = null;
-        await held;
-        await route.abort();
-        return;
-      }
-      await route.continue();
-    });
-    try {
-      await aborted.goto(url);
-      await aborted.locator("#folder").setInputFiles(series);
-      for (let index = 0; index < 500 && !importing; index += 1) await aborted.waitForTimeout(20);
-      if (!importing) problems.push("aborted: the open never reached the held library import");
-      // The abandoned open: the second choice supersedes the first while
-      // both wait for the same held import.
-      await aborted.locator("#folder").setInputFiles(series);
-      releaseImport();
-      await bounded("aborted: the surviving open never read 1 series", aborted.waitForFunction(
-        () => (document.getElementById("status").textContent || "").startsWith("1 series."),
-      ));
-      await bounded("aborted: the surviving open never painted", aborted.waitForFunction(() => {
-        const node = document.querySelector('.cell[data-cell="0"] canvas.view');
-        return node && node.width === 32 && window.__checks.paints.length > 0;
-      }));
-      await bounded("aborted: the surviving open's report was never asked for", aborted.waitForFunction(() => window.__checks.asked.length > 0));
-      await aborted.waitForFunction(() => !document.getElementById("headers-badge").hidden, null, { timeout: 6000 }).catch(() => {});
-      const state = await seen(aborted);
-      if (state.badge !== "4") problems.push(`aborted: the badge reads ${state.badge} after an abandoned open, not 4, ${JSON.stringify(state.asked)}`);
-      // One report for the surviving open: one id-form ask, whose 410 the
-      // page answers with the body form, the drawn file's usual pattern.
-      const asked = reportCount(state.asked, problems, "aborted");
-      if (asked !== 1) problems.push(`aborted: ${asked} reports were asked for the surviving open, not 1, ${JSON.stringify(state.asked)}`);
-      const left = await aborted.evaluate(() => ({ due: checks.due ? checks.due.name : null, busy: checks.busy, kept: checks.reports.size }));
-      if (left.due !== null) problems.push(`aborted: the surviving open's due is ${left.due}, not null`);
-      if (left.busy) problems.push("aborted: the check is still busy after the abandoned open");
-      if (left.kept !== 1) problems.push(`aborted: ${left.kept} reports were kept for the surviving open, not 1`);
-
-      // The stale check's hand-off, the lead ruling after review pass 2.
-      // The next open's report request is held, so the checks loop waits
-      // inside its own /conformance POST. A further open is chosen while
-      // the request is out and its due report waits on the busy loop, and
-      // releasing the held request as a failure drops it by the
-      // generation check and the loop reads the new due, whose report is
-      // asked for and shown. The held failure is the observable: a stale
-      // reply that failed must not end the loop, or the new open's due
-      // waits with no timer to restart it.
-      const staleAt = await aborted.evaluate(() => performance.now());
-      let releaseStale = () => {};
-      const staleHeld = new Promise((resolve) => { releaseStale = resolve; });
-      holdChecks = staleHeld;
-      await aborted.locator("#folder").setInputFiles(series);
-      await bounded("stale: the third open's report request never arrived", aborted.waitForFunction(
-        (at) => window.__checks.asked.some((entry) => entry.at > at),
-        staleAt,
-      ));
-      await bounded("stale: the third open never painted", aborted.waitForFunction(
-        (at) => window.__checks.paints.some((paint) => paint > at),
-        staleAt,
-      ));
-      // The fourth open comes due while the stale request is still out.
-      await aborted.locator("#folder").setInputFiles(series);
-      await bounded("stale: the fourth open's due never waited on the busy loop", aborted.waitForFunction(() => checks.due !== null && checks.busy));
-      releaseStale();
-      await bounded("stale: the fourth open's report was never asked for", aborted.waitForFunction(
-        (at) => window.__checks.asked.filter((entry) => entry.at > at && entry.form === "id").length >= 2,
-        staleAt,
-      ));
-      await aborted.waitForFunction(() => !document.getElementById("headers-badge").hidden, null, { timeout: 6000 }).catch(() => {});
-      const staleState = await seen(aborted);
-      if (staleState.badge !== "4") problems.push(`stale: the badge reads ${staleState.badge} after the stale request failed, not 4, ${JSON.stringify(staleState.asked)}`);
-      const staleAsks = staleState.asked.filter((entry) => entry.at > staleAt);
-      const staleId = staleAsks.filter((entry) => entry.form === "id");
-      if (staleId.length !== 2) {
-        problems.push(`stale: ${staleId.length} id-form reports were asked after the third open, not the held failure and the new open's one, ${JSON.stringify(staleAsks)}`);
-      } else {
-        if (staleId[0].status !== -1) problems.push(`stale: the held request did not end aborted, status ${staleId[0].status}`);
-        if (!staleId[1].status) problems.push(`stale: the new open's request never answered, status ${staleId[1].status}`);
-      }
-      reportCount(staleAsks, problems, "stale");
-      const staleLeft = await aborted.evaluate(() => ({ due: checks.due ? checks.due.name : null, busy: checks.busy }));
-      if (staleLeft.due !== null) problems.push(`stale: the new open's due is ${staleLeft.due}, not null after its report landed`);
-      if (staleLeft.busy) problems.push("stale: the check is still busy after the stale request failed");
-    } finally {
-      releaseImport();
-      await aborted.close();
+    if (current.message !== "No finding for the listed rules." || state.badge !== null
+      || state.forbidden || state.asked.some((entry) => entry.terminated !== 1)) {
+      problems.push(`f-260-refusal-retry: a retired callback changed the new open or leaked its worker, ${current.message}`);
     }
+    await holding.close();
 
     // Both a drawn colour frame and a refused frame show the conformance
     // badge without opening the sheet. F-239 now draws supported RGB.
@@ -623,6 +473,7 @@ export async function observeChecks(url, chromium, folder) {
       const faulted = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
       faulted.setDefaultTimeout(20000);
       await faulted.addInitScript(instrument);
+      await faulted.route("**/conformance", (route) => route.abort());
       await faulted.goto(url);
       await faulted.locator("#folder").setInputFiles(join(folder, variant));
       if (variant === "colour") {
@@ -644,7 +495,7 @@ export async function observeChecks(url, chromium, folder) {
       const fault = await faulted.evaluate(() => document.querySelector('.cell[data-cell="0"] .fault').textContent);
       state = await seen(faulted);
       notes.push(`${variant}: fault "${fault}", badge ${state.badge}`);
-      if (state.badge !== "4") problems.push(`${variant}: the badge reads ${state.badge} beside the fault "${fault}", not 4`);
+      if (state.badge !== "4" || state.forbidden) problems.push(`${variant}: the badge reads ${state.badge} beside the fault "${fault}" or the endpoint escaped`);
       await faulted.close();
     }
     return { problems, notes, served: true, chromium: browser.version() };
@@ -655,13 +506,16 @@ export async function observeChecks(url, chromium, folder) {
 
 async function main() {
   const { chromium } = await loadPlaywright();
-  const binary = await ensureViewerBinary("release", true);
+  const receipt = await createChecksRun("conformance/default");
+  const binary = receipt?.binary ?? await ensureViewerBinary("release", true);
   const folder = mkdtempSync(join(tmpdir(), "ocelli-f225-"));
   const server = await startViewer(binary);
   let result;
   try {
     writeFolder(folder);
-    result = await observeChecks(server.url, chromium, folder);
+    if (receipt) await receipt.start(server.url);
+    result = await observeChecks(server.url, chromium, folder, receipt);
+    if (receipt) await receipt.verify();
   } finally {
     await stopByPid(server.pid);
     rmSync(folder, { recursive: true, force: true });
@@ -673,6 +527,7 @@ async function main() {
     process.exitCode = 1;
     return;
   }
+  if (receipt) await receipt.finish(console.log);
   console.log(result.served
     ? "the badge, the Checks section and the request schedule hold on the reproducer"
     : "without the library build the Checks section said so, asked for nothing and the frame was drawn");

@@ -9,6 +9,7 @@
 // `navigator.gpu` so a request from any call site, wasm glue included,
 // would be counted, and it reports whether that wrapper was installed
 // before the worker replied.
+import { newRemoteObservationPage } from "./dicomweb.mjs";
 import assert from 'node:assert/strict';
 import { createServer } from 'node:net';
 import { Buffer } from 'node:buffer';
@@ -89,7 +90,10 @@ async function lanes(page) {
   });
 }
 async function record(page) {
-  return page.evaluate(() => ({ ...structuredClone(window.__f265Boundary), portPosts: window.__ocelliPagePortPosts() }));
+  return page.evaluate(() => {
+    const { posts, inbound } = window.__f265Boundary;
+    return { posts, inbound, portPosts: window.__ocelliPagePortPosts() };
+  });
 }
 const kinds = (list, role) => list.filter(p => p.role === role).map(p => p.kind);
 const outbound = (posts, role) => posts.filter(p => p.role === role).map(p => [p.kind, p.transfer.join('+')]);
@@ -97,6 +101,8 @@ async function displayRemote(page) {
   await page.click('#remote-display');
   await page.waitForFunction(() => activeViewport()?.remoteDisplayed === true && remoteOwner?.sourceKind === 1
     && remoteOwner.waveformPublished === true && remoteOwner.publishedFrame === 0);
+  assert.equal(await page.evaluate(() => window.__f265Boundary.bindPair(remotePairs.get(remoteOwner.spawn))), true,
+    'both displays must use the same actual decode and render workers');
   assert.deepEqual(await lanes(page), [true, true, true], 'the remote ECG is actually drawn');
 }
 async function main() {
@@ -110,7 +116,7 @@ async function main() {
     viewer = await startViewer(binary, { OCELLI_PORT: String(port),
       OCELLI_VIEWER_STUDIES_SERVICE_URL: upstream.url, OCELLI_VIEWER_WADO_URI_URL: upstream.url + '/wado' });
     const { chromium } = await loadPlaywright(); browser = await chromium.launch();
-    const page = await browser.newPage({ viewport: { width: 1100, height: 800 }, deviceScaleFactor: 1 });
+    const page = await newRemoteObservationPage(browser, { viewport: { width: 1100, height: 800 }, deviceScaleFactor: 1 });
     page.setDefaultTimeout(30000);
     const errors = [], workers = [], adapterWraps = [];
     page.on('pageerror', error => errors.push(error.message));
@@ -137,7 +143,20 @@ async function main() {
       error => ({ error: String(error) })));
     });
     const installBoundaryObserver = () => {
-      const b = window.__f265Boundary = { posts: [], inbound: [], rafNow: null, inRaf: false };
+      const actors = new WeakMap(), posts = [], inbound = [];
+      let nextActor = 1, members = null;
+      const belongs = entry => members === null || entry.actor === members.decode || entry.actor === members.render;
+      const b = window.__f265Boundary = {
+        get posts() { return posts.filter(belongs); },
+        get inbound() { return inbound.filter(belongs); },
+        bindPair(pair) {
+          const decode = actors.get(pair?.decode), render = actors.get(pair?.render);
+          if (!decode || !render || decode === render) return false;
+          if (members === null) members = { decode, render };
+          return members.decode === decode && members.render === render;
+        },
+        rafNow: null, inRaf: false
+      };
       // Recursive walk over a structured-clone payload with a plain-object
       // allowlist: only null, primitives, plain objects and arrays pass
       // silently. Anything else, a buffer, a typed view, a DataView, a port,
@@ -170,19 +189,21 @@ async function main() {
           super(url, options);
           const path = new URL(String(url), location.href).pathname;
           this.__role = path === '/decode-worker.js' ? 'decode' : path === '/render-worker.js' ? 'render' : path;
+          const actor = nextActor++;
+          actors.set(this, actor);
           this.addEventListener('message', event => {
             const data = event.data;
-            b.inbound.push({ role: this.__role, kind: data?.kind, id: data?.id, ok: data?.ok, drawn: data?.drawn,
+            inbound.push({ actor, role: this.__role, kind: data?.kind, id: data?.id, ok: data?.ok, drawn: data?.drawn,
               ports: event.ports.length, binaries: binaries(data),
               readout: data?.kind === 'ecg-view' ? structuredClone(data.readout) : undefined });
           });
         }
         postMessage(...args) {
           const data = args[0];
-          const entry = { role: this.__role, kind: data?.kind, id: data?.id, rafNow: b.rafNow, inRaf: b.inRaf,
+          const entry = { actor: actors.get(this), role: this.__role, kind: data?.kind, id: data?.id, rafNow: b.rafNow, inRaf: b.inRaf,
             transfer: transferOf(args[1]).map(t => t?.constructor?.name ?? typeof t), binaries: binaries(data) };
           if (data?.kind === 'ecg-view') { entry.view = structuredClone(data.view); entry.readout = structuredClone(data.readout); }
-          b.posts.push(entry);
+          posts.push(entry);
           return Reflect.apply(OriginalWorker.prototype.postMessage, this, args);
         }
       };
@@ -215,9 +236,9 @@ async function main() {
     await page.locator('#remote-list button', { hasText: INSTANCE }).click();
     await page.waitForFunction(expected => document.querySelector('#remote-state').textContent === expected, FETCHED);
     await displayRemote(page);
-    const render = workers.filter(w => new URL(w.url()).pathname === '/render-worker.js').at(-1);
-    const decode = workers.filter(w => new URL(w.url()).pathname === '/decode-worker.js').at(-1);
-    assert.ok(render && decode, 'both real workers must be observable through Playwright');
+    const [render] = workers.filter(w => new URL(w.url()).pathname === '/render-worker.js');
+    assert.ok(render && workers.some(w => new URL(w.url()).pathname === '/decode-worker.js'),
+      'both worker script endpoints must be observable through Playwright');
     assert.equal(adapterWraps.length, 1);
     const wrap = await adapterWraps[0];
     assert.deepEqual(wrap, { gpu: wrap.gpu, renderRepliesBeforeInstall: 0 }, 'the navigator.gpu wrapper installed without error before any render reply ' + JSON.stringify(wrap));
@@ -356,7 +377,9 @@ async function main() {
     assert.deepEqual(again.posts.flatMap(p => p.transfer).sort(), ['ArrayBuffer', 'ArrayBuffer', 'MessagePort', 'MessagePort', 'OffscreenCanvas']);
     assert.equal(again.portPosts, 0); assert.deepEqual(again.inbound.flatMap(m => m.binaries), []);
     assert.equal(again.inbound.reduce((n, m) => n + m.ports, 0), 0);
-    assert.equal(workers.length, 2, 'no respawn, the same pair served both displays');
+    assert.equal(workers.filter(w => new URL(w.url()).pathname === '/render-worker.js').length, 1,
+      'no additional render worker was spawned during either display');
+    assert.equal(await page.evaluate(() => remotePairs.size), 1, 'only one remote pair served both displays');
     assert.deepEqual(await readCounters(), { adapterRequests: 0, webglContextAttempts: 0, observed: 0 });
     assert.deepEqual(errors, []);
     // The positive control, after every observation above. The page posts

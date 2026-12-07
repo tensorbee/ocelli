@@ -1,14 +1,13 @@
 # F-257, Prior-study search and side-by-side reading in the showcase
 
-**Status**: draft
+**Status**: approved
 **Epic ref**: E38.52
 **Sprint**: S50
 **Estimate**: 4w
 
 Scheduling and one-viewer scope were authorized by the operator on 2026-11-08.
-The estimate is a provisional lead engineering estimate, not measured capacity
-or a calendar promise. This draft is intake for the normal pre-implementation
-design round, not authorization to skip its API and numerical review.
+The estimate is a provisional lead engineering estimate. The implementation
+design below records the scope and acceptance conditions.
 
 ## Normative source, transcribed
 
@@ -38,111 +37,200 @@ D-11 pins actual parity to cornerstone3D 5.8.2 rather than the nonexistent
 version in the imported appendix. D-07 and F-X005 permit honest CPU volume
 unavailability. User-facing delivery is in the single showcase viewer.
 
+## Normative search and spatial scope
+
+DICOM PS3.18 §10.6.1.2.1 defines study search Attribute/Value query pairs
+and includes `PatientID`, `StudyDate` and `limit` as examples. DICOM PS3.3
+C.7.6.2.1.1 defines patient-space image geometry. An equal
+FrameOfReferenceUID is necessary for the current positional links.
+Study selection and patient matching do not establish spatial registration.
+
+- [DICOM PS3.18, search](https://dicom.nema.org/medical/dicom/current/output/chtml/part18/sect_10.6.html)
+- [DICOM PS3.3, image plane](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.7.6.2.html)
+
 ## What the specification does not cover
 
-The HLD specifies the library boundary and capability families, not the
-complete control placement, browser fixture inventory or final module split.
-This draft selects the scheduled scope below. Detailed signatures, new command
-codes and any new numerical rule must be transcribed from the applicable HLD
-and DICOM/ICC standards before implementation, never inferred from a demo.
-No tolerance or new deviation is approved by this planning change.
+The viewer manages search intent, result projection, reading slots, and
+lifetime. F-257 reuses the configured studies and WADO service and the
+deployed authentication policy. There is no new backend, service discovery,
+patient registry, registration or automatic prior selection.
 
 ## Problem and reproducer
 
-At source tree `4a3c0132b8040f5393b038366b7202404d5a2bd9`, open the
-folder viewer and attempt this story's first acceptance action below.
-The existing library capability is absent from, incomplete in, or split across
-the user-facing applications. The More audit identifies the exact gap.
-F-203 prior remainder. This is a viewer workflow over an existing service, not a new study server or authentication backend.
+Launch the canonical viewer with the synthetic DICOMweb service used by
+`tests/browser/dicomweb.mjs`. The DICOMweb panel browses by StudyInstanceUID
+but has no study filter, and the single `remoteOwner` in `page.html` means that
+a second remote instance replaces the first source cohort even in a multi-cell
+layout. Local stacks can already sit side by side.
 
 ## Scope, API and compatibility
 
-Concrete existing providers: `existing QIDO/WADO client and folder multi-viewport selection`.
-Reuse them and the current source, viewport, annotation and cache identities.
-Expose the actual result in the same canonical viewer that opens local data
-and DICOMweb sources. A separate demo, a text-only panel, a formula re-created
-in JavaScript or a screen control disconnected from the provider is refused
-as an implementation of this story. Existing S46 workflows remain reachable.
-The final module and public signature selection is part of design completion,
-not an invented signature asserted to exist today.
+- Add `#prior-patient-id`, `#prior-study-date`, `#prior-search` and a current
+  or prior target choice within the existing DICOMweb panel. Patient ID is
+  user-entered, required, trimmed, at most 64 characters and one literal
+  value. Reject value separators, wildcard and control characters. Permit an
+  optional exact calendar date or a closed ordered date interval and use
+  `YYYYMMDD` or `YYYYMMDD-YYYYMMDD` for the query. The browser sends at most
+  25 rows per request. Explicit Next page advances the offset by 25 up to
+  offset 975. Stop on a short page or at the 1,000-row search limit.
+  The existing unfiltered Browse action keeps its behavior. No query value
+  enters local storage, viewer logs or error strings.
+- Use `DicomwebProvider.searchStudies(options?: QidoSearchOptions)` with the
+  existing filters, include fields, limit, offset and abort signal.
+  Extend `QidoStudyRow` with optional readonly `studyDate?: string`, projecting
+  one valid DA value in `dicomweb.rs` and validating it in
+  `dicomweb-viewer.ts`. An absent or empty date displays as unknown. A
+  malformed returned optional date refuses the reply by name. The list
+  displays the UID and date, without inferring patient identity from a
+  service response or the date. Same study cannot fill both current and
+  prior roles. Neither label implies a verified relationship or registered
+  coordinates.
+- The active local viewport can remain current while prior opens remotely.
+  Two remote viewports can use independently selected source tuples. Each
+  selection opens through the existing series and instance hierarchy and
+  existing WADO decode and render workers. One explicit choice can place a
+  retrieved image into its intended reading slot. No new pixel path.
+- Support independent controls on the two cells. Reuse F-209 option and
+  compatible-geometry rules for explicitly enabled links. Where the remote
+  facts lack a checked frame of reference and the local reference layer
+  excludes remote-owned cells. F-257 exposes the existing named geometry
+  refusal for any group containing a remote image. Two compatible local
+  cells continue to use F-209. Positional links never substitute an array
+  index or common study description for physical alignment.
+
+### Local folder-open timing
+
+The same local folder open supplies the standing release timing. Six
+browser upload tasks share the existing file cursor and folder
+generation. The native viewer still admits four request bodies and
+uses its existing decode workers and retained cache. An admitted body
+uses a 32 KiB read buffer, capped at the remaining declared bytes.
+The viewer sends the existing header and body of a small successful
+file inspection with a vectored write. It preserves the same bounded
+send, total deadline, and ordinary response path for other replies.
+It keeps the original body ownership and complete reply bytes.
+
+Only the current folder generation publishes a series or a frame.
+When an old upload completes after replacement, the viewer forgets
+its native file ID. The replacement keeps its accepted pixels and
+selection.
 
 ## Consumer and provider map
 
-| Consumer / entry point | Provider | Policy and visible output |
-|------------------------|----------|---------------------------|
-| Canonical viewer action | existing QIDO/WADO client and folder multi-viewport selection | Selected source and viewport produce the actual result |
-| Existing local folder and browser worker modes | Current source/cache/render owners | Same action vocabulary, explicit capability limits |
-| More matrix and permanent workflow test | Actual reachable feature inventory | Qualified status and reproducible evidence |
+| Consumer and entry point | Concrete provider | Context and observable output |
+|--------------------------|-------------------|-------------------------------|
+| `#remote` search and result actions | `DicomwebProvider`, `QidoSearchOptions`, `qido_reply`, `qido_project_row` | Frozen search and hierarchy context, projected date and validated UIDs |
+| Current and prior viewport display | F-202 `remoteFetchInstance` and `remoteDisplay` route, existing decode/render pair and local viewport store | Committed SOP/frame and transform on each target cell |
+| Link/reference controls | F-209 viewer link ownership, existing calibrated geometry in `link.rs` | Existing transforms only for link-eligible groups, or precise refusal |
+| Existing single remote/local source controls | Same target lookup and release helpers | Single-cell use retains the normal F-245 behavior |
+| Local Folder file intake | Existing native body admission and file inspection through six browser upload tasks | Same file identities and cache ownership, with the original four native body slots |
 
-## State transitions and invariants
+## State transitions and ownership
 
-| Start and event | Committed result | Refusal and preserved state |
-|-----------------|------------------|-----------------------------|
-| Valid source, action selected | Publish only the current source/viewport generation | Keep prior usable view on refusal |
-| Source, frame or mode changes while work is pending | Cancel or discard stale result before any visible commit | No old result or document leaks into the new source |
-| Repeated action, release, retry | Same declared semantics with owned resources released once | No duplicate download, handlers or stale actor |
+| Starting state and input | Commit and output | Failure and recovery |
+|--------------------------|-------------------|----------------------|
+| Filter submitted or changed | New search revision, immutable request and target, page zero | Abort and discard older query, including its late rejection |
+| Search page or hierarchy step resolves | Same query revision and selected hierarchy update the results list | Empty and service-error states are distinct, painted cells remain |
+| WADO fetched for a role | A local source or prior remote surface remains present until a matching first frame settles on a staged replacement pair | Stale replies dispose only their own staged pair and retain both painted views |
+| A role closes, workspace changes or page exits | Remove target and release its worker pair once, all roles on page exit | Reopen receives fresh source and render identities |
+| Viewer changes frame, VOI, viewport or layout while pending | The named target retains its own camera, load token and frame intent | Late reply cannot write other role or resurrect a removed viewport |
 
-## Ownership, commit and recovery
-
-The current viewer owns DOM, selected tool and source identity. The core owns
-pixel arithmetic, geometry, decoder output and the render surface. Buffers are
-prepared outside the render loop. Pending work carries source and viewport
-selection generations, not a reused address. Successful validation and draw
-or completed document construction is the visible commit point. A refusal
-before it preserves the last usable image, configuration and selection.
-Tests must inject failure after staging and before publication and then retry.
+The provider continues to own only one staged compressed buffer at a time.
+Serialize the fetch/display commit while allowing ordinary browsing and
+editing of settled cells. Refactor the remote ownership record into per-cell
+ownership indexed by stable viewport identity, with worker spawn and decode
+generation checked together. Cap the workspace at two committed remote image
+pairs and one separately admitted staging pair. A replacement temporarily owns
+the third pair only until first visible settlement or refusal. Refuse a
+fourth admission before allocating. The active cell is a UI focus input,
+never authority over an in-flight request. Existing stage byte limits,
+render limits and release-on-trap policy hold for every pair. Run the loading
+and draw hot paths on the same scheduling and rendering providers.
 
 ## Numbered acceptance inventory
 
-| ID | Trigger and expected behaviour | Permanent observation | Wrong implementation rejected | Stage |
-|----|--------------------------------|-----------------------|-------------------------------|-------|
-| AC1 | Search a controlled synthetic DICOMweb service and load selected current and prior studies into the same viewer | Named real browser workflow `f-257-primary` in the canonical viewer | Text, stub or detached demo counted as usable | integrated browser |
-| AC2 | Retain study/series identity and independent view state while reusing existing links only for compatible frames | Independent hand/spec or pinned oracle fixture through the actual consumer | Shared wrong formula or a label-only control | implementation and integrated |
-| AC3 | Handle empty results, service refusal, cancellation and a changed query without displaying stale studies or implying registration | Negative and recovery browser case `f-257-refusal-retry` | Partial commit, silent substitution or stale result | integrated browser |
-| AC4 | Repeat the action, change viewport, source and frame while pending, release and reopen | Lifecycle case `f-257-ownership` with actual surface/document identity | A settled cache or late reply bypasses validation | integrated browser |
-| AC5 | Existing S46 mono, colour, ICC, links, marks, presets and conformance still work | Current permanent suites on the final stacked source | New control breaks another source or viewport kind | integration |
-| AC6 | A, B and C each produce the declared result or precise unavailable reason | Actual capable tier observation and declared forced-refusal control | Missing tier branch or counterfeit CPU fallback | external where hardware required |
-| AC7 | More status and comparison row name the usable workflow, limits and evidence | Single-viewer feature inventory and source-pinned matrix | Library-only status passed off as viewer availability | integration |
-| AC8 | Changed hot path retains the required release performance evidence | Existing named benchmark subjects before/after and raw observations | Debug timing, unrun measurement or changed tolerance claimed green | external if hot path changed |
+| ID | Trigger and expected behaviour | Test and wrong implementation rejected | Stage |
+|----|--------------------------------|----------------------------------------|-------|
+| AC1 | Search from Images for an exact synthetic ID and a date interval, page results, and visually settle two remote studies side by side | `priors.mjs` case `f-257-primary` checks actual query params, first settlement of both canvases, and distinct literal pixels from two Part 10 rows | integrated browser |
+| AC2 | Keep independent frames, windows and cameras, and use existing links only where compatible | `f-257-identities` rejects positional linking between remote 2-up or mixed-source cells. Keep the F-209 local shared-frame fixture as a positive control. Independent remote VOI and frame changes still settle in the intended cell | implementation fixture and integrated browser |
+| AC3 | Empty, malformed, stale and refused search responses produce their own disposition | `f-257-refusal-retry` holds A while B completes and then releases A. Assert the request does not select a stale target or overwrite B's panel status | integrated browser |
+| AC4 | Replace, close and reopen one role while the other stays settled | `f-257-ownership` holds a first-frame reply, observes live pairs and request identities, rejects A after B or after release, checks both painted outputs and successful retry | integrated browser |
+| AC5 | Existing browse, single-remote display, local layout and links preserve behavior | `dicomweb.mjs`, `remote-display.mjs`, `link.mjs`, `remote-waveform.mjs` and the full viewer-browser gate | integrated browser |
+| AC6 | Each available tier uses the existing remote stack path and named unavailability remains visible | `priors.mjs` paired-draw case on Chromium with the target renderer, plus admitted CPU/refusal cases according to F-202's tier resolution | integrated browser and GPU where applicable |
+| AC7 | Document the actual search, single-instance workflow and registration limits | `#prior-search` and two-view case linked from the More row and Use help | integration |
+| AC8 | Compare modified remote open and move paths on the same release host | Run the existing F-202/F-245 qualified subjects whose measured boundaries changed, before/after on identical synthetic input. Preserve raw observations and existing threshold policy | implementation and equipped evidence where required |
 
-## Approach and dependencies
+## Composition with remote MPR
 
-Reuse `existing QIDO/WADO client and folder multi-viewport selection`. First write the independent synthetic fixture and
-browser action/refusal controls, then connect the smallest real consumer,
-then challenge a lifecycle combination the initial test did not cover.
-Dependencies: F-245, F-202, F-209, F-021. Same-sprint dependencies must be done before the consumer starts, as
-`/start-feature` requires. A source review or partial checkpoint does not
-satisfy that precondition. No shared page, renderer,
-provider or ledger file has concurrent writers. Browser and GPU observations
-use one allocated resource slot. Root coordinates complete source unions.
+AC9 checks the integrated F-203 owner on an already settled current-study
+remote MPR cell. In `priors.mjs` case `f-257-preserves-current-mpr`, open
+current, enter MPR and settle a nonconstant plane. Browse, select and
+display prior in the other cell. Release prior and keep the current MPR
+source, residency, selected plane, visible pixels and tool response
+unchanged. Hold a prior response through its release and ensure it
+cannot cancel the current volume collector or replace the current plane.
+Changes to the current source and an explicit remove-all action still
+release that source normally. This composed browser acceptance follows
+F-203 remote MPR integration.
 
-## Verification and evidence reuse
+## Dependencies, write ownership and verification
 
-Use focused unit and named browser selectors while implementing. Run the
-required feature profile only on the final staged integration tree, then
-record exact source, binary, selected tests, direct exits and observations.
-A final plan, metadata, status or provider change invalidates prior evidence.
-Use `viewer.open`, `viewer.first_image`, `viewer.window_step`,
-`viewer.scroll_rate` and `viewer.resident_memory` when their paths change.
-Add an instrument before claiming a new performance axis. A missing host or
-benchmark is open evidence, not acceptance. The sprint profile runs once at
-sprint close under the current workflow.
+Tracked prerequisites F-245, F-202, F-209 and F-021 are complete. Remote MPR composition requires completed F-203. The main
+shared file is `examples/folder-viewer/src/page.html`. Also edit
+`packages/core/src/dicomweb-viewer.ts`, `examples/folder-viewer/src/dicomweb.rs`,
+their focused tests, browser suite and gate registration. Because F-203 edits
+the remote provider consumers and other showcase stories edit the page and
+gate, serialize those changes and browser/GPU runs. Focused checks are
+`bin/ocelli.sh check ocelli-folder-viewer`,
+Core typecheck/tests, and the permanent browser suite after the release
+worker and viewer builds. The integrated feature profile includes the gate
+against the final staged tree. A different package, shader, source or
+documented claim needs refreshed evidence.
 
 ## Boundary and tier
 
-- wasm-bindgen: only `ocelli-wasm` if this slice needs an export.
-- Pixels across the wasm boundary: no. The worker owns its real surface.
-- Render-loop allocation: none. Reuse pre-sized provider and viewport buffers.
-- unsafe: none outside the existing two allowed files, and none planned here.
-- Tier A (WebGPU): Use the existing provider on this tier.
-- Tier B (WebGL2): Use the existing provider on this tier.
-- Tier C (CPU): Use the existing CPU provider or report its precise unsupported mode. Attribute-only, persistence and document operations are rendering-tier independent.
+- wasm-bindgen: existing target only. No new exports are planned.
+- Pixels across the boundary: no new crossing. Use the existing worker surface.
+- Render-loop allocation: no new allocation. Pair creation occurs at admission.
+- unsafe: none.
+- Tier A (WebGPU): search and reading, using the existing renderer.
+- Tier B (WebGL2): search and reading, using the existing renderer tier policy.
+- Tier C (CPU): search and reading on the existing CPU stack route where
+  available. Otherwise the actual renderer refusal is shown on that target.
 
-## Open questions for implementation design
+## Tests and parity surface
 
-Complete the concrete module/API and numerical transcription against the
-applicable standards before code begins. Establish the named fixture and
-actual consumer selector, and resolve any provider gap found by the inventory
-without silently expanding another story's completion claim. These are draft
-design tasks within this assigned sprint, not an unscheduled backlog escape.
-The scope, one-viewer requirement and sprint allocation are already decided.
+Use unit cases for QIDO URL projection, date validation and captured scope.
+For the affected local path, use the original four standing release
+subjects, unchanged fixtures, limits and instrument. Count all 1,693
+approved synthetic CT identities before treating a series sentence as
+successful intake. Check a real replacement with the sixth upload
+pending, native retirement of the late ID and the new folder's
+physical pixels. Observe the existing process RSS and resident state
+on the same equipped host. Preserve every failed or host-refused
+attempt and rerun the comparison on the final combined release.
+
+Keep the existing PS3.3 C.7.6.2.1.1 geometry fixtures unchanged and exercise
+`viewer-browser` for selection, ownership and committed pixels. Appendix B lists STACK and
+synchronizer-related utility tools. Search and two-study orchestration are
+showcase behavior over those providers, without promising a reference
+application, registration capability or parity based on a UI label.
+
+## Deviations
+
+No new deviation.
+
+## LLD impact
+
+Update `docs/lld/dicomweb.md`, `docs/lld/viewport.md`,
+`docs/lld/feature-availability.md` and `docs/lld/cache.md`. The cache topic
+covers the bounded local folder intake in AC8.
+
+## User-facing documentation impact
+
+Update the README, the prior-study More row and the Use workflow with the
+verified search and reading controls.
+
+## Open questions
+
+No material operator decision remains for this scope.

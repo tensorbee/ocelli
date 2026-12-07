@@ -86,6 +86,7 @@ fn optional_uid(set: &MetadataSet, tag: Tag) -> Result<Option<String>, QidoError
 
 const QIDO_NONCE_LEN: usize = 32;
 pub(crate) const QIDO_MAX_GENERATION: u64 = 9_007_199_254_740_991;
+const TAG_STUDY_DATE: Tag = Tag(0x0008, 0x0020);
 const TAG_STUDY_INSTANCE_UID: Tag = Tag(0x0020, 0x000D);
 const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
 const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
@@ -135,11 +136,32 @@ fn qido_parent_matches(optional_parent: Option<&str>, expected: &str) -> Result<
     }
 }
 
+fn optional_study_date(set: &MetadataSet) -> Result<Option<&str>, QidoError> {
+    let Some(element) = set.get(TAG_STUDY_DATE) else {
+        return Ok(None);
+    };
+    if element.vr() != VR::DA {
+        return Err(QidoError::InvalidValue);
+    }
+    match element.value() {
+        MetadataValue::Empty => Ok(None),
+        MetadataValue::Text(values) => match values.as_slice() {
+            [date] if date.is_empty() => Ok(None),
+            [date] if crate::corners::gregorian_date(date).is_some() => Ok(Some(date)),
+            _ => Err(QidoError::InvalidValue),
+        },
+        _ => Err(QidoError::InvalidValue),
+    }
+}
+
 fn qido_project_row(scope: &QidoScope, set: &MetadataSet) -> Result<Value, QidoError> {
     match scope {
         QidoScope::Study => {
             let study_uid = required_uid(set, TAG_STUDY_INSTANCE_UID)?;
-            Ok(json!({ "studyUid": study_uid }))
+            match optional_study_date(set)? {
+                Some(date) => Ok(json!({ "studyUid": study_uid, "studyDate": date })),
+                None => Ok(json!({ "studyUid": study_uid })),
+            }
         }
         QidoScope::Series { study_uid } => {
             let series_uid = required_uid(set, TAG_SERIES_INSTANCE_UID)?;
@@ -562,6 +584,61 @@ mod tests {
                 "rawBodySha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
             }))
         );
+    }
+
+    // Synthetic date rows exercise DA (PS3.5 6.2) and the StudyDate
+    // projection of the study query, PS3.18 10.6.1.2.1.
+    #[test]
+    fn qido_study_projects_one_calendar_date_and_omits_empty_dates() {
+        let raw = br#"[
+            {"0020000D":{"vr":"UI","Value":["2.25.1"]},"00080020":{"vr":"DA","Value":["20000229"]}},
+            {"0020000D":{"vr":"UI","Value":["2.25.2"]},"00080020":{"vr":"DA"}},
+            {"0020000D":{"vr":"UI","Value":["2.25.3"]},"00080020":{"vr":"DA","Value":[""]}},
+            {"0020000D":{"vr":"UI","Value":["2.25.4"]}}
+        ]"#;
+        let rows = qido_reply(
+            raw,
+            &QidoScope::Study,
+            "00000000000000000000000000000000",
+            0,
+        )
+        .map(|reply| reply.get("rows").cloned());
+        assert_eq!(
+            rows,
+            Ok(Some(json!([
+                {"studyUid": "2.25.1", "studyDate": "20000229"},
+                {"studyUid": "2.25.2"},
+                {"studyUid": "2.25.3"},
+                {"studyUid": "2.25.4"}
+            ])))
+        );
+    }
+
+    #[test]
+    fn qido_study_refuses_malformed_optional_dates() -> Result<(), serde_json::Error> {
+        for date in [
+            json!({"vr":"DA","Value":["19000229"]}),
+            json!({"vr":"DA","Value":["20000431"]}),
+            json!({"vr":"DA","Value":["2000.02.29"]}),
+            json!({"vr":"DA","Value":["20000229 "]}),
+            json!({"vr":"DA","Value":["20000229","20000228"]}),
+            json!({"vr":"LO","Value":["20000229"]}),
+        ] {
+            let raw = serde_json::to_vec(&json!([{
+                "0020000D": {"vr":"UI","Value":["2.25.1"]},
+                "00080020": date
+            }]))?;
+            assert_eq!(
+                qido_reply(
+                    &raw,
+                    &QidoScope::Study,
+                    "00000000000000000000000000000000",
+                    0,
+                ),
+                Err(QidoError::InvalidValue)
+            );
+        }
+        Ok(())
     }
 
     #[test]

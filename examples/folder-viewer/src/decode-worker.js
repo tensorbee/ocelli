@@ -28,6 +28,8 @@
  *   status { kind, id }
  *   release { kind, id, generation }
  *   metadata { kind, id, requestToken, generation, decodeGeneration, study, series, instance }
+ *   checks-part10 { kind, id, body }
+ *   checks-staged { kind, id, decodeGeneration, study, series, instance }
  *
  * `release` retires the staged source while both workers stay alive. `id`
  * stays an arbitrary non-negative correlation: the page allocates it from
@@ -160,8 +162,8 @@
  * A refusal reply's `code` is either an exact shared waveform code below,
  * one of the stable image-native `RemoteError` codes of `remote.rs` listed
  * in `REMOTE_ERROR_CODES` (wrong-uid, not-part10, unsupported-syntax,
- * too-large, decode, frame, voi-lut, modality-lut, attribute, staged,
- * not-staged, not-image) or the `OcelliErrorCode` of the landed shell refusal
+ * too-large, decode, reconstruction-busy, frame, voi-lut, modality-lut,
+ * attribute, staged, not-staged, not-image) or the `OcelliErrorCode` of the landed shell refusal
  * that produced it (UnknownOption, InvalidOptions, InvalidValue,
  * AllocationRefused, ExportUnavailable, CoreLoadFailed). A record that
  * fails its validation is refused `attribute`. An unexpected non-Ocelli
@@ -190,6 +192,9 @@ const LOAD_URL = "/lib/ocelli-core/load.js";
 const OPTIONS_URL = "/lib/ocelli-core/options.js";
 const ERROR_URL = "/lib/ocelli-core/ocelli-error.js";
 const GLUE_URL = "/lib/ocelli-wasm-decode/ocelli_wasm.js";
+const CONFORMANCE_URL = "/lib/ocelli-core/conformance.js";
+const WAVEFORM_GLUE_URL = "/lib/ocelli-wasm-waveform/ocelli_wasm.js";
+const CHECKS_GLUE_URL = "/lib/ocelli-wasm-checks/ocelli_wasm.js";
 
 /** The 76-byte facts record, little-endian. The offsets are Scope item 1's
  * table and `remote.rs` states the same numbers. The record is parsed from
@@ -197,6 +202,8 @@ const GLUE_URL = "/lib/ocelli-wasm-decode/ocelli_wasm.js";
 const FACTS_RECORD_BYTES = 76;
 /** Same64MiB bound as native MAX_STAGED_BYTES, not another budget. */
 const MAX_STAGED_BYTES = 64 * 1024 * 1024;
+const MAX_CHECK_BYTES = 2 * 1024 * 1024;
+const MAX_CHECK_FINDINGS = 4096;
 const OFFSET_KIND = 0;
 const OFFSET_COLUMNS = 4;
 const OFFSET_ROWS = 8;
@@ -248,6 +255,7 @@ const REMOTE_ERROR_CODES = new Set([
   "unsupported-syntax",
   "too-large",
   "decode",
+  "reconstruction-busy",
   "frame",
   "voi-lut",
   "modality-lut",
@@ -272,6 +280,9 @@ const REQUEST_KEYS = {
   facts: ["kind", "id", "frame"],
   status: ["kind", "id"],
   release: ["kind", "id", "generation"],
+  "checks-part10": ["kind", "id", "body"],
+  "checks-staged": ["kind", "id", "decodeGeneration", "study", "series", "instance"],
+  "capture-provenance": ["kind", "id", "decodeGeneration", "frame", "study", "series", "instance"],
   metadata: [
     "kind", "id", "requestToken", "generation", "decodeGeneration",
     "study", "series", "instance",
@@ -319,6 +330,9 @@ let staged = false;
 let nativeOwned = false;
 let sourceKind = null;
 let waveformTransferred = false;
+let waveformModule = null;
+let waveformStage = null;
+let waveformRestart = 0;
 let poisoned = false;
 /** Source generation, bumped once per successful stage. */
 let generation = 0;
@@ -394,6 +408,10 @@ function takeTrap() {
   nativeOwned = false;
   ticket = 0;
   clearStageMetadata();
+  // The permanently stopped decode worker cannot retry retirement. Forget
+  // its optional handle even if that separate owner can no longer release.
+  try { retireWaveform(); }
+  catch { waveformStage = null; waveformModule = null; }
   // Under arming only, the reply carries what only a read record holds:
   // the record's own location line. The probe build's glue exports
   // panic_probe_trigger and production glue never does, so the production
@@ -491,11 +509,10 @@ function validateRequest(data) {
   if (data === null || typeof data !== "object" || Array.isArray(data)) {
     throw invalid("InvalidOptions", "decode worker message is not an options object");
   }
-  const keys = REQUEST_KEYS[data.kind];
-  if (keys === undefined) {
-    throw invalid("InvalidOptions", "decode worker message kind is not one of stage, decode, facts, status, release, metadata");
+  if (typeof data.kind !== "string" || !Object.hasOwn(REQUEST_KEYS, data.kind)) {
+    throw invalid("InvalidOptions", "unknown decode worker message kind");
   }
-  optionsModule.refuseUnknownOptions("DecodeWorkerMessage", data, keys);
+  optionsModule.refuseUnknownOptions("DecodeWorkerMessage", data, REQUEST_KEYS[data.kind]);
   if (!Number.isSafeInteger(data.id) || data.id < 0) {
     throw invalid("InvalidValue", "decode worker message id is not a correlation id");
   }
@@ -550,22 +567,31 @@ function validateRequest(data) {
       throw invalid("InvalidValue", "release generation is not a u32");
     }
     request.generation = data.generation;
-  } else if (data.kind === "metadata") {
-    if (!Number.isSafeInteger(data.requestToken) || data.requestToken < 0) {
-      throw invalid("InvalidValue", "metadata requestToken is not a request token");
+  } else if (data.kind === "checks-part10") {
+    if (!(data.body instanceof ArrayBuffer) || data.body.byteLength === 0) {
+      throw invalid("InvalidValue", "checks body is not a nonempty ArrayBuffer");
+    }
+    if (data.body.byteLength > MAX_STAGED_BYTES) throw "too-large";
+    request.body = data.body;
+  } else if (data.kind === "metadata" || data.kind === "checks-staged" || data.kind === "capture-provenance") {
+    if (data.kind === "metadata") {
+      if (!Number.isSafeInteger(data.requestToken) || data.requestToken < 0) {
+        throw invalid("InvalidValue", "metadata requestToken is not a request token");
+      }
+      request.requestToken = data.requestToken;
+      // The page's remote token, echoed untouched and never read here.
+      request.generation = data.generation;
     }
     if (!Number.isSafeInteger(data.decodeGeneration) || data.decodeGeneration < 0 || data.decodeGeneration > U32_MAX) {
-      throw invalid("InvalidValue", "metadata decodeGeneration is not a u32");
+      throw invalid("InvalidValue", `${data.kind} decodeGeneration is not a u32`);
     }
     for (const name of ["study", "series", "instance"]) {
       if (typeof data[name] !== "string") {
-        throw invalid("InvalidValue", `metadata ${name} is not a string`);
+        throw invalid("InvalidValue", `${data.kind} ${name} is not a string`);
       }
     }
-    request.requestToken = data.requestToken;
-    // The page's remote token, echoed untouched and never read here.
-    request.generation = data.generation;
     request.decodeGeneration = data.decodeGeneration;
+    if (data.kind === "capture-provenance") request.frame = frameIndexOf(data);
     request.study = data.study;
     request.series = data.series;
     request.instance = data.instance;
@@ -696,12 +722,13 @@ function replyRelease(request, released) {
  * correlation. A poisoned worker is silent here, because the trap reply
  * already reported it.
  */
-function replyRefusal(id, error) {
+function replyRefusal(id, error, kind) {
   if (poisoned || error instanceof TrapSignal) {
     return;
   }
   let code = "decode";
-  if (typeof error === "string" && (REMOTE_ERROR_CODES.has(error) || WAVEFORM_ERROR_CODES.has(error) || error === "waveform-none")) {
+  const checksBudget = error === "report-budget" && (kind === "checks-part10" || kind === "checks-staged");
+  if (typeof error === "string" && (checksBudget || REMOTE_ERROR_CODES.has(error) || WAVEFORM_ERROR_CODES.has(error) || error === "waveform-none")) {
     code = error;
   } else if (error instanceof errorModule.OcelliError) {
     code = error.code;
@@ -775,6 +802,74 @@ function parseStagePresets(raw) {
   return rows;
 }
 
+function waveformCall(owner, name, ...args) {
+  if (owner.poisoned) throw invalid("CoreLoadFailed", "the waveform module stopped");
+  try {
+    const operation = owner.namespace[name];
+    if (typeof operation !== "function") {
+      throw invalid("ExportUnavailable", "the waveform module lacks the requested export");
+    }
+    return operation(...args);
+  } catch (error) {
+    if (error instanceof WebAssembly.RuntimeError) {
+      owner.poisoned = true;
+      waveformModule = null;
+      waveformRestart++;
+      throw invalid("CoreLoadFailed", "the waveform module stopped");
+    }
+    throw error;
+  }
+}
+
+function retireWaveform() {
+  const stage = waveformStage;
+  if (stage === null) return false;
+  if (!stage.owner.poisoned && waveformCall(stage.owner, "release_waveform") !== 1) {
+    throw invalid("ExportUnavailable", "the waveform module did not confirm the record's retirement");
+  }
+  waveformStage = null;
+  return true;
+}
+
+async function prepareWaveform(request) {
+  if (waveformModule === null) {
+    const url = waveformRestart === 0 ? WAVEFORM_GLUE_URL : WAVEFORM_GLUE_URL + "#" + waveformRestart;
+    try {
+      const namespace = await import(/* @vite-ignore */ url);
+      const instance = await namespace.default();
+      namespace.install_panic_hook();
+      waveformModule = { namespace, instance, poisoned: false };
+    } catch {
+      waveformRestart++;
+      throw invalid("CoreLoadFailed", "the waveform module could not start");
+    }
+  }
+  const owner = waveformModule;
+  if (!waveformCall(owner, "waveform_start")) throw "waveform-record";
+  let committed = false;
+  try {
+    if (typeof glue.waveform_project_staged !== "function") {
+      throw invalid("ExportUnavailable", "the decode module lacks the staged waveform projection");
+    }
+    const { study, series, instance } = request;
+    const proof = guarded("waveform_project_staged")(study, series, instance, (kind, tag, pointer, length) => {
+      if (!Number.isSafeInteger(length) || length < 0 || length > 64 * 1024 ||
+        !Number.isSafeInteger(pointer) || pointer < 0 || pointer + length > memoryHolder.memory.buffer.byteLength) {
+        throw "waveform-record";
+      }
+      const bytes = new Uint8Array(memoryHolder.memory.buffer, pointer, length);
+      return waveformCall(owner, "waveform_feed", kind, tag, bytes);
+    });
+    if (proof !== 2 && proof !== 3) throw "waveform-record";
+    const length = waveformCall(owner, "waveform_finish", proof >>> 1, (proof & 1) === 1);
+    if (!Number.isSafeInteger(length) || length <= 0 || length > MAX_STAGED_BYTES) throw "waveform-record";
+    waveformStage = { owner, length, study, series, instance };
+    committed = true;
+  } finally {
+    if (!committed && !owner.poisoned) waveformCall(owner, "release_waveform");
+  }
+}
+
 function clearStageMetadata() {
   sourceKind = null;
   waveformTransferred = false;
@@ -825,6 +920,7 @@ async function runStage(request) {
     ticket = 0;
   }
   clearStageMetadata();
+  retireWaveform();
   const held = bulkModule.holdSessionBytes(bulkAdapter, new Uint8Array(request.body), ticket);
   if (held === 0) {
     throw invalid("AllocationRefused", "the decode slot refused the staged body");
@@ -860,7 +956,10 @@ async function runStage(request) {
       throw invalid("ExportUnavailable", "decode module does not export the staged preset catalogue");
     }
     presets = parseStagePresets(guarded("stage_presets_json")());
-    if (kind === 1 && presets.length !== 0) throw invalid("InvalidValue", "a waveform stage has no image presets");
+    if (kind === 1) {
+      if (presets.length !== 0) throw invalid("InvalidValue", "a waveform stage has no image presets");
+      await prepareWaveform(request);
+    }
   } catch (error) {
     staged = false; clearStageMetadata();
     if (!poisoned && guarded("release_body")() === 1) { ticket = 0; nativeOwned = false; }
@@ -913,7 +1012,7 @@ async function runRelease(request) {
     throw invalid("InvalidValue", "release generation is not the worker's current source generation");
   }
   if (!nativeOwned && ticket === 0) {
-    replyRelease(request, false);
+    replyRelease(request, retireWaveform());
     return;
   }
   const confirmed = guarded("release_body")();
@@ -924,6 +1023,7 @@ async function runRelease(request) {
   nativeOwned = false;
   ticket = 0;
   clearStageMetadata();
+  retireWaveform();
   replyRelease(request, true);
 }
 
@@ -953,14 +1053,15 @@ async function runDecode(request) {
   }
   if (sourceKind === 1) {
     if (request.frame !== 0) throw "frame";
-    const length = guarded("waveform_staged")(request.study, request.series, request.instance);
-    if (!Number.isSafeInteger(length) || length <= 0 || length > MAX_STAGED_BYTES) throw "waveform-record";
+    if (waveformStage === null) throw "waveform-none";
+    const { owner, length, study, series, instance } = waveformStage;
+    if (study !== request.study || series !== request.series || instance !== request.instance) throw "wrong-uid";
     if (waveformTransferred) { replyStatus(request); return; }
-    const pointer = guarded("waveform_ptr")();
+    const pointer = waveformCall(owner, "waveform_ptr");
     const end = pointer + length;
     if (!Number.isSafeInteger(pointer) || pointer <= 0 || pointer > U32_MAX
-      || !Number.isSafeInteger(end) || end > memoryHolder.memory.buffer.byteLength) throw "waveform-record";
-    const buffer = bulkModule.exportDecodedFrame(memoryHolder, pointer, length);
+      || !Number.isSafeInteger(end) || end > owner.instance.memory.buffer.byteLength) throw "waveform-record";
+    const buffer = bulkModule.exportDecodedFrame(owner.instance, pointer, length);
     postPort({ kind: "waveform", id: request.id, frame: 0, decodeGeneration: generation, buffer }, [buffer]);
     waveformTransferred = true;
     return;
@@ -1038,6 +1139,27 @@ async function replyFacts(request) {
   post({ kind: "facts", id: request.id, frame: request.frame, facts: kept.facts, aspect: kept.aspect, generation });
 }
 
+/** Project only the explicitly requested identity from the current stage. */
+function runCaptureProvenance(request) {
+  if (request.decodeGeneration !== generation) {
+    throw invalid("InvalidValue", "capture does not own the current source generation");
+  }
+  if (!staged) throw "not-staged";
+  const json = guarded("capture_provenance")(request.study, request.series, request.instance, request.frame);
+  if (typeof json !== "string" || json.length === 0 || json.length > 4096) throw "attribute";
+  let provenance;
+  try { provenance = JSON.parse(json); }
+  catch { throw "attribute"; }
+  const source = provenance?.sources?.[0];
+  if (provenance?.sourceStudy !== request.study || !Array.isArray(provenance.sources) || provenance.sources.length !== 1 ||
+      source?.series !== request.series || source.instance !== request.instance ||
+      (source.referencedFrame !== undefined && source.referencedFrame !== request.frame + 1)) {
+    throw "wrong-uid";
+  }
+  post({ kind: "captureProvenance", id: request.id, decodeGeneration: generation,
+    frame: request.frame, provenance });
+}
+
 /**
  * F-249. Answer one Headers sheet request from the staged instance's kept
  * parse.
@@ -1097,6 +1219,114 @@ async function runMetadata(request) {
   });
 }
 
+// The report has a separate linear memory and panic lifetime. A fault there
+// must not retire the ordinary decode instance or its accepted source.
+let checksInstance = null;
+let checksRestart = 0;
+
+async function checksOwner() {
+  if (checksInstance !== null) return checksInstance;
+  const url = checksRestart === 0 ? CHECKS_GLUE_URL : CHECKS_GLUE_URL + "#" + checksRestart;
+  try {
+    const namespace = await import(/* @vite-ignore */ url);
+    const instance = await namespace.default();
+    namespace.install_panic_hook();
+    checksInstance = { namespace, instance, poisoned: false };
+    return checksInstance;
+  } catch {
+    checksRestart++;
+    throw invalid("CoreLoadFailed", "the checks module could not start");
+  }
+}
+
+function checksCall(owner, name, ...args) {
+  try {
+    const operation = owner.namespace[name];
+    if (typeof operation !== "function") {
+      throw invalid("ExportUnavailable", "the checks module lacks the requested export");
+    }
+    return operation(...args);
+  } catch (error) {
+    if (error instanceof WebAssembly.RuntimeError) {
+      owner.poisoned = true;
+      checksInstance = null;
+      checksRestart++;
+      throw invalid("CoreLoadFailed", "the checks module stopped");
+    }
+    throw error;
+  }
+}
+
+/** Run one quiet report job and free its native owner before replying. */
+async function runChecks(request) {
+  const local = request.kind === "checks-part10";
+  if (local) {
+    if (boundPort !== null || staged || nativeOwned || ticket !== 0 || waveformStage !== null) throw "staged";
+  } else {
+    if (request.decodeGeneration !== generation) {
+      throw invalid("InvalidValue", "checks do not own the current source generation");
+    }
+    if (!staged) throw "not-staged";
+    if (sourceKind !== 0) throw "not-image";
+  }
+  const { readConformanceReport } = await import(/* @vite-ignore */ CONFORMANCE_URL);
+  const owner = await checksOwner();
+  let report;
+  let workHeld = false;
+  let resultHeld = false;
+  let released = true;
+  try {
+    let length;
+    if (local) {
+      const size = request.body.byteLength;
+      if (size > MAX_STAGED_BYTES) throw "too-large";
+      const ptr = checksCall(owner, "checks_alloc", size);
+      if (ptr === 0) throw invalid("AllocationRefused", "the checks slot refused the body");
+      workHeld = true;
+      const held = checksCall(owner, "checks_ticket");
+      new Uint8Array(owner.instance.memory.buffer, ptr, size).set(new Uint8Array(request.body));
+      length = checksCall(owner, "checks_part10", held, size);
+    } else {
+      if (!checksCall(owner, "checks_start")) throw "staged";
+      workHeld = true;
+      const project = glue?.checks_project_staged;
+      if (typeof project !== "function") {
+        throw invalid("ExportUnavailable", "the decode module lacks staged checks observations");
+      }
+      guarded("checks_project_staged")(request.study, request.series, request.instance, (kind, ptr, len) => {
+        // This borrowed view is never kept across callbacks. The accept
+        // call copies only this fragment into the independent module.
+        if (!(Number.isInteger(kind) && kind >= 0 && kind <= 2 &&
+          ptr > 0 && len > 0 && len <= 64 * 1024 &&
+          ptr + len <= memoryHolder.memory.buffer.byteLength)) throw "attribute";
+        const packet = new Uint8Array(memoryHolder.memory.buffer, ptr, len);
+        return checksCall(owner, "checks_observe", kind, packet);
+      });
+      length = checksCall(owner, "checks_finish");
+    }
+    resultHeld = true;
+    if (!Number.isSafeInteger(length) || length <= 0) throw "attribute";
+    if (length > MAX_CHECK_BYTES) throw "report-budget";
+    const pointer = checksCall(owner, "checks_ptr");
+    const end = pointer + length;
+    if (!Number.isSafeInteger(pointer) || pointer <= 0 || pointer > U32_MAX
+      || !Number.isSafeInteger(end) || end > owner.instance.memory.buffer.byteLength) throw "attribute";
+    const copy = bulkModule.exportDecodedFrame(owner.instance, pointer, length);
+    try { report = new TextDecoder("utf-8", { fatal: true }).decode(copy); }
+    catch { throw "attribute"; }
+    const checked = readConformanceReport(report);
+    if (!checked.ok) throw "attribute";
+    if (checked.report.findings.length > MAX_CHECK_FINDINGS) throw "report-budget";
+  } finally {
+    if (workHeld && !owner.poisoned) released = checksCall(owner, "release_checks") === 1;
+  }
+  if (resultHeld && !released) {
+    throw invalid("ExportUnavailable", "the checks module did not release its report");
+  }
+  const { kind, id, decodeGeneration, study, series, instance } = request;
+  post(local ? { kind, id, report } : { kind, id, decodeGeneration, study, series, instance, report });
+}
+
 /**
  * The correlation id a partially valid message still carried, or null.
  *
@@ -1131,11 +1361,15 @@ async function dispatch(data) {
       await runRelease(request);
     } else if (request.kind === "metadata") {
       await runMetadata(request);
+    } else if (request.kind === "capture-provenance") {
+      runCaptureProvenance(request);
+    } else if (request.kind === "checks-part10" || request.kind === "checks-staged") {
+      await runChecks(request);
     } else {
       await replyFacts(request);
     }
   } catch (error) {
-    replyRefusal(request === null ? correlationIdOf(data) : request.id, error);
+    replyRefusal(request === null ? correlationIdOf(data) : request.id, error, request?.kind);
   }
 }
 

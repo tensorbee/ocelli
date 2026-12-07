@@ -198,8 +198,10 @@ fn the_page_offers_a_folder_picker() -> Result<(), String> {
     if !page.contains("if (event.ctrlKey) {\n    event.preventDefault();") {
         return Err("a pinch does not call preventDefault".to_owned());
     }
-    if !page.contains("if (Math.abs(wheelAcc) >= 40) {\n    wheelAcc = 0;\n    queueSlice(sign);") {
-        return Err("a swipe still steps once per event".to_owned());
+    if !page.contains(
+        "if (Math.abs(wheelAcc) >= 40) {\n    wheelAcc = 0;\n    if (!volumeBetweenStep(vp, sign)) queueSlice(sign);",
+    ) {
+        return Err("a swipe bypasses the accumulated notch or posts both slice routes".to_owned());
     }
     // F-215 AC16 and AC17. Marks are saved as documents, and the retired
     // sentences are gone. Lead amendment 2 keeps "It is not saved." on the
@@ -349,11 +351,11 @@ fn the_page_offers_a_folder_picker() -> Result<(), String> {
         "\"tool-arrow\": \"Drag from the tail to the head, then type an optional note and press Enter. It has no number. Save marks writes it as TID 1500.\"",
         "\"tool-probe\": \"Click a pixel. The local process reports its modality value with its unit. Save marks writes it as TID 1500.\"",
         // F-284 slice B. The eraser, the sculptor and the undo and redo
-        // buttons name their sentences, the plan's compatibility row.
+        // buttons name their sentences with the shared F-264 history.
         "\"tool-eraser\": \"Click. Every mark on this image whose drawn geometry comes within 10 screen pixels of the click is removed in one undo step, and Undo brings it back. The ETDRS grid answers near its rings, spokes or centre, and a text mark near its anchor or its label box.\"",
         "\"tool-sculpt\": \"Press inside the cursor circle on a freehand or spline mark and drag. The contour moves to the circle's edge and the mark is measured again. Undo brings the drawn contour back.\"",
-        "\"undo-button\": \"Take the last mark change in the open folder back, the same as Ctrl+Z, or Cmd+Z on a Mac.\"",
-        "\"redo-button\": \"Apply the last undone mark change again, the same as Ctrl+Shift+Z, or Cmd+Shift+Z on a Mac.\"",
+        "\"undo-button\": \"Take the last mark or segmentation change in the open folder back, the same as Ctrl+Z, or Cmd+Z on a Mac.\"",
+        "\"redo-button\": \"Apply the last undone mark or segmentation change again, the same as Ctrl+Shift+Z, or Cmd+Shift+Z on a Mac.\"",
         "\"key-image\": \"Marks this image in the series list. Save marks writes the key images as a Key Object Selection.\"",
     ] {
         if !page.contains(sentence) {
@@ -388,11 +390,20 @@ fn the_page_offers_a_folder_picker() -> Result<(), String> {
     if !page.contains("if (!live || live.revision !== revision) return;") {
         return Err("a measure reply is applied without the revision check".to_owned());
     }
-    // PS3.3 10.7.1.3: the first Pixel Spacing value is the row spacing, the
-    // vertical distance between rows, and the second is the column spacing.
-    // The display stretches x by the column spacing and y by the row spacing.
-    if !page.contains("return { x: facts.column / least, y: facts.row / least };") {
-        return Err("the display aspect does not follow row and column spacing".to_owned());
+    // PS3.3 C.7.6.3.1.7 and 10.7.1.3: pixel aspect and spacing both put the
+    // vertical extent first. The display stretches x by the column extent
+    // and y by the row extent.
+    for derivation in [
+        "const row = facts?.pixelAspectRatio?.[0] ?? facts?.row;",
+        "const column = facts?.pixelAspectRatio?.[1] ?? facts?.column;",
+        "const least = Math.min(row, column);",
+        "return { x: column / least, y: row / least };",
+    ] {
+        if !page.contains(derivation) {
+            return Err(format!(
+                "the page lacks this display aspect derivation: {derivation}"
+            ));
+        }
     }
     for used in [
         "const pictureW = Math.max(1, imageWidth * scale * aspectX);",
@@ -711,14 +722,21 @@ fn the_page_has_viewport_cells() -> Result<(), String> {
         }
     }
     // In the whole page, `setLayout(` and `openLayoutPicker(` appear
-    // exactly 4 and 3 times and `toggleTileMode` 3, which is each one's
-    // definition and its uses today: setLayout's uses are the layout
-    // picker, the boot's restore and the MPR preset's three by one,
-    // openLayoutPicker's are the picker button and the keyboard's G with
-    // its definition, and toggleTileMode's are the tile button and the
-    // keyboard's Shift G with its definition.
+    // exactly 5 and 3 times and `toggleTileMode` 3. The four setLayout
+    // callers are the picker, boot restore, MPR preset and F-257's explicit
+    // prior-study selection. The other two tokens each have their button,
+    // keyboard shortcut and definition.
+    let reading_target = block_from(page, "function remoteReadingTarget() {")?;
+    require(
+        reading_target,
+        &[
+            "if (shown.length < 2 && (role === \"prior\" || !current)) {",
+            "setLayout(2, 1, null, true);",
+        ],
+        "the explicit reading cell layout",
+    )?;
     for (token, expected) in [
-        ("setLayout(", 4),
+        ("setLayout(", 5),
         ("openLayoutPicker(", 3),
         ("toggleTileMode", 3),
     ] {
@@ -833,7 +851,7 @@ fn the_page_and_the_module_read_the_same_document_classes() -> Result<(), String
         }
     }
     if !page.contains("const documents = found.filter((row) => DOCUMENT_CLASSES.includes((row.info || {}).sopClassUid));")
-        || !page.contains("groupSeries(found.filter((row) => !documents.includes(row)));")
+        || !page.contains("groupSeries(found.filter((row) => !documents.includes(row) && (row.info || {}).sopClassUid !== GSPS_CLASS));")
     {
         return Err("the page does not take documents out of the series list".to_owned());
     }
@@ -1383,21 +1401,19 @@ fn more_says_what_the_page_keeps() -> Result<(), String> {
 }
 
 #[test]
-fn the_readme_names_what_the_browser_holds() -> Result<(), String> {
-    // F-205 review pass 3, N2. The two sentences about what the browser
-    // holds are pinned as one adjacent passage each, beside the More page's,
-    // so the documents cannot drift apart about the one key the page does
-    // not write or about where a kept profile's failure is named.
+fn the_readme_explains_viewer_preferences() -> Result<(), String> {
+    // The product README gives the saved choices, their scope and where to
+    // find a failed save. The More page pins the underlying storage policy.
     let readme = include_str!("../../../README.md");
     require(
         readme,
         &[
-            "The browser also holds the library's log level setting,\n   which dcmjs writes when the page loads the library, and nothing else.",
-            "A profile change the browser did not keep is\n   named in the MOUSE section.",
+            "The viewer remembers your mouse profile, play rate, side panel visibility and\n\
+             default window preset at the same local address.",
+            "Check the **Mouse** section\nfor a profile change the browser could not save.",
         ],
-        "F-205 review pass 3 N2",
-    )?;
-    Ok(())
+        "viewer preferences in the README",
+    )
 }
 
 #[test]
@@ -9817,7 +9833,11 @@ fn the_page_shows_the_conformance_checks() -> Result<(), String> {
             "checksScope.textContent = report.scope;",
             "\"The checks need the library build. Run npm run build in the repository, then start the viewer again.\"",
             // Never beside a folder read or a thumbnail run.
-            "if (filePostsOpen > 0 || thumbRuns > 0) {",
+            "if (!explicit && checksBusy(target)) {",
+            "if (filePostsOpen > 0 || thumbRuns > 0) return true;",
+            "import(\"/lib/ocelli-core/conformance.js\")",
+            "kind: \"checks-part10\", id, body }, [body]",
+            "kind: \"checks-staged\", id, decodeGeneration, study, series, instance",
         ],
         "the conformance checks",
     )?;
@@ -9833,9 +9853,9 @@ fn the_page_shows_the_conformance_checks() -> Result<(), String> {
     if !(sheet < checks && checks < table) {
         return Err("the Checks section is not inside the sheet above the table".to_owned());
     }
-    // One function sends the request, and every `POST /file` is counted, so
-    // the wait in `checksDue` sees each of them.
-    if page.matches("fetch(\"/conformance\"").count() != 2
+    // The page checks in the decode worker and counts each `POST /file`
+    // so the quiet dispatcher sees all of them.
+    if page.contains("fetch(\"/conformance\"")
         || page.matches("fetch(\"/file\"").count() != 1
         || !page.contains("filePostsOpen += 1;\n  try {\n    return await fetch(\"/file\"")
     {
@@ -11518,7 +11538,8 @@ fn the_local_headers_sheet_resolves_no_tier_and_paints_text_by_kind() -> Result<
         "function closeModal() {",
         "async function postHeaders(file) {",
         "function remoteLocalAction(vp) {",
-        "function checksNow(file) {",
+        "function checksOpen(target, vp, token, error = \"\") {",
+        "function checksNow(target) {",
         "function paintChecks() {",
         // The remote half's sheet functions, which ask the decode worker by
         // message and must name no tier, adapter or worker script either.
@@ -11526,9 +11547,8 @@ fn the_local_headers_sheet_resolves_no_tier_and_paints_text_by_kind() -> Result<
         "function remoteHeadersRefused(request, reply) {",
         "function remoteHeadersReply(pair, reply) {",
         "function remoteHeadersSettle() {",
-        "function remoteHeadersRelease(local) {",
+        "function remoteHeadersRelease(local, owner = null) {",
         "function remoteHeadersRetire() {",
-        "function paintRemoteChecks() {",
     ] {
         sheet.push_str(block_from(page, start)?);
     }

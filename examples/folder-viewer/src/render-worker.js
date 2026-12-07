@@ -402,6 +402,8 @@ const REQUEST_KEYS = {
     "interpolationGeneration", "mask"],
   show: ["kind", "id", "generation", "frame"],
   settle: ["kind", "id", "frame", "intent", "refine"],
+  capture: ["kind", "id", "generation", "intent", "frame", "revision", "width", "height", "provenance"],
+  "cancel-capture": ["kind", "id", "generation"],
   "ecg-view": ["kind", "id", "generation", "intent", "frame", "view", "readout", "caliper"],
   resize: ["kind", "id", "generation", "intent", "frame", "width", "height", "dpr", "view"],
   status: ["kind", "id"],
@@ -442,6 +444,12 @@ let cacheAdapter = null;
 let boundPort = null;
 let canvasBound = false;
 let boundCanvas = null;
+let canvasRevision = 0;
+let canvasPublication = null;
+let canvasPublicationSettled = false;
+let canvasPublicationWidth = 0;
+let canvasPublicationHeight = 0;
+let pendingCapture = null;
 /** F-247. The wasm export that accepts the displayed frame's presentation
  * mask, or null when the loaded glue lacks it. Detected at instantiation
  * like the two cached-frame routes. */
@@ -602,6 +610,8 @@ function takeTrap() {
   sourceKind = null;
   pendingBuffer = null;
   publication = null;
+  canvasPublication = null;
+  pendingCapture = null;
   outstandingMiss = null;
   preStackBatches = [];
   keptFrames.clear();
@@ -1117,7 +1127,7 @@ function validateRequest(data) {
   if (keys === undefined) {
     throw invalid(
       "InvalidOptions",
-      "render worker message kind is not one of stage, commands, show, settle, ecg-view, resize, status, release",
+      "unknown render worker message kind",
     );
   }
   optionsModule.refuseUnknownOptions("RenderWorkerMessage", data, keys);
@@ -1241,6 +1251,22 @@ function validateRequest(data) {
       }
       request.refine = data.refine;
     }
+  } else if (data.kind === "capture") {
+    request.generation = u32IndexOf(data.generation, "capture render generation");
+    request.intent = u32IndexOf(data.intent, "capture intent");
+    request.frame = frameIndexOf(data);
+    for (const field of ["revision", "width", "height"]) {
+      if (!Number.isSafeInteger(data[field]) || data[field] <= 0) {
+        throw invalid("InvalidValue", "capture publication dimensions or revision are invalid");
+      }
+      request[field] = data[field];
+    }
+    if (data.provenance === null || typeof data.provenance !== "object" || Array.isArray(data.provenance)) {
+      throw invalid("InvalidValue", "capture source provenance is invalid");
+    }
+    request.provenance = data.provenance;
+  } else if (data.kind === "cancel-capture") {
+    request.generation = u32IndexOf(data.generation, "capture render generation");
   } else if (data.kind === "release") {
     request.generation = u32IndexOf(data.generation, "release generation");
   }
@@ -1326,7 +1352,7 @@ function replyStatus(request) {
     reply.epoch = stackEpoch;
     reply.frames = stackFrames;
   } else if (sourceReady && sourceKind === 1) reply.frames = 1;
-  post(reply);
+  post(withCapturePublication(reply));
 }
 
 /**
@@ -1340,7 +1366,8 @@ function replyRefusal(id, error) {
     return;
   }
   let code = "decode";
-  if (error === "staged" || error === "attribute" || error === "frame" || WAVEFORM_CODES.has(error)) {
+  if (error === "staged" || error === "attribute" || error === "frame" || error === "capture-unsettled" ||
+      WAVEFORM_CODES.has(error)) {
     code = error;
   } else if (error instanceof errorModule.OcelliError) {
     code = error.code;
@@ -1707,11 +1734,8 @@ function publishInterpolationTrial(request) {
   };
   if (publication !== null) {
     try {
-      if (publication.facts.kind === 0) {
-        requireExport("publishCpuCanvas")();
-      } else {
-        requireExport("publishCpuColor")(COLOUR_PHOTOMETRIC);
-      }
+      const wrote = publishImageWithStamp(publication, false);
+      recordCapturePublication(publication, wrote, true);
     } catch (error) {
       const terminal = rasterRefusal(error);
       if (terminal) {
@@ -1787,17 +1811,9 @@ async function runSettle(request) {
   ) {
     throw invalid("InvalidValue", "settle does not own the current publication");
   }
-  if (pending.facts.kind === 0) {
-    if (request.refine === true) {
-      requireExport("publishCpuInteraction")();
-    } else {
-      requireExport("publishCpuCanvas")();
-    }
-  } else {
-    // A colour frame has no interaction publisher: the colour route is the
-    // only path, refined or settled.
-    requireExport("publishCpuColor")(COLOUR_PHOTOMETRIC);
-  }
+  const refining = pending.facts.kind === 0 && request.refine === true;
+  const wrote = publishImageWithStamp(pending, refining);
+  recordCapturePublication(pending, wrote, !refining);
   // F-246. A successful publish is the plan's commit point for the mode it
   // drew with. A trial left pending by an earlier retryable blit failure
   // holds the raster's actual mode, so this very publish put that mode's
@@ -1813,7 +1829,7 @@ async function runSettle(request) {
   // The reply restates the retained publication's own intent, so every
   // successful status carries the current generation and intent; it mints
   // nothing and commits nothing.
-  post({
+  post(withCapturePublication({
     kind: "status",
     id: request.id,
     ok: true,
@@ -1821,6 +1837,70 @@ async function runSettle(request) {
     intent: pending.intent,
     generation,
     dropped: droppedEvents,
+  }));
+}
+
+function publishImageWithStamp(pending, refining) {
+  const colour = pending.facts.kind !== 0;
+  if (Object.hasOwn(glue, "publishCpuStamped")) {
+    return requireExport("publishCpuStamped")(colour ? 1 : refining ? 2 : 0);
+  }
+  if (colour) requireExport("publishCpuColor")(COLOUR_PHOTOMETRIC);
+  else requireExport(refining ? "publishCpuInteraction" : "publishCpuCanvas")();
+  return undefined;
+}
+
+function recordCapturePublication(pending, wrote, settled) {
+  if (wrote !== true) {
+    if (wrote === false && settled && canvasPublication === pending) canvasPublicationSettled = true;
+    return;
+  }
+  canvasRevision += 1;
+  canvasPublication = pending;
+  canvasPublicationSettled = settled;
+  canvasPublicationWidth = boundCanvas.width;
+  canvasPublicationHeight = boundCanvas.height;
+}
+
+function withCapturePublication(reply) {
+  if (canvasPublication !== null && canvasPublication === publication &&
+      canvasPublication.generation === generation && canvasPublication.intent === intent) {
+    reply.captureRevision = canvasRevision;
+    reply.captureFrame = canvasPublication.frame;
+    reply.captureSettled = canvasPublicationSettled;
+    reply.captureWidth = canvasPublicationWidth;
+    reply.captureHeight = canvasPublicationHeight;
+  }
+  return reply;
+}
+
+function captureOwnsCanvas(request) {
+  return !poisoned && !canvasFaulted && sourceActive && sourceKind === 0 &&
+    canvasPublication !== null && canvasPublication === publication && canvasPublicationSettled &&
+    request.generation === generation && request.intent === intent &&
+    request.frame === canvasPublication.frame && request.revision === canvasRevision &&
+    request.width === canvasPublicationWidth && request.height === canvasPublicationHeight &&
+    request.width === boundCanvas.width && request.height === boundCanvas.height;
+}
+
+function startCapture(request) {
+  if (!captureOwnsCanvas(request)) throw "capture-unsettled";
+  pendingCapture = request;
+  void import("/lib/rendered-capture.js").then((capture) => {
+    if (pendingCapture !== request) return;
+    if (!captureOwnsCanvas(request)) {
+      replyRefusal(request.id, "capture-unsettled");
+      return;
+    }
+    const result = capture.encodeRenderedCanvas(boundCanvas, request.provenance);
+    if (pendingCapture === request && captureOwnsCanvas(request)) {
+      post({ kind: "capture", id: request.id, generation, intent, frame: request.frame,
+        revision: request.revision, ...result });
+    }
+  }).catch(() => {
+    if (pendingCapture === request) replyRefusal(request.id, "capture-unsettled");
+  }).finally(() => {
+    if (pendingCapture === request) pendingCapture = null;
   });
 }
 
@@ -2141,6 +2221,12 @@ async function dispatch(data) {
       await runShow(request);
     } else if (request.kind === "settle") {
       await runSettle(request);
+    } else if (request.kind === "capture") {
+      startCapture(request);
+    } else if (request.kind === "cancel-capture") {
+      if (pendingCapture?.id === request.id && pendingCapture.generation === request.generation) {
+        pendingCapture = null;
+      }
     } else {
       await runRelease(request);
     }

@@ -7,7 +7,7 @@ description: "Run an entire sprint autonomously, design through consolidated ver
 
 Canonical source: `.claude/commands/run-sprint.md`.
 
-Source SHA-256: `017151d85683a93f10df7ed54e3bed483a769965bcf3881a4631599ffdf6ceb4`.
+Source SHA-256: `032c4376a702f38917a9250d79ca1330e3a490bd74b557fcd0d2a24c650f4b4c`.
 
 Before acting, read the canonical source completely and follow it using this
 host's available tools. Treat invocation arguments as arguments to that

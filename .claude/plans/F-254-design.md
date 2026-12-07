@@ -1,8 +1,8 @@
 # F-254, Patient-space multi-volume fusion in the showcase
 
-**Status**: draft
+**Status**: approved
 **Epic ref**: E38.49
-**Sprint**: S49
+**Sprint**: S50
 **Estimate**: 5w
 
 Scheduling and one-viewer scope were authorized by the operator on 2026-11-08.
@@ -97,13 +97,6 @@ builds on:
 | `RenderGraph::show_fusion` | F-056 in `ocelli-render` | Two volumes that share a frame of reference. Tier A and tier B draw them when a preserving float sample format and the `Rgba16Float` window target can be bound. Otherwise the bind returns `FusionError::Unavailable` and writes no CPU image. Tier C returns `FusionError::TierCUnavailable` before a sample is read and writes no CPU image |
 ```
 
-`docs/sprints/CURRENT_SPRINT.md`, lines 59 to 61, the defect class, the two
-sentences that name this story:
-
-```text
-F-203's MPR, F-253's slabs and F-254's fusion resample a source volume, and the quietly wrong case is sampling it in voxel index order while calling the result patient space, which shows a shifted or sheared copy of the anatomy. F-252's linked cursor and F-254's fused overlay build positions from projected IPP and direction cosines, and the quietly wrong cases are scaling the column direction with PixelSpacing[1] instead of PixelSpacing[0], which stretches positions along the column direction by the ratio of the two spacings on non-square pixels, and is invisible on square ones, and taking slice spacing from a SpacingBetweenSlices tag instead of from consecutive projected IPPs, which misplaces every slice when frames overlap or gap.
-```
-
 DICOM PS3.3 C.7.6.2 (Image Plane module) and C.7.6.2.1.1 (Image Position and
 Image Orientation) are the sections the fixture's hand computations cite.
 The tree's transcription of them is `docs/lld/volumes.md` quoted above and
@@ -113,521 +106,220 @@ column cosine. Column spacing 1.0 multiplies the row cosine."
 (`construct.rs:83-84`). The window arithmetic the fixture uses is PS3.3
 C.11.2.1.2 LINEAR, transcribed in `docs/hld/15-lut-chain.md` section 18.2.
 
-F-203's design, `.claude/plans/F-203-design.md`, is normative for this story
-where it is cited below by plan line. The route this story extends, the
-`mpr.rs` module it adds, the named-plane resolver, the volume assembly and
-cache machinery, and the pass 1 and pass 2 rulings are F-203's, and this plan
-builds on them and picks none of them differently.
+`docs/hld/15-lut-chain.md`, §18.2 and §18.3, exact formulas and fixture:
+
+```text
+// PS3.3 C.11.2.1.2 -- LINEAR. Requires w >= 1.
+// c' = c - 0.5 ; w' = w - 1
+// x <= c' - w'/2 -> ymin
+// x > c' + w'/2 -> ymax
+// else y = ((x - c') / w' + 0.5) * (ymax - ymin) + ymin
+// PS3.3 C.11.2.1.3.2 -- LINEAR_EXACT. Requires w > 0.
+// x <= c - w/2 -> ymin
+// x > c + w/2 -> ymax
+// else y = ((x - c) / w + 0.5) * (ymax - ymin) + ymin
+// PS3.3 C.11.2.1.3.1 -- SIGMOID. Requires w > 0.
+// y = (ymax - ymin) / (1 + exp(-4 * (x - c) / w)) + ymin
+```
+
+The published soft-tissue fixture uses centre 40, width 400 and output 0 to 255.
+
+| **Input (HU)** | **LINEAR** | **LINEAR_EXACT** | **Why this row** |
+|----|----|----|----|
+| −160 | 0.000 | 1.594 | LINEAR boundary is c'−w'/2 = −160 exactly; the comparison is \<=, so this clamps |
+| 40 | 127.819 | 127.500 | The window centre. A 0.32 divergence no reviewer would see by eye |
+| 240 | 255.000 | 255.000 | LINEAR upper bound is c'+w'/2 = 239, so 240 clamps |
+| −60 | 63.910 | 63.750 | Mid-lower quarter; catches sign and slope errors |
+
+D-13 corrects `LINEAR_EXACT(-160)` to 0.000. The change reuses the
+landed VOI chain and this corrected expected boundary.
 
 ## What the specification does not cover
 
-The HLD names the blend modes (section 7, quoted above) and the volume
-representation (section 19, quoted above), but it does not name fusion, a
-fused plane, per-volume opacity or a PET-CT workflow anywhere. Grep for
-"fusion" over `docs/hld/*.md` returns no row. The Appendix B blend-modes row
-is the only normative hook, and D-11 re-pins its reference version to
-cornerstone3D 5.8.2. Decisions this plan therefore makes that the HLD does
-not make for it:
-
-- The fused output is a plane, not a viewport volume composite. The HLD's
-  blend-mode sentence is about shader variants for a renderer the showcase
-  local route does not use, so the plane form is a scope choice, justified in
-  Scope.
-- Which volume is back and which is front, the default opacities, the
-  colormap repertoire and the byte rule for the fused reply. None are stated
-  anywhere in the HLD.
-- The refusal repertoire for a two-series request (frame-of-reference
-  mismatch, unmatchable grids, oblique fusion, overlay assembly failure) and
-  what the cell keeps on each. The HLD is silent on all of them.
-- The colormap table for PET. The tree holds exactly two colour presets,
-  `Grey` and `Stops` (`crates/ocelli-render/src/colour.rs:39-45`), and
-  neither reads as a PET map. This plan adds one transcribed table and names
-  its source.
-- The PET stored-value path. HLD 15's sentence quoted above puts SUV outside
-  the LUT chain, and this plan keeps it outside the whole story: the fusion
-  composites the stored values the chains already window, and SUV readout
-  stays where it is today (`examples/folder-viewer/src/use.html:871` names
-  `suv_bw`, `suv_lbm` and `suv_bsa` as geometry-side statistics). Not
-  stated anywhere in the HLD is whether a fused view should display SUV, and
-  this plan does not add it.
-
-Every one of these is a draft decision for the design review to confirm, and
-none of them invents a numeric rule that an HLD section already answers.
+This story uses the F-203 worker and F-056 fragment provider. The allocated
+workflow is a paired volume view in the canonical viewer. It admits one
+active fused cell plus the reader's ordinary panes. A second simultaneous
+fused cell gives a named refusal because F-056 currently has one render
+graph fusion binding. The fused cell offers acquired and named orthographic
+planes, one window and opacity per volume and a display colormap per side.
+There is no oblique-fusion, registration or SUV contract here.
 
 ## Problem and reproducer
 
-F-056 built fusion for the library and its review fixtures
-(`crates/ocelli-render/tests/fusion.rs`, `crates/ocelli-volume/tests/fusion.rs`)
-but the showcase has no fused view. The More matrix records the gap
-(`examples/folder-viewer/src/more.html:168`): the row "PET/CT and
-multi-volume fusion" carries viewer state "Not yet" with the note "No
-paired-volume workflow" and delivery "S49: F-254". The backlog row is
-`docs/sprints/BACKLOG.md:442`, and the allocation note reads "F-203 fusion
-remainder. It does not create cross-frame registration, which remains
-F-179/F-180."
-
-Reproducer at source tree `4a3c0132b8040f5393b038366b7202404d5a2bd9`: open
-the folder viewer on a folder holding a CT series and a PET series that share
-a Frame of Reference UID. There is no control that draws one over the other,
-and no route that produces a fused image. F-203's `/mpr` route, once landed,
-draws one volume's plane. Nothing samples a second volume in that plane's
-patient space.
-
-Absent behaviour this story adds, stated as the observation a reviewer makes:
-
-1. A fused cell draws the base series' named plane with the overlay series
-   composited over it at per-volume opacities and colormaps.
-2. Two series fuse only when they share a Frame of Reference UID. A request
-   whose two series carry different UIDs refuses by name and keeps the
-   current view. There is no registration, no cross-frame registration, and
-   none is attempted, per the allocation note.
-3. The fused pixel at a named patient point has the value a hand computation
-   predicts from PS3.3 C.7.6.2.1.1 geometry, not the value the overlay
-   volume holds at the base volume's voxel index.
-
-Why this is a story and not library work: the library providers exist and are
-tested. What is missing is the route, the two-volume assembly on the
-showcase's local path, the patient-space sampling of the second volume, the
-controls and the evidence that the fused answer is in the patient, which is
-the sprint's defect class.
+At S50 base `07c01219`, load two local or bounded remote geometric series
+in the same Frame of Reference. The showcase's production volume worker
+owns MPR and slab cells, but selecting a pair cannot draw a fused plane.
+The landed `RenderGraph::show_fusion` accepts a `FusionRequest`,
+compiles its two fragment passes at binding and encodes them in the graph
+tick. It writes to a private texture, and no worker viewport presents that
+texture. The previous draft assumed a native HTTP MPR route and cache,
+which did not land.
 
 ## Scope, API and compatibility
 
-This story builds on F-203's route decision and does not pick a different
-one. F-203 puts MPR plane production on the local native server as a new
-route beside the data routes in `examples/folder-viewer/src/serve.rs`
-(`.claude/plans/F-203-design.md:198-202`, route table at
-`serve.rs:593-668`), with a new viewer module `examples/folder-viewer/src/mpr.rs`
-planned by F-203 (`.claude/plans/F-203-design.md:210-214`), volume assembly
-through `group_volumes` (`crates/ocelli-volume/src/lib.rs:148-164`) and
-`Volume::construct` (`lib.rs:605`), a `VolumeCache` in the viewer state
-(`lib.rs:1113-1146`, `VolumeKey` at `lib.rs:1104-1107`), and single-flight
-construction inside one `acquire_round` permit
-(`.claude/plans/F-203-design.md:247-259`). F-203 also fixes the named-plane
-rule that a named plane is built with `Volume::reslice` and an exact index
-flip, never through `reslice_oblique`
-(`.claude/plans/F-203-design.md:888-899`). All of that machinery is reused
-unchanged. What this story adds is the second volume and the composite.
-
-In scope, local route end to end:
-
-- A new `POST /fusion` route beside `/mpr` in the same route table. The
-  request carries the page token, the base id set and the overlay id set
-  (file ids as `POST /file` hands them to the page, `serve.rs:2587`, defined
-  `held.rs:1582`), the named plane and still index of the base volume
-  (acquired, axial, sagittal or coronal, the same resolver F-203's
-  `named_plane` implements), the per-volume window selections and invert
-  flags the preview route already carries, the per-volume opacities, and a
-  per-volume colormap name.
-- A new viewer module `examples/folder-viewer/src/fusion.rs` beside F-203's
-  `mpr.rs`, declared in `examples/folder-viewer/src/lib.rs` the way
-  F-203 declares `mpr.rs`. It hosts the fused-plane builder, the reply
-  post-pass and the fused-cell pointer provider. The route handler lives in
-  `serve.rs` beside the other route handlers.
-- The fused-plane builder, per output pixel:
-  - The base sample comes from `Volume::reslice`
-    (`crates/ocelli-volume/src/ortho.rs:120`) on the same `OrthoPlane` the
-    plane was built from. Reslice passes integer indices straight through
-    `voxel_of` to `sample_at` (`.claude/plans/F-203-design.md:437-439`,
-    `ortho.rs:356-364`), so the base is never resampled in floating point on
-    its own plane.
-  - The plane geometry comes from `plane_from_ortho`
-    (`crates/ocelli-volume/src/fusion.rs:41`), whose doc fixes the pixel
-    map: "Output pixel `(i, j)` is `origin + i * column_mm * row_dir + j *
-    row_mm * column_dir`" (`fusion.rs:14-16`). The patient point of each
-    output pixel comes from `world_on_plane` (`fusion.rs:99`), whose f64
-    conversion of the u32 index is exact (`fusion.rs:109-114`).
-  - The overlay sample at that patient point comes from
-    `Volume::sample_world` (`ortho.rs:96-113`), the inverse of
-    `voxel_world` (`ortho.rs:88-95`), through the crate's one trilinear
-    `sample_at` (`ortho.rs:235-280`), which checks `self.present.test(iz)`
-    (`ortho.rs:270-272`) and returns `PlaneSample::Absent`, never a stored
-    zero, for a corner that has not landed (`ortho.rs:61-66`).
-  - Each present sample goes through `colour_after_voi`
-    (`crates/ocelli-render/src/fusion.rs:118-152`), the F-056 function that
-    maps the stored sample through the volume's own `LutChain` and then
-    reads a supplied colormap table at the display index, "not at the
-    stored sample" (`fusion.rs:111-113`, read at `fusion.rs:144-150`), with
-    an omitted table repeating "the display value on every channel"
-    (`fusion.rs:111-112`). The chain is the one the preview builds
-    (`preview.rs:1749`), one per volume.
-  - The two colours composite through `composite_sample`
-    (`fusion.rs:94-108`), whose doc states the rule: "Absence is not stored
-    zero. The present volume is drawn on its own. Both absent yields
-    [`None`]" (`fusion.rs:92-93`). The front-over-back form is `composite`
-    (`fusion.rs:82-91`): `out = pet * opacity_pet + ct * opacity_ct * (1 -
-    opacity_pet)`, with the request's `volume_a` the back and `volume_b` the
-    front (`fusion.rs:26`).
-  - The fused reply byte per channel comes from the CPU raster's existing
-    colour byte rule `rgb_bytes` and `byte_from_channel`
-    (`crates/ocelli-render/src/cpu.rs:1437-1443` and `cpu.rs:1556-1568`),
-    "The byte step both colour entries share" (`cpu.rs:1437`), which rounds
-    ties to even. Both are private to `cpu.rs` today, so `cpu.rs` joins the
-    write set for a `pub(crate)` visibility widening of `byte_from_channel`
-    only. No second rounding rule is created.
-- The reply carries the fused RGB bytes, three per pixel, with width, height,
-  `column_mm` and `row_mm` from the `FusionPlane` fields
-  (`fusion.rs:18-38`), the per-volume window facts, and the count of absent
-  overlay samples and absent base samples. The page paints it through the
-  existing three-channel path: `fillGreyImage` writes RGB bytes when
-  `channels === 3` (`page.html:7238-7245`) and `paintGrey`
-  (`page.html:7302`) commits them. The reply declares its channels the way
-  the colour preview does, `X-Ocelli-Channels: 3`
-  (`tools/bench/subjects.json:233`).
-- Both volumes are assembled by F-203's machinery, cached under F-203's
-  cache keys, and constructed single-flight inside one `acquire_round`
-  permit. A fusion request reuses cached volumes when the id sets match and
-  assembles them when they do not.
-- Page controls per fused cell: the fusion toggle naming the overlay series,
-  the base and overlay opacity controls, the overlay colormap selector, and
-  the per-volume window controls the cell already has. Fused requests ride
-  the page's one batched preview request per animation frame
-  (`page.html:9404-9410`, "One batched preview request per animation frame,
-  S9"). The fused cell's pointer readout names the patient point under the
-  pointer and both volumes' stored samples there, computed by the module's
-  pointer provider from `world_on_plane` and `sample_world`.
-- Colormap repertoire: `grey`, `stops` and `hot-iron`. The first two are the
-  existing presets (`crates/ocelli-render/src/colour.rs:39-45`). `hot-iron`
-  is a new 256-entry table transcribed from cornerstone3D 5.8.2's
-  `hotIron` colormap
-  (`tools/oracle/node_modules/@cornerstonejs/core/dist/esm/constants/cpuColormaps.js:2-263`,
-  first entry `[0, 0, 0, 255]` at line 3, last entry
-  `[255, 255, 255, 255]` at line 261), held as a Rust table in the new
-  module and supplied to `colour_after_voi` as the 256-entry slice
-  `FusionRequest.colormap_a` and `colormap_b` accept
-  (`crates/ocelli-render/src/fusion.rs:46-49`). Transcribing the table is
-  data, not arithmetic, and its bytes are pinned by a test.
-
-Refusal policy, each by name, each keeping the cell's current view:
-
-- Different Frame of Reference UID between the two volumes. The refusal names
-  both UIDs. This mirrors the library's `FusionError::FrameMismatch`
-  (`crates/ocelli-render/src/fusion.rs:61`) and its refusal order, which
-  the library test pins as before the opacity check
-  (`crates/ocelli-render/tests/fusion.rs:202`). No registration is attempted
-  and none exists in the tree.
-- Oblique plane requested for a fused cell. F-203's `oblique_plane` builds a
-  plane whose sampler is `reslice_oblique`, and `plane_from_ortho` covers
-  `OrthoPlane` only (`crates/ocelli-volume/src/fusion.rs:41`). Fusing on an
-  oblique plane is refused by name in this story and named as a limit in the
-  user documentation.
-- A repeated id inside one id set refuses by name before any decode,
-  following F-203's repeated-id rule
-  (`.claude/plans/F-203-design.md:889-893`).
-- An overlay series that fails assembly, exceeds the volume budget, or loses
-  a held id refuses by name and keeps the last fused frame, reusing F-203's
-  assembly refusals (modality disagreement, Modality LUT Sequence, byte
-  budget) unchanged (`.claude/plans/F-203-design.md:231-247`).
-- A fused cell refuses the per-frame tools the way F-203's MPR cell refuses
-  them, by name, each keeping the plane
-  (`.claude/plans/F-203-design.md:423-427`).
-
-Explicit non-goals:
-
-- Cross-frame registration of any kind. It stays F-179 and F-180 per the
-  allocation note (`docs/sprints/BACKLOG.md:442`).
-- Fusion on the remote route. F-203 names remote MPR unavailable because
-  `ocelli-wasm` exposes no volume or reslice surface
-  (`.claude/plans/F-203-design.md:447-462`), and the same cut applies to
-  fusion. A fused view of DICOMweb data refuses by name. This cut is held
-  with F-203's Open question 1 for the operator
-  (`.claude/plans/F-203-design.md:774-805`).
-- Oblique fusion, for the reason above.
-- PET SUV display and any radiopharmaceutical handling. HLD 15 puts SUV on a
-  separate path and this story does not open it.
-- Volume rendering, slabs and linked cursor. They stay F-255, F-256, F-253
-  and F-252.
-- A separate demo page. Refused by the operator's one-viewer ruling, as in
-  F-203 (`.claude/plans/F-203-design.md:631-633`).
-
-Compatibility: existing S46 to S48 viewer workflows remain reachable and
-unchanged. The stack route, window presets, links, marks and conformance
-controls are not modified. The preview decode path is reused, not changed. A
-series that refuses fusion keeps its stack or plane view. The per-frame tools
-keep their stack behaviour everywhere.
+- Add a cell-local **Fusion** mode and two source selections to
+  `examples/folder-viewer/src/page.html`. Back/base and front/overlay are
+  explicit and support any compatible admitted pair. Reuse local and
+  DICOMweb source staging from F-203. The active pair must share one
+  nonempty Frame of Reference UID. A refusal says frame mismatch without
+  echoing either UID. Existing stack, MPR, slab and other cell modes keep
+  their current source and presentation state.
+- Extend the internal worker protocol with a staged pair bind and
+  `fusion` draw request. Its exact object keys name correlation id,
+  viewport/generation, base/overlay series and residency ids, plane mode,
+  index, per-side numeric window/invert/function, opacity and preset.
+  Debounce the page's camera and control events into the existing
+  animation-frame slot. Acquire the overlay through the same
+  `volume.rs` construction path in a detached staging role without
+  calling `link_cell` for the live base. Both accepted sources are pinned
+  under the same worker residency budget for the staged pair. Existing
+  active panes stay valid during a refused candidate. A pair budget refusal
+  happens before live residency displacement. Captured candidate pins are
+  released on cancellation, failure, source replacement and mode exit.
+- Resolve the base grid through the same acquired/named plane mapping and
+  physical orientation as F-203. Factor the geometry calculation out of
+  the existing named-plane builder if that avoids allocating a duplicate
+  sample grid. A worker function builds the existing
+  `FusionPlane {origin,row_dir,column_dir,column_mm,row_mm,width,height}`
+  from that geometry. The acquired position keeps F-203's stack-to-spatial
+  mapping. The named positions and flip/transpose use F-203's applied
+  orientation. The physical grid is shared. The F-056 provider already
+  samples both sides using `world_on_plane` and each volume's
+  `sample_world`. Keep the existing per-volume linear modality preapply,
+  shader VOI, presence masks and post-VOI colour indexing. A sample whose
+  interpolation uses an absent corner is absent.
+- Reuse the landed `ColourLut::preset` table authority and
+  `FusionRequest` table type. Default base and overlay are grayscale.
+  Each side can opt into Stops, the existing RGB preset. Exercise an
+  intermediate display index of 128 to prove red is selected after VOI.
+  Document the preset by its actual name and output. No new clinical
+  colormap or SUV claim.
+- Attach the existing fusion output texture to a concrete volume cell's
+  render row. Add a typed fusion viewport target to the existing graph
+  provider and pack/copy its GPU result into the current cell's fitted
+  rect in the same encoder and queue submit as the two existing passes.
+  Tier A uses the volume cell's surface and Tier B the existing private
+  shared surface. The fit preserves the base plane's millimetre
+  column/row aspect. Source pixel samples never enter shell messages.
+  Keep the existing detached library call used by current consumers.
+  Bind the surface's row and extent before accepting live draw commands.
+  Read back compiler or device refusals through the named worker
+  response, including preserving float format and Rgba16Float window
+  target availability.
+- Match an applied fusion draw to both residency lifetime ids, viewport
+  generation, accepted geometry and the graph's own stamp. A probe on
+  the fused cell uses the held `FusionPlane` and returns one patient
+  point plus up to two stored values from that plane's actual sources.
+  Its pointer entry accepts an integer point inside the committed grid,
+  with no cross-slice follower or registration side effects. The volume
+  worker returns readiness and mask counts derived during existing sample
+  packing, rather than rereading pixels or recomputing sample values in
+  JS. Stage the expected readout and defer publication until draw commit.
 
 ## Consumer and provider map
 
-| Consumer / entry point | Concrete provider | Caller context / policy | Observable output |
-|------------------------|-------------------|-------------------------|-------------------|
-| `POST /fusion` route, `serve.rs` beside `/mpr` | New `examples/folder-viewer/src/fusion.rs` builder over `Volume::reslice` (`ortho.rs:120`), `plane_from_ortho` and `world_on_plane` (`ocelli-volume/src/fusion.rs:41,99`), `sample_world` (`ortho.rs:96-113`), `colour_after_voi` and `composite_sample` (`ocelli-render/src/fusion.rs:118,94`) | Base volume defines the output grid. Overlay is sampled at patient points. Opacities and colormaps are per volume. Frame UID equality is refused before opacity, mirroring `fusion.rs:61` and `tests/fusion.rs:202` | Fused RGB reply, three bytes per pixel, plane facts, absent counts, refusal by name |
-| Volume assembly for both series | F-203's assembly and cache machinery: `group_volumes` (`lib.rs:148-164`), `Volume::construct` (`lib.rs:605`), `VolumeCache` (`lib.rs:1113-1146`), single-flight inside one `acquire_round` permit | Reused unchanged. The fusion request owns no assembly logic of its own | Cached volumes per F-203's key, refusals named as F-203 defines them |
-| Fused cell paint, `page.html` | Existing `fillGreyImage` channels-3 path (`page.html:7238-7245`) and `paintGrey` (`page.html:7302`) | The page never computes a pixel. Requests ride one batched preview request per animation frame (`page.html:9404-9410`) | The fused image and no other change to the canvas |
-| Fused cell pointer readout, `page.html` | New pointer provider in the fusion module over `world_on_plane` and `sample_world` | One provider for both volumes' stored values and the patient point | Patient point plus base and overlay stored samples at that point |
-| Colormap selector, `page.html` | Named tables resolved in Rust: `Grey` and `Stops` presets (`colour.rs:39-45`) and the transcribed `hot-iron` table (`cpuColormaps.js:2-263`) | Table read at the display index by `colour_after_voi` (`fusion.rs:111-113`, `fusion.rs:144-150`), never at the stored sample | Fused colour per pixel |
-| More matrix row and permanent workflow test | The reachable fused workflow in the single viewer (`more.html:168`) | Qualified status and reproducible evidence, as the intake draft requires | Matrix row updated from "Not yet" |
+| Entry point | Provider | Policy and visible output |
+|-------------|----------|---------------------------|
+| Pair selection, fused plane and per-volume controls | Existing folder and DICOMweb volume staging in the shared worker | Keep the selected pane until both source residencies and matching GPU target admit |
+| Fused geometry | Existing F-203 position mapping and `FusionPlane` | Base defines the fitted output geometry. Front and back use independent windows and physical grids |
+| GPU ray worker graph | `RenderGraph::show_fusion` using the F-056 two-pass provider and the bound fusion row | One submit with existing window/fuse passes and surface composition, display at the owned canvas |
+| Probe | Held `FusionPlane`, `world_on_plane` and each source's `sample_world` | One synthetic patient location and two optional stored values, or a named refusal |
+| Unchanged detached fusion callers | Existing render graph fusion binding | Preserve existing shader, request and viewport scope |
 
-Unchanged consumers affected by shared providers: the stack and `/mpr` routes
-share `preview.rs`'s decode and chain machinery with the fusion route, and
-`cpu.rs`'s `byte_from_channel` gains visibility without behaviour change, so
-the colour raster's output is unchanged. The owner of units is the fusion
-module: millimetres in `FusionPlane`, stored sample units per volume as the
-chains define them, display bytes as `byte_from_channel` defines them.
-Selection and state transitions stay page-owned as today.
+## State transitions, ownership and recovery
 
-## State transitions and invariants
+| Event | Committed output | Refusal and preserved state |
+|-------|------------------|-----------------------------|
+| Select admitted sources in an admitted A/B cell | Bind the complete pair under one cell generation and present the accepted current plane | Tier, budget, frame or format refusal leaves previous source/canvas intact |
+| Set opacity on a settled pair | Update uniforms and redraw the selected pixel plane with matching stamp | An invalid input preserves old samples and appearance |
+| Repeat an unchanged settled request | Validate tier, generation and both source identities before idle | Equal numeric settings from a replaced series never suppress upload or allow a stale acknowledgement |
+| Stage a replacement then switch modes, release one side, resize or lose device | Last usable pane persists until an admitted current render commits. Recovery re-admits both current source handles and settings | Clear the outstanding pair transaction once. Cancel access to dropped source handles and discard late facts |
+| Attempt another simultaneous fused cell | Existing fused cell and all other panes retain their published surfaces | Named active-fusion cap, with no eviction or replacement |
 
-| Entry point / starting state | Input or event | Resulting state and output | Refusal and preserved state |
-|------------------------------|----------------|----------------------------|-----------------------------|
-| Cell in stack or plane mode, fusion requested for a valid pair | `POST /fusion`, two id sets sharing a Frame of Reference UID | Fused frame committed at the requested plane, opacities and colormaps. The cell's mode records the overlay identity | Assembly or budget refusal names the cause and the cell keeps its previous image |
-| Fused cell, control change (opacity, colormap, window, still index) | New `POST /fusion` with the same id sets and changed parameters | New fused frame. A changed parameter is a new request, and the reply replaces the image only on success | A refused control change keeps the last fused frame and the last control values |
-| Fused cell, mode change to stack or another plane while a request is pending | Page generation advances | The pending reply is discarded by generation, the same rule F-203's cells use | No stale reply paints over the new mode |
-| Fused cell, `/forget` of a base or overlay id, or page repost on 410 | Id set no longer held | Refusal names the gone ids, the cell keeps the last fused frame, the page reposts once as it does for `/preview` and F-203's route does | No volume entry remains for ids that no longer exist, per F-203's re-check before insert |
-| Repeated identical `POST /fusion` | Same id sets and parameters | The fused bytes are recomputed and are identical. The server route is stateless between requests except the volume cache, unlike the library `FusionLedger`, whose settled request "does not call it and does not allocate" (`fusion.rs:158-160`) | No duplicate volume construction, by F-203's single-flight |
-
-Invariants that span consumers:
-
-- The overlay is sampled only at patient points derived from the base
-  volume's plane geometry. No consumer of the fused reply may index the
-  overlay by the base's voxel indices.
-- Absence is never a stored zero, on either volume, in the plane or the
-  pointer provider (`ortho.rs:61-66`, `fusion.rs:92-93`).
-- A refusal never replaces the last usable image, configuration or selection.
-- Pixel arithmetic exists once, in Rust. The page computes no colour, no
-  position and no spacing.
-
-For the stateless parts of this story (the per-pixel composite itself), the
-state table reduces to the route-level rows above, because the composite owns
-no state between requests.
-
-## Ownership, commit and recovery
-
-| Resource or visible state | Acquired or staged by | Lifetime identity | Observable commit point | Failure and duplicate-operation behavior |
-|---------------------------|-----------------------|-------------------|-------------------------|------------------------------------------|
-| The two assembled volumes | F-203's single-flight construction in the viewer state, one `acquire_round` permit per key | F-203's cache key over the sorted id set and page token, not a reused address | `VolumeCache::insert` after the id re-check | Over-budget or failed assembly refuses by name. A `/forget` during construction drops the entry, per F-203's re-check before insert |
-| The fused reply bytes | The fusion module's builder, one allocation per accepted request, outside any render loop | The request's id sets, plane, opacities and colormaps | The route reply completes. The visible commit is the page's `paintGrey` putImageData (`page.html:7302`) | A failure before the reply leaves the previous image on the canvas. An identical repeated request recomputes and produces identical bytes |
-| The colormap table | The module's static transcribed table | The table's 256 entries, pinned by test | Read-only, loaded with the module | No failure path. A wrong byte is a fixture defect, caught by the table pin |
-| The cell's fused mode | The page control | The cell's mode plus the overlay series identity, with a generation for pending requests | The accepted reply's paint | Mode change discards the pending reply by generation and restores the previous mode's image |
-
-Browser or device setters: none. This story sets no device, canvas or context
-state. The canvas context is the existing 2d context the paint path already
-holds. Test failure after staging and before publication: the route test
-injects a refusal after assembly and before the reply (a gone id re-check)
-and then retries, matching the intake draft's requirement.
-
-For the cached or settled output: the fused reply is valid while the two id
-sets are held, the plane, opacities, colormaps and window selections are
-unchanged, and the volumes' assembly inputs are unchanged. The route
-revalidates id ownership before any reuse of a cached volume. A refused
-request must not replace the last fused frame, and the valid fused frame,
-incompatible request, then valid retry sequence is an acceptance row (AC10),
-both before and after settlement of the pending request.
+Keep graph tick allocation-free. Stage the renderer binding and cell
+handover outside tick, with checked charged sample, presence, scratch and
+target bytes. Communicate the exact memory admission in the layer that
+owns the current volume worker limits. The load can share already
+resident source allocations. Control-only requests should not read every
+voxel of an immutable residency again: the existing public detached
+caller keeps content hashing while the worker-facing state may cache
+validated sample identity under immutable residency id and revision. Run
+the benchmark before a performance optimisation. Never use address or
+UID alone as change detection. A graph draw identity and shared row blit
+are the visible commit point.
 
 ## Numbered acceptance inventory
 
-| ID | Trigger and expected behavior | Test / observation | Wrong implementation rejected | Evidence stage / owner |
-|----|-------------------------------|--------------------|-------------------------------|------------------------|
-| AC1 | A fused request whose two series carry different Frame of Reference UIDs refuses by name, naming both UIDs, and the cell keeps its current view | Route test over real DICOM bytes with two synthetic series whose UIDs differ | Fusing anyway by index alignment, or registering the volumes, the defect the allocation note excludes | implementation, route test |
-| AC2 | The fused axial reply for the fixture pair carries the four hand-computed fused bytes of the fixture table (0, 64, 255, 255 at pixels (0,0), (1,0), (0,1), (1,1)) | Route test over real DICOM bytes, fixture table in Tests | Any geometry that produces a different byte at a named patient point, including drawing the overlay in the base's index space | implementation, route test |
-| AC3 | The overlay's stored sample at each named patient point is the hand-computed trilinear value (30, 35, 40, 45), from `sample_world` in the overlay's own grid | Crate fixture test on the two volumes, `Volume::sample_world` at the four `world_on_plane` points | Sampling the overlay at the base's voxel index, which reads 60 and 80 at two of the four points | implementation, crate fixture |
-| AC4 | The fused plane scales the column direction with the base's row spacing and the row direction with the base's column spacing, pinned on the non-square fixture (row 0.5, column 1.0) | Crate fixture: pixel (0,1) lands at patient (0, 0.5, 2) and reads overlay sample 40 | Scaling the column direction with the wrong PixelSpacing entry, which reads 50, invisible on square pixels | implementation, crate fixture |
-| AC5 | Overlay slice positions come from consecutive projected IPPs. The fixture files carry a SpacingBetweenSlices tag of 5.0 against a true IPP gap of 4, and the fused sample at (0,0) stays 30 | Crate and route fixture with the decoy tag present | Taking slice spacing from the tag, which would read 26 | implementation, crate fixture |
-| AC6 | A fused plane past the overlay's extent draws the base alone and names the absent count. Fixture: base slice at z = 10, overlay extent ends at z = 8, all four overlay samples Absent, fused byte 191 | Route fixture asserting the bytes and the named absent count of 4 | Storing zero for an absent overlay sample, which would darken the base where nothing was sampled | implementation, route test |
-| AC7 | Opacity controls act on the named volume. Opacity 0 draws the base alone, opacity 1 draws the overlay front, and the intermediate value matches `composite` (`fusion.rs:82-91`) | Crate tests already pin the composite (`ocelli-render/tests/fusion.rs:58-80`). The route row pins a fused byte at opacity 0.25. The browser row asserts a slider step repaints | Applying the opacity to the wrong volume, the front-over-back swap | implementation and integrated browser |
-| AC8 | The colormap is read at the display index after the window. The fixture's PET display 255 reads hot-iron entry 255 (`cpuColormaps.js:261`), display 0 reads entry 0 (line 3), and the grey base repeats its display value on every channel | Crate fixture on `colour_after_voi` with the transcribed table, plus the table pin test | Addressing the colormap at the stored sample instead of the display index | implementation, crate fixture |
-| AC9 | Each volume windows through its own `LutChain` built by the preview machinery (`preview.rs:1749`), and no SUV or radiopharmaceutical path joins the chain | Route test with different windows on the two volumes, fused bytes per the fixture table | A second window formula, or folding SUV into the chain against HLD 15's sentence | implementation, route test |
-| AC10 | Refusal, recovery and no-op: a refused fusion keeps the last fused frame, a valid retry after the refusal commits, and an identical repeated request produces identical bytes | Route and browser case with refusal then retry then repeat, before and after a pending request settles | A refusal replacing the image, a stale pending reply painting over the retry, or nondeterministic repeat bytes | implementation and integrated browser |
-| AC11 | Lifecycle: `/forget` of either series, a page repost on 410, a source or mode change while pending, each discards the stale reply and preserves the usable view | Browser case sections in the `fusion.mjs` lifecycle block, following the browser test pattern of `examples/folder-viewer/tests/browser/window.mjs` | A settled cache or late reply bypassing generation validation | integrated browser |
-| AC12 | The fused cell's pointer readout names the patient point and both volumes' stored samples there. Fixture: pointer at output pixel (1,0) reads patient (1.0, 0.0, 2.0), base stored 1, overlay stored 35 | Browser case with the hand-computed readout row | A readout that reports the base's index as the overlay's position, or either volume's value at the wrong point | implementation and integrated browser |
-| AC13 | Oblique fusion refuses by name and the cell keeps its plane | Route test asserting the named refusal for an oblique plane request | A quietly produced oblique fusion through `reslice_oblique`, or a generic error with no name | implementation, route test |
-| AC14 | Existing S46 to S48 workflows still pass on the stacked tree, and the colour raster's bytes are unchanged by the `byte_from_channel` visibility widening | The existing permanent suites, including the colour browser cases | A shared-path change that breaks another source or viewport kind | integration |
-| AC15 | The More row names the fused workflow, its limits (no registration, no oblique fusion, no SUV display, local route only) and its evidence, and use.html documents the fused cell | Single-viewer feature inventory against `more.html:168` and the use.html volume section | Library-only status passed off as viewer availability | integration |
-| AC16 | The two registered bench subjects produce measured rows for the fused first frame and an opacity step, in the end-of-sprint batch on a host whose load permits them, or an open-evidence record naming the host requirement | `tools/bench/subjects.json` rows with runners, run per the verification section | A debug timing, an unrun measurement claimed green, or a measurement passed on a busy machine | external, end-of-sprint batch |
+| ID | Trigger and expected result | Permanent observation | Wrong implementation rejected | Stage |
+|----|-----------------------------|-----------------------|-------------------------------|-------|
+| AC1 | Two sources carry different or missing Frame of Reference UIDs. Refuse before opacity validation or geometry read and keep the prior pane | Render and built worker tests plus canonical browser mismatch | Guessing cross-frame registration or exposing source identifiers in a refusal | Integrated |
+| AC2 | Local match draws the four independent fused pixel values of the fixture, with actual RGBA and target fitted to base spacing | `ocelli-render/tests/fusion.rs` live target and `examples/folder-viewer/tests/browser/fusion.mjs` `fusedDisplay` | Standalone private texture, base index copied into overlay, or disconnected UI | GPU and built browser |
+| AC3 | The overlay's four patient-space values are 30, 35, 40 and 45 | Independent crate fixture and built worker probe tests | Reading overlay in base index order | Implementation |
+| AC4 | Output anisotropic spacing scales each direction correctly. Patient-named flip and transpose stay aligned | Add a rotated and anisotropic source pair control to the crate and browser geometry fixture | Swapped row/column spacing or provider order drift | Integrated |
+| AC5 | SpacingBetweenSlices is 5 mm while the overlay's projected gap is 4 mm. Pixel (0,0) is still 30 | Same fixture through real DICOM construction | Using the decoy tag rather than projected IPP | Integrated |
+| AC6 | Overlay outside its extent draws only the independently windowed base; first mask reports four absent overlay samples. Reverse roles and include both-absent alpha zero | Controlled GPU output and built-worker facts | Treating missing colours as opaque zero or applying a foreign alpha | Integrated |
+| AC7 | Each named opacity changes the expected front/back result. An opacity-only change binds no new sample plane. A valid equal repeat remains idle | GPU counters and browser opacity readback | Swapping opacity owners, replacing a complete residency or submitting an idle update | GPU and integrated |
+| AC8 | A display value at index 128 takes Stops red even when the stored sample differs | GPU palette case through the actual browser control | Addressing the post-VOI palette by the stored value | Integrated |
+| AC9 | Two selected windows and invert states remain independent and follow the existing modality/VOI chain | Fused browser fixture and library chain tests | Running stage 1 twice or using the base chain for both | Integrated |
+| AC10 | Settle valid view, refuse new input and inject one surface acquisition refusal, then retry a valid pair | `fusion.mjs` `fusionRecovery` and focused graph surface case | Reporting staged values without a visible matching draw | Integrated |
+| AC11 | Either source evicts or is forgotten, a generation changes in flight, or one side fails bounded remote staging | `fusion.mjs` `fusionLifecycle` with local and synthetic DICOMweb | A stale render binding or a dangling pinned copy | Integrated |
+| AC12 | Probe output pixel (1,0). Point is (1,0,2), base stored value 1 and overlay stored value 35 | Built worker and browser probe cases | Treating the base-grid row as the overlay index | Integrated |
+| AC13 | Oblique request, excess fused cell, unsupported GPU format or forced C give distinct refusal facts and preserve the prior pane | Actual adapter and forced-tier browser runs and renderer negative cases | Accidental CPU substitute or silently displacing first pane | Integrated and equipped host where required |
+| AC14 | Existing detached fusion, MPR, slab, stack and DICOMweb workflows stay green | Existing standing suites plus one fused-pane/ordinary-pane composition case | Change to legacy API or unintended row displacement | Integrated |
+| AC15 | More, use and README identify admitted pair, local/remote reach, format/tier limitations, no registration, and measured evidence | Standing viewer workflow gate | Library availability or a planned toggle counted as delivered | Integrated |
+| AC16 | Record release first-fusion and opacity-step medians on independently observed A and B configurations, or report missing equipped observations | Named benchmarks below | Timing enqueue, changing reference threshold or counting C refusal as a successful frame | External idle host |
 
-## Approach
+## Approach, dependencies and resources
 
-The smallest implementation in terms of the transcribed source, in order:
-
-1. Write the crate fixture tests first against the existing providers:
-   the two synthetic volumes of the fixture table, `plane_from_ortho`,
-   `world_on_plane`, `sample_world`, `colour_after_voi` and
-   `composite_sample`, asserting the hand-computed stored samples, fused
-   colours and bytes. If any hand-computed row fails, the defect is in the
-   plan or the crates, and the plan stops for review before any viewer code.
-   The existing library tests
-   (`crates/ocelli-volume/tests/fusion.rs`,
-   `crates/ocelli-render/tests/fusion.rs`) already pin the plane map, the
-   composite, the colormap addressing and the refusal order, so the new
-   fixture adds only the two-volume geometry on different grids.
-2. Implement the fused-plane builder, the reply post-pass and the pointer
-   provider in the new `examples/folder-viewer/src/fusion.rs`, each with its
-   fixture, after F-203's `mpr.rs` exists to share the conversion and
-   post-pass patterns.
-3. Add the `POST /fusion` route to `serve.rs` with the refusal repertoire and
-   the single-flight reuse of F-203's assembly machinery.
-4. Widen `byte_from_channel` in `crates/ocelli-render/src/cpu.rs:1556` to
-   `pub(crate)` with no behaviour change.
-5. Add the per-cell page controls and the fused paint wiring in
-   `page.html` through the existing channels-3 path.
-6. Add the browser case `examples/folder-viewer/tests/browser/fusion.mjs`
-   with its refusal, lifecycle, readout and control sections.
-7. Register the two bench subjects in `tools/bench/subjects.json` with their
-   runners, before any timing claim, following F-203's step 6 pattern
-   (`.claude/plans/F-203-design.md:588-599`): `viewer.fusion_first_frame`
-   and `viewer.fusion_opacity_step`, `unit` milliseconds, dimensions
-   `["host", "profile", "series"]`, `tiers` `["C"]` because the route is
-   CPU on every tier and the answer is identical, `subject_story` `F-254`,
-   `feeds` `["F-254"]`, clock `performance.now()` in the page, start event
-   the `/fusion` request issue, end event the reply's `paintGrey` commit,
-   release build required, no threshold.
-8. Update `more.html`, `use.html`, `docs/lld/volumes.md` (the fused view
-   joins the volume features) and `docs/lld/benchmarks.md`.
-
-Rejected alternatives:
-
-- Producing the fused image through the library's GPU path,
-  `RenderGraph::show_fusion` (`crates/ocelli-render/src/graph.rs:5015`). The
-  showcase's local route draws server-produced bytes on every tier and binds
-  no GPU device for them, so using the GPU path would need volumes in the
-  browser, new wasm exports for volume assembly and sampling, wasm growth
-  against the size budget, and a second rendering route beside the one the
-  server owns. The same rejection F-203 records for browser-side volume
-  assembly (`.claude/plans/F-203-design.md:616-620`).
-- A page-side composite over two grey plane replies. This would re-implement
-  `composite_sample` and the colormap addressing in JavaScript, which the
-  pixel-arithmetic rule forbids.
-- Sampling the base volume with `sample_world` like the overlay. Rejected
-  because the base's own plane points recompute its indices in floating
-  point, the exact failure F-203 documents for `fill_oblique`
-  (`.claude/plans/F-203-design.md:303-310`), where `3 * 1.6` becomes
-  `4.800000000000001` and a far edge past `dims` reads `Absent`. The base
-  stays on `Volume::reslice`'s exact integer path and the overlay, whose
-  indices are genuinely fractional, takes the trilinear path.
-- A new `FusionError`-like enum for the route. The route reuses the library
-  error names for the shared refusals and adds only viewer-side refusals
-  beside the route, as F-203 did for `VolumeOverBudget`
-  (`.claude/plans/F-203-design.md:247-251`).
-- Adding `PresetId::HotIron` to `ocelli-render`. Rejected because the preset
-  table machinery and its snapshot and presentation tests exist for the
-  viewport presentation path, and the fusion route needs a 256-entry `Rgb`
-  slice, which a module-local transcribed table provides without touching
-  the shared crate.
-
-## Dependencies, write ownership and resources
-
-Declared dependencies, from `docs/sprints/BACKLOG.md:442`: F-203 and F-056.
-Status at planning: F-056 is done (`BACKLOG.md:209`), F-203 is pending in
-S49 (`BACKLOG.md:430`). F-203 must be done before this story's consumer
-starts, as `/start-feature` requires. A source review or partial checkpoint
-does not satisfy that precondition. The fused route compiles against
-F-203's `mpr.rs` module, conversion and cache machinery, so there is no
-order in which this story lands first without inventing them.
-
-Source-level dependencies: the route reuses the preview decode machinery and
-chain construction in `examples/folder-viewer/src/preview.rs` (`preview.rs:1749`),
-the volume assembly and sampling in `crates/ocelli-volume`
-(`lib.rs:148-164,605`, `ortho.rs:96-120`, `fusion.rs:41,99`), the fusion
-composite and byte rules in `crates/ocelli-render`
-(`src/fusion.rs:82-152`, `src/cpu.rs:1437-1443,1556-1568`), and
-`ocelli-pixel`'s `Rgb` and plane types through them.
-`ocelli-volume` joins `examples/folder-viewer/Cargo.toml` in F-203, which
-this story depends on and does not repeat. `ocelli-render` is already a
-dependency (`examples/folder-viewer/Cargo.toml:23`).
-
-Files that cannot have concurrent writers:
-
-- `serve.rs` (the route, its refusals, the single-flight reuse)
-- the new `examples/folder-viewer/src/fusion.rs` (builder, post-pass,
-  pointer provider, colormap table)
-- the new `examples/folder-viewer/src/mpr.rs` (F-203's, only in that
-  F-203 owns its content, this story only reads its patterns)
-- `crates/ocelli-render/src/cpu.rs` (the `pub(crate)` widening)
-- `examples/folder-viewer/src/lib.rs` (the module declaration)
-- `page.html` (controls and paint wiring)
-- `more.html`, `use.html`, `tools/bench/subjects.json`,
-  `docs/lld/volumes.md`, `docs/lld/benchmarks.md`
-- the new crate test file, the new route test file and the new browser case
-
-F-202, F-245 and F-247 all touch `page.html` and `serve.rs` in this sprint,
-so the implementation order and the shared-page rule of the sprint plan
-apply. No ledger, shader or GPU resource is written by this story. No
-browser or GPU exclusive slot is needed, because the showcase path is CPU on
-every tier.
+F-203 and F-056 are declared dependencies. F-203 local MPR is in the
+S49 tree. Its S50 remote completion orders before this integration. Use the
+new fusion worker transaction and existing Rust provider. Review the
+admission and surface ownership case before expanding source kinds. The
+write set touches `ocelli-render/src/fusion.rs`, `graph.rs`,
+`ocelli-wasm/src/volume.rs`, `volume-worker.js`, `page.html`, browser/GPU
+selectors, the benchmark registry and runners, and the user-facing and LLD
+records. GPU observations are exclusive.
 
 ## Verification and evidence reuse
 
-Focused checks while implementing: `bin/ocelli.sh check` and
-`bin/ocelli.sh test` for `ocelli-folder-viewer`, whose new route test file
-covers the fusion route, and
-`node examples/folder-viewer/tests/browser/fusion.mjs` for the viewer. The
-library crates are changed only by the `pub(crate)` widening in
-`ocelli-render`, so `bin/ocelli.sh check -p ocelli-render` covers that one
-line and no library test changes.
+Use `bin/ocelli.sh test ocelli-volume --test fusion`,
+`bin/ocelli.sh test ocelli-render --test fusion`, the ignored actual
+device rows, and the `ocelli-wasm` volume-worker suite. Add the
+`fusion.mjs` production compiled-Wasm route to
+`bin/ocelli.sh gate viewer-browser`. Capture device selection and actual
+pixels independently of facts. The equipped GPU rows use native WebGPU
+and WebGL2 worker adapters where admitted. Record unsupported preserving
+sample or float target format as named refusal for that host.
 
-Final required profile: the sprint gate set on the final staged integration
-tree, per `.claude/WORKFLOW.md`. Record exact source, selected tests, direct
-exit codes and observations.
-
-Evidence reuse: the fixture table in Tests is the permanent hand-computed
-record, following the header style of
-`examples/folder-viewer/tests/browser/window.mjs:1-20`, which F-203 cites
-for the same pattern (`.claude/plans/F-203-design.md:647-649`). The library
-rows reused are the existing pinned tests:
-`crates/ocelli-volume/tests/fusion.rs:24-123` for the plane map and patient
-points, `crates/ocelli-render/tests/fusion.rs:58-152` for the composite and
-colormap addressing, and `crates/ocelli-render/tests/fusion.rs:178-360` for
-the refusal order. The LUT rows are HLD 15 section 18.3's four reference
-rows. Nothing here re-derives what those rows already pin.
-
-Performance: two new subjects registered per Approach step 7, measured in
-the end-of-sprint batch with no threshold, because a new axis needs its
-instrument before any claim. Both record the host and profile dimensions.
-A measurement needing an idle host or the F-216 host class is recorded as
-open evidence and is never passed on a busy machine, matching
-`docs/sprints/CURRENT_SPRINT.md:65`. The stack route's hot path is
-unchanged, so the existing viewer subjects
-(`tools/bench/subjects.json:164,176,188,200,212`) are re-run only if the
-shared decode path changes.
-
-What invalidates evidence: any later change to the reply fields, the fixture
-values, the transcribed colormap bytes, the control vocabulary or the volume
-assembly inputs.
+Register `viewer.fusion_first_frame` and `viewer.fusion_opacity_step`
+before timing. Measure from the active page's worker post to the matching
+applied fusion-draw reply with prepared local 16-bit synthetic CT/PET
+volumes. For first-frame work prepare both residencies up front. For opacity
+warm the existing fused plane and take 12 ordered changes per page across
+five fresh pages. Use release viewer artifacts, settled idle host and same
+source/extent within each tier. Count failures and wrong-tier samples as
+invalid. Record all samples and separate medians. No threshold or
+comparison claim is authorized. Final feature evidence keys the staged tree.
 
 ## Boundary and tier
 
-- wasm-bindgen: not touched. The local route needs no new export, and the
-  remote route is out of scope.
-- Pixels across the boundary: no. The server returns final fused RGB bytes,
-  the page paints them through the existing ImageData path.
-- Render-loop allocation: none. Fused requests ride the page's one batched
-  preview request per animation frame (`page.html:9404-9410`), and the
-  reply is one allocation server-side outside any render loop.
-- unsafe: none. No file in this story is one of the two permitted.
-- Tier A (WebGPU): local fusion available, the same answer as the other
-  tiers, because the fused plane is produced server-side in Rust with no GPU
-  and no wasm surface involved. Remote fusion refused by name.
-- Tier B (WebGL2): local fusion available, the same answer, for the same
-  reason. Remote fusion refused by name.
-- Tier C (CPU): local fusion available, the same answer, for the same
-  reason. Remote fusion refused by name.
-- Library note, not a showcase row: `RenderGraph::show_fusion` refuses tier
-  C before a sample is read and writes no CPU image
-  (`docs/lld/feature-availability.md:34`), and `use.html:957` states the
-  same for the library paths. The showcase route calls
-  `RenderGraph::show_fusion` on no tier. It calls the F-056 CPU functions
-  `colour_after_voi` and `composite_sample`, which have no tier parameter
-  and no tier refusal (`crates/ocelli-render/src/fusion.rs:82-152`). The
-  showcase's tier answer therefore rests on the provider it actually uses,
-  the same structure F-203 uses for MPR
-  (`.claude/plans/F-203-design.md:690-707`). The apparent conflict with the
-  intake draft's tier C row and with `use.html:957` is Open question 1.
-- Tier C does not lose fusion because fusion here is not a GPU feature
-  degraded to CPU. It is a server composite whose provider never consults
-  the tier.
+- wasm-bindgen: only `ocelli-wasm`.
+- Decoded pixels stay in the worker. Its messages carry selected options,
+  encoded bulk input, committed facts and the scalar sample probe.
+- Render-loop allocation: none. The owning row binds preparation
+  targets and scratch once per admitted extent.
+- unsafe: none.
+- Tier A: F-056 fragment fusion with admitted sample format and float
+  window target.
+- Tier B: same fragment path with the existing downlevel preserving
+  formats and explicit target-limit refusal.
+- Tier C: `FusionError::TierCUnavailable` before reads or upload.
 
-## Tests
-
-| Category | What it proves | Where |
-|----------|----------------|-------|
-| fixture | The hand-computed fused output at named patient points, the wrong-case values, the absent row and the decoy tag row, per the table below. Every pixel or geometry arithmetic row is here. Cites DICOM PS3.3 C.7.6.2.1.1 for the IPP and spacing map and C.11.2.1.2 for the LINEAR windows, per HLD 27.2 R3 | New crate fixture test beside `crates/ocelli-volume/tests/fusion.rs`, plus the route test over real DICOM bytes |
-| route | Refusals by name, refusal order, preservation, repeat bytes, the absent count, the oblique refusal | New route test file in `examples/folder-viewer/tests/` |
-| browser | The fused workflow end to end: controls, readout, refusals, lifecycle | New `examples/folder-viewer/tests/browser/fusion.mjs` |
-| library, existing | Plane map, composite, colormap addressing, refusal order, ledger no-op | `crates/ocelli-volume/tests/fusion.rs`, `crates/ocelli-render/tests/fusion.rs`, reused unchanged |
-| bench | The fused first frame and opacity step timings | `tools/bench/subjects.json` rows per Approach step 7 |
+## Tests and hand fixtures
 
 The fixture, in full. Two synthetic series in frame of reference `1.2.3`,
 built like `crates/ocelli-volume/tests/construct.rs:48-66`'s frame helper,
-with real DICOM bytes for the route test.
+with real DICOM bytes for the browser workflow.
 
 - Base series, CT-like, unsigned 8-bit. Row cosine (1, 0, 0), column cosine
   (0, 1, 0). Six slices, IPPs (0, 0, 0) through (0, 0, 10) at a true gap of
@@ -672,11 +364,10 @@ Hand-computed fused bytes. Base window centre 2 width 2 LINEAR, so c' = 1.5,
 w' = 1.0, and stored 1 maps to 0 (x <= c' - w'/2 = 1.0) and stored 3, 4, 5
 map to 255 (x > c' + w'/2 = 2.0). Overlay window centre 35 width 2 LINEAR,
 so c' = 34.5, w' = 1.0, and stored 30 maps to 0 and stored 35, 40, 45 map to
-255. Overlay colormap hot-iron, entry 0 = (0, 0, 0) and entry 255 =
-(255, 255, 255) (`cpuColormaps.js:3,261`). Base colormap grey, which
+255. Overlay colormap Stops, entry 0 = (0, 0, 0) and entry 255 =
+(255, 255, 255), from `ColourLut::preset`. Base colormap grey, which
 `colour_after_voi` repeats on every channel (`fusion.rs:111-112`). Opacity
-of the overlay 0.25, opacity of the base 1.0. Byte rule
-`byte_from_channel` (`cpu.rs:1556-1568`).
+of the overlay 0.25, opacity of the base 1.0. Expected GPU readback uses the admitted UNORM target and standing shader tolerance.
 
 | Output pixel | Overlay colour | Base colour | Fused channel value | Fused byte |
 |--------------|----------------|-------------|---------------------|------------|
@@ -688,103 +379,33 @@ of the overlay 0.25, opacity of the base 1.0. Byte rule
 Absent row: the base's axial slice index 5 (IPP z = 10). The overlay's
 index k is 2.5, whose k+1 corner is 3, past the overlay's dims[2] = 3, so
 `container_at` returns None (`ortho.rs:287-288`) and all four overlay
-samples are `Absent`. The base alone draws: stored 5 maps to 255, fused
-value 0.75*255 = 191.25, fused byte 191. The reply names four absent overlay
-samples.
+samples are `Absent`. The base alone draws. For this absent-overlay control set base opacity
+explicitly to 0.75. Stored 5 maps to 255 and the fused value is
+0.75*255 = 191.25, fused byte 191. The worker observes four absent overlay samples from the fused plane mask. The other volume remains visible.
 
 Pointer readout row: pointer at output pixel (1, 0) reads patient point
 (1.0, 0.0, 2.0), base stored sample 1, overlay stored sample 35.
 
 ## Parity surface covered
 
-Rows from `docs/hld/B-parity-surface.md` that this story can establish:
-
-- Blend modes, line 26, the Composite entry. The showcase fused view draws
-  the composite blend for two volumes on a shared plane. What this story
-  establishes is the composite observation on the showcase's local route,
-  with hand-computed values, not a shader-variant parity claim against
-  cornerstone's renderer. The observation is the fused pixel value at named
-  patient points (AC2, AC3, AC4).
-- Viewport types, line 24, the ORTHOGRAPHIC entry's multi-volume form:
-  cornerstone's `VolumeViewport.setVolumes` accepts several volumes in one
-  viewport and refuses a mix of Frame of Reference UIDs
-  (`tools/oracle/node_modules/@cornerstonejs/core/dist/esm/RenderingEngine/BaseVolumeViewport.js:917-925`
-  and `:1044-1055`). This story establishes the same refusal behaviour
-  observable in the showcase (AC1), with the departure that Ocelli refuses
-  by a named error the page presents, where cornerstone throws.
-
-Rows this story does not establish: the other four blend modes, the
-segmentation representations, the adapters, and the tool classes. The
-colormap comparison against cornerstone's built-in tables is an external
-observation this story does not claim, because no cornerstone-rendered
-fused image is in the oracle surface for it.
+Appendix B's orthographic viewport and composite blend families.
+Qualify only the exercised same-frame paired comparison. A reference that
+resamples or fuses other inputs separately needs distinct evidence.
 
 ## Deviations
 
-None. A draft names a needed deviation under Open questions. This draft
-names none, because the fused route needs no new tolerance, no new tier
-answer beyond the library note above, and no HLD sentence answered
-differently. The CPU composite on tier C is raised as Open question 1
-because it diverges from a prior draft's tier row and from user-facing
-library documentation, not because a deviation row is needed yet.
+None. Tier C follows D-07 and the F-056 provider contract.
 
-## LLD impact
+## LLD and user-facing documentation impact
 
-- `docs/lld/volumes.md`: the fused view joins the volume features, and the
-  `FusionPlane` providers gain their showcase consumer.
-- `docs/lld/feature-availability.md`: the showcase fusion declaration for
-  tiers A, B and C, per that file's rule that each feature story declares
-  its own answer (`docs/lld/feature-availability.md:48-52`).
-- `docs/lld/benchmarks.md`: the two new viewer subjects join the folder
-  viewer list, the pattern F-203 uses
-  (`.claude/plans/F-203-design.md:636-637`).
-
-## User-facing documentation impact
-
-- `examples/folder-viewer/src/more.html:168`: the row "PET/CT and
-  multi-volume fusion" moves from "Not yet" to the fused workflow, naming
-  the limits: no registration, shared frame of reference required, no
-  oblique fusion, no SUV display, local route only.
-- `examples/folder-viewer/src/use.html`: the volume section near line 931,
-  which today ends "Reslicing, slab and fusion are on the
-  [More](/more) page", gains the fused-cell description, and the tier C
-  sentence at line 957, which today reads "Fusion, volume ray casting and
-  the segmentation overlays return unavailable there before reading a
-  sample", is updated to separate the library GPU paths from the showcase's
-  server composite, per Open question 1.
+Update `docs/lld/volumes.md`, `docs/lld/render-graph.md`,
+`docs/lld/viewport.md`, `docs/lld/feature-availability.md` and
+`docs/lld/benchmarks.md`. The canonical viewer's More row, use and README
+record the admitted sources, one fused cell, controls, named refusals and
+measured evidence.
 
 ## Open questions
 
-1. Showcase fusion on tier C. The intake draft's boundary row said tier C
-   reports fusion unavailable and never invents a CPU image, and
-   `use.html:957` says the same for the library paths. This plan's route is
-   a server-side Rust composite whose providers
-   (`colour_after_voi`, `composite_sample`) have no tier refusal, so the
-   showcase answer is available on all three tiers, the same structure
-   F-203 used for MPR (`.claude/plans/F-203-design.md:690-707`). Affected
-   ACs: the tier rows, AC15's documentation row, and the
-   `feature-availability.md` declaration. Options: (a) confirm the plan's
-   answer, available identically on every tier, with the library note kept,
-   and update `use.html:957` to name the distinction. (b) refuse fusion on
-   a tier C browser to mirror the library contract, which withholds a
-   working path the server can produce and which the backlog's tier column
-   "All" (`BACKLOG.md:442`) argues against. Decision owner: operator, at
-   design review, consolidated with F-203's Open question 1 on the remote
-   route cut, which this story inherits untouched. Consequence of deferral:
-   the plan stays draft on the tier rows alone, and the user-facing
-   documentation row cannot be written.
-2. The `hot-iron` table's provenance and review. The table is transcribed
-   from cornerstone3D 5.8.2's `cpuColormaps.js:2-263`. Affected ACs: AC8 and
-   the table pin test. Options: (a) transcribe all 256 entries and pin them
-   byte for byte. (b) start with the existing `Stops` preset only and defer
-   hot-iron to a later story. Decision owner: design review. Consequence of
-   deferral: the PET overlay reads as grey, which the More row's "PET/CT"
-   wording oversells, but no acceptance row fails, since AC8's table rows
-   are contingent on the table existing.
-3. Whether the fused cell's pointer provider should also read the overlay's
-   stored value through the plane provider F-203 builds, or as a separate
-   provider in `fusion.rs`. Affected ACs: AC12. The plan proposes a separate
-   provider in the fusion module, because the fused cell needs both volumes'
-   samples at one point and F-203's provider reads one volume. Decision
-   owner: design review. Consequence of deferral: AC12's shape changes, not
-   its values.
+No material implementation questions remain. The F-056 GPU provider
+defines the tier and one-active-fusion scope. A missing real Tier A or B
+observation or idle timing host remains open evidence under AC13 and AC16.

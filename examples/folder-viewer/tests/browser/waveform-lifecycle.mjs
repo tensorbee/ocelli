@@ -5,6 +5,7 @@
 // away. The late reply must be discarded with no trace, label or readout
 // published, release then reopen must draw again, and a duplicate release
 // must change nothing. No measurement, security or trap work.
+import { newRemoteObservationPage } from "./dicomweb.mjs";
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createServer } from 'node:net';
@@ -112,6 +113,28 @@ async function ecgDrawn(page, filename) {
     });
   });
 }
+async function currentPairActors(page) {
+  const actors = await page.evaluate(() => {
+    const pair = remoteOwner && remotePairs.get(remoteOwner.spawn);
+    const ids = window.__f265Life.actors;
+    return pair ? { render: ids.get(pair.render), decode: ids.get(pair.decode) } : null;
+  });
+  assert.ok(Number.isSafeInteger(actors?.render) && Number.isSafeInteger(actors?.decode)
+    && actors.render !== actors.decode, 'the active remote owner has two distinct observed workers');
+  return actors;
+}
+async function pairTrace(page, actors) {
+  return page.evaluate(({ render, decode }) => {
+    const { posts, inbound } = window.__f265Life;
+    return {
+      posts: { render: posts.filter(p => p.actor === render).map(p => p.kind), decode: posts.filter(p => p.actor === decode).map(p => p.kind) },
+      renderReplied: inbound.some(m => m.actor === render),
+      published: inbound.filter(m => (m.actor === render || m.actor === decode)
+        && (m.kind === 'waveform' || m.kind === 'ecg-view')).map(m => m.kind),
+      pairs: remotePairs.size, pairsDead: [...remotePairs.values()].filter(p => p.dead).length
+    };
+  }, actors);
+}
 const STUDY = '2.25.265971', SERIES = '2.25.265972', INSTANCE = '2.25.265973';
 const FETCHED = 'The remote instance is fetched and validated. Choose Display to show it. The local image is unchanged.';
 const IDLE = 'The DICOMweb panel is idle.';
@@ -129,21 +152,27 @@ async function main() {
     proxy = await relay(port, nativePort);
     const origin = 'http://127.0.0.1:' + port + '/';
     const { chromium } = await loadPlaywright(); browser = await chromium.launch();
-    const page = await browser.newPage({ viewport: { width: 1100, height: 800 }, deviceScaleFactor: 1 });
+    const page = await newRemoteObservationPage(browser, { viewport: { width: 1100, height: 800 }, deviceScaleFactor: 1 });
     page.setDefaultTimeout(30000);
     const errors = [], closedWorkers = [];
     page.on('pageerror', error => errors.push(error.message));
     page.on('worker', worker => worker.on('close', () => closedWorkers.push(new URL(worker.url()).pathname)));
     await page.addInitScript(() => {
-      window.__f265Life = { posts: [], inbound: [] };
+      const actors = new WeakMap(), posts = [], inbound = [];
+      let nextActor = 1;
+      window.__f265Life = { actors, posts, inbound };
       const Original = window.Worker;
       window.Worker = class extends Original {
         constructor(url, options) {
           super(url, options);
-          this.__role = new URL(String(url), location.href).pathname.replace('/', '').replace('-worker.js', '');
-          this.addEventListener('message', ({ data }) => window.__f265Life.inbound.push({ role: this.__role, kind: data?.kind, ok: data?.ok, drawn: data?.drawn }));
+          const actor = nextActor++;
+          actors.set(this, actor);
+          this.addEventListener('message', ({ data }) => inbound.push({ actor, kind: data?.kind }));
         }
-        postMessage(...args) { window.__f265Life.posts.push({ role: this.__role, kind: args[0]?.kind }); return Reflect.apply(Original.prototype.postMessage, this, args); }
+        postMessage(...args) {
+          posts.push({ actor: actors.get(this), kind: args[0]?.kind });
+          return Reflect.apply(Original.prototype.postMessage, this, args);
+        }
       };
     });
     await page.goto(origin);
@@ -174,6 +203,7 @@ async function main() {
     await page.click('#remote-display');
     await heldWithin(wasmHold, 'the render WASM request');
     assert.equal(await page.evaluate(() => remoteDisplayBusy && !activeViewport().remoteDisplayed && !document.getElementById('remote-local').hidden), true, 'Display is pending and Show local is offered');
+    const heldActors = await currentPairActors(page);
     await page.click('#remote-local');
     await page.waitForFunction(expected => document.querySelector('#remote-state').textContent === expected && !remoteDisplayBusy && remoteOwner === null, IDLE);
     // The decision point. The decode stage had already replied, so its
@@ -181,7 +211,7 @@ async function main() {
     // asset, and remoteShutdownOwner keeps that pending entry so the reply's
     // finalizer releases the generation it actually acquired when it lands
     // (page.html, the cohort shutdown comment). No show and no ecg-view.
-    assert.deepEqual(await page.evaluate(() => ({ render: window.__f265Life.posts.filter(p => p.role === 'render').map(p => p.kind), decode: window.__f265Life.posts.filter(p => p.role === 'decode').map(p => p.kind) })),
+    assert.deepEqual((await pairTrace(page, heldActors)).posts,
       { render: ['stage'], decode: ['stage', 'release'] }, 'Show local during the held load releases the staged decode now and defers the render release to its stage reply');
     // Display again on the same live pair while the first load is still
     // held, so two stages queue in one serial worker. The first attempt's
@@ -194,11 +224,11 @@ async function main() {
     const pairsBeforeRelease = await page.evaluate(() => remotePairs.size);
     wasmHold.release();
     await page.waitForFunction(() => activeViewport()?.remoteDisplayed === true && remoteOwner?.sourceKind === 1 && remoteOwner.waveformPublished === true);
-    const lateReply = await page.evaluate(() => ({ renderReplied: window.__f265Life.inbound.some(m => m.role === 'render'), pairs: remotePairs.size, pairsDead: [...remotePairs.values()].filter(p => p.dead).length }));
-    assert.deepEqual([lateReply.renderReplied, lateReply.pairs, lateReply.pairsDead, pairsBeforeRelease], [true, 1, 0, 1], 'one live pair served both attempts');
-    const discarded = await page.evaluate(() => ({
-      posts: { render: window.__f265Life.posts.filter(p => p.role === 'render').map(p => p.kind), decode: window.__f265Life.posts.filter(p => p.role === 'decode').map(p => p.kind) },
-      published: window.__f265Life.inbound.filter(m => m.kind === 'waveform' || m.kind === 'ecg-view').map(m => m.kind) }));
+    assert.deepEqual(await currentPairActors(page), heldActors, 'both attempts used the same actual workers');
+    const discarded = await pairTrace(page, heldActors);
+    const { renderReplied, pairs, pairsDead } = discarded;
+    const lateReply = { renderReplied, pairs, pairsDead };
+    assert.deepEqual([renderReplied, pairs, pairsDead, pairsBeforeRelease], [true, 1, 0, 1], 'one live pair served both attempts');
     // The second stage was posted while the first was still held, so the
     // serial worker answers the first stage, whose finalizer releases
     // generation 1, then the second, whose reply leads to show and the draw.
@@ -221,10 +251,13 @@ async function main() {
     assert.deepEqual([localAfterDiscard.modality, localAfterDiscard.signal, localAfterDiscard.pixel, localAfterDiscard.remote, localAfterDiscard.controlsHidden], ['OT', false, [128, 128, 128, 255], false, true]);
     // Duplicate release: a second real click on the Show local button when
     // nothing is owned changes nothing and posts nothing.
-    const postsBeforeDuplicate = await page.evaluate(() => window.__f265Life.posts.length);
+    const beforeDuplicate = await pairTrace(page, heldActors);
     await page.locator('#remote-local').dispatchEvent('click');
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
-    assert.deepEqual(await page.evaluate(count => [window.__f265Life.posts.length === count, remoteOwner, remoteDisplayBusy, document.querySelector('#remote-state').textContent], postsBeforeDuplicate), [true, null, false, IDLE], 'a duplicate release changes nothing');
+    const afterDuplicate = await pairTrace(page, heldActors);
+    assert.deepEqual([afterDuplicate.posts, afterDuplicate.pairs, afterDuplicate.pairsDead],
+      [beforeDuplicate.posts, beforeDuplicate.pairs, beforeDuplicate.pairsDead], 'a duplicate release sends nothing and leaves the remote pair intact');
+    assert.deepEqual(await page.evaluate(() => [remoteOwner, remoteDisplayBusy, document.querySelector('#remote-state').textContent]), [null, false, IDLE], 'a duplicate release leaves the panel idle');
     // Release then reopen draws again on the remote route.
     await page.locator('#remote-list button', { hasText: INSTANCE }).click();
     await page.waitForFunction(expected => document.querySelector('#remote-state').textContent === expected, FETCHED);

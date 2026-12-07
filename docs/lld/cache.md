@@ -1,7 +1,7 @@
 # Cache
 
-**F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227, F-246, F-248, F-275, F-279, F-203, F-277
-**Last updated:** 2026-12-04
+**F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227, F-246, F-248, F-275, F-279, F-203, F-277, F-251, F-257
+**Last updated:** 2026-12-06
 
 One budget, three tiers, explicit eviction. HLD section 8's sentence, and HLD
 section 20's `Budgeted` trait and `Lru<K, V>`, made into `crates/ocelli-cache`.
@@ -204,6 +204,17 @@ the budget's sum it evicts only the residencies no other viewport holds,
 least recently used first, and refuses with the table untouched when even
 all of them together free too little.
 
+For DICOMweb MPR, the displayed source owns one selected multipart snapshot
+bounded at 32 MiB. The page transfers a copy on entry so a retry does not
+fetch the selected instance again. Source release drops that snapshot.
+Remote pending bodies share a separate aggregate 256 MiB staging cap in the
+volume worker. At most two provider operations are live, including QIDO and
+WADO, and a collector waits for its received body to stage before admitting
+another. Successful construct drops the pending bodies. The last recipient's
+cancellation discards its pending cohort without clearing local staging or
+another cohort. The selected snapshot, pending encoded bytes and assembled
+volume are separate bounds.
+
 An upload is held only while it is read and decoded. The folder viewer keeps
 at most four request bodies at once. That four is the coefficient of `S_max`
 in the resident set formula. Decode runs on two threads. That two is `P` in
@@ -333,6 +344,15 @@ six later previews answered 503 busy at 60.0 seconds and one was served at
 a file post can wait as long, because each of up to four waiting previews
 keeps its request body slot. Measured with four waiting, a file post waited
 58.99 seconds.
+
+F-257 schedules at most six browser file uploads for a folder generation.
+The native service admits four request bodies and retains its existing two
+decode workers and 256 MiB cache. An admitted file reads through a 32 KiB
+buffer limited to its declared remaining length. A successful file inspection
+uses a vectored write for the response header and body when they together fit
+within 16 KiB. Partial writes retry under the same total response deadline.
+An old upload that completes after folder replacement yields its file ID to
+the forget path. The new folder alone can publish its series and canvas.
 
 The folder viewer forgets a folder the page has left. `POST /forget` takes
 held ids, one `<generation>.<serial>` per line, LF separated, at most 65,536
@@ -613,6 +633,17 @@ copies the volume rows and stores the sample the caller passed.
 takes the brick by value and the caller drops it, so those bytes are not
 also counted in this cache. A refused upload returns the brick and the
 caller may insert it. This crate still links no wgpu.
+
+## Segmentation overlay leases
+
+The native acquired and worker MPR paths each account for an overlay
+lease under a 64 MiB cap. Encoded input, borrowed index and scratch,
+normalized geometry and staged GPU resources are accounted at their
+owners. A replacement shares the budget with the current overlay.
+The accepted selection remains live through a refusal. GPU buffers
+still in use retain their charge until queue retirement. A remote
+overlay charges the staged multipart allocation before normalization and
+uses its admitted Part 10 byte range directly.
 
 ## Allocation, and the render loop
 

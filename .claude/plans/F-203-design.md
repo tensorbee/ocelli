@@ -2168,3 +2168,99 @@ validity, with everything else it states unchanged.
 - **D1.** The recorded plane-step run sums the per-page audited counts, never a `counts` field the step samples do not carry. The recorded runs' detail builders are pure functions with unit rows over valid samples of each subject, so a recorded run that would throw goes red without the batch. The guard limit says the recorded runs' browser half is reached only by the batch.
 - **S1.** A row drives `takeStep` against a stub page that runs the wait callbacks over a stand-in window, so deleting the ending event's hand-off goes red. The guard limit then states what that row proves.
 - **N1.** The fallback reason says that the wait ended on no event, which is the only case that reaches it.
+
+## S50 implementation design for the remaining remote acceptance
+
+AC15 and AC26 resume from the integrated local MPR worker. The remote source
+ruling in Open question 1 still applies. The browser controller currently
+refuses a remote-owned cell in `volumeEntryRefusal`, and `volumeStageSeries`
+reads only local `File` references. Conversely, `DicomwebProvider` has
+`fetchSelectedInstance`, which starts a new intent for each invocation, and
+`takeStagedInstance`, which transfers a single admitted buffer to the decode
+worker. Calling that public single-instance method in a loop would abort
+siblings and invalidate ownership. Its existing callers keep their behavior.
+
+### Remote identity, byte ownership and lifetime
+
+Retain the validated, de-duplicated instance inventory returned by the
+production `searchInstances` path, keyed to the configured source lifetime,
+study and series. The provider's request nonce expires on each intent and
+is not a configured source lifetime. Keep independently cancellable source
+and series admissions under a scheduled shared upstream cap. In F-203 the
+page has its existing single committed remote display. Publish the MPR owner
+against that explicit target so F-257's later current and prior owners do
+not share or replace one another's commit or abort controller. The existing
+Display action retains one encoded snapshot of the selected multipart body
+before its current transfer detaches the buffer. It is bounded by the existing 32 MiB instance cap. The snapshot is
+owned by that displayed source lifetime and its identity, and expires on
+source replacement, Show local or disposal. Entering MPR stages a transferable
+copy of that exact snapshot, allowing a retry without a second WADO request.
+Only one retained selected snapshot is needed for the existing remote owner.
+Record its cost separately from decoded volume residency.
+
+Extend the existing provider with a single series-slice collection operation.
+One series intent validates the source and full instance identity before
+starting. Run up to the provider's existing two concurrent upstream
+operations, stage each completed response before admitting another one, and
+skip the already held selected instance. Reuse DicomwebClient's bounded
+multipart receive and pass the original boundary. The new consumer uses
+the volume worker's normal parse and construct, without posting each volume
+slice to the native instance endpoint. Pass the expected Study, Series and SOP
+Instance UID with each remote staged slice. Before geometry or decode work,
+validate the parsed object's complete expected identity using the same
+`requested_instance_identity` provider used by remote stack admission.
+Paginate the captured instance inventory with bounded limit and offset
+until a terminal empty page. Reject a repeated page, inconsistent parent
+identity, a result truncated by the configured inventory cap, or a missing
+selected UID as an incomplete series. Carry the selected UID into the
+acquired slice mapping. Use lexically sorted SOP Instance UID as the stable
+remote source-order input for acquired selection and pooled-window sampling.
+Server page or WADO completion order never defines that input. The worker
+derives the distinct patient order from image planes.
+
+Put operation completion, cancellation and aggregate accounting under the
+source and series generation held by the stage cohort. Reuse `volumeStageWaiters`
+for cells waiting on the same residency. Separate stage-cohort identity from
+canvas and viewport generation in the worker messages. A transfer requires a
+current cohort and at least one live recipient. A visible reply requires that
+cohort and its recipient cell generation. Bound staged encoded bytes as well
+as active upstream requests. Stop admitting new traffic on failure, cap
+refusal or the last waiter's cancellation. Add an idempotent worker discard
+message and WASM entry point for just the matching remote staged cohort.
+The current bulk release frees only the outstanding ticket, and residency
+release operates after construct. Pending-stage discard touches neither and
+preserves the existing local construct-refusal retry contract. A retry uses a
+new cohort key, and a still-live waiter can finish when the initiating cell
+leaves. A construct success already holds a residency before the reply
+reaches the page. A canceled success must return or release its exact hold
+identified by viewport generation and residency, with a newer hold preserved.
+Trap, reinitialization and disposal settle the cohort and abort remaining HTTP
+requests. Stage the MPR canvas hidden. The visible remote stack remains
+interactive during admission, and wrapper ownership changes only after the
+matching first drawn MPR plane. While MPR owns the wrapper, ignore late
+remote stack repaints. A refusal or stack return preserves the same remote
+source and its prior controls. The shared worker remains the sole volume and canvas owner on tiers A, B
+and C, under the established limit and named-refusal rules.
+
+### Integrated AC15 and AC26 controls
+
+| Observation | Evidence | Wrong implementation rejected |
+|-------------|----------|-------------------------------|
+| Display from a two-or-more-slice local DICOMweb fixture, then enter MPR and select another plane | Production browser workflow in `tests/browser/mpr.mjs`, source count equals the unique instance count, and existing volume module is installed once | Fetching the selected instance again or using a separate volume renderer |
+| Hold two fetches with deliberately reverse completion and non-square, non-unit patient spacing | Browser records maximum in-flight count, the committed source frame and hand-derived plane probes | Unbounded fanout, reply order as slice order or swapped spacing |
+| Change source or leave during a held response or construct reply, then release it and retry | Browser and worker controls assert obsolete stage refusal, no obsolete visible frame, and successful next generation | Staging detached bytes, reviving an old cell or leaking the pending budget |
+| Fail boundary validation, admit a valid-looking slice with a wrong study, series or instance UID, or refuse decoded admission after one staged slice | Permanent provider and worker tests plus visible named refusal and retained stack; later valid entry succeeds | Publishing partial state, losing prior UI or treating a bad body as another series |
+| Launch local and remote cells on the built volume module | Existing local paths remain in the browser gate, remote positive and refusal cases join it, use and More pages move only after the route passes | Claiming remote support from a worker unit test or retaining the old unconditional availability sentence |
+
+The main write set is `packages/core/src/dicomweb-viewer.ts` and its tests,
+`page.html`, the volume worker contract and tests for pending-stage release
+as needed, `mpr.mjs`, and the viewer and volume delivery pages. F-257 and
+F-260 share the remote provider and page ownership, and F-251, F-254, F-255
+and F-261 share the volume route. Integrate and rebase affected consumers
+in order. F-257 adds a combined lifecycle test with current MPR held while
+prior browsing, selection and release leave the current source intact. Run
+the feature browser gate and its required built wasm coverage with single
+ownership of the browser adapter.
+
+No new operator design decision is needed for this carry. Success requires
+AC15 and AC26 on the integrated tree.

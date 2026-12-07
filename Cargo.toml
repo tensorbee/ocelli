@@ -5,6 +5,15 @@ exclude = [
     "vendor/ritk-codecs-0.6.0",
     "vendor/openjph-core-0.1.0",
     "vendor/dicom-object-0.10.0",
+    "vendor/jxl-jbr-0.2.1",
+    "vendor/jxl-grid-0.6.2",
+    "vendor/jxl-image-0.13.0",
+    "vendor/jxl-frame-0.13.3",
+    "vendor/jxl-vardct-0.11.1",
+    "vendor/jxl-coding-1.0.1",
+    "vendor/jxl-modular-0.11.3",
+    "vendor/brotli-decompressor-5.0.3",
+    "vendor/jpeg-decoder-0.3.2",
 ]
 
 [workspace.package]
@@ -206,6 +215,9 @@ sha2 = "0.10"
 # Default features stay off so the pins gate does not see Rayon. `jxl-render`
 # is direct because `jxl-oxide` does not re-export `ImageBuffer`.
 jxl-oxide = { version = "=0.12.6", default-features = false }
+jxl-jbr = { version = "=0.2.1", default-features = false }
+jxl-frame = { version = "=0.13.3", default-features = false }
+jxl-threadpool = { version = "=1.0.0", default-features = false }
 jxl-render = { version = "=0.12.4", default-features = false }
 # F-229, lead amendment after review pass 3. The pre-check parses the header
 # with the dependency's own parser, reached through `jxl-oxide`'s own
@@ -231,3 +243,15 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# F-259: one graph-wide identity per patched reconstruction dependency.
+[patch.crates-io]
+jxl-jbr = { path = "vendor/jxl-jbr-0.2.1" }
+jxl-grid = { path = "vendor/jxl-grid-0.6.2" }
+jxl-image = { path = "vendor/jxl-image-0.13.0" }
+jxl-frame = { path = "vendor/jxl-frame-0.13.3" }
+jxl-vardct = { path = "vendor/jxl-vardct-0.11.1" }
+jxl-coding = { path = "vendor/jxl-coding-1.0.1" }
+jxl-modular = { path = "vendor/jxl-modular-0.11.3" }
+brotli-decompressor = { path = "vendor/brotli-decompressor-5.0.3" }
+jpeg-decoder = { path = "vendor/jpeg-decoder-0.3.2" }

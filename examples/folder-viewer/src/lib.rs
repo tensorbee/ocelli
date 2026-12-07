@@ -25,6 +25,10 @@ mod value;
 #[cfg(not(target_arch = "wasm32"))]
 mod held;
 #[cfg(not(target_arch = "wasm32"))]
+mod seg_edit;
+#[cfg(not(target_arch = "wasm32"))]
+mod segmentation;
+#[cfg(not(target_arch = "wasm32"))]
 mod series_window;
 #[cfg(not(target_arch = "wasm32"))]
 mod serve;

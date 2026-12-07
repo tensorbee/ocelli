@@ -1696,15 +1696,19 @@ impl Session {
         drawn
     }
 
-    /// Zero bytes past the drawn prefix, then replicate that prefix onto the
-    /// device-sized presentation buffer. Replication is integer cell coverage.
-    /// It is not a second sample of the source image.
+    /// Copy a full-size draw directly. For a smaller draw, zero bytes past the
+    /// drawn prefix and replicate that prefix onto the device-sized presentation
+    /// buffer using integer cell coverage.
     fn record_presentation(&mut self, drawn: [u32; 2]) -> Result<(), RasterError> {
         let device = self.cpu_device()?;
         let prefix = rgba_len(drawn)?;
         let full = rgba_len(device)?;
         if self.cpu_rgba.len() != full || self.cpu_present.len() != full || prefix > full {
             return Err(RasterError::OutputLength);
+        }
+        if drawn == device {
+            self.cpu_present.copy_from_slice(&self.cpu_rgba);
+            return Ok(());
         }
         if let Some(tail) = self.cpu_rgba.get_mut(prefix..) {
             tail.fill(0);
@@ -5004,8 +5008,7 @@ mod tests {
         let cached_at = |index: usize| session.stored_samples().get(index).map(|s| s.0.to_bits());
         assert_eq!(cached_at(0), Some(overshoot.to_bits()));
         assert_eq!(cached_at(2), Some(0.0_f32.to_bits()));
-        let presented = session.presented_frame();
-        assert_eq!(presented.first().copied(), Some(255));
+        assert_eq!(session.presented_frame(), &[255, 85, 0, 255]);
         // The converted shade survives the interaction route.
         let interaction = session.draw_interaction();
         assert!(interaction.is_ok(), "{interaction:?}");

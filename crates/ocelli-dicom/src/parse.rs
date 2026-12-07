@@ -5,28 +5,26 @@
 //! data set that follows. Keeping those two reads separate makes it impossible
 //! to apply the selected data-set syntax to the meta group by accident.
 
-use std::{
-    cell::Cell,
-    io::{BufReader, Cursor, Read, Seek, SeekFrom},
-    rc::Rc,
-};
+use std::io::{BufReader, Cursor, Read};
 
 const DEFAULT_SCRATCH_CAPACITY: usize = 64 * 1024;
 
-use dicom_core::{DataElement, PrimitiveValue};
+use dicom_core::{DataElement, PrimitiveValue, VR};
 use dicom_encoding::transfer_syntax::{Codec, TransferSyntax};
 use dicom_object::{
     DefaultDicomObject, DicomCollectorOptions, FileMetaTable, InMemDicomObject, Tag,
     collector::Error as CollectorError,
     file::{OddLengthStrategy, ReadPreamble},
 };
-use dicom_parser::dataset::{
-    LazyDataToken,
-    lazy_read::{LazyDataSetReader, LazyDataSetReaderOptions},
-};
 use dicom_transfer_syntax_registry::{TransferSyntaxIndex, TransferSyntaxRegistry};
 
 use crate::metadata_rows::RecordedPixel;
+
+#[expect(
+    dead_code,
+    reason = "the typed F-251 overlay consumers are staged separately"
+)]
+pub(crate) mod overlay;
 
 const PART10_PREFIX_END: usize = 132;
 const PREAMBLE_LENGTH: u64 = 128;
@@ -72,41 +70,12 @@ enum DataSetContainer {
         /// check.
         last_tag: Option<Tag>,
     },
-    PixelSequence {
-        has_basic_offset_table: bool,
-        has_fragment: bool,
-    },
-    PixelItem {
-        end: u64,
-        kind: PixelItemKind,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PixelItemKind {
     BasicOffsetTable,
     Fragment,
-}
-
-struct PositionedCursor<'a> {
-    inner: Cursor<&'a [u8]>,
-    position: Rc<Cell<u64>>,
-}
-
-impl Read for PositionedCursor<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let read = self.inner.read(buffer)?;
-        self.position.set(self.inner.position());
-        Ok(read)
-    }
-}
-
-impl Seek for PositionedCursor<'_> {
-    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
-        let position = self.inner.seek(position)?;
-        self.position.set(position);
-        Ok(position)
-    }
 }
 
 /// The data-set parser path selected by File Meta Information.
@@ -335,26 +304,11 @@ fn parse_part10_inner(
     bytes: &[u8],
     decoded_dataset_max: Option<usize>,
 ) -> Result<ParsedDicom, ParseError> {
-    if bytes.len() < PART10_PREFIX_END {
-        return Err(ParseError::TruncatedPart10);
-    }
-    if bytes.get(128..PART10_PREFIX_END) != Some(DICM_PREFIX.as_slice()) {
-        return Err(ParseError::MissingDicmPrefix);
-    }
-
+    check_part10_prefix(bytes)?;
     let mut reader = Cursor::new(bytes);
     reader.set_position(PREAMBLE_LENGTH);
     let meta = FileMetaTable::from_reader(&mut reader).map_err(map_meta_error)?;
-    let uid = meta.transfer_syntax();
-    let transfer_syntax = TransferSyntaxRegistry
-        .get(uid)
-        .ok_or(ParseError::UnknownTransferSyntax)?;
-    let info = classify_transfer_syntax(
-        transfer_syntax.uid(),
-        transfer_syntax.name(),
-        transfer_syntax.can_decode_dataset(),
-        transfer_syntax.is_encapsulated_pixel_data(),
-    )?;
+    let (transfer_syntax, info) = resolve_transfer_syntax(meta.transfer_syntax())?;
 
     let data_set_start =
         usize::try_from(reader.position()).map_err(|_| ParseError::InvalidDataSet)?;
@@ -362,7 +316,7 @@ fn parse_part10_inner(
         .get(data_set_start..)
         .ok_or(ParseError::InvalidDataSet)?;
     let mut data_set = adapt_data_set(encoded_data_set, transfer_syntax, decoded_dataset_max)?;
-    let tags_out_of_order = validate_data_set_structure(&data_set, transfer_syntax)?;
+    let tags_out_of_order = overlay::validate_data_set(&data_set, info.dispatch_path())?;
     append_completion_sentinel(&mut data_set, info.dispatch_path());
 
     let mut collector = DicomCollectorOptions::new()
@@ -387,6 +341,33 @@ fn parse_part10_inner(
         transfer_syntax: info,
         tags_out_of_order,
     })
+}
+
+fn check_part10_prefix(bytes: &[u8]) -> Result<(), ParseError> {
+    if bytes.len() < PART10_PREFIX_END {
+        return Err(ParseError::TruncatedPart10);
+    }
+    if bytes.get(128..PART10_PREFIX_END) != Some(DICM_PREFIX.as_slice()) {
+        return Err(ParseError::MissingDicmPrefix);
+    }
+
+    Ok(())
+}
+
+fn resolve_transfer_syntax(
+    uid: &str,
+) -> Result<(&'static TransferSyntax, TransferSyntaxInfo), ParseError> {
+    let transfer_syntax = TransferSyntaxRegistry
+        .get(uid)
+        .ok_or(ParseError::UnknownTransferSyntax)?;
+    let info = classify_transfer_syntax(
+        transfer_syntax.uid(),
+        transfer_syntax.name(),
+        transfer_syntax.can_decode_dataset(),
+        transfer_syntax.is_encapsulated_pixel_data(),
+    )?;
+
+    Ok((transfer_syntax, info))
 }
 
 fn classify_transfer_syntax(
@@ -535,205 +516,62 @@ fn validate_deflated_stream_end(encoded: &[u8], consumed: u64) -> Result<(), Par
     }
 }
 
-/// Strictly walk the adapted data set before adding the completion marker.
-///
-/// File Meta Information elements are not valid in the main data set. Refusing
-/// a top-level group 0002 element here reserves one valid Explicit VR element
-/// as an out-of-band completion marker without relying on private-element
-/// allocation or a finite search through untrusted value bytes.
-///
-/// The answer is true when some container, the data set or a sequence item,
-/// held a tag not above its predecessor, which PS3.5 7.1 does not allow. The
-/// stream is still accepted, because cornerstone3D accepts it, and the answer
-/// is kept for the metadata rows to say so.
-fn validate_data_set_structure(
-    data_set: &[u8],
-    transfer_syntax: &'static TransferSyntax,
-) -> Result<bool, ParseError> {
-    let mut options = LazyDataSetReaderOptions::default();
-    options.odd_length = OddLengthStrategy::Fail;
-    let position = Rc::new(Cell::new(0));
-    let source = PositionedCursor {
-        inner: Cursor::new(data_set),
-        position: Rc::clone(&position),
-    };
-    let mut reader = LazyDataSetReader::new_with_ts_options(source, transfer_syntax, options)
-        .map_err(|error| map_data_set_error(&error))?;
-    let mut containers = Vec::new();
-    let mut sequence_depth = 0_usize;
-    let encapsulated = transfer_syntax.is_encapsulated_pixel_data();
-    let mut root_last_tag = None;
-    let mut out_of_order = false;
-
-    loop {
-        let position_before = position.get();
-        let Some(token) = reader.advance() else {
-            break;
-        };
-        let position_after = position.get();
-        let token = token.map_err(|error| map_data_set_error(&error))?;
-        match token {
-            LazyDataToken::ElementHeader(header) => {
-                let native_pixel_data_vr = header.vr.to_bytes();
-                if matches!(containers.last(), Some(DataSetContainer::Sequence { .. }))
-                    || header.tag.0 == 0xfffe
-                    || (containers.is_empty() && header.tag.0 == 0x0002)
-                    || (encapsulated && containers.is_empty() && header.tag == PIXEL_DATA)
-                    || (header.tag == PIXEL_DATA
-                        && native_pixel_data_vr != *b"OB"
-                        && native_pixel_data_vr != *b"OW")
-                {
-                    return Err(ParseError::InvalidDataSet);
-                }
-                out_of_order |= note_tag(&mut containers, &mut root_last_tag, header.tag);
-            }
-            LazyDataToken::SequenceStart { tag, len } => {
-                if matches!(containers.last(), Some(DataSetContainer::Sequence { .. }))
-                    || tag.0 == 0xfffe
-                    || tag == PIXEL_DATA
-                    || (containers.is_empty() && tag.0 == 0x0002)
-                {
-                    return Err(ParseError::InvalidDataSet);
-                }
-                // PS3.5 section 7.5 places no bound on nesting, so the
-                // refusal is this build's constant, counted on open Sequence
-                // containers and returned before dicom-rs recurses.
-                if sequence_depth >= MAX_SEQUENCE_DEPTH {
-                    return Err(ParseError::SequenceTooDeep);
-                }
-                out_of_order |= note_tag(&mut containers, &mut root_last_tag, tag);
-                sequence_depth += 1;
-                containers.push(DataSetContainer::Sequence {
-                    end: container_end(position_after, len.0)?,
-                });
-            }
-            LazyDataToken::PixelSequenceStart => {
-                if !encapsulated
-                    || matches!(containers.last(), Some(DataSetContainer::Sequence { .. }))
-                {
-                    return Err(ParseError::InvalidDataSet);
-                }
-                validate_encapsulated_pixel_data_header(data_set, position_before, position_after)?;
-                out_of_order |= note_tag(&mut containers, &mut root_last_tag, PIXEL_DATA);
-                containers.push(DataSetContainer::PixelSequence {
-                    has_basic_offset_table: false,
-                    has_fragment: false,
-                });
-            }
-            LazyDataToken::SequenceEnd => {
-                match containers.last().copied() {
-                    Some(DataSetContainer::Sequence { end }) => {
-                        validate_container_end(data_set, end, position_before, position_after)?;
-                        sequence_depth -= 1;
-                    }
-                    Some(DataSetContainer::PixelSequence {
-                        has_basic_offset_table: true,
-                        has_fragment: true,
-                    }) => {
-                        validate_container_end(data_set, None, position_before, position_after)?;
-                    }
-                    _ => return Err(ParseError::InvalidDataSet),
-                };
-                containers.pop();
-            }
-            token @ LazyDataToken::LazyValue { .. } => {
-                if matches!(containers.last(), Some(DataSetContainer::Sequence { .. })) {
-                    return Err(ParseError::InvalidDataSet);
-                }
-                token.skip().map_err(|error| map_data_set_error(&error))?;
-            }
-            token @ LazyDataToken::LazyItemValue { .. } => {
-                if !matches!(
-                    containers.last(),
-                    Some(DataSetContainer::Item { .. } | DataSetContainer::PixelItem { .. })
-                ) {
-                    return Err(ParseError::InvalidDataSet);
-                }
-                token.skip().map_err(|error| map_data_set_error(&error))?;
-            }
-            LazyDataToken::ItemStart { len } => {
-                let container = match containers.last().copied() {
-                    Some(DataSetContainer::Sequence { .. }) => DataSetContainer::Item {
-                        end: container_end(position_after, len.0)?,
-                        last_tag: None,
-                    },
-                    Some(DataSetContainer::PixelSequence {
-                        has_basic_offset_table,
-                        ..
-                    }) if !has_basic_offset_table
-                        && len.0 != u32::MAX
-                        && len.0.is_multiple_of(4) =>
-                    {
-                        DataSetContainer::PixelItem {
-                            end: position_after
-                                .checked_add(u64::from(len.0))
-                                .ok_or(ParseError::InvalidDataSet)?,
-                            kind: PixelItemKind::BasicOffsetTable,
-                        }
-                    }
-                    Some(DataSetContainer::PixelSequence {
-                        has_basic_offset_table: true,
-                        ..
-                    }) if len.0 != u32::MAX && len.0 >= 2 && len.0.is_multiple_of(2) => {
-                        DataSetContainer::PixelItem {
-                            end: position_after
-                                .checked_add(u64::from(len.0))
-                                .ok_or(ParseError::InvalidDataSet)?,
-                            kind: PixelItemKind::Fragment,
-                        }
-                    }
-                    _ => return Err(ParseError::InvalidDataSet),
-                };
-                containers.push(container);
-            }
-            LazyDataToken::ItemEnd => {
-                let pixel_item_kind = match containers.last().copied() {
-                    Some(DataSetContainer::Item { end, .. }) => {
-                        validate_container_end(data_set, end, position_before, position_after)?;
-                        None
-                    }
-                    Some(DataSetContainer::PixelItem { end, kind }) => {
-                        validate_container_end(
-                            data_set,
-                            Some(end),
-                            position_before,
-                            position_after,
-                        )?;
-                        Some(kind)
-                    }
-                    _ => return Err(ParseError::InvalidDataSet),
-                };
-                containers.pop();
-                if let Some(kind) = pixel_item_kind {
-                    let Some(DataSetContainer::PixelSequence {
-                        has_basic_offset_table,
-                        has_fragment,
-                    }) = containers.last_mut()
-                    else {
-                        return Err(ParseError::InvalidDataSet);
-                    };
-                    match kind {
-                        PixelItemKind::BasicOffsetTable => *has_basic_offset_table = true,
-                        PixelItemKind::Fragment => *has_fragment = true,
-                    }
-                }
-            }
-            _ => return Err(ParseError::InvalidDataSet),
-        }
+fn admit_data_element(
+    containers: &[DataSetContainer],
+    tag: Tag,
+    vr: VR,
+    encapsulated: bool,
+) -> Result<(), ParseError> {
+    admit_data_tag(containers, tag)?;
+    if tag == PIXEL_DATA
+        && ((encapsulated && containers.is_empty()) || !matches!(vr, VR::OB | VR::OW))
+    {
+        return Err(ParseError::InvalidDataSet);
     }
+    Ok(())
+}
 
-    if containers.is_empty() {
-        Ok(out_of_order)
-    } else {
-        Err(ParseError::TruncatedDataSet)
+fn admit_data_tag(containers: &[DataSetContainer], tag: Tag) -> Result<(), ParseError> {
+    if matches!(containers.last(), Some(DataSetContainer::Sequence { .. }))
+        || tag.0 == 0xfffe
+        || (containers.is_empty() && tag.0 == 0x0002)
+    {
+        return Err(ParseError::InvalidDataSet);
     }
+    Ok(())
+}
+
+fn data_sequence(
+    containers: &[DataSetContainer],
+    sequence_depth: usize,
+    tag: Tag,
+    value_start: u64,
+    length: u32,
+) -> Result<DataSetContainer, ParseError> {
+    admit_data_tag(containers, tag)?;
+    if tag == PIXEL_DATA {
+        return Err(ParseError::InvalidDataSet);
+    }
+    if sequence_depth >= MAX_SEQUENCE_DEPTH {
+        return Err(ParseError::SequenceTooDeep);
+    }
+    Ok(DataSetContainer::Sequence {
+        end: container_end(value_start, length)?,
+    })
+}
+
+fn data_item(value_start: u64, length: u32) -> Result<DataSetContainer, ParseError> {
+    Ok(DataSetContainer::Item {
+        end: container_end(value_start, length)?,
+        last_tag: None,
+    })
 }
 
 /// Record one element's tag against the previous tag of the container it
 /// sits in, the data set when no container is open and the innermost item
 /// otherwise. True when the tag is not above that previous tag, which is out
-/// of order or repeated under PS3.5 7.1. A sequence or an encapsulated pixel
-/// container holds items rather than elements, so it records nothing.
+/// of order or repeated under PS3.5 7.1. A sequence holds items rather than
+/// elements, so it records nothing.
 fn note_tag(
     containers: &mut [DataSetContainer],
     root_last_tag: &mut Option<Tag>,
@@ -742,11 +580,28 @@ fn note_tag(
     let previous = match containers.last_mut() {
         None => root_last_tag,
         Some(DataSetContainer::Item { last_tag, .. }) => last_tag,
-        Some(_) => return false,
+        Some(DataSetContainer::Sequence { .. }) => return false,
     };
     let out_of_order = previous.is_some_and(|last| tag <= last);
     *previous = Some(tag);
     out_of_order
+}
+
+fn encapsulated_item_kind(
+    has_basic_offset_table: bool,
+    length: u32,
+) -> Result<PixelItemKind, ParseError> {
+    if !has_basic_offset_table && length != u32::MAX && length.is_multiple_of(4) {
+        Ok(PixelItemKind::BasicOffsetTable)
+    } else if has_basic_offset_table
+        && length != u32::MAX
+        && length >= 2
+        && length.is_multiple_of(2)
+    {
+        Ok(PixelItemKind::Fragment)
+    } else {
+        Err(ParseError::InvalidDataSet)
+    }
 }
 
 fn validate_encapsulated_pixel_data_header(

@@ -14,12 +14,14 @@ import {
   viewportId,
   writeFrame,
   writeKeyObject,
+  writeRenderedSecondaryCapture,
   writeSecondaryCapture,
   type BulkSink,
   type FrameCommitMeta,
   type KeyObjectRequest,
   type PointerDispatchOptions,
   type QidoSearchOptions,
+  type RenderedSecondaryCapture,
   type SecondaryCaptureRequest,
   type WadoInstanceRequest,
 } from "./index.js";
@@ -125,7 +127,7 @@ const frameMeta: FrameCommitMeta = {
 };
 
 function optionTypeNames(): string[] {
-  const found = new Set<string>(["FrameCommitMeta"]);
+  const found = new Set<string>(["FrameCommitMeta", "RenderedSecondaryCapture"]);
   const pattern = /export (?:interface|type) ([A-Za-z]*(?:Options|Request))\b/g;
   for (const name of readdirSync(SRC)) {
     if (!name.endsWith(".ts") || name.endsWith(".test.ts")) {
@@ -214,6 +216,22 @@ describe("public options", () => {
     expectUnknown(
       await raised(() => writeSecondaryCapture(withKey(captureRequest, "zzUnknown", 1))),
       "SecondaryCaptureRequest",
+    );
+
+    const rendered: RenderedSecondaryCapture = {
+      sourceStudy: captureRequest.study,
+      sources: [{ series: "2.25.24", sopClass: "1.2.840.10008.5.1.4.1.1.2", instance: "2.25.25" }],
+      series: captureRequest.series,
+      instance: captureRequest.instance,
+      columns: captureRequest.columns,
+      rows: captureRequest.rows,
+      format: "MONOCHROME2",
+      pixels: captureRequest.pixels,
+      identity: {},
+    };
+    expectUnknown(
+      await raised(() => writeRenderedSecondaryCapture(withKey(rendered, "zzUnknown", 1))),
+      "RenderedSecondaryCapture",
     );
 
     const ticketed: BulkSink = {

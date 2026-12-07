@@ -339,9 +339,19 @@ Test map, all named in `comparison_page_test` as `'stock scalar comparison prese
 
 Guard process: `scripts/guards/catalogue.py` existing `bench.comparison` and `bench.comparison-runtime` probes plus refusal sites in the new helper, budget recorded in `ci/guard-probe-budget.json`, regenerated `docs/runbooks/guard-verification.md` with only measured delta and existing gates, no count reset. Shared guard provider edits are serialized with other owners.
 
-## LLD and user documentation
+## LLD impact
 
-LLD updates exactly: `docs/lld/benchmarks.md` (variant threading, schema authority, refusal rules), `docs/lld/oracle.md` (buildPage variant, manifest write, install order), `docs/lld/README.md` index, contribution and Last updated. User documentation: `README.md` gains exact compare usage including the variant option, the omitted-stock default, refusal behavior on stale or wrong-registration builds, and the operator publication boundary (operators publish from the external manifest and published record, never from captured geometry). No use.html or more.html feature surface is required by this instrument story. Unchanged: `tools/bench/comparison.json` N, endpoints, selections, bands, native rendering and arithmetic, and the default stock route.
+Update `docs/lld/benchmarks.md` with the variant, schema authority,
+precheck and publication policy. Update `docs/lld/oracle.md` with the
+build variant, manifest and install order. Keep the contribution tags,
+dates and `docs/lld/README.md` index current.
+
+## User-facing documentation impact
+
+No change. The operator's S50 README requirement reserves that file for
+product features and usage. The benchmark LLD documents the command,
+default variant and refusal policy. The Use command still works with
+its default variant. This internal benchmark does not add a More entry.
 
 ## Acceptance inventory
 
@@ -436,3 +446,105 @@ Open material risk: required actual selected inputs may fall outside the conserv
 
 
 Approved amendment, 2026-11-10: tools/oracle/page/reference_loader.mjs is a reference helper that overrides only the existing dicomfile registration once through the public Core registration API, with no installed file or node_modules code changes. The pinned wadouri/register.js is evidence only and must not be edited. wadouri/fileManager.js returns dicomfile image ID strings, tools/oracle/page/bench.mjs stores those IDs in rows and forwards imageIds to viewport.setStack, and Core loaders/imageLoader.js selects the registered handler by the prefix before the colon. The public delegate remains wadouri.loadImageFromNaturalizedMetadata, and stock and other schemes stay unchanged. A real built-page wrong-scheme mutant registering wadouri instead must yield no successful committed facts and must refuse before accepted metrics, so a registration mock alone is insufficient. Root approves this source-binding correction. No runtime pass or new domain is claimed.
+
+## S50 unsigned 12-bit DX qualification
+
+On 2026-12-07 the operator approved qualifying the existing public DX image
+and using it with the eight supplied de-identified study inputs for the private
+equipped run. The public file is the manifest-pinned Explicit VR Little Endian
+DX object in the TCIA VAREPOP-APOLLO collection, DOI 10.7937/GHKN-MD15, CC BY
+4.0. A local check matched the manifest hash and verified unsigned 12 bits
+stored in 16 bits allocated, High Bit 11, single-sample monochrome, window
+values with LINEAR or the default and absence of rejected LUT and functional
+group sequences. The qualification still needs the actual reference route.
+
+Extend the existing reference admission to `Modality = DX`,
+`PixelRepresentation = 0`, `BitsStored = 12`, `BitsAllocated = 16` and
+`HighBit = 11`. Require agreement between the raw metadata, winning provider
+and decoded frame under the existing checks. Preserve all other admission
+rules, including refusal for unsigned 12-bit inputs in other modalities,
+other previously unsupported bit widths, and incorrect High Bit. The
+DICOM DX Image Module permits this stored width. PS3.5 section 8.1.1 defines
+the stored bits and permits receivers to make no assumption about unused
+bits. The physical DICOM meaning of each unsigned 12-bit sample is its
+low twelve bits. Verify the actual pinned decoder's behavior on nonzero
+unused bits. If the production delegate exposes those bits in its Float32
+view, normalize them in place on this admitted descriptor before affine
+scaling, using the existing validation scan and the existing shared owned
+view. First inspect the whole view, requiring finite integers in the allocated
+unsigned-word range and noting any nonzero upper bits without writes. Only
+then mask the shared view when needed before entering the public utility.
+An invalid sample late in the view leaves preceding samples unchanged and
+produces no successful facts. Keep the same single public affine call and update
+extrema and cache/display facts from normalized, scaled pixels as before.
+
+Extend BR-DS with an unsigned 12-bit DX fixture with distinct real displayed
+values below, across and above the 2047/2048 sign boundary, with 0 and 4095
+covered. Use deliberate nonzero upper padding in a synthetic case so that
+accidental sign extension, failure to mask, and arbitrary truncation fail the
+independent full RGBA predicate. Retain the DX identity affine and count
+the actual utility calls in the component control to detect omission or
+duplication. Prove the stored bytes and the hand-derived
+LINEAR values in the fixture control. Add actual route refusals for unsigned
+12-bit non-DX, unsupported unsigned DX width and DX with incorrect High Bit,
+with no successful displayed facts. Keep the original signed, unsigned,
+stock, affine and last-valid-frame controls. Demonstrate that the new
+positive case fails through the old descriptor boundary and succeeds after
+the correction. If descriptor admission alone fails the padding control,
+retain that result before adding normalization. Verify via the real naturalized
+delegate, the Core GPU StackViewport and its actual WebGL canvas.
+
+Verify the original approved directory and create a private copy in a
+separate directory with exactly one additional file, the hash-verified public
+DX object. Preserve each supplied file's bytes and relative location. Apply
+the existing workload selection to this combined input. Verify the public DX
+was selected by digest under the existing rule and verify the aggregate input
+identity for all original files plus the one public addition. Keep all five workload selections,
+including the combined pseudo-full folder. Run the approved real protocol
+only after source review and synthetic qualification. A refusal remains a
+failed acquisition. Keep the CT comparator and thresholds, all seven metrics,
+trial counts, timing endpoints and acceptance AC9 and AC24 in force. Store
+only value-free evidence in the sprint record and keep publication operator
+held.
+
+## S50 deterministic CT calibration frame
+
+On 2026-12-07 the exact reviewed candidate completed both viewer paints
+for frame zero of the selected pseudo CT series. The full frame matched
+within one grayscale level. The 10 percent informative-pixel floor refused
+the pair before readiness checks on the other workloads or timing. The
+operator approved qualifying a fixed midpoint of the same selected CT
+stack for the untimed reference precheck.
+
+Open the selected pseudo CT folder exactly once per side using the
+existing controller and retain each page and source generation. Give
+both viewers the same lower midpoint `floor((count - 1) / 2)` using the
+length of their actual frame-expanded stack. A length of one selects the
+already displayed frame. Check both counts for agreement before navigating.
+Use the existing folder stack navigation and the pinned reference public
+`StackViewport.setImageIdIndex` on the already open stack. No scan of the
+stack, fallback on refusal, first-frame retry, intermediate navigation,
+file reordering or new timed case is permitted.
+
+Witness the same generation, current displayed image object and visible
+committed target on each side. If the target differs from the opening
+frame, require a strictly later paint commit. Check the frame again after
+the existing fixed LINEAR capture. Compare the prepared neutral file
+name, byte size, within-file frame index and canvas dimensions privately.
+If identity, counts, physical commit or selected reference success cannot
+be confirmed, refuse before the comparator and before timing. Record one
+existing precheck actor observation for the verified reference midpoint,
+with its existing trial index zero. The private evidence records one
+midpoint policy, common stack length and target index, and equality
+verdict. File names, within-file indices and images stay ephemeral.
+
+Keep the approved pseudo CT selection, all submitted inputs, CT window,
+comparator and tolerances, remaining reference readiness checks and all
+timed protocol definitions. Stock and other comparison modes keep their
+current precheck. A low-information midpoint remains a typed pixel
+refusal without timing. Qualify an actual physical synthetic case with a
+black first frame and an informative midpoint in the same stack. Include
+unchanged stock, the even and single-frame rules, and negative controls
+for false paint, changed source, unequal lengths and equal file identity
+with the wrong frame within a multiframe file. Reacquire on the same
+verified composite only after review and these controls.

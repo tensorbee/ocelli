@@ -102,6 +102,9 @@ mod volume;
 
 pub mod panic;
 
+#[cfg(all(feature = "conformance-worker", target_arch = "wasm32"))]
+mod checks;
+
 #[cfg(feature = "render-worker")]
 mod session;
 
@@ -121,6 +124,11 @@ pub use session::{FrameMeta, MAX_BULK_BYTES, Session, SessionError};
     all(feature = "volume-worker", any(test, target_arch = "wasm32"))
 ))]
 mod decode_support;
+#[cfg(all(
+    target_arch = "wasm32",
+    any(feature = "volume-worker", feature = "decode-worker")
+))]
+mod volume_decode_bridge;
 
 // F-202. The staged remote decode route. Pure Rust, host-testable without
 // the wasm exports, exactly like the video module's state machine.
@@ -128,6 +136,8 @@ mod decode_support;
 pub mod remote;
 #[cfg(feature = "decode-worker")]
 mod remote_waveform;
+#[cfg(all(target_arch = "wasm32", feature = "waveform-worker"))]
+mod waveform;
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::wasm_bindgen;

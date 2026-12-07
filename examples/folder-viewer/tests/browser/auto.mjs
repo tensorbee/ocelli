@@ -46,8 +46,9 @@
 // ends by confirming that no viewer it started is still alive.
 // `bin/ocelli.sh gate viewer-browser` runs it after changed.mjs.
 
+import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
-import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -371,17 +372,30 @@ export function observeEvicted(binary, chromium, folder) {
  * cannot hold its 16 sampled files. Every `/series-window` reply is counted
  * for 6 s after the first slice settles.
  */
-export function observeStarved(binary, chromium, folder) {
+export function observeStarved(binary, chromium, folder, named) {
   return withViewer(binary, { OCELLI_CACHE_MIB: "1" }, (holder) => withBrowser(chromium, async (browser) => {
     const server = holder.server;
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
     const replies = watchReplies(page);
+    if (named) {
+      const { observeAcceptedAutoPreview } = await import("./auto-window-native-preview.mjs");
+      await page.addInitScript(observeAcceptedAutoPreview);
+    }
     await page.goto(server.url);
-    await page.locator("#folder").setInputFiles(folder);
+    const receipt = named && await named.observer.begin("fallback", page, server.url);
+    let action;
+    if (receipt) action = await named.api.chooseObservedFolder(page, folder, server.url);
+    else await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("1 series."));
     await settle(page, { suffix: "  Auto window, this image" });
     await page.waitForTimeout(6000);
-    return { first: await sample(page), replies: replies.length };
+    const observation = { first: await sample(page), replies: replies.length };
+    if (receipt) {
+      const frame = await named.api.captureAutoFrame(page, receipt.replies, "fallback");
+      await receipt.finish(action, { ...frame, observation, cacheMiB: 1,
+        failedSeriesWindows: replies.filter(reply => reply.status !== 200).length });
+    }
+    return observation;
   }));
 }
 
@@ -596,7 +610,7 @@ function forgetReply(page) {
  * in tile 3, index 5 is rewritten and marked changed, the kept window, the
  * unchanged tiles and the window row are read, and then the same folder is
  * chosen again, which computes pool C of the rewritten folder. */
-export function observeChangedAfterKeep(binary, chromium, folder) {
+export function observeChangedAfterKeep(binary, chromium, folder, named) {
   return withViewer(binary, {}, (holder) => withBrowser(chromium, async (browser) => {
     const server = holder.server;
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
@@ -616,7 +630,15 @@ export function observeChangedAfterKeep(binary, chromium, folder) {
     await settleTiles(page, "  Auto window", "series 2's tiles");
     await page.keyboard.press("ArrowDown");
     await page.keyboard.press("ArrowDown");
-    await settleTiles(page, "  Auto window", "the tiles at indices 2 to 5");
+    // The previous tile paints can still carry the same window suffix while
+    // the two scrolls commit. Observe the requested images before rewriting.
+    await page.waitForFunction(() => {
+      const labels = Array.from(document.querySelectorAll(".cell.active .tile-label"));
+      return labels.length === 4 && labels.every((node, offset) => {
+        const label = node.textContent || "";
+        return label.startsWith(`Image ${offset + 3}  `) && label.endsWith("  Auto window");
+      });
+    }, undefined, { timeout: 8000 });
     const before = await tilesOf(page);
     rewriteSlice(folder, INSIDE, 8);
     const marked = await probeSeries2(page);
@@ -647,14 +669,23 @@ export function observeChangedAfterKeep(binary, chromium, folder) {
     const keptRequests = requests.count;
     // AC5. The same folder chosen again is a new open.
     const beforeReplies = replies.length;
-    await page.locator("#folder").setInputFiles(folder);
+    const beforeGeneration = named && await page.evaluate(() => currentGeneration);
+    const receipt = named && await named.observer.begin("changed", page, server.url);
+    let action;
+    if (receipt) action = await named.api.chooseObservedFolder(page, folder, server.url);
+    else await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
     await settle(page, { suffix: "  Auto window" });
     await page.keyboard.press("s");
     await page.locator("#series-list button", { hasText: "#2" }).click();
     await settle(page, { suffix: "  Auto window" });
     const reopened = await sample(page);
-    return { marked, before, after, single, row, keptRequests, reopened, requests: requests.count, replies: replies.slice(beforeReplies) };
+    const observation = { marked, before, after, single, row, keptRequests, reopened,
+      requests: requests.count, replies: replies.slice(beforeReplies) };
+    if (receipt) await receipt.finish(action, {
+      ...await named.api.captureAutoFrame(page, receipt.replies, "changed"), observation, beforeGeneration,
+    });
+    return observation;
   }));
 }
 
@@ -1848,7 +1879,15 @@ export function tilePaintCountProblems(seen) {
 
 async function main() {
   const { chromium } = await loadPlaywright();
-  const binary = await ensureViewerBinary("release", true);
+  const runId = process.env.OCELLI_WORKFLOW_AUTO_WINDOW_RUN;
+  const binary = runId ? process.env.OCELLI_WORKFLOW_RECEIPTS_BINARY : await ensureViewerBinary("release", true);
+  let named;
+  if (runId) {
+    assert(binary && process.argv.length === 2, "named auto-window needs the exact registered invocation and binary");
+    const api = await import("./auto-window-case-receipts.mjs");
+    const assets = JSON.parse(readFileSync(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8"));
+    named = { api, observer: await api.createAutoWindowObserver(runId, binary, assets) };
+  }
   const folder = mkdtempSync(join(tmpdir(), "ocelli-f227-"));
   const alone = async (observe) => {
     const server = await track(binary);
@@ -1906,13 +1945,13 @@ async function main() {
     restart = await observeRestart(binary, chromium, pairRestart);
     evicted = await observeEvicted(binary, chromium, big);
     changed = await observeChanged(binary, chromium, pairChanged);
-    afterKeep = await observeChangedAfterKeep(binary, chromium, pairKeep);
+    afterKeep = await observeChangedAfterKeep(binary, chromium, pairKeep, named);
     changedOutside = await observeChangedOutside(binary, chromium, pairOutside);
     changedHeld = await observeChangedHeldRequest(binary, chromium, pairHeld);
     changedDiscard = await observeChangedDiscard(binary, chromium, pairDiscard);
     changedTwice = await observeChangedTwice(binary, chromium, pairTwice);
     changedMicrotask = await observeChangedMicrotask(binary, chromium, pairMicrotask);
-    starved = await observeStarved(binary, chromium, big);
+    starved = await observeStarved(binary, chromium, big, named);
     tiles = await alone((url) => observeTilesBeforeSeriesWindow(url, chromium, folder));
     tilesScroll = await alone((url) => observeTilesBeforeSeriesWindow(url, chromium, folder, true));
     tilesFailed = await alone((url) => observeTilesBeforeSeriesWindow(url, chromium, folder, false, true));
@@ -1979,6 +2018,7 @@ async function main() {
     process.exitCode = 1;
     return;
   }
+  named?.observer.print();
   console.log("a series that stores no window is drawn at one automatic window, labelled as the reply names it");
 }
 

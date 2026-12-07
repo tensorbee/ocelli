@@ -2,13 +2,15 @@
 // Synthetic local waveform page control. No measurement, security or trap work.
 // Extra real-pan and the approved real-resize observations, pending the page
 // and worker resize consumers. No fake ACK, test worker or synthetic view.
+import { newRemoteObservationPage } from "./dicomweb.mjs";
 import assert from 'node:assert/strict';
 import {createServer} from 'node:net';
 import { Buffer } from 'node:buffer';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createHoverReceipt, waveformReadoutOutput } from './waveform-hover-receipts.mjs';
 const root = process.env.F265_REPO || fileURLToPath(new URL('../../../../', import.meta.url));
 const {longEl, shortEl, startViewer, stopViewer} = await import(pathToFileURL(root + '/tools/bench/src/viewer_work.mjs'));
 const {loadPlaywright} = await import(pathToFileURL(root + '/examples/folder-viewer/tests/browser/aspect.mjs'));
@@ -116,10 +118,55 @@ async function waitQualifiedResize(page,fields){
   },fields);
 }
 
+async function observeRemoteHover(page, receipt, upstream) {
+  const owner = () => page.evaluate(selector => {
+    const current = remoteOwner, pair = current && remotePairs.get(current.spawn);
+    const { studyUid, seriesUid, instanceUid } = current.identity;
+    const { waveform, vp } = current;
+    return { uids: [studyUid, seriesUid, instanceUid], viewport: vp.cell, spawn: current.spawn,
+      generation: current.renderGeneration, decodeGeneration: current.decodeGeneration, intent: current.intent,
+      frame: current.publishedFrame, deviceWidth: waveform.deviceWidth, deviceHeight: waveform.deviceHeight,
+      pairCurrent: vp === activeViewport() && !pair.dead && pair.owner === current && pair.spawn === current.spawn &&
+        pair.renderGeneration === current.renderGeneration && pair.decodeGeneration === current.decodeGeneration &&
+        pair.renderIntent === current.intent && pair.canvas.width === waveform.deviceWidth &&
+        pair.canvas.height === waveform.deviceHeight,
+      current: pair?.owner === current && vp.remoteDisplayed && current.waveformPublished && !current.frameFailed &&
+        vp.dom.remoteWrap.firstElementChild === pair.canvas && !vp.dom.remoteWrap.hidden &&
+        waveform.ui.readout === document.querySelector(selector) };
+  }, waveformReadoutOutput);
+  const reads = async () => ({
+    requests: upstream.requests.length,
+    ...await page.evaluate(() => ({ decode: window.__remoteWFPosts.filter(p => p.worker === "decode" && p.kind === "decode").length,
+      parses: window.__remoteWFReady.length === 1 ? window.__remoteWFReady[0].metadata.parseCount : -1 })),
+  });
+  const control = page.locator(receipt.control);
+  const output = page.locator(waveformReadoutOutput);
+  const before = await owner();
+  const begin = await reads();
+  const baseline = await page.evaluate(() => window.__remoteWFPosts.filter(p => p.kind === "ecg-view").at(-1).id);
+  const box = await remoteBox(page);
+  await page.mouse.move(box.x + box.width * 125 / 501, box.y + box.height / 2);
+  const handle = await page.waitForFunction(({ baseline, selector }) => {
+    const post = window.__f262HoverWire.posts.find(p => p.id > baseline && p.readout);
+    const reply = post && window.__f262HoverWire.replies.find(r => r.id === post.id);
+    const element = document.querySelector(selector);
+    const text = element?.textContent;
+    return reply?.readout && text ? { post, reply, text } : null;
+  }, { baseline, selector: waveformReadoutOutput });
+  await receipt.finish({ before, after: await owner(), baseline, ...await handle.jsonValue(),
+    reads: { before: begin, after: await reads() },
+    control: { selector: receipt.control, visible: await control.isVisible(), enabled: await control.isEnabled() },
+    output: { selector: waveformReadoutOutput, visible: await output.isVisible(), owned: before.current } });
+}
+
 async function remoteWaveformMain(){
   const binary=process.env.F265_VIEWER_BINARY;
   const dpr=Number(process.env.F265_DPR||1);assert.ok(dpr===1||dpr===2);
   if(!binary)throw new Error("F265_VIEWER_BINARY must name a matched normal viewer");
+  const runId = dpr === 1 && process.env.OCELLI_WORKFLOW_RECEIPTS_RUN;
+  if (runId) assert.equal(binary, process.env.OCELLI_WORKFLOW_RECEIPTS_BINARY);
+  const observer = runId && await import("./remote-waveform-case-receipts.mjs");
+  if (process.env.OCELLI_WAVEFORM_HOVER_RUN) assert.equal(dpr, 1, "named hover requires the registered DPR 1 arm");
   let viewer,browser,directory,upstream;
   try{
     directory=await mkdtemp(join(tmpdir(),"ocelli-f265-remote-synthetic-"));
@@ -129,11 +176,25 @@ async function remoteWaveformMain(){
     upstream=await startSyntheticDicomweb({origin:`http://127.0.0.1:${port}`,study:"2.25.265001",series:"2.25.265002",
       instances:[{uid:"2.25.265003",part10:waveform()},{uid:"2.25.265004",part10:waveform(true,"2.25.265002")},{uid:"2.25.265006",part10:waveform(false,"2.25.265002",true)}]});
     viewer=await startViewer(binary,{OCELLI_PORT:String(port),OCELLI_VIEWER_STUDIES_SERVICE_URL:upstream.url,OCELLI_VIEWER_WADO_URI_URL:upstream.url+"/wado"});
+    const receipt = observer && await observer.createRemoteWaveformReceipt({ runId, binary, viewerUrl: viewer.url,
+      assets: JSON.parse(await readFile(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8")),
+      waveformAssets: JSON.parse(await readFile(process.env.OCELLI_WORKFLOW_WAVEFORM_ASSETS, "utf8")) });
+    const hoverReceipt = await createHoverReceipt("remote-waveform/dpr-1", viewer.url, binary);
     const {chromium}=await loadPlaywright();browser=await chromium.launch();
-    const page=await browser.newPage({viewport:{width:1100,height:800},deviceScaleFactor:dpr});page.setDefaultTimeout(30000);
+    const page=await newRemoteObservationPage(browser, {viewport:{width:1100,height:800},deviceScaleFactor:dpr});page.setDefaultTimeout(30000);
     const errors=[],requests=[];page.on("pageerror",e=>errors.push(e.message));
     page.on("request",r=>requests.push(new URL(r.url()).pathname));
-    await page.addInitScript(()=>{
+    const admissions = [];
+    if (observer) page.on("response", response => {
+      const admitted = observer.remoteAdmission(response, viewer.url);
+      if (admitted) admissions.push(admitted);
+    });
+    await page.addInitScript(namedHover=>{
+      if (namedHover) window.__f262HoverWire = { posts: [], replies: [] };
+      const currentRender = worker => {
+        const pair = remoteOwner && remotePairs.get(remoteOwner.spawn);
+        return Boolean(pair && !pair.dead && pair.owner === remoteOwner && pair.render === worker);
+      };
       window.__remoteWFPosts=[];window.__remoteWFReady=[];window.__remoteWFDrawn=[];
       window.__remoteWFStatus=[];window.__remoteWFResizes=[];window.__remoteWFWheel=[];window.addEventListener("wheel",event=>window.__remoteWFWheel.push({deltaY:event.deltaY,deltaMode:event.deltaMode,ctrlKey:event.ctrlKey}),true);
       const Original=window.Worker;
@@ -142,17 +203,23 @@ async function remoteWaveformMain(){
           this.addEventListener("message",({data})=>{
             if(data?.kind==="status")window.__remoteWFStatus.push({worker:this.__decode?"decode":"render",...data});
             if(data?.kind==="waveform")window.__remoteWFReady.push(data);
-            if(data?.kind==="ecg-view")window.__remoteWFDrawn.push(data);
+            if(data?.kind==="ecg-view"){
+              window.__remoteWFDrawn.push(data);
+              if (namedHover) window.__f262HoverWire.replies.push({ ...data, samePair: currentRender(this) });
+            }
             if(data?.kind==="resize")window.__remoteWFResizes.push(data);
           });
         }
         postMessage(...args){const data=args[0],entry={worker:this.__decode?"decode":"render",kind:data?.kind,id:data?.id,generation:data?.generation,frame:data?.frame};
-          if(data?.kind==="ecg-view")Object.assign(entry,{id:data.id,view:structuredClone(data.view),readout:structuredClone(data.readout),caliper:structuredClone(data.caliper)});
+          if(data?.kind==="ecg-view"){
+            Object.assign(entry,{id:data.id,view:structuredClone(data.view),readout:structuredClone(data.readout),caliper:structuredClone(data.caliper)});
+            if (namedHover) window.__f262HoverWire.posts.push({ ...entry, intent: data.intent, samePair: currentRender(this) });
+          }
           if(data?.kind==="resize")Object.assign(entry,{intent:data.intent,width:data.width,height:data.height,dpr:data.dpr,view:structuredClone(data.view)});
           window.__remoteWFPosts.push(entry);return Reflect.apply(Original.prototype.postMessage,this,args);
         }
       };
-    });
+    }, Boolean(hoverReceipt));
     await page.goto(viewer.url);await page.locator("#folder").setInputFiles(directory);
     await page.waitForFunction(()=>seriesList.length===2&&activeViewport()?.paintedImage);
     await page.locator("#series-list button",{hasText:"Trace synthetic"}).click();
@@ -173,8 +240,10 @@ async function remoteWaveformMain(){
     await page.locator("#remote-list button",{hasText:"2.25.265002"}).click();
     await page.locator("#remote-list button",{hasText:"2.25.265003"}).click();
     await page.waitForFunction(()=>document.querySelector("#remote-state").textContent==="The remote instance is fetched and validated. Choose Display to show it. The local image is unchanged.");
+    const displayControl = receipt && await receipt.reach(page, "display");
     await page.click("#remote-display");
     await page.waitForFunction(()=>activeViewport()?.remoteDisplayed===true&&remoteOwner?.sourceKind===1);
+    const traceOwner = observer && await observer.captureRemoteWaveformOwner(page);
     const remote=await page.evaluate(()=>{
       const owner=remoteOwner,pair=remotePairs.get(owner.spawn),canvas=pair.canvas;
       const copy=document.createElement("canvas");copy.width=canvas.width;copy.height=canvas.height;
@@ -207,6 +276,7 @@ async function remoteWaveformMain(){
     assert.equal(requests.filter(p=>p==="/waveform").length,localCount);
     const controls=page.locator("#ecg-controls");
     assert.equal(await controls.evaluate(node=>Boolean(node.closest("#remote"))),true,"remote toolbar must be physically reachable in Source panel");
+    if (hoverReceipt) await observeRemoteHover(page, hoverReceipt, upstream);
     const channel=controls.locator("label").filter({hasText:/^I$/}).locator("input");
     await channel.uncheck();await waitRemoteView(page,{visible:[false,true,true]});
     assert.deepEqual((await remoteInk(page,.6,0,2)).lanes,[true,true]);
@@ -449,6 +519,8 @@ async function remoteWaveformMain(){
     await page.locator("#remote-list button",{hasText:"2.25.265004"}).click();
     await page.waitForFunction(()=>document.querySelector("#remote-state").textContent==="The remote instance is fetched and validated. Choose Display to show it. The local image is unchanged.");
     await page.click("#remote-display");await page.waitForFunction(()=>activeViewport()?.remoteDisplayed===true&&remoteOwner?.sourceKind===1);
+    const caliperOwnerBefore = observer && await observer.captureRemoteWaveformOwner(page);
+    const caliperControl = receipt && await receipt.reach(page, "caliper");
     const beforeToggle=await page.evaluate(()=>window.__remoteWFDrawn.length);
     const caliperToggle=controls.getByRole("button",{name:"Caliper",exact:true});
     await caliperToggle.click();assert.equal(await caliperToggle.getAttribute("aria-pressed"),"true");
@@ -485,6 +557,16 @@ async function remoteWaveformMain(){
     assert.deepEqual(await page.evaluate(()=>window.__remoteWFReady.map(r=>r.metadata.parseCount)),[1,1]);
     assert.deepEqual(await page.evaluate(()=>window.__remoteWFPosts.filter(p=>p.worker==="decode"&&p.kind==="decode").map(p=>p.frame)),[0,0]);
     assert.equal(await page.evaluate(()=>window.__remoteWFPosts.some(p=>p.worker==="render"&&(p.kind==="commands"||p.kind==="settle"))),false);
+    const namedWitness = observer && {
+      trace: { control: displayControl, owner: traceOwner, ready: remote.ready[0], ack: remote.drawn[0],
+        lanes: remote.lanes, restored,
+        resize: { changed: resized.ack, returned: returned.ack, unchangedAcks: unchanged.extraAcks.length } },
+      caliper: { control: caliperControl, ownerBefore: caliperOwnerBefore, owner: await observer.captureRemoteWaveformOwner(page),
+        ready: await page.evaluate(() => window.__remoteWFReady.at(-1)), ack: caliperAck,
+        output: { visible: await caliperOutput.isVisible(), text: await caliperOutput.textContent(),
+          pressed: await caliperToggle.getAttribute("aria-pressed") } },
+      admissions: [...admissions], upstream: [...upstream.requests],
+    };
     // AC9: finite f64 inputs, but32767*1e38=3.2767e42 exceeds finite f32.
     // Stage must refuse by its native code, retire its body, retain the
     // committed local pixels and allow a valid refetch on the same pair.
@@ -555,6 +637,7 @@ async function remoteWaveformMain(){
     assert.deepEqual(await page.evaluate(()=>window.__remoteWFReady.map(r=>r.metadata.parseCount)),[1,1,1]);
     await page.click("#remote-local");await page.waitForFunction(()=>activeViewport()?.signalDisplayed===true&&!activeViewport().remoteDisplayed);
     assert.equal(requests.filter(p=>p==="/waveform").length,localCount);assert.deepEqual(errors,[]);
+    if (receipt) await receipt.finish(namedWitness);
     console.log(JSON.stringify({scope:"actual remote waveform controls, live-request bound changed and restored resize extents with a render-worker status drain before the unchanged-geometry no-redraw counts, native calibrated1s2mV start-lane caliper and held-local restoration",dpr,remote,restored,caliperAck,
       resize:{ack:resized.ack,returnAck:returned.ack,request:{width:resized.request.width,height:resized.request.height,dpr:resized.request.dpr},unchangedAcks:unchanged.extraAcks.length,unchangedRenderStatusId:await page.evaluate(()=>window.__unchangedStatusId)}}));
   }finally{

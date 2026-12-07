@@ -16,7 +16,8 @@ The gate. Nothing is completed, pushed or released without it.
 
 `--fast` runs `fmt clippy` and the changed crate's tests only. It is for the
 inner loop and **is not acceptable for completion**.
-`--full` is `--profile sprint`.
+`--full` is `--profile sprint`. Both the sprint and release profiles
+require [equipped viewer verification](../WORKFLOW.md#equipped-viewer-verification).
 
 ## What runs
 

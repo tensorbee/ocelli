@@ -129,8 +129,8 @@ canonical plans remain drafts for the normal pre-implementation design round.
 |------|----------------------|---------|--------------------------|
 | S47 | One stored pixel per device pixel, shared preferences and the VOI shader | 3 | 7 |
 | S48 | Metadata browsing and comparison, histogram, ROI tools and ECG | 5 | 21 |
-| S49 | MPR, cursor, slab, fusion and segmentation workflows, plus the carried worker decode, DICOM video, MPEG-2, DICOMweb, interpolation and overlay work | 16 | 77 |
-| S50 | Volume controls, priors, documents/GSPS read/apply, safe JPEG XL recompression, browser conformance and the complete feature gate | 7 | 30 |
+| S49 | Closed. Local MPR and slabs, cursor, worker decode, video, overlays, interpolation, DICOMweb, codec and viewer work | 12 | 52 |
+| S50 | Volume controls, prior studies, documents, JPEG XL, conformance, product usage and memory investigation | 18 | 71 |
 
 ## Goals per sprint
 
@@ -682,7 +682,7 @@ _S42 to S44, 11 stories, 43 engineer-weeks._
 
 The local folder viewer opens a synthetic study or a folder, and the page shows the image tools, the marks, and how to call the library.
 
-_S45 to S49, 54 stories, 158 engineer-weeks._
+_S45 to S50, 54 stories, 158 engineer-weeks._
 
 F-208 to F-234, F-236 to F-240, F-243 and F-244 run in S46 beside
 F-119. Their rows appear in S46 under M14, whose first sprint is S46.
@@ -755,7 +755,7 @@ _S46 to S53, 8 stories, 52 engineer-weeks._
 
 One viewer exposes every developed user-facing library feature through real workflows, with explicit tier limits and measured or source-qualified cornerstone3D parity. S47 to S50 are the next four implementation waves, not a measured calendar forecast.
 
-_S47 to S50, 28 stories, 116 engineer-weeks._
+_S47 to S50, 30 stories, 119 engineer-weeks._
 
 #### Sprint S47
 
@@ -793,35 +793,27 @@ _S47 to S50, 28 stories, 116 engineer-weeks._
 
 #### Sprint S49
 
-**Goal**: Worker decode and owned frame render in the single showcase viewer, Orthographic and oblique MPR in the single showcase viewer, DICOM video in the folder viewer and @ocelli/core: the MPEG-2, MPEG-4 AVC/H.264 and HEVC/H.265 transfer syntaxes known to the codec registry, the stream demuxed in Rust, YBR_PARTIAL_420 converted once in ocelli-pixel, each frame shown and stepped exactly by the stream's own sample table with window, invert, readout and statistics on the decoded frame, better than cornerstone3D 5.8.2 on measured axes, and every stream this build cannot decode refused by name, MPEG-2 video decoded in Rust: the four MPEG2 MP@ML and MP@HL transfer syntaxes decoded by a decoder written here from ITU-T H.262 with no dependency, in the program stream and bare PES as well as F-241's containers, so a local MPEG-2 file plays in the folder viewer and @ocelli/core where cornerstone3D 5.8.2 needs a transcoding server, with hand-computed fixtures for inverse quantisation and prediction, IDCT accuracy measured, size and speed recorded, and every MPEG-2 stream this decoder cannot decode refused by name, One showcase viewer for local, DICOMweb and future user-facing workflows, Nearest and linear display interpolation controls in the showcase, DICOM overlay planes and display shutters drawn in the showcase, Labelmap, contour and surface segmentation displays in the showcase, Patient-space linked cursor in the showcase, MIP, MinIP and average slab controls in the showcase, Patient-space multi-volume fusion in the showcase, Fractional between-slice stack sampling in the showcase, Segmentation editing and DICOM interchange in the showcase, JPEG 2000 irreversible decode within a measured bound of OpenJPEG: the vendored ritk-codecs dequantisation and 9/7 reconstruction compared per channel against OpenJPEG on rate-truncated 8, 12 and 16-bit monochrome and colour .91 codestreams, the cause of the difference of thousands of codes at 16 bits found and fixed in the vendored decoder against ISO/IEC 15444-1 Annex E and F, and the remaining difference recorded as a D14 divergence, Reference scalar normalization for the equipped comparison: implement a reviewed scalar and upload route that preserves full-range signed values, then use that same declared route for pixel precheck and the complete timed protocol without changing the native pixel arithmetic or acceptance thresholds, Per-image auto window memory bounded: the full-frame allocation the folder viewer's local process makes for a per-image automatic window, outside the counted resident term, measured at the largest frame the viewer admits and then either counted in that term or bounded by a named limit with a test at the limit, Comparison page states what it is: the generator of docs/benchmarks/cornerstone-comparison.md writes that the figures are a synthetic controlled observation, with its date and host conditions, says the equipped acceptance is open, and writes each unavailable-cell bullet once, Rotation, advanced magnify, slice intersection and overlay grid controls in the showcase, Annotation eraser, sculptor and visible undo and redo in the showcase, Measured cornerstone comparison of ECG waveform viewing in the showcase.
+**Goal**: Worker decode and owned frame render in the single showcase viewer, DICOM video in the folder viewer and @ocelli/core: the MPEG-2, MPEG-4 AVC/H.264 and HEVC/H.265 transfer syntaxes known to the codec registry, the stream demuxed in Rust, YBR_PARTIAL_420 converted once in ocelli-pixel, each frame shown and stepped exactly by the stream's own sample table with window, invert, readout and statistics on the decoded frame, better than cornerstone3D 5.8.2 on measured axes, and every stream this build cannot decode refused by name, One showcase viewer for local, DICOMweb and future user-facing workflows, Nearest and linear display interpolation controls in the showcase, DICOM overlay planes and display shutters drawn in the showcase, Patient-space linked cursor in the showcase, MIP, MinIP and average slab controls in the showcase, JPEG 2000 irreversible decode within a measured bound of OpenJPEG: the vendored ritk-codecs dequantisation and 9/7 reconstruction compared per channel against OpenJPEG on rate-truncated 8, 12 and 16-bit monochrome and colour .91 codestreams, the cause of the difference of thousands of codes at 16 bits found and fixed in the vendored decoder against ISO/IEC 15444-1 Annex E and F, and the remaining difference recorded as a D14 divergence, Per-image auto window memory bounded: the full-frame allocation the folder viewer's local process makes for a per-image automatic window, outside the counted resident term, measured at the largest frame the viewer admits and then either counted in that term or bounded by a named limit with a test at the limit, Rotation, advanced magnify, slice intersection and overlay grid controls in the showcase, Annotation eraser, sculptor and visible undo and redo in the showcase, Measured cornerstone comparison of ECG waveform viewing in the showcase.
 
 
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
-| F-203 | E38.13 | Orthographic and oblique MPR in the single showcase viewer | All | 6w |
-| F-251 | E38.46 | Labelmap, contour and surface segmentation displays in the showcase | All | 5w |
 | F-252 | E38.47 | Patient-space linked cursor in the showcase | All | 4w |
 | F-253 | E38.48 | MIP, MinIP and average slab controls in the showcase | All | 6w |
-| F-254 | E38.49 | Patient-space multi-volume fusion in the showcase | All | 5w |
-| F-261 | E38.56 | Fractional between-slice stack sampling in the showcase | All | 3w |
-| F-264 | E38.59 | Segmentation editing and DICOM interchange in the showcase | All | 5w |
 | F-283 | E38.71 | Rotation, advanced magnify, slice intersection and overlay grid controls in the showcase | All | 5w |
 | F-284 | E38.72 | Annotation eraser, sculptor and visible undo and redo in the showcase | All | 3w |
 | F-288 | E38.74 | Measured cornerstone comparison of ECG waveform viewing in the showcase | All | 1w |
-| F-278 | E38.68 | Comparison page states what it is: the generator of docs/benchmarks/cornerstone-comparison.md writes that the figures are a synthetic controlled observation, with its date and host conditions, says the equipped acceptance is open, and writes each unavailable-cell bullet once | TS | 1w |
 | F-202 | E38.12 | Worker decode and owned frame render in the single showcase viewer | All | 6w |
 | F-241 | E4.11 | DICOM video in the folder viewer and @ocelli/core: the MPEG-2, MPEG-4 AVC/H.264 and HEVC/H.265 transfer syntaxes known to the codec registry, the stream demuxed in Rust, YBR_PARTIAL_420 converted once in ocelli-pixel, each frame shown and stepped exactly by the stream's own sample table with window, invert, readout and statistics on the decoded frame, better than cornerstone3D 5.8.2 on measured axes, and every stream this build cannot decode refused by name | All | 12w |
 | F-245 | E38.40 | One showcase viewer for local, DICOMweb and future user-facing workflows | All | 4w |
-| F-273 | E38.64 | Reference scalar normalization for the equipped comparison: implement a reviewed scalar and upload route that preserves full-range signed values, then use that same declared route for pixel precheck and the complete timed protocol without changing the native pixel arithmetic or acceptance thresholds | All | 3w |
 | F-277 | E38.67 | Per-image auto window memory bounded: the full-frame allocation the folder viewer's local process makes for a per-image automatic window, outside the counted resident term, measured at the largest frame the viewer admits and then either counted in that term or bounded by a named limit with a test at the limit | Rust | 1w |
-| F-242 | E4.12 | MPEG-2 video decoded in Rust: the four MPEG2 MP@ML and MP@HL transfer syntaxes decoded by a decoder written here from ITU-T H.262 with no dependency, in the program stream and bare PES as well as F-241's containers, so a local MPEG-2 file plays in the folder viewer and @ocelli/core where cornerstone3D 5.8.2 needs a transcoding server, with hand-computed fixtures for inverse quantisation and prediction, IDCT accuracy measured, size and speed recorded, and every MPEG-2 stream this decoder cannot decode refused by name | All | 8w |
 | F-246 | E38.41 | Nearest and linear display interpolation controls in the showcase | All | 3w |
 | F-247 | E38.42 | DICOM overlay planes and display shutters drawn in the showcase | All | 4w |
 | F-270 | E4.15 | JPEG 2000 irreversible decode within a measured bound of OpenJPEG: the vendored ritk-codecs dequantisation and 9/7 reconstruction compared per channel against OpenJPEG on rate-truncated 8, 12 and 16-bit monochrome and colour .91 codestreams, the cause of the difference of thousands of codes at 16 bits found and fixed in the vendored decoder against ISO/IEC 15444-1 Annex E and F, and the remaining difference recorded as a D14 divergence | Rust | 3w |
 
 #### Sprint S50
 
-**Goal**: Actual 3D volume viewport in the showcase, Volume transfer functions, shading and clipping in the showcase, Prior-study search and side-by-side reading in the showcase, Rendered exports, document workflows and planned GSPS read/apply in the showcase, Safe JPEG XL JPEG Recompression decoding and showcase workflow, Browser-owned DICOM conformance checks in the showcase, One-viewer feature inventory, parity matrix and standing workflow gate, Pyramid means across differing rescales and padding: a coarser ocelli-volume level either refuses a box whose slices carry different Rescale Slope or Intercept or averages each slice through its own rescale, chosen at design, and samples in the Pixel Padding Value range never enter a level mean, with hand-computed fixtures citing PS3.3 C.11.1 and C.7.5.1.1.2.
+**Goal**: Orthographic and oblique MPR in the single showcase viewer, MPEG-2 video decoded in Rust: the four MPEG2 MP@ML and MP@HL transfer syntaxes decoded by a decoder written here from ITU-T H.262 with no dependency, in the program stream and bare PES as well as F-241's containers, so a local MPEG-2 file plays in the folder viewer and @ocelli/core where cornerstone3D 5.8.2 needs a transcoding server, with hand-computed fixtures for inverse quantisation and prediction, IDCT accuracy measured, size and speed recorded, and every MPEG-2 stream this decoder cannot decode refused by name, Labelmap, contour and surface segmentation displays in the showcase, Patient-space multi-volume fusion in the showcase, Actual 3D volume viewport in the showcase, Volume transfer functions, shading and clipping in the showcase, Prior-study search and side-by-side reading in the showcase, Rendered exports, document workflows and planned GSPS read/apply in the showcase, Safe JPEG XL JPEG Recompression decoding and showcase workflow, Browser-owned DICOM conformance checks in the showcase, Fractional between-slice stack sampling in the showcase, One-viewer feature inventory, parity matrix and standing workflow gate, Segmentation editing and DICOM interchange in the showcase, Reference scalar normalization for the equipped comparison: implement a reviewed scalar and upload route that preserves full-range signed values, then use that same declared route for pixel precheck and the complete timed protocol without changing the native pixel arithmetic or acceptance thresholds, Pyramid means across differing rescales and padding: a coarser ocelli-volume level either refuses a box whose slices carry different Rescale Slope or Intercept or averages each slice through its own rescale, chosen at design, and samples in the Pixel Padding Value range never enter a level mean, with hand-computed fixtures citing PS3.3 C.11.1 and C.7.5.1.1.2, Comparison page states what it is: the generator of docs/benchmarks/cornerstone-comparison.md writes that the figures are a synthetic controlled observation, with its date and host conditions, says the equipped acceptance is open, and writes each unavailable-cell bullet once, Product-only README and runnable JavaScript usage in the npm package, Comparative viewer memory investigation and cleanup of retired merged worktrees.
 
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
@@ -833,6 +825,16 @@ _S47 to S50, 28 stories, 116 engineer-weeks._
 | F-259 | E38.54 | Safe JPEG XL JPEG Recompression decoding and showcase workflow | All | 5w |
 | F-260 | E38.55 | Browser-owned DICOM conformance checks in the showcase | All | 4w |
 | F-262 | E38.57 | One-viewer feature inventory, parity matrix and standing workflow gate | All | 3w |
+| F-203 | E38.13 | Orthographic and oblique MPR in the single showcase viewer | All | 6w |
+| F-251 | E38.46 | Labelmap, contour and surface segmentation displays in the showcase | All | 5w |
+| F-254 | E38.49 | Patient-space multi-volume fusion in the showcase | All | 5w |
+| F-261 | E38.56 | Fractional between-slice stack sampling in the showcase | All | 3w |
+| F-264 | E38.59 | Segmentation editing and DICOM interchange in the showcase | All | 5w |
+| F-278 | E38.68 | Comparison page states what it is: the generator of docs/benchmarks/cornerstone-comparison.md writes that the figures are a synthetic controlled observation, with its date and host conditions, says the equipped acceptance is open, and writes each unavailable-cell bullet once | TS | 1w |
+| F-273 | E38.64 | Reference scalar normalization for the equipped comparison: implement a reviewed scalar and upload route that preserves full-range signed values, then use that same declared route for pixel precheck and the complete timed protocol without changing the native pixel arithmetic or acceptance thresholds | All | 3w |
+| F-242 | E4.12 | MPEG-2 video decoded in Rust: the four MPEG2 MP@ML and MP@HL transfer syntaxes decoded by a decoder written here from ITU-T H.262 with no dependency, in the program stream and bare PES as well as F-241's containers, so a local MPEG-2 file plays in the folder viewer and @ocelli/core where cornerstone3D 5.8.2 needs a transcoding server, with hand-computed fixtures for inverse quantisation and prediction, IDCT accuracy measured, size and speed recorded, and every MPEG-2 stream this decoder cannot decode refused by name | All | 8w |
+| F-294 | E19.15 | Product-only README and runnable JavaScript usage in the npm package | Build | 1w |
+| F-295 | E38.78 | Comparative viewer memory investigation and cleanup of retired merged worktrees | All | 2w |
 
 #### Sprint S51
 

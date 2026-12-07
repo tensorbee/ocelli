@@ -1,0 +1,673 @@
+{
+  "auto/default": {
+    "bindings": {
+      "OCELLI_WORKFLOW_AUTO_WINDOW_RUN": "run"
+    },
+    "normalizers": [
+      {
+        "export": "normalizeAutoWindow",
+        "module": "auto-window-case-receipts.mjs"
+      }
+    ],
+    "pilot": false,
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "colour/default": {
+    "bindings": {
+      "OCELLI_WORKFLOW_COLOUR_REGION_RUN": "run"
+    },
+    "normalizers": [
+      {
+        "export": "normalizeColourRegion",
+        "module": "colour-region-case-receipts.mjs"
+      }
+    ],
+    "pilot": false,
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "compare/default": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeHeaderCompare",
+        "module": "header-compare-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "conformance/default": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeChecks",
+        "module": "checks-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_CHECKS_CASE ": 1
+    }
+  },
+  "corners/default": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeCorners",
+        "module": "acquisition-corners-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "cursor/default": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeNativeCursor",
+        "module": "cursor-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "dicomweb/default": {
+    "bindings": {
+      "OCELLI_DICOMWEB_HIERARCHY_RUN": "run"
+    },
+    "normalizers": [
+      {
+        "export": "normalizeHierarchy",
+        "module": "dicomweb-hierarchy-case-receipts.mjs"
+      }
+    ],
+    "pilot": false,
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "documents/default": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeDocuments",
+        "module": "documents-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "documents/gsps-browser": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeDocuments",
+        "module": "documents-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "documents/remote-capture": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeDocuments",
+        "module": "documents-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "documents/remote-volume-capture": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeDocuments",
+        "module": "documents-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "documents/volume-capture": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeDocuments",
+        "module": "documents-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "fusion/configured-tier": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeConfiguredFusion",
+        "module": "fusion-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "fusion/direct-remote": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeFusion",
+        "module": "fusion-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "histogram/default": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeHistogram",
+        "module": "histogram-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "interpolation/default": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeInterpolation",
+        "module": "interpolation-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": 2
+    }
+  },
+  "jpegxl-reconstruction/default": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeJpegXl",
+        "module": "jpegxl-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "marks-history/default": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeUndoRedo",
+        "module": "undo-redo-case-receipts.mjs",
+        "packets": [
+          "folder-annotation-undo-redo-chronology"
+        ]
+      },
+      {
+        "export": "normalizeFolderSculpt",
+        "module": "folder-sculpt-case-receipts.mjs",
+        "packets": [
+          "folder-contour-sculpt-history"
+        ]
+      }
+    ],
+    "prefixes": {
+      "F262_FOLDER_SCULPT ": 1,
+      "F262_WORKFLOW_CASE ": 1
+    }
+  },
+  "marks-tools/default": {
+    "bindings": {
+      "OCELLI_WORKFLOW_CIRCLE_ROI_RUN": "run",
+      "OCELLI_WORKFLOW_DRAG_PROBE_RUN": "run",
+      "OCELLI_WORKFLOW_ETDRS_RUN": "run"
+    },
+    "normalizers": [
+      {
+        "export": "normalizeEtdrs",
+        "module": "etdrs-case-receipts.mjs",
+        "packets": [
+          "folder-etdrs-held-svg-and-readout"
+        ]
+      },
+      {
+        "export": "normalizeDragProbe",
+        "module": "drag-probe-case-receipts.mjs",
+        "packets": [
+          "folder-drag-probe-visible-native-values"
+        ]
+      },
+      {
+        "export": "normalizeCircleRoi",
+        "module": "circle-roi-case-receipts.mjs",
+        "packets": [
+          "folder-circle-native-statistics"
+        ]
+      }
+    ],
+    "pilot": false,
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": 3
+    }
+  },
+  "marks/default": {
+    "bindings": {
+      "F202_VIEWER_BINARY": "binary",
+      "OCELLI_WORKFLOW_MEASUREMENT_SAVE_RUN": "run"
+    },
+    "normalizers": [
+      {
+        "export": "normalizeMeasurementSave",
+        "module": "measurement-save-case-receipts.mjs"
+      }
+    ],
+    "pilot": false,
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "metadata/default": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeHeadersRead",
+        "module": "headers-read-case-receipts.mjs"
+      },
+      {
+        "export": "normalizeChecks",
+        "module": "checks-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_CHECKS_CASE ": 1,
+      "F262_HEADERS_READ_CASE ": 2
+    }
+  },
+  "mpr/default": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeRemoteMpr",
+        "module": "mpr-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_BETWEEN_LIFECYCLE ": 1,
+      "F262_WORKFLOW_CASE ": 6
+    }
+  },
+  "one-to-one/default": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeOneToOne",
+        "module": "one-to-one-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "overlays/default": {
+    "bindings": {
+      "OCELLI_MASK_RECEIPT_BINARY": "binary"
+    },
+    "normalizers": [
+      {
+        "export": "normalizeMaskCases",
+        "module": "mask-case-receipts.mjs"
+      }
+    ],
+    "pilot": false,
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "preferences/default": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizePreferences",
+        "module": "preferences-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "priors/default": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizePriors",
+        "module": "workflow-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": 5
+    }
+  },
+  "remote-display/default": {
+    "bindings": {
+      "OCELLI_WORKFLOW_REMOTE_MASK_RUN": "run",
+      "OCELLI_WORKFLOW_REMOTE_WINDOW_RUN": "run"
+    },
+    "normalizers": [
+      {
+        "export": "normalizeRemoteMask",
+        "module": "remote-mask-case-receipts.mjs"
+      },
+      {
+        "export": "normalizeRemoteWindow",
+        "module": "remote-window-case-receipts.mjs",
+        "packets": [
+          "dicomweb-window-policy-cold-0-1-resident-0"
+        ]
+      }
+    ],
+    "pilot": false,
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": 2
+    }
+  },
+  "remote-waveform/dpr-1": {
+    "bindings": {
+      "OCELLI_WAVEFORM_HOVER_RUN": "run",
+      "OCELLI_WORKFLOW_WAVEFORM_ASSETS": "waveform-assets"
+    },
+    "normalizers": [
+      {
+        "export": "normalizeHover",
+        "module": "waveform-hover-receipts.mjs",
+        "packets": [
+          "dicomweb-calibrated-hover"
+        ]
+      },
+      {
+        "export": "normalizeRemoteWaveform",
+        "module": "remote-waveform-case-receipts.mjs",
+        "packets": [
+          null
+        ]
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": 2
+    }
+  },
+  "segmentation/default": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeSegmentation",
+        "module": "segmentation-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "segmentation/editing": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeSegmentation",
+        "module": "segmentation-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "segmentation/mpr-planar-tier-c": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeSegmentation",
+        "module": "segmentation-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "segmentation/remote-segmentation": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeSegmentation",
+        "module": "segmentation-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "segmentation/rt-acquired": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeSegmentation",
+        "module": "segmentation-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "segmentation/surface-acquired": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeSegmentation",
+        "module": "segmentation-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "segmentation/surface3d-tier-a": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeOpaqueSurface",
+        "module": "opaque-surface-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "slab/default": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeSlab",
+        "module": "slab-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "slab/remote-four-blends": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeRemoteSlab",
+        "module": "remote-slab-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "view-tools/default": {
+    "bindings": {
+      "OCELLI_F262_MPEG2_ASSETS": "mpeg2-assets",
+      "OCELLI_F262_MPEG2_FIXTURES": "mpeg2-fixtures",
+      "OCELLI_F262_MPEG2_FIXTURE_AUTHORITY": "mpeg2-authority",
+      "OCELLI_F262_MPEG2_FIXTURE_AUTHORITY_SHA256": "mpeg2-authority-hash",
+      "OCELLI_F262_MPEG2_FIXTURE_MANIFEST": "mpeg2-authority-manifest",
+      "OCELLI_F262_MPEG2_FIXTURE_PROFILE": "mpeg2-authority-profile",
+      "OCELLI_F262_MPEG2_SCRUBBER": "enabled"
+    },
+    "normalizers": [
+      {
+        "export": "normalizeViewTools",
+        "module": "folder-rotation-case-receipts.mjs"
+      },
+      {
+        "export": "normalizeMpeg2Scrubber",
+        "module": "mpeg2-scrubber-case-receipts.mjs",
+        "packets": [
+          "folder-mpeg2-es-scrubber",
+          "folder-mpeg2-ts-scrubber"
+        ]
+      }
+    ],
+    "prefixes": {
+      "F262_FOLDER_ROTATION ": 1,
+      "F262_MPEG2_SCRUBBER ": 2,
+      "F262_WORKFLOW_CASE ": 2
+    }
+  },
+  "view-tools/folder-lens": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeFolderLens",
+        "module": "folder-lens-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "volume-ray/default": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeVolumeRay",
+        "module": "volume-ray-case-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": 1
+    }
+  },
+  "waveform-readouts/default": {
+    "bindings": {
+      "OCELLI_WAVEFORM_HOVER_RUN": "run",
+      "OCELLI_WORKFLOW_WAVEFORM_ASSETS": "waveform-assets"
+    },
+    "normalizers": [
+      {
+        "export": "normalizeHover",
+        "module": "waveform-hover-receipts.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "waveform/default": {
+    "bindings": {
+      "OCELLI_WAVEFORM_CASE_SHA256": "waveform-hash",
+      "OCELLI_WORKFLOW_LOCAL_CALIPER_RUN": "run"
+    },
+    "normalizers": [
+      {
+        "export": "normalizeWaveform",
+        "module": "waveform-case-receipts.mjs",
+        "packets": [
+          "local-ecg-three-lane-chart"
+        ]
+      },
+      {
+        "export": "normalizeLocalCaliper",
+        "module": "local-caliper-case-receipts.mjs",
+        "packets": [
+          "local-ecg-held-record-caliper"
+        ]
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": 2
+    }
+  },
+  "window-link/physical-browser": {
+    "bindings": {
+      "F202_VIEWER_BINARY": "binary",
+      "OCELLI_WORKFLOW_NUMERIC_WINDOW_LINK_RUN": "run"
+    },
+    "normalizers": [
+      {
+        "export": "normalizeNumericWindowLink",
+        "module": "numeric-window-link-case-receipts.mjs"
+      }
+    ],
+    "pilot": false,
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "window/default": {
+    "bindings": {
+      "OCELLI_LOCAL_WINDOW_RECEIPT_RUN": "run"
+    },
+    "normalizers": [
+      {
+        "export": "normalizeLocalWindow",
+        "module": "local-window-case-receipts.mjs"
+      }
+    ],
+    "pilot": false,
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": null
+    }
+  },
+  "worker/default": {
+    "bindings": {
+      "OCELLI_WORKFLOW_REMOTE_MASK_RUN": "run",
+      "OCELLI_WORKFLOW_REMOTE_RELEASE_RUN": "run"
+    },
+    "normalizers": [
+      {
+        "export": "normalizeRemoteMask",
+        "module": "remote-mask-case-receipts.mjs"
+      },
+      {
+        "export": "normalizeRemoteWorkerRelease",
+        "module": "remote-worker-release-case-receipts.mjs",
+        "packets": [
+          "dicomweb-cpu-retire-matched-worker-owners"
+        ]
+      }
+    ],
+    "pilot": false,
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": 2
+    }
+  }
+}

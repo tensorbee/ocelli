@@ -227,6 +227,172 @@ DICOM_OBJECT_LICENCE_HASHES = {
     "LICENSE-APACHE": "ae8a8e2f408f02b92bbaa5a4b482209288ec1d9dac85b5722b001040f1f13a9d",
 }
 
+# F-259. Anchor the original inventories, exact modified bytes and patch
+# records outside the vendor tree so a coordinated local rewrite still fails.
+RECONSTRUCTION_VENDORS = {
+    ("brotli-decompressor", "5.0.3"): (
+        "1a0fe9e7c4d39b4e9de68b852907c287936c16722ae40d9c8226f9e76b7be7d9",
+        "7f7c5a9ea1b24f340e54d4d7b829aaa87977114fd038f66428a1eedbd6673266",
+        {
+            "src/decode.rs":
+                "3ed6fa81b2303191725c1a216cc9e2cd744a38faf1b66616b84dcd0adc26ca45",
+            "src/shared_stream.rs":
+                "b3db3feef90820443ff4a44ed793044fe4fd34b72cb85f1165a809dc6aa73db5",
+            "src/lib.rs":
+                "a7c3d99d68ff1f67fd4a6257f92a8801aa4d27cd75e104d36d44a909d72e096b",
+            "src/test.rs":
+                "03090201d77daa5be8872bc4a781cd263a73a5b67d8cb466df7743dd1a98466b",
+            "src/writer.rs":
+                "caff4ebeaf48e927764741ba4d81a6ad0a6de42a005bf2103a4a2b56f5309271",
+        },
+    ),
+    ("jxl-coding", "1.0.1"): (
+        "539cf9fbbab38a6972728b2d36026dee96cd4e26b4a88799e58d9aacc7cb3360",
+        "82d04549622cd97499eb42c7abd73b98f7705369a57d1a1e98a7f235aed8b5c9",
+        {
+            "Cargo.toml":
+                "8dd5e1785deb3f27e2c2413f01dbbecf949adcfe85c2688dbb4c2b7035bafb03",
+            "src/error.rs":
+                "41dfa6aed5f0c2e000ff943f088d85c06764a37239f5f03abd4b5b475c65d004",
+            "src/lib.rs":
+                "8f7167ad477834ce11935da36491cb041b220edda6f0b6d2667f58dfac37d1af",
+            "src/permutation.rs":
+                "395d66d85881873172007d36fa7196c2a7d652473ce4102ee8a399d76bfdccb5",
+            "src/prefix.rs":
+                "1335a6a88d31fba0fb964c2e883aba6d4c076e4db4f0b6c750f3ec21fa1c4dfa",
+            "src/ans.rs":
+                "9f451b1b6dbab234ea87440e7140771564352b3ea2fbc2bb7640f14924c25999",
+        },
+    ),
+    ("jxl-frame", "0.13.3"): (
+        "788fd4115e27988a6c955d7b63e3affcbab850b31f72c75fb9fe3acb73dc2955",
+        "63309ddcfc02e56b2048734a200cac20a4c17b3c76e572a6385bd8528d785018",
+        {
+            "src/data/hf_global.rs":
+                "e8f4bba871f54a3909b23ab1f0a8c945226d1e22448604b25338dd3ae2050310",
+            "src/data/toc.rs":
+                "0db8560c811bdba5950890645db72e3a9107695187160837e8ae06ab47c3d10a",
+            "src/lib.rs":
+                "e0e81043b3ef0bc8daea64eff2c8cc9c3ff8c59052f4117066b35c5b890e25a7",
+            "src/data/lf_global.rs":
+                "4513ff466420b5959db42615b77728223460c2c6ca2a736dee8f05e1862a6c2f",
+            "src/data/lf_group.rs":
+                "a9ab06858ca2254ff993bc505f60a03fed024ae5d0943cc6042656f14f36d4a7",
+            "src/data/pass_group.rs":
+                "2ea6fb49188a800197240344a0bcfdec88e3b743fc6c1da11519c5c6594efab3",
+            "src/data/patch.rs":
+                "0f8a32c0a1a686dbf29c534b324c115d5f76dd7fdfbea78be1a29a761dd22bbb",
+            "src/data/spline.rs":
+                "83c1972da737993689d7421e44a8c63931b3b4c72abbf696e24ee722f27e6a53",
+            "src/header.rs":
+                "9e42712f3bb11cc28a96212adb18072e11d1c61681f2b546208bbf4aa682ad96",
+        },
+    ),
+    ("jxl-grid", "0.6.2"): (
+        "b11901b7ad20731942fd2c04412321fe1dbad83c14c0490d4a17c75c9e293bfb",
+        "d23586dcaa154daed0d2d051b9a213892f60c68ef7f37f6a0e252d81cac6989a",
+        {
+            "src/alloc_tracker.rs":
+                "16089eacc634204a5ce4309466ad104baed5d1fd349ac561da8657461fde7c3a",
+            "src/lib.rs":
+                "3ed492a3d1fe03d1b73db8e5e029a1845510242450e5cb3f64da01e5b2a2541c",
+            "src/test/mod.rs":
+                "6c20d0f744adaf451d9524160a1c65df895ce517485d77c088e5572760e6467e",
+            "src/test/subgrids.rs":
+                "69c89287f0938c81ad7e105a9426f84f81e126683c7890dc4f2e1c4b2e270c57",
+        },
+    ),
+    ("jxl-image", "0.13.0"): (
+        "9d4d5a24336d8d7a6834c8f45bde80fcc292f26bee19b3ff3a4d687acbd6700a",
+        "bcc44906c453ad9f6991aadc36383f655d827f7e72e42f29a8a4dfc1b9d9518b",
+        {
+            "src/lib.rs":
+                "a4764708a5abc5c66cdff340bc4a293e62654cfefb1bab90b2ac9c6fea3f3c9d",
+        },
+    ),
+    ("jxl-jbr", "0.2.1"): (
+        "2491419148720607228c2795054d0d40435c9f6c8e434e9ef579b179c5efc6fe",
+        "5c949ae91e608e2feed9e3e1c43db784f5a2fa2f0bb47a6358e86bf9fe321914",
+        {
+            "src/bit_writer.rs":
+                "acf1939e56802d7872d9652b269153df8434128028964d299005d0b6250f5437",
+            "src/bounded_brotli.rs":
+                "67d6af8a788fcddf5eba713455ead96f3c2fd5d744a6b2806e815cd0b40b8748",
+            "src/error.rs":
+                "d9b3040a22f2ea8dc52937a3c347f8356d1c604fbe574eedac96301db6c3e7d4",
+            "src/huffman.rs":
+                "9f3faccd2f93008c939df93710eeb0fafdc1763e388fda4012424d48df3f5c61",
+            "src/lib.rs":
+                "ceaa23f75755cfca3fad51355ed1246612831ca1a285af1c5edabf75a8f170de",
+            "src/reconstruct/scan.rs":
+                "4022a463cf4cdc87b25bdd088c77c1cfff184744c8b112e032f2234662567f71",
+            "src/reconstruct.rs":
+                "a2d0d169a1a11641f26a8ae01bfc22d5d2a66679c7c9cb569d180667493b01ee",
+        },
+    ),
+    ("jxl-modular", "0.11.3"): (
+        "051a4d8136961ed57c9f675e9eb2a411738aba50d91d89fbcc361277f9c46807",
+        "e7d91e979d7a7bf04ae46437dcfb0bb392c171058e208ae48500982b17e955e7",
+        {
+            "src/image.rs":
+                "a97aa4d0becbd33ece291773192ff663c0e66d6932756c7c6c5b26fe8754367b",
+            "src/lib.rs":
+                "628700678e5f69fa6ee16550883dd85ac6758c5a0457e463b0d9c1cfb1025846",
+            "src/ma.rs":
+                "db4969b585af3886f3bb7121e2c7547a47f63a6684701002d95e7feb11e0a2e5",
+            "src/predictor.rs":
+                "7a89be39ff1417bad8259edeedcf8ebd0bdcfedd674540f712a945a3c23648c0",
+            "src/transform.rs":
+                "0d81c7f38d02af94d47c393a8f0dcba5449980a0a318be17a5077aa54ef365aa",
+            "src/transform/palette.rs":
+                "87c176f3e1bcb834735149362a9e93639315626dd97fdff66c184c13f93646ca",
+        },
+    ),
+    ("jxl-vardct", "0.11.1"): (
+        "ecbeabea36d806bb82059b30a3c7636a2759fe9661ecc0793fa6566759487377",
+        "865de0cf21321fec077fdb4200ffe63af95c15474419478da0fdde5228865596",
+        {
+            "src/dequant.rs":
+                "6752df0a7beb6b501a786c763a4c2b27613cb054a6419d9cf7e6f904639e824d",
+            "src/hf_pass.rs":
+                "78f2b9a3c94a4046d78d4175f72d01cb3d8ad1c682d043822c3454bdea5376fe",
+            "src/lf.rs":
+                "3297942672bd2ab7f892517871b6fdd70ffda1a08fca5920d6205b6f55f8b590",
+            "src/hf_metadata.rs":
+                "4bdd861897ede3fffe27f991ac589a45df9c6f2ba8de5b5e3837894710bfe02d",
+            "src/hf_coeff.rs":
+                "666b78fb9a86d7a5cd4ce79778ad71d65f6090df3841943a5a23a870ef96c238",
+        },
+    ),
+    ("jpeg-decoder", "0.3.2"): (
+        "67b76f509b7a23fbfa3d8eaf2116620404fb6d08038282f263a404075fb85bf2",
+        "e14f5caa68025dd5924d4a95a3743d5a54a8272a8b7a78b15a0a3405037f3da9",
+        {
+            "src/decoder.rs":
+                "d5f19f1f89cc79fc587ddc83107b9d8261e00647b842de455fa30332bac9c91a",
+            "src/huffman.rs":
+                "cb2425cd83765f3216012ce1d1e6a6da457929249ad09e6fe758c53496123046",
+            "src/lib.rs":
+                "827bbcfa47e09155899a4daaaa3433d43a6605c174b52bfb34ce14dbfb7976f3",
+            "src/parser.rs":
+                "39d7a7c605ca4d4954c64947d569b092c0d2877d464471afce920e232efb5ea1",
+            "src/upsampler.rs":
+                "2442dd037cce3ce48d82af82e9137f62a08448b81b4c71bf6057313b21abd01d",
+            "src/worker/immediate.rs":
+                "79a1695b8e1cbcebe014545b82647f16c2bb131aef6f915c721b33869e6a7839",
+            "src/worker/mod.rs":
+                "dda2ae14bdcab071d6be37399b35a52985068fbe39fbc09f1314dd9889d15e73",
+            "src/worker/multithreaded.rs":
+                "39d2a534390f13420f5bf38713533a40d728973a6d968346323074781c823911",
+            "src/worker/rayon.rs":
+                "e45a70285eece580ca83cbfcac4416c50fca2d139ce8a84738a5d79fb7cd14d5",
+            "src/scratch.rs":
+                "2355db720ac7825bfec07069ec1fd25c4c3af9dc76af699f42ae8561f8b57026",
+        },
+    ),
+}
+
+
 OPENJPH_VENDOR = ROOT / "vendor" / "openjph-core-0.1.0"
 OPENJPH_ARCHIVE_SHA256 = "c8b96ed12b3d41623a771af4af8131abf353bc822b7a567c6ef3b35ab967a36d"
 OPENJPH_VCS = "7ed6d6d110d994ec740aacaa90a78b2e807c4c24"
@@ -740,13 +906,36 @@ VOLUME_EXPORTS = (
     "volume_bulk_ticket",
     "volume_release_bulk",
     "volume_stage",
+    "volume_stage_remote",
+    "volume_discard_remote_stage",
     "volume_construct",
+    # F-251 opts into held source witnesses and uses the existing
+    # ticketed channel to change a plane overlay. Neither replies pixels.
+    "volume_construct_seg_sources",
+    "volume_alloc_segmentation",
+    "volume_change_segmentation",
+    "volume_change_remote_segmentation",
+    "volume_move_solid_surface",
+    "volume_resize_solid_surface",
+    "volume_solid_surface_scale",
     "volume_plane",
     "volume_slab",
+    # F-255 submits camera controls and applied frame facts in fixed
+    # buffers owned by the volume worker. It exports no pixel readback.
+    "volume_draw_rays",
+    "volume_ray_appearance",
     "volume_window",
     "volume_probe",
     "volume_facts",
+    "volume_acquired_facts",
     "volume_slab_facts",
+    "volume_fusion_prepare",
+    "volume_fusion_draw",
+    "volume_fusion_probe",
+    "volume_fusion_release",
+    "volume_fusion_claim_local",
+    "volume_fusion_stage_local",
+    "volume_fusion_cancel_local",
     "volume_release",
     "volume_drain_events",
     # F-252 slice D's cursor exports: the MPR cell source and the stack
@@ -760,6 +949,7 @@ VOLUME_EXPORTS = (
     "volume_extents",
     "volume_residency",
     "volume_refusal_code",
+    "volume_capture_provenance",
     # D1 and S1's lead ruling after slice 3b review pass 6: the last slab
     # refusal's own maximum, the value the refusal reply carries in its
     # own field, never written into the cell.
@@ -778,6 +968,7 @@ VOLUME_EXPORTS = (
     "publishCpuCanvas",
     "publishCpuColor",
     "publishCpuInteraction",
+    "publishCpuStamped",
     # F-246's interpolation setter, which the volume worker never calls,
     # because tier C refuses a linear raster as SecondInterpolant.
     "setCpuInterpolation",
@@ -886,7 +1077,7 @@ def _volume_render_only_in(pkg: Path) -> list[str]:
     return problems
 
 
-def check_volume_size() -> list[str]:
+def check_volume_size(pkg: Path | None = None) -> list[str]:
     """F-203's fifth module, the volume worker, measured, not guessed.
 
     The render budget stays the shipping module. This record is the
@@ -903,10 +1094,11 @@ def check_volume_size() -> list[str]:
     # Slice C1 review D2: main() runs this same bindings check before an
     # --accept-volume write, so the accept path is never the only answer a
     # leaking pack gets either.
-    bindings = check_volume_exports(VOLUME_PKG)
-    size = wasm_bytes(VOLUME_PKG)
+    pkg = VOLUME_PKG if pkg is None else pkg
+    bindings = check_volume_exports(pkg)
+    size = wasm_bytes(pkg)
     if size is None:
-        return [f"no .wasm found under {VOLUME_PKG.relative_to(ROOT)}. "
+        return [f"no .wasm found under {pkg.relative_to(ROOT)}. "
                 f"Run `bin/ocelli.sh wasm-volume` first."] + bindings
     if not VOLUME_BUDGET.exists():
         return ["ci/wasm-volume-size.json is absent. Record the measured "
@@ -1656,6 +1848,52 @@ def check_openjph_vendor(
     return problems
 
 
+def check_reconstruction_vendors(
+    vendor_root: Path = ROOT / "vendor",
+    workspace: Path = CARGO,
+    lockfile: Path = ROOT / "Cargo.lock",
+) -> list[str]:
+    """Bind the exact vendor packages and each graph-wide patch identity."""
+    workspace_config = tomllib.loads(workspace.read_text())
+    exclusions = workspace_config["workspace"].get("exclude", [])
+    patches = workspace_config.get("patch", {}).get("crates-io", {})
+    lock = tomllib.loads(lockfile.read_text())["package"]
+
+    problems = []
+    for (crate, version), (inventory_hash, provenance_hash, patched) in RECONSTRUCTION_VENDORS.items():
+        name = f"{crate}-{version}"
+        path = f"vendor/{name}"
+        vendor = vendor_root / name
+        locked = [package for package in lock if package["name"] == crate]
+        if path not in exclusions or patches.get(crate) != {"path": path}:
+            problems.append(f"{name} workspace must select the exact vendor patch")
+        if (len(locked) != 1 or locked[0].get("version") != version
+                or "source" in locked[0] or "checksum" in locked[0]):
+            problems.append(f"{name} lock must select exactly one local package identity")
+
+        inventory = vendor / "PACKAGE-INVENTORY.sha256"
+        if not inventory.is_file() or file_sha256(inventory) != inventory_hash:
+            problems.append(f"{name} published-package inventory digest does not match")
+            continue
+        expected = {}
+        for row in inventory.read_text().splitlines():
+            digest, filename = row.split("  ", 1)
+            expected[filename.removeprefix("./")] = digest
+        expected.update(patched)
+        expected["PACKAGE-INVENTORY.sha256"] = inventory_hash
+        expected["PATCH-PROVENANCE.md"] = provenance_hash
+
+        actual = {file.relative_to(vendor).as_posix() for file in vendor.rglob("*")
+                  if file.is_file() or file.is_symlink()}
+        for filename in sorted(actual - expected.keys()):
+            problems.append(f"{name} carries an unrecorded file: {filename}")
+        for filename, digest in sorted(expected.items()):
+            file = vendor / filename
+            if file.is_symlink() or not file.is_file() or file_sha256(file) != digest:
+                problems.append(f"{name} {filename} is absent or differs from its pin")
+    return problems
+
+
 def check_openjph_redistribution(vendor: Path = OPENJPH_VENDOR) -> list[str]:
     """Refuse to publish while the BSD notice is absent or its bytes differ.
 
@@ -1745,6 +1983,7 @@ def main(argv: list[str] | None = None) -> int:
     problems = check_pins()
     problems.extend(check_ritk_vendor())
     problems.extend(check_dicom_object_vendor())
+    problems.extend(check_reconstruction_vendors())
     problems.extend(check_openjph_vendor())
     if args.require_redistribution:
         problems.extend(check_openjph_redistribution())

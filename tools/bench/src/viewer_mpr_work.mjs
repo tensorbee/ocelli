@@ -14,11 +14,15 @@
 // 16,777,216 bytes assembled, and it is written to a temporary directory and
 // removed. No corpus data and no workload bytes land in git.
 
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+/* global viewports:readonly, volumeWorker:readonly, volumeSeriesIds:readonly */
+
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import * as os from "node:os";
 import { join } from "node:path";
 import { Buffer } from "node:buffer";
 
+import { conditions, hostClass } from "./hostclass.mjs";
 import { repoPath } from "./paths.mjs";
 import {
   ensureViewerBinary,
@@ -55,7 +59,7 @@ async function withRun(options, body) {
       browserState.browser = browser;
       try {
         const reported = await reportedBuild(server.url);
-        return await body({ workload, server, chromium, reported });
+        return await body({ workload, server, chromium, reported, binary });
       } finally {
         browserState.browser = null;
         await browser.close();
@@ -201,6 +205,10 @@ export function refuseOverResidencyBudget(bytes) {
   }
 }
 
+function mprSliceName(index) {
+  return `mpr-${String(index).padStart(4, "0")}.dcm`;
+}
+
 /**
  * The workload series, generated fresh in a temporary directory the caller
  * removes. Nothing is cached between runs, because the workload exists only
@@ -216,11 +224,11 @@ export async function ensureMprWorkload(options = {}) {
   const makeDir = options.mkdtemp ?? mkdtemp;
   const write = options.writeFile ?? writeFile;
   refuseOverResidencyBudget(bytes);
-  const dir = await makeDir(join(tmpdir(), "ocelli-mpr-"));
+  const dir = await makeDir(join(os.tmpdir(), "ocelli-mpr-"));
   const pixels = filledPixels(MPR_EDGE * MPR_EDGE, MPR_STORED);
   try {
     for (let index = 0; index < MPR_COUNT; index += 1) {
-      const name = `mpr-${String(index).padStart(4, "0")}.dcm`;
+      const name = mprSliceName(index);
       const slice = geometricCtPart10({
         index,
         pixels,
@@ -265,7 +273,7 @@ export async function ensureMprWorkload(options = {}) {
  *   way, the accepted reply's `mprFacts` rewrite being the slab path's own
  *   consumption, F-253's `volumeSlabReply`.
  */
-export function installMprHooks() {
+export function installMprHooks(trackPlaneIdentity = false) {
   const events = [];
   window.__mprEvents = events;
   const record = (entry) => events.push({ at: performance.now(), ...entry });
@@ -275,10 +283,30 @@ export function installMprHooks() {
     || typeof window.volumeSlabReply !== "function") {
     throw new Error("the page did not expose the volume route's functions");
   }
+  // Ordinals belong to this page and identify the actual Worker objects.
+  // A restarted worker may reuse the page's numeric residency handles.
+  const workerIds = trackPlaneIdentity ? new WeakMap() : null;
+  let nextWorker = 0;
+  let replyingWorker = null;
+  function workerId(source) {
+    if (!source || typeof source !== "object") return null;
+    if (!workerIds.has(source)) workerIds.set(source, ++nextWorker);
+    return workerIds.get(source);
+  }
   const sendOriginal = window.volumeSend;
   window.volumeSend = function hookedVolumeSend(message, transfer, onReply) {
     if (message && typeof message.kind === "string") {
-      record({ dir: "out", kind: message.kind, id: message.id });
+      let identity;
+      if (trackPlaneIdentity && message.kind === "plane") {
+        const vp = viewports[message.viewport];
+        identity = {
+          mode: message.mode, index: message.index,
+          generation: message.generation, viewport: message.viewport,
+          worker: workerId(volumeWorker), series: message.series,
+          seriesKey: vp?.mprSeriesKey, residency: vp?.mprResidency,
+        };
+      }
+      record({ dir: "out", kind: message.kind, id: message.id, ...identity });
     }
     return sendOriginal.call(this, message, transfer, onReply);
   };
@@ -297,7 +325,14 @@ export function installMprHooks() {
         name: typeof message.name === "string" ? message.name : null,
       });
     }
-    return replyOriginal.call(this, message, source);
+    if (!trackPlaneIdentity) return replyOriginal.call(this, message, source);
+    const previous = replyingWorker;
+    replyingWorker = workerId(source);
+    try {
+      return replyOriginal.call(this, message, source);
+    } finally {
+      replyingWorker = previous;
+    }
   };
   const planeOriginal = window.volumePlaneReply;
   // F-253 groups the requested mode and index into a drawn record, so
@@ -307,12 +342,21 @@ export function installMprHooks() {
     const reply = args[3];
     const before = vp && vp.mprFacts ? vp.mprFacts : null;
     planeOriginal.apply(this, args);
+    const identity = trackPlaneIdentity ? {
+      at: performance.now(),
+      mode: vp?.mprShownStamp?.mode, index: vp?.mprShownStamp?.index,
+      generation: reply?.generation, viewport: reply?.viewport, residency: reply?.residencyId,
+      worker: replyingWorker, series: volumeSeriesIds.get(vp?.mprSeriesKey),
+      seriesKey: vp?.mprSeriesKey,
+      acquiredIndex: vp?.mprShownSnap?.acquired?.spatialIndex,
+    } : {};
     record({
       dir: "in",
       kind: "consumed",
       id: reply && reply.id,
       ok: Boolean(reply) && reply.ok === true,
       consumed: Boolean(vp) && Boolean(vp.mprFacts) && vp.mprFacts !== before,
+      ...identity,
     });
   };
   // The slab handler takes `volumeSlabReply(vp, generation, fields, reply)`,
@@ -335,8 +379,8 @@ export function installMprHooks() {
   };
 }
 
-export async function instrumentMpr(page) {
-  await page.evaluate(installMprHooks);
+export async function instrumentMpr(page, trackPlaneIdentity = false) {
+  await page.evaluate(installMprHooks, trackPlaneIdentity);
 }
 
 /** Enter one named plane mode on the page's cell, and clear the recorded
@@ -896,6 +940,173 @@ async function runPlaneStep(options) {
   });
 }
 
+const ACQUIRED_OWNER_FIELDS = ["worker", "series", "seriesKey", "generation", "residency", "viewport"];
+
+/** Qualify the public acquired route before admitting its post-to-facts span. */
+export function acquiredStepOf(events, baseline, mode, index, warmOwner) {
+  const { samples, counts } = stepSamplesOf(events, baseline);
+  if (samples.length !== 1 || !samples[0].valid || Object.values(counts).some(Boolean)) {
+    throw new Error(`mode ${mode} at ${index} did not consume exactly one plane: ${JSON.stringify(counts)}`);
+  }
+  const fresh = events.slice(baseline);
+  const post = fresh.find((event) => event.dir === "out" && event.kind === "plane");
+  const reply = fresh.find((event) => event.dir === "in" && event.kind === "consumed"
+    && event.id === post.id);
+  if (post.viewport !== 0 || post.mode !== mode || post.index !== index
+    || !Number.isSafeInteger(post.generation) || !Number.isSafeInteger(post.id)
+    || typeof post.seriesKey !== "string" || !post.seriesKey
+    || ![post.worker, post.series, post.residency].every((value) => Number.isSafeInteger(value) && value > 0)
+    || !reply || ACQUIRED_OWNER_FIELDS.some((field) => reply[field] !== post[field])
+    || reply.mode !== mode || reply.index !== index
+    || (mode === 5 && reply.acquiredIndex !== index)
+    || !Number.isFinite(samples[0].ms) || samples[0].ms < 0) {
+    throw new Error(`mode ${mode} at ${index} did not match the posted and consumed plane identity`);
+  }
+  const owner = Object.fromEntries(ACQUIRED_OWNER_FIELDS.map((field) => [field, post[field]]));
+  if (warmOwner) {
+    const changed = ACQUIRED_OWNER_FIELDS.filter((field) => owner[field] !== warmOwner[field]);
+    if (changed.length > 0) {
+      throw new Error(`mode ${mode} at ${index} replaced the warm plane owner: ${changed.join(", ")}`);
+    }
+  }
+  return { ...samples[0], owner };
+}
+
+async function takeAcquiredStep(page, mode, index, action, warmOwner) {
+  const baseline = await page.evaluate(() => window.__mprEvents.length);
+  await action();
+  await page.waitForFunction((start) => {
+    const fresh = window.__mprEvents.slice(start);
+    return fresh.some((event) => event.dir === "in" && (
+      event.kind === "consumed" || event.kind === "trap"
+      || (event.kind === "status" && event.ok === false)
+    ));
+  }, baseline, { timeout: 60000 });
+  return acquiredStepOf(await readEvents(page), baseline, mode, index, warmOwner);
+}
+
+const ACQUIRED_WARM_INDEX = 48;
+
+async function runAcquiredPage(server, workload, mode) {
+  const page = await openPage(browserState.browser, server.url);
+  try {
+    await openFolder(page, workload.dir);
+    await instrumentMpr(page, true);
+    await enterMprMode(page, "acquired");
+    await waitForFirstFacts(page);
+    const warm = await takeAcquiredStep(page, 0, ACQUIRED_WARM_INDEX, () => page.locator("#scrub").evaluate((input, index) => {
+      input.value = String(index);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }, ACQUIRED_WARM_INDEX));
+    const { owner } = warm;
+    if (owner.seriesKey !== `uid:${MPR_SERIES_UID}`) {
+      throw new Error("the warm plane does not belong to the synthetic acquired series");
+    }
+    if (mode === 5) {
+      await takeAcquiredStep(page, mode, ACQUIRED_WARM_INDEX,
+        () => page.locator("[data-between-slices]").evaluate((input) => input.click()), owner);
+    }
+    const tier = await observeTier(page);
+    const samples = [];
+    const increment = mode === 5 ? 0.5 : 1;
+    for (let step = 1; step <= MPR_STEPS_PER_PAGE; step += 1) {
+      const index = ACQUIRED_WARM_INDEX + step * increment;
+      samples.push(await takeAcquiredStep(page, mode, index, () => page.keyboard.press("ArrowDown"), owner));
+    }
+    return { tier, owner, samples };
+  } finally {
+    await page.close();
+  }
+}
+
+async function acquiredArtifacts(url, binary) {
+  const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  const served = async (path) => {
+    const response = await globalThis.fetch(new URL(path, url));
+    if (!response.ok) throw new Error(`the viewer could not serve ${path}`);
+    return sha256(Buffer.from(await response.arrayBuffer()));
+  };
+  return {
+    viewer_sha256: sha256(await readFile(binary)),
+    volume_worker_sha256: await served("/volume-worker.js"),
+    volume_glue_sha256: await served("/lib/ocelli-volume/ocelli_wasm.js"),
+    volume_wasm_sha256: await served("/lib/ocelli-volume/ocelli_wasm_bg.wasm"),
+  };
+}
+
+async function acquiredWorkloadHash(workload) {
+  const files = (await readdir(workload.dir)).sort();
+  if (files.length !== MPR_COUNT || files.some((name, index) => name !== mprSliceName(index))) {
+    throw new Error("the acquired workload does not have its exact synthetic series files");
+  }
+  const digest = createHash("sha256");
+  for (const name of files) {
+    digest.update(name);
+    digest.update(createHash("sha256").update(await readFile(join(workload.dir, name))).digest());
+  }
+  return digest.digest("hex");
+}
+
+async function runBetweenSlices(options) {
+  if (options.profile != null && options.profile !== "release") {
+    throw new Error("the between-slices variant requires the release viewer");
+  }
+  return withRun({ ...options, profile: "release" }, async ({ workload, server, chromium, reported, binary }) => {
+    if (reported !== "release") throw new Error("the viewer process did not report release");
+    const artifacts = await acquiredArtifacts(server.url, binary);
+    const workloadSha256 = await acquiredWorkloadHash(workload);
+    const host = hostClass(os);
+    const before = conditions(os);
+    const byMode = { 0: [], 5: [] };
+    let tier;
+    for (let pair = 0; pair < MPR_PAGES; pair += 1) {
+      for (const mode of pair % 2 === 0 ? [0, 5] : [5, 0]) {
+        const result = await runAcquiredPage(server, workload, mode);
+        tier ??= result.tier;
+        if (!["A", "B", "C"].includes(tier) || tier !== result.tier) {
+          throw new Error(`mode ${mode} page resolved tier ${result.tier} against the run tier ${tier}`);
+        }
+        byMode[mode].push(result);
+      }
+    }
+    const after = conditions(os);
+    const endArtifacts = await acquiredArtifacts(server.url, binary);
+    if (Object.keys(artifacts).some((name) => artifacts[name] !== endArtifacts[name])) {
+      throw new Error("the viewer or its volume artifacts changed during the paired run");
+    }
+    if (await acquiredWorkloadHash(workload) !== workloadSha256) {
+      throw new Error("the synthetic acquired series changed during the paired run");
+    }
+    const report = (mode) => ({
+      median_ms: figureFromSamples(byMode[mode].flatMap(({ samples }) => samples),
+        MPR_PAGES * MPR_STEPS_PER_PAGE, `mode ${mode}`),
+      samples_ms_by_page: byMode[mode].map(({ samples }) => samples.map((sample) => sample.ms)),
+      warm_owner_by_page: byMode[mode].map(({ owner }) => owner),
+    });
+    return {
+      variant: "between-slices",
+      profile: reported,
+      instrument: { chromium, tier },
+      host,
+      conditions: { before, after },
+      artifacts,
+      workload: {
+        series_uid: MPR_SERIES_UID,
+        sha256: workloadSha256,
+        count: workload.count,
+        rows: workload.rows,
+        columns: workload.columns,
+        volume_bytes: workload.volumeBytes,
+        warm_index: ACQUIRED_WARM_INDEX,
+        pages_per_mode: MPR_PAGES,
+        requests_per_page: MPR_STEPS_PER_PAGE,
+      },
+      mode0: report(0),
+      mode5: report(5),
+    };
+  });
+}
+
 /**
  * The first subject, `viewer.mpr_first_plane`. The figure is the median of
  * 5 fresh pages of one span each. `selfTest` runs one page and reports no
@@ -939,6 +1150,7 @@ export async function measureMprFirstPlane(options = {}) {
  * `selfTest` runs one page with 3 steps and reports no figure.
  */
 export async function measureMprPlaneStep(options = {}) {
+  if (options.variant === "between-slices") return runBetweenSlices(options);
   if (options.selfTest === true) {
     return withRun({}, async ({ workload, server, chromium, reported }) => {
       const page = await openMprPage(browserState.browser, server, workload);

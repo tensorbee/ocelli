@@ -167,6 +167,11 @@ impl ImagePlane {
         })
     }
 
+    /// Validated patient row and column directions for geometric export.
+    pub const fn orientation(&self) -> ImageOrientationPatient {
+        self.orientation
+    }
+
     /// Validated Pixel Spacing.
     pub const fn spacing(&self) -> PixelSpacing {
         self.spacing

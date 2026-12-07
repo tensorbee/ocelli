@@ -28,16 +28,19 @@ mod contour_edit;
 mod fill;
 mod interpolate;
 mod labelmap;
+mod registered_labelmap;
 mod scissors;
 mod seg_roundtrip;
 mod segment_tools;
 mod surface;
+mod surface_cut;
 mod threshold;
 
 pub use brush::{Brush, BrushCoverage, BrushError, BrushShape, stamp_brush};
 pub use contour::{
-    Contour, ContourError, ContourGeometricType, PlaneFrame, import_rtstruct_contour,
-    intersect_contour, present_contour,
+    Contour, ContourError, ContourGeometricType, ContourPlane, LocalContour, LocalContourFrame,
+    PlaneFrame, cut_rt_contour, import_rtstruct_contour, intersect_contour, present_contour,
+    stroke_surface_cut,
 };
 pub use contour_edit::{
     ContourEditCoverage, ContourEditError, IndexPoint, edit_labelmap_with_contour,
@@ -45,6 +48,9 @@ pub use contour_edit::{
 pub use fill::{FillCoverage, FillError, flood_fill, paint_fill};
 pub use interpolate::{InterpolateCoverage, InterpolateError, interpolate_labelmap};
 pub use labelmap::{LabelColourLut, LabelGrid, LabelStyle, LabelmapError, Rgba8, present_labelmap};
+pub use registered_labelmap::{
+    RegisteredLabelError, RegisteredLabelPlane, compose_registered_labels,
+};
 pub use scissors::{ScissorCoverage, ScissorError, ScissorShape, cut_scissor};
 pub use seg_roundtrip::{SegError, SegFrame, decode_seg, encode_seg};
 pub use segment_tools::{
@@ -52,8 +58,10 @@ pub use segment_tools::{
     segment_bidirectional,
 };
 pub use surface::{SurfaceError, SurfaceMesh, present_surface};
+pub use surface_cut::{SurfaceCutError, SurfaceCutSegment, cut_surface_plane};
 pub use threshold::{
     ThresholdCoverage, ThresholdError, ThresholdRoi, ThresholdShape, threshold_roi,
+    threshold_roi_masked,
 };
 
 /// Which segmentation representation a viewport shows.

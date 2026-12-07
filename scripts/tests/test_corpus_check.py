@@ -241,9 +241,7 @@ class RegistryTable(unittest.TestCase):
         HLD section 21 specifies the registry and names the two open gates but
         lists no syntaxes, so the standard is the only source for this.
         """
-        self.assertEqual(
-            corpus_check.UNAVAILABLE_REGISTRY_SYNTAXES,
-            ("1.2.840.10008.1.2.4.111",))
+        self.assertEqual(corpus_check.UNAVAILABLE_REGISTRY_SYNTAXES, ())
         self.assertEqual(
             corpus_check.UNAVAILABLE_REFUSAL,
             "known DICOM transfer syntax has no registered decoder")
@@ -279,7 +277,7 @@ class UnavailableDecodeDigests(unittest.TestCase):
     `sys.modules` and this module still needs only the standard library.
     """
 
-    RECOMPRESSION = "1.2.840.10008.1.2.4.111"
+    STUB_UNAVAILABLE = "1.2.840.10008.1.2.4.110"
     GENERAL = "1.2.840.10008.1.2.4.112"
 
     def run_check(self, syntax: str, route: str, recorded: bool) -> tuple[int, str]:
@@ -301,6 +299,8 @@ class UnavailableDecodeDigests(unittest.TestCase):
                      for name in ("imagecodecs", "numpy", "pydicom")}
             out = io.StringIO()
             with mock.patch.dict(sys.modules, stubs), \
+                    mock.patch.object(corpus_check, "UNAVAILABLE_REGISTRY_SYNTAXES",
+                                      (self.STUB_UNAVAILABLE,)), \
                     mock.patch.object(corpus_check, "DECODE_DIGESTS", table), \
                     mock.patch.object(corpus_check, "corpus_dir",
                                       lambda: base / "data"), \
@@ -311,17 +311,17 @@ class UnavailableDecodeDigests(unittest.TestCase):
             return status, out.getvalue()
 
     def test_an_unavailable_row_with_no_digest_passes(self) -> None:
-        status, out = self.run_check(self.RECOMPRESSION, "unavailable", False)
+        status, out = self.run_check(self.STUB_UNAVAILABLE, "unavailable", False)
         self.assertEqual(status, 0, out)
         self.assertIn("OK: 0 syntax decode digests match", out)
 
     def test_an_unavailable_row_routed_to_a_decoder_fails(self) -> None:
-        status, out = self.run_check(self.RECOMPRESSION, "jpegxl", False)
+        status, out = self.run_check(self.STUB_UNAVAILABLE, "jpegxl", False)
         self.assertEqual(status, 1)
         self.assertIn("syntax/case.dcm must expect the unavailable refusal", out)
 
     def test_an_unavailable_row_with_a_decode_digest_fails(self) -> None:
-        status, out = self.run_check(self.RECOMPRESSION, "unavailable", True)
+        status, out = self.run_check(self.STUB_UNAVAILABLE, "unavailable", True)
         self.assertEqual(status, 1)
         self.assertIn("syntax/case.dcm is unavailable and has a decode digest", out)
 

@@ -1,4 +1,4 @@
-/* global remoteDisplayBusy, remoteOwner, remotePairs, fileSerial, requestAnimationFrame, structuredClone, remoteFlushBatch, self, MessagePort, MessageChannel, OffscreenCanvas, PointerEvent */
+/* global openFiles, remoteDisplayBusy, remoteOwner, remotePairs, fileSerial, requestAnimationFrame, structuredClone, remoteFlushBatch, self, MessagePort, MessageChannel, OffscreenCanvas, PointerEvent */
 // F-202 normal-worker single and multiframe controls. Synthetic files remain in memory.
 // PS3.3 C.11.2.1.3.2: LINEAR_EXACT centre127.5/width255 maps stored
 // 0,64,128,255 to the same display bytes. Large quadrant interiors avoid
@@ -7,11 +7,13 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { createServer } from "node:net";
+import { readFile } from "node:fs/promises";
 import http from "node:http";
 import { longEl, shortEl, startViewer, stopViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright } from "./aspect.mjs";
-import { startSyntheticDicomweb } from "./dicomweb.mjs";
+import { newRemoteObservationPage, startSyntheticDicomweb } from "./dicomweb.mjs";
 import { ensureTrapProbe } from "./trap-probe.mjs";
+import { imageTransferTrace } from "./remote-transfer-observer.mjs";
 
 const STUDY = "2.25.202001";
 const SERIES = "2.25.202002";
@@ -626,9 +628,82 @@ async function handbackWaveformPixels(page, uid, start, bands) {
   try { return await observed.jsonValue(); } finally { await observed.dispose(); }
 }
 
+async function remoteWindowFrames(multiframeContext, origin, receipt) {
+  await multiframeContext.addInitScript(() => {
+    window.__f202DecodeFrames = [];
+    const OriginalWorker = window.Worker;
+    window.Worker = class extends OriginalWorker {
+      constructor(url, options) {
+        super(url, options);
+        this.__f202Decode = new URL(String(url), location.href).pathname === "/decode-worker.js";
+      }
+      postMessage(...args) {
+        const message = args[0];
+        if (this.__f202Decode && message?.kind === "decode") window.__f202DecodeFrames.push(message.frame);
+        return Reflect.apply(OriginalWorker.prototype.postMessage, this, args);
+      }
+    };
+  });
+  const multi = await newRemoteObservationPage(multiframeContext); multi.setDefaultTimeout(30000);
+  receipt?.listen(multi);
+  const multiErrors = []; multi.on("pageerror", error => multiErrors.push(error.message));
+  await multi.goto(origin); await multi.click("#source-synthetic");
+  await multi.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy);
+  await multi.click("#source-dicomweb");
+  await multi.locator("#remote-list button", { hasText: STUDY }).click();
+  await multi.locator("#remote-list button", { hasText: SERIES }).click();
+  await multi.locator("#remote-list button", { hasText: C }).click(); await state(multi, FETCHED);
+  if (receipt) await receipt.reachDisplay(multi);
+  await multi.click("#remote-display");
+  // C.11.2 LINEAR: ((x-(c-0.5))/399+0.5)*255.
+  // Stored1000 -> -24 at c40: 86.917... ->87. Frame1 ->2000
+  // at c2000:127.819... ->128. Reusing frame1's window on resident0
+  // would paint black, so the final87 also challenges cache-hit facts.
+  const frames = [];
+  const gestures = {};
+  for (const [frame, center, grey] of [[0, 40, 87], [1, 2000, 128], [0, 40, 87]]) {
+    if (frames.length === 1) {
+      if (receipt) await receipt.reach(multi);
+      await multi.locator("#scrub").focus();
+      if (receipt) gestures.endFocused = await multi.locator("#scrub").evaluate(node => node === document.activeElement);
+      await multi.locator("#scrub").press("End");
+    } else if (frames.length === 2) {
+      await multi.locator("#scrub").blur();
+      if (receipt) gestures.returnReleased = await multi.locator("#scrub").evaluate(node => node !== document.activeElement);
+      await multi.keyboard.press("ArrowLeft");
+    }
+    await multi.waitForFunction(({frame, center}) => remoteOwner?.remoteWindow?.center === center
+      && remoteOwner.remoteWindow.width === 400 && remoteOwner.remoteWindow.fn === "linear"
+      && remoteOwner.publishedFrame === frame && remoteOwner.publishedFacts?.parseCount === 1,
+    {frame, center});
+    const owned = await multi.evaluate(() => ({ frame: remoteOwner.publishedFrame,
+      frames: remoteOwner.frames, window: remoteOwner.remoteWindow,
+      parseCount: remoteOwner.publishedFacts.parseCount, counter: document.querySelector("#counter").textContent,
+      decodes: [...window.__f202DecodeFrames] }));
+    assert.equal(owned.frames, 2); assert.equal(owned.parseCount, 1);
+    assert.equal(owned.counter, `${frame + 1} / 2 remote`);
+    assert.deepEqual(owned.decodes, frames.length === 0 ? [0] : [0, 1], "resident revisit must not decode again");
+    const observed = await pixels(multi);
+    assert.deepEqual(observed.values, Array.from({length: 4}, () => [grey, grey, grey, 255]),
+      "per-frame modality and VOI must reach the actual remote canvas");
+    const physical = { ...owned, ...observed };
+    frames.push(physical);
+    if (receipt) await receipt.observe(multi, physical);
+  }
+  return { multi, multiErrors, frames, gestures };
+}
+
 async function main() {
   const binary = process.env.F202_VIEWER_BINARY;
   if (!binary) throw new Error("F202_VIEWER_BINARY must name the separately built normal viewer");
+  const maskRun = process.env.OCELLI_WORKFLOW_REMOTE_MASK_RUN;
+  if (maskRun) assert.equal(binary, process.env.OCELLI_WORKFLOW_RECEIPTS_BINARY);
+  const masks = maskRun && await import("./remote-mask-case-receipts.mjs");
+  const runId = process.env.OCELLI_WORKFLOW_REMOTE_WINDOW_RUN;
+  const pilot = process.env.OCELLI_WORKFLOW_REMOTE_WINDOW_PILOT === "1";
+  if (runId) assert.equal(binary, process.env.OCELLI_WORKFLOW_RECEIPTS_BINARY);
+  if (pilot) assert(runId, "the focused window policy requires an exact named product binding");
+  const named = runId && await import("./remote-window-case-receipts.mjs");
   const port = await freePort(), origin = `http://127.0.0.1:${port}`;
   // The armed page origin is allocated before the upstream, whose CORS
   // answers both relay origins.
@@ -649,8 +724,22 @@ async function main() {
     viewer = await startViewer(binary, { OCELLI_PORT: String(nativePort),
       OCELLI_VIEWER_STUDIES_SERVICE_URL: upstream.url, OCELLI_VIEWER_WADO_URI_URL: upstream.url + "/wado" });
     proxy = await relay(port, nativePort);
+    const receipt = named && await named.createRemoteWindowReceipt({ runId, binary, viewerUrl: origin, pilot,
+      assets: JSON.parse(await readFile(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8")) });
+    const maskReceipt = masks && await masks.createRemoteMaskObserver({ runId: maskRun, invocation: "remote-display/default",
+      viewerUrl: origin, binary, assets: JSON.parse(await readFile(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8")) });
     const { chromium } = await loadPlaywright(); browser = await chromium.launch();
-    const page = await browser.newPage({ viewport: { width: 1100, height: 800 } });
+    if (pilot) {
+      const context = await browser.newContext({ viewport: { width: 1100, height: 800 } });
+      try {
+        const { multiErrors, gestures } = await remoteWindowFrames(context, origin, receipt);
+        assert.deepEqual(multiErrors, []);
+        await receipt.finish(gestures, upstream.requests);
+        return;
+      } finally { await context.close(); }
+    }
+    let windowGestures;
+    const page = await newRemoteObservationPage(browser, { viewport: { width: 1100, height: 800 } });
     page.setDefaultTimeout(30000);
     const errors = []; page.on("pageerror", error => { errors.push(error.message); console.error("page error", error.message); });
     page.on("worker", worker => worker.on("close", () => console.error("worker closed", new URL(worker.url()).pathname)));
@@ -659,6 +748,7 @@ async function main() {
     await page.click("#rotate"); await page.click("#flip-h"); await page.click("#flip-v");
     const before = await localState(page);
     assert.equal(before.rotation, 90); assert.equal(before.flipH, true); assert.equal(before.flipV, true);
+    if (receipt) await receipt.captureLocalBefore(page);
     await page.click("#source-dicomweb");
     await page.locator("#remote-list button", { hasText: STUDY }).click();
     await page.locator("#remote-list button", { hasText: SERIES }).click();
@@ -669,6 +759,14 @@ async function main() {
       await page.click("#remote-display"); await state(page, SHOWN);
       const observed = await pixels(page);
       assert.deepEqual(observed.values, expected.map(v => [v, v, v, 255]), "normal worker quadrant pixels");
+      if (uid === A) {
+        const editor = page.locator("#seg-editor");
+        await editor.locator("summary").click();
+        assert.equal(await editor.locator("#seg-edit-tool").isEnabled(), false);
+        assert.equal(await editor.locator("#seg-editor-limit").textContent(),
+          "Segmentation editing is unavailable on DICOMweb frames.");
+        await editor.locator("summary").click();
+      }
       const ownership = await page.evaluate(() => ({ spawn: remoteOwner.spawn, decoder: remoteOwner.decodeGeneration,
         renderer: remoteOwner.renderGeneration,
         hiddenCorners: ["tl", "tr", "bl"].every(k => activeViewport().dom.corners[k].hidden),
@@ -684,8 +782,11 @@ async function main() {
       if (spawn !== undefined) assert.equal(ownership.spawn, spawn, "Show local should preserve the cohort");
       spawn = ownership.spawn;
       assert.deepEqual(await localState(page), before, "Display changed committed local state");
+      if (uid === A && receipt) await receipt.reachShowLocal(page, observed);
       await page.click("#remote-local"); await state(page, "The DICOMweb panel is idle.");
       assert.equal(await page.evaluate(() => activeViewport().remoteDisplayed), false);
+      if (uid === A && receipt) await receipt.captureLocalAfter(page);
+      if (uid === A) assert.equal(await page.locator("#seg-edit-tool").isEnabled(), true);
       assert.deepEqual(await localState(page), before, "Show local changed committed local state");
       observations.push({ uid, ...observed, ...ownership });
     }
@@ -694,7 +795,7 @@ async function main() {
     // Hold this exact renderer WASM request on a fresh page. Decoder A has
     // acquired ownership before cancellation, while renderer A is awaiting
     // instantiation. B acquires a newer decoder before A's renderer replies.
-    const race = await browser.newPage({ viewport: { width: 1100, height: 800 } });
+    const race = await newRemoteObservationPage(browser, { viewport: { width: 1100, height: 800 } });
     race.setDefaultTimeout(30000);
     const raceErrors = []; race.on("pageerror", error => raceErrors.push(error.message));
     await race.goto(origin); await race.click("#source-synthetic");
@@ -735,59 +836,8 @@ async function main() {
     // real transferred canvas through the existing scratch observation.
     const multiframeContext = await browser.newContext({ viewport: { width: 1100, height: 800 } });
     try {
-      await multiframeContext.addInitScript(() => {
-        window.__f202DecodeFrames = [];
-        const OriginalWorker = window.Worker;
-        window.Worker = class extends OriginalWorker {
-          constructor(url, options) {
-            super(url, options);
-            this.__f202Decode = new URL(String(url), location.href).pathname === "/decode-worker.js";
-          }
-          postMessage(...args) {
-            const message = args[0];
-            if (this.__f202Decode && message?.kind === "decode") window.__f202DecodeFrames.push(message.frame);
-            return Reflect.apply(OriginalWorker.prototype.postMessage, this, args);
-          }
-        };
-      });
-      const multi = await multiframeContext.newPage(); multi.setDefaultTimeout(30000);
-      const multiErrors = []; multi.on("pageerror", error => multiErrors.push(error.message));
-      await multi.goto(origin); await multi.click("#source-synthetic");
-      await multi.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy);
-      await multi.click("#source-dicomweb");
-      await multi.locator("#remote-list button", { hasText: STUDY }).click();
-      await multi.locator("#remote-list button", { hasText: SERIES }).click();
-      await multi.locator("#remote-list button", { hasText: C }).click(); await state(multi, FETCHED);
-      await multi.click("#remote-display");
-      // C.11.2 LINEAR: ((x-(c-0.5))/399+0.5)*255.
-      // Stored1000 -> -24 at c40: 86.917... ->87. Frame1 ->2000
-      // at c2000:127.819... ->128. Reusing frame1's window on resident0
-      // would paint black, so the final87 also challenges cache-hit facts.
-      const frames = [];
-      for (const [frame, center, grey] of [[0, 40, 87], [1, 2000, 128], [0, 40, 87]]) {
-        if (frames.length === 1) {
-          await multi.locator("#scrub").focus();
-          await multi.locator("#scrub").press("End");
-        } else if (frames.length === 2) {
-          await multi.locator("#scrub").blur();
-          await multi.keyboard.press("ArrowLeft");
-        }
-        await multi.waitForFunction(({frame, center}) => remoteOwner?.remoteWindow?.center === center
-          && remoteOwner.remoteWindow.width === 400 && remoteOwner.remoteWindow.fn === "linear"
-          && remoteOwner.publishedFrame === frame && remoteOwner.publishedFacts?.parseCount === 1,
-        {frame, center});
-        const owned = await multi.evaluate(() => ({ frame: remoteOwner.publishedFrame,
-          frames: remoteOwner.frames, window: remoteOwner.remoteWindow,
-          parseCount: remoteOwner.publishedFacts.parseCount, counter: document.querySelector("#counter").textContent,
-          decodes: [...window.__f202DecodeFrames] }));
-        assert.equal(owned.frames, 2); assert.equal(owned.parseCount, 1);
-        assert.equal(owned.counter, `${frame + 1} / 2 remote`);
-        assert.deepEqual(owned.decodes, frames.length === 0 ? [0] : [0, 1], "resident revisit must not decode again");
-        const observed = await pixels(multi);
-        assert.deepEqual(observed.values, Array.from({length: 4}, () => [grey, grey, grey, 255]),
-          "per-frame modality and VOI must reach the actual remote canvas");
-        frames.push({...owned, ...observed});
-      }
+      const { multi, multiErrors, frames, gestures } = await remoteWindowFrames(multiframeContext, origin, receipt);
+      windowGestures = gestures;
       // Test-only one-shot native command mutation. LINEAR width0.5 is
       // invalid (minimum1). The normal native command transaction must refuse
       // the whole presentation batch. No worker reply or pixel is injected.
@@ -915,7 +965,7 @@ async function main() {
           }
         };
       });
-      const aspectPage = await aspectContext.newPage(); aspectPage.setDefaultTimeout(30000);
+      const aspectPage = await newRemoteObservationPage(aspectContext); aspectPage.setDefaultTimeout(30000);
       const errors = []; aspectPage.on("pageerror", error => errors.push(error.message));
       await aspectPage.goto(origin); await aspectPage.click("#source-synthetic");
       await aspectPage.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy);
@@ -1145,7 +1195,7 @@ async function main() {
     try {
       await sliceV.addInitScript(() => {
         window.__f202V = { outbound: [], inbound: [], sequence: [], releases: [],
-          publishes: 0, decodeFrames: [], portPosts: [], portWrapLive: false };
+          publishes: 0, decodeFrames: [], portPosts: [], portWrapLive: false, terminated: [] };
         const kindOf = (value) => value instanceof ArrayBuffer ? "ArrayBuffer"
           : value instanceof MessagePort ? "MessagePort"
           : value instanceof OffscreenCanvas ? "OffscreenCanvas" : typeof value;
@@ -1160,9 +1210,11 @@ async function main() {
           return Object.values(value).some((entry) => hasArrayBuffer(entry, depth + 1));
         };
         const OriginalWorker = window.Worker;
+        let nextWorker = 0;
         window.Worker = class extends OriginalWorker {
           constructor(url, options) {
             super(url, options);
+            this.__f202Worker = ++nextWorker;
             this.__role = new URL(String(url), location.href).pathname === "/decode-worker.js" ? "decode" : "render";
             this.addEventListener("message", (event) => {
               const data = event.data;
@@ -1195,8 +1247,18 @@ async function main() {
           postMessage(...args) {
             const message = args[0];
             const transfer = Array.isArray(args[1]) ? args[1] : [];
+            const imagePair = [...remotePairs.values()].some(pair => pair.decode === this || pair.render === this);
+            let localChecks = false;
+            if (!imagePair && this.__role === "decode" && message?.kind === "checks-part10") {
+              const file = checks.job?.target;
+              const body = message.body;
+              localChecks = file instanceof window.File && openFiles.has(file) && body instanceof ArrayBuffer &&
+                body.byteLength === file.size && body.byteLength >= 132 && transfer.length === 1 && transfer[0] === body &&
+                Number.isSafeInteger(message.id) && message.id > 0 && Object.keys(message).length === 3 &&
+                new Uint8Array(body, 128, 4).every((value, index) => value === [68, 73, 67, 77][index]);
+            }
             window.__f202V.outbound.push({ role: this.__role, kind: message?.kind ?? null,
-              transfers: transfer.map(kindOf) });
+              transfers: transfer.map(kindOf), worker: this.__f202Worker, imagePair, localChecks });
             if (this.__role === "decode" && message?.kind === "decode") {
               window.__f202V.decodeFrames.push(message.frame);
             }
@@ -1207,6 +1269,11 @@ async function main() {
               window.__f202V.sequence.push({ dir: "out", kind: "show" });
             }
             return Reflect.apply(OriginalWorker.prototype.postMessage, this, args);
+          }
+          terminate() {
+            const result = super.terminate();
+            window.__f202V.terminated.push(this.__f202Worker);
+            return result;
           }
         };
         // AC12's port half. The row's init script wraps MessagePort too, so
@@ -1226,7 +1293,7 @@ async function main() {
         probeChannel.port2.onmessage = () => { window.__f202V.portWrapLive = true; };
         probeChannel.port1.postMessage({ kind: "wrap-probe" });
       });
-      const vpage = await sliceV.newPage();
+      const vpage = await newRemoteObservationPage(sliceV);
       vpage.setDefaultTimeout(30000);
       const vErrors = [];
       vpage.on("pageerror", (error) => { vErrors.push(error.message); console.error("page error", error.message); });
@@ -1237,6 +1304,7 @@ async function main() {
         const path = new URL(request.url()).pathname;
         if (path.startsWith("/lib/ocelli-wasm-decode")) decodeRequests.push(path);
       });
+      maskReceipt?.listen(vpage);
       await vpage.goto(origin);
       // AC30, first clause: no decode module request before the first
       // Display, neither at load nor on the local route.
@@ -1384,7 +1452,7 @@ async function main() {
       // below assert for this context stay six. The same scratch-canvas
       // read over the real transferred canvas, the pattern of readGrid.
       {
-        const wpage = await sliceV.newPage();
+        const wpage = await newRemoteObservationPage(sliceV);
         wpage.setDefaultTimeout(30000);
         const showOn = async (page, uid) => {
           if (await page.evaluate(() => remoteOwner !== null && remoteOwner !== undefined)) {
@@ -1666,7 +1734,14 @@ async function main() {
 
       // AC12, the exact outbound transfer set over the whole image route.
       {
-        const outbound = await vpage.evaluate(() => window.__f202V.outbound);
+        const snapshot = await vpage.waitForFunction(() => {
+          const { outbound, terminated } = window.__f202V;
+          return outbound.every(post => !post.localChecks || terminated.includes(post.worker)) &&
+            { outbound, terminated };
+        });
+        let outbound;
+        try { outbound = imageTransferTrace(await snapshot.jsonValue()); }
+        finally { await snapshot.dispose(); }
         const decodeStages = outbound.filter((post) => post.role === "decode" && post.kind === "stage");
         const renderStages = outbound.filter((post) => post.role === "render" && post.kind === "stage");
         const commands = outbound.filter((post) => post.kind === "commands");
@@ -1726,14 +1801,26 @@ async function main() {
         await show(SHUTTER_MONO1);
         assert.deepEqual((await readGrid(4, 1, points)).map((rgba) => rgba[0]),
           [128, 191, 127, 0], "F-247 AC23: the shutter on the initial inverse draw");
+        await maskReceipt?.paint(vpage);
         await vpage.click("#invert");
         await waitByte(4, 1, [1, 0], 64);
         assert.deepEqual((await readGrid(4, 1, points)).map((rgba) => rgba[0]),
           [128, 64, 128, 255], "F-247 AC23: the shutter keeps its value after inversion is turned off");
+        await maskReceipt?.paint(vpage);
         await vpage.click("#invert");
         await waitByte(4, 1, [1, 0], 191);
         assert.deepEqual((await readGrid(4, 1, points)).map((rgba) => rgba[0]),
           [128, 191, 127, 0], "F-247 AC23: the shutter keeps its value after inversion is restored");
+        await maskReceipt?.paint(vpage);
+        if (maskReceipt) {
+          await maskReceipt.reach(vpage);
+          await vpage.click("#toggle-overlays");
+          await waitByte(4, 1, [0, 0], 255);
+          await maskReceipt.paint(vpage);
+          await vpage.click("#toggle-overlays");
+          await waitByte(4, 1, [0, 0], 128);
+          await maskReceipt.paint(vpage);
+        }
         console.log("F-247 AC23: the remote shutter keeps grey 128 across both inversion changes");
       }
 
@@ -1747,14 +1834,14 @@ async function main() {
     // page displays a frame and the render worker's own counters still
     // read zero, so the flag armed no counted attempt.
     {
-      const unarmedFlag = await browser.newPage({ viewport: { width: 1100, height: 800 } });
+      const unarmedFlag = await newRemoteObservationPage(browser, { viewport: { width: 1100, height: 800 } });
       try {
         await unarmedFlag.goto(origin + "/?ocelli-test-wrong-uid");
         assert.equal(await unarmedFlag.evaluate(() =>
           window.__ocelliTestArming === undefined && window.__ocelliTestFlags === undefined), true,
           "the unarmed page armed from the wrong-uid query flag");
       } finally { await unarmedFlag.close(); }
-      const unarmedProbe = await browser.newPage({ viewport: { width: 1100, height: 800 } });
+      const unarmedProbe = await newRemoteObservationPage(browser, { viewport: { width: 1100, height: 800 } });
       try {
         await unarmedProbe.goto(origin + "/?ocelli-test-probe-adapter");
         assert.equal(await unarmedProbe.evaluate(() =>
@@ -1808,7 +1895,7 @@ async function main() {
       // fails decode is not what answers. The status names the code and the
       // previously drawn local frame is retained byte-identically. The flag
       // is one shot: the next Display stages the valid pair and shows it.
-      const wrongPage = await armedBrowser.newPage({ viewport: { width: 1100, height: 800 } });
+      const wrongPage = await newRemoteObservationPage(armedBrowser, { viewport: { width: 1100, height: 800 } });
       wrongPage.setDefaultTimeout(30000);
       const wrongErrors = [];
       wrongPage.on("pageerror", (error) => { wrongErrors.push(error.message); console.error("page error", error.message); });
@@ -1858,7 +1945,7 @@ async function main() {
       // the render stage, the counted wrapper makes one real attempt, and
       // the worker's own counters read 1 and 0. The control does not need
       // an adapter to resolve.
-      const probePage = await armedBrowser.newPage({ viewport: { width: 1100, height: 800 } });
+      const probePage = await newRemoteObservationPage(armedBrowser, { viewport: { width: 1100, height: 800 } });
       probePage.setDefaultTimeout(30000);
       await probePage.goto(armedOrigin + "/?ocelli-test-probe-adapter");
       assert.equal(await probePage.evaluate(() => window.__ocelliTestArming === true
@@ -1891,7 +1978,10 @@ async function main() {
         finally { await stopViewer(armedViewer.child); }
       }
     }
-    console.log(JSON.stringify({ scope: "actual normal workers and WASM, CPU canvas single and multiframe controls", observations }));
+    const summary = JSON.stringify({ scope: "actual normal workers and WASM, CPU canvas single and multiframe controls", observations });
+    if (receipt) await receipt.finish(windowGestures, upstream.requests, summary);
+    await maskReceipt?.finish(upstream.requests);
+    console.log(summary);
   } finally {
     try { if (browser) await browser.close(); }
     finally {

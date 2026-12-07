@@ -499,7 +499,9 @@ impl CpuRaster {
     /// after the samples land there and before `write_color`, so the final
     /// byte sink stays the only clip and a stored 300 can still window to
     /// 129 instead of pre-clipping to 255 first. A skipped identity window
-    /// writes nothing. The window is one per-call value: no second transform,
+    /// writes nothing. An exact one-to-one settled Nearest draw with that
+    /// window and no mask reads the validated triples directly. The window
+    /// is one per-call value: no second transform,
     /// no full-frame cache and no render-loop allocation are introduced, and
     /// the stored samples stay byte-identical and unclipped.
     ///
@@ -535,6 +537,32 @@ impl CpuRaster {
         if let Some(done) = gated {
             return Ok(done);
         }
+        let (map, unit_grid) = view
+            .canvas_to_index_with_grid_match(source[0], source[1])
+            .map_err(|CoordinateError::Singular| RasterError::Singular)?;
+        if unit_grid
+            && matches!(quality, RasterQuality::Settled { .. })
+            && target == source
+            && target == self.device
+            && self.dpr.to_bits() == 1.0_f64.to_bits()
+            && self.interpolation == Interpolation::Nearest
+            && self.mask.is_none()
+            && window.is_identity()
+        {
+            // The source and output checks established exact group lengths.
+            // At DPR one the settled device centres are CSS centres, and the
+            // exact grid match maps each centre to its corresponding texel.
+            let (rgba, _) = out.as_chunks_mut::<4>();
+            let (rgb, _) = stored.as_chunks::<3>();
+            for (slot, [r, g, b]) in rgba.iter_mut().zip(rgb) {
+                *slot = rgba_from_rgb(Rgb {
+                    r: r.0,
+                    g: g.0,
+                    b: b.0,
+                });
+            }
+            return Ok(self.finish(target, quality));
+        }
         {
             let Some(destination) = self.rgb_scratch.get_mut(..pixels) else {
                 return Err(RasterError::Extent);
@@ -559,7 +587,6 @@ impl CpuRaster {
             // byte sink. A skipped identity window writes nothing here.
             window.apply_in_place(destination);
         }
-        let map = index_map(view, source)?;
         self.write_color(source, target, &map, out)?;
         Ok(self.finish(target, quality))
     }
@@ -1545,25 +1572,14 @@ fn css_of(pixel: u32, target: u32, device: u32, dpr: f64) -> Result<f64, RasterE
 /// and the Nearest display provider both select their texel through this
 /// one rule, so the corner-origin floor exists once.
 #[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn texel_of(image: f64, limit: u32) -> Option<u32> {
-    if !image.is_finite() || image < 0.0 {
+    if !image.is_finite() || image < 0.0 || image >= f64::from(limit) {
         return None;
     }
-    let limit_f = f64_from_u32(limit);
-    if image >= limit_f {
-        return None;
-    }
-    let mut lo = 0_u32;
-    let mut hi = limit;
-    while lo.saturating_add(1) < hi {
-        let mid = lo + (hi - lo) / 2;
-        if f64_from_u32(mid) <= image {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    Some(lo)
+    // The finite 0 <= image < limit check uses an exact f64 representation of
+    // the u32 limit. The cast fits, and truncation gives the floor here.
+    Some(image as u32)
 }
 
 fn source_extent(source: [u32; 2]) -> Result<(), RasterError> {
@@ -1638,7 +1654,78 @@ fn f64_from_u32(value: u32) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::byte_from_channel;
+    use super::{
+        ColourWindow, CpuRaster, RasterGrid, RasterQuality, Rgb, Stored, View, byte_from_channel,
+        texel_of,
+    };
+
+    #[test]
+    fn only_settled_nearest_grid_draw_bypasses_the_rgb_scratch() {
+        for (interpolation, settled, uses_scratch) in
+            [(0, true, false), (1, true, true), (0, false, true)]
+        {
+            let mut raster =
+                CpuRaster::open(1.0, 1.0, 1.0).unwrap_or_else(|error| unreachable!("{error:?}"));
+            assert!(raster.set_interpolation(interpolation).is_ok());
+            assert!(raster.reserve_source(1, 1).is_ok());
+            let quality = if settled {
+                RasterQuality::Settled {
+                    generation: raster.generation(),
+                }
+            } else {
+                RasterQuality::Interacting
+            };
+            let pixel = Rgb {
+                r: 12.0,
+                g: 23.0,
+                b: 34.0,
+            };
+            let mut out = [0; 4];
+            assert!(
+                raster
+                    .raster_converted_rgb_into(
+                        &View::new(),
+                        &ColourWindow::initial(),
+                        &[Stored(pixel.r), Stored(pixel.g), Stored(pixel.b)],
+                        RasterGrid {
+                            source: [1, 1],
+                            target: [1, 1]
+                        },
+                        quality,
+                        &mut out,
+                    )
+                    .is_ok()
+            );
+            assert_eq!(out, [12, 23, 34, 255]);
+            let scratch = if uses_scratch { pixel } else { Rgb::BLACK };
+            assert_eq!(raster.rgb_scratch.as_slice(), &[scratch]);
+        }
+    }
+
+    #[test]
+    fn nearest_texel_floors_at_integer_and_u32_limits() {
+        let upper = f64::from(u32::MAX);
+        for (point, limit, expected) in [
+            (-0.0, 2, Some(0)),
+            (0.0_f64.next_down(), 2, None),
+            (0.0, 0, None),
+            (1.0_f64.next_down(), 2, Some(0)),
+            (1.0, 2, Some(1)),
+            (1.0_f64.next_up(), 2, Some(1)),
+            (2.0, 2, None),
+            (upper.next_down(), u32::MAX, Some(u32::MAX - 1)),
+            (upper, u32::MAX, None),
+            (f64::NAN, u32::MAX, None),
+            (f64::INFINITY, u32::MAX, None),
+            (f64::NEG_INFINITY, u32::MAX, None),
+        ] {
+            assert_eq!(
+                texel_of(point, limit),
+                expected,
+                "point {point}, limit {limit}"
+            );
+        }
+    }
 
     #[test]
     fn non_finite_channels_keep_the_final_byte_policy() {

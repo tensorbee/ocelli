@@ -74,6 +74,43 @@ class Mpeg2WorkerFeatureSet(unittest.TestCase):
             problems)
 
 
+class LazyDicomReaders(unittest.TestCase):
+    def test_parser_is_owned_by_the_two_named_features(self):
+        manifest = d.load(d.WASM_CRATE)
+        for worker in d.DICOM_READER_FEATURES:
+            self.assertEqual(manifest["features"][worker], ["dep:ocelli-dicom"])
+        self.assertEqual(d.check_features(manifest), [])
+
+    def test_renderer_or_alternate_entry_is_refused(self):
+        for worker in d.DICOM_READER_FEATURES:
+            with self.subTest(worker=worker):
+                manifest = d.load(d.WASM_CRATE)
+                manifest["features"][worker].append("render-worker")
+                manifest["features"]["extras"] = [worker]
+                self.assertIn(f"{worker} must enable only ocelli-dicom",
+                              d.check_features(manifest))
+                self.assertIn(f"feature extras enables {worker} from outside its route",
+                              d.check_features(manifest))
+
+    def test_reader_graph_has_parser_and_no_codec_or_renderer(self):
+        graph = "ocelli-wasm v0.1.0\nocelli-dicom v0.1.0\n"
+        for worker in d.DICOM_READER_FEATURES:
+            with self.subTest(worker=worker):
+                self.assertEqual(d.classify_dicom_reader_graph(worker, 0, graph), [])
+                self.assertIn(f"{worker} links crates outside the reviewed route: ocelli-codec, wgpu",
+                              d.classify_dicom_reader_graph(
+                                  worker, 0, graph + "ocelli-codec v0.1.0\nwgpu v30.0.1\n"))
+
+    def test_failed_graph_and_graph_without_parser_are_distinct(self):
+        graph = "ocelli-wasm v0.1.0\n"
+        for worker in d.DICOM_READER_FEATURES:
+            with self.subTest(worker=worker):
+                self.assertEqual(d.classify_dicom_reader_graph(worker, 1, graph),
+                                 [f"{worker} graph did not resolve"])
+                self.assertEqual(d.classify_dicom_reader_graph(worker, 0, graph),
+                                 [f"{worker} does not link the parser"])
+
+
 class VolumeWorkerFeatureSet(unittest.TestCase):
     """F-203's volume-worker feature: the exact set in the decode-worker's
     pattern, and the manifest loop's acceptance beside the two video

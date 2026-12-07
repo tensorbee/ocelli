@@ -10,8 +10,9 @@
 use dicom_core::dictionary::{DataDictionary, DataDictionaryEntry, VirtualVr};
 use dicom_object::StandardDataDictionary;
 use ocelli_dicom::{
-    CONFORMANCE_SCOPE, CharacterClass, ConformanceReport, ConformanceRule, Measure, ModuleScope,
-    Tag, VmVr, check_conformance, open_frame, parse_part10, vm_entries,
+    CONFORMANCE_SCOPE, CharacterClass, ConformanceReport, ConformanceReportLimit, ConformanceRule,
+    Measure, ModuleScope, Tag, VmVr, check_conformance, check_conformance_json_bounded, open_frame,
+    parse_part10, vm_entries,
 };
 
 const CT_UID: &str = "1.2.840.10008.5.1.4.1.1.2";
@@ -2835,5 +2836,75 @@ fn an_empty_ob_element_raises_no_finding() {
             .all(|finding| finding.tag != Tag(0x0042, 0x0011)),
         "{}",
         describe(&report)
+    );
+}
+
+#[test]
+fn bounded_conformance_keeps_native_json_for_existing_fixtures() {
+    for fixture in fixtures() {
+        let parsed = require(parse_part10(&encode(&fixture)));
+        let bounded = require(check_conformance_json_bounded(&parsed, None));
+        assert_eq!(
+            bounded,
+            check_conformance(&parsed).to_json(),
+            "{}",
+            fixture.name
+        );
+    }
+}
+
+fn series_of_bad_code_values(items: usize, depth: usize, base: Vec<El>) -> Fixture {
+    // PS3.5 6.2 and 7.5. One TAB violates the SH repertoire in each item
+    // of the explicit-VR sequence. The wrapper sequences add path depth
+    // without adding findings. No fixture includes patient data.
+    let bad_code = text((0x0008, 0x0100), *b"SH", "ABC\t");
+    let tag = (0x0054, 0x0410);
+    let mut nested = sequence(tag, &vec![vec![bad_code]; items]);
+    for _ in 1..depth {
+        nested = sequence(tag, &[vec![nested]]);
+    }
+    fix("browser-report-limits", CT_UID, changed(base, nested))
+}
+
+#[test]
+fn bounded_conformance_refuses_only_after_the_last_allowed_finding() {
+    for (items, want) in [(4096, None), (4097, Some(ConformanceReportLimit::Findings))] {
+        let fixture = series_of_bad_code_values(items, 1, ct_elements());
+        let parsed = require(parse_part10(&encode(&fixture)));
+        let native = check_conformance(&parsed);
+        assert_eq!(native.findings().len(), items);
+        let bounded = check_conformance_json_bounded(&parsed, None);
+        if let Some(limit) = want {
+            assert_eq!(bounded, Err(limit));
+        } else {
+            assert_eq!(require(bounded), native.to_json());
+        }
+    }
+
+    // PS3.3 C.7.6.1 and C.7.6.2. An omitted Rows tag produces a presence
+    // finding after the nested items have consumed the entire budget.
+    let fixture = series_of_bad_code_values(4096, 1, without(ct_elements(), (0x0028, 0x0010)));
+    let parsed = require(parse_part10(&encode(&fixture)));
+    assert_eq!(check_conformance(&parsed).findings().len(), 4097);
+    assert_eq!(
+        check_conformance_json_bounded(&parsed, None),
+        Err(ConformanceReportLimit::Findings)
+    );
+}
+
+#[test]
+fn bounded_conformance_refuses_oversized_json_below_the_finding_limit() {
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
+    // PS3.5 7.5. The same rule finding path repeats through 20 SQ levels,
+    // which is inside the parser's supported depth and large enough to
+    // exceed the JSON cap without encountering the findings cap.
+    let fixture = series_of_bad_code_values(4000, 20, ct_elements());
+    let parsed = require(parse_part10(&encode(&fixture)));
+    let native = check_conformance(&parsed);
+    assert_eq!(native.findings().len(), 4000);
+    assert!(native.to_json().len() > MAX_BYTES);
+    assert_eq!(
+        check_conformance_json_bounded(&parsed, None),
+        Err(ConformanceReportLimit::JsonBytes)
     );
 }

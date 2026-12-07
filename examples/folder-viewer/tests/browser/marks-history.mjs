@@ -139,6 +139,7 @@ import { createServer } from "node:net";
 import { ensureViewerBinary, longEl, shortEl, startViewer, stopViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
 import { startSyntheticDicomweb } from "./dicomweb.mjs";
+import { createUndoRedoReceipt, observeUndoRedoState, undoControl, redoControl, eraseControl } from "./undo-redo-case-receipts.mjs";
 
 export const SYNTHETIC_STATUS = "Synthetic study, not a patient. 1 series.";
 
@@ -3719,11 +3720,127 @@ async function problemsOf(seen) {
 // the recorded one. The residual idle handles the runs leave, the keep-alive
 // sockets of the fetches and the viewer mid-kill, would otherwise hold node
 // open long after the verdict is known.
+async function observeFolderUndoRedo(browser, server, receipt) {
+  const folder = mkdtempSync(join(tmpdir(), "ocelli-f284-folder-history-"));
+  const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+  page.setDefaultTimeout(30000);
+  try {
+    writeFileSync(join(folder, "history.dcm"), isotropicImage("2.25.2861", "2.25.2860", "2.25.2862"));
+    await page.goto(server.url);
+    const [chooser] = await Promise.all([page.waitForEvent("filechooser"), page.locator("#source-folder").click()]);
+    await chooser.setFiles(folder);
+    await page.waitForFunction(() => {
+      const vp = activeViewport(), image = vp?.paintedImage;
+      return image?.file.name === "history.dcm" && vp.paintedRaster && annState && !annState.undo.length;
+    });
+    const states = [];
+    const record = async name => {
+      await settled(page);
+      states.push(await observeUndoRedoState(page, name));
+    };
+    await record("open");
+    await page.locator("#tool-length").click();
+    await drag(page, [15, 20], [15, 37]);
+    await record("length");
+    await page.locator("#tool-rect").click();
+    await drag(page, [41, 24], [52, 37]);
+    await record("region");
+    await click(page, [15, 28]);
+    await drag(page, [15, 37], [23, 37]);
+    await record("move");
+    const eraser = await receipt.reach(page, eraseControl);
+    await page.locator(eraseControl).click();
+    await click(page, [52, 30]);
+    await record("erase");
+    await undoKey(page);
+    await record("undo-erase-key");
+    await undoKey(page);
+    await record("undo-move-key");
+    await redoKey(page);
+    await record("redo-move-key");
+    const undo = await receipt.reach(page, undoControl);
+    await page.locator(undoControl).click();
+    await record("undo-button");
+    const redo = await receipt.reach(page, redoControl);
+    await page.locator(redoControl).click();
+    await record("redo-button");
+    return receipt.packet({ actions: [undo, redo], states }, eraser);
+  } finally {
+    await page.close();
+    rmSync(folder, { recursive: true, force: true });
+  }
+}
+
+async function observeFolderSculpt(browser, server, runId, binary) {
+  const { createFolderSculptReceipt, observeSculptMeasure, observeSculptState, sculptControl } = await import("./folder-sculpt-case-receipts.mjs");
+  const folder = mkdtempSync(join(tmpdir(), "ocelli-f284-folder-sculpt-"));
+  let page;
+  try {
+    writeFileSync(join(folder, "history.dcm"), isotropicImage("2.25.2861", "2.25.2860", "2.25.2862"));
+    const receipt = await createFolderSculptReceipt(runId, binary, server.url);
+    page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    page.setDefaultTimeout(30000);
+    await page.goto(server.url);
+    const folderAction = await receipt.reach(page, "#source-folder");
+    const [chooser] = await Promise.all([page.waitForEvent("filechooser"), page.locator("#source-folder").click()]);
+    await chooser.setFiles(folder);
+    await page.waitForFunction(() => {
+      const vp = activeViewport();
+      return vp?.paintedImage?.file.name === "history.dcm" && vp.paintedRaster && annState && !annState.undo.length;
+    });
+
+    await page.locator("#tool-contour").click();
+    const [x, y] = await client(page, 24, 24);
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    for (const [a, b] of [[36, 24], [36, 36], [24, 36], [24, 24]]) {
+      const point = await client(page, a, b);
+      await page.mouse.move(...point, { steps: 4 });
+    }
+    await page.mouse.up();
+    await settled(page);
+    const before = await observeSculptState(page);
+    const rasterBefore = JSON.parse(await canvasBytes(page));
+    const action = await receipt.reach(page, sculptControl);
+    await page.locator(sculptControl).click();
+
+    // Start just inside the upper left corner and move across its top edge.
+    // Base the press on the actual drawn vertex after browser rounding.
+    const [left, top] = before.points[0];
+    const measureUrl = new URL("/measure", server.url).href;
+    const measured = page.waitForResponse(response => {
+      if (response.url() !== measureUrl) return false;
+      const measure = observeSculptMeasure(response, server.url);
+      return measure.sameOrigin && measure.path === "/measure" && measure.method === "POST" &&
+        measure.status === 200 && measure.held === before.owner.held && measure.frame === String(before.owner.frame) &&
+        measure.shape === "freeform";
+    });
+    const [measure] = await Promise.all([measured, nudge(page, [left + 0.75, top + 1.5], [0, -1.4])]);
+    await settled(page);
+    const pushed = await observeSculptState(page);
+    const rasterAfter = JSON.parse(await canvasBytes(page));
+    await undoKey(page);
+    await settled(page);
+    const undone = await observeSculptState(page);
+    await redoKey(page);
+    await settled(page);
+    const redone = await observeSculptState(page);
+    await receipt.finish({ folderAction, action, before, pushed, undone, redone, rasterBefore, rasterAfter,
+      measure: observeSculptMeasure(measure, server.url) });
+  } finally {
+    try { await page?.close(); }
+    finally { rmSync(folder, { recursive: true, force: true }); }
+  }
+}
+
 async function main() {
   const { chromium } = await loadPlaywright();
-  const binary = await ensureViewerBinary("release", true);
+  const runId = process.env.OCELLI_WORKFLOW_RECEIPTS_RUN;
+  const binary = runId ? process.env.OCELLI_WORKFLOW_RECEIPTS_BINARY : await ensureViewerBinary("release", true);
+  if (runId && (!binary || process.argv.length !== 2)) throw new Error("named history needs the fixed default invocation");
   const server = await startViewer(binary);
   const seen = [];
+  let packet;
   let failed = false;
   try {
     const browser = await chromium.launch({ headless: true });
@@ -3754,7 +3871,15 @@ async function main() {
     await observeHistoryGuards(page, seen);
     await observeLoadEntry(page, seen);
     await observeInflightReplies(page, seen);
-    await browser.close();
+    try {
+      if (runId) {
+        const receipt = await createUndoRedoReceipt(runId, binary, server.url);
+        packet = await observeFolderUndoRedo(browser, server, receipt);
+        await observeFolderSculpt(browser, server, runId, binary);
+      }
+    } finally {
+      await browser.close();
+    }
     await observeAbsentBuild(server.url, chromium, seen);
     await observeRemote(chromium, binary, seen);
     const problems = await problemsOf(seen);
@@ -3763,6 +3888,7 @@ async function main() {
       failed = true;
     } else {
       for (const line of seen) console.log(line);
+      if (packet) console.log(packet);
       console.log("the eraser with its restored label, the sculptor, the undo and redo controls, the cap, the kind round trip with the save, load and recolour, the etdrs history and spacing, the unsaved kind, the history's study scope, the partly replaced load, the no-UID images, the etdrs laterality rebuild, the etdrs rebuild's own image, the entry kinds, the history guards, the one-entry load with its key images, the in-flight reply drops, the absent build and the remote refusals all behave as the plan states, and the drawn grey bytes are unchanged");
     }
   } catch (error) {

@@ -8,13 +8,14 @@
 use bytemuck::{Pod, Zeroable};
 use ocelli_core::{Display, Stored};
 use ocelli_pixel::{DIRECTION_COSINE_TOLERANCE, LutChain, Rgb};
+use ocelli_viewport::view::{View, f32_from_f64};
 use ocelli_volume::{FusionPlane, PlaneSample, Volume, VoxelKind, world_on_plane};
 use wgpu::util::DeviceExt;
 
 use crate::caps::Tier;
 use crate::colour::{byte_from_channel, display_index};
 use crate::gpu::GpuContext;
-use crate::graph::{Dirty, TABLE_INDEX_WGSL, Upload, aligned_row_bytes};
+use crate::graph::{Dirty, TABLE_INDEX_WGSL, Upload, ViewportId, aligned_row_bytes};
 use crate::probe::ResolvedAdapter;
 use crate::voi::{MODALITY_FOLD, ModalityRoute, VOI_WGSL, VoiParams, VoiParamsError};
 
@@ -48,6 +49,96 @@ pub struct FusionRequest<'a> {
     pub colormap_b: Option<&'a [Rgb]>,
     /// Shared plane.
     pub plane: &'a FusionPlane,
+}
+
+/// The configured device extent of the viewport that owns a fused image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FusionViewportTarget {
+    /// The graph row holding the cell's physical surface.
+    pub viewport: ViewportId,
+    /// Configured device-pixel width and height.
+    pub extent: [u32; 2],
+}
+
+impl FusionViewportTarget {
+    /// The fitted rectangle in device pixels, ordered x, y, width, height.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FusionError::Plane`] for an invalid or unrepresentable fit.
+    pub fn fitted_rect(self, plane: &FusionPlane) -> Result<[f32; 4], FusionError> {
+        let spacing = [plane.column_mm, plane.row_mm];
+        if self.extent.contains(&0)
+            || plane.width == 0
+            || plane.height == 0
+            || spacing
+                .iter()
+                .any(|value| !value.is_finite() || *value <= 0.0)
+        {
+            return Err(FusionError::Plane);
+        }
+        let [width, height] = self.extent.map(f64::from);
+        let mut view = View::default();
+        view.set_spacing(spacing[0], spacing[1]);
+        view.fit(width, height, plane.width, plane.height);
+        let (left, top) = view.offset(plane.width, plane.height);
+        let [fit_width, fit_height] = [
+            view.scale() * spacing[0] * f64::from(plane.width),
+            view.scale() * spacing[1] * f64::from(plane.height),
+        ];
+        let [x, y, right, bottom] = [
+            left.max(0.0),
+            top.max(0.0),
+            (left + fit_width).min(width),
+            (top + fit_height).min(height),
+        ]
+        .map(f32_from_f64);
+        let rect = [x, y, right - x, bottom - y];
+        if [left, top, fit_width, fit_height]
+            .iter()
+            .any(|value| !value.is_finite())
+            || rect[2] <= 0.0
+            || rect[3] <= 0.0
+        {
+            return Err(FusionError::Plane);
+        }
+        Ok(rect)
+    }
+}
+
+/// Correlates one admitted viewport fusion draw with the graph's presentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FusionViewportStamp(pub(crate) u64);
+
+/// Scalar facts for a fusion viewport's matched presentation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FusionPresentation {
+    /// Fitted content rectangle in device pixels, ordered x, y, width, height.
+    pub rect: [f32; 4],
+    /// Absent source samples on the output grid, ordered base then overlay.
+    pub absent: [u64; 2],
+}
+
+/// Why a request could not be staged for the live fusion viewport.
+#[derive(Debug, thiserror::Error, PartialEq)]
+pub enum FusionViewportError {
+    /// A different cell already owns the fusion binding.
+    #[error("a fusion viewport is already active")]
+    InUse,
+    /// The viewport does not own a surface with the requested extent.
+    #[error("the fusion viewport surface is unavailable")]
+    Surface,
+    /// The staged fusion resources do not fit beside the held resources.
+    #[error("fusion requires {required} bytes beside its resident sources, with {limit} available")]
+    Budget {
+        /// The peak bytes needed for this request.
+        required: u64,
+        /// The bytes available after the worker accounts for its residents.
+        limit: u64,
+    },
+    /// A common fusion input or provider error.
+    #[error(transparent)]
+    Fusion(#[from] FusionError),
 }
 
 /// Why a fusion frame was not published.
@@ -173,6 +264,12 @@ struct Bound {
 }
 
 #[derive(Clone, Copy, PartialEq)]
+enum FusionSamples {
+    Content([u64; 2]),
+    Resident([u64; 2]),
+}
+
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct FusionStamp {
     opacity_a: u32,
     opacity_b: u32,
@@ -181,8 +278,7 @@ pub(crate) struct FusionStamp {
     table_a: u64,
     table_b: u64,
     plane: FusionPlane,
-    samples_a: u64,
-    samples_b: u64,
+    samples: FusionSamples,
     geometry_a: u64,
     geometry_b: u64,
 }
@@ -278,6 +374,7 @@ impl FusionLedger {
             self.dirty,
             self.bound.as_ref().map(|bound| &bound.stamp),
             self.bound.as_ref().map(|bound| bound.uid.as_str()),
+            None,
         );
         match decision {
             Decision::Refuse(err) => Err(err),
@@ -306,6 +403,7 @@ pub(crate) fn decide(
     dirty: Dirty,
     bound_stamp: Option<&FusionStamp>,
     bound_uid: Option<&str>,
+    resident_sources: Option<[u64; 2]>,
 ) -> Decision {
     if tier == Tier::Cpu {
         return Decision::Refuse(FusionError::TierCUnavailable);
@@ -341,8 +439,15 @@ pub(crate) fn decide(
         table_a: table_hash(request.colormap_a),
         table_b: table_hash(request.colormap_b),
         plane: *request.plane,
-        samples_a: sample_hash(request.volume_a),
-        samples_b: sample_hash(request.volume_b),
+        samples: resident_sources.map_or_else(
+            || {
+                FusionSamples::Content([
+                    sample_hash(request.volume_a),
+                    sample_hash(request.volume_b),
+                ])
+            },
+            FusionSamples::Resident,
+        ),
         geometry_a: geometry_hash(request.volume_a),
         geometry_b: geometry_hash(request.volume_b),
     };
@@ -375,7 +480,7 @@ fn table_len_ok(table: Option<&[Rgb]>) -> bool {
     }
 }
 
-fn plane_fits_limit(width: u32, height: u32, max_texture_dimension_2d: u32) -> bool {
+pub(crate) fn plane_fits_limit(width: u32, height: u32, max_texture_dimension_2d: u32) -> bool {
     width <= max_texture_dimension_2d && height <= max_texture_dimension_2d
 }
 
@@ -531,9 +636,135 @@ pub(crate) struct FusionGpu {
     /// Bytes of one sample texel, including the zero lanes past `.r`.
     texel_bytes: u32,
     sample_uploads: u64,
+    absent: [u64; 2],
+}
+
+/// Presized copy from the two-pass fusion result into its cell surface.
+pub(crate) struct FusionSurfacePass {
+    pub(crate) target: FusionViewportTarget,
+    pub(crate) stamp: FusionViewportStamp,
+    pub(crate) drawn: Option<FusionViewportStamp>,
+    pub(crate) rect: [f32; 4],
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    source: wgpu::BindGroup,
+}
+
+impl FusionSurfacePass {
+    pub(crate) fn new(
+        ctx: &GpuContext,
+        format: wgpu::TextureFormat,
+        target: FusionViewportTarget,
+        stamp: FusionViewportStamp,
+        rect: [f32; 4],
+        view: &wgpu::TextureView,
+    ) -> Self {
+        let device = ctx.device();
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ocelli fusion surface source"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ocelli fusion surface layout"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ocelli fusion surface shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("volume_surface.wgsl").into()),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ocelli fusion surface copy"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vertex"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fragment"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let source = fusion_surface_source(device, &layout, view);
+        Self {
+            target,
+            stamp,
+            drawn: None,
+            rect,
+            layout,
+            pipeline,
+            source,
+        }
+    }
+
+    pub(crate) fn replace_source(&mut self, ctx: &GpuContext, view: &wgpu::TextureView) {
+        self.source = fusion_surface_source(ctx.device(), &self.layout, view);
+    }
+
+    pub(crate) fn encode(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ocelli fusion surface copy"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        let [x, y, width, height] = self.rect;
+        pass.set_viewport(x, y, width, height, 0.0, 1.0);
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.source, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
+fn fusion_surface_source(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("ocelli fusion surface source"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(view),
+        }],
+    })
 }
 
 impl FusionGpu {
+    pub(crate) fn output(&self) -> &wgpu::TextureView {
+        &self.output
+    }
+
     pub(crate) fn dirty(&self) -> Dirty {
         self.dirty
     }
@@ -548,6 +779,10 @@ impl FusionGpu {
 
     pub(crate) fn sample_uploads(&self) -> u64 {
         self.sample_uploads
+    }
+
+    pub(crate) fn absent(&self) -> [u64; 2] {
+        self.absent
     }
 
     pub(crate) fn matches_extent(&self, plane: &FusionPlane) -> bool {
@@ -856,6 +1091,7 @@ impl FusionGpu {
             height,
             texel_bytes,
             sample_uploads: 1,
+            absent: planes.absent,
         };
         commit_planes(
             ctx.queue(),
@@ -907,6 +1143,7 @@ impl FusionGpu {
                 planes,
             );
             self.sample_uploads = self.sample_uploads.saturating_add(1);
+            self.absent = planes.absent;
         }
         if let Some(tables) = tables.as_ref() {
             write_lut(ctx.queue(), &self.pet_lut, &tables.pet);
@@ -918,6 +1155,129 @@ impl FusionGpu {
         self.dirty.data = true;
         Ok(())
     }
+}
+
+/// The fusion-owned texture and explicit staging footprint. The caller
+/// already owns the cell surface. Its acquisition is shared with ordinary
+/// graph rendering and does not allocate another fusion surface.
+pub(crate) fn viewport_bytes(
+    adapter: &ResolvedAdapter,
+    tier: Tier,
+    held: Option<&FusionGpu>,
+    output: wgpu::TextureFormat,
+    plane: &FusionPlane,
+    change: Option<&FusionStamp>,
+) -> Result<Option<u64>, FusionError> {
+    let held_bytes = held.map_or(Some(0), |view| {
+        target_bytes(
+            view.width,
+            view.height,
+            view.texel_bytes,
+            view.output.texture().format(),
+        )
+    });
+    let Some(stamp) = change else {
+        return Ok(held_bytes);
+    };
+    let bytes = if let Some(view) = held.filter(|view| view.matches_extent(plane)) {
+        let repack = !same_samples(&view.stamp, stamp);
+        let tables_changed =
+            view.stamp.table_a != stamp.table_a || view.stamp.table_b != stamp.table_b;
+        working_bytes(
+            held_bytes,
+            Some(0),
+            plane.width,
+            plane.height,
+            view.texel_bytes,
+            repack,
+            tables_changed,
+        )
+    } else {
+        let texel_bytes = sample_texel_bytes(fusion_sample_format(adapter, tier)?)?;
+        let created = target_bytes(plane.width, plane.height, texel_bytes, output);
+        working_bytes(
+            held_bytes,
+            created,
+            plane.width,
+            plane.height,
+            texel_bytes,
+            true,
+            true,
+        )
+    };
+    Ok(bytes)
+}
+
+pub(crate) fn admit_viewport_bytes(
+    required: Option<u64>,
+    limit: u64,
+) -> Result<(), FusionViewportError> {
+    if required.is_none_or(|bytes| bytes > limit) {
+        return Err(FusionViewportError::Budget {
+            required: required.unwrap_or(u64::MAX),
+            limit,
+        });
+    }
+    Ok(())
+}
+
+fn target_bytes(
+    width: u32,
+    height: u32,
+    texel_bytes: u32,
+    output: wgpu::TextureFormat,
+) -> Option<u64> {
+    if output.block_dimensions() != (1, 1) {
+        return None;
+    }
+    let rgba16 = u64::from(wgpu::TextureFormat::Rgba16Float.block_copy_size(None)?);
+    let output = u64::from(output.block_copy_size(None)?);
+    let per_pixel = u64::from(texel_bytes)
+        .checked_mul(4)?
+        .checked_add(rgba16)?
+        .checked_add(output)?;
+    // Two RGBA8 LUTs, a one-texel R32 modality stand-in, a one-texel
+    // RGBA16Float front stand-in, and the buffers the bind groups hold.
+    let fixed = 2 * 1024
+        + 4
+        + rgba16
+        + u64::try_from(
+            2 * size_of::<VoiParams>() + 2 * size_of::<FusionParams>() + size_of::<ModalityRoute>(),
+        )
+        .ok()?;
+    u64::from(width)
+        .checked_mul(u64::from(height))?
+        .checked_mul(per_pixel)?
+        .checked_add(fixed)
+}
+
+fn working_bytes(
+    held: Option<u64>,
+    created: Option<u64>,
+    width: u32,
+    height: u32,
+    texel_bytes: u32,
+    repack: bool,
+    tables_changed: bool,
+) -> Option<u64> {
+    let mut total = held?.checked_add(created?)?;
+    if repack {
+        // Two dense f32 sample arrays and two dense f32 coverage arrays
+        // coexist with four aligned byte arrays. Allow one additional set
+        // of aligned rows for queue upload staging.
+        let pixels = u64::from(width).checked_mul(u64::from(height))?;
+        let dense = pixels.checked_mul(4 * 4)?;
+        let aligned = u64::from(aligned_row_bytes(width.checked_mul(texel_bytes)?)?);
+        let upload = aligned.checked_mul(u64::from(height))?.checked_mul(4 * 2)?;
+        total = total.checked_add(dense)?.checked_add(upload)?;
+    }
+    if tables_changed {
+        total = total.checked_add(2 * u64::try_from(size_of::<PackedTables>()).ok()?)?;
+    }
+    // Prepared uniform values and their staging copy, including on an
+    // opacity-only change. This bound does not include driver bookkeeping.
+    let uniforms = 2 * u64::try_from(size_of::<PreparedUniforms>()).ok()?;
+    total.checked_add(uniforms)
 }
 
 pub(crate) fn stage(
@@ -948,8 +1308,7 @@ pub(crate) fn stage(
 }
 
 fn same_samples(held: &FusionStamp, next: &FusionStamp) -> bool {
-    held.samples_a == next.samples_a
-        && held.samples_b == next.samples_b
+    held.samples == next.samples
         && held.geometry_a == next.geometry_a
         && held.geometry_b == next.geometry_b
         && held.plane == next.plane
@@ -1012,6 +1371,7 @@ struct PreparedPlanes {
     pet_presence: Vec<u8>,
     ct_stored: Vec<u8>,
     ct_presence: Vec<u8>,
+    absent: [u64; 2],
 }
 
 fn prepare_plane_samples(
@@ -1021,17 +1381,17 @@ fn prepare_plane_samples(
     texel_bytes: u32,
 ) -> Result<PreparedPlanes, FusionError> {
     let count = pixel_count(width, height)?;
-    let mut pet_samples = vec![0.0; count];
-    let mut pet_mask = vec![0.0; count];
-    let mut ct_samples = vec![0.0; count];
-    let mut ct_mask = vec![0.0; count];
-    fill_plane(
+    let mut pet_samples = filled_plane(count, 0.0)?;
+    let mut pet_mask = filled_plane(count, 0.0)?;
+    let mut ct_samples = filled_plane(count, 0.0)?;
+    let mut ct_mask = filled_plane(count, 0.0)?;
+    let overlay_absent = fill_plane(
         request.volume_b,
         request.plane,
         &mut pet_samples,
         &mut pet_mask,
     )?;
-    fill_plane(
+    let base_absent = fill_plane(
         request.volume_a,
         request.plane,
         &mut ct_samples,
@@ -1063,6 +1423,7 @@ fn prepare_plane_samples(
         pet_presence: pack_plane(width, height, row_bytes, texel_bytes, &pet_mask)?,
         ct_stored: pack_plane(width, height, row_bytes, texel_bytes, &ct_samples)?,
         ct_presence: pack_plane(width, height, row_bytes, texel_bytes, &ct_mask)?,
+        absent: [base_absent, overlay_absent],
     })
 }
 
@@ -1076,9 +1437,18 @@ fn pack_plane(
     let rows = usize::try_from(height).map_err(|_| FusionError::Plane)?;
     let stride = usize::try_from(row_bytes).map_err(|_| FusionError::Plane)?;
     let bytes = rows.checked_mul(stride).ok_or(FusionError::Plane)?;
-    let mut dst = vec![0_u8; bytes];
+    let mut dst = filled_plane(bytes, 0u8)?;
     pack_f32(&mut dst, width, height, row_bytes, texel_bytes, samples)?;
     Ok(dst)
+}
+
+fn filled_plane<T: Copy>(count: usize, value: T) -> Result<Vec<T>, FusionError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count)
+        .map_err(|_| FusionError::Unavailable)?;
+    values.resize(count, value);
+    Ok(values)
 }
 
 fn commit_planes(
@@ -1205,7 +1575,8 @@ fn fill_plane(
     plane: &FusionPlane,
     stored: &mut [f32],
     presence: &mut [f32],
-) -> Result<(), FusionError> {
+) -> Result<u64, FusionError> {
+    let mut absent = 0;
     let mut row = 0_u32;
     while row < plane.height {
         let mut column = 0_u32;
@@ -1214,7 +1585,10 @@ fn fill_plane(
             let index = pixel_index(column, row, plane.width)?;
             let (value, flag) = match volume.sample_world(point) {
                 PlaneSample::Present(value) => (value, 1.0_f32),
-                PlaneSample::Absent => (0.0, 0.0),
+                PlaneSample::Absent => {
+                    absent += 1;
+                    (0.0, 0.0)
+                }
             };
             let Some(slot) = stored.get_mut(index) else {
                 return Err(FusionError::Plane);
@@ -1228,7 +1602,7 @@ fn fill_plane(
         }
         row = row.saturating_add(1);
     }
-    Ok(())
+    Ok(absent)
 }
 
 fn pixel_count(width: u32, height: u32) -> Result<usize, FusionError> {
@@ -1533,6 +1907,277 @@ mod format_decision {
     use crate::caps::Tier;
     use ocelli_pixel::Rgb;
 
+    #[test]
+    fn fused_plane_absence_counts_match_the_ordered_packed_masks() -> Result<(), FusionError> {
+        use super::{FusionRequest, prepare_plane_samples};
+        use ocelli_core::Pt;
+        use ocelli_pixel::{
+            LutChain, ModalityTransform, PhotometricInterpretation, PresentationLutEvidence,
+            VoiFunction, VoiTransform,
+        };
+        use ocelli_volume::{
+            FrameOfReferenceUid, FusionPlane, Level, SlicePresence, Volume, VoxelKind, VoxelStore,
+        };
+
+        let dims = [2, 2, 2];
+        let spacing = [1.0; 3];
+        let empty = || Volume {
+            dims,
+            spacing,
+            origin: Pt::new(0.0, 0.0, 0.0),
+            direction: glam::DMat3::IDENTITY,
+            voxel: VoxelKind::U8,
+            data: VoxelStore::new(dims, VoxelKind::U8),
+            levels: vec![Level {
+                dims,
+                spacing,
+                offset: 0,
+            }],
+            present: SlicePresence::new(2),
+            order: Vec::new(),
+        };
+        let mut base = empty();
+        base.place(0, &[0, 1, 2, 3])
+            .map_err(|_| FusionError::Plane)?;
+        let overlay = empty();
+        let frame = FrameOfReferenceUid("2.25.254".to_owned());
+        let modality =
+            ModalityTransform::new(None, Some(1.0), Some(0.0)).map_err(|_| FusionError::Plane)?;
+        let voi = VoiTransform::new(
+            None,
+            &[1.0],
+            &[2.0],
+            0,
+            VoiFunction::LinearExact,
+            0.0,
+            255.0,
+        )
+        .map_err(|_| FusionError::Plane)?;
+        let chain = LutChain::new(
+            modality,
+            voi,
+            PhotometricInterpretation::Monochrome2,
+            PresentationLutEvidence::Absent,
+        )
+        .map_err(|_| FusionError::Plane)?;
+        let plane = FusionPlane {
+            origin: Pt::new(0.0, 0.0, 0.0),
+            row_dir: (1.0, 0.0, 0.0),
+            column_dir: (0.0, 1.0, 0.0),
+            column_mm: 1.0,
+            row_mm: 1.0,
+            width: 2,
+            height: 2,
+        };
+        let request = FusionRequest {
+            volume_a: &base,
+            frame_a: &frame,
+            volume_b: &overlay,
+            frame_b: &frame,
+            chain_a: &chain,
+            chain_b: &chain,
+            opacity_a: 1.0,
+            opacity_b: 0.5,
+            colormap_a: None,
+            colormap_b: None,
+            plane: &plane,
+        };
+        let packed = prepare_plane_samples(&request, 2, 2, 4)?;
+        assert_eq!(packed.absent, [0, 4]);
+        // The first stored sample is zero, but its presence lane is one.
+        assert_eq!(
+            packed.ct_stored.get(..4),
+            Some(0.0_f32.to_le_bytes().as_slice())
+        );
+        assert_eq!(
+            packed.ct_presence.get(..4),
+            Some(1.0_f32.to_le_bytes().as_slice())
+        );
+        assert_eq!(
+            packed.pet_presence.get(..4),
+            Some(0.0_f32.to_le_bytes().as_slice())
+        );
+        let swapped = FusionRequest {
+            volume_a: &overlay,
+            volume_b: &base,
+            ..request
+        };
+        assert_eq!(prepare_plane_samples(&swapped, 2, 2, 4)?.absent, [4, 0]);
+
+        let shifted = FusionPlane { width: 3, ..plane };
+        let partial = FusionRequest {
+            plane: &shifted,
+            ..request
+        };
+        assert_eq!(prepare_plane_samples(&partial, 3, 2, 4)?.absent, [2, 6]);
+        let halfway = FusionPlane {
+            origin: Pt::new(0.0, 0.0, 0.5),
+            ..plane
+        };
+        let both_missing = FusionRequest {
+            plane: &halfway,
+            ..request
+        };
+        assert_eq!(
+            prepare_plane_samples(&both_missing, 2, 2, 4)?.absent,
+            [4, 4]
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an equipped adapter for the fused alpha readback"]
+    fn fusion_gpu_omits_each_absent_source_and_keeps_both_absent_transparent()
+    -> Result<(), FusionError> {
+        use super::{Decision, Dirty, FusionRequest, decide, stage};
+        use ocelli_core::Pt;
+        use ocelli_pixel::{
+            LutChain, ModalityTransform, PhotometricInterpretation, PresentationLutEvidence,
+            VoiFunction, VoiTransform,
+        };
+        use ocelli_volume::{
+            FrameOfReferenceUid, FusionPlane, Level, SlicePresence, Volume, VoxelKind, VoxelStore,
+        };
+
+        let started = std::time::Instant::now();
+        let mut clock = || u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let adapter =
+            pollster::block_on(crate::resolve_adapter(crate::TierRequest::Auto, &mut clock))
+                .ok_or(FusionError::Unavailable)?;
+        let tier = adapter.resolution().caps.tier;
+        let context = pollster::block_on(adapter.open()).map_err(|_| FusionError::Unavailable)?;
+        let dims = [2, 2, 1];
+        let spacing = [1.0; 3];
+        let volume = || Volume {
+            dims,
+            spacing,
+            origin: Pt::new(0.0, 0.0, 0.0),
+            direction: glam::DMat3::IDENTITY,
+            voxel: VoxelKind::U8,
+            data: VoxelStore::new(dims, VoxelKind::U8),
+            levels: vec![Level {
+                dims,
+                spacing,
+                offset: 0,
+            }],
+            present: SlicePresence::new(1),
+            order: Vec::new(),
+        };
+        let mut present = volume();
+        present.place(0, &[5; 4]).map_err(|_| FusionError::Plane)?;
+        let absent = volume();
+        let frame = FrameOfReferenceUid("2.25.254".to_owned());
+        let modality =
+            ModalityTransform::new(None, Some(1.0), Some(0.0)).map_err(|_| FusionError::Plane)?;
+        let voi = VoiTransform::new(None, &[2.0], &[2.0], 0, VoiFunction::Linear, 0.0, 255.0)
+            .map_err(|_| FusionError::Plane)?;
+        let chain = LutChain::new(
+            modality,
+            voi,
+            PhotometricInterpretation::Monochrome2,
+            PresentationLutEvidence::Absent,
+        )
+        .map_err(|_| FusionError::Plane)?;
+        let plane = FusionPlane {
+            origin: Pt::new(0.0, 0.0, 0.0),
+            row_dir: (1.0, 0.0, 0.0),
+            column_dir: (0.0, 1.0, 0.0),
+            column_mm: 1.0,
+            row_mm: 1.0,
+            width: 2,
+            height: 2,
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let device = context.device();
+        for (back, front, missing, pixel) in [
+            (&present, &absent, [0, 4], [191, 191, 191, 255]),
+            (&absent, &present, [4, 0], [64, 64, 64, 255]),
+            (&absent, &absent, [4, 4], [0, 0, 0, 0]),
+        ] {
+            let request = FusionRequest {
+                volume_a: back,
+                frame_a: &frame,
+                volume_b: front,
+                frame_b: &frame,
+                chain_a: &chain,
+                chain_b: &chain,
+                opacity_a: 0.75,
+                opacity_b: 0.25,
+                colormap_a: None,
+                colormap_b: None,
+                plane: &plane,
+            };
+            let Decision::Encode(stamp) = decide(tier, &request, Dirty::full(), None, None, None)
+            else {
+                return Err(FusionError::Unavailable);
+            };
+            let mut slot = None;
+            stage(
+                &context, &adapter, tier, &mut slot, format, &request, *stamp,
+            )?;
+            let view = slot.as_mut().ok_or(FusionError::Unavailable)?;
+            assert_eq!(view.absent(), missing);
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("fused absence pixel readback"),
+                size: 512,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            assert_eq!(view.encode(&mut encoder), 2);
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: view.output().texture(),
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(2),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: 2,
+                    height: 2,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let submission = context.queue().submit(std::iter::once(encoder.finish()));
+            let view = buffer.slice(..);
+            let (send, receive) = std::sync::mpsc::channel();
+            view.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = send.send(result);
+            });
+            let deadline = std::time::Duration::from_secs(10);
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: Some(deadline),
+                })
+                .map_err(|_| FusionError::Unavailable)?;
+            receive
+                .recv_timeout(deadline)
+                .map_err(|_| FusionError::Unavailable)?
+                .map_err(|_| FusionError::Unavailable)?;
+            let data = view
+                .get_mapped_range()
+                .map_err(|_| FusionError::Unavailable)?;
+            for offset in [0, 4, 256, 260] {
+                assert_eq!(
+                    data.get(offset..offset + 4),
+                    Some(pixel.as_slice()),
+                    "mask counts {missing:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn sampleable() -> wgpu::TextureFormatFeatures {
         wgpu::TextureFormatFeatures {
             allowed_usages: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
@@ -1545,6 +2190,105 @@ mod format_decision {
             allowed_usages: wgpu::TextureUsages::COPY_SRC,
             flags: wgpu::TextureFormatFeatureFlags::empty(),
         }
+    }
+
+    #[test]
+    fn a_new_residency_does_not_reuse_the_previous_fusion_sample_binding() {
+        use super::{FusionSamples, FusionStamp, same_samples};
+        use ocelli_volume::FusionPlane;
+
+        let voi = super::VoiParams {
+            center: 40.0,
+            width: 400.0,
+            slope: 1.0,
+            intercept: 0.0,
+            ymin: 0.0,
+            ymax: 255.0,
+            fn_kind: 1,
+            invert: 0,
+        };
+        let base = FusionStamp {
+            opacity_a: 1.0_f32.to_bits(),
+            opacity_b: 0.5_f32.to_bits(),
+            voi_a: voi,
+            voi_b: voi,
+            table_a: 0,
+            table_b: 0,
+            plane: FusionPlane {
+                origin: ocelli_core::Pt::new(0.0, 0.0, 0.0),
+                row_dir: (1.0, 0.0, 0.0),
+                column_dir: (0.0, 1.0, 0.0),
+                column_mm: 1.0,
+                row_mm: 1.0,
+                width: 1,
+                height: 1,
+            },
+            samples: FusionSamples::Resident([10, 11]),
+            geometry_a: 13,
+            geometry_b: 14,
+        };
+        let warm = FusionStamp {
+            opacity_b: 0.25_f32.to_bits(),
+            ..base
+        };
+        let replacement = FusionStamp {
+            samples: FusionSamples::Resident([10, 12]),
+            ..warm
+        };
+        assert!(same_samples(&base, &warm));
+        assert!(!same_samples(&base, &replacement));
+        assert!(!same_samples(
+            &base,
+            &FusionStamp {
+                samples: FusionSamples::Content([10, 11]),
+                ..base
+            },
+        ));
+    }
+
+    #[test]
+    fn fusion_budget_counts_aligned_coverage_and_keeps_the_held_output_charged() {
+        use super::{FusionViewportError, admit_viewport_bytes, target_bytes, working_bytes};
+
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let held = target_bytes(65, 2, 4, format);
+        // 130 pixels, 4 float planes, one RGBA16Float window and one RGBA8
+        // output. The fixed LUT, dummy images and uniform buffers cost 2172.
+        assert_eq!(held, Some(130 * 28 + 2172));
+
+        let cold = working_bytes(Some(0), held, 65, 2, 4, true, true);
+        // The 260-byte upload rows align to 512. Both the four packed
+        // planes and their queue staging overlap the dense arrays.
+        let peak = 5812 + 130 * 16 + 8 * 512 * 2 + 4096 + 192;
+        assert_eq!(cold, Some(peak));
+        assert_eq!(admit_viewport_bytes(cold, peak), Ok(()));
+        assert_eq!(
+            admit_viewport_bytes(cold, peak - 1),
+            Err(FusionViewportError::Budget {
+                required: peak,
+                limit: peak - 1
+            })
+        );
+
+        let warm = working_bytes(held, Some(0), 65, 2, 4, false, false);
+        assert_eq!(
+            warm,
+            Some(5812 + 192),
+            "only the warm uniforms need staging"
+        );
+        let resized = target_bytes(3, 2, 8, format);
+        assert_eq!(
+            resized,
+            Some(6 * 44 + 2172),
+            "Tier B may widen each float texel"
+        );
+        let replacement = working_bytes(held, resized, 3, 2, 8, true, true);
+        assert_eq!(
+            replacement,
+            Some(5812 + 2436 + 6 * 16 + 8 * 256 * 2 + 4096 + 192)
+        );
+        assert!(working_bytes(Some(0), Some(0), u32::MAX, u32::MAX, 16, true, false).is_none());
+        assert!(admit_viewport_bytes(None, u64::MAX).is_err());
     }
 
     #[test]

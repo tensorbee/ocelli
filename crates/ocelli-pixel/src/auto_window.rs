@@ -81,13 +81,14 @@ impl PartialEq for StoredRange {
     }
 }
 
-fn padding_contains(padding: Option<StoredRange>, sample: Stored) -> bool {
-    let Some(range) = padding else {
-        return false;
-    };
-    let low = range.low.0.min(range.high.0);
-    let high = range.low.0.max(range.high.0);
-    sample.0 >= low && sample.0 <= high
+impl StoredRange {
+    /// Whether `sample` is inside the inclusive stored-space range.
+    #[must_use]
+    pub fn contains(self, sample: Stored) -> bool {
+        let low = self.low.0.min(self.high.0);
+        let high = self.low.0.max(self.high.0);
+        sample.0 >= low && sample.0 <= high
+    }
 }
 
 fn padding_is_valid(padding: Option<StoredRange>) -> bool {
@@ -317,7 +318,7 @@ impl AutoWindowPool {
                 return Err(AutoWindowError::NonFiniteModality);
             }
             let is_stored_zero = sample.0.to_bits() & 0x7fff_ffff == 0;
-            if is_stored_zero || padding_contains(padding, sample) {
+            if is_stored_zero || padding.is_some_and(|range| range.contains(sample)) {
                 left_out_max = Some(match left_out_max {
                     Some(current) if current >= value => current,
                     _ => value,

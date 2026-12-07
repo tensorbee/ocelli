@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+hosted=0
+if [ "$#" -eq 1 ] && [ "$1" = --hosted-cpu ]; then
+  hosted=1
+elif [ "$#" -ne 0 ]; then
+  echo "usage: workflow-gate.sh [--hosted-cpu]" >&2
+  exit 2
+fi
+if [ "$hosted" -eq 1 ]; then
+  export OCELLI_F262_EQUIPPED=0 OCELLI_F254_TIER=C OCELLI_F258_TIER=C
+  export OCELLI_F262_MPEG2_FIXTURE_MODE=portable-generated
+else
+  export OCELLI_F254_TIER="${OCELLI_F254_TIER:-A}"
+fi
+
+repo=$(cd -- "$(dirname -- "$0")/../../../.." && pwd)
+cd "$repo"
+harness=examples/folder-viewer/tests/browser
+python=${OCELLI_PYTHON:-$repo/.venv/bin/python}
+tree=$(git write-tree)
+node "$harness/workflow-coverage.mjs" --preflight
+
+# Check the fixture and receipt rejection paths before starting the browser.
+node --test "$harness"/*.test.mjs
+"$python" -B "$harness/workflow-commands-test.py"
+
+evidence=$(mktemp -d "${TMPDIR:-/tmp}/ocelli-viewer-workflows.XXXXXXXX")
+printf 'Viewer workflow evidence is in %s\n' "$evidence"
+profile=portable
+if [ "${OCELLI_F262_EQUIPPED:-0}" = 1 ]; then
+  profile=equipped-native
+fi
+
+# Hash the built product before the first observed command. The case chain
+# uses these same standing build commands and checks the resulting bytes.
+bin/ocelli.sh viewer-browser-prepare
+if [ "$profile" = equipped-native ]; then
+  bin/ocelli.sh wasm-video
+fi
+viewer=$(node --input-type=module -e '
+  import { ensureViewerBinary } from "./tools/bench/src/viewer_work.mjs";
+  process.stdout.write(await ensureViewerBinary("release", true));
+')
+sha256() {
+  "$python" -c 'import hashlib,sys; f=open(sys.argv[1],"rb"); print(hashlib.file_digest(f,"sha256").hexdigest())' "$1"
+}
+node "$harness/workflow-product.mjs" "$tree" "$viewer" "$profile" > "$evidence/product-before.json"
+capture_args=(--all-named --profile "$profile")
+inventory_flag=--inventory
+if [ "$hosted" -eq 1 ]; then
+  capture_args+=(--hosted-cpu)
+  inventory_flag=--inventory-hosted
+fi
+if [ "$profile" = equipped-native ]; then
+  fixture_mode=${OCELLI_F262_MPEG2_FIXTURE_MODE:-approved-corpus}
+  test "$fixture_mode" = approved-corpus
+else
+  fixture_mode=${OCELLI_F262_MPEG2_FIXTURE_MODE:-portable-generated}
+fi
+case "$fixture_mode" in
+  approved-corpus)
+    capture_args+=(--mpeg2-fixtures "$repo/corpus/data/synthetic")
+    ;;
+  portable-generated)
+    "$python" -B scripts/mpeg2_scrubber_fixtures.py --out "$evidence/synthetic-inputs"
+    capture_args+=(--mpeg2-fixtures "$evidence/synthetic-inputs"
+      --mpeg2-fixture-manifest "$evidence/synthetic-inputs/fixture-manifest.json")
+    ;;
+  *)
+    echo "Unknown MPEG-2 fixture authority: $fixture_mode" >&2
+    exit 2
+    ;;
+esac
+if [ "$profile" = equipped-native ]; then
+  launcher="$harness/launch-native-preflight.mjs"
+  capture_args+=(--video-corpus "$repo/corpus/data" --native-preflight "$launcher"
+    --native-preflight-sha256 "$(sha256 "$launcher")" --chrome-version "${OCELLI_F262_CHROME_VERSION:?required for equipped profile}")
+fi
+
+capture_result=0
+"$python" -B "$harness/standing-capture.py" capture --repo "$repo" --tree "$tree" \
+  --viewer "$viewer" --out "$evidence/standing" \
+  --before-proof "$evidence/product-before.json" --before-sha256 "$(sha256 "$evidence/product-before.json")" \
+  "${capture_args[@]}" || capture_result=$?
+
+if [ -f "$evidence/standing/gate.direct.json" ]; then
+  node "$harness/workflow-product.mjs" "$tree" "$viewer" "$profile" > "$evidence/product-after.json"
+  seal_result=0
+  "$python" -B "$harness/standing-capture.py" seal --out "$evidence/standing" \
+    --after-proof "$evidence/product-after.json" --after-sha256 "$(sha256 "$evidence/product-after.json")" || seal_result=$?
+else
+  seal_result=1
+fi
+if [ "$capture_result" -ne 0 ]; then
+  if [ -f "$evidence/standing/gate.log" ]; then
+    tail -30 "$evidence/standing/gate.log" >&2
+  fi
+  exit "$capture_result"
+fi
+test "$seal_result" -eq 0
+
+node "$harness/assemble-workflow-proof.mjs" "$evidence/standing" "$evidence/proof.json"
+node "$harness/workflow-coverage.mjs" "$inventory_flag" "$evidence/proof.json" "$(sha256 "$evidence/proof.json")" "$viewer"

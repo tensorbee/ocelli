@@ -28,6 +28,35 @@
  *   construct { kind, id, generation, series, viewport }
  *   plane     { kind, id, generation, series, viewport, mode, index,
  *               horizontal, vertical }
+ *   ray       { kind, id, generation, series, viewport, azimuthDeg,
+ *               elevationDeg, panXmm, panYmm, zoom }
+ *   fusion-prepare { kind, id, viewport, generation, back, front }
+ *                  each side { series, residencyId, claim? }
+ *                  Residency 0 adopts or constructs. A local claim is
+ *                  consumed on successful prepare and requires residency 0.
+ *   fusion-local-claim   { kind, id, viewport, generation, series }
+ *   fusion-local-bytes   { kind, id, viewport, generation, series, claim,
+ *                          index, buffer } [buffer] transferred
+ *   fusion-local-cancel  { kind, id, viewport, generation, series, claim }
+ *             Cancels the captured lease, even after the viewport advances.
+ *   fusion    { kind, id, viewport, generation, serial, mode, index, back, front, extent? }
+ *             each side { series, residencyId, centre, width, opacity,
+ *                         invert, function, preset }
+ *             An optional { width, height, dpr } changes the applied
+ *             pair's extent. The reply includes its real backing dimensions.
+ *   fusion-probe { kind, id, viewport, generation, serial, mode, index,
+ *                  back, front, column, row }
+ *             Each side names its series and residency. The fusionProbe
+ *             reply echoes the address and returns one patient point and
+ *             optional stored values for the two sides.
+ *   fusion-release { kind, id, viewport, generation, serial }
+ *             Serial is a nonzero bigint. `fusionPrepared` returns the
+ *             ticket with both resolved sources. `fusionFacts` echoes that
+ *             ticket and adds the applied mode, index, grid extent, fitted
+ *             device rectangle and cumulative GPU counts. Release replies
+ *             with a status for the exact viewport and generation.
+ *   rayAppearance { kind, id, generation, series, viewport, residencyId, change }
+ *             Change selects one of opacity, colour, shade, clip or reset.
  *   window    { kind, id, generation, series, viewport, centre, width,
  *               invert, function }
  *   resize    { kind, id, generation, viewport, width, height, dpr }
@@ -85,11 +114,11 @@
  * the lead ruling after slice C2b review pass 1, because a pointer's
  * batched moves would flood the 256-event ring.
  *
- * `plane` carries the mode, 0 acquired, 1 axial, 2 sagittal, 3 coronal, 4
- * oblique, the still index along the resolved axis, and the two oblique
- * angles in degrees. On the acquired mode that index is the staged stack
- * position the page holds, which the worker maps to the spatial slice the
- * plane draws, D6. All three numbers travel on every plane message; the
+ * `plane` carries the mode, 0 acquired, 1 axial, 2 sagittal, 3 coronal,
+ * 4 oblique and 5 between slices, plus the index and two oblique angles.
+ * Mode 0 maps a staged stack position to the physical slice. Mode 5
+ * takes a spatial index directly and returns its committed origin and
+ * position. All three numbers travel on every plane message; the
  * modes that do not use one read zero. `window` carries the numeric centre,
  * width, invert flag and VOI LUT Function, wire code 0 LINEAR, 1
  * LINEAR_EXACT, 2 SIGMOID, and updates without a re-reslice. A
@@ -115,8 +144,8 @@
  * maximum out, the field absent, N1's lead ruling after slice 3b review
  * pass 7, the drawn record riding beside it under `drawn`.
  *
- * Volume worker to page, always plain data, never an ArrayBuffer and never
- * a transfer list:
+ * Volume worker to page, with a DICOM Blob only on explicit capture. No
+ * framebuffer, ArrayBuffer or transfer list leaves the worker:
  *
  *   status     { kind, id, ok, code?, name?, generation, residencyId?,
  *               ... }                   every lifecycle reply, construct
@@ -137,6 +166,13 @@
  *                                       the slab reply, parsed from the
  *                                       fixed 96-byte record, F-253
  *                                       slice 3a
+ *   rayFacts   { kind, id, ok, viewport, generation, residencyId,
+ *               azimuthDeg, elevationDeg, panXmm, panYmm, zoom, width,
+ *               height, residentBricks, totalBricks, millimetresPerPixel,
+ *               brickUploads, submissions }
+ *   rayAppearanceFacts { kind, id, ok, viewport, generation, residencyId,
+ *                        opacity, colour, ambient, diffuse, planes, centre,
+ *                        brickUploads, submissions }
  *   probe      { kind, id, ok, viewport, generation, residencyId, value?,
  *               patientX?, patientY?, patientZ?, refusal? }
  *                                       the probe's own reply
@@ -207,7 +243,14 @@ const REQUEST_KEYS = {
     "kind", "id", "generation", "series", "viewport",
     "index", "responseKind", "boundary", "buffer",
   ],
-  construct: ["kind", "id", "generation", "series", "viewport"],
+  "remote-bytes": ["kind", "id", "series", "index", "boundary", "buffer", "expected"],
+  "remote-discard": ["kind", "id", "series"],
+  construct: ["kind", "id", "generation", "series", "viewport", "segSources"],
+  "seg-selection": [
+    "kind", "id", "generation", "series", "viewport",
+    "residencyId", "expectedRevision", "style", "buffer", "remote",
+  ],
+  "acquired-facts": ["kind", "id", "generation", "series", "viewport"],
   plane: [
     "kind", "id", "generation", "series", "viewport",
     "mode", "index", "horizontal", "vertical",
@@ -215,6 +258,26 @@ const REQUEST_KEYS = {
   slab: [
     "kind", "id", "generation", "series", "viewport",
     "mode", "index", "horizontal", "vertical", "thicknessMm", "blend",
+  ],
+  ray: [
+    "kind", "id", "generation", "series", "viewport", "azimuthDeg",
+    "elevationDeg", "panXmm", "panYmm", "zoom",
+  ],
+  "fusion-prepare": ["kind", "id", "viewport", "generation", "back", "front", "initialFrontWindow"],
+  "fusion-local-claim": ["kind", "id", "viewport", "generation", "series"],
+  "fusion-local-bytes": ["kind", "id", "viewport", "generation", "series", "claim", "index", "buffer"],
+  "fusion-local-cancel": ["kind", "id", "viewport", "generation", "series", "claim"],
+  fusion: ["kind", "id", "viewport", "generation", "serial", "mode", "index", "back", "front", "extent"],
+  "fusion-probe": ["kind", "id", "viewport", "generation", "serial", "mode", "index", "back", "front", "column", "row"],
+  "fusion-release": ["kind", "id", "viewport", "generation", "serial"],
+  rayAppearance: ["kind", "id", "generation", "series", "viewport", "residencyId", "change"],
+  "solid-camera": [
+    "kind", "id", "generation", "series", "viewport", "residencyId",
+    "expectedRevision", "azimuthDeg", "elevationDeg", "panXmm", "panYmm", "zoom",
+  ],
+  "solid-resize": [
+    "kind", "id", "generation", "series", "viewport", "residencyId",
+    "expectedRevision", "width", "height", "dpr",
   ],
   window: [
     "kind", "id", "generation", "series", "viewport",
@@ -225,6 +288,8 @@ const REQUEST_KEYS = {
   cursor: ["kind", "id", "source", "targets"],
   release: ["kind", "id", "generation", "series", "viewport"],
   status: ["kind", "id"],
+  capture: ["kind", "id", "generation", "series", "viewport", "revision", "view"],
+  "cancel-capture": ["kind", "id", "generation", "viewport"],
 };
 
 /** The cursor message's nested own-key allowlists, one per source kind
@@ -235,12 +300,67 @@ const CURSOR_SOURCE_KEYS = {
   point: ["kind", "x", "y", "z", "frame"],
 };
 const CURSOR_TARGET_KEYS = ["viewport", "generation", "series"];
+const RAY_APPEARANCE_KEYS = {
+  opacity: ["kind", "preset"],
+  colour: ["kind", "preset"],
+  shade: ["kind", "ambient", "diffuse"],
+  clip: ["kind", "planes"],
+  reset: ["kind"],
+};
+const CLIP_PLANE_KEYS = ["originMm", "normal"];
+const MAX_RAY_CLIP_PLANES = 6;
+const RAY_APPEARANCE_TAGS = { opacity: 0, colour: 1, shade: 2, clip: 3, reset: 4 };
 
 /** The worker's own capacity guard, AC23, the same eight the module's
  * per-cell table holds. The ninth cell refuses before any bind. */
 const CAPACITY = 8;
+const RAY_REQUEST_BYTES = 48;
+const RAY_RECORD_BYTES = 92;
+const queuedRays = Array(CAPACITY).fill(null);
+const rayResidencies = new Uint32Array(CAPACITY);
+const rayRequests = new DataView(new ArrayBuffer(CAPACITY * RAY_REQUEST_BYTES));
+const rayReplies = new DataView(new ArrayBuffer(CAPACITY * RAY_RECORD_BYTES));
+const recoveredRayReplies = new DataView(new ArrayBuffer(CAPACITY * RAY_RECORD_BYTES));
+const rayAppearanceRequest = new DataView(new ArrayBuffer(304));
+const rayAppearanceReply = new DataView(new ArrayBuffer(360));
+let queuedRayCount = 0;
 
 const U32_MAX = 0xffff_ffff;
+const U64_MAX = 0xffff_ffff_ffff_ffffn;
+const FUSION_SOURCE_KEYS = ["series", "residencyId"];
+const FUSION_PREPARE_KEYS = [...FUSION_SOURCE_KEYS, "claim"];
+const FUSION_SIDE_KEYS = [...FUSION_SOURCE_KEYS, "centre", "width", "opacity", "invert", "function", "preset"];
+
+// Fixed caller-owned records in volume/fusion/draw.rs. These views reference
+// JS buffers and are independent of wasm linear memory.
+const FUSION_PREPARE_BYTES = 24;
+const FUSION_LOCAL_PREPARE_BYTES = 40;
+const FUSION_TICKET_BYTES = 20;
+const FUSION_PREPARE_WINDOW_BYTES = 40;
+const FUSION_DRAW_BYTES = 80;
+const FUSION_RESIZED_DRAW_BYTES = 104;
+const FUSION_FACTS_BYTES = 80;
+const FUSION_RESIZED_FACTS_BYTES = 88;
+const FUSION_PROBE_BYTES = 40;
+const FUSION_PROBE_FACTS_BYTES = 72;
+
+// Dispatch serializes the synchronous fusion exports, so every frame can
+// reuse the same fixed views without sharing live or transferred bytes.
+const fusionPrepareCommand = new DataView(new ArrayBuffer(FUSION_PREPARE_BYTES));
+const fusionLocalPrepareCommand = new DataView(new ArrayBuffer(FUSION_LOCAL_PREPARE_BYTES));
+const fusionDrawCommand = new DataView(new ArrayBuffer(FUSION_DRAW_BYTES));
+const fusionResizedDrawCommand = new DataView(new ArrayBuffer(FUSION_RESIZED_DRAW_BYTES));
+const fusionPrepareBytes = new Uint8Array(FUSION_TICKET_BYTES);
+const fusionDrawBytes = new Uint8Array(FUSION_FACTS_BYTES);
+const fusionResizedDrawBytes = new Uint8Array(FUSION_RESIZED_FACTS_BYTES);
+const fusionPrepareReply = new DataView(fusionPrepareBytes.buffer);
+const fusionPrepareWindowBytes = new Uint8Array(FUSION_PREPARE_WINDOW_BYTES);
+const fusionPrepareWindowReply = new DataView(fusionPrepareWindowBytes.buffer);
+const fusionDrawReply = new DataView(fusionDrawBytes.buffer);
+const fusionResizedDrawReply = new DataView(fusionResizedDrawBytes.buffer);
+const fusionProbeCommand = new DataView(new ArrayBuffer(FUSION_PROBE_BYTES));
+const fusionProbeBytes = new Uint8Array(FUSION_PROBE_FACTS_BYTES);
+const fusionProbeReply = new DataView(fusionProbeBytes.buffer);
 
 /** The section 17.3 ring copy's layout, in bytes. */
 const EVENT_HEADER_BYTES = 16;
@@ -346,6 +466,37 @@ const REFUSAL_NAMES = new Map([
   [65, "slab-capacity"],
   [66, "slab-incomplete"],
   [67, "slab-probe"],
+  [68, "remote-identity"],
+  [69, "remote-stage-budget"],
+  [70, "ray-camera"],
+  [71, "ray-capacity"],
+  [72, "ray-voxel"],
+  [73, "ray-not-presented"],
+  [74, "fractional-plane"],
+  [75, "plane-not-presented"],
+  [76, "fusion-active"],
+  [77, "fusion-frame-mismatch"],
+  [78, "fusion-stale"],
+  [79, "fusion-controls"],
+  [80, "fusion-not-presented"],
+  [81, "fusion-unavailable"],
+  [82, "fusion-budget"],
+  [83, "ray-appearance"],
+  [84, "ray-clip-count"],
+  [85, "ray-clip-not-finite"],
+  [86, "ray-clip-zero-normal"],
+  [87, "seg-source"],
+  [88, "seg-budget"],
+  [89, "seg-overlap"],
+  [90, "seg-mode"],
+  [91, "seg-part10"],
+  [92, "seg-colour"],
+  [93, "seg-revision"],
+  [94, "seg-contour"],
+  [95, "seg-surface"],
+  [97, "seg-fractional"],
+  [98, "seg-labelmap"],
+  [99, "fractional-resize-unpresented"],
 ]);
 
 /** A trap marker thrown by the export guard once the instance is poisoned. */
@@ -383,6 +534,16 @@ let poisoned = false;
 let lastTrapCode = 0;
 /** The bound cells, viewport id to the cell's stored generation. */
 const cells = new Map();
+const CAPTURE_MUTATIONS = new Set([
+  "stage", "construct", "plane", "slab", "ray", "window", "resize", "release",
+  "rayAppearance", "seg-selection", "solid-camera", "solid-resize",
+  "fusion-prepare", "fusion", "fusion-release",
+]);
+
+// Recovery can redraw other cells. An asynchronous capture must observe
+// the same device epoch as the request it started from.
+let captureDeviceEpoch = 0;
+let capturePublication = 0;
 
 function post(message) {
   self.postMessage(message);
@@ -424,6 +585,22 @@ function guarded(name) {
       throw error;
     }
   };
+}
+
+/** The camera drain's fixed-arity call keeps the warm path off the
+ * variadic guard's rest array. Both exports use the same trap policy. */
+function callRayExport(name, first, second, third) {
+  if (poisoned) throw new TrapSignal();
+  const fn = glue?.[name];
+  if (typeof fn !== "function") {
+    throw invalid("ExportUnavailable", `the volume glue has no ${name} export`);
+  }
+  try {
+    return third === undefined ? fn(first) : fn(first, second, third);
+  } catch (error) {
+    if (error instanceof WebAssembly.RuntimeError) takeTrap();
+    throw error;
+  }
 }
 
 /** Await one async canvas export under the same guard. The canvas exports
@@ -508,6 +685,7 @@ function volumeExports() {
     ) => requireExport("volume_stage")(
       ticket, len, series, instance, stack, kind, boundary,
     ),
+    volume_stage_remote: (...args) => requireExport("volume_stage_remote")(...args),
   };
 }
 
@@ -544,7 +722,7 @@ function named(name, message) {
 
 /** The no-plane mode `push_presented` writes when the worker cannot name
  * the plane it presented. No plane request carries it, the modes are 0 to
- * 4, so a presented event whose mode reads this forwards no plane fields. */
+ * 5, so a presented event whose mode reads this forwards no plane fields. */
 const NO_PLANE_MODE = 0xffffffff;
 
 /**
@@ -601,6 +779,13 @@ function drainRing() {
           event.vertical = header.getFloat32(payload + 24, true);
         }
       }
+      if (kind === KIND_PRESENTED && event.mode !== undefined) {
+        const cell = cells.get(viewport);
+        if (cell) {
+          cell.capturePublication = ++capturePublication;
+          cell.captureResidency = residency;
+        }
+      }
       events.push(event);
     }
   }
@@ -627,6 +812,11 @@ function eventKindName(kind) {
  * and this is the ring's only drain. No message drains as a side effect
  * and no timer ever runs. */
 function runStatus() {
+  const recovery = flushRays();
+  return recovery ? recovery.then(drainStatusRing) : drainStatusRing();
+}
+
+function drainStatusRing() {
   try {
     drainRing();
   } catch {
@@ -694,6 +884,23 @@ function parseFactsRecord(record) {
     throw invalid("ExportUnavailable", "the facts record is not the fixed 64-byte record");
   }
   return parseFactsFields(new DataView(record.buffer, record.byteOffset, record.byteLength));
+}
+
+/** Read the current acquired plane's five finite scalar facts. */
+function parseAcquiredFacts(record) {
+  if (record.byteLength === 0) return null;
+  if (record.byteLength !== 40) {
+    throw invalid("ExportUnavailable", "the spatial facts record is not the fixed 40-byte record");
+  }
+  const view = new DataView(record.buffer, record.byteOffset, record.byteLength);
+  const spatialIndex = view.getFloat64(0, true);
+  const origin = [view.getFloat64(8, true), view.getFloat64(16, true), view.getFloat64(24, true)];
+  const slicePositionMm = view.getFloat64(32, true);
+  if (!Number.isFinite(spatialIndex) || spatialIndex < 0 || !origin.every(Number.isFinite)
+    || !Number.isFinite(slicePositionMm)) {
+    throw invalid("ExportUnavailable", "the acquired plane's spatial facts are invalid");
+  }
+  return { spatialIndex, origin, slicePositionMm };
 }
 
 /** Read the fixed 96-byte slab facts record into the flattened slab facts
@@ -765,6 +972,7 @@ const CURSOR_STATUS_NAMES = new Map([
   [3, "oblique-fixed-centre"],
   [4, "frame-of-reference"],
   [5, "degenerate"],
+  [6, "fractional-fixed"],
 ]);
 
 /** Read one target's fixed 68-byte record at `offset`. */
@@ -833,6 +1041,80 @@ function finiteField(value, name) {
   return value;
 }
 
+function validateRayAppearance(change) {
+  if (!change || typeof change !== "object" || Array.isArray(change) || !Object.hasOwn(RAY_APPEARANCE_KEYS, change.kind)) {
+    throw invalid("InvalidOptions", "the ray appearance change kind is not supported");
+  }
+  optionsModule.refuseUnknownOptions("VolumeRayAppearance", change, RAY_APPEARANCE_KEYS[change.kind]);
+  if ((change.kind === "opacity" && change.preset !== "flat" && change.preset !== "ramp")
+    || (change.kind === "colour" && change.preset !== "grayscale" && change.preset !== "stops")
+    || (change.kind === "shade" && ![change.ambient, change.diffuse].every((weight) =>
+      Number.isFinite(weight) && weight >= 0 && weight <= 1))) {
+    throw named("ray-appearance", "the ray appearance value is out of range");
+  }
+  if (change.kind === "clip") {
+    if (!Array.isArray(change.planes)) throw invalid("InvalidOptions", "the clips must be an array");
+    if (change.planes.length > MAX_RAY_CLIP_PLANES) throw named("ray-clip-count", "the ray accepts at most six clips");
+    for (const plane of change.planes) {
+      if (!plane || typeof plane !== "object" || Array.isArray(plane)) {
+        throw invalid("InvalidOptions", "each clip must be a point and normal");
+      }
+      optionsModule.refuseUnknownOptions("VolumeRayClipPlane", plane, CLIP_PLANE_KEYS);
+      if (![plane.originMm, plane.normal].every((point) =>
+        Array.isArray(point) && point.length === 3 && Array.from(point).every(Number.isFinite))) {
+        throw named("ray-clip-not-finite", "clip points and normals must be finite patient triples");
+      }
+    }
+  }
+  return change;
+}
+
+function fusionU64(value, field) {
+  if (typeof value !== "bigint" || value <= 0n || value > U64_MAX) {
+    throw invalid("InvalidValue", `fusion needs a nonzero u64 ${field}`);
+  }
+  return value;
+}
+
+function fusionFloat(value, name) {
+  return finiteField(Math.fround(finiteField(value, name)), `${name} as f32`);
+}
+
+function validateFusionSide(data, kind) {
+  const drawing = kind === "fusion";
+  const preparing = kind === "fusion-prepare";
+  if (data === null || typeof data !== "object" || Array.isArray(data)) {
+    throw invalid("InvalidOptions", "fusion side is not an options object");
+  }
+  optionsModule.refuseUnknownOptions("VolumeWorkerFusionSide", data,
+    drawing ? FUSION_SIDE_KEYS : preparing ? FUSION_PREPARE_KEYS : FUSION_SOURCE_KEYS);
+  const series = u32Field(data.series, "fusion series");
+  const residencyId = u32Field(data.residencyId, "fusion residency");
+  if (!preparing && residencyId === 0) {
+    throw invalid("InvalidValue", "fusion needs an admitted residency");
+  }
+  if (!preparing && !drawing) return { series, residencyId };
+  if (preparing) {
+    const claim = data.claim === undefined ? 0n : fusionU64(data.claim, "local claim");
+    if (claim !== 0n && residencyId !== 0) {
+      throw invalid("InvalidValue", "a local fusion claim cannot name a resident source");
+    }
+    return { series, residencyId, claim };
+  }
+
+  // Keep representability here and leave admissible window and opacity
+  // domains with the native transaction, which owns pending-pin rollback.
+  const centre = fusionFloat(data.centre, "fusion centre");
+  const width = fusionFloat(data.width, "fusion width");
+  const opacity = fusionFloat(data.opacity, "fusion opacity");
+  return {
+    series, residencyId, centre, width, opacity,
+    invert: u32Field(data.invert, "fusion invert"),
+    function: u32Field(data.function, "fusion window function"),
+    preset: u32Field(data.preset, "fusion preset"),
+  };
+}
+
 /**
  * Validate one incoming message against its kind's allowlist and types.
  * Unknown own keys are refused by the landed `refuseUnknownOptions`, so the
@@ -846,7 +1128,7 @@ function validateRequest(data) {
   if (keys === undefined) {
     throw invalid(
       "InvalidOptions",
-      "volume worker message kind is not one of stage, bytes, construct, plane, slab, window, resize, probe, cursor, release, status",
+      "volume worker message kind is not a supported volume operation",
     );
   }
   // The window message's file window index is refused by its own name
@@ -902,19 +1184,69 @@ function validateRequest(data) {
     }
     request.buffer = data.buffer;
     request.boundary = data.boundary;
+  } else if (data.kind === "remote-bytes") {
+    request.series = u32Field(data.series, "series");
+    request.index = u32Field(data.index, "index");
+    if (typeof data.boundary !== "string" || data.boundary === "" ||
+      !(data.buffer instanceof ArrayBuffer) || !Array.isArray(data.expected) ||
+      data.expected.length !== 3 || data.expected.some(
+        (uid) => typeof uid !== "string" || !/^[0-9.]{1,64}$/.test(uid),
+      )) {
+      throw invalid("InvalidValue", "remote volume slice framing is invalid");
+    }
+    request.boundary = data.boundary;
+    request.buffer = data.buffer;
+    request.expected = data.expected;
+  } else if (data.kind === "remote-discard") {
+    request.series = u32Field(data.series, "series");
   } else if (
-    data.kind === "construct" || data.kind === "release"
+    data.kind === "construct" || data.kind === "release" || data.kind === "seg-selection" || data.kind === "acquired-facts"
   ) {
     request.generation = u32Field(data.generation, "generation");
     request.series = u32Field(data.series, "series");
     request.viewport = u32Field(data.viewport, "viewport");
+    if (data.kind === "construct" && data.segSources !== undefined) {
+      if (typeof data.segSources !== "boolean") {
+        throw invalid("InvalidValue", "construct segSources is not a boolean");
+      }
+      request.segSources = data.segSources;
+    }
+    if (data.kind === "seg-selection") {
+      request.residencyId = u32Field(data.residencyId, "residencyId");
+      request.expectedRevision = u32Field(data.expectedRevision, "expectedRevision");
+      request.style = u32Field(data.style, "style");
+      if (request.style > 4) {
+        throw named("seg-mode", "the segmentation style is unavailable");
+      }
+      if (request.style === 0 ? data.buffer !== undefined :
+        !(data.buffer instanceof ArrayBuffer) || data.buffer.byteLength === 0) {
+        throw named("seg-part10", "the segmentation bytes do not match the selection");
+      }
+      // Match the native selection allowance. This is an input precheck;
+      // the worker also prices simultaneous resident owners.
+      if (data.buffer?.byteLength > 64 * 1024 * 1024) {
+        throw named("seg-budget", "the segmentation is larger than the worker allowance");
+      }
+      request.buffer = data.buffer;
+      if (data.remote !== undefined) {
+        const remote = data.remote;
+        if (request.style === 0 || !remote || typeof remote !== "object" ||
+          Object.keys(remote).some((name) => name !== "boundary" && name !== "expected") ||
+          typeof remote.boundary !== "string" || !remote.boundary || /[\r\n]/.test(remote.boundary) ||
+          !Array.isArray(remote.expected) || remote.expected.length !== 3 ||
+          remote.expected.some((uid) => typeof uid !== "string" || !/^[0-9.]{1,64}$/.test(uid))) {
+          throw invalid("InvalidValue", "remote segmentation framing is invalid");
+        }
+        request.remote = [remote.boundary, ...remote.expected].join("\n");
+      }
+    }
   } else if (data.kind === "plane") {
     request.generation = u32Field(data.generation, "generation");
     request.series = u32Field(data.series, "series");
     request.viewport = u32Field(data.viewport, "viewport");
     request.mode = u32Field(data.mode, "mode");
-    if (request.mode > 4) {
-      throw invalid("InvalidValue", "plane mode is not one of the five");
+    if (request.mode > 5) {
+      throw invalid("InvalidValue", "plane mode is not one of the six");
     }
     request.index = finiteField(data.index, "index");
     request.horizontal = finiteField(data.horizontal, "horizontal");
@@ -924,8 +1256,8 @@ function validateRequest(data) {
     request.series = u32Field(data.series, "series");
     request.viewport = u32Field(data.viewport, "viewport");
     request.mode = u32Field(data.mode, "mode");
-    if (request.mode > 4) {
-      throw invalid("InvalidValue", "slab mode is not one of the five");
+    if (request.mode > 5) {
+      throw invalid("InvalidValue", "slab mode is outside the plane vocabulary");
     }
     request.index = finiteField(data.index, "index");
     request.horizontal = finiteField(data.horizontal, "horizontal");
@@ -938,6 +1270,70 @@ function validateRequest(data) {
     }
     request.thicknessMm = data.thicknessMm;
     request.blend = u32Field(data.blend, "blend");
+  } else if (data.kind === "ray" || data.kind === "solid-camera") {
+    request.generation = u32Field(data.generation, "generation");
+    request.series = u32Field(data.series, "series");
+    request.viewport = u32Field(data.viewport, "viewport");
+    request.azimuthDeg = finiteField(data.azimuthDeg, "azimuthDeg");
+    request.elevationDeg = finiteField(data.elevationDeg, "elevationDeg");
+    request.panXmm = finiteField(data.panXmm, "panXmm");
+    request.panYmm = finiteField(data.panYmm, "panYmm");
+    request.zoom = finiteField(data.zoom, "zoom");
+    if (data.kind === "solid-camera") {
+      request.residencyId = u32Field(data.residencyId, "residencyId");
+      request.expectedRevision = u32Field(data.expectedRevision, "expectedRevision");
+    }
+  } else if (data.kind === "fusion-local-claim" || data.kind === "fusion-local-bytes" || data.kind === "fusion-local-cancel") {
+    request.viewport = u32Field(data.viewport, "viewport");
+    request.generation = u32Field(data.generation, "generation");
+    request.series = u32Field(data.series, "series");
+    if (data.kind !== "fusion-local-claim") request.claim = fusionU64(data.claim, "local claim");
+    if (data.kind === "fusion-local-bytes") {
+      request.index = u32Field(data.index, "index");
+      if (!(data.buffer instanceof ArrayBuffer)) {
+        throw invalid("InvalidValue", "local fusion bytes buffer is not an ArrayBuffer");
+      }
+      request.buffer = data.buffer;
+    }
+  } else if (data.kind === "fusion-prepare" || data.kind === "fusion" ||
+    data.kind === "fusion-release" || data.kind === "fusion-probe") {
+    request.viewport = u32Field(data.viewport, "viewport");
+    request.generation = u32Field(data.generation, "generation");
+    if (data.kind !== "fusion-prepare") request.serial = fusionU64(data.serial, "serial");
+    if (data.kind !== "fusion-release") {
+      request.back = validateFusionSide(data.back, data.kind);
+      request.front = validateFusionSide(data.front, data.kind);
+    }
+    if (data.kind === "fusion-prepare" && Object.hasOwn(data, "initialFrontWindow")) {
+      if (data.initialFrontWindow !== true || request.front.residencyId !== 0 || request.front.claim !== 0n) {
+        throw invalid("InvalidValue", "the initial window requires a detached remote overlay");
+      }
+      request.initialFrontWindow = true;
+    }
+    if (data.kind === "fusion" || data.kind === "fusion-probe") {
+      request.mode = u32Field(data.mode, "fusion mode");
+      if (request.mode > 3) throw invalid("InvalidValue", "fusion mode is not one of the four");
+      request.index = u32Field(data.index, "fusion index");
+    }
+    if (data.kind === "fusion" && Object.hasOwn(data, "extent")) {
+      const extent = data.extent;
+      if (!extent || typeof extent !== "object" || Array.isArray(extent)) {
+        throw invalid("InvalidOptions", "fusion extent is not an options object");
+      }
+      optionsModule.refuseUnknownOptions("VolumeWorkerFusionExtent", extent, ["width", "height", "dpr"]);
+      request.extent = { width: finiteField(extent.width, "extent width"),
+        height: finiteField(extent.height, "extent height"), dpr: finiteField(extent.dpr, "extent DPR") };
+    }
+    if (data.kind === "fusion-probe") {
+      request.column = u32Field(data.column, "fusion column");
+      request.row = u32Field(data.row, "fusion row");
+    }
+  } else if (data.kind === "rayAppearance") {
+    request.generation = u32Field(data.generation, "generation");
+    request.series = u32Field(data.series, "series");
+    request.viewport = u32Field(data.viewport, "viewport");
+    request.residencyId = u32Field(data.residencyId, "residencyId");
+    request.change = validateRayAppearance(data.change);
   } else if (data.kind === "window") {
     request.generation = u32Field(data.generation, "generation");
     request.series = u32Field(data.series, "series");
@@ -949,7 +1345,7 @@ function validateRequest(data) {
     if (request.function > 2) {
       throw invalid("InvalidValue", "window function is not one of the three");
     }
-  } else if (data.kind === "resize") {
+  } else if (data.kind === "resize" || data.kind === "solid-resize") {
     request.generation = u32Field(data.generation, "generation");
     request.viewport = u32Field(data.viewport, "viewport");
     if (
@@ -962,6 +1358,23 @@ function validateRequest(data) {
     request.width = data.width;
     request.height = data.height;
     request.dpr = data.dpr;
+    if (data.kind === "solid-resize") {
+      request.series = u32Field(data.series, "series");
+      request.residencyId = u32Field(data.residencyId, "residencyId");
+      request.expectedRevision = u32Field(data.expectedRevision, "expectedRevision");
+    }
+  } else if (data.kind === "capture") {
+    request.generation = u32Field(data.generation, "generation");
+    request.series = u32Field(data.series, "series");
+    request.viewport = u32Field(data.viewport, "viewport");
+    request.view = u32Field(data.view, "view");
+    if (request.view > 3 || !Number.isSafeInteger(data.revision) || data.revision < 0) {
+      throw invalid("InvalidValue", "the capture source stamp is invalid");
+    }
+    request.revision = data.revision;
+  } else if (data.kind === "cancel-capture") {
+    request.generation = u32Field(data.generation, "generation");
+    request.viewport = u32Field(data.viewport, "viewport");
   } else if (data.kind === "probe") {
     request.generation = u32Field(data.generation, "generation");
     request.series = u32Field(data.series, "series");
@@ -1069,7 +1482,9 @@ async function runStage(request) {
       }
       throw error;
     });
-    cells.set(request.viewport, { generation: request.generation, canvas: request.canvas });
+    cells.set(request.viewport, {
+      generation: request.generation, canvas: request.canvas, captureRevision: request.id,
+    });
     // The test-only arming point of D8, the decode pair's shape: the
     // production volume build does not export panic_probe_trigger, the
     // panic-probe build does, and the call happens after the bind
@@ -1092,6 +1507,11 @@ async function runStage(request) {
   }
   if (bound === undefined) {
     throw invalid("InvalidOptions", "a replacement stage names no bound cell");
+  }
+  forgetSolid(request.viewport);
+  if (bound.generation !== request.generation) {
+    bound.fractionalResizeUnpresented = false;
+    bound.capturePublication = 0;
   }
   bound.generation = request.generation;
   post({
@@ -1125,13 +1545,102 @@ async function runBytes(request) {
   });
 }
 
+/** Remote staging is keyed to the shared retrieval cohort, independently of a cell. */
+async function runRemoteBytes(request) {
+  await ensureInstance();
+  try {
+    bulkModule.writeVolumeInstance(volumeExports(), new Uint8Array(request.buffer), {
+      series: request.series, instance: request.index, stack: request.index,
+      kind: 1, boundary: request.boundary, expected: request.expected,
+    });
+  } catch (error) {
+    if (error?.code === "CommitRefused") throw refusalOfLastCode();
+    throw error;
+  }
+  post({ kind: "status", id: request.id, ok: true, series: request.series, index: request.index });
+}
+
+function runRemoteDiscard(request) {
+  const removed = requireExport("volume_discard_remote_stage")(request.series);
+  post({ kind: "status", id: request.id, ok: true, series: request.series, removed });
+}
+
+function runFusionLocal(request) {
+  const { id, kind, viewport, generation, series, claim } = request;
+  const status = { kind: "status", id, ok: true, viewport, generation, series };
+  if (kind === "fusion-local-cancel") {
+    // Cleanup belongs to the lease, even if the cell has advanced since it
+    // was acquired. WASM validates the full old tuple without finding a
+    // replacement by series.
+    const removed = glue !== null && requireExport("volume_fusion_cancel_local")(viewport, generation, series, claim);
+    post({ ...status, claim, removed });
+    return;
+  }
+  requireCell(viewport);
+  checkedGeneration(viewport, generation);
+  if (kind === "fusion-local-claim") {
+    const acquired = requireExport("volume_fusion_claim_local")(viewport, generation, series);
+    if (acquired === 0n) throw refusalOfLastCode();
+    post({ ...status, claim: fusionU64(acquired, "local claim") });
+    return;
+  }
+  const stage = requireExport("volume_fusion_stage_local");
+  try {
+    bulkModule.writeVolumeInstance({
+      ...volumeExports(),
+      volume_stage: (ticket, len, key, instance, stack) => stage(ticket, len, key, instance, stack, claim),
+    }, new Uint8Array(request.buffer), {
+      series, instance: request.index, stack: request.index, kind: 0,
+    });
+  } catch (error) {
+    if (error?.code === "CommitRefused") throw refusalOfLastCode();
+    throw error;
+  }
+  post({ ...status, claim, index: request.index });
+}
+
 /** Construct the staged set of one series for one cell's hold. The reply
  * is a status, and its success carries the residency id and the volume's
  * axis extents, D8's reply the page's still-index range reads. */
-function runConstruct(request) {
+// Codec readiness stays inside the worker. It does not publish a
+// refusal or consume the staged source while the decoder loads.
+const CODEC_PENDING = 96;
+const SHARED_VOLUME_DECODE_URL = "/lib/ocelli-wasm-decode/ocelli_wasm.js";
+let sharedVolumeDecoder;
+globalThis.ocelliVolumeCodecAvailability = (uid) =>
+  sharedVolumeDecoder ? Number(sharedVolumeDecoder.volumeCodecAvailable(uid)) : 2;
+globalThis.ocelliBeginVolumeFrame = (length) => sharedVolumeDecoder.beginVolumeFrame(length);
+globalThis.ocelliAppendVolumeFragment = (bytes) => sharedVolumeDecoder.appendVolumeFragment(bytes);
+globalThis.ocelliDecodeVolumeFrame = (uid, desc, photo) => sharedVolumeDecoder.decodeVolumeFrame(uid, desc, photo);
+globalThis.ocelliCopyVolumeFrame = (destination) => sharedVolumeDecoder.copyVolumeFrame(destination);
+globalThis.ocelliDiscardVolumeFrame = () => sharedVolumeDecoder.discardVolumeFrame();
+
+async function ensureSharedVolumeDecoder() {
+  if (sharedVolumeDecoder) return;
+  try {
+    const module = await import(SHARED_VOLUME_DECODE_URL);
+    await module.default();
+    const required = ["volumeCodecAvailable", "beginVolumeFrame", "appendVolumeFragment",
+      "decodeVolumeFrame", "copyVolumeFrame", "discardVolumeFrame"];
+    if (!required.every((name) => typeof module[name] === "function")) {
+      throw new Error("the decode package is missing its volume frame exports");
+    }
+    sharedVolumeDecoder = module;
+  } catch {
+    throw named("decode", "could not initialize the shared volume frame decoder");
+  }
+}
+
+async function runConstruct(request) {
   requireCell(request.viewport);
   checkedGeneration(request.viewport, request.generation);
-  const residency = requireExport("volume_construct")(request.series, request.viewport);
+  const construct = request.segSources ? "volume_construct_seg_sources" : "volume_construct";
+  const execute = requireExport(construct);
+  let residency = execute(request.series, request.viewport);
+  if (!residency && requireExport("volume_refusal_code")() === CODEC_PENDING) {
+    await ensureSharedVolumeDecoder();
+    residency = execute(request.series, request.viewport);
+  }
   if (!residency) {
     replyRefusal(request.id, refusalOfLastCode(), {
       residencyId: 0,
@@ -1140,6 +1649,8 @@ function runConstruct(request) {
     });
     return;
   }
+  const solid = cells.get(request.viewport).solid;
+  if (solid && solid.residencyId !== residency) forgetSolid(request.viewport);
   // D1's ruling: the extents cross as a plain array of three numbers, the
   // contract's shape for every reply, because the wasm-bindgen export
   // answers a typed array and the page adopts plain data only.
@@ -1174,6 +1685,141 @@ function requireResidency(series) {
   return residency;
 }
 
+/** Replace or clear one cell's accepted segmentation against its held revision. */
+function runSegSelection(request) {
+  requireCell(request.viewport);
+  checkedGeneration(request.viewport, request.generation);
+  const residency = requireResidency(request.series);
+  if (residency !== request.residencyId) {
+    throw named("wrong-residency", "the segmentation names a replaced volume");
+  }
+  const change = requireExport(request.remote ? "volume_change_remote_segmentation" : "volume_change_segmentation");
+  let ticket = 0;
+  let len = 0;
+  if (request.buffer !== undefined) {
+    len = request.buffer.byteLength;
+    const wasm = volumeExports();
+    const allocate = requireExport("volume_alloc_segmentation");
+    ticket = bulkModule.holdSessionBytes({
+      memory: wasm.memory,
+      alloc: (length) => allocate(
+        request.viewport, residency, request.expectedRevision, request.style, length,
+      ),
+      bulk_ticket: wasm.volume_bulk_ticket,
+      release_bulk: wasm.volume_release_bulk,
+    }, new Uint8Array(request.buffer), 0);
+    if (ticket === 0) {
+      const refusal = refusalOfLastCode();
+      if (refusal.refusalName !== "unknown-refusal") throw refusal;
+      throw named("seg-budget", "the segmentation bytes could not be staged");
+    }
+  }
+  const fields = [request.viewport, residency, request.expectedRevision, ticket, len, request.style];
+  if (request.remote) fields.push(request.remote);
+  const revision = change(...fields);
+  if (!revision) {
+    const refusal = refusalOfLastCode();
+    if (ticket !== 0) {
+      requireExport("volume_release_bulk")(ticket);
+    }
+    throw refusal;
+  }
+  if (request.style === 4) {
+    const cell = cells.get(request.viewport);
+    cell.capturePublication = 0;
+    cell.solid = { series: request.series, residencyId: residency, segRevision: revision };
+    postSolid(request, residency, revision);
+    return;
+  }
+  forgetSolid(request.viewport);
+  post({
+    kind: "status", id: request.id, ok: true,
+    series: request.series, viewport: request.viewport,
+    residencyId: residency, generation: cellGeneration(request.viewport), segRevision: revision,
+  });
+}
+
+function forgetSolid(viewport) {
+  const cell = cells.get(viewport);
+  if (cell?.solid) delete cell.solid;
+}
+
+function solidScale(viewport, residency, revision) {
+  return requireExport("volume_solid_surface_scale")(viewport, residency, revision);
+}
+
+function postSolid(request, residency, revision) {
+  post({
+    kind: "status", id: request.id, ok: true,
+    series: request.series, viewport: request.viewport, residencyId: residency,
+    generation: cellGeneration(request.viewport), segRevision: revision,
+    millimetresPerPixel: solidScale(request.viewport, residency, revision),
+  });
+}
+
+async function runSolidChange(request) {
+  requireCell(request.viewport);
+  checkedGeneration(request.viewport, request.generation);
+  const { viewport, expectedRevision } = request;
+  const residency = requireResidency(request.series);
+  if (residency !== request.residencyId) {
+    throw named("wrong-residency", "the surface change names a replaced volume");
+  }
+  const controls = request.kind === "solid-camera" ? new Float64Array([
+    request.azimuthDeg, request.elevationDeg, request.panXmm, request.panYmm, request.zoom,
+  ]) : null;
+  const apply = () => controls
+    ? guarded("volume_move_solid_surface")(viewport, residency, expectedRevision, controls)
+    : guarded("volume_resize_solid_surface")(
+      viewport, residency, expectedRevision, cells.get(viewport).canvas,
+      request.width, request.height, request.dpr,
+    );
+  if (!apply()) {
+    const refusal = refusalOfLastCode();
+    if (refusal.refusalName !== "device-lost" || await recoverVolume() !== 1 || !cells.get(viewport)?.solid) {
+      throw refusal;
+    }
+    checkedGeneration(viewport, request.generation);
+    if (!apply()) throw refusalOfLastCode();
+  }
+  postSolid(request, residency, expectedRevision);
+}
+
+async function recoverVolume() {
+  captureDeviceEpoch += 1;
+  let rebuilt;
+  try {
+    rebuilt = await guardedAsync("volumeRecover");
+  } catch (error) {
+    if (poisoned || error instanceof TrapSignal) throw error;
+    return 0;
+  }
+  if (rebuilt === 1) {
+    for (const [viewport, cell] of cells) {
+      const solid = cell.solid;
+      if (solid && !solidScale(viewport, solid.residencyId, solid.segRevision)) {
+        forgetSolid(viewport);
+        post({ kind: "solid-fallback", viewport, generation: cell.generation, ...solid });
+      }
+    }
+  }
+  return rebuilt;
+}
+
+/** Read the committed spatial seed when the acquired control is enabled. */
+function runAcquiredFacts(request) {
+  requireCell(request.viewport);
+  checkedGeneration(request.viewport, request.generation);
+  const residency = requireResidency(request.series);
+  const record = requireExport("volume_acquired_facts")(residency, request.viewport);
+  const acquired = parseAcquiredFacts(record);
+  if (!acquired) throw named("plane-not-presented", "no matching acquired publication");
+  post({
+    kind: "acquiredFacts", id: request.id, ok: true,
+    viewport: request.viewport, generation: request.generation, residencyId: residency, acquired,
+  });
+}
+
 /** Draw one plane and answer the flattened facts, D9's applied window
  * included. */
 function runPlane(request) {
@@ -1185,20 +1831,36 @@ function runPlane(request) {
     request.index, request.horizontal, request.vertical,
   );
   if (!drawn) {
-    replyRefusal(request.id, refusalOfLastCode(), {
+    const refusal = refusalOfLastCode();
+    if (refusal.refusalName === "device-lost") throw refusal;
+    replyRefusal(request.id, refusal, {
       residencyId: residency,
       viewport: request.viewport,
       generation: cellGeneration(request.viewport),
     });
     return;
   }
+  forgetSolid(request.viewport);
+  rememberCaptureExtent(cells.get(request.viewport));
   const record = requireExport("volume_facts")(request.viewport);
+  const facts = parseFactsRecord(record);
+  const generation = cellGeneration(request.viewport);
+  const acquired = request.mode === 5
+    ? parseAcquiredFacts(requireExport("volume_acquired_facts")(residency, request.viewport))
+    : null;
+  if (request.mode === 5 && acquired?.spatialIndex !== request.index) {
+    replyRefusal(request.id, named("plane-not-presented", "no matching acquired publication"), {
+      residencyId: residency, viewport: request.viewport, generation,
+    });
+    return;
+  }
+  cells.get(request.viewport).fractionalResizeUnpresented = false;
   post({
     kind: "facts", id: request.id, ok: true,
     viewport: request.viewport,
     residencyId: Number(new DataView(record.buffer, record.byteOffset, 8).getBigUint64(0, true)),
-    generation: cellGeneration(request.viewport),
-    ...parseFactsRecord(record),
+    generation, ...facts,
+    ...(acquired && { acquired }),
   });
 }
 
@@ -1253,6 +1915,10 @@ function runSlab(request) {
     replyRefusal(request.id, refusalOfLastCode(), context);
     return;
   }
+  forgetSolid(request.viewport);
+  const cell = cells.get(request.viewport);
+  cell.fractionalResizeUnpresented = false;
+  rememberCaptureExtent(cell);
   const record = requireExport("volume_slab_facts")(request.viewport);
   post({
     kind: "slabFacts", id: request.id, ok: true,
@@ -1260,6 +1926,237 @@ function runSlab(request) {
     residencyId: Number(new DataView(record.buffer, record.byteOffset, 8).getBigUint64(0, true)),
     generation: cellGeneration(request.viewport),
     ...parseSlabFactsRecord(record),
+  });
+}
+
+/** Queue the cell's latest camera for the page animation frame's drain. */
+function runRay(request) {
+  requireCell(request.viewport);
+  checkedGeneration(request.viewport, request.generation);
+  for (let index = 0; index < queuedRayCount; index += 1) {
+    const previous = queuedRays[index];
+    if (previous.viewport === request.viewport) {
+      replyRefusal(previous.id, named("ray-not-presented", "a newer camera replaced the queued request"), replyContext(previous));
+      queuedRays[index] = request;
+      return;
+    }
+  }
+  if (queuedRayCount === CAPACITY) {
+    throw named("no-cell", "the volume worker's camera queue is full");
+  }
+  queuedRays[queuedRayCount] = request;
+  queuedRayCount += 1;
+}
+
+function flushRays() {
+  let count = 0;
+  for (let index = 0; index < queuedRayCount; index += 1) {
+    const request = queuedRays[index];
+    queuedRays[index] = null;
+    try {
+      requireCell(request.viewport);
+      checkedGeneration(request.viewport, request.generation);
+      const residency = callRayExport("volume_residency", request.series);
+      if (!residency) throw named("unknown-residency", "the volume worker holds no residency for that series");
+      const at = count * RAY_REQUEST_BYTES;
+      rayRequests.setUint32(at, residency, true);
+      rayRequests.setUint32(at + 4, request.viewport, true);
+      rayRequests.setFloat64(at + 8, request.azimuthDeg, true);
+      rayRequests.setFloat64(at + 16, request.elevationDeg, true);
+      rayRequests.setFloat64(at + 24, request.panXmm, true);
+      rayRequests.setFloat64(at + 32, request.panYmm, true);
+      rayRequests.setFloat64(at + 40, request.zoom, true);
+      queuedRays[count] = request;
+      rayResidencies[count] = residency;
+      count += 1;
+    } catch (error) {
+      replyRefusal(request.id, error, replyContext(request));
+    }
+  }
+  queuedRayCount = 0;
+  if (count === 0) return;
+  try {
+    if (!callRayExport("volume_draw_rays", rayRequests, rayReplies, count)) {
+      throw named("ray-not-presented", "the volume worker returned no matching ray facts");
+    }
+    for (let index = 0; index < count; index += 1) {
+      if (rayReplies.getUint32(index * RAY_RECORD_BYTES, true) === 32) return recoverRays(count);
+    }
+  } catch (error) {
+    replyRayBatch(count, null, error);
+    return;
+  }
+  replyRayBatch(count, rayReplies);
+}
+
+/** Recovery only runs after device loss, with the FIFO paused. Keep the
+ * original refusal available until the retry writes a complete frame. */
+async function recoverRays(count) {
+  let rebuilt = 0;
+  try {
+    rebuilt = await recoverVolume();
+  } catch (error) {
+    if (poisoned || error instanceof TrapSignal) {
+      replyRayBatch(count, null, error);
+      return;
+    }
+  }
+  let records = rayReplies;
+  try {
+    if (rebuilt === 1 && callRayExport("volume_draw_rays", rayRequests, recoveredRayReplies, count)) {
+      records = recoveredRayReplies;
+    }
+  } catch (error) {
+    replyRayBatch(count, null, error);
+    return;
+  }
+  replyRayBatch(count, records);
+}
+
+function replyRayBatch(count, records, error) {
+  for (let index = 0; index < count; index += 1) {
+    const request = queuedRays[index];
+    queuedRays[index] = null;
+    if (records) {
+      replyRay(request, rayResidencies[index], records, index * RAY_RECORD_BYTES);
+    } else {
+      replyRefusal(request.id, error, replyContext(request));
+    }
+  }
+}
+
+function readRayCounter(record, at) {
+  return record.getUint32(at, true) + record.getUint32(at + 4, true) * 4294967296;
+}
+
+function rayTriple(record, at) {
+  return [record.getFloat64(at, true), record.getFloat64(at + 8, true), record.getFloat64(at + 16, true)];
+}
+
+function writeRayAppearance(request) {
+  const { change } = request;
+  const command = rayAppearanceRequest;
+  new Uint8Array(command.buffer).fill(0);
+  command.setUint32(0, request.viewport, true);
+  command.setUint32(4, request.residencyId, true);
+  command.setUint32(8, RAY_APPEARANCE_TAGS[change.kind], true);
+  if (change.kind === "opacity" || change.kind === "colour") {
+    command.setUint32(12, Number(change.preset === "ramp" || change.preset === "stops"), true);
+  } else if (change.kind === "shade") {
+    command.setFloat64(16, change.ambient, true);
+    command.setFloat64(24, change.diffuse, true);
+  } else if (change.kind === "clip") {
+    command.setUint32(12, change.planes.length, true);
+    for (const [index, plane] of change.planes.entries()) {
+      const at = 16 + index * 48;
+      for (let lane = 0; lane < 3; lane += 1) {
+        command.setFloat64(at + lane * 8, plane.originMm[lane], true);
+        command.setFloat64(at + 24 + lane * 8, plane.normal[lane], true);
+      }
+    }
+  }
+}
+
+function readRayAppearance(record) {
+  const opacity = ["flat", "ramp"][record.getUint32(8, true)];
+  const colour = ["grayscale", "stops"][record.getUint32(12, true)];
+  const ambient = record.getFloat32(16, true);
+  const diffuse = record.getFloat32(20, true);
+  const count = record.getUint32(24, true);
+  const presented = record.getUint32(28, true);
+  const centre = rayTriple(record, 32);
+  const brickUploads = readRayCounter(record, 56);
+  const submissions = readRayCounter(record, 64);
+  if (!opacity || !colour || ![ambient, diffuse].every((weight) => weight >= 0 && weight <= 1)
+    || count > MAX_RAY_CLIP_PLANES || presented > 1 || !centre.every(Number.isFinite)
+    || !Number.isSafeInteger(brickUploads) || !Number.isSafeInteger(submissions) || submissions === 0) {
+    throw named("ray-not-presented", "the ray did not return valid applied appearance facts");
+  }
+  const planes = Array.from({ length: count }, (_, index) => {
+    const at = 72 + index * 48;
+    const originMm = rayTriple(record, at);
+    const normal = rayTriple(record, at + 24);
+    if (!originMm.every(Number.isFinite) || !normal.every(Number.isFinite) || !normal.some((axis) => axis !== 0)) {
+      throw named("ray-not-presented", "the ray did not return a valid applied clip");
+    }
+    return { originMm, normal };
+  });
+  return { opacity, colour, ambient, diffuse, planes, centre, brickUploads, submissions, presented: presented === 1 };
+}
+
+function rayAppearanceMatches(facts, change) {
+  if (change.kind === "opacity" || change.kind === "colour") return facts[change.kind] === change.preset;
+  if (change.kind === "shade") {
+    return facts.ambient === Math.fround(change.ambient) && facts.diffuse === Math.fround(change.diffuse);
+  }
+  if (change.kind === "clip") {
+    return facts.planes.length === change.planes.length && facts.planes.every((plane, index) =>
+      CLIP_PLANE_KEYS.every((key) => plane[key].every((axis, lane) => axis === change.planes[index][key][lane])));
+  }
+  return facts.opacity === "flat" && facts.colour === "grayscale" && facts.ambient === 1
+    && facts.diffuse === 0 && facts.planes.length === 0;
+}
+
+function runRayAppearance(request) {
+  requireCell(request.viewport);
+  checkedGeneration(request.viewport, request.generation);
+  const residency = requireResidency(request.series);
+  if (request.residencyId !== residency) throw named("wrong-residency", "the appearance names a different residency");
+  writeRayAppearance(request);
+  const record = rayAppearanceReply;
+  new Uint8Array(record.buffer).fill(0);
+  if (!requireExport("volume_ray_appearance")(rayAppearanceRequest, record)) {
+    throw named("ray-not-presented", "the ray did not return an appearance record");
+  }
+  const code = record.getUint32(0, true);
+  if (code !== 0) {
+    throw named(REFUSAL_NAMES.get(code) ?? "unknown-refusal", "the ray appearance refused");
+  }
+  if (record.getUint32(4, true) !== residency) throw named("wrong-residency", "the applied appearance names a different residency");
+  const { presented, ...facts } = readRayAppearance(record);
+  if (!rayAppearanceMatches(facts, request.change)) throw named("ray-not-presented", "the ray did not apply the requested appearance");
+  if (presented) {
+    const cell = cells.get(request.viewport);
+    rememberCaptureExtent(cell);
+    cell.capturePublication = ++capturePublication;
+    cell.captureResidency = residency;
+  }
+  post({ kind: "rayAppearanceFacts", id: request.id, ok: true, viewport: request.viewport,
+    generation: request.generation, residencyId: residency, ...facts });
+}
+
+function replyRay(request, residency, record, at) {
+  const code = record.getUint32(at, true);
+  if (code !== 0) {
+    replyRefusal(request.id, { refusalName: REFUSAL_NAMES.get(code) ?? "unknown-refusal" }, {
+      residencyId: residency, viewport: request.viewport, generation: cellGeneration(request.viewport),
+    });
+    return;
+  }
+  if (readRayCounter(record, at + 4) !== residency) {
+    replyRefusal(request.id, named("wrong-residency", "the rendered ray belongs to a different residency"), {
+      residencyId: residency, viewport: request.viewport, generation: cellGeneration(request.viewport),
+    });
+    return;
+  }
+  forgetSolid(request.viewport);
+  const cell = cells.get(request.viewport);
+  rememberCaptureExtent(cell);
+  cell.capturePublication = ++capturePublication;
+  cell.captureResidency = residency;
+  post({
+    kind: "rayFacts", id: request.id, ok: true, residencyId: residency,
+    viewport: request.viewport, generation: cellGeneration(request.viewport),
+    azimuthDeg: record.getFloat64(at + 12, true),
+    elevationDeg: record.getFloat64(at + 20, true),
+    panXmm: record.getFloat64(at + 28, true),
+    panYmm: record.getFloat64(at + 36, true),
+    zoom: record.getFloat64(at + 44, true),
+    width: record.getUint32(at + 52, true), height: record.getUint32(at + 56, true),
+    residentBricks: record.getUint32(at + 60, true), totalBricks: record.getUint32(at + 64, true),
+    millimetresPerPixel: record.getFloat64(at + 68, true),
+    brickUploads: readRayCounter(record, at + 76),
+    submissions: readRayCounter(record, at + 84),
   });
 }
 
@@ -1273,17 +2170,30 @@ function runWindow(request) {
     request.width, request.invert, request.function,
   );
   if (!updated) {
-    replyRefusal(request.id, refusalOfLastCode(), {
+    const refusal = refusalOfLastCode();
+    if (refusal.refusalName === "device-lost") throw refusal;
+    replyRefusal(request.id, refusal, {
       residencyId: residency,
       viewport: request.viewport,
       generation: cellGeneration(request.viewport),
     });
     return;
   }
+  const cell = cells.get(request.viewport);
+  // A normal window write needs no presentation query. After a failed
+  // fractional rollback, only a current native draw may restore authority.
+  const acquired = cell.fractionalResizeUnpresented
+    ? parseAcquiredFacts(requireExport("volume_acquired_facts")(residency, request.viewport))
+    : null;
+  if (acquired) {
+    cell.fractionalResizeUnpresented = false;
+    rememberCaptureExtent(cell);
+  }
   post({
     kind: "status", id: request.id, ok: true,
     viewport: request.viewport, residencyId: residency,
     generation: cellGeneration(request.viewport),
+    ...(acquired && { acquired }),
   });
 }
 
@@ -1291,9 +2201,14 @@ function runWindow(request) {
 async function runResize(request) {
   requireCell(request.viewport);
   checkedGeneration(request.viewport, request.generation);
+  const cell = cells.get(request.viewport);
+  // Resizing can clear a canvas before a late copy reports refusal.
+  // A later accepted draw or resize must qualify its dimensions again.
+  cell.captureWidth = 0;
+  cell.captureHeight = 0;
   const gpu = await guardedAsync(
     "resizeVolumeCanvas",
-    request.viewport, cells.get(request.viewport).canvas,
+    request.viewport, cell.canvas,
     request.width, request.height, request.dpr,
   ).catch((error) => {
     // D1, review pass 4, and S1, review pass 5: the canvas exports reject
@@ -1305,12 +2220,17 @@ async function runResize(request) {
     // refused device scale and the tier C extent failure, reject with
     // their own names and codes and cross unchanged. Raw exception text is
     // never echoed and code 0 is never a resize reply's code.
+    if (error === "fractional-resize-device-lost") {
+      throw named(error, "fractional resize lost its device and presentation");
+    }
     if (typeof error === "string") {
       throw named(refusalCodeOf(error) !== 0 ? error : "device-open",
         "the canvas resize refused");
     }
     throw error;
   });
+  cell.fractionalResizeUnpresented = false;
+  rememberCaptureExtent(cell);
   post({
     kind: "status", id: request.id, ok: true,
     viewport: request.viewport, generation: cellGeneration(request.viewport), gpu,
@@ -1407,11 +2327,188 @@ function runCursor(request) {
   });
 }
 
+function writeFusionSide(command, side, at) {
+  command.setFloat32(at, side.centre, true);
+  command.setFloat32(at + 4, side.width, true);
+  command.setFloat32(at + 8, side.opacity, true);
+  command.setUint32(at + 12, side.invert, true);
+  command.setUint32(at + 16, side.function, true);
+  command.setUint32(at + 20, side.preset, true);
+}
+
+function writeFusionIdentity(command, request) {
+  command.setUint32(0, request.viewport, true);
+  command.setUint32(4, request.generation, true);
+  command.setBigUint64(8, request.serial, true);
+  command.setUint32(16, request.back.residencyId, true);
+  command.setUint32(20, request.front.residencyId, true);
+  command.setUint32(24, request.mode, true);
+  command.setUint32(28, request.index, true);
+}
+
+function writeFusionCommand(command, request, drawing) {
+  if (drawing) {
+    writeFusionIdentity(command, request);
+    writeFusionSide(command, request.back, 32);
+    writeFusionSide(command, request.front, 56);
+    if (request.extent) {
+      command.setFloat64(80, request.extent.width, true);
+      command.setFloat64(88, request.extent.height, true);
+      command.setFloat64(96, request.extent.dpr, true);
+    }
+  } else {
+    command.setUint32(0, request.viewport, true);
+    command.setUint32(4, request.generation, true);
+    command.setUint32(8, request.back.series, true);
+    command.setUint32(12, request.back.residencyId, true);
+    command.setUint32(16, request.front.series, true);
+    command.setUint32(20, request.front.residencyId, true);
+    if (command === fusionLocalPrepareCommand) {
+      command.setBigUint64(24, request.back.claim, true);
+      command.setBigUint64(32, request.front.claim, true);
+    }
+  }
+}
+
+function fusionTicketOf(reply, request) {
+  const code = reply.getUint32(0, true);
+  if (code !== 0) throw named(REFUSAL_NAMES.get(code) ?? "unknown-refusal", "the fusion command refused");
+  const serial = reply.getBigUint64(4, true);
+  const back = { series: request.back.series, residencyId: reply.getUint32(12, true) };
+  const front = { series: request.front.series, residencyId: reply.getUint32(16, true) };
+  if (serial === 0n || (request.serial !== undefined && serial !== request.serial)
+    || back.residencyId === 0 || front.residencyId === 0
+    || (request.back.residencyId !== 0 && back.residencyId !== request.back.residencyId)
+    || (request.front.residencyId !== 0 && front.residencyId !== request.front.residencyId)) {
+    throw named("fusion-not-presented", "fusion returned a different ticket or pair");
+  }
+  return { serial, back, front };
+}
+
+function fusionInitialWindow(reply) {
+  const present = reply.getUint32(20, true);
+  if (present === 0) return null;
+  const centre = reply.getFloat32(24, true);
+  const width = reply.getFloat32(28, true);
+  const invert = reply.getUint32(32, true);
+  const fn = reply.getUint32(36, true);
+  return present === 1 && Number.isFinite(centre) && Number.isFinite(width) &&
+    width > 0 && (fn !== 0 || width >= 1) && invert <= 1 && fn <= 2
+    ? { centre, width, invert, function: fn }
+    : null;
+}
+
+async function runFusion(request) {
+  requireCell(request.viewport);
+  const generation = checkedGeneration(request.viewport, request.generation);
+  if (request.kind === "fusion-release") {
+    const low = Number(request.serial & BigInt(U32_MAX));
+    const high = Number(request.serial >> 32n);
+    const released = requireExport("volume_fusion_release")(request.viewport, generation, low, high);
+    if (!released) throw named("fusion-stale", "fusion release named no current ticket");
+    post({ kind: "status", id: request.id, ok: true, viewport: request.viewport, generation, released });
+    return;
+  }
+
+  const drawing = request.kind === "fusion";
+  if (drawing && (residencyHandleOf(request.back.series) !== request.back.residencyId
+    || residencyHandleOf(request.front.series) !== request.front.residencyId)) {
+    throw named("wrong-residency", "fusion draw did not name the current source pair");
+  }
+  const preparingLocal = !drawing && (request.back.claim !== 0n || request.front.claim !== 0n);
+  const resized = drawing && request.extent !== undefined;
+  const command = resized ? fusionResizedDrawCommand : drawing ? fusionDrawCommand
+    : preparingLocal ? fusionLocalPrepareCommand : fusionPrepareCommand;
+  const extended = request.initialFrontWindow === true;
+  const reply = resized ? fusionResizedDrawReply : drawing ? fusionDrawReply : extended ? fusionPrepareWindowReply : fusionPrepareReply;
+  (resized ? fusionResizedDrawBytes : drawing ? fusionDrawBytes : extended ? fusionPrepareWindowBytes : fusionPrepareBytes).fill(0);
+  writeFusionCommand(command, request, drawing);
+  const execute = requireExport(drawing ? "volume_fusion_draw" : "volume_fusion_prepare");
+  if (!execute(command, reply)) throw named("fusion-unavailable", "the fusion record length refused");
+  if (!drawing && reply.getUint32(0, true) === CODEC_PENDING) {
+    await ensureSharedVolumeDecoder();
+    if (!execute(command, reply)) throw named("fusion-unavailable", "the fusion record length refused");
+  }
+  const ticket = fusionTicketOf(reply, request);
+  const header = { id: request.id, ok: true, viewport: request.viewport, generation, ...ticket };
+  if (!drawing) {
+    if (residencyHandleOf(ticket.back.series) !== ticket.back.residencyId
+      || residencyHandleOf(ticket.front.series) !== ticket.front.residencyId) {
+      throw named("fusion-not-presented", "fusion prepare returned a different source pair");
+    }
+    post({ kind: "fusionPrepared", ...header,
+      ...(extended ? { initialFrontWindow: fusionInitialWindow(reply) } : {}),
+    });
+    return;
+  }
+
+  // Paired pixels must never be exported with ordinary single-source references.
+  cells.get(request.viewport).capturePublication = 0;
+  const width = reply.getUint32(20, true);
+  const height = reply.getUint32(24, true);
+  const rect = [reply.getFloat32(28, true), reply.getFloat32(32, true),
+    reply.getFloat32(36, true), reply.getFloat32(40, true)];
+  const sampleUploads = reply.getBigUint64(44, true);
+  const submissions = reply.getBigUint64(52, true);
+  const ready = reply.getUint32(60, true) === 1;
+  const absentBack = Number(reply.getBigUint64(64, true));
+  const absentFront = Number(reply.getBigUint64(72, true));
+  const extent = resized ? [reply.getUint32(80, true), reply.getUint32(84, true)] : null;
+  const samples = width * height;
+  if (width === 0 || height === 0 || !rect.every(Number.isFinite) || rect[0] < 0 || rect[1] < 0
+    || rect[2] <= 0 || rect[3] <= 0 || submissions === 0n || !ready
+    || !Number.isSafeInteger(samples) || absentBack > samples || absentFront > samples
+    || (extent && !extent.every((length, axis) => length > 0 && length === Math.max(1, Math.round(request.extent.dpr *
+      (axis === 0 ? request.extent.width : request.extent.height)))))) {
+    throw named("fusion-not-presented", "fusion returned no qualified applied frame");
+  }
+  post({ kind: "fusionFacts", ...header, mode: request.mode, index: request.index,
+    width, height, rect, sampleUploads, submissions, ready, absentBack, absentFront,
+    ...(resized ? { extent } : {}) });
+}
+
+/** Read one patient point and the stored values from the applied pair. */
+function runFusionProbe(request) {
+  requireCell(request.viewport);
+  const generation = checkedGeneration(request.viewport, request.generation);
+  if (residencyHandleOf(request.back.series) !== request.back.residencyId ||
+      residencyHandleOf(request.front.series) !== request.front.residencyId) {
+    throw named("wrong-residency", "fusion probe did not name the current source pair");
+  }
+  const reply = fusionProbeReply;
+  fusionProbeBytes.fill(0);
+  writeFusionIdentity(fusionProbeCommand, request);
+  fusionProbeCommand.setUint32(32, request.column, true);
+  fusionProbeCommand.setUint32(36, request.row, true);
+  if (!requireExport("volume_fusion_probe")(fusionProbeCommand, reply)) {
+    throw named("fusion-unavailable", "the fusion probe record length refused");
+  }
+  const ticket = fusionTicketOf(reply, request);
+  if (reply.getUint32(20, true) !== request.mode || reply.getUint32(24, true) !== request.index ||
+      reply.getUint32(28, true) !== request.column || reply.getUint32(32, true) !== request.row) {
+    throw named("fusion-not-presented", "fusion returned a different probe position");
+  }
+  const mask = reply.getUint32(36, true);
+  const point = [40, 48, 56].map((offset) => reply.getFloat64(offset, true));
+  const backValue = mask & 1 ? reply.getFloat32(64, true) : null;
+  const frontValue = mask & 2 ? reply.getFloat32(68, true) : null;
+  if (mask > 3 || !point.every(Number.isFinite) ||
+      (backValue !== null && !Number.isFinite(backValue)) ||
+      (frontValue !== null && !Number.isFinite(frontValue))) {
+    throw named("fusion-not-presented", "fusion returned invalid scalar probe facts");
+  }
+  post({ kind: "fusionProbe", id: request.id, ok: true, viewport: request.viewport, generation,
+    ...ticket, mode: request.mode, index: request.index, column: request.column, row: request.row,
+    point, backValue, frontValue });
+}
+
 /** Release one viewport's hold on one series' residency. */
 function runRelease(request) {
   requireCell(request.viewport);
   checkedGeneration(request.viewport, request.generation);
   const released = requireExport("volume_release")(request.series, request.viewport);
+  if (released) forgetSolid(request.viewport);
+  if (released) cells.get(request.viewport).fractionalResizeUnpresented = false;
   post({
     kind: "status", id: request.id, ok: true,
     series: request.series, viewport: request.viewport,
@@ -1466,6 +2563,60 @@ function residencyHandleOf(series) {
   }
 }
 
+function rememberCaptureExtent(cell) {
+  cell.captureWidth = cell.canvas.width;
+  cell.captureHeight = cell.canvas.height;
+}
+
+/** Start the lazy encoder without blocking the FIFO. A later render,
+ * resize, release, or recover can invalidate the capture while it loads. */
+function runCapture(request) {
+  requireCell(request.viewport);
+  checkedGeneration(request.viewport, request.generation);
+  const cell = cells.get(request.viewport);
+  const residencyId = requireResidency(request.series);
+  const { revision, generation, viewport } = request;
+  const epoch = captureDeviceEpoch;
+  const publication = cell.capturePublication;
+  const { captureWidth: width, captureHeight: height } = cell;
+  cell.captureId = request.id;
+  const reply = (result) => {
+    if (!poisoned) post({ kind: "capture", id: request.id, viewport,
+      generation, residencyId, revision, publication, width, height, ...result });
+  };
+  const current = () => !poisoned && captureDeviceEpoch === epoch &&
+    cells.get(viewport) === cell && cell.generation === generation && !cell.solid &&
+    !cell.fractionalResizeUnpresented &&
+    cell.captureRevision === revision && cell.captureId === request.id &&
+    cell.capturePublication === publication && publication > 0 &&
+    cell.captureResidency === residencyId && width > 0 && height > 0 &&
+    cell.captureWidth === width && cell.captureHeight === height &&
+    cell.canvas.width === width && cell.canvas.height === height &&
+    residencyHandleOf(request.series) === residencyId;
+  if (!current()) {
+    reply({ ok: false, name: "capture-superseded" });
+    cell.captureId = null;
+    return;
+  }
+  import("/lib/rendered-capture.js").then(({ encodeRenderedCanvas }) => {
+    if (cell.captureId !== request.id) return;
+    if (!current()) {
+      reply({ ok: false, name: "capture-superseded" });
+      return;
+    }
+    const json = requireExport("volume_capture_provenance")(residencyId, viewport, request.view);
+    if (!json) {
+      reply({ ok: false, name: "capture-source" });
+      return;
+    }
+    reply(encodeRenderedCanvas(cell.canvas, JSON.parse(json)));
+  }).catch(() => {
+    if (cell.captureId === request.id) reply({ ok: false, name: "capture-raster" });
+  }).finally(() => {
+    if (cell.captureId === request.id) cell.captureId = null;
+  });
+}
+
 async function dispatch(data) {
   if (poisoned) {
     post({ kind: "trap", code: lastTrapCode });
@@ -1474,33 +2625,88 @@ async function dispatch(data) {
   let request = null;
   try {
     request = validateRequest(data);
+    if (CAPTURE_MUTATIONS.has(request.kind)) {
+      const cell = cells.get(request.viewport);
+      if (cell && (request.kind === "stage" || cell.generation === request.generation)) {
+        cell.captureRevision = request.id;
+      }
+    }
     if (request.kind === "stage") {
       await runStage(request);
     } else if (request.kind === "bytes") {
       await runBytes(request);
+    } else if (request.kind === "remote-bytes") {
+      await runRemoteBytes(request);
+    } else if (request.kind === "remote-discard") {
+      runRemoteDiscard(request);
     } else if (request.kind === "construct") {
-      runConstruct(request);
+      await runConstruct(request);
+    } else if (request.kind === "seg-selection") {
+      runSegSelection(request);
+    } else if (request.kind === "solid-camera" || request.kind === "solid-resize") {
+      await runSolidChange(request);
     } else if (request.kind === "plane") {
       runPlane(request);
+    } else if (request.kind === "acquired-facts") {
+      runAcquiredFacts(request);
     } else if (request.kind === "slab") {
       runSlab(request);
+    } else if (request.kind === "ray") {
+      runRay(request);
+    } else if (request.kind === "fusion-local-claim" || request.kind === "fusion-local-bytes" || request.kind === "fusion-local-cancel") {
+      runFusionLocal(request);
+    } else if (request.kind === "fusion-prepare" || request.kind === "fusion" || request.kind === "fusion-release") {
+      await runFusion(request);
+    } else if (request.kind === "fusion-probe") {
+      runFusionProbe(request);
+    } else if (request.kind === "rayAppearance") {
+      runRayAppearance(request);
     } else if (request.kind === "window") {
       runWindow(request);
     } else if (request.kind === "resize") {
       await runResize(request);
+    } else if (request.kind === "capture") {
+      runCapture(request);
+    } else if (request.kind === "cancel-capture") {
+      const cell = cells.get(request.viewport);
+      if (cell?.generation === request.generation && cell.captureId === request.id) {
+        cell.captureId = null;
+      }
     } else if (request.kind === "probe") {
       runProbe(request);
     } else if (request.kind === "cursor") {
       runCursor(request);
     } else if (request.kind === "status") {
-      runStatus();
+      await runStatus();
     } else {
       await runRelease(request);
     }
   } catch (error) {
+    // A solid change owns its one recovery and optional retry. Other
+    // operations keep their triggering refusal while recovery redraws
+    // held requests before the next FIFO operation.
+    const handledSolid = request?.kind === "solid-camera" || request?.kind === "solid-resize";
+    let refusal = error;
+    const lostFractionalResize = error?.refusalName === "fractional-resize-device-lost";
+    if (!handledSolid && (error?.refusalName === "device-lost" || lostFractionalResize)) {
+      let rebuilt = false;
+      try {
+        // The lost operation stays refused. Recovery redraws the held
+        // requests before the next FIFO operation can address the device.
+        rebuilt = await recoverVolume() === 1;
+      } catch {
+        // A trapped rebuild already reports its trap and poisons the realm.
+      }
+      if (lostFractionalResize) {
+        refusal = named(rebuilt ? "device-lost" : "fractional-resize-unpresented", "the fractional resize refused");
+      }
+    }
+    if (request?.kind === "resize" && refusal?.refusalName === "fractional-resize-unpresented") {
+      cells.get(request.viewport).fractionalResizeUnpresented = true;
+    }
     replyRefusal(
       request === null ? correlationIdOf(data) : request.id,
-      error,
+      refusal,
       replyContext(request),
     );
   }

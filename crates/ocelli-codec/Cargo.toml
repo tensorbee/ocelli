@@ -23,6 +23,10 @@ oxideav-mjpeg = { workspace = true, optional = true }
 openjph-core = { workspace = true, optional = true }
 ritk-codecs = { workspace = true, optional = true }
 jxl-oxide = { workspace = true, optional = true }
+jxl-jbr = { workspace = true, optional = true }
+jxl-grid = { version = "=0.6.2", optional = true }
+jxl-frame = { workspace = true, optional = true }
+jxl-threadpool = { workspace = true, optional = true }
 jxl-render = { workspace = true, optional = true }
 jxl-bitstream = { workspace = true, optional = true }
 jxl-oxide-common = { workspace = true, optional = true }
@@ -42,6 +46,10 @@ image = [
   "dep:openjph-core",
   "dep:ritk-codecs",
   "dep:jxl-oxide",
+  "dep:jxl-jbr",
+  "dep:jxl-grid",
+  "dep:jxl-frame",
+  "dep:jxl-threadpool",
   "dep:jxl-render",
   "dep:jxl-bitstream",
   "dep:jxl-oxide-common",
@@ -54,6 +62,10 @@ sha2.workspace = true
 # from the published `<clip>.gold.json` rather than a second copy.
 serde_json.workspace = true
 
+[[example]]
+name = "mpeg2_decode_bench"
+required-features = ["video"]
+
 # F-241's phase 2 pass 2 nitpick. Every example and every test suite below
 # names an image decoder, so each requires the `image` feature, and a build
 # of the demuxer alone, `--no-default-features --features video`, skips them
@@ -61,6 +73,10 @@ serde_json.workspace = true
 # and `rle` build without it.
 [[example]]
 name = "decode_frame"
+required-features = ["image"]
+
+[[example]]
+name = "decode_jpegxl_recompression"
 required-features = ["image"]
 
 [[example]]

@@ -10,7 +10,7 @@
 // 1. `app.js`, the bundled stack page entry, and `volume.js`, the bundled
 //    volume and MPR page entry (F-X007), plus `bench.js` (F-223) and
 //    `ecg.js`, the bundled ECG comparison page entry (F-288). Four pages
-//    and one bundler run: the
+//    and separate bench bundling: the
 //    volume pass loads its own page after the stack page has been closed, so
 //    the stack render is provably the same program it was.
 // 2. `decodeImageFrameWorker.js`, under exactly that name and beside `app.js`.
@@ -26,9 +26,10 @@
 // so `tools/oracle/page/dist` is ignored, and the whole tree is rebuilt from
 // `node_modules` on every run.
 
-import { mkdir, rm, copyFile, readFile } from "node:fs/promises";
+import { mkdir, rm, copyFile, readFile, readdir, writeFile } from "node:fs/promises";
 import { builtinModules, createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
+import { createHash } from "node:crypto";
 
 import * as esbuild from "esbuild";
 
@@ -99,6 +100,21 @@ const WORKER_ENTRY = join(
   "esm",
   "decodeImageFrameWorker.js",
 );
+
+const COMMON_PAGE_ENTRIES = [
+  { in: join(PAGE_SOURCE, "app.mjs"), out: "app" },
+  { in: join(PAGE_SOURCE, "volume.mjs"), out: "volume" },
+  { in: join(PAGE_SOURCE, "ecg.mjs"), out: "ecg" },
+  { in: WORKER_ENTRY, out: "decodeImageFrameWorker" },
+];
+
+const BENCH_PAGE_ENTRY = { in: join(PAGE_SOURCE, "bench.mjs"), out: "bench" };
+
+export const VARIANT_ASSET_NAMES = Object.freeze([
+  ...PAGE_HTML,
+  ...[...COMMON_PAGE_ENTRIES, BENCH_PAGE_ENTRY].map(({ out }) => `${out}.js`),
+  ...Object.keys(CODEC_WASM).map((name) => `wasm/${name}`),
+].sort());
 
 // The four codec glue files are Emscripten output built for both node and the
 // browser. Their node branch is dead here, but it still names `fs`, `path` and
@@ -171,18 +187,8 @@ const NODE_BUILTIN_STUB = {
   },
 };
 
-export async function buildPage({ dist = PAGE_DIST } = {}) {
-  await rm(dist, { recursive: true, force: true });
-  await mkdir(join(dist, "wasm"), { recursive: true });
-
-  await esbuild.build({
-    entryPoints: [
-      { in: join(PAGE_SOURCE, "app.mjs"), out: "app" },
-      { in: join(PAGE_SOURCE, "volume.mjs"), out: "volume" },
-      { in: join(PAGE_SOURCE, "bench.mjs"), out: "bench" },
-      { in: join(PAGE_SOURCE, "ecg.mjs"), out: "ecg" },
-      { in: WORKER_ENTRY, out: "decodeImageFrameWorker" },
-    ],
+function bundleOptions(dist) {
+  return {
     outdir: dist,
     bundle: true,
     format: "esm",
@@ -195,6 +201,38 @@ export async function buildPage({ dist = PAGE_DIST } = {}) {
     logLevel: "warning",
     define: { "process.env.NODE_ENV": '"production"' },
     plugins: [NODE_BUILTIN_STUB],
+  };
+}
+
+export async function buildPage({ dist = PAGE_DIST, variant = "stock" } = {}) {
+  // Refused before any filesystem work, so a bad variant cannot rm the dist.
+  if (variant !== "stock" && variant !== "reference") {
+    throw new Error('buildPage: variant must be "stock" or "reference"');
+  }
+
+  await rm(dist, { recursive: true, force: true });
+  await mkdir(join(dist, "wasm"), { recursive: true });
+
+  const shared = bundleOptions(dist);
+
+  await esbuild.build({
+    ...shared,
+    entryPoints: COMMON_PAGE_ENTRIES,
+  });
+
+  // The variant is baked as an immutable constant into the bench entry only.
+  // app, volume and the worker come from the call above with no variant
+  // define, so the ECG page, app, volume and worker have the same bytes in both variants.
+  await esbuild.build({
+    ...shared,
+    entryPoints: [BENCH_PAGE_ENTRY],
+    define: {
+      ...shared.define,
+      // Boolean literal, not a string: esbuild folds `if (false)` and drops
+      // the dead branch together with its dynamic import, so the stock bench
+      // bundle carries no reference helper code, without minify.
+      "window.__OCELLI_BENCH_REFERENCE__": variant === "reference" ? "true" : "false",
+    },
   });
 
   for (const [name, specifier] of Object.entries(CODEC_WASM)) {
@@ -205,7 +243,57 @@ export async function buildPage({ dist = PAGE_DIST } = {}) {
     await copyFile(join(PAGE_SOURCE, name), join(dist, name));
   }
 
+  // F-273: a closed variant manifest, written only after every asset exists.
+  // It carries the variant, the route version and the asset bindings, and no
+  // digest of itself. manifest_sha256 lives outside the file.
+  const route_version = variant === "reference" ? "f273-reference-v1" : "stock-5.8.2";
+  const assets = [];
+  const entries = await readdir(dist, { recursive: true, withFileTypes: true });
+  const names = entries
+    .filter((entry) => entry.isFile())
+    .map((entry) => relative(dist, join(entry.parentPath, entry.name)).split("\\").join("/"))
+    .sort();
+  if (names.length !== VARIANT_ASSET_NAMES.length ||
+      names.some((name, index) => name !== VARIANT_ASSET_NAMES[index])) {
+    throw new Error("buildPage: emitted assets differ from declared assets");
+  }
+  for (const name of names) {
+    assets.push({
+      name,
+      sha256: createHash("sha256").update(await readFile(join(dist, name))).digest("hex"),
+    });
+  }
+  await writeFile(
+    join(dist, "variant-manifest.json"),
+    JSON.stringify({ variant, route_version, assets }, null, 2) + "\n",
+  );
+
   return dist;
+}
+
+// The explicit stable builder supplies a fresh output and its verified
+// isolated package resolver. The stock and F-273 variant paths stay above.
+export async function buildStableProfile(dist, reference) {
+  const worker = join(dirname(reference.resolve("@cornerstonejs/dicom-image-loader/package.json")),
+    "dist", "esm", "decodeImageFrameWorker.js");
+  await mkdir(join(dist, "wasm"));
+  const options = bundleOptions(dist);
+  const built = await reference.esbuild.build({
+    ...options,
+    absWorkingDir: reference.root,
+    metafile: true,
+    entryPoints: [...COMMON_PAGE_ENTRIES.slice(0, -1),
+      { in: worker, out: "decodeImageFrameWorker" }, BENCH_PAGE_ENTRY],
+    define: { ...options.define, "window.__OCELLI_BENCH_REFERENCE__": "false" },
+    plugins: [...options.plugins, reference.plugin],
+  });
+  await reference.checkGraph(built.metafile);
+  for (const [name, specifier] of Object.entries(reference.codecs)) {
+    await copyFile(reference.resolve(specifier), join(dist, "wasm", name));
+  }
+  for (const name of PAGE_HTML) {
+    await copyFile(join(PAGE_SOURCE, name), join(dist, name));
+  }
 }
 
 if (isEntryPoint(import.meta.url)) {

@@ -83,6 +83,7 @@
 // it after changed.mjs.
 
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -273,7 +274,7 @@ async function openSynthetic(page) {
   });
 }
 
-export async function observeMarks(url, chromium, downloads) {
+export async function observeMarks(url, chromium, downloads, receipt) {
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 }, acceptDownloads: true });
@@ -319,6 +320,7 @@ export async function observeMarks(url, chromium, downloads) {
       files.push(download.suggestedFilename());
       saving.push(download.saveAs(path).then(() => path));
     });
+    if (receipt) await receipt.reach(page, held);
     await page.locator("#save-marks").click();
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").match(/^(Saved|Saving|Nothing)/u));
     const saved = await page.evaluate(() => document.getElementById("status").textContent);
@@ -329,11 +331,13 @@ export async function observeMarks(url, chromium, downloads) {
     const paths = await Promise.all(saving);
     await page.reload();
     await openSynthetic(page);
-    await page.locator("#marks-file").setInputFiles(paths);
+    if (receipt) await receipt.reopen(page, paths, saved);
+    else await page.locator("#marks-file").setInputFiles(paths);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("Read "));
     const status = await page.evaluate(() => document.getElementById("status").textContent);
     const loaded = await marksOf(page);
     const keys = await page.evaluate(() => keyImages.size);
+    if (receipt) await receipt.settle(page, loaded, status, keys);
     const flagging = await browser.newPage({ viewport: { width: 1400, height: 900 }, acceptDownloads: true });
     flagging.setDefaultTimeout(30000);
     flagging.on("download", (download) => { download.cancel().catch(() => {}); });
@@ -855,12 +859,17 @@ export async function observeKept(url, chromium, scratch) {
 
 async function main() {
   const { chromium } = await loadPlaywright();
-  const binary = await ensureViewerBinary("release", true);
+  const runId = process.env.OCELLI_WORKFLOW_MEASUREMENT_SAVE_RUN;
+  const binary = runId ? process.env.OCELLI_WORKFLOW_RECEIPTS_BINARY : await ensureViewerBinary("release", true);
+  if (!binary) throw new Error("a named measurement receipt needs its frozen release viewer binary");
+  const named = runId && await import("./measurement-save-case-receipts.mjs");
   const downloads = mkdtempSync(join(tmpdir(), "ocelli-f215-"));
   const server = await startViewer(binary);
-  let seen;
+  let seen, namedResult;
   try {
-    seen = await observeMarks(server.url, chromium, downloads);
+    const receipt = named && await named.createMeasurementSaveReceipt({ runId, viewerUrl: server.url, binary,
+      assets: JSON.parse(await readFile(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8")) });
+    seen = await observeMarks(server.url, chromium, downloads, receipt);
     if (seen.served) {
       const scratch = join(downloads, "delete");
       mkdirSync(scratch);
@@ -881,6 +890,7 @@ async function main() {
       mkdirSync(pass9Scratch);
       seen.pass9 = await observePass9(server.url, chromium, pass9Scratch);
     }
+    if (receipt) namedResult = await receipt.finish();
   } finally {
     await stopByPid(server.pid);
     rmSync(downloads, { recursive: true, force: true });
@@ -910,6 +920,7 @@ async function main() {
   console.log(seen.served
     ? "the marks and the key image were saved as two documents and came back on their image, and a dragged mark stayed inside it"
     : "without the library build Save marks said so and kept the marks, and a dragged mark stayed inside its image");
+  if (namedResult) console.log(namedResult);
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

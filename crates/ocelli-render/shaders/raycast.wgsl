@@ -1,7 +1,8 @@
 // Volume composite ray. Appended to voi.wgsl and table_index.
-// One step is one voxel. A residency flag of 0 skips the step before any
-// brick is read. Each ready brick is its own texture_3d. The residency
-// texture is the last binding in group 1. The voi.wgsl reservations put the
+// Each ready brick is its own texture_3d. A fixed-axis step consults the
+// residency texture before any brick is read. A camera ray walks positive
+// length chords and uses the brick coordinate list as its ready set.
+// The residency texture is the last binding in group 1. The voi.wgsl reservations put the
 // route uniform at group 0 binding 1 and the folded modality table at
 // binding 2, so this file's uniforms start at binding 3. Opacity is a
 // 256-entry uniform at group 0 binding 4. The address is table_index of the
@@ -9,14 +10,16 @@
 // stride is 16. Shade weights are a 16-byte uniform at group 0 binding 5.
 // The default the host writes is ambient 1 and diffuse 0. The normal is the
 // central difference of stored samples. A missing neighbour contributes 0.
-// The light is the unit walk axis toward the near end, which is decreasing
-// index. Shade is ambient when the gradient length is 0, otherwise
+// The light for a camera ray points toward the camera in the physical
+// volume basis. Shade is ambient when the gradient length is 0, otherwise
 // ambient + diffuse * max(0, dot(n, light)). The shaded value is
 // colour * shade. Transfer opacity is not multiplied by the shade.
 // Clip planes are a 256-byte uniform at group 0 binding 6. The patient
 // point uses the volume origin, spacing and direction. A sample is kept
 // when dot(point - plane_origin, normal) >= 0, which includes the plane.
 // A disabled slot has normal.w of 0. A discarded sample adds nothing.
+// Colour at group 0 binding 8 is continuous grayscale or RGB Stops. The
+// preset uses the same post-VOI table index as the independent opacity.
 // No storage buffer and no compute.
 //
 // volume_ray_module fills the slot count, the brick bindings and the load
@@ -70,6 +73,40 @@ struct CropParams {
 }
 
 @group(0) @binding(6) var<uniform> crop : CropParams;
+
+struct RayCamera {
+    first : vec4<f32>,
+    column : vec4<f32>,
+    row : vec4<f32>,
+    forward : vec4<f32>,
+    light : vec4<f32>,
+    // Width, height, traversal bound, enabled.
+    extent : vec4<u32>,
+}
+
+@group(0) @binding(7) var<uniform> camera : RayCamera;
+
+struct RayColour {
+    mode : vec4<u32>,
+    rgba : array<vec4<u32>, 64>,
+}
+
+@group(0) @binding(8) var<uniform> ray_colour : RayColour;
+
+fn sample_colour(display : f32, index : i32) -> vec3<f32> {
+    if (ray_colour.mode.x == 0u) {
+        let span = voi.ymax - voi.ymin;
+        return vec3<f32>(select(0.0, (display - voi.ymin) / span, span > 0.0));
+    }
+    let lane = u32(clamp(index, 0, 255));
+    let words = ray_colour.rgba[lane / 4u];
+    let component = lane % 4u;
+    var rgba = words.w;
+    if (component == 0u) { rgba = words.x; }
+    if (component == 1u) { rgba = words.y; }
+    if (component == 2u) { rgba = words.z; }
+    return vec3<f32>(f32(rgba & 255u), f32((rgba >> 8u) & 255u), f32((rgba >> 16u) & 255u)) / 255.0;
+}
 
 fn opacity_of(index : i32) -> f32 {
     var lane = 0u;
@@ -133,10 +170,10 @@ fn slot_for(coord : vec3<u32>) -> i32 {
     return -1;
 }
 
-fn load_brick(slot : u32, coord : vec3<i32>) -> u32 {
+fn load_brick(slot : u32, coord : vec3<i32>) -> f32 {
     switch slot {
         __BRICK_CASES__
-        default: { return 0u; }
+        default: { return 0.0; }
     }
 }
 
@@ -164,7 +201,7 @@ fn neighbour_stored(voxel : vec3<i32>, slot : u32, home : vec3<u32>) -> f32 {
         return 0.0;
     }
     let local = vec3<i32>(i32(x % ray.edge), i32(y % ray.edge), i32(z % ray.edge));
-    return f32(load_brick(slot, local));
+    return load_brick(slot, local);
 }
 
 fn stored_difference(voxel : vec3<i32>, axis : vec3<i32>, slot : u32, home : vec3<u32>, spacing : f32) -> f32 {
@@ -186,7 +223,7 @@ fn light_toward_near() -> vec3<f32> {
     return vec3<f32>(0.0, 0.0, -1.0);
 }
 
-fn shade_of(gradient : vec3<f32>) -> f32 {
+fn shade_of(gradient : vec3<f32>, light : vec3<f32>) -> f32 {
     let ambient = shade.ambient;
     let diffuse = shade.diffuse;
     let gradient_len = length(gradient);
@@ -194,7 +231,6 @@ fn shade_of(gradient : vec3<f32>) -> f32 {
         return ambient;
     }
     let n = gradient / gradient_len;
-    let light = light_toward_near();
     let facing = dot(n, light);
     return ambient + diffuse * max(0.0, facing);
 }
@@ -221,15 +257,43 @@ fn sample_kept(point : vec3<f32>) -> bool {
     return true;
 }
 
-@fragment
-fn fs_main(@builtin(position) at : vec4<f32>) -> @location(0) vec4<f32> {
-    let px = u32(at.x);
-    let py = u32(at.y);
-    if (!inside_image(px, py)) {
-        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+// Return light and opacity for a complete voxel in a ready
+// brick. A missing brick or clipped centre contributes no opacity.
+fn voxel_sample(voxel : vec3<i32>, light : vec3<f32>, length_in_min_spacing : f32) -> vec4<f32> {
+    if (!sample_kept(patient_point(voxel))) {
+        return vec4<f32>(0.0);
     }
-    var accum_c = 0.0;
-    var accum_a = 0.0;
+    let index = vec3<u32>(voxel);
+    let home = index / vec3<u32>(ray.edge);
+    let slot = slot_for(home);
+    if (slot < 0) {
+        return vec4<f32>(0.0);
+    }
+    let local = vec3<i32>(index % vec3<u32>(ray.edge));
+    let display = lut_chain(load_brick(u32(slot), local));
+    let display_index = table_index(display, 255u);
+    let colour = sample_colour(display, display_index);
+    let gx = stored_difference(voxel, vec3<i32>(1, 0, 0), u32(slot), home, ray.spacing_x);
+    let gy = stored_difference(voxel, vec3<i32>(0, 1, 0), u32(slot), home, ray.spacing_y);
+    let gz = stored_difference(voxel, vec3<i32>(0, 0, 1), u32(slot), home, ray.spacing_z);
+    let lit = colour * shade_of(vec3<f32>(gx, gy, gz), light);
+    var alpha = opacity_of(display_index);
+    if (length_in_min_spacing != 1.0 && alpha > 0.0 && alpha < 1.0) {
+        alpha = 1.0 - pow(1.0 - alpha, length_in_min_spacing);
+    }
+    return vec4<f32>(lit, alpha);
+}
+
+fn composite(accum : vec4<f32>, sample : vec4<f32>) -> vec4<f32> {
+    let remaining = 1.0 - accum.a;
+    return accum + vec4<f32>(remaining * sample.rgb * sample.a, remaining * sample.a);
+}
+
+fn fixed_ray(px : u32, py : u32) -> vec4<f32> {
+    if (!inside_image(px, py)) {
+        return vec4<f32>(0.0);
+    }
+    var result = vec4<f32>(0.0);
     let n = ray.steps;
     for (var i = 0u; i < n; i = i + 1u) {
         let step = select(i, n - 1u - i, ray.from_far != 0u);
@@ -237,38 +301,83 @@ fn fs_main(@builtin(position) at : vec4<f32>) -> @location(0) vec4<f32> {
         if (flag == 0u) {
             continue;
         }
-        // kind 0 is an unsigned integer container. Any other kind adds nothing.
-        if (ray.kind != 0u || ray.edge == 0u) {
-            continue;
-        }
         let voxel = voxel_of(px, py, step);
-        if (!sample_kept(patient_point(voxel))) {
-            continue;
-        }
-        let bx = u32(voxel.x) / ray.edge;
-        let by = u32(voxel.y) / ray.edge;
-        let bz = u32(voxel.z) / ray.edge;
-        let local = vec3<i32>(
-            i32(u32(voxel.x) % ray.edge),
-            i32(u32(voxel.y) % ray.edge),
-            i32(u32(voxel.z) % ray.edge),
-        );
-        let slot = slot_for(vec3<u32>(bx, by, bz));
-        if (slot < 0) {
-            continue;
-        }
-        let stored = f32(load_brick(u32(slot), local));
-        let display = lut_chain(stored);
-        let span = voi.ymax - voi.ymin;
-        let colour = select(0.0, (display - voi.ymin) / span, span > 0.0);
-        let home = vec3<u32>(bx, by, bz);
-        let gx = stored_difference(voxel, vec3<i32>(1, 0, 0), u32(slot), home, ray.spacing_x);
-        let gy = stored_difference(voxel, vec3<i32>(0, 1, 0), u32(slot), home, ray.spacing_y);
-        let gz = stored_difference(voxel, vec3<i32>(0, 0, 1), u32(slot), home, ray.spacing_z);
-        let lit = colour * shade_of(vec3<f32>(gx, gy, gz));
-        let alpha = opacity_of(table_index(display, 255u));
-        accum_c = accum_c + (1.0 - accum_a) * lit * alpha;
-        accum_a = accum_a + (1.0 - accum_a) * alpha;
+        result = composite(result, voxel_sample(voxel, light_toward_near(), 1.0));
     }
-    return vec4<f32>(accum_c, accum_c, accum_c, accum_a);
+    return result;
+}
+
+fn camera_ray(pixel : vec2<u32>) -> vec4<f32> {
+    if (any(pixel >= camera.extent.xy)) {
+        return vec4<f32>(0.0);
+    }
+    let dims = vec3<i32>(i32(ray.dim_x), i32(ray.dim_y), i32(ray.dim_z));
+    let upper = vec3<f32>(dims) - vec3<f32>(0.5);
+    let start = camera.first.xyz + f32(pixel.x) * camera.column.xyz + f32(pixel.y) * camera.row.xyz;
+    let velocity = camera.forward.xyz;
+    // The fitted volume lies within a diameter of the initial ray plane.
+    var entry = 0.0;
+    var exit = camera.first.w;
+    for (var axis = 0u; axis < 3u; axis += 1u) {
+        if (velocity[axis] == 0.0) {
+            if (start[axis] < -0.5 || start[axis] > upper[axis]) {
+                return vec4<f32>(0.0);
+            }
+        } else {
+            let below = (-0.5 - start[axis]) / velocity[axis];
+            let above = (upper[axis] - start[axis]) / velocity[axis];
+            entry = max(entry, min(below, above));
+            exit = min(exit, max(below, above));
+        }
+    }
+    if (!(entry < exit)) {
+        return vec4<f32>(0.0);
+    }
+    let delta = vec3<i32>(sign(velocity));
+    let shifted = start + entry * velocity + vec3<f32>(0.5);
+    // An exact boundary starts in the voxel entered in the walk direction.
+    let first = select(floor(shifted), ceil(shifted) - vec3<f32>(1.0), delta < vec3<i32>(0));
+    var voxel = clamp(vec3<i32>(first), vec3<i32>(0), dims - vec3<i32>(1));
+    let min_spacing = min(ray.spacing_x, min(ray.spacing_y, ray.spacing_z));
+    let half_step = 0.5 * vec3<f32>(delta);
+    var result = vec4<f32>(0.0);
+    for (var i = 0u; i < camera.extent.z; i += 1u) {
+        if (any(voxel < vec3<i32>(0)) || any(voxel >= dims)) {
+            break;
+        }
+        let next_planes = vec3<f32>(voxel) + half_step;
+        var crossing = vec3<f32>(exit);
+        for (var axis = 0u; axis < 3u; axis += 1u) {
+            if (delta[axis] != 0) {
+                crossing[axis] = (next_planes[axis] - start[axis]) / velocity[axis];
+            }
+        }
+        let next = min(exit, min(crossing.x, min(crossing.y, crossing.z)));
+        if (next > entry) {
+            let sample = voxel_sample(voxel, camera.light.xyz, (next - entry) / min_spacing);
+            result = composite(result, sample);
+        }
+        if (next >= exit) {
+            break;
+        }
+        // Advance all tied planes, so corner- and edge-only voxels add zero.
+        // Scalar branches keep integer vector mix out of the WebGL2 shader.
+        if (crossing.x <= next) { voxel.x += delta.x; }
+        if (crossing.y <= next) { voxel.y += delta.y; }
+        if (crossing.z <= next) { voxel.z += delta.z; }
+        entry = max(entry, next);
+    }
+    return result;
+}
+
+@fragment
+fn fs_main(@builtin(position) at : vec4<f32>) -> @location(0) vec4<f32> {
+    if (ray.edge == 0u) {
+        return vec4<f32>(0.0);
+    }
+    let pixel = vec2<u32>(at.xy);
+    if (camera.extent.w == 0u) {
+        return fixed_ray(pixel.x, pixel.y);
+    }
+    return camera_ray(pixel);
 }

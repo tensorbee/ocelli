@@ -35,7 +35,10 @@ import {
   otherBrowserJobs,
   parseFootprint,
   parseProcessTree,
-  publishedRecord,
+  legacyComparisonRecordForReading as publishedRecord,
+  publishedRecord as strictPublishedRecord,
+  validateScalarComparisonRecord,
+  validateScalarReferenceState,
   renderReport,
   renderSummary,
   scanForDenied,
@@ -677,6 +680,8 @@ const cell = (over = {}) => ({
 
 const runRecord = (over = {}) => ({
   started: "2026-11-05T12:00:00.000Z",
+  input_class: "synthetic-controlled",
+  conditions: { load_average: [1.5, 2.5, 3.5], free_memory_bytes: 34359738368 },
   machine: { platform: "darwin", release: "27.0.1", arch: "arm64",
     cpu_model: "Apple M4 Max", cpu_count: 16,
     memory_bytes: 51539607552 },
@@ -1557,4 +1562,454 @@ test("both reports identify the memory bounds and the sampler minimum interval",
     assert(text.includes("Actual sample timestamps remain in raw evidence."));
   }
   assert.equal(JSON.stringify(published), priorSchema, "rendering does not extend the publication schema");
+});
+
+// F-273 Table C and unchanged comparison.json actor inventory. These fixtures
+// exercise value-free schema data without opening an equipped study or browser.
+const cloneFixture = (value) => JSON.parse(JSON.stringify(value));
+const scalarDefinition = loadComparison(readFileSync(new URL("../comparison.json", import.meta.url), "utf8"));
+const scalarAssets = ["bench.html", "bench.js", "wasm/charlswasm_decode.wasm"];
+const scalarBindings = { definition: scalarDefinition, assetNames: scalarAssets };
+const scalarCommit = (variant, overrides = {}) => {
+  const reference = variant === "reference";
+  const flags = reference ? { enabled: true, scaled: true } : { enabled: null, scaled: false };
+  return {
+    phase: "committed",
+    installed_route: reference
+      ? { route_version: "f273-reference-v1", installed: true,
+        requested_target: "Float32Array", requested_pre_scale: false }
+      : { route_version: "stock-5.8.2", installed: false,
+        requested_target: null, requested_pre_scale: null },
+    current: {
+      dtype: reference ? "Float32Array" : "Uint16Array",
+      rows: 2, columns: 3, byte_size: reference ? 24 : 12, components: 1,
+      applied_count: reference ? 1 : 0, success: reference,
+      image_flags: { ...flags }, frame_flags: { ...flags },
+      storage: "unobserved",
+      ...overrides,
+    },
+  };
+};
+
+function scalarRun(variant = "stock") {
+  const committed = scalarCommit(variant);
+  const route_observations = [{
+    side: CORNERSTONE, metric: "pixel_precheck",
+    workload: variant === "reference" ? "pseudo-ct" : "synthetic-ct",
+    condition: "precheck", trial_index: 0, reference_state: committed,
+  }];
+  const metrics = {};
+  for (const metric of scalarDefinition.metrics) {
+    for (const workload of (metric.workloads.length ? metric.workloads : [SESSION_WORKLOAD])) {
+      for (const condition of ["cold", "warm"]) {
+        const eligible = metric[condition].state === "yes";
+        const sides = Object.fromEntries(SIDES.map((side) =>
+          [side, eligible
+            ? cell({ n: metric.n, ...(metric.id === "peak_memory" ? { upper_bound: cell({ n: 3 }) } : {}) })
+            : { state: "unavailable", reason: "condition unavailable", n: 0 }]));
+        recordCondition(metrics, metric.id, workload, condition, sides);
+        if (!eligible || metric.id === "session_cpu") continue;
+        for (let i = 0; i < metric.n; i += 1) {
+          route_observations.push({
+            side: CORNERSTONE, metric: metric.id, workload, condition, trial_index: i,
+            reference_state: metric.id === "page_ready"
+              ? { ...committed, phase: "ready", current: null } : committed,
+          });
+        }
+      }
+    }
+  }
+  return cloneFixture(runRecord({
+    state: "measured",
+    format: "f273-comparison-v1",
+    run_provenance: {
+      variant, source_head: "b".repeat(40), index_tree: "c".repeat(40),
+      working_sha256: "d".repeat(64), provider_source_sha256: "e".repeat(64),
+      package_lock_sha256: "f".repeat(64), viewer_binary_sha256: "1".repeat(64),
+      comparator_binary_sha256: "2".repeat(64), manifest_sha256: "3".repeat(64),
+      input_identity: "a".repeat(64),
+      assets: scalarAssets.map((name) => ({ name, sha256: "4".repeat(64) })),
+    },
+    route_observations,
+    workloads: Object.fromEntries(WORKLOAD_IDS.map((id) => [id, { state: "selected", count: 1 }])),
+    metrics,
+  }));
+}
+
+test("F-273 stock and reference publish only complete declared actor and asset inventories", () => {
+  for (const variant of ["stock", "reference"]) {
+    const run = scalarRun(variant);
+    assert.equal(run.route_observations.length, 167);
+    run.route_observations.reverse();
+    const published = strictPublishedRecord(run, scalarBindings);
+    assert.deepEqual(published.route_observations, run.route_observations);
+    assert.deepEqual(published.run_provenance, run.run_provenance);
+    assert.equal(Object.hasOwn(published, "state"), false);
+    assert.equal(Object.isFrozen(published.route_observations[0].reference_state), true);
+    assert.doesNotThrow(() => renderSummary(published));
+    assert.doesNotThrow(() => renderReport(run));
+  }
+});
+
+test("F-278 publishes an observation from the declared class and UTC date", () => {
+  const synthetic = scalarRun();
+  const summary = renderSummary(strictPublishedRecord(synthetic, scalarBindings));
+  const observation = "The figures are a synthetic controlled observation, taken on " +
+    "2026-11-05 under the host conditions recorded in this page. They are " +
+    "not the equipped acceptance's observation.";
+  assert(summary.includes(observation));
+  assert(summary.indexOf(ACKNOWLEDGEMENT) < summary.indexOf(observation));
+  assert(summary.indexOf(observation) < summary.indexOf(tierSentence(synthetic.browser)));
+  assert(summary.includes("They are not the equipped acceptance's observation."));
+
+  const later = { ...synthetic, started: "2027-03-14T09:00:00.000Z" };
+  assert(renderSummary(strictPublishedRecord(later, scalarBindings)).includes(observation.replace("2026-11-05", "2027-03-14")));
+  const operator = { ...scalarRun("reference"), input_class: "operator-study" };
+  assert(renderSummary(strictPublishedRecord(operator, scalarBindings)).includes(
+    "The figures are an operator-study observation on the selected-reference route, taken on " +
+    "2026-11-05 under the host conditions recorded in this page."));
+});
+
+test("F-278 publishes the UTC prefix at a day boundary in a positive-offset zone", () => {
+  const run = { ...scalarRun(), started: "2026-11-05T23:59:59.999Z" };
+  assert.equal(strictPublishedRecord(run, scalarBindings).observation_date, "2026-11-05");
+  const source = new URL("../src/comparison.mjs", import.meta.url).href;
+  const script = `import { publishedRecord } from ${JSON.stringify(source)};
+    import { readFileSync } from "node:fs";
+    const { run, bindings } = JSON.parse(readFileSync(0, "utf8"));
+    if (new Date(run.started).getDate() !== 6) process.exit(3);
+    console.log(publishedRecord(run, bindings).observation_date);`;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+    input: JSON.stringify({ run, bindings: scalarBindings }), encoding: "utf8",
+    env: { ...process.env, TZ: "Pacific/Auckland" },
+  });
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(child.stdout.trim(), "2026-11-05");
+});
+
+test("F-278 refuses missing, malformed and impossible observation instants", () => {
+  const run = scalarRun();
+  delete run.started;
+  assert.throws(() => strictPublishedRecord(run, scalarBindings), {
+    message: "the run record carries no started, which the published schema requires",
+  });
+  for (const started of [null, 1, "2026-11-05 12:00:00", "2026-11-05T12:00:00.000+02:00",
+    "not-a-date", "2026-02-30T12:00:00.000Z", "2026-13-01T00:00:00.000Z", "2026-11-05T25:00:00.000Z"]) {
+    assert.throws(() => strictPublishedRecord({ ...run, started }, scalarBindings), {
+      constructor: Error,
+      message: "the run record's started is not an instant the ISO-8601 Z form admits",
+    });
+  }
+});
+
+test("F-278 requires a declared input class and the operator-study route", () => {
+  const run = scalarRun();
+  delete run.input_class;
+  assert.throws(() => strictPublishedRecord(run, scalarBindings), {
+    message: "the run record carries no input_class, which the published schema requires",
+  });
+  for (const input_class of [null, "guessed-class"]) {
+    assert.throws(() => strictPublishedRecord({ ...run, input_class }, scalarBindings), {
+      message: "the run record's input_class is not a declared input class, and a page that names its observation names the class the run actually was",
+    });
+  }
+  assert.throws(() => strictPublishedRecord({ ...runRecord(), input_class: "operator-study" }, scalarBindings),
+    /requires format f273-comparison-v1/);
+  assert.throws(() => strictPublishedRecord({ ...run, input_class: "operator-study" }, scalarBindings), {
+    message: "the run record declares the operator-study input class without run_provenance naming the reference variant, and the operator-study sentence names the selected-reference route",
+  });
+  const reference = scalarRun("reference");
+  assert.throws(() => strictPublishedRecord({ ...reference, input_class: "operator-study",
+    browser: { ...reference.browser, software: true } }, scalarBindings), {
+    message: "the run record declares the operator-study input class with browser.software true, and the operator-study sentence names the selected-reference route",
+  });
+});
+
+test("F-278 publishes and renders the recorded host conditions", () => {
+  const run = scalarRun();
+  const result = strictPublishedRecord(run, scalarBindings);
+  assert.deepEqual(result.conditions, run.conditions);
+  assert.equal(result.input_class, run.input_class);
+  assert.equal(result.observation_date, "2026-11-05");
+  assert.equal(Object.hasOwn(result, "started"), false);
+  for (const text of [renderSummary(result), renderReport(run)]) {
+    assert(text.includes("- load average at the run: 1.50, 2.50, 3.50"));
+    assert(text.includes("- free memory at the run: 34359738368 bytes (32768.0 MiB)"));
+  }
+  const raw = renderReport({ ...run, state: "refused_pixels" });
+  assert(!raw.includes("The figures are"));
+  const legacy = renderSummary(publishedRecord(runRecord()));
+  assert(!legacy.includes("The figures are"));
+  assert(!legacy.includes("load average at the run"));
+  const unformatted = { ...publishedRecord(runRecord()), observation_date: "2026-11-05",
+    input_class: "operator-study", conditions: run.conditions };
+  assert.equal(renderSummary(unformatted), legacy);
+  const old = runRecord();
+  delete old.input_class;
+  assert.throws(() => strictPublishedRecord(old, scalarBindings), /requires format f273-comparison-v1/);
+  const missing = { ...run };
+  delete missing.conditions;
+  assert.throws(() => strictPublishedRecord(missing, scalarBindings), {
+    message: "the run record carries no conditions, which the published schema requires",
+  });
+  for (const conditions of [null, [], { ...run.conditions, extra: true }]) {
+    assert.throws(() => strictPublishedRecord({ ...run, conditions }, scalarBindings), /conditions/);
+  }
+  for (const load_average of [[0, 0], [0, -1, 0], [0, Infinity, 0], ["0", 0, 0]]) {
+    assert.throws(() => strictPublishedRecord({ ...run, conditions: { ...run.conditions, load_average } }, scalarBindings), /load_average/);
+  }
+  for (const free_memory_bytes of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, "0"]) {
+    assert.throws(() => strictPublishedRecord({ ...run, conditions: { ...run.conditions, free_memory_bytes } }, scalarBindings), /free_memory_bytes/);
+  }
+});
+
+test("F-278 summary refuses unsupported claims on a modern record", () => {
+  const stock = strictPublishedRecord(scalarRun(), scalarBindings);
+  assert.throws(() => renderSummary({ ...stock, input_class: "operator-study" }),
+    /without run_provenance naming the reference variant/);
+  const reference = strictPublishedRecord({ ...scalarRun("reference"), input_class: "operator-study" }, scalarBindings);
+  assert.throws(() => renderSummary({ ...reference, browser: { ...reference.browser, software: true } }),
+    /with browser.software true/);
+  const missing = { ...reference };
+  delete missing.conditions;
+  assert.throws(() => renderSummary(missing), /conditions/);
+  assert.throws(() => renderSummary({ ...reference, observation_date: "2026-02-30" }), /observation_date/);
+});
+
+test("F-278 renders identical unavailable and invalid notes once per measurement", () => {
+  const unavailable = { state: "unavailable", n: 0, reason: "the page never reached first paint" };
+  const invalid = { state: "invalid", n: 0 };
+  for (const sample of [unavailable, invalid]) {
+    const record = runRecord({ metrics: { open: {
+      "synthetic-ct/cold": { [OCELLI]: sample, [CORNERSTONE]: sample },
+      "synthetic-ct/warm": { [OCELLI]: cell(), [CORNERSTONE]: cell() },
+    } } });
+    const note = sample === unavailable ? "the page never reached first paint" : "fewer valid trials than the declared N";
+    for (const text of [renderSummary(publishedRecord(record)), renderReport(record)]) {
+      assert.equal(text.split("\n").filter(line => line.startsWith("- ") && line.includes(note)).length, 1);
+    }
+  }
+});
+
+test("F-278 preserves different side notes and repeats a common note across measurement sections", () => {
+  const unavailable = reason => ({ state: "unavailable", n: 0, reason });
+  const one = unavailable("the page never reached first paint");
+  const two = unavailable("this side had no usable input");
+  const distinct = runRecord({ metrics: { open: {
+    "synthetic-ct/cold": { [OCELLI]: one, [CORNERSTONE]: two },
+    "synthetic-ct/warm": { [OCELLI]: cell(), [CORNERSTONE]: cell() },
+  } } });
+  const summary = renderSummary(publishedRecord(distinct));
+  const oneIndex = summary.indexOf(one.reason);
+  assert(oneIndex >= 0 && summary.indexOf(two.reason) > oneIndex);
+  const common = unavailable("this condition is not applicable");
+  const repeated = { [OCELLI]: common, [CORNERSTONE]: common };
+  const record = runRecord({ metrics: { peak_memory: { session: repeated }, session_cpu: { session: repeated } } });
+  const sections = renderSummary(publishedRecord(record)).split("\n### ").slice(1);
+  assert.equal(sections.length, 2);
+  for (const section of sections) {
+    assert.equal(section.split("\n").filter(line => line === "- the session: this condition is not applicable").length, 1);
+  }
+});
+
+test("F-273 binds one calibration actor to the selected stock or reference workload", () => {
+  for (const [variant, correct, wrong] of [
+    ["stock", "synthetic-ct", "pseudo-ct"],
+    ["reference", "pseudo-ct", "synthetic-ct"],
+  ]) {
+    const run = scalarRun(variant);
+    const calibration = run.route_observations[0];
+    assert.equal(calibration.workload, correct);
+    calibration.workload = wrong;
+    assert.throws(() => strictPublishedRecord(run, scalarBindings), /declared trial inventory/);
+    calibration.workload = correct;
+    run.route_observations.push({ ...calibration, workload: wrong });
+    assert.throws(() => strictPublishedRecord(run, scalarBindings), /declared trial inventory/);
+  }
+
+  const stock = scalarRun();
+  stock.workloads["synthetic-ct"] = { state: "unavailable", reason: "no synthetic CT", count: 0 };
+  for (const cells of Object.values(stock.metrics)) {
+    for (const label of Object.keys(cells).filter((label) => label.startsWith("synthetic-ct/"))) {
+      const unavailable = { state: "unavailable", reason: "no synthetic CT", n: 0 };
+      cells[label] = { [OCELLI]: unavailable, [CORNERSTONE]: unavailable };
+    }
+  }
+  const calibration = { ...stock.route_observations[0], workload: "pseudo-ct" };
+  stock.route_observations = [calibration,
+    ...stock.route_observations.filter((row) => row.workload !== "synthetic-ct")];
+  const projected = strictPublishedRecord(stock, scalarBindings);
+  assert.deepEqual(projected.route_observations.filter((row) => row.metric === "pixel_precheck"), [calibration]);
+  calibration.workload = "synthetic-ct";
+  assert.throws(() => strictPublishedRecord(stock, scalarBindings), /declared trial inventory/);
+
+  const reference = scalarRun("reference");
+  reference.workloads["pseudo-ct"] = { state: "unavailable", reason: "no selected CT", count: 0 };
+  assert.throws(() => strictPublishedRecord(reference, scalarBindings), /missing its selected calibration workload/);
+  reference.state = "refused_reference_route";
+  reference.metrics = {};
+  reference.route_observations = [];
+  assert.deepEqual(validateScalarComparisonRecord(reference,
+    { ...scalarBindings, complete: false }).route_observations, []);
+  reference.route_observations = [scalarRun("reference").route_observations[0]];
+  assert.throws(() => validateScalarComparisonRecord(reference,
+    { ...scalarBindings, complete: false }), /declared trial inventory/);
+});
+
+test("F-273 complete reference output requires the selected DX workload", () => {
+  const run = scalarRun("reference");
+  const unavailable = { state: "unavailable", reason: "no selected DX", n: 0 };
+  run.workloads["pseudo-dx"] = { state: "unavailable", reason: "no selected DX", count: 0 };
+  for (const [metric, cells] of Object.entries(run.metrics)) {
+    for (const label of Object.keys(cells)) {
+      if (label.startsWith("pseudo-dx/") || (label.startsWith("session/") && metric !== "page_ready")) {
+        cells[label] = { [OCELLI]: unavailable, [CORNERSTONE]: unavailable };
+      }
+    }
+  }
+  run.route_observations = run.route_observations.filter(row => row.workload !== "pseudo-dx" &&
+    (row.workload !== SESSION_WORKLOAD || row.metric === "page_ready"));
+  assert.throws(() => strictPublishedRecord(run, scalarBindings), /requires all declared workloads/);
+  assert.deepEqual(validateScalarComparisonRecord({ ...run, state: "refused_reference_route",
+    metrics: {}, route_observations: [] }, { ...scalarBindings, complete: false }).route_observations, []);
+});
+
+test("F-273 legacy reads and strict writes have separate entry points", () => {
+  const legacy = runRecord();
+  assert.doesNotThrow(() => renderSummary(publishedRecord(legacy)));
+  assert.doesNotThrow(() => renderReport(legacy));
+  assert.throws(() => strictPublishedRecord(legacy, scalarBindings), /requires format/);
+  const run = scalarRun();
+  assert.throws(() => publishedRecord(run), /legacy/);
+  const { format, ...missingFormat } = run;
+  assert.equal(format, "f273-comparison-v1");
+  assert.throws(() => strictPublishedRecord(missingFormat, scalarBindings), /requires format/);
+  assert.throws(() => renderReport(missingFormat), /legacy/);
+  assert.throws(() => renderSummary({ ...legacy, format: "ocelli-controlled-colour-comparison-1" }), /legacy/);
+  assert.throws(() => renderSummary({ ...run, route_observations: null }), /route_observations/);
+});
+
+test("F-273 publication refuses missing, substituted and extra provenance", () => {
+  const contrary = [
+    [(r) => delete r.run_provenance, /provenance/],
+    [(r) => { r.run_provenance.patient_note = "synthetic free text"; }, /closed schema/],
+    [(r) => { r.run_provenance.source_head = "1".repeat(64); }, /source_head/],
+    [(r) => { r.run_provenance.assets[0].sha256 = "1".repeat(40); }, /asset sha256/],
+    [(r) => { r.run_provenance.assets[0].name = "unknown.js"; }, /declared build inventory/],
+    [(r) => { r.run_provenance.assets[0].name = "bench.html\n"; }, /unique relative build paths|declared build inventory/],
+    [(r) => { r.run_provenance.assets[0].name = "../bench.js"; }, /unique relative build paths/],
+    [(r) => { r.run_provenance.assets[0].name = r.run_provenance.assets[1].name; }, /unique/],
+    [(r) => r.run_provenance.assets.pop(), /declared build inventory/],
+    [(r) => { r.run_provenance.variant = ["stock"]; }, /variant/],
+    [(r) => { r.input_identity = "b".repeat(64); }, /equal the run input identity/],
+    [(r) => { r.run_provenance.manifest_sha256 = undefined; }, /manifest_sha256/],
+  ];
+  for (const [mutate, error] of contrary) {
+    const run = scalarRun();
+    mutate(run);
+    assert.throws(() => strictPublishedRecord(run, scalarBindings), error);
+  }
+  assert.throws(() => strictPublishedRecord(scalarRun()), /declared trial and build inventories/);
+});
+
+test("F-273 publication refuses missing, extra and swapped actor observations", () => {
+  const contrary = [
+    [(r) => r.route_observations.pop(), /missing declared route observations/],
+    [(r) => r.route_observations.push(r.route_observations[0]), /repeats an actor/],
+    [(r) => { r.route_observations[0].side = OCELLI; }, /declared actor/],
+    [(r) => { r.route_observations[0].trial_index = 1; }, /declared actor/],
+    [(r) => { r.route_observations[1].trial_index = 9; }, /declared trial inventory/],
+    [(r) => { r.route_observations[1].condition = "warm"; }, /declared trial inventory/],
+    [(r) => { r.route_observations[1].reference_state = scalarCommit("stock"); }, /phase/],
+    [(r) => { r.route_observations[1].metric = "session_cpu"; }, /declared actor/],
+    [(r) => { r.route_observations[0].reference_state.current.path = "synthetic"; }, /closed schema/],
+    [(r) => { r.route_observations[0].reference_state.current.image_flags.path = "synthetic"; }, /closed schema/],
+    [(r) => { r.route_observations[1].reference_state.installed_route.rows = 2; }, /closed schema/],
+    [(r) => { r.run_provenance.variant = "reference"; }, /required variant/],
+    [(r) => { r.metrics.open["synthetic-ct/cold"].cornerstone.n = 8; }, /declared trial inventory/],
+    [(r) => { delete r.metrics.open; }, /declared trial inventory/],
+    [(r) => { delete r.workloads["pseudo-dx"]; }, /declared workload dispositions/],
+  ];
+  for (const [mutate, error] of contrary) {
+    const run = scalarRun();
+    // Do not share state between rows in fault injection fixtures.
+    run.route_observations = run.route_observations.map((row) => cloneFixture(row));
+    mutate(run);
+    assert.throws(() => strictPublishedRecord(run, scalarBindings), error);
+  }
+});
+
+test("F-273 a typed route refusal may contain only completed observations and cannot publish", () => {
+  const refusal = scalarRun("reference");
+  refusal.state = "refused_reference_route";
+  refusal.route_observations = [];
+  refusal.metrics = {};
+  const validated = validateScalarComparisonRecord(refusal, { ...scalarBindings, complete: false });
+  assert.deepEqual(validated.route_observations, []);
+  assert.doesNotThrow(() => renderReport(refusal));
+  assert.throws(() => strictPublishedRecord(refusal, { ...scalarBindings, complete: false }), /measured/);
+  refusal.route_observations = [scalarRun("reference").route_observations[0]];
+  assert.equal(validateScalarComparisonRecord(refusal,
+    { ...scalarBindings, complete: false }).route_observations.length, 1);
+  refusal.route_observations[0].reference_state.current.storage = "gpu";
+  assert.throws(() => validateScalarComparisonRecord(refusal,
+    { ...scalarBindings, complete: false }), /storage/);
+});
+
+test("F-273 preserves a declared unavailable workload without inventing its actors", () => {
+  const run = scalarRun();
+  run.workloads["pseudo-dx"] = { state: "unavailable", count: 0, reason: "no eligible input" };
+  const omitted = { state: "unavailable", reason: "declared workload unavailable", n: 0 };
+  for (const cells of Object.values(run.metrics)) {
+    for (const label of Object.keys(cells)) {
+      if (label.startsWith("pseudo-dx/") || (label.startsWith("session/") &&
+        (cells === run.metrics.peak_memory || cells === run.metrics.session_cpu))) {
+        cells[label] = { [OCELLI]: omitted, [CORNERSTONE]: omitted };
+      }
+    }
+  }
+  const allRows = run.route_observations;
+  run.route_observations = allRows.filter((row) =>
+    row.workload !== "pseudo-dx" && row.metric !== "peak_memory");
+  assert.equal(run.route_observations.length, 137);
+  assert.doesNotThrow(() => strictPublishedRecord(run, scalarBindings));
+  run.route_observations.push(allRows.find((row) => row.workload === "pseudo-dx"));
+  assert.throws(() => strictPublishedRecord(run, scalarBindings), /declared trial inventory/);
+});
+
+test("F-273 publication requires the informative pixel precheck to pass", () => {
+  const run = scalarRun();
+  run.pair_verdict = {
+    ...run.pair_verdict,
+    within_one_lsb_fraction: 0,
+    count_over_max: 20,
+    max_abs_diff: 20,
+    passes: false,
+  };
+  assert.throws(() => strictPublishedRecord(run, scalarBindings), /passing informative pixel precheck/);
+});
+
+test("F-273 checks all stock typed views and exactly one component in reference", () => {
+  for (const [dtype, size] of [
+    ["Uint8Array", 1], ["Int8Array", 1], ["Uint8ClampedArray", 1],
+    ["Int16Array", 2], ["Uint16Array", 2], ["Int32Array", 4], ["Uint32Array", 4],
+    ["Float32Array", 4], ["Float64Array", 8],
+  ]) {
+    const state = scalarCommit("stock", { dtype, components: 3, byte_size: 18 * size });
+    assert.deepEqual(validateScalarReferenceState(state, "stock", "committed"), state);
+  }
+  for (const [variant, overrides, match] of [
+    ["stock", { dtype: "constructor" }, /dtype/],
+    ["stock", { columns: 0 }, /shape/],
+    ["stock", { byte_size: 24 }, /byte_size/],
+    ["reference", { dtype: "Int16Array" }, /dtype/],
+    ["reference", { components: 3, byte_size: 72 }, /shape/],
+    ["reference", { image_flags: { enabled: true, scaled: null } }, /flags/],
+    ["reference", { applied_count: 2 }, /applied_count/],
+    ["stock", { success: true }, /success/],
+    ["stock", { storage: "texture" }, /storage/],
+  ]) {
+    assert.throws(() => validateScalarReferenceState(scalarCommit(variant, overrides),
+      variant, "committed"), match);
+  }
 });

@@ -558,3 +558,68 @@ fn class_two_measurement(
     }
     Ok(measurements)
 }
+
+#[test]
+fn baseline_workspace_accepts_exact_colour_peak_and_refuses_one_byte_short() -> TestResult {
+    // SOF0 gives 96x64 with 2x1 Y and 1x1 Cb/Cr sampling. The concurrently
+    // live planes hold 6144 + 3072 + 3072 samples. The RGB result needs
+    // 18432 bytes, and the existing upsampler reserves 3 * (96 * 2) line
+    // bytes. This phase exceeds the scan-row peak for the fixture.
+    let sample_bytes = 12288 + 18432 + 576;
+    let jpeg = include_bytes!("fixtures/jpeg_baseline_rgb.jpg");
+    let mut bounded = jpeg_decoder::Decoder::new(jpeg.as_slice());
+    let parser_bytes = bounded.baseline_parser_reservation()?;
+    assert!(parser_bytes > 0);
+    let exact = parser_bytes
+        .checked_add(sample_bytes)
+        .ok_or("workspace overflow")?;
+    assert!(exact <= 64 * 1024 * 1024);
+    let decoded = bounded.decode_baseline_with_workspace_limit(exact)?;
+    let mut full_budget = jpeg_decoder::Decoder::new(jpeg.as_slice());
+    assert_eq!(
+        full_budget.decode_baseline_with_workspace_limit(64 * 1024 * 1024)?,
+        decoded
+    );
+    eprintln!(
+        "JPEG workspace reservation: parser {parser_bytes}, samples {sample_bytes}, total {exact} bytes"
+    );
+
+    let mut ordinary = vec![0; baseline_colour_desc()?.output_len()];
+    JpegDecoder::baseline().decode(jpeg, &baseline_colour_desc()?, &mut ordinary)?;
+    assert_eq!(decoded, ordinary);
+
+    // A synthetic APP1 chunk does not participate in baseline sample math.
+    // The ordinary decoder retains its metadata behavior. The bounded
+    // sample operation skips the auxiliary bytes and draws identical pixels.
+    let (soi, rest) = jpeg.split_at_checked(2).ok_or("missing JPEG SOI")?;
+    let comment = b"Exif\0\0F259";
+    let segment_length = u16::try_from(2 + comment.len())?.to_be_bytes();
+    let mut with_app1 = soi.to_vec();
+    with_app1.extend_from_slice(&[0xff, 0xe1]);
+    with_app1.extend_from_slice(&segment_length);
+    with_app1.extend_from_slice(comment);
+    with_app1.extend_from_slice(rest);
+    let mut metadata_decoder = jpeg_decoder::Decoder::new(with_app1.as_slice());
+    assert_eq!(metadata_decoder.decode()?, ordinary);
+    assert_eq!(metadata_decoder.exif_data(), Some(b"F259".as_slice()));
+    let mut sample_decoder = jpeg_decoder::Decoder::new(with_app1.as_slice());
+    assert_eq!(
+        sample_decoder.decode_baseline_with_workspace_limit(exact)?,
+        ordinary
+    );
+    assert!(sample_decoder.exif_data().is_none());
+
+    let mut short = jpeg_decoder::Decoder::new(jpeg.as_slice());
+    assert!(matches!(
+        short.decode_baseline_with_workspace_limit(exact - 1),
+        Err(jpeg_decoder::Error::Io(error)) if error.kind() == std::io::ErrorKind::OutOfMemory
+    ));
+    let mut extended = jpeg_decoder::Decoder::new(
+        include_bytes!("fixtures/jpeg_extended_process2_8bit.jpg").as_slice(),
+    );
+    assert!(matches!(
+        extended.decode_baseline_with_workspace_limit(exact),
+        Err(jpeg_decoder::Error::Format(_))
+    ));
+    Ok(())
+}

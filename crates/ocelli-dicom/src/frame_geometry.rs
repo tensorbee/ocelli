@@ -223,6 +223,13 @@ pub struct FrameGeometry {
     spacing_between_slices_mm: Option<f64>,
 }
 
+/// Numeric geometry and its resolved functional-group provenance.
+pub(crate) struct GeometryValue<const N: usize> {
+    pub(crate) values: [f64; N],
+    pub(crate) source: FunctionalGroupSource,
+    pub(crate) duplicates: DuplicateSources,
+}
+
 impl FrameGeometry {
     /// Derive one frame's plane from the functional-group projection.
     ///
@@ -280,7 +287,83 @@ impl FrameGeometry {
 
         let ipp = decimal_values::<3>(position.element(), IMAGE_POSITION_PATIENT)?;
         let iop = decimal_values::<6>(orientation.element(), IMAGE_ORIENTATION_PATIENT)?;
+        let duplicates = position
+            .duplicates()
+            .union(orientation.duplicates())
+            .union(pixel_spacing.duplicates());
+        let mut geometry = Self::from_resolved(
+            dimensions,
+            ipp,
+            iop,
+            spacing,
+            FrameGeometrySources {
+                position: position.source(),
+                orientation: orientation.source(),
+                pixel_spacing: pixel_spacing.source(),
+                duplicates,
+            },
+        )?;
+        geometry.slice_thickness_mm =
+            optional_single_decimal(metadata, frame, PIXEL_MEASURES_SEQUENCE, SLICE_THICKNESS)?;
+        geometry.spacing_between_slices_mm = optional_single_decimal(
+            metadata,
+            frame,
+            PIXEL_MEASURES_SEQUENCE,
+            SPACING_BETWEEN_SLICES,
+        )?;
+        Ok(geometry)
+    }
 
+    pub(crate) fn from_native_geometry(
+        rows: u16,
+        columns: u16,
+        position: GeometryValue<3>,
+        orientation: GeometryValue<6>,
+        pixel_spacing: GeometryValue<2>,
+        imager: Option<[f64; 2]>,
+    ) -> Result<Self, FrameGeometryError> {
+        let dimensions = ImageDimensions::new(u32::from(rows), u32::from(columns))
+            .map_err(FrameGeometryError::Plane)?;
+        let [row_mm, column_mm] = pixel_spacing.values;
+        let image_mm = PixelSpacing::new(row_mm, column_mm).map_err(FrameGeometryError::Plane)?;
+        let imager_mm = imager
+            .map(|[row, column]| PixelSpacing::new(row, column))
+            .transpose()
+            .map_err(FrameGeometryError::Plane)?;
+        Self::from_resolved(
+            dimensions,
+            position.values,
+            orientation.values,
+            spacing_from_pairs(image_mm, imager_mm),
+            FrameGeometrySources {
+                position: position.source,
+                orientation: orientation.source,
+                pixel_spacing: pixel_spacing.source,
+                duplicates: position
+                    .duplicates
+                    .union(orientation.duplicates)
+                    .union(pixel_spacing.duplicates),
+            },
+        )
+    }
+
+    pub(crate) fn with_native_slice_spacing(
+        mut self,
+        slice_thickness_mm: Option<f64>,
+        spacing_between_slices_mm: Option<f64>,
+    ) -> Self {
+        self.slice_thickness_mm = slice_thickness_mm;
+        self.spacing_between_slices_mm = spacing_between_slices_mm;
+        self
+    }
+
+    fn from_resolved(
+        dimensions: ImageDimensions,
+        ipp: [f64; 3],
+        iop: [f64; 6],
+        spacing: SpacingEvidence,
+        sources: FrameGeometrySources,
+    ) -> Result<Self, FrameGeometryError> {
         let plane = ImagePlane::new(
             ImagePositionPatient::new(ipp).map_err(FrameGeometryError::Plane)?,
             ImageOrientationPatient::new([iop[0], iop[1], iop[2]], [iop[3], iop[4], iop[5]])
@@ -289,33 +372,12 @@ impl FrameGeometry {
             dimensions,
         )
         .map_err(FrameGeometryError::Plane)?;
-
-        let duplicates = position
-            .duplicates()
-            .union(orientation.duplicates())
-            .union(pixel_spacing.duplicates());
-
         Ok(Self {
             plane,
             spacing,
-            sources: FrameGeometrySources {
-                position: position.source(),
-                orientation: orientation.source(),
-                pixel_spacing: pixel_spacing.source(),
-                duplicates,
-            },
-            slice_thickness_mm: optional_single_decimal(
-                metadata,
-                frame,
-                PIXEL_MEASURES_SEQUENCE,
-                SLICE_THICKNESS,
-            )?,
-            spacing_between_slices_mm: optional_single_decimal(
-                metadata,
-                frame,
-                PIXEL_MEASURES_SEQUENCE,
-                SPACING_BETWEEN_SLICES,
-            )?,
+            sources,
+            slice_thickness_mm: None,
+            spacing_between_slices_mm: None,
         })
     }
 
@@ -560,9 +622,10 @@ pub(crate) fn spacing_agrees(left: PixelSpacing, right: PixelSpacing) -> bool {
 /// Two projected positions name one spatial slot.
 ///
 /// The comparison is the private geometry tolerance. Callers that report shear
-/// or a non-uniform step use [`exceeds_geometry_tolerance`] so the number stays
+/// or a non-uniform step use `exceeds_geometry_tolerance` so the number stays
 /// defined once.
-pub(crate) fn positions_coincide(left_mm: f64, right_mm: f64) -> bool {
+#[must_use]
+pub fn positions_coincide(left_mm: f64, right_mm: f64) -> bool {
     (left_mm - right_mm).abs() <= GEOMETRY_TOLERANCE_MM
 }
 
@@ -627,18 +690,21 @@ fn spacing_evidence(
     imager: Option<PixelSpacing>,
 ) -> Result<SpacingEvidence, FrameGeometryError> {
     let image_mm = pixel_spacing_pair(element, PIXEL_SPACING)?;
+    Ok(spacing_from_pairs(image_mm, imager))
+}
 
+fn spacing_from_pairs(image_mm: PixelSpacing, imager: Option<PixelSpacing>) -> SpacingEvidence {
     let relationship = match imager {
         None => SpacingRelationship::ImageOnly,
         Some(imager) if spacing_agrees(imager, image_mm) => SpacingRelationship::ImagerAgrees,
         Some(_) => SpacingRelationship::Calibrated,
     };
 
-    Ok(SpacingEvidence {
+    SpacingEvidence {
         image_mm,
         imager_mm: imager,
         relationship,
-    })
+    }
 }
 
 fn pixel_spacing_pair(
@@ -688,15 +754,23 @@ fn decimal_values<const N: usize>(
     let MetadataValue::Text(values) = element.value() else {
         return Err(FrameGeometryError::InvalidDecimalString { tag });
     };
-    if values.len() != N {
+    parse_decimal_components(values.iter().map(String::as_str), tag)
+}
+
+pub(crate) fn parse_decimal_components<'a, const N: usize>(
+    values: impl Iterator<Item = &'a str> + Clone,
+    tag: Tag,
+) -> Result<[f64; N], FrameGeometryError> {
+    let count = values.clone().count();
+    if count != N {
         return Err(FrameGeometryError::DecimalStringMultiplicity {
             tag,
             expected: N,
-            actual: values.len(),
+            actual: count,
         });
     }
     let mut parsed = [0.0_f64; N];
-    for (slot, raw) in parsed.iter_mut().zip(values.iter()) {
+    for (slot, raw) in parsed.iter_mut().zip(values) {
         *slot =
             parse_decimal_string(raw).ok_or(FrameGeometryError::InvalidDecimalString { tag })?;
     }

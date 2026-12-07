@@ -96,6 +96,9 @@ pointed at a commit that has no `LICENSE.txt`. It is not part of
 
 ## The gates
 
+Set up [equipped viewer verification](../.claude/WORKFLOW.md#equipped-viewer-verification)
+before running the sprint or release profile.
+
 ```bash
 bin/ocelli.sh gate --list     # what each one covers, and which needs a GPU
 bin/ocelli.sh gate --floor    # what CI runs

@@ -1,7 +1,7 @@
 # Build targets
 
-**F-IDs that contributed:** F-002, F-004, F-005, F-007, F-008, F-016, F-017, F-021, F-022, F-023, F-026, F-039, F-050, F-101, F-X003, F-X008, F-110, F-198, F-233, F-231, F-239, F-240, F-238, F-244, F-268, F-266, F-245, F-204, F-281, F-247, F-202, F-241, F-242, F-249, F-265
-**Last updated:** 2026-12-05
+**F-IDs that contributed:** F-002, F-004, F-005, F-007, F-008, F-016, F-017, F-021, F-022, F-023, F-026, F-039, F-050, F-101, F-X003, F-X008, F-110, F-198, F-233, F-231, F-239, F-240, F-238, F-244, F-268, F-266, F-245, F-204, F-281, F-247, F-202, F-241, F-242, F-249, F-265, F-260, F-259
+**Last updated:** 2026-12-07
 
 The wasm build pipeline, the size budget, and the invariants that keep the
 core target-agnostic. This describes what the code does today.
@@ -81,22 +81,27 @@ bytes, measured on 2026-11-21, F-202's remote route slices took it to
 2415967 bytes, measured on 2026-11-25, and F-247's presentation mask builder
 took it to the recorded 2429812 bytes raw and 1040926 bytes gzip at
 compression level 9, measured on 2026-11-26 through the record's
-`--accept-decode-size` path, the record's only writer. F-265's waveform stages add
-the two decode exports `waveform_staged` and `waveform_ptr`, which hand the
-staged WFM1 record's length and pointer to the decode worker, and the
-reader and writer they link are F-202's `ocelli-dicom` edge, so they add no
-crate to the recorded graph. Those edges reach
-`ocelli-dicom`, `ocelli-codec` and the image codecs, inside D-35's recorded
-allowlist, which `scripts/decode_graph_check.py` holds each wasm module's
-graph to. The default feature is `render-worker`. `canvas` and `session`
-compile only with that feature.
+`--accept-decode-size` path, the record's only writer. The decode module
+reaches `ocelli-dicom`, `ocelli-codec` and the image codecs inside D-35's
+recorded allowlist, which `scripts/decode_graph_check.py` checks. The
+default feature is `render-worker`, which builds `canvas` and `session`.
 
-The folder viewer serves both modules and their worker scripts. The page's
-decode worker is `GET /decode-worker.js` and its render worker is
-`GET /render-worker.js`, each answered from the source the binary embeds, and
-the two leaf modules load lazily under `/lib/`: the render module from
-`/lib/ocelli-wasm/` and the decode module from `/lib/ocelli-wasm-decode/`, so
-a page that never displays a fetched instance never fetches the decode module.
+The decode worker loads two additional folder-viewer modules as needed.
+`bin/ocelli.sh wasm-checks` builds `pkg-checks` with `conformance-worker`
+and serves it under `/lib/ocelli-wasm-checks/`. It checks the selected
+local file or observations from a retained remote image parse.
+`bin/ocelli.sh wasm-waveform` builds `pkg-waveform` with `waveform-worker`
+and serves it under `/lib/ocelli-wasm-waveform/`. It takes the waveform
+fields projected from the original remote parse through
+`waveform_project_staged` and owns the resulting WFM1 record. Both modules
+use the shared DICOM providers and their own native memory. The ordinary
+decode size limits stay in `ci/wasm-decode-size.json`.
+
+The folder viewer serves its embedded worker scripts at
+`GET /decode-worker.js` and `GET /render-worker.js`. The workers load
+their modules from `/lib/ocelli-wasm-decode/` and `/lib/ocelli-wasm/`
+as needed. A page that never displays a fetched instance never fetches
+the decode module.
 A module build that is not on disk answers `X-Ocelli-Error: wasm` with the
 build command that provides it, and a listed library file that is not on
 disk answers `X-Ocelli-Error: library`.
@@ -1020,6 +1025,24 @@ unchanged browser command with required OS permission passed. Those are
 checker/setup diagnostics, not product failures. Source and physical index
 remained unchanged throughout.
 
+### F-242: release video module sizes
+
+The one-to-one converted-video candidate at tree
+`1bdf2e606e11d4ffb4fb7acb3f1728bb4ade2d40` passed both release size
+checks on 2026-12-07. The existing baseline records and ceilings still
+govern the builds.
+
+| Package | Release bytes | Recorded baseline | Ceiling |
+|---------|--------------:|------------------:|--------:|
+| `pkg-video` | 3,104,766 | 3,092,466 | 3,247,089 |
+| `pkg-mpeg2` | 3,196,721 | 3,177,941 | 3,336,838 |
+
+The wasm SHA-256 values were
+`e39b2f4cb2e4a64ea2f7afd7e1d7b5c721c4872bbe9f60569c9135082f67df94`
+for `pkg-video` and
+`7926ca0ee0620ad935cb527aa9c2955d049d77280c6bad59a9a5900395258587`
+for `pkg-mpeg2`.
+
 ### F-241: the third module, and the measurement that took it
 
 F-241's bridge, demuxer and 4:2:0 conversion live in a third wasm module,
@@ -1036,7 +1059,7 @@ budgeted by `ci/wasm-mpeg2-size.json`. The feature implies `video-worker`
 and adds no dependency edge, so the resolved graph and the lock do not move,
 and the same `web_sys_unstable_apis` cfg applies. The plain video build
 refuses an MPEG-2 source by name with code 3 and a message that names the
-MPEG-2 module. The built pkg-video measures 3087206 bytes against the
+MPEG-2 module. The S49 pkg-video observation was 3087206 bytes against the
 recorded 2943774, which leaves 3756 bytes under the record's 3090962
 ceiling. The largest attributed contributor to the growth is F-241's owned
 DICOMweb input path, and no record attributed the growth by symbol before S49 slice C,

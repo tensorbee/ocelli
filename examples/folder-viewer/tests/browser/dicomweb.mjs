@@ -26,12 +26,13 @@
 // OCELLI_PORT and stops it by its PID, through tools/bench's pinned Playwright.
 // bin/ocelli.sh registers this suite under viewer-browser, before launcher.mjs.
 
+import { moreSummary } from "./more-summary.mjs";
 import { Buffer } from "node:buffer";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, URLSearchParams } from "node:url";
 
 import { ensureViewerBinary, longEl, shortEl, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
@@ -41,6 +42,25 @@ import { loadPlaywright, stopByPid } from "./aspect.mjs";
 // Every payload is synthetic and supplied entirely by the caller. Test-only, never production code.
 
 import http from "node:http";
+
+// The standing single-source tests observe one remote transaction. Keep
+// that observation test-side while the viewer holds independent cell owners.
+/* global remoteDisplayTarget, remoteOwnerAt, remoteOwners */
+export async function newRemoteObservationPage(browser, options) {
+  const page = await browser.newPage(options);
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "remoteOwner", {
+      configurable: true,
+      get() {
+        if (typeof remoteDisplayTarget === "undefined") return null;
+        const staged = remoteDisplayTarget?.owner;
+        if (staged && !staged.cancelled) return staged;
+        return remoteOwnerAt(activeViewport()) ?? remoteOwners.values().next().value ?? null;
+      },
+    });
+  });
+  return page;
+}
 
 async function startSyntheticDicomweb({ origin, origins, study, series, instances }) {
   const requests = [];
@@ -80,7 +100,7 @@ async function startSyntheticDicomweb({ origin, origins, study, series, instance
       return;
     }
 
-    const [pathOnly] = path.split("?");
+    const [pathOnly, search] = path.split("?");
     const base = "/dicom-web/studies";
 
     if (pathOnly === base) {
@@ -108,8 +128,11 @@ async function startSyntheticDicomweb({ origin, origins, study, series, instance
 
     if (pathOnly === `${base}/${study}/series/${series}/instances`) {
       setCors();
+      const query = new URLSearchParams(search);
+      const offset = Number(query.get("offset") ?? "0");
+      const limit = Number(query.get("limit") ?? instances.length);
       const body = JSON.stringify(
-        instances.map((instance) => ({
+        instances.slice(offset, offset + limit).map((instance) => ({
           "00080018": { vr: "UI", Value: [instance.uid] },
           "0020000E": { vr: "UI", Value: [series] },
           "0020000D": { vr: "UI", Value: [study] },
@@ -329,7 +352,9 @@ async function drag(page, from, to) {
 
 async function main() {
   const { chromium } = await loadPlaywright();
-  const binary = await ensureViewerBinary("release", true);
+  const runId = process.env.OCELLI_DICOMWEB_HIERARCHY_RUN;
+  const binary = runId ? process.env.OCELLI_WORKFLOW_RECEIPTS_BINARY : await ensureViewerBinary("release", true);
+  if (runId && (!binary || process.argv.length !== 2)) throw new Error("named hierarchy requires the pinned standing suite");
   const port = await freePort();
   const viewerOrigin = `http://127.0.0.1:${port}`;
   const study = "2.25.245001";
@@ -381,7 +406,14 @@ async function main() {
   writeFileSync(join(junkDir, "not-part10.bin"), Buffer.from("plain bytes, not a DICOM Part 10 file\n"));
   const pageRequests = [];
   const problems = [];
+  let receipt;
   try {
+    if (runId) {
+      const { observeImagesControl } = await import("./rendered-workflows.mjs");
+      const { createHierarchyObserver } = await import("./dicomweb-hierarchy-case-receipts.mjs");
+      receipt = await createHierarchyObserver({ runId, binary, viewerUrl: server.url, observeControl: observeImagesControl,
+        assets: JSON.parse(readFileSync(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8")) });
+    }
     const page = await browser.newPage({ acceptDownloads: true });
     page.on("request", (request) => {
       const pathname = new URL(request.url()).pathname;
@@ -472,10 +504,14 @@ async function main() {
     }
     await panelPage.close();
 
-    await page.waitForSelector("#source-dicomweb", { state: "visible" });
-    await page.click("#source-dicomweb");
-    await page.locator("#remote-list button", { hasText: study }).first().click();
-    await page.locator("#remote-list button", { hasText: series }).first().click();
+    if (receipt) {
+      await receipt.browse(page, local, readLocal, pageRequests, upstream.requests);
+    } else {
+      await page.waitForSelector("#source-dicomweb", { state: "visible" });
+      await page.click("#source-dicomweb");
+      await page.locator("#remote-list button", { hasText: study }).first().click();
+      await page.locator("#remote-list button", { hasText: series }).first().click();
+    }
     const remoteOpen = await readLocal(page);
     if (!sameLocal(local, remoteOpen)) {
       problems.push("opening the remote panel changed the local image");
@@ -787,8 +823,9 @@ async function main() {
       const response = await fetch("/more", { cache: "no-store" });
       return response.ok ? response.text() : "";
     });
-    const row = '<td><span class="viewer-state part">Partial</span>The viewer searches studies, series and instances over DICOMweb and fetches one instance the native backend validates, Display shows the fetched instance in the active cell through the browser workers, and local folders open as before</td>';
-    if (!more.includes(row)) {
+    const row = await moreSummary(page, more, "F-245", "DICOMweb sources");
+    if (row?.heading !== "DICOMweb sources" || row.label !== "Partial" || row.status !== "partial" ||
+        row.description !== "The viewer searches studies, series and instances over DICOMweb and fetches one instance the native backend validates, Display shows the fetched instance in the active cell through the browser workers, and local folders open as before") {
       problems.push("the served More matrix does not carry the truthful DICOMweb sources row");
     }
 
@@ -797,6 +834,7 @@ async function main() {
       process.exitCode = 1;
       return;
     }
+    await receipt?.finish();
     console.log("ok");
   } finally {
     await browser.close();
