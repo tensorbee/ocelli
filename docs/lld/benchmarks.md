@@ -1,6 +1,6 @@
 # The benchmark harness
 
-**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-252, F-253, F-270, F-277, F-247, F-246, F-295, F-254, F-259, F-261, F-273
+**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-252, F-253, F-270, F-277, F-247, F-246, F-295, F-254, F-259, F-261, F-273, F-278
 **Last updated:** 2026-12-07
 
 HLD `docs/hld/23-performance-rules.md` section 26 ends with a rule that names an
@@ -1273,7 +1273,7 @@ those axes.
 
 ## Local viewer comparison, F-223
 
-The current [generated comparison](../benchmarks/cornerstone-comparison.md) is a controlled synthetic instrument observation on 2026-11-09, not the operator-study acceptance. Its historical metric labels `pseudo-full`, `pseudo-ct` and `pseudo-dx` contain 201, 200 and 1 controlled files. F-223's acceptance dispositions and publication remain separate. The direct command exited 0 in 232.442 seconds with producer tree `0fad23dfbd206135c1dfd51d1123e04df2b79bf4` and the release binary recorded above. Independent review reconstructed all 44 statistic cells and 31 report rows. Raw SHA-256 is `30121e5b223951c6aeb635376b6373ac1079fdda3a4ed153ed51342fa10a806b`. No synthetic input is substituted for the required operator study.
+The [generated comparison](../benchmarks/cornerstone-comparison.md) shows the published observation. The 2026-11-09 publication was a controlled synthetic instrument observation. Its historical metric labels `pseudo-full`, `pseudo-ct` and `pseudo-dx` contain 201, 200 and 1 controlled files. F-223's acceptance dispositions and publication remain separate. The direct command exited 0 in 232.442 seconds with producer tree `0fad23dfbd206135c1dfd51d1123e04df2b79bf4` and the release binary recorded above. Independent review reconstructed all 44 statistic cells and 31 report rows. Raw SHA-256 is `30121e5b223951c6aeb635376b6373ac1079fdda3a4ed153ed51342fa10a806b`.
 
 `bin/ocelli.sh bench --compare-cornerstone --pseudo <local-root>` runs the two
 local viewers with the same pinned full Chromium build and real inputs. It
@@ -1393,7 +1393,13 @@ memory collector, with no estimate.
 Ignored `comparison.json` and `comparison.txt` carry the raw observations,
 conditions, defaults, input digest and source identity. `--publish` also writes
 `docs/benchmarks/cornerstone-comparison.json` and its generated Markdown pair.
-Publication refuses pre-existing builds, injected tools and invalid cells. All
+Declare `--input-class synthetic-controlled` or `--input-class operator-study`
+with `--publish`. The operator-study class requires `--variant reference` and
+the hardware rendering path. Each publication states the declared input class,
+the observation's UTC date, its route and recorded host conditions. Identical
+unavailable-cell notes appear once in each measurement section.
+Publication refuses pre-existing builds, injected tools, invalid cells, an
+undeclared class and an unqualified operator-study route. All
 output strings, rendered text and serialized JSON are scanned against private
 input headers and path components before writing. Foreign browser or I/O errors
 are replaced by fixed refusal sentences. A failed new attempt removes the

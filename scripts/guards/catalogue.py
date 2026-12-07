@@ -18903,7 +18903,9 @@ GUARDS: tuple[Guard, ...] = (
         file="tools/bench/run.mjs",
         gate="bench",
         spec="HLD section 26, and `docs/lld/benchmarks.md`",
-        refuses="An argument the harness does not accept, and a runner for a "
+        refuses="An argument the harness does not accept, an undeclared "
+                "publication class or an operator-study route without the "
+                "reference variant and hardware renderer, and a runner for a "
                 "subject whose story is not in progress or done.",
         claims=("*",),
         covered_by=("tools/bench/tests/run_test.mjs (run by the `bench` gate)",
@@ -20059,14 +20061,15 @@ GUARDS: tuple[Guard, ...] = (
         id="bench.comparison",
         file="tools/bench/src/comparison.mjs",
         gate="bench",
-        spec="F-223 and F-273 comparison validation and HLD section 26",
+        spec="F-223, F-273 and F-278 comparison validation and HLD section 26",
         refuses="A comparison.json that disagrees with the code's vocabulary, "
                 "a statistic summarised over a partial sample, a process "
                 "inventory that changed between snapshots, a workload "
                 "selected by path or by first found, a footprint text with "
                 "no parsable process, and a published record carrying a key "
                 "the closed schema does not define or a value of the wrong "
-                "type.",
+                "type, including an invalid UTC instant, undeclared input "
+                "class, unproven operator-study route or invalid host conditions.",
         claims=("*",),
         covered_by=("tools/bench/tests/comparison_test.mjs",),
         limit="The runtime composition adds seven refusal sites: closed "
@@ -20147,12 +20150,13 @@ GUARDS: tuple[Guard, ...] = (
         id="bench.comparison-runtime",
         file="tools/bench/src/comparison_run.mjs",
         gate="bench",
-        spec="F-223 and F-273 equipped comparison lifecycle, clocks and privacy",
+        spec="F-223, F-273 and F-278 equipped comparison lifecycle, clocks and privacy",
         refuses="Missing inputs or pinned tools, invalid observed clocks, "
                 "unobserved pixels or process inventories, malformed comparator "
                 "verdicts or incoherent process exit/output channels, different browser "
                 "identities, failed trials, source changes, private output, "
-                "invalid publication and incomplete resource cleanup.",
+                "invalid publication, undeclared input class or unsupported "
+                "operator-study route, and incomplete resource cleanup.",
         claims=("*",),
         probes=(
             Probe(

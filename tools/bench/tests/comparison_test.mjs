@@ -680,6 +680,8 @@ const cell = (over = {}) => ({
 
 const runRecord = (over = {}) => ({
   started: "2026-11-05T12:00:00.000Z",
+  input_class: "synthetic-controlled",
+  conditions: { load_average: [1.5, 2.5, 3.5], free_memory_bytes: 34359738368 },
   machine: { platform: "darwin", release: "27.0.1", arch: "arm64",
     cpu_model: "Apple M4 Max", cpu_count: 16,
     memory_bytes: 51539607552 },
@@ -1646,6 +1648,167 @@ test("F-273 stock and reference publish only complete declared actor and asset i
     assert.equal(Object.isFrozen(published.route_observations[0].reference_state), true);
     assert.doesNotThrow(() => renderSummary(published));
     assert.doesNotThrow(() => renderReport(run));
+  }
+});
+
+test("F-278 publishes an observation from the declared class and UTC date", () => {
+  const synthetic = scalarRun();
+  const summary = renderSummary(strictPublishedRecord(synthetic, scalarBindings));
+  const observation = "The figures are a synthetic controlled observation, taken on " +
+    "2026-11-05 under the host conditions recorded in this page. They are " +
+    "not the equipped acceptance's observation.";
+  assert(summary.includes(observation));
+  assert(summary.indexOf(ACKNOWLEDGEMENT) < summary.indexOf(observation));
+  assert(summary.indexOf(observation) < summary.indexOf(tierSentence(synthetic.browser)));
+  assert(summary.includes("They are not the equipped acceptance's observation."));
+
+  const later = { ...synthetic, started: "2027-03-14T09:00:00.000Z" };
+  assert(renderSummary(strictPublishedRecord(later, scalarBindings)).includes(observation.replace("2026-11-05", "2027-03-14")));
+  const operator = { ...scalarRun("reference"), input_class: "operator-study" };
+  assert(renderSummary(strictPublishedRecord(operator, scalarBindings)).includes(
+    "The figures are an operator-study observation on the selected-reference route, taken on " +
+    "2026-11-05 under the host conditions recorded in this page."));
+});
+
+test("F-278 publishes the UTC prefix at a day boundary in a positive-offset zone", () => {
+  const run = { ...scalarRun(), started: "2026-11-05T23:59:59.999Z" };
+  assert.equal(strictPublishedRecord(run, scalarBindings).observation_date, "2026-11-05");
+  const source = new URL("../src/comparison.mjs", import.meta.url).href;
+  const script = `import { publishedRecord } from ${JSON.stringify(source)};
+    import { readFileSync } from "node:fs";
+    const { run, bindings } = JSON.parse(readFileSync(0, "utf8"));
+    if (new Date(run.started).getDate() !== 6) process.exit(3);
+    console.log(publishedRecord(run, bindings).observation_date);`;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+    input: JSON.stringify({ run, bindings: scalarBindings }), encoding: "utf8",
+    env: { ...process.env, TZ: "Pacific/Auckland" },
+  });
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(child.stdout.trim(), "2026-11-05");
+});
+
+test("F-278 refuses missing, malformed and impossible observation instants", () => {
+  const run = scalarRun();
+  delete run.started;
+  assert.throws(() => strictPublishedRecord(run, scalarBindings), {
+    message: "the run record carries no started, which the published schema requires",
+  });
+  for (const started of [null, 1, "2026-11-05 12:00:00", "2026-11-05T12:00:00.000+02:00",
+    "not-a-date", "2026-02-30T12:00:00.000Z", "2026-13-01T00:00:00.000Z", "2026-11-05T25:00:00.000Z"]) {
+    assert.throws(() => strictPublishedRecord({ ...run, started }, scalarBindings), {
+      constructor: Error,
+      message: "the run record's started is not an instant the ISO-8601 Z form admits",
+    });
+  }
+});
+
+test("F-278 requires a declared input class and the operator-study route", () => {
+  const run = scalarRun();
+  delete run.input_class;
+  assert.throws(() => strictPublishedRecord(run, scalarBindings), {
+    message: "the run record carries no input_class, which the published schema requires",
+  });
+  for (const input_class of [null, "guessed-class"]) {
+    assert.throws(() => strictPublishedRecord({ ...run, input_class }, scalarBindings), {
+      message: "the run record's input_class is not a declared input class, and a page that names its observation names the class the run actually was",
+    });
+  }
+  assert.throws(() => strictPublishedRecord({ ...runRecord(), input_class: "operator-study" }, scalarBindings),
+    /requires format f273-comparison-v1/);
+  assert.throws(() => strictPublishedRecord({ ...run, input_class: "operator-study" }, scalarBindings), {
+    message: "the run record declares the operator-study input class without run_provenance naming the reference variant, and the operator-study sentence names the selected-reference route",
+  });
+  const reference = scalarRun("reference");
+  assert.throws(() => strictPublishedRecord({ ...reference, input_class: "operator-study",
+    browser: { ...reference.browser, software: true } }, scalarBindings), {
+    message: "the run record declares the operator-study input class with browser.software true, and the operator-study sentence names the selected-reference route",
+  });
+});
+
+test("F-278 publishes and renders the recorded host conditions", () => {
+  const run = scalarRun();
+  const result = strictPublishedRecord(run, scalarBindings);
+  assert.deepEqual(result.conditions, run.conditions);
+  assert.equal(result.input_class, run.input_class);
+  assert.equal(result.observation_date, "2026-11-05");
+  assert.equal(Object.hasOwn(result, "started"), false);
+  for (const text of [renderSummary(result), renderReport(run)]) {
+    assert(text.includes("- load average at the run: 1.50, 2.50, 3.50"));
+    assert(text.includes("- free memory at the run: 34359738368 bytes (32768.0 MiB)"));
+  }
+  const raw = renderReport({ ...run, state: "refused_pixels" });
+  assert(!raw.includes("The figures are"));
+  const legacy = renderSummary(publishedRecord(runRecord()));
+  assert(!legacy.includes("The figures are"));
+  assert(!legacy.includes("load average at the run"));
+  const unformatted = { ...publishedRecord(runRecord()), observation_date: "2026-11-05",
+    input_class: "operator-study", conditions: run.conditions };
+  assert.equal(renderSummary(unformatted), legacy);
+  const old = runRecord();
+  delete old.input_class;
+  assert.throws(() => strictPublishedRecord(old, scalarBindings), /requires format f273-comparison-v1/);
+  const missing = { ...run };
+  delete missing.conditions;
+  assert.throws(() => strictPublishedRecord(missing, scalarBindings), {
+    message: "the run record carries no conditions, which the published schema requires",
+  });
+  for (const conditions of [null, [], { ...run.conditions, extra: true }]) {
+    assert.throws(() => strictPublishedRecord({ ...run, conditions }, scalarBindings), /conditions/);
+  }
+  for (const load_average of [[0, 0], [0, -1, 0], [0, Infinity, 0], ["0", 0, 0]]) {
+    assert.throws(() => strictPublishedRecord({ ...run, conditions: { ...run.conditions, load_average } }, scalarBindings), /load_average/);
+  }
+  for (const free_memory_bytes of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, "0"]) {
+    assert.throws(() => strictPublishedRecord({ ...run, conditions: { ...run.conditions, free_memory_bytes } }, scalarBindings), /free_memory_bytes/);
+  }
+});
+
+test("F-278 summary refuses unsupported claims on a modern record", () => {
+  const stock = strictPublishedRecord(scalarRun(), scalarBindings);
+  assert.throws(() => renderSummary({ ...stock, input_class: "operator-study" }),
+    /without run_provenance naming the reference variant/);
+  const reference = strictPublishedRecord({ ...scalarRun("reference"), input_class: "operator-study" }, scalarBindings);
+  assert.throws(() => renderSummary({ ...reference, browser: { ...reference.browser, software: true } }),
+    /with browser.software true/);
+  const missing = { ...reference };
+  delete missing.conditions;
+  assert.throws(() => renderSummary(missing), /conditions/);
+  assert.throws(() => renderSummary({ ...reference, observation_date: "2026-02-30" }), /observation_date/);
+});
+
+test("F-278 renders identical unavailable and invalid notes once per measurement", () => {
+  const unavailable = { state: "unavailable", n: 0, reason: "the page never reached first paint" };
+  const invalid = { state: "invalid", n: 0 };
+  for (const sample of [unavailable, invalid]) {
+    const record = runRecord({ metrics: { open: {
+      "synthetic-ct/cold": { [OCELLI]: sample, [CORNERSTONE]: sample },
+      "synthetic-ct/warm": { [OCELLI]: cell(), [CORNERSTONE]: cell() },
+    } } });
+    const note = sample === unavailable ? "the page never reached first paint" : "fewer valid trials than the declared N";
+    for (const text of [renderSummary(publishedRecord(record)), renderReport(record)]) {
+      assert.equal(text.split("\n").filter(line => line.startsWith("- ") && line.includes(note)).length, 1);
+    }
+  }
+});
+
+test("F-278 preserves different side notes and repeats a common note across measurement sections", () => {
+  const unavailable = reason => ({ state: "unavailable", n: 0, reason });
+  const one = unavailable("the page never reached first paint");
+  const two = unavailable("this side had no usable input");
+  const distinct = runRecord({ metrics: { open: {
+    "synthetic-ct/cold": { [OCELLI]: one, [CORNERSTONE]: two },
+    "synthetic-ct/warm": { [OCELLI]: cell(), [CORNERSTONE]: cell() },
+  } } });
+  const summary = renderSummary(publishedRecord(distinct));
+  const oneIndex = summary.indexOf(one.reason);
+  assert(oneIndex >= 0 && summary.indexOf(two.reason) > oneIndex);
+  const common = unavailable("this condition is not applicable");
+  const repeated = { [OCELLI]: common, [CORNERSTONE]: common };
+  const record = runRecord({ metrics: { peak_memory: { session: repeated }, session_cpu: { session: repeated } } });
+  const sections = renderSummary(publishedRecord(record)).split("\n### ").slice(1);
+  assert.equal(sections.length, 2);
+  for (const section of sections) {
+    assert.equal(section.split("\n").filter(line => line === "- the session: this condition is not applicable").length, 1);
   }
 });
 

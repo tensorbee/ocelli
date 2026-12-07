@@ -33,6 +33,7 @@ import {
   runnerBasename,
   runnerPath,
 } from "./src/paths.mjs";
+import { INPUT_CLASSES } from "./src/comparison.mjs";
 import { COLOUR_CASE_IDS } from "./src/comparison_colour.mjs";
 import { loadRegistry } from "./src/registry.mjs";
 import { INCOMPARABLE, MEASURED, subjectState } from "./src/state.mjs";
@@ -60,6 +61,8 @@ export const USAGE = `bin/ocelli.sh bench [options]
   --colour-case <id>     supplemental controlled colour case, never published
   --variant <label>      stock or reference for scalar image comparison
                          (default stock)
+  --input-class <class>  synthetic-controlled or operator-study for scalar comparison.
+                         Required with --publish
   --publish              write the generated tracked comparison pair
   --software             permit and name SwiftShader for comparison
   --list                 print each subject with its definition, the story that
@@ -102,6 +105,7 @@ export function parseArgs(argv) {
     video: false,
     videoDir: null,
     publish: false,
+    inputClass: null,
     software: false,
     list: false,
     compare: false,
@@ -133,6 +137,14 @@ export function parseArgs(argv) {
       case "--video-dir": options.videoDir = value(++index, arg); break;
       case "--colour-case": options.colourCase = value(++index, arg); break;
       case "--variant": options.variant = value(++index, arg); break;
+      case "--input-class": {
+        const declared = value(++index, arg);
+        if (!INPUT_CLASSES.includes(declared)) {
+          throw new Error(`--input-class names no declared input class. Declare ${INPUT_CLASSES.join(" or ")}.`);
+        }
+        options.inputClass = declared;
+        break;
+      }
       case "--pseudo": options.pseudo = value(++index, arg); break;
       case "--publish": options.publish = true; break;
       case "--software": options.software = true; break;
@@ -222,9 +234,29 @@ export function parseArgs(argv) {
     }
     if (options.publish && options.colourCase) throw new Error("--publish refuses supplemental colour cases");
     if (options.publish && !options.build) throw new Error("--publish refuses --no-build for a comparison");
+    if (options.inputClass !== null && options.colourCase !== null) {
+      throw new Error("--input-class belongs to the scalar comparison, which a supplemental colour case is not");
+    }
+    if (options.inputClass !== null && !scalarComparison) {
+      throw new Error("--input-class belongs only to the scalar comparison, outside video and synthetic memory modes");
+    }
+    if (options.publish && options.inputClass === null) {
+      throw new Error(
+        "--publish names no input class, and the published page states the class its observation was. Declare " +
+        "--input-class synthetic-controlled or --input-class operator-study.",
+      );
+    }
+    if (options.inputClass === "operator-study") {
+      if (options.variant !== "reference") {
+        throw new Error("--input-class operator-study names the selected-reference route and needs --variant reference, which measures the reference side");
+      }
+      if (options.software) {
+        throw new Error("--input-class operator-study refuses --software, the selected-reference route is not a software run");
+      }
+    }
     if (!argv.includes("--out")) options.out = join(DEFAULT_OUT, "compare");
-  } else if (options.pseudo !== null || options.publish || options.software || options.colourCase !== null || options.video || options.videoDir !== null || options.syntheticMemory) {
-    throw new Error("--pseudo, --video, --video-dir, --publish, --software and --colour-case require --compare-cornerstone");
+  } else if (options.pseudo !== null || options.publish || options.software || options.colourCase !== null || options.video || options.videoDir !== null || options.syntheticMemory || options.inputClass !== null) {
+    throw new Error("--pseudo, --video, --video-dir, --publish, --software, --colour-case and --input-class require --compare-cornerstone");
   }
   if (options.accept && (!options.story || !options.why)) {
     throw new Error(

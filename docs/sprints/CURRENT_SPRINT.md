@@ -22,7 +22,7 @@
 | F-264 | E38.59 | Segmentation editing and DICOM interchange in the showcase | All | 5w | done |
 | F-273 | E38.64 | Reference scalar normalization for the equipped comparison | All | 3w | done |
 | F-276 | E30.8 | Pyramid means across differing rescales and padding | Rust | 2w | done |
-| F-278 | E38.68 | Comparison page states what it is | TS | 1w | pending |
+| F-278 | E38.68 | Comparison page states what it is | TS | 1w | done |
 | F-294 | E19.15 | Product-only README and runnable JavaScript usage in the npm package | Build | 1w | done |
 | F-295 | E38.78 | Comparative viewer memory investigation and cleanup of retired merged worktrees | All | 2w | done |
 
@@ -117,5 +117,7 @@ F-273 and F-278 to remain in S50. F-273 verified the reference route on
 controlled fixtures and completed the equipped protocol with the approved
 local studies and the manifest-bound public DX image. The independent
 audit verified the full timing inventory and the private midpoint
-precheck. F-278 follows the F-273 schema and equipped comparison.
-Publication remains operator-owned.
+precheck. F-278 used that schema and approved study set to generate
+the operator-study comparison pair in a separate local checkout. The
+independent review verified both outputs. External publication remains
+operator-owned.

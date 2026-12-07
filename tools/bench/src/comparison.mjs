@@ -196,6 +196,26 @@ export function tierSentence(browser) {
     `${browser.renderer}. The browser ran ${mode}.`;
 }
 
+export const INPUT_CLASSES = ["synthetic-controlled", "operator-study"];
+
+/** Render the declared input provenance and UTC day of a published run. */
+export function observationSentence(inputClass, date) {
+  if (!INPUT_CLASSES.includes(inputClass)) {
+    throw new Error("the observation sentence needs a declared input class");
+  }
+  if (typeof date !== "string" || date.length === 0) {
+    throw new Error("the observation sentence needs the observation date");
+  }
+  if (inputClass === "synthetic-controlled") {
+    return "The figures are a synthetic controlled observation, taken on " +
+      `${date} under the host conditions recorded in this page. They are ` +
+      "not the equipped acceptance's observation.";
+  }
+  return "The figures are an operator-study observation on the selected-" +
+    `reference route, taken on ${date} under the host conditions recorded ` +
+    "in this page.";
+}
+
 /**
  * What the numbers do not show, fixed, rendered as its own section. The
  * published record carries this list and `publishedRecord` refuses a run
@@ -1112,7 +1132,52 @@ export function publishedRecord(run, bindings) {
     published.workloads["pseudo-ct"].state !== "selected") {
     throw new Error("a scalar publication requires a passing informative pixel precheck");
   }
-  return { ...published, ...scalar };
+  const observation = publicationObservation(run, scalar.run_provenance, published.browser);
+  return { ...published, ...scalar, ...observation };
+}
+
+function publicationObservation(run, provenance, browser) {
+  for (const key of ["started", "input_class", "conditions"]) {
+    if (run[key] === undefined) {
+      throw new Error(`the run record carries no ${key}, which the published schema requires`);
+    }
+  }
+  if (!canonicalUtcInstant(run.started)) {
+    throw new Error("the run record's started is not an instant the ISO-8601 Z form admits");
+  }
+  return { observation_date: run.started.slice(0, 10),
+    ...observationFields(run.input_class, run.conditions, provenance, browser) };
+}
+
+function canonicalUtcInstant(value) {
+  const form = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
+  if (typeof value !== "string" || !form.test(value)) return false;
+  const instant = new Date(value);
+  return !Number.isNaN(instant.getTime()) && instant.toISOString() === value;
+}
+
+function observationFields(input_class, conditions, provenance, browser) {
+  if (!INPUT_CLASSES.includes(input_class)) {
+    throw new Error("the run record's input_class is not a declared input class, and a page that names its observation names the class the run actually was");
+  }
+  if (input_class === "operator-study") {
+    if (provenance.variant !== "reference") {
+      throw new Error("the run record declares the operator-study input class without run_provenance naming the reference variant, and the operator-study sentence names the selected-reference route");
+    }
+    if (browser?.software !== false) {
+      throw new Error("the run record declares the operator-study input class with browser.software true, and the operator-study sentence names the selected-reference route");
+    }
+  }
+  requireExactKeys(conditions, ["load_average", "free_memory_bytes"], "the conditions block");
+  const { load_average, free_memory_bytes } = conditions;
+  if (!Array.isArray(load_average) || load_average.length !== 3 ||
+      !Array.from(load_average).every(value => Number.isFinite(value) && value >= 0)) {
+    throw new Error("the conditions block's load_average needs three finite non-negative values");
+  }
+  if (!Number.isSafeInteger(free_memory_bytes) || free_memory_bytes < 0) {
+    throw new Error("the conditions block's free_memory_bytes needs a non-negative integer count");
+  }
+  return { input_class, conditions: { load_average: [...load_average], free_memory_bytes } };
 }
 
 function comparisonFields(run) {
@@ -1541,7 +1606,7 @@ function measurementSection(metrics) {
         "cornerstone3D median | cornerstone3D p25 to p75 | ratio | trials |",
     );
     lines.push("| --- | --- | --- | --- | --- | --- | --- |");
-    const notes = [];
+    const notes = new Set();
     for (const [workloadId, sides] of Object.entries(workloads)) {
       const a = sides[OCELLI];
       const b = sides[CORNERSTONE];
@@ -1563,10 +1628,10 @@ function measurementSection(metrics) {
         const upperRatio = separated(upperA, upperB) ? ratioText(upperA.median, upperB.median) : `no separation at ${upperA.n} trials`;
         lines.push(`| ${workload}, sum of per-process peaks upper bound | ${formatCell(unit, upperA, "median")} | ${formatSpread(unit, upperA)} | ${formatCell(unit, upperB, "median")} | ${formatSpread(unit, upperB)} | ${upperRatio} | ${upperA.n} |`);
       }
-      notes.push(...measurementNotes(metricId, workloadId, a));
-      notes.push(...measurementNotes(metricId, workloadId, b));
+      for (const note of measurementNotes(metricId, workloadId, a)) notes.add(note);
+      for (const note of measurementNotes(metricId, workloadId, b)) notes.add(note);
     }
-    if (notes.length > 0) {
+    if (notes.size > 0) {
       lines.push("", ...notes);
     }
     lines.push("");
@@ -1574,7 +1639,7 @@ function measurementSection(metrics) {
   return lines;
 }
 
-function machineSection(machine) {
+function machineSection(machine, conditions) {
   return [
     "## The machine",
     "",
@@ -1583,6 +1648,11 @@ function machineSection(machine) {
       `(${(machine.memory_bytes / 1048576).toFixed(1)} MiB)`,
     `- operating system: ${machine.platform} ${machine.release} ` +
       `(${machine.arch})`,
+    ...(conditions ? [
+      `- load average at the run: ${conditions.load_average.map(value => value.toFixed(2)).join(", ")}`,
+      `- free memory at the run: ${conditions.free_memory_bytes} bytes ` +
+        `(${(conditions.free_memory_bytes / 1048576).toFixed(1)} MiB)`,
+    ] : []),
     "",
   ];
 }
@@ -1711,7 +1781,9 @@ function inputIdentityLine(identity) {
  * @param {boolean} refused whether the run's state is `refused_pixels`
  * @returns {string[]}
  */
-function sharedBody(record, refused) {
+function sharedBody(record, refused, summary = false) {
+  const published = summary && record.format === SCALAR_COMPARISON_FORMAT;
+  const conditions = summary && !published ? undefined : record.conditions;
   const firstParagraph = record.browser?.software
     ? `${record.architecture} The run was made with --software, which ` +
       "permits a SwiftShader renderer, and the renderer the pages " +
@@ -1722,8 +1794,10 @@ function sharedBody(record, refused) {
     "",
     ACKNOWLEDGEMENT,
     "",
+    ...(published && record.observation_date !== undefined
+      ? [observationSentence(record.input_class, record.observation_date), ""] : []),
     ...(record.browser ? [tierSentence(record.browser), ""] : []),
-    ...(record.machine ? machineSection(record.machine) : []),
+    ...(record.machine ? machineSection(record.machine, conditions) : []),
     ...(record.versions ? versionsSection(record.versions) : []),
     ...(record.defaults ? defaultsSection(record.defaults) : []),
     ...(record.workloads ? workloadsSection(record.workloads) : []),
@@ -1748,12 +1822,19 @@ function sharedBody(record, refused) {
  */
 export function renderSummary(published) {
   assertReadableComparison(published);
+  if (published.format === SCALAR_COMPARISON_FORMAT && published.observation_date !== undefined) {
+    const date = published.observation_date;
+    if (typeof date !== "string" || !canonicalUtcInstant(`${date}T00:00:00.000Z`)) {
+      throw new Error("the summary's observation_date is not a UTC calendar date");
+    }
+    observationFields(published.input_class, published.conditions, published.run_provenance, published.browser);
+  }
   return [
     SUMMARY_HEADER,
     "",
     "# Comparative cost of the local folder viewer and cornerstone3D 5.8.2",
     "",
-    ...sharedBody(published, false),
+    ...sharedBody(published, false, true),
   ].join("\n");
 }
 

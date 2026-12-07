@@ -1308,3 +1308,19 @@ above.
 ## Lead design approval, 2026-11-11
 
 Approved after four GLM design rounds and coordinator amendments after round 4, on a final independent check with no defect and no smell. The coordinator settled Q1: the operator-study sentence names an operator-study observation on the selected-reference route and claims no acceptance status. Implementation waits for F-273 to land, as the dependency rule says.
+
+## S50 landed-tree qualification
+
+F-273 landed at `26f412a3`. Its publication writer requires strict v1
+before checking the new fields. The approved fallback in the
+dependencies section applies to AC10, AC11 and mutation 9. The strict
+positive controls cover every field added by this story. The legacy JSON
+and Markdown stay historically readable. Rendering deduplicates notes.
+
+The current CLI also has video and synthetic-memory comparison modes.
+The class applies to the scalar route, so those supplemental modes
+refuse it before acquisition alongside the existing colour refusal.
+
+No change to the product or npm READMEs. Use documents the basic command,
+whose flags still work, and More has no publication command. The
+benchmark LLD documents the class and publication requirements.

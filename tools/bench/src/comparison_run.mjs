@@ -24,7 +24,7 @@ import {
   renderVideoSummary,
 } from "./comparison_video.mjs";
 import { VIDEO_WORKLOAD_IDS } from "./video_playback_fixture.mjs";
-import { ARCHITECTURE, NOT_SHOWN, FOOTPRINT_PERIOD, SIDES, WORKLOAD_IDS, SESSION_WORKLOAD, loadComparison, trialOrder, summarise, parseProcessTree, parseFootprint, memoryFigures, cpuFigure, selectWorkloads, inputIdentity, scanForDenied, scanRecordForDenied, publishedRecord, renderSummary, renderReport, otherBrowserJobs, recordCondition, SCALAR_COMPARISON_FORMAT, validateScalarComparisonRecord, validateScalarReferenceState } from "./comparison.mjs";
+import { ARCHITECTURE, INPUT_CLASSES, NOT_SHOWN, FOOTPRINT_PERIOD, SIDES, WORKLOAD_IDS, SESSION_WORKLOAD, loadComparison, trialOrder, summarise, parseProcessTree, parseFootprint, memoryFigures, cpuFigure, selectWorkloads, inputIdentity, scanForDenied, scanRecordForDenied, publishedRecord, renderSummary, renderReport, otherBrowserJobs, recordCondition, SCALAR_COMPARISON_FORMAT, validateScalarComparisonRecord, validateScalarReferenceState } from "./comparison.mjs";
 
 const exec = promisify(execFile);
 const oracleRequire = createRequire(pathToFileURL(repoPath("tools", "oracle", "package.json")));
@@ -1169,10 +1169,33 @@ async function executeComparison(options = {}, services = {}) {
     throw new Error("the programmatic comparison variant refuses video, colour and synthetic memory", { cause: comparisonFailure(2) });
   }
   const variant = scalar ? options.variant ?? "stock" : null;
-  const startedAt = new Date().toISOString();
+  const inputClass = options.inputClass ?? null;
+  if (inputClass !== null) {
+    if (!INPUT_CLASSES.includes(inputClass)) {
+      throw new Error("programmatic comparison input class must be exactly synthetic-controlled or operator-study", { cause: comparisonFailure(2) });
+    }
+    if (options.colourCase) {
+      throw new Error("programmatic comparison input class refuses the supplemental colour case mode", { cause: comparisonFailure(2) });
+    }
+    if (!scalar) {
+      throw new Error("programmatic comparison input class refuses video and synthetic memory", { cause: comparisonFailure(2) });
+    }
+    if (inputClass === "operator-study") {
+      if (variant !== "reference") {
+        throw new Error("programmatic comparison input class operator-study names the selected-reference route and needs the reference variant", { cause: comparisonFailure(2) });
+      }
+      if (options.software) {
+        throw new Error("programmatic comparison input class operator-study refuses a software renderer declaration", { cause: comparisonFailure(2) });
+      }
+    }
+  }
   if (options.publish && Object.keys(services).length) throw new Error("publication refuses injected comparison services", { cause: comparisonFailure(2) });
   if (options.publish && options.build === false) throw new Error("publication refuses a pre-existing comparison build", { cause: comparisonFailure(2) });
   if (options.publish && options.colourCase) throw new Error("publication refuses the supplemental colour case mode", { cause: comparisonFailure(2) });
+  if (options.publish && inputClass === null) {
+    throw new Error("publication needs a declared input class, because the published page states the class its observation was", { cause: comparisonFailure(2) });
+  }
+  const startedAt = new Date().toISOString();
   const environment = options.environment || process.env;
   const syntheticMemory = options.syntheticMemory === true;
   if (syntheticMemory && (options.pseudo || environment.OCELLI_PSEUDO_DIR || options.video || options.videoDir || options.colourCase || options.publish)) {
@@ -1320,6 +1343,7 @@ async function executeComparison(options = {}, services = {}) {
       if (!["environment_mismatch", "software_after_headed"].includes(kind)) throw new Error("the environment refusal was not recognized", { cause: comparisonFailure(2) });
       const record = {
         architecture: ARCHITECTURE, started: startedAt, state: "refused_environment",
+        ...(scalar ? { input_class: inputClass } : {}),
         source: context.source || null, input_identity: inputs.identity,
 
         versions: { "Ocelli Chromium": info[0].version, "Ocelli renderer": info[0].renderer,
@@ -1343,6 +1367,7 @@ async function executeComparison(options = {}, services = {}) {
       input_identity: inputs.identity, pair_verdict: checked.verdict, metrics: {},
       ...(context.calibrationFrame ? { calibration_frame: context.calibrationFrame } : {}),
       started: startedAt, binary_sha256: context.binary_sha256 || null,
+      ...(scalar ? { input_class: inputClass } : {}),
       conditions: { load_average: os.loadavg(), free_memory_bytes: os.freemem() },
     };
     context.host = record.machine; context.startedAt = record.started; context.source ||= null;
@@ -1407,6 +1432,7 @@ async function executeComparison(options = {}, services = {}) {
     if (error.cause?.route === SCALAR_ROUTE_FAILURE && scalar && inputs && context) {
       checkSignal();
       const record = { architecture: ARCHITECTURE, state: "refused_reference_route", started: startedAt,
+        input_class: inputClass,
         input_identity: inputs.identity, binary_sha256: context.binary_sha256 || null, metrics: {},
         ...(context.calibrationFrame ? { calibration_frame: context.calibrationFrame } : {}),
         machine: context.host || hostClass(os),

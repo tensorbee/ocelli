@@ -7541,3 +7541,34 @@ refuses. The paired acquisition completed its seven metric groups.
 
 **User-facing documentation.** No change. This internal benchmark is
 documented in the benchmark LLD. The README covers product usage.
+
+
+## F-278, Comparison page states what it is, completed 2026-12-07
+
+**What was built.** The scalar benchmark validates the declared input class
+before acquisition and validates the observation instant and host conditions
+before publication. The generated comparison describes the observation and
+prints repeated measurement notes once per section.
+
+**HLD sections implemented.** 26 for measured benchmark reporting.
+
+**Deviations.** None.
+
+**Crates / packages modified.** Benchmark runner and report generator.
+
+**Tests added.** UTC date boundaries, class and route validation,
+measurement note deduplication, legacy rendering, prepared publication
+and early refusals. The operator-authorized fresh local generation also
+verified the production output on the approved study set.
+
+**Fixture provenance.** The component fixtures use literal synthetic run
+records. The equipped acquisition reused the F-273 approved input identity.
+No pixel arithmetic changed.
+
+**Tier coverage.** Tooling verification and locally generated equipped
+operator-study evidence through the selected hardware reference route.
+
+**LLD updated.** Benchmarks and the LLD index.
+
+**User-facing documentation.** No change. Benchmark usage is documented
+in the benchmark LLD. The product and npm READMEs cover product usage.

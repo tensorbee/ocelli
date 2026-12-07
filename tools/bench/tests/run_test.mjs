@@ -318,7 +318,7 @@ test("release worker instrument observes a first frame and a real pointer batch"
 
 // F223 AC1, the explicit comparison mode never enters the subject runner.
 test("comparison flags select only the comparison mode", () => {
- const got=command.parseArgs(["--compare-cornerstone","--pseudo","/a/local/input","--software","--publish"]);
+ const got=command.parseArgs(["--compare-cornerstone","--pseudo","/a/local/input","--software","--publish","--input-class","synthetic-controlled"]);
  assert.equal(got.compareCornerstone,true);assert.equal(got.pseudo,"/a/local/input");assert.equal(got.software,true);assert.equal(got.publish,true);assert(got.out.endsWith("compare"));
 });
 test("comparison mode refuses baseline, subject and publication conflicts", () => {
@@ -358,6 +358,69 @@ test("the scalar comparison variant never applies to another mode", () => {
   assert.throws(() => command.parseArgs(["--compare-cornerstone", "--variant", "untrusted-label"]), {
     message: "--variant takes exactly stock or reference, no other label",
   });
+});
+
+test("scalar input class stays explicit at the command boundary", () => {
+  const scalar = ["--compare-cornerstone", "--pseudo", "/synthetic"];
+  assert.equal(command.parseArgs(scalar).inputClass, null);
+  assert.equal(command.parseArgs([...scalar, "--input-class", "synthetic-controlled"]).inputClass,
+    "synthetic-controlled");
+  const equipped = command.parseArgs([...scalar, "--input-class", "operator-study", "--variant", "reference"]);
+  assert.equal(equipped.inputClass, "operator-study");
+  assert.equal(equipped.software, false);
+  assert.equal(equipped.publish, false);
+  assert.equal(command.parseArgs([...scalar, "--input-class", "operator-study", "--variant", "reference",
+    "--publish"]).publish, true);
+});
+
+test("declared comparison class refusals have the exact early messages", () => {
+  const scalar = ["--compare-cornerstone", "--pseudo", "/synthetic"];
+  const operator = [...scalar, "--input-class", "operator-study"];
+  const invalidClass = "SYNTHETIC-ARGUMENT-CANARY";
+  const cases = [
+    [[...scalar, "--input-class", invalidClass],
+      "--input-class names no declared input class. Declare synthetic-controlled or operator-study."],
+    [[...scalar, "--input-class"], "--input-class needs a value. Try --help."],
+    [[...scalar, "--publish"],
+      "--publish names no input class, and the published page states the class its observation was. Declare " +
+      "--input-class synthetic-controlled or --input-class operator-study."],
+    [[...scalar, "--publish", "--no-build"], "--publish refuses --no-build for a comparison"],
+    [[...scalar, "--colour-case", "rgb8", "--publish"], "--publish refuses supplemental colour cases"],
+    [[...scalar, "--colour-case", "rgb8", "--input-class", "synthetic-controlled"],
+      "--input-class belongs to the scalar comparison, which a supplemental colour case is not"],
+    [[...operator], "--input-class operator-study names the selected-reference route and needs --variant reference, which measures the reference side"],
+    [[...operator, "--variant", "stock"], "--input-class operator-study names the selected-reference route and needs --variant reference, which measures the reference side"],
+    [[...operator, "--variant", "reference", "--software"],
+      "--input-class operator-study refuses --software, the selected-reference route is not a software run"],
+    [["--input-class", "synthetic-controlled"],
+      "--pseudo, --video, --video-dir, --publish, --software, --colour-case and --input-class require --compare-cornerstone"],
+  ];
+  for (const mode of [["--video", "--video-dir", "/synthetic"], ["--synthetic-memory"]]) {
+    cases.push([["--compare-cornerstone", ...mode, "--input-class", "synthetic-controlled"],
+      "--input-class belongs only to the scalar comparison, outside video and synthetic memory modes"]);
+  }
+  for (const [argv, message] of cases) {
+    assert.throws(() => command.parseArgs(argv), (error) => {
+      assert.equal(error.message, message);
+      assert.equal(error.message.includes(invalidClass), false);
+      return true;
+    });
+  }
+});
+
+test("comparison CLI refuses missing publication class before opening the supplied input or output", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "comparison-class-cli-"));
+  try {
+    const out = join(dir, "never");
+    const result = spawnSync(process.execPath, [repoPath("tools", "bench", "run.mjs"), "--compare-cornerstone",
+      "--pseudo", join(dir, "missing-input"), "--out", out, "--publish"], { encoding: "utf8" });
+    assert.equal(result.status, 2);
+    assert.equal(result.stdout, "");
+    assert.equal(result.stderr,
+      "--publish names no input class, and the published page states the class its observation was. Declare " +
+      "--input-class synthetic-controlled or --input-class operator-study.\n");
+    assert.equal(existsSync(out), false);
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
 test("shell comparison refuses the missing oracle install before its Node entry", async () => {

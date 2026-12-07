@@ -536,7 +536,7 @@ test("failed pixel verdict records no trial and cleans its exclusive lock", asyn
   try {
     await mkdir(join(dir, "input"));
     const verdict = { within_one_lsb_fraction: 1, count_over_max: 0, max_abs_diff: 1, signed_mean_bias_informative: 1, informative_fraction: 1, low_information: false, passes: false };
-    const result = await runComparison({ pseudo: join(dir, "input"), out: join(dir, "out"), build: false }, {
+    const result = await runComparison({ pseudo: join(dir, "input"), out: join(dir, "out"), build: false, inputClass: "synthetic-controlled" }, {
       prepare: async () => ({ denySet: {}, selections: {}, directories: {}, identity: "a".repeat(64) }),
       build: async () => fixtureScalarBuild(),
       exclusive: async () => {},
@@ -545,6 +545,7 @@ test("failed pixel verdict records no trial and cleans its exclusive lock", asyn
     });
     assert.equal(result.state, "refused_pixels");
     assert.equal(result.record.format, "f273-comparison-v1");
+    assert.equal(result.record.input_class, "synthetic-controlled");
     assert.equal(result.record.run_provenance.input_identity, result.record.input_identity);
     assert.deepEqual(result.record.metrics, {});
     assert.equal(trials, 0);
@@ -653,12 +654,24 @@ test("actual controller publishes only after successful owned cleanup", async ()
     const json = join(publication, "cornerstone-comparison.json");
     const markdown = join(publication, "cornerstone-comparison.md");
     const prior = ["prior-json\n", "prior-markdown\n"];
+    await writeFile(json, prior[0]); await writeFile(markdown, prior[1]);
+    const refusedOut = join(dir, "undeclared");
+    let prepared = 0, builds = 0;
+    await assert.rejects(copiedController({ pseudo: dir, out: refusedOut, publish: true }, {
+      prepare: async () => { prepared += 1; },
+      build: async () => { builds += 1; },
+      exclusive: async () => {},
+    }), { exitCode: 2,
+      message: "publication needs a declared input class, because the published page states the class its observation was" });
+    assert.deepEqual([prepared, builds], [0, 0]);
+    await assert.rejects(readdir(refusedOut), { code: "ENOENT" });
+    assert.deepEqual([await readFile(json, "utf8"), await readFile(markdown, "utf8")], prior);
     const verdict = { within_one_lsb_fraction: 1, count_over_max: 0, max_abs_diff: 0,
       signed_mean_bias_informative: 0, informative_fraction: 1, low_information: false, passes: true };
     for (const failClose of [true, false]) {
       await writeFile(json, prior[0]); await writeFile(markdown, prior[1]);
       const atClose = [];
-      const operation = copiedController({ pseudo: dir, out: join(dir, "out"), publish: true }, {
+      const operation = copiedController({ pseudo: dir, out: join(dir, "out"), publish: true, inputClass: "synthetic-controlled" }, {
         prepare: async () => ({ denySet: {}, selections: Object.fromEntries(WORKLOAD_IDS.map(id => [id, { state: "selected", count: 4 }])),
           directories: {}, identity: fixtureHash }),
         exclusive: async () => {},
@@ -683,7 +696,14 @@ test("actual controller publishes only after successful owned cleanup", async ()
         const result = await operation; assert.equal(result.state, "measured");
         const replaced = JSON.parse(await readFile(json, "utf8"));
         assert.equal(replaced.metrics.open["synthetic-ct/cold"].ocelli.median, 5);
-        assert.notEqual(await readFile(markdown, "utf8"), prior[1]);
+        assert.equal(replaced.format, "f273-comparison-v1");
+        assert.equal(replaced.input_class, "synthetic-controlled");
+        assert.equal(replaced.observation_date, result.record.started.slice(0, 10));
+        assert.deepEqual(replaced.conditions, result.record.conditions);
+        const text = await readFile(markdown, "utf8");
+        assert.ok(text.includes(`The figures are a synthetic controlled observation, taken on ${replaced.observation_date} under the host conditions recorded in this page. They are not the equipped acceptance's observation.`));
+        assert.match(text, /- load average at the run: /);
+        assert.match(text, /- free memory at the run: /);
       }
       assert.deepEqual(atClose, [prior], "both prior files must survive until close has completed");
     }
@@ -911,7 +931,7 @@ test("refused and invalid publication keeps ignored evidence without replacing t
       const out = join(dir, environmentRefused ? "environment" : "invalid");
       let closed = false, trials = 0;
       const invalid = { state: "invalid", n: 0, reason: "fixture missing trial" };
-      await assert.rejects(controller({ pseudo: dir, out, publish: true }, {
+      await assert.rejects(controller({ pseudo: dir, out, publish: true, inputClass: "synthetic-controlled" }, {
         prepare: async () => ({ denySet: {}, selections: { "pseudo-ct": { state: "selected", count: 4 } },
           directories: {}, identity: "a".repeat(64) }),
         exclusive: async () => {},
@@ -1207,6 +1227,39 @@ test("executeComparison rejects mixed programmatic variant combinations", async 
   assert.deepEqual(calls, []);
 });
 
+
+test("programmatic input class refuses before input, output and services", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "comparison-class-entry-"));
+  try {
+    const out = join(dir, "untouched");
+    await mkdir(out);
+    await writeFile(join(out, "comparison.json"), "prior\n");
+    const calls = [];
+    const services = new Proxy({}, { get(_target, key) { calls.push(key); return () => {}; } });
+    const operator = { inputClass: "operator-study" };
+    const early = [
+      [{ inputClass: "SYNTHETIC-ARGUMENT-CANARY" }, "programmatic comparison input class must be exactly synthetic-controlled or operator-study"],
+      [{ inputClass: "synthetic-controlled", colourCase: "rgb8" }, "programmatic comparison input class refuses the supplemental colour case mode"],
+      [{ inputClass: "synthetic-controlled", video: true }, "programmatic comparison input class refuses video and synthetic memory"],
+      [{ inputClass: "synthetic-controlled", syntheticMemory: true }, "programmatic comparison input class refuses video and synthetic memory"],
+      [operator, "programmatic comparison input class operator-study names the selected-reference route and needs the reference variant"],
+      [{ ...operator, variant: "stock" }, "programmatic comparison input class operator-study names the selected-reference route and needs the reference variant"],
+      [{ ...operator, variant: "reference", software: true }, "programmatic comparison input class operator-study refuses a software renderer declaration"],
+      [{ publish: true, build: false }, "publication refuses a pre-existing comparison build"],
+      [{ publish: true, colourCase: "rgb8" }, "publication refuses the supplemental colour case mode"],
+      [{ publish: true }, "publication needs a declared input class, because the published page states the class its observation was"],
+    ];
+    for (const [options, message] of early) {
+      await assert.rejects(runComparison({ pseudo: join(dir, "missing"), out, ...options }, services),
+        { message, safeMessage: message, exitCode: 2 });
+    }
+    await assert.rejects(runComparison({ ...operator, variant: "reference", environment: {}, out }, services),
+      { message: "--compare-cornerstone needs --pseudo or OCELLI_PSEUDO_DIR", exitCode: 2 });
+    assert.deepEqual(calls, []);
+    assert.deepEqual(await readdir(out), ["comparison.json"]);
+    assert.equal(await readFile(join(out, "comparison.json"), "utf8"), "prior\n");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
 
 test("scalar path reads scalarReferenceState only on cornerstone actor", async () => {
   const dir = await mkdtemp(join(tmpdir(), "comparison-scalar-route-"));
