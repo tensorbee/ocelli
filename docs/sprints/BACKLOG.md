@@ -471,7 +471,7 @@ Bounded GPU residency on unbounded data. The first of the three checkable claims
 | F-ID | Epic ref | Sprint | Story | Layer | Est | Depends on | Status |
 |------|----------|--------|-------|-------|-----|------------|--------|
 | F-119 | E30.1 | S46 | Brick decomposition and multiscale pyramid generation | Rust | 10w | F-058 | done |
-| F-120 | E30.2 | S51 | Frustum and LOD chunk selection | Rust | 8w | F-119, F-276 | pending |
+| F-120 | E30.2 | S51 | Frustum and LOD chunk selection | Rust | 8w | F-119, F-276 | done |
 | F-121 | E30.3 | S52 | Adaptive per-LOD sample count with opacity correction | Rust | 8w | F-120 | pending |
 | F-122 | E30.4 | S52 | Residency budget, prefetch and eviction policy | Rust | 8w | F-120 | pending |
 | F-123 | E30.5 | S53 | Chunk-cost indicator surface | Rust | 3w | F-122 | pending |

@@ -302,7 +302,7 @@ function u16(value) {
   return bytes;
 }
 
-function signedSlice(series, index, width, height) {
+function signedSlice(series, index, width, height, value = null) {
   const uid = `2.25.2550${series}.${index + 1}`;
   const ui = (group, el, value) => shortEl(group, el, "UI", padded(value, "\0"));
   const ds = (group, el, value) => shortEl(group, el, "DS", padded(value));
@@ -321,7 +321,8 @@ function signedSlice(series, index, width, height) {
     for (let x = 0; x < width; x += 1) {
       const bright = index >= 2 && x > index * 2 && x < 38 && y > 5 && y + index < height - 3;
       const medium = x > 45 && y < 17;
-      pixels.writeInt16LE(bright ? 210 : medium ? 45 : -110, 2 * (y * width + x));
+      const stored = value ? value(x, y, index) : bright ? 210 : medium ? 45 : -110;
+      pixels.writeInt16LE(stored, 2 * (y * width + x));
     }
   }
   return Buffer.concat([
@@ -1125,22 +1126,30 @@ async function rayAdmission(page, folder, adapter, tier) {
   const [sampled, bindings = Number.MAX_SAFE_INTEGER] = line.split(" ").slice(tier === "A" ? 2 : 3).map(Number);
   const slots = Math.min(sampled - 2, bindings - 1);
   assert.ok(Number.isSafeInteger(slots) && slots >= 2, line);
-  const brickColumns = Math.min(32, slots + 1);
-  const brickRows = Math.ceil((slots + 1) / brickColumns);
+  // F-120. A one-row source `8 (slots + 2)` bricks wide still shows more
+  // than `slots` bricks at zoom 8, the page's last capacity retry, because
+  // the ray hull spans at least an eighth of its width.
+  const brickColumns = 8 * (slots + 2);
   const width = (brickColumns - 1) * 64 + 1;
-  const height = (brickRows - 1) * 64 + 1;
+  assert.ok(width <= 65_535, `a ${slots}-slot device needs a source wider than Columns allows`);
   const oversized = mkdtempSync(join(folder, "capacity-"));
   for (let index = 0; index < 3; index += 1) {
-    writeFileSync(join(oversized, `2-${index}.dcm`), signedSlice(2, index, width, height));
+    writeFileSync(join(oversized, `2-${index}.dcm`), signedSlice(2, index, width, 1));
   }
   await page.locator("#folder").setInputFiles(oversized);
   await page.locator("#series-list button", { hasText: "#2" }).first().click();
   await page.waitForFunction((columns) => viewports[0]?.imageWidth === columns, width);
   const acquired = await snapshot(page, undefined, undefined, STACK);
   const uploads = adapter.filter((entry) => entry.includes("brick upload")).length;
-  console.log(`Trying ${brickColumns * brickRows} bricks over the ${slots}-slot budget from ${line}`);
+  console.log(`Trying ${brickColumns} bricks over the ${slots}-slot budget from ${line}`);
+  const capacityBefore = await page.evaluate(() =>
+    window.rayReplies.filter((reply) => reply.ok === false && reply.name === "ray-capacity").length);
   await mode(page, "ray");
   try {
+    // Zoom 1, 2, 4 and 8 each refuse before the cell leaves 3D.
+    await page.waitForFunction((count) =>
+      window.rayReplies.filter((reply) => reply.ok === false && reply.name === "ray-capacity").length >= count + 4,
+    capacityBefore);
     await refusal(page, "ray-capacity");
   } catch (error) {
     const state = await page.evaluate(() => ({
@@ -1150,9 +1159,132 @@ async function rayAdmission(page, folder, adapter, tier) {
     }));
     throw new Error(`capacity fixture did not collect its refusal: ${JSON.stringify(state)}`, { cause: error });
   }
+  const refusedAtCap = await page.evaluate(() =>
+    window.rayReplies.findLast((reply) => reply.ok === false && reply.name === "ray-capacity"));
+  assert.equal(refusedAtCap.lod?.state, "available", JSON.stringify(refusedAtCap));
+  assert.match(await page.locator("#status").textContent(),
+    new RegExp(`Even at zoom 8, more level 0 bricks are in view.*Level ${refusedAtCap.lod.level} is selected`));
   assert.equal((await snapshot(page, undefined, acquired.fingerprint, STACK)).fingerprint, acquired.fingerprint);
   assert.equal(adapter.filter((entry) => entry.includes("brick upload")).length, uploads);
-  console.log(`The ${brickColumns * brickRows}-brick source exceeded ${slots} measured slots and kept the acquired image without uploading a brick`);
+  console.log(`The ${brickColumns}-brick source exceeded ${slots} measured slots at zoom 8 and kept the acquired image without uploading a brick`);
+  await rayCulling(page, folder, adapter, tier, slots);
+}
+
+// The page's own replies, not the lifecycle harness's ids above 100000,
+// after `after`, complete, and matching `fields`.
+async function ownRay(page, after, fields) {
+  const handle = await page.waitForFunction(([id, fields]) => window.rayReplies.find((reply) =>
+    reply.kind === "rayFacts" && reply.id > id && reply.id < 100_000 &&
+    reply.residentBricks === reply.totalBricks &&
+    Object.entries(fields).every(([key, value]) => reply[key] === value)), [after, fields]);
+  return handle.jsonValue();
+}
+
+async function ownRefusal(page, after) {
+  const handle = await page.waitForFunction((id) => window.rayReplies.find((reply) =>
+    reply.ok === false && reply.id > id && reply.id < 100_000), after);
+  return handle.jsonValue();
+}
+
+function lastOwnId(page) {
+  return page.evaluate(() => Math.max(0, ...window.rayReplies.map((reply) => reply.id).filter((id) => id < 100_000)));
+}
+
+// F-120, AC11 to AC13. A source one brick wider than the slots opens in 3D
+// zoomed in at the widest zoom that fits. Reset view asks for the full
+// view, which refuses and keeps the zoomed view. A sweep across the source
+// uploads each brick that enters, and once the residency holds more
+// textures than slots the frame's sweep releases the unbound ones, so
+// returning to the start uploads again. A late refusal of a camera that
+// changed the bound set keeps the held frame, and the next camera draws.
+async function rayCulling(page, folder, adapter, tier, slots) {
+  const brickColumns = Math.min(32, slots + 1);
+  const brickRows = Math.ceil((slots + 1) / brickColumns);
+  const width = (brickColumns - 1) * 64 + 1;
+  const height = (brickRows - 1) * 64 + 1;
+  const grid = brickColumns * brickRows;
+  const large = mkdtempSync(join(folder, "culling-"));
+  for (let index = 0; index < 3; index += 1) {
+    // Stripes 16 columns wide, so every pan of more than a pixel moves an
+    // edge, and the held-frame check after a refusal can see a change.
+    const stripes = (x, y) => (Math.floor(x / 16) % 2 ? 210 : -110) + (y % 64 < 32 ? 0 : 40);
+    writeFileSync(join(large, `3-${index}.dcm`), signedSlice(3, index, width, height, stripes));
+  }
+  await page.locator("#folder").setInputFiles(large);
+  await page.locator("#series-list button", { hasText: "#3" }).first().click();
+  await page.waitForFunction((columns) => viewports[0]?.imageWidth === columns, width);
+  const before = await lastOwnId(page);
+  await mode(page, "ray");
+  const opened = await page.waitForFunction((id) => window.rayReplies.find((reply) =>
+    reply.kind === "rayFacts" && reply.id > id && reply.id < 100_000 &&
+    reply.residentBricks === reply.totalBricks), before).then((handle) => handle.jsonValue());
+  assert.ok([2, 4, 8].includes(opened.zoom) && opened.totalBricks <= slots && opened.totalBricks < grid,
+    JSON.stringify(opened));
+  assert.match(await page.locator("#status").textContent(), new RegExp(`3D opened at zoom ${opened.zoom}, because`));
+  assert.equal(opened.lod?.state, "available", JSON.stringify(opened.lod));
+  const lod = page.locator(`${CELL} .mpr-ray-lod`);
+  assert.equal(await lod.textContent(),
+    `Level ${opened.lod.level}, ${opened.lod.visibleBricks}/${opened.lod.totalBricks} bricks`);
+  assert.match(await lod.getAttribute("title"),
+    new RegExp(`Drawing level 0, ${opened.residentBricks} of ${opened.totalBricks} bricks bound`));
+  const shown = await snapshot(page);
+  await page.getByRole("button", { name: "Reset view" }).click();
+  const reset = await ownRefusal(page, opened.id);
+  assert.equal(reset.name, "ray-capacity", JSON.stringify(reset));
+  // AC13. At zoom 2 the pixel is 2.05 mm and level 1's 2.40 mm column step
+  // is too coarse, so level 0. At the full view the pixel is 4.1 mm, level
+  // 1 fits and level 2's 4.79 mm does not, so level 1.
+  assert.ok(reset.lod?.level > opened.lod.level, `the full view selects a coarser level ${JSON.stringify([opened.lod, reset.lod])}`);
+  assert.match(await page.locator("#status").textContent(), /so the previous 3D view stays/);
+  await snapshot(page, undefined, shown.fingerprint);
+  // Column spacing is 1.2 mm, so the source is `width * 1.2` mm wide.
+  const millimetres = width * 1.2;
+  let applied = opened;
+  for (const fraction of [-0.45, -0.3, -0.15, 0.15, 0.3, 0.45]) {
+    await page.evaluate((pan) => window.volumeSetRayControls(viewports[0], { panXmm: pan, zoom: viewports[0].mprRayFacts.zoom }), fraction * millimetres);
+    applied = await ownRay(page, Math.max(applied.id, reset.id), { panXmm: fraction * millimetres });
+  }
+  assert.ok(applied.brickUploads - opened.brickUploads > slots - opened.totalBricks,
+    `the sweep touched more bricks than the slots retain ${JSON.stringify(applied)}`);
+  await page.evaluate(() => window.volumeSetRayControls(viewports[0], { panXmm: 0 }));
+  const back = await ownRay(page, applied.id, { panXmm: 0 });
+  assert.equal(back.totalBricks, opened.totalBricks);
+  assert.ok(back.brickUploads > applied.brickUploads,
+    `returning re-uploaded bricks released above the slot count ${JSON.stringify(back)}`);
+  // D3, review pass 1: refuse the presentation of a camera whose bound set
+  // differs from the held one.
+  const held = await snapshot(page);
+  await page.evaluate(() => new Promise((resolve, reject) => {
+    const channel = new window.BroadcastChannel("ocelli-f255-resize-control");
+    const timeout = setTimeout(() => { channel.close(); reject(new Error("the volume worker did not arm a refusal")); }, 10_000);
+    channel.onmessage = ({ data }) => {
+      if (data !== "armed") return;
+      clearTimeout(timeout);
+      channel.close();
+      resolve();
+    };
+    channel.postMessage({ kind: "refuse resize", count: 1 });
+  }));
+  await page.evaluate((pan) => window.volumeSetRayControls(viewports[0], { panXmm: pan }), 0.3 * millimetres);
+  const refused = await ownRefusal(page, back.id);
+  assert.equal(refused.name, tier === "A" ? "ray-not-presented" : "graph-refused", JSON.stringify(refused));
+  await page.evaluate(() => new Promise((resolve) => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve))));
+  await snapshot(page, undefined, held.fingerprint);
+  // The refused present left the old bitmap, which proves nothing about the
+  // binding. An appearance change redraws the held camera with whatever is
+  // bound, so Ramp then Flat must give back exactly the held frame.
+  for (const preset of ["ramp", "flat"]) {
+    await page.evaluate((value) => {
+      window.volumeSendRayAppearance(viewports[0], { kind: "opacity", preset: value });
+    }, preset);
+    await page.waitForFunction(() => !viewports[0].mprRayAppearanceFlight);
+  }
+  await snapshot(page, undefined, held.fingerprint);
+  await page.evaluate((pan) => window.volumeSetRayControls(viewports[0], { panXmm: pan }), 0.15 * millimetres);
+  const next = await ownRay(page, refused.id, { panXmm: 0.15 * millimetres });
+  assert.ok(next.totalBricks <= slots, JSON.stringify(next));
+  await snapshot(page, held.fingerprint);
+  console.log(`Opened ${grid} bricks at zoom ${opened.zoom} with ${opened.totalBricks} in view under ${slots} slots, kept the view on a refused reset and a refused rebind, and released unbound bricks above the slot count`);
 }
 
 async function remoteRayState(page) {

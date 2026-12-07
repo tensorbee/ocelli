@@ -1576,3 +1576,22 @@ fn a_level_zero_offset_cannot_alias_an_old_coarse_suffix() -> Result<(), Pyramid
     assert_eq!(volume, before);
     Ok(())
 }
+
+// F-120. `[130, 64, 64]` U16 on a 64 edge has grid `[3, 1, 1]`. Level 1 is
+// `[65, 32, 32]`, grid `[2, 1, 1]`, 66560 voxels. Level 2 is `[33, 16, 16]`,
+// one brick, 8448 voxels, and generation stops there. Two bytes a voxel:
+// `(66560 + 8448) * 2 = 150016`. A one-brick level 0 adds nothing.
+#[test]
+fn pyramid_bytes_is_the_generated_growth() -> Result<(), PyramidError> {
+    let dims = [130, 64, 64];
+    let mut volume = bare(dims, [1.0, 1.0, 1.0], VoxelKind::U16);
+    assert_eq!(volume.pyramid_bytes()?, 150_016);
+    let samples = vec![0_u8; 130 * 64 * 64 * 2];
+    place_all(&mut volume, &samples)?;
+    let before = volume.data.len();
+    assert_eq!(volume.generate_pyramid(Raw)?, 3);
+    assert_eq!(volume.data.len() - before, 150_016);
+    let single = bare([64, 64, 64], [1.0, 1.0, 1.0], VoxelKind::U16);
+    assert_eq!(single.pyramid_bytes()?, 0);
+    Ok(())
+}

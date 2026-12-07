@@ -1,7 +1,7 @@
 # Render graph
 
-**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253, F-255, F-254, F-256, F-251
-**Last updated:** 2026-12-06
+**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253, F-255, F-254, F-256, F-251, F-120
+**Last updated:** 2026-12-07
 
 HLD section 22's graph and scheduler, made into `crates/ocelli-render::graph`.
 
@@ -271,9 +271,15 @@ upload increments it by one and replaces any texture already held for that
 `BrickKey`. `set_voi` writes the thirty-two uniform bytes and does not
 increment `brick_uploads`, `uploads`, or `lut_uploads`. `install_recovered`
 drops the brick textures and their stamps and does not increment the counter.
-Phase 1 keeps
-every uploaded texture. There is no byte-budget eviction of those textures.
-Frustum selection, LOD, the indirection texture and prefetch are HLD section
+`volume_brick_textures` counts a volume's textures, bound or not. The
+volume worker binds only the level 0 bricks a camera's ray hull meets.
+After every row of a frame has finished, `settle_volume_ray_bricks`
+releases the textures no row binds when the volume holds more textures than
+`volume_ray_brick_slots` or when no row binds any texture of the volume.
+Nothing is released while the frame's rows are still committing or
+refusing. Removing a ray row outside a frame, as leaving 3D does, releases
+every texture no row binds. There is no byte-budget eviction. Drawing the
+level F-120 selects, the indirection texture and prefetch are HLD section
 30 and are not built. The host brick is not inserted into `BrickCache` after
 a successful copy.
 

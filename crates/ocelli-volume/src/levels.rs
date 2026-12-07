@@ -191,10 +191,7 @@ impl Volume {
         let descriptors = validate_source(source, full[2], self.voxel)?;
         let mut levels = alloc::vec![level0];
         let mut coarse = Vec::new();
-        let mut dims = full;
-        while BrickGrid::new(dims, BrickWidth::from(self.voxel)).grid != [1, 1, 1] {
-            let level = u32::try_from(levels.len()).map_err(|_| VolumeError::LevelShape)?;
-            dims = pyramid_dims(full, level).ok_or(VolumeError::LevelShape)?;
+        for dims in pyramid_shapes(full, self.voxel)? {
             let spacing = scaled(full, level0.spacing, dims).ok_or(VolumeError::LevelShape)?;
             let offset = base
                 .len()
@@ -213,6 +210,26 @@ impl Volume {
         self.data.extend_bytes(&coarse);
         self.levels = levels;
         Ok(count)
+    }
+
+    /// The bytes [`Self::generate_pyramid`] would add above level zero.
+    ///
+    /// The same level dimensions and stop rule, without reading a sample,
+    /// so a caller can check a byte budget before generating. A one-brick
+    /// level zero adds 0.
+    ///
+    /// # Errors
+    ///
+    /// [`VolumeError::LevelShape`] when a size does not fit `usize`, and
+    /// [`VolumeError::LevelAbsent`] when level zero is missing.
+    pub fn pyramid_bytes(&self) -> Result<usize, VolumeError> {
+        let full = self.level(0)?.dims;
+        pyramid_shapes(full, self.voxel)?
+            .into_iter()
+            .try_fold(0_usize, |total, dims| {
+                byte_len(dims, self.voxel).and_then(|bytes| total.checked_add(bytes))
+            })
+            .ok_or(VolumeError::LevelShape)
     }
 
     /// Copy one brick of stored level `index`.
@@ -330,13 +347,28 @@ fn ensure_complete(volume: &Volume) -> Result<(), VolumeError> {
 }
 
 /// `(c + 0.5) * full / coarse - 0.5`. Level 0, where the two dims match, is identity.
-fn level_centre(child: f64, full: u32, coarse: u32) -> f64 {
+pub(crate) fn level_centre(child: f64, full: u32, coarse: u32) -> f64 {
     // Equal dims are identity in exact arithmetic. The product form is off
     // by one ULP for some fractional inputs, so the input is returned.
     if full == coarse {
         return child;
     }
     (child + 0.5) * f64::from(full) / f64::from(coarse) - 0.5
+}
+
+/// The coarse level dimensions in order: level `k` is
+/// `max(1, ceil(dims_0 / 2^k))`, and the list ends after the first level
+/// whose brick grid is one brick. Empty for a one-brick level zero.
+fn pyramid_shapes(full: [u32; 3], voxel: VoxelKind) -> Result<Vec<[u32; 3]>, VolumeError> {
+    let mut shapes = Vec::new();
+    let mut dims = full;
+    let mut level = 0_u32;
+    while BrickGrid::new(dims, BrickWidth::from(voxel)).grid != [1, 1, 1] {
+        level = level.checked_add(1).ok_or(VolumeError::LevelShape)?;
+        dims = pyramid_dims(full, level).ok_or(VolumeError::LevelShape)?;
+        shapes.push(dims);
+    }
+    Ok(shapes)
 }
 
 /// `max(1, ceil(dim / 2^level))` on every axis.

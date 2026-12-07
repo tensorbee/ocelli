@@ -2132,6 +2132,11 @@ impl RenderGraph {
         self.brick_slots
     }
 
+    /// How many brick textures `volume` holds, bound by a row or retained.
+    pub fn volume_brick_textures(&self, volume: VolumeId) -> usize {
+        self.bricks.count_of(volume)
+    }
+
     /// Release a retired source's unbound bricks, including an upload
     /// whose candidate binding refused. Other rows keep their ready keys.
     pub fn release_unused_volume_ray_bricks(&mut self, volume: VolumeId) {
@@ -2146,6 +2151,28 @@ impl RenderGraph {
         };
         self.bricks.retain(keep);
         self.brick_stamps.retain(|key, _| keep(key));
+    }
+
+    /// F-120. Settle `volume`'s textures after a ray frame has finished.
+    ///
+    /// Textures no row binds are released when the volume holds more than
+    /// the ray slots, or when no row binds any texture of the volume,
+    /// because then nothing can reuse them.
+    /// Otherwise culled textures stay, so a camera change on a volume that
+    /// fits the slots uploads nothing again. Returns how many were released.
+    pub fn settle_volume_ray_bricks(&mut self, volume: VolumeId) -> usize {
+        let held = self.bricks.count_of(volume);
+        let slots = usize::try_from(self.brick_slots).unwrap_or(usize::MAX);
+        let bound = self
+            .gpu
+            .iter()
+            .flatten()
+            .filter_map(|slot| slot.ray.as_ref())
+            .any(|ray| ray.keys.iter().any(|key| key.volume == volume));
+        if held > slots || !bound {
+            self.release_unused_volume_ray_bricks(volume);
+        }
+        held.saturating_sub(self.bricks.count_of(volume))
     }
 
     /// The colour format the pipelines were compiled for.

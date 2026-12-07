@@ -22,6 +22,10 @@ configured DICOMweb service.
   browser and device support them, or choose **3D volume** to orbit, pan and
   zoom an admitted volume. In the 3D cell, choose opacity and colour
   presets, adjust shading, or clip the view with up to six patient-space planes.
+  The 3D view loads only the volume bricks in view. A volume too large for
+  the device at full view opens at the first of zoom 2, 4 and 8 that the
+  device can draw, and is refused if none fits. The cell shows the level of
+  detail that suits the view.
 - Fuse two monochrome volumes in one acquired or orthographic MPR pane.
   Choose the second series from the base pane’s **Overlay** picker or use
   **Use as fusion overlay** in the DICOMweb panel. The series must share a

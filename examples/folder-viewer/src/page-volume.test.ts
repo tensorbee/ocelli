@@ -401,10 +401,14 @@ describe("F255 3D volume presentation", () => {
   });
 
   it("keeps an acquired image outside the 3D surface when the initial ray refuses", () => {
-    const vp = { mprMode: "ray", mprGeneration: 3, mprSendSeq: 5, mprResidency: 7, mprShownSnap: null };
+    // At the zoom 8 capacity ceiling, F-120, so the refusal is final.
+    const vp = {
+      mprMode: "ray", mprGeneration: 3, mprSendSeq: 5, mprResidency: 7, mprShownSnap: null,
+      mprRayControls: { azimuthDeg: 0, elevationDeg: 0, panXmm: 0, panYmm: 0, zoom: 8 },
+    };
     const replies: unknown[] = [];
     let returned = 0;
-    const p = page(["volumeRayReply"], {
+    const p = page(["VOLUME_RAY_CAPACITY_ZOOM", "volumeRayReply", "volumeRayFit"], {
       volumeLeaveCell: () => { returned += 1; },
       volumeRefuseSentence: (reply: unknown) => replies.push(reply),
     });
@@ -414,6 +418,151 @@ describe("F255 3D volume presentation", () => {
     p.call("volumeRayReply", vp, 3, 5, refused);
     expect(returned).toBe(1);
     expect(replies).toEqual([refused]);
+  });
+});
+
+describe("F120 ray level readout", () => {
+  function readout() {
+    return page(["VOLUME_RAY_LOD_UNAVAILABLE", "volumeRayLodText"]);
+  }
+
+  it("names the selected level and the level 0 bricks the ray binds", () => {
+    const facts = {
+      residentBricks: 4, totalBricks: 9,
+      lod: { state: "available", level: 2, visibleBricks: 3, totalBricks: 4 },
+    };
+    expect(readout().call("volumeRayLodText", facts)).toBe(
+      "Level 2 selected, 3 of 4 bricks in view. Drawing level 0, 4 of 9 bricks bound.",
+    );
+  });
+
+  it("names each reason a level is unavailable and shows nothing without facts", () => {
+    const p = readout();
+    const text = (state: string) => p.call("volumeRayLodText", { lod: { state, level: 0, visibleBricks: 0, totalBricks: 0 } });
+    expect(text("pyramid-descriptors")).toBe("Level selection unavailable: a slice's padding could not be read");
+    expect(text("pyramid-refused")).toBe("Level selection unavailable: the coarse levels were refused");
+    expect(text("pyramid-budget")).toBe("Level selection unavailable: the coarse levels do not fit the memory budget");
+    expect(text("no-view")).toBe("Level selection unavailable: there is no view");
+    // A tier C cell never receives ray facts, so it shows no readout.
+    expect(p.call("volumeRayLodText", undefined)).toBe("");
+    expect(p.call("volumeRayLodText", { residentBricks: 1, totalBricks: 1 })).toBe("");
+  });
+
+  it("shows a compact chip so the 3D bar stays one line", () => {
+    const p = page(["volumeRayLodChip"]);
+    expect(p.call("volumeRayLodChip", {
+      lod: { state: "available", level: 2, visibleBricks: 3, totalBricks: 4 },
+    })).toBe("Level 2, 3/4 bricks");
+    expect(p.call("volumeRayLodChip", { lod: { state: "pyramid-refused" } })).toBe("Level unavailable");
+    expect(p.call("volumeRayLodChip", undefined)).toBe("");
+  });
+
+  it("says which level a ray-capacity refusal selected and what stays shown", () => {
+    const sentences: string[] = [];
+    const p = page(["VOLUME_RAY_CAPACITY_ZOOM", "volumeRefuseSentence"], { volumeSentence: (text: string) => sentences.push(text) });
+    const lod = { state: "available", level: 3, visibleBricks: 2, totalBricks: 2 };
+    p.call("volumeRefuseSentence", { ok: false, name: "ray-capacity", lod }, true);
+    p.call("volumeRefuseSentence", { ok: false, name: "ray-capacity", lod }, false);
+    p.call("volumeRefuseSentence", { ok: false, name: "ray-capacity", lod: { state: "pyramid-budget" } });
+    p.call("volumeRefuseSentence", { ok: false, name: "ray-camera" });
+    expect(sentences).toEqual([
+      "The volume route refused: ray-capacity. More level 0 bricks are in view than the GPU can bind, so the previous 3D view stays. " +
+        "Level 3 is selected for this view and is not drawn yet.",
+      "The volume route refused: ray-capacity. Even at zoom 8, more level 0 bricks are in view than the GPU can bind. " +
+        "Level 3 is selected for this view and is not drawn yet.",
+      "The volume route refused: ray-capacity.",
+      "The volume route refused: ray-camera.",
+    ]);
+  });
+
+  it("opens a too-large first 3D entry at the widest zoom the device can draw", () => {
+    const vp: Record<string, unknown> = {
+      mprMode: "ray", mprGeneration: 3, mprSendSeq: 5, mprResidency: 7, mprShownSnap: null,
+      mprRayControls: { azimuthDeg: 0, elevationDeg: 0, panXmm: 0, panYmm: 0, zoom: 1 }, mprCapacityZoom: 0,
+    };
+    const sent: number[] = [];
+    const sentences: string[] = [];
+    let left = 0;
+    const p = page(["VOLUME_RAY_CAPACITY_ZOOM", "volumeRayReply", "volumeRayFit"], {
+      // The frame flush sends the dirty camera and advances the sequence.
+      volumeSchedule: () => {
+        expect(vp.mprPlaneDirty).toBe(true);
+        vp.mprPlaneDirty = false;
+        vp.mprSendSeq = Number(vp.mprSendSeq) + 1;
+        sent.push((vp.mprRayControls as { zoom: number }).zoom);
+      },
+      volumeLeaveCell: () => { left += 1; },
+      volumeRefuseSentence: () => sentences.push("refused"),
+      volumeSentence: (text: string) => sentences.push(text),
+      volumeLayout: () => {}, syncStage: () => {}, paintEdges: () => {}, paintOverlays: () => {},
+    });
+    const refused = { ok: false, name: "ray-capacity", residencyId: 7, lod: { state: "available", level: 2 } };
+    p.call("volumeRayReply", vp, 3, 5, refused);
+    p.call("volumeRayReply", vp, 3, 6, refused);
+    expect(sent).toEqual([2, 4]);
+    expect(left).toBe(0);
+    p.call("volumeRayReply", vp, 3, 7, {
+      ok: true, kind: "rayFacts", residencyId: 7, generation: 3, zoom: 4, residentBricks: 4, totalBricks: 4,
+    });
+    expect(sentences).toEqual([
+      "3D opened at zoom 4, because the whole volume needs more GPU bricks than this device can bind. Zoom out to see more, up to that limit.",
+    ]);
+    expect(vp.mprCapacityZoom).toBe(0);
+  });
+
+  it("does not report a stale capacity zoom on a later entry", () => {
+    // Review pass 2, D1: a retry left in flight when the cell left 3D must
+    // not label the next entry, which starts again at the fit.
+    const vp: Record<string, unknown> = {
+      mprMode: "ray", mprGeneration: 3, mprSendSeq: 5, mprResidency: 7, mprShownSnap: null,
+      mprRayControls: { azimuthDeg: 0, elevationDeg: 0, panXmm: 0, panYmm: 0, zoom: 1 }, mprCapacityZoom: 2,
+    };
+    const sentences: string[] = [];
+    const p = page(["VOLUME_RAY_CAPACITY_ZOOM", "volumeRayReply", "volumeRayFit"], {
+      volumeSentence: (text: string) => sentences.push(text),
+      volumeLayout: () => {}, syncStage: () => {}, paintEdges: () => {}, paintOverlays: () => {},
+    });
+    p.call("volumeRayReply", vp, 3, 5, {
+      ok: true, kind: "rayFacts", residencyId: 7, generation: 3, zoom: 1, residentBricks: 1, totalBricks: 1,
+    });
+    expect(sentences).toEqual([]);
+    expect(vp.mprCapacityZoom).toBe(0);
+  });
+
+  it("stops retrying at zoom 8 and leaves the cell", () => {
+    const vp: Record<string, unknown> = {
+      mprMode: "ray", mprGeneration: 3, mprSendSeq: 5, mprResidency: 7, mprShownSnap: null,
+      mprRayControls: { azimuthDeg: 0, elevationDeg: 0, panXmm: 0, panYmm: 0, zoom: 8 }, mprCapacityZoom: 8,
+    };
+    let sent = 0;
+    let left = 0;
+    const p = page(["VOLUME_RAY_CAPACITY_ZOOM", "volumeRayReply", "volumeRayFit"], {
+      volumeSchedule: () => { sent += 1; },
+      volumeLeaveCell: () => { left += 1; },
+      volumeRefuseSentence: () => {},
+    });
+    p.call("volumeRayReply", vp, 3, 5, { ok: false, name: "ray-capacity", residencyId: 7 });
+    expect(sent).toBe(0);
+    expect(left).toBe(1);
+  });
+
+  it("keeps an established 3D view when a later camera exceeds capacity", () => {
+    const vp: Record<string, unknown> = {
+      mprMode: "ray", mprGeneration: 3, mprSendSeq: 5, mprResidency: 7, mprShownSnap: { mode: "ray" },
+      mprRayControls: { azimuthDeg: 0, elevationDeg: 0, panXmm: 0, panYmm: 0, zoom: 1 }, mprPlaneDirty: false,
+    };
+    let sent = 0;
+    let restored = 0;
+    const held: boolean[] = [];
+    const p = page(["VOLUME_RAY_CAPACITY_ZOOM", "volumeRayReply", "volumeRayFit"], {
+      volumeSchedule: () => { sent += 1; },
+      volumeRefusalRestore: () => { restored += 1; },
+      volumeRefuseSentence: (_reply: unknown, kept: boolean) => held.push(kept),
+    });
+    p.call("volumeRayReply", vp, 3, 5, { ok: false, name: "ray-capacity", residencyId: 7 });
+    expect(sent).toBe(0);
+    expect(restored).toBe(1);
+    expect(held).toEqual([true]);
   });
 });
 
@@ -2695,7 +2844,8 @@ describe("F254 settled fusion sources", () => {
       expect(base.mprFacts).toBe(oldFacts);
       expect(base.mprFusion).toBe(fusion);
       expect(release).not.toHaveBeenCalled();
-      expect(refuse).toHaveBeenCalledExactlyOnceWith(failed);
+      // The second argument says whether a drawn 3D view stays, F-120.
+      expect(refuse).toHaveBeenCalledExactlyOnceWith(failed, false);
     }
   });
 

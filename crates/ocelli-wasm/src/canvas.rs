@@ -712,6 +712,23 @@ pub(crate) fn volume_register_ray_row(
 /// Drop the ray row after moving a visible ray back to its plane row.
 #[cfg(feature = "volume-worker")]
 pub(crate) fn volume_release_ray_row(viewport: u32) -> Result<(), crate::volume::VolumeRefusal> {
+    remove_ray_row(viewport, true)
+}
+
+/// F-120. Drop the ray row while a ray frame is still finishing its rows.
+///
+/// The row's textures stay for the frame's `settle_ray_bricks` sweep, so
+/// another row of the same residency that is refused later in the frame
+/// restores from textures that still exist.
+#[cfg(feature = "volume-worker")]
+pub(crate) fn volume_drop_ray_row_in_frame(
+    viewport: u32,
+) -> Result<(), crate::volume::VolumeRefusal> {
+    remove_ray_row(viewport, false)
+}
+
+#[cfg(feature = "volume-worker")]
+fn remove_ray_row(viewport: u32, release: bool) -> Result<(), crate::volume::VolumeRefusal> {
     TABLE.with(|table| {
         let mut table = table
             .try_borrow_mut()
@@ -732,7 +749,9 @@ pub(crate) fn volume_release_ray_row(viewport: u32) -> Result<(), crate::volume:
             row.active = SurfaceRow::Plane;
         }
         graph.remove(ray.id).map_err(crate::volume::graph_refusal)?;
-        graph.release_unused_volume_ray_bricks(ray.residency);
+        if release {
+            graph.release_unused_volume_ray_bricks(ray.residency);
+        }
         row.ray = None;
         Ok(())
     })

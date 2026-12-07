@@ -7703,3 +7703,61 @@ and their evidence. Use explains where readers find those details.
 **Notes for future sessions.** Browser-library HEVC Main 10 remains open.
 The 5.28.0 development comparison keeps its original judgement policy
 and remains outside the standing oracle.
+
+## F-120, frustum and LOD chunk selection, completed 2026-12-07
+
+**What was built.** `Volume::select_bricks` keeps the bricks of a level
+that an orthographic view box meets, with the fifteen-axis separating test
+in patient millimetres and an `f32` guard band of a sixteenth of a voxel.
+`Volume::select_level` picks the coarsest level whose projected voxel is at
+most one device pixel. `VolumeRayCamera::view_box` is the hull of a
+camera's rays. The volume worker generates the pyramid on a residency's
+first ray inside its budget, binds only the level 0 bricks in view, checks
+capacity against that count, and settles textures after each frame. The showcase opens a volume too large at full
+view at zoom 2, 4 or 8 and shows the selected level as a chip. After every
+ray frame, `RenderGraph::settle_volume_ray_bricks` releases a residency's
+unbound textures when it holds more than the slots or no row binds it.
+
+**HLD sections implemented.** Section 30, residency and level selection,
+without drawing the selected level, which needs F-121's section 30.1
+correction.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-volume`, `ocelli-render`,
+`ocelli-wasm`, the folder viewer page, worker script and browser case,
+README, Use and More.
+
+**Tests added.** Fourteen selector fixtures with hand-worked keys, an
+independent oblique property test, a GPU test that culled and full
+bindings draw byte-identical frames, a ray hull test, worker binding and
+readout tests, page tests for the capacity retry, and a browser case for
+the capacity ceiling, auto zoom, refused reset, release and a refused
+rebind, and GPU cases for the settle rule. Five independent review passes,
+the last clean. AC14's browser half, a pyramid refusal shown in the
+viewer, was not exercised. Its worker and page halves are tested.
+
+**Fixture provenance.** Expected keys and levels are worked by hand from
+PS3.3 C.7.6.2.1.1 geometry and F-119's half-voxel level convention. Three
+separating-axis cases were derived by vertex enumeration independent of
+the selector. No pixel arithmetic changed.
+
+**Verification.** Recorded against the final staged tree in the verify
+ledger and the sprint run state.
+
+**Corpus.** Not applicable, synthetic fixtures only.
+
+**Tier coverage.** Tier A observed on the equipped Mac in the browser and
+GPU tests. Tier B uses the same code and slot rule, and its browser case is
+blocked by the pre-existing `appearancePeerRollback` failure. Tier C runs
+the selectors and keeps the 3D refusal with no readout.
+
+**LLD updated.** Volumes, render graph and cache.
+
+**User-facing documentation.** README feature list, the Use 3D section
+and the More capability and roadmap rows.
+
+**Notes for future sessions.** F-121 must pin the composite's opacity
+reference step to level 0's minimum spacing before drawing a coarser
+level. F-296 makes the gradient read neighbouring bricks and must widen
+the brick region by one cell in the same change.
