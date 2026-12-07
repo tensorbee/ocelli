@@ -461,6 +461,7 @@ run_gate() {
                    tools/bench/tests/viewer_auto_window_peak_test.mjs \
                    tools/bench/tests/viewer_icc_frame_guard_test.mjs \
                    tools/bench/tests/comparison_page_test.mjs \
+                   tools/bench/tests/reference_loader_component_test.mjs \
                    tools/bench/tests/comparison_run_test.mjs \
                    tools/bench/tests/comparison_sampler_context_test.mjs \
                    tools/bench/tests/comparison_colour_test.mjs \

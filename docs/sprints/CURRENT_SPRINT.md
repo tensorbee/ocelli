@@ -20,7 +20,7 @@
 | F-261 | E38.56 | Fractional between-slice stack sampling in the showcase | All | 3w | done |
 | F-262 | E38.57 | One-viewer feature inventory, parity matrix and standing workflow gate | All | 3w | pending |
 | F-264 | E38.59 | Segmentation editing and DICOM interchange in the showcase | All | 5w | done |
-| F-273 | E38.64 | Reference scalar normalization for the equipped comparison | All | 3w | pending |
+| F-273 | E38.64 | Reference scalar normalization for the equipped comparison | All | 3w | done |
 | F-276 | E30.8 | Pyramid means across differing rescales and padding | Rust | 2w | done |
 | F-278 | E38.68 | Comparison page states what it is | TS | 1w | pending |
 | F-294 | E19.15 | Product-only README and runnable JavaScript usage in the npm package | Build | 1w | done |
@@ -34,17 +34,17 @@
 S50 extends local volume viewing and its controls, prior-study reading, document
 export and presentation-state handling, JPEG XL recompression and browser
 conformance. The carried work covers remote MPR, segmentation and fusion,
-fractional stack sampling and the remaining MPEG-2 benchmark. The approved
-hold on the equipped comparison continues. S50 also updates the product and npm
-README files and investigates comparative memory use.
+fractional stack sampling and the remaining MPEG-2 benchmark. S50 also
+updates the product and npm README files, investigates comparative memory use,
+and resumes the equipped comparison after the December 7 operator decision.
 
 ## What is carried in
 
 These are the close dispositions recorded in the S49 `CURRENT_SPRINT.md` at tag `s49`.
 
 - **F-203** the operator carried the remote MPR phase to S50 on 2026-12-04. Local orthographic and oblique MPR are integrated. AC15 and AC26 stay open for bounded DICOMweb series retrieval, remote volume staging, the browser coverage and the delivery documentation.
-- **F-273** the operator's real-study hold continues, by operator ruling in the S49 design round on 2026-11-23. The equipped comparison stays unavailable and no S49 work is spent on it.
-- **F-278** waits behind held F-273, carried with it by the same ruling of 2026-11-23.
+- **F-273** S49 recorded the operator's equipped-study hold on 2026-11-23 and left the equipped comparison unavailable for S49.
+- **F-278** S49 carried this story with its F-273 dependency under the same ruling.
 - **F-251** carried by operator ruling during the S49 run, which started F-252 and F-253 in its place. No F-251 code is in the S49 tree and its approved plan stands.
 - **F-254** carried by the same operator ruling. Fusion depends on F-203's volume worker, now in the tree, and no F-254 code is in the S49 tree.
 - **F-261** carried by the same operator ruling. No F-261 code is in the S49 tree.
@@ -75,8 +75,8 @@ latency before updating parity claims.
 ## Dependency order
 
 F-203, F-242, F-259, F-260, F-276, F-294 and F-295 have completed
-tracked prerequisites. F-273 remains held by the operator and F-278 follows
-that hold.
+tracked prerequisites. F-273 has completed its tracked prerequisite. F-278
+follows F-273.
 
 - **F-251** depends on F-203 and F-255 for MPR overlays and 3D surface display.
 - **F-254** depends on F-203.
@@ -110,7 +110,12 @@ F-294 verifies the JavaScript example from the packed npm artifact. F-295
 records the matched memory sessions, attributes the largest measured costs
 and records which merged checkout directories were safe to remove.
 
-## Carried forward from S50
+## Equipped comparison resumed in S50
 
-- **F-273** The operator's real-study hold continues. Resume after the operator provides an approved equipped study set and lifts the hold.
-- **F-278** Depends on held F-273. Resume after F-273 qualifies its reference normalization and equipped comparison.
+On 2026-12-07 the operator lifted the equipped-study hold and directed
+F-273 and F-278 to remain in S50. F-273 verified the reference route on
+controlled fixtures and completed the equipped protocol with the approved
+local studies and the manifest-bound public DX image. The independent
+audit verified the full timing inventory and the private midpoint
+precheck. F-278 follows the F-273 schema and equipped comparison.
+Publication remains operator-owned.

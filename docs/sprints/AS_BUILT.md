@@ -7505,3 +7505,39 @@ public API.
 **User-facing documentation.** README introduces rendered documents.
 Use and More describe the source and tier limits and the local GSPS
 workflow.
+
+
+## F-273, Reference scalar normalization for the equipped comparison, completed 2026-12-07
+
+**What was built.** The selected benchmark reference validates the
+grayscale image metadata and scales the decoded Float32 view once.
+The untimed CT midpoint check compares the same painted frame in both
+viewers. The timed actors report value-free facts about their displayed
+image and the exact reference build.
+
+**HLD sections implemented.** 25 and 26 for differential pixels and the
+paired viewer benchmark.
+
+**Deviations.** D-04 applies to browser evidence outside the CI floor.
+D-11 pins the standing reference. D-13 governs the existing pixel
+comparison.
+
+**Crates / packages modified.** Benchmark runner and oracle page.
+
+**Tests added.** Synthetic browser and component controls establish
+scalar range, affine order, raw LUT refusal, the exact WebGL upload,
+Core cache ownership and typed reference refusal. Wrong registration,
+omitted affine and doubled affine each failed their physical predicate.
+
+**Fixture provenance.** Synthetic fixtures use DICOM PS3.5 section 8.1.1
+and PS3.3 sections C.11.1 and C.11.2.1.2.2. The private equipped input
+includes the approved public TCIA DX file and the approved local set.
+
+**Tier coverage.** The equipped reference used Metal WebGL and the
+candidate used its native Canvas2D path. CPU reference rendering
+refuses. The paired acquisition completed its seven metric groups.
+
+**LLD updated.** Benchmarks, oracle build and the LLD index.
+
+**User-facing documentation.** No change. This internal benchmark is
+documented in the benchmark LLD. The README covers product usage.

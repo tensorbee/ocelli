@@ -1,7 +1,7 @@
 # The oracle, reference half
 
-**F-IDs that contributed:** F-010, F-012, F-013, F-014, F-X006, F-X007, F-X008, F-X009, F-X012, F-X013, F-X003, F-026, F-X021, F-229, F-239, F-240, F-244, F-272, F-288
-**Last updated:** 2026-11-24
+**F-IDs that contributed:** F-010, F-012, F-013, F-014, F-X006, F-X007, F-X008, F-X009, F-X012, F-X013, F-X003, F-026, F-X021, F-229, F-239, F-240, F-244, F-272, F-288, F-273
+**Last updated:** 2026-12-07
 
 HLD section 11 names cornerstone3D as the reference the differential harness
 measures against, and decision D7 makes the oracle the thing that exists before
@@ -1444,6 +1444,17 @@ was checked against the before-build hashes of both existing bundles.
 The comparison's one-frame CT agreement precondition and cost measurements do
 not replace a rendered oracle corpus or its comparator gate. See the dedicated
 mode in `docs/lld/benchmarks.md`.
+
+For the scalar comparison, `buildPage({ dist, variant })` binds the stock
+or selected reference route when it builds the bench entry. It writes
+`variant-manifest.json` after hashing the declared assets. The controller
+hashes the manifest separately from the assets it describes. The selected
+reference page installs its loader after the pinned DICOM image loader and
+before loading images. The route admits supported grayscale input with a
+matched top-level transform and applies that transform once to the admitted
+`Float32Array` view. Observation follows the currently displayed image. A
+failed selected frame records a fixed refusal and retains any image already
+on display.
 
 ### Shared palette reader in the native candidate
 

@@ -40,6 +40,7 @@ import {
   init as coreInit,
 } from "@cornerstonejs/core";
 import dicomImageLoader from "@cornerstonejs/dicom-image-loader";
+import * as core from "@cornerstonejs/core";
 
 import { groupBenchSeries, selectLargestSeries, loaderVoiValue } from "../src/bench-series.mjs";
 
@@ -92,6 +93,8 @@ let blank = true;
 let openedAt = 0;
 let committedAt = 0;
 let commitSequence = 0;
+const DISPLAY_REFUSAL = "The selected series could not be displayed.";
+let referenceRuntime = null;
 
 const commitWaiters = new Set();
 
@@ -313,6 +316,18 @@ async function ready() {
         ? { ...value, voiLUTFunction: loaderVoiValue(value.voiLUTFunction) } : value;
     });
 
+    // Reference override only. Installed after the priority 0 VOI metadata
+    // provider and before the engine, enableElement and any input or load.
+    // A dynamic import keeps the helper out of the stock bundle entirely.
+    // An unreplaced read of window.__OCELLI_BENCH_REFERENCE__ is undefined and
+    // therefore takes the stock path.
+    if (window.__OCELLI_BENCH_REFERENCE__) {
+      const referenceModule = await import("./reference_loader.mjs");
+      referenceModule.installReferenceLoader({ core, dicomImageLoader });
+      referenceRuntime = referenceModule;
+      core.eventTarget.addEventListener(Enums.Events.IMAGE_LOAD_ERROR, onSelectedReferenceLoadError);
+    }
+
     state.engine = new RenderingEngine(RENDERING_ENGINE_ID);
     const viewportId = viewportIdForGeneration(state.generation);
     state.engine.enableElement({
@@ -443,8 +458,7 @@ async function runOpen(files, generation, resolve, reject) {
       state.stackPromise = presenting;
       presenting.catch(() => {
         if (generation === state.generation) {
-          statusElement.textContent =
-            "The selected series could not be displayed.";
+          showDisplayRefusal();
         }
       });
       await presenting;
@@ -566,6 +580,25 @@ function snapshot() {
   };
 }
 
+function calibrationFrame() {
+  const shown = snapshot();
+  const count = state.stack?.length ?? 0;
+  const photo = state.stack?.[shown.index];
+  const refused = statusElement.hasAttribute("data-reference-refused");
+  const ready = !refused && !shown.blank && Boolean(scalarReferenceState().current?.success);
+  return { ...shown, count, refused, ready, frame: photo?.frame ?? null };
+}
+
+async function seekCalibrationFrame(target) {
+  const viewport = state.viewport;
+  if (!referenceRuntime || !viewport || !Number.isSafeInteger(target) || target < 0 ||
+    target >= (state.stack?.length ?? 0)) {
+    throw new Error("invalid calibration target");
+  }
+  index = target;
+  await viewport.setImageIdIndex(target);
+}
+
 // ---------------------------------------------------------------------------
 // Window change and capture
 // ---------------------------------------------------------------------------
@@ -672,6 +705,26 @@ async function capture(request) {
 
 view.addEventListener(Enums.Events.IMAGE_RENDERED, onImageRendered);
 
+// A memory actor reopens folders within one acquisition. Keep the selected
+// route failure until that page is retired so its outside-clock observation
+// can refuse the whole session even after the ordinary status has cleared.
+function showDisplayRefusal() {
+  if (referenceRuntime) statusElement.setAttribute("data-reference-refused", "");
+  statusElement.textContent = DISPLAY_REFUSAL;
+}
+
+// Pinned GPU StackViewport reports a permanent selected-image failure here.
+// Its stack promise can still fulfill, and speculative prefetch emits the
+// separate IMAGE_LOAD_FAILED event. File IDs are fresh on each folder open.
+function onSelectedReferenceLoadError(event) {
+  const { imageId, imageIdIndex } = event.detail ?? {};
+  if (Number.isInteger(imageIdIndex) && imageIdIndex >= 0 &&
+      imageIdIndex <= index && typeof imageId === "string" &&
+      state.imageIds?.[imageIdIndex] === imageId) {
+    showDisplayRefusal();
+  }
+}
+
 // The harness drives scroll by dispatching ArrowDown keydown events, and the
 // folder viewer binds its own at window level, so this one lives there too:
 // an event dispatched at document or on any element inside the page reaches
@@ -704,6 +757,9 @@ window.addEventListener("keydown", (event) => {
     .catch(() => {
       // A failed request retains the prior visible image and presented index.
       // No requested index is invented as a new presented frame.
+      if (referenceRuntime && generation === state.generation && viewport === state.viewport) {
+        showDisplayRefusal();
+      }
     });
 });
 
@@ -752,6 +808,68 @@ async function releaseMemory() {
   return memorySnapshot();
 }
 
+function stockImageFacts(image) {
+  const view = image.getPixelData();
+  const { rows, columns, numberOfComponents: components, voxelManager } = image;
+  const samples = rows * columns * components;
+  if (!Number.isSafeInteger(rows) || rows < 1 ||
+      !Number.isSafeInteger(columns) || columns < 1 ||
+      !Number.isSafeInteger(samples) || ![1, 3, 4].includes(components) ||
+      voxelManager?.numberOfComponents !== components ||
+      !ArrayBuffer.isView(view) || view.length !== samples ||
+      view.byteLength !== samples * view.constructor.BYTES_PER_ELEMENT) {
+    return null;
+  }
+  const voxelView = voxelManager.getScalarData();
+  if (!ArrayBuffer.isView(voxelView) || voxelView.length !== samples ||
+      voxelView.byteLength !== samples * voxelView.constructor.BYTES_PER_ELEMENT) {
+    return null;
+  }
+  const imagePre = image.preScale;
+  const framePre = image.imageFrame?.preScale;
+  return {
+    dtype: view.constructor.name,
+    rows,
+    columns,
+    byte_size: view.byteLength,
+    components,
+    applied_count: 0,
+    success: false,
+    image_flags: {
+      enabled: typeof imagePre?.enabled === "boolean" ? imagePre.enabled : null,
+      scaled: typeof imagePre?.scaled === "boolean" ? imagePre.scaled : null,
+    },
+    frame_flags: {
+      enabled: typeof framePre?.enabled === "boolean" ? framePre.enabled : null,
+      scaled: typeof framePre?.scaled === "boolean" ? framePre.scaled : null,
+    },
+    storage: "unobserved",
+  };
+}
+
+function scalarReferenceState() {
+  const installedRoute = referenceRuntime
+    ? referenceRuntime.describeReferenceRuntime()
+    : {
+        route_version: "stock-5.8.2",
+        installed: false,
+        requested_target: null,
+        requested_pre_scale: null,
+      };
+  if (presentedIndex < 0) {
+    return { phase: "ready", installed_route: installedRoute, current: null };
+  }
+  const image = state.viewport.getCornerstoneImage();
+  const presentedId = state.imageIds?.[presentedIndex];
+  if (typeof presentedId !== "string" || image?.imageId !== presentedId) {
+    return { phase: "committed", installed_route: installedRoute, current: null };
+  }
+  const current = referenceRuntime
+    ? referenceRuntime.getSuccessfulFacts(image) ?? null
+    : stockImageFacts(image);
+  return { phase: "committed", installed_route: installedRoute, current };
+}
+
 window.__bench = {
   ready,
   metadata,
@@ -764,5 +882,8 @@ window.__bench = {
   memorySnapshot,
   memoryWitness,
   releaseMemory,
+  scalarReferenceState,
+  calibrationFrame,
+  seekCalibrationFrame,
 };
 window.__benchLoaded = true;

@@ -19,6 +19,7 @@ Repository bootstrap. Nothing is published.
 - The folder viewer opens supported 8-bit Baseline JPEG XL JPEG Recompression images from local folders and DICOMweb.
 - The root README covers viewer setup and use. The npm package READMEs include JavaScript examples for worker startup and DICOMweb search.
 - The benchmark runner records paired viewer memory and cache ownership on a generated CT stack.
+- The scalar benchmark accepts `--variant reference` and verifies the declared reference route and selected CT frame before timing.
 - The local viewer has a Light and Dark switch. Images, Use and More share the saved choice.
 - The folder viewer uses keyboard-accessible Radix Select controls for its pickers, including in fullscreen.
 

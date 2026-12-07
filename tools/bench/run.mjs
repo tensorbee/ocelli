@@ -58,6 +58,8 @@ export const USAGE = `bin/ocelli.sh bench [options]
   --video-dir <dir>      the video fixture root the corpus producer wrote, never
                          written to reports
   --colour-case <id>     supplemental controlled colour case, never published
+  --variant <label>      stock or reference for scalar image comparison
+                         (default stock)
   --publish              write the generated tracked comparison pair
   --software             permit and name SwiftShader for comparison
   --list                 print each subject with its definition, the story that
@@ -130,6 +132,7 @@ export function parseArgs(argv) {
       case "--video": options.video = true; break;
       case "--video-dir": options.videoDir = value(++index, arg); break;
       case "--colour-case": options.colourCase = value(++index, arg); break;
+      case "--variant": options.variant = value(++index, arg); break;
       case "--pseudo": options.pseudo = value(++index, arg); break;
       case "--publish": options.publish = true; break;
       case "--software": options.software = true; break;
@@ -192,6 +195,15 @@ export function parseArgs(argv) {
     }
   }
   if (options.colourCase !== null && !COLOUR_CASE_IDS.includes(options.colourCase)) throw new Error("--colour-case needs a supported controlled case");
+  const scalarComparison = options.compareCornerstone && options.colourCase === null &&
+    !options.video && !options.syntheticMemory;
+  if (options.variant !== undefined) {
+    if (options.variant !== "stock" && options.variant !== "reference") {
+      throw new Error("--variant takes exactly stock or reference, no other label");
+    }
+    if (!scalarComparison) throw new Error("--variant belongs only to the scalar --compare-cornerstone mode");
+  }
+  if (scalarComparison) options.variant ??= "stock";
   if (options.compareCornerstone) {
     if (options.compare || options.accept || options.subject || options.story || options.why || options.list || options.only.length || options.tolerance !== null || Object.keys(options.tolerances).length || options.toleranceWhy) {
       throw new Error("--compare-cornerstone refuses baseline and subject comparison options");

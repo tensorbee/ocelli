@@ -337,6 +337,29 @@ test("controlled colour selector stays explicit, closed and unpublished", () => 
 });
 
 
+test("the scalar comparison variant selects stock by default and reference explicitly", () => {
+  const scalar = ["--compare-cornerstone", "--pseudo", "/synthetic"];
+  assert.equal(command.parseArgs(scalar).variant, "stock");
+  for (const variant of ["stock", "reference"]) {
+    assert.equal(command.parseArgs([...scalar, "--variant", variant]).variant, variant);
+  }
+});
+
+test("the scalar comparison variant never applies to another mode", () => {
+  const modes = [[], ["--compare-cornerstone", "--colour-case", "rgb8"],
+    ["--compare-cornerstone", "--video", "--video-dir", "/fixture"],
+    ["--compare-cornerstone", "--synthetic-memory"]];
+  for (const mode of modes) {
+    assert.equal(Object.hasOwn(command.parseArgs(mode), "variant"), false);
+    assert.throws(() => command.parseArgs([...mode, "--variant", "reference"]), {
+      message: "--variant belongs only to the scalar --compare-cornerstone mode",
+    });
+  }
+  assert.throws(() => command.parseArgs(["--compare-cornerstone", "--variant", "untrusted-label"]), {
+    message: "--variant takes exactly stock or reference, no other label",
+  });
+});
+
 test("shell comparison refuses the missing oracle install before its Node entry", async () => {
   const dir = await mkdtemp(join(tmpdir(), "comparison-install-"));
   try {

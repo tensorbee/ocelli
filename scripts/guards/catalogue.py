@@ -18954,7 +18954,9 @@ GUARDS: tuple[Guard, ...] = (
               "missing fixture root and the require-compare-cornerstone "
               "refusal the video options joined, are driven by the two "
               "probes here and by the video mode tests in "
-              "comparison_video_test.mjs.",
+              "comparison_video_test.mjs. The scalar variant tests in "
+              "run_test.mjs reject an unknown label and an explicit variant "
+              "on every nonscalar route, with the ordinary stock control.",
     ),
     Guard(
         id="codec.wasm-runner",
@@ -20057,8 +20059,7 @@ GUARDS: tuple[Guard, ...] = (
         id="bench.comparison",
         file="tools/bench/src/comparison.mjs",
         gate="bench",
-        spec="`.claude/plans/F-223-design.md`, the comparison mode's pure "
-             "functions, and HLD section 26",
+        spec="F-223 and F-273 comparison validation and HLD section 26",
         refuses="A comparison.json that disagrees with the code's vocabulary, "
                 "a statistic summarised over a partial sample, a process "
                 "inventory that changed between snapshots, a workload "
@@ -20072,7 +20073,10 @@ GUARDS: tuple[Guard, ...] = (
               "condition insertion, duplicate-condition rejection, paired "
               "cold/warm labels and the typed memory upper-bound child. "
               "Permanent literal fixtures cover missing, unknown, duplicate "
-              "and wrong-sample cases, with unchanged statistic thresholds.",
+              "and wrong-sample cases, with unchanged statistic thresholds. "
+              "F-273's comparison tests exercise the closed record, exact "
+              "asset and actor inventories, informative precheck and the "
+              "read-only legacy renderer.",
     ),
     Guard(
         id="bench.colour-frame",
@@ -20143,7 +20147,7 @@ GUARDS: tuple[Guard, ...] = (
         id="bench.comparison-runtime",
         file="tools/bench/src/comparison_run.mjs",
         gate="bench",
-        spec="F-223 equipped comparison lifecycle, clocks and privacy",
+        spec="F-223 and F-273 equipped comparison lifecycle, clocks and privacy",
         refuses="Missing inputs or pinned tools, invalid observed clocks, "
                 "unobserved pixels or process inventories, malformed comparator "
                 "verdicts or incoherent process exit/output channels, different browser "
@@ -20213,7 +20217,9 @@ GUARDS: tuple[Guard, ...] = (
               "refusal fired, and no equipped timing acceptance follows. "
               "The video mode's missing fixture root is probed in this "
               "harness through the real controller, which refuses before it "
-              "acquires anything.",
+              "acquires anything. F-273's controlled runner and browser "
+              "cases cover the staged build identity, displayed-route "
+              "observations, refusal persistence and owned page setup.",
     ),
 
     # -- the F-241 video benchmark subjects --------------------------------
@@ -21297,6 +21303,32 @@ GUARDS: tuple[Guard, ...] = (
               "selectors, existing arrays, unknown strings and absent values. "
               "The separate browser control observes the real next-frame "
               "commit. No package source or default budget is changed.",
+    ),
+    Guard(
+        id="oracle.comparison-build-variant",
+        file="tools/oracle/build-page.mjs",
+        gate="bench",
+        spec="F-273 stock and selected reference build identity",
+        refuses="A comparison variant outside stock and reference.",
+        claims=("*",),
+        covered_by=("tools/bench/tests/comparison_page_test.mjs",),
+        limit="The tests use controlled builds and exact manifest identity. "
+              "An equipped study needs the reviewed browser acquisition.",
+    ),
+    Guard(
+        id="oracle.comparison-reference-loader",
+        file="tools/oracle/page/reference_loader.mjs",
+        gate="bench",
+        spec="F-273 scalar admission, modality ownership and exact pixel views",
+        refuses="Duplicate installation, an unsupported stored or display "
+                "domain, invalid raw rescale, wrong image ownership, an "
+                "inconsistent view, repeated scaling or nonfinite samples.",
+        claims=("*",),
+        covered_by=("tools/bench/tests/reference_loader_component_test.mjs",
+                    "tools/bench/tests/comparison_page_test.mjs"),
+        limit="The component controls use synthetic input and a delegate. "
+              "The explicit browser checks bind the actual upload, rendered "
+              "pixels and current visible image on the pinned reference.",
     ),
     Guard(
         id="oracle.comparison-page",

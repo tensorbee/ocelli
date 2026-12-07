@@ -1,7 +1,7 @@
 # The benchmark harness
 
-**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-252, F-253, F-270, F-277, F-247, F-246, F-295, F-254, F-259, F-261
-**Last updated:** 2026-12-06
+**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-252, F-253, F-270, F-277, F-247, F-246, F-295, F-254, F-259, F-261, F-273
+**Last updated:** 2026-12-07
 
 HLD `docs/hld/23-performance-rules.md` section 26 ends with a rule that names an
 instrument:
@@ -30,7 +30,7 @@ bin/ocelli.sh bench --compare-cornerstone --synthetic-memory \
 The selection refuses equipped input paths, including `OCELLI_PSEUDO_DIR`,
 and cannot publish or update a baseline. It writes only
 `synthetic-memory.json` and `synthetic-memory.md` under its output directory.
-The equipped comparison and its hold remain separate.
+The equipped comparison uses its own input selection and reporting path.
 
 The production path uses the pinned reference, release viewer and comparator.
 The two viewers must pass the existing pixel precheck before three alternating
@@ -1273,13 +1273,45 @@ those axes.
 
 ## Local viewer comparison, F-223
 
-The current [generated comparison](../benchmarks/cornerstone-comparison.md) is a controlled synthetic instrument observation on 2026-11-09, not the operator-study acceptance. Its historical metric labels `pseudo-full`, `pseudo-ct` and `pseudo-dx` contain 201, 200 and 1 controlled files. The approved actual-root run, AC18/AC19 and decision 12 remain owed. The direct command exited 0 in 232.442 seconds with producer tree `0fad23dfbd206135c1dfd51d1123e04df2b79bf4` and the release binary recorded above. Independent review reconstructed all 44 statistic cells and 31 report rows. Raw SHA-256 is `30121e5b223951c6aeb635376b6373ac1079fdda3a4ed153ed51342fa10a806b`. No synthetic input is substituted for the required operator study.
+The current [generated comparison](../benchmarks/cornerstone-comparison.md) is a controlled synthetic instrument observation on 2026-11-09, not the operator-study acceptance. Its historical metric labels `pseudo-full`, `pseudo-ct` and `pseudo-dx` contain 201, 200 and 1 controlled files. F-223's acceptance dispositions and publication remain separate. The direct command exited 0 in 232.442 seconds with producer tree `0fad23dfbd206135c1dfd51d1123e04df2b79bf4` and the release binary recorded above. Independent review reconstructed all 44 statistic cells and 31 report rows. Raw SHA-256 is `30121e5b223951c6aeb635376b6373ac1079fdda3a4ed153ed51342fa10a806b`. No synthetic input is substituted for the required operator study.
 
 `bin/ocelli.sh bench --compare-cornerstone --pseudo <local-root>` runs the two
 local viewers with the same pinned full Chromium build and real inputs. It
 requires the locked `tools/bench` and `tools/oracle` installs. `OCELLI_PSEUDO_DIR`
 may supply the root. Neither this mode nor its supplemental mode changes a
 baseline, and neither is an automatic floor or sprint timing gate.
+
+The scalar image comparison accepts `--variant reference` to select the
+reviewed reference loader and uses `stock` when the variant is omitted.
+The colour, video and synthetic memory modes keep their own routes. For the
+equipped scalar run, supply the approved local root through
+`OCELLI_PSEUDO_DIR` and choose a private output directory.
+
+```bash
+out=$(mktemp -d /private/tmp/ocelli-equipped.XXXXXXXX)
+bin/ocelli.sh bench --compare-cornerstone --variant reference --out "$out"
+```
+
+The equipped reference run passed the CT precheck and completed all seven
+metric groups across the five selected workloads. Its private record
+binds the midpoint, build and input identities. The operator owns
+publication. A developer `--no-build` run checks the reused variant and
+asset bytes and is ineligible for publication. Scalar records use the
+`f273-comparison-v1` schema. The
+controller checks the selected build manifest and reads the displayed image's
+route facts after the existing timing boundaries. A selected reference
+refusal stops the run with a private result. Colour, video and synthetic
+memory keep their existing record formats.
+
+The scalar reference admits unsigned 12-bit monochrome DX stored in 16-bit
+words with High Bit 11. It validates the entire decoded view, clears unused
+upper bits when present and applies the existing affine once to the same view.
+The existing DX selection rule uses the largest submitted DX image.
+The untimed reference CT precheck captures the lower midpoint of the
+selected, frame-expanded stack. Both viewers must paint the same source
+frame under the fixed calibration window. The existing pixel predicate
+must pass before readiness checks and timing. Opening and first-image
+timing still use the initial presentation.
 
 The controller builds the release viewer and `ocelli-compare`, then builds the
 separate `bench.html` and `bench.js` beside the existing oracle entries. Their
