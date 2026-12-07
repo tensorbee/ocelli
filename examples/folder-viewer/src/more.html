@@ -136,10 +136,10 @@
   <h1>Features and the road ahead</h1>
   <p class="lede">The viewer is Ocelli's showcase. A feature is implemented here only when it has a usable workflow on Images. Library code without that workflow is shown separately.</p>
   <div class="note">
-    <p><strong>This is the S47 integration preview.</strong> Sprint acceptance and performance measurements are still in progress. Another running build can show an older feature list.</p>
+    <p>Open a workflow to see the supported sources, observed rendering tiers and limits for this viewer build. The Images link opens its viewer controls.</p>
     <p><strong>Implemented</strong> means usable in this viewer, with the limits named. <strong>Partial</strong> means a working part exists and the missing part is stated. <strong>Not yet</strong> means the viewer workflow is absent, even when its library is built. <strong>Planned</strong> is future work and is never presented as an implemented advantage.</p>
   </div>
-  <p>The comparison uses the inspected Cornerstone3D <strong>5.8.2</strong> core, tools and DICOM loader as the tested baseline, checked 8 November 2026. Cornerstone supplies library APIs. A host application still supplies workflows such as prior-study search and saved preferences. Current ecosystem capabilities are identified explicitly.</p>
+  <p>Cornerstone3D <strong>5.8.2</strong> is the standing reference. The development comparison runs <strong>5.28.0</strong> on the same approved corpus using its own source and render records. Each workflow identifies the reference version and whether its result was measured, checked in source or left unverified.</p>
   <p>Rendering support depends on the device: A is WebGPU, B is WebGL2 and C is CPU. An unavailable tier is named in the viewer. A working GPU path is not a promise of a CPU implementation. A checked API is not a claim of pixel or performance parity.</p>
 
 
@@ -151,69 +151,1063 @@
   <thead><tr><th scope="col">Feature</th><th scope="col">Cornerstone</th><th scope="col">Ocelli library</th><th scope="col">Ocelli viewer</th><th scope="col">Delivery</th></tr></thead>
   <tbody>
     <tr class="group"><th colspan="5" scope="rowgroup">Viewing and interaction</th></tr>
-    <tr><th scope="row">Stack viewing, zoom, pan, rotate, flip and presets</th><td>Supported</td><td>Built</td><td><span class="viewer-state done">Implemented</span>Available on Images</td><td class="delivery">S46 preview</td></tr>
-    <tr><th scope="row">Several series and linked scroll, window and zoom</th><td>Supported APIs and synchronizers</td><td>Built</td><td><span class="viewer-state part">Partial</span>Available on Images</td><td class="delivery">S46 preview</td></tr>
-    <tr><th scope="row">RGB, YBR and palette colour</th><td>Supported, format-dependent</td><td>Built</td><td><span class="viewer-state done">Implemented</span>Supported colour shapes draw in the S46 preview</td><td class="delivery">S46 preview</td></tr>
-    <tr data-features="F-263"><th scope="row">Measurements and ROI statistics</th><td>Tools supported</td><td>Built</td><td><span class="viewer-state part">Partial</span>Circle ROI, height, spline, livewire contour, the ETDRS grid and the drag probe are controls, and the circle, height, Cobb, bidirectional, arrow, probe, spline and livewire kinds save. The angle save is refused until a cited plain angle code exists, and the ETDRS grid and the drag probe are not saved. The slice intersection and overlay grid toggles, planar rotate and the placed lens are controls now. The eraser, the sculptor and the undo and redo buttons are controls over the page's mark history, and the history holds fifty entries per open folder. The four need the built packages/core/dist and say so when it is missing. A sculpt drag that starts with no freehand or spline mark within the cursor circle does nothing, a deliberate difference from cornerstone3D 5.8.2, whose sculptor takes the nearest freehand mark at any distance, so a stray drag across empty image would reshape a distant contour, the quietly wrong edit this project avoids. Every pushed point is clamped to the image extent, so the area label measures the image for a freehand contour, while for a spline the pushed control points stay inside the picture and the curve between them may leave it.</td><td class="delivery">S48: F-263<br>S49: F-283, F-284</td></tr>
-    <tr data-features="F-204"><th scope="row">One stored pixel to one device pixel</th><td>Display-area scale API</td><td>Zoom building blocks</td><td><span class="viewer-state done">Implemented</span>Local images on Images. The core factor stays explicit</td><td class="delivery">S47: F-204</td></tr>
-    <tr data-features="F-246"><th scope="row">Nearest and linear interpolation selector</th><td>Supported</td><td>Built on A, B and C</td><td><span class="viewer-state done">Implemented</span>Each viewport draws with its own mode from the selector under the image. Nearest is the default and shows stored texels, Reset keeps the mode, and the window drag, scroll, tiles, fit, rotation, flip, linked zoom and a cell resize all draw through the committed or trialled mode. The drawn target extent is separate from the source extent, which stays in the image dimensions and the annotation viewBox, and the canvas lays out at the target's exact device-size extent so the browser adds no second filter. While a ratio refusal holds, the kept frame keeps the device-size extent it was drawn at, so each target pixel shows as a square of device pixels whose side is the new ratio over the ratio the kept frame was drawn at, until the refusal clears and the exact layout returns. One to one keeps its aligned placement and the native chosen sampler supplies the column resampling, so a selected Linear is never silently substituted. A waveform or a video frame refuses by name, a source the build cannot draw refuses, and a Linear target that would exceed the 8192 by 8192 device pixel cap refuses with its named sentence before any geometry changes, at the choice, the zoom gesture, a linked zoom, one to one, a window drag or window choice and a device pixel ratio change alike, each keeping the last usable frame: a refused window keeps the drawn window the corner names, the ratio change keeps the kept frame laid out at the zoom its label names, and the sentence leaves the status line when the refusal no longer holds, and a supported image retries without reopening the source. Over a remote frame the same selector commits the mode to the render worker at batch dispatch, which applies it and publishes once through its own canvas, an identical repeat republishes nothing, and the next frame draws with the committed mode. The choice is per viewport and the window and zoom links never copy it. The selector hides in an MPR mode, because the volume worker draws the cell's plane, and Stack shows it again with the cell's committed mode</td><td class="delivery">S49: F-246</td></tr>
-    <tr data-features="F-261"><th scope="row">Between-slice stack blending</th><td>Volume resampling exists. Separate stack mode not verified</td><td>Volume resampling built</td><td><span class="viewer-state done">Implemented</span>Between slices blends adjacent patient-space planes in an admitted monochrome stack. Slab and linked-target actions remain unavailable while the mode is selected.</td><td class="delivery">S50: F-261</td></tr>
-    <tr data-features="F-247"><th scope="row">DICOM overlay planes and shutters</th><td>cornerstone3D 5.8.2 parses the overlay plane module as metadata and draws neither overlays nor shutters, so drawing is a named divergence, not a parity claim</td><td>Reader and drawing built</td><td><span class="viewer-state done">Implemented</span>Overlay planes and display shutters draw on the local route and on the remote display behind one toolbar toggle, under every zoom, pan, rotate, flip and device pixel ratio. The shutter presentation value is never invented when absent, and a reader refusal or a refused mask names its reason in the corner. A top-level overlay on a multi-frame image draws on every frame, per C.9.2.1.4</td><td class="delivery">S48: F-247 local<br>S49: F-247 remote half</td></tr>
-    <tr data-features="F-252"><th scope="row">Patient-point cursor across viewports</th><td>Crosshairs and reference-cursor tools</td><td>Built</td><td><span class="viewer-state done">Implemented</span>The toolbar's Linked cursor toggle, off at every page open, shares the pointer's patient point with every other shown cell that can take it. A local stack viewport scrolls to the slice holding the point through the local process's /cursor route and draws the two full-span lines and the point the reply carries. A named MPR plane steps to the point through the volume worker's cursor message and draws on the cell's cursor layer, placed through the plane's canvas box and the cell's display turn. A stack answer past the 5 mm display threshold or past the target image's edge still scrolls to the slice it names and draws nothing, and a frame-of-reference, no-plane or degenerate refusal does not scroll and only clears. An oblique plane draws the cursor where the distance and the extent admit a draw and names that it does not follow, and does not follow: the oblique cell following the cursor is F-293's, a non-goal here, the gap against cornerstone3D 5.8.2's crosshairs named as such. The drawn glyph is the library's full-span pair of lines with the point, not cornerstone3D 5.8.2's four-arm cross, a style difference and not a capability loss. A remote cell is neither a cursor source nor a target, the OQ1 cut named as such.</td><td class="delivery">S49: F-252</td></tr>
-    <tr data-features="F-248"><th scope="row">Histogram</th><td>Statistics APIs. Histogram UI is application work</td><td>Calculation built</td><td><span class="viewer-state done">Implemented</span>Monochrome frames from local sources. Remote frames and colour frames unavailable. The sample walk stops at 4096 by 4096</td><td class="delivery">S48: F-248</td></tr>
-    <tr data-features="F-265"><th scope="row">ECG and waveform viewing</th><td>ECG viewports and waveform metadata provider. Configured loading not measured</td><td>Waveform reader, record and signal draw built</td><td><span class="viewer-state part">Partial</span>The five admitted ECG storage classes, exactly one multiplex group, drawn locally and from DICOMweb. Named refusals cover class, group, sample form, counts, data length, frequency, calibration, skew, bits, word order and the record framing. The grid floor is 8 device pixels and the sample cap is 4,194,304 total samples. Both skews absent is zero skew. No waveform timing is published. The caliper gives absolute time and value differences in the lane's calibrated unit, both axes at once. cornerstone3D 5.8.2 draws only the first group of a multi-group instance, raw with a fixed 0.001 calibration module, and truncates the rest silently. Measured on 5.8.2's ECGViewport against the same synthetic records, with ECG_NEXT confirmed on the trace record: the first group draws with no surfaced refusal, the drawn values are the raw stored words, the CALIBRATION module is fixed at physicalDeltaY 0.001 with physicalDeltaX one over the sampling frequency, whatever the file's own sensitivity and baseline say, data two bytes short loses only channel III's last word and two bytes over are ignored, a nonzero Channel Time Skew and both skew forms present each draw unchanged in the measured row bands and the plateau's first column, no storage-class check exists on the setEcg entry so the respiratory and 32-bit ECG classes draw, and Channel Label (003A,0203) is unread so the lanes are named Channel 1 to 3. The unsupported 32-bit sample form draws nothing silently with no refusal. The fake volume getImageData reports dimensions 501 by 65536 by 3, with an empty Int16Array payload on ECG_NEXT and no scalarData field at all on the legacy class, and stays below the floor</td><td class="delivery">S48: F-265<br>S49: F-288</td></tr>
+    <tr data-features="F-267" data-workflow="stack-viewing"><th scope="row">Stack viewing, zoom, pan, rotate, flip and presets</th><td>Supported</td><td>Built</td><td><span class="viewer-state done">Implemented</span>Available on Images
+      <details data-workflow-details>
+        <summary>Workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="stack-acquisition-corners" data-delivery="partial">
+            <strong data-workflow-name>Read acquisition facts in the image corners</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Step the local source and read the corners for the current frame.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying CPU result is recorded for this route in this inventory.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Read acquisition facts in the image corners</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S46 preview</td></tr>
+    <tr data-workflow="linked-viewing"><th scope="row">Several series and linked scroll, window and zoom</th><td>Supported APIs and synchronizers</td><td>Built</td><td><span class="viewer-state part">Partial</span>Available on Images</td><td class="delivery">S46 preview</td></tr>
+    <tr data-features="F-279" data-workflow="image-colour"><th scope="row">RGB, YBR and palette colour</th><td>Supported, format-dependent</td><td>Built</td><td><span class="viewer-state done">Implemented</span>Supported colour shapes draw in the S46 preview
+      <details data-workflow-details>
+        <summary>Workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="window-colour-region" data-delivery="partial">
+            <strong data-workflow-name>Window a local colour image from a region</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Use a region&#x27;s luminance sample on a supported colour image.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>The tested Folder RGB frame used its luminance region to adjust the CPU preview.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Window a local colour image from a region</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S46 preview</td></tr>
+    <tr data-features="F-263 F-283 F-284" data-workflow="measurements-roi"><th scope="row">Measurements and ROI statistics</th><td>Tools supported</td><td>Built</td><td><span class="viewer-state part">Partial</span>Circle ROI, height, spline, livewire contour, the ETDRS grid and the drag probe are controls, and the circle, height, Cobb, bidirectional, arrow, probe, spline and livewire kinds save. The angle save is refused until a cited plain angle code exists, and the ETDRS grid and the drag probe are not saved. The slice intersection and overlay grid toggles, planar rotate and the placed lens are controls now. The eraser, the sculptor and the undo and redo buttons are controls over the page's mark history, and the history holds fifty entries per open folder. The four need the built packages/core/dist and say so when it is missing. A sculpt drag that starts with no freehand or spline mark within the cursor circle does nothing, a deliberate difference from cornerstone3D 5.8.2, whose sculptor takes the nearest freehand mark at any distance, so a stray drag across empty image would reshape a distant contour, the quietly wrong edit this project avoids. Every pushed point is clamped to the image extent, so the area label measures the image for a freehand contour, while for a spline the pushed control points stay inside the picture and the curve between them may leave it.
+      <details data-workflow-details>
+        <summary>Workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="roi-measurement-tools" data-delivery="partial">
+            <strong data-workflow-name>Place and read local measurements</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Choose an available measure or contour tool and read its result on a local acquired image. Saved kinds are limited to those listed above.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>The tested Folder Circle ROI displayed the native CPU measurement and region statistics.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Place and read local measurements</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="roi-etdrs-grid" data-delivery="partial">
+            <strong data-workflow-name>Place an ETDRS grid</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Place the grid on a compatible local image with supported geometry. The grid is a display aid.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying CPU result is recorded for this route in this inventory.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Place an ETDRS grid</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="roi-drag-probe" data-delivery="partial">
+            <strong data-workflow-name>Read pixels with the drag probe</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Read the value as the probe moves on a local acquired image. The probe is transient.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying CPU result is recorded for this route in this inventory.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Read pixels with the drag probe</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="stack-planar-rotation" data-delivery="partial">
+            <strong data-workflow-name>Rotate a local acquired image in its plane</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Use planar rotation on an admitted local image.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying CPU result is recorded for this route in this inventory.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Rotate a local acquired image in its plane</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="stack-magnify-lens" data-delivery="partial">
+            <strong data-workflow-name>Place a magnifying lens on a local image</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Place and remove the lens on a supported local frame.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying CPU result is recorded for this route in this inventory.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Place a magnifying lens on a local image</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="linked-slice-intersection" data-delivery="partial">
+            <strong data-workflow-name>Show the intersection of local image planes</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Toggle the slice intersection lines where the source geometry admits them.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying CPU result is recorded for this route in this inventory.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Show the intersection of local image planes</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="linked-overlay-grid" data-delivery="partial">
+            <strong data-workflow-name>Show the overlay grid</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Toggle the grid on an admitted local acquired image.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying CPU result is recorded for this route in this inventory.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Show the overlay grid</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="annotation-erase" data-delivery="partial">
+            <strong data-workflow-name>Erase a local image annotation</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Use the eraser on an addressed mark. Undo can restore a mark from the held history.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying CPU result is recorded for this route in this inventory.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Erase a local image annotation</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="annotation-sculpt" data-delivery="partial">
+            <strong data-workflow-name>Sculpt a local image contour</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Adjust a compatible freehand or spline mark near the cursor.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying CPU result is recorded for this route in this inventory.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Sculpt a local image contour</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="annotation-undo-redo" data-delivery="partial">
+            <strong data-workflow-name>Undo and redo local annotation changes</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Use the local mark history in chronological order within the open folder.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying CPU result is recorded for this route in this inventory.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Undo and redo local annotation changes</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S48: F-263<br>S49: F-283, F-284</td></tr>
+    <tr data-features="F-204" data-workflow="one-to-one-viewing"><th scope="row">One stored pixel to one device pixel</th><td>Display-area scale API</td><td>Zoom building blocks</td><td><span class="viewer-state done">Implemented</span>Local images on Images. The core factor stays explicit
+      <details data-workflow-details>
+        <summary>Workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="stack-one-to-one" data-delivery="partial">
+            <strong data-workflow-name>View one stored pixel at one device pixel</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Use 1:1 on a compatible local image.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying CPU result is recorded for this route in this inventory.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>View one stored pixel at one device pixel</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S47: F-204</td></tr>
+    <tr data-features="F-246" data-workflow="display-interpolation"><th scope="row">Nearest and linear interpolation selector</th><td>Supported</td><td>Built on A, B and C</td><td><span class="viewer-state done">Implemented</span>Each viewport draws with its own mode from the selector under the image. Nearest is the default and shows stored texels, Reset keeps the mode, and the window drag, scroll, tiles, fit, rotation, flip, linked zoom and a cell resize all draw through the committed or trialled mode. The drawn target extent is separate from the source extent, which stays in the image dimensions and the annotation viewBox, and the canvas lays out at the target's exact device-size extent so the browser adds no second filter. While a ratio refusal holds, the kept frame keeps the device-size extent it was drawn at, so each target pixel shows as a square of device pixels whose side is the new ratio over the ratio the kept frame was drawn at, until the refusal clears and the exact layout returns. One to one keeps its aligned placement and the native chosen sampler supplies the column resampling, so a selected Linear is never silently substituted. A waveform or a video frame refuses by name, a source the build cannot draw refuses, and a Linear target that would exceed the 8192 by 8192 device pixel cap refuses with its named sentence before any geometry changes, at the choice, the zoom gesture, a linked zoom, one to one, a window drag or window choice and a device pixel ratio change alike, each keeping the last usable frame: a refused window keeps the drawn window the corner names, the ratio change keeps the kept frame laid out at the zoom its label names, and the sentence leaves the status line when the refusal no longer holds, and a supported image retries without reopening the source. Over a remote frame the same selector commits the mode to the render worker at batch dispatch, which applies it and publishes once through its own canvas, an identical repeat republishes nothing, and the next frame draws with the committed mode. The choice is per viewport and the window and zoom links never copy it. The selector hides in an MPR mode, because the volume worker draws the cell's plane, and Stack shows it again with the cell's committed mode
+      <details data-workflow-details>
+        <summary>Workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="stack-interpolation-nearest-linear" data-delivery="partial">
+            <strong data-workflow-name>Choose Nearest or Linear for a stack</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="dicomweb">DICOMweb</span> and <span data-workflow-source="local">Local</span>. Change the interpolation on a supported local or DICOMweb image. The choice belongs to that cell.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>Nearest and Linear were observed on CPU for local and DICOMweb stacks. The DICOMweb stack kept Linear on the next frame.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Choose Nearest or Linear for a stack</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S49: F-246</td></tr>
+    <tr data-features="F-261" data-workflow="between-slice-viewing"><th scope="row">Between-slice stack blending</th><td>Volume resampling exists. Separate stack mode not verified</td><td>Volume resampling built</td><td><span class="viewer-state done">Implemented</span>Between slices blends adjacent patient-space planes in an admitted monochrome stack. Slab and linked-target actions remain unavailable while the mode is selected.
+      <details data-workflow-details>
+        <summary>Between-slice source routes</summary>
+        <ul>
+          <li data-workflow-leaf="acquired-between-slices" data-delivery="partial">
+            <strong data-workflow-name>Blend adjacent acquired planes</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span> and <span data-workflow-source="dicomweb">DICOMweb</span>. Between slices retains the selected stack and moves along its patient-space planes.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="available">Tier A <span data-tier-label>Available</span>. <span data-tier-reason>An admitted DICOMweb stack blended adjacent planes on WebGPU. The local Tier A route remains unmeasured.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGL2 result is qualified for this route.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>An admitted local stack blended adjacent planes on CPU. The DICOMweb Tier C route remains unmeasured.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Blend adjacent acquired planes</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+
+      <details data-workflow-details>
+        <summary>Additional workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="acquired-between-lifecycle" data-delivery="partial">
+            <strong data-workflow-name>Retain between-slice state across view changes</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Change the fractional position on an admitted local stack and retain the latest accepted view while the next draw is pending.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying CPU result is recorded for this route in this inventory.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Retain between-slice state across view changes</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S50: F-261</td></tr>
+    <tr data-features="F-247" data-workflow="dicom-overlays-shutters"><th scope="row">DICOM overlay planes and shutters</th><td>cornerstone3D 5.8.2 parses the overlay plane module as metadata and draws neither overlays nor shutters, so drawing is a named divergence, not a parity claim</td><td>Reader and drawing built</td><td><span class="viewer-state done">Implemented</span>Overlay planes and display shutters draw on the local route and on the remote display behind one toolbar toggle, under every zoom, pan, rotate, flip and device pixel ratio. The shutter presentation value is never invented when absent, and a reader refusal or a refused mask names its reason in the corner. A top-level overlay on a multi-frame image draws on every frame, per C.9.2.1.4
+      <details data-workflow-details>
+        <summary>Workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="dicom-overlay-planes" data-delivery="partial">
+            <strong data-workflow-name>Show and hide DICOM overlay planes</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="dicomweb">DICOMweb</span> and <span data-workflow-source="local">Local</span>. Toggle overlays carried by a supported displayed instance.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>The tested Folder and DICOMweb CPU stacks showed and hid the overlay on the addressed frames.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Show and hide DICOM overlay planes</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="dicom-display-shutter" data-delivery="partial">
+            <strong data-workflow-name>Show and hide a DICOM display shutter</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="dicomweb">DICOMweb</span> and <span data-workflow-source="local">Local</span>. Toggle the shutter on a supported displayed image.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>The tested Folder and DICOMweb CPU images showed, hid and restored the shutter.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Show and hide a DICOM display shutter</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S48: F-247 local<br>S49: F-247 remote half</td></tr>
+    <tr data-features="F-252" data-workflow="linked-patient-cursor"><th scope="row">Patient-point cursor across viewports</th><td>Crosshairs and reference-cursor tools</td><td>Built</td><td><span class="viewer-state done">Implemented</span>The toolbar's Linked cursor toggle, off at every page open, shares the pointer's patient point with every other shown cell that can take it. A local stack viewport scrolls to the slice holding the point through the local process's /cursor route and draws the two full-span lines and the point the reply carries. A named MPR plane steps to the point through the volume worker's cursor message and draws on the cell's cursor layer, placed through the plane's canvas box and the cell's display turn. A stack answer past the 5 mm display threshold or past the target image's edge still scrolls to the slice it names and draws nothing, and a frame-of-reference, no-plane or degenerate refusal does not scroll and only clears. An oblique plane draws the cursor where the distance and the extent admit a draw and names that it does not follow, and does not follow: the oblique cell following the cursor is F-293's, a non-goal here, the gap against cornerstone3D 5.8.2's crosshairs named as such. The drawn glyph is the library's full-span pair of lines with the point, not cornerstone3D 5.8.2's four-arm cross, a style difference and not a capability loss. A remote cell is neither a cursor source nor a target, the OQ1 cut named as such.
+      <details data-workflow-details>
+        <summary>Patient-point cursor route</summary>
+        <ul>
+          <li data-workflow-leaf="patient-cursor-stack" data-delivery="partial">
+            <strong data-workflow-name>Follow the patient point on a local stack</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Linked cursor moves the other local stack to the matching slice and draws the patient-point marker.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGPU result is qualified for this route.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGL2 result is qualified for this route.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>The local CPU canvas settled on the matching slice and showed the cursor.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Follow the patient point on a local stack</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+
+      <details data-workflow-details>
+        <summary>Additional workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="patient-cursor-mpr" data-delivery="partial">
+            <strong data-workflow-name>Follow the patient point on a local MPR plane</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Use Linked cursor to place the point on an admitted named local plane. Oblique follow remains limited as described above.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>On the tested local CPU preset, an axial patient point moved both linked planes and drew their crosshairs.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Follow the patient point on a local MPR plane</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S49: F-252</td></tr>
+    <tr data-features="F-248" data-workflow="image-histogram"><th scope="row">Histogram</th><td>Statistics APIs. Histogram UI is application work</td><td>Calculation built</td><td><span class="viewer-state done">Implemented</span>Monochrome frames from local sources. Remote frames and colour frames unavailable. The sample walk stops at 4096 by 4096
+      <details data-workflow-details>
+        <summary>Workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="histogram-image" data-delivery="partial">
+            <strong data-workflow-name>View an image histogram</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Inspect sample counts on a supported local monochrome frame.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying CPU result is recorded for this route in this inventory.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>View an image histogram</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="histogram-region" data-delivery="partial">
+            <strong data-workflow-name>View a region histogram</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Inspect pixels inside the selected region of a supported local monochrome image.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying CPU result is recorded for this route in this inventory.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>View a region histogram</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S48: F-248</td></tr>
+    <tr data-features="F-265" data-workflow="waveform-viewing"><th scope="row">ECG and waveform viewing</th><td>ECG viewports and waveform metadata provider. Configured loading not measured</td><td>Waveform reader, record and signal draw built</td><td><span class="viewer-state part">Partial</span>The five admitted ECG storage classes, exactly one multiplex group, drawn locally and from DICOMweb. Named refusals cover class, group, sample form, counts, data length, frequency, calibration, skew, bits, word order and the record framing. The grid floor is 8 device pixels and the sample cap is 4,194,304 total samples. Both skews absent is zero skew. No waveform timing is published. The caliper gives absolute time and value differences in the lane's calibrated unit, both axes at once. cornerstone3D 5.8.2 draws only the first group of a multi-group instance, raw with a fixed 0.001 calibration module, and truncates the rest silently. Measured on 5.8.2's ECGViewport against the same synthetic records, with ECG_NEXT confirmed on the trace record: the first group draws with no surfaced refusal, the drawn values are the raw stored words, the CALIBRATION module is fixed at physicalDeltaY 0.001 with physicalDeltaX one over the sampling frequency, whatever the file's own sensitivity and baseline say, data two bytes short loses only channel III's last word and two bytes over are ignored, a nonzero Channel Time Skew and both skew forms present each draw unchanged in the measured row bands and the plateau's first column, no storage-class check exists on the setEcg entry so the respiratory and 32-bit ECG classes draw, and Channel Label (003A,0203) is unread so the lanes are named Channel 1 to 3. The unsupported 32-bit sample form draws nothing silently with no refusal. The fake volume getImageData reports dimensions 501 by 65536 by 3, with an empty Int16Array payload on ECG_NEXT and no scalarData field at all on the legacy class, and stays below the floor
+      <details data-workflow-details>
+        <summary>Workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="ecg-local" data-delivery="partial">
+            <strong data-workflow-name>View a local ECG waveform</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Open a supported ECG instance and display its acquired waveform.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="not-applicable">Tier A <span data-tier-label>Not applicable</span>. <span data-tier-reason>The local ECG chart uses Canvas2D.</span></li>
+              <li data-workflow-tier="B" data-state="not-applicable">Tier B <span data-tier-label>Not applicable</span>. <span data-tier-reason>The local ECG chart uses Canvas2D.</span></li>
+              <li data-workflow-tier="C" data-state="not-applicable">Tier C <span data-tier-label>Not applicable</span>. <span data-tier-reason>The local ECG chart uses Canvas2D.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>View a local ECG waveform</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="ecg-remote" data-delivery="partial">
+            <strong data-workflow-name>View a DICOMweb ECG waveform</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="dicomweb">DICOMweb</span>. Display a supported ECG instance from DICOMweb with calibrated samples.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="not-applicable">Tier A <span data-tier-label>Not applicable</span>. <span data-tier-reason>The DICOMweb ECG chart is a waveform display outside the image rendering tiers.</span></li>
+              <li data-workflow-tier="B" data-state="not-applicable">Tier B <span data-tier-label>Not applicable</span>. <span data-tier-reason>The DICOMweb ECG chart is a waveform display outside the image rendering tiers.</span></li>
+              <li data-workflow-tier="C" data-state="not-applicable">Tier C <span data-tier-label>Not applicable</span>. <span data-tier-reason>The DICOMweb ECG chart is a waveform display outside the image rendering tiers.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>View a DICOMweb ECG waveform</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="ecg-readout-caliper" data-delivery="partial">
+            <strong data-workflow-name>Read calibrated ECG points and intervals</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="dicomweb">DICOMweb</span> and <span data-workflow-source="local">Local</span>. Use the waveform readout and caliper with admitted ECG sources.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="not-applicable">Tier A <span data-tier-label>Not applicable</span>. <span data-tier-reason>The waveform readout and Caliper operate on the ECG chart outside the image rendering tiers.</span></li>
+              <li data-workflow-tier="B" data-state="not-applicable">Tier B <span data-tier-label>Not applicable</span>. <span data-tier-reason>The waveform readout and Caliper operate on the ECG chart outside the image rendering tiers.</span></li>
+              <li data-workflow-tier="C" data-state="not-applicable">Tier C <span data-tier-label>Not applicable</span>. <span data-tier-reason>The waveform readout and Caliper operate on the ECG chart outside the image rendering tiers.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Read calibrated ECG points and intervals</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S48: F-265<br>S49: F-288</td></tr>
   </tbody>
   <tbody>
     <tr class="group"><th colspan="5" scope="rowgroup">Volumes and segmentation</th></tr>
-    <tr data-features="F-203"><th scope="row">Orthographic and oblique MPR</th><td>Supported volume viewports</td><td>Built, CPU MPR included</td><td><span class="viewer-state part">Partial</span>MPR preset and per-cell plane modes on Images over local and bounded DICOMweb series, with the browser evidence case examples/folder-viewer/tests/browser/mpr.mjs. The selected remote instance is reused, identities and geometry are validated, and failed entry keeps the remote stack. On the local route the series is held twice, the worker's resident volume and the native held cache's slices beside it</td><td class="delivery">S50: F-203</td></tr>
-    <tr data-features="F-253"><th scope="row">MIP, MinIP and average slabs</th><td>Supported GPU blend modes</td><td>GPU reductions built</td><td><span class="viewer-state part">Partial</span>Thickness and Blend controls in every MPR mode over local and bounded DICOMweb series, drawn by the volume worker through the slab pass, with browser evidence in examples/folder-viewer/tests/browser/slab.mjs and mpr.mjs. Tiers A and B draw every blend, tier C refuses by name above 0 mm thickness, and labelmap edge projection is not one of the four slab blends here</td><td class="delivery">S49: F-253</td></tr>
-    <tr data-features="F-254"><th scope="row">PET/CT and multi-volume fusion</th><td>Supported</td><td>GPU fusion built</td><td><span class="viewer-state part">Partial</span>Two volumes on a common acquired or named MPR plane</td><td class="delivery">S50: F-254</td></tr>
-    <tr data-features="F-255 F-256"><th scope="row">3D volume rendering</th><td>Supported</td><td>Composite orthographic rays on the GPU</td><td><span class="viewer-state part">Partial</span>Orbit, pan, zoom, reset, opacity and colour presets, ambient and diffuse shading, and patient-space clipping for admitted monochrome volumes</td><td class="delivery">S50: F-255, F-256</td></tr>
-    <tr data-features="F-256"><th scope="row">Volume opacity, shading and clipping</th><td>Supported APIs</td><td>Built</td><td><span class="viewer-state part">Partial</span>Flat and Ramp opacity, Grayscale and RGB Stops colour, ambient and diffuse shading, and up to six patient-space clip planes for admitted monochrome 3D volumes. Requires WebGPU or WebGL2. The CPU tier keeps the acquired view.</td><td class="delivery">S50: F-256</td></tr>
-    <tr data-features="F-251"><th scope="row">Labelmap, contour and surface segmentation display</th><td>Supported</td><td>Rendering built</td><td><span class="viewer-state part">Partial</span>Native BINARY SEG, RT Structure Set contours and admitted triangle-based Surface Segmentation on local acquired stacks and MPR planes at zero slab thickness. Opaque 3D surfaces use WebGPU or WebGL2. The CPU fallback supports planar overlays. A fetched DICOMweb segmentation object can outline a compatible local MPR plane. Named refusals cover unsupported representations and geometry.</td><td class="delivery">S50: F-251</td></tr>
-    <tr data-features="F-264"><th scope="row">Segmentation editing and interchange</th><td>Tools and adapters supported</td><td>Tool and format foundations built</td><td><span class="viewer-state part">Partial</span>Edit a working BINARY segmentation on a local acquired stack, undo its edits in order with annotation changes, and download a DICOM SEG you can reopen as an overlay. Native editing and export use the same path for each graphics tier. The 1:1 display mode, DICOMweb, MPR, 3D, RT Structure Set and Surface Segmentation remain read-only.</td><td class="delivery">S50: F-264</td></tr>
+    <tr data-features="F-203" data-workflow="multiplanar-reconstruction"><th scope="row">Orthographic and oblique MPR</th><td>Supported volume viewports</td><td>Built, CPU MPR included</td><td><span class="viewer-state part">Partial</span>MPR preset and per-cell plane modes on Images over local and bounded DICOMweb series, with the browser evidence case examples/folder-viewer/tests/browser/mpr.mjs. The selected remote instance is reused, identities and geometry are validated, and failed entry keeps the remote stack. On the local route the series is held twice, the worker's resident volume and the native held cache's slices beside it
+      <details data-workflow-details>
+        <summary>DICOMweb MPR route</summary>
+        <ul>
+          <li data-workflow-leaf="mpr-dicomweb" data-delivery="partial">
+            <strong data-workflow-name>Open a DICOMweb series in MPR</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="dicomweb">DICOMweb</span>. Choose a new plane on a compatible, displayed DICOMweb series.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="available">Tier A <span data-tier-label>Available</span>. <span data-tier-reason>The sagittal plane appeared on the WebGPU canvas with the DICOMweb source held.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGL2 result is qualified for this route.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No CPU result is qualified for this route.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Open a DICOMweb series in MPR</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+
+      <details data-workflow-details>
+        <summary>Additional workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="mpr-local" data-delivery="partial">
+            <strong data-workflow-name>Open a local series in MPR</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Choose an acquired or named plane for a compatible local series.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="available">Tier A <span data-tier-label>Available</span>. <span data-tier-reason>The WebGPU worker drew the Coronal plane from the tested local stack.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying CPU result is recorded for this route in this inventory.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Open a local series in MPR</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="mpr-preset" data-delivery="partial">
+            <strong data-workflow-name>Open the MPR preset</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="dicomweb">DICOMweb</span> and <span data-workflow-source="local">Local</span>. Use the preset on an admitted local or DICOMweb series.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="available">Tier A <span data-tier-label>Available</span>. <span data-tier-reason>The DICOMweb preset presented all three named planes on the tested WebGPU route.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>The Folder preset presented all three named planes on the tested CPU route.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Open the MPR preset</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S50: F-203</td></tr>
+    <tr data-features="F-253" data-workflow="thick-slab-viewing"><th scope="row">MIP, MinIP and average slabs</th><td>Supported GPU blend modes</td><td>GPU reductions built</td><td><span class="viewer-state part">Partial</span>Thickness and Blend controls in every MPR mode over local and bounded DICOMweb series, drawn by the volume worker through the slab pass, with browser evidence in examples/folder-viewer/tests/browser/slab.mjs and mpr.mjs. The four slab blends use the GPU. The CPU keeps the centre plane if thickness above 0 mm is refused. Labelmap edge projection has its own scope
+      <details data-workflow-details>
+        <summary>Workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="mpr-thick-slab" data-delivery="partial">
+            <strong data-workflow-name>Change slab thickness and blend</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="dicomweb">DICOMweb</span> and <span data-workflow-source="local">Local</span>. Use a compatible local or DICOMweb volume. The exact tier results below distinguish these sources.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="available">Tier A <span data-tier-label>Available</span>. <span data-tier-reason>All four blends were observed on compatible local and DICOMweb WebGPU axial volumes.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="unavailable">Tier C <span data-tier-label>Unavailable</span>. <span data-tier-reason>A forced local CPU check preserved the centre plane and refused thickness above 0 mm. The DICOMweb route is unmeasured.</span> <code data-tier-refusal>tier-c-unavailable</code> · <span data-tier-mode>Forced refusal</span>.</li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Change slab thickness and blend</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S49: F-253</td></tr>
+    <tr data-features="F-254" data-workflow="volume-fusion"><th scope="row">PET/CT and multi-volume fusion</th><td>Supported</td><td>GPU fusion built</td><td><span class="viewer-state part">Partial</span>Two volumes on a common acquired or named MPR plane
+      <details data-workflow-details>
+        <summary>Local fusion routes</summary>
+        <ul>
+          <li data-workflow-leaf="fusion-local-local" data-delivery="partial">
+            <strong data-workflow-name>Fuse two local series</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Choose an admitted overlay for the active cell. The other acquired cell stays independent.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="available">Tier A <span data-tier-label>Available</span>. <span data-tier-reason>Two resident local series fused on WebGPU.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>Ordinary Tier B remains unmeasured. Local fusion passed on physical WebGL2 with WebGPU disabled for the check.</span></li>
+              <li data-workflow-tier="C" data-state="unavailable">Tier C <span data-tier-label>Unavailable</span>. <span data-tier-reason>A forced CPU check refused fusion and kept the acquired image.</span> <code data-tier-refusal>tier-c-unavailable</code> · <span data-tier-mode>Forced refusal</span>.</li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Fuse two local series</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="fusion-presentation-controls" data-delivery="partial">
+            <strong data-workflow-name>Change local fusion opacity</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Adjust opacity while the same two local series remain resident.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="available">Tier A <span data-tier-label>Available</span>. <span data-tier-reason>Changing opacity repainted the fusion on WebGPU.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>Ordinary Tier B remains unmeasured. Changing opacity repainted the fusion on physical WebGL2 with WebGPU disabled for the check.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No CPU result is qualified for this route.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Change local fusion opacity</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+
+      <details data-workflow-details>
+        <summary>Additional workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="fusion-dicomweb-overlay" data-delivery="partial">
+            <strong data-workflow-name>Fuse a DICOMweb overlay onto a local volume</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="dicomweb">DICOMweb</span>. Choose an admitted DICOMweb overlay for a compatible local base. The qualified local-to-local fusion case does not cover this pairing.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="available">Tier A <span data-tier-label>Available</span>. <span data-tier-reason>The DICOMweb overlay fused with its local base on WebGPU.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying CPU result is recorded for this route in this inventory.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Fuse a DICOMweb overlay onto a local volume</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S50: F-254</td></tr>
+    <tr data-features="F-255 F-256" data-workflow="volume-rendering"><th scope="row">3D volume rendering</th><td>Supported</td><td>Composite orthographic rays on the GPU</td><td><span class="viewer-state part">Partial</span>Orbit, pan, zoom, reset, opacity and colour presets, ambient and diffuse shading, and patient-space clipping for admitted monochrome volumes
+      <details data-workflow-details>
+        <summary>3D view and camera routes</summary>
+        <ul>
+          <li data-workflow-leaf="volume-ray" data-delivery="partial">
+            <strong data-workflow-name>Open a volume in the 3D view</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span> and <span data-workflow-source="dicomweb">DICOMweb</span>. Open a compatible local or DICOMweb monochrome volume. The acquired image stays visible during loading and returns when you leave 3D.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="available">Tier A <span data-tier-label>Available</span>. <span data-tier-reason>Local and DICOMweb 3D entry both settled on WebGPU.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGL2 result is qualified for this route.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No CPU result is qualified for this route.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Open a volume in the 3D view</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="volume-ray-camera" data-delivery="partial">
+            <strong data-workflow-name>Move and reset the local 3D camera</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Orbit, pan and zoom a settled 3D view, then reset to its fitted view.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="available">Tier A <span data-tier-label>Available</span>. <span data-tier-reason>Each gesture repainted the same WebGPU volume. Reset restored the fitted bitmap.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGL2 result is qualified for this route.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No CPU result is qualified for this route.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Move and reset the local 3D camera</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S50: F-255, F-256</td></tr>
+    <tr data-features="F-256" data-workflow="volume-appearance"><th scope="row">Volume opacity, shading and clipping</th><td>Supported APIs</td><td>Built</td><td><span class="viewer-state part">Partial</span>Flat and Ramp opacity, Grayscale and RGB Stops colour, ambient and diffuse shading, and up to six patient-space clip planes for admitted monochrome 3D volumes. Requires WebGPU or WebGL2. The CPU tier keeps the acquired view.
+      <details data-workflow-details>
+        <summary>Workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="ray-opacity-colour" data-delivery="partial">
+            <strong data-workflow-name>Change 3D opacity and colour</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Choose Flat or Ramp opacity and Grayscale or RGB Stops colour on an admitted local monochrome volume.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="available">Tier A <span data-tier-label>Available</span>. <span data-tier-reason>Local WebGPU showed the Ramp and RGB Stops changes and restored the original bitmap.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying CPU result is recorded for this route in this inventory.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Change 3D opacity and colour</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="ray-ambient-diffuse" data-delivery="partial">
+            <strong data-workflow-name>Adjust 3D ambient and diffuse shading</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Use the shading controls on an admitted local monochrome volume. Ambient and Diffuse have separate local WebGPU observations.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="available">Tier A <span data-tier-label>Available</span>. <span data-tier-reason>Local WebGPU darkened the canvas when Ambient changed. A separate calibrated gradient changed with Diffuse at 0.25 and 0.5 and restored when Diffuse returned to zero.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying CPU result is recorded for this route in this inventory.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Adjust 3D ambient and diffuse shading</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="ray-patient-clipping" data-delivery="partial">
+            <strong data-workflow-name>Clip a local 3D volume in patient space</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Add, flip or remove a supported clip plane on an admitted local monochrome volume.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="available">Tier A <span data-tier-label>Available</span>. <span data-tier-reason>Local WebGPU showed the patient-space clip, flipped it and restored the unclipped bitmap.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying CPU result is recorded for this route in this inventory.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Clip a local 3D volume in patient space</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S50: F-256</td></tr>
+    <tr data-features="F-251" data-workflow="segmentation-display"><th scope="row">Labelmap, contour and surface segmentation display</th><td>Supported</td><td>Rendering built</td><td><span class="viewer-state part">Partial</span>Native BINARY SEG, RT Structure Set contours and admitted triangle-based Surface Segmentation on local acquired stacks and MPR planes at zero slab thickness. Opaque 3D surfaces use WebGPU or WebGL2. The CPU fallback supports planar overlays. A fetched DICOMweb segmentation object can outline a compatible local MPR plane. Named refusals cover unsupported representations and geometry.
+      <details data-workflow-details>
+        <summary>Segmentation display routes</summary>
+        <ul>
+          <li data-workflow-leaf="segmentation-acquired-binary" data-delivery="partial">
+            <strong data-workflow-name>Display BINARY SEG on an acquired stack</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Apply a compatible BINARY SEG with fill or outline. Clear restores the acquired image.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGPU result is qualified for this route.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGL2 result is qualified for this route.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>Fill and clear were observed on the native CPU canvas.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Acquired BINARY SEG</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="segmentation-mpr-planar" data-delivery="partial">
+            <strong data-workflow-name>Display RT Structure Set contours on MPR planes</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Use a supported RT Structure Set on axial and coronal planes at zero slab thickness.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGPU result is qualified for this route.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGL2 result is qualified for this route.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>Outline and clear were observed on the CPU plane.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Planar RT Structure Set outlines</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+
+      <details data-workflow-details>
+        <summary>Additional workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="segmentation-acquired-contour" data-delivery="partial">
+            <strong data-workflow-name>Display RT Structure Set contours on an acquired stack</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Apply a compatible local RT Structure Set. The outline follows the referenced acquired image.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>The CPU canvas drew the referenced local contours and restored the base after Clear.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Display RT Structure Set contours on an acquired stack</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="segmentation-acquired-surface" data-delivery="partial">
+            <strong data-workflow-name>Display a Surface Segmentation outline on an acquired stack</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Apply an admitted local Surface Segmentation to a compatible acquired image. Step off the plane or clear the overlay to restore the base view.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>The local CPU canvas showed the outline, cleared off plane, restored it on return and cleared it on command.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Display a Surface Segmentation outline on an acquired stack</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="segmentation-mpr-opaque-surface" data-delivery="partial">
+            <strong data-workflow-name>Show opaque surfaces in MPR</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Display admitted local triangle-based Surface Segmentation with a compatible GPU. CPU planar outlines have their own route.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="available">Tier A <span data-tier-label>Available</span>. <span data-tier-reason>The selected physical WebGPU path drew the admitted opaque surface on the local volume.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying CPU result is recorded for this route in this inventory.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Show opaque surfaces in MPR</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="segmentation-mpr-remote-outline" data-delivery="partial">
+            <strong data-workflow-name>Outline a DICOMweb segmentation on a local MPR plane</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="dicomweb">DICOMweb</span>. The overlay object comes from DICOMweb. The compatible base volume remains local.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="available">Tier A <span data-tier-label>Available</span>. <span data-tier-reason>A matching DICOMweb SEG outline drew and cleared on the tested local axial WebGPU plane.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying CPU result is recorded for this route in this inventory.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Outline a DICOMweb segmentation on a local MPR plane</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S50: F-251</td></tr>
+    <tr data-features="F-264" data-workflow="segmentation-editing"><th scope="row">Segmentation editing and interchange</th><td>Tools and adapters supported</td><td>Tool and format foundations built</td><td><span class="viewer-state part">Partial</span>Edit a working BINARY segmentation on a local acquired stack, undo its edits in order with annotation changes, and download a DICOM SEG you can reopen as an overlay. Native editing and export use the same path for each graphics tier. The 1:1 display mode, DICOMweb, MPR, 3D, RT Structure Set and Surface Segmentation remain read-only.
+      <details data-workflow-details>
+        <summary>Local segmentation editing routes</summary>
+        <ul>
+          <li data-workflow-leaf="segmentation-edit-acquired" data-delivery="partial">
+            <strong data-workflow-name>Edit a local acquired segmentation</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Brush a local acquired stack and undo edits in the same history as image marks.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGPU result is qualified for this route.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGL2 result is qualified for this route.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>Edits and undo settled on a local CPU canvas.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Edit a local acquired segmentation</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="segmentation-export-reimport" data-delivery="partial">
+            <strong data-workflow-name>Export and reopen a BINARY SEG</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Download the current segmentation and reopen it on its source stack for display and further editing.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGPU result is qualified for this route.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGL2 result is qualified for this route.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>The native export and reopened overlay were observed on the local CPU canvas.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Export and reopen a BINARY SEG</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S50: F-264</td></tr>
   </tbody>
   <tbody>
     <tr class="group"><th colspan="5" scope="rowgroup">Study workflows and interoperability</th></tr>
-    <tr data-features="F-257"><th scope="row">Prior studies and hanging layouts</th><td>Host application workflow</td><td>Source and layout foundations</td><td><span class="viewer-state part">Manual reading cells</span><a href="/use#prior-studies">Search and display Current and Prior</a></td><td class="delivery">S50: F-257</td></tr>
-    <tr data-features="F-245"><th scope="row">DICOMweb sources</th><td>Loaders and metadata APIs</td><td>Client APIs built</td><td><span class="viewer-state part">Partial</span>The viewer searches studies, series and instances over DICOMweb and fetches one instance the native backend validates, Display shows the fetched instance in the active cell through the browser workers, and local folders open as before</td><td class="delivery">S47: F-245, AC8 in S49</td></tr>
-    <tr data-features="F-249"><th scope="row">Metadata browser</th><td>Metadata APIs. Browser UI belongs to the host</td><td>Typed metadata and row walk built</td><td><span class="viewer-state done">Implemented</span>The Headers sheet of a local file or of a displayed DICOMweb instance lists every element, sequence items indented by depth, with a VM column, private creators, character set notices and visible caps, and its filter walks each match. A DICOMweb instance's rows come from the parse the decode worker kept when it staged the instance, so opening Headers needs no additional fetch</td><td class="delivery">S48: F-249</td></tr>
-    <tr data-features="F-250"><th scope="row">Metadata compare and copy</th><td>Host application workflow</td><td>Metadata foundations built</td><td><span class="viewer-state done">Implemented</span>Two local instances compare row by row, and Copy tag, Copy A value, Copy B value and Copy comparison put the results on the clipboard. Copy deliberately places patient attributes on the system clipboard, readable by other applications, only on user click. A copy from Copy tag, Copy A value or Copy B value is the text the table shows: a long value is clipped at 1024 characters with " [truncated]", and bulk data shows as a byte count, so a copy is not the full stored value, and Copy comparison carries the same shown values. Copy comparison writes a backslash as two backslashes and a tab, carriage return or line feed as <code>\t</code>, <code>\r</code> or <code>\n</code>, so every value keeps its own column. Either side with a notice row, a row cap, a depth cap or an out-of-order stream, including a prepared video source, is refused as incomplete, file meta is not compared, Pixel Data is never compared, a remote frame is refused by name, and DS and IS values compare as text, not as numbers</td><td class="delivery">S48: F-250</td></tr>
-    <tr data-features="F-205"><th scope="row">Preferences</th><td>Configurable APIs. Persistence belongs to the host</td><td>No preference API. The folder viewer keeps five validated choices, with named refusals</td><td><span class="viewer-state part">Partial</span>Per-key tool bindings and hanging layouts remain</td><td class="delivery">S47: F-205</td></tr>
-    <tr><th scope="row">SR measurements and key images</th><td>Adapters and host workflow</td><td>Read and write built</td><td><span class="viewer-state done">Implemented</span>Save marks and reopen SR/KOS in the viewer</td><td class="delivery">S46 preview</td></tr>
-    <tr data-features="F-258"><th scope="row">Rendered capture and further document exports</th><td>Adapters and host workflow, format-dependent</td><td>Document APIs built</td><td><span class="viewer-state done">Implemented</span>SR/KOS and rendered Secondary Capture from settled stacks and supported volume views</td><td class="delivery">S50: F-258</td></tr>
-    <tr data-features="F-202"><th scope="row">Browser worker decode and render</th><td>DICOM worker decode supported</td><td>Fetch, hand-off and pool built</td><td><span class="viewer-state part">Partial</span>Display draws a fetched DICOMweb instance in the active cell through the browser decode and render workers. Local folders decode in the local process. Video uses the separate hybrid route below. Against the reference's DICOM worker decode this route runs one decode worker where the reference pools hardwareConcurrency / 2 decode workers (carried from the earlier read, not re-verified), holds one staged instance at a time where the reference streams instances, prefetches nothing worker-side, rasterizes on the CPU with no GPU path, bounds its resolved-kind sample buffer at 64 MiB, offers no readout, measurement, links or annotations on the remote frame, and refuses window controls on a colour frame. Window functions are compared by their value strings, never by enum index. The decode side applies an ICC profile inside the ICC.1:2022 matrix and tone-curve subset, a profile outside it draws device RGB while the panel names the kind with the local route's sentence, and a frame whose own window was refused draws at the displaying cell's request window, its chosen override or preset, or is refused with the code window when the cell holds none. The preset's pair draws through each route's own quantizer, the remote route's 1024-wide ramp and the local route's nearest rounding, which over the preset twin's 150 stored values differ by at most one code, on 13 of them. The remote route has no series window pooling</td><td class="delivery">S49: F-202</td></tr>
-    <tr data-features="F-241 F-242"><th scope="row">DICOM video</th><td>Video viewport with browser codec limits</td><td>Browser worker decode, conversion and exact sample API</td><td><span class="viewer-state part">Partial</span>H.264 and supported HEVC MP4/MPEG-TS playback and exact samples are implemented. The macOS viewer can use VideoToolbox for H.264 and HEVC, including Main 10 on supported hardware. Browser and output-format limits are named. A local MPEG-2 file plays in the folder viewer through the Rust MPEG-2 decoder in the local process, in MP4, MPEG-TS, a program stream, a bare PES or an elementary stream. A MONOCHROME2 MPEG-2 file displays in the folder viewer, the page adopts its one-channel reply and draws the Y plane through the monochrome chain. An MP4 whose container colour box contradicts its MPEG-2 stream, and a colour MPEG-2 file of odd visible size, are refused by name. The decoder's own refusals are named too: a profile other than Main, a level identification above High, 4:2:2 or 4:4:4 chroma, a sequence_scalable_extension, a size above its level's bound, and a corrupt slice, which is refused with the last good frame kept. MPEG-2 in @ocelli/core decodes through the separate MPEG-2 module built by bin/ocelli.sh wasm-mpeg2. An MPEG-2 stream names it by the mpeg2ModuleUrl option, and an MPEG-2 instance or DICOMweb input is opened with it as the moduleUrl option. A MONOCHROME2 MPEG-2 instance plays in @ocelli/core, and its readValue and regionStatistics queries are refused as unavailable. A raw stream open has no instance declarations, so it is treated as YBR_PARTIAL_420 and its photometric reads so. Open a MONOCHROME2 file as an instance to draw its Y plane. Browser-library Main 10 verification carries to S50 and requires readable 10-bit output</td><td class="delivery">S49: F-241<br>S50: F-242</td></tr>
+    <tr data-features="F-257" data-workflow="prior-study-reading"><th scope="row">Prior studies and hanging layouts</th><td>Host application workflow</td><td>Source and layout foundations</td><td><span class="viewer-state part">Manual reading cells</span><a href="/use#prior-studies">Search and display Current and Prior</a>
+      <details data-workflow-details>
+        <summary>Prior study routes</summary>
+        <ul>
+          <li data-workflow-leaf="prior-search" data-delivery="partial">
+            <strong data-workflow-name>Search and page through prior studies</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="dicomweb">DICOMweb</span>. Searches use the configured endpoint and its date and modality filters.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="not-applicable">Tier A <span data-tier-label>Not applicable</span>. <span data-tier-reason>The search case does not draw through a GPU tier.</span></li>
+              <li data-workflow-tier="B" data-state="not-applicable">Tier B <span data-tier-label>Not applicable</span>. <span data-tier-reason>The search case does not draw through a GPU tier.</span></li>
+              <li data-workflow-tier="C" data-state="not-applicable">Tier C <span data-tier-label>Not applicable</span>. <span data-tier-reason>The search case does not draw an image.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Prior search and paging</span>. <span data-reference-reason>No paired search and paging observation is qualified.</span></p>
+          </li>
+          <li data-workflow-leaf="prior-two-cell-reading" data-delivery="partial">
+            <strong data-workflow-name>Display Current and Prior in separate cells</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="dicomweb">DICOMweb</span>. Choose Current or Prior and prepare each remote display separately.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGPU drawing observation is qualified for this route.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGL2 drawing observation is qualified for this route.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>Current and Prior settled in separate DICOMweb cells on the CPU canvas.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Independent Current and Prior displays</span>. <span data-reference-reason>No paired two-cell reading observation is qualified.</span></p>
+          </li>
+          <li data-workflow-leaf="prior-retire-reopen" data-delivery="partial">
+            <strong data-workflow-name>Close a prior display and reopen it</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="dicomweb">DICOMweb</span>. Show local releases that cell’s remote display.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGPU release and reopen observation is qualified for this route.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGL2 release and reopen observation is qualified for this route.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>Closing the prior display released it, and reopening settled on the CPU canvas.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Prior release and reopen</span>. <span data-reference-reason>No paired release and reopen observation is qualified.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S50: F-257</td></tr>
+    <tr data-features="F-245" data-workflow="dicomweb-sources"><th scope="row">DICOMweb sources</th><td>Loaders and metadata APIs</td><td>Client APIs built</td><td><span class="viewer-state part">Partial</span>The viewer searches studies, series and instances over DICOMweb and fetches one instance the native backend validates, Display shows the fetched instance in the active cell through the browser workers, and local folders open as before
+      <details data-workflow-details>
+        <summary>Workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="dicomweb-browse-hierarchy" data-delivery="partial">
+            <strong data-workflow-name>Browse the DICOMweb hierarchy</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="dicomweb">DICOMweb</span>. Search studies, series and instances using an admitted DICOMweb endpoint.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="not-applicable">Tier A <span data-tier-label>Not applicable</span>. <span data-tier-reason>Searching and selecting a DICOMweb result does not use a raster renderer.</span></li>
+              <li data-workflow-tier="B" data-state="not-applicable">Tier B <span data-tier-label>Not applicable</span>. <span data-tier-reason>Searching and selecting a DICOMweb result does not use a raster renderer.</span></li>
+              <li data-workflow-tier="C" data-state="not-applicable">Tier C <span data-tier-label>Not applicable</span>. <span data-tier-reason>Searching and selecting a DICOMweb result does not use a raster renderer.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Browse the DICOMweb hierarchy</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="remote-return-local" data-delivery="partial">
+            <strong data-workflow-name>Return from a remote display to the local image</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="dicomweb">DICOMweb</span>. Use the local return action for the active DICOMweb cell.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>The tested DICOMweb CPU display returned to the held Synthetic image with matching canvas pixels.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Return from a remote display to the local image</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S47: F-245, AC8 in S49</td></tr>
+    <tr data-features="F-249" data-workflow="metadata-headers"><th scope="row">Metadata browser</th><td>Metadata APIs. Browser UI belongs to the host</td><td>Typed metadata and row walk built</td><td><span class="viewer-state done">Implemented</span>The Headers sheet of a local file or of a displayed DICOMweb instance lists every element, sequence items indented by depth, with a VM column, private creators, character set notices and visible caps, and its filter walks each match. A DICOMweb instance's rows come from the parse the decode worker kept when it staged the instance, so opening Headers needs no additional fetch
+      <details data-workflow-details>
+        <summary>Workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="headers-local" data-delivery="partial">
+            <strong data-workflow-name>Read and search local instance attributes</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Open Headers on a local instance and inspect the displayed rows.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="not-applicable">Tier A <span data-tier-label>Not applicable</span>. <span data-tier-reason>Reading and searching DICOM attributes does not depend on a raster renderer.</span></li>
+              <li data-workflow-tier="B" data-state="not-applicable">Tier B <span data-tier-label>Not applicable</span>. <span data-tier-reason>Reading and searching DICOM attributes does not depend on a raster renderer.</span></li>
+              <li data-workflow-tier="C" data-state="not-applicable">Tier C <span data-tier-label>Not applicable</span>. <span data-tier-reason>Reading and searching DICOM attributes does not depend on a raster renderer.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Read and search local instance attributes</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="headers-remote" data-delivery="partial">
+            <strong data-workflow-name>Read and search DICOMweb instance attributes</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="dicomweb">DICOMweb</span>. Open Headers on a displayed DICOMweb instance and inspect its retained metadata.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="not-applicable">Tier A <span data-tier-label>Not applicable</span>. <span data-tier-reason>Reading and searching the retained DICOM attributes does not depend on a raster renderer.</span></li>
+              <li data-workflow-tier="B" data-state="not-applicable">Tier B <span data-tier-label>Not applicable</span>. <span data-tier-reason>Reading and searching the retained DICOM attributes does not depend on a raster renderer.</span></li>
+              <li data-workflow-tier="C" data-state="not-applicable">Tier C <span data-tier-label>Not applicable</span>. <span data-tier-reason>Reading and searching the retained DICOM attributes does not depend on a raster renderer.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Read and search DICOMweb instance attributes</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S48: F-249</td></tr>
+    <tr data-features="F-250" data-workflow="metadata-comparison"><th scope="row">Metadata compare and copy</th><td>Host application workflow</td><td>Metadata foundations built</td><td><span class="viewer-state done">Implemented</span>Two local instances compare row by row, and Copy tag, Copy A value, Copy B value and Copy comparison put the results on the clipboard. Copy deliberately places patient attributes on the system clipboard, readable by other applications, only on user click. A copy from Copy tag, Copy A value or Copy B value is the text the table shows: a long value is clipped at 1024 characters with " [truncated]", and bulk data shows as a byte count, so a copy is not the full stored value, and Copy comparison carries the same shown values. Copy comparison writes a backslash as two backslashes and a tab, carriage return or line feed as <code>\t</code>, <code>\r</code> or <code>\n</code>, so every value keeps its own column. Either side with a notice row, a row cap, a depth cap or an out-of-order stream, including a prepared video source, is refused as incomplete, file meta is not compared, Pixel Data is never compared, a remote frame is refused by name, and DS and IS values compare as text, not as numbers
+      <details data-workflow-details>
+        <summary>Workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="headers-compare" data-delivery="partial">
+            <strong data-workflow-name>Compare attributes in two local instances</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Pick two local instances and compare the attributes shown in Headers.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="not-applicable">Tier A <span data-tier-label>Not applicable</span>. <span data-tier-reason>Comparing the displayed attributes does not use a raster renderer.</span></li>
+              <li data-workflow-tier="B" data-state="not-applicable">Tier B <span data-tier-label>Not applicable</span>. <span data-tier-reason>Comparing the displayed attributes does not use a raster renderer.</span></li>
+              <li data-workflow-tier="C" data-state="not-applicable">Tier C <span data-tier-label>Not applicable</span>. <span data-tier-reason>Comparing the displayed attributes does not use a raster renderer.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Compare attributes in two local instances</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="headers-explicit-copy" data-delivery="partial">
+            <strong data-workflow-name>Copy a displayed attributes comparison</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Use the explicit Copy action to copy the displayed text to the system clipboard.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="not-applicable">Tier A <span data-tier-label>Not applicable</span>. <span data-tier-reason>Copying the comparison text does not use a raster renderer.</span></li>
+              <li data-workflow-tier="B" data-state="not-applicable">Tier B <span data-tier-label>Not applicable</span>. <span data-tier-reason>Copying the comparison text does not use a raster renderer.</span></li>
+              <li data-workflow-tier="C" data-state="not-applicable">Tier C <span data-tier-label>Not applicable</span>. <span data-tier-reason>Copying the comparison text does not use a raster renderer.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Copy a displayed attributes comparison</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S48: F-250</td></tr>
+    <tr data-features="F-205" data-workflow="viewer-settings"><th scope="row">Preferences</th><td>Configurable APIs. Persistence belongs to the host</td><td>No preference API. The folder viewer keeps five validated choices, with named refusals</td><td><span class="viewer-state part">Partial</span>Per-key tool bindings and hanging layouts remain
+      <details data-workflow-details>
+        <summary>Workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="viewer-preferences" data-delivery="partial">
+            <strong data-workflow-name>Save viewer preferences</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Choose and reopen a profile at the same viewer address. The persisted choices are scoped to that viewer.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="not-applicable">Tier A <span data-tier-label>Not applicable</span>. <span data-tier-reason>Saving and reopening a preference does not depend on a raster renderer.</span></li>
+              <li data-workflow-tier="B" data-state="not-applicable">Tier B <span data-tier-label>Not applicable</span>. <span data-tier-reason>Saving and reopening a preference does not depend on a raster renderer.</span></li>
+              <li data-workflow-tier="C" data-state="not-applicable">Tier C <span data-tier-label>Not applicable</span>. <span data-tier-reason>Saving and reopening a preference does not depend on a raster renderer.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Save viewer preferences</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="viewer-stored-window-preset" data-delivery="partial">
+            <strong data-workflow-name>Recall a stored window preset</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Apply a saved preset to a compatible local image. Preset persistence and painted output are separate checks.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>The stored Lung preset produced the expected CPU preview and canvas pixels on the tested local frame.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Recall a stored window preset</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S47: F-205</td></tr>
+    <tr data-features="F-263" data-workflow="sr-measurements-key-images"><th scope="row">SR measurements and key images</th><td>Adapters and host workflow</td><td>Read and write built</td><td><span class="viewer-state done">Implemented</span>Save marks and reopen SR/KOS in the viewer
+      <details data-workflow-details>
+        <summary>Workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="measurement-documents-save-reopen" data-delivery="partial">
+            <strong data-workflow-name>Save and reopen local measurements</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Save supported measurements and reopen them against the same source study.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="not-applicable">Tier A <span data-tier-label>Not applicable</span>. <span data-tier-reason>Saving and reopening the tested SR restores its annotations independently of the image renderer.</span></li>
+              <li data-workflow-tier="B" data-state="not-applicable">Tier B <span data-tier-label>Not applicable</span>. <span data-tier-reason>Saving and reopening the tested SR restores its annotations independently of the image renderer.</span></li>
+              <li data-workflow-tier="C" data-state="not-applicable">Tier C <span data-tier-label>Not applicable</span>. <span data-tier-reason>Saving and reopening the tested SR restores its annotations independently of the image renderer.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Save and reopen local measurements</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S46 preview</td></tr>
+    <tr data-features="F-258" data-workflow="rendered-capture-documents"><th scope="row">Rendered capture and further document exports</th><td>Adapters and host workflow, format-dependent</td><td>Document APIs built</td><td><span class="viewer-state done">Implemented</span>SR/KOS and rendered Secondary Capture from settled stacks and supported volume views
+      <details data-workflow-details>
+        <summary>Capture and document routes</summary>
+        <ul>
+          <li data-workflow-leaf="capture-local-stack" data-delivery="partial">
+            <strong data-workflow-name>Capture a local stack frame</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Capture a settled monochrome or RGB image as Secondary Capture.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGPU result is qualified for this route.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGL2 result is qualified for this route.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>Both monochrome and RGB were observed on the native CPU canvas.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Local stack Secondary Capture</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="capture-remote-stack" data-delivery="partial">
+            <strong data-workflow-name>Capture a DICOMweb stack frame</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="dicomweb">DICOMweb</span>. Capture the settled remote display as Secondary Capture.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGPU result is qualified for this route.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGL2 result is qualified for this route.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>The captured pixels matched the settled DICOMweb CPU canvas.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>DICOMweb stack Secondary Capture</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="capture-volume" data-delivery="partial">
+            <strong data-workflow-name>Capture a settled volume view</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span> and <span data-workflow-source="dicomweb">DICOMweb</span>. Download a DICOM Secondary Capture from a settled local axial plane or a supported DICOMweb axial or 3D view.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="available">Tier A <span data-tier-label>Available</span>. <span data-tier-reason>The DICOMweb export matched the WebGPU-rendered plane and 3D view.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGL2 result is qualified for this route.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>The captured pixels and held source matched the CPU axial plane.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Volume-view DICOM Secondary Capture</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="documents-workflow" data-delivery="partial">
+            <strong data-workflow-name>Save and reopen SR and KOS</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Save a measurement or key image and reopen it on its source study.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="not-applicable">Tier A <span data-tier-label>Not applicable</span>. <span data-tier-reason>The saved document and reopened marks were checked independently of the raster provider.</span></li>
+              <li data-workflow-tier="B" data-state="not-applicable">Tier B <span data-tier-label>Not applicable</span>. <span data-tier-reason>The saved document and reopened marks were checked independently of the raster provider.</span></li>
+              <li data-workflow-tier="C" data-state="not-applicable">Tier C <span data-tier-label>Not applicable</span>. <span data-tier-reason>The saved document and reopened marks were checked independently of the raster provider.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>SR and KOS save and reopen</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S50: F-258</td></tr>
+    <tr data-features="F-202 F-245" data-workflow="remote-worker-viewing"><th scope="row">Browser worker decode and render</th><td>DICOM worker decode supported</td><td>Fetch, hand-off and pool built</td><td><span class="viewer-state part">Partial</span>Display draws a fetched DICOMweb instance in the active cell through the browser decode and render workers. Local folders decode in the local process. Video uses the separate hybrid route below. Against the reference's DICOM worker decode this route runs one decode worker where the reference pools hardwareConcurrency / 2 decode workers (carried from the earlier read, not re-verified), holds one staged instance at a time where the reference streams instances, prefetches nothing worker-side, rasterizes on the CPU with no GPU path, bounds its resolved-kind sample buffer at 64 MiB, offers no readout, measurement, links or annotations on the remote frame, and refuses window controls on a colour frame. Window functions are compared by their value strings, never by enum index. The decode side applies an ICC profile inside the ICC.1:2022 matrix and tone-curve subset, a profile outside it draws device RGB while the panel names the kind with the local route's sentence, and a frame whose own window was refused draws at the displaying cell's request window, its chosen override or preset, or is refused with the code window when the cell holds none. The preset's pair draws through each route's own quantizer, the remote route's 1024-wide ramp and the local route's nearest rounding, which over the preset twin's 150 stored values differ by at most one code, on 13 of them. The remote route has no series window pooling
+      <details data-workflow-details>
+        <summary>Workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="remote-worker-display" data-delivery="partial">
+            <strong data-workflow-name>Display a frame through the DICOMweb workers</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="dicomweb">DICOMweb</span>. Display a staged remote instance in the active cell.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>The CPU worker drew the first frame of the staged Enhanced CT instance in the tested DICOMweb case.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Display a frame through the DICOMweb workers</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="remote-worker-release" data-delivery="partial">
+            <strong data-workflow-name>Close a worker-owned remote display</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="dicomweb">DICOMweb</span>. Return the active cell to its local display and retire the remote session.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>Show local retired both worker leases and released one resident CPU render surface in the tested DICOMweb case.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Close a worker-owned remote display</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S49: F-202</td></tr>
+    <tr data-features="F-241 F-242" data-workflow="dicom-video"><th scope="row">DICOM video</th><td>Video viewport with browser codec limits</td><td>Browser worker decode, conversion and exact sample API</td><td><span class="viewer-state part">Partial</span>H.264 and supported HEVC MP4/MPEG-TS playback and exact samples are implemented. The macOS viewer can use VideoToolbox for H.264 and HEVC, including Main 10 on supported hardware. Browser and output-format limits are named. A local MPEG-2 file plays in the folder viewer through the Rust MPEG-2 decoder in the local process, in MP4, MPEG-TS, a program stream, a bare PES or an elementary stream. A MONOCHROME2 MPEG-2 file displays in the folder viewer, the page adopts its one-channel reply and draws the Y plane through the monochrome chain. An MP4 whose container colour box contradicts its MPEG-2 stream, and a colour MPEG-2 file of odd visible size, are refused by name. The decoder's own refusals are named too: a profile other than Main, a level identification above High, 4:2:2 or 4:4:4 chroma, a sequence_scalable_extension, a size above its level's bound, and a corrupt slice, which is refused with the last good frame kept. MPEG-2 in @ocelli/core decodes through the separate MPEG-2 module built by bin/ocelli.sh wasm-mpeg2. An MPEG-2 stream names it by the mpeg2ModuleUrl option, and an MPEG-2 instance or DICOMweb input is opened with it as the moduleUrl option. A MONOCHROME2 MPEG-2 instance plays in @ocelli/core, and its readValue and regionStatistics queries are refused as unavailable. A raw stream open has no instance declarations, so it is treated as YBR_PARTIAL_420 and its photometric reads so. Open a MONOCHROME2 file as an instance to draw its Y plane. Browser-library Main 10 verification carries to S50 and requires readable 10-bit output
+      <details data-workflow-details>
+        <summary>Workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="folder-video-avc" data-delivery="partial">
+            <strong data-workflow-name>Play local AVC video</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Playback is conditional on the supported transfer syntax, container and host decoder. The current named viewer gate does not cover this playback.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying CPU result is recorded for this route in this inventory.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Play local AVC video</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="folder-video-hevc" data-delivery="partial">
+            <strong data-workflow-name>Play local HEVC video</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Supported Main 8 playback depends on the container and host. The macOS folder viewer and JavaScript library are separate paths. Readable 10-bit library output in both containers remains open.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying CPU result is recorded for this route in this inventory.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Play local HEVC video</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="folder-video-mpeg2" data-delivery="partial">
+            <strong data-workflow-name>Play local MPEG-2 video</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. The native folder viewer supports admitted MPEG-2 streams. The Folder Scrubber exercises both elementary and transport streams through the local Rust decoder.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="unmeasured">Tier C <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying CPU result is recorded for this route in this inventory.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Play local MPEG-2 video</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S49: F-241<br>S50: F-242</td></tr>
   </tbody>
   <tbody>
     <tr class="group"><th colspan="5" scope="rowgroup">Additional Ocelli capabilities</th></tr>
-    <tr><th scope="row">Labelled series-percentile automatic window</th><td>Per-image range default in the tested baseline</td><td>Pooled percentile window built</td><td><span class="viewer-state done">Implemented</span>Shared series window with a labelled per-image fallback</td><td class="delivery">S46 preview</td></tr>
-    <tr data-features="F-274"><th scope="row">Window link sends the numeric window</th><td>Synchronizers supported, numeric copy not compared</td><td>Numeric window link built</td><td><span class="viewer-state done">Implemented</span>Window link copies the source's centre and width as numbers and the VOI function as a name, so linked series with different window lists show the same values</td><td class="delivery">S48: F-274</td></tr>
-    <tr data-features="F-275"><th scope="row">Pooled series window after a file changes</th><td>Per-image range default in the tested baseline</td><td>Pooled series window built</td><td><span class="viewer-state done">Implemented</span>A series with no stored window draws at one pooled automatic window, a file found changed never recomputes the window the series was drawn at and never contributes to it</td><td class="delivery">S48: F-275</td></tr>
-    <tr data-features="F-277"><th scope="row">Per-image auto window memory bounded</th><td>Not measured against the tested baseline</td><td>Bounded per-image sampling</td><td><span class="viewer-state done">Implemented</span>The local viewer reads its per-image automatic window samples directly from the decoded frame with a pool of at most 4 MiB</td><td class="delivery">S49: F-277</td></tr>
-    <tr data-features="F-280"><th scope="row">Viewer window has one owner</th><td>Not measured against the tested baseline</td><td>Single window owner built</td><td><span class="viewer-state part">Partial</span>A window choice keeps with the viewport that owns it across image moves on a local cell, and a remote cell draws each frame at that frame's own window, so a window drag there lasts until the next frame step</td><td class="delivery">S48: F-280</td></tr>
-    <tr data-features="F-260"><th scope="row">DICOM VR, VM and Type-rule findings</th><td>No corresponding report in the tested baseline</td><td>Scoped conformance report built</td><td><span class="viewer-state done">Implemented</span>Local checks badge and findings, with no file values in findings</td><td class="delivery">S46 preview<br>S50: F-260 browser-only</td></tr>
-    <tr><th scope="row">ICC matrix and tone-curve profiles</th><td>Ignored by the tested baseline</td><td>Supported subset built</td><td><span class="viewer-state done">Implemented</span>Applied profiles or a named unsupported-profile notice</td><td class="delivery">S46 preview</td></tr>
-    <tr data-features="F-259"><th scope="row">JPEG XL still images</th><td>No decoder in the tested 5.8.2 loader</td><td>Three syntaxes for supported inputs</td><td><span class="viewer-state part">Partial</span>Lossless and general JPEG XL frames draw. Supported Baseline JPEG recompressions open from a local folder or DICOMweb</td><td class="delivery">S50: F-259</td></tr>
-    <tr><th scope="row">Bounded residency and changed-file refusal</th><td>Caching supported. Identical policy is not claimed</td><td>Budgets, identity checks and release built</td><td><span class="viewer-state done">Implemented</span>Local frame reuse and changed-file notices</td><td class="delivery">S46 preview</td></tr>
+    <tr data-workflow="series-automatic-window"><th scope="row">Labelled series-percentile automatic window</th><td>Per-image range default in the tested baseline</td><td>Pooled percentile window built</td><td><span class="viewer-state done">Implemented</span>Shared series window with a labelled per-image fallback</td><td class="delivery">S46 preview</td></tr>
+    <tr data-features="F-274 F-279" data-workflow="numeric-window-link"><th scope="row">Window link sends the numeric window</th><td>Synchronizers supported, numeric copy not compared</td><td>Numeric window link built</td><td><span class="viewer-state done">Implemented</span>Window link copies the source's centre and width as numbers and the VOI function as a name, so linked series with different window lists show the same values
+      <details data-workflow-details>
+        <summary>Workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="window-link-numeric" data-delivery="partial">
+            <strong data-workflow-name>Link numeric window and level</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Copy the numeric centre and width between compatible local cells, including cells with different presets.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>The tested Folder CPU target displayed the copied numeric window on its held image.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Link numeric window and level</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S48: F-274</td></tr>
+    <tr data-features="F-275" data-workflow="changed-file-automatic-window"><th scope="row">Pooled series window after a file changes</th><td>Per-image range default in the tested baseline</td><td>Pooled series window built</td><td><span class="viewer-state done">Implemented</span>A series with no stored window draws at one pooled automatic window, a file found changed never recomputes the window the series was drawn at and never contributes to it
+      <details data-workflow-details>
+        <summary>Workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="auto-window-changed-file" data-delivery="partial">
+            <strong data-workflow-name>Update automatic window after a local file changes</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Observe the changed file in the held series. The automatic window uses frames admitted to that series.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>Reopening the folder after a change recalculated the CPU window from the admitted series frames.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Update automatic window after a local file changes</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S48: F-275</td></tr>
+    <tr data-features="F-277" data-workflow="per-image-automatic-window"><th scope="row">Per-image auto window memory bounded</th><td>Not measured against the tested baseline</td><td>Bounded per-image sampling</td><td><span class="viewer-state done">Implemented</span>The local viewer reads its per-image automatic window samples directly from the decoded frame with a pool of at most 4 MiB
+      <details data-workflow-details>
+        <summary>Workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="auto-window-per-image" data-delivery="partial">
+            <strong data-workflow-name>Use automatic windowing on an individual image</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Use the local image fallback when a whole-series window is unavailable.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>The tested Folder frame used its individual CPU window when its series window was unavailable.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Use automatic windowing on an individual image</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S49: F-277</td></tr>
+    <tr data-features="F-280" data-workflow="viewer-window-ownership"><th scope="row">Viewer window has one owner</th><td>Not measured against the tested baseline</td><td>Single window owner built</td><td><span class="viewer-state part">Partial</span>A window choice keeps with the viewport that owns it across image moves on a local cell, and a remote cell draws each frame at that frame's own window, so a window drag there lasts until the next frame step
+      <details data-workflow-details>
+        <summary>Workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="window-local-ownership" data-delivery="partial">
+            <strong data-workflow-name>Retain the active local window choice</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Change window on the active local frame while the viewer settles the latest selection.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>The new local slice kept the latest Window Level choice after the older CPU preview request ended.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Retain the active local window choice</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="window-remote-frame-policy" data-delivery="partial">
+            <strong data-workflow-name>Apply window policy while stepping a remote stack</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="dicomweb">DICOMweb</span>. Step the displayed DICOMweb stack and return to a previously viewed frame.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>The CPU renderer used each frame’s window when stepping through the tested Enhanced CT stack and returning to a cached frame.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Apply window policy while stepping a remote stack</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S48: F-280</td></tr>
+    <tr data-features="F-260" data-workflow="dicom-conformance-checks"><th scope="row">DICOM VR, VM and Type-rule findings</th><td>No corresponding report in the tested baseline</td><td>Scoped conformance report built</td><td><span class="viewer-state done">Implemented</span>Local checks badge and findings, with no file values in findings
+      <details data-workflow-details>
+        <summary>Headers Checks routes</summary>
+        <ul>
+          <li data-workflow-leaf="checks-local" data-delivery="partial">
+            <strong data-workflow-name>Check a local instance</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Open Headers and check the displayed local instance. The report shows the findings for that instance.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="not-applicable">Tier A <span data-tier-label>Not applicable</span>. <span data-tier-reason>Headers Checks reports findings independently of the raster provider.</span></li>
+              <li data-workflow-tier="B" data-state="not-applicable">Tier B <span data-tier-label>Not applicable</span>. <span data-tier-reason>Headers Checks reports findings independently of the raster provider.</span></li>
+              <li data-workflow-tier="C" data-state="not-applicable">Tier C <span data-tier-label>Not applicable</span>. <span data-tier-reason>Headers Checks reports findings independently of the raster provider.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Check a local instance</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="checks-dicomweb" data-delivery="partial">
+            <strong data-workflow-name>Check the retained DICOMweb instance</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="dicomweb">DICOMweb</span>. Open Headers on a displayed DICOMweb instance. Checks uses the retained parse when viewing another frame from that instance.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="not-applicable">Tier A <span data-tier-label>Not applicable</span>. <span data-tier-reason>Headers Checks reports findings independently of the raster provider.</span></li>
+              <li data-workflow-tier="B" data-state="not-applicable">Tier B <span data-tier-label>Not applicable</span>. <span data-tier-reason>Headers Checks reports findings independently of the raster provider.</span></li>
+              <li data-workflow-tier="C" data-state="not-applicable">Tier C <span data-tier-label>Not applicable</span>. <span data-tier-reason>Headers Checks reports findings independently of the raster provider.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Check the retained DICOMweb instance</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S46 preview<br>S50: F-260 browser-only</td></tr>
+    <tr data-workflow="image-icc-profiles"><th scope="row">ICC matrix and tone-curve profiles</th><td>Ignored by the tested baseline</td><td>Supported subset built</td><td><span class="viewer-state done">Implemented</span>Applied profiles or a named unsupported-profile notice</td><td class="delivery">S46 preview</td></tr>
+    <tr data-features="F-259" data-workflow="jpeg-xl-viewing"><th scope="row">JPEG XL still images</th><td>No decoder in the tested 5.8.2 loader</td><td>Three syntaxes for supported inputs</td><td><span class="viewer-state part">Partial</span>Lossless and general JPEG XL frames draw. Supported Baseline JPEG recompressions open from a local folder or DICOMweb
+      <details data-workflow-details>
+        <summary>DICOMweb JPEG XL route</summary>
+        <ul>
+          <li data-workflow-leaf="jpegxl-baseline-recompression-dicomweb" data-delivery="partial">
+            <strong data-workflow-name>View a recompressed JPEG Baseline frame</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="dicomweb">DICOMweb</span>. Display an admitted JPEG XL .111 frame from DICOMweb. The route reconstructs JPEG Baseline before display.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGPU result is qualified for this route.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGL2 result is qualified for this route.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>The selected DICOMweb frame settled on the CPU canvas with the expected pixels.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>View a recompressed JPEG Baseline frame</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+
+      <details data-workflow-details>
+        <summary>Additional workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="jpegxl-baseline-recompression-folder" data-delivery="partial">
+            <strong data-workflow-name>View a recompressed JPEG Baseline frame from a local folder</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Use Folder to open an admitted local monochrome or RGB JPEG XL .111 instance.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>Folder opened the native directory chooser. The selected monochrome and RGB frames settled on the CPU canvas with the expected pixels.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>View a recompressed JPEG Baseline frame from a local folder</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S50: F-259</td></tr>
+    <tr data-workflow="image-residency"><th scope="row">Bounded residency and changed-file refusal</th><td>Caching supported. Identical policy is not claimed</td><td>Budgets, identity checks and release built</td><td><span class="viewer-state done">Implemented</span>Local frame reuse and changed-file notices</td><td class="delivery">S46 preview</td></tr>
   </tbody>
   <tbody>
     <tr class="group"><th colspan="5" scope="rowgroup">Longer roadmap, not implemented advantages</th></tr>
-    <tr data-features="F-120 F-121 F-122 F-123 F-124"><th scope="row">Out-of-core and 4D volume streaming</th><td>Volume streaming exists. Matching residency/LOD guarantees need measurement</td><td>Pyramid and cache groundwork</td><td><span class="viewer-state none">Planned</span>Budgeted LOD, prefetch, eviction and time axis</td><td class="delivery">S51: F-120<br>S52: F-121, F-122<br>S53: F-123, F-124</td></tr>
-    <tr data-features="F-125 F-126 F-127 F-128 F-129 F-130 F-131"><th scope="row">GPU image-processing and segmentation kernels</th><td>Compute and algorithm coverage varies</td><td>Device-sharing groundwork</td><td><span class="viewer-state none">Planned</span>Filters, statistics and segmentation kernels with viewer controls</td><td class="delivery">S54: F-125<br>S55: F-126<br>S56: F-127<br>S57: F-128, F-131<br>S58: F-129<br>S59: F-130</td></tr>
-    <tr data-features="F-132 F-133 F-134 F-135"><th scope="row">Prompted browser AI segmentation</th><td>Browser ONNX/SAM exists in @cornerstonejs/ai</td><td>Planned</td><td><span class="viewer-state none">Planned</span>GPU-resident model integration, prompts and provenance</td><td class="delivery">S60: F-132<br>S61: F-133<br>S62: F-134<br>S64: F-135</td></tr>
-    <tr data-features="F-136 F-137 F-138"><th scope="row">Multi-monitor and per-display calibration</th><td>Examples and host integration</td><td>Foundations only</td><td><span class="viewer-state none">Planned</span>Display placement, state sync and calibration reporting</td><td class="delivery">S65: F-136<br>S66: F-137, F-138</td></tr>
-    <tr data-features="F-258 F-139 F-140 F-141 F-142"><th scope="row">Coded presentation states and annotation provenance</th><td>Adapters and annotation APIs. Exact scope varies</td><td>Annotation foundations and scoped GSPS read/apply</td><td><span class="viewer-state part">Partial</span>Apply a supported GSPS to its referenced local grayscale frame. GSPS writing, coded concepts and annotation provenance remain planned</td><td class="delivery">S50: F-258<br>S60: F-139<br>S61: F-140<br>S62: F-141<br>S63: F-142</td></tr>
-    <tr data-features="F-150 F-151 F-152 F-153"><th scope="row">Cross-target render attestation</th><td>No equivalent guarantee verified</td><td>Deterministic foundations</td><td><span class="viewer-state none">Planned</span>Output hashes and measured divergence reports</td><td class="delivery">S67: F-150<br>S65: F-151<br>S68: F-152<br>S69: F-153</td></tr>
-    <tr data-features="F-154 F-155 F-156 F-157"><th scope="row">Live collaborative reading</th><td>Host application integration</td><td>Serializable state foundation</td><td><span class="viewer-state none">Planned</span>Shared viewports, annotations, presence and transport</td><td class="delivery">S70: F-154<br>S71: F-155<br>S72: F-156<br>S73: F-157</td></tr>
-    <tr data-features="F-143 F-144 F-145 F-146 F-147 F-148 F-149"><th scope="row">Whole-slide microscopy and unified scene</th><td>WSI viewport exists</td><td>Pyramid and scene groundwork</td><td><span class="viewer-state none">Planned</span>Tiled retrieval, colour management and cross-modality scenes</td><td class="delivery">S74: F-143<br>S75: F-144<br>S76: F-145<br>S77: F-146<br>S78: F-147<br>S79: F-148<br>S80: F-149</td></tr>
+    <tr data-features="F-120 F-121 F-122 F-123 F-124" data-workflow="volume-streaming"><th scope="row">Out-of-core and 4D volume streaming</th><td>Volume streaming exists. Matching residency/LOD guarantees need measurement</td><td>Pyramid and cache groundwork</td><td><span class="viewer-state none">Planned</span>Budgeted LOD, prefetch, eviction and time axis</td><td class="delivery">S51: F-120<br>S52: F-121, F-122<br>S53: F-123, F-124</td></tr>
+    <tr data-features="F-125 F-126 F-127 F-128 F-129 F-130 F-131" data-workflow="gpu-image-processing"><th scope="row">GPU image-processing and segmentation kernels</th><td>Compute and algorithm coverage varies</td><td>Device-sharing groundwork</td><td><span class="viewer-state none">Planned</span>Filters, statistics and segmentation kernels with viewer controls</td><td class="delivery">S54: F-125<br>S55: F-126<br>S56: F-127<br>S57: F-128, F-131<br>S58: F-129<br>S59: F-130</td></tr>
+    <tr data-features="F-132 F-133 F-134 F-135" data-workflow="prompted-segmentation"><th scope="row">Prompted browser AI segmentation</th><td>Browser ONNX/SAM exists in @cornerstonejs/ai</td><td>Planned</td><td><span class="viewer-state none">Planned</span>GPU-resident model integration, prompts and provenance</td><td class="delivery">S60: F-132<br>S61: F-133<br>S62: F-134<br>S64: F-135</td></tr>
+    <tr data-features="F-136 F-137 F-138" data-workflow="display-calibration"><th scope="row">Multi-monitor and per-display calibration</th><td>Examples and host integration</td><td>Foundations only</td><td><span class="viewer-state none">Planned</span>Display placement, state sync and calibration reporting</td><td class="delivery">S65: F-136<br>S66: F-137, F-138</td></tr>
+    <tr data-features="F-258 F-139 F-140 F-141 F-142" data-workflow="presentation-state-provenance"><th scope="row">Coded presentation states and annotation provenance</th><td>Adapters and annotation APIs. Exact scope varies</td><td>Annotation foundations and scoped GSPS read/apply</td><td><span class="viewer-state part">Partial</span>Apply a supported GSPS to its referenced local grayscale frame. GSPS writing, coded concepts and annotation provenance remain planned
+      <details data-workflow-details>
+        <summary>Presentation state route</summary>
+        <ul>
+          <li data-workflow-leaf="gsps-apply-scoped" data-delivery="partial">
+            <strong data-workflow-name>Apply and clear a grayscale presentation state</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Load a supported GSPS that references one local grayscale frame.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGPU result is qualified for this route.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGL2 result is qualified for this route.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>The applied presentation, captured pixels and cleared image were observed on the CPU canvas.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Single-target grayscale presentation state</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S50: F-258<br>S60: F-139<br>S61: F-140<br>S62: F-141<br>S63: F-142</td></tr>
+    <tr data-features="F-150 F-151 F-152 F-153" data-workflow="render-attestation"><th scope="row">Cross-target render attestation</th><td>No equivalent guarantee verified</td><td>Deterministic foundations</td><td><span class="viewer-state none">Planned</span>Output hashes and measured divergence reports</td><td class="delivery">S67: F-150<br>S65: F-151<br>S68: F-152<br>S69: F-153</td></tr>
+    <tr data-features="F-154 F-155 F-156 F-157" data-workflow="collaborative-reading"><th scope="row">Live collaborative reading</th><td>Host application integration</td><td>Serializable state foundation</td><td><span class="viewer-state none">Planned</span>Shared viewports, annotations, presence and transport</td><td class="delivery">S70: F-154<br>S71: F-155<br>S72: F-156<br>S73: F-157</td></tr>
+    <tr data-features="F-143 F-144 F-145 F-146 F-147 F-148 F-149" data-workflow="whole-slide-viewing"><th scope="row">Whole-slide microscopy and unified scene</th><td>WSI viewport exists</td><td>Pyramid and scene groundwork</td><td><span class="viewer-state none">Planned</span>Tiled retrieval, colour management and cross-modality scenes</td><td class="delivery">S74: F-143<br>S75: F-144<br>S76: F-145<br>S77: F-146<br>S78: F-147<br>S79: F-148<br>S80: F-149</td></tr>
   </tbody>
   </table>
   </div>
   <p>Beyond-baseline rows identify a specific difference from the tested reference. They are not a claim that Ocelli is generally faster or more capable. The controlled comparison is still being completed. AI, multi-monitor and WSI are not advertised as exclusive Ocelli features.</p>
   <p>Reference sources: <a href="https://www.cornerstonejs.org/docs/examples/">Cornerstone examples</a>, <a href="https://www.cornerstonejs.org/docs/concepts/cornerstone-core/viewports/">viewport capabilities</a>, <a href="https://www.npmjs.com/package/@cornerstonejs/ai">the Cornerstone AI package</a> and <a href="https://docs.ohif.org/platform/extensions/modules/hpmodule/">OHIF host workflows</a>. Version-specific support was checked against the installed 5.8.2 sources. Current AI package support is an ecosystem note, not a measured 5.8.2 parity claim.</p>
   <h2 id="roadmap">Scheduled showcase delivery</h2>
-  <p>The remaining viewer work is assigned to S47 through S50. Larger streaming, compute, AI, collaboration and whole-slide work stays on the later scheduled roadmap and must include a usable viewer workflow when delivered.</p>
+  <p>The table records the S47 through S50 viewer work. Larger streaming, compute, AI, collaboration and whole-slide workflows are on the later roadmap.</p>
   <!-- SHOWCASE_SCHEDULE:BEGIN -->
   <div class="comparison-wrap" role="region" aria-label="Scheduled showcase delivery" tabindex="0">
   <table class="comparison"><caption>Ordered implementation waves. Estimates express relative engineering effort and are not calendar deadlines.</caption><thead><tr><th scope="col">Sprint</th><th scope="col">Outcome</th><th scope="col">Scheduled work</th></tr></thead><tbody>

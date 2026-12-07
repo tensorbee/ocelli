@@ -1,3 +1,4 @@
+/* global volumeSeriesId, sourceMode, settledVolumeCapture */
 // F-252 slice E, the linked cursor's browser rows over one folder of
 // synthetic series. AC12's off state at open and with the toggle off,
 // AC13's stack to stack draw and scroll, AC14's lifecycle over the stack
@@ -59,8 +60,9 @@
 // messages through a Worker hook the init script installs.
 
 import { choosePicker } from "./select-picker.mjs";
+import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -377,7 +379,29 @@ async function observeOffState(url, chromium, folder) {
   return problems;
 }
 
-async function observeStackToStack(url, chromium, folder) {
+async function cursorStackRasters(page, shown) {
+  // The native stack renderer publishes into its existing Canvas2D.
+  // Wait for the actual sagittal target raster, independently of its SVG.
+  const state = await page.waitForFunction((slice) => {
+    const pixels = [0, 1].map(cell => {
+      const view = viewports[cell];
+      const image = view.paintedImage;
+      const canvas = view.dom.canvas;
+      const paint = view.viewContext;
+      if (!image || image !== currentImage(view) || view.mprMode || view.remoteDisplayed || view.tileMode ||
+          !canvas.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) ||
+          !(paint instanceof window.CanvasRenderingContext2D) || paint.canvas !== canvas ||
+          canvas.width !== 32 || canvas.height !== 32) return null;
+      const row = Array.from(paint.getImageData(0, 16, 32, 1).data);
+      return { cell, shown: view.viewIndex, seriesUid: image.info.seriesUid, sopUid: image.info.sopInstanceUid,
+        frameOfReferenceUid: image.info.frameOfReferenceUid, extent: [canvas.width, canvas.height], row };
+    });
+    return pixels.every(Boolean) && pixels[0].shown === 0 && pixels[1].shown === slice ? pixels : null;
+  }, shown);
+  try { return await state.jsonValue(); } finally { await state.dispose(); }
+}
+
+async function observeStackToStack(url, chromium, folder, receipts = null) {
   const browser = await chromium.launch({ headless: true });
   const problems = [];
   try {
@@ -385,6 +409,7 @@ async function observeStackToStack(url, chromium, folder) {
     await page.addInitScript(WORKER_HOOK);
     const seen = watchCursor(page);
     await openViewer(page, url, folder);
+    await receipts?.reach(page);
     await page.locator("#toggle-cursor").click();
     const pressed = await page.locator("#toggle-cursor").getAttribute("aria-pressed");
     if (pressed !== "true") problems.push(`after the click the toggle's aria-pressed is ${pressed}, not true`);
@@ -401,6 +426,8 @@ async function observeStackToStack(url, chromium, folder) {
     const want = expectedFromSource(body);
     const reply = await seen.responses[0].json();
     const answer = Array.isArray(reply.targets) ? reply.targets[0] : null;
+    const primaryRequests = seen.requests.length;
+    let drawnPoint;
     if (!answer || answer.cell !== 1) problems.push("the reply's first answer does not name cell 1");
     if (answer && answer.shown !== want.shown) {
       problems.push(`the reply names shown ${answer.shown}, the hand-computed slice is ${want.shown}`);
@@ -445,6 +472,7 @@ async function observeStackToStack(url, chromium, folder) {
         const point = clientToImage(viewports[1], clientX, clientY);
         return point ? { x: point.x, y: point.y } : null;
       }, { clientX: cellBox.x + dot.cx, clientY: cellBox.y + dot.cy });
+      drawnPoint = readBack;
       if (!readBack || Math.abs(readBack.x - answer.x) > 1e-6 || Math.abs(readBack.y - answer.y) > 1e-6) {
         problems.push(`the drawn point reads back as ${JSON.stringify(readBack)}, the reply's page point is (${answer.x}, ${answer.y})`);
       }
@@ -452,6 +480,7 @@ async function observeStackToStack(url, chromium, folder) {
     // The source draws no layer of its own: the targets are the other
     // cells, never the source.
     if (layers[0] && !layers[0].hidden && layers[0].children > 0) problems.push("the source cell drew a cursor layer");
+    const rasters = receipts && await cursorStackRasters(page, want.shown);
     // D1: a refusal whose answer names a different slice still scrolls the
     // target. The pointer sits at image page x 30.7 on the source's slice
     // 0, the index point 30.2, so the patient point is (30.2, 10, 0) by
@@ -495,6 +524,14 @@ async function observeStackToStack(url, chromium, folder) {
     if (seen.requests.length !== count) problems.push("with the toggle off a later pointer move posted a /cursor request");
     const workerLog = await page.evaluate(() => window.__cursorWorkerLog);
     if (workerLog.length !== 0) problems.push(`the stack rows queued ${workerLog.length} worker cursor messages`);
+    if (receipts) {
+      const [kind, sourceCell, frameUid, , x, y] = body.split("\n")[0].split(" ");
+      receipts.settle({ native: seen.responses[0].status(), primaryRequests, pressed,
+        head: { kind, cell: Number(sourceCell), frameUid, page: [Number(x), Number(y)] },
+        answer, patient: reply.point, targets: (reply.targets || []).length, shown, layers, drawnPoint, rasters,
+        thresholdShown: await page.evaluate(() => viewports[1].viewIndex),
+        cleared, offPressed, offRequests: seen.requests.length - count, workerMessages: workerLog.length });
+    }
     // D4: the slice-intersection note survives the cursor, the note's own
     // rule the fix keeps. The target cell holds slice intersection beside
     // the parallel axial series 3, so its link note names the parallel
@@ -839,7 +876,31 @@ async function observeLifecycle(url, chromium, folder) {
  * (10.5, 1.5). The test reads both drawn points back through the page's
  * own volumePoint, never through arithmetic of its own.
  */
-async function observeMprPreset(url, chromium, folder) {
+async function collectNamedMprPlanes(page, withPixels) {
+  return page.evaluate(pixels => [0, 1, 2].map(viewport => {
+    const vp = viewports[viewport], canvas = vp.mprCanvas;
+    const samples = [];
+    if (pixels && canvas?.width && canvas.height) {
+      const copy = document.createElement("canvas");
+      copy.width = canvas.width;
+      copy.height = canvas.height;
+      const context = copy.getContext("2d");
+      context.drawImage(canvas, 0, 0);
+      for (const part of [1, 2]) samples.push(Array.from(context.getImageData(
+        Math.floor(canvas.width * part / 3), Math.floor(canvas.height / 2), 1, 1).data));
+    }
+    return {
+      viewport, generation: vp.mprGeneration, series: volumeSeriesId(vp.seriesKey), residency: vp.mprResidency,
+      local: sourceMode === "folder" && !vp.mprRemote && !vp.remoteDisplayed,
+      mode: vp.mprShownSnap?.mode, index: vp.mprShownSnap?.index, gpu: vp.mprGpu,
+      settled: settledVolumeCapture(vp), visible: canvas?.checkVisibility({ checkVisibilityCSS: true, checkOpacity: true }),
+      bind: window.__volumeInLog.findLast(message => message.kind === "status" && "gpu" in message &&
+        message.viewport === viewport && message.generation === vp.mprGeneration), samples,
+    };
+  }), withPixels);
+}
+
+async function observeMprPreset(url, chromium, folder, receipts) {
   const browser = await chromium.launch({ headless: true });
   const problems = [];
   let tier = null;
@@ -864,7 +925,11 @@ async function observeMprPreset(url, chromium, folder) {
     if (centres[0] !== 2 || centres[1] !== 16 || centres[2] !== 16) {
       problems.push(`the preset opened the planes at ${JSON.stringify(centres)}, not the axis centres 2, 16, 16`);
     }
+    await receipts?.reachMpr(page);
     await page.locator("#toggle-cursor").click();
+    const initial = receipts && await collectNamedMprPlanes(page, false);
+    const offsets = receipts && await page.evaluate(() => [window.__cursorWorkerLog.length, window.__volumeInLog.length]);
+    const nativeStart = seen.requests.length;
     // AC15: the pointer over the axial cell steps and draws both named
     // planes through the worker's answer.
     const at = await planeClientOf(page, 0, 10.7, 20.7);
@@ -888,6 +953,30 @@ async function observeMprPreset(url, chromium, folder) {
       }
       const words = await cursorNoteOf(page, cell);
       if (words !== "") problems.push(`cell ${cell}'s answer named words: ${words}`);
+    }
+    if (receipts) {
+      await page.waitForFunction(() => [0, 1, 2].every(cell => settledVolumeCapture(viewports[cell])));
+      const exchanged = await page.evaluate(([sent, received]) => {
+        const request = window.__cursorWorkerLog.slice(sent).findLast(message =>
+          message.source?.viewport === 0 && message.source.column === 10 && message.source.row === 20);
+        const tail = window.__volumeInLog.slice(received);
+        const reply = request && tail.find(message => message.kind === "cursor" && message.id === request.id);
+        const presented = tail.flatMap(message => message.kind === "events" ? message.events : []);
+        return { request, reply, presented };
+      }, offsets);
+      const dots = await Promise.all([1, 2].map(async viewport => {
+        const dot = await cursorDotClient(page, viewport);
+        return { viewport, ...(dot && await volumeReadBack(page, viewport, dot.x, dot.y)) };
+      }));
+      const native = seen.requests.slice(nativeStart);
+      assert.equal(native.length, 1, "expected the MPR point's single native follow-up");
+      const [followUp] = native;
+      const response = seen.responses.find(item => item.request() === followUp) ??
+        await page.waitForResponse(item => item.request() === followUp);
+      receipts.settleMpr({ ...exchanged, initial, drawn: await collectNamedMprPlanes(page, true),
+        dots, followUp: { body: followUp.postData(), status: response.status(), reply: await response.json() },
+        pressed: await page.locator("#toggle-cursor").getAttribute("aria-pressed"),
+      });
     }
     // D3: the same target read back through a 90 degree planar turn. The
     // wheel turns the sagittal cell, then the pointer names patient
@@ -1581,15 +1670,25 @@ async function observeMixed(url, chromium, folder) {
 
 async function main() {
   const { chromium } = await loadPlaywright();
-  const binary = await ensureViewerBinary("release", true);
+  const runId = process.env.OCELLI_WORKFLOW_RECEIPTS_RUN;
+  const pinned = runId && process.env.OCELLI_WORKFLOW_RECEIPTS_BINARY;
+  if (runId) assert(pinned && process.argv.length === 2, "cursor receipt needs the pinned release and registered invocation");
+  const binary = pinned || await ensureViewerBinary("release", true);
   const folder = mkdtempSync(join(tmpdir(), "ocelli-f252-"));
   const server = await startViewer(binary);
   try {
+    let receipts;
+    if (runId) {
+      const { createCursorObserver } = await import("./cursor-case-receipts.mjs");
+      const { observeImagesControl } = await import("./rendered-workflows.mjs");
+      const assets = JSON.parse(readFileSync(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8"));
+      receipts = await createCursorObserver({ runId, assets, binary, viewerUrl: server.url, observeControl: observeImagesControl });
+    }
     writeFolder(folder);
     const off = await observeOffState(server.url, chromium, folder);
-    const stack = await observeStackToStack(server.url, chromium, folder);
+    const stack = await observeStackToStack(server.url, chromium, folder, receipts);
     const lifecycle = await observeLifecycle(server.url, chromium, folder);
-    const preset = await observeMprPreset(server.url, chromium, folder);
+    const preset = await observeMprPreset(server.url, chromium, folder, receipts);
     const mixed = await observeMixed(server.url, chromium, folder);
     const problems = [...off, ...stack, ...lifecycle, ...preset.problems, ...mixed];
     if (problems.length) {
@@ -1597,6 +1696,7 @@ async function main() {
       process.exitCode = 1;
       return;
     }
+    await receipts?.finish();
     const tierWord = preset.tier === 1 ? "a GPU tier, A or B" : "tier C, the CPU raster";
     console.log("the linked cursor's rows: off at open and silent, the stack target draws the reply's point and scrolls,"
       + " the lifecycle drops what changed, the MPR preset steps and draws both named planes and the turned and oblique"

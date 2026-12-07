@@ -192,7 +192,7 @@
 // `bin/ocelli.sh gate viewer-browser` runs it after auto.mjs.
 
 import { Buffer } from "node:buffer";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -201,6 +201,8 @@ import { fileURLToPath } from "node:url";
 import { ensureViewerBinary, startViewer, stopViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright } from "./aspect.mjs";
 import { newRemoteObservationPage, startSyntheticDicomweb } from "./dicomweb.mjs";
+import { observeImagesControl } from "./rendered-workflows.mjs";
+import { createHistogramReceipt, imageHistogramControl, regionHistogramControl } from "./histogram-case-receipts.mjs";
 
 // The page's own top-level bindings, read inside `page.evaluate` bodies,
 // which run in the page and not in Node. The browser block of
@@ -734,7 +736,7 @@ async function waitForNote(page, previous = null) {
  * folder load, so an ask the page sends while opening the folder is the
  * held one rather than the next ask after the load.
  */
-async function observedPage(browser, url, folder, holdFirst = null) {
+async function observedPage(browser, url, folder, holdFirst = null, named = false) {
   const page = await newRemoteObservationPage(browser, { viewport: { width: 1400, height: 900 } });
   page.setDefaultTimeout(30000);
   const seen = { requests: 0, replies: [], held: 0, asks: [] };
@@ -795,16 +797,21 @@ async function observedPage(browser, url, folder, holdFirst = null) {
     await route.fulfill({ response });
   });
   await page.goto(url);
+  if (named && !await page.locator("body").evaluate(body => body.classList.contains("no-inspector"))) {
+    await page.locator(imageHistogramControl).click();
+  }
   await page.locator("#folder").setInputFiles(folder);
   await page.waitForFunction(() => (document.getElementById("status").textContent || "").includes("series"));
   await page.waitForFunction(() => {
     const vp = activeViewport();
     return Boolean(vp && vp.imageWidth && vp.scale);
   });
+  const inspector = named && await openHistogramInspector(page, url);
   return {
     page,
     seen,
     errors,
+    inspector,
     holdHistogram(match) {
       holdMatch = match;
     },
@@ -987,7 +994,49 @@ const WF_STUDY = "2.25.248911";
 const WF_SERIES = "2.25.248912";
 const WF_INSTANCE = "2.25.248913";
 
-async function observeMain(url, chromium, folder) {
+async function openHistogramInspector(page, url) {
+  const button = page.locator(imageHistogramControl);
+  await page.locator("body.no-inspector").waitFor({ state: "attached" });
+  await page.waitForFunction(() => {
+    const vp = activeViewport();
+    return Boolean(vp.paintedImage && vp.paintedImage === currentImage(vp) && vp.paintedRaster);
+  });
+  const control = await observeImagesControl(page, url, page, imageHistogramControl);
+  await button.click();
+  await page.locator("body.no-inspector").waitFor({ state: "detached" });
+  await page.locator("#histogram").waitFor({ state: "visible" });
+  return { control, states: ["closed", "open"] };
+}
+
+async function paintedHistogram(page, frame) {
+  const witness = await page.waitForFunction(frame => {
+    const vp = activeViewport();
+    const image = currentImage(vp);
+    const canvas = document.getElementById("histogram");
+    if (!image || vp.paintedImage !== image || !vp.paintedRaster || vp.remoteDisplayed || vp.mprMode ||
+        image.frame !== frame || !canvas?.dataset.histogramCounts) return null;
+    const { width, height } = canvas;
+    const context = canvas.getContext("2d");
+    const pixels = context.getImageData(0, 0, width, height).data;
+    const heights = Array.from({ length: width }, (_, x) => {
+      let opaque = 0;
+      for (let y = 0; y < height; y += 1) {
+        if (pixels[(y * width + x) * 4 + 3] === 255) opaque += 1;
+      }
+      return opaque;
+    });
+    return {
+      identity: [image.file.name, image.info.seriesUid, image.info.sopInstanceUid, image.frame],
+      visible: canvas.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }), extent: [width, height],
+      caption: document.getElementById("histogram-caption").textContent,
+      aria: canvas.getAttribute("aria-label"), note: document.getElementById("histogram-note").textContent,
+      counts: canvas.dataset.histogramCounts, heights,
+    };
+  }, frame);
+  try { return await witness.jsonValue(); } finally { await witness.dispose(); }
+}
+
+async function observeMain(url, chromium, folder, named = null) {
   return withBrowser(chromium, async (browser) => {
     // stale. Frame 0's first reply is held while the page scrubs to frame 1.
     // The matcher is armed before the folder load and matches frame 0's ask
@@ -996,8 +1045,9 @@ async function observeMain(url, chromium, folder) {
     // trap frame 1's ask instead, because frame 0's first ask has already
     // gone out and returned by then, and frame 1 could never draw.
     const view = await observedPage(browser, url, folder,
-      (request) => request.headers()["x-ocelli-frame"] === "0");
+      (request) => request.headers()["x-ocelli-frame"] === "0", Boolean(named));
     const { page, seen } = view;
+    const live = named && {};
     // The held ask is frame 0's first one, confirmed in flight before the
     // scrub, so the released reply is frame 0's whatever the relative
     // timing of the load and the 300 ms settle window.
@@ -1005,12 +1055,14 @@ async function observeMain(url, chromium, folder) {
     await page.keyboard.press("ArrowDown");
     const second = await waitForGraph(page);
     if (second.caption !== FRAME1_CAPTION) throw new Error(`frame 1's caption read ${second.caption}`);
+    if (live) live.second = await paintedHistogram(page, 1);
     await view.releaseHeld();
     await panelSettled(page);
     const kept = await page.evaluate(panelState);
     if (kept.caption !== second.caption || kept.counts !== second.counts) {
       throw new Error("the stale frame 0 reply committed over frame 1");
     }
+    if (live) live.heldImage = await paintedHistogram(page, 1);
     // A settled scrub back to frame 0 asks again and reads held. Frame 1's
     // graph is on the panel at the trigger, so the wait is on a panel that
     // differs from it, not on counts being present.
@@ -1018,6 +1070,7 @@ async function observeMain(url, chromium, folder) {
     const first = await waitForGraph(page, second);
     if (first.caption !== FRAME0_CAPTION) throw new Error(`frame 0's caption read ${first.caption}`);
     if (first.aria !== first.caption) throw new Error("the caption is not the bars' aria-label");
+    if (live) live.first = await paintedHistogram(page, 0);
     const firstReply = seen.replies[seen.replies.length - 1];
     if (firstReply.source !== "held") throw new Error(`the settled scrub read ${firstReply.source}, not held`);
     const frame0Counts = first.counts;
@@ -1046,10 +1099,19 @@ async function observeMain(url, chromium, folder) {
     if (preset.counts !== frame0Counts) throw new Error("the preset moved the bars");
     if (preset.band === first.band) throw new Error("the preset did not move the band");
     // deleted. A rectangle's reply is held while the mark is deleted.
+    const regionStart = seen.replies.length;
+    const regionControl = live && await observeImagesControl(page, url, page, regionHistogramControl);
     await page.locator("#tool-rect").click();
     await dragCanvas(page, [2, 2], [8, 8]);
     const regionState = await waitForGraph(page, preset);
     if (!regionState.caption.startsWith("Rectangle,")) throw new Error(`the region caption read ${regionState.caption}`);
+    if (live) {
+      const response = seen.replies.slice(regionStart).find(entry => entry.status === 200 &&
+        JSON.parse(entry.body).shape === "rectangle");
+      const { shape, frame, count, counts } = JSON.parse(response.body);
+      live.reply = { status: response.status, shape, frame, count, counts };
+      live.region = await paintedHistogram(page, 0);
+    }
     view.holdHistogram((request) => Boolean(request.postData() && request.postData().length > 0));
     // The second drag starts clear of every mark. A draw press on an
     // existing mark belongs to that mark and page.html's onPointerDown
@@ -1072,6 +1134,7 @@ async function observeMain(url, chromium, folder) {
     await page.keyboard.press("Delete");
     const imageState = await waitForGraph(page, regionState);
     if (!imageState.caption.startsWith("Image,")) throw new Error(`after delete the caption read ${imageState.caption}`);
+    if (live) live.releasedImage = await paintedHistogram(page, 0);
     // The held reply is released with marked counts that would move the
     // bars, so the panel keeping the image graph is the commit check's
     // drop and not a same-data commit.
@@ -1083,6 +1146,7 @@ async function observeMain(url, chromium, folder) {
     if (afterRelease.caption !== imageState.caption || afterRelease.counts !== imageState.counts) {
       throw new Error("the deleted mark's histogram committed");
     }
+    if (live) live.afterRelease = await paintedHistogram(page, 0);
     // The row's own end state, read before the length row below takes its
     // baseline: the image graph is the committed token, no ask is in flight
     // and no settle timer is pending, so the length row's assertion counts
@@ -1462,8 +1526,11 @@ async function observeMain(url, chromium, folder) {
       throw new Error(`the settled ask read ${fresh.source}, not held`);
     }
     if (!settled.caption.startsWith("Image, 2 / 2,")) throw new Error(`the settled caption read ${settled.caption}`);
+    const packet = live && await named({
+      imageControl: view.inspector.control, inspector: view.inspector.states, regionControl, ...live,
+    });
     await page.close();
-    return { first, settled };
+    return { first, settled, ...(packet && { packet }) };
   });
 }
 
@@ -2096,7 +2163,10 @@ export function mainProblems(seen) {
 
 async function main() {
   const { chromium } = await loadPlaywright();
-  const binary = await ensureViewerBinary("release", true);
+  const runId = process.env.OCELLI_WORKFLOW_RECEIPTS_RUN;
+  if (runId && process.argv.length !== 2) throw new Error("named histogram needs the registered default arguments");
+  const binary = runId ? process.env.OCELLI_WORKFLOW_RECEIPTS_BINARY : await ensureViewerBinary("release", true);
+  if (!binary) throw new Error("histogram receipts require the bound release viewer");
   const mainFolder = mkdtempSync(join(tmpdir(), "ocelli-f248-"));
   const bandFolder = mkdtempSync(join(tmpdir(), "ocelli-f248-band-"));
   const bigFolder = mkdtempSync(join(tmpdir(), "ocelli-f248-big-"));
@@ -2132,7 +2202,12 @@ async function main() {
     writeHideGone(hideGoneFolder);
     writeHideKept(hideKeptFolder);
     writeWaveform(waveformFolder);
-    seen.main = await withViewer(binary, {}, (holder) => observeMain(holder.server.url, chromium, mainFolder));
+    seen.main = await withViewer(binary, {}, async (holder) => {
+      const { url } = holder.server;
+      const named = runId ? await createHistogramReceipt({ runId, binary, url,
+        assets: JSON.parse(readFileSync(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8")) }) : null;
+      return observeMain(url, chromium, mainFolder, named);
+    });
     seen.sameFrame = await withViewer(binary, {}, (holder) => observeSameFrame(holder.server.url, chromium, mainFolder));
     seen.band = await withViewer(binary, {}, (holder) => observeBand(holder.server.url, chromium, bandFolder));
     seen.big = await withViewer(binary, {}, (holder) => observeBig(holder.server.url, chromium, bigFolder));
@@ -2178,6 +2253,7 @@ async function main() {
     process.exitCode = 1;
     return;
   }
+  if (seen.main.packet) console.log(seen.main.packet);
   console.log("the histogram panel follows the frame, the selection, the cell and the series, refuses by name across the remote frame, the local waveform and the colour and fault paths, clears and re-arms, draws the window band over unchanged bars and moves it with the active cell on a shared frame, and posts nothing after the page's pagehide");
 }
 

@@ -312,7 +312,7 @@ RECONSTRUCTION_VENDORS = {
     ),
     ("jxl-jbr", "0.2.1"): (
         "2491419148720607228c2795054d0d40435c9f6c8e434e9ef579b179c5efc6fe",
-        "4f94bcd08f3d09f3a47a1f2bb55af351fa02f8173e6b307080945955c1ec760c",
+        "5c949ae91e608e2feed9e3e1c43db784f5a2fa2f0bb47a6358e86bf9fe321914",
         {
             "src/bit_writer.rs":
                 "acf1939e56802d7872d9652b269153df8434128028964d299005d0b6250f5437",

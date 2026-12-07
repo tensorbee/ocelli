@@ -71,13 +71,14 @@
 
 import { choosePicker } from "./select-picker.mjs";
 import { Buffer } from "node:buffer";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { ensureViewerBinary, longEl, shortEl, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
+import { captureLocalPreview, captureLocalWindowFrame, createLocalWindowObserver, localPreviewRequest } from "./local-window-case-receipts.mjs";
 
 export const LIBRARY_MISSING = "The region window needs the library build. Run npm run build -w @ocelli/core in the repository, then start the viewer again.";
 
@@ -2186,7 +2187,7 @@ export function invertDuringHeldTrialProblems(seen) {
 // ArrowDown, release, the new slice at the dragged pair. GREEN on the old
 // source, where the direct write committed at the gesture and survived the
 // move, and GREEN after.
-export async function observeHeldChoiceAcrossSlice(url, chromium, folder) {
+export async function observeHeldChoiceAcrossSlice(url, chromium, folder, receipt = null) {
   const browser = await chromium.launch({ headless: true });
   let primary = null;
   try {
@@ -2229,10 +2230,12 @@ export async function observeHeldChoiceAcrossSlice(url, chromium, folder) {
     await page.click("#reset");
     await settleHeld(page, EXPECTED[3]);
     await settled(page);
+    await receipt?.reach(page);
     await page.keyboard.press("w");
     await dragBy(page, 30, -20);
     await page.mouse.up();
     await settled(page);
+    const initial = receipt && await captureLocalWindowFrame(page);
     let hold2 = null;
     let dragArm;
     try {
@@ -2247,6 +2250,8 @@ export async function observeHeldChoiceAcrossSlice(url, chromium, folder) {
       // While the commit is held the new slice shows the first drag's
       // committed pair 80 and 460, greys 106 and 0.
       await settleHeld(page, { word: "manual", soft: 106, lung: 0 });
+      const held = receipt && await captureLocalWindowFrame(page);
+      const nativePreview = receipt && captureLocalPreview(page, url, held);
       hold2.release();
       const terminals = await hold2.receipts();
       await settled(page);
@@ -2257,6 +2262,14 @@ export async function observeHeldChoiceAcrossSlice(url, chromium, folder) {
         return line.startsWith(`WW ${w.width}  WL ${w.center}  ${w.word}`);
       }, want, { timeout: 8000 });
       dragArm = { ...(await sample(page)), held: hold2.entries.length, tuple, terminals };
+      if (receipt) {
+        const native = await nativePreview;
+        const settled = await captureLocalWindowFrame(page);
+        const [oldTerminal] = terminals;
+        receipt.settle({ initial, held, settled, native,
+          oldRequest: localPreviewRequest(hold2.entries[0].request),
+          oldTerminal: { kind: oldTerminal.kind, ...(oldTerminal.kind === "completed" && { status: oldTerminal.status }) } });
+      }
     } finally { if (hold2) await hold2.dispose(); }
     return { presetArm, dragArm };
   } catch (error) { primary = { error }; throw error; }
@@ -2664,7 +2677,9 @@ export function kindTilesAcrossFaultProblems(seen) {
 
 async function main() {
   const { chromium } = await loadPlaywright();
-  const binary = await ensureViewerBinary("release", true);
+  const runId = process.env.OCELLI_LOCAL_WINDOW_RECEIPT_RUN;
+  const binary = runId ? process.env.OCELLI_WORKFLOW_RECEIPTS_BINARY : await ensureViewerBinary("release", true);
+  if (runId && (!binary || process.argv.length !== 2)) throw new Error("named window needs the exact standing invocation");
   const folder = mkdtempSync(join(tmpdir(), "ocelli-f213-"));
   const multi = mkdtempSync(join(tmpdir(), "ocelli-f213-multi-"));
   const tiled = mkdtempSync(join(tmpdir(), "ocelli-f213-tiles-"));
@@ -2702,7 +2717,7 @@ async function main() {
   let linkedRegion, undrawableRegion, pendingRegion, publishingRegion;
   let heldDragPreset, heldResetPreset, linkTarget, finalLive, refusedDrag, invertTrial;
   let owedStep, owedInvert, owedHeldTrial;
-  let choiceAcrossSlice, copyInvert, copyFocus, kindArms, kindTiles;
+  let choiceAcrossSlice, copyInvert, copyFocus, kindArms, kindTiles, receipt;
   try {
     writeFolder(folder);
     writeMultiframe(multi);
@@ -2734,7 +2749,13 @@ async function main() {
     owedStep = await alone("owedStep", (url) => observeOwedDrawAfterRefusedPreset(url, chromium, folder));
     owedInvert = await alone("owedInvert", (url) => observeOwedDrawAfterRefusedChoiceOnInvert(url, chromium, folder));
     owedHeldTrial = await alone("owedHeldTrial", (url) => observeOwedDrawAfterRefusalWithTrialHeld(url, chromium, folder));
-    choiceAcrossSlice = await alone("choiceAcrossSlice", (url) => observeHeldChoiceAcrossSlice(url, chromium, folder));
+    choiceAcrossSlice = await alone("choiceAcrossSlice", async (url) => {
+      if (runId) receipt = await createLocalWindowObserver({ runId, binary, viewerUrl: url,
+        assets: JSON.parse(readFileSync(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8")) });
+      const result = await observeHeldChoiceAcrossSlice(url, chromium, folder, receipt);
+      if (receipt && heldChoiceAcrossSliceProblems(result).length === 0) await receipt.finish();
+      return result;
+    });
     copyInvert = await alone("copyInvert", (url) => observeCopyKeepsTargetInvert(url, chromium, folder));
     copyFocus = await alone("copyFocus", (url) => observeCopySurvivesFocusChange(url, chromium, folder));
     kindArms = await alone("kindArms", (url) => observeKindTransitions(url, chromium, kindFolder));

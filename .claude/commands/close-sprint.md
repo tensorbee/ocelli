@@ -24,8 +24,9 @@ Refuse if any fails:
    reason, the latest sprint-scope review to be clean at the current HEAD
    tree, the latest sprint-profile verification to pass at that same tree,
    and a clean working tree.
-3. `bin/ocelli.sh gate --sprint` is green at the current HEAD. It runs the
-   same gates as `--all`. The S01 pre-oracle skip that used to be the one
+3. `bin/ocelli.sh gate --sprint` is green at the current HEAD with
+   [equipped viewer verification](../WORKFLOW.md#equipped-viewer-verification).
+   It runs the same gates as `--all`. The S01 pre-oracle skip that used to be the one
    difference was removed by F-010, which built the oracle.
 4. `python3 scripts/verify_ledger.py check-commit HEAD` passes.
 5. `/sync-status` reports no drift.

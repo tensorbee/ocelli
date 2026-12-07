@@ -187,16 +187,8 @@ const NODE_BUILTIN_STUB = {
   },
 };
 
-export async function buildPage({ dist = PAGE_DIST, variant = "stock" } = {}) {
-  // Refused before any filesystem work, so a bad variant cannot rm the dist.
-  if (variant !== "stock" && variant !== "reference") {
-    throw new Error('buildPage: variant must be "stock" or "reference"');
-  }
-
-  await rm(dist, { recursive: true, force: true });
-  await mkdir(join(dist, "wasm"), { recursive: true });
-
-  const shared = {
+function bundleOptions(dist) {
+  return {
     outdir: dist,
     bundle: true,
     format: "esm",
@@ -210,6 +202,18 @@ export async function buildPage({ dist = PAGE_DIST, variant = "stock" } = {}) {
     define: { "process.env.NODE_ENV": '"production"' },
     plugins: [NODE_BUILTIN_STUB],
   };
+}
+
+export async function buildPage({ dist = PAGE_DIST, variant = "stock" } = {}) {
+  // Refused before any filesystem work, so a bad variant cannot rm the dist.
+  if (variant !== "stock" && variant !== "reference") {
+    throw new Error('buildPage: variant must be "stock" or "reference"');
+  }
+
+  await rm(dist, { recursive: true, force: true });
+  await mkdir(join(dist, "wasm"), { recursive: true });
+
+  const shared = bundleOptions(dist);
 
   await esbuild.build({
     ...shared,
@@ -265,6 +269,31 @@ export async function buildPage({ dist = PAGE_DIST, variant = "stock" } = {}) {
   );
 
   return dist;
+}
+
+// The explicit stable builder supplies a fresh output and its verified
+// isolated package resolver. The stock and F-273 variant paths stay above.
+export async function buildStableProfile(dist, reference) {
+  const worker = join(dirname(reference.resolve("@cornerstonejs/dicom-image-loader/package.json")),
+    "dist", "esm", "decodeImageFrameWorker.js");
+  await mkdir(join(dist, "wasm"));
+  const options = bundleOptions(dist);
+  const built = await reference.esbuild.build({
+    ...options,
+    absWorkingDir: reference.root,
+    metafile: true,
+    entryPoints: [...COMMON_PAGE_ENTRIES.slice(0, -1),
+      { in: worker, out: "decodeImageFrameWorker" }, BENCH_PAGE_ENTRY],
+    define: { ...options.define, "window.__OCELLI_BENCH_REFERENCE__": "false" },
+    plugins: [...options.plugins, reference.plugin],
+  });
+  await reference.checkGraph(built.metafile);
+  for (const [name, specifier] of Object.entries(reference.codecs)) {
+    await copyFile(reference.resolve(specifier), join(dist, "wasm", name));
+  }
+  for (const name of PAGE_HTML) {
+    await copyFile(join(PAGE_SOURCE, name), join(dist, name));
+  }
 }
 
 if (isEntryPoint(import.meta.url)) {

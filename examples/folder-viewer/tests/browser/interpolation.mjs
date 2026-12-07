@@ -1,4 +1,4 @@
-/* global remoteOwner, getComputedStyle, setActive */
+/* global remoteOwner, remoteOwnerAt, remotePairs, sourceMode, getComputedStyle, setActive */
 // F-246 slice C. The per-cell interpolation selector in the folder viewer,
 // through real preview replies and the real remote canvas.
 //
@@ -82,10 +82,11 @@
 // remote-display.mjs does.
 
 import { choosePicker } from "./select-picker.mjs";
+import { createInterpolationObserver } from "./interpolation-case-receipts.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { createServer } from "node:net";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -532,7 +533,7 @@ function tileState(page, cell, tile, points) {
  * pass 11, D1) and, once the forwarded reply has come back, the order the
  * route handler's forwards came back in. A request whose forwarding failed,
  * as at teardown or on an abort, keeps a null `served`. */
-function capturePreviews(page) {
+function capturePreviews(page, observed = false) {
   const state = { headers: [], served: 0 };
   page.route("**/preview", async (route) => {
     const headers = route.request().headers();
@@ -550,6 +551,12 @@ function capturePreviews(page) {
       const response = await route.fetch();
       state.served += 1;
       entry.served = state.served;
+      if (observed) {
+        const reply = response.headers();
+        entry.receipt = { held: entry.id, frame: headers["x-ocelli-frame"], mode: entry.mode,
+          status: response.status(), target: [entry.width, entry.height],
+          source: [reply["x-ocelli-source-width"], reply["x-ocelli-source-height"]] };
+      }
       await route.fulfill({ response });
     } catch {
       // The page went away with a request on the wire, as at teardown.
@@ -676,7 +683,11 @@ function rampB(x, y) {
 }
 
 async function main() {
+  const runId = process.env.OCELLI_WORKFLOW_RECEIPTS_RUN;
+  if (runId) assert(process.env.F246_VIEWER_BINARY && process.argv.length === 2);
   const binary = process.env.F246_VIEWER_BINARY || await ensureViewerBinary("release", true);
+  const receipt = runId ? createInterpolationObserver({ runId, binary,
+    assets: JSON.parse(readFileSync(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8")) }) : null;
   const folder = mkdtempSync(join(tmpdir(), "ocelli-f246-"));
   const oneFolder = mkdtempSync(join(tmpdir(), "ocelli-f246-one-"));
   const sopSeries = "2.25.246101";
@@ -703,8 +714,9 @@ async function main() {
     const browser = await chromium.launch({ headless: true });
     const observations = [];
     try {
-      await runLocal(browser, binary, folder, oneFolder, observations);
-      await runRemote(browser, binary, observations);
+      await runLocal(browser, binary, folder, oneFolder, observations, receipt);
+      await runRemote(browser, binary, observations, receipt);
+      await receipt?.finish();
     } finally {
       await browser.close();
     }
@@ -715,15 +727,29 @@ async function main() {
   }
 }
 
+async function localInterpolationOwner(page) {
+  return page.evaluate(() => {
+    const vp = viewports[0], image = currentImage(vp), canvas = vp.dom.canvas;
+    if (!image || sourceMode !== "folder" || vp.paintedImage !== image || !vp.paintedRaster ||
+        vp.remoteDisplayed || vp.mprMode || vp.tileMode ||
+        !(vp.viewContext instanceof window.CanvasRenderingContext2D) || vp.viewContext.canvas !== canvas ||
+        !canvas.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return null;
+    return { route: "folder-native-canvas-2d",
+      identity: [image.file.name, image.info.seriesUid, image.info.sopInstanceUid, image.frame, vp.viewIndex],
+      held: filePosts.get(image.file), load: vp.loadToken, mode: vp.interpolation, paint: vp.paintedRevision };
+  });
+}
+
 /** AC6, AC8 and AC11's local halves. */
-async function runLocal(browser, binary, folder, oneFolder, observations) {
+async function runLocal(browser, binary, folder, oneFolder, observations, receipt) {
   const server = await startViewer(binary);
   try {
     const page = await newRemoteObservationPage(browser, { viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 1 });
     page.setDefaultTimeout(30000);
     const errors = [];
     page.on("pageerror", (error) => errors.push(error.message));
-    const previews = capturePreviews(page);
+    const named = await receipt?.bind(server.url, "local");
+    const previews = capturePreviews(page, Boolean(named));
     await page.goto(server.url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => activeViewport().imageWidth, null, { timeout: 20000 });
@@ -772,6 +798,12 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     // viewport keeps its own mode, its own reply and its own bytes.
     const before0 = await cellState(page, 0, points);
     const fitWant = fitTarget(before0.cellBox, dpr, 32, 32);
+    const before = named && await localInterpolationOwner(page);
+    if (named) {
+      assert(before);
+      await named.reach(page);
+    }
+    const reviewStart = previews.headers.length;
     await choose(page, 0, 1);
     await waitDisplayReply(page, 0);
     await waitBacking(page, 0, fitWant);
@@ -795,6 +827,20 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     for (let index = 0; index < points.length; index += 1) {
       assert.deepEqual(linear1.pixels[index], initial1.pixels[index],
         `the second viewport's pixels are unchanged at (${points[index][0]}, ${points[index][1]})`);
+    }
+    if (named) {
+      const after = await localInterpolationOwner(page);
+      const reply = previews.headers.slice(reviewStart).map(entry => entry.receipt)
+        .find(entry => entry?.held === before.held && entry.mode === "1" &&
+          entry.target.every((value, index) => value === String(fitWant[index])));
+      const derived = points.map(([x, y]) => {
+        const value = linearByte(rampAStored, 32, 32, sxOf(x), syOf(y), [128, 256]);
+        return [value, value, value, 255];
+      });
+      await named.settle({ before, after, reply,
+        geometry: { nearest: before0.backing, target: fitWant, linear: linear0.backing },
+        pixels: { nearest: before0.pixels, linear: linear0.pixels, derived,
+          peerUnchanged: JSON.stringify(initial1.pixels) === JSON.stringify(linear1.pixels) } });
     }
     observations.push({ case: "choose-linear", cell0: linear0, cell1: linear1 });
     console.error("case done:", "choose-linear");
@@ -2913,9 +2959,36 @@ function assertBorderRamp(pixels, one, other, label) {
     `${label}: the border blends at intermediate steps, not a nearest step`);
 }
 
+async function remoteInterpolationOwner(page, frame, mode) {
+  const ready = await page.waitForFunction(({ frame, mode }) => {
+    const vp = activeViewport(), owner = remoteOwnerAt(vp);
+    const pair = owner && remotePairs.get(owner.spawn);
+    const canvas = pair?.canvas;
+    if (!owner || owner.sourceKind !== 0 || !vp.remoteDisplayed || vp.mprRemote ||
+        owner.publishedFrame !== frame || Number(vp.dom.interpSelect.value) !== mode ||
+        canvas !== vp.dom.remoteWrap.firstElementChild || !canvas?.checkVisibility()) return null;
+    const { studyUid, seriesUid, instanceUid } = owner.identity;
+    const stamp = owner.captureStamp;
+    return { route: "dicomweb-render-canvas", viewport: vp.cell, generation: owner.renderGeneration,
+      intent: owner.intent, frame: owner.publishedFrame, mode: Number(vp.dom.interpSelect.value),
+      identity: [studyUid, seriesUid, instanceUid], stamp: stamp && {
+        generation: stamp.generation, intent: stamp.intent, frame: stamp.frame, revision: stamp.revision,
+      } };
+  }, { frame, mode }, { timeout: 20000 });
+  try { return await ready.jsonValue(); } finally { await ready.dispose(); }
+}
+
+async function addressedInterpolationRenderer(page, address) {
+  if (!address) return null;
+  const workers = page.workers().filter(worker => new URL(worker.url()).pathname === "/render-worker.js");
+  if (workers.length !== 1) return null;
+  return workers[0].evaluate(address =>
+    globalThis.__f262InterpolationPublication?.(address) ?? null, address).catch(() => null);
+}
+
 /** AC9's remote halves and AC11's remote refusal, through the real worker
  * envelope and the real published canvas. */
-async function runRemote(browser, binary, observations) {
+async function runRemote(browser, binary, observations, receipt) {
   const nativePort = await freePort();
   const origin = `http://127.0.0.1:${nativePort}`;
   const upstream = await startSyntheticDicomweb({ origin, study: STUDY, series: SERIES,
@@ -2927,7 +3000,12 @@ async function runRemote(browser, binary, observations) {
   try {
     viewer = await startViewer(binary, { OCELLI_PORT: String(nativePort),
       OCELLI_VIEWER_STUDIES_SERVICE_URL: upstream.url, OCELLI_VIEWER_WADO_URI_URL: upstream.url + "/wado" });
+    const named = await receipt?.bind(viewer.url, "dicomweb");
     context = await browser.newContext({ viewport: { width: 1100, height: 800 } });
+    if (receipt) await context.route("**/render-worker.js", async route => {
+      const response = await route.fetch();
+      await route.fulfill({ response, body: receipt.workerSource(await response.text()) });
+    });
     await hookWorkerTrials(context);
     const page = await newRemoteObservationPage(context);
     page.setDefaultTimeout(30000);
@@ -2955,6 +3033,8 @@ async function runRemote(browser, binary, observations) {
     assert.equal(settled.select, "0", "the remote cell commits Nearest by default");
     assert.equal(settled.hidden, false, "the selector is offered on the remote image cell");
     const nearestSum = await remoteChecksum(page);
+    const nearestOwner = named && await remoteInterpolationOwner(page, 0, 0);
+    await named?.reach(page);
 
     // The identical Linear choice: the trial rides a commands envelope, the
     // worker applies it, redraws and publishes once, and the interior bytes
@@ -2992,6 +3072,20 @@ async function runRemote(browser, binary, observations) {
     const linear = await remoteCell(page);
     assert.equal(linear.select, "1", "the selector follows the dispatched Linear intent");
     const linearSum = await remoteChecksum(page);
+    let linearOwner, linearRenderer;
+    if (named) {
+      linearOwner = await remoteInterpolationOwner(page, 0, 1);
+      // The public capture stamp may still name Nearest after the Linear
+      // bitmap is visible. Ask the same render worker for the actual trial.
+      if (nearestOwner.stamp) {
+        const { generation, intent, frame, mode } = linearOwner;
+        linearRenderer = await addressedInterpolationRenderer(page, {
+          generation, intent, frame, mode, trial: 1, afterRevision: nearestOwner.stamp.revision,
+        });
+      }
+      assert.deepEqual(await remoteChecksum(page), linearSum,
+        "the checked Linear publication must retain the observed pixels");
+    }
     observations.push({ case: "remote-linear", border: borderGot });
     console.error("case done:", "remote-linear");
 
@@ -3025,6 +3119,12 @@ async function runRemote(browser, binary, observations) {
     const frameBorderGot = await remoteBytes(page, borderX.map((dx) => [dx, borderY]));
     assertBorderRamp(frameBorderGot, windowByte(40, 400, QUADS_B[0] - 1024),
       windowByte(40, 400, QUADS_B[1] - 1024), "frame two");
+    if (named) {
+      const nextOwner = await remoteInterpolationOwner(page, 1, 1);
+      await named.settle({ nearest: nearestOwner, linear: linearOwner, next: nextOwner, trials: framed.trials,
+        pixels: { first: borderGot, second: frameBorderGot, nearestSum, linearSum, repeatedSum },
+        renderer: { linear: linearRenderer, next: await addressedInterpolationRenderer(page, nextOwner.stamp) } });
+    }
     observations.push({ case: "remote-frame" });
     console.error("case done:", "remote-frame");
 

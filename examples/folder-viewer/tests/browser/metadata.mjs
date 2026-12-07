@@ -97,6 +97,7 @@
 
 /* global displayedImage, headerRows, getComputedStyle, Navigator, HTMLCanvasElement, navigator, closeModal, setLayout, loadSeries, setActive, headerToken, remoteHeaders, remoteRelease, remotePairs, remoteOwner, remoteEpoch */
 
+import { moreSummary } from "./more-summary.mjs";
 import { Buffer } from "node:buffer";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -107,6 +108,9 @@ import { fileURLToPath } from "node:url";
 
 import { ensureViewerBinary, longEl, shortEl, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
+import { createChecksRun } from "./checks-case-receipts.mjs";
+import { createHeadersReadRun, headersReadInvocation, headersSourceOwner, observeLocalHeadersRequest, summarizeMetadataOpen }
+  from "./headers-read-case-receipts.mjs";
 import { newRemoteObservationPage, startSyntheticDicomweb } from "./dicomweb.mjs";
 
 const CT = "1.2.840.10008.5.1.4.1.1.2";
@@ -556,15 +560,38 @@ function markerReply() {
   ].map((row) => Object.fromEntries(KEYS.map((key) => [key, row[key]])));
 }
 
-export async function observeMetadata(url, chromium, folder) {
+async function observeReadSearch(page, receipt) {
+  const control = await receipt.filter(page);
+  const first = await filterTo(page, "(0008,1155)");
+  await page.locator("#filter").press("Enter");
+  const next = await stop(page);
+  await page.locator("#filter").press("Shift+Enter");
+  const previous = await stop(page);
+  await page.locator("#filter").fill("");
+  const cleared = await stop(page);
+  const row = entry => [entry.at, entry.count, entry.visible && entry.marked === 1];
+  return { control, first, next: row(next), previous: row(previous), cleared: [cleared.count, cleared.marked] };
+}
+
+export async function observeMetadata(url, chromium, folder, read = null) {
   const problems = [];
   const notes = [];
   const browser = await chromium.launch({ headless: true });
   try {
     const { page, errors } = await openFolder(browser, url, join(folder, "main"));
-    const { rows, table: painted } = await openSheet(page);
+    const named = await read?.start("local", url);
+    const control = await named?.reach(page);
+    const previousOwner = named && await headersSourceOwner(page, "local");
+    const opened = named ? await observeLocalHeadersRequest(page, url, () => openSheet(page)) : null;
+    const { rows, table: painted } = opened ? opened.sheet : await openSheet(page);
     checkMain(problems, rows, painted);
     await checkFilter(problems, page);
+    if (named) {
+      const owner = await headersSourceOwner(page, "local");
+      const search = await observeReadSearch(page, named);
+      const route = { previousOwner, attempts: opened.attempts };
+      await named.settle(control, { owner, after: await headersSourceOwner(page, "local"), route, search });
+    }
     // Read after the filter walk, so a page error from Enter on no match
     // is seen here.
     if (errors.length) problems.push(`main: page errors ${JSON.stringify(errors)}`);
@@ -722,13 +749,15 @@ export async function observeMetadata(url, chromium, folder) {
     const xyText = await xy.evaluate(() => document.getElementById("header-rows").textContent);
     if (xyPending !== 0 || xyTyped !== 0) problems.push(`AC7: Y's pending sheet shows ${xyPending} rows, then ${xyTyped} under a filter, not an empty table`);
     if (xyEmpty !== 0 || xyText.includes(LOCAL_REFUSAL)) problems.push(`AC7: Y's empty reply shows ${xyEmpty} rows, the earlier sentence present: ${xyText.includes(LOCAL_REFUSAL)}`);
-    await xy.close();
-
-    // AC13. The served More row names the delivered local and remote
-    // workflow, and no sentence still says the remote sheet is missing.
+    // AC13. Read the same summary while allowing the separate workflow details.
     const more = await (await fetch(new URL("more", url))).text();
-    const row = '<tr data-features="F-249"><th scope="row">Metadata browser</th><td>Metadata APIs. Browser UI belongs to the host</td><td>Typed metadata and row walk built</td><td><span class="viewer-state done">Implemented</span>The Headers sheet of a local file or of a displayed DICOMweb instance';
-    if (!more.includes(row)) problems.push("AC13: the served More matrix does not carry the metadata browser row");
+    const row = await moreSummary(xy, more, "F-249", "Metadata browser");
+    await xy.close();
+    if (row?.heading !== "Metadata browser" || row.reference !== "Metadata APIs. Browser UI belongs to the host" ||
+        row.library !== "Typed metadata and row walk built" || row.label !== "Implemented" || row.status !== "done" ||
+        !row.description.startsWith("The Headers sheet of a local file or of a displayed DICOMweb instance")) {
+      problems.push("AC13: the served More matrix does not carry the metadata browser row");
+    }
     if (more.includes("Recursive browsing, comparison and copy workflows remain")) problems.push("AC13: the More section keeps the partial sentence");
     if (more.includes("Over a DICOMweb frame the sheet is not available yet") || more.includes("The sheet over a DICOMweb frame remains")) problems.push("AC13: the More page still says the remote sheet is not available");
     if (!more.includes("Checks reads the same staged instance and shares its report across frames")) problems.push("AC13: the More section does not describe staged Checks");
@@ -1148,7 +1177,7 @@ async function refusalRetry(page) {
   return { refused, rows: retry.rows };
 }
 
-async function observeStagedChecks(page, upstream, session, problems, notes) {
+async function observeStagedChecks(page, upstream, session, problems, notes, receipt) {
   const fetched = () => upstream.requests.filter((request) => request.path.includes(`/instances/${REMOTE_CHECKS_CASE}`)).length;
   const before = await page.evaluate(() => window.__meta.checksPosts.length);
   await page.evaluate(() => {
@@ -1182,9 +1211,22 @@ async function observeStagedChecks(page, upstream, session, problems, notes) {
     problems.push(`f-260-staged: changed identity returned ${wrong.code}`);
   }
 
+  if (receipt) await receipt.reach(page);
+  const cleanStart = receipt ? await page.evaluate(() => ({
+    posts: window.__meta.checksPosts.length, replies: window.__meta.checksReplies.length,
+  })) : null;
   const opened = await openRemoteSheet(page, false);
   await page.waitForFunction(() => document.getElementById("checks-message").textContent !== "Checking.");
   const report = await checksState(page);
+  const cleanReply = receipt ? await page.evaluate(({ posts, replies }) => {
+    const trace = window.__meta;
+    const post = trace.checksPosts[posts], reply = trace.checksReplies[replies];
+    return {
+      request: post?.kind ?? null, reply: reply?.kind ?? null, requests: trace.checksPosts.length - posts,
+      matchedReply: Boolean(reply?.reportBytes > 0 && post && trace.checksReplies.length - replies === 1
+        && ["id", "decodeGeneration", "study", "series", "instance"].every(key => post[key] === reply[key])),
+    };
+  }, cleanStart) : null;
   const expected = [
     ["(0008,0080)", "InstitutionName", "VALUE-LENGTH", "PS3.5 6.2 Table 6.2-1"],
     ["(0010,1010)", "PatientAge", "AS-FORMAT", "PS3.5 6.2 Table 6.2-1"],
@@ -1206,10 +1248,14 @@ async function observeStagedChecks(page, upstream, session, problems, notes) {
   await page.waitForFunction(() => remoteOwner?.publishedFrame === 1);
   if ((await canvas.screenshot()).equals(frame1)) problems.push("f-260-staged: stepping frames did not change the displayed canvas");
   const moved = await openRemoteSheet(page, false);
-  if ((await checksState(page)).message !== "2 findings." || moved.reply?.parseCount !== 1 || fetched() !== 1
-    || await page.evaluate(() => window.__meta.checksPosts.length) !== admitted) {
+  const reportReusedOnSecondFrame = (await checksState(page)).message === "2 findings."
+    && moved.reply?.parseCount === 1 && fetched() === 1
+    && await page.evaluate(() => window.__meta.checksPosts.length) === admitted;
+  if (!reportReusedOnSecondFrame) {
     problems.push("f-260-staged: stepping to frame two changed the retained instance or rechecked its report");
   }
+
+  const instanceFetches = fetched();
 
   // A new displayed owner starts with no report. Release the worker's held
   // parse before its quiet Checks request and observe the named refusal.
@@ -1234,10 +1280,15 @@ async function observeStagedChecks(page, upstream, session, problems, notes) {
   if (localAfter.count !== localBefore.count || localAfter.badge !== localBefore.badge || session.conformance.length) {
     problems.push("f-260-staged: a retired report reached the local badge or the server endpoint");
   }
+  if (receipt) receipt.settle({
+    ...cleanReply, reportRows: report.rows, retainedParse: opened.reply?.parseCount ?? null,
+    findings: report.findings.map(([tag, , rule]) => [tag, rule]),
+    instanceFetches, reportReusedOnSecondFrame, serverChecksRequests: session.conformance.length,
+  });
   notes.push("f-260-staged: two exact findings, two displayed frames, one retained staged parse");
 }
 
-export async function observeRemote(binary, chromium, folder) {
+export async function observeRemote(binary, chromium, folder, receipt = null, read = null) {
   const problems = [];
   const notes = [];
   const port = await freePort();
@@ -1259,6 +1310,7 @@ export async function observeRemote(binary, chromium, folder) {
   const browser = await chromium.launch({ headless: true });
   try {
     viewer = await startViewer(binary, { OCELLI_PORT: String(port), OCELLI_VIEWER_STUDIES_SERVICE_URL: upstream.url, OCELLI_VIEWER_WADO_URI_URL: `${upstream.url}/wado` });
+    if (receipt) await receipt.start(viewer.url);
     const context = await browser.newContext({ viewport: { width: 1400, height: 760 } });
     const session = await remotePage(context, origin, local, false);
     const { page } = session;
@@ -1298,8 +1350,18 @@ export async function observeRemote(binary, chromium, folder) {
     if (sheetChecks.message !== localChecks || sheetChecks.wrap || !sheetChecks.rows) {
       problems.push(`AC11: Checks on the staged copy reads "${sheetChecks.message}", expected "${localChecks}"`);
     }
+    const named = await read?.start("dicomweb", viewer.url);
+    if (named) await page.evaluate(() => closeModal());
+    const control = await named?.reach(page);
     const second = await openRemoteSheet(page, false);
     checkEnvelope(problems, "second open", second);
+    if (named) {
+      const owner = await headersSourceOwner(page, "dicomweb");
+      const search = await observeReadSearch(page, named);
+      const route = { opens: [first, second].map(summarizeMetadataOpen), addedFetches: gets() - fetched,
+        addedLocalRequests: session.headers.length - headerPosts };
+      await named.settle(control, { owner, after: await headersSourceOwner(page, "dicomweb"), route, search });
+    }
     if (second.token === first.token) problems.push("AC9: the two opens carried one sheet token");
     if (JSON.stringify(second.rows) !== JSON.stringify(first.rows)) problems.push("AC9: the second open painted other rows");
     if (gets() !== fetched) problems.push(`AC9: the sheet fetched the instance ${gets() - fetched} more times`);
@@ -1488,7 +1550,7 @@ export async function observeRemote(binary, chromium, folder) {
     await noSentinel(problems, "refusals", session, after.rows);
     if (session.errors.length) problems.push(`remote: page errors ${JSON.stringify(session.errors)}`);
     await showLocal(page);
-    await observeStagedChecks(page, upstream, session, problems, notes);
+    await observeStagedChecks(page, upstream, session, problems, notes, receipt);
     await context.close();
 
     // AC12, the tier-variant case. A browser with the 3D APIs disabled and
@@ -1619,6 +1681,7 @@ export async function observeRemote(binary, chromium, folder) {
       notes.push(`traps: remote decode arms ${armed.join(", ")}, spawns ${firstSpawn} then ${secondSpawn}`);
       await trapContext.close();
     }
+    if (receipt) await receipt.verify();
     return { problems, notes };
   } finally {
     await browser.close();
@@ -1629,14 +1692,17 @@ export async function observeRemote(binary, chromium, folder) {
 
 async function main() {
   const { chromium } = await loadPlaywright();
-  const binary = await ensureViewerBinary("release", true);
+  const receipt = await createChecksRun(headersReadInvocation);
+  if (receipt && process.argv.length !== 2) throw new Error("named metadata requires the registered default arguments");
+  const binary = receipt?.binary ?? await ensureViewerBinary("release", true);
+  const read = await createHeadersReadRun(binary);
   const folder = mkdtempSync(join(tmpdir(), "ocelli-f249-"));
   const server = await startViewer(binary);
   let result;
   try {
     writeFolders(folder);
-    result = await observeMetadata(server.url, chromium, folder);
-    const remote = await observeRemote(binary, chromium, folder);
+    result = await observeMetadata(server.url, chromium, folder, read);
+    const remote = await observeRemote(binary, chromium, folder, receipt, read);
     result.problems.push(...remote.problems);
     result.notes.push(...remote.notes);
   } finally {
@@ -1650,6 +1716,8 @@ async function main() {
     process.exitCode = 1;
     return;
   }
+  if (receipt) await receipt.finish(console.log);
+  await read?.finish(console.log);
   console.log("the Headers sheet paints the walk's rows by kind, as text, indented, and its search walks every match");
 }
 

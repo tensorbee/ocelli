@@ -1154,7 +1154,7 @@ class TheGatesArrayHasOneReader(unittest.TestCase):
             output = bash_says(
                 f"set --; source {self.RUNNER} >/dev/null; "
                 "run_gate() { printf 'SELECT:%s\\n' \"$1\"; }; "
-                f"gates_cmd {profile}")
+                f"OCELLI_F262_EQUIPPED=1 OCELLI_F262_CHROME_VERSION=123.4.5.6 gates_cmd {profile}")
             return [line.removeprefix("SELECT:")
                     for line in output.splitlines()
                     if line.startswith("SELECT:")]
@@ -1164,6 +1164,22 @@ class TheGatesArrayHasOneReader(unittest.TestCase):
         self.assertEqual(sprint, all_gates)
         self.assertEqual(sprint, ci_floor_check.declared_gates(
             self.RUNNER.read_text()))
+
+    @unittest.skipUnless(BASH, "no bash on this machine")
+    def test_complete_profiles_require_the_equipped_viewer_and_browser_version(self) -> None:
+        output = bash_says(
+            f"set --; source {self.RUNNER} >/dev/null; "
+            "run_gate() { printf 'SELECT:%s\\n' \"$1\"; }; "
+            "unset OCELLI_F262_EQUIPPED OCELLI_F262_CHROME_VERSION; "
+            "rc=0; gates_cmd --sprint 2>&1 || rc=$?; printf 'SPRINT:%s\\n' \"$rc\"; "
+            "rc=0; OCELLI_F262_EQUIPPED=1 OCELLI_F262_CHROME_VERSION=123 gates_cmd --all 2>&1 || rc=$?; "
+            "printf 'ALL:%s\\n' \"$rc\"; "
+            "gates_cmd viewer-browser")
+        self.assertEqual(output.count("requires OCELLI_F262_EQUIPPED=1"), 2)
+        self.assertIn("SPRINT:1", output)
+        self.assertIn("ALL:1", output)
+        self.assertEqual([line for line in output.splitlines() if line.startswith("SELECT:")],
+                         ["SELECT:viewer-browser"])
 
     def test_an_entry_outside_the_name_class_is_refused(self) -> None:
         """Refused, and not dropped. Dropping it was the defect.

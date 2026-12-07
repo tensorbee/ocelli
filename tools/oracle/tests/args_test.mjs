@@ -16,7 +16,8 @@ import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { DEFAULT_OUT, parseArgs } from "../run.mjs";
+import { DEFAULT_OUT, freshReformatProblems, hasStableDraw, parseArgs, runOracle } from "../run.mjs";
+import { buildStablePage } from "../build-stable-page.mjs";
 import { FAULTS, faultedParams } from "../src/faults.mjs";
 import { resolveVoi } from "../src/voi.mjs";
 import { isInside, sameDirectory } from "../src/output.mjs";
@@ -53,6 +54,73 @@ test("each --no- flag turns off exactly its own check", () => {
   assert.equal(parseArgs(["--no-metadata-check"]).metadataCheck, false);
   assert.equal(parseArgs(["--no-self-test"]).selfTest, false);
   assert.equal(parseArgs(["--once"]).once, true);
+});
+
+test("the stable reference is explicit and requires full separate execution", () => {
+  assert.equal(parseArgs([]).strictStableDevelopment, false);
+  const out = resolve(tmpdir(), "oracle-stable-reference");
+  const install = resolve(tmpdir(), "oracle-approved-stable-install");
+  const args = ["--strict-stable-development", "--stable-install", install, "--out", out];
+  const options = parseArgs(args);
+  assert.equal(options.strictStableDevelopment, true);
+  assert.equal(options.stableInstall, install);
+  assert.equal(options.out, out);
+  assert.throws(() => parseArgs(["--stable-install", install]), /requires --strict-stable-development/);
+  assert.throws(() => parseArgs(["--strict-stable-development", "--out", out]), /requires --stable-install/);
+  for (const selection of [
+    ["--once"], ["--no-unit"], ["--no-metadata-check"], ["--no-self-test"],
+    ["--rows", "syntax/"], ["--colour-observation", "example"], ["--report-unsupported"],
+    ["--out", DEFAULT_OUT], ["--out", join(DEFAULT_OUT, "stable")],
+  ]) {
+    assert.throws(() => parseArgs([...args, ...selection]), /fresh separate --out and all checks/);
+  }
+});
+
+test("stable output never replaces an earlier directory", async () => {
+  const out = await mkdtemp(join(tmpdir(), "oracle-stable-existing-"));
+  try {
+    const prior = join(out, "run.json");
+    await writeFile(prior, "retained");
+    await assert.rejects(
+      runOracle(["--strict-stable-development", "--stable-install", out, "--out", out]),
+      { code: "EEXIST" },
+    );
+    assert.equal(await readFile(prior, "utf8"), "retained");
+  } finally {
+    await rm(out, { recursive: true, force: true });
+  }
+});
+
+test("the stable builder refuses a different lock before creating any build output", async () => {
+  const install = await mkdtemp(join(tmpdir(), "oracle-stable-other-lock-"));
+  try {
+    const output = join(install, "out");
+    await writeFile(join(install, "package-lock.json"), '{"lockfileVersion":3}\n');
+    await assert.rejects(buildStablePage(install, output), /reference-5\.28\.0: package-lock\.json SHA-256/);
+    assert.equal(existsSync(output), false);
+  } finally {
+    await rm(install, { recursive: true, force: true });
+  }
+});
+
+test("stable reformats require fresh WebGL2 pixels on the declared axes", () => {
+  const draw = { version: "WebGL 2.0", width: 8, height: 8, drawsBeforeCopy: 1 };
+  assert.equal(hasStableDraw(draw), true);
+  assert.equal(hasStableDraw({ ...draw, version: "WebGL 1.0" }), false);
+  const orientations = ["AXIAL", "SAGITTAL", "CORONAL"];
+  const frames = [
+    { orientation: "AXIAL", camera: { viewPlaneNormal: [0, 0, -1], viewUp: [0, -1, 0] } },
+    { orientation: "SAGITTAL", camera: { viewPlaneNormal: [1, 0, 0], viewUp: [0, 0, 1] } },
+    { orientation: "CORONAL", camera: { viewPlaneNormal: [0, -1, 0], viewUp: [0, 0, 1] } },
+  ];
+  assert.deepEqual(freshReformatProblems({ frames }, [draw, draw, draw], orientations, 1e-6), []);
+  assert.match(freshReformatProblems({ frames }, [draw, null, draw], orientations, 1e-6)[0],
+    /SAGITTAL.*fresh WebGL2/);
+  assert.match(freshReformatProblems({ frames }, [draw, draw], orientations, 1e-6)[0],
+    /all three fixed reformats/);
+  frames[2].camera.viewPlaneNormal = [1, 0, 0];
+  assert.match(freshReformatProblems({ frames }, [draw, draw, draw], orientations, 1e-6)[0],
+    /CORONAL.*fixed patient axes/);
 });
 
 test("an unknown argument is refused rather than ignored", () => {

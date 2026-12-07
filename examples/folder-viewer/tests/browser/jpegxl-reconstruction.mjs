@@ -22,6 +22,9 @@ assert.ok(extra.length === 0 && (channel === undefined || channel === "chrome"),
 const tree = execFileSync("git", ["write-tree"], { cwd: repo, encoding: "utf8" }).trim();
 assert.match(tree, /^[0-9a-f]{40}$/);
 const suppliedBinary = process.env.F259_VIEWER_BINARY;
+const namedRunId = process.env.OCELLI_WORKFLOW_RECEIPTS_RUN;
+if (namedRunId) assert.ok(suppliedBinary && channel === undefined,
+  "JPEG XL receipt needs its pinned release and registered no-argument selector");
 const binary = suppliedBinary ? resolve(suppliedBinary) : await ensureViewerBinary("release", true);
 const uid = (suffix) => `2.25.259613${suffix}`;
 const study = uid("1");
@@ -92,11 +95,19 @@ async function freePort() {
 // of actual browser requests, including loads initiated inside a Worker.
 async function startRecordingRelay(port, target, observed, nativeTraffic) {
   const server = http.createServer((client, outgoing) => {
+    const pathname = new URL(client.url, "http://127.0.0.1").pathname;
+    const folderRequest = nativeTraffic.observeFolderBytes && pathname === "/file" && client.method === "POST"
+      ? createHash("sha256") : null;
+    let submitted;
+    if (folderRequest) {
+      let bytes = 0;
+      client.on("data", chunk => { bytes += chunk.length; folderRequest.update(chunk); });
+      client.on("end", () => { submitted = { bytes, sha256: folderRequest.digest("hex") }; });
+    }
     const upstream = http.request({
       hostname: "127.0.0.1", port: target, method: client.method, path: client.url,
       headers: client.headers,
     }, (incoming) => {
-      const pathname = new URL(client.url, "http://127.0.0.1").pathname;
       if (Object.hasOwn(artifactPaths, pathname) && incoming.statusCode === 200) {
         const digest = createHash("sha256");
         incoming.on("data", (chunk) => digest.update(chunk));
@@ -113,7 +124,9 @@ async function startRecordingRelay(port, target, observed, nativeTraffic) {
           try {
             if (bytes > 128 * 1024) throw new Error("native file receipt exceeds its observation bound");
             const received = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-            nativeTraffic.posts.push({ fileId: incoming.headers["x-ocelli-file"], sop: received.sopInstanceUid });
+            if (folderRequest && !submitted) throw new Error("native reply preceded the selected Folder upload");
+            nativeTraffic.posts.push({ fileId: incoming.headers["x-ocelli-file"], sop: received.sopInstanceUid,
+              ...(submitted && { submitted }) });
           } catch (error) {
             nativeTraffic.errors.push(error.message);
           }
@@ -210,10 +223,12 @@ function attachWorkerObserver() {
     f259Record(direction, message) {
       if (!["/decode-worker.js", "/render-worker.js"].includes(this.f259Path)) return;
       const { kind, id, generation, ok, frame, study, series, instance, published, intent,
-        captureSettled, sourceKind, staged, frames, released, code } = message ?? {};
+        captureSettled, captureRevision, captureWidth, captureHeight, captureFrame,
+        sourceKind, staged, frames, released, code } = message ?? {};
       window.__f259Wire.push({
         worker: this.f259Path, direction, kind, id, generation, ok, frame,
-        study, series, instance, published, intent, captureSettled, sourceKind, staged, frames, released, code,
+        study, series, instance, published, intent, captureSettled, captureRevision, captureWidth, captureHeight, captureFrame,
+        sourceKind, staged, frames, released, code,
         bodyBytes: message?.body instanceof ArrayBuffer ? message.body.byteLength : null,
       });
     }
@@ -290,7 +305,33 @@ function assertCompanions(records) {
   assert.notEqual(records[0].paint.sha256, records[2].paint.sha256);
 }
 
-async function runFolder(page, fixtureDir, nativeTraffic) {
+async function pickFolderFromToolbar(page, directory, named) {
+  await named.reachLocal(page);
+  const [chooser] = await Promise.all([page.waitForEvent("filechooser"), page.locator("#source-folder").click()]);
+  const target = await chooser.element().evaluate(input =>
+    ({ id: input.id, type: input.type, directory: input.webkitdirectory }));
+  assert.deepEqual(target, { id: "folder", type: "file", directory: true });
+  await chooser.setFiles([directory]);
+  return target;
+}
+
+async function paintedFolderFile(page) {
+  return page.evaluate(async () => {
+    const view = activeViewport();
+    const image = view.paintedImage;
+    const file = image?.file;
+    if (image !== currentImage(view) || view.remoteDisplayed || view.mprMode || !(file instanceof window.File)) {
+      throw new Error("the chosen Folder File does not own the native paint");
+    }
+    const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+    if (view.paintedImage !== image || currentImage(view) !== image) throw new Error("Folder paint changed during proof");
+    return { name: file.name, relativePath: file.webkitRelativePath, bytes: file.size,
+      sop: image.info.sopInstanceUid,
+      sha256: Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("") };
+  });
+}
+
+async function runFolder(page, fixtureDir, nativeTraffic, named) {
   const errors = [];
   page.on("pageerror", (err) => errors.push(err.message));
   for (const index of order) {
@@ -298,7 +339,9 @@ async function runFolder(page, fixtureDir, nativeTraffic) {
     const name = sample.name + ".dcm";
     const firstPostIndex = nativeTraffic.posts.length;
     const firstPreviewIndex = nativeTraffic.previews.length;
-    await page.locator("#folder").setInputFiles(join(fixtureDir, sample.name));
+    const directory = join(fixtureDir, sample.name);
+    const chooser = named ? await pickFolderFromToolbar(page, directory, named) : null;
+    if (!named) await page.locator("#folder").setInputFiles(directory);
     await page.waitForFunction((filename) => {
       const viewport = activeViewport();
       return viewport.paintedImage && viewport.paintedImage === currentImage(viewport)
@@ -309,19 +352,44 @@ async function runFolder(page, fixtureDir, nativeTraffic) {
     assert.deepEqual(nativeTraffic.errors, []);
     const accepted = nativeTraffic.posts.slice(firstPostIndex);
     assert.equal(accepted.length, 1, sample.name + " accepted native file");
-    const { fileId, sop } = accepted[0];
+    const { fileId, sop, submitted } = accepted[0];
+    const folder = chooser ? { chooser, picked: await paintedFolderFile(page), submitted } : null;
     assert.ok(fileId, sample.name + " accepted native file identity");
     assert.equal(sop, sample.uid);
     const matching = nativeTraffic.previews.slice(firstPreviewIndex).filter((preview) =>
       preview.fileId === fileId && preview.rows === sample.spec.rows && preview.columns === sample.spec.columns);
     assert.ok(matching.some((preview) => preview.frame === "0"), sample.name + " same-file native preview wire");
-    receipt.native.push({ name: sample.name, uid: sample.uid, fileId, preview: matching, paint });
+    const native2d = named && sample.syntax.endsWith(".111") ? await page.evaluate(() => {
+      const view = activeViewport();
+      const context = view.viewContext;
+      return context instanceof window.CanvasRenderingContext2D && context.canvas === view.dom.canvas &&
+        view.paintedImage === currentImage(view) && view.paintedImage.file instanceof window.File;
+    }) : undefined;
+    receipt.native.push({ name: sample.name, uid: sample.uid, fileId, preview: matching, paint,
+      ...(native2d === undefined ? {} : { native2d }), ...(folder && { folder }) });
   }
   assert.deepEqual(errors, []);
   assertCompanions(receipt.native);
+  named?.settle("local", receipt.native, receipt.fixtures);
 }
 
-async function runRemote(page, upstream, measuredModuleLoads) {
+async function remoteCpuPaint(page, wireStart) {
+  const renderers = page.workers().filter(worker => new URL(worker.url()).pathname === "/render-worker.js");
+  const stamp = await page.evaluate(() => remoteOwner?.captureStamp ?? null);
+  const counters = renderers.length === 1 ? await renderers[0].evaluate(() =>
+    globalThis.__ocelliWorkerCounters?.() ?? null).catch(() => null) : null;
+  const settled = stamp && await page.evaluate(({ start, stamp }) => {
+    const wire = window.__f259Wire.slice(start);
+    return wire.find(entry => entry.worker === "/render-worker.js" && entry.direction === "in" &&
+      entry.kind === "status" && entry.ok === true && entry.generation === stamp.generation &&
+      entry.intent === stamp.intent && entry.captureRevision === stamp.revision &&
+      wire.some(sent => sent.worker === entry.worker && sent.direction === "out" &&
+        sent.kind === "settle" && sent.id === entry.id && sent.intent === entry.intent && sent.frame === stamp.frame)) ?? null;
+  }, { start: wireStart, stamp });
+  return { renderers: renderers.length, stamp, settled, counters };
+}
+
+async function runRemote(page, upstream, measuredModuleLoads, named) {
   const errors = [];
   page.on("pageerror", (err) => errors.push(err.message));
   await page.addInitScript(attachWorkerObserver);
@@ -340,6 +408,7 @@ async function runRemote(page, upstream, measuredModuleLoads) {
     const wireStart = await page.evaluate(() => window.__f259Wire.length);
     await page.locator("#remote-list button", { hasText: sample.uid }).click();
     await state(expectedInstanceText);
+    if (sample.syntax.endsWith(".111")) await named?.reachRemote(page);
     await page.locator("#remote-display").click();
     await state(expectedShownText);
     const paint = await visibleCanvas(page, "remote", null, sample.uid);
@@ -372,6 +441,7 @@ async function runRemote(page, upstream, measuredModuleLoads) {
       && entry.id === settleRequest.id && entry.kind === "status" && entry.ok === true
       && entry.published === settleRequest.frame && entry.intent === settleRequest.intent);
     assert.ok(settle, sample.name + " settled renderer publication");
+    const provider = named && sample.syntax.endsWith(".111") ? await remoteCpuPaint(page, wireStart) : undefined;
     await page.locator("#remote-local").click();
     await state("The DICOMweb panel is idle.");
     await page.waitForFunction(({ start, generation }) =>
@@ -386,7 +456,8 @@ async function runRemote(page, upstream, measuredModuleLoads) {
       (entry) => entry.worker === "/decode-worker.js" && entry.direction === "out"
         && entry.kind === "release" && entry.generation === generation), { start: wireStart, generation });
     receipt.remote.push({ name: sample.name, uid: sample.uid,
-      wado: wado[0], stage: stages[0], stageResult, decode: decodes[0], settle, release, paint });
+      wado: wado[0], stage: stages[0], stageResult, decode: decodes[0], settle, release, paint,
+      ...(provider === undefined ? {} : { provider }) });
   }
   assert.deepEqual(errors, []);
   assertCompanions(receipt.remote);
@@ -396,10 +467,11 @@ async function runRemote(page, upstream, measuredModuleLoads) {
   for (const [route, file] of Object.entries(artifactPaths)) {
     const observedHash = measuredModuleLoads.get(route);
     assert.ok(observedHash, route + " observed actual browser fetch");
-    const expectedHash = hash(await readFile(join(repo, file)));
+    const expectedHash = named ? named.expectedAsset(route) : hash(await readFile(join(repo, file)));
     assert.equal(observedHash, expectedHash, route + " refreshed package/source bytes");
     receipt.servedArtifacts[route] = observedHash;
   }
+  named?.settle("remote", receipt.remote, receipt.fixtures);
 }
 
 async function runDescriptorControl(page, fixtureDir) {
@@ -585,6 +657,14 @@ try {
     OCELLI_VIEWER_WADO_URI_URL: upstream.url + "/wado",
   });
   closeRelay = await startRecordingRelay(new URL(origin).port, viewer.port, measuredModuleLoads, nativeTraffic);
+  let named;
+  if (namedRunId) {
+    const { createJpegXlObserver } = await import("./jpegxl-case-receipts.mjs");
+    const { observeImagesControl } = await import("./rendered-workflows.mjs");
+    const assets = JSON.parse(await readFile(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8"));
+    named = await createJpegXlObserver({ runId: namedRunId, binary, viewerUrl: origin, assetUrl: viewer.url,
+      assets, observeControl: observeImagesControl });
+  }
   const { chromium } = await loadPlaywright();
   browser = await chromium.launch({ headless: true, ...(channel ? { channel } : {}) });
   receipt.browser = browser.version();
@@ -597,13 +677,15 @@ try {
   const local = await newPage();
   try {
     await local.goto(origin);
-    await runFolder(local, fixtureDir, nativeTraffic);
+    nativeTraffic.observeFolderBytes = Boolean(named);
+    await runFolder(local, fixtureDir, nativeTraffic, named);
   } finally {
+    nativeTraffic.observeFolderBytes = false;
     await local.close();
   }
   const remote = await newPage();
   try {
-    await runRemote(remote, upstream, measuredModuleLoads);
+    await runRemote(remote, upstream, measuredModuleLoads, named);
   } finally {
     await remote.close();
   }
@@ -623,6 +705,7 @@ try {
   } finally {
     await latePage.close();
   }
+  await named?.finish();
   console.log(JSON.stringify({ ...receipt, pass: true }, null, 2));
 } catch (error) {
   console.error(JSON.stringify({ ...receipt, pass: false, stop: error.message }, null, 2));

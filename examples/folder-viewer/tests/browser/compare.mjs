@@ -468,7 +468,7 @@ async function holdFirstCompare(page) {
 
 const STALE = JSON.stringify([{ tag: "(0009,0001)", name: "StaleRow", result: "equal", a: { vr: "LO", value: "STALE" }, b: { vr: "LO", value: "STALE" } }]);
 
-async function local(problems, notes, url, chromium, root) {
+async function local(problems, notes, url, chromium, root, named) {
   const browser = await chromium.launch({ headless: true });
   try {
     const origin = new URL(url).origin;
@@ -496,6 +496,7 @@ async function local(problems, notes, url, chromium, root) {
     // AC1, a against b. b.dcm's frame is decoded by the prefetch after the
     // open, so its held id answers 410 and the one retry holds it again.
     const firstBefore = compares.length;
+    await named?.reach(page, "compare");
     await choose(page, "b", labels[1]);
     await waitStatus(page, SHOWN);
     const firstPair = compares.slice(firstBefore).map((body) => JSON.parse(body));
@@ -517,6 +518,8 @@ async function local(problems, notes, url, chromium, root) {
       const got = await readClipboard(page);
       if (got !== want) problems.push(`AC2 ${kind}: the clipboard holds ${JSON.stringify(got)}, expected ${JSON.stringify(want)}`);
     }
+    const precedingWrites = named && await page.evaluate(index => window.__writes.length - index, writesBefore);
+    await named?.reach(page, "copy");
     await page.locator("#copy-comparison").click();
     await waitStatus(page, COPIED.comparison);
     const tsv = await readClipboard(page);
@@ -528,6 +531,22 @@ async function local(problems, notes, url, chromium, root) {
     if (!tsvLines.includes("(7FE0,0010)\tnot compared\t2048 bytes\t2048 bytes")) problems.push("AC2: the TSV does not carry Pixel Data as not compared");
     if (!tsvLines.includes("(0008,0080)\tabsent-b\tSENTINEL-INSTITUTION\t")) problems.push("AC2: the TSV does not carry the absent-b row");
     if (tsvLines.length !== abRows.length + 1 || tsvLines.some((line) => line.split("\t").length !== 4)) problems.push("AC2: the TSV is not one line of four fields per row");
+    if (named) {
+      const { createHash } = await import("node:crypto");
+      const sha256 = value => createHash("sha256").update(value).digest("hex");
+      named.settle({
+        detailsOpen: await page.locator("#compare").evaluate(node => node.open),
+        headerCount, paintedCount: ab.length,
+        files: [await chosenLabel(page, "a"), await chosenLabel(page, "b")],
+        changedCenter: byTag(ab).get("(0028,1050)")?.cells,
+        requests: { count: firstPair.length, changedA: firstPair[0]?.a !== firstPair[1]?.a,
+          changedB: firstPair[0]?.b !== firstPair[1]?.b },
+        clipboard: { precedingWrites,
+          writes: await page.evaluate(index => window.__writes.length - index, writesBefore),
+          lines: tsvLines.length, fourFields: tsvLines.every(line => line.split("\t").length === 4),
+          header: tsvLines[0], sha256: sha256(tsv), expectedSha256: sha256(wantTsv) },
+      });
+    }
     // An absent side has nothing to copy.
     await selectRow(page, "(0008,0080)");
     if (JSON.stringify(await copyState(page)) !== "[false,false,true,false]") problems.push(`AC2: on an absent-b row the copy controls are ${JSON.stringify(await copyState(page))}`);
@@ -1002,16 +1021,25 @@ async function remote(problems, notes, binary, chromium, root) {
 
 async function main() {
   const { chromium } = await loadPlaywright();
-  const binary = await ensureViewerBinary("release", true);
+  const runId = process.env.OCELLI_WORKFLOW_RECEIPTS_RUN;
+  const binary = runId ? process.env.OCELLI_WORKFLOW_RECEIPTS_BINARY : await ensureViewerBinary("release", true);
+  assert(binary, "named Compare requires its frozen viewer");
   const root = mkdtempSync(join(tmpdir(), "ocelli-f250-"));
   const problems = [];
   const notes = [];
-  let version = "";
+  let version = "", compareReceiptObserver, namedReceipt;
   const server = await startViewer(binary);
   try {
+    if (runId) {
+      const { createHeaderCompareObserver } = await import("./header-compare-case-receipts.mjs");
+      const { observeImagesControl } = await import("./rendered-workflows.mjs");
+      const assets = JSON.parse(readFileSync(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8"));
+      compareReceiptObserver = await createHeaderCompareObserver({ runId, binary, viewerUrl: server.url, assets, observeControl: observeImagesControl });
+    }
     writeFolders(root);
-    version = await local(problems, notes, server.url, chromium, root);
+    version = await local(problems, notes, server.url, chromium, root, compareReceiptObserver);
     await remote(problems, notes, binary, chromium, root);
+    if (compareReceiptObserver && problems.length === 0) namedReceipt = await compareReceiptObserver.finish();
   } finally {
     await stopByPid(server.pid);
     rmSync(root, { recursive: true, force: true });
@@ -1054,6 +1082,7 @@ async function main() {
     process.exitCode = 1;
     return;
   }
+  if (namedReceipt) console.log(namedReceipt);
   console.log("the Compare section compares two held files by the plan's rule, copies the shown text and refuses by name");
 }
 

@@ -1,3 +1,4 @@
+/* global volumeViewportSeries, remoteOwnerAt */
 // F-253 slice 5. The slab controls' browser case: the page's Thickness and
 // Blend controls, the plane-or-slab selection, the batching, the reply
 // discard, the drawn-state restore, the trap resume, and the surface
@@ -135,7 +136,7 @@
 import { choosePicker } from "./select-picker.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
-import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -149,6 +150,8 @@ import { startSyntheticDicomweb } from "./dicomweb.mjs";
 // module's, review N1 of F-253 slice 5 pass 1, so the two suites' values
 // cannot drift.
 import { GPU_ARGS, GPU_COUNT_WRAP, TIER_C_ARGS } from "./gpu_env.mjs";
+import { createSlabReceipts } from "./slab-case-receipts.mjs";
+import { createRemoteSlabReceipt } from "./remote-slab-case-receipts.mjs";
 
 const REPO = fileURLToPath(new URL("../../../../", import.meta.url));
 const STUDY = "2.25.2031200";
@@ -195,17 +198,17 @@ function u32(value) {
  * optional `seriesUid`, `frameOfReference` and `value` fields stage the
  * ownership row's second series, whose six slices all store 30.
  */
-function slabSlice({ uid, k, seriesUid = SLAB, frameOfReference = "2.25.2031203", value }) {
+function slabSlice({ uid, k, seriesUid = SLAB, frameOfReference = "2.25.2031203", value, encodeUid = text }) {
   const sopClass = "1.2.840.10008.5.1.4.1.1.2";
   const columns = 48;
   const rows = 32;
   const stored = value ?? (k === STILL - 1 ? 0 : k === STILL ? 30 : k === STILL + 1 ? 300 : 0);
   const meta = Buffer.concat([
     longEl(0x0002, 0x0001, "OB", Buffer.from([0, 1])),
-    shortEl(0x0002, 0x0002, "UI", text(sopClass)),
-    shortEl(0x0002, 0x0003, "UI", text(uid)),
-    shortEl(0x0002, 0x0010, "UI", text("1.2.840.10008.1.2.1")),
-    shortEl(0x0002, 0x0012, "UI", text("2.25.203")),
+    shortEl(0x0002, 0x0002, "UI", encodeUid(sopClass)),
+    shortEl(0x0002, 0x0003, "UI", encodeUid(uid)),
+    shortEl(0x0002, 0x0010, "UI", encodeUid("1.2.840.10008.1.2.1")),
+    shortEl(0x0002, 0x0012, "UI", encodeUid("2.25.203")),
   ]);
   const groupLength = Buffer.alloc(4);
   groupLength.writeUInt32LE(meta.length);
@@ -220,16 +223,16 @@ function slabSlice({ uid, k, seriesUid = SLAB, frameOfReference = "2.25.2031203"
     Buffer.from("DICM"),
     shortEl(0x0002, 0x0000, "UL", u32(meta.length)),
     meta,
-    shortEl(0x0008, 0x0016, "UI", text(sopClass)),
-    shortEl(0x0008, 0x0018, "UI", text(uid)),
+    shortEl(0x0008, 0x0016, "UI", encodeUid(sopClass)),
+    shortEl(0x0008, 0x0018, "UI", encodeUid(uid)),
     shortEl(0x0008, 0x0060, "CS", text("CT")),
-    shortEl(0x0020, 0x000d, "UI", text(STUDY)),
-    shortEl(0x0020, 0x000e, "UI", text(seriesUid)),
+    shortEl(0x0020, 0x000d, "UI", encodeUid(STUDY)),
+    shortEl(0x0020, 0x000e, "UI", encodeUid(seriesUid)),
     shortEl(0x0020, 0x0011, "IS", text("1")),
     shortEl(0x0020, 0x0013, "IS", text(String(k + 1))),
     // PS3.3 C.7.6.2.1-1: the slices of one volume share one Frame of
     // Reference UID, which the volume route refuses without.
-    shortEl(0x0020, 0x0052, "UI", text(frameOfReference)),
+    shortEl(0x0020, 0x0052, "UI", encodeUid(frameOfReference)),
     shortEl(0x0018, 0x0050, "DS", text("5")),
     shortEl(0x0020, 0x0032, "DS", text(`0\\0\\${5 * k}`)),
     shortEl(0x0020, 0x0037, "DS", text("1\\0\\0\\0\\1\\0")),
@@ -530,8 +533,12 @@ const WEBGL_ARGS = ["--use-gl=angle", "--use-angle=metal", "--ignore-gpu-blockli
 // Disable WebGPU in the production worker before it resolves its tier.
 // Observe the selected adapter and real canvas binds without supplying a
 // substitute renderer or changing the worker's messages.
-async function countWebGlBinds(page, cells) {
-  const observed = new Map();
+async function countWebGlBinds(page, cells, receipt = null) {
+  const observed = new Map(), devices = [];
+  if (receipt) page.on("console", message => {
+    const line = message.text();
+    if (line.startsWith("[slab-tier-b] ")) devices.push(line.slice("[slab-tier-b] ".length));
+  });
   const binding = page.waitForEvent("console", {
     predicate: (message) => {
       const match = /^\[slab-webgl\] (\d+) ([ABC]) ([01])$/.exec(message.text());
@@ -543,6 +550,10 @@ async function countWebGlBinds(page, cells) {
     for (const cell of cells) {
       assert.deepEqual(observed.get(cell), ["B", 1], `cell ${cell} binds a resolved WebGL2 adapter`);
     }
+    return cells.map(viewport => {
+      const [tier, gpu] = observed.get(viewport);
+      return { viewport, tier, gpu };
+    });
   });
   void binding.catch(() => {});
   await page.route("**/volume-worker.js", async (route) => {
@@ -562,14 +573,27 @@ async function countWebGlBinds(page, cells) {
         return result;
       };
     `;
-    await route.fulfill({ response, body: observe + body });
+    const inspectHardware = receipt ? `
+      console.log("[slab-tier-b] WebGPU disabled " + (typeof self.navigator.gpu === "undefined"));
+      const getContext = self.OffscreenCanvas.prototype.getContext;
+      self.OffscreenCanvas.prototype.getContext = function (kind, ...args) {
+        const context = getContext.call(this, kind, ...args);
+        if (kind === "webgl2" && context) {
+          const debug = context.getExtension("WEBGL_debug_renderer_info");
+          if (debug) console.log("[slab-tier-b] WebGL2 " + context.getParameter(debug.UNMASKED_RENDERER_WEBGL));
+        }
+        return context;
+      };
+    ` : "";
+    const providerProbe = receipt?.workerSource(body, "B") ?? "";
+    await route.fulfill({ response, body: observe + inspectHardware + providerProbe + body });
   });
-  return { binding };
+  return { binding, devices };
 }
 
 /** The GPU counter's route and console collection, installed before the
  * first MPR entry, the volume module loading on the first bind. */
-async function countGpu(page) {
+async function countGpu(page, receipt = null, tier = undefined) {
   const gpuLines = [];
   page.on("console", (message) => {
     const line = message.text();
@@ -578,7 +602,8 @@ async function countGpu(page) {
   await page.route("**/volume-worker.js", async (route) => {
     const response = await route.fetch();
     const body = await response.text();
-    await route.fulfill({ response, body: GPU_COUNT_WRAP + body });
+    const probe = receipt?.workerSource(body, tier) ?? "";
+    await route.fulfill({ response, body: GPU_COUNT_WRAP + probe + body });
   });
   return gpuLines;
 }
@@ -886,11 +911,75 @@ function axialAt(drawn, c, r) {
  * counted adapter results, mpr.mjs's tier row rule, so a realm that
  * resolved an adapter here is red instead of silently untested.
  */
-async function observeTierSlab(url, chromium, folder) {
+async function observedSlab(page, request = null, remoteIdentity = null) {
+  const sampled = await page.waitForFunction(({ seriesKey, request, remoteIdentity }) => {
+    const vp = viewports[0], shown = vp?.mprShownSnap, canvas = vp?.mprCanvas;
+    const local = Boolean(vp && !vp.remoteDisplayed && !vp.mprRemote &&
+      vp.seriesKey === seriesKey && vp.mprSeriesKey === seriesKey && seriesByKey.has(seriesKey));
+    const visible = Boolean(canvas?.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }));
+    const source = remoteIdentity && vp && remoteOwnerAt(vp);
+    const remote = source && vp.mprRemote;
+    const cohort = remote?.cohort;
+    const identity = source && [source.identity.studyUid, source.identity.seriesUid, source.identity.instanceUid];
+    const matches = remoteIdentity && identity && identity.every((word, index) => word === remoteIdentity[index]);
+    const ready = Boolean(vp?.remoteDisplayed && source?.publishedFrame === 0 && !source.frameFailed &&
+      remote?.shown && cohort?.ready && cohort.cells.get(vp) === vp.mprGeneration);
+    const sourceMatches = Boolean(remote?.source === source?.volumeSource && cohort?.source === remote?.source);
+    if (!(remoteIdentity ? matches && ready && sourceMatches : local) || !visible || !vp.mprResidency || !Number.isSafeInteger(shown?.seq) ||
+      shown.seq > vp.mprSendSeq || vp.mprPlaneDirty || vp.mprResizeDirty) return false;
+    const owner = { viewport: vp.cell, generation: vp.mprGeneration, series: volumeViewportSeries(vp), residency: vp.mprResidency };
+    const publication = { local, visible, mode: shown.mode, index: shown.index, thickness: shown.thickness,
+      slab: shown.slab, gpu: vp.mprGpu };
+    // The refused request advances the send sequence while the unchanged plane
+    // keeps its accepted sequence and pixels. A positive slab must advance both.
+    if (request === null) return !shown.slab && shown.thickness === 0 && { owner, publication, acceptedSeq: shown.seq };
+    if (shown.seq !== vp.mprSendSeq || !shown.slab || shown.blend !== request.blend || shown.thickness !== request.thicknessMm ||
+      vp.mprPublicationReplyId !== request.id || owner.generation !== request.generation ||
+      owner.series !== request.series || owner.viewport !== request.viewport) return false;
+    const sent = window.__log.findIndex(entry => entry.dir === "out" && entry.m.id === request.id && entry.m.kind === "slab");
+    const event = sent < 0 ? null : window.__log.slice(sent + 1).flatMap(entry => entry.dir === "in" &&
+      entry.m.kind === "events" ? entry.m.events : []).find(event => event.kind === "presented" &&
+      event.viewport === owner.viewport && event.residency === owner.residency && event.mode === request.mode &&
+      event.index === request.index && event.slabThickness === request.thicknessMm);
+    if (!event) return false;
+    return {
+      owner, publication: { ...publication, blend: shown.blend, replyId: vp.mprPublicationReplyId },
+      ...(remoteIdentity ? { remote: { identity, ownership: [source.spawn, source.epoch, source.loadToken],
+        ready, sourceMatches, selectedStagedIndex: cohort.selectedIndex } } : {}),
+      event: { viewport: event.viewport, residency: event.residency, mode: event.mode,
+        index: event.index, slabThickness: event.slabThickness },
+    };
+  }, { seriesKey: `uid:${SLAB}`, request, remoteIdentity }, { timeout: 6000 }).catch(async error => {
+    const snapshot = await page.evaluate(() => {
+      const vp = viewports[0], canvas = vp?.mprCanvas;
+      return { seriesKey: vp?.seriesKey, volumeSeriesKey: vp?.mprSeriesKey, remote: Boolean(vp?.mprRemote),
+        remoteDisplayed: Boolean(vp?.remoteDisplayed), residency: vp?.mprResidency, seq: vp?.mprSendSeq,
+        planeDirty: vp?.mprPlaneDirty, resizeDirty: vp?.mprResizeDirty, shown: vp?.mprShownSnap,
+        canvas: { width: canvas?.width, height: canvas?.height, visible: canvas?.checkVisibility() },
+        hasSource: seriesByKey.has(vp?.seriesKey) };
+    });
+    throw new Error(`named slab witness did not settle: ${JSON.stringify(snapshot)}`, { cause: error });
+  });
+  const result = await sampled.jsonValue();
+  await sampled.dispose();
+  return result;
+}
+
+async function sampleSlab(page, request, reply, bytes, remoteIdentity = null) {
+  const observation = await observedSlab(page, request, remoteIdentity);
+  assert.equal(reply.kind, "slabFacts");
+  assert.equal(reply.id, request.id);
+  assert.equal(reply.generation, observation.owner.generation);
+  assert.equal(reply.residencyId, observation.owner.residency);
+  return { ...observation, requestId: request.id, sampleCount: reply.sampleCount, stepMm: reply.stepMm,
+    maxThicknessMm: reply.maxThicknessMm, bytes };
+}
+
+async function observeTierSlab(url, chromium, folder, receipt = null) {
   const browser = await chromium.launch({ headless: true, args: TIER_C_ARGS });
   try {
     const page = await openPage(browser, url, { folder });
-    const gpuLines = await countGpu(page);
+    const gpuLines = await countGpu(page, receipt, "C");
     await pickSeries(page, 0, 1);
     await mode(page, 0, "axial");
     await waitFacts(page, 0, 45000);
@@ -923,6 +1012,7 @@ async function observeTierSlab(url, chromium, folder) {
     await waitPlaneSettled(page, 0);
 
     const input = page.locator('.cell[data-cell="0"] .mpr-thickness');
+    if (receipt) await receipt.reach(page, "C");
     await input.fill("10");
     await clearLog(page);
     await page.setViewportSize({ width: 1300, height: 820 });
@@ -937,6 +1027,7 @@ async function observeTierSlab(url, chromium, folder) {
     await waitPlaneSettled(page, 0);
     assert.equal(await input.inputValue(), "10", "a presentation while editing preserves the typed thickness");
     const planeFp = await fingerprint(page, 0);
+    const ownerBeforeRefusal = receipt ? await observedSlab(page) : null;
     await input.press("Tab");
     // The refusal matched by its request's id, never a poll, review S1.
     const sent = await waitOutMatch(page, "slab", { viewport: 0, thicknessMm: 10 });
@@ -950,7 +1041,8 @@ async function observeTierSlab(url, chromium, folder) {
     // The refusal is the proof no redraw could happen: the one trigger
     // was refused, so the fingerprint comparison that follows reads a
     // canvas nothing could have redrawn, review D2's rule.
-    assert.equal(await fingerprint(page, 0), planeFp, "the tier C plane stays, AC11");
+    const afterRefusal = await fingerprint(page, 0);
+    assert.equal(afterRefusal, planeFp, "the tier C plane stays, AC11");
     // AC10's half: no slab message at thickness 0, and the only slab
     // message the row produced carried the committed 10.
     const slabs = await outSlabs(page);
@@ -965,6 +1057,20 @@ async function observeTierSlab(url, chromium, folder) {
     assert.equal((await state(page, 0)).index, STILL,
       "the page's index returned to the drawn snapshot's plane, the drawn plane");
     assert.equal(readback.max, "0", "the control's maximum is still the tier C plane's 0");
+    if (receipt) {
+      const after = await observedSlab(page);
+      assert.deepEqual(after, ownerBeforeRefusal);
+      const provider = await receipt.provider(page, "C", after.owner);
+      assert.deepEqual(await observedSlab(page), after);
+      receipt.settle("C", {
+        owner: after.owner, provider, devices: gpuLines, plane: after.publication, before: planeFp, after: afterRefusal,
+        request: { viewport: sent.viewport, generation: sent.generation, series: sent.series,
+          id: sent.id, thickness: sent.thicknessMm, blend: sent.blend, index: sent.index },
+        reply: { id: refused.id, viewport: refused.viewport, generation: refused.generation,
+          residency: refused.residencyId, name: refused.name, code: refused.code, ok: refused.ok,
+          hasMaximum: Object.hasOwn(refused, "maxThicknessMm") },
+      });
+    }
 
     // Thickness 0 sends the plane and draws F-203's plane byte for byte,
     // AC10. The restore already set the control to 0, so the field's
@@ -1035,23 +1141,24 @@ async function observeTierSlab(url, chromium, folder) {
  * and step, and each blend change rides one repeated slab message and
  * redraws the hand bytes, PS3.3 C.11.2.1.2.1 and C.7.6.2 Table C.7-10.
  */
-async function observePrimary(url, chromium, folder, webGl = false) {
+async function observePrimary(url, chromium, folder, webGl = false, receipt = null) {
   const browser = await chromium.launch({ headless: true, args: webGl ? WEBGL_ARGS : GPU_ARGS });
   try {
     const page = await openPage(browser, url, { folder });
-    const observer = webGl ? await countWebGlBinds(page, [0, 1]) : null;
-    const gpuLines = webGl ? [] : await countGpu(page);
+    const tier = webGl ? "B" : "A";
+    const observer = webGl ? await countWebGlBinds(page, [0, 1], receipt) : null;
+    const gpuLines = observer ? observer.devices : await countGpu(page, receipt, tier);
     if (webGl) await page.evaluate(() => setLayout(2, 1));
     await pickSeries(page, 0, 1);
     await mode(page, 0, "axial");
     await waitFacts(page, 0, 45000);
     await waitPresented(page, 0);
     await waitPlaneSettled(page, 0);
-    let secondPlane = null;
+    let secondPlane = null, forcedBindings;
     if (observer) {
       await pickSeries(page, 1, 1);
       await mode(page, 1, "axial");
-      await observer.binding;
+      forcedBindings = await observer.binding;
       await waitFacts(page, 1, 45000);
       await waitPlaneSettled(page, 1);
       const extent = await page.evaluate(() => {
@@ -1078,7 +1185,9 @@ async function observePrimary(url, chromium, folder, webGl = false) {
     assert.equal(words.readout, "max 50.00 mm, drawn 0.00 mm", "the readout prints the plane reply's maximum and the drawn thickness");
 
     // One thickness commit, one slab message, the hand count and step.
+    const frames = [];
     await clearLog(page);
+    if (receipt) await receipt.reach(page, tier);
     await setThickness(page, 0, 10);
     const slabSent = await waitOutMatch(page, "slab", { viewport: 0, thicknessMm: 10, blend: 0, mode: 1, index: STILL });
     const slabs = await outSlabs(page);
@@ -1126,6 +1235,7 @@ async function observePrimary(url, chromium, folder, webGl = false) {
     const compositeBytes = await pollBytes(page, 0, compositePoints, COMPOSITE_BYTE);
     assert.deepEqual(compositeBytes, [COMPOSITE_BYTE, COMPOSITE_BYTE, COMPOSITE_BYTE],
       "composite reads the centre sample's 51");
+    if (receipt) frames.push(await sampleSlab(page, slabSent, reply, compositeBytes));
 
     // Each blend change rides one repeated slab message and redraws the
     // hand bytes, AC1 and AC16's browser half: MIP 300 reads 224, MinIP 0
@@ -1135,35 +1245,46 @@ async function observePrimary(url, chromium, folder, webGl = false) {
     await clearLog(page);
     await setBlend(page, 0, "1");
     const mipSent = await waitOutMatch(page, "slab", { viewport: 0, blend: 1, thicknessMm: 10 });
-    await waitReply(page, mipSent.id, true);
+    const mipReply = await waitReply(page, mipSent.id, true);
     assert.equal((await outSlabs(page)).length, 1, "the MIP change rode one repeated slab message");
     assert.equal((await outSlabs(page))[0].blend, 1, "the repeated message carried MIP");
     assert.equal((await outSlabs(page))[0].thicknessMm, 10, "the repeated message carried the held thickness");
     await waitPresented(page, 10);
     const mipBytes = await pollBytes(page, 0, compositePoints, MIP_BYTE);
     assert.deepEqual(mipBytes, [MIP_BYTE, MIP_BYTE, MIP_BYTE], "MIP reads the largest sample's 224");
+    if (receipt) frames.push(await sampleSlab(page, mipSent, mipReply, mipBytes));
     const mipState = await state(page, 0);
     assert.equal(mipState.facts.sampleCount, 3, "the blend change's reply named the same count");
 
     await clearLog(page);
     await setBlend(page, 0, "2");
     const minipSent = await waitOutMatch(page, "slab", { viewport: 0, blend: 2, thicknessMm: 10 });
-    await waitReply(page, minipSent.id, true);
+    const minipReply = await waitReply(page, minipSent.id, true);
     assert.equal((await outSlabs(page)).length, 1, "the MinIP change rode one repeated slab message");
     await waitPresented(page, 10);
     const minipBytes = await pollBytes(page, 0, compositePoints, MINIP_BYTE);
     assert.deepEqual(minipBytes, [MINIP_BYTE, MINIP_BYTE, MINIP_BYTE], "MinIP reads the smallest sample's 32");
+    if (receipt) frames.push(await sampleSlab(page, minipSent, minipReply, minipBytes));
 
     await clearLog(page);
     await setBlend(page, 0, "3");
     const avgSent = await waitOutMatch(page, "slab", { viewport: 0, blend: 3, thicknessMm: 10 });
-    await waitReply(page, avgSent.id, true);
+    const avgReply = await waitReply(page, avgSent.id, true);
     assert.equal((await outSlabs(page)).length, 1, "the Average change rode one repeated slab message");
     await waitPresented(page, 10);
     const avgBytes = await pollBytes(page, 0, compositePoints, AVERAGE_BYTE);
     assert.deepEqual(avgBytes, [AVERAGE_BYTE, AVERAGE_BYTE, AVERAGE_BYTE], "average reads 102");
+    if (receipt) frames.push(await sampleSlab(page, avgSent, avgReply, avgBytes));
     const avgWords = await slabWords(page, 0);
     assert.equal(avgWords.blend, "3", "the blend select shows the committed Average");
+    if (receipt) {
+      const last = frames.at(-1);
+      const provider = await receipt.provider(page, tier, last.owner);
+      const current = await observedSlab(page, avgSent);
+      assert.deepEqual(current, { owner: last.owner, publication: last.publication, event: last.event });
+      receipt.settle(tier, { owner: last.owner, provider, devices: gpuLines, frames,
+        ...(forcedBindings && { forcedBindings }) });
+    }
     if (secondPlane !== null) {
       assert.equal(await fingerprint(page, 1), secondPlane,
         "the second cell retains its plane through changes to the first cell");
@@ -2950,73 +3071,179 @@ async function observeRemote(url, chromium) {
   }
 }
 
+async function observeRemoteFourBlends(binary, chromium, runId) {
+  const port = await freePort();
+  const instances = Array.from({ length: SLICES }, (_, k) => {
+    const uid = `${SLAB}.${k + 1}`;
+    return { uid, part10: slabSlice({ uid, k, encodeUid: ui }) };
+  });
+  const selected = instances[STILL].uid;
+  const identity = [STUDY, SLAB, selected];
+  const upstream = await startSyntheticDicomweb({
+    origin: `http://127.0.0.1:${port}`, study: STUDY, series: SLAB, instances,
+  });
+  const getInstances = () => upstream.requests.filter(entry => entry.method === "GET" &&
+    entry.path.startsWith(`/dicom-web/studies/${STUDY}/series/${SLAB}/instances/`))
+    .map(entry => entry.path.split("/").at(-1)).sort();
+  let browser, viewer;
+  try {
+    viewer = await startViewer(binary, { OCELLI_PORT: String(port),
+      OCELLI_VIEWER_STUDIES_SERVICE_URL: upstream.url, OCELLI_VIEWER_WADO_URI_URL: upstream.url + "/wado" });
+    const receipt = await createRemoteSlabReceipt({ runId, binary, viewerUrl: viewer.url,
+      assets: runId ? JSON.parse(readFileSync(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8")) : null });
+    browser = await chromium.launch({ headless: true, args: GPU_ARGS });
+    const page = await browser.newPage({ viewport: { width: 1400, height: 900 }, deviceScaleFactor: 1 });
+    await page.addInitScript(INSTRUMENT);
+    const devices = await countGpu(page, receipt, "A");
+    await page.goto(viewer.url);
+    await page.click("#source-dicomweb");
+    for (const uid of identity) await page.locator("#remote-list button", { hasText: uid }).first().click();
+    await page.click("#remote-display");
+    const acquiredOwner = async () => {
+      const match = await page.waitForFunction(ids => {
+        const vp = viewports[0], source = remoteOwnerAt(vp);
+        if (!source || !vp.remoteDisplayed || vp.dom.remoteWrap.hidden || source.publishedFrame !== 0 ||
+            source.frameFailed || [source.identity.studyUid, source.identity.seriesUid, source.identity.instanceUid]
+              .some((value, index) => value !== ids[index])) return null;
+        return { ownership: [source.spawn, source.epoch, source.loadToken], frame: source.publishedFrame };
+      }, identity);
+      try { return await match.jsonValue(); } finally { await match.dispose(); }
+    };
+    const acquired = await acquiredOwner();
+    await mode(page, 0, "axial");
+    await waitFacts(page, 0, 45000);
+    await waitPlaneSettled(page, 0);
+    await observedSlab(page, null, identity);
+    const instanceGets = getInstances();
+    // Capture the staging address before clearing the standing worker log.
+    // No bodies are retained here, only the known synthetic identity and its ACK.
+    const wire = await log(page);
+    const staged = wire.filter(entry => entry.dir === "out" && entry.m.kind === "remote-bytes").map(({ m }) => {
+      const ack = wire.find(entry => entry.dir === "in" && entry.m.kind === "status" && entry.m.id === m.id)?.m;
+      return { id: m.id, index: m.index, series: m.series, identity: m.expected,
+        ack: ack && { id: ack.id, index: ack.index, series: ack.series, ok: ack.ok } };
+    });
+    const extent = await page.evaluate(() => ({ width: viewports[0].mprCanvas.width, height: viewports[0].mprCanvas.height }));
+    const points = [[24, 16], [6, 6], [42, 26]].map(([c, r]) => axialAt(extent, c, r));
+    await receipt.reach(page);
+    const frames = [];
+    for (const [blend, byte] of [COMPOSITE_BYTE, MIP_BYTE, MINIP_BYTE, AVERAGE_BYTE].entries()) {
+      await clearLog(page);
+      if (blend === 0) await setThickness(page, 0, 10);
+      else await setBlend(page, 0, String(blend));
+      const sent = await waitOutMatch(page, "slab", { viewport: 0, blend, thicknessMm: 10, mode: 1, index: STILL });
+      const reply = await waitReply(page, sent.id, true);
+      await observedSlab(page, sent, identity);
+      const bytes = await pollBytes(page, 0, points, byte);
+      frames.push(await sampleSlab(page, sent, reply, bytes, identity));
+      assert.equal((await outSlabs(page)).length, 1, "one slab command per ordinary control move");
+    }
+    const { owner } = frames.at(-1);
+    const provider = await receipt.provider(page, "A", owner);
+    const afterGets = getInstances();
+    await mode(page, 0, "stack");
+    const returned = await acquiredOwner();
+    await receipt.finish({ identity, acquired, returned, owner, provider, devices, frames, instanceGets, afterGets, staged });
+  } finally {
+    try { await browser?.close(); }
+    finally {
+      try { if (viewer) await stopByPid(viewer.pid); }
+      finally { await upstream.close(); }
+    }
+  }
+}
+
 async function main() {
+  const runId = process.env.OCELLI_WORKFLOW_RECEIPTS_RUN;
+  const hosted = process.env.OCELLI_F262_HOSTED_SLAB_CPU;
+  const hostedCpu = hosted === "1";
+  if (hosted !== undefined) {
+    assert(hostedCpu && runId, "hosted CPU slab requires its bound named invocation");
+    assert.deepEqual(process.argv.slice(2), [], "hosted CPU slab must use the registered default invocation");
+  }
   ensureVolumeModule();
   const { chromium } = await loadPlaywright();
-  const binary = await ensureViewerBinary("release", true);
+  const forcedWebGl = process.argv.includes("--tier-b");
+  if (process.argv.includes("--remote-four-blends")) {
+    assert.deepEqual(process.argv.slice(2), ["--remote-four-blends"]);
+    const binary = runId ? process.env.OCELLI_WORKFLOW_RECEIPTS_BINARY : await ensureViewerBinary("release", true);
+    assert(binary, "remote slab needs a matched native viewer");
+    await observeRemoteFourBlends(binary, chromium, runId);
+    return;
+  }
+  if (runId) assert.deepEqual(process.argv.slice(2), forcedWebGl ? ["--tier-b"] : [],
+    "named slab evidence requires the exact registered default or forced WebGL2 invocation");
+  const binary = runId ? process.env.OCELLI_WORKFLOW_RECEIPTS_BINARY : await ensureViewerBinary("release", true);
+  assert(binary, "named slab evidence requires the pinned native viewer");
+  let receipt;
   const folder = mkdtempSync(join(tmpdir(), "ocelli-f253-slab-"));
   const seriesFolder = mkdtempSync(join(tmpdir(), "ocelli-f253-slab2-"));
   const server = await startViewer(binary);
   console.log(`viewer ${server.url} pid ${server.pid}`);
   try {
     writeFolder(folder);
+    if (runId) receipt = await createSlabReceipts({ runId, binary, viewerUrl: server.url, forcedWebGl, hostedCpu,
+      assets: JSON.parse(readFileSync(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8")) });
     if (process.argv.includes("--max-quiet")) {
       await observeMaxQuiet(server.url, chromium, folder);
       console.log("f-253-max-quiet: all asserted");
       return;
     }
-    if (process.argv.includes("--tier-b")) {
-      await observePrimary(server.url, chromium, folder, true);
+    if (forcedWebGl) {
+      await observePrimary(server.url, chromium, folder, true, receipt);
       await observeSurface(server.url, chromium, folder, true);
       console.log("the tier B slab and surface rows: all asserted");
+      await receipt?.finish();
       return;
     }
-    writeTwoSeries(seriesFolder);
-    await observeTierSlab(server.url, chromium, folder);
+    if (!hostedCpu) writeTwoSeries(seriesFolder);
+    await observeTierSlab(server.url, chromium, folder, receipt);
     console.log("the tier C rows: all asserted");
     await observeTierRestore(server.url, chromium, folder);
     console.log("f-253-tier-restore: all asserted");
-    await observePlaneRestore(server.url, chromium, folder);
-    console.log("f-253-plane-restore: all asserted");
-    await observeSnapshotRestore(server.url, chromium, folder);
-    console.log("f-253-snapshot-restore: all asserted");
-    await observeSupersededRestore(server.url, chromium, folder);
-    console.log("f-253-superseded-refusal: all asserted");
-    await observeAcquiredRestore(server.url, chromium, folder);
-    console.log("f-253-acquired-restore: all asserted");
-    await observeTurnRestore(server.url, chromium, folder);
-    console.log("f-253-turn-restore: all asserted");
-    await observeTurnSnapshot(server.url, chromium, folder);
-    console.log("f-253-turn-snapshot: all asserted");
-    await observePrimary(server.url, chromium, folder);
-    console.log("f-253-primary: all asserted");
-    await observeSurface(server.url, chromium, folder);
-    console.log("f-253-surface: all asserted");
-    await observeReuse(server.url, chromium, folder);
-    console.log("f-253-reuse: all asserted");
-    await observeRefusal(server.url, chromium, folder);
-    console.log("f-253-refusal-retry: all asserted");
-    await observeProbe(server.url, chromium, folder);
-    console.log("the probe row: all asserted");
-    await observeOblique(server.url, chromium, folder);
-    console.log("the oblique row: all asserted");
-    await observeDrawnRestore(server.url, chromium, folder);
-    console.log("f-253-drawn-restore: all asserted");
-    await observeOwnership(server.url, chromium, folder, seriesFolder);
-    console.log("f-253-ownership: all asserted");
-    await observeMaxQuiet(server.url, chromium, folder);
-    console.log("f-253-max-quiet: all asserted");
-    await observeCursorSlab(server.url, chromium, folder);
-    console.log("the cursor row: all asserted");
-    ensureVolumeTrapProbe();
-    const armed = await startViewer(binary, { OCELLI_TEST_ARMING: "1" });
-    console.log(`armed viewer ${armed.url} pid ${armed.pid}`);
-    try {
-      const armedGlue = await (await fetch(`${armed.url}lib/ocelli-volume/ocelli_wasm.js`)).text();
-      assert.ok(armedGlue.includes("panic_probe_trigger"), "the armed volume module route serves the trap probe build");
-      await observeTrap(armed.url, chromium, folder);
-    } finally {
-      await stopByPid(armed.pid);
+    if (!hostedCpu) {
+      await observePlaneRestore(server.url, chromium, folder);
+      console.log("f-253-plane-restore: all asserted");
+      await observeSnapshotRestore(server.url, chromium, folder);
+      console.log("f-253-snapshot-restore: all asserted");
+      await observeSupersededRestore(server.url, chromium, folder);
+      console.log("f-253-superseded-refusal: all asserted");
+      await observeAcquiredRestore(server.url, chromium, folder);
+      console.log("f-253-acquired-restore: all asserted");
+      await observeTurnRestore(server.url, chromium, folder);
+      console.log("f-253-turn-restore: all asserted");
+      await observeTurnSnapshot(server.url, chromium, folder);
+      console.log("f-253-turn-snapshot: all asserted");
+      await observePrimary(server.url, chromium, folder, false, receipt);
+      console.log("f-253-primary: all asserted");
+      await observeSurface(server.url, chromium, folder);
+      console.log("f-253-surface: all asserted");
+      await observeReuse(server.url, chromium, folder);
+      console.log("f-253-reuse: all asserted");
+      await observeRefusal(server.url, chromium, folder);
+      console.log("f-253-refusal-retry: all asserted");
+      await observeProbe(server.url, chromium, folder);
+      console.log("the probe row: all asserted");
+      await observeOblique(server.url, chromium, folder);
+      console.log("the oblique row: all asserted");
+      await observeDrawnRestore(server.url, chromium, folder);
+      console.log("f-253-drawn-restore: all asserted");
+      await observeOwnership(server.url, chromium, folder, seriesFolder);
+      console.log("f-253-ownership: all asserted");
+      await observeMaxQuiet(server.url, chromium, folder);
+      console.log("f-253-max-quiet: all asserted");
+      await observeCursorSlab(server.url, chromium, folder);
+      console.log("the cursor row: all asserted");
+      ensureVolumeTrapProbe();
+      const armed = await startViewer(binary, { OCELLI_TEST_ARMING: "1" });
+      console.log(`armed viewer ${armed.url} pid ${armed.pid}`);
+      try {
+        const armedGlue = await (await fetch(`${armed.url}lib/ocelli-volume/ocelli_wasm.js`)).text();
+        assert.ok(armedGlue.includes("panic_probe_trigger"), "the armed volume module route serves the trap probe build");
+        await observeTrap(armed.url, chromium, folder);
+      } finally {
+        await stopByPid(armed.pid);
+      }
     }
     // The DICOMweb row's viewer is pinned to a port chosen before the
     // upstream starts, because the upstream's CORS origin is that viewer
@@ -3040,6 +3267,7 @@ async function main() {
       await stopByPid(remoteViewer.pid);
       await upstream.close();
     }
+    if (receipt) await receipt.finish();
   } finally {
     await stopByPid(server.pid);
     rmSync(folder, { recursive: true, force: true });

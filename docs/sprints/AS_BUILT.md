@@ -7129,7 +7129,7 @@ before its review-only successor. Integrated source `775d4d8c` adds
 the completed 3D composition. On both physical GPU tiers, refused 3D
 publication preserved the exact fused and peer pixels. The retry
 presented 3D before releasing the former fused pair. See the
-[numbered acceptance record](../../.claude/handoffs/F-254-acceptance.md)
+[numbered acceptance record](../../.claude/reviews/F-254-acceptance.md)
 and [clearing review](../../.claude/reviews/F-254-independent-combined-pass-2.md).
 
 **Corpus.** All 145 approved Mac rows verified, including the standing
@@ -7183,7 +7183,7 @@ checks. Integrated source `e4a9e5f` is byte-identical in runtime files to
 the composed native and GPU proof. The physical GPU tests cover
 source replacement on both tiers, WebGL2 addressed rollback and
 fusion peer publication, and WebGPU fusion recovery. See the
-[numbered acceptance record](../../.claude/handoffs/F-256-acceptance.md)
+[numbered acceptance record](../../.claude/reviews/F-256-acceptance.md)
 and [integration review](../../.claude/reviews/F-256-integration-pass-1.md).
 
 **Corpus.** All 145 approved Mac rows verified, including the standing
@@ -7234,7 +7234,7 @@ locations before the viewer accepts them.
 have the same source tree. All 30 floor gates, the approved corpus,
 the full registered Chromium suite, 27 built boundary cases and the
 explicit CPU canvas check passed. See the
-[numbered acceptance record](../../.claude/handoffs/F-251-acceptance.md)
+[numbered acceptance record](../../.claude/reviews/F-251-acceptance.md)
 and the [clearing review](../../.claude/reviews/F-251-independent-pass-3.md).
 
 **Corpus.** All 145 approved Mac corpus files verified and the
@@ -7288,7 +7288,7 @@ passed the 30 floor gates and approved corpus. The registered Chromium
 suite, explicit CPU canvas and the physical editing and reimport scopes
 passed. The integration changed only the earlier F-251 delivery records
 relative to verified implementation `31b5728b`. See the
-[numbered acceptance record](../../.claude/handoffs/F-264-acceptance.md)
+[numbered acceptance record](../../.claude/reviews/F-264-acceptance.md)
 and the [clearing review](../../.claude/reviews/F-264-independent-pass-3.md).
 
 **Corpus.** All 145 approved Mac files verified, and the standing
@@ -7339,7 +7339,7 @@ The framework uses PS3.3 C.7.6.3 and PS3.5 A.4 and 8.2.15.
 approved corpus. The canonical integration `743354e9` matches
 the reviewed browser and runtime composition. Both matched release arms
 ran the five unchanged subjects, with load recorded. See the
-[numbered acceptance record](../../.claude/handoffs/F-259-acceptance.md)
+[numbered acceptance record](../../.claude/reviews/F-259-acceptance.md)
 and [clearing review](../../.claude/reviews/F-259-independent-pass-3.md).
 
 **Corpus.** All 145 approved Mac files verified. The standing shuffled
@@ -7391,7 +7391,7 @@ scope and the later documentation correction. The selected quiet-host
 acquisition used one frozen release and the same synthetic workload in
 tiers A, B and C. The final worker is `1da0285c` and the
 canonical integration is `762772f9`. See the
-[numbered acceptance record](../../.claude/handoffs/F-261-acceptance.md)
+[numbered acceptance record](../../.claude/reviews/F-261-acceptance.md)
 and [clearing review](../../.claude/reviews/F-261-independent-pass-3.md).
 
 **Corpus.** On `8a926f87`, all 145 approved Mac manifest files verified.
@@ -7437,7 +7437,7 @@ coexistence and a delayed native response across simulated persisted page transi
 **Fixture provenance.** Generated Part 10 stacks and exact request
 identities use DICOM PS3.3 C.7.6.2.1.1 for plane geometry.
 
-**Verification.** See the [numbered acceptance record](../../.claude/handoffs/F-257-acceptance.md).
+**Verification.** See the [numbered acceptance record](../../.claude/reviews/F-257-acceptance.md).
 The recorded quiet repeat passed all four existing local timing limits.
 An earlier valid run on the same staged tree missed the first-image limit
 and remains in the evidence archive.
@@ -7484,7 +7484,7 @@ control uses PS3.3 C.10.4 and C.10.5 for display area and graphics,
 C.11.6 for polarity, C.11.8 for softcopy VOI and C.11.11 for the
 referenced image. An independent reader checks the stored objects.
 
-**Verification.** The [numbered acceptance record](../../.claude/handoffs/F-258-acceptance.md)
+**Verification.** The [numbered acceptance record](../../.claude/reviews/F-258-acceptance.md)
 binds the full browser gate, ten focused selectors including the native
 GSPS check, six supplemental browser cases and the qualified four-subject
 quiet comparison to the runtime they exercised.
@@ -7608,7 +7608,7 @@ by DICOM PS3.3 C.7.6.2.1.1.
 
 **Verification.** The worker floor and corpus commands exited zero on
 2026-12-07 at tree `ce3f4cab809263435e1fc6ba47c6cc8935e0bcf2`.
-The [author acceptance declaration](../../.claude/handoffs/F-242-acceptance.md)
+The [author acceptance declaration](../../.claude/reviews/F-242-acceptance.md)
 binds the AC16 to AC18 receipts to measured tree
 `1bdf2e606e11d4ffb4fb7acb3f1728bb4ade2d40`. Both native workloads met
 their decode floors in all three runs. The library's run 2 SD result
@@ -7618,6 +7618,13 @@ at 24.9 fps and both later HD ordering misses remain in the record.
 Run 3 repeated the ordered SD result. The pinned reference refused
 both originals in all three acquisitions and displayed the H.264
 positive control. Both release video modules stayed within budget.
+
+The integrated delivery tree `2a425c90293e2b7ad9a9d7132e2e7375131e846f`
+passed the feature floor and corpus verification. Its third composed
+release run reached 250 ordered SD changes and 196 ordered HD changes
+in the same invocation. The two preceding runs recorded 249 SD
+changes. The [benchmark LLD](../lld/benchmarks.md#f-216-host-observations-on-the-integrated-delivery-tree-2026-12-07)
+records the composed artifacts, exact receipts and host observations.
 
 **Corpus.** All 145 approved Mac manifest entries verified. The
 explicit MPEG-2 corpus identity check passed.
@@ -7639,3 +7646,60 @@ dwell and one-to-one converted draw addenda govern this implementation.
 **Notes for future sessions.** The separate Mac Folder-video invocation
 exited 1 at its portable cache control on the native delivery route.
 F-241's browser-library Main 10 observation remains an open carry.
+
+## F-262, one-viewer feature inventory, parity matrix and standing workflow gate, completed 2026-12-07
+
+**What was built.** More links 76 workflows to Images and describes their
+sources, rendering tiers and reference evidence. The staged catalogue
+joins each delivered workflow to an enabled control, a registered browser
+case and its observed route. The full equipped gate qualifies GPU cases
+and the native macOS terminal Scrubber. Hosted CI checks the complete
+static inventory and runs the CPU scope with a verified synthetic fixture
+manifest.
+
+**HLD sections implemented.** Sections 7, 11 and 26 and Appendix B.
+
+**Deviations.** D-04 keeps physical GPU evidence on the equipped host.
+D-07 names unmeasured or unavailable tiers and D-11 retains
+Cornerstone3D 5.8.2 as the standing reference.
+
+**Crates / packages modified.** Folder viewer More and Use, browser
+verification, the CI workflow, the oracle reference and comparison
+tools, and the portable MPEG-2 fixture generator.
+
+**Tests added.** Named browser actions cover the delivered workflows.
+Focused controls reject missing cases and receipts, stale product
+bindings, incorrect source and tier declarations, and substituted
+native requests or pixels. Both reference profiles reject missing
+views and wrong synthetic frame identities.
+
+**Fixture provenance.** The browser uses existing synthetic cases and
+approved local fixtures. The MPEG-2 hosted inputs reuse the project
+encoder and writer, and the manifest binds the independently decoded
+60 identities for each input. Reference comparison uses the 145-entry
+approved corpus. The alternating latency run uses generated marked CT.
+
+**Verification.** Static, raw browser, settled inventory and reference
+receipts bind the exact product they exercise. Current reference and
+latency results are in the oracle LLD. Closures and stage identities are
+recorded in the sprint run and verification ledgers.
+
+**Corpus.** Both profiles attempted the same 145 approved manifest
+entries and four volume subjects. All 133 shared view outcomes and
+qualifiers matched. 5.28.0 added seven unmeasured JPEG XL views and
+returned coverage-loss under the existing policy.
+
+**Tier coverage.** The inventory verifies the applicable observed
+WebGPU, WebGL2 and CPU outcomes or records a named limitation in that
+scope. The hosted CPU run keeps device-only outcomes explicit. The
+macOS Folder AVC and Main 8 HEVC command and the two native MPEG-2
+Scrubber cases are tierless.
+
+**LLD updated.** Feature availability, the oracle and the LLD index.
+
+**User-facing documentation.** More lists the linked product workflows
+and their evidence. Use explains where readers find those details.
+
+**Notes for future sessions.** Browser-library HEVC Main 10 remains open.
+The 5.28.0 development comparison keeps its original judgement policy
+and remains outside the standing oracle.

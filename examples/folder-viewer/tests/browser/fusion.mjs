@@ -7,11 +7,11 @@
 // --all-probes, --absent-overlay, --independent-voi and --rotated select
 // extra detached folder observations. --refusals and --lifetime select public
 // two-cell ownership and refusal controls.
-/* global openIds, remoteOwner, remoteStagedMeta, requestAnimationFrame, volumeWorker */
+/* global openIds, remoteOwner, remoteStagedMeta, requestAnimationFrame, volumeFusionCurrent, volumeFusionSource, volumeWorker */
 import assert from "node:assert/strict";
 import { newRemoteObservationPage } from "./dicomweb.mjs";
 import { Buffer } from "node:buffer";
-import { existsSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -20,6 +20,7 @@ import { ensureViewerBinary, longEl, shortEl, startViewer, stopViewer } from "..
 import { loadPlaywright } from "./aspect.mjs";
 import { GPU_ARGS, GPU_COUNT_WRAP, TIER_C_ARGS } from "./gpu_env.mjs";
 import { choosePicker } from "./select-picker.mjs";
+import { createFusionReceipt } from "./fusion-case-receipts.mjs";
 
 const STUDY = "2.25.25400";
 const FRAME = "1.2.3";
@@ -462,8 +463,8 @@ async function fusionDeviceRecovery(page, applied, gpu, peer, remote) {
   console.log(`F-254 Tier A ${remote ? "DICOMweb" : "two-cell local"}: replacement device republished the held RGBA and preserved the exact pair for retry`);
 }
 
-export async function checkPixels(page, rect, expected) {
-  await page.waitForFunction(([bounds, wanted]) => {
+export async function checkPixels(page, rect, expected, readback = false) {
+  const painted = await page.waitForFunction(([bounds, wanted, shouldRead]) => {
     const source = document.querySelector('.cell[data-cell="0"] .mpr-plane');
     if (!source?.width || !source.height) return false;
     const [left, top, width, height] = bounds;
@@ -479,12 +480,18 @@ export async function checkPixels(page, rect, expected) {
       }
     }
     const actual = context.getImageData(0, 0, 2, 2).data;
-    return wanted.every((colour, pixel) => {
+    const matches = wanted.every((colour, pixel) => {
       const offset = pixel * 4;
       const [red, green, blue] = typeof colour === "number" ? [colour, colour, colour] : colour;
       return actual[offset] === red && actual[offset + 1] === green && actual[offset + 2] === blue && actual[offset + 3] === 255;
     });
-  }, [rect, expected]);
+    return matches && (shouldRead ? Array.from(actual) : true);
+  }, [rect, expected, readback]);
+  if (readback) {
+    const pixels = await painted.jsonValue();
+    await painted.dispose();
+    return pixels;
+  }
 }
 
 async function capturePlane(page, cell) {
@@ -888,7 +895,64 @@ async function checkFolderForget(page, applied, folder) {
   await checkPixels(page, redrawn.reply.rect, [0, 128, 255, 255]);
 }
 
-async function fusedDisplay(browser, url, folder, { tier, direct, detachedRemote, remoteBase, resize, recovery, terminal, allProbes, absentOverlay, independentVoi, rotated, refusals, lifetime, forgottenFile }) {
+async function localFusionOwner(page, expected) {
+  return page.evaluate((matching) => {
+    const view = viewports[0];
+    const peer = viewports[1];
+    const back = volumeFusionSource(view), front = volumeFusionSource(peer);
+    if (!back?.localRecord || !front?.localRecord || view.remoteDisplayed || peer.remoteDisplayed) {
+      throw new Error("named fusion source is not the two local folder cells");
+    }
+    if (!view.mprCanvas?.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) {
+      throw new Error("named fusion did not preserve a visible acquired canvas");
+    }
+    if (matching) {
+      const fusion = view.mprFusion;
+      if (!volumeFusionCurrent(view, fusion) || fusion.inFlight || fusion.dirty || !fusion.presentation?.ready ||
+          fusion.serial !== BigInt(matching.serial) || fusion.applied?.front?.opacity !== matching.opacity) {
+        throw new Error("named fusion readback does not belong to the settled presentation");
+      }
+    }
+    const pair = source => ({ series: source.series, residencyId: source.residencyId });
+    return { viewport: 0, generation: back.generation, back: pair(back), front: pair(front) };
+  }, expected);
+}
+
+async function remoteFusionOwner(page, expected) {
+  const settled = await page.waitForFunction(({ serial, opacity }) => {
+    const view = viewports[0];
+    const back = volumeFusionSource(view);
+    const fusion = view.mprFusion;
+    const front = fusion?.front;
+    if (!back?.localRecord || view.remoteDisplayed || view.mprRemote || remoteOwner || !front?.remote ||
+        front.vp || !remoteStagedMeta || !volumeFusionCurrent(view, fusion) || fusion.inFlight ||
+        fusion.dirty || !fusion.presentation?.ready || fusion.serial !== BigInt(serial) ||
+        fusion.applied?.front?.opacity !== opacity ||
+        !view.mprCanvas?.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+    const pair = source => ({ series: source.series, residencyId: source.residencyId });
+    const identity = source => [source.studyUid, source.seriesUid, source.instanceUid];
+    return { owner: { viewport: 0, generation: back.generation, back: pair(back), front: pair(front) },
+      localBase: [back.identity.studyUid, back.identity.seriesUid], selected: identity(front.remote.identity),
+      staged: identity(remoteStagedMeta.identity) };
+  }, expected);
+  try { return await settled.jsonValue(); } finally { await settled.dispose(); }
+}
+
+function fusionFrame(frame, pixels) {
+  const { id, viewport, generation, back, front, serial } = frame.request;
+  const side = ({ series, residencyId }) => ({ series, residencyId });
+  const owner = { viewport, generation, back: side(back), front: side(front) };
+  assert.deepEqual(side(frame.reply.back), owner.back);
+  assert.deepEqual(side(frame.reply.front), owner.front);
+  assert.equal(frame.reply.id, id);
+  assert.equal(frame.reply.viewport, viewport);
+  assert.equal(frame.reply.generation, generation);
+  assert.equal(frame.reply.serial, serial);
+  return { owner, id, serial: String(serial), pixels, uploads: String(frame.reply.sampleUploads),
+    submissions: String(frame.reply.submissions) };
+}
+
+async function fusedDisplay(browser, url, folder, { tier, direct, detachedRemote, remoteBase, resize, recovery, terminal, allProbes, absentOverlay, independentVoi, rotated, refusals, lifetime, forgottenFile, receipt }) {
   const cpu = tier === "C";
   const page = await newRemoteObservationPage(browser, { viewport: { width: 1440, height: 960 } });
   page.setDefaultTimeout(30000);
@@ -899,11 +963,15 @@ async function fusedDisplay(browser, url, folder, { tier, direct, detachedRemote
   await page.addInitScript(traceVolume);
   await page.route("**/volume-worker.js", async (route) => {
     const response = await route.fetch();
-    const prefix = tier === "B" ? WEBGL_WRAP : "";
+    const prefix = tier === "B"
+      ? WEBGL_WRAP + 'console.log("[gpucount] WebGPU disabled " + (self.navigator.gpu === undefined));\n'
+      : "";
     const resizeControl = resize ? `(${refuseNextFusionResize})();\n` : "";
     const deviceControl = recovery || terminal && tier === "A" ? `(${retirePhysicalFusionDevice})();\n` : "";
     const webGlLoss = terminal && tier === "B" ? `(${armPhysicalWebGlLoss})();\n` : "";
-    await route.fulfill({ response, body: prefix + GPU_COUNT_WRAP + resizeControl + deviceControl + webGlLoss + await response.text() });
+    const source = await response.text();
+    const receiptProbe = receipt?.workerSource(source) ?? "";
+    await route.fulfill({ response, body: prefix + GPU_COUNT_WRAP + resizeControl + deviceControl + webGlLoss + receiptProbe + source });
   });
   const sources = [remoteBase ? BASE : null, detachedRemote ? FRONT : null].filter(Boolean);
   const fixtures = sources.length ? await routeRemoteSeries(page, new URL(url).origin, sources) : new Map();
@@ -1036,9 +1104,13 @@ async function fusedDisplay(browser, url, folder, { tier, direct, detachedRemote
     console.log(`F-254 Tier ${tier}: mismatched encoded SOP refused, detached bodies released, and acquired RGBA preserved`);
   }
   if (remote) {
+    await receipt?.reachRemoteOverlay(page);
     await page.locator("#remote-fusion").click();
     await page.locator("#source-dicomweb").click();
-  } else await choosePicker(page, cell.locator(".fusion-overlay"), direct ? { label: "Folder series 2" } : "1");
+  } else {
+    if (receipt) await receipt.reachOverlay(page);
+    await choosePicker(page, cell.locator(".fusion-overlay"), direct ? { label: "Folder series 2" } : "1");
+  }
   if (remote && cpu) {
     await page.waitForFunction(() => document.getElementById("status")?.textContent.includes("tier-c-unavailable"));
     assert.deepEqual(remote.requests, [remote.selected]);
@@ -1073,6 +1145,18 @@ async function fusedDisplay(browser, url, folder, { tier, direct, detachedRemote
     assert.equal(await page.evaluate((after) => window.__fusionTrace.some(({ direction, data }) =>
       direction === "out" && data.id > after && ["plane", "resize"].includes(data.kind)), cutoff), false,
     "The refused overlay did not request a replacement acquired bitmap.");
+    if (receipt) {
+      const owner = await localFusionOwner(page, null);
+      assert.deepEqual(prepare.request.back, owner.back);
+      assert.deepEqual(prepare.request.front, owner.front);
+      assert.equal(prepare.request.generation, owner.generation);
+      const provider = await receipt.provider(page, owner);
+      receipt.settle({
+        owner, provider, devices: gpu, refusal: prepare.reply.name, noReplacement: true,
+        canvas: { before: baseBefore, after: await capturePlane(page, 0) },
+        peer: { before: peerBefore, after: await capturePlane(page, 1) },
+      });
+    }
     console.log("F-254 Tier C refused fusion before staging or drawing and preserved the acquired display");
     return;
   }
@@ -1081,6 +1165,7 @@ async function fusedDisplay(browser, url, folder, { tier, direct, detachedRemote
     assert.ok(gpu.some((line) => line.includes("WebGL2") && !/swiftshader|llvmpipe|software/i.test(line)), JSON.stringify(gpu));
   }
   assert.equal(prepare.reply.ok, true, prepare.reply.name);
+  let remoteStage;
   if (remote) {
     assert.equal(prepare.request.initialFrontWindow, true);
     assert.deepEqual(prepare.reply.initialFrontWindow, { centre: 35, width: 2, invert: 0, function: 0 });
@@ -1090,6 +1175,10 @@ async function fusedDisplay(browser, url, folder, { tier, direct, detachedRemote
       data.id > after && data.kind === "remote-bytes").map(({ data }) => [data.series, data.index, data.expected]), cutoff);
     assert.deepEqual(staged.sort((left, right) => left[1] - right[1]), remote.uids.map((uid, index) =>
       [prepare.request.front.series, index, [STUDY, remote.seriesUid, uid]]));
+    if (receipt) remoteStage = { staged, offsets: [...remote.offsets], requests: [...remote.requests],
+      initialWindow: prepare.reply.initialFrontWindow, preparedSerial: String(prepare.reply.serial),
+      generation: prepare.request.generation, back: prepare.request.back, front: prepare.reply.front,
+      detachedBeforePrepare: prepare.request.front.residencyId === 0, preparesFrontWindow: prepare.request.initialFrontWindow };
     assert.equal(await page.evaluate((remoteBase) => Boolean(remoteStagedMeta) &&
       (remoteBase ? Boolean(remoteOwner && viewports[0].mprRemote?.shown) : !remoteOwner && !viewports[0].remoteDisplayed), remoteBase), true);
   } else if (direct) await checkDetachedStaging(page, cutoff, prepare);
@@ -1118,6 +1207,8 @@ async function fusedDisplay(browser, url, folder, { tier, direct, detachedRemote
   const stops = await waitExchange(page, { command: "fusion", reply: "fusionFacts", after: initial.request.id, opacity: 0.5, preset: 1 });
   assert.equal(stops.reply.ok, true, stops.reply.name);
   const opacity = cell.locator('input[aria-label="Fusion overlay opacity"]');
+  const halfPixels = receipt ? await checkPixels(page, stops.reply.rect, [0, 128, 255, 255], true) : null;
+  if (receipt && !remote) await receipt.reachOpacity(page);
   const postQuarter = () => opacity.evaluate((input) => {
     input.valueAsNumber = 0.25;
     input.dispatchEvent(new window.Event("input", { bubbles: true }));
@@ -1139,7 +1230,7 @@ async function fusedDisplay(browser, url, folder, { tier, direct, detachedRemote
     return;
   }
   assert.equal(quarter.reply.rect[2], 2 * quarter.reply.rect[3], "the device rectangle fits the base's 2:1 physical extent");
-  await checkPixels(page, quarter.reply.rect, [0, 64, 255, 255]);
+  const quarterPixels = await checkPixels(page, quarter.reply.rect, [0, 64, 255, 255], Boolean(receipt));
   if (peerBefore) assert.deepEqual(await capturePlane(page, 1), peerBefore);
   if (refusals) {
     const held = await capturePlane(page, 0);
@@ -1159,7 +1250,26 @@ async function fusedDisplay(browser, url, folder, { tier, direct, detachedRemote
   const later = await page.evaluate((after) => window.__fusionTrace.filter(({ direction, data }) =>
     direction === "out" && data.id > after && ["fusion", "fusion-prepare", "bytes", "construct"].includes(data.kind)), quarter.request.id);
   assert.deepEqual(later, [], "an equal settled opacity does not post another draw or start staging");
-  await checkPixels(page, quarter.reply.rect, [0, 64, 255, 255]);
+  const unchangedPixels = await checkPixels(page, quarter.reply.rect, [0, 64, 255, 255], Boolean(receipt));
+  if (receipt && remote) {
+    const expected = { serial: String(quarter.reply.serial), opacity: 0.25 };
+    const source = await remoteFusionOwner(page, expected);
+    const { owner } = source;
+    const provider = await receipt.provider(page, owner);
+    const canvas = { before: baseBefore, after: await capturePlane(page, 0) };
+    assert.deepEqual(await remoteFusionOwner(page, expected), source);
+    receipt.settle({ owner, source, remoteStage, provider, devices: gpu, canvas, half: fusionFrame(stops, halfPixels),
+      quarter: fusionFrame(quarter, quarterPixels), unchanged: unchangedPixels });
+  } else if (receipt) {
+    const expected = { serial: String(quarter.reply.serial), opacity: 0.25 };
+    const owner = await localFusionOwner(page, expected);
+    const provider = await receipt.provider(page, owner);
+    const canvas = { before: baseBefore, after: await capturePlane(page, 0) };
+    const peer = { before: peerBefore, after: await capturePlane(page, 1) };
+    assert.deepEqual(await localFusionOwner(page, expected), owner);
+    receipt.settle({ owner, provider, devices: gpu, canvas, peer, half: fusionFrame(stops, halfPixels),
+      quarter: fusionFrame(quarter, quarterPixels), unchanged: unchangedPixels });
+  }
   if (independentVoi) {
     await checkIndependentVoi(page, quarter);
     console.log(`F-254 Tier ${tier}: separate base and overlay windows and inversions changed the exact physical pixels without resampling`);
@@ -1243,26 +1353,50 @@ async function main() {
     throw new Error("terminal GPU fault control requires the two-cell route without other injections");
   }
   const { chromium } = await loadPlaywright();
-  const binary = process.env.F254_VIEWER_BINARY ?? await ensureViewerBinary("release", true);
-  const folder = mkdtempSync(join(tmpdir(), "ocelli-f254-fusion-"));
-  try {
-    writeFusionFolder(folder, remoteBase || !remote, remoteBase && !remote, 8, rotated);
-    const server = await startViewer(binary, remoteBase || remote ? {
-      OCELLI_VIEWER_STUDIES_SERVICE_URL: REMOTE,
-      OCELLI_VIEWER_WADO_URI_URL: `${REMOTE}/wado`,
-    } : undefined);
+  const runId = process.env.OCELLI_WORKFLOW_RECEIPTS_RUN;
+  if (runId) {
+    const tierFlag = `--tier-${tier.toLowerCase()}`;
+    assert.ok(!remote || (tier !== "C" && !remoteBase));
+    assert.deepEqual(process.argv.slice(2), remote ? ["--direct-remote", tierFlag] : [tierFlag],
+      "named Fusion receipt requires the exact isolated tier invocation");
+  }
+  const binary = runId ? process.env.OCELLI_WORKFLOW_RECEIPTS_BINARY
+    : process.env.F254_VIEWER_BINARY ?? await ensureViewerBinary("release", true);
+  assert(binary, "named fusion requires the frozen release viewer");
+  async function run(selectedTier, arm) {
+    let receipt;
+    const folder = mkdtempSync(join(tmpdir(), "ocelli-f254-fusion-"));
     try {
-      const browser = await chromium.launch({ args: { A: GPU_ARGS, B: WEBGL_ARGS, C: TIER_C_ARGS }[tier] });
+      writeFusionFolder(folder, remoteBase || !remote, remoteBase && !remote, 8, rotated);
+      const server = await startViewer(binary, remoteBase || remote ? {
+        OCELLI_VIEWER_STUDIES_SERVICE_URL: REMOTE,
+        OCELLI_VIEWER_WADO_URI_URL: `${REMOTE}/wado`,
+      } : undefined);
       try {
-        await fusedDisplay(browser, server.url, folder, { tier, direct, detachedRemote: remote, remoteBase, resize, recovery, terminal, allProbes, absentOverlay, independentVoi, rotated, refusals, lifetime, forgottenFile });
+        if (runId) receipt = await createFusionReceipt({ runId, binary, viewerUrl: server.url, remote, arm,
+          assets: JSON.parse(readFileSync(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8")) });
+        const browser = await chromium.launch({ args: { A: GPU_ARGS, B: WEBGL_ARGS, C: TIER_C_ARGS }[selectedTier] });
+        try {
+          await fusedDisplay(browser, server.url, folder, { tier: selectedTier, direct, detachedRemote: remote, remoteBase,
+            resize, recovery, terminal, allProbes, absentOverlay, independentVoi, rotated, refusals, lifetime, forgottenFile, receipt });
+          if (receipt) await receipt.verify();
+        } finally {
+          await browser.close();
+        }
       } finally {
-        await browser.close();
+        await stopViewer(server.child);
       }
     } finally {
-      await stopViewer(server.child);
+      rmSync(folder, { recursive: true, force: true });
     }
-  } finally {
-    rmSync(folder, { recursive: true, force: true });
+    if (receipt) await receipt.finish();
+  }
+
+  if (runId && !remote && tier === "A") {
+    await run("A", "A");
+    await run("C", "C");
+  } else {
+    await run(tier);
   }
 }
 

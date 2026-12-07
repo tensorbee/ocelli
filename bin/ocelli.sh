@@ -43,8 +43,11 @@ Gates
   gate --list            what each gate covers
   gate <name>...         run named gates
   gate --floor           the gates CI runs: no GPU, no corpus, no browser
-  gate --sprint          sprint gate, every gate with no exception
-  gate --all             every gate, including the GPU and corpus tiers
+  gate --sprint          sprint gate with equipped viewer verification
+  gate --all             every gate with equipped viewer verification
+  gate viewer-browser-hosted   run the hosted CPU viewer checks
+  viewer-browser-prepare build the browser assets and trap controls
+  viewer-browser-capture run the raw browser chain for the proof recorder
 
 Environment
   OCELLI_PYTHON          interpreter with pydicom for corpus and viewer documents checks,
@@ -67,7 +70,7 @@ GATES=(
   "errors|no|error codes agree across Rust, TypeScript and the registry (HLD 23)"
   "panic|no|the wasm panic record survives the trap and needs no export (HLD 23)"
   "bench|no|the benchmark harness's registry, refusals and pins (E1.6, HLD 26)"
-  "viewer-browser|no|the folder viewer in headless Chromium: aspect.mjs, readout.mjs, link.mjs, view-tools.mjs, forget.mjs, window.mjs, corners.mjs, changed.mjs, marks.mjs, marks-tools.mjs, marks-history.mjs, documents.mjs, conformance.mjs, colour.mjs, overlays.mjs, auto.mjs, histogram.mjs, dicomweb.mjs, priors.mjs, one-to-one.mjs, preferences.mjs, window-link.mjs, waveform.mjs, waveform-refusals.mjs, waveform-readouts.mjs, waveform-decimation.mjs, remote-display.mjs, worker.mjs, interpolation.mjs, remote-waveform.mjs at DPR1/2, waveform-boundary.mjs, waveform-geometry.mjs, waveform-painters.mjs, waveform-lifecycle.mjs, metadata.mjs, compare.mjs, mpr.mjs, cursor.mjs, slab.mjs, segmentation.mjs acquired, Tier C MPR and editing, fusion.mjs, volume-ray.mjs and launcher.mjs (F-208, F-209, F-283, F-226, F-213, F-267, F-224, F-215, F-225, F-239, F-227, F-245, F-204, F-205, F-202, F-265, F-248, F-263, F-247, F-280, F-249, F-250, F-284, F-203, F-246, F-252, F-253, F-254, F-255, F-251, F-264, F-257, F-258)"
+  "viewer-browser|YES|the complete folder viewer gate in headless Chromium (F-262, D-04): aspect.mjs, readout.mjs, link.mjs, view-tools.mjs, forget.mjs, window.mjs, corners.mjs, changed.mjs, marks.mjs, marks-tools.mjs, marks-history.mjs, documents.mjs, conformance.mjs, colour.mjs, overlays.mjs, auto.mjs, histogram.mjs, dicomweb.mjs, priors.mjs, one-to-one.mjs, preferences.mjs, window-link.mjs, waveform.mjs, waveform-refusals.mjs, waveform-readouts.mjs, waveform-decimation.mjs, remote-display.mjs, worker.mjs, interpolation.mjs, remote-waveform.mjs at DPR1/2, waveform-boundary.mjs, waveform-geometry.mjs, waveform-painters.mjs, waveform-lifecycle.mjs, metadata.mjs, compare.mjs, mpr.mjs, cursor.mjs, slab.mjs, segmentation.mjs acquired, Tier C MPR and editing, fusion.mjs, volume-ray.mjs and launcher.mjs (F-208, F-209, F-283, F-226, F-213, F-267, F-224, F-215, F-225, F-239, F-227, F-245, F-204, F-205, F-202, F-265, F-248, F-263, F-247, F-280, F-249, F-250, F-284, F-203, F-246, F-252, F-253, F-254, F-255, F-251, F-264, F-257, F-258)"
   "provenance|no|source-provenance policy, read-blocked projects (HLD C.2.1)"
   "licences|no|one allowlist over Rust, npm and Python manifests"
   "licences-wheels|no|installed Python wheels and the libraries they bundle"
@@ -163,6 +166,187 @@ wasm_remap_config() {
   fi
   # Last matching prefix wins. Keep the narrower cargo and std paths last.
   WASM_REMAP+=",\"--remap-path-prefix=$cargo_home=/cargo\",\"--remap-path-prefix=$sysroot_src=/rustc/$commit\"]"
+}
+
+viewer_browser_prepare() {
+  if [ ! -d tools/bench/node_modules ]; then
+    echo "The benchmark harness's browser is not installed." >&2
+    echo "Run: (cd tools/bench && npm ci && npx playwright install chromium)" >&2
+    return 1
+  fi
+  if [ ! -x node_modules/.bin/tsc ]; then
+    echo "The root workspace TypeScript compiler is not installed." >&2
+    echo "Run: npm ci" >&2
+    return 1
+  fi
+  local viewer_browser_python="${OCELLI_PYTHON:-$ROOT/.venv/bin/python}"
+  if ! "$viewer_browser_python" -c 'import numpy, pydicom'; then
+    echo "Install the viewer Documents check dependencies with uv sync --locked, or set OCELLI_PYTHON." >&2
+    return 1
+  fi
+  # These normal-worker consumers use the current tree's Core
+  # leaf modules and the release WASM builds, the render and
+  # volume packs included. A missing asset is an error,
+  # never an optional browser skip.
+  "$0" wasm &&
+  "$0" wasm-decode &&
+  "$0" wasm-checks &&
+  "$0" wasm-waveform &&
+  "$0" wasm-volume &&
+  npm run build --workspace @ocelli/core &&
+  # F-202 AC25 and AC26 (S2). The two panic-probe trap builds
+  # are built before the suites run, on the panic arm's
+  # pattern, so the trap cases never run on wasm older than
+  # the source and never skip. Outside this gate the suites
+  # build on demand and fail by name when they cannot. No
+  # wasm-pack presence check sits here: `"$0" wasm` above
+  # already needs wasm-pack and a failure of any earlier
+  # chained command must be reported as itself, never as a
+  # missing tool.
+  wasm_remap_config &&
+  wasm-pack build crates/ocelli-wasm --target web \
+    --out-dir target/decode-trap-probe \
+    -- --no-default-features --features decode-worker,panic-probe \
+    --config "$WASM_REMAP" &&
+  wasm-pack build crates/ocelli-wasm --target web \
+    --out-dir target/render-trap-probe -- --features panic-probe \
+    --config "$WASM_REMAP" &&
+  # F-203 slice D, D8's ruling. The volume worker's trap
+  # build joins the two, the same armed-only shape, so the
+  # D8 row arms a real wasm trap in the volume worker.
+  wasm-pack build crates/ocelli-wasm --target web \
+    --out-dir target/volume-trap-probe -- \
+    --no-default-features --features volume-worker,panic-probe \
+    --config "$WASM_REMAP"
+}
+
+viewer_browser_device_case() {
+  local invocation=$1
+  shift
+  if [ "${OCELLI_F262_CAPTURE_PROFILE:-}" = hosted-cpu ]; then
+    printf 'UNMEASURED (hosted CPU scope): %s\n' "$invocation"
+    return 0
+  fi
+  node "$@"
+}
+
+viewer_browser_capture() {
+  case "${OCELLI_F262_CAPTURE_PROFILE:-}" in
+    "") ;;
+    hosted-cpu)
+      if [ "${OCELLI_F262_EQUIPPED:-0}" != 0 ] ||
+         [ "${OCELLI_F254_TIER:-C}" != C ] || [ "${OCELLI_F258_TIER:-C}" != C ]; then
+        echo "Hosted viewer capture requires the portable profile and Tier C controls." >&2
+        return 1
+      fi
+      ;;
+    *) echo "Unknown viewer browser capture profile." >&2; return 1 ;;
+  esac
+  if [ "${OCELLI_F262_EQUIPPED:-0}" = 1 ]; then
+      if [ "$(uname -s)" != Darwin ]; then
+          echo "The equipped viewer browser profile requires macOS and VideoToolbox." >&2
+          return 1
+      fi
+      if [ ! -f "$ROOT/crates/ocelli-wasm/pkg-video/ocelli_wasm.js" ] ||
+         [ ! -f "$ROOT/crates/ocelli-wasm/pkg-video/ocelli_wasm_bg.wasm" ]; then
+          echo "Build and verify wasm-video before sealing the common equipped asset manifest." >&2
+          return 1
+      fi
+      if [ ! -d "${OCELLI_VIDEO_CORPUS:-}" ] ||
+         [ ! -f "${OCELLI_WORKFLOW_RECEIPTS_ASSETS:-}" ] ||
+         [ -z "${OCELLI_VIDEO_BROWSER_REPORT:-}" ] ||
+         [ -e "$OCELLI_VIDEO_BROWSER_REPORT" ] ||
+         [ ! -w "$(dirname -- "$OCELLI_VIDEO_BROWSER_REPORT")" ]; then
+          echo "The equipped profile needs the approved video corpus, the common asset manifest and a fresh video report path." >&2
+          return 1
+      fi
+  elif [ "${OCELLI_F262_EQUIPPED:-0}" != 0 ]; then
+      echo "OCELLI_F262_EQUIPPED must be 0 or 1." >&2
+      return 1
+  fi
+  local fusion_browser_tier
+  if [ "${OCELLI_F254_TIER:-C}" = A ]; then
+      fusion_browser_tier=--tier-a
+  elif [ "${OCELLI_F254_TIER:-C}" = B ]; then
+      fusion_browser_tier=--tier-b
+  elif [ "${OCELLI_F254_TIER:-C}" = C ]; then
+      fusion_browser_tier=--tier-c
+  else
+      echo "OCELLI_F254_TIER must be A, B or C." >&2
+      return 1
+  fi
+  local viewer_browser_python="${OCELLI_PYTHON:-$ROOT/.venv/bin/python}"
+  local viewer_browser_binary
+  viewer_browser_prepare &&
+  node examples/folder-viewer/tests/browser/aspect.mjs &&
+  node examples/folder-viewer/tests/browser/readout.mjs &&
+  node examples/folder-viewer/tests/browser/link.mjs &&
+  node examples/folder-viewer/tests/browser/view-tools.mjs &&
+  node examples/folder-viewer/tests/browser/view-tools.mjs --folder-lens &&
+  node examples/folder-viewer/tests/browser/forget.mjs &&
+  node examples/folder-viewer/tests/browser/window.mjs &&
+  node examples/folder-viewer/tests/browser/corners.mjs &&
+  node examples/folder-viewer/tests/browser/changed.mjs &&
+  node examples/folder-viewer/tests/browser/marks.mjs &&
+  node examples/folder-viewer/tests/browser/marks-tools.mjs &&
+  node examples/folder-viewer/tests/browser/marks-history.mjs &&
+  node examples/folder-viewer/tests/browser/conformance.mjs &&
+  node examples/folder-viewer/tests/browser/colour.mjs &&
+  node examples/folder-viewer/tests/browser/overlays.mjs &&
+  node examples/folder-viewer/tests/browser/auto.mjs &&
+  node examples/folder-viewer/tests/browser/histogram.mjs &&
+  node examples/folder-viewer/tests/browser/dicomweb.mjs &&
+  node examples/folder-viewer/tests/browser/priors.mjs &&
+  node examples/folder-viewer/tests/browser/one-to-one.mjs &&
+  node examples/folder-viewer/tests/browser/preferences.mjs &&
+  viewer_browser_binary="$(node --input-type=module -e '
+    import { ensureViewerBinary } from "./tools/bench/src/viewer_work.mjs";
+    process.stdout.write(await ensureViewerBinary("release", true));
+  ')" &&
+  OCELLI_PYTHON="$viewer_browser_python" F258_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/documents.mjs &&
+  OCELLI_PYTHON="$viewer_browser_python" F258_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/documents.mjs --gsps-browser &&
+  OCELLI_PYTHON="$viewer_browser_python" F258_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/documents.mjs --remote-capture &&
+  OCELLI_F258_TIER=A OCELLI_PYTHON="$viewer_browser_python" F258_VIEWER_BINARY="$viewer_browser_binary" viewer_browser_device_case documents/remote-volume-capture examples/folder-viewer/tests/browser/documents.mjs --remote-volume-capture &&
+  OCELLI_F258_TIER="${OCELLI_F258_TIER:-C}" OCELLI_PYTHON="$viewer_browser_python" F258_VIEWER_BINARY="$viewer_browser_binary" \
+    node examples/folder-viewer/tests/browser/documents.mjs --volume-capture &&
+  node examples/folder-viewer/tests/browser/window-link.mjs &&
+  node examples/folder-viewer/tests/browser/window-link.mjs --browser --viewer "$viewer_browser_binary" &&
+  F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform.mjs &&
+  F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform-refusals.mjs &&
+  F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform-readouts.mjs &&
+  F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform-decimation.mjs &&
+  F202_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/remote-display.mjs &&
+  F202_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/worker.mjs &&
+  F259_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/jpegxl-reconstruction.mjs &&
+  F246_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/interpolation.mjs &&
+  node examples/folder-viewer/tests/browser/mpr.mjs &&
+  node examples/folder-viewer/tests/browser/cursor.mjs &&
+  node examples/folder-viewer/tests/browser/slab.mjs &&
+  viewer_browser_device_case slab/remote-four-blends examples/folder-viewer/tests/browser/slab.mjs --remote-four-blends &&
+  OCELLI_SEG_VIEWER="$viewer_browser_binary" node examples/folder-viewer/tests/browser/segmentation.mjs &&
+  OCELLI_SEG_VIEWER="$viewer_browser_binary" node examples/folder-viewer/tests/browser/segmentation.mjs --surface-acquired &&
+  OCELLI_SEG_VIEWER="$viewer_browser_binary" node examples/folder-viewer/tests/browser/segmentation.mjs --rt-acquired &&
+  OCELLI_SEG_VIEWER="$viewer_browser_binary" viewer_browser_device_case segmentation/surface3d-tier-a examples/folder-viewer/tests/browser/segmentation.mjs --surface3d-tier-a &&
+  OCELLI_SEG_VIEWER="$viewer_browser_binary" viewer_browser_device_case segmentation/remote-segmentation examples/folder-viewer/tests/browser/segmentation.mjs --remote-segmentation &&
+  OCELLI_SEG_VIEWER="$viewer_browser_binary" node examples/folder-viewer/tests/browser/segmentation.mjs --mpr-planar-tier-c &&
+  OCELLI_SEG_VIEWER="$viewer_browser_binary" node examples/folder-viewer/tests/browser/segmentation.mjs --editing &&
+  F254_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/fusion.mjs "$fusion_browser_tier" &&
+  F254_VIEWER_BINARY="$viewer_browser_binary" viewer_browser_device_case fusion/direct-remote examples/folder-viewer/tests/browser/fusion.mjs --direct-remote --tier-a &&
+  F255_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/volume-ray.mjs &&
+  F265_VIEWER_BINARY="$viewer_browser_binary" F265_DPR=1 node examples/folder-viewer/tests/browser/remote-waveform.mjs &&
+  F265_VIEWER_BINARY="$viewer_browser_binary" F265_DPR=2 node examples/folder-viewer/tests/browser/remote-waveform.mjs &&
+  F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform-boundary.mjs &&
+  F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform-geometry.mjs &&
+  F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform-painters.mjs &&
+  F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform-lifecycle.mjs &&
+  node examples/folder-viewer/tests/browser/metadata.mjs &&
+  node examples/folder-viewer/tests/browser/compare.mjs &&
+  node examples/folder-viewer/tests/browser/launcher.mjs &&
+  if [ "${OCELLI_F262_EQUIPPED:-0}" = 1 ]; then
+    OCELLI_VIEWER_BINARY="$viewer_browser_binary" OCELLI_VIDEO_MANIFEST="$ROOT/corpus/manifest.tsv" \
+      node examples/folder-viewer/tests/browser/video.mjs --native-scrubber &&
+    :
+  fi
 }
 
 run_gate() {
@@ -320,122 +504,13 @@ run_gate() {
     # release build of the viewer, so it is outside the floor. The CI step
     # that runs it is the `viewer-browser` job, which installs both.
     viewer-browser)
-                 local fusion_browser_tier
-                 if [ "${OCELLI_F254_TIER:-C}" = A ]; then
-                     fusion_browser_tier=--tier-a
-                 elif [ "${OCELLI_F254_TIER:-C}" = B ]; then
-                     fusion_browser_tier=--tier-b
-                 elif [ "${OCELLI_F254_TIER:-C}" = C ]; then
-                     fusion_browser_tier=--tier-c
-                 else
-                     echo "OCELLI_F254_TIER must be A, B or C." >&2
-                     return 1
-                 fi
-                 if [ ! -d tools/bench/node_modules ]; then
-                   echo "The benchmark harness's browser is not installed." >&2
-                   echo "Run: (cd tools/bench && npm ci && npx playwright install chromium)" >&2
-                   return 1
-                 fi
-                 if [ ! -x node_modules/.bin/tsc ]; then
-                   echo "The root workspace TypeScript compiler is not installed." >&2
-                   echo "Run: npm ci" >&2
-                   return 1
-                 fi
-                 viewer_browser_python="${OCELLI_PYTHON:-$ROOT/.venv/bin/python}"
-                 if ! "$viewer_browser_python" -c 'import numpy, pydicom'; then
-                   echo "Install the viewer Documents check dependencies with uv sync --locked, or set OCELLI_PYTHON." >&2
-                   return 1
-                 fi
-                 # These normal-worker consumers use the current tree's Core
-                 # leaf modules and the release WASM builds, the render and
-                 # volume packs included. A missing asset is an error,
-                 # never an optional browser skip.
-                 "$0" wasm &&
-                 "$0" wasm-decode &&
-                 "$0" wasm-checks &&
-                 "$0" wasm-waveform &&
-                 "$0" wasm-volume &&
-                 npm run build --workspace @ocelli/core &&
-                 # F-202 AC25 and AC26 (S2). The two panic-probe trap builds
-                 # are built before the suites run, on the panic arm's
-                 # pattern, so the trap cases never run on wasm older than
-                 # the source and never skip. Outside this gate the suites
-                 # build on demand and fail by name when they cannot. No
-                 # wasm-pack presence check sits here: `"$0" wasm` above
-                 # already needs wasm-pack and a failure of any earlier
-                 # chained command must be reported as itself, never as a
-                 # missing tool.
-                 wasm_remap_config &&
-                 wasm-pack build crates/ocelli-wasm --target web \
-                   --out-dir target/decode-trap-probe \
-                   -- --no-default-features --features decode-worker,panic-probe \
-                   --config "$WASM_REMAP" &&
-                 wasm-pack build crates/ocelli-wasm --target web \
-                   --out-dir target/render-trap-probe -- --features panic-probe \
-                   --config "$WASM_REMAP" &&
-                 # F-203 slice D, D8's ruling. The volume worker's trap
-                 # build joins the two, the same armed-only shape, so the
-                 # D8 row arms a real wasm trap in the volume worker.
-                 wasm-pack build crates/ocelli-wasm --target web \
-                   --out-dir target/volume-trap-probe -- \
-                   --no-default-features --features volume-worker,panic-probe \
-                   --config "$WASM_REMAP" &&
-                 node examples/folder-viewer/tests/browser/aspect.mjs &&
-                 node examples/folder-viewer/tests/browser/readout.mjs &&
-                 node examples/folder-viewer/tests/browser/link.mjs &&
-                 node examples/folder-viewer/tests/browser/view-tools.mjs &&
-                 node examples/folder-viewer/tests/browser/forget.mjs &&
-                 node examples/folder-viewer/tests/browser/window.mjs &&
-                 node examples/folder-viewer/tests/browser/corners.mjs &&
-                 node examples/folder-viewer/tests/browser/changed.mjs &&
-                 node examples/folder-viewer/tests/browser/marks.mjs &&
-                 node examples/folder-viewer/tests/browser/marks-tools.mjs &&
-                 node examples/folder-viewer/tests/browser/marks-history.mjs &&
-                 node examples/folder-viewer/tests/browser/conformance.mjs &&
-                 node examples/folder-viewer/tests/browser/colour.mjs &&
-                 node examples/folder-viewer/tests/browser/overlays.mjs &&
-                 node examples/folder-viewer/tests/browser/auto.mjs &&
-                 node examples/folder-viewer/tests/browser/histogram.mjs &&
-                 node examples/folder-viewer/tests/browser/dicomweb.mjs &&
-                 node examples/folder-viewer/tests/browser/priors.mjs &&
-                 node examples/folder-viewer/tests/browser/one-to-one.mjs &&
-                 node examples/folder-viewer/tests/browser/preferences.mjs &&
-                 viewer_browser_binary="$(node --input-type=module -e '
-                   import { ensureViewerBinary } from "./tools/bench/src/viewer_work.mjs";
-                   process.stdout.write(await ensureViewerBinary("release", true));
-                 ')" &&
-                 OCELLI_PYTHON="$viewer_browser_python" F258_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/documents.mjs &&
-                 OCELLI_PYTHON="$viewer_browser_python" F258_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/documents.mjs --gsps-browser &&
-                 OCELLI_PYTHON="$viewer_browser_python" F258_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/documents.mjs --remote-capture &&
-                 OCELLI_F258_TIER="${OCELLI_F258_TIER:-C}" OCELLI_PYTHON="$viewer_browser_python" F258_VIEWER_BINARY="$viewer_browser_binary" \
-                   node examples/folder-viewer/tests/browser/documents.mjs --volume-capture &&
-                 node examples/folder-viewer/tests/browser/window-link.mjs &&
-                 node examples/folder-viewer/tests/browser/window-link.mjs --browser --viewer "$viewer_browser_binary" &&
-                 F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform.mjs &&
-                 F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform-refusals.mjs &&
-                 F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform-readouts.mjs &&
-                 F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform-decimation.mjs &&
-                 F202_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/remote-display.mjs &&
-                 F202_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/worker.mjs &&
-                 F259_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/jpegxl-reconstruction.mjs &&
-                 F246_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/interpolation.mjs &&
-                 node examples/folder-viewer/tests/browser/mpr.mjs &&
-                 node examples/folder-viewer/tests/browser/cursor.mjs &&
-                 node examples/folder-viewer/tests/browser/slab.mjs &&
-                 OCELLI_SEG_VIEWER="$viewer_browser_binary" node examples/folder-viewer/tests/browser/segmentation.mjs &&
-                 OCELLI_SEG_VIEWER="$viewer_browser_binary" node examples/folder-viewer/tests/browser/segmentation.mjs --mpr-planar-tier-c &&
-                 OCELLI_SEG_VIEWER="$viewer_browser_binary" node examples/folder-viewer/tests/browser/segmentation.mjs --editing &&
-                 F254_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/fusion.mjs "$fusion_browser_tier" &&
-                 F255_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/volume-ray.mjs &&
-                 F265_VIEWER_BINARY="$viewer_browser_binary" F265_DPR=1 node examples/folder-viewer/tests/browser/remote-waveform.mjs &&
-                 F265_VIEWER_BINARY="$viewer_browser_binary" F265_DPR=2 node examples/folder-viewer/tests/browser/remote-waveform.mjs &&
-                 F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform-boundary.mjs &&
-                 F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform-geometry.mjs &&
-                 F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform-painters.mjs &&
-                 F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform-lifecycle.mjs &&
-                 node examples/folder-viewer/tests/browser/metadata.mjs &&
-                 node examples/folder-viewer/tests/browser/compare.mjs &&
-                 node examples/folder-viewer/tests/browser/launcher.mjs ;;
+      # A skipped or incomplete capture cannot satisfy the workflow gate.
+      env -u OCELLI_F262_CAPTURE_PROFILE \
+        bash "$ROOT/examples/folder-viewer/tests/browser/workflow-gate.sh" || return 1
+      ;;
+    viewer-browser-hosted)
+      bash "$ROOT/examples/folder-viewer/tests/browser/workflow-gate.sh" --hosted-cpu || return 1
+      ;;
     bench)       python3 scripts/bench_check.py &&
                  python3 -m unittest discover -s scripts/tests \
                    -p test_bench_check.py &&
@@ -844,12 +919,17 @@ gates_cmd() {
         # has `needs_gpu = no` and an `#[ignore]`d test therefore ran in NO
         # profile at all, including `--sprint`. It is an ADDITION to the set CI
         # does not run, so D-04's row stays true.
-        # `viewer-browser` is outside the floor because it needs Chromium and
-        # a release build of the viewer. The `viewer-browser` CI job runs it.
+        # The complete `viewer-browser` gate also needs a physical adapter.
+        # The hosted `viewer-browser` CI job runs only its named CPU scope.
         case "$name" in oracle|corpus|guards-deep|quirk-mutations|gpu|licences-wheels|viewer-browser) continue ;; esac
         selected+=("$name")
       done ;;
     --sprint|--all)
+      if [ "${OCELLI_F262_EQUIPPED:-0}" != 1 ] ||
+         [[ ! ${OCELLI_F262_CHROME_VERSION:-} =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+        echo "Complete verification requires OCELLI_F262_EQUIPPED=1 and the approved OCELLI_F262_CHROME_VERSION." >&2
+        return 1
+      fi
       for entry in "${GATES[@]}"; do selected+=("${entry%%|*}"); done ;;
     "")  usage; return 2 ;;
     *)   selected=("$@") ;;
@@ -1337,16 +1417,26 @@ if named:
       exit 1
     fi
     cargo build --release -p ocelli-oracle --bin ocelli-compare
+    compare_binary="${CARGO_TARGET_DIR:-target}/release/ocelli-compare"
     if [ "$#" -gt 0 ]; then
-      ./target/release/ocelli-compare "$@"
+      "$compare_binary" "$@"
     else
-      ./target/release/ocelli-compare identity &&
-      ./target/release/ocelli-compare mutations
+      "$compare_binary" identity &&
+      "$compare_binary" mutations
     fi
     ;;
 
   corpus)  python3 scripts/corpus_check.py "$@" ;;
   gate)    gates_cmd "$@" ;;
+  viewer-browser-prepare)
+    [ "$#" -eq 0 ] || { echo "viewer-browser-prepare takes no arguments." >&2; exit 2; }
+    viewer_browser_prepare
+    ;;
+  viewer-browser-capture)
+    [ "$#" -eq 0 ] || { echo "viewer-browser-capture takes no arguments." >&2; exit 2; }
+    command node examples/folder-viewer/tests/browser/workflow-coverage.mjs --preflight || exit 1
+    viewer_browser_capture
+    ;;
   ""|-h|--help|help) usage ;;
   *)       echo "unknown command: $command" >&2; usage >&2; exit 2 ;;
 esac

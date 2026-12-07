@@ -15,6 +15,7 @@ from contextlib import redirect_stdout
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import corpus_check as check
 import corpus_synth as synth
+import mpeg2_scrubber_fixtures as scrubber
 import video_synth as video
 from video_corpus_audit import validate_native, validate_gold
 import pydicom
@@ -22,6 +23,24 @@ import pydicom
 spec = importlib.util.spec_from_file_location("corpus_coverage_controls", Path(__file__).with_name("test_corpus_check.py"))
 coverage_controls = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(coverage_controls)
+
+
+class PortableScrubberFixtures(unittest.TestCase):
+    def test_requires_the_declared_gop_for_both_portable_cases(self):
+        for name in ("video_mpeg2_es.dcm", "video_mpeg2_ts.dcm"):
+            with self.subTest(name=name):
+                case = scrubber.definition(name)
+                self.assertEqual(case["gop"], 12)
+                with mock.patch.object(scrubber, "VIDEO_CASES", [dict(case, gop=13)]):
+                    with self.assertRaisesRegex(ValueError, "definition differs from the portable Scrubber workload"):
+                        scrubber.definition(name)
+
+    def test_keeps_each_independent_marker_at_its_presentation_ordinal(self):
+        rows = [{"n": ordinal, "identity": ordinal} for ordinal in range(60)]
+        self.assertEqual(scrubber.verified_ordinals(rows), list(range(60)))
+        rows[23]["identity"], rows[24]["identity"] = rows[24]["identity"], rows[23]["identity"]
+        with self.assertRaisesRegex(ValueError, "picture markers differ from their presentation order"):
+            scrubber.verified_ordinals(rows)
 
 
 class VideoDeclarations(unittest.TestCase):

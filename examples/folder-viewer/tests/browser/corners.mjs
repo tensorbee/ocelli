@@ -29,7 +29,7 @@
 
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
-import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -37,6 +37,7 @@ import { fileURLToPath } from "node:url";
 import { ensureViewerBinary, longEl, shortEl, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
 import { armPassthroughRoute, heldCleanup, holdRequests } from "./window.mjs";
+import { captureCornersFrame, createCornersReceipt } from "./acquisition-corners-case-receipts.mjs";
 
 /** The classic CT, the enhanced CT and the enhanced MR of the folder. */
 const FILES = ["a-classic.dcm", "b-enhanced.dcm", "c-enhanced-mr.dcm"];
@@ -316,9 +317,12 @@ function corner(page) {
 }
 
 /** Repaints every viewport through the corner toggle, off and on. */
-async function repaint(page) {
+async function repaint(page, receipt) {
+  const control = receipt && await receipt.reach(page);
   await page.click("#toggle-corners");
+  const hidden = receipt && await captureCornersFrame(page);
   await page.click("#toggle-corners");
+  if (receipt) return { control, hidden, restored: await captureCornersFrame(page) };
 }
 
 /** Waits until the corner names `want` or the fault shows. */
@@ -334,7 +338,7 @@ async function settle(page, want) {
 }
 
 /** The corner of every case, in order. */
-export async function observeCorners(url, chromium, folder) {
+export async function observeCorners(url, chromium, folder, receipt) {
   const browser = await chromium.launch({ headless: true });
   let hold = null, primary = null;
   try {
@@ -357,6 +361,7 @@ export async function observeCorners(url, chromium, folder) {
     }, { name, frame });
     await settle(page, "Thickness 2 mm");
     const seen = { frame0: await corner(page), receipts: [] };
+    const witness = receipt ? { frame0: await captureCornersFrame(page) } : null;
     // PS3.3 C.11.2.1.2.1, LINEAR c40/w400: samples0/40/80/120
     // map to rounded bytes102/128/153/179. Distinct frames witness publication.
     assert.deepEqual((await paint()).rgba, [102, 102, 102, 255]);
@@ -365,13 +370,15 @@ export async function observeCorners(url, chromium, folder) {
     await idle();
     const old = await paint();
     assert.equal(old.paintedFrame, 2); assert.deepEqual(old.rgba, [153, 153, 153, 255]);
+    if (witness) witness.frame2 = await captureCornersFrame(page);
     const enhanced = await tupleFor("b-enhanced.dcm", 3);
     assert(enhanced?.file, "enhanced frame3 has a held file identity");
     await page.evaluate(() => dropCache());
     hold = await holdRequests(page, enhanced);
     await page.keyboard.press("ArrowDown"); await hold.admitted.catch(error => { throw new Error("enhanced frame3: " + error.message); });
     await page.waitForFunction(() => currentImage(activeViewport()).frame === 3 && activeViewport().mainBusy);
-    await repaint(page);
+    const enhancedToggle = await repaint(page, receipt);
+    if (witness) witness.enhancedToggle = enhancedToggle;
     const retained = await paint();
     assert.equal(retained.selectedFrame, 3); assert.equal(retained.paintedFrame, 2);
     assert.equal(retained.painted, "b-enhanced.dcm"); assert.deepEqual(retained.rgba, old.rgba);
@@ -380,6 +387,7 @@ export async function observeCorners(url, chromium, folder) {
     await settle(page, "Thickness 5 mm");
     assert.deepEqual((await paint()).rgba, [179, 179, 179, 255]);
     seen.frame3 = await corner(page);
+    if (witness) witness.frame3 = await captureCornersFrame(page);
     await hold.dispose(); hold = null; await idle();
     const classic = await tupleFor("a-classic.dcm", 0);
     assert(classic?.file, "classic frame0 has a held file identity");
@@ -387,7 +395,8 @@ export async function observeCorners(url, chromium, folder) {
     hold = await holdRequests(page, classic);
     await page.locator("#series-list button", { hasText: "#1" }).click(); await hold.admitted.catch(error => { throw new Error("classic replacement: " + error.message); });
     await page.waitForFunction(() => currentImage(activeViewport()).file.name === "a-classic.dcm" && activeViewport().mainBusy);
-    await repaint(page);
+    const classicToggle = await repaint(page, receipt);
+    if (witness) witness.classicToggle = classicToggle;
     const retainedClassic = await paint();
     assert.equal(retainedClassic.selected, "a-classic.dcm"); assert.equal(retainedClassic.painted, "b-enhanced.dcm");
     assert.equal(retainedClassic.paintedFrame, 3); assert.deepEqual(retainedClassic.rgba, [179, 179, 179, 255]);
@@ -399,6 +408,7 @@ export async function observeCorners(url, chromium, folder) {
     // ((-24 -39.5)/399 +0.5)*255 = 11560/133, rounded87.
     assert.deepEqual((await paint()).rgba, [87, 87, 87, 255]);
     seen.classic = await corner(page);
+    if (witness) witness.classic = await captureCornersFrame(page);
     await hold.dispose(); hold = null;
     for (const receipt of seen.receipts) {
       assert.equal(receipt.terminals.length, 1, "one exact main request was held");
@@ -406,6 +416,11 @@ export async function observeCorners(url, chromium, folder) {
     }
     await page.locator("#series-list button", { hasText: "#3" }).click();
     await settle(page, "TR 500 ms"); seen.mr = await corner(page);
+    if (witness) {
+      witness.mr = await captureCornersFrame(page);
+      witness.terminals = seen.receipts.map(({ tuple, terminals }) => ({ tuple, terminals }));
+      seen.named = await receipt.finish(witness);
+    }
     return seen;
   } catch (error) { primary = { error }; throw error; }
   finally { await heldCleanup([async () => { if (hold) await hold.dispose(); }, () => browser.close()], primary); }
@@ -448,7 +463,10 @@ export async function observeClassicScan(url, chromium, folder) {
 
 async function main() {
   const { chromium } = await loadPlaywright();
-  const binary = await ensureViewerBinary("release", true);
+  const runId = process.env.OCELLI_WORKFLOW_RECEIPTS_RUN;
+  const boundBinary = process.env.OCELLI_WORKFLOW_RECEIPTS_BINARY;
+  if (runId) assert(boundBinary && process.argv.length === 2, "named Corners needs the frozen registered invocation");
+  const binary = runId ? boundBinary : await ensureViewerBinary("release", true);
   const folder = mkdtempSync(join(tmpdir(), "ocelli-f267-"));
   const classicOnly = mkdtempSync(join(tmpdir(), "ocelli-f267-classic-scan-"));
   const run = async (observe) => {
@@ -484,7 +502,11 @@ async function main() {
       echo: 30,
     }));
     copyFileSync(join(folder, FILES[0]), join(classicOnly, FILES[0]));
-    seen = await run((url) => observeCorners(url, chromium, folder));
+    seen = await run(async url => {
+      const receipt = runId && await createCornersReceipt({ runId, binary, viewerUrl: url,
+        assets: JSON.parse(readFileSync(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8")) });
+      return observeCorners(url, chromium, folder, receipt);
+    });
     const firstLoad = await run(url => observeClassicScan(url, chromium, classicOnly));
     seen.classicScan = firstLoad.scan;
     seen.firstLoad = firstLoad;
@@ -502,6 +524,7 @@ async function main() {
     return;
   }
   console.log("the acquisition corners retain the painted frame with its own facts, then publish the new frame and facts together");
+  if (seen.named) console.log(seen.named);
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

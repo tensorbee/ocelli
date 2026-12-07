@@ -70,8 +70,10 @@
 // tools/bench's pinned Playwright. `bin/ocelli.sh gate viewer-browser` runs
 // it beside the other suites.
 
+import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -82,6 +84,7 @@ import { loadPlaywright, stopByPid } from "./aspect.mjs";
 // The placement case reads the page's placed grid through the page's own
 // bindings, inside page.evaluate callbacks, as its neighbours do.
 /* global displayedImage, noteKey */
+import { folderDragProbePacket, observeFolderDragProbe } from "./drag-probe-case-receipts.mjs";
 
 export const SYNTHETIC_STATUS = "Synthetic study, not a patient. 1 series.";
 // The angle refusal's words are the plan's own prescription: the not-saved
@@ -749,7 +752,7 @@ function etdrsGeometryProblems(grid) {
 //   (36, 24) is 4 px = 2.0 mm right, radius 2.0 mm in [1.5, 3) with
 //     |dy| < |dx|, so the side names, outer temporal for L, outer nasal
 //     for R, and the no-side refusal for neither.
-async function observeEtdrsPlacement(url, chromium, directory) {
+async function observeEtdrsPlacement(url, chromium, directory, receipt) {
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
@@ -763,34 +766,49 @@ async function observeEtdrsPlacement(url, chromium, directory) {
     await page.locator("#toggle-cross").click();
     const centre = [32, 24];
     const seen = { served, cases: {} };
+    const read = async (kind, label, at) => {
+      const value = await etdrsReadout(page, at);
+      if (receipt) await receipt.read(page, kind, label);
+      return value;
+    };
     await openEtdrsSeries(page, "etdrs-l");
+    if (receipt) await receipt.before(page, "l");
     await placeEtdrsGrid(page, centre);
     seen.cases.l = {
       grid: await etdrsGrid(page),
       readouts: {
-        central: await etdrsReadout(page, [32.8, 24]),
-        outerSuperior: await etdrsReadout(page, [32, 20]),
-        outside: await etdrsReadout(page, [46, 24]),
-        side: await etdrsReadout(page, [36, 24]),
+        central: await read("l", "central", [32.8, 24]),
+        outerSuperior: await read("l", "outerSuperior", [32, 20]),
+        outside: await read("l", "outside", [46, 24]),
+        side: await read("l", "side", [36, 24]),
       },
     };
+    if (receipt) await receipt.after(page, "l");
     await openEtdrsSeries(page, "etdrs-60-r");
+    if (receipt) await receipt.before(page, "r");
     await placeEtdrsGrid(page, centre);
-    seen.cases.r = { grid: await etdrsGrid(page), readouts: { side: await etdrsReadout(page, [36, 24]) } };
+    seen.cases.r = { grid: await etdrsGrid(page), readouts: { side: await read("r", "side", [36, 24]) } };
+    if (receipt) await receipt.after(page, "r");
     await openEtdrsSeries(page, "etdrs-no-side");
+    if (receipt) await receipt.before(page, "none");
     await placeEtdrsGrid(page, centre);
-    seen.cases.none = { grid: await etdrsGrid(page), readouts: { side: await etdrsReadout(page, [36, 24]) } };
+    seen.cases.none = { grid: await etdrsGrid(page), readouts: { side: await read("none", "side", [36, 24]) } };
+    if (receipt) await receipt.after(page, "none");
     await openEtdrsSeries(page, "etdrs-detector");
+    if (receipt) await receipt.before(page, "detector");
     seen.cases.detector = { said: await etdrsRefusal(page, centre), gridPlaced: await etdrsNotePlaced(page) };
+    if (receipt) await receipt.after(page, "detector");
     await openEtdrsSeries(page, "etdrs-anisotropic");
+    if (receipt) await receipt.before(page, "anisotropic");
     seen.cases.anisotropic = { said: await etdrsRefusal(page, centre), gridPlaced: await etdrsNotePlaced(page) };
+    if (receipt) await receipt.after(page, "anisotropic");
     return seen;
   } finally {
     await browser.close();
   }
 }
 
-function etdrsPlacementProblems(seen) {
+export function etdrsPlacementProblems(seen) {
   if (!seen.served) return ["the library build was not served, so the grid cannot place"];
   const problems = [];
   const l = seen.cases.l, r = seen.cases.r, none = seen.cases.none;
@@ -823,16 +841,79 @@ function etdrsPlacementProblems(seen) {
   return problems;
 }
 
+// A separate named page reuses the existing 64×48 isotropic etdrs-l file.
+async function observeCircleRoi(url, chromium, folder, receipt) {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    page.setDefaultTimeout(30000);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.goto(url);
+    await page.locator("#folder").setInputFiles(folder);
+    await openEtdrsSeries(page, "etdrs-l");
+    const readOwner = () => page.evaluate(() => {
+      const vp = activeViewport(), image = currentImage(vp), canvas = vp.dom.cell.querySelector("canvas.view");
+      return { source: !vp.remoteDisplayed && vp.mprMode === null && image.file instanceof window.File ? "local" : "other",
+        file: filePosts.get(image.file), filename: image.file.name, generation: currentGeneration, viewport: vp.cell,
+        frame: image.frame, series: image.info.seriesUid, shown: vp.paintedImage === image && vp.drawnKey === noteKey(image),
+        visibleCanvas2d: canvas.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) && Boolean(canvas.getContext("2d")),
+        extent: [canvas.width, canvas.height] };
+    });
+    const before = await readOwner();
+    await receipt.reach(page);
+    await page.locator("#tool-circle").click();
+    assert.equal(await page.locator("#tool-circle").evaluate(button => button.classList.contains("active")), true);
+    const response = page.waitForResponse(reply => {
+      const request = reply.request(), headers = request.headers();
+      return reply.url() === new URL("/measure", url).href && request.method() === "POST" &&
+        headers["x-ocelli-shape"] === "circle" && headers["x-ocelli-file"] === before.file;
+    });
+    const [reply] = await Promise.all([response, drag(page, [32, 24], [35, 24])]);
+    await settled(page);
+    const request = reply.request(), headers = request.headers();
+    const native = { method: request.method(), path: new URL(reply.url()).pathname, status: reply.status(),
+      file: headers["x-ocelli-file"], frame: headers["x-ocelli-frame"], shape: headers["x-ocelli-shape"],
+      source: (await reply.allHeaders())["x-ocelli-source"], points: request.postData(), result: await reply.json() };
+    const mark = await page.evaluate(() => {
+      const vp = activeViewport(), image = displayedImage(vp);
+      const list = notes.get(noteKey(image)) ?? [];
+      const note = list.find(item => item.type === "circle");
+      const group = note && vp.dom.ink.querySelector('g[data-id="' + note.id + '"]');
+      const ellipse = group?.querySelector("ellipse");
+      const label = group?.querySelector("text.label");
+      return { count: list.length, type: note?.type, pending: Boolean(note?.pending), error: note?.error || "",
+        visible: Boolean(ellipse?.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) &&
+          label?.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) &&
+          ellipse.getBoundingClientRect().width > 0 && ellipse.getBoundingClientRect().height > 0),
+        ellipse: ellipse ? ["cx", "cy", "rx", "ry"].map(key => Number(ellipse.getAttribute(key))) : null,
+        label: label?.textContent, result: note?.result };
+    });
+    receipt.settle({ before, after: await readOwner(), native, mark });
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+}
+
 async function main() {
   const { chromium } = await loadPlaywright();
-  const binary = await ensureViewerBinary("release", true);
+  const probeRun = process.env.OCELLI_WORKFLOW_DRAG_PROBE_RUN;
+  const runId = process.env.OCELLI_WORKFLOW_ETDRS_RUN;
+  const circleRun = process.env.OCELLI_WORKFLOW_CIRCLE_ROI_RUN;
+  const namedRun = probeRun || runId || circleRun;
+  const binary = namedRun ? process.env.OCELLI_WORKFLOW_RECEIPTS_BINARY : await ensureViewerBinary("release", true);
+  if (namedRun && (!binary || process.argv.length !== 2)) throw new Error("named measurements need the pinned standing viewer");
+  const named = runId && await import("./etdrs-case-receipts.mjs");
   const server = await startViewer(binary);
   const scratch = mkdtempSync(join(tmpdir(), "ocelli-etdrs-"));
   try {
     const seen = await observeTools(server.url, chromium);
     const saving = await observeSave(server.url, chromium);
     const folder = writeEtdrsFixtures(scratch);
-    const placement = await observeEtdrsPlacement(server.url, chromium, folder);
+    const receipt = named && await named.createEtdrsReceipt({ runId, viewerUrl: server.url, binary,
+      assets: JSON.parse(await readFile(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8")) });
+    const placement = await observeEtdrsPlacement(server.url, chromium, folder, receipt);
     console.log(`viewer ${server.url} pid ${server.pid}, library ${seen.served ? "served" : "not built"}`);
     console.log(`held ${JSON.stringify(seen.held)}`);
     console.log(`etdrs ${JSON.stringify(seen.etdrs)}`);
@@ -848,7 +929,30 @@ async function main() {
       process.exitCode = 1;
       return;
     }
+    if (probeRun) {
+      const browser = await chromium.launch({ headless: true });
+      try {
+        const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+        await page.goto(server.url);
+        const [chooser] = await Promise.all([page.waitForEvent("filechooser"), page.locator("#source-folder").click()]);
+        await chooser.setFiles(folder);
+        await page.waitForFunction(() => document.querySelector("#series-list button") !== null);
+        await openEtdrsSeries(page, "etdrs-l");
+        const witness = await observeFolderDragProbe({ page, url: server.url, client });
+        console.log(await folderDragProbePacket({ witness, binary, url: server.url, runId: probeRun }));
+      } finally {
+        await browser.close();
+      }
+    }
+    if (circleRun) {
+      const { createCircleRoiObserver } = await import("./circle-roi-case-receipts.mjs");
+      const assets = JSON.parse(await readFile(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8"));
+      const receipt = await createCircleRoiObserver({ runId: circleRun, binary, viewerUrl: server.url, assets });
+      await observeCircleRoi(server.url, chromium, folder, receipt);
+      await receipt.finish();
+    }
     console.log("the six new controls place their marks, the spline gestures work, the drag probe keeps nothing, the ETDRS grid refuses the anisotropic synthetic, places on the isotropic fixture with the reference's circles, spokes and readouts, refuses the detector and anisotropic fixtures, and the save names the angle's refusal");
+    if (receipt) await receipt.finish(placement);
   } finally {
     await stopByPid(server.pid);
     rmSync(scratch, { recursive: true, force: true });

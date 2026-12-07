@@ -10342,7 +10342,7 @@ mod tests {
             stalls.push(stall);
             std::thread::sleep(Duration::from_millis(100));
         }
-        // The decodes and renders are done long before this point.
+        // Sample the outstanding replies while the clients still refuse to read.
         std::thread::sleep(Duration::from_secs(2));
         for _ in 0..20 {
             let census = viewer.memory_census();
@@ -10367,7 +10367,12 @@ mod tests {
         // A second file, posted now, has no decoded frame yet. Its preview
         // decodes and then meets the full cap. While it waits, its frame is
         // in the cache and nothing it decoded is in flight.
-        let before = viewer.memory_census();
+        let before = census_until(
+            &viewer,
+            Duration::from_secs(5),
+            "the original stalls filled the grey cap and settled",
+            |census| census.grey_replies == cap && census.frames != 0 && census.inflight == 0,
+        )?;
         let fresh_posted = post_bytes(addr, &file)?;
         let fresh_id = header_value(&fresh_posted, "X-Ocelli-File")
             .ok_or("the second file id was missing")?
@@ -10376,22 +10381,22 @@ mod tests {
         let started = std::time::Instant::now();
         let late = send_late(addr, &headers)?;
         let late_fresh = send_late(addr, &preview_headers(&fresh_id))?;
-        let mut waited = None;
-        for _ in 0..100 {
-            std::thread::sleep(Duration::from_millis(50));
-            let census = viewer.memory_census();
-            if census.frames > before.frames {
-                waited = Some(census);
-                break;
-            }
-        }
-        let waiting = waited.ok_or("the second frame never reached the cache")?;
+        // A cache insertion can be visible before its worker releases the
+        // in-flight sample charge. Observe both parts of the settled state.
+        census_until(
+            &viewer,
+            Duration::from_secs(5),
+            "the fresh frame cached without charge while the grey cap stayed full",
+            |census| {
+                census.frames > before.frames && census.grey_replies == cap && census.inflight == 0
+            },
+        )?;
         std::thread::sleep(Duration::from_millis(300));
         let waiting_now = viewer.memory_census();
-        if waiting_now.inflight != before.inflight || waiting.inflight != before.inflight {
+        if waiting_now.grey_replies != cap || waiting_now.inflight != 0 {
             return Err(format!(
-                "a waiting preview kept {} bytes in flight, against {} before",
-                waiting_now.inflight, before.inflight
+                "a waiting preview held {} of {cap} reply bytes and {} in-flight bytes",
+                waiting_now.grey_replies, waiting_now.inflight
             ));
         }
         // Capacity frees only once the stalled writes fail.

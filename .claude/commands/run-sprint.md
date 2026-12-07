@@ -154,6 +154,7 @@ waves.
 
 Run this and step 6 once, after every story is completed or carried, never while a story is open. `.claude/WORKFLOW.md` records the operator's rule.
 
+Set up [equipped viewer verification](../WORKFLOW.md#equipped-viewer-verification).
 After every branch is integrated, stage the final owned content and invalidate
 any earlier receipt before the new attempt:
 

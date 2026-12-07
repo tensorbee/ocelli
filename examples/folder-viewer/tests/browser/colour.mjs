@@ -12,6 +12,7 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -295,7 +296,7 @@ async function colourRegion(page, spec) {
 // mid-span rule gives centre68.123/width99.054. PS3.3 C.11.2.1.2 LINEAR
 // ((x - 67.623) / 98.054 + .5)*255, clamped and rounded to a byte,
 // gives [0,4,30] and [255,212,82]. These are independent hand values.
-export async function colourRegionWindow(page, spec) {
+export async function colourRegionWindow(page, spec, receipt) {
   const after = await checkpoint(page);
   const source = await page.evaluate(() => {
     const image = currentImage(activeViewport());
@@ -304,6 +305,7 @@ export async function colourRegionWindow(page, spec) {
   assert.equal(source.name, `${spec.name}.dcm`, "AC2 actual region source");
   assert.equal(source.frame, "0", "AC2 actual single-frame source");
   assert(source.id, "AC2 source is held by native viewer");
+  if (receipt) await receipt.reach(page);
   await page.locator("#tool-wlregion").click();
   await moveImage(page, [0.05, 0.05], [1.95, 1.95]);
   await page.waitForFunction(want => window.__colour.regions.slice(want.regionFloor).some(request => request.id === want.id && request.frame === want.frame && request.generation === want.generation && request.consumed), source);
@@ -334,7 +336,9 @@ export async function colourRegionWindow(page, spec) {
   assert.deepEqual(window.value, { center: 68.123, width: 99.054, fn: "LINEAR", from: "region" }, "AC2 committed source window");
   assert.equal(window.corner, "WW 99.054  WL 68.123  region", "AC2 visible source region label");
   assert.equal(window.fault, "");
-  return { source, region, previewCount: previews.length, corner: window.corner };
+  const observed = { source, region, previewCount: previews.length, corner: window.corner };
+  if (receipt) await receipt.settle(page, observed, previews[0], window);
+  return observed;
 }
 
 // Link tests use real controls and actual drags. Copying a window is a
@@ -598,7 +602,7 @@ export function heldColourRegionThenResetProblems(seen) {
   return problems;
 }
 
-export async function observeColour(url, chromium, data) {
+export async function observeColour(url, chromium, data, receipt) {
   const browser = await chromium.launch({ headless: true });
   let primary = null;
   try {
@@ -652,7 +656,7 @@ export async function observeColour(url, chromium, data) {
     await openFixture(page, rgb);
     await readout(page, 1, "R 200.0 G 100.0 B 50.0");
     await openFixture(page, data.region);
-    const regionWindow = await colourRegionWindow(page, data.region);
+    const regionWindow = await colourRegionWindow(page, data.region, receipt);
     console.log(`colour region window: ${JSON.stringify(regionWindow)}`);
     await openFixture(page, data.region);
     await colourRegion(page, data.region);
@@ -766,9 +770,14 @@ async function main() {
   try {
     const data = makeColourFixtures(scratch);
     const { chromium } = await loadPlaywright();
-    const binary = await ensureViewerBinary("release", true);
+    const runId = process.env.OCELLI_WORKFLOW_COLOUR_REGION_RUN;
+    const binary = runId ? process.env.OCELLI_WORKFLOW_RECEIPTS_BINARY : await ensureViewerBinary("release", true);
+    if (!binary) throw new Error("a named colour region receipt needs its frozen release viewer binary");
+    const named = runId && await import("./colour-region-case-receipts.mjs");
     server = await startViewer(binary);
-    const seen = await observeColour(server.url, chromium, data);
+    const receipt = named && await named.createColourRegionReceipt({ runId, viewerUrl: server.url, binary,
+      assets: JSON.parse(await readFile(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8")) });
+    const seen = await observeColour(server.url, chromium, data, receipt);
     console.log(JSON.stringify(seen));
     // AC3's colour arm, beside F-279's colour controls. Its own viewer
     // process, so the held region request is this observation's alone.
@@ -782,6 +791,9 @@ async function main() {
     if (problems.length) {
       for (const problem of problems) console.error(problem);
       process.exitCode = 1;
+    } else if (receipt) {
+      assert(colourRegion.served, "named colour region requires the standing held-reset control");
+      await receipt.finish();
     }
   } finally {
     if (server) await stopByPid(server.pid);

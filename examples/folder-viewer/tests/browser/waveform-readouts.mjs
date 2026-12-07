@@ -1,4 +1,4 @@
-/* global seriesList */
+/* global seriesList, signalCurrent */
 // F-265 AC10/11/12/13/19. Synthetic exact sample readouts through the real viewer.
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
@@ -7,6 +7,7 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
+import { createHoverReceipt, waveformReadoutOutput } from './waveform-hover-receipts.mjs';
 
 const root = process.env.F265_REPO || fileURLToPath(new URL('../../../../', import.meta.url));
 const { longEl, shortEl, startViewer, stopViewer } = await import(pathToFileURL(root + '/tools/bench/src/viewer_work.mjs'));
@@ -92,6 +93,7 @@ async function main() {
     await writeFile(join(directory, 'gap.dcm'), waveform(4, 'Padding gap',
       [channel({ label: 'Gap', bits: 12 })], 501, sample => sample >= 200 && sample <= 300 ? 0x0800 : 1000, 0x0800));
     viewer = await startViewer(binary, { OCELLI_PORT: String(await freePort()) });
+    const receipt = await createHoverReceipt("waveform-readouts/default", viewer.url, binary);
     const { chromium } = await loadPlaywright(); browser = await chromium.launch();
     const page = await browser.newPage({ viewport: { width: 1100, height: 800 }, deviceScaleFactor: 1 });
     page.setDefaultTimeout(30000);
@@ -160,7 +162,24 @@ async function main() {
       await page.mouse.move(box.x + x * box.width / 600, box.y + (lane + .5) * box.height / count);
       return page.locator('#ecg-readout').textContent();
     }
-    assert.equal(await point(368, 1, 2), 'Source fallback: 0.525 s, 0.5 mV');
+    const currentOwner = () => page.evaluate(selector => {
+      const vp = activeViewport(), signal = vp.signal;
+      return { current: vp.signalDisplayed && !vp.signalRequest && signalCurrent(vp, signal) &&
+        signal.ui.readout === document.querySelector(selector), viewport: vp.cell, load: signal.load,
+        file: signal.image.file.name, sop: signal.image.info.sopInstanceUid, frame: signal.image.frame,
+        held: signal.fileId, deviceWidth: signal.width };
+    }, waveformReadoutOutput);
+    const before = receipt && await currentOwner();
+    const countBeforeHover = requests.length;
+    const hoverText = await point(368, 1, 2);
+    assert.equal(hoverText, 'Source fallback: 0.525 s, 0.5 mV');
+    if (receipt) {
+      const control = page.locator(receipt.control), output = page.locator(waveformReadoutOutput);
+      await receipt.finish({ before, after: await currentOwner(), text: hoverText,
+        reads: { before: countBeforeHover, after: requests.length },
+        control: { selector: receipt.control, visible: await control.isVisible(), enabled: await control.isEnabled() },
+        output: { selector: waveformReadoutOutput, visible: await output.isVisible(), owned: before.current } });
+    }
     // Neither skew element: sample250 still appears at 250/500=.5s.
     await select('Zero skew', 'unskewed.dcm');
     const zero = await page.evaluate(() => ({ span: activeViewport().signal.view.timeSpan,

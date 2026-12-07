@@ -12,7 +12,7 @@
 // Literal bytes below are the approved plan's hand values, not viewer output.
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -156,7 +156,7 @@ export function makeOverlayFixtures(scratch) {
   });
 }
 
-function instrument() {
+function instrument(named) {
   window.__overlays = { requests: [], paints: [], serial: 0 };
   const fetchOriginal = window.fetch.bind(window);
   window.fetch = async function (input, init) {
@@ -164,9 +164,14 @@ function instrument() {
     if (path !== "/preview") return fetchOriginal(input, init);
     const headers = new Headers(init?.headers);
     const request = { sequence: window.__overlays.requests.length, generation: currentGeneration, id: headers.get("X-Ocelli-File"), frame: headers.get("X-Ocelli-Frame") || "0", overlays: headers.get("X-Ocelli-Overlays") || "1" };
+    if (named) Object.assign(request, { method: init?.method, invert: headers.get("X-Ocelli-Invert") || "0" });
     window.__overlays.requests.push(request);
     const response = await fetchOriginal(input, init);
     request.status = response.status;
+    if (named) Object.assign(request, {
+      responseFrame: response.headers.get("X-Ocelli-Frame"), channels: response.headers.get("X-Ocelli-Channels"),
+      responseInvert: response.headers.get("X-Ocelli-Invert"),
+    });
     request.bits = response.headers.get("X-Ocelli-Overlay-Bits");
     request.shutter = response.headers.get("X-Ocelli-Shutter");
     const arrayBuffer = response.arrayBuffer.bind(response);
@@ -270,13 +275,36 @@ async function toggleOverlays(page, spec, floor, overlays, expected) {
   return assertCanvas(page, spec, expected);
 }
 
-export async function observeOverlays(url, chromium, fixtures) {
+async function readNamedMaskPaint(page, { overlays = "1", invert = "0" } = {}) {
+  return page.evaluate(({ overlays, invert }) => {
+    const vp = viewports[0], image = currentImage(vp);
+    const canvas = vp.dom.cell.querySelector("canvas.view");
+    const file = filePosts.get(image.file);
+    const request = window.__overlays.requests.findLast(value => value.generation === currentGeneration &&
+      value.id === file && value.frame === String(image.frame) && value.overlays === overlays &&
+      value.invert === invert && value.bytes);
+    const paint = window.__overlays.paints.findLast(value => value.cell === vp.cell);
+    const ctx = canvas.getContext("2d");
+    return {
+      source: !vp.remoteDisplayed && vp.mprMode === null && image.file instanceof window.File ? "local" : "other",
+      visible: canvas.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }),
+      settled: vp.paintedImage === image && vp.drawnKey === noteKey(image) && vp.paintedKey === cacheKey(image, vp),
+      marker: document.getElementById("toggle-overlays").classList.contains("active"),
+      viewport: vp.cell, generation: currentGeneration, file, filename: image.file.name, frame: image.frame,
+      serial: paint?.serial, extent: [canvas.width, canvas.height], bits: vp.overlayBits, shutter: vp.shutterState,
+      request: request ?? null, route: ctx ? "native-preview-canvas-2d" : "other",
+      rgba: Array.from(ctx.getImageData(0, 0, canvas.width, canvas.height).data),
+    };
+  }, { overlays, invert });
+}
+
+export async function observeOverlays(url, chromium, fixtures, receipts = null) {
   const browser = await chromium.launch({ headless: true });
   let primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
     page.setDefaultTimeout(20000);
-    await page.addInitScript(instrument);
+    await page.addInitScript(instrument, Boolean(receipts));
     const errors = [];
     page.on("pageerror", (error) => errors.push(error.message));
     await page.goto(url);
@@ -306,8 +334,10 @@ export async function observeOverlays(url, chromium, fixtures) {
     // frame request never appears.
     const multiframe = byName("overlay-multiframe");
     await openFixture(page, multiframe);
+    const first = receipts && await readNamedMaskPaint(page);
     let floor = await paintCheckpoint(page);
     await stepFrame(page, multiframe, floor, multiframe.frame1);
+    const second = receipts && await readNamedMaskPaint(page);
     const toplevel = byName("overlay-toplevel");
     await openFixture(page, toplevel);
     floor = await paintCheckpoint(page);
@@ -317,10 +347,14 @@ export async function observeOverlays(url, chromium, fixtures) {
     // the two states, so the served reply always matches the request.
     const hit = byName("overlay-hit");
     await openFixture(page, hit);
+    const marked = receipts && await readNamedMaskPaint(page);
+    await receipts?.reach(page, "overlay");
     floor = await paintCheckpoint(page);
     await toggleOverlays(page, hit, floor, "0", Array(16).fill(grey(128)));
+    const unmarked = receipts && await readNamedMaskPaint(page, { overlays: "0" });
     floor = await paintCheckpoint(page);
     await toggleOverlays(page, hit, floor, "1", hit.rgba);
+    if (receipts) receipts.settle("overlay", { first, second, marked, unmarked, restored: await readNamedMaskPaint(page) });
     // Tile mode: the one page flag re-requests both shown viewports, and
     // the leg asserts both cells. Cell 1 shows the hit case's second file,
     // so a cell that ignored the page-wide toggle keeps the other state's
@@ -346,16 +380,29 @@ export async function observeOverlays(url, chromium, fixtures) {
     // and never the mask byte.
     const mono1 = byName("mono1-invert");
     await openFixture(page, mono1);
+    const masked = receipts && await readNamedMaskPaint(page);
     floor = await paintCheckpoint(page);
     await page.locator("#invert").click();
     await waitOverlayPaint(page, mono1, floor);
     await assertCanvas(page, mono1, [grey(128), grey(64), grey(128), grey(255)]);
+    const inverse = receipts && await readNamedMaskPaint(page, { invert: "1" });
     floor = await paintCheckpoint(page);
     await page.locator("#invert").click();
     await waitOverlayPaint(page, mono1, floor);
     await assertCanvas(page, mono1, mono1.rgba);
+    if (receipts) {
+      const beforeToggle = await readNamedMaskPaint(page);
+      await receipts.reach(page, "shutter");
+      floor = await paintCheckpoint(page);
+      await toggleOverlays(page, mono1, floor, "0", [grey(255), grey(191), grey(127), grey(0)]);
+      const unmasked = await readNamedMaskPaint(page, { overlays: "0" });
+      floor = await paintCheckpoint(page);
+      await toggleOverlays(page, mono1, floor, "1", mono1.rgba);
+      receipts.settle("shutter", { masked, inverse, beforeToggle, unmasked, restored: await readNamedMaskPaint(page) });
+    }
 
     assert.deepEqual(errors, [], "browser page errors");
+    await receipts?.finish();
     return { chromium: browser.version(), fixtures: fixtures.length };
   } catch (error) { primary = error; throw error; }
   finally {
@@ -369,9 +416,19 @@ async function main() {
   try {
     const fixtures = makeOverlayFixtures(scratch);
     const { chromium } = await loadPlaywright();
-    const binary = await ensureViewerBinary("release", true);
+    const runId = process.env.OCELLI_WORKFLOW_RECEIPTS_RUN;
+    const pinned = process.env.OCELLI_MASK_RECEIPT_BINARY;
+    if (runId) assert(pinned && process.argv.length === 2, "mask receipt needs its pinned binary and ordinary selector");
+    const binary = runId ? pinned : await ensureViewerBinary("release", true);
     server = await startViewer(binary);
-    const seen = await observeOverlays(server.url, chromium, fixtures);
+    let receipts = null;
+    if (runId) {
+      const { createMaskObserver } = await import("./mask-case-receipts.mjs");
+      const { observeImagesControl } = await import("./rendered-workflows.mjs");
+      const assets = JSON.parse(readFileSync(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8"));
+      receipts = await createMaskObserver({ runId, binary, viewerUrl: server.url, assets, observeControl: observeImagesControl });
+    }
+    const seen = await observeOverlays(server.url, chromium, fixtures, receipts);
     console.log(JSON.stringify(seen));
   } finally {
     if (server) await stopByPid(server.pid);

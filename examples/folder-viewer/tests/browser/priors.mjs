@@ -3,12 +3,14 @@
 // The inputs are generated DICOM JSON and synthetic Part 10 images.
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { createReadStream, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:net";
 import {
   ensureViewerBinary,
+  reportedBuild,
   longEl,
   shortEl,
   startViewer,
@@ -16,7 +18,7 @@ import {
 } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright } from "./aspect.mjs";
 import { choosePicker } from "./select-picker.mjs";
-import { GPU_ARGS } from "./gpu_env.mjs";
+import { GPU_ARGS, TIER_C_ARGS } from "./gpu_env.mjs";
 import { startSyntheticDicomweb } from "./dicomweb.mjs";
 
 const ID = "F257-SYNTHETIC";
@@ -44,7 +46,7 @@ function studies(first, count, date) {
   }));
 }
 
-async function searchAndPage(page, upstream) {
+async function searchAndPage(page, upstream, receipts) {
   let releaseOlder;
   let finishOlder;
   const olderRelease = new Promise((resolve) => { releaseOlder = resolve; });
@@ -91,26 +93,37 @@ async function searchAndPage(page, upstream) {
   try {
     await page.locator("#prior-patient-id").fill(" " + ID + " ");
     await page.locator("#prior-study-date").fill(START + "-" + END);
+    await receipts?.reach(page, "prior-filter-pages");
     await page.locator("#prior-search").click();
     await page.getByText(FIRST + " · " + END, { exact: true }).waitFor();
-    assert.equal(await page.locator("#remote-list button").count(), 25);
+    const firstPageRows = await page.locator("#remote-list button").count();
+    assert.equal(firstPageRows, 25);
 
     await page.locator("#prior-next-page").click();
     await page.getByText(LAST + " · Unknown study date", { exact: true }).waitFor();
-    assert.equal(await page.locator("#prior-next-page").isVisible(), false);
+    const nextPageHidden = !await page.locator("#prior-next-page").isVisible();
+    assert.equal(nextPageHidden, true);
     releaseOlder();
     await olderFinished;
     assert.equal(await page.locator("#remote-state").textContent(), "Choose a study.");
-    assert.equal(await page.locator("#remote-list button").count(), 1);
-    assert.equal(await page.locator("#remote-list button").textContent(), LAST + " · Unknown study date");
+    const lastPageRows = await page.locator("#remote-list button").count();
+    const staleReplyRetired = await page.locator("#remote-list button").textContent() === LAST + " · Unknown study date";
+    assert.equal(lastPageRows, 1);
+    assert.equal(staleReplyRetired, true);
 
     assert.deepEqual(queryRequests.map((values) => values.get("offset")), ["0", "0", "25"]);
-    for (const values of queryRequests.slice(1)) {
+    const selectedQueries = queryRequests.slice(1);
+    for (const values of selectedQueries) {
       assert.equal(values.get("PatientID"), ID);
       assert.equal(values.get("StudyDate"), START + "-" + END);
       assert.equal(values.get("limit"), "25");
       assert.deepEqual(values.getAll("includefield"), ["0020000D", "00080020"]);
     }
+    return {
+      queryPages: selectedQueries.map(values => ({ offset: Number(values.get("offset")), limit: Number(values.get("limit")) })),
+      visibleRows: [firstPageRows, lastPageRows],
+      nextPageHidden, staleReplyRetired,
+    };
   } finally {
     releaseOlder();
   }
@@ -251,13 +264,14 @@ async function mockReadingSeries(page, upstream) {
   });
 }
 
-async function openReadingCell(page, role, selection) {
+async function openReadingCell(page, role, selection, observeDisplay) {
   await page.getByRole("radio", { name: role, exact: true }).check();
   for (const uid of [selection.study, selection.series, selection.instance]) {
     await page.locator("#remote-list button").filter({ hasText: uid }).click();
   }
   const display = page.locator("#remote-display");
   await page.waitForFunction(() => !document.getElementById("remote-display").disabled);
+  await observeDisplay?.();
   await display.click();
 }
 
@@ -284,7 +298,18 @@ async function pixelIn(page, cell) {
   }, b64);
 }
 
-async function twoReadingCells(page, upstream) {
+async function observeCpuWorkers(page, minimum = 1) {
+  const renderers = page.workers().filter(worker => new URL(worker.url()).pathname === "/render-worker.js");
+  assert.ok(renderers.length >= minimum, "expected the actual remote render workers");
+  for (const renderer of renderers) {
+    assert.deepEqual(await renderer.evaluate(() => globalThis.__ocelliWorkerCounters()), {
+      adapterRequests: 0, webglContextAttempts: 0,
+    });
+  }
+  return { renderers: renderers.length, adapterRequests: 0, webglContextAttempts: 0 };
+}
+
+async function twoReadingCells(page, upstream, receipts) {
   await mockReadingSeries(page, upstream);
   await page.locator("#remote-browse-studies").click();
   await openReadingCell(page, "Current", CURRENT);
@@ -295,17 +320,12 @@ async function twoReadingCells(page, upstream) {
   await page.locator("#prior-patient-id").fill(ID);
   await page.locator("#prior-search").click();
   await page.locator("#prior-next-page").click();
-  await openReadingCell(page, "Prior", PRIOR);
+  await openReadingCell(page, "Prior", PRIOR, () => receipts?.reach(page, "prior-two-cells"));
   await canvas.nth(1).waitFor();
   assert.deepEqual(await pixelIn(page, canvas.first()), [48, 48, 48, 255]);
   assert.deepEqual(await pixelIn(page, canvas.nth(1)), [192, 192, 192, 255]);
-  const renderers = page.workers().filter((worker) => new URL(worker.url()).pathname === "/render-worker.js");
-  assert.equal(renderers.length, 2);
-  for (const renderer of renderers) {
-    assert.deepEqual(await renderer.evaluate(() => globalThis.__ocelliWorkerCounters()), {
-      adapterRequests: 0, webglContextAttempts: 0,
-    });
-  }
+  const provider = await observeCpuWorkers(page, 2);
+  assert.equal(provider.renderers, 2);
 
   const box = await canvas.nth(1).boundingBox();
   assert.ok(box);
@@ -338,9 +358,10 @@ async function twoReadingCells(page, upstream) {
   await page.locator("#remote-local").click();
   assert.equal(await canvas.count(), 1);
   assert.deepEqual(await pixelIn(page, canvas.first()), [48, 48, 48, 255]);
+  receipts?.settle("prior-two-cells", provider);
 }
 
-async function distinctLocalCurrent(page, upstream, origin) {
+async function distinctLocalCurrent(page, upstream, origin, receipts) {
   const folder = mkdtempSync(join(tmpdir(), "ocelli-priors-current-"));
   try {
     writeFileSync(join(folder, "current.dcm"), imagePart10({ ...PRIOR, nextValue: undefined }));
@@ -367,11 +388,12 @@ async function distinctLocalCurrent(page, upstream, origin) {
     assert.deepEqual(await pixelIn(page, current), currentPixel);
 
     await page.locator("#remote-browse-studies").click();
-    await openReadingCell(page, "Prior", CURRENT);
+    await openReadingCell(page, "Prior", CURRENT, () => receipts?.reach(page, "prior-local-duplicate-and-preset"));
     await prior.waitFor();
     assert.equal(await page.evaluate(() => remoteOwnerAt(viewports[1])?.identity.studyUid), CURRENT.study);
     assert.deepEqual(await pixelIn(page, prior), [48, 48, 48, 255]);
     assert.deepEqual(await pixelIn(page, current), currentPixel);
+    const provider = receipts ? await observeCpuWorkers(page) : null;
 
     const box = await prior.boundingBox();
     assert.ok(box);
@@ -382,6 +404,7 @@ async function distinctLocalCurrent(page, upstream, origin) {
     assert.equal(await page.evaluate(() => Boolean(viewports[0].mprRemote)), false);
     assert.equal(await page.evaluate(() => viewports[0].paintedImage?.info.studyUid), PRIOR.study);
     assert.deepEqual(await pixelIn(page, current), currentPixel);
+    receipts?.settle("prior-local-duplicate-and-preset", provider);
   } finally {
     rmSync(folder, { recursive: true, force: true });
   }
@@ -439,7 +462,7 @@ async function installPriorPublishHold(page) {
   });
 }
 
-async function heldPriorPublish(page) {
+async function heldPriorPublish(page, receipts) {
   const currentCell = page.locator('.cell[data-cell="0"]');
   const priorCell = page.locator('.cell[data-cell="1"]');
   const currentCanvas = currentCell.locator(".remote-wrap > canvas");
@@ -501,6 +524,7 @@ async function heldPriorPublish(page) {
   assert.deepEqual(await pixelIn(page, currentCanvas), physicalCurrent);
 
   assert.equal(await page.evaluate(() => activeViewport() === viewports[1]), true);
+  await receipts?.reach(page, "prior-held-release-reopen");
   await page.locator("#remote-local").click();
   await page.getByText("The remote reading cell was released.", { exact: true }).waitFor();
   await page.waitForFunction(() => window.__f257PriorPublish.releaseAck !== null);
@@ -544,13 +568,15 @@ async function heldPriorPublish(page) {
   assert.deepEqual(await pixelIn(page, priorCanvas), [192, 192, 192, 255]);
   assert.deepEqual(await readCurrent(), current);
   assert.deepEqual(await pixelIn(page, currentCanvas), physicalCurrent);
+  const provider = receipts ? await observeCpuWorkers(page) : null;
 
   await page.locator("#remote-local").click();
   await priorCanvas.waitFor({ state: "detached" });
   assert.deepEqual(await readCurrent(), current);
+  receipts?.settle("prior-held-release-reopen", provider);
 }
 
-async function preserveCurrentMpr(page) {
+async function preserveCurrentMpr(page, receipts) {
   const current = page.locator('.cell[data-cell="0"]');
   await choosePicker(page, current.locator(".mpr-select"), "sagittal");
   await page.waitForFunction(() => viewports[0].mprRemote?.shown === true && viewports[0].mprShownSnap?.mode === "sagittal");
@@ -643,17 +669,32 @@ async function preserveCurrentMpr(page) {
   await page.mouse.click(nextBox.x + nextBox.width * 0.42, nextBox.y + nextBox.height / 2);
   await page.locator("#mpr-preset").click();
   await witnessDerivedSource();
+  await receipts?.reach(page, "prior-derived-mpr-ownership");
   await page.locator("#remote-local").click();
   await currentStack.waitFor({ state: "detached" });
   await verifyRelease();
   assert.equal(await page.evaluate(() => remoteOwnerAt(viewports[0])), null);
+  if (receipts) receipts.settle("prior-derived-mpr-ownership", await observeCpuWorkers(page));
 }
 
 async function main() {
+  const runId = process.env.OCELLI_WORKFLOW_RECEIPTS_RUN;
+  const hostedCpu = process.env.OCELLI_F262_HOSTED_PRIORS_CPU;
+  if (hostedCpu !== undefined) assert(hostedCpu === "1" && runId && process.argv.length === 2,
+    "hosted CPU Priors requires its bound named invocation");
   const { chromium } = await loadPlaywright();
-  const binary = await ensureViewerBinary("release", true);
+  const binary = runId ? process.env.OCELLI_WORKFLOW_RECEIPTS_BINARY : await ensureViewerBinary("release", true);
+  assert.ok(binary, "a workflow receipt requires the runner's prebuilt release binary");
   const port = await freePort();
   const origin = `http://127.0.0.1:${port}`;
+  let receipts = null, verifyAssets = null, servedAssetsSha256 = null;
+  if (runId) {
+    const { createCaseObserver, observeServedAssets } = await import("./workflow-case-receipts.mjs");
+    const { observeImagesControl } = await import("./rendered-workflows.mjs");
+    receipts = createCaseObserver({ runId, viewerUrl: origin, observeControl: observeImagesControl });
+    const assets = JSON.parse(readFileSync(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8"));
+    verifyAssets = () => observeServedAssets(origin, assets);
+  }
   const upstream = await startSyntheticDicomweb({
     origin,
     study: FIRST,
@@ -667,31 +708,42 @@ async function main() {
       OCELLI_VIEWER_WADO_URI_URL: `${upstream.url}/wado`,
     });
     try {
-      const browser = await chromium.launch({ args: GPU_ARGS });
+      if (receipts) {
+        assert.equal(await reportedBuild(server.url), "release");
+        servedAssetsSha256 = await verifyAssets();
+      }
+      const browser = await chromium.launch({ args: hostedCpu === "1" ? TIER_C_ARGS : GPU_ARGS });
       try {
         const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
         await installPriorPublishHold(page);
         await page.goto(origin);
-        await searchAndPage(page, upstream);
+        const query = await searchAndPage(page, upstream, receipts);
         await searchDispositions(page, upstream);
+        receipts?.settle("prior-filter-pages", query);
         console.log("ok: exact prior study filters, bounded pages, stale reply and current search dispositions");
-        await twoReadingCells(page, upstream);
+        await twoReadingCells(page, upstream, receipts);
         console.log("ok: two real reading cells, independent window state and prior release");
-        await heldPriorPublish(page);
+        await heldPriorPublish(page, receipts);
         console.log("ok: scoped Prior release drops the held first publication and allows a physical retry");
-        await preserveCurrentMpr(page);
+        await preserveCurrentMpr(page, receipts);
         console.log("ok: reading roles preserve unrelated MPR and release their own derived planes on replacement and close");
         const localPage = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
-        await distinctLocalCurrent(localPage, upstream, origin);
+        await distinctLocalCurrent(localPage, upstream, origin, receipts);
         console.log("ok: a local Current rejects the same Prior study and keeps its physical pixels through a distinct retry and remote MPR preset");
       } finally {
         await browser.close();
       }
+      if (receipts) assert.equal(await verifyAssets(), servedAssetsSha256);
     } finally {
       await stopViewer(server.child);
     }
   } finally {
     await upstream.close();
+  }
+  if (receipts) {
+    const hash = createHash("sha256");
+    for await (const chunk of createReadStream(binary)) hash.update(chunk);
+    receipts.finish(hash.digest("hex"), servedAssetsSha256, line => console.log(line));
   }
 }
 

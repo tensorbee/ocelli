@@ -53,6 +53,7 @@ import { fileURLToPath } from "node:url";
 
 import { ensureViewerBinary, longEl, shortEl, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
+import { createChecksRun } from "./checks-case-receipts.mjs";
 
 // The scope sentence, read from the tracked mirror of `ocelli-dicom`'s
 // constant, so this check needs no library build.
@@ -205,7 +206,7 @@ function instrument() {
     postMessage(message, transfer) {
       if (message.kind !== "checks-part10") return super.postMessage(message, transfer);
       const entry = {
-        at: performance.now(), files: filePostsOpen, thumbs: thumbRuns,
+        kind: message.kind, id: message.id, at: performance.now(), files: filePostsOpen, thumbs: thumbRuns,
         bytes: message.body.byteLength, detached: false, terminated: 0,
       };
       this.checksEntry = entry;
@@ -299,7 +300,7 @@ async function observeUnbuilt(browser, url, folder, problems, notes, expected) {
   await page.close();
 }
 
-export async function observeChecks(url, chromium, folder) {
+export async function observeChecks(url, chromium, folder, receipt = null) {
   const problems = [];
   const notes = [];
   const built = (await fetch(new URL("lib/ocelli-core/conformance.js", url))).ok;
@@ -319,6 +320,8 @@ export async function observeChecks(url, chromium, folder) {
     const opened = state.asked.length;
     if (opened !== 1) problems.push(`open: ${opened} reports were asked for, not 1, ${JSON.stringify(state.asked)}`);
     const first = state.asked[0];
+    const initialReply = state.replies[0];
+    const reportBadge = Number(state.badge);
     if (first) {
       if (!first.detached || first.bytes < 1 || first.terminated !== 1 || state.replies[0]?.kind !== "checks-part10") {
         problems.push(`f-260-primary: missing successful worker transfer and termination ${JSON.stringify(first)}`);
@@ -328,6 +331,7 @@ export async function observeChecks(url, chromium, folder) {
       notes.push(`open: asked ${after.toFixed(0)} ms after the first paint`);
       if (!(after >= DELAY_MS)) problems.push(`open: asked ${after.toFixed(0)} ms after the first paint, under ${DELAY_MS}`);
     }
+    if (receipt) await receipt.reach(page);
     const shown = await sheet(page);
     if (shown.scope !== CONFORMANCE_SCOPE) problems.push(`sheet: the scope line is "${shown.scope}"`);
     if (!shown.modules.startsWith("CT Image, PS3.3 A.3.3.")) problems.push(`sheet: the module line is "${shown.modules}"`);
@@ -393,7 +397,15 @@ export async function observeChecks(url, chromium, folder) {
     await page.locator("#folder").setInputFiles(series);
     const kept = await page.evaluate(() => checks.reports.size);
     if (kept !== 0) problems.push(`reset: ${kept} reports of the last open were kept after a new open`);
-    if ((await seen(page)).forbidden) problems.push("f-260-primary: the viewer called the blocked /conformance endpoint");
+    const serverChecksRequests = (await seen(page)).forbidden;
+    if (serverChecksRequests) problems.push("f-260-primary: the viewer called the blocked /conformance endpoint");
+    if (receipt) receipt.settle({
+      request: first?.kind ?? null, reply: initialReply?.kind ?? null,
+      matchedReply: first !== undefined && Number.isSafeInteger(first.id) && first.id === initialReply?.id,
+      requests: opened, completedLocalTransfer: first?.detached === true && first.bytes > 0,
+      workerTerminations: first?.terminated ?? 0, reportBadge,
+      findings: rows.map(([tag, , rule]) => [tag, rule]), serverChecksRequests,
+    });
     await page.close();
 
     // library
@@ -494,13 +506,16 @@ export async function observeChecks(url, chromium, folder) {
 
 async function main() {
   const { chromium } = await loadPlaywright();
-  const binary = await ensureViewerBinary("release", true);
+  const receipt = await createChecksRun("conformance/default");
+  const binary = receipt?.binary ?? await ensureViewerBinary("release", true);
   const folder = mkdtempSync(join(tmpdir(), "ocelli-f225-"));
   const server = await startViewer(binary);
   let result;
   try {
     writeFolder(folder);
-    result = await observeChecks(server.url, chromium, folder);
+    if (receipt) await receipt.start(server.url);
+    result = await observeChecks(server.url, chromium, folder, receipt);
+    if (receipt) await receipt.verify();
   } finally {
     await stopByPid(server.pid);
     rmSync(folder, { recursive: true, force: true });
@@ -512,6 +527,7 @@ async function main() {
     process.exitCode = 1;
     return;
   }
+  if (receipt) await receipt.finish(console.log);
   console.log(result.served
     ? "the badge, the Checks section and the request schedule hold on the reproducer"
     : "without the library build the Checks section said so, asked for nothing and the frame was drawn");

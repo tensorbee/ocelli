@@ -1978,7 +1978,7 @@ informative. The subject's scalar is native SD frames/s. No standing
 regression baseline is set. Native, browser and reference observations are
 recorded separately in the ignored run details.
 
-### F-216 host observations, 2026-12-07
+### F-216 host observations on the worker tree, 2026-12-07
 
 All three runs used tree `1bdf2e606e11d4ffb4fb7acb3f1728bb4ade2d40` and
 the same release artifacts and fixtures on the Apple M4 Max, Darwin
@@ -2034,6 +2034,35 @@ that an unseen sample did not reach the portable cache miss and upload
 path. On that host the local producer used the native route. The
 Mac invocation exited 1 at that assertion. F-241's browser-library
 Main 10 carry remains open.
+
+### F-216 host observations on the integrated delivery tree, 2026-12-07
+
+All three acquisitions used tree `2a425c90293e2b7ad9a9d7132e2e7375131e846f`.
+Their source and build inputs matched before and after each run. The
+shared artifact and fixture manifest SHA-256 is
+`ddb09d9ac4f660f6fea9b015521849cbc42fb91783d3d509b92358b1ec1e463d`.
+
+| Run | SD changes in 10 s | HD changes in 10 s | Run receipt SHA-256 | Comparison SHA-256 |
+|----:|-------------------:|-------------------:|---------------------|--------------------|
+| 1 | 249 | 197 | `22f309da7576cfb56c8ee79052c351a3226db617cec0c5511ca04ccef8c684c8` | `b07cb98eba4c88e4d76c6b70dd6f5f59dd29ce70012bf9102d2f1f40eb362378` |
+| 2 | 249 | 196 | `63fa407870a78c3af95c704fec43c2a53639f73d3d59f07451037667612aaa28` | `30ab3e5fe09ee30a4b5d65131dcad452e47b2910684c47043450080d55f3c7ee` |
+| 3 | 250 | 196 | `86e0b1c5be1eea469749547500d6c037b1b24d2841b976881636b06f40487c64` | `b0cfe8b3c546fbe17d06054e6fe771a3c76a630c558ce0a4fbbbce373d6930cb` |
+
+All three instrument commands exited zero. Each matched all 300
+shuffled physical identities for both workloads with no cine order
+misses. Run 3 met the 25 fps SD floor and recorded 19.6 fps HD, which
+has no rate floor. Its native decoder measured 308.745 frames/s SD
+and 62.016 frames/s HD, with median and p95 seeks of 23.886 and
+38.141 ms SD and 114.515 and 197.284 ms HD. At 20 ms sampling the
+owned process peaked at 11,124,736 bytes SD and 31,424,512 bytes HD.
+The pinned reference refused both originals in each run and showed
+frame zero for the H.264 positive control.
+
+Run 3's memory pressure was 1 at both boundaries. The operator's VM
+sampled at 1.8 percent CPU before the run and 124.4 percent after it.
+The endpoint samples leave its overlap with the timed windows unknown.
+The raw receipts are under `.claude/scratch/F-242-composed-formal-1`,
+`F-242-composed-formal-2` and `F-242-composed-formal-3`.
 
 ### F-216 host observation, 2026-12-05
 

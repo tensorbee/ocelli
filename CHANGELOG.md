@@ -10,6 +10,7 @@ Repository bootstrap. Nothing is published.
 
 ### Added
 
+- The More page lists viewer workflows by source, rendering tier and reference evidence. Each available workflow links to Images.
 - The Documents controls save supported settled views as DICOM Secondary Capture and apply or clear supported grayscale presentation states on matching local images.
 - The folder viewer searches DICOMweb for prior studies and opens Current and Prior images in independently controlled cells. A current-study MPR stays visible while a Prior opens or closes.
 - **Between slices** in Acquired MPR lets readers inspect half-slice positions in supported local and DICOMweb stacks. The position readout shows the applied slice index, millimetres along the slice axis and patient origin.
@@ -758,12 +759,15 @@ Repository bootstrap. Nothing is published.
 - In the local folder viewer, a changed file no longer recomputes or contributes to a series' already pooled automatic window for the open session, a reply that would carry the changed file's old bytes is thrown away and the window is asked again without it, and opening the folder again computes it again from the files as they are then.
 - In the local folder viewer, a linked region window reads `manual` in the target, a region drag on a colour image windows all three channels by one Rec. 709 luminance window over the rectangle, and frames whose buffers disagree with their description are refused by name at open and at commit.
 - In the local folder viewer, every window change, including W/L drags, Reset, linked copies and stored defaults, routes through one per-viewport commit, so a refused window leaves the image and window as they were and a late reply never paints over a newer choice.
-- DICOM video playback is integrated in `@ocelli/core` and the folder viewer. H.264 and supported HEVC in MP4 and MPEG-TS use `VideoDecoder` in the browser library and on the portable folder route. The macOS folder viewer uses VideoToolbox for eligible inputs, including HEVC Main 10. MPEG-2 Main profile decodes in Rust, in `@ocelli/core` through a separate lazily loaded MPEG-2 module named by the `mpeg2ModuleUrl` or `moduleUrl` option, and in the folder viewer in the local process. The folder viewer displays MONOCHROME2 MPEG-2 through its grayscale path. Unsupported browsers, output formats, colour declarations and MPEG-2 forms, including a profile other than Main, are refused by name. S50 still needs to verify HEVC Main 10 playback in the browser library.
+- DICOM video playback is integrated in `@ocelli/core` and the folder viewer. H.264 and supported HEVC in MP4 and MPEG-TS use `VideoDecoder` in the browser library and on the portable folder route. The macOS folder viewer uses VideoToolbox for eligible inputs, including HEVC Main 10. MPEG-2 Main profile decodes in Rust, in `@ocelli/core` through a separate lazily loaded MPEG-2 module named by the `mpeg2ModuleUrl` or `moduleUrl` option, and in the folder viewer in the local process. The folder viewer displays MONOCHROME2 MPEG-2 through its grayscale path. Unsupported browsers, output formats, colour declarations and MPEG-2 forms, including a profile other than Main, are refused by name. Browser-library HEVC Main 10 playback remains unqualified.
 - The folder viewer draws the file's DICOM overlay planes and display shutter on the local route through one toolbar toggle, described on the More page. The remote display applies the same presentation mask to the drawn frame, through the same toggle, and names an overlay it could not read, a shutter value that is absent or an accept that arrived stale on the remote cell's corner notice.
 - The folder viewer displays a fetched remote DICOMweb instance in the active cell through the browser decode and render workers, and the local study, its marks, documents and checks stay as they are.
 
 ### Changed
 
+- DICOM volume pyramid generation excludes pixel padding from each mean.
+  A downsampling region that spans incompatible slice rescales is refused,
+  and the previous levels and bricks remain available.
 - Browser-library MPEG-2 playback follows the stream's presentation times and draws exactly aligned colour frames directly. The synthetic SD clip reached 25 frames per second in the ten-second Chrome check on the measured Mac.
 - `npm run dev` now starts the folder viewer, the showcase. The React boundary demo moved to `npm run dev:boundary-demo`.
 - Shipped native builds now compile no Metal backend and no objc2 crate, proven per Apple target by the resolved dependency graph, and the desktop reports an explicit no-backend result instead of panicking when no backend is compiled. Development builds keep Metal for the tier A gate.

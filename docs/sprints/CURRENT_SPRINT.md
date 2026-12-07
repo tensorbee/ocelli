@@ -18,7 +18,7 @@
 | F-259 | E38.54 | Safe JPEG XL JPEG Recompression decoding and showcase workflow | All | 5w | done |
 | F-260 | E38.55 | Browser-owned DICOM conformance checks in the showcase | All | 4w | done |
 | F-261 | E38.56 | Fractional between-slice stack sampling in the showcase | All | 3w | done |
-| F-262 | E38.57 | One-viewer feature inventory, parity matrix and standing workflow gate | All | 3w | pending |
+| F-262 | E38.57 | One-viewer feature inventory, parity matrix and standing workflow gate | All | 3w | done |
 | F-264 | E38.59 | Segmentation editing and DICOM interchange in the showcase | All | 5w | done |
 | F-273 | E38.64 | Reference scalar normalization for the equipped comparison | All | 3w | done |
 | F-276 | E30.8 | Pyramid means across differing rescales and padding | Rust | 2w | done |
@@ -49,7 +49,7 @@ These are the close dispositions recorded in the S49 `CURRENT_SPRINT.md` at tag 
 - **F-254** carried by the same operator ruling. Fusion depends on F-203's volume worker, now in the tree, and no F-254 code is in the S49 tree.
 - **F-261** carried by the same operator ruling. No F-261 code is in the S49 tree.
 - **F-264** carried by the same operator ruling. It depends on F-251, carried with it, and no F-264 code is in the S49 tree.
-- **F-242** the operator carried AC16 to AC18 on 2026-12-02. S49 integrated the decoder, both playback routes and the lazy MPEG-2 module. S50 added the benchmark and its two 300-picture clips. The accepted Chrome operands were the ordered SD observation from run 2 and the ordered HD observation from run 1, using the same release artifacts.
+- **F-242** the operator carried AC16 to AC18 on 2026-12-02. S49 integrated the decoder, both playback routes and the lazy MPEG-2 module. S50 added the benchmark and its two 300-picture clips. Composed release run 3 recorded 250 ordered SD changes in ten seconds and 196 ordered HD changes on the same artifacts.
 
 ### F-241 browser Main 10 evidence
 
@@ -59,18 +59,19 @@ other F-241 acceptance row stay in S49. The S50 proof requires readable
 10-bit output in the library worker for both approved containers. Firefox
 Developer Edition 162.0 was retried during S50 and refused both synthetic
 containers through the built library worker with VideoError Unsupported.
-The readable 10-bit observation remains open.
+The readable 10-bit observation remains open. Keep this library-worker
+acceptance row visible when S51 opens, with the exact approved MP4 and
+transport-stream inputs and a physical 10-bit pixel witness.
 
 ## Cornerstone3D reference
 
-The npm registry reports stable 5.28.0 for Core, DICOM Image Loader, Metadata,
-Tools and Utils at S50 opening. They resolve to commit
-`ef81b5b0b3cdff1a59b234dedc19432fd26b33bf`. Pin the matching packages and decoder builds
-through the reference review in D-11, then run the existing 5.8.2 reference and
-the new reference against the same approved corpus and Ocelli build. Record
-changes in decoded values, frame identity, geometry, availability and measured
-latency before updating parity claims.
-[Cornerstone3D Core on npm](https://www.npmjs.com/package/@cornerstonejs/core)
+The standing reference remains Cornerstone3D 5.8.2 under D-11. The
+isolated 5.28.0 development profile rendered the same approved corpus
+with its own lock and policy. The candidate comparison passed all
+74 judged reference views in both profiles. The development profile
+added seven unmeasured JPEG XL views and failed the coverage gate.
+The separate alternating synthetic CT comparison recorded first
+and next frame latency for both profiles and Ocelli.
 
 ## Dependency order
 

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import {createServer} from 'node:net';
 import { Buffer } from 'node:buffer';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 const root = process.env.F265_REPO || fileURLToPath(new URL('../../../../', import.meta.url));
@@ -14,6 +14,7 @@ const { startViewer, stopViewer } = await import(pathToFileURL(root + '/tools/be
 const {loadPlaywright} = await import(pathToFileURL(root + '/examples/folder-viewer/tests/browser/aspect.mjs'));
 const {startSyntheticDicomweb} = await import(pathToFileURL(root + '/examples/folder-viewer/tests/browser/dicomweb.mjs'));
 import { file, traceWaveform, u16, u32, el, sequence, longEl } from './waveform-records.mjs';
+import { createWaveformObserver, observeNativeEcg } from './waveform-case-receipts.mjs';
 async function freePort() {
   const server = createServer();
   await new Promise((resolve, reject) => {server.once('error', reject); server.listen(0, '127.0.0.1', resolve);});
@@ -39,6 +40,18 @@ async function main() {
       study: '2.25.265001', series: '2.25.265010', instances: [{uid: '2.25.265011', part10: image(1)}]});
     viewer = await startViewer(binary, {OCELLI_PORT: String(port),
       OCELLI_VIEWER_STUDIES_SERVICE_URL: upstream.url, OCELLI_VIEWER_WADO_URI_URL: upstream.url + '/wado'});
+    const runId = process.env.OCELLI_WORKFLOW_RECEIPTS_RUN;
+    const receipt = runId ? await createWaveformObserver({ runId, binary, viewerUrl: viewer.url,
+      assets: JSON.parse(await readFile(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, 'utf8')),
+      waveformSha256: process.env.OCELLI_WAVEFORM_CASE_SHA256 }) : null;
+    const caliperRunId = process.env.OCELLI_WORKFLOW_LOCAL_CALIPER_RUN;
+    if (caliperRunId) assert.equal(binary, process.env.OCELLI_WORKFLOW_RECEIPTS_BINARY);
+    const caliperObserver = caliperRunId && await import("./local-caliper-case-receipts.mjs");
+    const caliperReceipt = caliperObserver && await caliperObserver.createLocalCaliperObserver({
+      runId: caliperRunId, binary, viewerUrl: viewer.url,
+      assets: JSON.parse(await readFile(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, 'utf8')),
+      waveformSha256: process.env.OCELLI_WAVEFORM_CASE_SHA256,
+    });
     const {chromium} = await loadPlaywright(); browser = await chromium.launch();
     const page = await newRemoteObservationPage(browser, {viewport: {width: 1100, height: 800}, deviceScaleFactor: 1});
     page.setDefaultTimeout(30000);
@@ -83,9 +96,13 @@ async function main() {
     assert.deepEqual(thumbnail.text, ['ECG']);
     assert.equal(requests.filter(r => r.path === '/waveform').length, 0, 'thumbnail must not request record');
     assert.equal(requests.filter(r => r.path === '/preview' && r.id === ecgId).length, 0, 'thumbnail must not preview waveform');
+    await receipt?.reach(page);
+    const recordReply = receipt && page.waitForResponse(response => new URL(response.url()).origin === new URL(viewer.url).origin &&
+      new URL(response.url()).pathname === '/waveform' && response.request().method() === 'POST' &&
+      response.request().headers()['x-ocelli-file'] === ecgId);
     await ecgButton.click();
     await page.waitForFunction(() => activeViewport()?.signalDisplayed === true);
-    const picture = await page.evaluate(() => {
+    const picture = await page.evaluate(observe => {
       const vp = activeViewport(), canvas = vp.dom.canvas;
       const ctx = canvas.getContext('2d'), h = canvas.height / 3;
       const lanes = [0, 1, 2].map(lane => {
@@ -105,12 +122,23 @@ async function main() {
         for (let i = 0; i < text.length; i += 4) if (text[i] > 0 && text[i] === text[i + 1] && text[i + 2] === 0) label = true;
         return {trace, label, background};
       });
-      return {width: canvas.width, height: canvas.height, lanes, fault: vp.dom.fault.textContent};
-    });
+      const picture = {width: canvas.width, height: canvas.height, lanes, fault: vp.dom.fault.textContent};
+      if (!observe) return picture;
+      const signal = vp.signal;
+      return { ...picture, owner: { source: signalCurrent(vp, signal) && signal.context === ctx ? 'local-current-waveform' : '',
+        viewport: vp.cell, load: signal.load, file: signal.image.file.name, held: signal.fileId,
+        sop: signal.image.info.sopInstanceUid, frame: signal.image.frame, samples: signal.record.samples.length,
+        visible: canvas.checkVisibility({checkOpacity: true, checkVisibilityCSS: true}) } };
+    }, Boolean(receipt));
     assert.ok(picture.width > 0 && picture.height >= 60);
     assert.deepEqual(picture.lanes, Array.from({length: 3}, () => ({trace: true, label: true, background: true})));
     assert.equal(picture.fault, '');
     assert.equal(requests.filter(r => r.path === '/waveform').length, 1);
+    if (receipt) {
+      const { owner, ...bitmap } = picture;
+      receipt.settle({ owner, picture: bitmap, native: await observeNativeEcg(await recordReply),
+        recordRequests: requests.filter(request => request.path === '/waveform').map(request => request.id) });
+    }
     await page.waitForFunction(() => !document.getElementById('ecg-controls').hidden);
     const requestsBeforeControls = requests.filter(r => r.path === '/waveform').length;
     const controls = page.locator('#ecg-controls');
@@ -193,12 +221,26 @@ async function main() {
       assert.deepEqual(refusal, {text: 'Not available on a waveform.', owner: true, view: true, image: true, pixels: true}, id + ' waveform refusal');
     }
     assert.equal(requests.filter(r => r.path === '/waveform').length, requestsBeforeControls);
+    const caliperRequestStart = requests.filter(request => request.path === '/waveform').length;
+    const caliperId = caliperReceipt && await page.evaluate(() => {
+      const file = seriesList.find(series => series.images[0]?.file.name === 'synthetic-caliper.dcm')?.images[0]?.file;
+      return file && filePosts.get(file);
+    });
+    if (caliperReceipt) assert(caliperId, 'the Caliper synthetic file was not held');
+    const caliperRecord = caliperReceipt && page.waitForResponse(response => new URL(response.url()).origin === new URL(viewer.url).origin &&
+      new URL(response.url()).pathname === '/waveform' && response.request().method() === 'POST' &&
+      response.request().headers()['x-ocelli-file'] === caliperId);
     await page.locator('#series-list button', {hasText: 'Caliper synthetic'}).click();
     await page.waitForFunction(() => activeViewport()?.signalDisplayed && activeViewport().signal.image.file.name === 'synthetic-caliper.dcm'
       && !document.getElementById('ecg-controls').hidden);
     await page.locator('#ecg-controls').getByRole('button', {name: 'Amplitude −', exact: true}).click();
     await page.waitForFunction(() => activeViewport().signal.view.amplitudeScale === .5 && !activeViewport().signal.raf);
-    await page.locator('#ecg-controls').getByRole('button', {name: 'Caliper', exact: true}).click();
+    const pinnedCaliper = caliperObserver && await caliperObserver.pinLocalCaliper(page);
+    const caliperInitial = caliperObserver && await caliperObserver.captureLocalCaliper(page, pinnedCaliper);
+    const caliperControl = caliperReceipt && await caliperReceipt.reach(page);
+    const caliperButton = page.locator('#ecg-controls').getByRole('button', {name: 'Caliper', exact: true});
+    await caliperButton.click();
+    const caliperArmed = caliperReceipt && await caliperButton.getAttribute('aria-pressed');
     const caliperBox = await page.locator('.cell.active canvas.view').boundingBox();
     assert.ok(caliperBox);
     // Shared native calibration: stored1000*.002-1.5=.5mV;
@@ -208,6 +250,7 @@ async function main() {
     await page.mouse.move(caliperBox.x + caliperBox.width * 500 / 501, caliperBox.y + caliperBox.height * .8);
     await page.mouse.up();
     assert.equal(await page.locator('#ecg-caliper-readout').textContent(), '1 s, 2 mV');
+    const caliperGesture = caliperObserver && await caliperObserver.captureLocalCaliper(page, pinnedCaliper);
     const resizeBefore = await page.evaluate(() => {
       window.__f265ResizeOwner = activeViewport().signal;
       const owner = activeViewport().signal;
@@ -239,9 +282,17 @@ async function main() {
     assert.deepEqual(resizeAfter.traces, [true, true, true]);
     assert.equal(resizeAfter.readout, ''); assert.equal(resizeAfter.caliper, '');
     assert.equal(requests.filter(r => r.path === '/waveform').length, beforeResizeRequests);
+    const caliperResize = caliperObserver && await caliperObserver.captureLocalCaliper(page, pinnedCaliper);
+    if (pinnedCaliper) await pinnedCaliper.dispose();
     await page.keyboard.press('Escape');
     assert.equal(await page.locator('#ecg-caliper-readout').textContent(), '');
     assert.equal(await page.locator('#ecg-controls').getByRole('button', {name: 'Caliper', exact: true}).getAttribute('aria-pressed'), 'false');
+    const caliperWitness = caliperReceipt && {
+      control: caliperControl, initial: caliperInitial, gesture: caliperGesture, resize: caliperResize, traces: resizeAfter.traces,
+      pressed: { armed: caliperArmed, cleared: await caliperButton.getAttribute('aria-pressed') },
+      native: await observeNativeEcg(await caliperRecord),
+      recordRequests: requests.filter(request => request.path === '/waveform').slice(caliperRequestStart).map(request => request.id),
+    };
     const localBeforeRemote = await page.evaluate(() => {
       const vp = activeViewport(), owner = vp.signal;
       window.__f265BeforeRemoteOwner = owner;
@@ -1030,7 +1081,11 @@ async function main() {
         await rm(directory2, {recursive: true, force: true});
       }
     }
-    console.log(JSON.stringify({scope: 'synthetic local waveform first draw, held controls, calibrated caliper and image return', thumbnail, picture, waveformRequests: requests.filter(r => r.path === '/waveform').length}));
+    await receipt?.finish();
+    if (caliperReceipt) await caliperReceipt.finish(caliperWitness);
+    const { owner: chartOwner, ...bitmap } = picture;
+    console.log(JSON.stringify({scope: 'synthetic local waveform first draw, held controls, calibrated caliper and image return', thumbnail,
+      picture: chartOwner ? bitmap : picture, waveformRequests: requests.filter(r => r.path === '/waveform').length}));
   } finally {
     try { if (browser) await browser.close(); }
     finally {

@@ -4,6 +4,7 @@
   askMeasure, requestValue, valueState, setLayout, loadSeries, resetViewports,
   folderVideoClosed, dropFileGrey, requestGrey */
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -12,12 +13,24 @@ import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { startViewer, stopViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright } from "./aspect.mjs";
+import { observeImagesControl } from "./rendered-workflows.mjs";
+import { observeServedAssets } from "./workflow-case-receipts.mjs";
 
 const CASES = [
   ["video_h264_mp4", "h264", 8], ["video_h264_ts", "h264", 8],
   ["video_hevc_main_mp4", "hevc", 8], ["video_hevc_main_ts", "hevc", 8],
   ["video_hevc_main10_mp4", "hevc", 10], ["video_hevc_main10_ts", "hevc", 10],
   ["video_mpeg2_es", "mpeg2", 8], ["video_mpeg2_ts", "mpeg2", 8],
+];
+const SCRUB_CASES = [
+  ["video_h264_mp4", /^avc1\./u, "Mp4", "1.2.840.10008.1.2.4.102",
+    "1175dac2b126b5baab02121eaa3ff67827e76dea5c007b3e1ac045c8272d1887"],
+  ["video_h264_ts", /^avc1\./u, "MpegTs", "1.2.840.10008.1.2.4.102.1",
+    "255eaf9935cbae9f91e744be37255db70b262a485a970fec681a1d76ebbb8f2f"],
+  ["video_hevc_main_mp4", /^(?:hvc1|hev1)\./u, "Mp4", "1.2.840.10008.1.2.4.107",
+    "be78a770b09659ceb66ba58621d0c5feda0e63f55deddf76a14d292dcdb25233"],
+  ["video_hevc_main_ts", /^(?:hvc1|hev1)\./u, "MpegTs", "1.2.840.10008.1.2.4.107",
+    "8e1e2546babf8c9ed160900ffa9f22891829ff66f3aab52ce47e1630f1229c28"],
 ];
 const DEADLINE = 60_000;
 
@@ -102,15 +115,17 @@ const WORKER_TAP = String.raw`
 })();
 `;
 
-async function instrument(page) {
+async function instrument(page, expectedWorkerSha) {
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   await page.route("**/lib/ocelli-core/video.worker.js", async route => {
     const response = await route.fetch();
     assert.equal(response.status(), 200, "the matched real worker must be served");
-    await route.fulfill({ response, body: WORKER_TAP + "\n" + await response.text() });
+    const bytes = await response.text();
+    if (expectedWorkerSha) assert.equal(digest(bytes), expectedWorkerSha, "the instrumented worker did not come from the sealed build");
+    await route.fulfill({ response, body: WORKER_TAP + "\n" + bytes });
   });
-  await page.addInitScript(() => {
+  await page.addInitScript(observeScrub => {
     const seen = window.__f241 = { http: [], workers: [], forbidden: [] };
     function forbidden(value) {
       if (typeof window.VideoFrame !== "undefined" && value instanceof window.VideoFrame) return true;
@@ -121,11 +136,30 @@ async function instrument(page) {
     const nativeFetch = window.fetch;
     window.fetch = function(input, init) {
       const headers = new Headers(init?.headers);
-      seen.http.push({ path: String(input), file: headers.get("X-Ocelli-File"),
+      const record = { path: String(input), file: headers.get("X-Ocelli-File"),
         sample: headers.get("X-Ocelli-Frame"), slot: headers.get("X-Ocelli-Video-Slot"),
         issue: headers.get("X-Ocelli-Video-Issue"), epoch: headers.get("X-Ocelli-Video-Epoch"),
-        shape: headers.get("X-Ocelli-Shape") });
-      return Reflect.apply(nativeFetch, this, arguments);
+        shape: headers.get("X-Ocelli-Shape") };
+      seen.http.push(record);
+      const pending = Reflect.apply(nativeFetch, this, arguments);
+      if (observeScrub && (record.path === "/video-want" || record.path === "/preview")) {
+        record.method = init?.method || "GET";
+        record.page = headers.get("X-Ocelli-Page");
+        pending.then(async response => {
+          record.status = response.status;
+          if (!response.ok) return;
+          if (record.path === "/video-want") record.acknowledgement = await response.clone().json();
+          else if (record.sample === "59") {
+            const body = await response.clone().arrayBuffer();
+            const sha = await crypto.subtle.digest("SHA-256", body);
+            record.preview = { frame: response.headers.get("X-Ocelli-Frame"),
+              shape: ["width", "height", "channels"].map(name => Number(response.headers.get("X-Ocelli-" + name))),
+              length: body.byteLength,
+              sha256: Array.from(new Uint8Array(sha), value => value.toString(16).padStart(2, "0")).join("") };
+          }
+        }).catch(error => { record.observerError = String(error).slice(0, 240); });
+      }
+      return pending;
     };
     const NativeWorker = window.Worker;
     window.Worker = class extends NativeWorker {
@@ -150,12 +184,12 @@ async function instrument(page) {
         this.terminate = function() { record.terminated += 1; return Reflect.apply(nativeTerminate, this, arguments); };
       }
     };
-  });
+  }, Boolean(expectedWorkerSha));
   return errors;
 }
 
-async function witness(page, cell = 0) {
-  return await page.evaluate(cell => {
+async function witness(page, cell = 0, captureRgb = false) {
+  return await page.evaluate(async ({ cell, captureRgb }) => {
     const vp = viewports[cell], canvas = vp.dom.canvas, rect = canvas.getBoundingClientRect();
     const bytes = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
     const mean = (x0, y0, x1, y1) => {
@@ -173,12 +207,23 @@ async function witness(page, cell = 0) {
     }
     let opaque = true;
     for (let at = 3; at < bytes.length; at += 4) if (bytes[at] !== 255) opaque = false;
-    return { blocks, neutral: mean(24, 48, 40, 56), opaque,
+    let rgbSha256;
+    if (captureRgb) {
+      const rgb = new Uint8Array(bytes.length / 4 * 3);
+      for (let source = 0, target = 0; source < bytes.length; source += 4, target += 3) {
+        rgb[target] = bytes[source];
+        rgb[target + 1] = bytes[source + 1];
+        rgb[target + 2] = bytes[source + 2];
+      }
+      const sha = await crypto.subtle.digest("SHA-256", rgb);
+      rgbSha256 = Array.from(new Uint8Array(sha), value => value.toString(16).padStart(2, "0")).join("");
+    }
+    return { blocks, neutral: mean(24, 48, 40, 56), opaque, ...(captureRgb ? { rgbSha256 } : {}),
       width: canvas.width, height: canvas.height, visible: !vp.dom.stage.hidden && !vp.dom.cell.hidden && rect.width > 0 && rect.height > 0,
       frame: vp.paintedImage?.frame ?? null, wanted: vp.viewIndex, file: vp.paintedFile?.name ?? null,
       counter: document.getElementById("counter").textContent,
       point: Array.from(bytes.slice((24 * canvas.width + 56) * 4, (24 * canvas.width + 56) * 4 + 4)) };
-  }, cell);
+  }, { cell, captureRgb });
 }
 
 async function state(page, cell = 0) {
@@ -192,10 +237,10 @@ async function state(page, cell = 0) {
   }, cell);
 }
 
-async function waitFrame(page, frame, cell = 0, size = { width: 64, height: 64 }) {
+async function waitFrame(page, frame, cell = 0, size = { width: 64, height: 64 }, captureRgb = false) {
   await page.waitForFunction(({ frame, cell }) => viewports[cell]?.paintedImage?.frame === frame,
     { frame, cell }, { timeout: DEADLINE });
-  const actual = await witness(page, cell);
+  const actual = await witness(page, cell, captureRgb);
   assert.equal(actual.visible, true, "physical primary canvas is not visible");
   assert.equal(actual.width, size.width); assert.equal(actual.height, size.height);
   assert.equal(identity(actual), frame, "actual pixels disagree with selected sample");
@@ -208,10 +253,10 @@ async function show(page, frame, cell = 0, size = { width: 64, height: 64 }) {
   return await waitFrame(page, frame, cell, size);
 }
 
-async function newCase(browser, url, folder) {
+async function newCase(browser, url, folder, expectedWorkerSha) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
   page.setDefaultTimeout(DEADLINE);
-  const errors = await instrument(page);
+  const errors = await instrument(page, expectedWorkerSha);
   await page.goto(url);
   await page.locator("#folder").setInputFiles(folder);
   await page.waitForFunction(() => seriesList.length > 0 && (activeViewport().paintedImage || activeViewport().videoNotice), null, { timeout: DEADLINE });
@@ -682,6 +727,215 @@ export async function runVideoControls({ url, binary, corpus, negative, output }
   }
 }
 
+export async function verifyVideoScrubberInputs(corpus, manifestPath) {
+  const manifest = (await readFile(manifestPath, "utf8")).trimEnd().split("\n").map(line => line.split("\t"));
+  return Promise.all(SCRUB_CASES.map(async ([name, , , syntax, approvedSha]) => {
+    const relative = `synthetic/${name}.dcm`;
+    const rows = manifest.filter(row => row[0] === relative);
+    assert.equal(rows.length, 1, `expected one approved synthetic manifest row for ${name}`);
+    const [, , transferSyntax, kind, provenance, license, , sha256] = rows[0];
+    assert.equal(transferSyntax, syntax);
+    assert(kind.startsWith("synthetic, colour, video, ") && kind.endsWith("-8bit"));
+    assert.equal(provenance, "Ocelli synthetic, scripts/corpus_synth.py");
+    assert.equal(license, "MIT OR Apache-2.0");
+    assert.equal(sha256, approvedSha, `approved manifest digest drifted for ${name}`);
+    const bytes = await readFile(join(corpus, relative));
+    assert.equal(digest(bytes), sha256, `approved fixture bytes drifted for ${name}`);
+    return { name, transferSyntax, license, sha256, bytes };
+  }));
+}
+
+export function verifyVideoScrubber(row) {
+  const definition = SCRUB_CASES.find(([name]) => row.name === name);
+  assert(definition, "unexpected video fixture outside the supplemental 8-bit set");
+  const [, codec, container, syntax] = definition;
+  assert.match(row.sha256, /^[0-9a-f]{64}$/u);
+  assert.equal(row.transferSyntax, syntax);
+  const { source, control, seed, selected, transport } = row;
+  assert.deepEqual([source.container, source.bitsStored, source.samples, source.visibleSize],
+    [container, 8, 60, { width: 64, height: 64 }]);
+  assert.match(source.codec, codec);
+  assert.deepEqual(control, { selector: "#scrub", visible: true, enabled: true });
+  assert.deepEqual([row.min, row.max, row.previousValue, row.value, row.key, row.focused],
+    ["0", "59", "0", "59", "End", true]);
+  for (const [physical, frame] of [[seed, 0], [selected, 59]]) {
+    assert.deepEqual([physical.frame, physical.wanted, physical.file, physical.visible, physical.width, physical.height, physical.counter],
+      [frame, frame, row.name + ".dcm", true, 64, 64, `${frame + 1} / 60`]);
+    assert.equal(identity(physical), frame);
+  }
+  const { http, raster, worker } = transport;
+  const { acknowledgement: want } = http;
+  assert.deepEqual([http.method, http.path, http.status, http.file, http.page, http.sample],
+    ["POST", "/video-want", 200, source.file, source.page, "59"]);
+  assert.deepEqual([want.file, want.page, want.sample, want.slot, want.issue, want.epoch],
+    [http.file, http.page, 59, Number(http.slot), Number(http.issue), Number(http.epoch)]);
+  assert(typeof want.file === "string" && want.file.length > 0 && typeof want.page === "string" && want.page.length > 0);
+  assert.equal(want.slot, 0);
+  assert(Number.isSafeInteger(want.issue) && want.issue > 0 && Number.isSafeInteger(want.epoch) && want.epoch > 0);
+  assert.deepEqual([raster.method, raster.path, raster.status, raster.file, raster.sample],
+    ["POST", "/preview", 200, want.file, "59"]);
+  assert.match(selected.rgbSha256, /^[0-9a-f]{64}$/u);
+  assert.deepEqual(raster.preview, { frame: "59", shape: [64, 64, 3], length: 64 * 64 * 3, sha256: selected.rgbSha256 });
+  if (source.producer === "native") {
+    assert.equal(row.route, "native-platform");
+    assert.equal(want.hit, true, "native producer must acknowledge materialized pixels");
+    assert.equal(want.epoch, 1);
+    assert.deepEqual(worker, { retargets: [], shows: [], uploads: [] }, "native publication unexpectedly borrowed worker evidence");
+  } else {
+    assert.equal(source.producer, "webcodecs");
+    assert.equal(row.route, want.hit ? "webcodecs-resident" : "webcodecs-worker-upload");
+    assert.deepEqual([typeof want.hit, worker.retargets.length], ["boolean", 1]);
+    const { hit, ...expected } = want;
+    const match = ({ command, replies }, type, result) => {
+      assert.equal(command.type, type);
+      assert(Number.isSafeInteger(command.id) && command.id > 0);
+      assert.deepEqual(command.want, expected);
+      assert.equal(replies.length, 1);
+      const [reply] = replies;
+      assert.deepEqual({ type: reply.type, ok: reply.ok, id: reply.id, code: reply.code, want: reply.want },
+        { type: result, ok: true, id: command.id, code: 0, want: expected });
+    };
+    match(worker.retargets[0], "folderRetarget", "folderRetargeted");
+    assert.deepEqual([worker.shows.length, worker.uploads.length], hit ? [0, 0] : [1, 1]);
+    if (!hit) {
+      match(worker.shows[0], "folderShow", "folderShown");
+      const [upload] = worker.uploads;
+      assert.deepEqual([upload.kind, upload.path, upload.file, upload.slot, upload.issue, upload.sample, upload.epoch],
+        ["http", "/video-frame", want.file, String(want.slot), String(want.issue), "59", String(want.epoch)]);
+    }
+  }
+}
+
+async function scrubberCase(browser, url, folder, input, workerSha) {
+  const { page, errors } = await newCase(browser, url, folder, workerSha);
+  try {
+    const initial = await state(page);
+    const { name, sha256, transferSyntax } = input;
+    if (initial.painted === null) {
+      assert(name.startsWith("video_hevc_main_") && /support|format|decode/iu.test(initial.notice),
+        "the standing AVC positive is required on this Chrome host");
+      const replies = initial.workers.flatMap(worker => worker.replies).filter(reply => reply.ok === false);
+      assert(replies.some(reply => [7, 8].includes(reply.code)), "missing named HEVC browser support or format refusal");
+      checkNoPixelMessages(initial);
+      assert.deepEqual(errors, []);
+      return { name, sha256, transferSyntax, disposition: "named-host-refusal", notice: initial.notice, replies };
+    }
+    const seed = await waitFrame(page, 0);
+    const scrub = page.locator("#scrub");
+    const control = await observeImagesControl(page, url, page, "#scrub");
+    const [min, max, previousValue] = await Promise.all([scrub.getAttribute("min"), scrub.getAttribute("max"), scrub.inputValue()]);
+    await scrub.focus();
+    const focused = await scrub.evaluate(node => node === document.activeElement);
+    const floors = initial.workers.map(worker => ({ commands: worker.commands.length, replies: worker.replies.length, tap: worker.tap.length }));
+    const key = "End";
+    await scrub.press(key);
+    const selected = await waitFrame(page, 59, 0, { width: 64, height: 64 }, true);
+    const httpFloor = initial.http.length;
+    const done = await page.waitForFunction(({ file, floor }) => {
+      const rows = window.__f241.http.slice(floor).filter(row => row.file === file && row.sample === "59");
+      return rows.some(row => row.observerError) ||
+        (rows.some(row => row.acknowledgement) && rows.some(row => row.preview));
+    }, { file: initial.source.file, floor: httpFloor });
+    await done.dispose();
+    const final = await state(page);
+    checkNoPixelMessages(final);
+    assert.deepEqual(errors, []);
+    const scoped = final.http.slice(httpFloor).filter(row => row.file === initial.source.file && row.sample === "59");
+    const wants = scoped.filter(row => row.path === "/video-want" && row.acknowledgement);
+    const previews = scoped.filter(row => row.path === "/preview" && row.preview);
+    assert.deepEqual([wants.length, previews.length], [1, 1],
+      `Scrubber must have one addressed video want and one pixel response: ${JSON.stringify(
+        scoped.map(({ path, status, observerError }) => ({ path, status, observerError })))}`);
+    const [http] = wants, [raster] = previews;
+    const owned = final.workers.map((worker, at) => ({
+      commands: worker.commands.slice(floors[at]?.commands ?? 0).filter(command => command.want?.sample === 59),
+      replies: worker.replies.slice(floors[at]?.replies ?? 0),
+      tap: worker.tap.slice(floors[at]?.tap ?? 0),
+    }));
+    const matchCommands = (type, replyType) => owned.flatMap(worker => worker.commands
+      .filter(command => command.type === type).map(command => ({ command,
+        replies: worker.replies.filter(reply => reply.type === replyType && reply.id === command.id) })));
+    const worker = { retargets: matchCommands("folderRetarget", "folderRetargeted"),
+      shows: matchCommands("folderShow", "folderShown"), uploads: owned.flatMap(row => row.tap)
+        .filter(event => event.path === "/video-frame" && event.sample === "59") };
+    const route = initial.source.producer === "native" ? "native-platform" :
+      http.acknowledgement.hit ? "webcodecs-resident" : "webcodecs-worker-upload";
+    const row = { name, sha256, transferSyntax, disposition: "scrubber-painted", route, control, seed, selected, key, focused,
+      min, max, previousValue, value: await scrub.inputValue(), source: initial.source, transport: { http, raster, worker } };
+    verifyVideoScrubber(row);
+    return row;
+  } finally { await page.close(); }
+}
+
+export function verifyNativeVideoScrubber(row) {
+  assert.equal(row.disposition, "scrubber-painted", "the equipped native scrubber must paint the expected frame");
+  assert.equal(row.route, "native-platform", "the equipped native scrubber needs a native publication");
+  assert.equal(row.source?.producer, "native");
+  verifyVideoScrubber(row);
+  assert.equal(row.sha256, SCRUB_CASES.find(([name]) => name === row.name)[4], "wrong approved native fixture digest");
+}
+
+function equippedTree() {
+  const cwd = fileURLToPath(new URL("../../../../", import.meta.url));
+  execFileSync("git", ["diff", "--quiet", "--"], { cwd });
+  return execFileSync("git", ["write-tree"], { cwd, encoding: "utf8" }).trim();
+}
+
+export async function runVideoScrubber({ binary, corpus, manifest, assetManifest, output, nativeOnly = false }) {
+  assert(binary && corpus && manifest && assetManifest && output, "the Scrubber needs bound product, corpus, assets and output");
+  if (nativeOnly) assert.equal(process.platform, "darwin", "the equipped native Scrubber requires macOS");
+  const tree = nativeOnly ? equippedTree() : undefined;
+  const manifestSha256 = digest(await readFile(manifest));
+  const assetManifestSha256 = digest(await readFile(assetManifest));
+  const inputs = await verifyVideoScrubberInputs(corpus, manifest);
+  const assets = JSON.parse(await readFile(assetManifest, "utf8"));
+  const workerSha = assets["/lib/ocelli-core/video.worker.js"];
+  assert.match(workerSha, /^[0-9a-f]{64}$/u);
+  for (const asset of ["ocelli_wasm.js", "ocelli_wasm_bg.wasm"]) assert.match(assets[`/lib/ocelli-video/${asset}`], /^[0-9a-f]{64}$/u);
+  const scratch = await mkdtemp(join(tmpdir(), "ocelli-f262-scrubber-"));
+  const scope = nativeOnly ? "equipped native Folder Scrubber" : "supplemental Folder Scrubber through native-platform or Chrome WebCodecs";
+  const result = { scope, tree, cases: [], inputHashes: [], manifestSha256, assetManifestSha256,
+    binarySha256: digest(await readFile(binary)), workerSha };
+  let server, browser, primary = null;
+  try {
+    server = await startViewer(binary);
+    result.servedAssetsSha256 = await observeServedAssets(server.url, assets);
+    const { chromium } = await loadPlaywright();
+    browser = await chromium.launch({ channel: "chrome", headless: true });
+    result.browserVersion = browser.version();
+    for (const input of inputs) {
+      const { name, sha256, transferSyntax, license, bytes } = input;
+      result.inputHashes.push({ name, sha256, transferSyntax, license });
+      const folder = join(scratch, name);
+      await mkdir(folder);
+      await writeFile(join(folder, name + ".dcm"), bytes);
+      const row = await scrubberCase(browser, server.url, folder, input, workerSha);
+      result.cases.push(row);
+      if (nativeOnly) verifyNativeVideoScrubber(row);
+      console.log([name, row.disposition, row.route].filter(Boolean).join(" · "));
+    }
+    assert.equal(await observeServedAssets(server.url, assets), result.servedAssetsSha256);
+    assert.equal(digest(await readFile(binary)), result.binarySha256);
+    assert.equal(digest(await readFile(manifest)), manifestSha256);
+    assert.equal(digest(await readFile(assetManifest)), assetManifestSha256);
+    if (nativeOnly) assert.equal(equippedTree(), tree, "staged tree changed during equipped native Scrubber");
+    const verified = await verifyVideoScrubberInputs(corpus, manifest);
+    assert.deepEqual(verified.map(({ sha256 }) => sha256), inputs.map(({ sha256 }) => sha256));
+    result.controlsPassed = true;
+  } catch (error) {
+    primary = error;
+    result.controlsPassed = false;
+    result.failure = String(error?.stack ?? error);
+    throw error;
+  } finally {
+    await finishVideoRun([
+      ["browser", async () => { if (browser) await browser.close(); }],
+      ["viewer", async () => { if (server) await stopViewer(server.child); }],
+      ["scratch", async () => { await rm(scratch, { recursive: true, force: true }); }],
+    ], result, () => writeFile(output, JSON.stringify(result, null, 2) + "\n", { flag: "wx" }), primary);
+  }
+}
+
 async function selfTest() {
   for (const code of [0, 1, 255, 256, 299, 65535]) {
     const pairs = Array.from({ length: 8 }, (_, at) => (code >>> (2 * (7 - at))) & 3);
@@ -732,7 +986,15 @@ async function selfTest() {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.argv.includes("--self-test")) await selfTest();
-  else await runVideoControls({ url: process.env.OCELLI_VIEWER_URL, binary: process.env.OCELLI_VIEWER_BINARY,
+  else if (process.argv[2] === "--scrubber-only" || process.argv[2] === "--native-scrubber") {
+    assert.equal(process.argv.length, 3, "Scrubber commands accept no further options");
+    await runVideoScrubber({
+      binary: process.env.OCELLI_VIEWER_BINARY, corpus: process.env.OCELLI_VIDEO_CORPUS,
+      manifest: process.env.OCELLI_VIDEO_MANIFEST, assetManifest: process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS,
+      output: process.env.OCELLI_VIDEO_BROWSER_REPORT,
+      nativeOnly: process.argv[2] === "--native-scrubber",
+    });
+  } else await runVideoControls({ url: process.env.OCELLI_VIEWER_URL, binary: process.env.OCELLI_VIEWER_BINARY,
     corpus: process.env.OCELLI_VIDEO_CORPUS, negative: process.env.OCELLI_VIDEO_NEGATIVE_FIXTURES,
     output: process.env.OCELLI_VIDEO_BROWSER_REPORT });
 }

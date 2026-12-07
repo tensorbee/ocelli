@@ -1,12 +1,15 @@
 # Feature availability
 
-**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251, F-264, F-259, F-261, F-257, F-258
-**Last updated:** 2026-12-06
+**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251, F-264, F-259, F-261, F-257, F-258, F-262
+**Last updated:** 2026-12-07
 
 The contract every tier-gated feature declares, and the distinction between a
-working primary path, a declared fallback and an unavailable feature. This is
-a documentation contract today. It does not introduce a feature registry,
-stable feature number, tier number or boundary payload.
+working primary path, a declared fallback and an unavailable feature. The
+showcase catalogue in `examples/folder-viewer/tests/browser/workflows.json`
+links each delivered scope to its More row, Images control, source, tier
+disposition and named browser case. The browser gate checks the catalogue
+and the page served by the same release viewer. No runtime feature IDs or
+boundary payloads are added.
 
 HLD section 7 says every feature declares the tier it needs. Section 31 says a
 tier-A kernel declares a CPU or worker fallback, or marks its feature
@@ -407,3 +410,20 @@ The standing viewer browser gate runs these document controls with
 independent pydicom readback. It exercises CPU volume capture by
 default. Set `OCELLI_F258_TIER=A` or `OCELLI_F258_TIER=B` on an equipped
 host to run that volume control on the actual GPU tier.
+
+## Showcase workflow verification
+
+Each More leaf declares a source and named action tied to its permanent
+browser case. The preflight checks all declarations against the staged
+allocations and exact registered scripts before launch. The inventory
+then verifies the direct command log, before and after release assets,
+enabled control and settled result, and reads the More page served by
+the same release viewer.
+
+The hosted Ubuntu scope runs CPU and tierless workflows and records
+which named GPU outcomes remain unmeasured. It uses locally generated
+MPEG-2 ES and TS fixtures with an independently verified 60-frame
+manifest. The equipped macOS scope requires the complete set of physical
+GPU cases and a separate native AVC and Main 8 HEVC Scrubber receipt. Its
+MPEG-2 Scrubber input comes from the approved corpus. Browser-library
+Main 10 remains a separate open qualification.

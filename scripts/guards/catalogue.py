@@ -18622,7 +18622,10 @@ GUARDS: tuple[Guard, ...] = (
         refuses="A run that reached no row, a decode that produced nothing, a "
                 "frame that never presented, a read-back still showing the "
                 "sentinel, a volume that did not load, and the environment "
-                "refusals that keep the rasteriser honest.",
+                "refusals that keep the rasteriser honest. The opt-in stable "
+                "reference also refuses incomplete invocation, drift in the "
+                "approved corpus or policies, and mismatched built, served "
+                "or browser-reported reference identity.",
         claims=("*",),
         covered_by=("tools/oracle/src/faults.mjs (23 injected faults, replayed "
                     "by tools/oracle/tests/faults.mjs on every `oracle` gate)",
@@ -18637,7 +18640,12 @@ GUARDS: tuple[Guard, ...] = (
               "catalogue still carries faults, that each still names the "
               "message fragment proving its own boundary, that "
               "tools/oracle/run.mjs still reaches the runner, and that the "
-              "count has not shrunk below the recorded 23.",
+              "count has not shrunk below the recorded 23. F-262 grew the "
+              "runner census from 22 to 34 sites. The argument suite drives "
+              "the stable-mode admission refusals. The opted-in full "
+              "development capture checks dataset, policy, build, served "
+              "assets and browser identity at their actual acquisition "
+              "boundaries. Those checks do not extend the fault inventory.",
     ),
     Guard(
         id="oracle.page",
@@ -21445,6 +21453,41 @@ GUARDS: tuple[Guard, ...] = (
               "export what the probe imports. Constructing that state needs a "
               "broken wasm-pack build and its generated artefact, neither of "
               "which exists in the tracked disposable sandbox.",
+    ),
+
+    # -- F-262 workflow qualification --------------------------------------
+    Guard(
+        id="video.portable-scrubber-fixtures",
+        file="scripts/mpeg2_scrubber_fixtures.py",
+        gate="corpus-tests",
+        spec="F-262 AC4 and the hosted CPU addendum, portable synthetic ES "
+             "and TS Scrubber inputs",
+        refuses="An MPEG-2 Scrubber fixture whose workload, presentation "
+                "markers, Part 10 fields, encapsulated bytes, source hashes, "
+                "output hashes, independent probe, encoder versions or final "
+                "manifest disagree with the verified fixture pair.",
+        claims=("*",),
+        covered_by=("scripts/tests/test_video_corpus.py",),
+        limit="The standing corpus-tests suite drives case-definition drift "
+              "and swapped independent markers without encoding. The full "
+              "portable preparation separately verifies positive ES and TS "
+              "files and records the real generator and decoder identities. "
+              "The pure tests do not drive every I/O refusal individually.",
+    ),
+    Guard(
+        id="oracle.stable-reference-build",
+        file="tools/oracle/build-stable-page.mjs",
+        gate="oracle",
+        spec="F-262 AC7, isolated pinned-development reference identity",
+        refuses="A reference whose lock, profile manifest, installed package "
+                "versions, codec assets, dependency paths or worker decoder "
+                "graph differ from the declared development profile.",
+        claims=("*",),
+        covered_by=("tools/oracle/tests/args_test.mjs",),
+        limit="The argument suite drives the lock refusal before any build "
+              "output can be created. Inspecting positive package, binary "
+              "and worker-graph identity requires the explicit isolated "
+              "reference install. The incumbent reference is unaffected.",
     ),
 
     # -- declared out of scope, with the reason -----------------------------

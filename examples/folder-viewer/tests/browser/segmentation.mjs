@@ -2,6 +2,7 @@
 // The source's pixel spacing is (row 0.8, column 1.6), origin (0,0,0).
 // The SEG's is (row 1.6, column 0.8), origin (0.8,0.4,0). Its middle
 // column covers displayed column 1 in both rows, including index -0.25.
+/* global remoteStagedMeta, mprCell */
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -347,17 +348,27 @@ const fill = [100, 178, 0, 0];
 const outline = [100, 255, 0, 0];
 const hidden = [0, 128, 0, 0];
 
-async function canvasEquals(page, row) {
+async function canvasEquals(page, row, capture = false) {
   const expected = [...row, ...row].flatMap(value => [value, value, value, 255]);
-  await page.waitForFunction(values => {
+  const observed = await page.waitForFunction(({ values, capture }) => {
     const canvas = document.querySelector(".cell.active canvas.view");
     if (canvas?.width !== 4 || canvas?.height !== 2) return false;
     const data = canvas.getContext("2d").getImageData(0, 0, 4, 2).data;
-    return data.every((byte, index) => byte === values[index]);
-  }, expected);
+    if (!data.every((byte, index) => byte === values[index])) return false;
+    if (!capture) return true;
+    const view = viewports[activeCell];
+    return {
+      rgba: Array.from(data),
+      localStack: !view.remoteDisplayed && !view.mprShownSnap && view.paintedImage === currentImage(view) &&
+        view.paintedImage?.file instanceof window.File,
+      visible: canvas.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) &&
+        canvas.getClientRects().length > 0,
+    };
+  }, { values: expected, capture });
+  try { return capture ? await observed.jsonValue() : undefined; } finally { await observed.dispose(); }
 }
 
-export async function acquiredOverlay(url, chromium, fixtures) {
+export async function acquiredOverlay(url, chromium, fixtures, receipts) {
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
@@ -383,8 +394,9 @@ export async function acquiredOverlay(url, chromium, fixtures) {
     assert.equal(await page.locator("#series-list button").count(), 2);
     assert.deepEqual(actions, []);
     await page.locator("#acquired-seg-file").selectOption({ label: "Compatible SEG" });
+    await receipts?.reach(page);
     await page.locator("#acquired-seg-apply").click();
-    await canvasEquals(page, fill);
+    const filled = await canvasEquals(page, fill, Boolean(receipts));
     const acceptedRevision = previews.find(revision => revision !== undefined);
     assert.ok(acceptedRevision);
     assert.match(actions.at(-1), /^select 0 /);
@@ -409,8 +421,9 @@ export async function acquiredOverlay(url, chromium, fixtures) {
     await page.locator("#acquired-seg-apply").click();
     await canvasEquals(page, outline);
     await page.locator("#acquired-seg-clear").click();
-    await canvasEquals(page, source);
+    const cleared = await canvasEquals(page, source, Boolean(receipts));
     assert.match(actions.at(-1), /^clear /);
+    receipts?.settle({ route: "native-acquired-canvas-2d", filled, cleared, acceptedRevision });
     await page.locator("#acquired-seg-style").selectOption("fill");
     await page.locator("#acquired-seg-apply").click();
     await canvasEquals(page, fill);
@@ -426,7 +439,7 @@ export async function acquiredOverlay(url, chromium, fixtures) {
   }
 }
 
-async function acquiredRtOverlay(url, chromium, fixture) {
+async function acquiredRtOverlay(url, chromium, fixture, receipts) {
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
@@ -435,24 +448,37 @@ async function acquiredRtOverlay(url, chromium, fixture) {
       const path = new URL(request.url()).pathname;
       if (path === "/overlay/acquired") requests.push(request.postData());
     });
-    const pixels = async (ring = false) => {
+    const errors = [];
+    if (receipts) page.on("pageerror", error => errors.push(error.message));
+    const pixels = async (ring = false, index = 0) => {
       const outline = new Set([0, 1, 2, 4, 6, 8, 9, 10]);
       const expected = Array.from({ length: 12 }, (_, index) =>
         [ring && outline.has(index) ? 255 : 0, 0, 0, 255]).flat();
-      await page.waitForFunction(values => {
+      const bitmap = await page.waitForFunction(({ expected, index, observe }) => {
         const canvas = document.querySelector(".cell.active canvas.view");
-        if (canvas?.width !== 4 || canvas?.height !== 3) return false;
-        return canvas.getContext("2d").getImageData(0, 0, 4, 3).data
-          .every((value, index) => value === values[index]);
-      }, expected);
+        if (canvas?.width !== 4 || canvas.height !== 3) return false;
+        const rgba = canvas.getContext("2d").getImageData(0, 0, 4, 3).data;
+        if (!rgba.every((value, offset) => value === expected[offset])) return false;
+        if (!observe) return true;
+        const view = activeViewport();
+        const image = view && currentImage(view);
+        const sop = ["2.25.251111", "2.25.251112"][index];
+        if (!image || view.mprMode || remoteOwns(view) || view.tileMode ||
+            view.paintedImage !== image || view.viewIndex !== index || image.frame !== 0 ||
+            image.info?.sopInstanceUid !== sop || !canvas.checkVisibility()) return false;
+        return { rgba: Array.from(rgba), viewport: view.cell, load: view.loadToken,
+          serial: view.paintedRevision, index: view.viewIndex, sop, frame: image.frame };
+      }, { expected, index, observe: Boolean(receipts) });
+      try { return receipts ? await bitmap.jsonValue() : undefined; } finally { await bitmap.dispose(); }
     };
+    const route = (response, path) => new URL(response.url()).pathname === path && response.ok();
     const assertOutline = async (style) => {
       assert.equal(await style.inputValue(), "outline");
       assert.equal(await style.isDisabled(), true);
     };
     await page.goto(url);
     await page.locator("#folder").setInputFiles(fixture);
-    await pixels();
+    const base = await pixels();
     const picker = page.locator("#acquired-seg-file");
     const style = page.locator("#acquired-seg-style");
     const apply = page.locator("#acquired-seg-apply");
@@ -463,35 +489,154 @@ async function acquiredRtOverlay(url, chromium, fixture) {
     await style.selectOption("fill");
     await picker.selectOption({ label: "RT Ring" });
     await assertOutline(style);
+    await receipts?.reach(page);
+    const accepted = receipts && page.waitForResponse(response => route(response, "/overlay/acquired"));
+    const preview = receipts && page.waitForResponse(response => route(response, "/preview") &&
+      Boolean(response.request().headers()["x-ocelli-acquired-seg"]) &&
+      response.headers()["x-ocelli-channels"] === "3");
     await apply.click();
-    await pixels(true);
-    assert.match(requests.at(-1), /^select 0 \S+ outline\n/u);
+    const ring = await pixels(true);
+    const selection = requests.at(-1);
+    assert.match(selection, /^select 0 \S+ outline\n/u);
+    let native;
+    if (receipts) {
+      const { revision } = await (await accepted).json();
+      const reply = await preview;
+      const request = reply.request().headers();
+      native = { revision, selection, previewRevision: request["x-ocelli-acquired-seg"],
+        source: request["x-ocelli-file"] + " " + request["x-ocelli-frame"],
+        status: reply.status(), rgb: Array.from(await reply.body()),
+        extent: [reply.headers()["x-ocelli-width"], reply.headers()["x-ocelli-height"]],
+        channels: reply.headers()["x-ocelli-channels"] };
+    }
 
     await picker.selectOption({ label: "Crossed RT Ring" });
     await assertOutline(style);
     const refusal = page.waitForResponse(response =>
       new URL(response.url()).pathname === "/overlay/acquired" && !response.ok());
     await apply.click();
-    assert.equal(await (await refusal).headerValue("x-ocelli-error"), "seg-contour");
+    const refusalReply = await refusal;
+    const refusalName = await refusalReply.headerValue("x-ocelli-error");
+    assert.equal(refusalName, "seg-contour");
     await page.getByText("the RT contour cannot be drawn on the acquired plane").waitFor();
-    await pixels(true);
+    const retained = await pixels(true);
     await page.locator("#scrub").evaluate(input => {
       input.value = "1";
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    await pixels();
+    const offPlane = await pixels(false, 1);
     await page.locator("#scrub").evaluate(input => {
       input.value = "0";
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    await pixels(true);
+    const restored = await pixels(true);
+    const released = receipts && page.waitForResponse(response => route(response, "/overlay/acquired"));
     await clear.click();
-    await pixels();
+    const cleared = await pixels();
     assert.match(requests.at(-1), /^clear /u);
+    if (receipts) native.clearAction = (await released).request().postData();
     await picker.selectOption({ label: "BINARY Style Control" });
     assert.equal(await style.isDisabled(), false);
     assert.equal(await style.inputValue(), "fill");
+    if (receipts) {
+      assert.deepEqual(errors, []);
+      receipts.settle({ route: "native-acquired-canvas-2d", native, base, ring, retained,
+        refusalName, refusalAction: refusalReply.request().postData(), offPlane, restored, cleared });
+    }
     return { acquiredRtRing: true, requests: requests.length };
+  } finally {
+    await browser.close();
+  }
+}
+
+async function acquiredSurfaceOverlay(url, chromium, fixture, receipts) {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.goto(url);
+    await page.locator("#folder").setInputFiles(fixture);
+    await page.getByRole("button", { name: /Planar Source/u }).click();
+
+    // PS3.3 C.7.6.2.1.1 and C.27. Two triangles in patient z=2 span
+    // x,y=1..3 on the 1 mm acquired grid. Their shared diagonal is interior.
+    // Neutral 255 at alpha 128 over the source byte 40 rounds to 148.
+    const edge = [6, 7, 8, 11, 13, 16, 17, 18];
+    const pixels = async (slice, outlined = false) => {
+      const expected = Array.from({ length: 25 }, (_, index) => {
+        const value = outlined && edge.includes(index) ? 148 : 40;
+        return [value, value, value, 255];
+      }).flat();
+      const bitmap = await page.waitForFunction(({ expected, slice }) => {
+        const view = activeViewport();
+        if (!view || view.mprMode || remoteOwns(view) || view.viewIndex !== slice ||
+            view.paintedImage !== currentImage(view) || view.paintedImage?.file.name !== `1${slice}.dcm`) return null;
+        const canvas = document.querySelector(".cell.active canvas.view");
+        if (canvas?.width !== 5 || canvas.height !== 5 || !canvas.checkVisibility()) return null;
+        const rgba = Array.from(canvas.getContext("2d").getImageData(0, 0, 5, 5).data);
+        return rgba.every((byte, index) => byte === expected[index]) ? rgba : null;
+      }, { expected, slice });
+      try { return await bitmap.jsonValue(); } finally { await bitmap.dispose(); }
+    };
+    const route = (response, path) => new URL(response.url()).pathname === path && response.ok();
+    const scrub = page.locator("#scrub");
+    await pixels(0);
+    await scrub.evaluate(input => {
+      input.value = "2";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const base = await pixels(2);
+    const picker = page.locator("#acquired-seg-file");
+    const style = page.locator("#acquired-seg-style");
+    const apply = page.locator("#acquired-seg-apply");
+    const clear = page.locator("#acquired-seg-clear");
+    await picker.selectOption({ label: "Planar Surface" });
+    assert.equal(await style.inputValue(), "outline");
+    assert.equal(await style.isDisabled(), true);
+    assert.equal(await apply.isVisible(), true);
+    assert.equal(await apply.isEnabled(), true);
+
+    await receipts?.reach(page);
+    const selected = page.waitForResponse(response => route(response, "/overlay/acquired"));
+    const preview = page.waitForResponse(response => route(response, "/preview") &&
+      Boolean(response.request().headers()["x-ocelli-acquired-seg"]) &&
+      response.headers()["x-ocelli-channels"] === "3");
+    await apply.click();
+    const accepted = await selected;
+    const [action, ...sources] = accepted.request().postData().split("\n");
+    assert.match(action, /^select 0 \S+ outline$/u);
+    assert.equal(new Set(sources).size, 5);
+    assert.equal(sources.length, 5);
+    assert.ok(sources.every(source => /^\S+ 0$/u.test(source)));
+    const { revision } = await accepted.json();
+    assert.match(revision, /^[1-9][0-9]*$/u);
+    const painted = (await preview).request().headers();
+    assert.equal(painted["x-ocelli-acquired-seg"], revision);
+    assert.equal(painted["x-ocelli-file"] + " " + painted["x-ocelli-frame"], sources[2]);
+    await page.getByText("Segmentation overlay shown.", { exact: true }).waitFor();
+    const outlined = await pixels(2, true);
+
+    await page.evaluate(() => document.activeElement?.blur());
+    await page.keyboard.press("ArrowRight");
+    const offPlane = await pixels(3);
+    await page.keyboard.press("ArrowLeft");
+    const returned = await pixels(2, true);
+    const released = page.waitForResponse(response => route(response, "/overlay/acquired"));
+    await clear.click();
+    const clearAction = (await released).request().postData();
+    assert.equal(clearAction, "clear " + revision);
+    await page.getByText("Overlay cleared.", { exact: true }).waitFor();
+    const cleared = await pixels(2);
+    assert.deepEqual(returned, outlined);
+    assert.deepEqual(offPlane, base);
+    assert.deepEqual(cleared, base);
+    assert.deepEqual(errors, []);
+    const result = { acquiredSurface: true, route: "native-acquired-canvas-2d", source: "Planar Source",
+      revision, base, outlined, offPlane, returned, cleared };
+    receipts?.settle({ ...result, action, sources, previewRevision: painted["x-ocelli-acquired-seg"],
+      previewFrame: painted["x-ocelli-file"] + " " + painted["x-ocelli-frame"], clearAction });
+    return result;
   } finally {
     await browser.close();
   }
@@ -672,7 +817,25 @@ function installPlanarReplyHold() {
   };
 }
 
-async function exercisePlanarOverlay(page, plane) {
+async function paintedPlanarOwner(page) {
+  return page.evaluate(() => {
+    const view = viewports[activeCell];
+    const canvas = view.mprCanvas;
+    const bound = window.segVolumeReplies.find(reply => reply.ok && reply.viewport === view.cell &&
+      reply.generation === view.mprGeneration && typeof reply.gpu === "number");
+    return {
+      viewport: view.cell, generation: view.mprGeneration, residency: view.mprResidency,
+      boundViewport: bound?.viewport, boundGeneration: bound?.generation, gpu: bound?.gpu,
+      local: !view.mprRemote && currentImage(view)?.file instanceof window.File,
+      visible: canvas.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) &&
+        canvas.getClientRects().length > 0,
+      mode: view.mprShownSnap?.mode, index: view.mprShownSnap?.index,
+      revision: view.mprSeg?.revision, thickness: view.mprThicknessMm,
+    };
+  });
+}
+
+async function exercisePlanarOverlay(page, plane, receipts) {
   const picker = page.locator("#acquired-seg-file");
   const apply = page.locator("#acquired-seg-apply");
   const clear = page.locator("#acquired-seg-clear");
@@ -701,12 +864,15 @@ async function exercisePlanarOverlay(page, plane) {
   await planarPixels(page, 40);
   await picker.selectOption({ label: "Planar RT Ring" });
   assert.equal(await page.locator("#acquired-seg-style").inputValue(), "outline");
+  await receipts?.reach(page);
   await apply.click();
   await page.waitForFunction(() => viewports[activeCell].mprSeg?.revision === 1);
   const rtRing = await planarPixels(page, 40, ring);
+  const axial = receipts && await paintedPlanarOwner(page);
   // Coronal y=2 intersects the axial ring at z=2 from x=1 to x=3.
   await mode("coronal");
   const rtChord = await planarPixels(page, 40, chord);
+  const coronal = receipts && await paintedPlanarOwner(page);
   await step("ArrowRight", 3);
   await step("ArrowRight", 4);
   await planarPixels(page, 40);
@@ -714,7 +880,11 @@ async function exercisePlanarOverlay(page, plane) {
   await planarPixels(page, 40, ring);
   await clear.click();
   await page.waitForFunction(() => viewports[activeCell].mprSeg?.revision === 2);
-  await planarPixels(page, 40);
+  const cleared = await planarPixels(page, 40);
+  if (receipts) {
+    receipts.settle({ route: "worker-local-mpr-2d", ring: rtRing, chord: rtChord, cleared,
+      axial, coronal, clearOwner: await paintedPlanarOwner(page) });
+  }
 
   await picker.selectOption({ label: "Planar Surface" });
   await page.locator("#acquired-seg-style").selectOption("outline");
@@ -998,7 +1168,23 @@ async function exerciseSolidBudget(page, tier, first, canvas, peer, bytes) {
   return { tier, bytes, requestId: id, held, resized, budgetRefused: true, samePeer: true, cleared: true };
 }
 
-async function exerciseSolidSurface(page, tier, bound, devices, testRecovery, peer, budgetBytes, testUnsupported) {
+function solidReceiptState(page) {
+  return page.evaluate(() => {
+    const vp = viewports[activeCell];
+    const image = currentImage(vp);
+    const overlay = vp.mprSeg;
+    const snapshot = vp.mprShownSnap;
+    return {
+      cell: vp.cell, remote: Boolean(vp.mprRemote || vp.remoteDisplayed || overlay?.remote),
+      series: image?.info.seriesUid, instance: image?.info.sopInstanceUid,
+      owner: [overlay?.generation, overlay?.residencyId], mode: snapshot?.mode,
+      overlay: [overlay?.revision, overlay?.selected, overlay?.solid],
+      azimuth: snapshot?.controls?.azimuthDeg,
+    };
+  });
+}
+
+async function exerciseSolidSurface(page, tier, bound, devices, testRecovery, peer, budgetBytes, testUnsupported, receipts) {
   const canvas = page.locator(".cell.active canvas.mpr-plane");
   const picker = page.locator("#acquired-seg-file");
   const style = page.locator("#acquired-seg-style");
@@ -1006,6 +1192,10 @@ async function exerciseSolidSurface(page, tier, bound, devices, testRecovery, pe
   const notice = page.locator("#acquired-seg-status");
   await picker.selectOption({ label: "Opaque Pair" });
   await style.selectOption("solid");
+  const selection = receipts && {
+    file: await picker.locator("option:checked").textContent(), style: await style.inputValue(),
+  };
+  await receipts?.reach(page);
   await apply.click();
   if (tier === "C") {
     await page.waitForFunction(() =>
@@ -1021,6 +1211,7 @@ async function exerciseSolidSurface(page, tier, bound, devices, testRecovery, pe
     return box?.[0] > minWidth && box[1] > 500;
   }, peer ? 400 : 630);
   const first = await solidOnCanvas(page, 0);
+  const frontState = receipts && await solidReceiptState(page);
   if (budgetBytes) return exerciseSolidBudget(page, tier, first, canvas, peer, budgetBytes);
   if (testUnsupported) {
     const held = await canvas.screenshot();
@@ -1059,6 +1250,7 @@ async function exerciseSolidSurface(page, tier, bound, devices, testRecovery, pe
     throw new Error("The rendered surface did not report the exact half turn. " + JSON.stringify(state), { cause: error });
   });
   const turned = await solidOnCanvas(page, 1);
+  const turnedState = receipts && await solidReceiptState(page);
 
   if (testRecovery) {
     const before = devices.filter((line) => line.startsWith("[gpucount] device ok")).length;
@@ -1079,7 +1271,10 @@ async function exerciseSolidSurface(page, tier, bound, devices, testRecovery, pe
   await page.waitForFunction(() =>
     document.getElementById("acquired-seg-status").textContent.includes("seg-source"));
   assert.equal(await page.evaluate(() => viewports[activeCell]?.mprSeg?.revision), 1);
-  assert.deepEqual((await solidOnCanvas(page, 1)).centre, turned.centre);
+  const refused = await solidOnCanvas(page, 1);
+  assert.deepEqual(refused.centre, turned.centre);
+  const refusedState = receipts && await solidReceiptState(page);
+  const refusal = receipts && await notice.textContent();
 
   await page.mouse.move(x, y);
   await page.mouse.wheel(0, -170);
@@ -1109,7 +1304,12 @@ async function exerciseSolidSurface(page, tier, bound, devices, testRecovery, pe
   await page.locator("#acquired-seg-clear").click();
   await page.waitForFunction(() => viewports[activeCell]?.mprShownSnap?.mode === "acquired" &&
     viewports[activeCell]?.mprSeg?.revision === 2);
-  await mprCanvasRow(page, [0, 0, 0, 0]);
+  const cleared = await mprCanvasRow(page, [0, 0, 0, 0]);
+  if (receipts) receipts.settle({
+    observedTier: tier, gpu: bound.gpu, devices: [...devices], selection,
+    frontState, turnedState, refusedState, clearState: await solidReceiptState(page),
+    first, turned, refused, reset, cleared, refusal,
+  });
   return { tier, gpu: bound.gpu, first, turned, zoomed, panned, reset, resized, recovery: testRecovery, peer: Boolean(peer) };
 }
 
@@ -1120,7 +1320,7 @@ function segmentationTierArgs(tier) {
     "--ignore-gpu-blocklist"];
 }
 
-export async function mprOverlay(url, chromium, fixtures, tier) {
+export async function mprOverlay(url, chromium, fixtures, tier, receipts) {
   const browser = await chromium.launch({ headless: true, args: segmentationTierArgs(tier) });
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
@@ -1195,9 +1395,9 @@ export async function mprOverlay(url, chromium, fixtures, tier) {
         : fixtures.testColourOrder ? exercisePlanarColourOrder
           : fixtures.testBinaryAndContour ? exerciseBinaryAndContour : exercisePlanarOverlay;
       const observed = fixtures.planar
-        ? await planarCase(page, plane)
+        ? await planarCase(page, plane, receipts)
         : await exerciseSolidSurface(page, tier, bound, devices, Boolean(fixtures.testRecovery), peer,
-          fixtures.budgetBytes, fixtures.testUnsupported);
+          fixtures.budgetBytes, fixtures.testUnsupported, receipts);
       assert.deepEqual(errors, []);
       return { ...observed, observedTier, devices };
     }
@@ -1261,7 +1461,84 @@ export async function mprOverlay(url, chromium, fixtures, tier) {
   }
 }
 
-async function remoteSegmentation(url, chromium, scratch) {
+async function localRemoteOutlinePlane(page) {
+  return page.evaluate(() => {
+    const vp = viewports[activeCell];
+    const snap = vp.mprShownSnap;
+    const owner = window.volumeFusionSource(vp);
+    return {
+      baseSource: !vp.mprRemote && currentImage(vp)?.file instanceof window.File ? "local" : "other",
+      viewport: vp.cell, generation: vp.mprGeneration, residency: vp.mprResidency,
+      series: owner?.localRecord ? owner.series : null,
+      visible: vp.mprCanvas.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }),
+      axial: snap?.mode === "axial" && vp.mprMode === "axial",
+      index: snap?.index, singlePlane: !vp.mprDrawnSlab && snap?.slab === false && snap.thickness === 0,
+      revision: vp.mprSeg?.revision ?? 0,
+      remoteSelected: Boolean(vp.mprSeg?.remote && vp.mprSeg?.selected),
+      window: [vp.mprWindow?.center, vp.mprWindow?.width, vp.mprWindow?.fn],
+    };
+  });
+}
+
+async function remoteOutlineCompositeProbe(page, phase) {
+  const composition = await page.evaluate(() => {
+    const canvas = document.querySelector(".cell.active canvas.mpr-plane");
+    const panel = document.getElementById("remote");
+    const box = canvas.getBoundingClientRect();
+    const rect = element => {
+      const { left, top, width, height } = element.getBoundingClientRect();
+      return { left, top, width, height };
+    };
+    const samples = Array.from({ length: 4 }, (_, column) => {
+      const x = box.left + box.width * (column + 0.5) / 4;
+      const y = box.top + box.height * 0.25;
+      const top = document.elementsFromPoint(x, y)[0];
+      return {
+        x, y, element: top?.localName, id: top?.id, isCanvas: top === canvas,
+        inRemotePanel: Boolean(top && panel.contains(top)),
+        background: top && window.getComputedStyle(top).backgroundColor,
+      };
+    });
+    return { canvas: rect(canvas), panel: rect(panel), panelBackground: window.getComputedStyle(panel).backgroundColor, samples };
+  });
+  console.log("F262 remote SEG composite " + JSON.stringify({ phase, ...composition }));
+}
+
+async function toggleRemoteOutlinePanel(page, open) {
+  const source = page.locator("#source-dicomweb");
+  const panel = page.locator("#remote");
+  const before = await localRemoteOutlinePlane(page);
+  await source.click();
+  await panel.waitFor({ state: open ? "visible" : "hidden" });
+  assert.equal(await source.getAttribute("aria-expanded"), String(open));
+  assert.deepEqual(await localRemoteOutlinePlane(page), before,
+    "toggling the DICOMweb panel changed the accepted local plane, revision or window");
+  return panel.isVisible();
+}
+
+async function remoteOutlineWorkerProvider(page, name, plane) {
+  return page.evaluate(({ name, plane }) => {
+    const vp = viewports[activeCell];
+    const { viewport, generation, residency, revision, series } = plane;
+    const current = window.volumeFusionSource(vp);
+    if (vp.cell !== viewport || vp.mprGeneration !== generation || vp.mprResidency !== residency ||
+        vp.mprSeg?.revision !== revision || !current?.localRecord || current.series !== series) return null;
+    const owner = { viewport, generation, residency, series };
+    return new Promise(resolve => {
+      const channel = new window.BroadcastChannel(name);
+      const finish = value => {
+        clearTimeout(timeout);
+        channel.close();
+        resolve(value);
+      };
+      const timeout = setTimeout(() => finish(null), 1800);
+      channel.onmessage = ({ data }) => finish(data);
+      channel.postMessage({ kind: "inspect", revision, owner });
+    });
+  }, { name, plane });
+}
+
+async function remoteSegmentation(url, chromium, scratch, receipts) {
   const folder = join(scratch, "remote-overlay-base");
   mkdirSync(folder);
   for (let order = 1; order <= 5; order += 1) {
@@ -1282,6 +1559,7 @@ async function remoteSegmentation(url, chromium, scratch) {
   const browser = await chromium.launch({ args: GPU_ARGS });
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await receipts?.attachProviderProbe(page);
     const errors = [];
     let fetched = 0;
     let releaseConfig;
@@ -1314,7 +1592,8 @@ async function remoteSegmentation(url, chromium, scratch) {
     await page.waitForFunction(() => viewports[activeCell]?.mprShownSnap?.mode === "axial" &&
       viewports[activeCell].mprShownSnap.index === 2 &&
       Boolean(viewports[activeCell].mprFacts), null, { timeout: 45000 });
-    await mprCanvasRow(page, [0, 0, 0, 0]);
+    const before = await mprCanvasRow(page, [0, 0, 0, 0]);
+    const baselinePlane = receipts && await localRemoteOutlinePlane(page);
     const thickness = page.locator(".cell.active .mpr-thickness");
     await thickness.fill("10");
     await thickness.press("Tab");
@@ -1326,20 +1605,61 @@ async function remoteSegmentation(url, chromium, scratch) {
       await page.locator("#remote-list button", { hasText: value }).click();
     }
     await page.waitForFunction(() => document.getElementById("remote-state").textContent.includes("fetched and validated"));
+    const stagedIdentity = receipts && await page.evaluate(expected => {
+      const identity = remoteStagedMeta?.identity;
+      return identity && [identity.studyUid, identity.seriesUid, identity.instanceUid]
+        .every((uid, index) => uid === expected[index]);
+    }, [STUDY, SEG_SERIES, selected]);
     const apply = page.locator("#remote-segmentation");
-    assert.equal(await apply.isVisible(), false);
+    const applyHiddenOnSlab = !(await apply.isVisible());
+    assert.equal(applyHiddenOnSlab, true);
     await thickness.fill("0");
     await thickness.press("Tab");
     await page.waitForFunction(() => !viewports[activeCell].mprDrawnSlab);
+    if (receipts) {
+      await apply.waitFor({ state: "visible" });
+      await page.waitForFunction(() => {
+        const vp = viewports[activeCell];
+        const snap = vp.mprShownSnap;
+        return snap?.slab === false && snap.thickness === 0 && !vp.mprPlaneDirty && snap.seq === vp.mprSendSeq;
+      });
+      await receipts.reach(page, "#remote-segmentation");
+    }
+    const readyPlane = receipts && await localRemoteOutlinePlane(page);
+    if (receipts) await remoteOutlineCompositeProbe(page, "before-apply");
     await apply.click();
     await page.waitForFunction(() => viewports[activeCell]?.mprSeg?.revision === 1);
+    if (receipts) await remoteOutlineCompositeProbe(page, "prior-outline-screenshot");
+    // Playwright's element screenshot includes page layers above the canvas.
+    // Close the DICOMweb panel as a reader would before inspecting its image.
+    const outlinePanelVisible = await toggleRemoteOutlinePanel(page, false);
     const outlined = await mprCanvasRow(page, [0, 255, 0, 0]);
-    assert.equal(fetched, 1);
+    const applied = receipts && await localRemoteOutlinePlane(page);
+    const appliedProvider = receipts && await remoteOutlineWorkerProvider(page, receipts.providerChannel, applied);
+    const clearPanelVisible = await toggleRemoteOutlinePanel(page, true);
     const clear = page.locator("#remote-segmentation-clear");
+    if (receipts) await clear.waitFor({ state: "visible" });
+    const clearVisible = receipts && await clear.isVisible();
+    const clearEnabled = receipts && await clear.isEnabled();
     await clear.click();
     await page.waitForFunction(() => viewports[activeCell]?.mprSeg?.revision === 2);
+    const clearedPanelVisible = await toggleRemoteOutlinePanel(page, false);
     const cleared = await mprCanvasRow(page, [0, 0, 0, 0]);
+    assert.equal(fetched, 1);
     assert.deepEqual(errors, []);
+    if (receipts) {
+      const clearedPlane = await localRemoteOutlinePlane(page);
+      const clearedProvider = await remoteOutlineWorkerProvider(page, receipts.providerChannel, clearedPlane);
+      receipts.settle({
+        route: "volume-worker-local-mpr",
+        overlay: { source: "dicomweb", fetched, stagedIdentity },
+        controls: { applyHiddenOnSlab, clearVisible, clearEnabled },
+        panelVisibility: [outlinePanelVisible, clearPanelVisible, clearedPanelVisible],
+        planes: { baseline: baselinePlane, ready: readyPlane, applied, cleared: clearedPlane },
+        providerDraws: [appliedProvider, clearedProvider],
+        before, outlined, cleared,
+      }, "#remote-segmentation");
+    }
     return { remoteSegmentation: true, fetched, outlined, cleared };
   } finally {
     await browser.close();
@@ -1367,15 +1687,28 @@ function writeEditingFixtures(folder, uid = 264) {
   }
 }
 
-async function editingPixels(page, marked = []) {
+async function editingPixels(page, marked = [], readback = null) {
   const expected = Array.from({ length: 25 }, (_, i) => marked.includes(i) ? 148 : 40);
-  await page.waitForFunction(want => {
+  const painted = await page.waitForFunction(({ want, capture }) => {
     const canvas = document.querySelector(".cell.active canvas.view");
     if (!canvas || canvas.width !== 5 || canvas.height !== 5) return false;
     const bytes = canvas.getContext("2d").getImageData(0, 0, 5, 5).data;
-    return want.every((value, index) => bytes[index * 4] === value && bytes[index * 4 + 1] === value
+    const matches = want.every((value, index) => bytes[index * 4] === value && bytes[index * 4 + 1] === value
       && bytes[index * 4 + 2] === value && bytes[index * 4 + 3] === 255);
-  }, expected);
+    if (!matches || capture === null) return matches;
+    const vp = viewports[activeCell], image = currentImage(vp);
+    const local = Boolean(image && vp.paintedImage === image && !remoteOwns(vp) && !mprCell(vp) &&
+      vp.seriesKey === capture.series && image.seriesKey === capture.series && !vp.tileMode);
+    const visible = canvas.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+    if (!local || !visible) return false;
+    return { route: "native-acquired-canvas-2d", viewport: vp.cell, frame: vp.viewIndex,
+      local, visible, rgba: Array.from(bytes) };
+  }, { want: expected, capture: readback });
+  if (readback) {
+    const canvas = await painted.jsonValue();
+    await painted.dispose();
+    return canvas;
+  }
 }
 
 async function watchEditingBackend(page, tier) {
@@ -1414,10 +1747,12 @@ async function proveEditingMprLimit(page, fixture, tier, devices) {
   await canvasEquals(page, source);
 }
 
-async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = null) {
+async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = null, receipts = null) {
   const folder = join(scratch, "editing");
   mkdirSync(folder);
   writeEditingFixtures(folder);
+  const sourceReadback = receipts ? { series: "uid:2.25.264002" } : null;
+  const replacementReadback = receipts ? { series: "uid:2.25.265002" } : null;
   const browser = await chromium.launch({ headless: true, args: segmentationTierArgs(tier) });
   try {
     const page = await browser.newPage({ viewport: { width: 1550, height: 1000 }, acceptDownloads: true });
@@ -1439,8 +1774,9 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
     assert.equal(await tool.isEnabled(), false);
     assert.equal(await page.locator("#seg-editor-limit").textContent(), "Leave 1:1 display to edit a segmentation.");
     await page.locator("#fit").click();
-    await editingPixels(page);
+    const beforeBrush = await editingPixels(page, [], sourceReadback);
     assert.equal(await tool.isEnabled(), true);
+    if (receipts) await receipts.reach(page, "#seg-edit-tool");
     assert.deepEqual(requests, []);
     const actionReply = (kind) => page.waitForResponse(response => {
       const request = response.request();
@@ -1467,11 +1803,11 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
       assert.ok(response.ok(), await response.text());
       return response.json();
     };
-    const history = async (control, kind, expected) => {
+    const history = async (control, kind, expected, readback = null) => {
       const reply = actionReply(kind);
       await page.locator("#" + control + "-button").click();
       assert.ok((await reply).ok());
-      await editingPixels(page, expected);
+      return editingPixels(page, expected, readback);
     };
     const cross = [7, 11, 12, 13, 17];
     const all = Array.from({ length: 25 }, (_, index) => index);
@@ -1508,16 +1844,16 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
     assert.equal(initial.action.radius, 1);
     assert.equal(brush.covered, 5);
     assert.equal(brush.changed, 5);
-    await editingPixels(page, cross);
+    const brushed = await editingPixels(page, cross, sourceReadback);
     await drawShortMark([[0.5, 0.5], [2.5, 0.5]]);
     const handle = await point([0.5, 0.5]);
     assert.equal(await page.evaluate(({ x, y }) =>
       document.elementFromPoint(x, y)?.classList.contains("handle"), handle), true);
     const fill = await gesture("paint-fill", [[0.5, 0.5]]);
     assert.equal(fill.changed, 20);
-    await editingPixels(page, all);
+    const filled = await editingPixels(page, all, sourceReadback);
 
-    await history("undo", "undo", cross);
+    const undone = await history("undo", "undo", cross, sourceReadback);
     await page.locator("#undo-button").click();
     await page.waitForFunction(() => notes.size === 0);
     await editingPixels(page, cross);
@@ -1526,7 +1862,7 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
     await page.locator("#redo-button").click();
     await page.waitForFunction(() => notes.size > 0);
     await editingPixels(page, cross);
-    await history("redo", "redo", all);
+    const redone = await history("redo", "redo", all, sourceReadback);
 
     await history("undo", "undo", cross);
     const discard = actionReply("discard-redo");
@@ -1600,8 +1936,9 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
     await setSegment(9, "Omitted segment", "none");
     assert.equal((await gesture("brush", [[1.5, 1.5]])).changed, 1);
     const exportedMask = all.filter(index => index !== 6);
-    await editingPixels(page, exportedMask);
+    const beforeExport = await editingPixels(page, exportedMask, sourceReadback);
 
+    if (receipts) await receipts.reach(page, "#seg-export");
     const exportResponse = page.waitForResponse(response => new URL(response.url()).pathname === "/seg-export");
     const exported = page.waitForEvent("download");
     await page.locator("#seg-export").click();
@@ -1616,11 +1953,11 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
     const bytes = readFileSync(path);
     assert.equal(bytes.subarray(128, 132).toString("ascii"), "DICM");
     await page.locator("#folder").setInputFiles(folder);
-    await editingPixels(page);
+    const reloaded = await editingPixels(page, [], sourceReadback);
     await page.locator("#acquired-seg-apply").click();
-    await editingPixels(page, all);
+    const importedFirst = await editingPixels(page, all, sourceReadback);
     await step("ArrowRight", 1);
-    await editingPixels(page, exportedMask);
+    const importedSecond = await editingPixels(page, exportedMask, sourceReadback);
 
     const replacement = join(scratch, "replacement");
     mkdirSync(replacement);
@@ -1649,8 +1986,21 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
       releaseReply();
       assert.ok((await settled).ok());
       await page.evaluate(() => new Promise(resolve => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve))));
-      await editingPixels(page);
+      const clearedAfterReplacement = await editingPixels(page, [], replacementReadback);
       assert.equal(await page.locator("#undo-button").isEnabled(), false);
+      if (receipts) {
+        receipts.settle({
+          before: beforeBrush, brush: brushed, fill: filled, undo: undone, redo: redone, clearedAfterReplacement,
+          counts: { brush: brush.changed, fill: fill.changed }, retiredReply: true,
+        }, "#seg-edit-tool");
+        receipts.settle({
+          beforeExport, reloaded, first: importedFirst, second: importedSecond,
+          download: { ok: snapshot.ok(), size: bytes.length, magic: bytes.subarray(128, 132).toString("ascii"),
+            name: file.suggestedFilename(), map: snapshot.headers()["x-ocelli-seg-map"],
+            skipped: snapshot.headers()["x-ocelli-seg-skipped"] },
+          seed: { revision: prior.request.seedRevision, changed: prior.reply.changed },
+        }, "#seg-export");
+      }
     } finally {
       releaseReply();
     }
@@ -1669,12 +2019,35 @@ async function main() {
   try {
     const fixtures = makeSegFixtures(scratch);
     const { chromium } = await loadPlaywright();
+    const runId = process.env.OCELLI_WORKFLOW_RECEIPTS_RUN;
+    if (runId) assert(process.env.OCELLI_SEG_VIEWER, "segmentation receipt needs its pinned release");
     const binary = process.env.OCELLI_SEG_VIEWER || await ensureViewerBinary("release", true);
     const remote = process.argv.includes("--remote-segmentation");
     server = await startViewer(binary, remote ? {
       OCELLI_VIEWER_STUDIES_SERVICE_URL: REMOTE,
       OCELLI_VIEWER_WADO_URI_URL: REMOTE + "/wado",
     } : undefined);
+    let receipts;
+    if (runId) {
+      const { createSegmentationObserver } = await import("./segmentation-case-receipts.mjs");
+      const { observeImagesControl } = await import("./rendered-workflows.mjs");
+      const args = process.argv.slice(2).join(" ");
+      const invocation = new Map([
+        ["", "segmentation/default"], ["--mpr-planar-tier-c", "segmentation/mpr-planar-tier-c"],
+        ["--editing", "segmentation/editing"], ["--surface-acquired", "segmentation/surface-acquired"],
+        ["--rt-acquired", "segmentation/rt-acquired"],
+        ["--surface3d-tier-a", "segmentation/surface3d-tier-a"],
+        ["--remote-segmentation", "segmentation/remote-segmentation"],
+      ]).get(args);
+      const assets = JSON.parse(readFileSync(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8"));
+      const observer = { runId, invocation, binary, viewerUrl: server.url, observeControl: observeImagesControl, assets };
+      if (invocation === "segmentation/surface3d-tier-a") {
+        const { createOpaqueSurfaceObserver } = await import("./opaque-surface-case-receipts.mjs");
+        receipts = await createOpaqueSurfaceObserver(observer);
+      } else {
+        receipts = await createSegmentationObserver(observer);
+      }
+    }
     const tier = ["A", "B", "C"].find(value => process.argv.includes("--mpr-tier-" + value.toLowerCase()));
     const planarTier = ["A", "B", "C"].find(value => process.argv.includes("--mpr-planar-tier-" + value.toLowerCase()));
     const binaryAndContourTier = ["A", "B", "C"].find(value => process.argv.includes("--mpr-binary-contour-tier-" + value.toLowerCase()));
@@ -1686,13 +2059,13 @@ async function main() {
     const editingTier = ["A", "B", "C"].find(value => process.argv.includes("--editing-tier-" + value.toLowerCase()));
     let result;
     if (remote) {
-      result = await remoteSegmentation(server.url, chromium, scratch);
+      result = await remoteSegmentation(server.url, chromium, scratch, receipts);
     } else if (obliqueSurfaceTier) {
       result = await mprOverlay(server.url, chromium, makeObliqueSurfaceFixtures(scratch), obliqueSurfaceTier);
     } else if (planarTier || binaryAndContourTier || colourTier) {
       result = await mprOverlay(server.url, chromium,
         makePlanarFixtures(scratch, Boolean(binaryAndContourTier), Boolean(colourTier)),
-        planarTier ?? binaryAndContourTier ?? colourTier);
+        planarTier ?? binaryAndContourTier ?? colourTier, receipts);
     } else if (solidTier) {
       const testRecovery = process.argv.includes("--surface3d-recovery");
       const testBudget = process.argv.includes("--surface3d-budget");
@@ -1702,14 +2075,17 @@ async function main() {
       assert.ok(!testPeer || solidTier !== "C", "the peer control requires physical 3D display");
       assert.ok(!testUnsupported || (!testBudget && solidTier !== "C"), "the presentation control requires physical 3D and its own selection");
       result = await mprOverlay(
-        server.url, chromium, { ...makeSolidFixtures(scratch, testPeer, testBudget, testUnsupported), testRecovery }, solidTier,
+        server.url, chromium, { ...makeSolidFixtures(scratch, testPeer, testBudget, testUnsupported), testRecovery }, solidTier, receipts,
       );
     } else if (tier) result = await mprOverlay(server.url, chromium, fixtures, tier);
     else if (editingTier) result = await editingWorkflow(server.url, chromium, scratch, editingTier, fixtures.acquired);
-    else if (process.argv.includes("--editing")) result = await editingWorkflow(server.url, chromium, scratch);
+    else if (process.argv.includes("--editing")) result = await editingWorkflow(server.url, chromium, scratch, "C", null, receipts);
     else if (process.argv.includes("--rt-acquired")) {
-      result = await acquiredRtOverlay(server.url, chromium, makeRtFixtures(scratch));
-    } else result = await acquiredOverlay(server.url, chromium, fixtures);
+      result = await acquiredRtOverlay(server.url, chromium, makeRtFixtures(scratch), receipts);
+    } else if (process.argv.includes("--surface-acquired")) {
+      result = await acquiredSurfaceOverlay(server.url, chromium, makePlanarFixtures(scratch).acquired, receipts);
+    } else result = await acquiredOverlay(server.url, chromium, fixtures, receipts);
+    await receipts?.finish();
     console.log(JSON.stringify(result));
   } finally {
     if (server) await stopByPid(server.pid);

@@ -23,7 +23,7 @@ Refuse before any tag or push if one fails:
 3. **`bin/ocelli.sh gate --all` is green at this exact HEAD, including
    `corpus` and `oracle`.** CI runs neither (`DEVIATIONS.md` D-04), and that
    deviation is recorded on the understanding that this gate still runs here.
-   A release is the one moment the GPU tier is not optional.
+   Set up [equipped viewer verification](../WORKFLOW.md#equipped-viewer-verification).
 4. `python3 scripts/verify_ledger.py check-commit HEAD --require-corpus`
    passes. `corpus=absent` is permitted during early development and is **not**
    permitted here.

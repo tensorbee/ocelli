@@ -3,13 +3,14 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { isEntryPoint } from "../../../../tools/bench/src/paths.mjs";
-import { ensureViewerBinary, longEl, shortEl, startViewer, stopViewer } from "../../../../tools/bench/src/viewer_work.mjs";
+import { ensureViewerBinary, longEl, reportedBuild, shortEl, startViewer, stopViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright } from "./aspect.mjs";
 import { startSyntheticDicomweb } from "./dicomweb.mjs";
 import { GPU_ARGS, TIER_C_ARGS } from "./gpu_env.mjs";
@@ -264,10 +265,11 @@ async function settledPixels(page, series, frame, colour) {
   }, colour);
 }
 
-async function assertCapture(page, output, series, frame, colour) {
+async function assertCapture(page, output, series, frame, colour, observeAction) {
   const expected = await settledPixels(page, series, frame, colour);
   assert.deepEqual(expected.size, [3, 1]);
   assert.deepEqual(expected.pixels, colour ? RGB : [0, 128, 255]);
+  await observeAction?.();
   const pending = page.waitForEvent("download");
   await page.getByRole("button", { name: "Capture rendered image" }).click();
   const event = await pending;
@@ -318,7 +320,25 @@ for path in sys.argv[1:]:
 print(json.dumps(results))
 `;
 
-async function assertMarksAndKeyImage(page, url, input, output) {
+function documentSourceIdentity(study, sopClass, sopInstance) {
+  return createHash("sha256").update(JSON.stringify([study, sopClass, sopInstance])).digest("hex");
+}
+
+function savedDocumentDigest(path) {
+  return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
+async function heldDocumentSource(page) {
+  const facts = await page.evaluate(() => {
+    const image = settledLocalCaptureImage(activeViewport());
+    return image && [image.info.studyUid, image.info.sopClassUid, image.info.sopInstanceUid, image.frame];
+  });
+  assert.deepEqual(facts, [STUDY, CT, STUDY + ".1.1", 0], "documents did not use the exact local fixture");
+  const [study, sopClass, sopInstance, frameIndex] = facts;
+  return { identity: documentSourceIdentity(study, sopClass, sopInstance), frameIndex };
+}
+
+async function assertMarksAndKeyImage(page, url, input, output, receipts) {
   const marker = "Synthetic capture review point";
   await page.locator("#tool-text").click();
   const target = await page.evaluate(() => {
@@ -331,6 +351,8 @@ async function assertMarksAndKeyImage(page, url, input, output) {
   await page.keyboard.press("Enter");
   await page.locator("#key-image").click();
 
+  const sourceBefore = receipts && await heldDocumentSource(page);
+  await receipts?.reachDocumentSave(page);
   const [report, keySelection] = await Promise.all([
     page.waitForEvent("download", (event) => event.suggestedFilename().startsWith("ocelli-marks-")),
     page.waitForEvent("download", (event) => event.suggestedFilename().startsWith("ocelli-key-images-")),
@@ -354,20 +376,41 @@ async function assertMarksAndKeyImage(page, url, input, output) {
     assert.deepEqual(doc.references, [[CT, STUDY + ".1.1"]]);
   }
   assert.ok(written[0].text.includes(marker));
+  const documents = receipts && written.map((document, index) => ({
+    sopClass: document.class,
+    sha256: savedDocumentDigest(paths[index]),
+    source: documentSourceIdentity(document.study, ...document.references[0]),
+  }));
 
   await page.goto(url);
   await page.locator("#folder").setInputFiles(input);
   await page.locator("#series-list button").nth(0).click();
   await settledPixels(page, 1, 0, false);
   await page.locator("#documents summary").click();
+  const mark = page.locator(".cell[data-cell='0']").getByText(marker, { exact: true });
+  const key = page.locator("#key-image.active");
+  let before;
+  if (receipts) {
+    before = { marks: await mark.count(), keys: await key.count() };
+    assert.deepEqual(before, { marks: 0, keys: 0 }, "the fresh folder already contains the saved marks or keys");
+  }
+  await receipts?.reach(page, "local-sr-kos-save-reopen");
   const chosen = page.waitForEvent("filechooser");
   await page.getByRole("button", { name: "Load document", exact: true }).click();
   await (await chosen).setFiles(paths);
   await page.locator("#key-image.active").waitFor();
   await page.locator(".cell[data-cell='0']").getByText(marker, { exact: true }).waitFor();
+  if (receipts) {
+    const reopened = paths.map(savedDocumentDigest);
+    const sourceAfter = await heldDocumentSource(page);
+    const after = { marks: await mark.count(), keys: await key.count() };
+    receipts.settle("local-sr-kos-save-reopen", {
+      route: "local-document-reopen", sourceBefore, sourceAfter, documents, reopened, before, after,
+    });
+  }
 }
 
-async function primary(browser, url, input, output) {
+async function primary(browser, url, input, output, receipts) {
   const page = await browser.newPage({ acceptDownloads: true });
   try {
     const captureRequests = [];
@@ -435,7 +478,7 @@ async function primary(browser, url, input, output) {
       window.OffscreenCanvas = window.__f258OriginalCanvas;
       delete window.__f258OriginalCanvas;
     });
-    await assertCapture(page, output, 1, 0, false);
+    await assertCapture(page, output, 1, 0, false, () => receipts?.reach(page, "local-mono-and-rgb-exact-capture"));
     await page.locator("#series-list button").nth(1).click();
     await page.waitForFunction(() => Number(activeViewport()?.paintedImage?.info?.seriesNumber) === 2);
     await page.locator("#scrub").evaluate((input) => {
@@ -445,15 +488,17 @@ async function primary(browser, url, input, output) {
     await assertCapture(page, output, 2, 1, true);
     assert.equal(captureRequests.length, 1);
     assert.equal(downloads, 2);
+    receipts?.settle("local-mono-and-rgb-exact-capture", { route: "local-stack-canvas-2d" });
     await page.locator("#series-list button").nth(0).click();
     await settledPixels(page, 1, 0, false);
-    await assertMarksAndKeyImage(page, url, input, output);
+    await assertMarksAndKeyImage(page, url, input, output, receipts);
   } finally {
     await page.close();
   }
 }
 
-async function chooseDocument(page, bytes) {
+async function chooseDocument(page, bytes, observeAction) {
+  await observeAction?.();
   const fileChooser = page.waitForEvent("filechooser");
   await page.getByRole("button", { name: "Load document", exact: true }).click();
   await (await fileChooser).setFiles({ name: "presentation.dcm", mimeType: "application/dicom", buffer: bytes });
@@ -470,7 +515,7 @@ function canvasRaster(locator) {
   });
 }
 
-async function appliedPresentation(browser, page, url, input, output) {
+async function appliedPresentation(browser, page, url, input, output, receipts) {
   await page.goto(url);
   await page.locator("#folder").setInputFiles(input);
   const original = await settledPixels(page, 7, 0, false);
@@ -500,7 +545,7 @@ async function appliedPresentation(browser, page, url, input, output) {
     await route.fulfill({ response });
   }, { times: 1 });
   try {
-    await chooseDocument(page, presentationState());
+    await chooseDocument(page, presentationState(), () => receipts?.reach(page, "gsps-local-apply-capture-clear"));
     await pending;
     assert.equal(await tool.isEnabled(), true, "a pending presentation leaves the visible local frame editable");
     assert.equal(await overlay.count(), 0);
@@ -646,6 +691,7 @@ async function appliedPresentation(browser, page, url, input, output) {
   await chooseDocument(page, presentationState());
   await page.getByText("Applied the presentation state.", { exact: true }).waitFor();
   assert.deepEqual(await canvasRaster(fit.locator("canvas")), { extent: [2, 2], pixels: [255, 170, 85, 0] });
+  receipts?.settle("gsps-local-apply-capture-clear", { route: "local-gsps-canvas-2d" });
 }
 
 function freePort() {
@@ -774,7 +820,7 @@ async function remotePresentationLifecycle(browser, url, input) {
   }
 }
 
-async function remoteCaptureBrowser(binary, input, output) {
+async function remoteCaptureBrowser(binary, input, output, receipts) {
   const port = await freePort();
   const origin = "http://127.0.0.1:" + port;
   const upstream = await startSyntheticDicomweb({
@@ -787,6 +833,7 @@ async function remoteCaptureBrowser(binary, input, output) {
       OCELLI_VIEWER_WADO_URI_URL: upstream.url + "/wado",
     });
     try {
+      await bindReceiptServer(receipts, viewer.url);
       const { chromium } = await loadPlaywright();
       const browser = await chromium.launch();
       try {
@@ -853,6 +900,7 @@ async function remoteCaptureBrowser(binary, input, output) {
         assert.notDeepEqual(shown.pixels, first.pixels);
         assert.deepEqual(shown.extent, first.extent);
 
+        await receipts?.reach(page, "remote-stack-exact-capture");
         const chosen = page.waitForEvent("download");
         await page.getByRole("button", { name: "Capture rendered image" }).click();
         const file = await chosen;
@@ -873,13 +921,26 @@ async function remoteCaptureBrowser(binary, input, output) {
         }]);
         assert.equal(downloads, 1);
 
+        let provider;
+        if (receipts) {
+          const workers = page.workers().filter(worker => new URL(worker.url()).pathname === "/render-worker.js");
+          for (const worker of workers) {
+            assert.deepEqual(await worker.evaluate(() => globalThis.__ocelliWorkerCounters()), {
+              adapterRequests: 0, webglContextAttempts: 0,
+            });
+          }
+          assert.equal(workers.length, 1);
+          provider = { renderers: workers.length, adapterAttempts: 0, webglAttempts: 0, revision: shown.revision };
+        }
         await page.locator("#remote-local").click();
         await page.waitForFunction(() => !activeViewport()?.remoteDisplayed);
         await page.close();
         await remotePresentationLifecycle(browser, viewer.url, input);
+        if (receipts) receipts.settle("remote-stack-exact-capture", provider);
       } finally {
         await browser.close();
       }
+      await receipts?.verify();
     } finally {
       await stopViewer(viewer.child);
     }
@@ -897,6 +958,7 @@ print(json.dumps({
     "extent": [ds.Columns, ds.Rows],
     "pixels": ds.pixel_array.flatten().tolist(),
     "study": str(ds.StudyInstanceUID),
+    "sopClass": str(ds.SOPClassUID),
     "sources": [[str(i.ReferencedSOPClassUID), str(i.ReferencedSOPInstanceUID)]
         for i in ds.SourceImageSequence]
 }))
@@ -924,13 +986,14 @@ async function shownVolumeRaster(page) {
 }
 
 export async function expectVolumeCapture(page, output, expectedInstances, {
-  study = "2.25.25500", series = "2.25.25501", nonconstant = true,
+  study = "2.25.25500", series = "2.25.25501", nonconstant = true, observeAction, observeDownload,
 } = {}) {
   await page.waitForFunction(() => settledVolumeCapture(activeViewport()));
   const shown = await shownVolumeRaster(page);
   if (nonconstant) assert.ok(new Set(shown.pixels).size > 1, "the volume raster is nonconstant");
   const target = page.getByRole("button", { name: "Capture rendered image" });
   if (!(await target.isVisible())) await page.locator("#documents summary").click();
+  await observeAction?.();
   const requested = page.waitForEvent("download");
   await target.click();
   const file = await requested.catch(async (error) => {
@@ -949,12 +1012,57 @@ export async function expectVolumeCapture(page, output, expectedInstances, {
   assert.deepEqual(result.pixels, shown.pixels);
   assert.equal(result.study, study);
   assert.deepEqual(result.sources, expectedInstances.map((instance) => [CT, series + "." + instance]));
+  if (observeDownload) {
+    const bytes = readFileSync(path);
+    const hash = data => createHash("sha256").update(data).digest("hex");
+    await observeDownload({ format: bytes.toString("ascii", 128, 132), fileSha256: hash(bytes),
+      study: result.study, sources: result.sources, sopClass: result.sopClass, extent: result.extent,
+      visiblePixels: hash(Buffer.from(shown.pixels)), encodedPixels: hash(Buffer.from(result.pixels)),
+      sampleCount: result.pixels.length });
+  }
   return shown;
 }
 
 const VOLUME_INSTANCES = [1, 2, 3, 4, 5, 6, 7, 8];
 
-async function remoteVolumeCaptureBrowser(binary, input, output) {
+async function remoteVolumeOwner(page) {
+  return page.evaluate(() => {
+    const view = activeViewport(), remote = view?.mprRemote;
+    const caps = view?.mprCanvas;
+    if (!remote?.shown || !remote.cohort?.ready || !settledVolumeCapture(view) ||
+        !caps?.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return null;
+    const { studyUid, seriesUid, instanceUid } = remote.source.identity;
+    return { viewport: view.cell, generation: view.mprGeneration, series: remote.cohort.series,
+      residency: view.mprResidency, revision: view.mprCaptureSent, gpu: view.mprGpu,
+      mode: view.mprShownSnap.mode, remote: [studyUid, seriesUid, instanceUid] };
+  });
+}
+
+async function captureRemoteVolumeFrame(page, output, source, receipts) {
+  if (!receipts) return expectVolumeCapture(page, output, VOLUME_INSTANCES);
+  let owner, binding;
+  const pixels = await expectVolumeCapture(page, output, VOLUME_INSTANCES, {
+    async observeAction() {
+      owner = await remoteVolumeOwner(page);
+      assert(owner, "the shown capture does not own a settled DICOMweb volume");
+      const workers = page.workers().filter(worker => new URL(worker.url()).pathname === "/volume-worker.js");
+      assert.equal(workers.length, 1);
+      const { viewport, generation, series, residency } = owner;
+      binding = await workers[0].evaluate(address => globalThis.__f262RayProvider?.(address) ?? null,
+        { viewport, generation, series, residency });
+      if (source.length === 0) await receipts.reach(page, "dicomweb-volume-axial-ray-dicom");
+    },
+    async observeDownload(download) {
+      assert.deepEqual(await remoteVolumeOwner(page), owner, "the presented source changed during capture");
+      const replies = await page.evaluate(() => window.__f262RemoteVolumeCaptures);
+      assert.equal(replies.length, source.length + 1);
+      source.push({ owner, binding, reply: replies.at(-1), download });
+    },
+  });
+  return pixels;
+}
+
+async function remoteVolumeCaptureBrowser(binary, input, output, receipts) {
   const tier = process.env.OCELLI_F258_TIER || "A";
   assert.ok(tier === "A" || tier === "B", "remote ray capture requires an equipped GPU tier");
   const port = await freePort();
@@ -972,6 +1080,7 @@ async function remoteVolumeCaptureBrowser(binary, input, output) {
       OCELLI_VIEWER_WADO_URI_URL: upstream.url + "/wado",
     });
     try {
+      await bindReceiptServer(receipts, viewer.url);
       const { chromium } = await loadPlaywright();
       const webgl = [
         "--use-gl=angle", process.platform === "darwin" ? "--use-angle=metal" : "--use-angle=vulkan",
@@ -979,7 +1088,27 @@ async function remoteVolumeCaptureBrowser(binary, input, output) {
       ];
       const browser = await chromium.launch({ args: tier === "B" ? webgl : GPU_ARGS });
       try {
-        const { page, adapter } = await setup(browser, viewer.url, input, tier === "B");
+        const { page, adapter } = await setup(browser, viewer.url, input, tier === "B", false,
+          receipts ? { verifyWorker: source => receipts.verifyVolumeWorker(source) } : null);
+        const captures = [];
+        if (receipts) await page.evaluate(() => {
+          window.__f262RemoteVolumeCaptures = [];
+          const NativeWorker = window.Worker;
+          window.Worker = class extends NativeWorker {
+            constructor(url, options) {
+              super(url, options);
+              if (new URL(url, document.baseURI).pathname !== "/volume-worker.js") return;
+              this.addEventListener("message", ({ data }) => {
+                if (data?.kind !== "capture") return;
+                const { id, ok, viewport, generation, residencyId, revision, publication, width, height } = data;
+                window.__f262RemoteVolumeCaptures.push({
+                  id, ok, viewport, generation, residency: residencyId, revision, publication,
+                  extent: [width, height], type: data.blob?.type, keys: Object.keys(data).sort(),
+                });
+              });
+            }
+          };
+        });
         await page.locator("#source-dicomweb").click();
         for (const identity of [study, series, series + ".1"]) {
           await page.locator("#remote-list button", { hasText: identity }).click();
@@ -990,20 +1119,22 @@ async function remoteVolumeCaptureBrowser(binary, input, output) {
         await page.waitForFunction(() => settledVolumeCapture(activeViewport()) &&
           activeViewport().mprRemote?.shown && activeViewport().mprShownSnap.mode === "axial");
         assert.equal(observedTier(adapter), tier, JSON.stringify(adapter));
-        await expectVolumeCapture(page, output, VOLUME_INSTANCES);
+        await captureRemoteVolumeFrame(page, output, captures, receipts);
         await mode(page, "ray");
         await page.waitForFunction(() => settledVolumeCapture(activeViewport()) &&
           activeViewport().mprShownSnap.mode === "ray");
-        const fit = await expectVolumeCapture(page, output, VOLUME_INSTANCES);
+        const fit = await captureRemoteVolumeFrame(page, output, captures, receipts);
         await drag(page, 57, 25);
         await page.waitForFunction(() => settledVolumeCapture(activeViewport()) &&
           activeViewport().mprRayFacts?.azimuthDeg !== 0);
-        const orbit = await expectVolumeCapture(page, output, VOLUME_INSTANCES);
+        const orbit = await captureRemoteVolumeFrame(page, output, captures, receipts);
         assert.notDeepEqual(orbit.pixels, fit.pixels);
+        if (receipts) receipts.settle("dicomweb-volume-axial-ray-dicom", { captures, devices: adapter, tier: observedTier(adapter) });
         console.log("F-258 DICOMweb MPR and changed ray camera matched the actual Tier " + tier + " canvas and held sources.");
       } finally {
         await browser.close();
       }
+      await receipts?.verify();
     } finally {
       await stopViewer(viewer.child);
     }
@@ -1059,7 +1190,7 @@ async function refuseLateVolumeResize(page, output) {
   }
 }
 
-async function volumeCaptureBrowser(binary, input, output) {
+async function volumeCaptureBrowser(binary, input, output, receipts) {
   const { chromium } = await loadPlaywright();
   const tier = process.env.OCELLI_F258_TIER || "A";
   const webgl = [
@@ -1068,6 +1199,7 @@ async function volumeCaptureBrowser(binary, input, output) {
   ];
   const server = await startViewer(binary);
   try {
+    await bindReceiptServer(receipts, server.url);
     const browser = await chromium.launch({ args: tier === "C" ? TIER_C_ARGS : tier === "B" ? webgl : GPU_ARGS });
     try {
       const { page, adapter } = await setup(browser, server.url, input, tier === "B", tier === "B");
@@ -1103,7 +1235,13 @@ async function volumeCaptureBrowser(binary, input, output) {
 
       await mode(page, "axial");
       await page.waitForFunction(() => settledVolumeCapture(activeViewport()) && activeViewport().mprShownSnap.mode === "axial");
-      const first = await expectVolumeCapture(page, output, all);
+      const first = await expectVolumeCapture(page, output, all, {
+        observeAction: () => receipts?.reach(page, "local-volume-exact-capture"),
+      });
+      const provider = receipts && await page.evaluate(() => {
+        const vp = activeViewport();
+        return { admittedGpu: vp.mprGpu, mode: vp.mprShownSnap.mode, source: vp.mprRemote ? "dicomweb" : "local" };
+      });
       const canvas = page.locator(".cell.active .mpr-plane");
       const axialIndex = await page.evaluate(() => activeViewport().mprShownSnap.index);
       await canvas.hover();
@@ -1209,11 +1347,20 @@ async function volumeCaptureBrowser(binary, input, output) {
       assert.ok(replies.every((reply, i) => i === 0 || reply.publication >= replies[i - 1].publication));
       assert.ok(replies.at(-1).publication > replies.at(-2).publication);
       console.log("F-258 Tier " + tier + " volume captures matched the actual canvas and held sources.");
+      if (receipts) receipts.settle("local-volume-exact-capture", { ...provider, tier: observedTier(adapter) });
     } finally {
       await browser.close();
     }
+    await receipts?.verify();
   } finally {
     await stopViewer(server.child);
+  }
+}
+
+async function bindReceiptServer(receipts, url) {
+  if (receipts) {
+    assert.equal(await reportedBuild(url), "release");
+    await receipts.bind(url);
   }
 }
 
@@ -1232,19 +1379,36 @@ async function main() {
       writeFileSync(join(input, "mono.dcm"), sourceImage(1, false));
       writeFileSync(join(input, "rgb.dcm"), sourceImage(2, true));
     }
+    const runId = process.env.OCELLI_WORKFLOW_RECEIPTS_RUN;
+    if (runId) assert(process.env.F258_VIEWER_BINARY && process.env.OCELLI_PYTHON, "receipt mode needs pinned release and Python artifacts");
     const binary = process.env.F258_VIEWER_BINARY || await ensureViewerBinary("release", true);
+    let receipts;
+    if (runId) {
+      const mode = process.argv.slice(2);
+      const invocation = new Map([
+        ["", "default"], ["--gsps-browser", "gsps-browser"], ["--remote-capture", "remote-capture"], ["--volume-capture", "volume-capture"],
+        ["--remote-volume-capture", "remote-volume-capture"],
+      ]).get(mode.join(" "));
+      assert(invocation && mode.length <= 1, "unsupported Documents receipt invocation");
+      const { createDocumentsObserver, assetsFromEnvironment } = await import("./documents-case-receipts.mjs");
+      const { observeImagesControl } = await import("./rendered-workflows.mjs");
+      receipts = createDocumentsObserver(runId, "documents/" + invocation, binary, observeImagesControl, assetsFromEnvironment());
+    }
     if (volume || remoteVolume) {
       writeFixture(input);
-      if (remoteVolume) await remoteVolumeCaptureBrowser(binary, input, output);
-      else await volumeCaptureBrowser(binary, input, output);
+      if (remoteVolume) await remoteVolumeCaptureBrowser(binary, input, output, receipts);
+      else await volumeCaptureBrowser(binary, input, output, receipts);
+      await receipts?.finish();
       return;
     }
     if (remoteCapture) {
-      await remoteCaptureBrowser(binary, input, output);
+      await remoteCaptureBrowser(binary, input, output, receipts);
+      await receipts?.finish();
       return;
     }
     const server = await startViewer(binary);
     try {
+      await bindReceiptServer(receipts, server.url);
       if (process.argv.includes("--gsps-native")) {
         await assertNativePresentation(server.url);
         return;
@@ -1254,19 +1418,21 @@ async function main() {
       try {
         if (gspsBrowser) {
           const page = await browser.newPage({ acceptDownloads: true });
-          try { await appliedPresentation(browser, page, server.url, input, output); }
+          try { await appliedPresentation(browser, page, server.url, input, output, receipts); }
           finally { await page.close(); }
           console.log("F-258 applied, captured and cleared the GSPS view while preserving base pixels and refusing stale or mismatched state.");
         } else {
-          await primary(browser, server.url, input, output);
+          await primary(browser, server.url, input, output, receipts);
           console.log("F-258 verified the local monochrome and RGB captures and reopened the saved mark and key image on their source.");
         }
       } finally {
         await browser.close();
       }
+      await receipts?.verify();
     } finally {
       await stopViewer(server.child);
     }
+    await receipts?.finish();
   } finally {
     rmSync(input, { recursive: true, force: true });
     rmSync(output, { recursive: true, force: true });

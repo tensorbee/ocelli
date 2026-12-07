@@ -59,6 +59,7 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import http from "node:http";
 import { fileURLToPath } from "node:url";
@@ -668,6 +669,11 @@ async function dragBy(page, dx, dy) {
 async function main() {
   const binary = process.env.F202_VIEWER_BINARY;
   if (!binary) throw new Error("F202_VIEWER_BINARY must name the separately built normal viewer");
+  const maskRun = process.env.OCELLI_WORKFLOW_REMOTE_MASK_RUN;
+  if (maskRun) assert.equal(binary, process.env.OCELLI_WORKFLOW_RECEIPTS_BINARY);
+  const masks = maskRun && await import("./remote-mask-case-receipts.mjs");
+  const releaseRun = process.env.OCELLI_WORKFLOW_REMOTE_RELEASE_RUN;
+  const releaseAdapter = releaseRun && await import("./remote-worker-release-case-receipts.mjs");
   const port = await freePort(), origin = `http://127.0.0.1:${port}`;
   // The armed server's page origin is allocated before the upstream, whose
   // CORS answers both relay origins.
@@ -687,11 +693,16 @@ async function main() {
   try {
     viewer = await startViewer(binary, { OCELLI_PORT: String(nativePort),
       OCELLI_VIEWER_STUDIES_SERVICE_URL: upstream.url, OCELLI_VIEWER_WADO_URI_URL: upstream.url + "/wado" });
+    const releaseReceipt = releaseAdapter && await releaseAdapter.createRemoteWorkerReleaseReceipt({ runId: releaseRun,
+      viewerUrl: origin, binary, assets: JSON.parse(await readFile(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8")) });
+    const maskReceipt = masks && await masks.createRemoteMaskObserver({ runId: maskRun, invocation: "worker/default",
+      viewerUrl: origin, binary, assets: JSON.parse(await readFile(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8")) });
     const { chromium } = await loadPlaywright(); browser = await chromium.launch();
     const page = await newRemoteObservationPage(browser, { viewport: { width: 1100, height: 800 } });
     page.setDefaultTimeout(30000);
     const errors = [];
     page.on("pageerror", (error) => { errors.push(error.message); console.error("page error", error.message); });
+    maskReceipt?.listen(page);
     await page.goto(origin);
     await installPageInboundWrap(page);
     await page.click("#source-dicomweb");
@@ -1363,6 +1374,8 @@ async function main() {
     // the toolbar whatever the pair's press history.
     const toggleActive = () => page.evaluate(() =>
       document.getElementById("toggle-overlays").classList.contains("active"));
+    await maskReceipt?.paint(page);
+    await maskReceipt?.reach(page);
     await page.click("#toggle-overlays");
     await page.waitForFunction(() => {
       const canvas = activeViewport().dom.remoteWrap.querySelector("canvas");
@@ -1376,6 +1389,7 @@ async function main() {
     assert.equal(await toggleActive(), false, "the overlay toggle reads off");
     assert.deepEqual(await remotePixels(page), [0, 64, 128, 255],
       "frame 0 draws unmasked with the toggle off");
+    await maskReceipt?.paint(page);
     await page.locator("#scrub").focus();
     await page.keyboard.press("ArrowRight");
     await page.waitForFunction(() => remoteOwner?.publishedFrame === 1
@@ -1383,11 +1397,13 @@ async function main() {
     assert.equal(await toggleActive(), false, "the toggle still reads off on the fresh frame");
     assert.deepEqual(await remotePixels(page), [0, 64, 128, 255],
       "the fresh non-resident frame draws unmasked with the toggle off");
+    await maskReceipt?.paint(page);
     await page.keyboard.press("ArrowLeft");
     await page.waitForFunction(() => remoteOwner?.publishedFrame === 0);
     assert.equal(await toggleActive(), false, "the toggle still reads off after the return");
     assert.deepEqual(await remotePixels(page), [0, 64, 128, 255],
       "the resident return draws unmasked with the toggle off");
+    await maskReceipt?.paint(page);
     // The block leaves the state it found: the toggle pressed back on and
     // read on before the AC15 arm below, so that case's re-display is a
     // masked stage whose drawn pixels answer the armed tamper, not the
@@ -1405,6 +1421,7 @@ async function main() {
     assert.equal(await toggleActive(), true, "the overlay toggle reads on again");
     assert.deepEqual(await remotePixels(page), [255, 64, 128, 255],
       "the resident frame's settled draw re-applies the mask with the toggle on");
+    await maskReceipt?.paint(page);
 
     // AC15. An omitted mask buffer on a new frame message leaves the new
     // frame unmasked: the re-display restages again and decodes frame 0,
@@ -1869,8 +1886,10 @@ async function main() {
       await state(vpage, SHOWN);
       await vpage.waitForFunction(() => remoteOwner?.publishedFrame === 0
         && remoteOwner?.publishedFacts !== null && remoteOwner?.publishedFacts !== undefined);
+      if (releaseReceipt) await releaseReceipt.reach(vpage, renderWorker, await remotePixels(vpage));
       await vpage.click("#remote-local");
       await state(vpage, IDLE);
+      if (releaseReceipt) await releaseReceipt.complete(vpage, renderWorker);
       await vpage.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy);
       assert.deepEqual(await localCanvasBytes(vpage), beforeBytes,
         "the handback did not repaint the local image byte-for-byte");
@@ -1957,7 +1976,9 @@ async function main() {
       }
 
       assert.deepEqual(vErrors, []);
+      if (releaseReceipt) await releaseReceipt.finish();
     } finally { await sliceV.close(); }
+    await maskReceipt?.finish(upstream.requests);
   } finally {
     try { if (browser) await browser.close(); }
     finally {

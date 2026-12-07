@@ -93,14 +93,15 @@
 // chooseWindow, currentImage and notes among them, are not repeated here.
 /* global setTool, setLayout, windowInfo, positions, volumeWorker, remoteOwner,
    volumeLayout, volumeProbePixel, volumeRequestProbe, volumeSendResize, volumeSchedule,
-   OffscreenCanvas, requestAnimationFrame, PerformanceObserver */
+   OffscreenCanvas, requestAnimationFrame, PerformanceObserver,
+   cells, residencyHandleOf, requireExport */
 
 import { newRemoteObservationPage } from "./dicomweb.mjs";
 import { expectVolumeCapture } from "./documents.mjs";
 import { choosePicker } from "./select-picker.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
-import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -477,7 +478,7 @@ async function waitBetweenSlicesFacts(page, mode, index) {
 }
 
 async function waitBetweenSlicesByte(page, expected) {
-  await page.waitForFunction((grey) => {
+  const result = await page.waitForFunction((grey) => {
     const plane = document.querySelector('.cell[data-cell="0"] .mpr-plane');
     if (!plane?.width || !plane.height) return false;
     const copy = document.createElement("canvas");
@@ -486,8 +487,10 @@ async function waitBetweenSlicesByte(page, expected) {
     const context = copy.getContext("2d");
     context.drawImage(plane, Math.floor(plane.width / 2), Math.floor(plane.height / 2), 1, 1, 0, 0, 1, 1);
     const pixel = context.getImageData(0, 0, 1, 1).data;
-    return pixel[0] === grey && pixel[1] === grey && pixel[2] === grey && pixel[3] === 255;
+    return pixel[0] === grey && pixel[1] === grey && pixel[2] === grey && pixel[3] === 255
+      ? Array.from(pixel) : null;
   }, expected);
+  try { return await result.jsonValue(); } finally { await result.dispose(); }
 }
 
 async function setBetweenSlicesPosition(page, position, index) {
@@ -583,33 +586,80 @@ async function betweenSlicesToolAdmission(page, cell, position) {
   await waitBetweenSlicesByte(page, 191);
 }
 
-async function betweenSlicesLifecycle(page, cell, toggle, position) {
+async function betweenLifecycleObserver(page, cell, channelName, url, receiptRun) {
+  const { observeImagesControl } = await import("./rendered-workflows.mjs");
+  const { betweenLifecycleControl, emitBetweenLifecycle } = await import("./between-lifecycle-case-receipts.mjs");
+  const control = await observeImagesControl(page, url, cell, betweenLifecycleControl);
+  const state = async () => {
+    const source = await page.evaluate(() => {
+      const view = viewports[0];
+      const owner = window.volumeFusionSource(view);
+      const canvas = view.mprCanvas;
+      const cell = canvas.closest(".cell");
+      const readout = cell.querySelector("[data-between-slices-readout]");
+      const position = cell.querySelector("[data-between-slices-position]");
+      const toggle = cell.querySelector("[data-between-slices]");
+      const copy = document.createElement("canvas");
+      copy.width = copy.height = 1;
+      const context = copy.getContext("2d");
+      context.drawImage(canvas, Math.floor(canvas.width / 2), Math.floor(canvas.height / 2), 1, 1, 0, 0, 1, 1);
+      return {
+        identity: { viewport: view.cell, generation: owner?.generation, series: owner?.series,
+          residency: owner?.residencyId },
+        local: document.querySelector("#source-folder").classList.contains("active") &&
+          !!owner?.localRecord && !view.remoteDisplayed,
+        uid: owner?.identity?.seriesUid,
+        visible: canvas.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }),
+        readout: readout.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) ? readout.textContent : null,
+        checked: toggle.checked,
+        position: toggle.checked ? Number(position.value) : null,
+        extent: [canvas.width, canvas.height],
+        rgba: Array.from(context.getImageData(0, 0, 1, 1).data),
+      };
+    });
+    const fingerprint = await planeFingerprint(page, 0);
+    const provider = await readMprProvider(page, channelName, source.identity);
+    return { ...source, fingerprint, provider };
+  };
+  return { state, finish: witness => emitBetweenLifecycle({ ...receiptRun, url }, control, witness) };
+}
+
+async function betweenSlicesLifecycle(page, cell, toggle, position, observe = null) {
   const readout = cell.locator("[data-between-slices-readout]");
   const viewport = page.viewportSize();
   const heldReadout = await readout.textContent();
   const heldBitmap = await planeFingerprint(page, 0);
   const heldExtent = await cell.locator(".mpr-plane").evaluate((canvas) => [canvas.width, canvas.height]);
+  const before = observe && await observe.state();
   await clearLog(page);
-  await page.evaluate(() => {
+  await page.evaluate(witness => {
     const worker = volumeWorker;
     const original = worker.postMessage;
     worker.postMessage = function refuseOnePlane(message, transfer) {
       if (message.kind === "plane" && message.mode === 5 && message.index === 1.5) {
         worker.postMessage = original;
+        if (witness) window.__f262BetweenInjected = { id: message.id, viewport: message.viewport,
+          generation: message.generation, series: message.series, originalIndex: message.index };
         return original.call(this, { ...message, index: -0.5 }, transfer);
       }
       return original.call(this, message, transfer);
     };
-  });
+  }, Boolean(observe));
   await position.evaluate((input) => {
     input.valueAsNumber = 1.5;
     input.dispatchEvent(new window.Event("input", { bubbles: true }));
   });
-  await waitVolumeStatus(page, "plane", false, "plane-out-of-range");
+  const refusal = await waitVolumeStatus(page, "plane", false, "plane-out-of-range");
   await page.waitForFunction(() => document.querySelector('.cell[data-cell="0"] [data-between-slices-position]').value === "0.5");
   assert.equal(await statusText(page), "The volume route refused: plane-out-of-range.");
   assert.equal(await readout.textContent(), heldReadout);
   assert.equal(await planeFingerprint(page, 0), heldBitmap);
+  const refused = observe && await observe.state();
+  const injection = observe && await page.evaluate(id => {
+    const captured = window.__f262BetweenInjected;
+    const sent = window.__log.find(({ dir, m }) => dir === "out" && m.id === id && m.kind === "plane")?.m;
+    return captured && { ...captured, sentIndex: sent?.index };
+  }, refusal.id);
 
   await clearLog(page);
   await page.setViewportSize({ width: viewport.width - 280, height: viewport.height - 180 });
@@ -620,6 +670,7 @@ async function betweenSlicesLifecycle(page, cell, toggle, position) {
   }, heldExtent);
   await waitBetweenSlicesByte(page, 191);
   assert.equal(await readout.textContent(), heldReadout);
+  const resized = observe && await observe.state();
 
   await clearLog(page);
   await page.locator("#tool-wl").click();
@@ -637,10 +688,12 @@ async function betweenSlicesLifecycle(page, cell, toggle, position) {
   assert.equal(await readout.textContent(), heldReadout);
   assert.deepEqual(await planeMessages(page), [], "a window change reuses the held fractional plane");
 
+  const windowed = observe && await observe.state();
   const retried = await setBetweenSlicesPosition(page, position, 1.5);
   assert.deepEqual(retried.acquired, { spatialIndex: 1.5, origin: [11, 13, 15], slicePositionMm: 15 });
   // Stored 102.5 at this midpoint gives modality 105 and (0.5 + 4/28) * 255.
   await waitBetweenSlicesByte(page, 164);
+  const retriedRaster = observe && await observe.state();
   await page.evaluate(() => {
     const original = window.volumeReply;
     window.volumeReply = function holdOldFacts(reply, worker) {
@@ -648,6 +701,8 @@ async function betweenSlicesLifecycle(page, cell, toggle, position) {
         window.__deliverOldBetweenSlicesFacts = () => {
           window.volumeReply = original;
           original.call(this, reply, worker);
+          return { viewport: reply.viewport, generation: reply.generation, residency: reply.residencyId,
+            index: reply.acquired.spatialIndex };
         };
         return;
       }
@@ -666,10 +721,21 @@ async function betweenSlicesLifecycle(page, cell, toggle, position) {
   assert.notEqual(current.generation, retried.generation);
   await waitBetweenSlicesByte(page, 223);
   const currentBitmap = await planeFingerprint(page, 0);
-  await page.evaluate(() => window.__deliverOldBetweenSlicesFacts());
+  const replacement = observe && await observe.state();
+  const oldFacts = await page.evaluate(() => window.__deliverOldBetweenSlicesFacts());
   assert.equal(await toggle.isChecked(), false);
   assert.equal(await readout.isVisible(), false);
   assert.equal(await planeFingerprint(page, 0), currentBitmap);
+  if (observe) {
+    const after = await observe.state();
+    await observe.finish({ before, refused, resized, windowed, retried: retriedRaster, replacement, after, oldFacts, injection,
+      execution: { rendererSelection: "explicit-cpu", refusal: "test-injected-wire-index" },
+      refusal: { kind: refusal.kind, id: refusal.id, ok: refusal.ok, name: refusal.name },
+      window: { centre: windowCommand.centre, width: windowCommand.width },
+      retryWire: { id: retried.id, kind: retried.kind, ok: retried.ok, viewport: retried.viewport,
+        generation: retried.generation, residency: retried.residencyId, index: retried.acquired.spatialIndex },
+      retryGeometry: retried.acquired });
+  }
 }
 
 async function betweenSlicesNonuniform(page, cell, toggle) {
@@ -1324,13 +1390,16 @@ async function betweenSlicesGpuRecovery(url, chromium) {
   }
 }
 
+const hostedCpu = process.env.OCELLI_F262_HOSTED_MPR_CPU;
+const ordinaryMprArgs = hostedCpu === "1" ? TIER_C_ARGS : GPU_ARGS;
+const defaultMprArgs = hostedCpu === "1" ? TIER_C_ARGS : [];
+
 const BETWEEN_WEBGL_ARGS = [
   "--use-gl=angle", process.platform === "darwin" ? "--use-angle=metal" : "--use-angle=vulkan",
   "--ignore-gpu-blocklist",
 ];
 
-const BETWEEN_WEBGL_WRAP = `
-Object.defineProperty(self.navigator, "gpu", { value: undefined });
+const OBSERVE_WEBGL_RENDERER = `
 (() => {
   const get = self.OffscreenCanvas.prototype.getContext;
   self.OffscreenCanvas.prototype.getContext = function (kind, ...args) {
@@ -1345,7 +1414,9 @@ Object.defineProperty(self.navigator, "gpu", { value: undefined });
 })();
 `;
 
-async function betweenSlicesSpatialOrder(url, chromium, tier = "C", captureOutput = null) {
+const BETWEEN_WEBGL_WRAP = 'Object.defineProperty(self.navigator, "gpu", { value: undefined });\n' + OBSERVE_WEBGL_RENDERER;
+
+async function betweenSlicesSpatialOrder(url, chromium, tier = "C", captureOutput = null, receiptRun = null) {
   const folder = mkdtempSync(join(tmpdir(), "ocelli-f261-fractional-"));
   const args = { A: GPU_ARGS, B: BETWEEN_WEBGL_ARGS, C: TIER_C_ARGS }[tier];
   const browser = await chromium.launch({ args });
@@ -1357,11 +1428,16 @@ async function betweenSlicesSpatialOrder(url, chromium, tier = "C", captureOutpu
     page.on("console", (message) => {
       if (message.text().startsWith("[gpucount] ")) gpu.push(message.text());
     });
+    const channelName = receiptRun && "f262-local-between-" + receiptRun.runId;
+    const receipts = receiptRun && await fractionalMprObserver(receiptRun, url, "local");
     await page.route("**/volume-worker.js", async (route) => {
       const response = await route.fetch();
       const prefix = tier === "B" ? BETWEEN_WEBGL_WRAP : "";
       const publicationControl = `(${lateBetweenSlicesControl.toString()})(${verifyC});\n`;
-      await route.fulfill({ response, body: prefix + GPU_COUNT_WRAP + publicationControl + await response.text() });
+      const source = await response.text();
+      receipts?.verifyWorker(source);
+      await route.fulfill({ response, body: prefix + GPU_COUNT_WRAP + publicationControl + source +
+        (receipts ? mprReceiptProbeScript(channelName) : "") });
     });
     const cell = page.locator('.cell[data-cell="0"]');
     const toggle = cell.locator("[data-between-slices]");
@@ -1376,7 +1452,8 @@ async function betweenSlicesSpatialOrder(url, chromium, tier = "C", captureOutpu
       }
       await mode(page, 0, "acquired");
       await waitBetweenSlicesFacts(page, 0, 0);
-      await waitBetweenSlicesByte(page, 223);
+      const initialRgba = await waitBetweenSlicesByte(page, 223);
+      let fractionalStart;
       if (series === 1) {
         const bound = (await log(page)).find(({ dir, m }) => dir === "in" && m.kind === "status" && m.ok && m.viewport === 0 && m.gpu === (tier === "C" ? 0 : 1));
         assert.ok(bound, `the actual volume worker binds its tier ${tier} canvas`);
@@ -1388,6 +1465,10 @@ async function betweenSlicesSpatialOrder(url, chromium, tier = "C", captureOutpu
         if (tier === "C") assert.ok(gpu.every((line) => !line.endsWith(" resolved")), JSON.stringify(gpu));
         assert.equal(await toggle.isEnabled(), true);
         if (captureOutput) await expectFractionalCapture(page, captureOutput, 1, [1]);
+        if (receipts) {
+          await receipts.reach(page, cell);
+          fractionalStart = await mprReceiptSample(page, channelName, "start", "local");
+        }
       }
       await clearLog(page);
       await toggle.check();
@@ -1405,7 +1486,9 @@ async function betweenSlicesSpatialOrder(url, chromium, tier = "C", captureOutpu
       // PS3.3 C.11.2.1.2.1. Identity gives 101.5 at c=101,w=5.
       // The second series gives 2*101.5-100=103 at c=101.5,w=9.
       // Each is 0.75 of the display range, 191.25 before byte rounding.
-      await waitBetweenSlicesByte(page, 191);
+      const middleRgba = await waitBetweenSlicesByte(page, 191);
+      const fractionalPaint = receipts && series === 1
+        ? await mprReceiptSample(page, channelName, "fractional", "local") : null;
       if (captureOutput && series === 1) {
         await expectFractionalCapture(page, captureOutput, 1, FRACTIONAL_SPATIAL_INSTANCES);
         console.log("F-258 acquired and fractional captures matched the canvas and distinguished single-instance from same-study provenance.");
@@ -1442,7 +1525,13 @@ async function betweenSlicesSpatialOrder(url, chromium, tier = "C", captureOutpu
         assert.equal(await position.inputValue(), "2");
         await toggle.uncheck();
         await waitBetweenSlicesFacts(page, 0, 0);
-        await waitBetweenSlicesByte(page, 223);
+        const restoredRgba = await waitBetweenSlicesByte(page, 223);
+        if (receipts) {
+          const restored = await mprReceiptSample(page, channelName, "restored", "local");
+          receipts.settle({ start: fractionalStart, fractional: fractionalPaint, restored,
+            localRgba: [initialRgba, middleRgba, restoredRgba],
+            fractionalProbe: { value: measured.value, patientZ: measured.patientZ }, devices: [...gpu] });
+        }
         await mode(page, 0, "stack");
         if (verifyC) {
           assert.equal(await cell.locator(".interp-select").inputValue(), "1");
@@ -1451,7 +1540,8 @@ async function betweenSlicesSpatialOrder(url, chromium, tier = "C", captureOutpu
       }
     }
     if (verifyC) {
-      await betweenSlicesLifecycle(page, cell, toggle, position);
+      const lifecycle = receiptRun && await betweenLifecycleObserver(page, cell, channelName, url, receiptRun);
+      await betweenSlicesLifecycle(page, cell, toggle, position, lifecycle);
       await betweenSlicesCpuResize(page, cell, toggle, position, gpu);
       await betweenSlicesNonuniform(page, cell, toggle);
       console.log("F-261 tier C: tool refusal, rejected draw recovery, resize, window, source generation and nonuniform IPP asserted");
@@ -1460,6 +1550,7 @@ async function betweenSlicesSpatialOrder(url, chromium, tier = "C", captureOutpu
       if (tier === "B") await betweenSlicesLostResize(page, cell, position, gpu, captureOutput);
     }
     console.log(`F-261 tier ${tier}: display and spatial order, half-step batch, physical byte 191 and both modality probes asserted`);
+    await receipts?.finish();
   } finally {
     await browser.close();
     rmSync(folder, { recursive: true, force: true });
@@ -1471,15 +1562,31 @@ async function betweenSlicesSpatialOrder(url, chromium, tier = "C", captureOutpu
  * one fresh page, where the preset is the first MPR action and the staged
  * set posts once.
  */
-async function observePresetAndLayout(url, chromium, folder) {
-  const browser = await chromium.launch({ headless: true });
+async function observePresetAndLayout(url, chromium, folder, receiptRun = null) {
+  const browser = await chromium.launch({ headless: true, args: defaultMprArgs });
   try {
     const page = await openPage(browser, url, { folder });
+    const presetReceipt = receiptRun && await mprPresetObserver(receiptRun, url, "local");
+    const channelName = receiptRun && "f262-local-mpr-preset-" + receiptRun.runId;
+    const devices = [];
+    if (presetReceipt) {
+      page.on("console", message => {
+        if (/^\[gpucount\] (?:device ok|WebGL2 )/.test(message.text())) devices.push(message.text());
+      });
+      await page.route("**/volume-worker.js", async route => {
+        const response = await route.fetch();
+        const script = await response.text();
+        presetReceipt.verifyWorker(script);
+        await route.fulfill({ response, body: GPU_COUNT_WRAP + OBSERVE_WEBGL_RENDERER + script +
+          mprReceiptProbeScript(channelName) });
+      });
+    }
     let fetches = await page.evaluate(() => window.__volumeFetches);
     assert.equal(fetches, 0, "the volume module loaded before any MPR mode, AC9");
 
     await pickSeries(page, 0, 1);
     await clearLog(page);
+    const entry = presetReceipt && await reachMprPreset(page, presetReceipt, "local");
     await page.locator("#mpr-preset").click();
     await page.waitForFunction(() => [0, 1, 2].every((c) => viewports[c].mprFacts && viewports[c].mprResidency > 0),
       null, { timeout: 30000 });
@@ -1498,6 +1605,10 @@ async function observePresetAndLayout(url, chromium, folder) {
       "the three cells hold one residency");
     assert.deepEqual(await edges(page, 1), SAGITTAL_LETTERS, "preset cell 1's sagittal edges read A, P, H, F, D3");
     assert.deepEqual(await edges(page, 2), CORONAL_LETTERS, "preset cell 2's coronal edges read R, L, H, F, D3");
+
+    if (presetReceipt) {
+      presetReceipt.settle(await observeMprPresetPaint(page, channelName, "local", entry, devices));
+    }
 
     // D9. The plane box follows the cell: a layout change to 1 by 1 and a
     // window resize each send the resize message and the plane fills the
@@ -1545,6 +1656,7 @@ async function observePresetAndLayout(url, chromium, folder) {
     assert.ok(commitPresented, "the window commit's presented event arrived through the frame drain, not held, S1");
 
     await page.close();
+    await presetReceipt?.finish();
   } finally {
     await browser.close();
   }
@@ -1555,7 +1667,7 @@ async function observePresetAndLayout(url, chromium, folder) {
  * assertion names the defect row it proves.
  */
 async function observeRows(url, chromium, folder) {
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({ headless: true, args: defaultMprArgs });
   try {
     const page = await openPage(browser, url, { folder });
     await pickSeries(page, 0, 1);
@@ -1778,12 +1890,14 @@ async function observeRows(url, chromium, folder) {
  * on the bind reply the row is testing. A host whose worker resolves no
  * adapter ends on tier C and says so.
  */
-async function observeTier(url, chromium, folder) {
+async function observeTier(url, chromium, folder, receiptRun = null) {
   // This row measures WebGPU detection and its CPU fallback. The slab suite
   // exercises WebGL2 on its own, with WebGPU unavailable.
-  const browser = await chromium.launch({ headless: true, args: [...GPU_ARGS, "--disable-webgl"] });
+  const browser = await chromium.launch({ headless: true, args: [...ordinaryMprArgs, "--disable-webgl"] });
   try {
     const page = await openPage(browser, url, { folder });
+    const receipt = receiptRun && await localMprObserver(receiptRun, url);
+    const channelName = receiptRun && "f262-local-coronal-" + receiptRun.runId;
     const gpuLines = [];
     page.on("console", (message) => {
       const text = message.text();
@@ -1792,9 +1906,16 @@ async function observeTier(url, chromium, folder) {
     await page.route("**/volume-worker.js", async (route) => {
       const response = await route.fetch();
       const body = await response.text();
-      await route.fulfill({ response, body: GPU_COUNT_WRAP + body });
+      receipt?.verifyWorker(body);
+      await route.fulfill({ response, body: GPU_COUNT_WRAP + body + (receipt ? mprReceiptProbeScript(channelName) : "") });
     });
     await pickSeries(page, 0, 1);
+    const start = receipt && await page.evaluate(() => {
+      const vp = viewports[0];
+      return { local: Boolean(vp.paintedImage && !vp.remoteDisplayed && !vp.mprRemote),
+        seriesUid: currentImage(vp)?.info.seriesUid, mode: vp.mprMode };
+    });
+    await receipt?.reach(page);
     await mode(page, 0, "coronal");
     let bound = null;
     let refused = null;
@@ -1834,6 +1955,11 @@ async function observeTier(url, chromium, folder) {
         + `${bound === null ? ", the bind never answered" : `, got ${JSON.stringify(bound.m).slice(0, 220)}`}`);
       console.log("tier row: the worker resolved no WebGPU adapter, the cell ended on tier C "
         + "and drew through the CPU raster");
+      if (receipt) {
+        receipt.settle({ start, devices: gpuLines.map(line => "[gpucount] " + line), cpuBind: bound.m.gpu === 0,
+          absence: "the addressed Coronal pixel path did not acquire WebGPU" });
+        await receipt.finish();
+      }
       await page.close();
       return;
     }
@@ -1851,6 +1977,7 @@ async function observeTier(url, chromium, folder) {
       "the plane's rows step 5 mm, the fixture's slice step, PS3.3 C.7.6.2.1-1");
     const dpr = await page.evaluate(() => window.devicePixelRatio);
     assert.equal(dpr, 1, "the tier row's hand computation runs at the page's dpr 1");
+    const accepted = receipt && await localCoronalPublication(page);
     const drawn = await planePixels(page, 0);
     // The fit, hand-computed from the facts the worker answered: the
     // coronal plane is 48 columns at 1 mm and 20 rows at 5 mm, so its
@@ -1918,6 +2045,14 @@ async function observeTier(url, chromium, folder) {
     assert.equal(resolvedAdapters.length, adapters,
       `every adapter request in the worker resolved, the tier C branch may not take a `
       + `GPU host, got ${gpuLines.join(" | ")}`);
+    if (receipt) {
+      assert.deepEqual(accepted.extent, [drawn.width, drawn.height]);
+      const provider = await readMprProvider(page, channelName, { viewport: accepted.viewport,
+        generation: accepted.generation, series: accepted.series, residency: accepted.residency });
+      assert.deepEqual(await localCoronalPublication(page), accepted, "local Coronal ownership changed after readback");
+      receipt.settle({ start, publication: accepted, bytes, provider, devices: gpuLines.map(line => "[gpucount] " + line) });
+      await receipt.finish();
+    }
     console.log(`tier row: the bind answered a GPU tier, gpu ${bound.m.gpu}, the facts arrived, `
       + `the plane's pixels matched the hand values fitted to the cell, and the worker ran `
       + `one detection with ${adapters} adapter requests and ${devices} device opens`);
@@ -1963,7 +2098,7 @@ async function observeTier(url, chromium, folder) {
  * review pass 5, beside the facts box, pass 3 D4's watched path.
  */
 async function observePlaneCamera(url, chromium, folder) {
-  const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
+  const browser = await chromium.launch({ headless: true, args: ordinaryMprArgs });
   try {
     const page = await openPage(browser, url, { folder });
     await pickSeries(page, 0, 1);
@@ -2145,7 +2280,7 @@ want, { timeout: 30000 });
  * or window redraw on the GPU tier goes red.
  */
 async function observeObliqueAngles(url, chromium, folder) {
-  const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
+  const browser = await chromium.launch({ headless: true, args: ordinaryMprArgs });
   try {
     const page = await openPage(browser, url, { folder });
     await pickSeries(page, 0, 1);
@@ -2406,7 +2541,7 @@ async function observeObliqueAngles(url, chromium, folder) {
  * the stack image keeps survives.
  */
 async function observeFocusAndMarks(url, chromium, folder) {
-  const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
+  const browser = await chromium.launch({ headless: true, args: ordinaryMprArgs });
   try {
     const page = await openPage(browser, url, { folder });
     await pickSeries(page, 0, 1);
@@ -2518,7 +2653,7 @@ async function observeFocusAndMarks(url, chromium, folder) {
  * the selector shown again with the committed mode.
  */
 async function observeInterpHide(url, chromium, folder) {
-  const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
+  const browser = await chromium.launch({ headless: true, args: ordinaryMprArgs });
   try {
     const page = await openPage(browser, url, { folder });
     let previews = 0;
@@ -2586,7 +2721,7 @@ async function observeInterpHide(url, chromium, folder) {
  * cell, the hidden one included.
  */
 async function observeTrap(url, chromium, folder) {
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({ headless: true, args: defaultMprArgs });
   try {
     const page = await openPage(browser, url, { folder, query: "?ocelli-test-trap-volume" });
     await pickSeries(page, 0, 1);
@@ -2647,7 +2782,235 @@ async function pollRemote(check, message) {
   assert.fail(message);
 }
 
-async function observeRemoteMpr(binary, chromium, folder, doubleResize = false) {
+// Receipt-only observer in the same volume worker. After actual publication
+// the already-initialized module holds its tier and the displayed residency.
+function installMprReceiptProbe(name) {
+  const channel = new globalThis.BroadcastChannel(name);
+  channel.onmessage = async ({ data }) => {
+    if (data?.kind !== "read") return;
+    const { viewport, generation, series, residency } = data;
+    const cell = cells.get(viewport);
+    if (cell?.generation !== generation || residencyHandleOf(series) !== residency) return;
+    const tier = await requireExport("resolvedTier")();
+    if (cells.get(viewport) === cell && cell.generation === generation && residencyHandleOf(series) === residency) {
+      channel.postMessage({ kind: "provider", viewport, generation, series, residency, tier });
+    }
+  };
+}
+
+function mprReceiptProbeScript(channelName) {
+  return `\n;(${installMprReceiptProbe.toString()})(${JSON.stringify(channelName)});\n`;
+}
+
+async function localMprObserver(receiptRun, viewerUrl) {
+  const { createLocalMprObserver } = await import("./mpr-case-receipts.mjs");
+  const { observeImagesControl } = await import("./rendered-workflows.mjs");
+  return createLocalMprObserver({ ...receiptRun, viewerUrl, observeControl: observeImagesControl });
+}
+
+async function localCoronalPublication(page) {
+  const handle = await page.waitForFunction(() => {
+    const view = viewports[0], canvas = view.mprCanvas, snap = view.mprShownSnap;
+    const owner = window.volumeFusionSource(view);
+    if (!owner?.localRecord || view.remoteDisplayed || view.mprRemote || snap?.mode !== "coronal" ||
+        snap.seq !== view.mprSendSeq || view.mprPlaneDirty || view.mprResizeDirty || view.mprResizeUnavailable ||
+        !canvas?.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return null;
+    const latest = view.mprPublicationReplyId;
+    const matches = entry => entry.dir === "out" && entry.m.kind === "plane" && entry.m.id <= latest &&
+      entry.m.viewport === view.cell && entry.m.generation === owner.generation && entry.m.series === owner.series &&
+      entry.m.mode === 3 && entry.m.index === 16;
+    const sent = window.__log.findLastIndex(matches);
+    const request = sent >= 0 ? window.__log[sent].m : null;
+    const reply = request && window.__log.slice(sent + 1).find(entry => entry.dir === "in" &&
+      entry.m.kind === "facts" && entry.m.ok === true && entry.m.id === request.id &&
+      entry.m.viewport === view.cell && entry.m.generation === owner.generation &&
+      entry.m.residencyId === owner.residencyId);
+    if (!reply) return null;
+    const event = sent < 0 ? null : window.__log.slice(sent + 1)
+      .flatMap(entry => entry.dir === "in" && entry.m.kind === "events" ? entry.m.events : [])
+      .find(item => item.kind === "presented" && item.viewport === view.cell && item.residency === owner.residencyId &&
+        item.mode === 3 && item.index === 16 && item.slabThickness === 0);
+    if (!event) return null;
+    return { local: true, visible: true, settled: true, seriesUid: owner.identity.seriesUid, viewport: view.cell,
+      generation: owner.generation, series: owner.series, residency: owner.residencyId, gpu: view.mprGpu,
+      replyId: reply.m.id, latest, stamp: view.mprShownStamp, extent: [canvas.width, canvas.height],
+      grid: [view.mprFacts.width, view.mprFacts.height, view.mprFacts.columnMm, view.mprFacts.rowMm],
+      event: { viewport: event.viewport, mode: event.mode, index: event.index,
+        residency: event.residency, slabThickness: event.slabThickness } };
+  }, null, { timeout: 10000 });
+  try { return await handle.jsonValue(); } finally { await handle.dispose(); }
+}
+
+async function fractionalMprObserver(receiptRun, viewerUrl, source) {
+  const { createFractionalMprObserver } = await import("./mpr-case-receipts.mjs");
+  const { observeImagesControl } = await import("./rendered-workflows.mjs");
+  return createFractionalMprObserver({ ...receiptRun, viewerUrl, observeControl: observeImagesControl }, source);
+}
+
+async function fractionalMprPatientPixels(page) {
+  // Sample centres of fixed source-grid cells in the current fitted bitmap.
+  // The backing extent can change while the patient plane stays the same.
+  const settled = await page.waitForFunction(() => {
+    const view = viewports[0];
+    const canvas = view.mprCanvas;
+    const facts = view.mprFacts;
+    const width = Math.round(view.mprSentWidth * view.mprSentDpr);
+    const height = Math.round(view.mprSentHeight * view.mprSentDpr);
+    if (view.mprShownSnap?.seq !== view.mprSendSeq || view.mprPlaneDirty || view.mprResizeDirty ||
+        view.mprResizeUnavailable || !facts?.width || !facts.height || !width || !height ||
+        !canvas?.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) ||
+        canvas.width !== width || canvas.height !== height) return null;
+    const copy = document.createElement("canvas");
+    copy.width = 1;
+    copy.height = 1;
+    const context = copy.getContext("2d");
+    context.globalCompositeOperation = "copy";
+    const samples = [0, 2, 5, 8].map(column => {
+      const row = Math.floor(facts.height / 2);
+      const x = Math.floor(width * (column + 0.5) / facts.width);
+      const y = Math.floor(height * (row + 0.5) / facts.height);
+      context.drawImage(canvas, x, y, 1, 1, 0, 0, 1, 1);
+      return { column, row, rgba: Array.from(context.getImageData(0, 0, 1, 1).data) };
+    });
+    return { extent: [width, height], samples };
+  });
+  try { return await settled.jsonValue(); } finally { await settled.dispose(); }
+}
+
+function readMprProvider(page, channelName, identity) {
+  return page.evaluate(({ channelName, identity }) => new Promise(resolve => {
+    const channel = new globalThis.BroadcastChannel(channelName);
+    const finish = value => {
+      globalThis.clearTimeout(timeout);
+      channel.close();
+      resolve(value);
+    };
+    const timeout = globalThis.setTimeout(() => finish(null), 1800);
+    channel.onmessage = ({ data }) => {
+      if (data?.kind === "provider") finish(data);
+    };
+    channel.postMessage({ kind: "read", ...identity });
+  }), { channelName, identity });
+}
+
+async function mprReceiptSample(page, channelName, role, fractionalSource = null) {
+  const patientPixels = fractionalSource ? await fractionalMprPatientPixels(page) : null;
+  const facts = await page.evaluate((source) => {
+    const view = viewports[0];
+    const snap = view.mprShownSnap;
+    const canvas = view.mprCanvas;
+    const owner = source ? window.volumeFusionSource(view) : null;
+    return {
+      viewport: view.cell, generation: view.mprGeneration, series: owner?.series ?? view.mprRemote?.cohort?.series,
+      residency: view.mprResidency, gpu: view.mprGpu,
+      remote: view.remoteDisplayed === true && view.mprRemote?.shown === true && view.dom.remoteWrap.hidden,
+      visible: canvas?.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) && canvas.getClientRects().length > 0,
+      settled: snap?.seq === view.mprSendSeq && !view.mprPlaneDirty && !view.mprResizeDirty,
+      mode: snap?.mode, index: snap?.index, thickness: snap?.thickness,
+      grid: [view.mprFacts?.width, view.mprFacts?.height, view.mprFacts?.columnMm, view.mprFacts?.rowMm],
+      ...(source ? { sourceUid: owner?.identity?.seriesUid,
+        acquired: snap?.acquired ?? null, wire: view.mprShownStamp } : {}),
+    };
+  }, fractionalSource);
+  const bitmap = await planePixels(page, 0);
+  const points = [1, 3, 5, 7, 9, 11, 13, 15].map(
+    numerator => [Math.floor(bitmap.width * numerator / 16), Math.floor(bitmap.height / 2)]);
+  const row = await planeBytesAt(page, 0, points);
+  const fingerprint = await planeFingerprint(page, 0);
+  const identity = { viewport: facts.viewport, generation: facts.generation, series: facts.series, residency: facts.residency };
+  const provider = await readMprProvider(page, channelName, identity);
+  return { role, facts, bitmap, row, fingerprint, provider, ...(patientPixels && { patientPixels }) };
+}
+
+async function mprPresetObserver(receiptRun, viewerUrl, source) {
+  const { createMprPresetObserver } = await import("./mpr-case-receipts.mjs");
+  const { observeImagesControl } = await import("./rendered-workflows.mjs");
+  return createMprPresetObserver({ ...receiptRun, viewerUrl, observeControl: observeImagesControl }, source);
+}
+
+async function reachMprPreset(page, observer, source) {
+  await observer.reach(page);
+  return page.evaluate((which) => {
+    const vp = viewports[0];
+    const remote = which === "dicomweb";
+    const seriesUid = remote ? vp.remoteMprSource?.identity?.seriesUid : currentImage(vp)?.info?.seriesUid;
+    const stack = vp.mprMode === null && (remote
+      ? vp.remoteDisplayed && !vp.dom.remoteWrap.hidden && remoteOwner?.vp === vp && Boolean(remoteOwner.publishedFacts)
+      : !vp.remoteDisplayed && Boolean(vp.paintedImage));
+    const frame = remote ? remoteOwner?.publishedFrame : null;
+    return { start: { source: which, seriesUid, stack, frame }, boundary: window.__log.length };
+  }, source);
+}
+
+async function observeMprPresetPaint(page, channelName, source, { start, boundary }, devices) {
+  const { mprPresetTargets } = await import("./mpr-case-receipts.mjs");
+  const targets = mprPresetTargets(source);
+  const read = async () => {
+    const handle = await page.waitForFunction(({ targets, boundary, source }) => {
+      const wrap = document.getElementById("wrap").style;
+      const layout = ["--columns", "--rows"].map(key => Number(wrap.getPropertyValue(key)));
+      const entries = window.__log.slice(boundary);
+      const planes = targets.map(({ mode, index, samples }, viewport) => {
+        const view = viewports[viewport], canvas = view.mprCanvas, snap = view.mprShownSnap;
+        const owner = window.volumeFusionSource(view);
+        if (!(source === "local" ? owner?.localRecord && !view.remoteDisplayed && !view.mprRemote : owner?.cohort) ||
+            !snap || snap.seq !== view.mprSendSeq || snap.thickness !== 0 ||
+            view.mprShownStamp?.mode !== mode || view.mprShownStamp.index !== index ||
+            view.mprPlaneDirty || view.mprResizeDirty || view.mprResizeUnavailable ||
+            !canvas?.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return null;
+        const { width, height } = canvas;
+        if (!width || !height || width !== Math.round(view.mprSentWidth * view.mprSentDpr) ||
+            height !== Math.round(view.mprSentHeight * view.mprSentDpr)) return null;
+        const latest = view.mprPublicationReplyId;
+        const addressed = (m) => m.viewport === viewport && m.generation === owner.generation;
+        const sent = entries.findLastIndex(({ dir, m }) => dir === "out" && m.kind === "plane" &&
+          m.id <= latest && addressed(m) && m.series === owner.series && m.mode === mode && m.index === index);
+        if (sent < 0) return null;
+        const request = entries[sent].m;
+        const returned = entries.slice(sent + 1);
+        const reply = returned.find(({ dir, m }) => dir === "in" && m.kind === "facts" && m.ok === true &&
+          m.id === request.id && addressed(m) && m.residencyId === owner.residencyId);
+        const event = returned.flatMap(({ dir, m }) => dir === "in" && m.kind === "events" ? m.events : [])
+          .find(item => item.kind === "presented" && item.viewport === viewport && item.residency === owner.residencyId &&
+            item.mode === mode && item.index === index && item.slabThickness === 0);
+        if (!reply || !event) return null;
+        const facts = view.mprFacts;
+        const { columnMm, rowMm } = facts;
+        const scale = Math.min(width / (facts.width * columnMm), height / (facts.height * rowMm));
+        const copy = document.createElement("canvas");
+        copy.width = 1;
+        copy.height = 1;
+        const ctx = copy.getContext("2d");
+        ctx.globalCompositeOperation = "copy";
+        return { publication: { source, visible: true, settled: true, seriesUid: owner.identity.seriesUid, viewport,
+          generation: owner.generation, series: owner.series, residency: owner.residencyId, gpu: view.mprGpu,
+          replyId: reply.m.id, latest, stamp: view.mprShownStamp, extent: [width, height],
+          grid: [facts.width, facts.height, columnMm, rowMm], window: view.mprWindow,
+          event: { viewport: event.viewport, mode: event.mode, index: event.index, residency: event.residency,
+            slabThickness: event.slabThickness } },
+        samples: samples.map(([column, row]) => {
+          const x = Math.round(width / 2 + scale * columnMm * (column + 0.5 - facts.width / 2));
+          const y = Math.round(height / 2 + scale * rowMm * (row + 0.5 - facts.height / 2));
+          ctx.drawImage(canvas, x, y, 1, 1, 0, 0, 1, 1);
+          return { column, row, rgba: Array.from(ctx.getImageData(0, 0, 1, 1).data) };
+        }) };
+      });
+      return planes.every(Boolean) ? { layout, planes } : null;
+    }, { targets, boundary, source }, { timeout: 15000 });
+    try { return await handle.jsonValue(); } finally { await handle.dispose(); }
+  };
+  const first = await read();
+  const providers = [];
+  for (const { publication } of first.planes) {
+    const { viewport, generation, series, residency } = publication;
+    providers.push(await readMprProvider(page, channelName, { viewport, generation, series, residency }));
+  }
+  assert.deepEqual(await read(), first, "the preset paint or its owner changed during provider observation");
+  return { start, layout: first.layout, devices: [...new Set(devices)],
+    planes: first.planes.map((plane, index) => ({ ...plane, provider: providers[index] })) };
+}
+
+async function observeRemoteMpr(binary, chromium, folder, doubleResize = false, receiptRun = null) {
   const upstream = "http://127.0.0.1:8401/dicom-web";
   const studies = `${upstream}/studies`;
   const series = `${studies}/${STUDY}/series`;
@@ -2666,7 +3029,7 @@ async function observeRemoteMpr(binary, chromium, folder, doubleResize = false) 
   let holdInventory = true;
   let releaseInventory = null;
   let refusalCase = "";
-  const browser = await chromium.launch({ args: doubleResize ? BETWEEN_WEBGL_ARGS : GPU_ARGS });
+  const browser = await chromium.launch({ args: doubleResize ? BETWEEN_WEBGL_ARGS : ordinaryMprArgs });
   const server = await startViewer(binary, {
     OCELLI_VIEWER_STUDIES_SERVICE_URL: upstream,
     OCELLI_VIEWER_WADO_URI_URL: upstream + "/wado",
@@ -2676,6 +3039,10 @@ async function observeRemoteMpr(binary, chromium, folder, doubleResize = false) 
   page.on("pageerror", error => errors.push(error.message));
   await page.addInitScript(INSTRUMENT);
   const gpu = [];
+  const channelName = receiptRun && "f262-remote-mpr-" + receiptRun.runId;
+  let betweenReceipts;
+  let receipts;
+  let presetReceipt;
   if (doubleResize) {
     page.on("console", (message) => {
       if (message.text().startsWith("[gpucount] ")) gpu.push(message.text());
@@ -2737,6 +3104,24 @@ async function observeRemoteMpr(binary, chromium, folder, doubleResize = false) 
     }
   });
   try {
+    if (receiptRun) {
+      const { createRemoteMprObserver } = await import("./mpr-case-receipts.mjs");
+      const { observeImagesControl } = await import("./rendered-workflows.mjs");
+      receipts = await createRemoteMprObserver({ ...receiptRun, viewerUrl: server.url, binary,
+        observeControl: observeImagesControl });
+      betweenReceipts = await fractionalMprObserver({ ...receiptRun, binary }, server.url, "dicomweb");
+      presetReceipt = await mprPresetObserver({ ...receiptRun, binary }, server.url, "dicomweb");
+      page.on("console", message => {
+        if (/^\[gpucount\] (?:device ok|WebGL2 )/.test(message.text())) gpu.push(message.text());
+      });
+      await page.route("**/volume-worker.js", async route => {
+        const response = await route.fetch();
+        const script = await response.text();
+        receipts.verifyWorker(script);
+        const probe = mprReceiptProbeScript(channelName);
+        await route.fulfill({ response, body: GPU_COUNT_WRAP + OBSERVE_WEBGL_RENDERER + script + probe });
+      });
+    }
     await page.goto(server.url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => document.getElementById("status")?.textContent.startsWith("2 series."));
@@ -2768,6 +3153,7 @@ async function observeRemoteMpr(binary, chromium, folder, doubleResize = false) 
       window: remoteOwner.remoteWindow,
     }));
     const heldStack = await stackPresentation();
+    await receipts?.reach(page);
     await mode(page, 0, "acquired");
     await pollRemote(() => releaseInventory !== null, "the displayed series inventory is held");
     await page.getByRole("button", { name: "Back to studies" }).click();
@@ -2793,6 +3179,7 @@ async function observeRemoteMpr(binary, chromium, folder, doubleResize = false) 
     // column zero and patient z=5*k, independently of UID arrival order.
     assert.equal(acquiredProbe.value, 40, "the remote acquired probe identifies physical slice k=2");
     assert.equal(acquiredProbe.patientZ, 10, "the remote plane uses the selected slice's patient position");
+    const acquiredPaint = receipts && await mprReceiptSample(page, channelName, "acquired");
     assert.equal(maxInFlight, 2);
     assert.deepEqual([...requested].sort(), membership.map(member => member.uid).sort());
     assert.equal(requested.filter(uid => uid === first).length, 1);
@@ -2808,6 +3195,8 @@ async function observeRemoteMpr(binary, chromium, folder, doubleResize = false) 
     const between = remoteCell.locator("[data-between-slices]");
     const position = remoteCell.locator("[data-between-slices-position]");
     const requestsBeforeBetween = requested.length;
+    await betweenReceipts?.reach(page, remoteCell);
+    const fractionalStart = betweenReceipts && await mprReceiptSample(page, channelName, "start", "dicomweb");
     await clearLog(page);
     await between.check();
     const seed = await waitBetweenSlicesFacts(page, 5, 2);
@@ -2821,6 +3210,7 @@ async function observeRemoteMpr(binary, chromium, folder, doubleResize = false) 
     const fractionalProbe = await probeAt(page, 0, 0.02, 0.5);
     assert.equal(fractionalProbe.value, 10);
     assert.equal(fractionalProbe.patientZ, 2.5);
+    const fractionalPaint = betweenReceipts && await mprReceiptSample(page, channelName, "fractional", "dicomweb");
     if (doubleResize) {
       assert.ok(gpu.some((line) => line.startsWith("[gpucount] WebGL2 ") && !/swiftshader|llvmpipe|software/i.test(line)));
       await betweenSlicesRemoteLostResize(page, remoteCell, gpu, fractionalProbe);
@@ -2832,7 +3222,14 @@ async function observeRemoteMpr(binary, chromium, folder, doubleResize = false) 
     await clearLog(page);
     await between.uncheck();
     await waitBetweenSlicesFacts(page, 0, 2);
-    assert.equal((await probeAt(page, 0, 0.02, 0.5)).value, 40);
+    const restoredProbe = await probeAt(page, 0, 0.02, 0.5);
+    assert.equal(restoredProbe.value, 40);
+    if (betweenReceipts) {
+      const restored = await mprReceiptSample(page, channelName, "restored", "dicomweb");
+      betweenReceipts.settle({ start: fractionalStart, fractional: fractionalPaint, restored,
+        probes: [acquiredProbe, fractionalProbe, restoredProbe].map(({ value, patientZ }) => ({ value, patientZ })),
+        retrievals: [requestsBeforeBetween, requested.length], devices: [...gpu] });
+    }
     assert.equal(requested.length, requestsBeforeBetween,
       "remote fractional inspection uses the already resident volume");
     assert.deepEqual(await stackPresentation(), heldStack);
@@ -2889,6 +3286,7 @@ async function observeRemoteMpr(binary, chromium, folder, doubleResize = false) 
     "the committed window reaches the volume worker");
     await pollRemote(async () => (await planeFingerprint(page, 0)) !== beforePixels,
       "the remote MPR canvas displays the changed window");
+    const afterPixels = receipts && await planeFingerprint(page, 0);
     assert.equal(await page.evaluate(() => viewports[0].remoteDisplayed), true,
       "ordinary plane W/L preserves the remote owner");
     assert.equal((await state(page, 0)).residency, acquired.residency);
@@ -2901,14 +3299,20 @@ async function observeRemoteMpr(binary, chromium, folder, doubleResize = false) 
     await page.mouse.click(scrubBox.x + scrubBox.width / 3, scrubBox.y + scrubBox.height / 2);
     await page.waitForFunction(() => viewports[0].mprShownSnap?.index === 1
       && document.getElementById("counter").textContent === "2 / 4 plane");
-    assert.equal((await probeAt(page, 0, 0.02, 0.5)).value, 20,
-      "the scrubber presents the previous physical plane");
+    const scrubProbe = await probeAt(page, 0, 0.02, 0.5);
+    assert.equal(scrubProbe.value, 20, "the scrubber presents the previous physical plane");
 
     await mode(page, 0, "sagittal");
     await waitFacts(page, 0);
     const sagittal = await state(page, 0);
     assert.deepEqual([sagittal.facts.width, sagittal.facts.height], [32, 4]);
     assert.deepEqual([sagittal.facts.columnMm, sagittal.facts.rowMm], [2, 5]);
+    if (receipts) {
+      const sagittalPaint = await mprReceiptSample(page, channelName, "sagittal");
+      receipts.settle({ acquired: acquiredPaint, sagittal: sagittalPaint,
+        selectedProbe: { value: acquiredProbe.value, patientZ: acquiredProbe.patientZ }, scrubByte: scrubProbe.value,
+        windowFingerprint: [beforePixels, afterPixels], devices: [...new Set(gpu)] });
+    }
     await choosePicker(page, page.locator('.cell[data-cell="0"] .mpr-blend-select'), "3");
     const thickness = page.locator('.cell[data-cell="0"] .mpr-thickness');
     await thickness.fill("3");
@@ -2963,6 +3367,7 @@ async function observeRemoteMpr(binary, chromium, folder, doubleResize = false) 
     }
     assert.equal(requested.filter(uid => uid === selected).length, 1, "all refusal retries reuse the displayed snapshot");
     await mode(page, 0, "stack");
+    const presetEntry = presetReceipt && await reachMprPreset(page, presetReceipt, "dicomweb");
     await page.click("#mpr-preset");
     for (const cell of [0, 1, 2]) await waitFacts(page, cell);
     const preset = await page.evaluate(() => viewports.slice(0, 3).map(vp => ({
@@ -2974,6 +3379,9 @@ async function observeRemoteMpr(binary, chromium, folder, doubleResize = false) 
     assert.equal(new Set(preset.map(cell => cell.residency)).size, 1, "the preset shares one remote residency");
     assert.equal(new Set(preset.map(cell => cell.cohort)).size, 1, "the preset shares one retrieval cohort");
     assert.equal(requested.filter(uid => uid === selected).length, 1, "the remote preset reuses the displayed snapshot");
+    if (presetReceipt) {
+      presetReceipt.settle(await observeMprPresetPaint(page, channelName, "dicomweb", presetEntry, gpu));
+    }
     const secondary = await canvasCenter(page, 1);
     await page.mouse.click(secondary.x, secondary.y);
     assert.equal(await scrub.getAttribute("max"), "47", "the secondary sagittal plane exposes its own axis");
@@ -2987,6 +3395,9 @@ async function observeRemoteMpr(binary, chromium, folder, doubleResize = false) 
     });
     assert.deepEqual(await stackPresentation(), heldStack, "secondary scrubbing preserves the acquired remote stack");
     assert.deepEqual(errors, []);
+    await receipts?.finish();
+    await betweenReceipts?.finish();
+    await presetReceipt?.finish();
   } finally {
     releaseInventory?.();
     for (const release of pending.values()) release();
@@ -2996,9 +3407,19 @@ async function observeRemoteMpr(binary, chromium, folder, doubleResize = false) 
 }
 
 async function main() {
+  const runId = process.env.OCELLI_WORKFLOW_RECEIPTS_RUN;
+  if (hostedCpu !== undefined) assert(hostedCpu === "1" && runId && process.argv.length === 2,
+    "hosted CPU MPR requires its bound named invocation");
   ensureVolumeModule();
   const { chromium } = await loadPlaywright();
-  const binary = process.env.F261_VIEWER_BINARY ?? await ensureViewerBinary("release", true);
+  const pinnedViewer = (runId ? process.env.OCELLI_WORKFLOW_RECEIPTS_BINARY : undefined)
+    ?? process.env.F261_VIEWER_BINARY;
+  let receiptRun;
+  if (runId) {
+    assert(pinnedViewer && process.argv.length === 2, "MPR receipt needs pinned release and the standing invocation");
+    receiptRun = { runId, assets: JSON.parse(readFileSync(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8")) };
+  }
+  const binary = pinnedViewer ?? await ensureViewerBinary("release", true);
   const folder = mkdtempSync(join(tmpdir(), "ocelli-f203-mpr-"));
   const server = await startViewer(binary);
   console.log(`viewer ${server.url} pid ${server.pid}`);
@@ -3024,7 +3445,7 @@ async function main() {
     }
     const betweenTier = ["A", "B", "C"].find((tier) =>
       process.argv.includes(`--between-slices-${tier.toLowerCase()}`));
-    await betweenSlicesSpatialOrder(server.url, chromium, betweenTier);
+    await betweenSlicesSpatialOrder(server.url, chromium, betweenTier, null, receiptRun && { ...receiptRun, binary });
     if (betweenTier) return;
     writeFolder(folder);
     // The unarmed server answers the volume trap route 404 with the
@@ -3033,13 +3454,13 @@ async function main() {
     assert.equal(unarmed.status, 404, "the unarmed server answers the volume trap route 404");
     assert.equal(unarmed.headers.get("x-ocelli-error"), "test-arming", "the unarmed volume trap route named no test-arming error");
 
-    await observeRemoteMpr(binary, chromium, folder);
+    await observeRemoteMpr(binary, chromium, folder, false, receiptRun);
     console.log("AC15: DICOMweb staging, shared worker, spatial facts and retry asserted");
-    await observePresetAndLayout(server.url, chromium, folder);
+    await observePresetAndLayout(server.url, chromium, folder, receiptRun && { ...receiptRun, binary });
     console.log("AC18, AC9, D9 and the S1 commit row: all asserted");
     await observeRows(server.url, chromium, folder);
     console.log("D1, D2, D3, D4, D5, D6, D7 and the S1 drain rows: all asserted");
-    await observeTier(server.url, chromium, folder);
+    await observeTier(server.url, chromium, folder, receiptRun && { ...receiptRun, binary });
     await observePlaneCamera(server.url, chromium, folder);
     await observeObliqueAngles(server.url, chromium, folder);
     console.log("the angle row: all asserted");

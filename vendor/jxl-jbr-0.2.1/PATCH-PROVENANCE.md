@@ -112,7 +112,8 @@ The standing vendor pin check covers the exact candidate bytes. The full
 reachable reconstruction graph, aggregate peak measurements, native abort
 qualification, actual wasm runtime controls, independent review, consumer
 canvas evidence and required feature profile remain outstanding.
-See .claude/handoffs/F-259-checkpoint.md for the stopped execution record.
+The stopped execution record is preserved in Git at
+`a597e1a7de221d4d61c4af8cdda0f7cfffc5b994:.claude/handoffs/F-259-checkpoint.md`.
 
 The parallel reconstruction stage retains the first specific parse
 failure. If a sibling sees only a cached frame failure, that marker

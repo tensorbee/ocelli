@@ -234,3 +234,19 @@ None for the qualification work. A promotion decision depends on the reviewed
 observations and its separate D-11 approval. The dual control keeps the
 incumbent pin. A failed or incomplete reference observation prevents
 changing affected parity claims.
+
+## Hosted CI and equipped verification
+
+On 2026-12-07 the operator approved a hosted CPU scope for the existing
+Ubuntu viewer job. It validates the full staged catalogue before opening
+the browser and runs the registered CPU workflows with independently
+verified local synthetic fixtures. Its receipt names the GPU workflows
+that remain due on the equipped host under D-04. The full viewer gate on
+the equipped Mac still requires real GPU workflow evidence and the native
+terminal Scrubber receipt at the exact sprint tree.
+
+The hosted MPEG-2 Scrubber cases generate the same two synthetic ES and TS
+workloads with the existing encoder and DICOM writer. Their manifest binds
+the actual Part 10 bytes, generator inputs and independently decoded 60
+frame identities. The equipped cases keep the approved corpus digests.
+Both scopes check the same native request ownership and physical canvas.

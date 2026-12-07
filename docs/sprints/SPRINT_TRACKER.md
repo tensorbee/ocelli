@@ -290,3 +290,4 @@ The operator's Chrome observations were recorded as passed on 2026-11-10: F-208 
 | F-273 | Reference scalar normalization for the equipped comparison | S50 | 3w | not measured | 2026-12-07 |
 | F-278 | Comparison page states what it is | S50 | 1w | not measured | 2026-12-07 |
 | F-242 | MPEG-2 video decoded in Rust | S50 | 8w | not measured | 2026-12-07 |
+| F-262 | One-viewer feature inventory, parity matrix and standing workflow gate | S50 | 3w | not measured | 2026-12-07 |
