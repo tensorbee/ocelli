@@ -366,6 +366,9 @@ interface VideoDicomwebFetch {
  */
 const OPEN_NORMALIZED = Symbol("video.openNormalized");
 
+/** Bind the loader's canvas without adding a public constructor argument. */
+const BIND_MOUNTED_CANVAS = Symbol("video.bindMountedCanvas");
+
 /**
  * The module-local symbol naming `VideoSource`'s initial dicomweb-open
  * dispatch, the loader's own entry into the same reservation and
@@ -392,6 +395,7 @@ interface VideoStartupWait {
 interface VideoOperationPending {
   readonly kind: "open" | "show" | "presentation";
   readonly index?: number;
+  readonly mpeg2Stream?: boolean;
   readonly identity: number;
   readonly frame: number;
   phase?: "fetching" | "posted";
@@ -422,6 +426,19 @@ type VideoQueryPending = VideoQueryPendingBase & (
   | { readonly queryKind: "point"; resolve: (value: VideoValue) => void }
   | { readonly queryKind: "region"; resolve: (value: VideoRegionStatistics) => void }
 );
+
+interface VideoScheduleAnchor {
+  readonly anchorWall: number;
+  readonly anchorPts: number;
+}
+
+interface VideoInitialDwell {
+  readonly epoch: number;
+  readonly index: number;
+  readonly revision: number;
+  readonly document: Document;
+  readonly observedAt: number;
+}
 
 /** Half a millisecond: lateness below this is clock noise, not a late draw. */
 const LATE_GUARD_MS = 0.5;
@@ -563,10 +580,10 @@ export class VideoSource {
    * a newer schedule already replaced.
    */
   #runId = 0;
-  #schedule: {
-    readonly anchorWall: number;
-    readonly anchorPts: number;
-  } | null = null;
+  #schedule: VideoScheduleAnchor | null = null;
+  #mountedCanvas: HTMLCanvasElement | null = null;
+  #firstDwellAvailable = false;
+  #initialDwell: VideoInitialDwell | null = null;
 
   constructor(
     worker: Worker,
@@ -589,6 +606,10 @@ export class VideoSource {
     };
   }
 
+  [BIND_MOUNTED_CANVAS](canvas: HTMLCanvasElement): void {
+    this.#mountedCanvas = canvas;
+  }
+
   #workerDied(reason: string): void {
     if (this.#state === "closed") {
       return;
@@ -598,6 +619,8 @@ export class VideoSource {
     // into a dead worker and waiting forever.
     this.#state = "failed";
     this.#failure = reason;
+    this.#retireInitialDwell();
+    this.#mountedCanvas = null;
     this.#geometryPending = null;
     this.pause();
     // Settlement first, then the listeners: a throwing error listener
@@ -758,7 +781,12 @@ export class VideoSource {
     // local open retires nothing, because it never reaches this line.
     this.#retireFetching(supersededDicomwebFetch());
     return new Promise<void>((resolve, reject) => {
-      this.#pending.set(id, { kind: "open", identity: intent, frame: 0, resolve: () => resolve(), reject });
+      this.#pending.set(id, {
+        kind: "open", identity: intent, frame: 0,
+        mpeg2Stream: normalized.kind === "stream"
+          && (VIDEO_MPEG2_TRANSFER_SYNTAX_UIDS as readonly string[]).includes(normalized.uid),
+        resolve: () => resolve(), reject,
+      });
       // The normalized snapshot is private to the request: the caller's
       // own bytes were never retained, and the copy travels with an empty
       // transfer list so nothing is detached. Later caller mutation cannot
@@ -778,6 +806,7 @@ export class VideoSource {
         // callback, no adoption, and a late reply under this id finds no
         // pending entry, so the next valid retry works unchanged.
         this.#pending.delete(id);
+        this.#retireDwellForOpenFailure(intent);
         reject(new VideoError(0, "the video open could not be posted"));
       }
     });
@@ -860,6 +889,7 @@ export class VideoSource {
         return;
       }
       this.#pending.delete(id);
+      this.#retireDwellForOpenFailure(entry.identity);
       entry.fetch?.dispose();
       entry.reject(new DicomwebError("Aborted"));
     };
@@ -1484,6 +1514,8 @@ export class VideoSource {
     // The batch was detached above, so a failure here cannot poison a
     // later batch: it can only abandon this one's own callers and its own
     // pending entry.
+    const epoch = this.#epoch;
+    const revision = this.#canvasRevision;
     let inserted = false;
     try {
       const commands: PackedCommand[] = [];
@@ -1546,6 +1578,9 @@ export class VideoSource {
       if (inserted) {
         this.#pending.delete(batch.id);
       }
+      if (epoch === this.#epoch && revision === this.#canvasRevision) {
+        this.#retireInitialDwell();
+      }
       const message = cause instanceof Error
         ? `the presentation batch could not be posted: ${cause.message}`
         : "the presentation batch could not be posted";
@@ -1562,8 +1597,9 @@ export class VideoSource {
    * Each next sample is issued when its own presentation time arrives, read
    * from the metadata's `pts` in the stream's timescale and scaled by the
    * playback rate. A show that settles late never skips a frame silently:
-   * the schedule waits for it, counts it late, and re-anchors so the
-   * stream's rate is sustained from where the draw actually landed.
+   * the schedule waits for it and counts it late. Worker service stays
+   * inside the next presentation interval. If that next deadline has
+   * already passed, playback resumes there without skipping a sample.
    */
   play(): void {
     if (this.#state !== "ready" || this.#playing || this.#metadata === null) {
@@ -1578,9 +1614,94 @@ export class VideoSource {
     const start = this.#shownIndex === null || this.#shownIndex < from || this.#shownIndex > to
       ? from
       : this.#shownIndex;
+    const dwellAnchor = this.#consumeFirstDwell(start, to);
     this.#cycleOffset = 0;
     this.#playing = true;
-    void this.#run(start);
+    void this.#run(dwellAnchor === null ? start : start + 1, dwellAnchor);
+  }
+
+  #visibleCanvasDocument(): Document | null {
+    try {
+      const canvas = this.#mountedCanvas;
+      const document = canvas?.ownerDocument;
+      if (!canvas?.isConnected || document?.visibilityState !== "visible"
+          || typeof canvas.checkVisibility !== "function") {
+        return null;
+      }
+      return canvas.checkVisibility({
+        opacityProperty: true,
+        visibilityProperty: true,
+        contentVisibilityAuto: true,
+      }) === true ? document : null;
+    } catch {
+      return null;
+    }
+  }
+
+  #retireInitialDwell = (): void => {
+    const dwell = this.#initialDwell;
+    this.#initialDwell = null;
+    dwell?.document.removeEventListener("visibilitychange", this.#retireInitialDwell);
+  };
+
+  #retireDwellForOpenFailure(intent: number): void {
+    if (intent === this.#openIntent) {
+      this.#retireInitialDwell();
+    }
+  }
+
+  /** The advancing worker revision certifies a new bitmap at this clock boundary. */
+  #rememberInitialDwell(index: number): void {
+    if (this.#geometryPending !== null) {
+      return;
+    }
+    const document = this.#visibleCanvasDocument();
+    if (document === null) {
+      return;
+    }
+    this.#initialDwell = {
+      epoch: this.#epoch, index, revision: this.#canvasRevision, document, observedAt: nowMs(),
+    };
+    document.addEventListener("visibilitychange", this.#retireInitialDwell);
+  }
+
+  /** Retire the one first-play opportunity even when the old schedule must start. */
+  #consumeFirstDwell(start: number, end: number): VideoScheduleAnchor | null {
+    this.#firstDwellAvailable = false;
+    const dwell = this.#initialDwell;
+    if (dwell === null) {
+      return null;
+    }
+    const at = nowMs();
+    this.#retireInitialDwell();
+    if (
+      start >= end || dwell.index !== start ||
+      this.#shownIndex !== start || this.#presentedIndex !== start ||
+      dwell.epoch !== this.#epoch || dwell.revision !== this.#canvasRevision ||
+      this.#geometryPending !== null || this.#presentationBatch !== null
+    ) {
+      return null;
+    }
+    for (const entry of this.#pending.values()) {
+      if (entry.kind !== "query") {
+        return null;
+      }
+    }
+    if (this.#visibleCanvasDocument() !== dwell.document) {
+      return null;
+    }
+    const timescale = this.#metadata?.timescale;
+    const pts = this.#metadata?.pts;
+    const seed = pts?.[start];
+    const next = pts?.[start + 1];
+    if (timescale === null || timescale === undefined || timescale <= 0 || seed === undefined || next === undefined) {
+      return null;
+    }
+    const gap = ((next - seed) / timescale / this.#rate) * 1000;
+    const credit = Math.min(at - dwell.observedAt, gap);
+    return Number.isFinite(gap) && Number.isFinite(credit) && credit > 0
+      ? { anchorWall: at - credit, anchorPts: seed }
+      : null;
   }
 
   /** Stop cine. The shown frame stays. */
@@ -1606,6 +1727,7 @@ export class VideoSource {
     if (typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0) {
       throw new VideoControlRefused("rate", "the playback rate is not a positive finite number");
     }
+    this.#retireInitialDwell();
     const wasPlaying = this.#playing;
     if (wasPlaying) {
       this.pause();
@@ -1645,6 +1767,7 @@ export class VideoSource {
    */
   setFrameRange(range: readonly [number, number] | null): void {
     if (range === null) {
+      this.#retireInitialDwell();
       this.#range = null;
       return;
     }
@@ -1659,6 +1782,7 @@ export class VideoSource {
     ) {
       throw new VideoControlRefused("range", "the frame range is not an ordered pair inside the sample table");
     }
+    this.#retireInitialDwell();
     this.#range = [from, to];
   }
 
@@ -1743,6 +1867,7 @@ export class VideoSource {
       // uncaptured body is unreachable through the real bounded client,
       // whose receive callback captured it before the retrieval settled,
       // and the refusal is named rather than posting nothing.
+      this.#retireDwellForOpenFailure(intent);
       if (fetch !== undefined) {
         fetch.dispose();
       }
@@ -1765,6 +1890,7 @@ export class VideoSource {
       const refusal = cause instanceof OcelliError
         ? cause
         : new VideoError(0, "the dicomweb response could not be encoded");
+      this.#retireDwellForOpenFailure(intent);
       fetch.dispose();
       this.#pending.delete(id);
       entry.reject(refusal);
@@ -1788,6 +1914,7 @@ export class VideoSource {
       // sentence and preserves every other entry, so a later valid request
       // works unchanged.
       this.#pending.delete(id);
+      this.#retireDwellForOpenFailure(intent);
       entry.reject(new VideoError(0, "the dicomweb open could not be posted"));
     }
   }
@@ -1805,6 +1932,7 @@ export class VideoSource {
       return;
     }
     this.#pending.delete(id);
+    this.#retireDwellForOpenFailure(intent);
     entry.fetch?.dispose();
     entry.reject(cause instanceof OcelliError ? cause : new VideoError(0, "the dicomweb request failed"));
   }
@@ -1816,6 +1944,8 @@ export class VideoSource {
    */
   close(): void {
     this.pause();
+    this.#retireInitialDwell();
+    this.#mountedCanvas = null;
     if (this.#state === "closed") {
       return;
     }
@@ -1864,14 +1994,14 @@ export class VideoSource {
    * range set while a timer or a show is pending is adopted by the next
    * request, D6.
    */
-  async #run(start: number): Promise<void> {
+  async #run(start: number, dwellAnchor: VideoScheduleAnchor | null): Promise<void> {
     const run = this.#runId;
     const retired = (): boolean => run !== this.#runId;
     let index = start;
-    // The anchor is the wall clock the schedule last aligned with the
-    // stream's own presentation time, so a late draw shifts the anchor
-    // instead of bursting through the backlog.
-    this.#schedule = { anchorWall: nowMs(), anchorPts: this.#ptsOf(index) };
+    let previousCompletion: number | null = null;
+    // Accumulate the stream's own deadlines. Worker service consumes the
+    // interval before the next deadline instead of adding another interval.
+    this.#schedule = dwellAnchor ?? { anchorWall: nowMs(), anchorPts: this.#ptsOf(index) };
     while (this.#playing && this.#metadata !== null) {
       // The range is read fresh every step, D6: a range set while a timer
       // or a show is pending is adopted by the next request, and a range
@@ -1895,7 +2025,14 @@ export class VideoSource {
         return;
       }
       const { anchorWall, anchorPts } = this.#schedule;
-      const due = this.#dueAt(anchorWall, anchorPts, index);
+      let due = this.#dueAt(anchorWall, anchorPts, index);
+      if (previousCompletion !== null && due < previousCompletion) {
+        // An overrun retires the old backlog. Resume at the next actual
+        // sample now, then continue its own PTS intervals from this point.
+        // Revalidate range and wrap first so the anchor names that sample.
+        due = previousCompletion;
+        this.#schedule = { anchorWall: due, anchorPts: this.#adjustedPts(index) };
+      }
       const delay = due - nowMs();
       if (delay > 0) {
         await this.#wait(delay);
@@ -1950,13 +2087,11 @@ export class VideoSource {
       }
       // Lateness is measured against the time the frame was due when it was
       // issued, so a slow decode counts and a fast one never does.
-      if (nowMs() > due + LATE_GUARD_MS) {
+      const completedAt = nowMs();
+      if (completedAt > due + LATE_GUARD_MS) {
         this.#lateFrames += 1;
       }
-      // Re-anchor at the frame the draw actually landed on. The anchor's
-      // presentation time is the cycle-adjusted one, so time already played
-      // by wrapped cycles is never lost.
-      this.#schedule = { anchorWall: nowMs(), anchorPts: this.#adjustedPts(index) };
+      previousCompletion = completedAt;
       index += 1;
     }
     this.#playing = false;
@@ -2041,6 +2176,8 @@ export class VideoSource {
     }
     if (response.type === "startFailed") {
       this.#state = "failed";
+      this.#retireInitialDwell();
+      this.#mountedCanvas = null;
       this.#retireStaleQueries();
       this.#emitError({ code: 0, message: response.error });
       return;
@@ -2072,6 +2209,7 @@ export class VideoSource {
       // adopted. It still settles by name, because every promise owes its
       // own settlement.
       if (response.intent !== entry.identity) {
+        this.#retireDwellForOpenFailure(entry.identity);
         const mismatched = new VideoError(
           0,
           "the opened reply's intent is not the one the request was issued under",
@@ -2126,6 +2264,7 @@ export class VideoSource {
           // the source, frame and geometry qualifications, not by any
           // floor this adoption advances.
           this.#invalidatePresentationTo(0);
+          this.#firstDwellAvailable = entry.mpeg2Stream === true && this.#mountedCanvas !== null;
           // The source is ready when its own open has settled, whether or
           // not a start banner preceded it.
           this.#state = "ready";
@@ -2139,6 +2278,7 @@ export class VideoSource {
         // before the initial acceptance still closes and cleans up the
         // loader-owned worker and canvas under the existing load-failure
         // policy in `loadVideo`.
+        this.#retireDwellForOpenFailure(entry.identity);
         if (this.#metadata === null) {
           this.#state = "failed";
         }
@@ -2170,10 +2310,15 @@ export class VideoSource {
         }
         return;
       }
+      const previousRevision = this.#canvasRevision;
       this.#acceptCanvas(response);
       if (response.ok) {
         this.#shownIndex = response.index;
         this.#lastRefused = null;
+        if (this.#firstDwellAvailable && response.index === entry.index
+            && response.presentedIndex === response.index && response.canvasRevision > previousRevision) {
+          this.#rememberInitialDwell(response.index);
+        }
         // Settlement first, D5: the frame and ring listeners after this
         // point cannot strand a promise that is already resolved.
         entry.resolve();
@@ -2184,6 +2329,9 @@ export class VideoSource {
           this.#deliver(() => listener({ index: response.index }));
         }
       } else {
+        if (response.canvasRevision >= previousRevision) {
+          this.#retireInitialDwell();
+        }
         this.#lastRefused = response.index;
         const code = response.code ?? 0;
         const message = response.error ?? "the frame was refused";
@@ -2204,6 +2352,7 @@ export class VideoSource {
    * adoption.
    */
   #invalidatePresentationTo(revision: number): void {
+    this.#retireInitialDwell();
     this.#presentedIndex = null;
     if (revision > this.#canvasRevision) {
       this.#canvasRevision = revision;
@@ -2215,6 +2364,10 @@ export class VideoSource {
   #acceptCanvas(state: VideoCanvasState): void {
     if (state.canvasRevision < this.#canvasRevision) {
       return;
+    }
+    if (this.#initialDwell !== null
+        && (state.canvasRevision > this.#canvasRevision || state.presentedIndex !== this.#presentedIndex)) {
+      this.#retireInitialDwell();
     }
     this.#canvasRevision = state.canvasRevision;
     this.#presentedIndex = state.presentedIndex;
@@ -2267,6 +2420,9 @@ export class VideoSource {
       this.#emitError({ code: 0, message: response.error ?? "the resized canvas could not be republished" });
       return;
     }
+    if (!response.ok && response.canvasRevision >= this.#canvasRevision) {
+      this.#retireInitialDwell();
+    }
     this.#acceptCanvas(response);
     if (!response.ok && !response.changed) {
       this.#emitError({ code: 0, message: response.error ?? "the resized canvas could not be republished" });
@@ -2297,6 +2453,10 @@ export class VideoSource {
     response: Extract<VideoWorkerResponse, { type: "presentationSettled" }>,
   ): void {
     if (!response.ok) {
+      if (entry.identity === this.#epoch && response.id >= this.#presentationFence
+          && response.canvasRevision >= this.#canvasRevision) {
+        this.#retireInitialDwell();
+      }
       const code = response.code ?? 0;
       const message = response.error ?? "the presentation batch was refused";
       const error = new VideoError(code, message);
@@ -3095,6 +3255,7 @@ export async function loadVideo(options: VideoSourceOptions): Promise<VideoSourc
   const offscreen = canvas.transferControlToOffscreen();
   const worker = workerFactory !== undefined ? workerFactory() : new Worker(new URL("./video.worker.js", import.meta.url), { type: "module" });
   const source = new VideoSource(worker, ownsWorker, moduleFact);
+  source[BIND_MOUNTED_CANVAS](canvas);
   // The constructor's own handler identities, captured now: failure
   // disposal removes exactly these, never a handler the caller replaced
   // on a supplied worker while the load was in flight.

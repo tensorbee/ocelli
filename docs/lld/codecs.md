@@ -1,7 +1,7 @@
 # Codec registry
 
 **F-IDs that contributed:** F-023, F-024, F-025, F-026, F-027, F-028, F-030, F-X021, F-217, F-229, F-239, F-243, F-241, F-242, F-270, F-202, F-259
-**Last updated:** 2026-12-06
+**Last updated:** 2026-12-07
 
 `ocelli-codec` owns decoder capability, registration, and exact Transfer
 Syntax UID dispatch. Concrete adapters cover native Implicit and Explicit VR
@@ -3287,10 +3287,29 @@ worker should decode MPEG-2 is opened with the `mpeg2ModuleUrl` option
 naming that module's URL, and a stream open without it is refused by name,
 a `VideoControlRefused` naming `mpeg2ModuleUrl`, before the canvas
 transfers. An MPEG-2 instance or DICOMweb input instead starts its worker
-on the MPEG-2 module through the `moduleUrl` option. The plain module keeps
-its recorded bytes: its video target refuses an MPEG-2 source by name with
+on the MPEG-2 module through the `moduleUrl` option. The plain module does
+not include the MPEG-2 decoder. Its video target refuses the source with
 worker code 3, "MPEG-2 video is not decoded in this build, reopen the
 stream with the MPEG-2 module".
+
+On the first Play of an explicitly opened MPEG-2 stream, the library can
+credit the time already observed on its mounted canvas. The credit belongs
+to a successfully presented frame in the current source epoch and canvas
+revision. It requires the same visible owning document at acknowledgment
+and at Play, with no pending source, frame, geometry or presentation choice.
+The scheduler caps the credit at the next media PTS interval at the
+selected rate, then starts from the successor's own PTS. Source changes,
+failed owned operations, visibility changes, and explicit rate or range
+changes retire the observation. Resume follows the ordinary schedule.
+
+The converted RGB draw reads the validated triples directly on an exact
+one-to-one grid. It requires the settled source, target and device extents
+to agree, DPR one, Nearest, the skipped colour window and no mask. The
+grid witness comes from the same f64 canvas-to-index geometry and requires
+a unit basis and zero image-origin translation. The direct draw uses the
+same byte conversion as the mapped draw, with clipping at the final byte
+write. The mapped draw still handles other geometry, windows, masks,
+interpolation and interactive refinement.
 
 - The visible picture. H.262 (02/2000) 6.3.3 makes horizontal_size and
   vertical_size the size of "the displayable part" of the luminance and

@@ -579,3 +579,117 @@ built library video browser tests. The acquisition entry point is
 directory. Record raw receipts, digests, host and build identities and AC
 decisions in `docs/lld/benchmarks.md`. Native process and browser-owned
 render measurements retain their own labels.
+
+## S50 first-play dwell qualification
+
+On 2026-12-07 the operator authorized qualifying the already displayed
+starting-frame time for MPEG-2. The selected SD metric still counts
+ordered physical changes in exactly 10,000 ms, starting at the existing
+Play boundary. The floor is 25 fps. The fixture, starting frame,
+browser measurement and rendering tolerances stay fixed.
+
+The controlled run currently holds a seed before Play, then the
+scheduler anchors that same frame at Play and waits its full first
+interval. In the recorded trace, frame 250 first became eligible at the
+cutoff and appeared afterward. This remains an unsuccessful run under
+AC17. The next candidate can credit only the elapsed time supported by
+its current mounted canvas. It may credit a partial interval and must
+cap credit at the media PTS gap to the next frame at the selected rate.
+A partial credit can still leave too little headroom. Qualify through
+a new physical run of the existing protocol.
+
+### Scope and ownership
+
+Limit this behavior to the first clean Play on the current adopted
+MPEG-2 stream identified by the normalized input UID of its own adopted
+open intent. Carry that private fact on the accepted open entry. General
+instance and DICOMweb entries have no such shell-level stream identity
+and follow the ordinary schedule. Use the existing
+current shown index and accepted presented index from the production
+worker. Capture monotonic time on a fresh, successful same-epoch frame
+acknowledgment whose canvas revision advances and whose actual presented
+index matches that frame. This is accepted canvas dwell, with actual
+display checked by the browser oracle. Do not count the seed as a
+physical change.
+
+The real `loadVideo` path binds its mounted HTML canvas internally,
+without changing the public constructor or method signatures. A connected
+canvas with a visible owning document and a positive `checkVisibility`
+observation can hold the credit. Enable the CSS visibility, opacity and
+content-visibility checks. Use the same owning Document at acknowledgment
+and Play. These are endpoint observations of the accepted canvas and a
+document-visibility invalidation fence. The browser scorer independently
+witnesses what is actually drawn. A document
+visibility event, close, failure, source replacement, new canvas
+effect, explicit rate or range change or consumed first Play retires
+the prior observation and its listener. Test the mounted canvas again
+at consumption. Pending source, frame, geometry or presentation intent
+refuses credit. An unset, unavailable or throwing browser visibility check also
+refuses credit. Direct mock sources without a mounted canvas and other
+codecs continue through the existing schedule. Open adoption resets
+first-play eligibility to the new source. Pause and rate restart after
+the first play cannot acquire another credit. A valid loop setting
+before first play continues to allow an in-range seed with a successor.
+
+The first ready Play consumes eligibility even when it falls back.
+On a credited Play start, skip the redundant controller step for the
+already accepted seed. Anchor its PTS at Play time minus the capped credit,
+then schedule the next sample from that same anchor. Never skip that
+next sample or reorder later samples. End of range, singleton, absent
+timing, nonpositive first gap and invalidation all follow the existing
+start path. Existing loop, overrun, rate, frame-choice and error
+behavior remains under its existing controls.
+
+### Evidence
+
+Unit controls over the actual source use a monotonic fake clock and
+qualified worker acknowledgments. Exercise no prior seed, half and
+full available dwell, long-held cap, actual next PTS spacing with
+irregular samples, stale state, pending frame/resize/presentation,
+hidden or detached viewport, missing visibility support, no usable PTS,
+singleton or end of range, rate and range changes and pause/resume.
+Prove the seed is neither reissued nor counted late when credit applies.
+Retain existing order and accumulated PTS tests and add a forced-zero
+credit mutation that fails on the shortened first interval.
+
+Run the existing Chrome AC17 SD and HD procedures with production
+packaged modules, the approved host conditions and its fixed physical
+scorer. Obtain the original native and reference evidence or reacquire
+those operands as required by the final exact review. Keep observed
+initial dwell and timing facts separate from measured throughput.
+Do not add an untimed seed hold to the formal procedure or change its
+minimum throughput. If the unchanged test still misses the floor,
+keep the actual refusal and F-242 open.
+
+## S50 one-to-one converted video draw qualification
+
+The formal first-play dwell attempt showed 249 ordered SD frame changes in
+ten seconds. The delegated stage diagnostic placed the final request
+13.2 ms before cutoff. Decode and commit took 12.1 ms, then rasterization
+took 8.0 ms. The bitmap was written 8.3 ms after the final eligible
+canvas sample. Three separate clock traces confirmed the initial dwell
+credit follows the real seed age. The trial that cached the exact IDCT
+cosine basis preserved all 300 SD frame hashes, with no measured improvement
+in median decode and commit and 249 SD changes. Keep that trial in the
+private receipt archive.
+
+The operator approved qualifying a direct converted-video draw when the
+source and device grids match exactly. This is a shared converted-video
+path. Keep the existing source admission, finite-channel checks, scratch
+reservation contract, generation and output-length gate, and publication
+transaction. Use the existing f64 affine basis and image origin to confirm
+the exact one-to-one map at DPR 1. The eligible draw is full-size,
+settled Nearest with the identity colour window and no pixel mask.
+Write each accepted interleaved RGB triple through the current final byte
+sink into the same opaque RGBA destination, with no allocation.
+Scaled or shifted, rotated or flipped, masked, filtered, windowed and
+reduced draws use the existing sampling path.
+
+Qualify the geometry and byte contracts with exact CPU controls, including
+a sub-f32 shift at a texel boundary, fractional zoom, flip, DPR, window,
+mask and reduced draws. Use production WASM and the built public video
+worker for exact full-frame RGBA comparisons, shared converted video
+regressions, and a paired stage diagnostic. The formal AC16 to AC18
+acquisition retains the existing fixed ten-second physical observation
+and the 25 fps SD floor. Verify the existing release module budgets
+and the full feature profile before completion.

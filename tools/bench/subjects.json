@@ -233,6 +233,18 @@
       "note": "An increase is worse. The reply is three bytes per pixel with X-Ocelli-Channels: 3 and no alpha. Each workload runs in its own viewer process, because two held 8192 by 8192 frames would exceed one held budget together, and the 16-bit ICC workload cannot be held under the default 256 MiB at all: its 384 MiB encoded and 384 MiB decoded samples are why F-240's amendment authorises an explicit 512 MiB for that child alone, recorded as requested and actual. The row is registered before measurement: AC31 runs bin/ocelli.sh bench viewer.colour_frame on the F-216 host when the colour viewer lands, and no baseline is recorded until then. F-240 AC15's ICC cases run through this same subject and the recorded value stays the untagged 8-bit RGB median, so the F-239 figure is comparable across the extension."
     },
     {
+      "id": "codec.mpeg2_decode",
+      "title": "MPEG-2 release decode, physical worker playback and local-file comparison",
+      "definition_hld": "23-performance-rules.md section 26, 18-codec-registry.md section 21",
+      "definition": "Decode both synthetic 300-frame MPEG-2 Main Profile transport streams at 720 by 576 and 25 per second, and 1920 by 1080 and 30 per second, with closed 30-picture groups and reordered pictures. Qualify both streams and physical identities before measuring. The scalar is native SD frames per second. Detail retains HD native throughput, the median and p95 of 50 seeded physical seeks per size, native process RSS sampled every 20 ms, Chrome stable library physical frame changes and late count over ten seconds, and the pinned reference's local-file disposition. Native SD and HD and Chrome SD must keep their stream rates. Chrome HD has no numerical floor. A named reference media refusal is a measured disposition, and an unexplained timeout is incomplete.",
+      "unit": "frames_per_second",
+      "dimensions": ["host", "profile", "clip", "browser"],
+      "tiers": ["n/a"],
+      "subject_story": "F-242",
+      "feeds": [],
+      "note": "Native throughput is codec-only, in release. Library and reference detail use separately qualified actual canvas output from the same input. No standing regression baseline."
+    },
+    {
       "id": "viewer.video_playback",
       "title": "Video playback of the folder viewer on synthetic DICOM clips, timed against each stream's own presentation timing",
       "definition_hld": "23-performance-rules.md section 26, 18-codec-registry.md",

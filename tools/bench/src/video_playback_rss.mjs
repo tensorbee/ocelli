@@ -59,6 +59,8 @@ export function startVideoRss(browser, nativePid = null, services = {}) {
   let stopped = false, failure = null, stopping = null;
   const start = clock();
   let nextAt = start;
+  let releaseReady;
+  const ready = new Promise((resolve) => { releaseReady = resolve; });
   const running = (async () => {
     try {
       while (!stopped) {
@@ -74,6 +76,7 @@ export function startVideoRss(browser, nativePid = null, services = {}) {
         const at = clock() - start;
         if (!Number.isFinite(at) || at < 0 || at < (samples.at(-1)?.at_ms ?? 0)) throw new Error("invalid RSS sample clock");
         samples.push({ at_ms: at, total_bytes: total, processes: [...values] });
+        releaseReady();
         if (!stopped) {
           const now = clock();
           nextAt = Math.max(nextAt + VIDEO_RSS_PERIOD_MS, now);
@@ -85,16 +88,22 @@ export function startVideoRss(browser, nativePid = null, services = {}) {
       // Do not disclose subprocess arguments or stderr through result records.
       // An in-flight inventory/read failure remains a failure after stop.
       failure = "video RSS collection failed";
+    } finally {
+      releaseReady();
     }
   })();
   return {
+    async ready() {
+      await ready;
+      if (failure || !samples.length) throw new Error(failure ?? "video RSS collection observed no process sample");
+    },
     stop() {
       stopping ??= (async () => {
         stopped = true;
         abort.abort();
         await running;
         if (failure || !samples.length) throw new Error(failure ?? "video RSS collection observed no process sample");
-        return { sample_period_ms: VIDEO_RSS_PERIOD_MS, scope: "owned-browser-family-plus-native",
+        return { sample_period_ms: VIDEO_RSS_PERIOD_MS, scope: browser === null ? "owned-native-process" : "owned-browser-family-plus-native",
           sampled_peak_bytes: Math.max(...samples.map((sample) => sample.total_bytes)), samples };
       })();
       return stopping;

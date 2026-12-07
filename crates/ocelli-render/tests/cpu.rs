@@ -1498,6 +1498,187 @@ fn converted_overshoot_clips_at_the_final_byte_sink_and_negative_reaches_it() {
 }
 
 #[test]
+fn converted_grid_match_uses_exact_view_coordinates() {
+    let matches = |view: &View| {
+        let (_, aligned) = view
+            .canvas_to_index_with_grid_match(2, 2)
+            .unwrap_or_else(|error| unreachable!("{error:?}"));
+        aligned
+    };
+    let mut view = View::new();
+    assert!(matches(&view));
+    view.fit(2.0, 2.0, 2, 2);
+    assert!(matches(&view));
+
+    // The offset is below the precision of an f32 camera coefficient near 1.
+    // Grid admission follows the exact f64 map, including the texel centre.
+    let small_step = 1.0 / 1_073_741_824.0;
+    assert!(
+        view.set_pan(Pt::<Canvas>::new(small_step, 0.0, 0.0))
+            .is_ok()
+    );
+    assert!(!matches(&view));
+
+    let mut zoomed = View::new();
+    zoomed.set_zoom(Zoom::new(1.0 + small_step));
+    assert!(!matches(&zoomed));
+    let mut flipped = View::new();
+    flipped.set_flip_vertical(true);
+    assert!(!matches(&flipped));
+}
+
+#[test]
+fn converted_native_grid_keeps_sampling_mask_and_window_fallbacks() {
+    let identity = ColourWindow::initial();
+    let input = stored(&[
+        10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0,
+    ]);
+    let draw = |raster: &mut CpuRaster, view: &View, window: &ColourWindow| {
+        raster.invalidate();
+        let allocations = raster.allocations();
+        let mut out = [7; 16];
+        let result = raster
+            .raster_converted_rgb_into(
+                view,
+                window,
+                &input,
+                RasterGrid {
+                    source: [2, 2],
+                    target: [2, 2],
+                },
+                RasterQuality::Settled {
+                    generation: raster.generation(),
+                },
+                &mut out,
+            )
+            .unwrap_or_else(|error| unreachable!("{error:?}"));
+        assert!(result.wrote);
+        assert_eq!(raster.allocations(), allocations);
+        out
+    };
+    let view = View::new();
+    let mut at_one = require_raster(2.0, 2.0, 1.0);
+    assert!(at_one.reserve_source(2, 2).is_ok());
+    let a = [10, 20, 30, 255];
+    let b = [40, 50, 60, 255];
+    let c = [70, 80, 90, 255];
+    let d = [100, 110, 120, 255];
+    let black = [0, 0, 0, 255];
+    assert_eq!(
+        draw(&mut at_one, &view, &identity).as_slice(),
+        [a, b, c, d].as_flattened()
+    );
+
+    // At this pan the left device centres are just outside the source grid.
+    // Rounding the camera offset to f32 could admit them as source column 0.
+    let mut shifted = View::new();
+    assert!(
+        shifted
+            .set_pan(Pt::<Canvas>::new(0.5 + 1.0 / 1_073_741_824.0, 0.0, 0.0))
+            .is_ok()
+    );
+    assert_eq!(
+        draw(&mut at_one, &shifted, &identity).as_slice(),
+        [black, a, black, c].as_flattened()
+    );
+
+    let mut flipped = View::new();
+    flipped.set_flip_horizontal(true);
+    assert_eq!(
+        draw(&mut at_one, &flipped, &identity).as_slice(),
+        [b, a, d, c].as_flattened()
+    );
+
+    let mut at_two = require_raster(1.0, 1.0, 2.0);
+    assert!(at_two.reserve_source(2, 2).is_ok());
+    // Both CSS sample centres fall inside source texel (0, 0).
+    assert_eq!(
+        draw(&mut at_two, &view, &identity).as_slice(),
+        [a; 4].as_flattened()
+    );
+
+    let inverted = CpuRaster::converted_colour_window(128.0, 256.0, true)
+        .unwrap_or_else(|error| unreachable!("{error:?}"));
+    assert_eq!(
+        rgba_at(&draw(&mut at_one, &view, &inverted), 0),
+        [245, 235, 225, 255]
+    );
+
+    // PS3.3 C.7.6.11's 16-bit display P-value is white at 65535.
+    let mask = PresentationMask::new(
+        2,
+        2,
+        Some(vec![1].into_boxed_slice()),
+        None,
+        MaskDisplay::PValue(65_535),
+        None,
+    )
+    .unwrap_or_else(|error| unreachable!("{error:?}"));
+    at_one.set_mask(Some(Rc::new(mask)));
+    assert_eq!(
+        draw(&mut at_one, &view, &identity).as_slice(),
+        [[255; 4], b, c, d].as_flattened()
+    );
+}
+
+#[test]
+fn converted_crop_respects_source_rows_at_device_extent() {
+    let mut raster = require_raster(2.0, 2.0, 1.0);
+    assert!(raster.reserve_source(3, 2).is_ok());
+    let mut out = [0; 16];
+    let drawn = raster.raster_converted_rgb_into(
+        &View::new(),
+        &ColourWindow::initial(),
+        &stored(&[
+            10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 130.0,
+            140.0, 150.0, 160.0, 170.0, 180.0,
+        ]),
+        RasterGrid {
+            source: [3, 2],
+            target: [2, 2],
+        },
+        RasterQuality::Settled {
+            generation: raster.generation(),
+        },
+        &mut out,
+    );
+    assert!(drawn.is_ok());
+    assert_eq!(
+        out,
+        [
+            10, 20, 30, 255, 40, 50, 60, 255, 100, 110, 120, 255, 130, 140, 150, 255
+        ]
+    );
+}
+
+#[test]
+fn converted_reduced_draw_samples_the_existing_device_grid() {
+    let mut raster = require_raster(2.0, 2.0, 1.0);
+    assert!(raster.reserve_source(2, 2).is_ok());
+    let sample = stored(&[
+        10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0,
+    ]);
+    let mut out = [7; 4];
+    let result = raster
+        .raster_converted_rgb_into(
+            &View::new(),
+            &ColourWindow::initial(),
+            &sample,
+            RasterGrid {
+                source: [2, 2],
+                target: [1, 1],
+            },
+            RasterQuality::Interacting,
+            &mut out,
+        )
+        .unwrap_or_else(|error| unreachable!("{error:?}"));
+    assert!(result.wrote);
+    assert!(result.refining);
+    // The reduced device centre is (1, 1), the bottom-right source texel.
+    assert_eq!(out, [100, 110, 120, 255]);
+}
+
+#[test]
 fn converted_refuses_nonfinite_channels_and_a_wrong_shape_without_drawing() {
     let view = View::new();
     let mut raster = require_raster(1.0, 1.0, 1.0);

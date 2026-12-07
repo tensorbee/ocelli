@@ -467,6 +467,7 @@ run_gate() {
                    tools/bench/tests/comparison_colour_test.mjs \
                    tools/bench/tests/comparison_memory_test.mjs \
                    tools/bench/tests/video_playback_metrics_test.mjs \
+                   tools/bench/tests/mpeg2_bench_test.mjs \
                    tools/bench/tests/video_playback_rss_test.mjs \
                    tools/bench/tests/video_playback_fixture_test.mjs \
                    tools/bench/tests/video_playback_page_test.mjs \

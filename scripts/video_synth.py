@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Synthetic F-241 clips and independent decoded identity evidence.
+"""Synthetic F-241 and F-242 clips and independent decoded identity evidence.
 
 This is a host fixture generator, never a decoder shipped by Ocelli. It reuses
 exactly the existing sixteen-bit, eight-block identity source. Larger pictures
@@ -24,6 +24,19 @@ VIDEO_CASES = tuple(json.loads((Path(__file__).with_name("video_corpus_cases.jso
 WORKLOADS = {
     "hd": {"width": 1920, "height": 1080, "frames": 300, "rate": 30, "gop": 30},
     "sd": {"width": 720, "height": 576, "frames": 250, "rate": 25, "gop": 30},
+}
+# H.262 Table 8-3 level indications and PS3.5 8.2.5/8.2.6 transfer
+# syntaxes. Each generated stream occupies one DICOM fragment.
+MPEG2_BENCH_WORKLOADS = {
+    name: {
+        **workload, "frames": 300, "codec": "mpeg2", "depth": 8,
+        "container": "mpegts", "mpeg2_level": level, "b_frames": 2,
+        "syntax": syntax, "fragments": 1,
+    }
+    for name, workload, level, syntax in (
+        ("sd", WORKLOADS["sd"], 8, "1.2.840.10008.1.2.4.100"),
+        ("hd", WORKLOADS["hd"], 4, "1.2.840.10008.1.2.4.101"),
+    )
 }
 _spec = importlib.util.spec_from_file_location("ocelli_identity_fixture", IDENTITY_SOURCE)
 assert _spec is not None and _spec.loader is not None
@@ -469,8 +482,12 @@ def corpus_encoder_command(case: dict, output: Path) -> list[str]:
         if case["container"] == "mp4":
             command += ["-tag:v", "hvc1"]
     elif codec == "mpeg2" and depth == 8:
-        command += ["-c:v", "mpeg2video", "-profile:v", "4", "-level:v", "8", "-q:v", "2",
-                    "-g", str(gop), "-bf", "0", "-sc_threshold", "1000000000", "-threads", "1"]
+        level = case.get("mpeg2_level", 8)
+        b_frames = case.get("b_frames", 0)
+        command += ["-c:v", "mpeg2video", "-profile:v", "4", "-level:v", str(level), "-q:v", "2",
+                    "-g", str(gop), "-bf", str(b_frames), "-sc_threshold", "1000000000", "-threads", "1"]
+        if b_frames:
+            command += ["-mpv_flags", "+strict_gop"]
         if scan == "interlaced-frame":
             # AC7's interlaced frame-picture clip: field DCT, which
             # _probe_field_dct measures and records, and no field motion.
@@ -520,13 +537,15 @@ def case_photometric(case: dict) -> str:
 
 
 def probe_corpus_clip(clip: Path, case: dict) -> dict:
+    fields = "format=format_name:stream=codec_name,profile,level,width,height,pix_fmt,r_frame_rate:frame=key_frame"
+    if case.get("b_frames"):
+        fields += ",pict_type,interlaced_frame"
     command = ["ffprobe", "-v", "error", "-threads", "1", "-select_streams", "v:0", "-show_frames", "-show_entries",
-               "format=format_name:stream=codec_name,profile,level,width,height,pix_fmt,r_frame_rate:frame=key_frame",
-               "-of", "json", str(clip)]
+               fields, "-of", "json", str(clip)]
     observed = json.loads(subprocess.run(command, capture_output=True, text=True, check=True).stdout)
     expected = {"codec_name": "mpeg2video" if case["codec"] == "mpeg2" else case["codec"],
                 "profile": "High" if case["codec"] == "h264" else ("Main 10" if case["depth"] == 10 else "Main"),
-                "level": {"h264": 41, "hevc": 153, "mpeg2": 8}[case["codec"]],
+                "level": {"h264": 41, "hevc": 153, "mpeg2": case.get("mpeg2_level", 8)}[case["codec"]],
                 "width": case["width"], "height": case["height"],
                 "pix_fmt": "yuv420p10le" if case["depth"] == 10 else "yuv420p",
                 "r_frame_rate": f"{case['rate']}/1"}
@@ -556,8 +575,24 @@ def probe_corpus_clip(clip: Path, case: dict) -> dict:
         offset = data.find(b"\x00\x00\x01\xba")
         if offset < 0 or _get_bits(data[offset + 4:offset + 6], 0, 2) != 1:
             raise ValueError("program stream carries no MPEG-2 pack header")
-    return {"stream": streams[0], "frames": len(frames), "random_access": keys,
-            "format": observed["format"]["format_name"], "probe_argv": command[:-1] + [clip.name]}
+    result = {"stream": streams[0], "frames": len(frames), "random_access": keys,
+              "format": observed["format"]["format_name"], "probe_argv": command[:-1] + [clip.name]}
+    if case.get("b_frames"):
+        types = [frame.get("pict_type") for frame in frames]
+        if any(kind not in ("I", "P", "B") for kind in types) or "B" not in types:
+            raise ValueError("MPEG-2 benchmark requires reordered B pictures")
+        if any(frame.get("interlaced_frame") != 0 for frame in frames):
+            raise ValueError("MPEG-2 benchmark requires progressive pictures")
+        copy = ["ffmpeg", "-v", "error", "-i", str(clip), "-map", "0:v:0",
+                "-c", "copy", "-f", "mpeg2video", "pipe:1"]
+        elementary = subprocess.run(copy, capture_output=True, check=True).stdout
+        _assert_group_headers(elementary)
+        groups = sum(code == 0xB8 for _, code, _ in _start_code_units(elementary))
+        if groups != len(keys):
+            raise ValueError("MPEG-2 benchmark group headers differ from the random access points")
+        result.update(picture_types=types, closed_gop_count=groups,
+                      elementary_argv=copy[:4] + [clip.name] + copy[5:])
+    return result
 
 
 def generate_corpus_clip(output: Path, case: dict) -> dict:

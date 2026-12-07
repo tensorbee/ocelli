@@ -15269,7 +15269,8 @@ GUARDS: tuple[Guard, ...] = (
         gate="corpus-tests",
         spec="`corpus/README.md`, the generator's recorded tool versions",
         refuses="A manifest whose header is not the recorded column set, and "
-                "a `--case` naming a case the generator does not have.",
+                "a `--case` naming a case the generator does not have, and "
+                "an F-242 MPEG-2 benchmark pool with unrelated DICOM input.",
         claims=("*",),
         covered_by=("scripts/tests/test_corpus_synth.py "
                     "(run by the `corpus-tests` gate)",
@@ -15319,7 +15320,9 @@ GUARDS: tuple[Guard, ...] = (
               "in `scripts/tests/test_video_synth.py`. The fourth is the "
               "`video_manifest_rows` return, which builds the manifest rows "
               "and is caught by the scan's return-list shape rather than "
-              "being a refusal of its own.",
+              "being a refusal of its own. F-242 adds a separate MPEG-2 "
+              "benchmark pool. Its test supplies an H.264 file in the "
+              "pool and requires refusal before encoder acquisition.",
     ),
     Guard(
         id="video-synth",
@@ -15355,7 +15358,10 @@ GUARDS: tuple[Guard, ...] = (
                 "outside the supported set and a MONOCHROME2 photometric "
                 "outside the four MPEG-2 video syntaxes, a program stream "
                 "with no MPEG-2 pack header, and a decoded interlaced field "
-                "parity that differs from the source levels. Every refusal "
+                "parity that differs from the source levels. F-242 adds a "
+                "benchmark with no reordered B pictures, an interlaced "
+                "picture, or fewer closed headers than random-access points. "
+                "Every refusal "
                 "in both sets is driven by the sentence tables in "
                 "`scripts/tests/test_video_synth.py`.",
         claims=("*",),
@@ -20235,7 +20241,8 @@ GUARDS: tuple[Guard, ...] = (
         refuses="An identity read from anything but an opaque actual canvas "
                 "pixel or a marker without its neutral witness, a seek "
                 "definition outside a safe frame count and seed, a seek fold "
-                "without all fifty observations or with an invalid one, and "
+                "without all fifty observations, with an invalid one, or "
+                "whose valid-looking requests bypass F-242's seeded order, and "
                 "a cine fold without its full ten-second window or with an "
                 "invalid presentation row.",
         claims=("*",),
@@ -20356,7 +20363,8 @@ GUARDS: tuple[Guard, ...] = (
                        "page never showed."),
         ),
         covered_by=("tools/bench/tests/video_playback_metrics_test.mjs "
-                    "(run by the `bench` gate)",),
+                    "(run by the `bench` gate)",
+                    "tools/bench/tests/mpeg2_bench_test.mjs (seeded order)"),
     ),
     Guard(
         id="bench.video-fixture",
@@ -21062,6 +21070,40 @@ GUARDS: tuple[Guard, ...] = (
               "only in an authorized acquisition.",
     ),
     Guard(
+        id="bench.mpeg2-runner",
+        file="tools/bench/src/runners/codec_mpeg2_decode.mjs",
+        gate="bench",
+        spec="F-242 AC16 through AC18, synthetic MPEG-2 benchmark admission",
+        refuses="A mismatched descriptor, GOP or independent gold identity, "
+                "unqualified fixture provenance or bytes, a native result "
+                "from an unqualified executable session, invalid timing "
+                "or an incorrectly presented seek, and a browser version "
+                "that changes mid-observation.",
+        claims=("*",),
+        covered_by=("tools/bench/tests/mpeg2_bench_test.mjs (bench gate)",),
+        limit="The CPU controls exercise mismatched workload, missing or "
+              "wrong physical identities and wrong native source receipts. "
+              "Hosted process lifecycle, build, sampled RSS and browser "
+              "version checks run during an explicit release acquisition.",
+    ),
+    Guard(
+        id="bench.mpeg2-browser",
+        file="tools/bench/src/mpeg2_bench_browser.mjs",
+        gate="bench",
+        spec="F-242 AC17 and AC18, production library and pinned reference",
+        refuses="A cine without its physical seed or full interval, absent "
+                "fixture delivery, wrong worker frame count or canvas "
+                "identity, an unqualified local H.264 control, or a "
+                "different Chrome version across the two sides.",
+        claims=("*",),
+        covered_by=("tools/bench/tests/mpeg2_bench_test.mjs (bench gate)",
+                    "tools/bench/tests/comparison_video_test.mjs (bench gate)"),
+        limit="The CPU controls reject bad cine inputs and exercise the "
+              "actual reference page's File and media-error lifecycle. "
+              "The native worker, Chrome canvas and local H.264 positive "
+              "control require the explicit built browser acquisition.",
+    ),
+    Guard(
         id="bench.video-runner",
         file="tools/bench/src/runners/viewer_video_playback.mjs",
         gate="bench",
@@ -21227,7 +21269,8 @@ GUARDS: tuple[Guard, ...] = (
                 "with no open viewport, a viewport whose video element did "
                 "not start playing, an identity reader the harness never "
                 "installed, a viewport with no visible canvas, and a canvas "
-                "smaller than the identity marker and its neutral witness.",
+                "smaller than the identity marker and its neutral witness, "
+                "or an F-242 local-file observation with no File selected.",
         claims=("*",),
         probes=(
             Probe("bench.video-page.play-not-open",
@@ -21282,7 +21325,7 @@ GUARDS: tuple[Guard, ...] = (
         ),
         covered_by=("tools/bench/tests/comparison_video_test.mjs "
                     "(run by the `bench` gate)",),
-        limit="All five refusals are reached without a browser. Two, the "
+        limit="All six refusals are reached without a browser. Two, the "
               "accepted identity reader the page never received and the "
               "video element that never started playing, are driven red in "
               "plain Node by `comparison_video_test.mjs`, which runs the "
@@ -21291,7 +21334,8 @@ GUARDS: tuple[Guard, ...] = (
               "presented identity with no visible canvas and a canvas "
               "smaller than the marker, are probed here through the same "
               "kind of realm. The equipped comparison runs drive the real "
-              "page itself.",
+              "page itself. F-242 also tests missing File selection and "
+              "the local media error path in the same labelled realm.",
     ),
     Guard(
         id="oracle.comparison-voi-adapter",

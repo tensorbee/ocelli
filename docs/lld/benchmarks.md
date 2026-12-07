@@ -1,6 +1,6 @@
 # The benchmark harness
 
-**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-252, F-253, F-270, F-277, F-247, F-246, F-295, F-254, F-259, F-261, F-273, F-278
+**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-252, F-253, F-270, F-277, F-247, F-246, F-295, F-254, F-259, F-261, F-273, F-278, F-242
 **Last updated:** 2026-12-07
 
 HLD `docs/hld/23-performance-rules.md` section 26 ends with a rule that names an
@@ -1929,3 +1929,175 @@ Build receipts, staged source identity and separate post-run artifact hashes
 provide the qualified binding. Subsequent README, Use and evidence text edits
 do not change this measured JavaScript. Final composed-tree verification,
 colour comparisons and operator click-throughs remain separate obligations.
+
+## MPEG-2 decoder and library playback, F-242
+
+Generate the two benchmark workloads into a single ignored fixture root.
+Both contain 300 progressive YUV 4:2:0 pictures with a 30-picture closed GOP
+and reordered B pictures. SD is Main Profile at Main Level, 720 by 576 at
+25 frames/s. HD is Main Profile at High Level, 1920 by 1080 at 30 frames/s.
+Each picture carries an embedded sixteen-bit identity, including frames 256
+through 299. The generator validates the actual level, timing, group headers
+and every decoded identity using the host tools. Ocelli independently
+qualifies the sample table, cadence and decoded luma identities. The stream,
+wrapped DICOM and generator digests tie the observations to these exact bytes.
+
+```sh
+uv run scripts/corpus_synth.py --benchmark-mpeg2 sd --out tools/bench/out/mpeg2-fixtures
+uv run scripts/corpus_synth.py --benchmark-mpeg2 hd --out tools/bench/out/mpeg2-fixtures
+bin/ocelli.sh wasm-video
+bin/ocelli.sh wasm-mpeg2
+npm run build -w @ocelli/core
+bin/ocelli.sh bench codec.mpeg2_decode
+```
+
+The command uses prepared fixtures in the output directory. Use
+`OCELLI_MPEG2_FIXTURES` to point to a separately prepared root. The standing
+runner builds the native release example and records the binary digest.
+Native sequential timing surrounds the full decode loop after session setup.
+A separate session measures 50 seeded seeks and verifies every returned
+identity. Report nearest-rank p95, median and the recorded sample window's
+peak RSS for the owned native process. The RSS sampler starts at its own
+first valid sample while the decoder is waiting for its start signal.
+
+In Chrome stable the built library starts a real MPEG-2 worker on the same
+encoded bytes. The 300 shuffled physical identities qualify independently
+of a fresh page's ten-second cine. That cine reports the actual presented
+sequence, observed rate and scheduler late-frame count. Raster opacity and
+the neutral patch distinguish a retained seed or blank from a real picture.
+Repeated repaints contribute no new identity. Missing or out-of-order
+physical transitions invalidate the rate verdict.
+
+The pinned Cornerstone3D reference opens each original local transport
+stream through a browser File input and the existing VideoViewport. The
+H.264 control uses the same route. A media error from the viewport's actual
+video element and zero physical publications qualify a named refusal.
+An unexplained timeout remains incomplete. The native target floors are the
+two stream rates, the Chrome floor is 25 frames/s for SD, and Chrome HD is
+informative. The subject's scalar is native SD frames/s. No standing
+regression baseline is set. Native, browser and reference observations are
+recorded separately in the ignored run details.
+
+### F-216 host observations, 2026-12-07
+
+All three runs used tree `1bdf2e606e11d4ffb4fb7acb3f1728bb4ade2d40` and
+the same release artifacts and fixtures on the Apple M4 Max, Darwin
+27.0.0, Node 24.13.0 and Chrome 158.0.8127.108. Host memory pressure was
+1 at both boundaries of each run. Attempt 1's host counters increased
+by 54,891 swap-ins and 50,823 swap-outs. The receipts preserve load and
+paging for all three runs. Each run independently proved all 300
+shuffled physical identities for each clip and exited zero.
+
+| Run and workload | Native frames/s | Chrome changes in 10 s | Chrome frames/s | Cine identity misses | Late increments |
+|------------------|----------------:|-----------------------:|----------------:|---------------------:|----------------:|
+| 1 SD | 310.770 | 249 | 24.9 | 0 | 249 |
+| 1 HD | 62.185 | 196 | 19.6 | 0 | 197 |
+| 2 SD | 307.671 | 250 | 25.0 | 0 | 250 |
+| 2 HD | 61.825 | 197 | 19.7 | 1 | 198 |
+| 3 SD | 311.030 | 250 | 25.0 | 0 | 250 |
+| 3 HD | 62.345 | 197 | 19.7 | 1 | 198 |
+
+All three sets of native measurements meet AC16. AC17 uses attempt 2
+for the ordered SD floor and attempt 1 for the ordered HD observation
+at 19.6 fps. Attempt 3 repeated the SD result. HD has no rate floor.
+Attempt 1 missed SD at 24.9 fps. In attempt 2 the HD observer expected
+frame 58 and saw 59. In attempt 3 it expected 196 and saw 197. Those
+two raw 19.7 fps counts are ineligible as ordered HD observations.
+
+For AC18, the pinned reference returned media error 4 with readyState
+0 and zero publications for both originals in all three runs. Its H.264
+positive control showed identity 0 through the same input route each time.
+
+| Run | Run receipt SHA-256 | Comparison SHA-256 |
+|----:|---------------------|--------------------|
+| 1 | `009e1221919990eff365d34cbf2c816ec386d583d006fbb6ebf049f20465d23b` | `fc3e0c440b74e2330a7acc937bc9efd264bf04b1d63b602f930b6c794f8e01f0` |
+| 2 | `1565109647dd81d1d8fb9543083d12c1ef06982b5ab69cb88daf5e10840da56e` | `f2647233e7a8df56885dea9edca42baf349516fbf97edc9319034964cd89801b` |
+| 3 | `6d628b5fda8d975b72d14da9568394a35dfd8f29b35f8ade168cb5bf7366b16b` | `7cab7ca025a855000843c3e7a509089b28ba4005f00d364779d40bdaf1f7adea` |
+
+The accepted native measurements in attempt 2 used 50 fixed-seed
+exact seeks per clip and sampled the owned process every 20 ms.
+
+| Workload | Median seek, ms | p95 seek, ms | RSS samples | Peak bytes |
+|-----------|----------------:|-------------:|------------:|-----------:|
+| SD | 22.886 | 38.747 | 111 | 9,584,640 |
+| HD | 114.463 | 191.688 | 553 | 31,457,280 |
+
+A separate paired SD stage diagnostic matched the full RGBA hashes of
+all 300 frames at 1,658,880 bytes per frame. Median raster time fell
+from 7.7 to 1.7 ms and p95 from 8.2 to 2.0 ms. Both instrumented
+lanes observed 249 ordered changes. The timing result is for the raster
+stage of this synthetic workload.
+
+The built Chrome library suite passed all 94 checks. The separate Mac
+Folder-video run produced its expected frame identities, then reported
+that an unseen sample did not reach the portable cache miss and upload
+path. On that host the local producer used the native route. The
+Mac invocation exited 1 at that assertion. F-241's browser-library
+Main 10 carry remains open.
+
+### F-216 host observation, 2026-12-05
+
+The release acquisition used the Apple M4 Max, 16 CPUs, 48 GiB, Darwin
+27.0.0, Node 24.13.0, Playwright 1.62.1, Chrome 158.0.8127.108 and
+Cornerstone3D 5.8.2. Other assigned build and browser work was held. The
+one-minute host load was 6.408 before and 6.227 after the acquisition.
+The native release binary SHA-256 was
+`6541639728fbd69db1e2dcc39ddf8eab7157df7204677708309722c8f1e58a64`.
+The MPEG-2 wasm binary SHA-256 was
+`9c0d9d7822ef070cb95f04c463d88cae4b5a0c61fa24e168cb17edd8c9ebd920`.
+
+| Observation | SD | HD |
+|-------------|---:|---:|
+| Native decoded frames/s | 310.242 | 61.685 |
+| Native seek median, ms | 22.963 | 116.791 |
+| Native seek p95, ms | 38.393 | 197.524 |
+| Native sampled RSS peak, bytes | 11,190,272 | 31,457,280 |
+| Native sampled RSS observations | 110 | 558 |
+| Chrome shuffled physical identities | 300/300 | 300/300 |
+| Chrome presented frames/s over 10 seconds | 12.000 | 4.400 |
+| Chrome cine identity misses | 0 | 0 |
+| Chrome late-frame increments | 120 | 45 |
+| Pinned reference local result | Media error 4, zero publications | Media error 4, zero publications |
+
+AC16 met both native rate floors in this acquisition. Chrome SD missed its
+25 frames/s floor. Chrome HD has no rate floor. AC18 observed
+the pinned reference media refusal on both files and identity 0 on the
+H.264 positive control. The Ocelli comparison retains its own measured
+identity and rate. The benchmark exited 0 as an instrument run and
+recorded the SD browser acceptance miss in its detail. A prior attempt
+recorded both native rates but did not reach the browser because a
+relative output directory misplaced the reference bundle. Retain that
+failed receipt separately.
+
+The successful run record SHA-256 is
+`da0c7d5d2a70c85552acaa4807fa26b6ba7784d08cf0781579bd4342fa3733e7`
+and its comparison detail SHA-256 is
+`3d774463b69e48dc749066d997594f34780477e4e77ea622eefdb5420c492dcf`.
+
+
+### S50 playback cadence diagnosis
+
+`profileMpeg2Library` in the benchmark browser instrument is a separate
+acquisition through the built production worker. Its optional worker factory
+records show issue and reply timestamps, successful, refused and unfinished
+requests, and the idle gap after the preceding reply. Worker roundtrip
+includes decode, conversion, publication and message delivery. It does not
+claim isolated Rust decode cost or replace the uninstrumented AC17 run.
+
+The pre-repair Linux diagnostic used the Intel i7-1165G7, eight logical CPUs,
+Chrome 157.0.8103.50 and Node 24.13.0 while other native builds continued.
+SD qualified all 300 shuffled physical identities. Its ten-second cine
+recorded 42 contiguous physical changes, 4.2 frames/s and 42 late increments.
+Median worker roundtrip was 180.7 ms and the following idle gap was 40.3 ms.
+These are busy-host diagnostic results. HD qualification was stopped before
+completion to release the browser for other stories, with no HD result.
+The approved Apple host remains required for the final acceptance run.
+
+The library scheduler now retains accumulated PTS deadlines when the next
+interval can absorb worker service. An overdue next sample resumes at the
+previous completion, then follows its own PTS intervals without a catch-up
+burst or skipped request. Controlled-clock regressions cover 10 ms service
+inside a 40 ms period, a 70 ms overrun, and ordered publication after a late
+show. Pause, restart, rate, range and loop controls remain in the video suite.
+Post-repair physical sequence observation and the approved-host speed verdict
+remain separate acceptance requirements.
