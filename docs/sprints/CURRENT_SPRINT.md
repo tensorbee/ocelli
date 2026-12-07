@@ -8,6 +8,7 @@
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
 | F-120 | E30.2 | Frustum and LOD chunk selection | Rust | 8w | pending |
+| F-296 | E38.79 | Volume ray shading gradient across brick seams | All | 2w | pending |
 
 `grep -c '^| F-[0-9]' docs/sprints/CURRENT_SPRINT.md` counts the sprint stories.
 `python3 scripts/sprint_workflow.py status` reports the current workflow state.
@@ -41,6 +42,10 @@ browser cases. The equipped Mac sprint gate passed on the S50 merge tree.
 F-120 follows F-119 (brick decomposition and multiscale pyramid generation)
 and F-276 (pyramid means across differing rescales and padding). Both are done
 in the backlog.
+
+F-296 follows F-120. It changes which voxels a ray reads, and F-120's brick
+region must widen by one cell in the same change. The operator added F-296
+to S51 on 2026-12-07.
 
 ## The defect class this sprint is exposed to
 

@@ -462,6 +462,7 @@ their actual viewer workflow and matrix evidence before completion.
 | F-293 | E38.77 | - | Crosshair rotation and oblique cells following the linked cursor: an ocelli-volume oblique provider carries a centre and a roll, so dragging a crosshair rotates the other viewports about the dragged viewport's normal around the cursor point, and an oblique cell follows the patient-space cursor | All | 3w | F-252, F-203 | pending |
 | F-294 | E19.15 | S50 | Product-only README and runnable JavaScript usage in the npm package | Build | 1w | F-003, F-116 | done |
 | F-295 | E38.78 | S50 | Comparative viewer memory investigation and cleanup of retired merged worktrees | All | 2w | F-216 | done |
+| F-296 | E38.79 | S51 | Volume ray shading gradient across brick seams | All | 2w | F-255, F-120 | pending |
 
 ### M14, Out-of-core volume streaming
 

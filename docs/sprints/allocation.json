@@ -6528,6 +6528,27 @@
         "F-216"
       ],
       "notes": "Requested by the operator during the S50 run. Attribute memory across a matched Ocelli and Cornerstone3D workload using the existing benchmark. Keep the equipped-study hold in force. Remove retired clean worktree directories whose heads are proven merged and preserve local changes and evidence. Estimates are provisional."
+    },
+    {
+      "fid": "F-296",
+      "eid": "E38.79",
+      "phase": "P1",
+      "epic": "E38 Series open",
+      "epic_key": "E38",
+      "story": "Volume ray shading gradient across brick seams",
+      "sprint": "S51",
+      "weeks": 2,
+      "layer": "All",
+      "milestone": "M21",
+      "depends_eids": [
+        "E38.50",
+        "E30.2"
+      ],
+      "depends_fids": [
+        "F-255",
+        "F-120"
+      ],
+      "notes": "Requested by the operator during the S51 run on 2026-12-07 after F-120 design found that the volume ray's diffuse-shading central difference reads 0 for a neighbour in another brick, which puts a false gradient on every brick seam. Read the neighbouring brick, define the volume boundary and an unbound neighbour explicitly, and widen F-120's brick region by one cell in the same change. Estimates are provisional."
     }
   ]
 }
