@@ -135,6 +135,15 @@
       "goal": "One viewer exposes every developed user-facing library feature through real workflows, with explicit tier limits and measured or source-qualified cornerstone3D parity. S47 to S50 are the next four implementation waves, not a measured calendar forecast."
     },
     {
+      "key": "M22",
+      "title": "First npm release, replacing cornerstone in the migration target",
+      "epics": [
+        "E17",
+        "E19"
+      ],
+      "goal": "dicom-tools-demo's viewer runs on Ocelli instead of cornerstone-core 2.6.1 with complete feature parity, and @ocelli/wasm, @ocelli/core and @ocelli/react 0.1 publish to npm through /release. Ordered ahead of Phase 1.5 by the operator on 2026-12-02 and replanned at the S51 close on 2026-12-08."
+    },
+    {
       "key": "M14",
       "title": "Out-of-core volume streaming",
       "epics": [
@@ -3569,7 +3578,7 @@
       ],
       "notes": "The subtle part most implementations get wrong Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M14",
-      "sprint": "S52",
+      "sprint": "S54",
       "depends_fids": [
         "F-120"
       ]
@@ -3588,7 +3597,7 @@
       ],
       "notes": "GPU memory becomes a configured number, not a function of series size Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M14",
-      "sprint": "S52",
+      "sprint": "S54",
       "depends_fids": [
         "F-120"
       ]
@@ -3607,7 +3616,7 @@
       ],
       "notes": "Show the cost before the user commits to a resolution Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M14",
-      "sprint": "S53",
+      "sprint": "S55",
       "depends_fids": [
         "F-122"
       ]
@@ -3626,7 +3635,7 @@
       ],
       "notes": "Stops being a special case of the memory problem Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M14",
-      "sprint": "S53",
+      "sprint": "S55",
       "depends_fids": [
         "F-122"
       ]
@@ -3645,7 +3654,7 @@
       ],
       "notes": " Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M15",
-      "sprint": "S54",
+      "sprint": "S56",
       "depends_fids": [
         "F-008"
       ]
@@ -3664,7 +3673,7 @@
       ],
       "notes": "NiiVue proves the value fighting WebGL2; ordinary code in WGSL Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M15",
-      "sprint": "S55",
+      "sprint": "S57",
       "depends_fids": [
         "F-125"
       ]
@@ -3683,7 +3692,7 @@
       ],
       "notes": " Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M15",
-      "sprint": "S56",
+      "sprint": "S58",
       "depends_fids": [
         "F-125"
       ]
@@ -3702,7 +3711,7 @@
       ],
       "notes": " Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M15",
-      "sprint": "S57",
+      "sprint": "S59",
       "depends_fids": [
         "F-125"
       ]
@@ -3721,7 +3730,7 @@
       ],
       "notes": " Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M15",
-      "sprint": "S58",
+      "sprint": "S60",
       "depends_fids": [
         "F-125"
       ]
@@ -3740,7 +3749,7 @@
       ],
       "notes": " Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M15",
-      "sprint": "S59",
+      "sprint": "S61",
       "depends_fids": [
         "F-127"
       ]
@@ -3759,7 +3768,7 @@
       ],
       "notes": "WebGL2 has no compute; degrade, never fail Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M15",
-      "sprint": "S57",
+      "sprint": "S59",
       "depends_fids": [
         "F-126"
       ]
@@ -3778,7 +3787,7 @@
       ],
       "notes": " Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M16",
-      "sprint": "S60",
+      "sprint": "S62",
       "depends_fids": [
         "F-125"
       ]
@@ -3797,7 +3806,7 @@
       ],
       "notes": "The reason to do this in-engine rather than beside it Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M16",
-      "sprint": "S61",
+      "sprint": "S63",
       "depends_fids": [
         "F-132"
       ]
@@ -3816,7 +3825,7 @@
       ],
       "notes": " Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M16",
-      "sprint": "S62",
+      "sprint": "S64",
       "depends_fids": [
         "F-133"
       ]
@@ -3835,7 +3844,7 @@
       ],
       "notes": "No PHI leaves the browser - a compliance story, not just a feature Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M16",
-      "sprint": "S64",
+      "sprint": "S66",
       "depends_fids": [
         "F-142"
       ]
@@ -3854,7 +3863,7 @@
       ],
       "notes": "One commercial viewer needs a browser extension with matched resolutions Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M17",
-      "sprint": "S65",
+      "sprint": "S67",
       "depends_fids": [
         "F-102"
       ]
@@ -3873,7 +3882,7 @@
       ],
       "notes": " Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M17",
-      "sprint": "S66",
+      "sprint": "S68",
       "depends_fids": [
         "F-136"
       ]
@@ -3892,7 +3901,7 @@
       ],
       "notes": "A browser cannot fully calibrate; report honestly what it can measure Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M17",
-      "sprint": "S66",
+      "sprint": "S68",
       "depends_fids": [
         "F-136"
       ]
@@ -3911,7 +3920,7 @@
       ],
       "notes": "BlueLight has it; cornerstone3D does not Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M16",
-      "sprint": "S60",
+      "sprint": "S62",
       "depends_fids": [
         "F-094"
       ]
@@ -3930,7 +3939,7 @@
       ],
       "notes": "Makes every measurement training-data-grade by construction Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M16",
-      "sprint": "S61",
+      "sprint": "S63",
       "depends_fids": [
         "F-095"
       ]
@@ -3949,7 +3958,7 @@
       ],
       "notes": "SLIM's second tier; needed the moment AI generates annotations Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M16",
-      "sprint": "S62",
+      "sprint": "S64",
       "depends_fids": [
         "F-140"
       ]
@@ -3968,7 +3977,7 @@
       ],
       "notes": " Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M16",
-      "sprint": "S63",
+      "sprint": "S65",
       "depends_fids": [
         "F-094"
       ]
@@ -3987,7 +3996,7 @@
       ],
       "notes": "Pyramids are discovered, not assumed - variable factors, missing frames Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M18",
-      "sprint": "S74",
+      "sprint": "S76",
       "depends_fids": [
         "F-119"
       ]
@@ -4006,7 +4015,7 @@
       ],
       "notes": " Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M18",
-      "sprint": "S75",
+      "sprint": "S77",
       "depends_fids": [
         "F-143"
       ]
@@ -4025,7 +4034,7 @@
       ],
       "notes": "Radiology ignores this; pathology cannot Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M18",
-      "sprint": "S76",
+      "sprint": "S78",
       "depends_fids": [
         "E4.9 (UNRESOLVED)"
       ]
@@ -4044,7 +4053,7 @@
       ],
       "notes": " Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M18",
-      "sprint": "S77",
+      "sprint": "S79",
       "depends_fids": [
         "F-145"
       ]
@@ -4063,7 +4072,7 @@
       ],
       "notes": "The open niche - IDC runs two separate viewer forks Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M18",
-      "sprint": "S78",
+      "sprint": "S80",
       "depends_fids": [
         "F-144"
       ]
@@ -4082,7 +4091,7 @@
       ],
       "notes": "A lesion on CT to its biopsy; a real workflow with no good tool Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M18",
-      "sprint": "S79",
+      "sprint": "S81",
       "depends_fids": [
         "F-147"
       ]
@@ -4101,7 +4110,7 @@
       ],
       "notes": "Images, annotations and AI results on three DICOMweb servers Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M18",
-      "sprint": "S80",
+      "sprint": "S82",
       "depends_fids": [
         "F-144"
       ]
@@ -4120,7 +4129,7 @@
       ],
       "notes": "Measure divergence rather than assume it away Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M17",
-      "sprint": "S67",
+      "sprint": "S69",
       "depends_fids": [
         "F-037"
       ]
@@ -4139,7 +4148,7 @@
       ],
       "notes": " Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M17",
-      "sprint": "S65",
+      "sprint": "S67",
       "depends_fids": [
         "F-015"
       ]
@@ -4158,7 +4167,7 @@
       ],
       "notes": "Only possible because one core serves all three targets Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M17",
-      "sprint": "S68",
+      "sprint": "S70",
       "depends_fids": [
         "F-169"
       ]
@@ -4177,7 +4186,7 @@
       ],
       "notes": " Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M17",
-      "sprint": "S69",
+      "sprint": "S71",
       "depends_fids": [
         "F-152"
       ]
@@ -4196,7 +4205,7 @@
       ],
       "notes": "The state is already a serialisable struct Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M17",
-      "sprint": "S70",
+      "sprint": "S72",
       "depends_fids": [
         "F-050"
       ]
@@ -4215,7 +4224,7 @@
       ],
       "notes": " Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M17",
-      "sprint": "S71",
+      "sprint": "S73",
       "depends_fids": [
         "F-154"
       ]
@@ -4234,7 +4243,7 @@
       ],
       "notes": " Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M17",
-      "sprint": "S72",
+      "sprint": "S74",
       "depends_fids": [
         "F-154"
       ]
@@ -4253,7 +4262,7 @@
       ],
       "notes": " Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
       "milestone": "M17",
-      "sprint": "S73",
+      "sprint": "S75",
       "depends_fids": [
         "F-154"
       ]
@@ -6570,6 +6579,217 @@
         "F-256"
       ],
       "notes": "Requested by the operator during the S51 run on 2026-12-08 after the F-296 review found that cornerstone3D 5.8.2, through vtk.js 36.4.1, reads 0 for a shading-gradient neighbour a clip plane removes, and Ocelli does not. Match the reference in the modality domain the reference shades in. Estimates are provisional."
+    },
+    {
+      "fid": "F-298",
+      "eid": "E19.16",
+      "phase": "P1",
+      "epic": "E19 Hardening & release",
+      "epic_key": "E19",
+      "story": "First release on npm only: docs/RELEASE.md and /release amended so the first 0.x release publishes @ocelli/wasm, @ocelli/core and @ocelli/react to npm and defers the crates.io publish, with the packages gate and release preflight following the amended list",
+      "sprint": "S52",
+      "weeks": 1,
+      "layer": "Build",
+      "milestone": "M22",
+      "depends_eids": [],
+      "depends_fids": [],
+      "notes": "Replanned by the operator at the S51 close on 2026-12-08 to carry out the 2026-12-02 priority: replace cornerstone in the migration target, then publish to npm, then Phase 1.5. From .claude/scratch/S50-S52-release-plan-draft.md, item R8. Size checked at design against what @ocelli/core already exposes. Estimates are provisional."
+    },
+    {
+      "fid": "F-299",
+      "eid": "E17.6",
+      "phase": "P1",
+      "epic": "E17 Migration & rollout",
+      "epic_key": "E17",
+      "story": "Part 10 by URL: @ocelli/core loads a Part 10 file from any same-origin URL on the browser decode route, with study, series and instance UIDs optional, as the legacy wado-image-loader's wadouri scheme does",
+      "sprint": "S52",
+      "weeks": 1,
+      "layer": "TS",
+      "milestone": "M22",
+      "depends_eids": [],
+      "depends_fids": [],
+      "notes": "Replanned by the operator at the S51 close on 2026-12-08 to carry out the 2026-12-02 priority: replace cornerstone in the migration target, then publish to npm, then Phase 1.5. From .claude/scratch/S50-S52-release-plan-draft.md, item R1. Size checked at design against what @ocelli/core already exposes. Estimates are provisional."
+    },
+    {
+      "fid": "F-300",
+      "eid": "E17.7",
+      "phase": "P1",
+      "epic": "E17 Migration & rollout",
+      "epic_key": "E17",
+      "story": "Shipped workers and image facts: the decode and render workers ship in the @ocelli/core package, a typed public facts record reports what a loaded image is, and Modality LUT Sequence, VOI LUT Sequence and a refused automatic window display as the legacy loader displays them",
+      "sprint": "S52",
+      "weeks": 2,
+      "layer": "All",
+      "milestone": "M22",
+      "depends_eids": [],
+      "depends_fids": [],
+      "notes": "Replanned by the operator at the S51 close on 2026-12-08 to carry out the 2026-12-02 priority: replace cornerstone in the migration target, then publish to npm, then Phase 1.5. From .claude/scratch/S50-S52-release-plan-draft.md, item R2. Size checked at design against what @ocelli/core already exposes. Estimates are provisional."
+    },
+    {
+      "fid": "F-301",
+      "eid": "E17.8",
+      "phase": "P1",
+      "epic": "E17 Migration & rollout",
+      "epic_key": "E17",
+      "story": "StackViewport drawing into the caller's element, and its React binding: enable and disable on an element, show image N, VOI, invert, zoom, pan, fit and resize, image to canvas transforms and their inverse, rows and columns, clear, two viewports sharing one display state, and cine at 30 fps measured",
+      "sprint": "S52",
+      "weeks": 3,
+      "layer": "All",
+      "milestone": "M22",
+      "depends_eids": [
+        "E17.7"
+      ],
+      "depends_fids": [
+        "F-300"
+      ],
+      "notes": "Replanned by the operator at the S51 close on 2026-12-08 to carry out the 2026-12-02 priority: replace cornerstone in the migration target, then publish to npm, then Phase 1.5. From .claude/scratch/S50-S52-release-plan-draft.md, item R3. Size checked at design against what @ocelli/core already exposes. Estimates are provisional."
+    },
+    {
+      "fid": "F-302",
+      "eid": "E17.9",
+      "phase": "P1",
+      "epic": "E17 Migration & rollout",
+      "epic_key": "E17",
+      "story": "Single-frame eviction exported from @ocelli/core, and cache purge documented, for an app that clears its cache on study change and sign-out",
+      "sprint": "S52",
+      "weeks": 1,
+      "layer": "TS",
+      "milestone": "M22",
+      "depends_eids": [],
+      "depends_fids": [],
+      "notes": "Replanned by the operator at the S51 close on 2026-12-08 to carry out the 2026-12-02 priority: replace cornerstone in the migration target, then publish to npm, then Phase 1.5. From .claude/scratch/S50-S52-release-plan-draft.md, item R4. Size checked at design against what @ocelli/core already exposes. Estimates are provisional."
+    },
+    {
+      "fid": "F-303",
+      "eid": "E17.10",
+      "phase": "P1",
+      "epic": "E17 Migration & rollout",
+      "epic_key": "E17",
+      "story": "PET percentile window computed in the worker, as the migration target computes it today, with a hand-computed fixture",
+      "sprint": "S52",
+      "weeks": 1,
+      "layer": "Rust",
+      "milestone": "M22",
+      "depends_eids": [
+        "E17.7"
+      ],
+      "depends_fids": [
+        "F-300"
+      ],
+      "notes": "Replanned by the operator at the S51 close on 2026-12-08 to carry out the 2026-12-02 priority: replace cornerstone in the migration target, then publish to npm, then Phase 1.5. From .claude/scratch/S50-S52-release-plan-draft.md, item R5. Size checked at design against what @ocelli/core already exposes. Estimates are provisional."
+    },
+    {
+      "fid": "F-304",
+      "eid": "E17.11",
+      "phase": "P1",
+      "epic": "E17 Migration & rollout",
+      "epic_key": "E17",
+      "story": "Browser consumer proof outside the workspace: installed tarballs, a same-origin Content Security Policy, and a real CT and a real RGB frame loaded by URL and drawn into a StackViewport",
+      "sprint": "S52",
+      "weeks": 1,
+      "layer": "Build",
+      "milestone": "M22",
+      "depends_eids": [
+        "E17.7",
+        "E17.8"
+      ],
+      "depends_fids": [
+        "F-300",
+        "F-301"
+      ],
+      "notes": "Replanned by the operator at the S51 close on 2026-12-08 to carry out the 2026-12-02 priority: replace cornerstone in the migration target, then publish to npm, then Phase 1.5. From .claude/scratch/S50-S52-release-plan-draft.md, item R6. Size checked at design against what @ocelli/core already exposes. Estimates are provisional."
+    },
+    {
+      "fid": "F-305",
+      "eid": "E17.12",
+      "phase": "P1",
+      "epic": "E17 Migration & rollout",
+      "epic_key": "E17",
+      "story": "Overlay and tool surface for apps: public calls that let an app draw and edit its own shapes, polygon, rectangle, curve band and free annotation, on an Ocelli viewport, with pointer dispatch, hit-testing and image to canvas transforms",
+      "sprint": "S52",
+      "weeks": 3,
+      "layer": "All",
+      "milestone": "M22",
+      "depends_eids": [
+        "E17.8"
+      ],
+      "depends_fids": [
+        "F-301"
+      ],
+      "notes": "Replanned by the operator at the S51 close on 2026-12-08 to carry out the 2026-12-02 priority: replace cornerstone in the migration target, then publish to npm, then Phase 1.5. From .claude/scratch/S50-S52-release-plan-draft.md, item R7. Size checked at design against what @ocelli/core already exposes. Estimates are provisional."
+    },
+    {
+      "fid": "F-306",
+      "eid": "E17.13",
+      "phase": "P1",
+      "epic": "E17 Migration & rollout",
+      "epic_key": "E17",
+      "story": "Migration guide from cornerstone-core 2.6.1: every legacy cornerstone call and image field the migration target uses mapped to its Ocelli call, with a worked example",
+      "sprint": "S52",
+      "weeks": 1,
+      "layer": "TS",
+      "milestone": "M22",
+      "depends_eids": [
+        "E17.8"
+      ],
+      "depends_fids": [
+        "F-301"
+      ],
+      "notes": "Replanned by the operator at the S51 close on 2026-12-08 to carry out the 2026-12-02 priority: replace cornerstone in the migration target, then publish to npm, then Phase 1.5. From .claude/scratch/S50-S52-release-plan-draft.md, item Guide. Size checked at design against what @ocelli/core already exposes. Estimates are provisional."
+    },
+    {
+      "fid": "F-307",
+      "eid": "E17.14",
+      "phase": "P1",
+      "epic": "E17 Migration & rollout",
+      "epic_key": "E17",
+      "story": "Trial port of dicom-tools-demo's viewer onto Ocelli: all six viewer sites on four screens at complete functional parity, including the mask editor's rectangles, polygons, curve bands, extend mask and key-slice interpolation, on a new branch from feature/operator-workspace that is never merged or pushed without the operator",
+      "sprint": "S53",
+      "weeks": 4,
+      "layer": "All",
+      "milestone": "M22",
+      "depends_eids": [
+        "E17.6",
+        "E17.7",
+        "E17.8",
+        "E17.9",
+        "E17.10",
+        "E17.12",
+        "E17.13"
+      ],
+      "depends_fids": [
+        "F-299",
+        "F-300",
+        "F-301",
+        "F-302",
+        "F-303",
+        "F-305",
+        "F-306"
+      ],
+      "notes": "Replanned by the operator at the S51 close on 2026-12-08 to carry out the 2026-12-02 priority: replace cornerstone in the migration target, then publish to npm, then Phase 1.5. From .claude/scratch/S50-S52-release-plan-draft.md, item S51 trial port. Size checked at design against what @ocelli/core already exposes. Estimates are provisional. Defects the port exposes are filed as their own stories in S53."
+    },
+    {
+      "fid": "F-308",
+      "eid": "E19.17",
+      "phase": "P1",
+      "epic": "E19 Hardening & release",
+      "epic_key": "E19",
+      "story": "First npm release: @ocelli/wasm, @ocelli/core and @ocelli/react 0.1.0 published through /release with the operator's separate go, release notes carrying the oracle evidence and the cornerstone comparison",
+      "sprint": "S53",
+      "weeks": 1,
+      "layer": "Build",
+      "milestone": "M22",
+      "depends_eids": [
+        "E19.16",
+        "E17.11",
+        "E17.14"
+      ],
+      "depends_fids": [
+        "F-298",
+        "F-304",
+        "F-307"
+      ],
+      "notes": "Replanned by the operator at the S51 close on 2026-12-08 to carry out the 2026-12-02 priority: replace cornerstone in the migration target, then publish to npm, then Phase 1.5. From .claude/scratch/S50-S52-release-plan-draft.md, item S51 release 0.1. Size checked at design against what @ocelli/core already exposes. Estimates are provisional."
     }
   ]
 }

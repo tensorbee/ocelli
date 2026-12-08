@@ -1,67 +1,92 @@
-# Current sprint, S51
+# Current sprint, S52
 
-**Milestone**: M14, out-of-core volume streaming.
-**Branch**: `sprint/s51`
-**Opened**: 2026-12-07
-**Goal**: Select volume bricks from the view frustum and projected voxel size.
+**Milestone**: M22, first npm release, replacing cornerstone in the migration target.
+**Branch**: `sprint/s52`
+**Opened**: 2026-12-08
+**Goal**: Build the public surface dicom-tools-demo needs to replace cornerstone-core 2.6.1 with Ocelli, and the npm-only release policy.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-120 | E30.2 | Frustum and LOD chunk selection | Rust | 8w | done |
-| F-296 | E38.79 | Volume ray shading gradient across brick seams | All | 2w | done |
-| F-297 | E38.80 | Clip-face shading gradient parity with the reference | All | 2w | done |
+| F-298 | E19.16 | First release on npm only | Build | 1w | pending |
+| F-299 | E17.6 | Part 10 by URL | TS | 1w | pending |
+| F-300 | E17.7 | Shipped workers and image facts | All | 2w | pending |
+| F-301 | E17.8 | StackViewport drawing into the caller's element, and its React binding | All | 3w | pending |
+| F-302 | E17.9 | Single-frame eviction exported, and cache purge documented | TS | 1w | pending |
+| F-303 | E17.10 | PET percentile window computed in the worker | Rust | 1w | pending |
+| F-304 | E17.11 | Browser consumer proof outside the workspace | Build | 1w | pending |
+| F-305 | E17.12 | Overlay and tool surface for apps | All | 3w | pending |
+| F-306 | E17.13 | Migration guide from cornerstone-core 2.6.1 | TS | 1w | pending |
 
 `grep -c '^| F-[0-9]' docs/sprints/CURRENT_SPRINT.md` counts the sprint stories.
 `python3 scripts/sprint_workflow.py status` reports the current workflow state.
+`BACKLOG.md` carries each story's full title.
 
 ## What this sprint is
 
-S51 starts view-dependent selection for the multiscale volume pyramid. Use
-the camera frustum to identify visible bricks and compare projected voxel
-size with screen pixel size to choose a level of detail. S52 owns adaptive
-sampling and opacity correction, and the residency budget, prefetch and
-eviction policy.
+The operator set the priority on 2026-12-02: a viewer that can replace
+cornerstone in a real project first, then an npm release, then Phase 1.5.
+S50 and S51 did not carry it out, and the S51 close replanned S52 and S53
+around it on 2026-12-08. Every Phase 1.5 sprint from S52 moved two sprints
+later, so F-121 and F-122 are now S54.
+
+S52 builds what dicom-tools-demo's frontend needs from `@ocelli/core`. That
+app uses cornerstone-core 2.6.1 with cornerstone-wado-image-loader 4.1.5 as a
+2D stack viewer at six viewer sites on four screens, with its own React tools
+and SVG overlays. Ocelli draws into the caller's element as cornerstone does,
+the operator's Option A, and pixels stay in the worker (D3). S53 trial-ports
+the app onto Ocelli and publishes `@ocelli/wasm`, `@ocelli/core` and
+`@ocelli/react` 0.1 to npm through `/release`.
+
+The usage inventory and the mapping to `@ocelli/core` are in
+`.claude/scratch/migration-target-inventory.md` and
+`migration-target-mapping.md`. The target repository is read and never
+edited in S52.
 
 ## What is carried in
 
-- **F-241 AC11** remains open for browser-library HEVC Main 10 evidence. Use
-  the exact approved MP4 and MPEG transport-stream fixtures in the shipped
-  library worker and witness readable 10-bit pixels for both. Firefox Developer
-  Edition 162.0 refused both during S50. The macOS folder viewer playback and
-  the other F-241 acceptance rows were completed in S49.
-
-## S50 CI follow-up
-
-The hosted CPU viewer job on S50 failed before browser capture. The
-measurement-save receipt tests imported `@ocelli/core/dist/index.js` before a
-fresh GitHub runner had built it. Reproduce from a fresh workspace, correct
-the build order and confirm that the hosted CPU gate reaches and passes its
-browser cases. The equipped Mac sprint gate passed on the S50 merge tree.
+- **F-241 AC11** remains open for browser-library HEVC Main 10 evidence, as
+  carried from S50.
+- **F-120's handoff to F-121.** The composite's opacity reference step must be
+  pinned to level 0's minimum spacing before a coarser level is drawn. F-121
+  is now in S54.
+- **S51 review nitpicks, not filed as stories.** A ray rebind allocates its
+  `VolumeBrick` list and slice flags in `stage_ready_bricks`. An appearance
+  change refused with `ray-capacity` carries no level readout.
+- **An intermittent S50 receipt failure.** The F-262 MPEG-2 Scrubber receipt
+  can observe a `/preview` for frame 59 that reaches the server before the
+  decoded frame is held. The server answers 409 `video-frame-required`, the
+  page retries, and the receipt fails at
+  `mpeg2-scrubber-case-receipts.mjs:259`. It failed the `viewer-browser`
+  gate in two of four S51 sprint runs and passed on rerun of the same tree.
+  It is not yet a story.
+- **Tier B volume ray browser case.** `volume-ray.mjs` on tier B fails in
+  `appearancePeerRollback`, as it did on the S51 base.
 
 ## Dependency order
 
-F-120 follows F-119 (brick decomposition and multiscale pyramid generation)
-and F-276 (pyramid means across differing rescales and padding). Both are done
-in the backlog.
-
-F-296 follows F-120. It changes which voxels a ray reads, and F-120's brick
-region must widen by one cell in the same change. The operator added F-296
-to S51 on 2026-12-07.
-
-F-297 follows F-296, which owns the same shader function. The operator added
-F-297 to S51 on 2026-12-08.
+F-300 comes first among the viewer stories, because F-301 and F-303 depend on
+its shipped workers and facts record. F-301 then unblocks F-304, F-305 and
+F-306. F-298, F-299 and F-302 depend on nothing in the sprint and can run
+beside F-300. F-301 and F-305 share the viewport's element and pointer
+handling, so they run serially. Every design measures what `@ocelli/core`
+already exposes before sizing, because the estimates come from the
+2026-12-02 draft and the library has changed since.
 
 ## The defect class this sprint is exposed to
 
-A frustum test in the wrong coordinate system can discard visible bricks,
-especially near a plane or for an oblique volume. Choosing a level from voxel
-indices alone can also select the wrong resolution when voxel spacing or
-screen scale changes. Verify the geometry and the level transition with
-independently derived expected brick keys.
+A public API that passes its own tests and fails the app that calls it. The
+risk is a call shaped from Ocelli's internals rather than from the target's
+actual usage, which the trial port in S53 then cannot use. Each API story
+derives its acceptance from the inventory's recorded call sites. F-301 is
+also exposed to an image to canvas transform that is right at one device
+pixel ratio and wrong at another, and to a display state shared by two
+viewports that one of them silently overrides. F-303 is pixel arithmetic and
+needs a hand-computed fixture.
 
 ## What "done" means
 
-The supported volume path selects the expected bricks for the current view
-and changes its selection as the frustum or projected voxel size changes.
-Verify visible boundary bricks, fully excluded bricks and level transitions
-against the acceptance plan on the integrated tree.
+Each API story is proven through the built package from outside the
+workspace, not only through workspace tests. F-304 is the proof that an
+installed tarball draws a real CT and a real RGB frame under a same-origin
+Content Security Policy. Nothing is published in S52. Publication is F-308
+in S53, behind the operator's separate go.

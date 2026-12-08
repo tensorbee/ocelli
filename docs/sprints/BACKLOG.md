@@ -465,6 +465,28 @@ their actual viewer workflow and matrix evidence before completion.
 | F-296 | E38.79 | S51 | Volume ray shading gradient across brick seams | All | 2w | F-255, F-120 | done |
 | F-297 | E38.80 | S51 | Clip-face shading gradient parity with the reference | All | 2w | F-296, F-256 | done |
 
+### M22, First npm release, replacing cornerstone in the migration target
+
+Replanned by the operator at the S51 close on 2026-12-08, carrying out the
+priority they set on 2026-12-02: replace cornerstone in the migration target
+first, then publish to npm, then Phase 1.5. The migration target is
+dicom-tools-demo's frontend, which uses cornerstone-core 2.6.1 as a 2D stack
+viewer. Every Phase 1.5 sprint from S52 moved two sprints later.
+
+| F-ID | Epic ref | Sprint | Story | Layer | Est | Depends on | Status |
+|------|----------|--------|-------|-------|-----|------------|--------|
+| F-298 | E19.16 | S52 | First release on npm only: docs/RELEASE.md and /release amended so the first 0.x release publishes @ocelli/wasm, @ocelli/core and @ocelli/react to npm and defers the crates.io publish, with the packages gate and release preflight following the amended list | Build | 1w | - | pending |
+| F-299 | E17.6 | S52 | Part 10 by URL: @ocelli/core loads a Part 10 file from any same-origin URL on the browser decode route, with study, series and instance UIDs optional, as the legacy wado-image-loader's wadouri scheme does | TS | 1w | - | pending |
+| F-300 | E17.7 | S52 | Shipped workers and image facts: the decode and render workers ship in the @ocelli/core package, a typed public facts record reports what a loaded image is, and Modality LUT Sequence, VOI LUT Sequence and a refused automatic window display as the legacy loader displays them | All | 2w | - | pending |
+| F-301 | E17.8 | S52 | StackViewport drawing into the caller's element, and its React binding: enable and disable on an element, show image N, VOI, invert, zoom, pan, fit and resize, image to canvas transforms and their inverse, rows and columns, clear, two viewports sharing one display state, and cine at 30 fps measured | All | 3w | F-300 | pending |
+| F-302 | E17.9 | S52 | Single-frame eviction exported from @ocelli/core, and cache purge documented, for an app that clears its cache on study change and sign-out | TS | 1w | - | pending |
+| F-303 | E17.10 | S52 | PET percentile window computed in the worker, as the migration target computes it today, with a hand-computed fixture | Rust | 1w | F-300 | pending |
+| F-304 | E17.11 | S52 | Browser consumer proof outside the workspace: installed tarballs, a same-origin Content Security Policy, and a real CT and a real RGB frame loaded by URL and drawn into a StackViewport | Build | 1w | F-300, F-301 | pending |
+| F-305 | E17.12 | S52 | Overlay and tool surface for apps: public calls that let an app draw and edit its own shapes, polygon, rectangle, curve band and free annotation, on an Ocelli viewport, with pointer dispatch, hit-testing and image to canvas transforms | All | 3w | F-301 | pending |
+| F-306 | E17.13 | S52 | Migration guide from cornerstone-core 2.6.1: every legacy cornerstone call and image field the migration target uses mapped to its Ocelli call, with a worked example | TS | 1w | F-301 | pending |
+| F-307 | E17.14 | S53 | Trial port of dicom-tools-demo's viewer onto Ocelli: all six viewer sites on four screens at complete functional parity, including the mask editor's rectangles, polygons, curve bands, extend mask and key-slice interpolation, on a new branch from feature/operator-workspace that is never merged or pushed without the operator | All | 4w | F-299, F-300, F-301, F-302, F-303, F-305, F-306 | pending |
+| F-308 | E19.17 | S53 | First npm release: @ocelli/wasm, @ocelli/core and @ocelli/react 0.1.0 published through /release with the operator's separate go, release notes carrying the oracle evidence and the cornerstone comparison | Build | 1w | F-298, F-304, F-307 | pending |
+
 ### M14, Out-of-core volume streaming
 
 Bounded GPU residency on unbounded data. The first of the three checkable claims in HLD C.7.
@@ -473,10 +495,10 @@ Bounded GPU residency on unbounded data. The first of the three checkable claims
 |------|----------|--------|-------|-------|-----|------------|--------|
 | F-119 | E30.1 | S46 | Brick decomposition and multiscale pyramid generation | Rust | 10w | F-058 | done |
 | F-120 | E30.2 | S51 | Frustum and LOD chunk selection | Rust | 8w | F-119, F-276 | done |
-| F-121 | E30.3 | S52 | Adaptive per-LOD sample count with opacity correction | Rust | 8w | F-120 | pending |
-| F-122 | E30.4 | S52 | Residency budget, prefetch and eviction policy | Rust | 8w | F-120 | pending |
-| F-123 | E30.5 | S53 | Chunk-cost indicator surface | Rust | 3w | F-122 | pending |
-| F-124 | E30.6 | S53 | 4D and time-series as a first-class chunked axis | Rust | 12w | F-122 | pending |
+| F-121 | E30.3 | S54 | Adaptive per-LOD sample count with opacity correction | Rust | 8w | F-120 | pending |
+| F-122 | E30.4 | S54 | Residency budget, prefetch and eviction policy | Rust | 8w | F-120 | pending |
+| F-123 | E30.5 | S55 | Chunk-cost indicator surface | Rust | 3w | F-122 | pending |
+| F-124 | E30.6 | S55 | 4D and time-series as a first-class chunked axis | Rust | 12w | F-122 | pending |
 | F-222 | E30.7 | S46 | Pyramid means skip non-finite F32 samples: a coarser level averages only the finite samples of its box by their overlap weight, a box with no finite sample stays NaN, and negative zero is written as positive zero | Rust | 1w | F-119 | done |
 | F-276 | E30.8 | S50 | Pyramid means across differing rescales and padding: a coarser ocelli-volume level either refuses a box whose slices carry different Rescale Slope or Intercept or averages each slice through its own rescale, chosen at design, and samples in the Pixel Padding Value range never enter a level mean, with hand-computed fixtures citing PS3.3 C.11.1 and C.7.5.1.1.2 | Rust | 2w | F-119, F-222 | done |
 
@@ -486,13 +508,13 @@ Kernels sharing the renderer's device, every tier-A kernel carrying a declared f
 
 | F-ID | Epic ref | Sprint | Story | Layer | Est | Depends on | Status |
 |------|----------|--------|-------|-------|-----|------------|--------|
-| F-125 | E31.1 | S54 | ocelli-compute: dispatch, buffer pools, device sharing with the renderer | Rust | 10w | F-008 | pending |
-| F-126 | E31.2 | S55 | Region growing and interactive segmentation kernels | Rust | 12w | F-125 | pending |
-| F-127 | E31.3 | S56 | Filtering: denoise, smooth, sharpen, gradient | Rust | 10w | F-125 | pending |
-| F-128 | E31.4 | S57 | Per-frame histogram and ROI statistics on GPU | Rust | 8w | F-125 | pending |
-| F-129 | E31.5 | S58 | Full-resolution MPR and oblique resampling on compute | Rust | 10w | F-125 | pending |
-| F-130 | E31.6 | S59 | Registration refinement kernels | Rust | 10w | F-127 | pending |
-| F-131 | E31.7 | S57 | Tier-B fallback path for every kernel | Rust | 8w | F-126 | pending |
+| F-125 | E31.1 | S56 | ocelli-compute: dispatch, buffer pools, device sharing with the renderer | Rust | 10w | F-008 | pending |
+| F-126 | E31.2 | S57 | Region growing and interactive segmentation kernels | Rust | 12w | F-125 | pending |
+| F-127 | E31.3 | S58 | Filtering: denoise, smooth, sharpen, gradient | Rust | 10w | F-125 | pending |
+| F-128 | E31.4 | S59 | Per-frame histogram and ROI statistics on GPU | Rust | 8w | F-125 | pending |
+| F-129 | E31.5 | S60 | Full-resolution MPR and oblique resampling on compute | Rust | 10w | F-125 | pending |
+| F-130 | E31.6 | S61 | Registration refinement kernels | Rust | 10w | F-127 | pending |
+| F-131 | E31.7 | S59 | Tier-B fallback path for every kernel | Rust | 8w | F-126 | pending |
 
 ### M16, Prompted segmentation and standards-native annotations
 
@@ -500,14 +522,14 @@ SAM2-class prompting against GPU-resident tensors, and GSPS write with coded con
 
 | F-ID | Epic ref | Sprint | Story | Layer | Est | Depends on | Status |
 |------|----------|--------|-------|-------|-----|------------|--------|
-| F-132 | E32.1 | S60 | ONNX Runtime Web on WebGPU with GPU-resident tensors | Rust+TS | 10w | F-125 | pending |
-| F-133 | E32.2 | S61 | Zero-copy bridge from volume textures to model input | Rust+TS | 8w | F-132 | pending |
-| F-134 | E32.3 | S62 | Prompt surface: point, box, and 3D propagation | Rust+TS | 8w | F-133 | pending |
-| F-135 | E32.4 | S64 | Result to DICOM SEG with model and prompt provenance | Rust+TS | 6w | F-142 | pending |
-| F-139 | E34.1 | S60 | GSPS write | Rust | 6w | F-094 | pending |
-| F-140 | E34.2 | S61 | SNOMED CT and UCUM coded concept library | Rust | 6w | F-095 | pending |
-| F-141 | E34.3 | S62 | Bulk annotations tier for very large object counts | Rust | 8w | F-140 | pending |
-| F-142 | E34.4 | S63 | Annotation provenance: tool, version, algorithm, operator | Rust | 5w | F-094 | pending |
+| F-132 | E32.1 | S62 | ONNX Runtime Web on WebGPU with GPU-resident tensors | Rust+TS | 10w | F-125 | pending |
+| F-133 | E32.2 | S63 | Zero-copy bridge from volume textures to model input | Rust+TS | 8w | F-132 | pending |
+| F-134 | E32.3 | S64 | Prompt surface: point, box, and 3D propagation | Rust+TS | 8w | F-133 | pending |
+| F-135 | E32.4 | S66 | Result to DICOM SEG with model and prompt provenance | Rust+TS | 6w | F-142 | pending |
+| F-139 | E34.1 | S62 | GSPS write | Rust | 6w | F-094 | pending |
+| F-140 | E34.2 | S63 | SNOMED CT and UCUM coded concept library | Rust | 6w | F-095 | pending |
+| F-141 | E34.3 | S64 | Bulk annotations tier for very large object counts | Rust | 8w | F-140 | pending |
+| F-142 | E34.4 | S65 | Annotation provenance: tool, version, algorithm, operator | Rust | 5w | F-094 | pending |
 
 ### M17, Multi-monitor, attestation and live sessions
 
@@ -515,17 +537,17 @@ Real multi-monitor, a published divergence bound, and a CRDT over state that is 
 
 | F-ID | Epic ref | Sprint | Story | Layer | Est | Depends on | Status |
 |------|----------|--------|-------|-------|-----|------------|--------|
-| F-136 | E33.1 | S65 | Window Management API: enumeration, placement, persistence | TS | 8w | F-102 | pending |
-| F-137 | E33.2 | S66 | Multi-window session state sync across displays | TS | 7w | F-136 | pending |
-| F-138 | E33.3 | S66 | Per-display calibration probe and DICOM Part 14 reporting | TS | 8w | F-136 | pending |
-| F-150 | E36.1 | S67 | Deterministic pipeline audit: pin every source of variance | Rust | 10w | F-037 | pending |
-| F-151 | E36.2 | S65 | Render attestation: presentation state plus output hash | Rust | 8w | F-015 | pending |
-| F-152 | E36.3 | S68 | Cross-target reproducibility harness: browser, desktop, server | Rust | 10w | F-169 | pending |
-| F-153 | E36.4 | S69 | Divergence measurement and reporting | Rust | 6w | F-152 | pending |
-| F-154 | E37.1 | S70 | CRDT over viewport presentation state | Rust+TS | 12w | F-050 | pending |
-| F-155 | E37.2 | S71 | Shared annotation editing with conflict resolution | Rust+TS | 14w | F-154 | pending |
-| F-156 | E37.3 | S72 | Presence: cursors, viewport follow, participant list | Rust+TS | 10w | F-154 | pending |
-| F-157 | E37.4 | S73 | Transport, auth and session lifecycle | Rust+TS | 11w | F-154 | pending |
+| F-136 | E33.1 | S67 | Window Management API: enumeration, placement, persistence | TS | 8w | F-102 | pending |
+| F-137 | E33.2 | S68 | Multi-window session state sync across displays | TS | 7w | F-136 | pending |
+| F-138 | E33.3 | S68 | Per-display calibration probe and DICOM Part 14 reporting | TS | 8w | F-136 | pending |
+| F-150 | E36.1 | S69 | Deterministic pipeline audit: pin every source of variance | Rust | 10w | F-037 | pending |
+| F-151 | E36.2 | S67 | Render attestation: presentation state plus output hash | Rust | 8w | F-015 | pending |
+| F-152 | E36.3 | S70 | Cross-target reproducibility harness: browser, desktop, server | Rust | 10w | F-169 | pending |
+| F-153 | E36.4 | S71 | Divergence measurement and reporting | Rust | 6w | F-152 | pending |
+| F-154 | E37.1 | S72 | CRDT over viewport presentation state | Rust+TS | 12w | F-050 | pending |
+| F-155 | E37.2 | S73 | Shared annotation editing with conflict resolution | Rust+TS | 14w | F-154 | pending |
+| F-156 | E37.3 | S74 | Presence: cursors, viewport follow, participant list | Rust+TS | 10w | F-154 | pending |
+| F-157 | E37.4 | S75 | Transport, auth and session lifecycle | Rust+TS | 11w | F-154 | pending |
 
 ### M18, Whole-slide imaging and the unified scene graph
 
@@ -533,13 +555,13 @@ Radiology and pathology in one scene graph, sharing one annotation coordinate mo
 
 | F-ID | Epic ref | Sprint | Story | Layer | Est | Depends on | Status |
 |------|----------|--------|-------|-------|-----|------------|--------|
-| F-143 | E35.1 | S74 | Runtime pyramid discovery from VL Whole Slide Microscopy metadata | Rust | 10w | F-119 | pending |
-| F-144 | E35.2 | S75 | Frame-level DICOMweb tile retrieval and tile cache | Rust | 10w | F-143 | pending |
-| F-145 | E35.3 | S76 | ICC colour management pipeline | Rust | 10w | E4.9 (UNRESOLVED) | pending |
-| F-146 | E35.4 | S77 | Additive multi-channel blending for immunofluorescence | Rust | 10w | F-145 | pending |
-| F-147 | E35.5 | S78 | Unified viewport model: WSI and volume in one scene graph | Rust | 14w | F-144 | pending |
-| F-148 | E35.6 | S79 | Cross-modality annotation correlation | Rust | 12w | F-147 | pending |
-| F-149 | E35.7 | S80 | Multi-server data sources within one study | Rust | 8w | F-144 | pending |
+| F-143 | E35.1 | S76 | Runtime pyramid discovery from VL Whole Slide Microscopy metadata | Rust | 10w | F-119 | pending |
+| F-144 | E35.2 | S77 | Frame-level DICOMweb tile retrieval and tile cache | Rust | 10w | F-143 | pending |
+| F-145 | E35.3 | S78 | ICC colour management pipeline | Rust | 10w | E4.9 (UNRESOLVED) | pending |
+| F-146 | E35.4 | S79 | Additive multi-channel blending for immunofluorescence | Rust | 10w | F-145 | pending |
+| F-147 | E35.5 | S80 | Unified viewport model: WSI and volume in one scene graph | Rust | 14w | F-144 | pending |
+| F-148 | E35.6 | S81 | Cross-modality annotation correlation | Rust | 12w | F-147 | pending |
+| F-149 | E35.7 | S82 | Multi-server data sources within one study | Rust | 8w | F-144 | pending |
 
 ### Roadmap, Phase 2 and Phase 3
 

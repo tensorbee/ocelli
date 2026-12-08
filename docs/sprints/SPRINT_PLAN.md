@@ -7,7 +7,7 @@ one goal, not a fixed calendar box. The sprint clock starts at the first
 **Phase 1 is S01 to S44**, 118 stories and 397 engineer-weeks, feature parity
 with cornerstone3D. **S45 to S50 extend Phase 1** with the local and single showcase viewer.
 They are outside that imported total. **Phase 1.5 starts with S46 and
-continues in S51 to S80**, 39 stories and 352 engineer-weeks, the eight differentiating capabilities of HLD Part
+continues in S51 and S54 to S82**, 39 stories and 352 engineer-weeks, the eight differentiating capabilities of HLD Part
 III. Phase 2 and Phase 3 carry F-IDs in `BACKLOG.md` and no sprint,
 deliberately.
 
@@ -707,7 +707,7 @@ F-276 of M14 in S50, the sprint before F-120 that depends on it. The generator w
 
 Bounded GPU residency on unbounded data. The first of the three checkable claims in HLD C.7.
 
-_S46 to S53, 8 stories, 52 engineer-weeks._
+_S46 to S55, 8 stories, 52 engineer-weeks._
 
 #### Sprint S46
 
@@ -846,7 +846,38 @@ _S47 to S51, 32 stories, 123 engineer-weeks._
 | F-296 | E38.79 | Volume ray shading gradient across brick seams | All | 2w |
 | F-297 | E38.80 | Clip-face shading gradient parity with the reference | All | 2w |
 
+### M22, First npm release, replacing cornerstone in the migration target
+
+dicom-tools-demo's viewer runs on Ocelli instead of cornerstone-core 2.6.1 with complete feature parity, and @ocelli/wasm, @ocelli/core and @ocelli/react 0.1 publish to npm through /release. Ordered ahead of Phase 1.5 by the operator on 2026-12-02 and replanned at the S51 close on 2026-12-08.
+
+_S52 to S53, 11 stories, 19 engineer-weeks._
+
 #### Sprint S52
+
+**Goal**: First release on npm only: docs/RELEASE.md and /release amended so the first 0.x release publishes @ocelli/wasm, @ocelli/core and @ocelli/react to npm and defers the crates.io publish, with the packages gate and release preflight following the amended list, Part 10 by URL: @ocelli/core loads a Part 10 file from any same-origin URL on the browser decode route, with study, series and instance UIDs optional, as the legacy wado-image-loader's wadouri scheme does, Shipped workers and image facts: the decode and render workers ship in the @ocelli/core package, a typed public facts record reports what a loaded image is, and Modality LUT Sequence, VOI LUT Sequence and a refused automatic window display as the legacy loader displays them, StackViewport drawing into the caller's element, and its React binding: enable and disable on an element, show image N, VOI, invert, zoom, pan, fit and resize, image to canvas transforms and their inverse, rows and columns, clear, two viewports sharing one display state, and cine at 30 fps measured, Single-frame eviction exported from @ocelli/core, and cache purge documented, for an app that clears its cache on study change and sign-out, PET percentile window computed in the worker, as the migration target computes it today, with a hand-computed fixture, Browser consumer proof outside the workspace: installed tarballs, a same-origin Content Security Policy, and a real CT and a real RGB frame loaded by URL and drawn into a StackViewport, Overlay and tool surface for apps: public calls that let an app draw and edit its own shapes, polygon, rectangle, curve band and free annotation, on an Ocelli viewport, with pointer dispatch, hit-testing and image to canvas transforms, Migration guide from cornerstone-core 2.6.1: every legacy cornerstone call and image field the migration target uses mapped to its Ocelli call, with a worked example.
+
+| F-ID | Epic ref | Story | Layer | Est |
+|------|----------|-------|-------|-----|
+| F-298 | E19.16 | First release on npm only: docs/RELEASE.md and /release amended so the first 0.x release publishes @ocelli/wasm, @ocelli/core and @ocelli/react to npm and defers the crates.io publish, with the packages gate and release preflight following the amended list | Build | 1w |
+| F-299 | E17.6 | Part 10 by URL: @ocelli/core loads a Part 10 file from any same-origin URL on the browser decode route, with study, series and instance UIDs optional, as the legacy wado-image-loader's wadouri scheme does | TS | 1w |
+| F-300 | E17.7 | Shipped workers and image facts: the decode and render workers ship in the @ocelli/core package, a typed public facts record reports what a loaded image is, and Modality LUT Sequence, VOI LUT Sequence and a refused automatic window display as the legacy loader displays them | All | 2w |
+| F-301 | E17.8 | StackViewport drawing into the caller's element, and its React binding: enable and disable on an element, show image N, VOI, invert, zoom, pan, fit and resize, image to canvas transforms and their inverse, rows and columns, clear, two viewports sharing one display state, and cine at 30 fps measured | All | 3w |
+| F-302 | E17.9 | Single-frame eviction exported from @ocelli/core, and cache purge documented, for an app that clears its cache on study change and sign-out | TS | 1w |
+| F-303 | E17.10 | PET percentile window computed in the worker, as the migration target computes it today, with a hand-computed fixture | Rust | 1w |
+| F-304 | E17.11 | Browser consumer proof outside the workspace: installed tarballs, a same-origin Content Security Policy, and a real CT and a real RGB frame loaded by URL and drawn into a StackViewport | Build | 1w |
+| F-305 | E17.12 | Overlay and tool surface for apps: public calls that let an app draw and edit its own shapes, polygon, rectangle, curve band and free annotation, on an Ocelli viewport, with pointer dispatch, hit-testing and image to canvas transforms | All | 3w |
+| F-306 | E17.13 | Migration guide from cornerstone-core 2.6.1: every legacy cornerstone call and image field the migration target uses mapped to its Ocelli call, with a worked example | TS | 1w |
+
+#### Sprint S53
+
+**Goal**: Trial port of dicom-tools-demo's viewer onto Ocelli: all six viewer sites on four screens at complete functional parity, including the mask editor's rectangles, polygons, curve bands, extend mask and key-slice interpolation, on a new branch from feature/operator-workspace that is never merged or pushed without the operator, First npm release: @ocelli/wasm, @ocelli/core and @ocelli/react 0.1.0 published through /release with the operator's separate go, release notes carrying the oracle evidence and the cornerstone comparison.
+
+| F-ID | Epic ref | Story | Layer | Est |
+|------|----------|-------|-------|-----|
+| F-307 | E17.14 | Trial port of dicom-tools-demo's viewer onto Ocelli: all six viewer sites on four screens at complete functional parity, including the mask editor's rectangles, polygons, curve bands, extend mask and key-slice interpolation, on a new branch from feature/operator-workspace that is never merged or pushed without the operator | All | 4w |
+| F-308 | E19.17 | First npm release: @ocelli/wasm, @ocelli/core and @ocelli/react 0.1.0 published through /release with the operator's separate go, release notes carrying the oracle evidence and the cornerstone comparison | Build | 1w |
+
+#### Sprint S54
 
 **Goal**: Adaptive per-LOD sample count with opacity correction, Residency budget, prefetch and eviction policy.
 
@@ -855,7 +886,7 @@ _S47 to S51, 32 stories, 123 engineer-weeks._
 | F-121 | E30.3 | Adaptive per-LOD sample count with opacity correction | Rust | 8w |
 | F-122 | E30.4 | Residency budget, prefetch and eviction policy | Rust | 8w |
 
-#### Sprint S53
+#### Sprint S55
 
 **Goal**: Chunk-cost indicator surface, 4D and time-series as a first-class chunked axis.
 
@@ -868,9 +899,9 @@ _S47 to S51, 32 stories, 123 engineer-weeks._
 
 Kernels sharing the renderer's device, every tier-A kernel carrying a declared fallback.
 
-_S54 to S59, 7 stories, 68 engineer-weeks._
+_S56 to S61, 7 stories, 68 engineer-weeks._
 
-#### Sprint S54
+#### Sprint S56
 
 **Goal**: ocelli-compute: dispatch, buffer pools, device sharing with the renderer.
 
@@ -878,7 +909,7 @@ _S54 to S59, 7 stories, 68 engineer-weeks._
 |------|----------|-------|-------|-----|
 | F-125 | E31.1 | ocelli-compute: dispatch, buffer pools, device sharing with the renderer | Rust | 10w |
 
-#### Sprint S55
+#### Sprint S57
 
 **Goal**: Region growing and interactive segmentation kernels.
 
@@ -886,7 +917,7 @@ _S54 to S59, 7 stories, 68 engineer-weeks._
 |------|----------|-------|-------|-----|
 | F-126 | E31.2 | Region growing and interactive segmentation kernels | Rust | 12w |
 
-#### Sprint S56
+#### Sprint S58
 
 **Goal**: Filtering: denoise, smooth, sharpen, gradient.
 
@@ -894,7 +925,7 @@ _S54 to S59, 7 stories, 68 engineer-weeks._
 |------|----------|-------|-------|-----|
 | F-127 | E31.3 | Filtering: denoise, smooth, sharpen, gradient | Rust | 10w |
 
-#### Sprint S57
+#### Sprint S59
 
 **Goal**: Per-frame histogram and ROI statistics on GPU, Tier-B fallback path for every kernel.
 
@@ -903,7 +934,7 @@ _S54 to S59, 7 stories, 68 engineer-weeks._
 | F-128 | E31.4 | Per-frame histogram and ROI statistics on GPU | Rust | 8w |
 | F-131 | E31.7 | Tier-B fallback path for every kernel | Rust | 8w |
 
-#### Sprint S58
+#### Sprint S60
 
 **Goal**: Full-resolution MPR and oblique resampling on compute.
 
@@ -911,7 +942,7 @@ _S54 to S59, 7 stories, 68 engineer-weeks._
 |------|----------|-------|-------|-----|
 | F-129 | E31.5 | Full-resolution MPR and oblique resampling on compute | Rust | 10w |
 
-#### Sprint S59
+#### Sprint S61
 
 **Goal**: Registration refinement kernels.
 
@@ -923,9 +954,9 @@ _S54 to S59, 7 stories, 68 engineer-weeks._
 
 SAM2-class prompting against GPU-resident tensors, and GSPS write with coded concepts.
 
-_S60 to S64, 8 stories, 57 engineer-weeks._
+_S62 to S66, 8 stories, 57 engineer-weeks._
 
-#### Sprint S60
+#### Sprint S62
 
 **Goal**: ONNX Runtime Web on WebGPU with GPU-resident tensors, GSPS write.
 
@@ -934,7 +965,7 @@ _S60 to S64, 8 stories, 57 engineer-weeks._
 | F-132 | E32.1 | ONNX Runtime Web on WebGPU with GPU-resident tensors | Rust+TS | 10w |
 | F-139 | E34.1 | GSPS write | Rust | 6w |
 
-#### Sprint S61
+#### Sprint S63
 
 **Goal**: Zero-copy bridge from volume textures to model input, SNOMED CT and UCUM coded concept library.
 
@@ -943,7 +974,7 @@ _S60 to S64, 8 stories, 57 engineer-weeks._
 | F-133 | E32.2 | Zero-copy bridge from volume textures to model input | Rust+TS | 8w |
 | F-140 | E34.2 | SNOMED CT and UCUM coded concept library | Rust | 6w |
 
-#### Sprint S62
+#### Sprint S64
 
 **Goal**: Prompt surface: point, box, and 3D propagation, Bulk annotations tier for very large object counts.
 
@@ -952,7 +983,7 @@ _S60 to S64, 8 stories, 57 engineer-weeks._
 | F-134 | E32.3 | Prompt surface: point, box, and 3D propagation | Rust+TS | 8w |
 | F-141 | E34.3 | Bulk annotations tier for very large object counts | Rust | 8w |
 
-#### Sprint S63
+#### Sprint S65
 
 **Goal**: Annotation provenance: tool, version, algorithm, operator.
 
@@ -960,7 +991,7 @@ _S60 to S64, 8 stories, 57 engineer-weeks._
 |------|----------|-------|-------|-----|
 | F-142 | E34.4 | Annotation provenance: tool, version, algorithm, operator | Rust | 5w |
 
-#### Sprint S64
+#### Sprint S66
 
 **Goal**: Result to DICOM SEG with model and prompt provenance.
 
@@ -972,9 +1003,9 @@ _S60 to S64, 8 stories, 57 engineer-weeks._
 
 Real multi-monitor, a published divergence bound, and a CRDT over state that is already a serialisable struct.
 
-_S65 to S73, 11 stories, 104 engineer-weeks._
+_S67 to S75, 11 stories, 104 engineer-weeks._
 
-#### Sprint S65
+#### Sprint S67
 
 **Goal**: Window Management API: enumeration, placement, persistence, Render attestation: presentation state plus output hash.
 
@@ -983,7 +1014,7 @@ _S65 to S73, 11 stories, 104 engineer-weeks._
 | F-136 | E33.1 | Window Management API: enumeration, placement, persistence | TS | 8w |
 | F-151 | E36.2 | Render attestation: presentation state plus output hash | Rust | 8w |
 
-#### Sprint S66
+#### Sprint S68
 
 **Goal**: Multi-window session state sync across displays, Per-display calibration probe and DICOM Part 14 reporting.
 
@@ -992,7 +1023,7 @@ _S65 to S73, 11 stories, 104 engineer-weeks._
 | F-137 | E33.2 | Multi-window session state sync across displays | TS | 7w |
 | F-138 | E33.3 | Per-display calibration probe and DICOM Part 14 reporting | TS | 8w |
 
-#### Sprint S67
+#### Sprint S69
 
 **Goal**: Deterministic pipeline audit: pin every source of variance.
 
@@ -1000,7 +1031,7 @@ _S65 to S73, 11 stories, 104 engineer-weeks._
 |------|----------|-------|-------|-----|
 | F-150 | E36.1 | Deterministic pipeline audit: pin every source of variance | Rust | 10w |
 
-#### Sprint S68
+#### Sprint S70
 
 **Goal**: Cross-target reproducibility harness: browser, desktop, server.
 
@@ -1008,7 +1039,7 @@ _S65 to S73, 11 stories, 104 engineer-weeks._
 |------|----------|-------|-------|-----|
 | F-152 | E36.3 | Cross-target reproducibility harness: browser, desktop, server | Rust | 10w |
 
-#### Sprint S69
+#### Sprint S71
 
 **Goal**: Divergence measurement and reporting.
 
@@ -1016,7 +1047,7 @@ _S65 to S73, 11 stories, 104 engineer-weeks._
 |------|----------|-------|-------|-----|
 | F-153 | E36.4 | Divergence measurement and reporting | Rust | 6w |
 
-#### Sprint S70
+#### Sprint S72
 
 **Goal**: CRDT over viewport presentation state.
 
@@ -1024,7 +1055,7 @@ _S65 to S73, 11 stories, 104 engineer-weeks._
 |------|----------|-------|-------|-----|
 | F-154 | E37.1 | CRDT over viewport presentation state | Rust+TS | 12w |
 
-#### Sprint S71
+#### Sprint S73
 
 **Goal**: Shared annotation editing with conflict resolution.
 
@@ -1032,7 +1063,7 @@ _S65 to S73, 11 stories, 104 engineer-weeks._
 |------|----------|-------|-------|-----|
 | F-155 | E37.2 | Shared annotation editing with conflict resolution | Rust+TS | 14w |
 
-#### Sprint S72
+#### Sprint S74
 
 **Goal**: Presence: cursors, viewport follow, participant list.
 
@@ -1040,7 +1071,7 @@ _S65 to S73, 11 stories, 104 engineer-weeks._
 |------|----------|-------|-------|-----|
 | F-156 | E37.3 | Presence: cursors, viewport follow, participant list | Rust+TS | 10w |
 
-#### Sprint S73
+#### Sprint S75
 
 **Goal**: Transport, auth and session lifecycle.
 
@@ -1052,9 +1083,9 @@ _S65 to S73, 11 stories, 104 engineer-weeks._
 
 Radiology and pathology in one scene graph, sharing one annotation coordinate model.
 
-_S74 to S80, 7 stories, 74 engineer-weeks._
+_S76 to S82, 7 stories, 74 engineer-weeks._
 
-#### Sprint S74
+#### Sprint S76
 
 **Goal**: Runtime pyramid discovery from VL Whole Slide Microscopy metadata.
 
@@ -1062,7 +1093,7 @@ _S74 to S80, 7 stories, 74 engineer-weeks._
 |------|----------|-------|-------|-----|
 | F-143 | E35.1 | Runtime pyramid discovery from VL Whole Slide Microscopy metadata | Rust | 10w |
 
-#### Sprint S75
+#### Sprint S77
 
 **Goal**: Frame-level DICOMweb tile retrieval and tile cache.
 
@@ -1070,7 +1101,7 @@ _S74 to S80, 7 stories, 74 engineer-weeks._
 |------|----------|-------|-------|-----|
 | F-144 | E35.2 | Frame-level DICOMweb tile retrieval and tile cache | Rust | 10w |
 
-#### Sprint S76
+#### Sprint S78
 
 **Goal**: ICC colour management pipeline.
 
@@ -1078,7 +1109,7 @@ _S74 to S80, 7 stories, 74 engineer-weeks._
 |------|----------|-------|-------|-----|
 | F-145 | E35.3 | ICC colour management pipeline | Rust | 10w |
 
-#### Sprint S77
+#### Sprint S79
 
 **Goal**: Additive multi-channel blending for immunofluorescence.
 
@@ -1086,7 +1117,7 @@ _S74 to S80, 7 stories, 74 engineer-weeks._
 |------|----------|-------|-------|-----|
 | F-146 | E35.4 | Additive multi-channel blending for immunofluorescence | Rust | 10w |
 
-#### Sprint S78
+#### Sprint S80
 
 **Goal**: Unified viewport model: WSI and volume in one scene graph.
 
@@ -1094,7 +1125,7 @@ _S74 to S80, 7 stories, 74 engineer-weeks._
 |------|----------|-------|-------|-----|
 | F-147 | E35.5 | Unified viewport model: WSI and volume in one scene graph | Rust | 14w |
 
-#### Sprint S79
+#### Sprint S81
 
 **Goal**: Cross-modality annotation correlation.
 
@@ -1102,7 +1133,7 @@ _S74 to S80, 7 stories, 74 engineer-weeks._
 |------|----------|-------|-------|-----|
 | F-148 | E35.6 | Cross-modality annotation correlation | Rust | 12w |
 
-#### Sprint S80
+#### Sprint S82
 
 **Goal**: Multi-server data sources within one study.
 
