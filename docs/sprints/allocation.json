@@ -6798,13 +6798,13 @@
       "epic": "E2 Differential oracle & corpus",
       "epic_key": "E2",
       "story": "Platform-aware corpus decode digests: corpus/decode-digests.tsv records the platform and the imagecodecs version beside each lossy row's decode digest, lossless rows stay one exact digest on every platform, and Linux x86_64 carries its own reviewed digests for the seven lossy JPEG 2000, HTJ2K and JPEG XL rows instead of a standing exception, with the Mac arm64 digests unchanged and authoritative for the equipped verification",
-      "sprint": "S53",
+      "sprint": "S52",
       "weeks": 1,
       "layer": "Test",
       "milestone": "M22",
       "depends_eids": [],
       "depends_fids": [],
-      "notes": "Filed by the operator's ruling on 2026-12-08 when the S52 development host moved to Linux. scripts/corpus_check.py --decode-digests compares one digest per file, recorded from Python imagecodecs on the Mac's arm64 build. On Linux x86_64 with the same imagecodecs 2026.10.10 and matching input files, syntax/j2k_lossy.dcm, j2k_lossy_empty_bot.dcm, htj2k_lossy.dcm, htj2k_lossy_empty_bot.dcm, jpegxl_lossy.dcm, jpegxl_lossy_empty_bot.dcm and jpegxl_xyb_rgb8.dcm decode to different bytes, so gate corpus fails on exactly those seven rows. Ocelli's decoders are not involved. Until this lands, corpus/decode-digests.tsv is not edited, the Mac digests stay authoritative, and a Linux gate corpus run is never recorded as passing. Sprint placement, S52 or S53, is raised in the S52 design question round. Estimate is provisional."
+      "notes": "Filed by the operator's ruling on 2026-12-08 when the S52 development host moved to Linux. scripts/corpus_check.py --decode-digests compares one digest per file, recorded from Python imagecodecs on the Mac's arm64 build. On Linux x86_64 with the same imagecodecs 2026.10.10 and matching input files, syntax/j2k_lossy.dcm, j2k_lossy_empty_bot.dcm, htj2k_lossy.dcm, htj2k_lossy_empty_bot.dcm, jpegxl_lossy.dcm, jpegxl_lossy_empty_bot.dcm and jpegxl_xyb_rgb8.dcm decode to different bytes, so gate corpus fails on exactly those seven rows. Ocelli's decoders are not involved. Until this lands, corpus/decode-digests.tsv is not edited, the Mac digests stay authoritative, and a Linux gate corpus run is never recorded as passing. Placed in S52 ahead of every other S52 story by the operator on 2026-12-08, because without it no S52 story can complete on the Linux host: verify_ledger.py assert refuses corpus=fail and a Linux corpus run may not be recorded as pass. Estimate is provisional."
     }
   ]
 }

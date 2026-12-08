@@ -16,6 +16,7 @@
 | F-304 | E17.11 | Browser consumer proof outside the workspace | Build | 1w | pending |
 | F-305 | E17.12 | Overlay surface for apps, option A | All | 1w | pending |
 | F-306 | E17.13 | Migration guide from cornerstone-core 2.6.1 | TS | 1w | pending |
+| F-309 | E2.9 | Platform-aware corpus decode digests | Test | 1w | pending |
 
 `grep -c '^| F-[0-9]' docs/sprints/CURRENT_SPRINT.md` counts the sprint stories.
 `python3 scripts/sprint_workflow.py status` reports the current workflow state.
@@ -64,7 +65,7 @@ edited in S52.
 
 ## Dependency order
 
-F-300 comes first among the viewer stories, because F-301 and F-303 depend on
+F-309 comes first of all. The operator moved it from S53 on 2026-12-08, because development verification runs on Linux and no story can complete there until the lossy decode digests are platform-aware. F-300 comes first among the viewer stories, because F-301 and F-303 depend on
 its shipped workers and facts record. F-301 then unblocks F-304, F-305 and
 F-306. F-298, F-299 and F-302 depend on nothing in the sprint and can run
 beside F-300. F-301 and F-305 share the viewport's element and pointer
