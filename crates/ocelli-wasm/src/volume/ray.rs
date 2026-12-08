@@ -776,7 +776,9 @@ fn visible_keys(
     }
     if keys.is_empty() {
         // A complete volume's first ready brick is `[0, 0, 0]`. Only a
-        // partial one builds the ready list, off the frame path.
+        // partial one builds the ready list, which allocates on this frame
+        // path. No residency reaches it today, since construct completes
+        // every residency.
         let first = if volume.is_complete() {
             [0, 0, 0]
         } else {

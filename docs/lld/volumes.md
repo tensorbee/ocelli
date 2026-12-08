@@ -200,8 +200,9 @@ table. `Volume::level_bytes` returns the entry's span in the store.
 Assembly and `construct` still write one level. `SlicePresence` stays the
 level 0 slice set. `Volume::pyramid_bytes` reports what `generate_pyramid`
 would add, from the same level dimensions and stop rule. The volume worker
-generates the pyramid on a residency's first ray, inside its residency
-budget, and reports the selected level. Renderers still upload level 0 only.
+measures it once when it builds the residency, generates the pyramid on the
+residency's first ray, inside its residency budget, and reports the
+selected level. Renderers still upload level 0 only.
 
 ## View selection
 

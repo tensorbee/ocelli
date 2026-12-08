@@ -329,6 +329,51 @@ fn shading_is_continuous_across_brick_seams_and_clamped_at_faces()
 #[test]
 #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
 fn culling_binds_the_gradient_neighbour_brick() -> Result<(), Box<dyn std::error::Error>> {
+    let (got, kept) = x_seam_pixel(|_| true, 1.0, 0.0)?;
+    let expected = 0.5_f32 * (4.0 / 32.0_f32.sqrt());
+    assert!(
+        within_ulps(got, expected, 4),
+        "selected {kept:?}: got {got}, expected {expected}"
+    );
+    Ok(())
+}
+
+// F-296 decision 3, the case above with brick 1 left unbound, under slope 2
+// and intercept -3000 so the fallback is checked in the modality domain,
+// PS3.3 C.11.1. The centre is `m(63, 4) = 2 * 2236 - 3000 = 1472`. The +x
+// neighbour reads that centre value, so the x difference is
+// `(1472 - m(62, 4)) / 2 = (1472 - 1464) / 2 = 4`, the z difference is
+// `(m(63, 5) - m(63, 3)) / 2 = (1464 - 1480) / 2 = -8`, and the pixel is
+// `0.5 * 8 / sqrt 80 = 0.5 * 4 / sqrt 20 = 0.44721`. The window is centred
+// on 1472, and every voxel in front is 8 modality units brighter, display
+// 135.47, index 135, clear under `first_opaque`. Reading the stored centre
+// 2236 instead gives an x difference of 386 and a pixel near 0.0104.
+// Reading 0 gives an x difference of -732 and a pixel near 0.0055.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn an_unbound_neighbour_reads_the_centre_sample() -> Result<(), Box<dyn std::error::Error>> {
+    let (got, kept) = x_seam_pixel(|brick| brick[0] == 0, 2.0, -3000.0)?;
+    assert_eq!(kept, vec![[0, 0, 0]], "only brick 0 is bound");
+    let expected = 0.5_f32 * (4.0 / 20.0_f32.sqrt());
+    assert!(
+        within_ulps(got, expected, 4),
+        "unbound neighbour: got {got}, expected {expected}"
+    );
+    Ok(())
+}
+
+/// The drawn pixel and the bound brick coordinates.
+type SeamPixel = (f32, Vec<[u32; 3]>);
+
+/// Draws the x ramp's cell 63 through the bricks `select_bricks` keeps that
+/// also pass `bind`, under the rescale `slope` and `intercept`, with the
+/// window centred on that cell's modality value. Returns the pixel and the
+/// bound brick coordinates.
+fn x_seam_pixel(
+    bind: impl Fn([u32; 3]) -> bool,
+    slope: f32,
+    intercept: f32,
+) -> Result<SeamPixel, Box<dyn std::error::Error>> {
     let dims = [130, 9, 9];
     let mut volume = Volume {
         dims,
@@ -367,15 +412,16 @@ fn culling_binds_the_gradient_neighbour_brick() -> Result<(), Box<dyn std::error
     let camera = VolumeRayCamera::fit(&volume, [1, 1], 0.0, 0.0, [-1.5, 0.0], 1.0)?;
     let mut keys = Vec::new();
     volume.select_bricks(&camera.view_box(), 0, Footprint::Gradient, id, &mut keys)?;
+    keys.retain(|key| bind(key.brick));
     let (view, texture) = target(context.device());
-    let centre = f32::from(stored(63, 4));
+    let centre = slope * f32::from(stored(63, 4)) + intercept;
     let row = graph.register(
         &context,
         view,
         unused_source(context.device()),
         Pass::VolumeRaycast(VolumePass {
             blend: BlendMode::Composite,
-            voi: VoiParams::from_chain(&chain(centre)?)?,
+            voi: VoiParams::from_chain(&rescaled(centre, slope, intercept)?)?,
             axis: RayAxis::Slice,
             from_far: false,
         }),
@@ -408,7 +454,7 @@ fn culling_binds_the_gradient_neighbour_brick() -> Result<(), Box<dyn std::error
         },
     )?;
     graph.set_volume_ray_camera(&context, row, camera)?;
-    graph.set_voi(&context, row, &chain(centre)?)?;
+    graph.set_voi(&context, row, &rescaled(centre, slope, intercept)?)?;
     graph.set_volume_ray_appearance(
         &context,
         row,
@@ -422,13 +468,7 @@ fn culling_binds_the_gradient_neighbour_brick() -> Result<(), Box<dyn std::error
         FrameOutcome::Submitted { .. }
     ));
     let got = read_red(&context, &texture);
-    let expected = 0.5_f32 * (4.0 / 32.0_f32.sqrt());
-    assert!(
-        within_ulps(got, expected, 4),
-        "selected {:?}: got {got}, expected {expected}",
-        keys.iter().map(|key| key.brick).collect::<Vec<_>>()
-    );
-    Ok(())
+    Ok((got, keys.iter().map(|key| key.brick).collect()))
 }
 
 /// One ray row over the seam ramp, drawing a single pixel per case.
@@ -611,5 +651,30 @@ fn a_normal_facing_away_is_lit_two_sided() -> Result<(), Box<dyn std::error::Err
         within_ulps(away, expected, 4),
         "facing away: got {away}, expected {expected}"
     );
+    Ok(())
+}
+
+// Sprint review S51. A neighbour across a brick seam is read in the modality
+// domain too. Slope 2, intercept -3000, `m = 2 v - 3000`, so the modality
+// differences are `(8, 0, -8)` per mm and the normal, and so the pixel, is
+// the interior `0.35355` on both sides of each seam. The window is centred
+// on the tested voxel's modality value, and every voxel in front of it is 8
+// modality units brighter, display 135.47, index 135, clear under
+// `first_opaque`. At z 63 the +z neighbour lies in the next brick. Read as
+// its stored value `v(4, 64) = 1760` against `m(4, 62) = 536`, it gives a z
+// difference of +612 and a pixel near 0.5.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn a_neighbour_across_a_seam_is_read_as_modality() -> Result<(), Box<dyn std::error::Error>> {
+    let mut rig = RampRig::open()?;
+    let inside = 0.5_f32 * (4.0 / 32.0_f32.sqrt());
+    for z in [63, 64, 127, 128] {
+        let centre = 2.0 * f32::from(stored(4, z)) - 3000.0;
+        let got = rig.pixel(&rescaled(centre, 2.0, -3000.0)?, &first_opaque()?, &[])?;
+        assert!(
+            within_ulps(got, inside, 4),
+            "voxel z {z}: got {got}, expected {inside}"
+        );
+    }
     Ok(())
 }

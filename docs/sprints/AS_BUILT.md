@@ -7759,8 +7759,8 @@ and the More capability and roadmap rows.
 
 **Notes for future sessions.** F-121 must pin the composite's opacity
 reference step to level 0's minimum spacing before drawing a coarser
-level. F-296 makes the gradient read neighbouring bricks and must widen
-the brick region by one cell in the same change.
+level. F-296, later in S51, widened the brick region by one cell for a lit
+view when the gradient began reading neighbouring bricks.
 
 ## F-296, volume ray shading gradient across brick seams, completed 2026-12-08
 
@@ -7811,8 +7811,8 @@ volume ray.
 shading controls and do not state the neighbour rule.
 
 **Notes for future sessions.** With a clip plane, vtk.js reads 0 for a clipped
-gradient neighbour and Ocelli does not, which predates this story and is
-raised to the operator. The orbit latency median was 0.80 ms before and
+gradient neighbour. Ocelli did not when this story landed, and F-297 later in
+S51 made it do so. The orbit latency median was 0.80 ms before and
 after on the equipped Mac.
 
 ## F-297, clip-face shading gradient parity with the reference, completed 2026-12-08

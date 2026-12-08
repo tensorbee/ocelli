@@ -2578,6 +2578,7 @@ impl VolumeWorker {
                     function: VoiFunction::LinearExact,
                 }),
         };
+        let pyramid = lod::PyramidState::new(pyramid_slices, &volume);
         Ok(Residency {
             series,
             id: 0,
@@ -2595,10 +2596,7 @@ impl VolumeWorker {
             // The series' Frame of Reference UID, from the grouped
             // candidate the construct already refuses a missing UID of.
             frame_of_reference: candidate.frame_of_reference.clone(),
-            pyramid: match pyramid_slices {
-                Some(descriptors) => lod::PyramidState::Pending(descriptors),
-                None => lod::PyramidState::Unavailable(lod::LodUnavailable::Descriptors),
-            },
+            pyramid,
             #[cfg(test)]
             sampled,
         })

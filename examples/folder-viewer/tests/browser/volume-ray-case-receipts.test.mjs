@@ -52,12 +52,22 @@ test("wrong ownership, worker or physical camera never qualifies", () => {
     [view => { view.zoomed.raw.zoom = 1; }, /did not commit the gesture/],
     [view => { view.provider.residency = 8; }, /another local source/],
     [view => { view.reset.raw.id = view.zoomed.raw.id; }, /stale settled ray reply/],
+    [view => { view.panned.raw.residentBricks = 1; }, /incomplete settled ray bricks/],
+    [view => { view.zoomed.raw.totalBricks = 3; view.zoomed.raw.residentBricks = 3; }, /incomplete settled ray bricks/],
+    [view => { view.reset.raw.totalBricks = 1; view.reset.raw.residentBricks = 1; }, /fitted view lost a brick/],
   ];
   for (const [change, message] of checks) {
     const { witness } = packet();
     change(witness);
     assert.throws(() => verifyRayWitness(witness), message);
   }
+});
+
+test("a pan or zoom that leaves a brick out of view still qualifies when complete, F-120", () => {
+  const { witness } = packet();
+  witness.zoomed.raw.totalBricks = 1;
+  witness.zoomed.raw.residentBricks = 1;
+  assert.doesNotThrow(() => verifyRayWitness(witness));
 });
 
 test("provider, toolbar, or drive absence remains an explicit unmeasured observation", () => {

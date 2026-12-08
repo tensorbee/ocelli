@@ -9,7 +9,7 @@
 //! without a browser. The wasm32 glue in `ray.rs` applies them.
 
 use ocelli_cache::{BrickKey, VolumeId};
-use ocelli_volume::{Footprint, PyramidSlice, PyramidSource, ViewBox};
+use ocelli_volume::{Footprint, PyramidSlice, PyramidSource, ViewBox, Volume};
 
 use super::VolumeRefusal;
 
@@ -118,13 +118,32 @@ impl LodReadout {
 /// A residency's pyramid, generated on its first ray.
 #[derive(Clone, Debug)]
 pub(super) enum PyramidState {
-    /// One descriptor per level 0 slice, in spatial order, not yet used.
-    Pending(Vec<PyramidSlice>),
+    /// One descriptor per level 0 slice, in spatial order, not yet used,
+    /// and the pyramid's bytes, measured once so a ray waiting on the
+    /// budget compares two integers and allocates nothing. `None` is a
+    /// pyramid whose size cannot be computed.
+    Pending(Vec<PyramidSlice>, Option<u64>),
     /// The levels are in the volume, or level 0 is one brick and there are
     /// none to make.
     Generated,
     /// Generation can never succeed for this residency.
     Unavailable(LodUnavailable),
+}
+
+impl PyramidState {
+    /// The state a new residency starts in.
+    pub(super) fn new(descriptors: Option<Vec<PyramidSlice>>, volume: &Volume) -> Self {
+        match descriptors {
+            Some(descriptors) => {
+                let bytes = volume
+                    .pyramid_bytes()
+                    .ok()
+                    .and_then(|bytes| u64::try_from(bytes).ok());
+                Self::Pending(descriptors, bytes)
+            }
+            None => Self::Unavailable(LodUnavailable::Descriptors),
+        }
+    }
 }
 
 impl super::VolumeWorker {
@@ -147,24 +166,17 @@ impl super::VolumeWorker {
         let outcome = match &held.pyramid {
             PyramidState::Generated => return Ok(()),
             PyramidState::Unavailable(reason) => return Err(*reason),
-            PyramidState::Pending(descriptors) => {
-                let growth = held
-                    .volume
-                    .pyramid_bytes()
-                    .ok()
-                    .and_then(|bytes| u64::try_from(bytes).ok());
-                match growth {
-                    None => Err(LodUnavailable::Refused),
-                    Some(growth) if held_bytes.saturating_add(growth) > budget => {
-                        return Err(LodUnavailable::Budget);
-                    }
-                    Some(growth) => held
-                        .volume
-                        .generate_pyramid(PyramidSource::Dicom(descriptors))
-                        .map(|_| growth)
-                        .map_err(|_| LodUnavailable::Refused),
+            PyramidState::Pending(descriptors, growth) => match *growth {
+                None => Err(LodUnavailable::Refused),
+                Some(growth) if held_bytes.saturating_add(growth) > budget => {
+                    return Err(LodUnavailable::Budget);
                 }
-            }
+                Some(growth) => held
+                    .volume
+                    .generate_pyramid(PyramidSource::Dicom(descriptors))
+                    .map(|_| growth)
+                    .map_err(|_| LodUnavailable::Refused),
+            },
         };
         match outcome {
             Ok(growth) => {
@@ -183,9 +195,10 @@ impl super::VolumeWorker {
 impl super::VolumeWorker {
     /// The level readout for `view` over `residency`.
     ///
-    /// Generates the pyramid first, then selects the level and counts that
-    /// level's visible bricks into `keys`, a caller buffer pre-sized to the
-    /// level 0 grid so no frame allocates.
+    /// Generates the pyramid first, which allocates on the residency's first
+    /// ray only, then selects the level and counts that level's visible
+    /// bricks into `keys`, a caller buffer pre-sized to the level 0 grid so
+    /// selection allocates nothing.
     pub(super) fn level_readout(
         &mut self,
         residency: u64,
