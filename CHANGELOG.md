@@ -806,6 +806,7 @@ Repository bootstrap. Nothing is published.
 
 ### Fixed
 
+- A clipped 3D view shades its cut face as the reference renderer does, against a value of 0 beyond the plane, and diffuse lighting is two-sided, so a surface turned from the light is lit rather than black.
 - Shaded 3D views no longer show seams where volume bricks meet. The shading reads neighbouring bricks and clamps at the volume faces as the reference renderer does.
 - JPEG 2000 decoding handles the corrected reconstruction of rate-truncated and odd-origin images and clamps samples to the stored value range.
 - The local viewer bounds each per-image automatic window pool to 4 MiB while reading samples directly from the decoded frame.

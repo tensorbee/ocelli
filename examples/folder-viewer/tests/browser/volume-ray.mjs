@@ -1293,6 +1293,30 @@ async function raySeams(page, folder) {
   }
   await settle();
   assert.deepEqual(await centreRow(), litRow, "a refused diffuse change restores the gradient binding");
+  // F-297. With a clip plane the reference reads modality 0 for a removed
+  // gradient neighbour. Keep x >= 60, patient x = 60 * 1.2 = 72 mm. The cut
+  // face's -x neighbour then reads 0, so its x difference becomes about
+  // `(m(61) - 0) / 2` instead of 2, and its shade changes. Columns well
+  // inside the kept volume read no removed neighbour and stay identical.
+  await page.evaluate(() => window.volumeSetRayControls(viewports[0], { zoom: 1, panXmm: 0 }));
+  await ownRay(page, fresh.id, { zoom: 1, panXmm: 0 });
+  await settle();
+  const wholeRow = await centreRow();
+  await page.evaluate(() => {
+    window.volumeSendRayAppearance(viewports[0], { kind: "clip", planes: [{ originMm: [72, 0, 0], normal: [1, 0, 0] }] });
+  });
+  await page.waitForFunction(() => !viewports[0].mprRayAppearanceFlight && viewports[0].mprRayAppearance?.planes?.length === 1);
+  await settle();
+  const cutRow = await centreRow();
+  const face = cutRow.findIndex((red) => red > 0);
+  const end = cutRow.findLastIndex((red) => red > 0);
+  assert.ok(face > 0 && end - face > 80, `the clip keeps the right part of the ramp ${face} ${end}`);
+  assert.notEqual(cutRow[face + 1], wholeRow[face + 1], "the cut face shades against modality 0");
+  for (let x = face + 20; x < end - 20; x += 1) {
+    assert.equal(cutRow[x], wholeRow[x], `column ${x} inside the kept volume is unchanged`);
+  }
+  await page.evaluate(() => window.volumeSendRayAppearance(viewports[0], { kind: "clip", planes: [] }));
+  await page.waitForFunction(() => !viewports[0].mprRayAppearanceFlight);
   console.log(`Turning diffuse on rebound ${unlit.totalBricks} to ${fresh.totalBricks} bricks and matched a fresh draw`);
 }
 

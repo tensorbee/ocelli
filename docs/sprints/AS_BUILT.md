@@ -7814,3 +7814,53 @@ shading controls and do not state the neighbour rule.
 gradient neighbour and Ocelli does not, which predates this story and is
 raised to the operator. The orbit latency median was 0.80 ms before and
 after on the equipped Mac.
+
+## F-297, clip-face shading gradient parity with the reference, completed 2026-12-08
+
+**What was built.** The volume ray's shading gradient is taken over modality
+values, each neighbour passing through the same `modality_stage_one` the
+display path uses. A neighbour whose patient point a clip plane removes reads
+modality 0, as vtk.js does under `vtkClippingPlanesOn`, so a cut face is
+shaded as a surface against 0. Diffuse lighting is two-sided,
+`ambient + diffuse * abs(dot(n, light))`, the reference renderer's default
+for a single-component volume, so a cut face turned from the light is lit
+rather than black.
+
+**HLD sections implemented.** Appendix B Composite with clipping, and section
+18's single modality stage.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-render` ray shader, its GPU tests,
+the folder viewer browser test, and the render graph LLD.
+
+**Tests added.** GPU fixtures for a clip face reading modality 0 and a normal
+facing away from the light lit two-sided, two F-256 and F-061 lighting tests
+re-expected for two-sided lighting, and a browser case comparing a clipped
+ramp's cut face with the unclipped row. Mutations of the clip rule, a
+stored-0 neighbour and one-sided diffuse each went red.
+
+**Fixture provenance.** Expected pixels are worked by hand from the rescale,
+PS3.3 C.11.1, the voxel basis, PS3.3 C.7.6.2.1.1, and the LINEAR_EXACT
+window, PS3.3 C.11.2.1.3.2. The clip and lighting rules are read from vtk.js
+36.4.1 under cornerstone3D 5.8.2.
+
+**Verification.** Recorded against the final staged tree in the verify
+ledger and the sprint run state.
+
+**Corpus.** Not applicable, synthetic fixtures only.
+
+**Tier coverage.** Tier A observed on the equipped Mac on the GPU and in the
+browser. Tier B uses the same WGSL through naga, and its browser case is
+blocked by the pre-existing `appearancePeerRollback` failure. Tier C has no
+volume ray.
+
+**LLD updated.** Render graph.
+
+**User-facing documentation.** No change. README, Use and More describe the
+shading controls and do not state the gradient or lighting rule.
+
+**Notes for future sessions.** This resolves the clipped-neighbour difference
+noted under F-296. An azimuth 90 GPU case keeps the camera-following light
+tested now that a reversed light no longer changes the diffuse term. The
+orbit latency median was 0.70 ms before and after on the equipped Mac.

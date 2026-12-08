@@ -103,7 +103,8 @@ fn a_volume_mip_is_not_the_composite_ray() {
     assert!(module.contains("crop.axis_x.xyz * (ray.spacing_x * index.x)"));
     assert!(module.contains("crop.axis_y.xyz * (ray.spacing_y * index.y)"));
     assert!(module.contains("crop.axis_z.xyz * (ray.spacing_z * index.z)"));
-    assert!(module.contains("ambient + diffuse * max(0.0, facing)"));
+    assert!(module.contains("let facing = abs(dot(n, light));"));
+    assert!(module.contains("return ambient + diffuse * facing;"));
     assert!(module.contains("let lit = colour * shade_of"));
     assert!(!module.contains("let alpha = 0.5"));
     assert!(module.contains("if (flag == 0u)"));
@@ -776,7 +777,7 @@ fn volume_camera_draws_both_directions_without_reuploading()
 
 #[test]
 #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
-fn volume_camera_changes_diffuse_direction_at_fixed_alpha() -> Result<(), Box<dyn std::error::Error>>
+fn volume_camera_lights_diffuse_two_sided_at_fixed_alpha() -> Result<(), Box<dyn std::error::Error>>
 {
     let mut fixture = open_ray().ok_or("expected a real GPU adapter")?;
     let mut volume = empty_volume([1, 1, 3]);
@@ -788,21 +789,20 @@ fn volume_camera_changes_diffuse_direction_at_fixed_alpha() -> Result<(), Box<dy
         count: 256,
     };
     let (row, texture) = camera_row(&mut fixture, &volume, route, &exact_chain(127.5, 255.0))?;
-    // Clip the near and far centres from the integral. Their stored values
-    // still give the visible white centre a -50 per mm gradient along z.
-    let planes = [
-        ClipPlane {
-            origin_mm: [0.0, 0.0, 0.5],
-            normal: [0.0, 0.0, 1.0],
-        },
-        ClipPlane {
-            origin_mm: [0.0, 0.0, 1.5],
-            normal: [0.0, 0.0, -1.0],
-        },
-    ];
-    fixture
-        .graph
-        .set_clip_planes(&fixture.context, row, &planes)?;
+    // Only display 255, the white centre, is opaque, at 0.5, so the near
+    // and far centres add nothing to the integral. They are not clipped, so
+    // their values still give the centre a -50 per mm gradient along z.
+    // F-297: a clipped neighbour now reads modality 0, as the reference does,
+    // so clipping them would change the gradient this test is about.
+    let mut entries = [0.0_f32; 256];
+    if let Some(white) = entries.last_mut() {
+        *white = 0.5;
+    }
+    fixture.graph.set_opacity(
+        &fixture.context,
+        row,
+        &OpacityTable::from_entries(&entries)?,
+    )?;
     let uploads = fixture.graph.brick_uploads();
     let writes = fixture.graph.uploads();
     let drawn = FrameOutcome::Submitted {
@@ -811,7 +811,9 @@ fn volume_camera_changes_diffuse_direction_at_fixed_alpha() -> Result<(), Box<dy
     };
     let diffuse = diffuse_only();
     fixture.graph.set_shade(&fixture.context, row, &diffuse)?;
-    for (azimuth, colour) in [(0.0, 0.5), (180.0, 0.0)] {
+    // F-297: the reference lights two-sided, so the white centre's -50 per mm
+    // gradient is lit from the front and from behind alike.
+    for (azimuth, colour) in [(0.0, 0.5), (180.0, 0.5)] {
         let camera = VolumeRayCamera::fit(&volume, [1, 1], azimuth, 0.0, [0.0; 2], 1.0)?;
         fixture
             .graph
@@ -819,6 +821,32 @@ fn volume_camera_changes_diffuse_direction_at_fixed_alpha() -> Result<(), Box<dy
         assert_eq!(fixture.graph.tick(&fixture.context), drawn);
         assert_ray(read_pixel(&fixture.context, &texture), colour, 0.5);
     }
+    // At azimuth 90 the light follows the camera onto the x axis, normal to
+    // the z gradient, so `|n . light|` is 0 and the colour is 0. A light that
+    // ignored the camera would stay on z and give 0.5. The ray crosses the
+    // centre along x, whose chord rounds the alpha within 2 ULP of 0.5.
+    let side = VolumeRayCamera::fit(&volume, [1, 1], 90.0, 0.0, [0.0; 2], 1.0)?;
+    fixture
+        .graph
+        .set_volume_ray_camera(&fixture.context, row, side)?;
+    assert_eq!(fixture.graph.tick(&fixture.context), drawn);
+    let lit_side = read_pixel(&fixture.context, &texture);
+    assert!(
+        within_two_ulp(lit_side[0], 0.0),
+        "side colour {}",
+        lit_side[0]
+    );
+    assert!(
+        within_two_ulp(lit_side[3], 0.5),
+        "side alpha {}",
+        lit_side[3]
+    );
+    let front = VolumeRayCamera::fit(&volume, [1, 1], 0.0, 0.0, [0.0; 2], 1.0)?;
+    fixture
+        .graph
+        .set_volume_ray_camera(&fixture.context, row, front)?;
+    assert_eq!(fixture.graph.tick(&fixture.context), drawn);
+    assert_ray(read_pixel(&fixture.context, &texture), 0.5, 0.5);
     let submissions = fixture.graph.submissions();
     fixture.graph.set_shade(&fixture.context, row, &diffuse)?;
     assert_eq!(fixture.graph.tick(&fixture.context), FrameOutcome::Noop);
@@ -1447,8 +1475,8 @@ fn set_opacity_does_not_upload_bricks() {
 /// Stored 200 displays as 200. Flat opacity is 0.5. One front-to-back step
 /// from clear is `(200/255) * 0.5`. Unlit shade is 1, so that product stays.
 /// Ambient 0 and diffuse 1 with the light along the gradient is also shade 1.
-/// The same weights with the light against the gradient are shade 0, so the
-/// colour is 0 and the alpha stays 0.5. A zero gradient uses the ambient
+/// The same weights with the light against the gradient are also shade 1,
+/// because the reference lights two-sided, F-297. A zero gradient uses the ambient
 /// weight alone: ambient 0.5 gives `(200/255) * 0.5 * 0.5`.
 #[test]
 fn unlit_weights_keep_the_flat_product() {
@@ -1480,8 +1508,11 @@ fn centre_gradient_of_100_200_300_is_one_hundred_per_millimetre() {
         (one_step_colour(0.5) * 1.0).to_bits(),
         one_step_colour(0.5).to_bits()
     );
-    // Dot -1 contributes 0. The colour is 0. Alpha is the flat 0.5.
-    assert_eq!((one_step_colour(0.5) * 0.0).to_bits(), 0.0_f32.to_bits());
+    // Dot -1 is lit two-sided, F-297: `|-1|` leaves the same one-step product.
+    assert_eq!(
+        (one_step_colour(0.5) * (-1.0_f32).abs()).to_bits(),
+        one_step_colour(0.5).to_bits()
+    );
     let ambient = match ShadeWeights::from_weights(0.5, 1.0) {
         Ok(weights) => weights.ambient(),
         Err(_) => unreachable!("0.5 and 1 are in range"),
@@ -1636,7 +1667,7 @@ fn diffuse_only() -> ShadeWeights {
 #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
 fn unlit_shade_keeps_the_flat_integral() {
     // 100, 200, 300 points the gradient at the far end, against the light.
-    // A default diffuse weight would zero this pixel.
+    // Unlit, so the gradient direction cannot change this pixel.
     let Some(pixel) = draw_centre([100, 200, 300], None) else {
         println!("this machine resolved tier C, so there is no device");
         return;
@@ -1659,7 +1690,7 @@ fn light_along_the_gradient_keeps_the_voi_product() {
 
 #[test]
 #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
-fn light_against_the_gradient_zeroes_the_colour() {
+fn light_against_the_gradient_lights_two_sided() {
     let Some(mut fixture) = open_ray() else {
         println!("this machine resolved tier C, so there is no device");
         return;
@@ -1740,7 +1771,12 @@ fn light_against_the_gradient_zeroes_the_colour() {
             passes: 1
         }
     );
-    assert_ray(read_pixel(&fixture.context, &texture), 0.0, 0.5);
+    // F-297: `|n . light|` is 1 from behind as from the front.
+    assert_ray(
+        read_pixel(&fixture.context, &texture),
+        one_step_colour(0.5),
+        0.5,
+    );
     assert!(
         fixture
             .graph

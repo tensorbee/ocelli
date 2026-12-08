@@ -1,6 +1,6 @@
 # Render graph
 
-**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253, F-255, F-254, F-256, F-251, F-120, F-296
+**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253, F-255, F-254, F-256, F-251, F-120, F-296, F-297
 **Last updated:** 2026-12-08
 
 HLD section 22's graph and scheduler, made into `crates/ocelli-render::graph`.
@@ -341,16 +341,19 @@ group 0 binding 5. Ambient defaults to 1 and diffuse defaults to 0, so the
 unlit colour matches the opacity integral. `set_shade` writes that uniform
 and does not upload a brick. A non-finite weight, or a weight outside 0 to 1,
 is refused and the previous weights stay. The normal is the central difference
-of stored samples in millimetres. A neighbour in another bound brick is read
-from that brick, an index past a volume face clamps to the face, as the
-reference renderer's clamp-to-edge texture does, and a neighbour in a brick
-that is not bound reads the centre sample. With diffuse above 0 that happens
-only while the progressive prefix is incomplete. At diffuse 0 the binding
-leaves margin bricks out and the neighbour cannot change the shade. Spacing is the last three words of the 48-byte
-ray header. The fixed-axis light keeps its decreasing-index direction.
+of modality values in millimetres, as the reference renderer takes it, F-297.
+A neighbour a clip plane removes reads modality 0, the reference's rule under
+any clip plane. A neighbour in another bound brick is read from that brick,
+an index past a volume face clamps to the face, as the reference renderer's
+clamp-to-edge texture does, and a neighbour in a brick that is not bound reads
+the centre's value. With diffuse above 0 that happens only while the
+progressive prefix is incomplete. At diffuse 0 the binding leaves margin
+bricks out and the neighbour cannot change the shade. Spacing is the last
+three words of the 48-byte ray header. The fixed-axis light keeps its decreasing-index direction.
 Camera light points toward the eye in the volume's physical basis. Shade
 is ambient when the gradient length is 0.
-Otherwise it is `ambient + diffuse * max(0, dot(n, light))`. The shaded value
+Otherwise it is `ambient + diffuse * abs(dot(n, light))`, two-sided as the
+reference renderer lights a single-component volume, F-297. The shaded value
 is `colour * shade`. Transfer opacity is not multiplied by the shade. Colour
 and alpha accumulate `(1 - A) * colour * shade * alpha` and `(1 - A) * alpha`.
 The pipeline blend is off, so the integral is not blended a second time.

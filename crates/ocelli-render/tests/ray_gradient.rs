@@ -4,14 +4,16 @@
 //! `v = 4 x - 4 z + 2000`. On a 64 edge its z bricks are 0 to 63, 64 to 127
 //! and 128 to 129, so z 63 and 64 sit on either side of a seam. A one-pixel
 //! camera at zero angles looks down +z through voxel column `(4, 4)`, and
-//! its light is `-forward = (0, 0, -1)`. A clip plane at the tested voxel's
-//! centre, normal +z, makes that voxel the first kept sample, PS3.3
-//! C.7.6.2.1.1 placing voxel `z` at patient `z`. Opacity is 1 everywhere, so
-//! the first kept sample alone sets the pixel. The window is LINEAR_EXACT,
-//! PS3.3 C.11.2.1.3.2, centred on that voxel's own stored value, so its
-//! grey is exactly `127.5 / 255 = 0.5`. Ambient is 0 and diffuse is 1.
+//! its light is `-forward = (0, 0, -1)`. The window is LINEAR_EXACT, PS3.3
+//! C.11.2.1.3.2, centred on the tested voxel's own value, so its grey is
+//! exactly `127.5 / 255 = 0.5`. `first_opaque` is opaque only up to that
+//! voxel's display index, so every brighter voxel in front of it is clear
+//! and the tested voxel alone sets the pixel, PS3.3 C.7.6.2.1.1 placing
+//! voxel `z` at patient `z`. No clip plane removes a neighbour, F-297.
+//! Ambient is 0 and diffuse is 1.
 //!
-//! The central difference over stored samples is `(4, 0, -4)` per mm inside
+//! The central difference over modality samples, equal to the stored ones
+//! under the identity rescale used here, is `(4, 0, -4)` per mm inside
 //! the volume, so `n . light = 4 / sqrt 32 = 0.70711` and the pixel is
 //! `0.5 * 0.70711 = 0.35355`. At the face `z = 0` the minus neighbour clamps
 //! to `z = 0` itself, the reference's clamp-to-edge, so the z difference is
@@ -186,6 +188,19 @@ fn read_red(context: &ocelli_render::GpuContext, texture: &wgpu::Texture) -> f32
         .map_or(f32::NAN, f32::from_le_bytes)
 }
 
+/// F-297. A table that is opaque up to display index 128 and clear above.
+/// The window is centred on the tested voxel's value, display 127.5, index
+/// 128. Every voxel the ray meets before it is at least 4 stored units brighter,
+/// display 131.48, index 131, so the tested voxel is the first opaque
+/// sample without a clip plane removing any of its neighbours.
+fn first_opaque() -> Result<OpacityTable, Box<dyn std::error::Error>> {
+    let mut entries = [0.0_f32; 256];
+    for entry in entries.iter_mut().take(129) {
+        *entry = 1.0;
+    }
+    Ok(OpacityTable::from_entries(&entries)?)
+}
+
 fn within_ulps(got: f32, expected: f32, ulps: u32) -> bool {
     got.is_sign_negative() == expected.is_sign_negative()
         && got.to_bits().abs_diff(expected.to_bits()) <= ulps
@@ -261,7 +276,7 @@ fn shading_is_continuous_across_brick_seams_and_clamped_at_faces()
     )?;
     let camera = VolumeRayCamera::fit(&volume, [1, 1], 0.0, 0.0, [0.0, 0.0], 1.0)?;
     graph.set_volume_ray_camera(&context, row, camera)?;
-    let opaque = OpacityTable::from_entries(&[1.0; 256])?;
+    let opaque = first_opaque()?;
     let lit = ShadeWeights::from_weights(0.0, 1.0)?;
     // `0.5 * 4 / sqrt 32` inside, `0.5 * 2 / sqrt 20` at the z = 0 face.
     let inside = 0.5_f32 * (4.0 / 32.0_f32.sqrt());
@@ -280,17 +295,13 @@ fn shading_is_continuous_across_brick_seams_and_clamped_at_faces()
     ];
     for (z, expected) in cases {
         graph.set_voi(&context, row, &chain(f32::from(stored(4, z)))?)?;
-        let planes = [ClipPlane {
-            origin_mm: [0.0, 0.0, f64::from(z)],
-            normal: [0.0, 0.0, 1.0],
-        }];
         graph.set_volume_ray_appearance(
             &context,
             row,
             &opaque,
             VolumeRayColour::Grayscale,
             &lit,
-            &planes,
+            &[],
         )?;
         assert!(matches!(
             graph.tick(&context),
@@ -398,17 +409,13 @@ fn culling_binds_the_gradient_neighbour_brick() -> Result<(), Box<dyn std::error
     )?;
     graph.set_volume_ray_camera(&context, row, camera)?;
     graph.set_voi(&context, row, &chain(centre)?)?;
-    let planes = [ClipPlane {
-        origin_mm: [0.0, 0.0, 4.0],
-        normal: [0.0, 0.0, 1.0],
-    }];
     graph.set_volume_ray_appearance(
         &context,
         row,
-        &OpacityTable::from_entries(&[1.0; 256])?,
+        &first_opaque()?,
         VolumeRayColour::Grayscale,
         &ShadeWeights::from_weights(0.0, 1.0)?,
-        &planes,
+        &[],
     )?;
     assert!(matches!(
         graph.tick(&context),
@@ -420,6 +427,189 @@ fn culling_binds_the_gradient_neighbour_brick() -> Result<(), Box<dyn std::error
         within_ulps(got, expected, 4),
         "selected {:?}: got {got}, expected {expected}",
         keys.iter().map(|key| key.brick).collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+/// One ray row over the seam ramp, drawing a single pixel per case.
+struct RampRig {
+    context: ocelli_render::GpuContext,
+    graph: RenderGraph,
+    row: ocelli_render::ViewportId,
+    texture: wgpu::Texture,
+}
+
+impl RampRig {
+    fn open() -> Result<Self, Box<dyn std::error::Error>> {
+        let mut clock = native_clock();
+        let adapter = pollster::block_on(ocelli_render::resolve_adapter(
+            ocelli_render::TierRequest::Auto,
+            &mut clock,
+        ))
+        .ok_or("expected a real GPU adapter")?;
+        let mut context = pollster::block_on(adapter.open())?;
+        let mut graph = RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba32Float)?;
+        let volume = ramp()?;
+        let id = VolumeId(1);
+        graph.sync_volume(&context, &adapter, id, &volume)?;
+        let keys: Vec<_> = volume
+            .ready_bricks()
+            .into_iter()
+            .map(|brick| BrickKey {
+                volume: id,
+                level: 0,
+                brick,
+            })
+            .collect();
+        let (view, texture) = target(context.device());
+        let row = graph.register(
+            &context,
+            view,
+            unused_source(context.device()),
+            Pass::VolumeRaycast(VolumePass {
+                blend: BlendMode::Composite,
+                voi: VoiParams::from_chain(&chain(2000.0)?)?,
+                axis: RayAxis::Slice,
+                from_far: false,
+            }),
+            StoredRoute::Tabled {
+                first: 0,
+                count: 65_536,
+            },
+        )?;
+        let bricks: Vec<_> = keys
+            .iter()
+            .map(|key| VolumeBrick {
+                key,
+                coord: key.brick,
+            })
+            .collect();
+        let flags = vec![0; usize::try_from(DIMS[2])?];
+        graph.bind_volume_ray(
+            &context,
+            &adapter,
+            row,
+            VolumeRaySource {
+                bricks: &bricks,
+                edge: volume.brick_grid().edge,
+                dims: DIMS,
+                flags: &flags,
+                sampled_limit: sampled_texture_limit(&adapter),
+                spacing_mm: [1.0, 1.0, 1.0],
+                origin_mm: [0.0, 0.0, 0.0],
+                direction: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            },
+        )?;
+        let camera = VolumeRayCamera::fit(&volume, [1, 1], 0.0, 0.0, [0.0, 0.0], 1.0)?;
+        graph.set_volume_ray_camera(&context, row, camera)?;
+        Ok(Self {
+            context,
+            graph,
+            row,
+            texture,
+        })
+    }
+
+    fn pixel(
+        &mut self,
+        chain: &LutChain,
+        opacity: &OpacityTable,
+        planes: &[ClipPlane],
+    ) -> Result<f32, Box<dyn std::error::Error>> {
+        self.graph.set_voi(&self.context, self.row, chain)?;
+        self.graph.set_volume_ray_appearance(
+            &self.context,
+            self.row,
+            opacity,
+            VolumeRayColour::Grayscale,
+            &ShadeWeights::from_weights(0.0, 1.0)?,
+            planes,
+        )?;
+        assert!(matches!(
+            self.graph.tick(&self.context),
+            FrameOutcome::Submitted { .. }
+        ));
+        Ok(read_red(&self.context, &self.texture))
+    }
+}
+
+fn rescaled(
+    centre: f32,
+    slope: f32,
+    intercept: f32,
+) -> Result<LutChain, Box<dyn std::error::Error>> {
+    let modality = ModalityTransform::new(None, Some(slope), Some(intercept))
+        .map_err(|error| format!("{error:?}"))?;
+    let voi = VoiTransform::new(
+        None,
+        &[centre],
+        &[256.0],
+        0,
+        VoiFunction::LinearExact,
+        0.0,
+        255.0,
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    LutChain::new(
+        modality,
+        voi,
+        PhotometricInterpretation::Monochrome2,
+        PresentationLutEvidence::Absent,
+    )
+    .map_err(|error| format!("{error:?}").into())
+}
+
+// F-297. The reference, vtk.js 36.4.1 under cornerstone3D 5.8.2, takes the
+// gradient of modality values and, with any clip plane, reads 0 for a
+// neighbour the plane removes, `computeNormalForDensity` under
+// `#ifdef vtkClippingPlanesOn`. It lights a single-component volume two-sided,
+// `applySurfaceShadowLighting` with `twoSidedLighting` on, so the diffuse
+// term is `|n . light|`. PS3.3 C.11.1 gives `m = slope * v + intercept`.
+//
+// AC1: slope 1, intercept -3000, `m = v - 3000`. A plane keeps z >= 40, so
+// voxel `(4, 4, 40)` is the first kept and its -z neighbour is removed. The
+// window is centred on `m(4, 40) = 16 - 160 + 2000 - 3000 = -1144`. The z
+// difference is `(m(4, 41) - 0) / 2 = -1148 / 2 = -574` and the x difference
+// 4, so `n . light = 574 / sqrt(16 + 574^2)`, pixel `0.5` times that,
+// `0.49998787` in f32. Ignoring the clip gives `0.35355`. Reading stored 0,
+// modality -3000, gives `gz = +926` and `|n . light| = 926 / sqrt(16 + 926^2)`,
+// pixel `0.49999532` in f32, 250 f32 units away.
+//
+// AC2: slope -1, intercept 0, `m = -v`, no plane, the face voxel `(4, 4, 0)`.
+// The -z neighbour clamps to the voxel itself. The modality z difference is
+// `(m(1) - m(0)) / 2 = (-2012 + 2016) / 2 = +2` and the x difference -4, so
+// `n . light = -2 / sqrt 20`, a normal facing away from the light. Two-sided
+// lighting takes its magnitude, pixel `0.5 * 2 / sqrt 20 = 0.22361`. One-sided
+// lighting gives 0.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn a_clip_face_reads_modality_zero_like_the_reference() -> Result<(), Box<dyn std::error::Error>> {
+    let mut rig = RampRig::open()?;
+    let clip = [ClipPlane {
+        origin_mm: [0.0, 0.0, 40.0],
+        normal: [0.0, 0.0, 1.0],
+    }];
+    let opaque = OpacityTable::from_entries(&[1.0; 256])?;
+    let cut = rig.pixel(&rescaled(-1144.0, 1.0, -3000.0)?, &opaque, &clip)?;
+    let expected = 0.5_f32 * (574.0 / (16.0_f32 + 574.0 * 574.0).sqrt());
+    assert!(
+        within_ulps(cut, expected, 4),
+        "clip face: got {cut}, expected {expected}"
+    );
+    Ok(())
+}
+
+// F-297 AC2, the face-away case described above, in its own test so the
+// two-sided rule is checked whatever the clip rule does.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn a_normal_facing_away_is_lit_two_sided() -> Result<(), Box<dyn std::error::Error>> {
+    let mut rig = RampRig::open()?;
+    let away = rig.pixel(&rescaled(-2016.0, -1.0, 0.0)?, &first_opaque()?, &[])?;
+    let expected = 0.5_f32 * (2.0 / 20.0_f32.sqrt());
+    assert!(
+        within_ulps(away, expected, 4),
+        "facing away: got {away}, expected {expected}"
     );
     Ok(())
 }
