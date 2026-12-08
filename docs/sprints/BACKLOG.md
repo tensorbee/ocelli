@@ -463,6 +463,7 @@ their actual viewer workflow and matrix evidence before completion.
 | F-294 | E19.15 | S50 | Product-only README and runnable JavaScript usage in the npm package | Build | 1w | F-003, F-116 | done |
 | F-295 | E38.78 | S50 | Comparative viewer memory investigation and cleanup of retired merged worktrees | All | 2w | F-216 | done |
 | F-296 | E38.79 | S51 | Volume ray shading gradient across brick seams | All | 2w | F-255, F-120 | pending |
+| F-297 | E38.80 | S51 | Clip-face shading gradient parity with the reference | All | 2w | F-296, F-256 | pending |
 
 ### M14, Out-of-core volume streaming
 

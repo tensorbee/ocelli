@@ -9,6 +9,7 @@
 |------|----------|-------|-------|-----|--------|
 | F-120 | E30.2 | Frustum and LOD chunk selection | Rust | 8w | done |
 | F-296 | E38.79 | Volume ray shading gradient across brick seams | All | 2w | pending |
+| F-297 | E38.80 | Clip-face shading gradient parity with the reference | All | 2w | pending |
 
 `grep -c '^| F-[0-9]' docs/sprints/CURRENT_SPRINT.md` counts the sprint stories.
 `python3 scripts/sprint_workflow.py status` reports the current workflow state.
@@ -46,6 +47,9 @@ in the backlog.
 F-296 follows F-120. It changes which voxels a ray reads, and F-120's brick
 region must widen by one cell in the same change. The operator added F-296
 to S51 on 2026-12-07.
+
+F-297 follows F-296, which owns the same shader function. The operator added
+F-297 to S51 on 2026-12-08.
 
 ## The defect class this sprint is exposed to
 
