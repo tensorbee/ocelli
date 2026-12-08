@@ -7761,3 +7761,56 @@ and the More capability and roadmap rows.
 reference step to level 0's minimum spacing before drawing a coarser
 level. F-296 makes the gradient read neighbouring bricks and must widen
 the brick region by one cell in the same change.
+
+## F-296, volume ray shading gradient across brick seams, completed 2026-12-08
+
+**What was built.** The volume ray's shading gradient reads a neighbour from
+its own brick when it lies in another bound brick, clamps an index past a
+volume face to the face, and reads the centre sample only for a neighbour in
+an unbound brick. `Volume::select_bricks` takes a `Footprint`. With diffuse
+shading above 0 the worker selects `Gradient`, which widens every brick
+region by one cell so the neighbour of every reached voxel is bound. At
+diffuse 0 it selects `Cells` and spends no slot on the margin. Turning
+diffuse on or off rebinds the held camera before the change presents, and
+the page redraws it so the brick counts follow.
+
+**HLD sections implemented.** Section 30 bricks and D11 chunked residency, so
+a storage boundary is invisible in a rendered voxel.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-render` ray shader, `ocelli-volume`
+selector and `Footprint`, the `ocelli-wasm` volume worker, the folder viewer
+page, the GPU, selector, worker, page and browser tests, and the render
+graph and volumes LLD.
+
+**Tests added.** A GPU fixture across both seams and both faces of a three
+brick ramp, a GPU case that binds exactly the selected bricks and needs the
+margin, re-derived selector fixtures, a guard-band GPU camera at the widened
+face, a footprint unit test, and browser cases for a ramp with no seam, the
+diffuse rebind matching a fresh draw, the chip refresh, and the restore of a
+refused diffuse change. Five independent review passes, the last clean.
+
+**Fixture provenance.** Expected pixels are worked by hand from the voxel
+basis, PS3.3 C.7.6.2.1.1, and the LINEAR_EXACT window, PS3.3 C.11.2.1.3.2.
+Separating-axis cases were recomputed by vertex enumeration with the margin.
+
+**Verification.** Recorded against the final staged tree in the verify
+ledger and the sprint run state.
+
+**Corpus.** Not applicable, synthetic fixtures only.
+
+**Tier coverage.** Tier A observed on the equipped Mac on the GPU and in the
+browser. Tier B uses the same WGSL through naga, and its browser case is
+blocked by the pre-existing `appearancePeerRollback` failure. Tier C has no
+volume ray.
+
+**LLD updated.** Render graph and volumes.
+
+**User-facing documentation.** No change. README, Use and More describe the
+shading controls and do not state the neighbour rule.
+
+**Notes for future sessions.** With a clip plane, vtk.js reads 0 for a clipped
+gradient neighbour and Ocelli does not, which predates this story and is
+raised to the operator. The orbit latency median was 0.80 ms before and
+after on the equipped Mac.

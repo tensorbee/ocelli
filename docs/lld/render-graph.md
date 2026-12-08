@@ -1,7 +1,7 @@
 # Render graph
 
-**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253, F-255, F-254, F-256, F-251, F-120
-**Last updated:** 2026-12-07
+**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253, F-255, F-254, F-256, F-251, F-120, F-296
+**Last updated:** 2026-12-08
 
 HLD section 22's graph and scheduler, made into `crates/ocelli-render::graph`.
 
@@ -341,8 +341,12 @@ group 0 binding 5. Ambient defaults to 1 and diffuse defaults to 0, so the
 unlit colour matches the opacity integral. `set_shade` writes that uniform
 and does not upload a brick. A non-finite weight, or a weight outside 0 to 1,
 is refused and the previous weights stay. The normal is the central difference
-of stored samples in millimetres. A neighbour outside the volume or outside
-the same brick contributes 0. Spacing is the last three words of the 48-byte
+of stored samples in millimetres. A neighbour in another bound brick is read
+from that brick, an index past a volume face clamps to the face, as the
+reference renderer's clamp-to-edge texture does, and a neighbour in a brick
+that is not bound reads the centre sample. With diffuse above 0 that happens
+only while the progressive prefix is incomplete. At diffuse 0 the binding
+leaves margin bricks out and the neighbour cannot change the shade. Spacing is the last three words of the 48-byte
 ray header. The fixed-axis light keeps its decreasing-index direction.
 Camera light points toward the eye in the volume's physical basis. Shade
 is ambient when the gradient length is 0.

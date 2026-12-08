@@ -1168,6 +1168,132 @@ async function rayAdmission(page, folder, adapter, tier) {
   assert.equal(adapter.filter((entry) => entry.includes("brick upload")).length, uploads);
   console.log(`The ${brickColumns}-brick source exceeded ${slots} measured slots at zoom 8 and kept the acquired image without uploading a brick`);
   await rayCulling(page, folder, adapter, tier, slots);
+  await raySeams(page, folder);
+}
+
+// F-296, AC6. A ramp 129 columns wide is three x bricks on a 64 edge, with
+// seams between columns 63 and 64 and between 127 and 128. Stored values
+// are `2 x - 2 z - 60`, from -74 to 196, inside the file window of centre
+// 80 and width 320, so no column saturates and both seams stay visible. The
+// gradient is the same everywhere inside the volume. With ambient 0 and diffuse 1 the shade is then uniform, and the
+// centre row of the 3D view is a smooth ramp. A neighbour read as 0 at a
+// seam turns the normal along x and darkens a column, which spikes the
+// row's second difference there.
+async function raySeams(page, folder) {
+  const ramp = mkdtempSync(join(folder, "seams-"));
+  const value = (x, _y, index) => 2 * x - 2 * index - 60;
+  for (let index = 0; index < 8; index += 1) {
+    writeFileSync(join(ramp, `4-${index}.dcm`), signedSlice(4, index, 129, 40, value));
+  }
+  await page.locator("#folder").setInputFiles(ramp);
+  await page.locator("#series-list button", { hasText: "#4" }).first().click();
+  await page.waitForFunction(() => viewports[0]?.imageWidth === 129);
+  const before = await lastOwnId(page);
+  await mode(page, "ray");
+  const opened = await ownRay(page, before, { zoom: 1 });
+  await page.evaluate(() => {
+    window.volumeSendRayAppearance(viewports[0], { kind: "shade", ambient: 0, diffuse: 1 });
+  });
+  await page.waitForFunction(() => !viewports[0].mprRayAppearanceFlight &&
+    viewports[0].mprRayAppearance?.diffuse === 1);
+  await page.evaluate(() => new Promise((resolve) => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve))));
+  const centreRow = () => page.evaluate((selector) => {
+    const shown = document.querySelector(selector);
+    const copy = document.createElement("canvas");
+    copy.width = shown.width;
+    copy.height = 1;
+    const context = copy.getContext("2d", { willReadFrequently: true });
+    context.drawImage(shown, 0, Math.floor(shown.height / 2), shown.width, 1, 0, 0, shown.width, 1);
+    const data = context.getImageData(0, 0, shown.width, 1).data;
+    return Array.from({ length: shown.width }, (_, x) => data[4 * x]);
+  }, CANVAS);
+  const profile = await centreRow();
+  // Nearest-voxel sampling draws each voxel column as a plateau a few
+  // pixels wide. Collapse the lit run into plateaus and skip two at each
+  // end, where the x faces use the one-sided clamped difference by design.
+  // Inside, every voxel steps the ramp by the same small rise, and a seam
+  // column darkened by a zero neighbour would break that.
+  const lit = profile.filter((red) => red > 0);
+  const plateaus = lit.filter((red, at) => at === 0 || red !== lit[at - 1]);
+  assert.ok(plateaus.length > 50, `the ramp spans the window ${JSON.stringify(profile)}`);
+  const inner = plateaus.slice(2, -2);
+  const steps = inner.slice(1).map((red, at) => red - inner[at]);
+  const worst = steps.find((step) => step < 1 || step > 5);
+  assert.equal(worst, undefined, `a seam breaks the shaded ramp ${JSON.stringify(inner)}`);
+  console.log(`Shaded a three-brick ramp at ${opened.width} pixels over ${inner.length} voxel columns with no seam`);
+
+  // F-296. Unlit, the hull's right edge on cell 63 leaves brick 1 out of
+  // the cell footprint. Turning diffuse on through the appearance path must
+  // rebind with the gradient margin, so cell 63's +x neighbour is read from
+  // brick 1. The ramp's z gradient makes the shade depend on that x
+  // difference. A fresh camera at the same view, bound with the gradient
+  // footprint, must draw the identical centre row.
+  const settle = () => page.evaluate(() => new Promise((resolve) =>
+    window.requestAnimationFrame(() => window.requestAnimationFrame(resolve))));
+  const shade = async (ambient, diffuse) => {
+    await page.evaluate(([a, d]) => {
+      window.volumeSendRayAppearance(viewports[0], { kind: "shade", ambient: a, diffuse: d });
+    }, [ambient, diffuse]);
+    await page.waitForFunction((d) => !viewports[0].mprRayAppearanceFlight &&
+      viewports[0].mprRayAppearance?.diffuse === d, diffuse);
+    await settle();
+  };
+  await shade(1, 0);
+  await page.evaluate(() => window.volumeSetRayControls(viewports[0], { zoom: 4, panXmm: 0 }));
+  const zoomed = await ownRay(page, opened.id, { zoom: 4, panXmm: 0 });
+  // Column spacing 1.2 mm. The centre index is 64 plus pan / 1.2, and the
+  // hull reaches `(width - 1) * mm / 2 / 1.2` voxels to the right.
+  const reach = (zoomed.width - 1) * zoomed.millimetresPerPixel / 2 / 1.2;
+  const edgePan = 1.2 * (63 - 64 - reach);
+  await page.evaluate((pan) => window.volumeSetRayControls(viewports[0], { panXmm: pan }), edgePan);
+  const unlit = await ownRay(page, zoomed.id, { panXmm: edgePan });
+  await shade(0, 1);
+  // Review pass 3 D1: the page redraws the held camera after diffuse
+  // crosses 0, so the facts and the chip report the rebound set.
+  const relit = await page.waitForFunction(([id, pan, before]) => window.rayReplies.find((reply) =>
+    reply.kind === "rayFacts" && reply.id > id && reply.id < 100_000 && reply.panXmm === pan &&
+    reply.totalBricks > before), [unlit.id, edgePan, unlit.totalBricks]).then((handle) => handle.jsonValue());
+  await page.waitForFunction(([selector, text]) =>
+    document.querySelector(selector)?.title.includes(text),
+  [`${CELL} .mpr-ray-lod`, `${relit.residentBricks} of ${relit.totalBricks} bricks bound`]);
+  await settle();
+  const appearanceRow = await centreRow();
+  await page.evaluate((pan) => window.volumeSetRayControls(viewports[0], { panXmm: pan }), edgePan - 12);
+  const aside = await ownRay(page, unlit.id, { panXmm: edgePan - 12 });
+  await page.evaluate((pan) => window.volumeSetRayControls(viewports[0], { panXmm: pan }), edgePan);
+  const fresh = await ownRay(page, aside.id, { panXmm: edgePan });
+  assert.ok(fresh.totalBricks > unlit.totalBricks, JSON.stringify([unlit.totalBricks, fresh.totalBricks]));
+  await settle();
+  const litRow = await centreRow();
+  assert.deepEqual(appearanceRow, litRow, "turning diffuse on rebinds the held view's gradient bricks");
+  // Review pass 3 S1: refuse the presentation of a change that turns
+  // diffuse off. The worker restores the gradient binding with the lit
+  // appearance, so an opacity round trip redraws exactly the lit row.
+  await page.evaluate(() => new Promise((resolve, reject) => {
+    const channel = new window.BroadcastChannel("ocelli-f255-resize-control");
+    const timeout = setTimeout(() => { channel.close(); reject(new Error("the volume worker did not arm a refusal")); }, 10_000);
+    channel.onmessage = ({ data }) => {
+      if (data !== "armed") return;
+      clearTimeout(timeout);
+      channel.close();
+      resolve();
+    };
+    channel.postMessage({ kind: "refuse resize", count: 1 });
+  }));
+  await page.evaluate(() => {
+    window.volumeSendRayAppearance(viewports[0], { kind: "shade", ambient: 1, diffuse: 0 });
+  });
+  await page.waitForFunction(() => !viewports[0].mprRayAppearanceFlight);
+  assert.equal(await page.evaluate(() => viewports[0].mprRayAppearance?.diffuse), 1, "the refused change keeps the lit appearance");
+  for (const preset of ["ramp", "flat"]) {
+    await page.evaluate((value) => {
+      window.volumeSendRayAppearance(viewports[0], { kind: "opacity", preset: value });
+    }, preset);
+    await page.waitForFunction(() => !viewports[0].mprRayAppearanceFlight);
+  }
+  await settle();
+  assert.deepEqual(await centreRow(), litRow, "a refused diffuse change restores the gradient binding");
+  console.log(`Turning diffuse on rebound ${unlit.totalBricks} to ${fresh.totalBricks} bricks and matched a fresh draw`);
 }
 
 // The page's own replies, not the lifecycle harness's ids above 100000,
@@ -1284,6 +1410,33 @@ async function rayCulling(page, folder, adapter, tier, slots) {
   const next = await ownRay(page, refused.id, { panXmm: 0.15 * millimetres });
   assert.ok(next.totalBricks <= slots, JSON.stringify(next));
   await snapshot(page, held.fingerprint);
+  // F-296. An unlit view binds only the bricks whose cells are in view.
+  // A pan puts the hull's right edge one voxel short of a brick face, at
+  // index `64 k - 1`, outside that brick's cells and inside its one-cell
+  // gradient margin. Column spacing is 1.2 mm and the hull reaches
+  // `(width - 1) * mm / 2` either side of the panned centre. Turning diffuse
+  // on rebinds the held camera with the margin, so the same camera then
+  // binds brick column k in each brick row as well.
+  const reach = (next.width - 1) * next.millimetresPerPixel / 2 / 1.2;
+  const k = Math.ceil(((width - 1) / 2 + reach) / 64);
+  const edgePan = 1.2 * (64 * k - 1 - (width - 1) / 2 - reach);
+  await page.evaluate((pan) => window.volumeSetRayControls(viewports[0], { panXmm: pan }), edgePan);
+  const unlit = await ownRay(page, next.id, { panXmm: edgePan });
+  const shade = async (ambient, diffuse) => {
+    await page.evaluate(([a, d]) => {
+      window.volumeSendRayAppearance(viewports[0], { kind: "shade", ambient: a, diffuse: d });
+    }, [ambient, diffuse]);
+    await page.waitForFunction((d) => !viewports[0].mprRayAppearanceFlight &&
+      viewports[0].mprRayAppearance?.diffuse === d, diffuse);
+  };
+  await shade(0.5, 0.5);
+  await page.evaluate((pan) => window.volumeSetRayControls(viewports[0], { panXmm: pan }), edgePan - 12);
+  const aside = await ownRay(page, unlit.id, { panXmm: edgePan - 12 });
+  await page.evaluate((pan) => window.volumeSetRayControls(viewports[0], { panXmm: pan }), edgePan);
+  const lit = await ownRay(page, aside.id, { panXmm: edgePan });
+  assert.equal(lit.totalBricks, unlit.totalBricks + brickRows,
+    `the gradient margin binds brick column ${k} ${JSON.stringify([unlit.totalBricks, lit.totalBricks])}`);
+  await shade(1, 0);
   console.log(`Opened ${grid} bricks at zoom ${opened.zoom} with ${opened.totalBricks} in view under ${slots} slots, kept the view on a refused reset and a refused rebind, and released unbound bricks above the slot count`);
 }
 

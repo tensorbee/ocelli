@@ -40,7 +40,7 @@ pub use ortho::{
     NamedPlane, ObliquePlane, OrthoImage, OrthoPlane, PlaneName, PlaneSample, acquired_plane_at,
     named_hold, named_plane, oblique_plane,
 };
-pub use select::{F32_GUARD_VOXELS, SelectError, ViewBox};
+pub use select::{F32_GUARD_VOXELS, Footprint, SelectError, ViewBox};
 pub use slab::{SlabImage, SlabPlane, named_slab_frame, named_slab_reach, oblique_slab_frame};
 pub use sync::{
     DEAD_ZONE_MM, DISPLAY_THRESHOLD_MM, Follow, FollowRefusal, HeldPlane, PAGE_PIXEL_CENTRE,

@@ -8,7 +8,7 @@ use ocelli_render::{
     VolumeRaySource, colour::VolumeRayColour, device_extent, sampled_texture_limit,
 };
 use ocelli_viewport::view::f32_from_f64;
-use ocelli_volume::VoxelKind;
+use ocelli_volume::{Footprint, VoxelKind};
 use wasm_bindgen::prelude::wasm_bindgen;
 
 use crate::canvas::{
@@ -87,6 +87,8 @@ struct RayCandidate {
     total: u32,
     /// The candidate bound a key set different from the held binding's.
     rebound: bool,
+    /// The selection footprint both bindings were computed with, F-296.
+    footprint: Footprint,
     movement: MovePlan,
     dirty: bool,
 }
@@ -288,6 +290,39 @@ impl VolumeWorker {
         let held = cell.ray.as_mut().ok_or(VolumeRefusal::RayNotPresented)?;
         let previous = cell.ray_appearance;
         let candidate = previous.changed(tag, argument, read)?;
+        // F-296. Turning diffuse on or off changes which bricks a ray reads,
+        // so the held camera rebinds to the new footprint before the change
+        // presents, and back to the previous footprint if it is refused.
+        let footprint = candidate.footprint();
+        let rebind = footprint != previous.footprint();
+        let held_plan = BindingPlan {
+            resident: held.resident,
+            total: held.total,
+        };
+        let mut plan = held_plan;
+        if rebind {
+            let [next, _, _] = &mut self.ray_keys;
+            let staged = (|| {
+                visible_keys(residency, &held.camera, footprint, next)?;
+                let visible = u32::try_from(next.len()).map_err(|_| VolumeRefusal::RayCapacity)?;
+                let slots = with_volume_graph(viewport, |graph, _ctx, _adapter, _id| {
+                    Ok(graph.volume_ray_brick_slots())
+                })?;
+                let fitted = plan_binding(visible, Some(held_plan), false, slots)?;
+                next.truncate(
+                    usize::try_from(fitted.resident).map_err(|_| VolumeRefusal::RayCapacity)?,
+                );
+                stage_ready_bricks(viewport, residency, next)?;
+                Ok(fitted)
+            })();
+            match staged {
+                Ok(fitted) => plan = fitted,
+                Err(refusal) => {
+                    settle_ray_bricks(viewport, VolumeId(u64::from(handle)));
+                    return Err(refusal);
+                }
+            }
+        }
         let mut staged = false;
         let publication = SurfacePublication::RayAppearance;
         let result =
@@ -313,16 +348,32 @@ impl VolumeWorker {
         let (brick_uploads, submissions, presented) = match result {
             Ok(counters) => counters,
             Err(refusal) => {
-                if staged && !glue::device_lost() {
+                if rebind {
+                    restore_binding(
+                        viewport,
+                        residency,
+                        *held,
+                        true,
+                        previous.footprint(),
+                        &mut self.ray_keys,
+                    );
+                }
+                if (staged || rebind) && !glue::device_lost() {
                     let _ =
                         with_volume_surface_row(viewport, publication, |graph, ctx, _, row, _| {
                             set_ray_appearance(graph, ctx, row, previous)?;
                             present_ray_appearance(graph, ctx, row)
                         });
                 }
+                settle_ray_bricks(viewport, VolumeId(u64::from(handle)));
                 return Err(refusal);
             }
         };
+        held.resident = plan.resident;
+        held.total = plan.total;
+        if rebind {
+            settle_ray_bricks(viewport, VolumeId(u64::from(handle)));
+        }
         cell.ray_appearance = candidate;
         held.brick_uploads = brick_uploads;
         held.submissions = submissions;
@@ -368,8 +419,15 @@ impl VolumeWorker {
                 buffer.reserve(grid.saturating_sub(buffer.len()));
             }
         }
+        let footprint = self
+            .cell_index(viewport)
+            .ok()
+            .and_then(|index| self.cells.get(index))
+            .and_then(Option::as_ref)
+            .map_or(Footprint::Cells, |cell| cell.ray_appearance.footprint());
         let [_, _, level_keys] = &mut keys;
-        self.ray_lod = self.level_readout(u64::from(handle), &camera.view_box(), level_keys);
+        self.ray_lod =
+            self.level_readout(u64::from(handle), &camera.view_box(), footprint, level_keys);
         let staged = self.stage_prepared_ray(
             handle,
             viewport,
@@ -455,6 +513,7 @@ impl VolumeWorker {
             let chain = chain_of(&residency.modality, residency.photometric, window)?;
             open_row(viewport, residency, &chain)?;
         }
+        let footprint = cell.ray_appearance.footprint();
         let prepared = stage_ray(
             handle,
             viewport,
@@ -463,6 +522,7 @@ impl VolumeWorker {
             camera,
             previous,
             advance_bricks,
+            footprint,
             keys,
         )
         .and_then(|mut candidate| {
@@ -511,7 +571,14 @@ impl VolumeWorker {
                         .find(|residency| residency.id == u64::from(ray.handle))
                     {
                         let mut keys = core::mem::take(&mut self.ray_keys);
-                        restore_binding(ray.viewport, residency, held, ray.rebound, &mut keys);
+                        restore_binding(
+                            ray.viewport,
+                            residency,
+                            held,
+                            ray.rebound,
+                            ray.footprint,
+                            &mut keys,
+                        );
                         self.ray_keys = keys;
                     }
                 } else {
@@ -690,11 +757,18 @@ fn open_row(viewport: u32, residency: &Residency, chain: &LutChain) -> Result<()
 fn visible_keys(
     residency: &Residency,
     camera: &VolumeRayCamera,
+    footprint: Footprint,
     keys: &mut Vec<BrickKey>,
 ) -> Result<(), VolumeRefusal> {
     let volume = &residency.volume;
     volume
-        .select_bricks(&camera.view_box(), 0, VolumeId(residency.id), keys)
+        .select_bricks(
+            &camera.view_box(),
+            0,
+            footprint,
+            VolumeId(residency.id),
+            keys,
+        )
         .map_err(|_| VolumeRefusal::RayCamera)?;
     if !volume.is_complete() {
         let ready = volume.ready_bricks();
@@ -780,13 +854,14 @@ fn stage_ray(
     camera: VolumeRayCamera,
     previous: Option<AppliedRay>,
     advance_bricks: bool,
+    footprint: Footprint,
     keys: &mut [Vec<BrickKey>; 3],
 ) -> Result<RayCandidate, VolumeRefusal> {
     let [next, held_keys, _] = keys;
     let slots = with_volume_graph(viewport, |graph, _ctx, _adapter, _id| {
         Ok(graph.volume_ray_brick_slots())
     })?;
-    visible_keys(residency, &camera, next)?;
+    visible_keys(residency, &camera, footprint, next)?;
     let visible = u32::try_from(next.len()).map_err(|_| VolumeRefusal::RayCapacity)?;
     let held = previous.map(|held| BindingPlan {
         resident: held.resident,
@@ -797,7 +872,7 @@ fn stage_ray(
     let rebound = match previous {
         None => true,
         Some(held) => {
-            visible_keys(residency, &held.camera, held_keys)?;
+            visible_keys(residency, &held.camera, footprint, held_keys)?;
             held_keys
                 .truncate(usize::try_from(held.resident).map_err(|_| VolumeRefusal::RayCapacity)?);
             held_keys != next
@@ -825,6 +900,7 @@ fn stage_ray(
             resident,
             total,
             rebound,
+            footprint,
             movement,
             dirty: graph.dirty(row).map_err(graph_refusal)?.any(),
         })
@@ -834,7 +910,7 @@ fn stage_ray(
             let _ = volume_move_surface_to(viewport, restore);
         }
         if let Some(held) = previous {
-            restore_binding(viewport, residency, held, rebound, keys);
+            restore_binding(viewport, residency, held, rebound, footprint, keys);
         }
     }
     prepared
@@ -866,6 +942,7 @@ fn restore_binding(
     residency: &Residency,
     held: AppliedRay,
     rebound: bool,
+    footprint: Footprint,
     keys: &mut [Vec<BrickKey>; 3],
 ) {
     if glue::device_lost() {
@@ -873,7 +950,7 @@ fn restore_binding(
     }
     let [_, held_keys, _] = keys;
     if rebound
-        && visible_keys(residency, &held.camera, held_keys).is_ok()
+        && visible_keys(residency, &held.camera, footprint, held_keys).is_ok()
         && let Ok(count) = usize::try_from(held.resident)
     {
         held_keys.truncate(count);

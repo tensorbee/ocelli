@@ -23,7 +23,7 @@ use ocelli_render::{
     StoredRoute, ViewportId, VoiParams, VolumeBrick, VolumePass, VolumeRayCamera,
     VolumeRayCameraError, VolumeRaySource, sampled_texture_limit,
 };
-use ocelli_volume::{Level, SlicePresence, Volume, VoxelKind, VoxelStore};
+use ocelli_volume::{Footprint, Level, SlicePresence, Volume, VoxelKind, VoxelStore};
 
 fn volume(dims: [u32; 3], spacing: [f64; 3], direction: DMat3, kind: VoxelKind) -> Volume {
     Volume {
@@ -413,18 +413,30 @@ fn culled_binding_draws_the_same_frame_as_the_full_binding()
 
     let mut selected = Vec::with_capacity(every.len());
     let mut culled_any = false;
+    let mut controls = 0;
     for (azimuth, elevation, pan, zoom) in [
         (0.0, 0.0, [0.0, 0.0], 1.0),
         (0.0, 0.0, [-40.0, -40.0], 4.0),
         (35.0, 20.0, [10.0, -25.0], 2.5),
         (300.0, -40.0, [35.0, 30.0], 3.0),
-        // Review pass 1, D1: the last pixel centre lies at index 63.49999 in
-        // f64, short of brick column 1's face at 63.5, and at 63.5 in the
-        // shader's f32. Without the guard band the culled column is read.
-        (0.0, 0.0, [-117.24198, 0.0], 1.0),
+        // F-120 review pass 1 D1, moved by F-296's one-cell margin. Seen
+        // from azimuth 180 the light faces the stored values' +z gradient,
+        // so diffuse shade depends on the x difference, and pixel 0 holds
+        // the hull's largest x index. That start is 62.4999990 in f64, short
+        // of brick column 1's widened face at 62.5, and rounds to 62.5 in
+        // the shader's f32 uniform. Without the guard band brick 1 is culled
+        // and cell 63's gradient reads the centre sample, not cell 64.
+        (180.0, 0.0, [118.141_971_844, 0.0], 1.0),
     ] {
         let camera = VolumeRayCamera::fit(&source, [WIDTH, HEIGHT], azimuth, elevation, pan, zoom)?;
-        source.select_bricks(&camera.view_box(), 0, id, &mut selected)?;
+        // Diffuse shading is on, so the gradient footprint, F-296.
+        source.select_bricks(
+            &camera.view_box(),
+            0,
+            Footprint::Gradient,
+            id,
+            &mut selected,
+        )?;
         assert!(!selected.is_empty());
         culled_any |= selected.len() < every.len();
         bind(
@@ -448,17 +460,43 @@ fn culled_binding_draws_the_same_frame_as_the_full_binding()
             "culled frame differs at camera {azimuth} {elevation} {pan:?} {zoom}"
         );
 
-        // Negative control: dropping the largest selected brick must move a
-        // pixel, or this comparison could not see a culling error. A thin
-        // edge brick is a poor control, because the hull test keeps a brick
-        // that falls between two ray centres and no ray may read it.
-        let grid = source.brick_grid();
-        let volume_of = |key: &BrickKey| {
-            grid.extent_of(key.brick)
-                .map_or(0, |[x, y, z]| u64::from(x) * u64::from(y) * u64::from(z))
-        };
-        let largest = selected.iter().copied().max_by_key(volume_of);
+        // Negative control: dropping a brick the centre ray samples must
+        // move a pixel, or this comparison could not see a culling error.
+        // The centre ray crosses the panned centre index at the volume's
+        // depth. A margin-only brick is a poor control, F-296, because rays
+        // only read its face voxels for the gradient.
+        let first = camera.first_voxel;
+        let centre_index = DVec3::new(first.x, first.y, first.z)
+            + DVec3::from(camera.column_step) * (f64::from(WIDTH - 1) * 0.5)
+            + DVec3::from(camera.row_step) * (f64::from(HEIGHT - 1) * 0.5)
+            + DVec3::from(camera.direction_per_mm) * camera.view_box().half_extent_mm[2];
+        let edge = f64::from(source.brick_grid().edge);
+        let sampled = [centre_index.x, centre_index.y, centre_index.z]
+            .into_iter()
+            .zip(source.dims)
+            .map(|(index, dim)| {
+                let cell = (index + 0.5).floor();
+                // The brick column is a whole number in `0..dim`, so the
+                // nearest candidate is the match.
+                let column = (cell / edge).floor();
+                (0.0..f64::from(dim))
+                    .contains(&cell)
+                    .then(|| {
+                        (0..dim).min_by(|a, b| {
+                            (f64::from(*a) - column)
+                                .abs()
+                                .total_cmp(&(f64::from(*b) - column).abs())
+                        })
+                    })
+                    .flatten()
+            })
+            .collect::<Option<Vec<u32>>>();
+        let largest = sampled.and_then(|brick| {
+            let brick: [u32; 3] = brick.try_into().ok()?;
+            selected.iter().copied().find(|key| key.brick == brick)
+        });
         if let Some(largest) = largest.filter(|_| selected.len() > 1) {
+            controls += 1;
             let short: Vec<_> = selected
                 .iter()
                 .copied()
@@ -480,6 +518,7 @@ fn culled_binding_draws_the_same_frame_as_the_full_binding()
         culled_any,
         "no camera culled a brick, so the test proves nothing"
     );
+    assert!(controls > 0, "no camera ran the negative control");
 
     // Decision 11, review pass 3 D1. Both rows bind, so nothing is released.
     assert_eq!(graph.settle_volume_ray_bricks(id), 0);

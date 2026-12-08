@@ -16054,7 +16054,12 @@ mod tests {
     fn readout(handle: u32, mmpp: f64) -> Option<(lod::LodReadout, u64)> {
         with_worker(|worker| {
             let mut keys = Vec::with_capacity(2);
-            let readout = worker.level_readout(u64::from(handle), &down_z(mmpp), &mut keys);
+            let readout = worker.level_readout(
+                u64::from(handle),
+                &down_z(mmpp),
+                ocelli_volume::Footprint::Cells,
+                &mut keys,
+            );
             let bytes = worker
                 .residencies
                 .iter()

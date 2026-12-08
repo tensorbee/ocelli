@@ -8,7 +8,7 @@
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
 | F-120 | E30.2 | Frustum and LOD chunk selection | Rust | 8w | done |
-| F-296 | E38.79 | Volume ray shading gradient across brick seams | All | 2w | pending |
+| F-296 | E38.79 | Volume ray shading gradient across brick seams | All | 2w | done |
 | F-297 | E38.80 | Clip-face shading gradient parity with the reference | All | 2w | pending |
 
 `grep -c '^| F-[0-9]' docs/sprints/CURRENT_SPRINT.md` counts the sprint stories.

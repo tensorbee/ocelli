@@ -5,13 +5,16 @@
 //! most one device pixel, so displayed detail never drops below the screen.
 //!
 //! The view is an orthographic box in patient millimetres, the hull of every
-//! ray of a `VolumeRayCamera`. A brick's region is exactly its cells,
-//! `[o - 0.5, o + e - 0.5]` in its own level's index, mapped to level 0 by
-//! F-119's half-voxel convention and then to patient space by
-//! [`Volume::voxel_world`]'s basis. No margin is added because the ray
-//! shader reads no voxel outside the centre sample's own brick. A shader
-//! change that reads a neighbouring brick must widen the region by one cell
-//! in the same change.
+//! ray of a `VolumeRayCamera`. A brick's region is its cells,
+//! `[o - 0.5, o + e - 0.5]` in its own level's index, for `Footprint::Cells`.
+//! For `Footprint::Gradient` it is widened by one cell,
+//! `[o - 1.5, o + e + 0.5]`, because the diffuse shading gradient reads the
+//! six neighbours of a sample, including those in another brick, F-296. The
+//! shader loads those neighbours for every sample, but at diffuse 0 the
+//! shade is the ambient weight alone, so a neighbour cannot change a pixel
+//! and an unlit view spends no slot on the margin. The region maps to level
+//! 0 by F-119's half-voxel convention and then to patient space by
+//! [`Volume::voxel_world`]'s basis.
 //!
 //! The test is the exact separating-axis test for two oriented boxes. A
 //! brick is excluded only by a strictly positive gap, so a touching brick is
@@ -35,6 +38,22 @@ use crate::{Level, Volume, VolumeError};
 /// A cross-product axis shorter than this is two near-parallel edges. It is
 /// skipped, which can only keep a brick.
 const PARALLEL: f64 = 1e-12;
+
+/// F-296. One cell at the brick's own level. A ray in the cell beside a
+/// brick reads that brick's voxel for its shading gradient, so the brick
+/// must be bound whenever the cell beside it is reached.
+const NEIGHBOUR_CELLS: f64 = 1.0;
+
+/// Which voxels a ray reads around a sample it reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Footprint {
+    /// The sample's own cell, for diffuse 0. The shader still loads the
+    /// neighbours, but `shade_of` multiplies their facing term by 0.
+    Cells,
+    /// The cell and its six neighbours, for the diffuse shading gradient.
+    /// A brick region is widened by one cell at its level.
+    Gradient,
+}
 
 /// The guard band, in level 0 voxels, that covers the shader's `f32` ray
 /// positions. One sixteenth of a voxel is 128 `f32` units in the last
@@ -166,7 +185,8 @@ impl Volume {
         Ok(best.map_or(0, |(index, _)| index))
     }
 
-    /// Replace `out` with the keys of `level`'s bricks that meet `view`.
+    /// Replace `out` with the keys of `level`'s bricks whose `footprint`
+    /// region meets `view`.
     ///
     /// Keys are in brick index order, x fastest, then y, then z. A caller
     /// that pre-sizes `out` to the level 0 grid count does not reallocate,
@@ -181,6 +201,7 @@ impl Volume {
         &self,
         view: &ViewBox,
         level: u32,
+        footprint: Footprint,
         volume: VolumeId,
         out: &mut Vec<BrickKey>,
     ) -> Result<(), SelectError> {
@@ -198,13 +219,18 @@ impl Volume {
         {
             return Err(SelectError::Volume(VolumeError::LevelShape));
         }
+        let margin = match footprint {
+            Footprint::Cells => 0.0,
+            Footprint::Gradient => NEIGHBOUR_CELLS,
+        };
         out.clear();
         let [gx, gy, gz] = grid.grid;
         for z in 0..gz {
             for y in 0..gy {
                 for x in 0..gx {
                     let brick = [x, y, z];
-                    let (centre, half) = brick_box(self, &full, &coarse, grid.edge, brick, origin);
+                    let (centre, half) =
+                        brick_box(self, &full, &coarse, grid.edge, brick, origin, margin);
                     if !separated(&view, centre, self, half) {
                         out.push(BrickKey {
                             volume,
@@ -222,7 +248,8 @@ impl Volume {
 /// A brick's patient-space centre and half widths along the volume's
 /// direction columns.
 ///
-/// On each axis the level `k` cells `[o - 0.5, o + e - 0.5]` map to level 0
+/// On each axis the level `k` cells widened by `margin`,
+/// `[o - 0.5 - margin, o + e - 0.5 + margin]`, map to level 0
 /// index through `level_centre`, and the level 0 index scales by level 0
 /// spacing. The direction is orthonormal for a `Volume`, so the image is a
 /// box.
@@ -233,6 +260,7 @@ fn brick_box(
     edge: u32,
     brick: [u32; 3],
     origin: DVec3,
+    margin: f64,
 ) -> (DVec3, [f64; 3]) {
     let mut centre = origin;
     let mut half = [0.0; 3];
@@ -248,9 +276,12 @@ fn brick_box(
         // product nor the clipped extent saturates.
         let start = brick.saturating_mul(edge);
         let extent = coarse.saturating_sub(start).min(edge);
-        let low = level_centre(f64::from(start) - 0.5, full, coarse) - F32_GUARD_VOXELS;
-        let high = level_centre(f64::from(start) + f64::from(extent) - 0.5, full, coarse)
-            + F32_GUARD_VOXELS;
+        let low = level_centre(f64::from(start) - 0.5 - margin, full, coarse) - F32_GUARD_VOXELS;
+        let high = level_centre(
+            f64::from(start) + f64::from(extent) - 0.5 + margin,
+            full,
+            coarse,
+        ) + F32_GUARD_VOXELS;
         centre += column * (spacing * (low + high) * 0.5);
         *half = spacing * (high - low) * 0.5;
     }

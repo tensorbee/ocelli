@@ -8,8 +8,10 @@
 //! The patient basis is PS3.3 C.7.6.2.1.1: the origin is the centre of
 //! voxel zero, the direction columns are the row, column and normal
 //! cosines, and voxel `i` sits at `origin + sum(col_k * spacing_k * i_k)`.
-//! A brick's region is its cells, `[o - 0.5, o + e - 0.5]` at its own
-//! level, mapped to level 0 by F-119 decision 12,
+//! A brick's region is its cells widened by one cell, F-296, because the
+//! ray's shading gradient reads a neighbouring brick:
+//! `[o - 1.5, o + e + 0.5]` at its own level, mapped to level 0 by F-119
+//! decision 12,
 //! `u = (c + 0.5) * dims_0 / dims_k - 0.5`.
 //!
 //! Every expected key below is worked by hand in millimetres. None is read
@@ -18,7 +20,9 @@
 use glam::DVec3;
 use ocelli_cache::{BrickKey, VolumeId};
 use ocelli_core::Pt;
-use ocelli_volume::{Level, SelectError, SlicePresence, ViewBox, Volume, VoxelKind, VoxelStore};
+use ocelli_volume::{
+    Footprint, Level, SelectError, SlicePresence, ViewBox, Volume, VoxelKind, VoxelStore,
+};
 
 const ID: VolumeId = VolumeId(7);
 
@@ -76,7 +80,7 @@ fn down_z(mmpp: f64) -> ViewBox {
 
 fn keys(volume: &Volume, view: &ViewBox, level: u32) -> Result<Vec<[u32; 3]>, SelectError> {
     let mut out = Vec::new();
-    volume.select_bricks(view, level, ID, &mut out)?;
+    volume.select_bricks(view, level, Footprint::Gradient, ID, &mut out)?;
     assert!(out.iter().all(|key| key.volume == ID && key.level == level));
     Ok(out.into_iter().map(|key| key.brick).collect())
 }
@@ -183,22 +187,28 @@ fn axis_aligned_keys_and_touching_faces() -> Result<(), SelectError> {
     // x in [127.5, 150]: brick 1's upper face is 127.5. Touching is visible.
     let touching = view([138.75, 15.0, 0.0], axes, [11.25, 5.0, 1.0e3], 1.0);
     assert_eq!(keys(&volume, &touching, 0)?, vec![[1, 0, 0], [2, 0, 0]]);
-    // x in [127.75, 150]: brick 1 is a quarter voxel away. A one-cell
-    // margin, which spends a slot, would keep it.
+    // x in [127.75, 150]: brick 1's cells end a quarter voxel away, inside
+    // its one-cell margin, F-296, because a ray in cell 128 reads cell 127
+    // for its gradient.
     let beyond = view([138.875, 15.0, 0.0], axes, [11.125, 5.0, 1.0e3], 1.0);
-    assert_eq!(keys(&volume, &beyond, 0)?, vec![[2, 0, 0]]);
-    // x in [127.53125, 150]: brick 1 is 1/32 voxel away, inside the 1/16
-    // voxel guard band that covers the shader's f32 ray positions, so it
-    // is kept. The quarter-voxel row above is outside the guard band.
+    assert_eq!(keys(&volume, &beyond, 0)?, vec![[1, 0, 0], [2, 0, 0]]);
+    // x in [128.75, 150]: 1.25 voxels past brick 1's face at 127.5, beyond
+    // the margin and the guard band, `127.5 + 1 + 1 / 16 = 128.5625`.
+    let past = view([139.375, 15.0, 0.0], axes, [10.625, 5.0, 1.0e3], 1.0);
+    assert_eq!(keys(&volume, &past, 0)?, vec![[2, 0, 0]]);
+    // x in [128.53125, 150]: brick 1's widened region ends at 128.5, 1/32
+    // voxel short, inside the 1/16 voxel guard band that covers the
+    // shader's f32 ray positions, so it is kept. Without the guard it is
+    // not. The 128.75 row above is outside the guard band.
     let guarded = view(
-        [138.765_625, 15.0, 0.0],
+        [139.265_625, 15.0, 0.0],
         axes,
-        [11.234_375, 5.0, 1.0e3],
+        [10.734_375, 5.0, 1.0e3],
         1.0,
     );
     assert_eq!(keys(&volume, &guarded, 0)?, vec![[1, 0, 0], [2, 0, 0]]);
     // y in [63.5, 64]: touches row 0's face and enters row 1.
-    let rows = view([138.875, 63.75, 0.0], axes, [11.125, 0.25, 1.0e3], 1.0);
+    let rows = view([139.375, 63.75, 0.0], axes, [10.625, 0.25, 1.0e3], 1.0);
     assert_eq!(
         keys(&volume, &rows, 0)?,
         vec![[2, 0, 0], [2, 1, 0]],
@@ -215,19 +225,21 @@ fn axis_aligned_keys_and_touching_faces() -> Result<(), SelectError> {
 
 // AC5. `[130, 64, 64]` at 1 mm. Level 1 is `[65, 32, 32]` at 2 mm with
 // grid `[2, 1, 1]`. Level 1 brick 1 holds cell 64 only, `[63.5, 64.5]` in
-// level 1 index. Under `u = (c + 0.5) * 2 - 0.5` that is `[127.5, 129.5]`
-// mm, and brick 0 is `[-0.5, 127.5]`. The tempting `c * spacing_1` puts
-// brick 1 at `[127, 129]` and brick 0 at `[-1, 127]`.
+// level 1 index, widened by one level 1 cell to `[62.5, 65.5]`. Under
+// `u = (c + 0.5) * 2 - 0.5` that is `[125.5, 131.5]` mm, plus the 1/16 guard
+// `[125.4375, 131.5625]`. Brick 0 is `[-1.5, 64.5]`, so `[-2.5625, 129.5625]`.
+// The tempting `c * spacing_1` puts brick 1 at `[124.9375, 131.0625]`.
 #[test]
 fn coarse_levels_use_the_half_voxel_convention() -> Result<(), SelectError> {
     let volume = geometry([130, 64, 64], [1.0, 1.0, 1.0], &[[65, 32, 32]]);
     let axes = [RIGHT, DOWN, FORWARD];
-    // x in [129.25, 140]: inside brick 1's true region, beyond `[127, 129]`.
-    let high = view([134.625, 10.0, 10.0], axes, [5.375, 1.0, 1.0], 1.0);
+    // x in [131.25, 140]: inside brick 1's region, past its tempting end
+    // at 131.0625 and past brick 0's end at 129.5625.
+    let high = view([135.625, 10.0, 10.0], axes, [4.375, 1.0, 1.0], 1.0);
     assert_eq!(keys(&volume, &high, 1)?, vec![[1, 0, 0]]);
-    // x in [127.25, 127.375]: inside brick 0's true region and short of
-    // brick 1's face at 127.5. The tempting mapping swaps the answer.
-    let low = view([127.3125, 10.0, 10.0], axes, [0.0625, 1.0, 1.0], 1.0);
+    // x in [125.25, 125.375]: inside brick 0's region and short of brick 1's
+    // start at 125.4375. The tempting mapping starts brick 1 at 124.9375.
+    let low = view([125.3125, 10.0, 10.0], axes, [0.0625, 1.0, 1.0], 1.0);
     assert_eq!(keys(&volume, &low, 1)?, vec![[0, 0, 0]]);
     Ok(())
 }
@@ -242,6 +254,7 @@ fn panning_one_brick_moves_the_selection() -> Result<(), SelectError> {
     volume.select_bricks(
         &view([125.0, 15.0, 0.0], axes, [25.0, 5.0, 1.0e3], 1.0),
         0,
+        Footprint::Gradient,
         ID,
         &mut out,
     )?;
@@ -252,6 +265,7 @@ fn panning_one_brick_moves_the_selection() -> Result<(), SelectError> {
     volume.select_bricks(
         &view([189.0, 15.0, 0.0], axes, [25.0, 5.0, 1.0e3], 1.0),
         0,
+        Footprint::Gradient,
         ID,
         &mut out,
     )?;
@@ -287,14 +301,14 @@ fn refusals_leave_the_output_unchanged() {
         let mut out = vec![held];
         assert_eq!(volume.select_level(&case), Err(SelectError::View));
         assert_eq!(
-            volume.select_bricks(&case, 0, ID, &mut out),
+            volume.select_bricks(&case, 0, Footprint::Gradient, ID, &mut out),
             Err(SelectError::View)
         );
         assert_eq!(out, vec![held]);
     }
     let mut out = vec![held];
     assert!(matches!(
-        volume.select_bricks(&good, 1, ID, &mut out),
+        volume.select_bricks(&good, 1, Footprint::Gradient, ID, &mut out),
         Err(SelectError::Volume(_))
     ));
     assert_eq!(out, vec![held]);
@@ -318,6 +332,7 @@ fn a_presized_output_is_not_reallocated() -> Result<(), SelectError> {
         volume.select_bricks(
             &view([centre, 128.0, 30.0], axes, [1.0e3; 3], 1.0),
             level,
+            Footprint::Gradient,
             ID,
             &mut out,
         )?;
@@ -491,7 +506,8 @@ fn oblique_axes() -> [DVec3; 3] {
 // `x = y = -0.5`, centred at `(-0.5, -0.5, 30) - d (1, 1, 0) / sqrt 2`
 // with half extents `[0.2, 0.2, 20]`. By vertex enumeration over the
 // guarded brick, independent of the selector, only the cross axis
-// `z x u` separates at `d = 1.0` and nothing separates at `d = 0.2`.
+// `z x u` separates at `d = 2.0` and nothing separates at `d = 1.2`, with
+// the brick widened by one cell and the guard band, F-296.
 #[test]
 fn an_edge_edge_gap_needs_a_cross_axis() -> Result<(), SelectError> {
     let volume = geometry([128, 128, 64], [1.0, 1.0, 1.0], &[]);
@@ -506,14 +522,15 @@ fn an_edge_edge_gap_needs_a_cross_axis() -> Result<(), SelectError> {
             1.0,
         )
     };
-    assert_eq!(keys(&volume, &rod(0.2), 0)?, vec![[0, 0, 0]]);
-    assert_eq!(keys(&volume, &rod(1.0), 0)?, Vec::<[u32; 3]>::new());
+    assert_eq!(keys(&volume, &rod(1.2), 0)?, vec![[0, 0, 0]]);
+    assert_eq!(keys(&volume, &rod(2.0), 0)?, Vec::<[u32; 3]>::new());
     Ok(())
 }
 
 // S1, pass 1. A thin oblique box, half extents `[0.2, 5, 5]` along
 // `[v, w, u]`, centred half a millimetre along `v` from brick `[0, 0, 0]`'s
-// guarded outer corner `(63.5625, 63.5625, 63.5625)`. Every component of
+// outer corner widened by one cell and the guard band,
+// `(64.5625, 64.5625, 64.5625)`. Every component of
 // `v` is positive, so that corner is the brick's farthest point along `v`,
 // and the gap along `v` is `0.5 - 0.2 = 0.3` mm. Vertex enumeration finds
 // `v` the only separating axis for that brick and none for the other seven.
@@ -521,7 +538,7 @@ fn an_edge_edge_gap_needs_a_cross_axis() -> Result<(), SelectError> {
 fn an_oblique_view_face_alone_can_separate() -> Result<(), SelectError> {
     let volume = geometry([128, 128, 128], [1.0, 1.0, 1.0], &[]);
     let [v, w, u] = oblique_axes();
-    let corner = DVec3::splat(63.5 + 1.0 / 16.0);
+    let corner = DVec3::splat(63.5 + 1.0 + 1.0 / 16.0);
     let centre = corner + v * 0.5;
     let window = view(
         centre.to_array(),
@@ -566,8 +583,8 @@ fn a_projected_size_tie_takes_the_lower_level() -> Result<(), SelectError> {
 
 // S1, pass 1. The mirror of the oblique view: a `[128, 64, 64]` volume
 // whose direction columns are `[v, w, u]`, determinant 1, and an
-// axis-aligned cube of half width 0.2 mm at voxel `(64.0625, 30, 30)`, half
-// a millimetre beyond brick `[0, 0, 0]`'s guarded face at index 63.5625.
+// axis-aligned cube of half width 0.2 mm at voxel `(65.0625, 30, 30)`, half
+// a millimetre beyond brick `[0, 0, 0]`'s widened face at index 64.5625.
 // The cube reaches `0.2 * (v_x + v_y + v_z) = 0.315` mm along `v`, so the
 // gap is 0.185 mm. Vertex enumeration finds `v` the only separating axis.
 #[test]
@@ -575,7 +592,7 @@ fn an_oblique_brick_face_alone_can_separate() -> Result<(), SelectError> {
     let [v, w, u] = oblique_axes();
     let mut volume = geometry([128, 64, 64], [1.0, 1.0, 1.0], &[]);
     volume.direction = glam::DMat3::from_cols(v, w, u);
-    let centre = volume.voxel_world([63.5 + 1.0 / 16.0 + 0.5, 30.0, 30.0]);
+    let centre = volume.voxel_world([63.5 + 1.0 + 1.0 / 16.0 + 0.5, 30.0, 30.0]);
     let window = view(
         [centre.x, centre.y, centre.z],
         [RIGHT, DOWN, FORWARD],
@@ -583,5 +600,32 @@ fn an_oblique_brick_face_alone_can_separate() -> Result<(), SelectError> {
         1.0,
     );
     assert_eq!(keys(&volume, &window, 0)?, vec![[1, 0, 0]]);
+    Ok(())
+}
+
+// F-296 review pass 2 D1. At diffuse 0 no neighbour can change a pixel, so
+// an unlit view spends no slot on the margin. The AC3 box x in [127.75, 150] reaches brick 1 only
+// through its one-cell margin, so `Cells` keeps brick 2 alone.
+#[test]
+fn an_unlit_footprint_spends_no_slot_on_the_margin() -> Result<(), SelectError> {
+    let volume = geometry([256, 256, 64], [1.0, 1.0, 1.0], &[]);
+    let beyond = view(
+        [138.875, 15.0, 0.0],
+        [RIGHT, DOWN, FORWARD],
+        [11.125, 5.0, 1.0e3],
+        1.0,
+    );
+    let mut cells = Vec::new();
+    volume.select_bricks(&beyond, 0, Footprint::Cells, ID, &mut cells)?;
+    assert_eq!(
+        cells.iter().map(|key| key.brick).collect::<Vec<_>>(),
+        vec![[2, 0, 0]]
+    );
+    let mut lit = Vec::new();
+    volume.select_bricks(&beyond, 0, Footprint::Gradient, ID, &mut lit)?;
+    assert_eq!(
+        lit.iter().map(|key| key.brick).collect::<Vec<_>>(),
+        vec![[1, 0, 0], [2, 0, 0]]
+    );
     Ok(())
 }

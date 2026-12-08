@@ -1,7 +1,7 @@
 # Volumes
 
-**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276, F-255, F-254, F-261, F-120
-**Last updated:** 2026-12-07
+**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276, F-255, F-254, F-261, F-120, F-296
+**Last updated:** 2026-12-08
 
 HLD section 19's volume, made into `crates/ocelli-volume`. Spacing comes from
 `ImagePositionPatient` projected on the slice normal, DICOM PS3.3
@@ -215,12 +215,14 @@ when none qualifies.
 
 `Volume::select_bricks` keeps a brick unless one of the fifteen separating
 axes of the two boxes shows a strictly positive gap. A brick's region is its
-cells, `[o - 0.5, o + e - 0.5]` at its level, mapped through `level_centre`
-and widened by `F32_GUARD_VOXELS`, a sixteenth of a level 0 voxel, because
-the shader walks the same rays in `f32`. No one-cell margin is added,
-because the ray shader reads no voxel outside the centre sample's own
-brick. A shader that reads a neighbouring brick must widen the region by
-one cell in the same change. Keys come back in brick index order into a
+cells, `[o - 0.5, o + e - 0.5]` at its level, for `Footprint::Cells`. For
+`Footprint::Gradient` it is widened by one cell, `[o - 1.5, o + e + 0.5]`,
+because diffuse shading reads a sample's six neighbours, including those in
+another brick, F-296. The volume worker uses `Gradient` only while the
+cell's diffuse weight is above 0, and rebinds a held view when that weight
+crosses 0. The region maps through `level_centre` and is widened again by
+`F32_GUARD_VOXELS`, a sixteenth of a level 0 voxel, because the shader walks
+the same rays in `f32`. Keys come back in brick index order into a
 caller buffer, which a pre-sized caller never reallocates.
 
 ## Orthographic planes

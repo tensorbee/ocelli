@@ -1,0 +1,425 @@
+//! F-296. The volume ray's shading gradient across brick seams and faces.
+//!
+//! A U16 `[9, 9, 130]` volume at 1 mm, identity direction, origin 0, holds
+//! `v = 4 x - 4 z + 2000`. On a 64 edge its z bricks are 0 to 63, 64 to 127
+//! and 128 to 129, so z 63 and 64 sit on either side of a seam. A one-pixel
+//! camera at zero angles looks down +z through voxel column `(4, 4)`, and
+//! its light is `-forward = (0, 0, -1)`. A clip plane at the tested voxel's
+//! centre, normal +z, makes that voxel the first kept sample, PS3.3
+//! C.7.6.2.1.1 placing voxel `z` at patient `z`. Opacity is 1 everywhere, so
+//! the first kept sample alone sets the pixel. The window is LINEAR_EXACT,
+//! PS3.3 C.11.2.1.3.2, centred on that voxel's own stored value, so its
+//! grey is exactly `127.5 / 255 = 0.5`. Ambient is 0 and diffuse is 1.
+//!
+//! The central difference over stored samples is `(4, 0, -4)` per mm inside
+//! the volume, so `n . light = 4 / sqrt 32 = 0.70711` and the pixel is
+//! `0.5 * 0.70711 = 0.35355`. At the face `z = 0` the minus neighbour clamps
+//! to `z = 0` itself, the reference's clamp-to-edge, so the z difference is
+//! `(v(1) - v(0)) / 2 = -2`, the normal is `(4, 0, -2) / sqrt 20`, and the
+//! pixel is `0.5 * 2 / sqrt 20 = 0.22361`. A neighbour read as 0 at the
+//! seam gives a z difference near -880 and a pixel near 0.5.
+
+use glam::DMat3;
+use ocelli_cache::{BrickKey, VolumeId};
+use ocelli_core::{Pt, World};
+use ocelli_pixel::{
+    LutChain, ModalityTransform, PhotometricInterpretation, PresentationLutEvidence, VoiFunction,
+    VoiTransform,
+};
+use ocelli_render::colour::VolumeRayColour;
+use ocelli_render::{
+    BlendMode, ClipPlane, FrameOutcome, OpacityTable, Pass, RayAxis, RenderGraph, ShadeWeights,
+    StoredRoute, VoiParams, VolumeBrick, VolumePass, VolumeRayCamera, VolumeRaySource,
+    sampled_texture_limit,
+};
+use ocelli_volume::{Footprint, Level, SlicePresence, Volume, VoxelKind, VoxelStore};
+
+const DIMS: [u32; 3] = [9, 9, 130];
+
+fn stored(x: u32, z: u32) -> u16 {
+    // 4 x - 4 z + 2000 stays inside 1484 to 2516 for x and z up to 129.
+    u16::try_from(2000 + 4 * i64::from(x) - 4 * i64::from(z)).unwrap_or(0)
+}
+
+fn ramp() -> Result<Volume, Box<dyn std::error::Error>> {
+    let mut volume = Volume {
+        dims: DIMS,
+        spacing: [1.0, 1.0, 1.0],
+        origin: Pt::<World>::new(0.0, 0.0, 0.0),
+        direction: DMat3::IDENTITY,
+        voxel: VoxelKind::U16,
+        data: VoxelStore::new(DIMS, VoxelKind::U16),
+        levels: vec![Level {
+            dims: DIMS,
+            spacing: [1.0, 1.0, 1.0],
+            offset: 0,
+        }],
+        present: SlicePresence::new(DIMS[2]),
+        order: Vec::new(),
+    };
+    for z in 0..DIMS[2] {
+        let mut slice = Vec::with_capacity(9 * 9 * 2);
+        for _y in 0..DIMS[1] {
+            for x in 0..DIMS[0] {
+                slice.extend_from_slice(&stored(x, z).to_le_bytes());
+            }
+        }
+        volume.place(z, &slice)?;
+    }
+    Ok(volume)
+}
+
+fn chain(centre: f32) -> Result<LutChain, Box<dyn std::error::Error>> {
+    let modality =
+        ModalityTransform::new(None, Some(1.0), Some(0.0)).map_err(|error| format!("{error:?}"))?;
+    let voi = VoiTransform::new(
+        None,
+        &[centre],
+        &[256.0],
+        0,
+        VoiFunction::LinearExact,
+        0.0,
+        255.0,
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    LutChain::new(
+        modality,
+        voi,
+        PhotometricInterpretation::Monochrome2,
+        PresentationLutEvidence::Absent,
+    )
+    .map_err(|error| format!("{error:?}").into())
+}
+fn native_clock() -> impl FnMut() -> u64 {
+    let start = std::time::Instant::now();
+    move || u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn target(device: &wgpu::Device) -> (wgpu::TextureView, wgpu::Texture) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("gradient target"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (view, texture)
+}
+
+fn unused_source(device: &wgpu::Device) -> wgpu::TextureView {
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("gradient unused source"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        })
+        .create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn read_red(context: &ocelli_render::GpuContext, texture: &wgpu::Texture) -> f32 {
+    let device = context.device();
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("gradient readback"),
+        size: 256,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("gradient readback"),
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(256),
+                rows_per_image: Some(1),
+            },
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    context.queue().submit(std::iter::once(encoder.finish()));
+    let slice = buffer.slice(..);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = sender.send(result);
+    });
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
+    let _ = receiver.recv();
+    slice
+        .get_mapped_range()
+        .ok()
+        .and_then(|data| {
+            data.get(0..4)
+                .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+        })
+        .map_or(f32::NAN, f32::from_le_bytes)
+}
+
+fn within_ulps(got: f32, expected: f32, ulps: u32) -> bool {
+    got.is_sign_negative() == expected.is_sign_negative()
+        && got.to_bits().abs_diff(expected.to_bits()) <= ulps
+}
+
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn shading_is_continuous_across_brick_seams_and_clamped_at_faces()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut clock = native_clock();
+    let adapter = pollster::block_on(ocelli_render::resolve_adapter(
+        ocelli_render::TierRequest::Auto,
+        &mut clock,
+    ))
+    .ok_or("expected a real GPU adapter")?;
+    let mut context = pollster::block_on(adapter.open())?;
+    let mut graph = RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba32Float)?;
+    let volume = ramp()?;
+    let id = VolumeId(1);
+    graph.sync_volume(&context, &adapter, id, &volume)?;
+    let keys: Vec<_> = volume
+        .ready_bricks()
+        .into_iter()
+        .map(|brick| BrickKey {
+            volume: id,
+            level: 0,
+            brick,
+        })
+        .collect();
+    assert_eq!(
+        keys.len(),
+        3,
+        "three z bricks, so z 63 and 64 straddle a seam"
+    );
+    let (view, texture) = target(context.device());
+    let row = graph.register(
+        &context,
+        view,
+        unused_source(context.device()),
+        Pass::VolumeRaycast(VolumePass {
+            blend: BlendMode::Composite,
+            voi: VoiParams::from_chain(&chain(2000.0)?)?,
+            axis: RayAxis::Slice,
+            from_far: false,
+        }),
+        StoredRoute::Tabled {
+            first: 0,
+            count: 65_536,
+        },
+    )?;
+    let bricks: Vec<_> = keys
+        .iter()
+        .map(|key| VolumeBrick {
+            key,
+            coord: key.brick,
+        })
+        .collect();
+    let flags = vec![0; usize::try_from(DIMS[2])?];
+    graph.bind_volume_ray(
+        &context,
+        &adapter,
+        row,
+        VolumeRaySource {
+            bricks: &bricks,
+            edge: volume.brick_grid().edge,
+            dims: DIMS,
+            flags: &flags,
+            sampled_limit: sampled_texture_limit(&adapter),
+            spacing_mm: [1.0, 1.0, 1.0],
+            origin_mm: [0.0, 0.0, 0.0],
+            direction: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        },
+    )?;
+    let camera = VolumeRayCamera::fit(&volume, [1, 1], 0.0, 0.0, [0.0, 0.0], 1.0)?;
+    graph.set_volume_ray_camera(&context, row, camera)?;
+    let opaque = OpacityTable::from_entries(&[1.0; 256])?;
+    let lit = ShadeWeights::from_weights(0.0, 1.0)?;
+    // `0.5 * 4 / sqrt 32` inside, `0.5 * 2 / sqrt 20` at the z = 0 face.
+    let inside = 0.5_f32 * (4.0 / 32.0_f32.sqrt());
+    let face = 0.5_f32 * (2.0 / 20.0_f32.sqrt());
+    // Both seams, 63 to 64 and 127 to 128, and both z faces, 0 and 129.
+    let cases = [
+        (40, inside),
+        (62, inside),
+        (63, inside),
+        (64, inside),
+        (65, inside),
+        (127, inside),
+        (128, inside),
+        (0, face),
+        (129, face),
+    ];
+    for (z, expected) in cases {
+        graph.set_voi(&context, row, &chain(f32::from(stored(4, z)))?)?;
+        let planes = [ClipPlane {
+            origin_mm: [0.0, 0.0, f64::from(z)],
+            normal: [0.0, 0.0, 1.0],
+        }];
+        graph.set_volume_ray_appearance(
+            &context,
+            row,
+            &opaque,
+            VolumeRayColour::Grayscale,
+            &lit,
+            &planes,
+        )?;
+        assert!(matches!(
+            graph.tick(&context),
+            FrameOutcome::Submitted { .. }
+        ));
+        let got = read_red(&context, &texture);
+        assert!(
+            within_ulps(got, expected, 4),
+            "voxel z {z}: got {got}, expected {expected}"
+        );
+    }
+    Ok(())
+}
+
+// F-296 AC5. An x ramp `[130, 9, 9]`, `v = 4 x - 4 z + 2000`, x bricks 0 to
+// 63, 64 to 127 and 128 to 129. A one-pixel camera at zero angles sits at
+// index `(64.5, 4, *)` and a pan of -1.5 mm moves it to x = 63, so its ray
+// hull is the plane through cell 63 and brick 1 holds only that cell's +x
+// gradient neighbour. The bricks bound are exactly what `select_bricks`
+// keeps. With the one-cell margin brick 1 is kept, the x difference is
+// `(v(64) - v(62)) / 2 = 4` and the pixel is the interior `0.35355`.
+// Without it brick 1 is culled, the neighbour reads the centre sample, the
+// x difference is 2, the normal is `(2, 0, -4) / sqrt 20` and the pixel is
+// `0.5 * 4 / sqrt 20 = 0.44721`.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn culling_binds_the_gradient_neighbour_brick() -> Result<(), Box<dyn std::error::Error>> {
+    let dims = [130, 9, 9];
+    let mut volume = Volume {
+        dims,
+        spacing: [1.0, 1.0, 1.0],
+        origin: Pt::<World>::new(0.0, 0.0, 0.0),
+        direction: DMat3::IDENTITY,
+        voxel: VoxelKind::U16,
+        data: VoxelStore::new(dims, VoxelKind::U16),
+        levels: vec![Level {
+            dims,
+            spacing: [1.0, 1.0, 1.0],
+            offset: 0,
+        }],
+        present: SlicePresence::new(dims[2]),
+        order: Vec::new(),
+    };
+    for z in 0..dims[2] {
+        let mut slice = Vec::with_capacity(130 * 9 * 2);
+        for _y in 0..dims[1] {
+            for x in 0..dims[0] {
+                slice.extend_from_slice(&stored(x, z).to_le_bytes());
+            }
+        }
+        volume.place(z, &slice)?;
+    }
+    let mut clock = native_clock();
+    let adapter = pollster::block_on(ocelli_render::resolve_adapter(
+        ocelli_render::TierRequest::Auto,
+        &mut clock,
+    ))
+    .ok_or("expected a real GPU adapter")?;
+    let mut context = pollster::block_on(adapter.open())?;
+    let mut graph = RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba32Float)?;
+    let id = VolumeId(1);
+    graph.sync_volume(&context, &adapter, id, &volume)?;
+    let camera = VolumeRayCamera::fit(&volume, [1, 1], 0.0, 0.0, [-1.5, 0.0], 1.0)?;
+    let mut keys = Vec::new();
+    volume.select_bricks(&camera.view_box(), 0, Footprint::Gradient, id, &mut keys)?;
+    let (view, texture) = target(context.device());
+    let centre = f32::from(stored(63, 4));
+    let row = graph.register(
+        &context,
+        view,
+        unused_source(context.device()),
+        Pass::VolumeRaycast(VolumePass {
+            blend: BlendMode::Composite,
+            voi: VoiParams::from_chain(&chain(centre)?)?,
+            axis: RayAxis::Slice,
+            from_far: false,
+        }),
+        StoredRoute::Tabled {
+            first: 0,
+            count: 65_536,
+        },
+    )?;
+    let bricks: Vec<_> = keys
+        .iter()
+        .map(|key| VolumeBrick {
+            key,
+            coord: key.brick,
+        })
+        .collect();
+    let flags = vec![0; usize::try_from(dims[2])?];
+    graph.bind_volume_ray(
+        &context,
+        &adapter,
+        row,
+        VolumeRaySource {
+            bricks: &bricks,
+            edge: volume.brick_grid().edge,
+            dims,
+            flags: &flags,
+            sampled_limit: sampled_texture_limit(&adapter),
+            spacing_mm: [1.0, 1.0, 1.0],
+            origin_mm: [0.0, 0.0, 0.0],
+            direction: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        },
+    )?;
+    graph.set_volume_ray_camera(&context, row, camera)?;
+    graph.set_voi(&context, row, &chain(centre)?)?;
+    let planes = [ClipPlane {
+        origin_mm: [0.0, 0.0, 4.0],
+        normal: [0.0, 0.0, 1.0],
+    }];
+    graph.set_volume_ray_appearance(
+        &context,
+        row,
+        &OpacityTable::from_entries(&[1.0; 256])?,
+        VolumeRayColour::Grayscale,
+        &ShadeWeights::from_weights(0.0, 1.0)?,
+        &planes,
+    )?;
+    assert!(matches!(
+        graph.tick(&context),
+        FrameOutcome::Submitted { .. }
+    ));
+    let got = read_red(&context, &texture);
+    let expected = 0.5_f32 * (4.0 / 32.0_f32.sqrt());
+    assert!(
+        within_ulps(got, expected, 4),
+        "selected {:?}: got {got}, expected {expected}",
+        keys.iter().map(|key| key.brick).collect::<Vec<_>>()
+    );
+    Ok(())
+}

@@ -9,7 +9,7 @@
 //! without a browser. The wasm32 glue in `ray.rs` applies them.
 
 use ocelli_cache::{BrickKey, VolumeId};
-use ocelli_volume::{PyramidSlice, PyramidSource, ViewBox};
+use ocelli_volume::{Footprint, PyramidSlice, PyramidSource, ViewBox};
 
 use super::VolumeRefusal;
 
@@ -190,6 +190,7 @@ impl super::VolumeWorker {
         &mut self,
         residency: u64,
         view: &ViewBox,
+        footprint: Footprint,
         keys: &mut Vec<BrickKey>,
     ) -> LodReadout {
         if let Err(reason) = self.ensure_pyramid(residency) {
@@ -203,7 +204,7 @@ impl super::VolumeWorker {
             let [x, y, z] = volume.brick_grid_at(level).ok()?.grid;
             let total = x.checked_mul(y)?.checked_mul(z)?;
             volume
-                .select_bricks(view, level, VolumeId(residency), keys)
+                .select_bricks(view, level, footprint, VolumeId(residency), keys)
                 .ok()?;
             let visible = u32::try_from(keys.len()).ok()?;
             Some(LodReadout::Available {

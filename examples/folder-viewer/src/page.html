@@ -22488,7 +22488,15 @@ function volumeSendRayAppearance(vp, change, after) {
     }
     const applied = reply?.ok === true && reply.kind === "rayAppearanceFacts" && reply.id === flight.id
       && reply.viewport === flight.viewport && reply.generation === flight.generation && reply.residencyId === flight.residencyId;
+    // F-296. Diffuse crossing 0 changes which bricks the worker binds, and
+    // the appearance reply carries no brick counts, so redraw the held
+    // camera for fresh ray facts and level readout.
+    const wasLit = (vp.mprRayAppearance?.diffuse ?? 0) > 0;
     if (applied) vp.mprRayAppearance = reply;
+    if (applied && (reply.diffuse > 0) !== wasLit && vp.mprMode === "ray") {
+      vp.mprPlaneDirty = true;
+      volumeSchedule();
+    }
     // A mode switch can hide the held owner's controls while the worker
     // finishes. Only publish to the UI if that ray is still displayed.
     if (!volumeRayAppearanceShown(vp)) { volumeRayAppearanceBusy(vp); return; }

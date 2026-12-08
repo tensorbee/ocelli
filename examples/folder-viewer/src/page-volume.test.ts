@@ -571,6 +571,7 @@ describe("F256 3D appearance presentation", () => {
     const messages: Array<{ message: Record<string, unknown>; settle: (reply: unknown) => void }> = [];
     const notices: unknown[] = [];
     const rendered: unknown[] = [];
+    const schedules = { count: 0 };
     const worker = {};
     const vp = {
       cell: 2, mprGeneration: 4, mprResidency: 9, mprSeriesKey: "original",
@@ -593,7 +594,7 @@ describe("F256 3D appearance presentation", () => {
       hideFault: () => undefined, volumeSeriesId: () => 7, volumeCellCanvas: () => ({}),
       syncVolumeBar: () => undefined, window: { devicePixelRatio: 1 },
       seriesOf: (cell: typeof vp) => ({ key: cell.seriesKey, images: [{}] }),
-      volumeAxisExtent: () => 0, volumeSchedule: () => undefined,
+      volumeAxisExtent: () => 0, volumeSchedule: () => { schedules.count += 1; },
       volumeLayout: () => undefined, syncStage: () => undefined,
       paintEdges: () => undefined, paintOverlays: () => undefined, remoteOwns: () => false,
       volumeRayFit: () => ({}), drag: null, clearCursor: () => undefined,
@@ -604,8 +605,27 @@ describe("F256 3D appearance presentation", () => {
       opacity: "flat", colour: "grayscale", ambient: 1, diffuse: 0, planes: [], centre: [10, 20, 30],
       ...facts,
     });
-    return { p, vp, messages, notices, rendered, reply };
+    return { p, vp, messages, notices, rendered, reply, schedules };
   }
+
+  it("redraws the held camera when diffuse crosses 0", () => {
+    // F-296. Diffuse crossing 0 rebinds bricks in the worker, and only a
+    // ray reply carries the new brick counts and level readout.
+    const { p, vp, messages, reply, schedules } = appearancePage();
+    const send = (diffuse: number, id: number) => {
+      p.call("volumeSendRayAppearance", vp, { kind: "shade", ambient: 1 - diffuse, diffuse });
+      messages.at(-1)?.settle(reply(id, { ambient: 1 - diffuse, diffuse }));
+    };
+    (vp as Record<string, unknown>).mprPlaneDirty = false;
+    send(0.25, 100);
+    expect(schedules.count).toBe(1);
+    expect((vp as Record<string, unknown>).mprPlaneDirty).toBe(true);
+    (vp as Record<string, unknown>).mprPlaneDirty = false;
+    send(0.5, 101);
+    expect(schedules.count).toBe(1);
+    send(0, 102);
+    expect(schedules.count).toBe(2);
+  });
 
   it("commits only the exact appearance reply and leaves the held ray on refusal or source change", () => {
     const { p, vp, messages, notices, rendered, reply } = appearancePage();

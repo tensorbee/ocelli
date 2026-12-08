@@ -806,6 +806,7 @@ Repository bootstrap. Nothing is published.
 
 ### Fixed
 
+- Shaded 3D views no longer show seams where volume bricks meet. The shading reads neighbouring bricks and clamps at the volume faces as the reference renderer does.
 - JPEG 2000 decoding handles the corrected reconstruction of rate-truncated and odd-origin images and clamps samples to the stored value range.
 - The local viewer bounds each per-image automatic window pool to 4 MiB while reading samples directly from the decoded frame.
 - A video seek arriving while a previous request is being cancelled can reuse the active worker. Neighbour prefetch still waits for the visible request.

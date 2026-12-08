@@ -34,6 +34,18 @@ impl Default for RayAppearance {
 }
 
 impl RayAppearance {
+    /// F-296. A diffuse weight above 0 makes the shade depend on the
+    /// gradient's six neighbours, so its bricks need the one-cell margin. At
+    /// diffuse 0 the shade is the ambient weight alone, so a neighbour the
+    /// shader loads cannot change a pixel and the cell footprint is enough.
+    pub(super) fn footprint(&self) -> ocelli_volume::Footprint {
+        if self.shade.diffuse() > 0.0 {
+            ocelli_volume::Footprint::Gradient
+        } else {
+            ocelli_volume::Footprint::Cells
+        }
+    }
+
     pub(super) fn planes(&self) -> &[ClipPlane] {
         self.planes.get(..self.count).unwrap_or_default()
     }
@@ -87,6 +99,19 @@ impl RayAppearance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diffuse_above_zero_reads_the_gradient() -> Result<(), VolumeRefusal> {
+        // F-296. The default is unlit, ambient 1 and diffuse 0.
+        let unlit = RayAppearance::default();
+        assert_eq!(unlit.footprint(), ocelli_volume::Footprint::Cells);
+        // Tag 2 reads ambient at byte 16 and diffuse at byte 24.
+        let lit = unlit.changed(2, 0, |at| if at == 16 { 0.5 } else { 0.25 })?;
+        assert_eq!(lit.footprint(), ocelli_volume::Footprint::Gradient);
+        let off = lit.changed(2, 0, |at| if at == 16 { 1.0 } else { 0.0 })?;
+        assert_eq!(off.footprint(), ocelli_volume::Footprint::Cells);
+        Ok(())
+    }
 
     #[test]
     fn ray_appearance_transport_preserves_independent_owners_and_complete_reset()
