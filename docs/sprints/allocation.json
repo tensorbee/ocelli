@@ -6705,9 +6705,9 @@
       "phase": "P1",
       "epic": "E17 Migration & rollout",
       "epic_key": "E17",
-      "story": "Overlay and tool surface for apps: public calls that let an app draw and edit its own shapes, polygon, rectangle, curve band and free annotation, on an Ocelli viewport, with pointer dispatch, hit-testing and image to canvas transforms",
+      "story": "Overlay surface for apps, option A: a public pixel map of image to element transforms and its inverse, a change notice on every display change, and a layer above the canvas, so the app's own shape editors, pointer handling and hit-testing run unchanged on an Ocelli viewport",
       "sprint": "S52",
-      "weeks": 3,
+      "weeks": 1,
       "layer": "All",
       "milestone": "M22",
       "depends_eids": [
@@ -6790,6 +6790,21 @@
         "F-307"
       ],
       "notes": "Replanned by the operator at the S51 close on 2026-12-08 to carry out the 2026-12-02 priority: replace cornerstone in the migration target, then publish to npm, then Phase 1.5. From .claude/scratch/S50-S52-release-plan-draft.md, item S51 release 0.1. Size checked at design against what @ocelli/core already exposes. Estimates are provisional."
+    },
+    {
+      "fid": "F-309",
+      "eid": "E2.9",
+      "phase": "P1",
+      "epic": "E2 Differential oracle & corpus",
+      "epic_key": "E2",
+      "story": "Platform-aware corpus decode digests: corpus/decode-digests.tsv records the platform and the imagecodecs version beside each lossy row's decode digest, lossless rows stay one exact digest on every platform, and Linux x86_64 carries its own reviewed digests for the seven lossy JPEG 2000, HTJ2K and JPEG XL rows instead of a standing exception, with the Mac arm64 digests unchanged and authoritative for the equipped verification",
+      "sprint": "S53",
+      "weeks": 1,
+      "layer": "Test",
+      "milestone": "M22",
+      "depends_eids": [],
+      "depends_fids": [],
+      "notes": "Filed by the operator's ruling on 2026-12-08 when the S52 development host moved to Linux. scripts/corpus_check.py --decode-digests compares one digest per file, recorded from Python imagecodecs on the Mac's arm64 build. On Linux x86_64 with the same imagecodecs 2026.10.10 and matching input files, syntax/j2k_lossy.dcm, j2k_lossy_empty_bot.dcm, htj2k_lossy.dcm, htj2k_lossy_empty_bot.dcm, jpegxl_lossy.dcm, jpegxl_lossy_empty_bot.dcm and jpegxl_xyb_rgb8.dcm decode to different bytes, so gate corpus fails on exactly those seven rows. Ocelli's decoders are not involved. Until this lands, corpus/decode-digests.tsv is not edited, the Mac digests stay authoritative, and a Linux gate corpus run is never recorded as passing. Sprint placement, S52 or S53, is raised in the S52 design question round. Estimate is provisional."
     }
   ]
 }

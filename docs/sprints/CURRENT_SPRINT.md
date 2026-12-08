@@ -14,7 +14,7 @@
 | F-302 | E17.9 | Single-frame eviction exported, and cache purge documented | TS | 1w | pending |
 | F-303 | E17.10 | PET percentile window computed in the worker | Rust | 1w | pending |
 | F-304 | E17.11 | Browser consumer proof outside the workspace | Build | 1w | pending |
-| F-305 | E17.12 | Overlay and tool surface for apps | All | 3w | pending |
+| F-305 | E17.12 | Overlay surface for apps, option A | All | 1w | pending |
 | F-306 | E17.13 | Migration guide from cornerstone-core 2.6.1 | TS | 1w | pending |
 
 `grep -c '^| F-[0-9]' docs/sprints/CURRENT_SPRINT.md` counts the sprint stories.
