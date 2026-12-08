@@ -1,7 +1,7 @@
 # Volumes
 
-**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276, F-255, F-254, F-261
-**Last updated:** 2026-12-06
+**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276, F-255, F-254, F-261, F-120, F-296
+**Last updated:** 2026-12-08
 
 HLD section 19's volume, made into `crates/ocelli-volume`. Spacing comes from
 `ImagePositionPatient` projected on the slice normal, DICOM PS3.3
@@ -175,7 +175,7 @@ level's own grid, and level 0 still goes through `cut_ready_brick`.
 coordinates as `(c + 0.5) * D0 / Dk - 0.5` on each axis, and returns its
 input unchanged on an axis whose dimension equals level 0's. A level 1
 voxel 0 sits at level 0 index 0.5. Nothing outside this crate calls these
-yet. F-120 is the first consumer. An F32 coarser level leaves NaN and both
+yet. The F-120 selector shares the mapping through `level_centre`. An F32 coarser level leaves NaN and both
 infinities out of each mean and divides by the overlap weight of the retained
 finite samples. A box with no retained finite sample is written as the NaN `0x7fc0_0000`,
 and a mean that narrows to negative zero is written as positive zero.
@@ -198,7 +198,33 @@ for that level's dimensions and then sets `level`. There is no second edge
 table. `Volume::level_bytes` returns the entry's span in the store.
 
 Assembly and `construct` still write one level. `SlicePresence` stays the
-level 0 slice set. Renderers in S19 upload level 0 only.
+level 0 slice set. `Volume::pyramid_bytes` reports what `generate_pyramid`
+would add, from the same level dimensions and stop rule. The volume worker
+measures it once when it builds the residency, generates the pyramid on the
+residency's first ray, inside its residency budget, and reports the
+selected level. Renderers still upload level 0 only.
+
+## View selection
+
+`ViewBox` is an orthographic box in patient millimetres.
+`VolumeRayCamera::view_box` returns the hull of its rays, with half extents
+`(width - 1) * mm / 2` and `(height - 1) * mm / 2` and the enclosing
+sphere's radius in depth. `Volume::select_level` picks the coarsest level
+whose longest voxel edge, projected on the view plane, is at most one
+device pixel, compared with `<=`, the lower index on a tie, and level 0
+when none qualifies.
+
+`Volume::select_bricks` keeps a brick unless one of the fifteen separating
+axes of the two boxes shows a strictly positive gap. A brick's region is its
+cells, `[o - 0.5, o + e - 0.5]` at its level, for `Footprint::Cells`. For
+`Footprint::Gradient` it is widened by one cell, `[o - 1.5, o + e + 0.5]`,
+because diffuse shading reads a sample's six neighbours, including those in
+another brick, F-296. The volume worker uses `Gradient` only while the
+cell's diffuse weight is above 0, and rebinds a held view when that weight
+crosses 0. The region maps through `level_centre` and is widened again by
+`F32_GUARD_VOXELS`, a sixteenth of a level 0 voxel, because the shader walks
+the same rays in `f32`. Keys come back in brick index order into a
+caller buffer, which a pre-sized caller never reallocates.
 
 ## Orthographic planes
 
@@ -562,8 +588,11 @@ at the pixel centre. Its parameter stays in patient millimetres after
 the conversion to continuous voxel indices.
 
 The volume worker starts this route from the immutable F-203 residency.
-It checks the entire level-0 brick count against the adapter's compiled
-ray slots before uploading. Subsequent requests advance GPU residency,
+It binds only the level 0 bricks the camera's ray hull meets and checks
+that count against the adapter's compiled ray slots before uploading. A
+camera that sees none of the volume binds the first ready brick, which no
+ray reaches. The page retries a first entry that exceeds the slots at zoom
+2, 4 and 8. Subsequent requests advance GPU residency,
 and the camera only samples complete bricks that the graph has bound.
 The worker's applied facts report resident and total bricks separately.
 

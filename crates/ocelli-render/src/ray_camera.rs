@@ -7,7 +7,7 @@
 use ocelli_core::{Index, Pt, World};
 use ocelli_pixel::{DIRECTION_COSINE_TOLERANCE, ImageOrientationPatient};
 use ocelli_viewport::view::f32_from_f64;
-use ocelli_volume::Volume;
+use ocelli_volume::{ViewBox, Volume};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct RayGeometry {
@@ -216,6 +216,27 @@ impl VolumeRayCamera {
             light_in_volume: forward.map(|component| -component),
             pan_mm,
         })
+    }
+
+    /// The box every ray of this camera lies in, for F-120 brick selection.
+    ///
+    /// Rays start at device pixel centres, so the hull spans the first to
+    /// the last centre: `(width - 1) * mm / 2` along right and
+    /// `(height - 1) * mm / 2` along down. Each ray starts one radius of the
+    /// enclosing sphere behind the camera plane and travels one diameter, so
+    /// the depth half extent is that radius. The centre is `centre_world`,
+    /// which the centre ray passes through.
+    #[must_use]
+    pub fn view_box(&self) -> ViewBox {
+        let [width, height] = self.extent;
+        let across =
+            |pixels: u32| f64::from(pixels.saturating_sub(1)) * self.millimetres_per_pixel * 0.5;
+        ViewBox {
+            centre: self.centre_world,
+            axes: self.patient_axes,
+            half_extent_mm: [across(width), across(height), self.diameter_mm * 0.5],
+            millimetres_per_pixel: self.millimetres_per_pixel,
+        }
     }
 
     /// Fit an opaque patient-space surface with the same orbit, pan and

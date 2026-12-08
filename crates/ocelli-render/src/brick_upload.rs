@@ -213,6 +213,14 @@ impl BrickResidency {
         self.textures.get(key)
     }
 
+    /// How many textures `volume` holds, bound or not.
+    pub(crate) fn count_of(&self, volume: ocelli_cache::VolumeId) -> usize {
+        self.textures
+            .keys()
+            .filter(|key| key.volume == volume)
+            .count()
+    }
+
     pub(crate) fn extent_of(&self, key: &BrickKey) -> Option<[u32; 3]> {
         let size = self.textures.get(key)?.size();
         Some([size.width, size.height, size.depth_or_array_layers])

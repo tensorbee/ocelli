@@ -1298,6 +1298,7 @@
       <span class="mpr-slab-readout" hidden></span>
       <button class="mpr-ray-reset" type="button" hidden>Reset view</button>
       <span class="mpr-ray-progress" role="status" hidden></span>
+      <span class="mpr-ray-lod" role="status" hidden></span>
       <div class="fusion-controls" hidden>
         <label>Overlay <viewer-select><select class="fusion-overlay" aria-label="Fusion overlay"></select></viewer-select></label>
         <fieldset class="fusion-side" data-fusion-side="back" hidden>
@@ -2601,7 +2602,7 @@ function blankViewport(cell) {
     // residency this cell's hold names. The dirty flags mark the batched
     // request the next animation frame sends, one per cell per frame.
     mprMode: null, mprIndex: 0, mprHorizontal: 0, mprVertical: 0,
-    mprRayControls: null, mprRayFacts: null,
+    mprRayControls: null, mprRayFacts: null, mprCapacityZoom: 0,
     mprConstructPending: null,
     mprFusion: null,
     mprGeneration: 0, mprResidency: 0, mprFacts: null, mprBetween: null,
@@ -18597,6 +18598,7 @@ function ensureViewport(cell) {
       mprRayReset: node.querySelector(".mpr-ray-reset"),
       mprSolidMode: node.querySelector('.mpr-select option[value="solid"]'),
       mprRayProgress: node.querySelector(".mpr-ray-progress"),
+      mprRayLod: node.querySelector(".mpr-ray-lod"),
       fusionBar: node.querySelector(".fusion-controls"),
       fusionOverlay: node.querySelector(".fusion-overlay"),
       fusionSides: node.querySelectorAll("[data-fusion-side]"),
@@ -21703,6 +21705,8 @@ function volumeSetMode(vp, mode, remoteSource) {
     }
     if ((vp.mprMode === "ray" || vp.mprMode === "solid") && drag?.volumeRay && drag.cell === vp.cell) drag = null;
     if (mode === "ray") vp.mprRayControls = volumeRayFit();
+    // A fresh entry starts at the fit, so no earlier capacity retry is current.
+    vp.mprCapacityZoom = 0;
     if (mode === "ray" || vp.mprMode === "ray" || vp.mprMode === "solid") vp.mprSendSeq += 1;
     vp.mprMode = mode;
     if (acquiredSegControls || remoteConfig) syncAcquiredSegPicker();
@@ -21806,6 +21810,7 @@ function volumeEnterCell(vp, mode, remoteSource) {
   }
   if (acquiredSegControls || remoteConfig) syncAcquiredSegPicker();
   if (mode === "ray") vp.mprRayControls = volumeRayFit();
+  vp.mprCapacityZoom = 0;
   vp.mprStackIndex = vp.viewIndex;
   // F-252. The layer is cleared when the cell enters an MPR mode.
   clearCursor(vp);
@@ -21851,6 +21856,7 @@ function volumeLeaveCell(vp) {
   if ((vp.mprMode === "ray" || vp.mprMode === "solid") && drag?.volumeRay && drag.cell === vp.cell) drag = null;
   vp.mprRayFacts = null;
   vp.mprRayControls = null;
+  vp.mprCapacityZoom = 0;
   vp.mprRayAppearance = null;
   vp.mprRayAppearanceFlight = null;
   const named = vp.mprMode !== "acquired";
@@ -22482,7 +22488,15 @@ function volumeSendRayAppearance(vp, change, after) {
     }
     const applied = reply?.ok === true && reply.kind === "rayAppearanceFacts" && reply.id === flight.id
       && reply.viewport === flight.viewport && reply.generation === flight.generation && reply.residencyId === flight.residencyId;
+    // F-296. Diffuse crossing 0 changes which bricks the worker binds, and
+    // the appearance reply carries no brick counts, so redraw the held
+    // camera for fresh ray facts and level readout.
+    const wasLit = (vp.mprRayAppearance?.diffuse ?? 0) > 0;
     if (applied) vp.mprRayAppearance = reply;
+    if (applied && (reply.diffuse > 0) !== wasLit && vp.mprMode === "ray") {
+      vp.mprPlaneDirty = true;
+      volumeSchedule();
+    }
     // A mode switch can hide the held owner's controls while the worker
     // finishes. Only publish to the UI if that ray is still displayed.
     if (!volumeRayAppearanceShown(vp)) { volumeRayAppearanceBusy(vp); return; }
@@ -22616,9 +22630,27 @@ function volumeSendRay(vp) {
   }, null, (reply) => volumeRayReply(vp, generation, seq, reply));
 }
 
+// F-120. A first 3D entry whose view reaches more level 0 bricks than the
+// device can bind retries at twice the zoom, up to this zoom, so a large
+// volume opens at the first of zoom 2, 4 and 8 that the device can draw.
+const VOLUME_RAY_CAPACITY_ZOOM = 8;
+
 function volumeRayReply(vp, generation, seq, reply) {
   if (vp.mprMode !== "ray" || generation !== vp.mprGeneration || seq !== vp.mprSendSeq) return;
+  const capacityZoom = vp.mprCapacityZoom || 0;
+  vp.mprCapacityZoom = 0;
   if (reply?.ok !== true || reply.kind !== "rayFacts" || reply.residencyId !== vp.mprResidency) {
+    if (reply?.name === "ray-capacity" && vp.mprShownSnap?.mode !== "ray") {
+      const controls = vp.mprRayControls || volumeRayFit();
+      if (controls.zoom < VOLUME_RAY_CAPACITY_ZOOM) {
+        vp.mprRayControls = { ...controls, zoom: controls.zoom * 2 };
+        vp.mprCapacityZoom = controls.zoom * 2;
+        // The frame flush sends it, like any other camera change.
+        vp.mprPlaneDirty = true;
+        volumeSchedule();
+        return;
+      }
+    }
     if (vp.mprShownSnap) {
       if (!vp.mprPlaneDirty) {
         volumeRefusalRestore(vp);
@@ -22627,8 +22659,12 @@ function volumeRayReply(vp, generation, seq, reply) {
     } else {
       volumeLeaveCell(vp);
     }
-    volumeRefuseSentence(reply);
+    volumeRefuseSentence(reply, vp.mprShownSnap?.mode === "ray");
     return;
+  }
+  if (capacityZoom && reply.zoom === capacityZoom) {
+    volumeSentence(`3D opened at zoom ${capacityZoom}, because the whole volume needs more GPU bricks than this device can bind. ` +
+      "Zoom out to see more, up to that limit.");
   }
   const firstRay = vp.mprShownSnap?.mode !== "ray";
   if (vp.mprSeg?.solid) {
@@ -23115,6 +23151,17 @@ function syncVolumeBar(vp) {
     dom.mprRayProgress.hidden = !pending;
     if (pending) dom.mprRayProgress.textContent = `Volume bricks ${vp.mprRayFacts.residentBricks} of ${vp.mprRayFacts.totalBricks}`;
   }
+  if (dom.mprRayLod) {
+    // A compact chip keeps the bar one line wide. The sentence is its name.
+    const text = ray ? volumeRayLodText(vp.mprRayFacts) : "";
+    const chip = ray ? volumeRayLodChip(vp.mprRayFacts) : "";
+    if (dom.mprRayLod.hidden !== !chip) dom.mprRayLod.hidden = !chip;
+    if (dom.mprRayLod.textContent !== chip) dom.mprRayLod.textContent = chip;
+    if (dom.mprRayLod.title !== text) {
+      dom.mprRayLod.title = text;
+      dom.mprRayLod.setAttribute("aria-label", text);
+    }
+  }
   if (dom.mprSolidMode) {
     if (mode !== "solid") dom.mprSolidMode.remove();
     else if (!dom.mprSolidMode.parentNode) dom.mprSelect.append(dom.mprSolidMode);
@@ -23315,8 +23362,44 @@ function volumeSentence(text) {
 
 // A refused reply answers by name and keeps the last drawn plane. The
 // name is the volume vocabulary's own word for what refused.
-function volumeRefuseSentence(reply) {
+// F-120. The level the view would read, the visible and total bricks of
+// that level, and the level 0 bricks the ray binds. The level is selected,
+// not drawn: the ray draws level 0 until coarser levels are corrected for
+// their sample count.
+const VOLUME_RAY_LOD_UNAVAILABLE = {
+  "pyramid-descriptors": "a slice's padding could not be read",
+  "pyramid-refused": "the coarse levels were refused",
+  "pyramid-budget": "the coarse levels do not fit the memory budget",
+  "no-view": "there is no view",
+};
+
+function volumeRayLodText(facts) {
+  const lod = facts?.lod;
+  if (!lod) return "";
+  if (lod.state !== "available") {
+    return `Level selection unavailable: ${VOLUME_RAY_LOD_UNAVAILABLE[lod.state] ?? lod.state}`;
+  }
+  return `Level ${lod.level} selected, ${lod.visibleBricks} of ${lod.totalBricks} bricks in view. ` +
+    `Drawing level 0, ${facts.residentBricks} of ${facts.totalBricks} bricks bound.`;
+}
+
+function volumeRayLodChip(facts) {
+  const lod = facts?.lod;
+  if (!lod) return "";
+  if (lod.state !== "available") return "Level unavailable";
+  return `Level ${lod.level}, ${lod.visibleBricks}/${lod.totalBricks} bricks`;
+}
+
+function volumeRefuseSentence(reply, held = false) {
   const name = reply && reply.name ? reply.name : "";
+  if (name === "ray-capacity" && reply.lod?.state === "available") {
+    const outcome = held
+      ? "More level 0 bricks are in view than the GPU can bind, so the previous 3D view stays."
+      : `Even at zoom ${VOLUME_RAY_CAPACITY_ZOOM}, more level 0 bricks are in view than the GPU can bind.`;
+    volumeSentence(`The volume route refused: ray-capacity. ${outcome} ` +
+      `Level ${reply.lod.level} is selected for this view and is not drawn yet.`);
+    return;
+  }
   volumeSentence(name ? "The volume route refused: " + name + "." : "The volume route refused the request.");
 }
 

@@ -169,7 +169,14 @@
  *   rayFacts   { kind, id, ok, viewport, generation, residencyId,
  *               azimuthDeg, elevationDeg, panXmm, panYmm, zoom, width,
  *               height, residentBricks, totalBricks, millimetresPerPixel,
- *               brickUploads, submissions }
+ *               brickUploads, submissions, lod }
+ *                                       residentBricks of totalBricks are
+ *                                       the bound prefix of the level 0
+ *                                       bricks in view. lod is { state,
+ *                                       level, visibleBricks, totalBricks },
+ *                                       F-120's selected level, reported
+ *                                       and not drawn. A refused ray reply
+ *                                       carries lod too.
  *   rayAppearanceFacts { kind, id, ok, viewport, generation, residencyId,
  *                        opacity, colour, ambient, diffuse, planes, centre,
  *                        brickUploads, submissions }
@@ -315,7 +322,12 @@ const RAY_APPEARANCE_TAGS = { opacity: 0, colour: 1, shade: 2, clip: 3, reset: 4
  * per-cell table holds. The ninth cell refuses before any bind. */
 const CAPACITY = 8;
 const RAY_REQUEST_BYTES = 48;
-const RAY_RECORD_BYTES = 92;
+const RAY_RECORD_BYTES = 108;
+// F-120. Bytes 92 to 108 of every ray record are the level readout: state,
+// level, visible bricks and total bricks of that level. State 0 is
+// available. The others name why no level was selected.
+const RAY_LOD_AT = 92;
+const RAY_LOD_STATES = ["available", "pyramid-descriptors", "pyramid-refused", "pyramid-budget", "no-view"];
 const queuedRays = Array(CAPACITY).fill(null);
 const rayResidencies = new Uint32Array(CAPACITY);
 const rayRequests = new DataView(new ArrayBuffer(CAPACITY * RAY_REQUEST_BYTES));
@@ -2125,11 +2137,22 @@ function runRayAppearance(request) {
     generation: request.generation, residencyId: residency, ...facts });
 }
 
+function readRayLod(record, at) {
+  const state = RAY_LOD_STATES[record.getUint32(at + RAY_LOD_AT, true)] ?? "no-view";
+  return {
+    state,
+    level: record.getUint32(at + RAY_LOD_AT + 4, true),
+    visibleBricks: record.getUint32(at + RAY_LOD_AT + 8, true),
+    totalBricks: record.getUint32(at + RAY_LOD_AT + 12, true),
+  };
+}
+
 function replyRay(request, residency, record, at) {
   const code = record.getUint32(at, true);
   if (code !== 0) {
     replyRefusal(request.id, { refusalName: REFUSAL_NAMES.get(code) ?? "unknown-refusal" }, {
       residencyId: residency, viewport: request.viewport, generation: cellGeneration(request.viewport),
+      lod: readRayLod(record, at),
     });
     return;
   }
@@ -2157,6 +2180,7 @@ function replyRay(request, residency, record, at) {
     millimetresPerPixel: record.getFloat64(at + 68, true),
     brickUploads: readRayCounter(record, at + 76),
     submissions: readRayCounter(record, at + 84),
+    lod: readRayLod(record, at),
   });
 }
 

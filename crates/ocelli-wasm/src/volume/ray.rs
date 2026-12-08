@@ -8,15 +8,16 @@ use ocelli_render::{
     VolumeRaySource, colour::VolumeRayColour, device_extent, sampled_texture_limit,
 };
 use ocelli_viewport::view::f32_from_f64;
-use ocelli_volume::VoxelKind;
+use ocelli_volume::{Footprint, VoxelKind};
 use wasm_bindgen::prelude::wasm_bindgen;
 
 use crate::canvas::{
-    SurfacePublication, volume_move_surface_to, volume_register_ray_row, volume_release_ray_row,
-    with_volume_graph, with_volume_named_row, with_volume_surface_row,
+    SurfacePublication, volume_drop_ray_row_in_frame, volume_move_surface_to,
+    volume_register_ray_row, with_volume_graph, with_volume_named_row, with_volume_surface_row,
 };
 use crate::surface_state::{MovePlan, SurfaceRow};
 
+use super::lod::{BindingPlan, LodReadout, LodUnavailable, plan_binding};
 use super::ray_appearance::RayAppearance;
 use super::{
     CAPACITY, LutChain, Residency, VolumeRefusal, VolumeWorker, chain_of, glue, graph_refusal,
@@ -24,7 +25,9 @@ use super::{
 };
 
 const REQUEST_BYTES: usize = 48;
-const REPLY_BYTES: usize = 92;
+const REPLY_BYTES: usize = 108;
+/// F-120. The level readout's four words start here in every ray reply.
+const LOD_AT: usize = 92;
 const APPEARANCE_REQUEST_BYTES: usize = 304;
 const APPEARANCE_REPLY_BYTES: usize = 360;
 
@@ -82,6 +85,10 @@ struct RayCandidate {
     previous: Option<AppliedRay>,
     resident: u32,
     total: u32,
+    /// The candidate bound a key set different from the held binding's.
+    rebound: bool,
+    /// The selection footprint both bindings were computed with, F-296.
+    footprint: Footprint,
     movement: MovePlan,
     dirty: bool,
 }
@@ -91,11 +98,15 @@ struct FrameRay {
     viewport: u32,
     candidate: Result<RayCandidate, VolumeRefusal>,
     drawn: Option<Result<AppliedRay, VolumeRefusal>>,
+    lod: LodReadout,
 }
 
 /// Apply one animation frame's ray requests in one graph tick. Each cell
 /// contributes two 32-bit identifiers and five 64-bit controls. Each
-/// 92-byte reply starts with a refusal code or zero, followed by facts.
+/// 108-byte reply starts with a refusal code or zero, followed by facts.
+/// Bytes 92 to 108 are the F-120 level readout in both cases: state, level,
+/// visible bricks and total bricks of that level, so a `ray-capacity`
+/// refusal still names the level F-121 would draw.
 /// Both views belong to the worker JS heap and are reused between frames.
 #[wasm_bindgen(js_name = volume_draw_rays)]
 pub fn volume_draw_rays(requests: &DataView, replies: &DataView, count: usize) -> bool {
@@ -119,19 +130,28 @@ pub fn volume_draw_rays(requests: &DataView, replies: &DataView, count: usize) -
                 .ok()
                 .and_then(|index| seen.get_mut(index))
                 .is_some_and(|slot| !core::mem::replace(slot, true));
-            let candidate = if unique {
-                worker.prepare_ray(handle, viewport, request, true)
+            let (candidate, lod) = if unique {
+                let candidate = worker.prepare_ray(handle, viewport, request, true);
+                (candidate, worker.ray_lod)
             } else {
-                Err(VolumeRefusal::NoCell)
+                (
+                    Err(VolumeRefusal::NoCell),
+                    LodReadout::Unavailable(LodUnavailable::View),
+                )
             };
             *slot = Some(FrameRay {
                 handle,
                 viewport,
                 candidate,
                 drawn: None,
+                lod,
             });
         }
         present_frame(&mut prepared);
+        let mut touched = [None; CAPACITY];
+        for (slot, ray) in touched.iter_mut().zip(prepared.iter()) {
+            *slot = ray.as_ref().map(|ray| (ray.viewport, ray.handle));
+        }
         for (
             index,
             FrameRay {
@@ -139,10 +159,14 @@ pub fn volume_draw_rays(requests: &DataView, replies: &DataView, count: usize) -
                 viewport,
                 candidate,
                 drawn,
+                lod,
             },
         ) in prepared.into_iter().flatten().enumerate()
         {
             let at = index * REPLY_BYTES;
+            for (lane, word) in lod.words().into_iter().enumerate() {
+                replies.set_uint32_endian(at + LOD_AT + lane * 4, word, true);
+            }
             let result = candidate.and_then(|ray| {
                 worker.finish_ray(ray, drawn.unwrap_or(Err(VolumeRefusal::RayNotPresented)))
             });
@@ -153,6 +177,9 @@ pub fn volume_draw_rays(requests: &DataView, replies: &DataView, count: usize) -
                     worker.push_refused(viewport, refusal, u64::from(handle));
                 }
             }
+        }
+        for (viewport, handle) in touched.into_iter().flatten() {
+            settle_ray_bricks(viewport, VolumeId(u64::from(handle)));
         }
         true
     })
@@ -263,6 +290,39 @@ impl VolumeWorker {
         let held = cell.ray.as_mut().ok_or(VolumeRefusal::RayNotPresented)?;
         let previous = cell.ray_appearance;
         let candidate = previous.changed(tag, argument, read)?;
+        // F-296. Turning diffuse on or off changes which bricks a ray reads,
+        // so the held camera rebinds to the new footprint before the change
+        // presents, and back to the previous footprint if it is refused.
+        let footprint = candidate.footprint();
+        let rebind = footprint != previous.footprint();
+        let held_plan = BindingPlan {
+            resident: held.resident,
+            total: held.total,
+        };
+        let mut plan = held_plan;
+        if rebind {
+            let [next, _, _] = &mut self.ray_keys;
+            let staged = (|| {
+                visible_keys(residency, &held.camera, footprint, next)?;
+                let visible = u32::try_from(next.len()).map_err(|_| VolumeRefusal::RayCapacity)?;
+                let slots = with_volume_graph(viewport, |graph, _ctx, _adapter, _id| {
+                    Ok(graph.volume_ray_brick_slots())
+                })?;
+                let fitted = plan_binding(visible, Some(held_plan), false, slots)?;
+                next.truncate(
+                    usize::try_from(fitted.resident).map_err(|_| VolumeRefusal::RayCapacity)?,
+                );
+                stage_ready_bricks(viewport, residency, next)?;
+                Ok(fitted)
+            })();
+            match staged {
+                Ok(fitted) => plan = fitted,
+                Err(refusal) => {
+                    settle_ray_bricks(viewport, VolumeId(u64::from(handle)));
+                    return Err(refusal);
+                }
+            }
+        }
         let mut staged = false;
         let publication = SurfacePublication::RayAppearance;
         let result =
@@ -288,16 +348,32 @@ impl VolumeWorker {
         let (brick_uploads, submissions, presented) = match result {
             Ok(counters) => counters,
             Err(refusal) => {
-                if staged && !glue::device_lost() {
+                if rebind {
+                    restore_binding(
+                        viewport,
+                        residency,
+                        *held,
+                        true,
+                        previous.footprint(),
+                        &mut self.ray_keys,
+                    );
+                }
+                if (staged || rebind) && !glue::device_lost() {
                     let _ =
                         with_volume_surface_row(viewport, publication, |graph, ctx, _, row, _| {
                             set_ray_appearance(graph, ctx, row, previous)?;
                             present_ray_appearance(graph, ctx, row)
                         });
                 }
+                settle_ray_bricks(viewport, VolumeId(u64::from(handle)));
                 return Err(refusal);
             }
         };
+        held.resident = plan.resident;
+        held.total = plan.total;
+        if rebind {
+            settle_ray_bricks(viewport, VolumeId(u64::from(handle)));
+        }
         cell.ray_appearance = candidate;
         held.brick_uploads = brick_uploads;
         held.submissions = submissions;
@@ -316,6 +392,10 @@ impl VolumeWorker {
         })
     }
 
+    /// Fit the camera, report its level, then stage its visible bricks.
+    ///
+    /// `ray_lod` holds the readout for this request afterwards, including
+    /// when the request is refused.
     fn prepare_ray(
         &mut self,
         handle: u32,
@@ -323,11 +403,55 @@ impl VolumeWorker {
         controls: [f64; 5],
         advance_bricks: bool,
     ) -> Result<RayCandidate, VolumeRefusal> {
+        self.ray_lod = LodReadout::Unavailable(LodUnavailable::View);
+        let camera = self.fit_ray_camera(handle, viewport, controls)?;
+        let mut keys = core::mem::take(&mut self.ray_keys);
+        if let Some(grid) = self
+            .residencies
+            .iter()
+            .find(|residency| residency.id == u64::from(handle))
+            .and_then(|residency| {
+                let [x, y, z] = residency.volume.brick_grid().grid;
+                usize::try_from(x.checked_mul(y)?.checked_mul(z)?).ok()
+            })
+        {
+            for buffer in &mut keys {
+                buffer.reserve(grid.saturating_sub(buffer.len()));
+            }
+        }
+        let footprint = self
+            .cell_index(viewport)
+            .ok()
+            .and_then(|index| self.cells.get(index))
+            .and_then(Option::as_ref)
+            .map_or(Footprint::Cells, |cell| cell.ray_appearance.footprint());
+        let [_, _, level_keys] = &mut keys;
+        self.ray_lod =
+            self.level_readout(u64::from(handle), &camera.view_box(), footprint, level_keys);
+        let staged = self.stage_prepared_ray(
+            handle,
+            viewport,
+            controls,
+            camera,
+            advance_bricks,
+            &mut keys,
+        );
+        self.ray_keys = keys;
+        staged
+    }
+
+    /// The camera for a ray request, after every cell and residency check.
+    fn fit_ray_camera(
+        &self,
+        handle: u32,
+        viewport: u32,
+        controls: [f64; 5],
+    ) -> Result<VolumeRayCamera, VolumeRefusal> {
         let index = self.cell_index(viewport)?;
         let cell = self
             .cells
-            .get_mut(index)
-            .and_then(Option::as_mut)
+            .get(index)
+            .and_then(Option::as_ref)
             .ok_or(VolumeRefusal::NoCell)?;
         if cell.cpu.is_some() {
             return Err(VolumeRefusal::TierCUnavailable);
@@ -350,7 +474,7 @@ impl VolumeWorker {
         let extent = device_extent(cell.css_width, cell.css_height, cell.dpr)
             .map_err(|_| VolumeRefusal::RayCamera)?;
         let [azimuth, elevation, pan_x, pan_y, zoom] = controls;
-        let camera = VolumeRayCamera::fit(
+        VolumeRayCamera::fit(
             &residency.volume,
             [extent.0, extent.1],
             azimuth,
@@ -358,7 +482,30 @@ impl VolumeWorker {
             [pan_x, pan_y],
             zoom,
         )
-        .map_err(|_| VolumeRefusal::RayCamera)?;
+        .map_err(|_| VolumeRefusal::RayCamera)
+    }
+
+    fn stage_prepared_ray(
+        &mut self,
+        handle: u32,
+        viewport: u32,
+        controls: [f64; 5],
+        camera: VolumeRayCamera,
+        advance_bricks: bool,
+        keys: &mut [Vec<BrickKey>; 3],
+    ) -> Result<RayCandidate, VolumeRefusal> {
+        let index = self.cell_index(viewport)?;
+        let cell = self
+            .cells
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .ok_or(VolumeRefusal::NoCell)?;
+        let residency = self
+            .residencies
+            .iter()
+            .find(|residency| residency.id == u64::from(handle))
+            .ok_or(VolumeRefusal::UnknownResidency)?;
+        let [azimuth, elevation, pan_x, pan_y, zoom] = controls;
         let request = [azimuth.rem_euclid(360.0), elevation, pan_x, pan_y, zoom];
         let previous = cell.ray;
         if previous.is_none() {
@@ -366,6 +513,7 @@ impl VolumeWorker {
             let chain = chain_of(&residency.modality, residency.photometric, window)?;
             open_row(viewport, residency, &chain)?;
         }
+        let footprint = cell.ray_appearance.footprint();
         let prepared = stage_ray(
             handle,
             viewport,
@@ -374,6 +522,8 @@ impl VolumeWorker {
             camera,
             previous,
             advance_bricks,
+            footprint,
+            keys,
         )
         .and_then(|mut candidate| {
             if previous.is_none() {
@@ -386,7 +536,7 @@ impl VolumeWorker {
             Ok(candidate)
         });
         if prepared.is_err() && previous.is_none() {
-            let _ = volume_release_ray_row(viewport);
+            let _ = volume_drop_ray_row_in_frame(viewport);
         }
         prepared
     }
@@ -420,10 +570,19 @@ impl VolumeWorker {
                         .iter()
                         .find(|residency| residency.id == u64::from(ray.handle))
                     {
-                        restore_binding(ray.viewport, residency, held, ray.resident);
+                        let mut keys = core::mem::take(&mut self.ray_keys);
+                        restore_binding(
+                            ray.viewport,
+                            residency,
+                            held,
+                            ray.rebound,
+                            ray.footprint,
+                            &mut keys,
+                        );
+                        self.ray_keys = keys;
                     }
                 } else {
-                    let _ = volume_release_ray_row(ray.viewport);
+                    let _ = volume_drop_ray_row_in_frame(ray.viewport);
                 }
                 Err(refusal)
             }
@@ -475,12 +634,27 @@ impl VolumeWorker {
         handle: u32,
         request: [f64; 5],
     ) -> Result<(), VolumeRefusal> {
+        let finished = self.reshow_ray_once(viewport, handle, request);
+        // Settle on every outcome, including a refused prepare that dropped
+        // a row after uploading, so recovery leaves no texture without an
+        // owner. Review pass 4, D1.
+        settle_ray_bricks(viewport, VolumeId(u64::from(handle)));
+        finished
+    }
+
+    fn reshow_ray_once(
+        &mut self,
+        viewport: u32,
+        handle: u32,
+        request: [f64; 5],
+    ) -> Result<(), VolumeRefusal> {
         let candidate = self.prepare_ray(handle, viewport, request, false)?;
         let mut frame = [Some(FrameRay {
             handle,
             viewport,
             candidate: Ok(candidate),
             drawn: None,
+            lod: self.ray_lod,
         })];
         present_frame(&mut frame);
         let [result] = frame;
@@ -564,13 +738,6 @@ fn open_row(viewport: u32, residency: &Residency, chain: &LutChain) -> Result<()
         },
         VoxelKind::F32 => return Err(VolumeRefusal::RayVoxel),
     };
-    let total = brick_total(residency)?;
-    with_volume_graph(viewport, |graph, _ctx, _adapter, _id| {
-        if total == 0 || total > graph.volume_ray_brick_slots() {
-            return Err(VolumeRefusal::RayCapacity);
-        }
-        Ok(())
-    })?;
     let voi = VoiParams::from_chain(chain).map_err(|_| VolumeRefusal::Window)?;
     let pass = VolumePass {
         blend: BlendMode::Composite,
@@ -581,34 +748,64 @@ fn open_row(viewport: u32, residency: &Residency, chain: &LutChain) -> Result<()
     volume_register_ray_row(viewport, VolumeId(residency.id), pass, route)
 }
 
-fn brick_total(residency: &Residency) -> Result<u32, VolumeRefusal> {
-    let [x, y, z] = residency.volume.brick_grid().grid;
-    x.checked_mul(y)
-        .and_then(|xy| xy.checked_mul(z))
-        .ok_or(VolumeRefusal::RayCapacity)
+/// F-120. The level 0 bricks the camera's ray hull meets, in brick index
+/// order, intersected with the ready bricks.
+///
+/// An empty selection is a camera that sees none of the volume. It binds
+/// the first ready brick instead, which no ray reaches, so the row stays
+/// drawable and draws the same empty frame it did before culling.
+fn visible_keys(
+    residency: &Residency,
+    camera: &VolumeRayCamera,
+    footprint: Footprint,
+    keys: &mut Vec<BrickKey>,
+) -> Result<(), VolumeRefusal> {
+    let volume = &residency.volume;
+    volume
+        .select_bricks(
+            &camera.view_box(),
+            0,
+            footprint,
+            VolumeId(residency.id),
+            keys,
+        )
+        .map_err(|_| VolumeRefusal::RayCamera)?;
+    if !volume.is_complete() {
+        let ready = volume.ready_bricks();
+        keys.retain(|key| ready.contains(&key.brick));
+    }
+    if keys.is_empty() {
+        // A complete volume's first ready brick is `[0, 0, 0]`. Only a
+        // partial one builds the ready list, which allocates on this frame
+        // path. No residency reaches it today, since construct completes
+        // every residency.
+        let first = if volume.is_complete() {
+            [0, 0, 0]
+        } else {
+            volume
+                .ready_bricks()
+                .first()
+                .copied()
+                .ok_or(VolumeRefusal::RayVoxel)?
+        };
+        keys.push(BrickKey {
+            volume: VolumeId(residency.id),
+            level: 0,
+            brick: first,
+        });
+    }
+    Ok(())
 }
 
+/// Upload any missing texture of `keys` and bind exactly those bricks.
 fn stage_ready_bricks(
     viewport: u32,
     residency: &Residency,
-    count: u32,
+    keys: &[BrickKey],
 ) -> Result<(), VolumeRefusal> {
     let volume = &residency.volume;
-    let keys: Vec<_> = volume
-        .ready_bricks()
-        .into_iter()
-        .take(usize::try_from(count).map_err(|_| VolumeRefusal::RayCapacity)?)
-        .map(|brick| BrickKey {
-            volume: VolumeId(residency.id),
-            level: 0,
-            brick,
-        })
-        .collect();
-    if u32::try_from(keys.len()).ok() != Some(count) {
-        return Err(VolumeRefusal::RayVoxel);
-    }
     with_volume_named_row(viewport, SurfaceRow::Ray, |graph, ctx, adapter, id| {
-        for key in &keys {
+        for key in keys {
             if graph.brick_texture(key).is_none() {
                 let brick = volume
                     .cut_ready_brick(key.brick)
@@ -647,6 +844,10 @@ fn stage_ready_bricks(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "F-120 adds the worker's selection buffers beside the held ray, camera and progressive flag"
+)]
 fn stage_ray(
     handle: u32,
     viewport: u32,
@@ -655,22 +856,33 @@ fn stage_ray(
     camera: VolumeRayCamera,
     previous: Option<AppliedRay>,
     advance_bricks: bool,
+    footprint: Footprint,
+    keys: &mut [Vec<BrickKey>; 3],
 ) -> Result<RayCandidate, VolumeRefusal> {
-    let already_resident = previous.map_or(0, |held| held.resident);
-    let total = previous.map_or_else(|| brick_total(residency), |held| Ok(held.total))?;
-    let resident = if previous.is_none() || advance_bricks {
-        already_resident.saturating_add(1).min(total)
-    } else {
-        already_resident
+    let [next, held_keys, _] = keys;
+    let slots = with_volume_graph(viewport, |graph, _ctx, _adapter, _id| {
+        Ok(graph.volume_ray_brick_slots())
+    })?;
+    visible_keys(residency, &camera, footprint, next)?;
+    let visible = u32::try_from(next.len()).map_err(|_| VolumeRefusal::RayCapacity)?;
+    let held = previous.map(|held| BindingPlan {
+        resident: held.resident,
+        total: held.total,
+    });
+    let BindingPlan { resident, total } = plan_binding(visible, held, advance_bricks, slots)?;
+    next.truncate(usize::try_from(resident).map_err(|_| VolumeRefusal::RayCapacity)?);
+    let rebound = match previous {
+        None => true,
+        Some(held) => {
+            visible_keys(residency, &held.camera, footprint, held_keys)?;
+            held_keys
+                .truncate(usize::try_from(held.resident).map_err(|_| VolumeRefusal::RayCapacity)?);
+            held_keys != next
+        }
     };
-    if resident > already_resident
-        && let Err(refusal) = stage_ready_bricks(viewport, residency, resident)
-    {
-        let _ = with_volume_named_row(viewport, SurfaceRow::Ray, |graph, _ctx, _adapter, _row| {
-            graph.release_unused_volume_ray_bricks(VolumeId(residency.id));
-            Ok(())
-        });
-        return Err(refusal);
+    if rebound {
+        // A failed staging keeps its uploads until the frame's sweep.
+        stage_ready_bricks(viewport, residency, next)?;
     }
     let movement = volume_move_surface_to(viewport, SurfaceRow::Ray)?;
     let prepared = with_volume_named_row(viewport, SurfaceRow::Ray, |graph, ctx, _adapter, row| {
@@ -689,6 +901,8 @@ fn stage_ray(
             previous,
             resident,
             total,
+            rebound,
+            footprint,
             movement,
             dirty: graph.dirty(row).map_err(graph_refusal)?.any(),
         })
@@ -698,21 +912,53 @@ fn stage_ray(
             let _ = volume_move_surface_to(viewport, restore);
         }
         if let Some(held) = previous {
-            restore_binding(viewport, residency, held, resident);
+            restore_binding(viewport, residency, held, rebound, footprint, keys);
         }
     }
     prepared
 }
 
-fn restore_binding(viewport: u32, residency: &Residency, held: AppliedRay, candidate: u32) {
+/// F-120 decision 11, run once after every row of a frame has finished.
+///
+/// `RenderGraph::settle_volume_ray_bricks` keeps culled textures while the
+/// residency fits the adapter's brick slots and some row binds it, and
+/// releases the unbound ones otherwise. Running after the last row means
+/// no row's refusal finds its held textures gone, whatever order rows
+/// sharing a residency commit or refuse in. A first entry dropped in the
+/// frame leaves its textures to the same rule: they go when no other row
+/// binds the residency or it holds more than the slots, and otherwise stay
+/// as culled textures within the slots.
+fn settle_ray_bricks(viewport: u32, volume: VolumeId) {
+    let _ = with_volume_graph(viewport, |graph, _ctx, _adapter, _id| {
+        graph.settle_volume_ray_bricks(volume);
+        Ok(())
+    });
+}
+
+/// Put back the held camera and, when the candidate rebound, the held
+/// binding, recomputed from the held camera because selection is a pure
+/// function of camera and volume. Nothing is released during a frame, so
+/// every held texture still exists and the rebind uploads nothing.
+fn restore_binding(
+    viewport: u32,
+    residency: &Residency,
+    held: AppliedRay,
+    rebound: bool,
+    footprint: Footprint,
+    keys: &mut [Vec<BrickKey>; 3],
+) {
     if glue::device_lost() {
         return;
     }
-    if candidate > held.resident {
-        let _ = stage_ready_bricks(viewport, residency, held.resident);
+    let [_, held_keys, _] = keys;
+    if rebound
+        && visible_keys(residency, &held.camera, footprint, held_keys).is_ok()
+        && let Ok(count) = usize::try_from(held.resident)
+    {
+        held_keys.truncate(count);
+        let _ = stage_ready_bricks(viewport, residency, held_keys);
     }
     let _ = with_volume_named_row(viewport, SurfaceRow::Ray, |graph, ctx, _adapter, row| {
-        graph.release_unused_volume_ray_bricks(VolumeId(residency.id));
         graph
             .set_volume_ray_camera(ctx, row, held.camera)
             .map_err(graph_refusal)

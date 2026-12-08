@@ -84,6 +84,9 @@ use wasm_bindgen::prelude::wasm_bindgen;
 #[cfg(target_arch = "wasm32")]
 use web_sys::OffscreenCanvas;
 
+// F-120. The ray glue in `ray.rs` is its only caller outside the tests.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod lod;
 #[cfg(target_arch = "wasm32")]
 mod ray;
 mod ray_appearance;
@@ -787,6 +790,10 @@ struct Residency {
     /// a residency always carries one, and the cursor's UID rule compares
     /// it with each target's.
     frame_of_reference: FrameOfReferenceUid,
+    /// F-120. The DICOM descriptors for the coarse levels, one per spatial
+    /// slice, until the first ray generates them into `volume`.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pyramid: lod::PyramidState,
     /// The automatic window's sample set, the stack route's own
     /// `series_sample` over the slice count, PS3.3 C.11.2.1.3.2, S3's lead
     /// ruling after slice C2b review pass 2. Kept so the pooled window's
@@ -1694,6 +1701,15 @@ struct VolumeWorker {
     /// worker keeps its own reference. wasm32 only, because web-sys is.
     #[cfg(target_arch = "wasm32")]
     gpu_canvases: Vec<Option<web_sys::OffscreenCanvas>>,
+    /// F-120. Selection buffers for the ray being prepared: the candidate's
+    /// level 0 keys, the held binding's keys and the selected level's keys.
+    /// Each grows to the largest level 0 grid it has met and is then reused,
+    /// so no frame allocates.
+    #[cfg(target_arch = "wasm32")]
+    ray_keys: [Vec<ocelli_cache::BrickKey>; 3],
+    /// F-120. The level readout of the last prepared ray request.
+    #[cfg(target_arch = "wasm32")]
+    ray_lod: lod::LodReadout,
 }
 
 /// One MPR cell's state: the residency it draws from, its orientation
@@ -1796,6 +1812,10 @@ impl VolumeWorker {
             next_address: 1,
             #[cfg(target_arch = "wasm32")]
             gpu_canvases: (0..CAPACITY).map(|_| None).collect(),
+            #[cfg(target_arch = "wasm32")]
+            ray_keys: Default::default(),
+            #[cfg(target_arch = "wasm32")]
+            ray_lod: lod::LodReadout::Unavailable(lod::LodUnavailable::View),
         }
     }
 
@@ -2387,6 +2407,14 @@ impl VolumeWorker {
             .ok_or(VolumeRefusal::Decode)?;
         let capture_budget = usize::try_from(budget.saturating_sub(required)).unwrap_or(usize::MAX);
         let mut capture_sources: Option<ocelli_dicom::VolumeCaptureSources> = None;
+        // F-120. One pyramid descriptor per slice in spatial order: the
+        // slice's own rescale pair and form, PS3.3 C.11.1, and its own
+        // Pixel Padding Value range, PS3.3 C.7.5.1.1.2, through the same
+        // reader the automatic window uses. A slice whose padding cannot be
+        // read leaves the pyramid without descriptors rather than averaging
+        // padding into a coarse level.
+        let mut pyramid_slices: Option<Vec<ocelli_volume::PyramidSlice>> =
+            Some(Vec::with_capacity(slices));
         // Pass 2, one slice at a time in the public order: parse again for
         // the Pixel Data, decode the frame through the one codec edge,
         // native or encapsulated, unpack through the library's one reader,
@@ -2419,6 +2447,26 @@ impl VolumeWorker {
                 .get(arrival)
                 .ok_or(VolumeRefusal::Decode)?;
             let description = record.description;
+            if let Some(descriptors) = pyramid_slices.as_mut() {
+                let padding = project_metadata(&parsed).ok().and_then(|metadata| {
+                    decode_support::padding_stored_range(
+                        &metadata,
+                        description.layout.photometric_interpretation(),
+                        description.bits.pixel_representation() == PixelRepresentation::Signed,
+                        u16::from(description.bits.bits_stored()),
+                    )
+                    .ok()
+                });
+                match padding {
+                    Some(padding) => descriptors.push(ocelli_volume::PyramidSlice {
+                        modality_lut: record.modality_lut,
+                        slope: record.rescale_slope,
+                        intercept: record.rescale_intercept,
+                        padding,
+                    }),
+                    None => pyramid_slices = None,
+                }
+            }
             if let Some(sources) = &mut seg_sources {
                 if let Some(source) =
                     segmentation::SourcePlane::read(&parsed, record.plane, &volume)
@@ -2530,6 +2578,7 @@ impl VolumeWorker {
                     function: VoiFunction::LinearExact,
                 }),
         };
+        let pyramid = lod::PyramidState::new(pyramid_slices, &volume);
         Ok(Residency {
             series,
             id: 0,
@@ -2547,6 +2596,7 @@ impl VolumeWorker {
             // The series' Frame of Reference UID, from the grouped
             // candidate the construct already refuses a missing UID of.
             frame_of_reference: candidate.frame_of_reference.clone(),
+            pyramid,
             #[cfg(test)]
             sampled,
         })
@@ -15957,6 +16007,160 @@ mod tests {
         assert!(
             drawn.iter().any(|byte| *byte != 0 && *byte != 255),
             "the automatic window draws a gradient, not a saturated frame"
+        );
+    }
+
+    /// F-120. Stage `[65, 4, 3]` U16 slices, 10 mm apart, at the default
+    /// `0.8\\1.6` Pixel Spacing, so the volume spacing is `[1.6, 0.8, 10]`
+    /// mm, x then y then z. `samples` gives slice `z`'s 260 stored values.
+    fn stage_pyramid_series(series: u32, padding: Option<u16>, samples: impl Fn(u32) -> Vec<u16>) {
+        for instance in 0..3_u32 {
+            let pixel = samples(instance)
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            stage_slice(
+                series,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    rows: 4,
+                    columns: 65,
+                    pixel,
+                    bits_allocated: 16,
+                    bits_stored: 16,
+                    high_bit: 15,
+                    pixel_vr: "OW",
+                    padding_value: padding,
+                    ..SliceSpec::default()
+                },
+            );
+        }
+    }
+
+    /// Looking down +z through a box that holds the whole volume.
+    fn down_z(mmpp: f64) -> ocelli_volume::ViewBox {
+        ocelli_volume::ViewBox {
+            centre: Pt::new(50.0, 1.5, 10.0),
+            axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            half_extent_mm: [200.0, 200.0, 200.0],
+            millimetres_per_pixel: mmpp,
+        }
+    }
+
+    fn readout(handle: u32, mmpp: f64) -> Option<(lod::LodReadout, u64)> {
+        with_worker(|worker| {
+            let mut keys = Vec::with_capacity(2);
+            let readout = worker.level_readout(
+                u64::from(handle),
+                &down_z(mmpp),
+                ocelli_volume::Footprint::Cells,
+                &mut keys,
+            );
+            let bytes = worker
+                .residencies
+                .iter()
+                .find(|residency| residency.id == u64::from(handle))
+                .map(|residency| residency.bytes)?;
+            Some((readout, bytes))
+        })
+        .flatten()
+    }
+
+    #[test]
+    fn the_ray_readout_selects_a_generated_level() {
+        // Level 1 is `[33, 2, 2]` at `[1.6 * 65 / 33, 0.8 * 4 / 2, 10 * 3 / 2]`
+        // = `[3.1515, 1.6, 15]` mm, one brick. Level 0 is `[65, 4, 3]` on a
+        // 64 edge, grid `[2, 1, 1]`. Down z the projected voxel is the
+        // larger in-plane spacing: 1.6 at level 0 and 3.1515 at level 1.
+        // So 3.2 mm a pixel selects level 1 and 2.0 selects level 0. The
+        // pyramid adds `33 * 2 * 2 * 2 = 264` bytes, once.
+        reset();
+        stage_pyramid_series(41, None, |z| {
+            (0..260)
+                .map(|i| 100 + i + z)
+                .map(|v| u16::try_from(v).unwrap_or(0))
+                .collect()
+        });
+        bind_cpu_cells(1, 9.0, 4.0);
+        let handle = volume_construct(41, 0);
+        assert_ne!(handle, 0);
+        let before = with_worker(|worker| worker.resident_bytes()).unwrap_or(0);
+        let coarse = readout(handle, 3.2);
+        assert_eq!(
+            coarse.map(|(readout, _)| readout),
+            Some(lod::LodReadout::Available {
+                level: 1,
+                visible: 1,
+                total: 1
+            })
+        );
+        assert_eq!(coarse.map(|(_, bytes)| bytes), Some(before + 264));
+        let fine = readout(handle, 2.0);
+        assert_eq!(
+            fine,
+            Some((
+                lod::LodReadout::Available {
+                    level: 0,
+                    visible: 2,
+                    total: 2
+                },
+                before + 264
+            )),
+            "a second readout does not generate again"
+        );
+    }
+
+    #[test]
+    fn the_ray_readout_names_a_refused_pyramid() {
+        // Every sample is the Pixel Padding Value, so every level 1 box is
+        // padding only and F-276 refuses the integer level. The refusal is
+        // kept and no bytes are added.
+        reset();
+        stage_pyramid_series(42, Some(4095), |_| vec![4095; 260]);
+        bind_cpu_cells(1, 9.0, 4.0);
+        let handle = volume_construct(42, 0);
+        assert_ne!(handle, 0);
+        let before = with_worker(|worker| worker.resident_bytes()).unwrap_or(0);
+        let refused = lod::LodReadout::Unavailable(lod::LodUnavailable::Refused);
+        assert_eq!(readout(handle, 3.2), Some((refused, before)));
+        assert_eq!(readout(handle, 3.2), Some((refused, before)));
+    }
+
+    #[test]
+    fn the_ray_readout_waits_for_budget() {
+        // A budget equal to the bytes already held leaves no room for the
+        // 264 pyramid bytes. Raising it lets the next camera generate.
+        reset();
+        stage_pyramid_series(43, None, |z| vec![u16::try_from(200 + z).unwrap_or(0); 260]);
+        bind_cpu_cells(1, 9.0, 4.0);
+        let handle = volume_construct(43, 0);
+        assert_ne!(handle, 0);
+        let held = with_worker(|worker| {
+            let held = worker.resident_bytes();
+            worker.set_residency_budget(held);
+            held
+        })
+        .unwrap_or(0);
+        assert_eq!(
+            readout(handle, 3.2),
+            Some((
+                lod::LodReadout::Unavailable(lod::LodUnavailable::Budget),
+                held
+            ))
+        );
+        with_worker(|worker| worker.set_residency_budget(held + 264));
+        assert_eq!(
+            readout(handle, 3.2),
+            Some((
+                lod::LodReadout::Available {
+                    level: 1,
+                    visible: 1,
+                    total: 1
+                },
+                held + 264
+            ))
         );
     }
 

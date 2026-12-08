@@ -51,10 +51,14 @@ export function verifyRayWitness(view) {
     assert.ok(frame.extent?.length === 2 && frame.extent.every(positive) &&
       positive(frame.brightest) && Number.isInteger(frame.fingerprint), "missing actual settled bitmap");
     assert.ok(positive(raw.id) && (index === 0 || raw.id > frames[index - 1].raw.id), "stale settled ray reply");
-    assert.equal(raw.residentBricks, 2);
-    assert.equal(raw.totalBricks, 2);
+    // F-120: totalBricks counts the level 0 bricks in view, so a pan or zoom
+    // may leave one of the fixture's two bricks out. Every settled frame is
+    // still complete, and the fitted and reset frames see both.
+    assert.ok(positive(raw.totalBricks) && raw.totalBricks <= 2 &&
+      raw.residentBricks === raw.totalBricks, "incomplete settled ray bricks");
     assert.equal(raw.brickUploads, fitted.raw.brickUploads);
   }
+  assert.ok(fitted.raw.totalBricks === 2 && reset.raw.totalBricks === 2, "fitted view lost a brick");
   assert.deepEqual(cameraState(fitted.raw), fit);
   assert.deepEqual(cameraState(reset.raw), fit);
   assert.ok(orbited.raw.azimuthDeg !== 0 && orbited.raw.elevationDeg !== 0 &&

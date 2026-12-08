@@ -1722,9 +1722,10 @@ describe("the volume worker's message contract, F-203 slice D", () => {
   });
 
   it("batches two applied ray cameras on the frame boundary", async () => {
-    const record = new Uint8Array(184);
+    // F-120: 108-byte records, the level readout in bytes 92 to 108.
+    const record = new Uint8Array(216);
     const view = new DataView(record.buffer);
-    for (const [offset, azimuth] of [[0, 330], [92, 45]] as const) {
+    for (const [offset, azimuth] of [[0, 330], [108, 45]] as const) {
       view.setBigUint64(offset + 4, BigInt(RESIDENCY), true);
       [azimuth, 18, 1.5, -3, 2].forEach((value, index) => view.setFloat64(offset + 12 + index * 8, value, true));
       [600, 400, 1, 4].forEach((value, index) => view.setUint32(offset + 52 + index * 4, value, true));
@@ -1732,6 +1733,8 @@ describe("the volume worker's message contract, F-203 slice D", () => {
       view.setBigUint64(offset + 76, 5n, true);
       view.setBigUint64(offset + 84, 9n, true);
     }
+    [0, 2, 3, 4].forEach((value, index) => view.setUint32(92 + index * 4, value, true));
+    [3, 0, 0, 0].forEach((value, index) => view.setUint32(108 + 92 + index * 4, value, true));
     const calls: number[][] = [];
     const views: { input: DataView; output: DataView }[] = [];
     const fixture = makeGlue({ volume_draw_rays: (input: DataView, output: DataView, count: number) => {
@@ -1743,7 +1746,7 @@ describe("the volume worker's message contract, F-203 slice D", () => {
           ...Array.from({ length: 5 }, (_, index) => input.getFloat64(at + 8 + index * 8, true)),
         ]);
       }
-      new Uint8Array(output.buffer).set(record.subarray(0, count * 92));
+      new Uint8Array(output.buffer).set(record.subarray(0, count * 108));
       if (views.length === 2) output.setFloat64(12, input.getFloat64(8, true), true);
       return true;
     } });
@@ -1763,8 +1766,12 @@ describe("the volume worker's message contract, F-203 slice D", () => {
       azimuthDeg: 330, elevationDeg: 18, panXmm: 1.5, panYmm: -3, zoom: 2,
       width: 600, height: 400, residentBricks: 1, totalBricks: 4,
       millimetresPerPixel: 0.5, brickUploads: 5, submissions: 9,
+      lod: { state: "available", level: 2, visibleBricks: 3, totalBricks: 4 },
     });
-    expect(await waitReply(22, "rayFacts")).toMatchObject({ ok: true, viewport: 3, azimuthDeg: 45, submissions: 9 });
+    expect(await waitReply(22, "rayFacts")).toMatchObject({
+      ok: true, viewport: 3, azimuthDeg: 45, submissions: 9,
+      lod: { state: "pyramid-budget", level: 0, visibleBricks: 0, totalBricks: 0 },
+    });
     send(realm, { ...request, id: 25, azimuthDeg: 63 });
     send(realm, { kind: "status", id: 26 });
     expect(await waitReply(25, "rayFacts")).toMatchObject({ ok: true, azimuthDeg: 63 });
@@ -1783,6 +1790,8 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     const fixture = makeGlue({ volume_draw_rays: (_input: DataView, output: DataView) => {
       fixture.calls.push("volume_draw_rays");
       output.setUint32(0, 71, true);
+      // F-120: a refused ray still names the level its view selected.
+      [0, 3, 2, 2].forEach((value, index) => output.setUint32(92 + index * 4, value, true));
       return true;
     } });
     const realm = await bindCell(fixture);
@@ -1793,6 +1802,7 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     send(realm, { kind: "status", id: 22 });
     expect(await waitReply(21, "status")).toMatchObject({
       ok: false, code: 71, name: "ray-capacity", residencyId: RESIDENCY, generation: 1,
+      lod: { state: "available", level: 3, visibleBricks: 2, totalBricks: 2 },
     });
     expect(fixture.calls.slice(-2)).toEqual(["volume_draw_rays", "volume_drain_events"]);
   });

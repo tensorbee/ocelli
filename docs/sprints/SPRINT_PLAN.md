@@ -755,7 +755,7 @@ _S46 to S53, 8 stories, 52 engineer-weeks._
 
 One viewer exposes every developed user-facing library feature through real workflows, with explicit tier limits and measured or source-qualified cornerstone3D parity. S47 to S50 are the next four implementation waves, not a measured calendar forecast.
 
-_S47 to S50, 30 stories, 119 engineer-weeks._
+_S47 to S51, 32 stories, 123 engineer-weeks._
 
 #### Sprint S47
 
@@ -838,11 +838,13 @@ _S47 to S50, 30 stories, 119 engineer-weeks._
 
 #### Sprint S51
 
-**Goal**: Frustum and LOD chunk selection.
+**Goal**: Frustum and LOD chunk selection, Volume ray shading gradient across brick seams, Clip-face shading gradient parity with the reference.
 
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
 | F-120 | E30.2 | Frustum and LOD chunk selection | Rust | 8w |
+| F-296 | E38.79 | Volume ray shading gradient across brick seams | All | 2w |
+| F-297 | E38.80 | Clip-face shading gradient parity with the reference | All | 2w |
 
 #### Sprint S52
 

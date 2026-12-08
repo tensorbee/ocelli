@@ -10,6 +10,7 @@ Repository bootstrap. Nothing is published.
 
 ### Added
 
+- The 3D view binds only the volume bricks in view. A volume too large for the device at full view opens at zoom 2, 4 or 8, and the 3D bar shows the level of detail selected for the view.
 - The More page lists viewer workflows by source, rendering tier and reference evidence. Each available workflow links to Images.
 - The Documents controls save supported settled views as DICOM Secondary Capture and apply or clear supported grayscale presentation states on matching local images.
 - The folder viewer searches DICOMweb for prior studies and opens Current and Prior images in independently controlled cells. A current-study MPR stays visible while a Prior opens or closes.
@@ -805,6 +806,8 @@ Repository bootstrap. Nothing is published.
 
 ### Fixed
 
+- A clipped 3D view shades its cut face as the reference renderer does, against a value of 0 beyond the plane, and diffuse lighting is two-sided, so a surface turned from the light is lit rather than black.
+- Shaded 3D views no longer show seams where volume bricks meet. The shading reads neighbouring bricks and clamps at the volume faces as the reference renderer does.
 - JPEG 2000 decoding handles the corrected reconstruction of rate-truncated and odd-origin images and clamps samples to the stored value range.
 - The local viewer bounds each per-image automatic window pool to 4 MiB while reading samples directly from the decoded frame.
 - A video seek arriving while a previous request is being cancelled can reuse the active worker. Neighbour prefetch still waits for the visible request.

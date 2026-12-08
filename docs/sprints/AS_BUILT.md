@@ -7703,3 +7703,164 @@ and their evidence. Use explains where readers find those details.
 **Notes for future sessions.** Browser-library HEVC Main 10 remains open.
 The 5.28.0 development comparison keeps its original judgement policy
 and remains outside the standing oracle.
+
+## F-120, frustum and LOD chunk selection, completed 2026-12-07
+
+**What was built.** `Volume::select_bricks` keeps the bricks of a level
+that an orthographic view box meets, with the fifteen-axis separating test
+in patient millimetres and an `f32` guard band of a sixteenth of a voxel.
+`Volume::select_level` picks the coarsest level whose projected voxel is at
+most one device pixel. `VolumeRayCamera::view_box` is the hull of a
+camera's rays. The volume worker generates the pyramid on a residency's
+first ray inside its budget, binds only the level 0 bricks in view, checks
+capacity against that count, and settles textures after each frame. The showcase opens a volume too large at full
+view at zoom 2, 4 or 8 and shows the selected level as a chip. After every
+ray frame, `RenderGraph::settle_volume_ray_bricks` releases a residency's
+unbound textures when it holds more than the slots or no row binds it.
+
+**HLD sections implemented.** Section 30, residency and level selection,
+without drawing the selected level, which needs F-121's section 30.1
+correction.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-volume`, `ocelli-render`,
+`ocelli-wasm`, the folder viewer page, worker script and browser case,
+README, Use and More.
+
+**Tests added.** Fourteen selector fixtures with hand-worked keys, an
+independent oblique property test, a GPU test that culled and full
+bindings draw byte-identical frames, a ray hull test, worker binding and
+readout tests, page tests for the capacity retry, and a browser case for
+the capacity ceiling, auto zoom, refused reset, release and a refused
+rebind, and GPU cases for the settle rule. Five independent review passes,
+the last clean. AC14's browser half, a pyramid refusal shown in the
+viewer, was not exercised. Its worker and page halves are tested.
+
+**Fixture provenance.** Expected keys and levels are worked by hand from
+PS3.3 C.7.6.2.1.1 geometry and F-119's half-voxel level convention. Three
+separating-axis cases were derived by vertex enumeration independent of
+the selector. No pixel arithmetic changed.
+
+**Verification.** Recorded against the final staged tree in the verify
+ledger and the sprint run state.
+
+**Corpus.** Not applicable, synthetic fixtures only.
+
+**Tier coverage.** Tier A observed on the equipped Mac in the browser and
+GPU tests. Tier B uses the same code and slot rule, and its browser case is
+blocked by the pre-existing `appearancePeerRollback` failure. Tier C runs
+the selectors and keeps the 3D refusal with no readout.
+
+**LLD updated.** Volumes, render graph and cache.
+
+**User-facing documentation.** README feature list, the Use 3D section
+and the More capability and roadmap rows.
+
+**Notes for future sessions.** F-121 must pin the composite's opacity
+reference step to level 0's minimum spacing before drawing a coarser
+level. F-296, later in S51, widened the brick region by one cell for a lit
+view when the gradient began reading neighbouring bricks.
+
+## F-296, volume ray shading gradient across brick seams, completed 2026-12-08
+
+**What was built.** The volume ray's shading gradient reads a neighbour from
+its own brick when it lies in another bound brick, clamps an index past a
+volume face to the face, and reads the centre sample only for a neighbour in
+an unbound brick. `Volume::select_bricks` takes a `Footprint`. With diffuse
+shading above 0 the worker selects `Gradient`, which widens every brick
+region by one cell so the neighbour of every reached voxel is bound. At
+diffuse 0 it selects `Cells` and spends no slot on the margin. Turning
+diffuse on or off rebinds the held camera before the change presents, and
+the page redraws it so the brick counts follow.
+
+**HLD sections implemented.** Section 30 bricks and D11 chunked residency, so
+a storage boundary is invisible in a rendered voxel.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-render` ray shader, `ocelli-volume`
+selector and `Footprint`, the `ocelli-wasm` volume worker, the folder viewer
+page, the GPU, selector, worker, page and browser tests, and the render
+graph and volumes LLD.
+
+**Tests added.** A GPU fixture across both seams and both faces of a three
+brick ramp, a GPU case that binds exactly the selected bricks and needs the
+margin, re-derived selector fixtures, a guard-band GPU camera at the widened
+face, a footprint unit test, and browser cases for a ramp with no seam, the
+diffuse rebind matching a fresh draw, the chip refresh, and the restore of a
+refused diffuse change. Five independent review passes, the last clean.
+
+**Fixture provenance.** Expected pixels are worked by hand from the voxel
+basis, PS3.3 C.7.6.2.1.1, and the LINEAR_EXACT window, PS3.3 C.11.2.1.3.2.
+Separating-axis cases were recomputed by vertex enumeration with the margin.
+
+**Verification.** Recorded against the final staged tree in the verify
+ledger and the sprint run state.
+
+**Corpus.** Not applicable, synthetic fixtures only.
+
+**Tier coverage.** Tier A observed on the equipped Mac on the GPU and in the
+browser. Tier B uses the same WGSL through naga, and its browser case is
+blocked by the pre-existing `appearancePeerRollback` failure. Tier C has no
+volume ray.
+
+**LLD updated.** Render graph and volumes.
+
+**User-facing documentation.** No change. README, Use and More describe the
+shading controls and do not state the neighbour rule.
+
+**Notes for future sessions.** With a clip plane, vtk.js reads 0 for a clipped
+gradient neighbour. Ocelli did not when this story landed, and F-297 later in
+S51 made it do so. The orbit latency median was 0.80 ms before and
+after on the equipped Mac.
+
+## F-297, clip-face shading gradient parity with the reference, completed 2026-12-08
+
+**What was built.** The volume ray's shading gradient is taken over modality
+values, each neighbour passing through the same `modality_stage_one` the
+display path uses. A neighbour whose patient point a clip plane removes reads
+modality 0, as vtk.js does under `vtkClippingPlanesOn`, so a cut face is
+shaded as a surface against 0. Diffuse lighting is two-sided,
+`ambient + diffuse * abs(dot(n, light))`, the reference renderer's default
+for a single-component volume, so a cut face turned from the light is lit
+rather than black.
+
+**HLD sections implemented.** Appendix B Composite with clipping, and section
+18's single modality stage.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-render` ray shader, its GPU tests,
+the folder viewer browser test, and the render graph LLD.
+
+**Tests added.** GPU fixtures for a clip face reading modality 0 and a normal
+facing away from the light lit two-sided, two F-256 and F-061 lighting tests
+re-expected for two-sided lighting, and a browser case comparing a clipped
+ramp's cut face with the unclipped row. Mutations of the clip rule, a
+stored-0 neighbour and one-sided diffuse each went red.
+
+**Fixture provenance.** Expected pixels are worked by hand from the rescale,
+PS3.3 C.11.1, the voxel basis, PS3.3 C.7.6.2.1.1, and the LINEAR_EXACT
+window, PS3.3 C.11.2.1.3.2. The clip and lighting rules are read from vtk.js
+36.4.1 under cornerstone3D 5.8.2.
+
+**Verification.** Recorded against the final staged tree in the verify
+ledger and the sprint run state.
+
+**Corpus.** Not applicable, synthetic fixtures only.
+
+**Tier coverage.** Tier A observed on the equipped Mac on the GPU and in the
+browser. Tier B uses the same WGSL through naga, and its browser case is
+blocked by the pre-existing `appearancePeerRollback` failure. Tier C has no
+volume ray.
+
+**LLD updated.** Render graph.
+
+**User-facing documentation.** No change. README, Use and More describe the
+shading controls and do not state the gradient or lighting rule.
+
+**Notes for future sessions.** This resolves the clipped-neighbour difference
+noted under F-296. An azimuth 90 GPU case keeps the camera-following light
+tested now that a reversed light no longer changes the diffuse term. The
+orbit latency median was 0.70 ms before and after on the equipped Mac.

@@ -9,10 +9,13 @@
 // display value with last 255. Entries are packed as vec4 so the uniform
 // stride is 16. Shade weights are a 16-byte uniform at group 0 binding 5.
 // The default the host writes is ambient 1 and diffuse 0. The normal is the
-// central difference of stored samples. A missing neighbour contributes 0.
+// central difference of modality values, as the reference renderer's is,
+// F-297. A neighbour a clip plane removes reads 0, a neighbour in another
+// bound brick is read there, an index past a face clamps to the face, and a
+// neighbour in an unbound brick reads the centre's value, F-296.
 // The light for a camera ray points toward the camera in the physical
 // volume basis. Shade is ambient when the gradient length is 0, otherwise
-// ambient + diffuse * max(0, dot(n, light)). The shaded value is
+// ambient + diffuse * abs(dot(n, light)), two-sided, F-297. The shaded value is
 // colour * shade. Transfer opacity is not multiplied by the shade.
 // Clip planes are a 256-byte uniform at group 0 binding 6. The patient
 // point uses the volume origin, spacing and direction. A sample is kept
@@ -177,39 +180,45 @@ fn load_brick(slot : u32, coord : vec3<i32>) -> f32 {
     }
 }
 
-// A neighbour outside the volume, or outside the centre sample's brick,
-// contributes 0. The brick texture is read even when that step's residency
-// flag is 0, because the flag skips the integral and does not erase stored
-// samples.
-fn neighbour_stored(voxel : vec3<i32>, slot : u32, home : vec3<u32>) -> f32 {
-    if (voxel.x < 0 || voxel.y < 0 || voxel.z < 0) {
-        return 0.0;
-    }
-    let x = u32(voxel.x);
-    let y = u32(voxel.y);
-    let z = u32(voxel.z);
-    if (x >= ray.dim_x || y >= ray.dim_y || z >= ray.dim_z) {
+// F-296 and F-297. A neighbour's modality value for the shading gradient,
+// the reference renderer's rule: vtk.js takes the gradient from one 3D
+// texture of modality values whose wrap modes are CLAMP_TO_EDGE, and with
+// any clip plane reads 0 for a neighbour the plane removes. The clip test
+// uses the neighbour's own patient point before clamping, as vtk.js tests
+// the offset position. An index past a volume face clamps to the face. A
+// neighbour in another bound brick is read there. A neighbour whose brick is
+// not bound reads the centre's modality value. With diffuse above 0 that
+// happens only while the progressive prefix is incomplete. At diffuse 0 the
+// binding leaves margin bricks out and the neighbour cannot change the
+// shade. The brick texture is read even when that step's residency flag is
+// 0, because the flag skips the integral and does not erase stored samples.
+fn neighbour_modality(voxel : vec3<i32>, slot : u32, home : vec3<u32>, centre : f32) -> f32 {
+    if (!sample_kept(patient_point(voxel))) {
         return 0.0;
     }
     if (ray.edge == 0u) {
-        return 0.0;
+        return centre;
     }
-    let bx = x / ray.edge;
-    let by = y / ray.edge;
-    let bz = z / ray.edge;
-    if (bx != home.x || by != home.y || bz != home.z) {
-        return 0.0;
+    let upper = vec3<i32>(i32(ray.dim_x), i32(ray.dim_y), i32(ray.dim_z)) - vec3<i32>(1);
+    let index = vec3<u32>(clamp(voxel, vec3<i32>(0), upper));
+    let brick = index / vec3<u32>(ray.edge);
+    let local = vec3<i32>(index % vec3<u32>(ray.edge));
+    if (brick.x == home.x && brick.y == home.y && brick.z == home.z) {
+        return modality_stage_one(load_brick(slot, local));
     }
-    let local = vec3<i32>(i32(x % ray.edge), i32(y % ray.edge), i32(z % ray.edge));
-    return load_brick(slot, local);
+    let other = slot_for(brick);
+    if (other < 0) {
+        return centre;
+    }
+    return modality_stage_one(load_brick(u32(other), local));
 }
 
-fn stored_difference(voxel : vec3<i32>, axis : vec3<i32>, slot : u32, home : vec3<u32>, spacing : f32) -> f32 {
+fn modality_difference(voxel : vec3<i32>, axis : vec3<i32>, slot : u32, home : vec3<u32>, centre : f32, spacing : f32) -> f32 {
     if (!(spacing > 0.0)) {
         return 0.0;
     }
-    let plus = neighbour_stored(voxel + axis, slot, home);
-    let minus = neighbour_stored(voxel - axis, slot, home);
+    let plus = neighbour_modality(voxel + axis, slot, home, centre);
+    let minus = neighbour_modality(voxel - axis, slot, home, centre);
     return (plus - minus) / (2.0 * spacing);
 }
 
@@ -231,8 +240,12 @@ fn shade_of(gradient : vec3<f32>, light : vec3<f32>) -> f32 {
         return ambient;
     }
     let n = gradient / gradient_len;
-    let facing = dot(n, light);
-    return ambient + diffuse * max(0.0, facing);
+    // F-297. Two-sided, as the reference renderer lights a single-component
+    // volume: vtk.js applySurfaceShadowLighting negates a negative n . L when
+    // twoSidedLighting is on, its Renderer default, and cornerstone3D never
+    // turns it off.
+    let facing = abs(dot(n, light));
+    return ambient + diffuse * facing;
 }
 
 fn patient_point(voxel : vec3<i32>) -> vec3<f32> {
@@ -270,12 +283,15 @@ fn voxel_sample(voxel : vec3<i32>, light : vec3<f32>, length_in_min_spacing : f3
         return vec4<f32>(0.0);
     }
     let local = vec3<i32>(index % vec3<u32>(ray.edge));
-    let display = lut_chain(load_brick(u32(slot), local));
+    // lut_chain is voi_stages(modality_stage_one(stored)). The modality
+    // value is kept for the gradient, F-297.
+    let modality = modality_stage_one(load_brick(u32(slot), local));
+    let display = voi_stages(modality);
     let display_index = table_index(display, 255u);
     let colour = sample_colour(display, display_index);
-    let gx = stored_difference(voxel, vec3<i32>(1, 0, 0), u32(slot), home, ray.spacing_x);
-    let gy = stored_difference(voxel, vec3<i32>(0, 1, 0), u32(slot), home, ray.spacing_y);
-    let gz = stored_difference(voxel, vec3<i32>(0, 0, 1), u32(slot), home, ray.spacing_z);
+    let gx = modality_difference(voxel, vec3<i32>(1, 0, 0), u32(slot), home, modality, ray.spacing_x);
+    let gy = modality_difference(voxel, vec3<i32>(0, 1, 0), u32(slot), home, modality, ray.spacing_y);
+    let gz = modality_difference(voxel, vec3<i32>(0, 0, 1), u32(slot), home, modality, ray.spacing_z);
     let lit = colour * shade_of(vec3<f32>(gx, gy, gz), light);
     var alpha = opacity_of(display_index);
     if (length_in_min_spacing != 1.0 && alpha > 0.0 && alpha < 1.0) {
