@@ -6,7 +6,7 @@ description: "Draft, validate or render the CHANGELOG section for a release tag.
 
 Canonical source: `.claude/commands/release-notes.md`.
 
-Source SHA-256: `d27680e600d080414a57264c3564d75cb8a268c1800b25c3caf320b1ca6dfbd0`.
+Source SHA-256: `44e3d21a54008d724606c45a40826511eeb50fda35bb23c1aa323159d1603a11`.
 
 Arguments: $ARGUMENTS
 

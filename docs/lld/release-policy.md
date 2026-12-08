@@ -1,10 +1,26 @@
 # Release policy
 
-**F-IDs that contributed:** F-117, F-217, F-220, F-237
-**Last updated:** 2026-11-09
+**F-IDs that contributed:** F-117, F-217, F-220, F-237, F-298
+**Last updated:** 2026-12-08
 
 `/release` is the only command that publishes. This page does not publish
 and it does not create a `v` tag. The workspace version stays 0.1.0.
+
+The first release is npm only. F-298. `/release` publishes `@ocelli/wasm`,
+then `@ocelli/core`, then `@ocelli/react`, the order the marked
+`ocelli:npm-publish-order` block in `docs/RELEASE.md` lists. crates.io
+publication, the reservation of the `ocelli` name included, is deferred under
+D-37 until a release story lifts it. The dependency-ordered crate list, the
+deferred preflight, publish, after and failure steps, and the name-squatting
+risk are kept in the `ocelli:crates-deferred` blocks of `docs/RELEASE.md` and
+`.claude/commands/release.md`. No placeholder crate is published and no crate
+manifest gains `publish = false`. A new preflight item refuses a version
+already on npm and asks npm whether the account may publish under `@ocelli`.
+`release_policy_problems` in `scripts/package_check.py` runs in
+`gate packages` before the build. It refuses an npm block that does not name
+exactly the packages the gate packs, once each, in publish order, a missing
+or duplicated marker in either file, and a `cargo publish` or `cargo info`
+in `/release` outside its deferred block while D-37 stands.
 
 A stable claim is false while D-22 is open. It is also false unless the
 certified row count equals the matrix row count and that count is an

@@ -8475,6 +8475,29 @@ print("\\n".join(bad))
 sys.exit(1 if bad else 0)
 """
 
+# F-298. The real docs/RELEASE.md and .claude/commands/release.md, as the
+# sandbox copies them from the working tree, with one change applied in
+# memory. The assert makes a stale file that no longer carries the text the
+# change edits fail loudly rather than pass as the control would.
+def _release_policy_input(target: str = "", old: str = "", new: str = "",
+                          more: tuple[tuple[str, str, str], ...] = ()) -> str:
+    change = ""
+    for each_target, each_old, each_new in (
+            ((target, old, new),) if target else ()) + more:
+        change += (f"assert {each_old!r} in {each_target}, 'stale input';\n"
+                   f"{each_target} = {each_target}.replace("
+                   f"{each_old!r}, {each_new!r}, 1);\n")
+    return (
+        "import sys; from pathlib import Path; sys.path.insert(0, 'scripts');\n"
+        "import package_check as p;\n"
+        "release = Path('docs/RELEASE.md').read_text(encoding='utf-8');\n"
+        "command = Path('.claude/commands/release.md').read_text("
+        "encoding='utf-8');\n"
+        + change +
+        "bad = p.release_policy_problems(release, command);\n"
+        "print('\\n'.join(bad)); sys.exit(1 if bad else 0)\n")
+
+
 # AC4. Four packed names, two packages. A suffix rule on `.test.js` only, or
 # a rule that runs for core only, leaves a path unnamed and this exits 0.
 _TEST_FILE_TARBALL = """\
@@ -16026,7 +16049,8 @@ GUARDS: tuple[Guard, ...] = (
         id="packages",
         file="scripts/package_check.py",
         gate="packages",
-        spec="story E1.3, F-220 and `docs/RELEASE.md`",
+        spec="story E1.3, F-220, `docs/RELEASE.md`, and F-298 with "
+             "deviation D-37",
         refuses="A published package whose version skews from the workspace, "
                 "an advertised exports path absent from the tarball, a "
                 "tarball carrying sources, build state or a test file, a "
@@ -16045,7 +16069,14 @@ GUARDS: tuple[Guard, ...] = (
                 "proof must pin a render-only export on the root entry and "
                 "its absence on ./decode, so a staging edit that swaps the "
                 "two modules is refused. Packed README examples must parse "
-                "as JavaScript and import through the public package entries.",
+                "as JavaScript and import through the public package entries. "
+                "F-298: a docs/RELEASE.md npm publish order that does not "
+                "name exactly the packed packages, once each, module then "
+                "shell then binding, a missing or duplicated release-policy "
+                "marker, and a `cargo publish` or `cargo info` step in "
+                "/release outside its crates.io deferred block while "
+                "docs/RELEASE.md defers crates.io, are refused before the "
+                "build.",
         claims=("*",),
         probes=(
             Probe(
@@ -16513,6 +16544,194 @@ GUARDS: tuple[Guard, ...] = (
                      "render-only pin removed. A swapped staging would then "
                      "type-check under bundler and node16 with the gate "
                      "green."),
+            Probe(
+                "packages.release-npm-unpacked", None,
+                python_snippet(
+                    "package_check.release_policy_problems, example viewer",
+                    _release_policy_input(
+                        "release", "3. `@ocelli/react`\n",
+                        "3. `@ocelli/react`\n4. `@ocelli/example-viewer`\n")),
+                "a package package_check does not pack",
+                level=1,
+                control=python_snippet(
+                    "package_check.release_policy_problems, healthy",
+                    _release_policy_input()),
+                note="F-298 AC6 (i). The real docs/RELEASE.md npm block also "
+                     "names the private example viewer. The control is the "
+                     "two real documents unchanged."),
+            Probe(
+                "packages.release-npm-order", None,
+                python_snippet(
+                    "package_check.release_policy_problems, core first",
+                    _release_policy_input(
+                        "release",
+                        "1. `@ocelli/wasm`\n2. `@ocelli/core`\n",
+                        "1. `@ocelli/core`\n2. `@ocelli/wasm`\n")),
+                "and must be",
+                level=1,
+                control=python_snippet(
+                    "package_check.release_policy_problems, healthy",
+                    _release_policy_input()),
+                note="F-298 AC6 (ii). `@ocelli/core` before the module it "
+                     "peer-depends on. The same three names in PACKAGES' "
+                     "pack order would also be refused, so a check keyed on "
+                     "pack order fails this probe or its control."),
+            Probe(
+                "packages.release-cargo-deferred", None,
+                python_snippet(
+                    "package_check.release_policy_problems, cargo restored",
+                    _release_policy_input(
+                        "command", "\n\n## Final approval",
+                        "\n12. `cargo publish --workspace --dry-run` "
+                        "succeeds with path patches.\n\n## Final approval")),
+                "runs cargo while crates.io is deferred",
+                level=1,
+                control=python_snippet(
+                    "package_check.release_policy_problems, healthy",
+                    _release_policy_input()),
+                note="F-298 AC6 (iii). The pre-F-298 cargo dry run restored "
+                     "as a /release precondition outside the deferred "
+                     "block, while docs/RELEASE.md still defers crates.io "
+                     "under D-37."),
+            Probe(
+                "packages.release-cargo-scope", None,
+                python_snippet(
+                    "package_check.release_policy_problems, scope step",
+                    _release_policy_input(
+                        "command", "never creates an `sNN` sprint tag.\n",
+                        "never creates an `sNN` sprint tag. Then run "
+                        "`cargo publish --workspace`.\n")),
+                "runs cargo while crates.io is deferred",
+                level=1,
+                control=python_snippet(
+                    "package_check.release_policy_problems, healthy",
+                    _release_policy_input()),
+                note="F-298. The scope paragraph may name `cargo publish` "
+                     "once, as the command no other command may run. A "
+                     "step appended to that paragraph is still refused, so "
+                     "the exemption is one phrase and not the paragraph."),
+            Probe(
+                "packages.release-marker", None,
+                python_snippet(
+                    "package_check.release_policy_problems, no close marker",
+                    _release_policy_input(
+                        "release", "<!-- /ocelli:npm-publish-order -->\n",
+                        "")),
+                "marker must open once and close once",
+                level=1,
+                control=python_snippet(
+                    "package_check.release_policy_problems, healthy",
+                    _release_policy_input()),
+                note="F-298 AC6 (iv). The npm block's closing marker is "
+                     "removed, so a check that read no block and found no "
+                     "problem would pass. It must refuse."),
+            Probe(
+                "packages.release-npm-markers-absent", None,
+                python_snippet(
+                    "package_check.release_policy_problems, no npm block",
+                    _release_policy_input(
+                        "release", "<!-- ocelli:npm-publish-order -->\n", "",
+                        more=(("release",
+                               "<!-- /ocelli:npm-publish-order -->\n",
+                               ""),))),
+                "ocelli:npm-publish-order marker is missing",
+                level=1,
+                control=python_snippet(
+                    "package_check.release_policy_problems, healthy",
+                    _release_policy_input()),
+                note="F-298 review D2. Both npm block markers are removed, "
+                     "the wrong implementation AC6 names: a check that "
+                     "read no block. Red under a mutant that answers an "
+                     "absent block with no problem."),
+            Probe(
+                "packages.release-marker-duplicated", None,
+                python_snippet(
+                    "package_check.release_policy_problems, marker twice",
+                    _release_policy_input(
+                        "release", "<!-- ocelli:npm-publish-order -->\n",
+                        "<!-- ocelli:npm-publish-order -->\n"
+                        "<!-- ocelli:npm-publish-order -->\n")),
+                "opens 2 time(s)",
+                level=1,
+                control=python_snippet(
+                    "package_check.release_policy_problems, healthy",
+                    _release_policy_input()),
+                note="F-298 review D2. The opening npm marker appears twice. "
+                     "Red under a mutant that takes the last marker and "
+                     "skips the count."),
+            Probe(
+                "packages.release-crates-marker-absent", None,
+                python_snippet(
+                    "package_check.release_policy_problems, deferral unmarked",
+                    _release_policy_input(
+                        "release", "<!-- ocelli:crates-deferred -->\n", "",
+                        more=(("release",
+                               "<!-- /ocelli:crates-deferred -->\n", ""),
+                              ("command", "\n\n## Final approval",
+                               "\n12. `cargo publish --workspace --dry-run` "
+                               "succeeds.\n\n## Final approval")))),
+                "docs/RELEASE.md: the ocelli:crates-deferred marker is "
+                "missing",
+                level=1,
+                control=python_snippet(
+                    "package_check.release_policy_problems, healthy",
+                    _release_policy_input()),
+                note="F-298 review D3. Only the two comment lines of "
+                     "docs/RELEASE.md's deferred block are deleted, its D-37 "
+                     "prose kept, and the cargo dry run restored to "
+                     "/release. Two comments must not lift the deferral."),
+            Probe(
+                "packages.release-command-marker-absent", None,
+                python_snippet(
+                    "package_check.release_policy_problems, command unmarked",
+                    _release_policy_input(
+                        "command", "<!-- ocelli:crates-deferred -->\n", "",
+                        more=(("command",
+                               "<!-- /ocelli:crates-deferred -->\n", ""),))),
+                ".claude/commands/release.md: the ocelli:crates-deferred "
+                "marker is missing",
+                level=1,
+                control=python_snippet(
+                    "package_check.release_policy_problems, healthy",
+                    _release_policy_input()),
+                note="F-298 review D3. The /release deferred block loses "
+                     "both markers, so its cargo steps stand outside any "
+                     "block. The missing marker is refused by name."),
+            Probe(
+                "packages.release-cargo-toolchain", None,
+                python_snippet(
+                    "package_check.release_policy_problems, cargo +stable",
+                    _release_policy_input(
+                        "command", "\n\n## Final approval",
+                        "\n12. `cargo +stable publish -p ocelli-core` "
+                        "succeeds.\n\n## Final approval")),
+                "runs cargo while crates.io is deferred",
+                level=1,
+                control=python_snippet(
+                    "package_check.release_policy_problems, healthy",
+                    _release_policy_input()),
+                note="F-298 review N1. A toolchain or option token between "
+                     "`cargo` and `publish` does not hide the subcommand."),
+            Probe(
+                "packages.release-cargo-scope-moved", None,
+                python_snippet(
+                    "package_check.release_policy_problems, phrase moved",
+                    _release_policy_input(
+                        "command", "push a `v*` tag, run `cargo publish`, or",
+                        "push a `v*` tag, or",
+                        more=(("command",
+                               "never creates an `sNN` sprint tag.\n",
+                               "never creates an `sNN` sprint tag. Then run "
+                               "`cargo publish`, for each crate.\n"),))),
+                "runs cargo while crates.io is deferred",
+                level=1,
+                control=python_snippet(
+                    "package_check.release_policy_problems, healthy",
+                    _release_policy_input()),
+                note="F-298 review N2. The exempt phrase is removed from "
+                     "the scope sentence and the same words are written as "
+                     "a step later in the paragraph. The exemption holds "
+                     "only in the phrase's own position."),
         ),
         limit="The consumer install, node import, two tsc resolutions and "
               "publish dry run need an npm install. `node_modules` is ignored "
@@ -16551,7 +16770,15 @@ GUARDS: tuple[Guard, ...] = (
               "The module-and-glue presence refusal for @ocelli/wasm has no "
               "dedicated probe, the same standing as the generic REQUIRED "
               "check beside it, and its addition is recorded in the "
-              "entry_sites count.",
+              "entry_sites count. F-298's release-policy refusals have five "
+              "level-1 probes over the real docs/RELEASE.md and "
+              "/release text with one change each, and six more from the "
+              "F-298 review for absent, duplicated and unmarked blocks and "
+              "two cargo spellings. The duplicate name, the omitted name, "
+              "the non-package line in the npm block and the "
+              "NPM_PUBLISH_ORDER against PACKAGES refusal have no dedicated "
+              "probe, the same standing as the REQUIRED check, and are "
+              "counted in entry_sites.",
     ),
     Guard(
         id="release-wasm",
@@ -16574,7 +16801,7 @@ GUARDS: tuple[Guard, ...] = (
               "minutes, which no probe sandbox carries and no floor probe "
               "may wait on. The tests drive the comparison and the tarball "
               "round trip on synthetic inputs, and the real cold build runs "
-              "when `/release` runs the script at preflight item 8, before "
+              "when `/release` runs the script at preflight item 6, before "
               "any tag, push or publish. The script reads the dirty flag, "
               "the SHA and the tree out of the build id stage.mjs wrote, so "
               "a stage that lied about any of them is caught here only when "

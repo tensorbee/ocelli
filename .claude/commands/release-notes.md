@@ -52,6 +52,11 @@ release is supported behaviour, whether or not anyone intended it, and the
 first release where it goes unmentioned is the release where it became a
 promise.
 
+**Name the registries.** The notes say which registries this release
+publishes to. A registry the policy defers gets a `Known limitations` line, so
+a Rust user does not look for a crate that is not there. While D-37 stands
+that line says no `ocelli-*` crate is on crates.io.
+
 **Do not claim a capability the corpus did not exercise.** If a transfer syntax
 has no corpus case, it is not supported, it is untested. Say which.
 
