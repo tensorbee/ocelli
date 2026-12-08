@@ -15169,7 +15169,15 @@ GUARDS: tuple[Guard, ...] = (
                 "the codec registry claims. F-242 adds two video metadata "
                 "refusals: a mono8 category whose pixel module does not "
                 "match it, and a monochrome picture under a stream syntax "
-                "that is not one of the four MPEG-2 video syntaxes.",
+                "that is not one of the four MPEG-2 video syntaxes. F-309 "
+                "adds the platform-aware decode digest refusals: a lossy row "
+                "with no row for the running platform, a lossless row with a "
+                "platform row or a decoder, a lossy row marked `any`, a "
+                "decoder identity change, a malformed platform, a duplicate "
+                "(path, platform), a five-field violation, a matching digest "
+                "that fails review, a lossy case with no bound, and the "
+                "record command's review, twin, second-decoder and "
+                "existing-row refusals, each of which writes nothing.",
         claims=("*",),
         probes=(
             Probe("corpus.digest-mismatch", _corpus_digest_mismatch,
@@ -15235,7 +15243,26 @@ GUARDS: tuple[Guard, ...] = (
               "`test_metadata_audit_refuses_mono2_outside_mpeg2_and_under_a_"
               "colour_claim`, both in `scripts/tests/test_video_corpus.py`, "
               "which writes the instance and reads it back with pydicom "
-              "exactly as the Part 10 refusal above needs.",
+              "exactly as the Part 10 refusal above needs. F-309 moved the "
+              "count from 51 to 65. Fourteen new sites: the one-hop refusal "
+              "in `_reexec_for_decoders`, driven by `DecoderReexec`, and the "
+              "platform-aware decode digest refusals in `read_decode_table`, "
+              "`select_row`, `verify_decode_digests`, `review_lossy`, "
+              "`second_decoder_review` and `record_platform_digests`. Like "
+              "F-229's, none carries a sandbox probe, because each needs the "
+              "DICOM tooling or the corpus. Each is driven red by its named "
+              "test, run by the `corpus-tests` gate: "
+              "`PlatformDecodeDigests` in `scripts/tests/test_corpus_check.py` "
+              "for the table, selection, identity, review wiring, reference "
+              "and host-key refusals and the record refusals, with stubbed "
+              "decoders, and `PlatformDigestReview` in "
+              "`scripts/tests/test_corpus_synth.py` for the review bound, the "
+              "zero-error rule, a shape or dtype unlike the reference, a "
+              "lossy case with no bound, and the second decoder's bound and "
+              "shape, on real arrays. The bounds "
+              "`LOSSY_REVIEW_MAX_ABS` and `SECOND_DECODER_MAX_ABS` are "
+              "declared in CONSTANTS, so widening one fails the census until "
+              "its recorded value moves in a reviewed diff.",
     ),
     Guard(
         id="corpus-tests",
@@ -21887,6 +21914,17 @@ CONSTANTS: tuple[Constant, ...] = (
     Constant("unsafe", "scripts/unsafe_allowlist_check.py", "ALLOWED",
              r"^ALLOWED = \{(.*?)^\}",
              why="HLD 27.2 R5 names exactly two files."),
+    Constant("corpus", "scripts/corpus_check.py", "LOSSY_REVIEW_MAX_ABS",
+             r"^LOSSY_REVIEW_MAX_ABS = \{(.*?)^\}",
+             why="F-309's review bound per lossy case, the Mac's measured "
+                 "maximum with no margin, by the operator's 2026-12-08 "
+                 "answer. Raising one lets a host whose codec rounds "
+                 "further from the reference record its digest."),
+    Constant("corpus", "scripts/corpus_check.py", "SECOND_DECODER_MAX_ABS",
+             r"^SECOND_DECODER_MAX_ABS = (\{.*?\})$",
+             why="F-309's second-decoder agreement bound, the S52 Linux "
+                 "host's measured disagreement. Raising one lets a wrapper, "
+                 "dtype or byte-order fault be recorded."),
     Constant("content", "scripts/staged_content_check.py", "DICOM_SUFFIXES",
              r"^DICOM_SUFFIXES = (\{.*?\})"),
     Constant("content", "scripts/staged_content_check.py", "ARTEFACT_PARTS",

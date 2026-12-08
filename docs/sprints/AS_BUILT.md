@@ -7864,3 +7864,61 @@ shading controls and do not state the gradient or lighting rule.
 noted under F-296. An azimuth 90 GPU case keeps the camera-following light
 tested now that a reversed light no longer changes the diffuse term. The
 orbit latency median was 0.70 ms before and after on the equipped Mac.
+
+## F-309, platform-aware corpus decode digests, completed 2026-12-08
+
+**What was built.** `corpus/decode-digests.tsv` has five columns, path,
+file digest, platform, decoder identity and decode digest. Lossless rows are
+platform `any` with one exact digest everywhere. Each lossy JPEG 2000, HTJ2K
+and JPEG XL row is keyed by `sys.platform` and `platform.machine()`, with the
+imagecodecs version and the package its read-back route uses. The Mac rows
+are `darwin-arm64` with every digest unchanged, and Linux carries sixteen
+`linux-x86_64` rows, seven of which differ from the Mac's. A host with no row
+for its platform fails and names the key, with no fallback.
+`scripts/corpus_check.py --record-platform-digests` appends a platform's
+rows only after every review passes: the worst pixel against the generator's
+reference image is at most the Mac's own measured maximum, each empty Basic
+Offset Table twin digests the same as its source, and J2K and HTJ2K agree
+with a second decoder within 0 and 1. It never rewrites a row, never writes a
+lossless row, and writes atomically. The decoder re-exec now compares
+normalised paths and refuses a second hop, after this host's venv and bare
+`python3` became the same interpreter.
+
+**HLD sections implemented.** Section 25.1's corpus as the measurement
+basis, applied per platform.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `scripts/corpus_check.py`, its tests and
+`test_corpus_synth.py`, the corpus guard entry and probe budget, the guard
+runbook, `corpus/decode-digests.tsv`, `corpus/README.md` and the corpus LLD.
+
+**Tests added.** Platform selection, refusal and record tests in
+`test_corpus_check.py`, review tests on real decoded arrays, a migration test
+that rebuilds the old three-column file and matches its SHA-256, and re-exec
+tests for a dotted interpreter path and a second hop. Bound, comparison,
+fallback, review-skip, twin, second-decoder and write-order mutations each
+went red.
+
+**Fixture provenance.** The review bounds are the Mac's measured maxima,
+2 and 41 of 65535 from `test_corpus_synth.py`, 18 from
+`IMAGECODECS_LOSSY_ERROR` and 21 from `JPEGXL_XYB_MAX_ABS`. The bound rule
+is the operator's ruling of 2026-12-08. No pixel arithmetic in Ocelli.
+
+**Verification.** Recorded against the final staged tree in the verify
+ledger. Development verification on Linux x86_64.
+
+**Corpus.** `gate corpus` passes on Linux x86_64. The Mac pass with the
+migrated table is the operator's observation at the equipped verification.
+
+**Tier coverage.** Not applicable, corpus tooling only.
+
+**LLD updated.** Corpus.
+
+**User-facing documentation.** No change. README, Use and More do not
+describe decode digests.
+
+**Notes for future sessions.** After a codec version bump, delete that
+platform's stale rows and re-record. Two review nitpicks stay open: the
+re-exec marker is inherited by children of the re-executed process, and a
+record run's temporary file is created with mode 0600.

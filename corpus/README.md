@@ -150,6 +150,23 @@ the tolerance policy was measured against moved, which is exactly the signal
 `--tool-versions` first: if a version moved, the corpus did not rot, the
 toolchain changed, and the two want telling apart before anyone edits a digest.
 
+**A lossy decode digest belongs to a platform.** `corpus/decode-digests.tsv`
+gives each lossless row one digest with platform `any`, and each lossy row one
+reviewed digest per platform key, such as `darwin-arm64` or `linux-x86_64`,
+with the decoder package versions beside it. A decoder version that differs
+from the recorded one fails the check until the rows are recorded again, and
+the record command never rewrites a row, so delete that platform's stale rows
+first. On a host with no rows of its own, record them, never by hand:
+
+```bash
+uv run scripts/corpus_check.py --record-platform-digests
+```
+
+It decodes every lossy row, reviews each against its reference bound, its
+`_empty_bot` twin and a second decoder where one exists, and appends rows only
+when every review passes. A host over a bound is escalated, and the bound is
+not raised to pass. See `docs/lld/corpus.md`.
+
 ### Layer 2, real, from The Cancer Imaging Archive
 
 One small series per class, which is what the oracle needs to have seen a real
@@ -231,6 +248,11 @@ cases have no patient identity to remove and carry no such marker.
 uv run scripts/corpus_check.py --coverage   # manifest only, no data needed
 bin/ocelli.sh gate corpus                    # coverage, then the digests
 ```
+
+The gate's decode-digest step compares each lossless row with its `any` row
+and each lossy row with the row for this host's platform, and applies the
+reference bound again, so a hand-typed row cannot bypass it. The twin and
+second-decoder reviews run only when rows are recorded.
 
 `--coverage` fails naming what is absent when any of these is untrue:
 

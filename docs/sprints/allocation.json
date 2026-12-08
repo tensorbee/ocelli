@@ -6797,7 +6797,7 @@
       "phase": "P1",
       "epic": "E2 Differential oracle & corpus",
       "epic_key": "E2",
-      "story": "Platform-aware corpus decode digests: corpus/decode-digests.tsv records the platform and the imagecodecs version beside each lossy row's decode digest, lossless rows stay one exact digest on every platform, and Linux x86_64 carries its own reviewed digests for the seven lossy JPEG 2000, HTJ2K and JPEG XL rows instead of a standing exception, with the Mac arm64 digests unchanged and authoritative for the equipped verification",
+      "story": "Platform-aware corpus decode digests: corpus/decode-digests.tsv records the platform and the imagecodecs version beside each lossy row's decode digest, lossless rows stay one exact digest on every platform, and Linux x86_64 carries its own reviewed digest for each of the sixteen lossy JPEG 2000, HTJ2K and JPEG XL rows instead of a standing exception, with the Mac arm64 digests unchanged and authoritative for the equipped verification",
       "sprint": "S52",
       "weeks": 1,
       "layer": "Test",

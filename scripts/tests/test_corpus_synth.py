@@ -887,6 +887,188 @@ class ReaderRoutes(unittest.TestCase):
                          DECODED_WITH["jpeg8_version"])
 
 
+class PlatformDigestReview(unittest.TestCase):
+    """F-309 AC8. The review a platform's lossy digest must pass.
+
+    Each bound below is typed in from its cited source and is NOT read from
+    `corpus_check.LOSSY_REVIEW_MAX_ABS`, which is what these tests judge.
+    Every one was measured on the Mac, against a 16-bit full scale of 65535
+    for the J2K and HTJ2K mono rows:
+
+    - `j2k_lossy.dcm` 2. The `TRANSFORM_MAX` comment above records 0.00003,
+      and 2/65535 is 0.0000305 while 1 or 3 would print 0.00002 or 0.00005.
+    - `htj2k_lossy.dcm` 41. The same comment records 0.00063, and 41/65535 is
+      0.000626 while 40 or 42 would print 0.00061 or 0.00064.
+    - `jpegxl_lossy.dcm` 18. `IMAGECODECS_LOSSY_ERROR` in
+      `crates/ocelli-codec/tests/jpegxl.rs`.
+    - `jpegxl_xyb_rgb8.dcm` 21. `JPEGXL_XYB_MAX_ABS` above.
+    - The six rows whose Linux digest equals the Mac's, so the measured array
+      is the Mac's own: `j2k_lossy_ybr_ict.dcm` 2, `htj2k_lossy_ybr_ict.dcm`
+      1, `jpeg_baseline_rgb8.dcm` 4 (the 4 of 255 recorded above),
+      `jpeg_extended_12.dcm` 2 (the 2 of 4095 recorded above),
+      `jpegls_near_lossless.dcm` 3 (inside `JPEG_LS_NEAR`) and
+      `jpegls_banded_near_lossless.dcm` 0.
+
+    The second-decoder bounds are this host's measured disagreement, recorded
+    in the approved F-309 plan: OpenJPEG through `imagecodecs.jpeg2k_decode`
+    0, OpenJPH through `imagecodecs.htj2k_decode` 1.
+    """
+
+    BOUNDS = {
+        "j2k_lossy.dcm": 2,
+        "htj2k_lossy.dcm": 41,
+        "jpegxl_lossy.dcm": 18,
+        "jpegxl_xyb_rgb8.dcm": 21,
+        "j2k_lossy_ybr_ict.dcm": 2,
+        "htj2k_lossy_ybr_ict.dcm": 1,
+        "jpeg_baseline_rgb8.dcm": 4,
+        "jpeg_extended_12.dcm": 2,
+        "jpegls_near_lossless.dcm": 3,
+        "jpegls_banded_near_lossless.dcm": 0,
+    }
+    SECOND = {"jpeg2k": 0, "htj2k": 1}
+    COLOUR = {"jpegxl_xyb_rgb8.dcm", "j2k_lossy_ybr_ict.dcm",
+              "htj2k_lossy_ybr_ict.dcm", "jpeg_baseline_rgb8.dcm"}
+
+    def reference(self, name: str):
+        source = corpus_synth.EMPTY_BOT_CASES.get(name, name)
+        if source in self.COLOUR:
+            return np.full((4, 6, 3), 100, dtype=np.uint8)
+        return np.full((4, 6), 1000, dtype=np.uint16)
+
+    def with_worst(self, name: str, error: int):
+        """The reference with ONE sample moved by `error`. A mean over the
+        24 or 72 samples stays far below every bound, so only a worst-pixel
+        review sees it."""
+        decoded = self.reference(name).copy()
+        decoded.flat[5] = int(decoded.flat[5]) + error
+        return decoded
+
+    def test_the_bounds_are_the_recorded_maxima(self) -> None:
+        self.assertEqual(corpus_check.LOSSY_REVIEW_MAX_ABS, self.BOUNDS)
+        self.assertEqual(corpus_check.SECOND_DECODER_MAX_ABS, self.SECOND)
+
+    def test_every_lossy_source_case_has_a_bound(self) -> None:
+        lossy = {name for name, uid in corpus_synth.SYNTAX_CASES.items()
+                 if uid in corpus_synth.LOSSY_TRANSFER_SYNTAXES
+                 and name not in corpus_synth.EMPTY_BOT_CASES}
+        self.assertEqual(lossy, set(self.BOUNDS))
+
+    def test_exactly_the_bound_passes(self) -> None:
+        for name, bound in self.BOUNDS.items():
+            with self.subTest(case=name):
+                decoded = self.with_worst(name, bound)
+                if bound == 0:
+                    decoded = self.reference(name)
+                self.assertEqual(corpus_check.review_lossy(
+                    name, decoded, self.reference(name)), [])
+
+    def test_the_bound_holds_below_the_reference_too(self) -> None:
+        for name, bound in self.BOUNDS.items():
+            with self.subTest(case=name):
+                decoded = self.with_worst(name, -bound)
+                if bound == 0:
+                    decoded = self.reference(name)
+                self.assertEqual(corpus_check.review_lossy(
+                    name, decoded, self.reference(name)), [])
+
+    def test_one_past_the_bound_fails(self) -> None:
+        for name, bound in self.BOUNDS.items():
+            for sign in (1, -1):
+                with self.subTest(case=name, sign=sign):
+                    problems = corpus_check.review_lossy(
+                        name, self.with_worst(name, sign * (bound + 1)),
+                        self.reference(name))
+                    self.assertEqual(len(problems), 1, problems)
+                    self.assertIn(f"worst absolute error {bound + 1} exceeds "
+                                  f"its bound {bound}", problems[0])
+
+    def test_a_decode_equal_to_its_reference_fails_where_the_bound_is_positive(self) -> None:
+        """A lossy codestream whose decode equals the reference is not the
+        lossy decode, whatever produced it."""
+        for name, bound in self.BOUNDS.items():
+            with self.subTest(case=name):
+                problems = corpus_check.review_lossy(
+                    name, self.reference(name), self.reference(name))
+                if bound == 0:
+                    self.assertEqual(problems, [])
+                else:
+                    self.assertEqual(len(problems), 1, problems)
+                    self.assertIn("decodes with no error", problems[0])
+
+    def test_an_empty_bot_twin_takes_its_sources_bound(self) -> None:
+        for name, source in corpus_synth.EMPTY_BOT_CASES.items():
+            if source not in self.BOUNDS:
+                continue
+            bound = self.BOUNDS[source]
+            with self.subTest(case=name):
+                self.assertEqual(corpus_check.review_lossy(
+                    name, self.with_worst(name, bound) if bound else
+                    self.reference(name), self.reference(name)), [])
+                self.assertNotEqual(corpus_check.review_lossy(
+                    name, self.with_worst(name, bound + 1),
+                    self.reference(name)), [])
+
+    def test_a_shape_or_dtype_unlike_the_reference_fails(self) -> None:
+        reference = self.reference("j2k_lossy.dcm")
+        for decoded in (reference.astype(np.int32),
+                        reference.astype(np.uint8),
+                        reference[:, :5],
+                        reference.reshape(6, 4)):
+            with self.subTest(dtype=decoded.dtype.str, shape=decoded.shape):
+                problems = corpus_check.review_lossy(
+                    "j2k_lossy.dcm", decoded, reference)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("and its reference is", problems[0])
+
+    def second_review(self, kind: str, decoded, second):
+        """`second_decoder_review` over a one-Fragment dataset, with the
+        imagecodecs entry point stubbed to return `second`."""
+        from pydicom.encaps import encapsulate
+        from types import SimpleNamespace
+        dataset = SimpleNamespace(PixelData=encapsulate([b"stub"]),
+                                  get=lambda tag, default=None: default)
+        # imagecodecs resolves its entry points lazily, so the module is
+        # replaced rather than one attribute patched.
+        stub = SimpleNamespace(jpeg2k_decode=lambda fragment: second,
+                               htj2k_decode=lambda fragment: second)
+        with mock.patch.dict(sys.modules, {"imagecodecs": stub}):
+            problems, _summary = corpus_check.second_decoder_review(
+                "case.dcm", kind, dataset, decoded)
+        return problems
+
+    def test_the_second_decoder_holds_exactly_its_bound(self) -> None:
+        """Review pass 1, D2. The comparison against SECOND_DECODER_MAX_ABS
+        is driven at the bound and one past it."""
+        for kind, bound in self.SECOND.items():
+            with self.subTest(kind=kind):
+                route = self.reference("j2k_lossy.dcm")
+                self.assertEqual(self.second_review(
+                    kind, route, self.with_worst("j2k_lossy.dcm", bound)), [])
+                problems = self.second_review(
+                    kind, route, self.with_worst("j2k_lossy.dcm", bound + 1))
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn(f"disagrees with the route by {bound + 1}, over "
+                              f"its bound {bound}", problems[0])
+
+    def test_a_second_decoder_shape_unlike_the_route_fails(self) -> None:
+        route = self.reference("j2k_lossy.dcm")
+        for second in (route[:, :5], route.astype(np.uint8)):
+            with self.subTest(dtype=second.dtype.str, shape=second.shape):
+                problems = self.second_review("jpeg2k", route, second)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("and the route gives", problems[0])
+
+    def test_a_lossy_case_with_no_bound_fails(self) -> None:
+        reference = self.reference("j2k_lossy.dcm")
+        problems = corpus_check.review_lossy(
+            "unbounded_lossy.dcm", self.with_worst("j2k_lossy.dcm", 1),
+            reference)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("syntax/unbounded_lossy.dcm is lossy and has no review "
+                      "bound", problems[0])
+
+
 class EncoderProvenance(unittest.TestCase):
     """Which encoder owns which syntax, and which of them leave a version.
 

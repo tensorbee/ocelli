@@ -294,3 +294,4 @@ The operator's Chrome observations were recorded as passed on 2026-11-10: F-208 
 | F-120 | Frustum and LOD chunk selection | S51 | 8w | not measured | 2026-12-07 |
 | F-296 | Volume ray shading gradient across brick seams | S51 | 2w | not measured | 2026-12-08 |
 | F-297 | Clip-face shading gradient parity with the reference | S51 | 2w | not measured | 2026-12-08 |
+| F-309 | Platform-aware corpus decode digests | S52 | 1w | not measured | 2026-12-08 |
