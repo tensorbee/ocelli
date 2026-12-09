@@ -73,9 +73,31 @@ place as `None` so the pairing survives, and `first_usable_window_index`
 selects the first slot that holds both a centre and a width.
 `frame_voi_function` reads the VOI LUT Function with the LINEAR default and a
 refusal for an unknown code. `group_has` and
-`frame_has_modality_lut_sequence` answer the sequence-presence questions the
-remote route refuses on, a VOI LUT Sequence per C.11.2.1.2.2 and a Modality
-LUT Sequence per C.11.1, before any window is resolved.
+`frame_has_modality_lut_sequence` answer the sequence-presence questions. The
+remote route no longer refuses on either sequence, F-300.
+`frame_modality_lut` and `frame_voi_lut` read the items `open_frame` reads, so
+a monochrome frame's Modality LUT Sequence is stage 1 on the decode route,
+PS3.3 C.11.1, and its VOI LUT Sequence travels to the render session as a
+wire, PS3.3 C.11.2. A colour frame carrying either is still refused by name.
+`frame_lut_tables` reads every frame's items for the remote route with a
+per-frame index into the tables it keeps. Each distinct table is kept once
+unless a lookup passes the probe cap below. A Shared Functional Groups or
+top-level item is the same element for every frame that falls back to it,
+so its answer is kept by identity and its LUT Data is hashed once. Every
+per-frame item is hashed once, by its own frame. The memo is keyed by
+signedness, so the bytes hashed are at most twice the LUT Data the body
+carries, once per signedness a shared item is read with, never the frames
+times a table. Kept items are indexed by descriptor signedness, LUT Data entry
+count and an FNV-1a hash of the LUT Data, and a frame whose item equals a
+kept one by identity or by value, read with the same signedness, reuses
+that table unread. The hash only narrows the comparison and never decides
+equality. The index starts empty, doubles from the kept count at half
+load, and its slots are charged against the caller's byte bound with the
+per-frame indexes and the tables. A lookup probes at most 16 occupied
+slots, each probe at most one comparison of tables of equal length, even
+for LUT Data chosen to collide. A table not found within that cap is read
+and kept again, which costs memory under the same bound and never a wrong
+table.
 `resolved_slots`, `resolved_decimals`, `decimal_slots` and `resolved_text`
 are the typed slot readers the others share.
 

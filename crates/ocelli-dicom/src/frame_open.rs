@@ -35,10 +35,10 @@ const RESCALE_SLOPE: Tag = Tag(0x0028, 0x1053);
 const VOI_LUT_FUNCTION: Tag = Tag(0x0028, 0x1056);
 const LOSSY_IMAGE_COMPRESSION: Tag = Tag(0x0028, 0x2110);
 const BURNED_IN_ANNOTATION: Tag = Tag(0x0028, 0x0301);
-const MODALITY_LUT_SEQUENCE: Tag = Tag(0x0028, 0x3000);
+pub(crate) const MODALITY_LUT_SEQUENCE: Tag = Tag(0x0028, 0x3000);
 const LUT_DESCRIPTOR: Tag = Tag(0x0028, 0x3002);
 const LUT_DATA: Tag = Tag(0x0028, 0x3006);
-const VOI_LUT_SEQUENCE: Tag = Tag(0x0028, 0x3010);
+pub(crate) const VOI_LUT_SEQUENCE: Tag = Tag(0x0028, 0x3010);
 const PRESENTATION_LUT_SEQUENCE: Tag = Tag(0x2050, 0x0010);
 const PRESENTATION_LUT_SHAPE: Tag = Tag(0x2050, 0x0020);
 const PIXEL_VALUE_TRANSFORMATION: Tag = Tag(0x0028, 0x9145);
@@ -916,6 +916,23 @@ pub(crate) fn voi_lut_item(
     frame: usize,
     signed: bool,
 ) -> Result<Option<LutDescriptor>, FrameOpenError> {
+    let second_is_signed = voi_second_is_signed(multi, frame, signed)?;
+    optional_lut(
+        multi,
+        frame,
+        FRAME_VOI_LUT,
+        VOI_LUT_SEQUENCE,
+        second_is_signed,
+    )
+}
+
+/// Whether the frame's VOI LUT descriptor second value reads as SS, the
+/// one rule [`voi_lut_item`] and [`voi_lut_item_key`] share.
+fn voi_second_is_signed(
+    multi: &MultiframeMetadata<'_>,
+    frame: usize,
+    signed: bool,
+) -> Result<bool, FrameOpenError> {
     let slope = one_decimal(
         optional_decimals(multi, frame, PIXEL_VALUE_TRANSFORMATION, RESCALE_SLOPE)?,
         RESCALE_SLOPE,
@@ -930,14 +947,62 @@ pub(crate) fn voi_lut_item(
         PIXEL_VALUE_TRANSFORMATION,
         MODALITY_LUT_SEQUENCE,
     )?;
-    let second_is_signed = voi_input_is_signed(signed, modality_lut, slope, intercept);
-    optional_lut(
+    Ok(voi_input_is_signed(signed, modality_lut, slope, intercept))
+}
+
+/// The Modality LUT Sequence element [`modality_lut_item`] reads for
+/// `frame`, F-300, without reading its table, and whether it recurs: a
+/// Shared Functional Groups or top-level element is the same element for
+/// every frame that falls back to it, a per-frame item is one frame's own.
+pub(crate) fn modality_lut_element<'a>(
+    multi: &'a MultiframeMetadata<'a>,
+    frame: usize,
+) -> Result<Option<(&'a MetadataElement, bool)>, FrameOpenError> {
+    resolved_recurring(
         multi,
         frame,
-        FRAME_VOI_LUT,
-        VOI_LUT_SEQUENCE,
-        second_is_signed,
+        PIXEL_VALUE_TRANSFORMATION,
+        MODALITY_LUT_SEQUENCE,
     )
+}
+
+/// The VOI LUT Sequence element [`voi_lut_item`] reads for `frame`, the
+/// descriptor signedness it reads it with, and whether it recurs, as
+/// [`modality_lut_element`], F-300, without reading its table.
+pub(crate) fn voi_lut_element<'a>(
+    multi: &'a MultiframeMetadata<'a>,
+    frame: usize,
+    signed: bool,
+) -> Result<Option<(&'a MetadataElement, bool, bool)>, FrameOpenError> {
+    let Some((element, recurs)) =
+        resolved_recurring(multi, frame, FRAME_VOI_LUT, VOI_LUT_SEQUENCE)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((
+        element,
+        voi_second_is_signed(multi, frame, signed)?,
+        recurs,
+    )))
+}
+
+/// [`resolved`], with whether the element is shared by every frame that
+/// resolves to it rather than one frame's own item.
+fn resolved_recurring<'a>(
+    multi: &'a MultiframeMetadata<'a>,
+    frame: usize,
+    group: Tag,
+    attribute_tag: Tag,
+) -> Result<Option<(&'a MetadataElement, bool)>, FrameOpenError> {
+    match multi.resolve(frame, group, attribute_tag, TopLevelFallback::Allowed) {
+        Ok(value) => Ok(value.map(|resolved| {
+            (
+                resolved.element(),
+                !matches!(resolved.source(), crate::FunctionalGroupSource::PerFrame(_)),
+            )
+        })),
+        Err(error) => Err(map_multi(error)),
+    }
 }
 
 fn window_of(
@@ -1324,6 +1389,16 @@ fn optional_lut(
     let Some(element) = resolved(multi, frame, group, sequence_tag)? else {
         return Ok(None);
     };
+    lut_of_element(element, sequence_tag, signed)
+}
+
+/// The first item of a present LUT Sequence `element` read as a table, or
+/// `None` for an element with no value, the reading [`optional_lut`] makes.
+pub(crate) fn lut_of_element(
+    element: &MetadataElement,
+    sequence_tag: Tag,
+    signed: bool,
+) -> Result<Option<LutDescriptor>, FrameOpenError> {
     match element.value() {
         MetadataValue::Empty => Ok(None),
         MetadataValue::Sequence(items) => {
@@ -1337,6 +1412,19 @@ fn optional_lut(
             Ok(Some(lut_descriptor(descriptor, data, signed)?))
         }
         _ => Err(attribute(sequence_tag)),
+    }
+}
+
+/// The LUT Data values in a LUT Sequence element's first item, read without
+/// building the table, F-300. `None` when the element is not that shape,
+/// which the full reading then refuses by name.
+pub(crate) fn lut_data(element: &MetadataElement) -> Option<&[u16]> {
+    let MetadataValue::Sequence(items) = element.value() else {
+        return None;
+    };
+    match items.first()?.get(LUT_DATA)?.value() {
+        MetadataValue::Unsigned16(values) => Some(values),
+        _ => None,
     }
 }
 

@@ -12,6 +12,7 @@ use ocelli_pixel::{
 use ocelli_viewport::commands::{CommandError, STATE_BYTES, StackViewport};
 use ocelli_viewport::presentation::{Colormap, Presentation};
 use ocelli_viewport::scroll::StackSequence;
+use ocelli_viewport::snapshot::SnapshotError;
 use ocelli_viewport::view::View;
 
 const VIEWPORT: u16 = 7;
@@ -670,6 +671,129 @@ fn frame_aspect_transaction_fits_literal_corners_and_replays_actual_reset_order(
         (actual.0.to_bits(), actual.1.to_bits()),
         (110.0_f64.to_bits(), (-20.0_f64).to_bits())
     );
+}
+
+fn zoom(out: &mut Vec<u8>, factor: f64) {
+    header(out, 3, 8);
+    out.extend_from_slice(&factor.to_le_bytes());
+}
+
+/// F-300 AC8 and the lead's pan and zoom decision. An installed VOI LUT item
+/// refuses only a window-setting batch on the frame aspect route. Fit, pan
+/// and zoom apply under it and leave stage 2 the table.
+#[test]
+fn frame_aspect_pan_and_zoom_apply_under_a_voi_lut_and_a_window_is_refused() {
+    let mut viewport = voi_sequence();
+    let table = viewport.presentation().chain().clone();
+    let mut gesture = Vec::new();
+    fit(&mut gesture, 400.0, 400.0, 4, 4);
+    pan(&mut gesture, 10.0, 0.0);
+    zoom(&mut gesture, 2.0);
+    assert_eq!(
+        viewport.apply_frame_commands_with_aspect(&gesture, 4, 4, 1.0, 1.0),
+        Ok(3)
+    );
+    assert_eq!(viewport.presentation().chain(), &table);
+    let moved = viewport.view().image_to_canvas(0.0, 0.0, 4, 4);
+    let camera = (moved.0.to_bits(), moved.1.to_bits());
+    assert_ne!(camera, (0.0_f64.to_bits(), 0.0_f64.to_bits()));
+
+    // The window batch is refused whole: neither its pan nor its window
+    // lands, and stage 2 is still the table.
+    let mut windowed = Vec::new();
+    pan(&mut windowed, 5.0, 5.0);
+    set_window(&mut windowed, 40.0, 400.0, 0);
+    assert_eq!(
+        viewport.apply_frame_commands_with_aspect(&windowed, 4, 4, 1.0, 1.0),
+        Err(CommandError::Sequence)
+    );
+    assert_eq!(viewport.presentation().chain(), &table);
+    let after = viewport.view().image_to_canvas(0.0, 0.0, 4, 4);
+    assert_eq!((after.0.to_bits(), after.1.to_bits()), camera);
+}
+
+/// A Modality LUT Sequence at stage 1 never blocks the aspect route: a
+/// window still applies after it, PS3.3 C.11.2.1.2.
+#[test]
+fn frame_aspect_applies_a_window_after_a_modality_lut() {
+    let table = lut(vec![1.0, 2.0, 3.0]);
+    let built = ModalityTransform::new(Some(table), Some(9.0), Some(99.0));
+    assert!(built.is_ok());
+    let modality = match built {
+        Ok(value) => value,
+        Err(_) => unreachable!("modality sequence is in domain"),
+    };
+    let mut viewport = stack(chain(modality, window(None, 1.0)));
+    let mut bytes = Vec::new();
+    fit(&mut bytes, 400.0, 400.0, 4, 4);
+    pan(&mut bytes, 10.0, 0.0);
+    set_window(&mut bytes, 40.0, 400.0, 0);
+    assert_eq!(
+        viewport.apply_frame_commands_with_aspect(&bytes, 4, 4, 1.0, 1.0),
+        Ok(3)
+    );
+    assert_eq!(
+        viewport.presentation().chain().voi().window(),
+        Some((40.0, 400.0, VoiFunction::Linear))
+    );
+}
+
+/// F-300 review pass 2, D1. A table no frame owns is never installed: an
+/// unbound item that the resolver would keep refuses the restore and changes
+/// nothing, and one it strips takes the resolver's window, centre 40 width
+/// 400 LINEAR, in its place.
+#[test]
+fn an_unbound_snapshot_table_is_never_installed() {
+    let source = voi_sequence();
+    let built = source.snapshot();
+    assert!(built.is_ok());
+    let bytes = built.unwrap_or_default();
+    let mut viewport = ordinary();
+    let before = viewport.presentation().chain().clone();
+    assert_eq!(
+        viewport.restore_bound(&bytes, |binding| {
+            assert!(binding.is_none());
+            Ok(None)
+        }),
+        Err(SnapshotError::ChainUnavailable)
+    );
+    assert_eq!(viewport.presentation().chain(), &before);
+    assert_eq!(
+        viewport.restore_bound(&bytes, |_| Ok(Some((40.0, 400.0, VoiFunction::Linear)))),
+        Ok(None)
+    );
+    assert!(viewport.presentation().chain().voi().lut().is_none());
+    assert_eq!(
+        viewport.presentation().chain().voi().window(),
+        Some((40.0, 400.0, VoiFunction::Linear))
+    );
+}
+
+/// F-300 review pass 4, N1. Version 1 names `voiBinding` as an optional
+/// binding object. An explicit `null` is not one, so the Rust reader refuses
+/// it as `Json`, the code the TypeScript `parseSnapshot` gives, and the
+/// viewport is unchanged.
+#[test]
+fn a_null_voi_binding_is_refused() {
+    let built = ordinary().snapshot();
+    assert!(built.is_ok());
+    let text = String::from_utf8(built.unwrap_or_default()).unwrap_or_default();
+    let Some(body) = text.strip_suffix('}') else {
+        unreachable!("a JSON object")
+    };
+    let with_null = format!("{body},\"voiBinding\":null}}");
+    let mut viewport = voi_sequence();
+    let before = viewport.presentation().chain().clone();
+    assert_eq!(
+        viewport.restore(with_null.as_bytes()),
+        Err(SnapshotError::Json)
+    );
+    assert_eq!(
+        viewport.restore_bound(with_null.as_bytes(), |_| Ok(None)),
+        Err(SnapshotError::Json)
+    );
+    assert_eq!(viewport.presentation().chain(), &before);
+    assert_eq!(viewport.restore(text.as_bytes()), Ok(()));
 }
 
 #[test]

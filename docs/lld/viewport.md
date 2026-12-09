@@ -299,6 +299,23 @@ carries the resolved entries. Presentation evidence stays absent, an
 explicit shape, or a sequence. Absent on `MONOCHROME1` is not stored as an
 explicit inverse. DICOM PS3.3 C.11.6 names the two shapes.
 
+F-300 names one optional version 1 field, `voiBinding`, written only beside
+a VOI LUT Sequence item. It records the frame the item belongs to, the stack
+`index`, the stack `epoch` and the frame's `content` identity, and the window
+kept under the item, `center`, `width` and `function`. `content` is a `u64`
+carried as canonical decimal digits, because a JSON number is exact in
+JavaScript only to 2^53, and a reader refuses a sign, a leading zero, any
+other character or a value past 2^64 - 1. The Rust reader and the TypeScript
+`parseSnapshot` both name the field and still refuse any field version 1
+does not name. `StackViewport::snapshot_bound` writes it and
+`StackViewport::restore_bound` reads it. The session installs the item on
+restore only when the named frame, by index, epoch and content, is the one
+displayed, and keeps it on that frame's cache entry. Otherwise it strips the
+item and puts the recorded window in its place. An item with no binding names
+no frame, so it is stripped to the window on screen, and the restore refuses
+`ChainUnavailable` when there is none. A table no frame owns is never
+installed.
+
 The wasm exports are `snapshot`, `snapshot_error` and `restore_snapshot`.
 `snapshot` copies a byte vector and returns an empty vector on refusal.
 `snapshot_error` is the last encode code. Zero means the last snapshot

@@ -26,6 +26,26 @@ export interface ViewportSnapshot {
   readonly displayArea: DisplayAreaSnapshot;
   readonly camera: CameraSnapshot;
   readonly presentation: PresentationSnapshot;
+  /**
+   * F-300. Present only beside a VOI LUT Sequence item: the frame the item
+   * belongs to and the window kept under it. The session installs the item
+   * on restore only while that same frame is displayed.
+   */
+  readonly voiBinding?: VoiBindingSnapshot;
+}
+
+/**
+ * The frame a VOI LUT Sequence item belongs to. `content` is the frame's
+ * u64 content identity as decimal digits, because a JSON number cannot hold
+ * a u64 above 2^53 exactly.
+ */
+export interface VoiBindingSnapshot {
+  readonly index: number;
+  readonly epoch: number;
+  readonly content: string;
+  readonly center: number;
+  readonly width: number;
+  readonly function: "linear" | "linear_exact" | "sigmoid";
 }
 
 /** CSS box, grid, spacing, index shift and letterbox. */
@@ -122,7 +142,13 @@ const RECORD_KEYS = [
   "displayArea",
   "camera",
   "presentation",
+  "voiBinding",
 ] as const;
+
+const BINDING_KEYS = ["index", "epoch", "content", "center", "width", "function"] as const;
+
+const U32_MAX = 0xffff_ffff;
+const U64_MAX = 0xffff_ffff_ffff_ffffn;
 
 const DISPLAY_KEYS = [
   "cssWidth",
@@ -241,6 +267,16 @@ export function parseSnapshot(bytes: Uint8Array): ParsedSnapshot {
   if (typeof parsed.viewportId !== "number" || !Number.isInteger(parsed.viewportId)) {
     return refused(SNAPSHOT_ERROR.Json);
   }
+  const voiBinding = "voiBinding" in parsed ? readBinding(parsed.voiBinding) : undefined;
+  if (voiBinding === "json") {
+    return refused(SNAPSHOT_ERROR.Json);
+  }
+  if (voiBinding === "enum") {
+    return refused(SNAPSHOT_ERROR.BadEnum);
+  }
+  if (voiBinding === "nonfinite") {
+    return refused(SNAPSHOT_ERROR.NonFinite);
+  }
   return {
     ok: true,
     snapshot: {
@@ -250,8 +286,50 @@ export function parseSnapshot(bytes: Uint8Array): ParsedSnapshot {
       displayArea,
       camera,
       presentation,
+      ...(voiBinding === undefined ? {} : { voiBinding }),
     },
   };
+}
+
+function readBinding(value: unknown): VoiBindingSnapshot | "json" | "enum" | "nonfinite" {
+  if (!isRecord(value) || extra(value, BINDING_KEYS)) {
+    return "json";
+  }
+  const { index, epoch, content, center, width } = value;
+  if (!isU32(index) || !isU32(epoch) || !isDecimalU64(content)) {
+    return "json";
+  }
+  if (typeof center !== "number" || typeof width !== "number") {
+    return "json";
+  }
+  if (!Number.isFinite(center) || !Number.isFinite(width)) {
+    return "nonfinite";
+  }
+  if (typeof value.function !== "string" || !FUNCTIONS.has(value.function)) {
+    return typeof value.function === "string" ? "enum" : "json";
+  }
+  return {
+    index,
+    epoch,
+    content,
+    center,
+    width,
+    function: value.function as "linear" | "linear_exact" | "sigmoid",
+  };
+}
+
+function isU32(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= U32_MAX;
+}
+
+/** Canonical decimal digits within the u64 range, the Rust reader's rule. */
+function isDecimalU64(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^(0|[1-9][0-9]*)$/.test(value) &&
+    value.length <= 20 &&
+    BigInt(value) <= U64_MAX
+  );
 }
 
 function refused(code: number): ParsedSnapshot {

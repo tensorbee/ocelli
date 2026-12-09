@@ -74,9 +74,10 @@ pub use frame_open::{
     project_metadata, read_padding, video_stream,
 };
 pub use frame_presentation::{
-    FramePresentationError, decimal_slots, first_usable_window_index,
-    frame_has_modality_lut_sequence, frame_modality_lut, frame_rescale, frame_voi_function,
-    frame_voi_lut, frame_window_slots, group_has, resolved_decimals, resolved_slots, resolved_text,
+    FrameLutIndex, FrameLutTables, FrameLutTablesError, FramePresentationError, decimal_slots,
+    first_usable_window_index, frame_has_modality_lut_sequence, frame_lut_tables,
+    frame_modality_lut, frame_rescale, frame_voi_function, frame_voi_lut, frame_window_slots,
+    group_has, resolved_decimals, resolved_slots, resolved_text,
 };
 pub use grayscale_presentation_state::{
     GrayscalePresentationState, PresentationArea, PresentationGraphic, PresentationStateError,

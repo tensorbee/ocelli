@@ -383,3 +383,181 @@ fn the_identity_fixture_blends_once_through_the_session() -> TestResult {
     assert_eq!(pixel, [64, 64, 64, 255], "the unmasked control's blend");
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// F-300 slice D. A VOI LUT Sequence item installed into the render session
+// through `accept_voi_lut`, drawn on the tier C raster. The wire is the
+// decode module's, `[u32 declared_entry_count][i32 first_mapped][u32 bits]
+// [u32 n][f32; n]`, written here by hand from the item.
+// ---------------------------------------------------------------------------
+
+/// Hand-written VOI LUT wire.
+fn voi_wire(declared: u32, first: i32, bits: u32, entries: &[f32]) -> Vec<u8> {
+    let mut wire = Vec::new();
+    wire.extend(declared.to_le_bytes());
+    wire.extend(first.to_le_bytes());
+    wire.extend(bits.to_le_bytes());
+    wire.extend(
+        u32::try_from(entries.len())
+            .unwrap_or_else(|_| unreachable!("tiny LUT"))
+            .to_le_bytes(),
+    );
+    for entry in entries {
+        wire.extend(entry.to_le_bytes());
+    }
+    wire
+}
+
+/// Install a one-key stack, commit `values` as its `columns` by 1 frame,
+/// accept `wire` as that frame's VOI LUT, and draw the committed frame
+/// settled at one device pixel per sample. Returns the grey byte of each
+/// pixel.
+fn draw_through_voi_lut(values: &[f32], wire: &[u8]) -> Result<Vec<u8>, String> {
+    let columns = u32::try_from(values.len()).map_err(|_| "columns".to_owned())?;
+    let width = f64::from(columns);
+    let mut session = session()?;
+    assert!(session.bind_cpu(width, 1.0, 1.0).is_ok());
+    apply(&mut session, KIND_FIT, &fit_payload(width, 1.0, columns, 1))?;
+    let mut keys = Vec::new();
+    keys.extend(9_u64.to_le_bytes());
+    keys.extend(1_u32.to_le_bytes());
+    keys.extend(0_u32.to_le_bytes());
+    let ticket = slot(&mut session, &keys)?;
+    let epoch = session
+        .configure_stack(ticket, 16)
+        .map_err(|error| format!("the stack was refused: {error:?}"))?;
+    let mut bytes = Vec::new();
+    for value in values {
+        bytes.extend(value.to_le_bytes());
+    }
+    let ticket = slot(&mut session, &bytes)?;
+    let meta = FrameMeta {
+        viewport: 7,
+        columns,
+        rows: 1,
+        generation: 0,
+    };
+    let content = 0x1_0000_0009_u64;
+    session
+        .commit_cached_frame(
+            ticket,
+            u32::try_from(bytes.len()).unwrap_or(0),
+            meta,
+            0,
+            epoch,
+            content,
+        )
+        .map_err(|error| format!("the commit was refused: {error:?}"))?;
+    let ticket = slot(&mut session, wire)?;
+    let len = u32::try_from(wire.len()).map_err(|_| "wire length".to_owned())?;
+    assert_eq!(
+        session.accept_voi_lut(ticket, len, true, 0, epoch, content),
+        Ok(1),
+        "the VOI LUT accept"
+    );
+    let drawn = session
+        .draw_committed_mono()
+        .map_err(|error| format!("the draw was refused: {error:?}"))?;
+    assert!(drawn.wrote, "the settled draw wrote the frame");
+    Ok(session
+        .cpu_frame()
+        .chunks_exact(4)
+        .take(values.len())
+        .filter_map(|cell| cell.first())
+        .copied()
+        .collect())
+}
+
+#[test]
+fn an_eight_bit_voi_lut_maps_below_inside_and_above_its_range() -> TestResult {
+    // F-300 AC6, PS3.3 C.11.2.1.1. An 8-bit item, first mapped -2, data
+    // [0, 85, 170, 255], so input -2 maps to entry 0, -1 to 1, 0 to 2 and 1
+    // to 3. An input below the first mapped value takes the first entry and
+    // one above the last mapped value, 1, takes the last. So post-modality
+    // -3, -2, -1, 0, 1, 2 read 0, 0, 85, 170, 255, 255. The declared output
+    // range is 0 to 2^8 - 1 = 255, so each byte is round(v * 255 / 255) = v.
+    // The wire is 16 + 16 bytes. A first mapped value read unsigned, 65,534,
+    // puts every input below the table and draws 0 everywhere. A declared
+    // count of 0 is 65,536 entries, so the same four entries under count 0
+    // are refused rather than drawn.
+    let wire = voi_wire(4, -2, 8, &[0.0, 85.0, 170.0, 255.0]);
+    assert_eq!(wire.len(), 32);
+    assert_eq!(
+        draw_through_voi_lut(&[-3.0, -2.0, -1.0, 0.0, 1.0, 2.0], &wire)?,
+        [0, 0, 85, 170, 255, 255]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_sixteen_bit_voi_lut_draws_by_its_declared_output_range() -> TestResult {
+    // F-300 AC7, PS3.3 C.11.2.1.1 and the operator's answer to Open
+    // question 1: a 16-bit item's declared output range is 0 to
+    // 2^16 - 1 = 65,535, and each byte is round(v * 255 / 65,535).
+    // First mapped 0, data [0, 1024, 2048, 4095], inputs 0 to 3:
+    // 0 -> 0, 1024 * 255 / 65535 = 3.984 -> 4,
+    // 2048 * 255 / 65535 = 7.969 -> 8, 4095 * 255 / 65535 = 15.934 -> 16.
+    // Today's clamp at 255 reads 0, 255, 255, 255, and the incumbent's shift
+    // by bitlength(4095) - 8 = 4 reads 0, 64, 128, 255.
+    let wire = voi_wire(4, 0, 16, &[0.0, 1024.0, 2048.0, 4095.0]);
+    assert_eq!(
+        draw_through_voi_lut(&[0.0, 1.0, 2.0, 3.0], &wire)?,
+        [0, 4, 8, 16]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_voi_lut_wire_that_disagrees_with_itself_is_refused() -> TestResult {
+    // PS3.3 C.11.2.1.1: a declared entry count of 0 means 65,536 entries,
+    // so a wire declaring 0 with four entries disagrees and is refused, as
+    // is bits per entry 12, which the descriptor does not allow. The answer
+    // is the wire refusal and the slot is consumed.
+    let mut session = session()?;
+    let mut keys = Vec::new();
+    keys.extend(9_u64.to_le_bytes());
+    keys.extend(1_u32.to_le_bytes());
+    keys.extend(0_u32.to_le_bytes());
+    let ticket = slot(&mut session, &keys)?;
+    let epoch = session
+        .configure_stack(ticket, 16)
+        .map_err(|error| format!("the stack was refused: {error:?}"))?;
+    let bytes: Vec<u8> = [0.0_f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let ticket = slot(&mut session, &bytes)?;
+    let meta = FrameMeta {
+        viewport: 7,
+        columns: 4,
+        rows: 1,
+        generation: 0,
+    };
+    session
+        .commit_cached_frame(ticket, 16, meta, 0, epoch, 5)
+        .map_err(|error| format!("the commit was refused: {error:?}"))?;
+    for wire in [
+        voi_wire(0, 0, 8, &[0.0, 85.0, 170.0, 255.0]),
+        voi_wire(4, 0, 12, &[0.0, 85.0, 170.0, 255.0]),
+    ] {
+        let ticket = slot(&mut session, &wire)?;
+        let len = u32::try_from(wire.len()).map_err(|_| "wire length".to_owned())?;
+        assert_eq!(
+            session.accept_voi_lut(ticket, len, true, 0, epoch, 5),
+            Err(ocelli_wasm::SessionError::VoiLut)
+        );
+        assert_eq!(
+            session.bulk_ticket(),
+            0,
+            "the refused accept consumed its slot"
+        );
+        assert!(
+            session
+                .viewport()
+                .presentation()
+                .chain()
+                .voi()
+                .lut()
+                .is_none(),
+            "nothing was installed"
+        );
+    }
+    Ok(())
+}

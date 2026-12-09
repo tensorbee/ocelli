@@ -46,7 +46,8 @@ pub enum RangeWindowError {
     /// own rule, which is narrower than [`crate::AutoWindow`]'s fewer than
     /// three units. No centre lies strictly between the two, so
     /// when their midpoint rounds onto the maximum, `c + w/2` rounds back to
-    /// `c` for every width and the maximum can never draw `ymax`.
+    /// `c` for every width the search tries and the maximum can never draw
+    /// `ymax`.
     Constant,
 }
 

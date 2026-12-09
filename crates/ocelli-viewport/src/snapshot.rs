@@ -96,6 +96,28 @@ impl SnapshotError {
     }
 }
 
+/// The frame a snapshot's VOI LUT Sequence item belongs to, F-300, and the
+/// window kept under the item.
+///
+/// A table belongs to its frame. The session records the displayed frame's
+/// identity with the item, and a restore installs the item only when that
+/// same frame is displayed, putting this window in its place otherwise.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VoiBinding {
+    /// The stack index the item's frame was committed at.
+    pub index: u32,
+    /// The stack epoch it was committed under.
+    pub epoch: u32,
+    /// The content identity of its bytes.
+    pub content: u64,
+    /// The window centre kept under the item.
+    pub center: f32,
+    /// The window width kept under the item.
+    pub width: f32,
+    /// The window function kept under the item.
+    pub function: ocelli_pixel::VoiFunction,
+}
+
 /// A decoded record, not yet written onto a viewport.
 pub(crate) struct DecodedSnapshot {
     pub view: View,
@@ -104,10 +126,15 @@ pub(crate) struct DecodedSnapshot {
     pub rows: u32,
     pub css_width: f64,
     pub css_height: f64,
+    pub binding: Option<VoiBinding>,
 }
 
 /// UTF-8 JSON for `viewport`. Scroll, flags and generation are not included.
-pub(crate) fn encode(viewport: &StackViewport) -> Result<Vec<u8>, SnapshotError> {
+/// `binding` is recorded only beside a VOI LUT Sequence item, F-300.
+pub(crate) fn encode(
+    viewport: &StackViewport,
+    binding: Option<VoiBinding>,
+) -> Result<Vec<u8>, SnapshotError> {
     let view = viewport.view().encode()?;
     let presentation = viewport.presentation().encode()?;
     finite64(viewport.css_width())?;
@@ -119,6 +146,16 @@ pub(crate) fn encode(viewport: &StackViewport) -> Result<Vec<u8>, SnapshotError>
         display_area: display_from(viewport, view),
         camera: camera_from(view),
         presentation: presentation_from(presentation),
+        voi_binding: binding
+            .filter(|_| viewport.presentation().chain().voi().lut().is_some())
+            .map(|binding| VoiBindingDto {
+                index: binding.index,
+                epoch: binding.epoch,
+                content: binding.content.to_string(),
+                center: binding.center,
+                width: binding.width,
+                function: function_from(binding.function),
+            }),
     };
     serde_json::to_vec(&record).map_err(|_| SnapshotError::Encode)
 }
@@ -136,7 +173,19 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<DecodedSnapshot, SnapshotError> {
     finite64(record.display_area.css_height)?;
     let view = View::decode(view_from(&record))?;
     let presentation = Presentation::decode(presentation_from_dto(record.presentation))?;
+    let binding = match record.voi_binding {
+        None => None,
+        Some(binding) => Some(VoiBinding {
+            index: binding.index,
+            epoch: binding.epoch,
+            content: decimal_u64(&binding.content).ok_or(SnapshotError::Json)?,
+            center: binding.center,
+            width: binding.width,
+            function: function_dto(binding.function),
+        }),
+    };
     Ok(DecodedSnapshot {
+        binding,
         view,
         presentation,
         columns: record.display_area.columns,
@@ -144,6 +193,17 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<DecodedSnapshot, SnapshotError> {
         css_width: record.display_area.css_width,
         css_height: record.display_area.css_height,
     })
+}
+
+/// A `u64` written as canonical decimal digits, F-300. JSON numbers are
+/// read as `f64` by JavaScript, exact only to 2^53, so the binding's
+/// content identity travels as a string. A sign, a leading zero, any other
+/// character or a value past `u64::MAX` is refused.
+fn decimal_u64(text: &str) -> Option<u64> {
+    let canonical = !text.is_empty()
+        && text.bytes().all(|byte| byte.is_ascii_digit())
+        && (text == "0" || !text.starts_with('0'));
+    if canonical { text.parse().ok() } else { None }
 }
 
 fn finite64(value: f64) -> Result<(), SnapshotError> {
@@ -412,6 +472,34 @@ struct Record {
     display_area: DisplayDto,
     camera: CameraDto,
     presentation: PresentationDto,
+    /// F-300. Present only beside a VOI LUT Sequence item. An explicit
+    /// `null` is refused, as the TypeScript reader refuses it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_binding"
+    )]
+    voi_binding: Option<VoiBindingDto>,
+}
+
+/// A `voiBinding` that is present is a binding: `null` is not one.
+fn present_binding<'de, D>(deserializer: D) -> Result<Option<VoiBindingDto>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    VoiBindingDto::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct VoiBindingDto {
+    index: u32,
+    epoch: u32,
+    /// Decimal digits, see [`decimal_u64`].
+    content: String,
+    center: f32,
+    width: f32,
+    function: FunctionDto,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -581,5 +669,28 @@ mod tests {
         codes.dedup();
         assert_eq!(codes.len(), before);
         assert_eq!(codes.len(), SNAPSHOT_ERRORS.len());
+    }
+
+    /// F-300. The binding's content is canonical decimal digits over the
+    /// whole `u64` range, 2^64 - 1 = 18,446,744,073,709,551,615, and
+    /// nothing else.
+    #[test]
+    fn content_decimals_cover_u64_and_refuse_everything_else() {
+        use super::decimal_u64;
+        assert_eq!(decimal_u64("0"), Some(0));
+        assert_eq!(decimal_u64("9007199254740993"), Some(9_007_199_254_740_993));
+        assert_eq!(decimal_u64("18446744073709551615"), Some(u64::MAX));
+        for refused in [
+            "",
+            "18446744073709551616",
+            "01",
+            "+1",
+            "-1",
+            "1.0",
+            "1e3",
+            " 1",
+        ] {
+            assert_eq!(decimal_u64(refused), None, "{refused:?}");
+        }
     }
 }

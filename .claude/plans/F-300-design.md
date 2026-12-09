@@ -258,8 +258,10 @@ The decode module owns the window choice per frame. The caller owns default vers
 |------------------------------|----------------|----------------------------|-----------------------------|
 | render session, window chain W | `accept_voi_lut(enable 1)` naming the displayed frame | stage 2 becomes the LUT, W is kept as the session's `window_under_lut`, redraw | stale index, epoch or content refuses `Stale`, consumes the slot, chain unchanged, the mask precedent `session.rs:631-640` |
 | LUT installed | `SetWindow` in a batch | the batch is refused whole by `applyPackedBatch`'s applied-count rule | LUT and readback centre and width unchanged |
-| LUT installed | `accept_voi_lut(enable 0)` | `remove_voi_lut` restores `window_under_lut`, redraw | none |
-| LUT installed for frame A | commit of frame B without a LUT | the worker sends `enable 0` before B publishes | A's LUT never draws B |
+| LUT installed | `accept_voi_lut(enable 0)` naming the displayed frame | `remove_voi_lut` restores `window_under_lut`, the frame's cache entry drops its table, redraw | an identity that does not name the displayed frame refuses `Stale`, consumes the slot, the LUT stays |
+| LUT installed for frame A | commit of frame B | the session drops A's LUT at the commit and restores W, B's own LUT, if any, arrives by `accept_voi_lut` after it | A's LUT never draws B, with no worker message |
+| snapshot taken over A's LUT | `restore_snapshot` | the record carries A's identity and W. A displayed: A's LUT installs, bound to A, kept on A's entry. Otherwise the LUT is stripped and W takes its place | a LUT with no binding is never installed: stripped to the window on screen, or the restore refuses |
+| LUT for A, kept on A's cache entry | resident show of A | the session reinstalls A's own LUT from the entry, keeping W | a shown frame with no LUT draws through W |
 | LUT for A | frame B with its own LUT | B's LUT replaces A's, `window_under_lut` keeps W | A's LUT never draws B |
 | decode instance, rules default | a pair-less monochrome frame whose automatic window refuses | `window_source` 3, LINEAR_EXACT, range values | a constant frame records 2 |
 | rules `range` | a frame with a pair | `window_source` 0 | the rule never overrides the file's pair |
@@ -399,5 +401,7 @@ Every question below was answered by the operator, 2026-12-08, S52 design round,
 3. **Default window for a pair-less frame.** Answer: option (a), the library default stays `"auto"` and the port sets `defaultWindow: "range"`. What it changed: item 8, the `StackWorkerOptions` comment, AC17's default check, and F-306's guide text.
 4. **Windowing a frame that carries a VOI LUT.** Answer: option (a), a window command is refused by name while stage 2 is the file's LUT, and a call drops the file's LUT. What it changed: item 9 keeps `Presentation::set_window`'s refusal, AC8 tests it, and F-301 surfaces `voi-lut-active` and its `useFileVoiLut(false)` call, which reaches `accept_voi_lut(enable 0)`.
 5. **Scope against the 2w estimate.** Answer: option (a), the story stays whole. What it changed: slice D stays in, the estimate is 12.5 to 15.5 days with the design round's additions, and the split is listed among the rejected alternatives.
+
+6. **Who binds a VOI LUT to its frame.** Lead decision after slices C and D review pass 1, S3, 2026-12-09: the session, not the worker. A table belongs to its frame. The session keeps an accepted table on the frame's cache entry beside the F-247 mask, reinstalls it on a resident show, and drops any installed table at every commit and every show of a frame without one. `accept_voi_lut(enable 0)` keeps its identity check. A snapshot binds its LUT to the frame it was captured on, review pass 2, D1, and a drop that would leave a LUT installed refuses. What it changed: the state rows above, and AC10's worker-sent `enable 0` is no longer what keeps A's table off B.
 
 Implementation and review: every slice is implemented by a Claude agent and every change is reviewed by a separate Claude agent who is not its author, no GLM (operator, 2026-12-08, S52 design round).

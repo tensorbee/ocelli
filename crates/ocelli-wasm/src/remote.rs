@@ -19,15 +19,25 @@
 //! This module calls it: `StoredPixelDescription::unpack` unpacks,
 //! `ModalityTransform::apply` is stage 1, `ColorTransform::map_into` is
 //! stage 4 with the F-240 ICC subset attached, and the per-frame rescale,
-//! window slots, function and Modality LUT Sequence policy come from
+//! window slots, function and both LUT Sequence items come from
 //! `ocelli_dicom`'s shared frame-presentation resolvers. Nothing here
 //! re-derives a LUT formula.
 //!
+//! F-300. A monochrome frame's Modality LUT Sequence item is stage 1,
+//! built once at stage time into `ModalityTransform`, so its samples leave
+//! this module already through the table and every window the record
+//! carries is in the table's output units, PS3.3 C.11.1. A VOI LUT Sequence
+//! item governs stage 2 over a pair, PS3.3 C.11.2, as `open_frame` decides.
+//! It is not applied here: the record names it with `window_source` 5 and
+//! the item travels beside the samples as the VOI LUT wire, which the
+//! render session installs into its chain. A colour frame carrying either
+//! item is still refused by name, because both stages are monochrome
+//! stages on this route.
+//!
 //! The deliberate policy differences from `ocelli_dicom::open_frame` are
-//! preserved, not merged away: both LUT sequences are refused by name
-//! rather than built into transforms, the first position-paired slot
-//! holding both a centre and a width is selected rather than slot 0, and
-//! empty slots stay in place per PS3.3 C.11.2.1.2.2.
+//! preserved, not merged away: the first position-paired slot holding
+//! both a centre and a width is selected rather than slot 0, and empty
+//! slots stay in place per PS3.3 C.11.2.1.2.2.
 //!
 //! Slot rules mirror `session.rs`'s bulk rules, which this build cannot
 //! link because `session` is render-worker only: one outstanding slot, a
@@ -47,15 +57,18 @@
 //! This row is documented here because the plan's record table does not
 //! name a colour no-window case.
 //!
-//! A monochrome frame whose image's own automatic window refuses is
-//! recorded the same way, with `window_source` 2 and the no-window
-//! disposition: a padding range that cannot be read, PS3.3 C.7.5.1.1.2,
-//! or an automatic window the pool refuses, is the local route's window
-//! refusal and not a frame refusal, so the samples still transfer and a
-//! series or request window the page sends can still draw the frame. The
-//! page wiring that applies a window to such a record is the F-202
-//! browser row that is still to do, so the workers' record validation
-//! still refuses `window_source` 2 until that row lands.
+//! A pair-less monochrome frame whose image's own automatic window
+//! refuses, through a padding range that cannot be read, PS3.3
+//! C.7.5.1.1.2, or an automatic window the pool refuses, is not a frame
+//! refusal. F-300: it records the range window, `window_source` 3,
+//! LINEAR_EXACT over the frame's post-modality minimum and maximum, and
+//! every pair-less monochrome frame records it under the range rule of
+//! [`StagedDecode::set_window_rules`]. A frame whose post-modality values
+//! are all equal forms no window, because LINEAR_EXACT needs `w > 0`, and
+//! is recorded with `window_source` 2 and the no-window disposition, so
+//! the samples still transfer and a series or request window the page
+//! sends can still draw it. The folder viewer's workers admit codes 0 to 2
+//! today, F-300 slice G admits 3 and maps 5 to their `voi-lut` refusal.
 
 // Tag and VR are ocelli-dicom's own public re-exports. Every pixel-chain
 // type is ocelli-pixel's, because the LUT chain exists once, there. This
@@ -72,14 +85,14 @@ use ocelli_codec::{
 use ocelli_core::Stored;
 use ocelli_dicom::{
     DefaultDicomObject, DicomwebSource, DispatchPath, DisplayAspectSource, DisplayAspectStatus,
-    ExpectedInstanceIdentity, FrameDisplayAspect, FrameMaskOutcome, FramePresentationError,
-    FunctionalGroupSource, MetadataSet, MetadataValue, MultiframeMetadata, OverlayReason,
-    ParsedDicom, PixelDataEdit, PixelValueLengths, RecordedPixel, SourceBatch, SourceError,
-    SourceResponseKind, SourceResponseLimits, Tag, VR, first_usable_window_index,
-    frame_display_aspect, frame_has_modality_lut_sequence, frame_presentation_mask, frame_rescale,
-    frame_voi_function, frame_window_slots, group_has, has_icc_profile, icc_profile,
-    instance_identity, metadata_rows_json_parsed_with_pixel_lengths, palette_color_lut,
-    project_metadata, requested_instance_identity,
+    ExpectedInstanceIdentity, FrameDisplayAspect, FrameLutIndex, FrameMaskOutcome,
+    FramePresentationError, FunctionalGroupSource, MetadataSet, MetadataValue, MultiframeMetadata,
+    OverlayReason, ParsedDicom, PixelDataEdit, PixelValueLengths, RecordedPixel, SourceBatch,
+    SourceError, SourceResponseKind, SourceResponseLimits, Tag, VR, first_usable_window_index,
+    frame_display_aspect, frame_lut_tables, frame_presentation_mask, frame_rescale,
+    frame_voi_function, frame_window_slots, has_icc_profile, icc_profile, instance_identity,
+    metadata_rows_json_parsed_with_pixel_lengths, palette_color_lut, project_metadata,
+    requested_instance_identity,
 };
 #[cfg(any(test, not(target_arch = "wasm32")))]
 use ocelli_dicom::{
@@ -87,10 +100,10 @@ use ocelli_dicom::{
 };
 use ocelli_pixel::{
     ByteOrder, ColorTransform, DecodedLayout, DecodedPhotometric, DisplayScale, IccError,
-    IccProfile, IccTransform, ImageDimensions, ModalityTransform, PhotometricInterpretation,
-    PixelDataEncoding, PixelRepresentation, PlanarConfiguration, PresentationMask, Rgb,
-    SampleLayout, StoredBits, StoredPixelDescription, StoredRange, VoiFunction, WindowPreset,
-    auto_window,
+    IccProfile, IccTransform, ImageDimensions, LutDescriptor, ModalityTransform,
+    PhotometricInterpretation, PixelDataEncoding, PixelRepresentation, PlanarConfiguration,
+    PresentationMask, Rgb, SampleLayout, StoredBits, StoredPixelDescription, StoredRange,
+    VoiFunction, WindowPreset, auto_window, range_window,
 };
 
 /// 64 MiB, the same bound the render session's bulk slot applies. A larger
@@ -104,12 +117,26 @@ pub const FACTS_BYTES: usize = 76;
 /// The record's `window_index` when no stored pair was selected.
 pub const AUTO_WINDOW_INDEX: u32 = 0xffff_ffff;
 
-/// The record's `window_source` when the image's own automatic window was
-/// refused: the local route's window refusal, `PreviewError::Window`,
-/// carried by name so the page can still apply a series or request window
-/// to the transferred samples. The record's centre and width then carry
-/// the no-window disposition, centre 0 and width 0.
+/// The record's `window_source` when no window could be formed for a
+/// pair-less monochrome frame: neither the rule's computed window nor the
+/// range window, F-300, which a frame of equal values cannot form. Carried
+/// by name so the page can still apply a series or request window to the
+/// transferred samples. The record's centre and width then carry the
+/// no-window disposition, centre 0 and width 0.
 pub const REFUSED_AUTO_WINDOW_SOURCE: u32 = 2;
+
+/// F-300. The record's `window_source` for the range window, the
+/// minimum-to-maximum window over the frame's post-modality values drawn
+/// LINEAR_EXACT, `ocelli_pixel::range_window`. Written for a pair-less
+/// monochrome frame whose automatic window refuses, and for every pair-less
+/// monochrome frame under the range rule of [`StagedDecode::set_window_rules`].
+pub const RANGE_WINDOW_SOURCE: u32 = 3;
+
+/// F-300. The record's `window_source` when the frame's VOI LUT Sequence
+/// item governs stage 2, PS3.3 C.11.2. The record then carries no window,
+/// centre 0 and width 0, and the item travels as the VOI LUT wire,
+/// [`StagedDecode::voi_lut_ptr`]. Code 4 is reserved for F-303.
+pub const VOI_LUT_WINDOW_SOURCE: u32 = 5;
 
 /// F-247. The facts record's presentation notice code, written to the
 /// reserved u32 at offset 72. The closed vocabulary mirrors the local
@@ -147,8 +174,17 @@ fn mask_wire_max(pixels: usize) -> Option<usize> {
     let planes = plane.checked_mul(2)?;
     MASK_HEADER_BYTES.checked_add(planes)
 }
-const FRAME_VOI_LUT_SEQUENCE: Tag = Tag(0x0028, 0x9132);
-const VOI_LUT_SEQUENCE: Tag = Tag(0x0028, 0x3010);
+
+/// F-300. The VOI LUT wire's header length: u32 declared entry count, i32
+/// first mapped value, u32 bits per entry and u32 entry count `n`, then `n`
+/// little-endian f32 entries.
+pub const VOI_LUT_HEADER_BYTES: usize = 16;
+
+/// F-300. The VOI LUT wire's length for an item of `entries` values,
+/// checked. 65,536 entries, the most a descriptor can declare, is 262,160.
+fn voi_wire_len(entries: usize) -> Option<usize> {
+    VOI_LUT_HEADER_BYTES.checked_add(entries.checked_mul(4)?)
+}
 
 /// Facts record field offsets, in bytes. The two `u64` fields at 52 and 60
 /// are not 8-aligned, which is why the record is written bytewise and never
@@ -201,11 +237,13 @@ pub enum RemoteError {
     ReconstructionBusy,
     /// The requested frame index is outside the declared frame count.
     Frame,
-    /// A VOI LUT Sequence is present, so windowing is refused,
-    /// PS3.3 C.11.2.1.2.2.
+    /// A colour frame carries a VOI LUT Sequence, PS3.3 C.11.2, which this
+    /// route's colour surface cannot apply, F-300. A monochrome frame's item
+    /// is applied by the render session instead.
     VoiLut,
-    /// A Modality LUT Sequence is present, so rescale is refused,
-    /// PS3.3 C.11.1.
+    /// A colour frame carries a Modality LUT Sequence, PS3.3 C.11.1, which
+    /// this route's colour surface cannot apply, F-300. A monochrome
+    /// frame's item is stage 1 here.
     ModalityLut,
     /// An image attribute is missing, malformed, or unusable under this
     /// route's policy, including a half rescale pair and an unknown
@@ -373,7 +411,12 @@ struct CachedWindow {
 
 #[derive(Clone, Copy)]
 struct CachedFrameMetadata {
-    sequences: Result<(), RemoteError>,
+    /// F-300. The frame's Modality LUT Sequence item, as an index into
+    /// [`FrameMetadataCache::modality_luts`], or the resolver's refusal.
+    modality_lut: Result<Option<usize>, RemoteError>,
+    /// F-300. The frame's VOI LUT Sequence item, as an index into
+    /// [`FrameMetadataCache::voi_luts`], or the resolver's refusal.
+    voi_lut: Result<Option<usize>, RemoteError>,
     window: Result<Option<CachedWindow>, RemoteError>,
     rescale: Result<(f32, f32), RemoteError>,
     aspect: Result<FrameDisplayAspect, RemoteError>,
@@ -382,18 +425,33 @@ struct CachedFrameMetadata {
 struct FrameMetadataCache {
     common: CachedFrameMetadata,
     per_frame: Vec<CachedFrameMetadata>,
+    /// F-300. Stage 1 for each distinct Modality LUT Sequence item, built
+    /// once at stage time so a decode borrows it and clones no table.
+    modality_luts: Vec<ModalityTransform>,
+    /// F-300. Each distinct VOI LUT Sequence item, the wire's source.
+    voi_luts: Vec<LutDescriptor>,
+    /// F-300. The largest VOI LUT wire any frame of this instance writes,
+    /// 0 when no frame carries an item.
+    voi_wire_max: usize,
 }
 
-fn resolve_frame_metadata(multi: &MultiframeMetadata<'_>, frame: usize) -> CachedFrameMetadata {
-    let sequences = (|| {
-        if group_has(multi, frame, FRAME_VOI_LUT_SEQUENCE, VOI_LUT_SEQUENCE)? {
-            return Err(RemoteError::VoiLut);
-        }
-        if frame_has_modality_lut_sequence(multi, frame)? {
-            return Err(RemoteError::ModalityLut);
-        }
-        Ok(())
-    })();
+/// Resolve one frame's presentation attributes at stage time.
+///
+/// F-300. The frame's LUT Sequence items come from `ocelli_dicom`'s
+/// `frame_lut_tables`, read once for the instance, as indexes into the
+/// distinct tables it kept. A malformed item is the frame's own `attribute`
+/// refusal.
+fn resolve_frame_metadata(
+    multi: &MultiframeMetadata<'_>,
+    frame: usize,
+    luts: Option<&FrameLutIndex>,
+) -> CachedFrameMetadata {
+    let (modality_lut, voi_lut) = luts.map_or((Ok(None), Ok(None)), |index| {
+        (
+            index.modality.map_err(map_frame_presentation),
+            index.voi.map_err(map_frame_presentation),
+        )
+    });
     let window = (|| {
         let (centers, widths) = frame_window_slots(multi, frame).map_err(map_frame_presentation)?;
         if !centers.is_empty() && centers.len() != widths.len() {
@@ -413,7 +471,8 @@ fn resolve_frame_metadata(multi: &MultiframeMetadata<'_>, frame: usize) -> Cache
         }
     })();
     CachedFrameMetadata {
-        sequences,
+        modality_lut,
+        voi_lut,
         window,
         rescale: frame_rescale(multi, frame).map_err(map_frame_presentation),
         aspect: frame_display_aspect(multi, frame).map_err(map_frame_presentation),
@@ -423,6 +482,7 @@ fn resolve_frame_metadata(multi: &MultiframeMetadata<'_>, frame: usize) -> Cache
 fn cache_frame_metadata(
     metadata: &MetadataSet,
     multi: &MultiframeMetadata<'_>,
+    signed: bool,
 ) -> Result<FrameMetadataCache, RemoteError> {
     // Allocate from actual parsed items, never from an unbacked Number of
     // Frames declaration. Without per-frame items, every frame resolves
@@ -457,12 +517,34 @@ fn cache_frame_metadata(
     {
         return Err(RemoteError::TooLarge);
     }
+    // F-300. Every frame's LUT items, each distinct table read once, the
+    // tables bounded together by the staged byte bound. Frame 0 also
+    // answers the common record.
+    let luts =
+        frame_lut_tables(multi, count.max(1), signed, limit).map_err(|_| RemoteError::TooLarge)?;
+    let common = resolve_frame_metadata(multi, 0, luts.frames.first());
     for frame in 0..count {
-        per_frame.push(resolve_frame_metadata(multi, frame));
+        per_frame.push(resolve_frame_metadata(multi, frame, luts.frames.get(frame)));
+    }
+    let mut voi_wire_max = 0_usize;
+    for lut in &luts.voi {
+        voi_wire_max =
+            voi_wire_max.max(voi_wire_len(lut.entry_count()).ok_or(RemoteError::TooLarge)?);
+    }
+    // PS3.3 C.11.1, the sequence wins over Rescale Slope and Rescale
+    // Intercept, so no rescale is passed beside it.
+    let mut modality_luts = Vec::new();
+    for lut in luts.modality {
+        modality_luts.push(
+            ModalityTransform::new(Some(lut), None, None).map_err(|_| RemoteError::Attribute)?,
+        );
     }
     Ok(FrameMetadataCache {
-        common: resolve_frame_metadata(multi, 0),
+        common,
         per_frame,
+        modality_luts,
+        voi_luts: luts.voi,
+        voi_wire_max,
     })
 }
 
@@ -535,6 +617,18 @@ struct Staged {
     mask_address: u32,
     /// The last decode's mask wire length, 0 when the frame has no mask.
     mask_len: u32,
+    /// F-300. The VOI LUT wire's buffer, reserved at this instance's first
+    /// decode of a frame that carries an item, to the largest item's wire
+    /// length, and written per decode. An instance with no item retains no
+    /// buffer, the F-247 mask wire's rule.
+    voi_wire: Vec<u8>,
+    /// The VOI LUT buffer's write address, fixed when it is reserved.
+    voi_address: u32,
+    /// The last decode's VOI LUT wire length, 0 when the frame has no item.
+    voi_len: u32,
+    /// F-300. Modality (0008,0060) as stored, trimmed, or empty when absent
+    /// or not one value, read once at stage time for [`StagedDecode::stage_modality`].
+    modality: String,
     /// Private fixed wire, allocated once with this source.
     aspect_wire: Box<[u8; 32]>,
     aspect_address: u32,
@@ -606,6 +700,22 @@ pub struct StagedDecode {
     next_address: u32,
     /// Ticket counter, never 0.
     next_ticket: u32,
+    /// F-300. The default-window rule [`Self::set_window_rules`] stored, for
+    /// every later decode of this route, whatever is staged.
+    window_rule: WindowRule,
+}
+
+/// F-300. Which computed window a pair-less monochrome frame records.
+///
+/// A frame's own Window Center and Window Width pair, and its VOI LUT
+/// Sequence item, always win over either rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowRule {
+    /// The automatic window, falling back to the range window when the
+    /// automatic window refuses. The library default.
+    Auto,
+    /// The range window for every pair-less monochrome frame.
+    Range,
 }
 
 impl StagedDecode {
@@ -625,6 +735,7 @@ impl StagedDecode {
             #[cfg(not(target_arch = "wasm32"))]
             next_address: 0,
             next_ticket: 0,
+            window_rule: WindowRule::Auto,
         }
     }
 
@@ -856,12 +967,19 @@ impl StagedDecode {
         let path = parsed.transfer_syntax().dispatch_path();
         let uid = parsed.transfer_syntax().uid().to_owned();
 
-        let is_ct = metadata
+        let modality = metadata
             .get(Tag(0x0008, 0x0060))
             .and_then(|element| element.semantic_text())
-            .is_some_and(|values| matches!(values.as_slice(), [value] if *value == "CT"));
+            .and_then(|values| match values.as_slice() {
+                [value] => Some((*value).to_owned()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let is_ct = modality == "CT";
         let prepared = prepare_instance(&metadata, object, path, &uid)?;
-        let frame_metadata = cache_frame_metadata(&metadata, &multi)?;
+        let signed =
+            prepared.description.bits.pixel_representation() == PixelRepresentation::Signed;
+        let frame_metadata = cache_frame_metadata(&metadata, &multi, signed)?;
         let encoded = decode_support::cache_encoded_frames(&parsed, multi.frame_count())
             .map_err(map_codec_support);
         let native_words =
@@ -918,6 +1036,10 @@ impl StagedDecode {
             mask_wire: Vec::new(),
             mask_address: 0,
             mask_len: 0,
+            voi_wire: Vec::new(),
+            voi_address: 0,
+            voi_len: 0,
+            modality,
             aspect_wire: Box::new([0; 32]),
             aspect_address: 0,
             aspect_ready: false,
@@ -1259,17 +1381,20 @@ impl StagedDecode {
     ///
     /// The kept identity is re-checked against the requested triple before
     /// the codec runs, the frame index is checked against the kept frame
-    /// count, both LUT sequences are refused by name through the shared
-    /// resolvers, and the frame is decoded, unpacked and mapped into the
-    /// pre-sized sample buffer. The facts record is written bytewise at the
-    /// approved offsets. No route-owned buffer is allocated here.
+    /// count, a colour frame carrying a LUT sequence is refused by name,
+    /// and the frame is decoded, unpacked and mapped into the pre-sized
+    /// sample buffer. The facts record is written bytewise at the approved
+    /// offsets, and a frame's VOI LUT item into the VOI LUT wire. No
+    /// route-owned buffer is allocated here, except the VOI LUT wire's one
+    /// reservation at the first decode of a frame that carries an item.
     ///
     /// Returns the sample byte length.
     ///
     /// # Errors
     ///
     /// [`RemoteError::WrongUid`], [`RemoteError::Frame`],
-    /// [`RemoteError::VoiLut`], [`RemoteError::ModalityLut`],
+    /// [`RemoteError::VoiLut`] and [`RemoteError::ModalityLut`] for a
+    /// colour frame,
     /// [`RemoteError::UnsupportedSyntax`], [`RemoteError::Decode`], or
     /// [`RemoteError::Attribute`], each preserving the staged instance.
     /// [`RemoteError::ReconstructionBusy`] also preserves the last decoded
@@ -1319,9 +1444,22 @@ impl StagedDecode {
                 .get(frame_index)
                 .ok_or(RemoteError::Frame)?
         };
-        // Preserve the caller's original sequence refusal ordering before
-        // any decode, while retaining resolution at stage time.
-        presentation.sequences?;
+        // The LUT items resolved at stage time. A malformed item refuses
+        // before any decode, the order the by-name refusals had. Stage 1 and
+        // stage 2 are monochrome stages on this route and a colour frame has
+        // no window, D-29, so a colour frame that carries either item is
+        // still refused by name rather than drawn without it.
+        let modality_lut = presentation.modality_lut?;
+        let voi_lut = presentation.voi_lut?;
+        if staged.kind == SampleKind::Colour {
+            if voi_lut.is_some() {
+                return Err(RemoteError::VoiLut);
+            }
+            if modality_lut.is_some() {
+                return Err(RemoteError::ModalityLut);
+            }
+        }
+        let window_rule = self.window_rule;
         let encoded = staged.encoded.as_ref().map_err(|error| *error)?;
 
         // Decode the named frame into the pre-sized one-frame buffer.
@@ -1368,21 +1506,46 @@ impl StagedDecode {
         let columns = columns_u;
         let sample_len = kind.sample_bytes(pixels).ok_or(RemoteError::Attribute)?;
 
-        let window = presentation.window?;
+        // A VOI LUT item governs stage 2 over any pair, PS3.3 C.11.2 and
+        // `open_frame`'s own rule, so the pair is not read for that frame.
+        let window = if voi_lut.is_some() {
+            None
+        } else {
+            presentation.window?
+        };
 
-        match kind {
-            SampleKind::Monochrome => {
-                // Stage 1, from the frame's own rescale, PS3.3 C.11.1.
+        // Stage 1 for a monochrome frame, PS3.3 C.11.1: the frame's Modality
+        // LUT Sequence item when it has one, built once at stage time, which
+        // wins over Rescale Slope and Rescale Intercept, otherwise the
+        // frame's own rescale. `None` for colour.
+        let rescaled;
+        let modality: Option<&ModalityTransform> = match (kind, modality_lut) {
+            (SampleKind::Monochrome, Some(at)) => Some(
+                staged
+                    .frame_metadata
+                    .modality_luts
+                    .get(at)
+                    .ok_or(RemoteError::Attribute)?,
+            ),
+            (SampleKind::Monochrome, None) => {
                 let (slope, intercept) = presentation.rescale?;
-                let transform = ModalityTransform::new(None, Some(slope), Some(intercept))
+                rescaled = ModalityTransform::new(None, Some(slope), Some(intercept))
                     .map_err(|_| RemoteError::Attribute)?;
+                Some(&rescaled)
+            }
+            (SampleKind::Colour, _) => None,
+        };
+
+        match (kind, modality) {
+            (SampleKind::Monochrome, Some(transform)) => {
                 write_modality_samples(
                     staged.stored_scratch.as_slice(),
-                    &transform,
+                    transform,
                     &mut staged.samples,
                 )?;
             }
-            SampleKind::Colour => {
+            (SampleKind::Monochrome, None) => return Err(RemoteError::Attribute),
+            (SampleKind::Colour, _) => {
                 // Stage 4, built once at stage time with the F-240 ICC
                 // subset attached. No modality transform is applied to
                 // colour samples.
@@ -1398,10 +1561,21 @@ impl StagedDecode {
             }
         }
 
-        // The window the record carries: the frame's own usable pair, or the
-        // automatic window over this frame's own samples, or the colour
-        // no-window form documented at the top of this module.
-        let (center, width, fn_code, window_source, window_index) = if let Some(window) = window {
+        // The window the record carries: the frame's VOI LUT item, the
+        // frame's own usable pair, a computed window over this frame's own
+        // samples, or the colour no-window form documented at the top of
+        // this module.
+        let (center, width, fn_code, window_source, window_index) = if voi_lut.is_some() {
+            // F-300. The item travels as the VOI LUT wire below and the
+            // record carries no window, PS3.3 C.11.2.
+            (
+                0.0,
+                0.0,
+                WINDOW_FN_LINEAR,
+                VOI_LUT_WINDOW_SOURCE,
+                AUTO_WINDOW_INDEX,
+            )
+        } else if let Some(window) = window {
             (
                 window.center,
                 window.width,
@@ -1409,32 +1583,18 @@ impl StagedDecode {
                 0_u32,
                 window.index,
             )
-        } else if kind == SampleKind::Monochrome {
-            // PS3.3 C.11.2.1.3.2, the automatic window over this frame's
-            // own samples, `window_fn` LINEAR_EXACT and `window_source` 1.
-            // The stored scratch is already unpacked for the samples, so
-            // the window reads it and materialises only its own pool of at
-            // most 2^20 values, nothing proportional to the frame.
-            let (slope, intercept) = presentation.rescale?;
-            let transform = ModalityTransform::new(None, Some(slope), Some(intercept))
-                .map_err(|_| RemoteError::Attribute)?;
-            // PS3.3 C.7.5.1.1.2, the padding range left out, exactly as the
-            // local route's automatic window leaves it out. A padding range
-            // that cannot be read, or an automatic window the pool refuses,
-            // refuses only this image's own window, the local route's
-            // window refusal, and the record names it with `window_source`
-            // 2 and the no-window disposition. The samples still transfer,
-            // so a series or request window the page sends can still draw
-            // the frame.
-            match staged.padding.and_then(|padding| {
-                auto_window(&staged.stored_scratch, &transform, padding)
-                    .map_err(|_| RemoteError::Attribute)
-            }) {
-                Ok(auto) => (
-                    auto.center,
-                    auto.width,
+        } else if let Some(transform) = modality {
+            // F-300. The range window, `window_source` 3, LINEAR_EXACT,
+            // PS3.3 C.11.2.1.3.2, over the values stage 1 wrote. A frame
+            // whose values are all equal forms no window, because
+            // LINEAR_EXACT needs `w > 0`, and records the no-window
+            // disposition, `window_source` 2.
+            let ranged = || match range_window(&staged.stored_scratch, transform) {
+                Ok(range) => (
+                    range.center,
+                    range.width,
                     WINDOW_FN_LINEAR_EXACT,
-                    1_u32,
+                    RANGE_WINDOW_SOURCE,
                     AUTO_WINDOW_INDEX,
                 ),
                 Err(_) => (
@@ -1444,6 +1604,33 @@ impl StagedDecode {
                     REFUSED_AUTO_WINDOW_SOURCE,
                     AUTO_WINDOW_INDEX,
                 ),
+            };
+            match window_rule {
+                WindowRule::Range => ranged(),
+                // PS3.3 C.11.2.1.3.2, the automatic window over this
+                // frame's own samples, `window_fn` LINEAR_EXACT and
+                // `window_source` 1. The stored scratch is already unpacked
+                // for the samples, so the window reads it and materialises
+                // only its own pool of at most 2^20 values, nothing
+                // proportional to the frame. The padding range is left
+                // out, PS3.3 C.7.5.1.1.2, exactly as the local route's
+                // automatic window leaves it out. A padding range that
+                // cannot be read, or an automatic window the pool refuses,
+                // refuses only this image's own automatic window, and the
+                // frame falls back to the range window.
+                WindowRule::Auto => match staged.padding.and_then(|padding| {
+                    auto_window(&staged.stored_scratch, transform, padding)
+                        .map_err(|_| RemoteError::Attribute)
+                }) {
+                    Ok(auto) => (
+                        auto.center,
+                        auto.width,
+                        WINDOW_FN_LINEAR_EXACT,
+                        1_u32,
+                        AUTO_WINDOW_INDEX,
+                    ),
+                    Err(_) => ranged(),
+                },
             }
         } else {
             (0.0, 0.0, WINDOW_FN_LINEAR, 1_u32, AUTO_WINDOW_INDEX)
@@ -1499,6 +1686,34 @@ impl StagedDecode {
             }
             None => 0_u32,
         };
+        // F-300. The frame's VOI LUT item as the wire, written into the
+        // buffer reserved at this instance's first decode of a frame that
+        // carries one, to the largest item's length, and never grown, so
+        // the address taken at the reservation stays the write address.
+        let voi_len = match voi_lut {
+            Some(at) => {
+                let lut = staged
+                    .frame_metadata
+                    .voi_luts
+                    .get(at)
+                    .ok_or(RemoteError::Attribute)?;
+                if staged.voi_address == 0 {
+                    staged.voi_wire = vec![0_u8; staged.frame_metadata.voi_wire_max];
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        staged.voi_address = buffer_address(staged.voi_wire.as_slice());
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        self.next_address = next_nonzero(self.next_address);
+                        staged.voi_address = self.next_address;
+                    }
+                }
+                let written = write_voi_wire(lut, &mut staged.voi_wire)?;
+                u32::try_from(written).map_err(|_| RemoteError::Attribute)?
+            }
+            None => 0_u32,
+        };
         let series_id = ContentId::of(staged.expected.series_uid.as_bytes(), &[], &[]).0;
         let columns_u32 = staged.description.dimensions.columns();
         let rows_u32 = staged.description.dimensions.rows();
@@ -1528,7 +1743,95 @@ impl StagedDecode {
             presentation_code,
         );
         staged.mask_len = mask_len;
+        staged.voi_len = voi_len;
         Ok(sample_len_u32)
+    }
+
+    /// F-300. Store the window rules for every later decode on this route,
+    /// whatever is staged then.
+    ///
+    /// `default_rule` 0 is the automatic window, falling back to the range
+    /// window when it refuses, the library default. 1 is the range window
+    /// for every pair-less monochrome frame. A frame's own pair and its VOI
+    /// LUT item always win over either rule. The three `pt_` parameters are
+    /// F-303's PET window and are read only once `pt_enabled` 1 is admitted,
+    /// so the export's shape never changes after publication.
+    ///
+    /// Returns 1 when the rules are stored, and 0, with the previous rules
+    /// kept, for a `default_rule` other than 0 or 1 or a `pt_enabled` other
+    /// than 0. A repeated identical call answers 1 and changes nothing.
+    #[must_use]
+    pub fn set_window_rules(
+        &mut self,
+        default_rule: u32,
+        pt_enabled: u32,
+        pt_upper: f64,
+        pt_sample_target: u32,
+        pt_min_count: u32,
+    ) -> u32 {
+        // F-303 reads these. Until then only `pt_enabled` 0 is admitted, so
+        // they are named and not stored.
+        let _ = (pt_upper, pt_sample_target, pt_min_count);
+        let rule = match default_rule {
+            0 => WindowRule::Auto,
+            1 => WindowRule::Range,
+            _ => return 0,
+        };
+        if pt_enabled != 0 {
+            return 0;
+        }
+        self.window_rule = rule;
+        1
+    }
+
+    /// F-300. The staged image's Modality (0008,0060), trimmed of its
+    /// padding, PS3.5 6.2, or the empty string when it is absent or not
+    /// exactly one value.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::NotStaged`] when nothing is staged and
+    /// [`RemoteError::NotImage`] for a staged waveform.
+    pub fn stage_modality(&self) -> Result<&str, RemoteError> {
+        match &self.staged {
+            Some(StagedSource::Image(staged)) => Ok(staged.modality.as_str()),
+            Some(StagedSource::Waveform(_)) => Err(RemoteError::NotImage),
+            None => Err(RemoteError::NotStaged),
+        }
+    }
+
+    /// F-300. The write address of the reserved VOI LUT wire, 0 until a
+    /// decode of a frame that carries an item reserves it, or when nothing
+    /// is staged. The length is [`Self::voi_lut_len`].
+    #[must_use]
+    pub const fn voi_lut_ptr(&self) -> u32 {
+        match &self.staged {
+            Some(StagedSource::Image(staged)) => staged.voi_address,
+            _ => 0,
+        }
+    }
+
+    /// F-300. The last decode's VOI LUT wire length, 0 when that frame has
+    /// no item.
+    #[must_use]
+    pub const fn voi_lut_len(&self) -> u32 {
+        match &self.staged {
+            Some(StagedSource::Image(staged)) => staged.voi_len,
+            _ => 0,
+        }
+    }
+
+    /// F-300. The last decode's VOI LUT wire, or an empty slice when that
+    /// frame has no item, for a native test.
+    #[must_use]
+    pub fn voi_lut(&self) -> &[u8] {
+        match self.staged.as_ref().and_then(StagedSource::image) {
+            Some(staged) if staged.voi_len > 0 => {
+                let end = usize::try_from(staged.voi_len).unwrap_or(0);
+                staged.voi_wire.get(..end).unwrap_or(&[])
+            }
+            _ => &[],
+        }
     }
 
     /// The write address of the pre-sized sample buffer, or 0 when none.
@@ -2132,6 +2435,35 @@ fn write_rgb_samples(rgb: &[Rgb], samples: &mut [u8]) -> Result<(), RemoteError>
     Ok(())
 }
 
+/// F-300. Write one VOI LUT item as the wire into the reserved buffer and
+/// return the written length.
+///
+/// Little-endian `[u32 declared_entry_count][i32 first_mapped][u32 bits]
+/// [u32 n][f32; n]`. The declared count is the descriptor's first value as
+/// stored, where 0 means 65,536, PS3.3 C.11.2.1.1, and the entries are
+/// [`LutDescriptor::values`], so the render session rebuilds the item
+/// through `LutDescriptor::new` with no integer cast on either side.
+fn write_voi_wire(lut: &LutDescriptor, wire: &mut [u8]) -> Result<usize, RemoteError> {
+    let values = lut.values();
+    let len = voi_wire_len(values.len()).ok_or(RemoteError::Attribute)?;
+    let count = u32::try_from(values.len()).map_err(|_| RemoteError::Attribute)?;
+    let out = wire.get_mut(..len).ok_or(RemoteError::Attribute)?;
+    let (header, entries) = out.split_at_mut(VOI_LUT_HEADER_BYTES);
+    let fields = [
+        u32::from(lut.declared_entry_count()).to_le_bytes(),
+        lut.first_mapped_input().to_le_bytes(),
+        u32::from(lut.bits_per_entry()).to_le_bytes(),
+        count.to_le_bytes(),
+    ];
+    for (slot, field) in header.chunks_exact_mut(4).zip(fields) {
+        slot.copy_from_slice(&field);
+    }
+    for (slot, value) in entries.chunks_exact_mut(4).zip(values) {
+        slot.copy_from_slice(&value.to_le_bytes());
+    }
+    Ok(len)
+}
+
 /// The VOI LUT Function's record code.
 const fn function_code(function: VoiFunction) -> u32 {
     match function {
@@ -2410,11 +2742,16 @@ mod exports {
             let Ok(mut staged) = slot.try_borrow_mut() else {
                 return None;
             };
-            if staged.is_none() {
-                *staged = Some(StagedDecode::new());
-            }
-            staged.as_mut().map(body)
+            Some(body(route(&mut staged)))
         })
+    }
+
+    /// The route, created on first use. One out-of-line copy, so the
+    /// route's initialiser is not repeated inside every export's `with`,
+    /// which keeps the decode module's growth down, F-300.
+    #[inline(never)]
+    fn route(staged: &mut Option<StagedDecode>) -> &mut StagedDecode {
+        staged.get_or_insert_with(StagedDecode::new)
     }
 
     fn refused(error: RemoteError) -> String {
@@ -2571,6 +2908,49 @@ mod exports {
         with(|staged| staged.decode_staged(frame, study, series, instance))
             .ok_or_else(|| refused(RemoteError::WrongUid))?
             .map_err(refused)
+    }
+
+    /// F-300. 1 when the rules are stored, 0 when refused with the previous
+    /// rules kept. F-300 admits `pt_enabled` 0 only, F-303 admits 1.
+    #[wasm_bindgen(js_name = set_window_rules)]
+    pub fn set_window_rules(
+        default_rule: u32,
+        pt_enabled: u32,
+        pt_upper: f64,
+        pt_sample_target: u32,
+        pt_min_count: u32,
+    ) -> u32 {
+        with(|staged| {
+            staged.set_window_rules(
+                default_rule,
+                pt_enabled,
+                pt_upper,
+                pt_sample_target,
+                pt_min_count,
+            )
+        })
+        .unwrap_or(0)
+    }
+
+    /// F-300. The staged image's Modality as trimmed text, empty when absent.
+    #[wasm_bindgen(js_name = stage_modality)]
+    pub fn stage_modality() -> Result<String, String> {
+        with(|staged| staged.stage_modality().map(str::to_owned))
+            .ok_or_else(|| refused(RemoteError::NotStaged))?
+            .map_err(refused)
+    }
+
+    /// F-300. The VOI LUT wire's write address, 0 before any decode of a
+    /// frame that carries an item.
+    #[wasm_bindgen(js_name = voi_lut_ptr)]
+    pub fn voi_lut_ptr() -> u32 {
+        with(|staged| staged.voi_lut_ptr()).unwrap_or(0)
+    }
+
+    /// F-300. The last decode's VOI LUT wire length, 0 without an item.
+    #[wasm_bindgen(js_name = voi_lut_len)]
+    pub fn voi_lut_len() -> u32 {
+        with(|staged| staged.voi_lut_len()).unwrap_or(0)
     }
 
     #[wasm_bindgen(js_name = sample_ptr)]
