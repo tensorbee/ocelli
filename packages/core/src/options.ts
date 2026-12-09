@@ -23,6 +23,7 @@ import type { KeyObjectRequest } from "./tid2010.js";
 import type { VideoSourceOptions, VideoDicomwebRequest } from "./video.js";
 import type {
   FrameSource,
+  PercentileWindowRule,
   StackFetchOptions,
   StackModuleUrls,
   StackWorkerOptions,
@@ -270,12 +271,25 @@ export const STACK_WORKER_OPTION_KEYS = [
   "modules",
   "decodeWorkers",
   "defaultWindow",
+  "ptWindow",
   "decodeWorker",
   "fetch",
 ] as const satisfies readonly (keyof StackWorkerOptions)[];
 
 type MissingStackWorker = Exclude<keyof StackWorkerOptions, (typeof STACK_WORKER_OPTION_KEYS)[number]>;
 const stackWorkerComplete: [MissingStackWorker] extends [never] ? true : never = true;
+
+export const PERCENTILE_WINDOW_RULE_KEYS = [
+  "upper",
+  "sampleTarget",
+  "minCount",
+] as const satisfies readonly (keyof PercentileWindowRule)[];
+
+type MissingPercentileWindowRule = Exclude<
+  keyof PercentileWindowRule,
+  (typeof PERCENTILE_WINDOW_RULE_KEYS)[number]
+>;
+const percentileWindowRuleComplete: [MissingPercentileWindowRule] extends [never] ? true : never = true;
 
 export const STACK_MODULE_URL_KEYS = [
   "render",
@@ -320,6 +334,7 @@ export const OPTION_LISTS_COMPLETE =
   videoSourceComplete &&
   videoDicomwebRequestComplete &&
   stackWorkerComplete &&
+  percentileWindowRuleComplete &&
   stackModuleUrlsComplete &&
   stackFetchComplete &&
   frameSourceComplete;
@@ -342,6 +357,7 @@ export const OPTION_KEY_LISTS: Readonly<Record<string, readonly string[]>> = {
   VideoSourceOptions: VIDEO_SOURCE_OPTION_KEYS,
   VideoDicomwebRequest: VIDEO_DICOMWEB_REQUEST_KEYS,
   StackWorkerOptions: STACK_WORKER_OPTION_KEYS,
+  PercentileWindowRule: PERCENTILE_WINDOW_RULE_KEYS,
   StackModuleUrls: STACK_MODULE_URL_KEYS,
   StackFetchOptions: STACK_FETCH_OPTION_KEYS,
   FrameSource: FRAME_SOURCE_KEYS,

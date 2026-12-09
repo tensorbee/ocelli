@@ -130,6 +130,7 @@ function optionTypeNames(): string[] {
   const found = new Set<string>([
     "FrameCommitMeta",
     "FrameSource",
+    "PercentileWindowRule",
     "RenderedSecondaryCapture",
     "StackFrameKey",
     "StackModuleUrls",

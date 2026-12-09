@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { OcelliError } from "./ocelli-error.js";
 import {
+  INCUMBENT_PET_WINDOW,
   connectStackRenderWorker,
   openStackDecodePool,
   postStackFetch,
@@ -144,6 +145,76 @@ describe("F-300 AC17, the pool's options", () => {
     expect(render.messages[0]?.data).toEqual({ kind: "start", module: MODULES.render });
     pool.close();
     expectCode(() => startStackRenderWorker(pool, () => recordedWorker()), "InvalidOptions");
+  });
+});
+
+describe("F-303 AC13, the ptWindow option", () => {
+  const rule = { upper: 0.995, sampleTarget: 200_000, minCount: 10 };
+  for (const [name, ptWindow, code] of [
+    ["upper 0", { ...rule, upper: 0 }, "InvalidValue"],
+    ["upper 1.5", { ...rule, upper: 1.5 }, "InvalidValue"],
+    ["upper NaN", { ...rule, upper: Number.NaN }, "InvalidValue"],
+    ["upper Infinity", { ...rule, upper: Number.POSITIVE_INFINITY }, "InvalidValue"],
+    ["upper as text", { ...rule, upper: "0.995" }, "InvalidValue"],
+    ["sampleTarget 0", { ...rule, sampleTarget: 0 }, "InvalidValue"],
+    ["sampleTarget 2.5", { ...rule, sampleTarget: 2.5 }, "InvalidValue"],
+    ["sampleTarget 2^32", { ...rule, sampleTarget: 2 ** 32 }, "InvalidValue"],
+    ["minCount 0", { ...rule, minCount: 0 }, "InvalidValue"],
+    ["a missing minCount", { upper: 0.995, sampleTarget: 200_000 }, "InvalidValue"],
+    ["an unknown key", { ...rule, lower: 0.01 }, "UnknownOption"],
+    ["a number", 0.995, "InvalidOptions"],
+  ] as const) {
+    it(`throws ${code} for ${name} before any worker starts`, () => {
+      let started = 0;
+      const decodeWorker = (): Worker => {
+        started += 1;
+        return recordedWorker();
+      };
+      expectCode(
+        () =>
+          openStackDecodePool({}, { modules: MODULES, decodeWorker, ptWindow } as unknown as StackWorkerOptions),
+        code,
+      );
+      expect(started).toBe(0);
+    });
+  }
+
+  it("admits upper 1, the closed end of (0, 1]", () => {
+    const worker = recordedWorker();
+    const ptWindow = { ...rule, upper: 1 };
+    const pool = openStackDecodePool({}, { modules: MODULES, decodeWorkers: 1, ptWindow, decodeWorker: () => worker });
+    expect((worker.messages[0]?.data as { ptWindow: unknown }).ptWindow).toEqual(ptWindow);
+    pool.close();
+  });
+
+  it("names the incumbent's rule", () => {
+    expect(INCUMBENT_PET_WINDOW).toEqual({ upper: 0.995, sampleTarget: 200_000, minCount: 10 });
+    expect(Object.isFrozen(INCUMBENT_PET_WINDOW)).toBe(true);
+  });
+
+  it("sends the rule whole to every decode worker when it is on", () => {
+    const workers: (Worker & Recorded)[] = [];
+    const pool = openStackDecodePool({}, {
+      modules: MODULES,
+      decodeWorkers: 2,
+      ptWindow: INCUMBENT_PET_WINDOW,
+      decodeWorker: () => {
+        const worker = recordedWorker();
+        workers.push(worker);
+        return worker;
+      },
+    });
+    for (const worker of workers) {
+      expect((worker.messages[0]?.data as { ptWindow: unknown }).ptWindow).toEqual(INCUMBENT_PET_WINDOW);
+    }
+    pool.close();
+  });
+
+  it("sends no rule when ptWindow is null, the default off", () => {
+    const worker = recordedWorker();
+    const pool = openStackDecodePool({}, { modules: MODULES, decodeWorkers: 1, ptWindow: null, decodeWorker: () => worker });
+    expect(Object.hasOwn(worker.messages[0]?.data as object, "ptWindow")).toBe(false);
+    pool.close();
   });
 });
 

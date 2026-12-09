@@ -10,8 +10,8 @@
  *
  * `readFrameFacts` returns null for a record that is not 76 bytes or that
  * fails the folder viewer's validation rules (`decode-worker.js`
- * `parseFactsRecord`), extended to `window_source` codes 0 to 5 with 4
- * refused until F-303. It never throws, the `readViewportState` convention.
+ * `parseFactsRecord`), extended to `window_source` codes 0 to 5. It never
+ * throws, the `readViewportState` convention.
  */
 
 import { FACTS_OFFSET, FACTS_RECORD_BYTES, FACTS_WINDOW_SOURCE } from "./facts.generated.js";
@@ -27,7 +27,7 @@ export type FrameKind = "monochrome" | "rgb";
  * `file` the frame's own pair, `auto` the automatic LINEAR_EXACT window,
  * `none` no window (a constant frame, and every colour frame), `range` the
  * minimum-to-maximum window over the post-modality samples, `percentile`
- * F-303's window, refused by this reader until F-303, and `voi-lut` the
+ * F-303's PET percentile window of a PT frame, and `voi-lut` the
  * frame's VOI LUT Sequence item, PS3.3 C.11.2.
  */
 export type FrameWindowSource = "file" | "auto" | "none" | "range" | "percentile" | "voi-lut";
@@ -165,8 +165,7 @@ export function readFrameFactsRecord(record: ArrayBuffer | Uint8Array): FrameFac
     return null;
   }
   const named = SOURCE_NAMES[sourceCode];
-  // Code 4 is F-303's percentile window and no build writes it yet.
-  if (named === undefined || named === "percentile") {
+  if (named === undefined) {
     return null;
   }
   let windowSource: FrameWindowSource = named;

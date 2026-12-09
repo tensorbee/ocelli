@@ -697,6 +697,33 @@ returns null and does not call the starter. `threadingEscalation` returns
 shared-memory buffer. The render worker is not started here. Tiers A, B
 and C are not applicable.
 
+## The stack pool's PET window, F-303
+
+`StackWorkerOptions.ptWindow` takes a `PercentileWindowRule`,
+`{ upper, sampleTarget, minCount }`, or `null`, and defaults to `null`,
+off. `INCUMBENT_PET_WINDOW` is `{ upper: 0.995, sampleTarget: 200000,
+minCount: 10 }`, frozen, and both are exported from `@ocelli/core`.
+`openStackDecodePool` checks the rule before any worker starts: an `upper`
+that is not a number in `(0, 1]` and a `sampleTarget` or `minCount` that is
+not an integer from 1 to 2^32 - 1 throw `InvalidValue`, an unknown key
+throws `UnknownOption`, and a value that is not an object throws
+`InvalidOptions`. `PercentileWindowRule` has its own list in
+`OPTION_KEY_LISTS`, and `options.test.ts` names it beside `StackModuleUrls`
+because its name ends in neither `Options` nor `Request`.
+
+A pool with the rule on adds `ptWindow` to each decode worker's `start`
+message, and a pool without it sends the start message unchanged. The
+worker checks the same ranges again and refuses a start outside them with
+`InvalidValue`, storing nothing, because the decode module takes the two
+counts as u32 through ToInt32 and would read 2.5 as 2. The worker passes
+the rule to the decode module's `set_window_rules` as `pt_enabled` 1 with
+the three values, once at instance start, and a refusal fails the instance
+load with `InvalidValue`. No export is added.
+`readFrameFacts` reads `window_source` 4 as `"percentile"`, a window with
+`source: "percentile"`, the record's function and no file index. The rule
+and the record are described in `docs/lld/pixel-pipeline.md`, "The PET
+percentile window, F-303".
+
 ## Browser matrix
 
 `certifyRow` recomputes one matrix row. A caller-supplied status is

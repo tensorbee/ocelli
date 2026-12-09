@@ -47,6 +47,7 @@
 import { OcelliError } from "./ocelli-error.js";
 import {
   FRAME_SOURCE_KEYS,
+  PERCENTILE_WINDOW_RULE_KEYS,
   STACK_FETCH_OPTION_KEYS,
   STACK_MODULE_URL_KEYS,
   STACK_WORKER_OPTION_KEYS,
@@ -66,9 +67,37 @@ export interface StackModuleUrls {
  * The window a frame without a window pair gets. `auto` is the automatic
  * LINEAR_EXACT window, falling back to the range window when it refuses.
  * `range` is the minimum-to-maximum window over the frame's post-modality
- * values. A frame's own pair always wins.
+ * values. A frame's own pair wins over either rule.
  */
 export type DefaultWindowRule = "auto" | "range";
+
+/**
+ * F-303. The PET percentile window's rule, the migration target's own.
+ *
+ * For a frame whose Modality is `PT`, the decode worker samples every
+ * `max(1, floor(pixels / sampleTarget))`th post-modality value from the
+ * first, keeps the finite positive ones, and, when at least `minCount` are
+ * kept, takes the value at index `min(n - 1, floor(n * upper))` of their
+ * ascending order as the window width, with half of it as the centre,
+ * drawn LINEAR_EXACT. It wins over the frame's own window values. A frame
+ * with a VOI LUT keeps its VOI LUT, and a frame with too few positive
+ * values falls back to the frame's own pair, then `defaultWindow`.
+ */
+export interface PercentileWindowRule {
+  /** The upper percentile as a fraction, in (0, 1]. The incumbent's 0.995. */
+  readonly upper: number;
+  /** An integer from 1 to 2^32 - 1. The incumbent's 200000. */
+  readonly sampleTarget: number;
+  /** An integer from 1 to 2^32 - 1. The incumbent's 10. */
+  readonly minCount: number;
+}
+
+/** F-303. The incumbent viewer's PET window rule. */
+export const INCUMBENT_PET_WINDOW: PercentileWindowRule = Object.freeze({
+  upper: 0.995,
+  sampleTarget: 200_000,
+  minCount: 10,
+});
 
 /** How the decode workers fetch a `FrameSource`, F-299. */
 export interface StackFetchOptions {
@@ -118,6 +147,8 @@ export interface StackWorkerOptions {
   readonly decodeWorkers?: number;
   /** Default `"auto"`. */
   readonly defaultWindow?: DefaultWindowRule;
+  /** F-303. The PET percentile window. Default `null`, off. */
+  readonly ptWindow?: PercentileWindowRule | null;
   /** Starts decode worker `index`, for a host that builds its own workers. */
   readonly decodeWorker?: (index: number) => Worker;
   readonly fetch?: StackFetchOptions;
@@ -284,6 +315,32 @@ export function resolveFrameSource(source: FrameSource, base?: string): FrameSou
   return { url: resolved.href, frame };
 }
 
+function u32Integer(value: unknown): boolean {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= U32_MAX;
+}
+
+/** Check `ptWindow`. Throws before any worker starts. */
+function percentileWindowRule(value: unknown): PercentileWindowRule | null {
+  if (value === undefined || value === null) return null;
+  refuseUnknownOptions("PercentileWindowRule", value, PERCENTILE_WINDOW_RULE_KEYS);
+  const rule = value as { upper?: unknown; sampleTarget?: unknown; minCount?: unknown };
+  // NaN fails both comparisons, and `<= 1` excludes Infinity.
+  if (typeof rule.upper !== "number" || !(rule.upper > 0 && rule.upper <= 1)) {
+    throw invalid("ptWindow.upper is not in (0, 1]");
+  }
+  if (!u32Integer(rule.sampleTarget)) {
+    throw invalid("ptWindow.sampleTarget is not an integer from 1 to 2^32 - 1");
+  }
+  if (!u32Integer(rule.minCount)) {
+    throw invalid("ptWindow.minCount is not an integer from 1 to 2^32 - 1");
+  }
+  return Object.freeze({
+    upper: rule.upper,
+    sampleTarget: rule.sampleTarget as number,
+    minCount: rule.minCount as number,
+  });
+}
+
 function decodeWorkerCount(value: unknown): number {
   if (value === undefined) {
     const cores = typeof navigator === "undefined" ? 1 : navigator.hardwareConcurrency;
@@ -307,8 +364,9 @@ function decodeWorkerCount(value: unknown): number {
  * Every option is checked before any worker starts. Each decode worker is
  * started from `stack-decode.worker.js` beside this file, unless
  * `decodeWorker` builds it, and is sent its module URL, its default window
- * rule and its fetch options once. `owner` is the pool's key, so one owner
- * holds one pool, `openDecodePool`'s rule.
+ * rule, its PET window rule when one is set, and its fetch options once.
+ * `owner` is the pool's key, so one owner holds one pool, `openDecodePool`'s
+ * rule.
  */
 export function openStackDecodePool(owner: object, options: StackWorkerOptions): StackDecodePool {
   refuseUnknownOptions("StackWorkerOptions", options, STACK_WORKER_OPTION_KEYS);
@@ -318,6 +376,7 @@ export function openStackDecodePool(owner: object, options: StackWorkerOptions):
   if (typeof defaultWindow !== "string" || !WINDOW_RULES.includes(defaultWindow)) {
     throw invalid("defaultWindow is not auto or range");
   }
+  const ptWindow = percentileWindowRule(options.ptWindow);
   if (options.decodeWorker !== undefined && typeof options.decodeWorker !== "function") {
     throw invalid("decodeWorker is not a function");
   }
@@ -333,6 +392,9 @@ export function openStackDecodePool(owner: object, options: StackWorkerOptions):
       module: modules.decode,
       defaultWindow,
       fetch: fetchOptions,
+      // F-303. Sent only when the rule is on, so a pool without it posts
+      // F-300's start message unchanged.
+      ...(ptWindow === null ? {} : { ptWindow }),
     });
     return worker;
   };

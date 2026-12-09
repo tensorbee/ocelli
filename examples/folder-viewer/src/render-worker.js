@@ -1309,7 +1309,9 @@ function validateFacts(facts) {
     // with the no-window disposition. The page applies a request window to
     // the transferred samples, so the code is admitted here. F-300: 3 is
     // the range window, drawn like any other record window. 5 is a VOI LUT
-    // Sequence item, refused by name in `commitHeld`. 4 is F-303's.
+    // Sequence item, refused by name in `commitHeld`. 4 is F-303's
+    // percentile window, which these workers never turn on, and stays
+    // refused here.
     (facts.windowSource !== 0 && facts.windowSource !== 1 && facts.windowSource !== 2
       && facts.windowSource !== 3 && facts.windowSource !== 5) ||
     !Number.isSafeInteger(facts.windowIndex) ||

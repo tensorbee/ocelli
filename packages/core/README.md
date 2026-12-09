@@ -128,7 +128,12 @@ throws. One owner holds one pool. `close()` stops the decode workers.
 
 `defaultWindow` chooses the window for a frame that stores no window
 values: `"auto"` (the default) or `"range"`, the frame's lowest to highest
-value. A frame's own window values always win. `fetch: { credentials,
+value. A frame's own window values win over either. `ptWindow:
+INCUMBENT_PET_WINDOW` turns on the PET window for a frame whose Modality is
+PT: 0 to the 99.5th percentile of its positive values, which wins over the
+frame's own window values. A frame with a VOI LUT keeps it, and a frame
+with fewer than 10 sampled positive values falls back to the windows above. It is
+off by default. `fetch: { credentials,
 headers, cache }` sets how the decode workers request files. By default
 they send cookies to the same origin only and use the browser's normal
 HTTP cache. Your Content Security Policy's `worker-src` must allow the

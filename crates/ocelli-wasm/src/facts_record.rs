@@ -34,11 +34,14 @@ pub const REFUSED_AUTO_WINDOW_SOURCE: u32 = 2;
 /// minimum-to-maximum window over the frame's post-modality values drawn
 /// LINEAR_EXACT, `ocelli_pixel::range_window`. Written for a pair-less
 /// monochrome frame whose automatic window refuses, and for every pair-less
-/// monochrome frame under the decode module's range rule.
+/// monochrome frame under the decode module's range rule that its PET rule
+/// does not window.
 pub const RANGE_WINDOW_SOURCE: u32 = 3;
 
-/// F-300. Reserved for F-303's percentile window. No build writes it yet,
-/// and the shell's reader refuses it until F-303 lands.
+/// F-303. The record's `window_source` for the PET percentile window of a
+/// PT monochrome frame, `ocelli_pixel::positive_percentile_window`, drawn
+/// LINEAR_EXACT. Written only while the decode module's PET rule is on,
+/// and recorded over the frame's own pair.
 pub const PERCENTILE_WINDOW_SOURCE: u32 = 4;
 
 /// F-300. The record's `window_source` when the frame's VOI LUT Sequence

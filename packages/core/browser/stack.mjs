@@ -22,6 +22,18 @@
 //   centre 74.5 and width 149, LINEAR_EXACT. 0 takes ymin and otherwise
 //   y = ((x - 74.5) / 149 + 0.5) * 255 = x * 255 / 149, so 38 draws 65.03,
 //   73 draws 124.93, 100 draws 171.14 and 149 draws 255.
+// - F-303 AC14, the PET percentile window, from a second pool opened with
+//   `ptWindow: INCUMBENT_PET_WINDOW`: a 16 by 16 unsigned PT instance,
+//   rescale slope 0.25 and intercept 0, PS3.3 C.11.1, and a file pair of
+//   40 and 400. Row 0 stores 0, 2, 4, 12, 13, 24, 26 and 28, the modality
+//   values 0, 0.5, 1, 3, 3.25, 6, 6.5 and 7, and the other 248 pixels
+//   store 4, the value 1. The step is max(1, floor(256 / 200000)) = 1, so
+//   every pixel is read. 255 values are positive, the stored 0 is not, and
+//   the index is min(254, floor(255 * 0.995)) = floor(253.725) = 253, the
+//   second highest in ascending order, 6.5, above 249 ones, 0.5, 3, 3.25
+//   and 6, and below the single 7. The record is `percentile`, width 6.5
+//   and centre 3.25, LINEAR_EXACT, over the file pair, and row 0 draws
+//   F-303 AC8's ramp bytes 0, 19, 39, 118, 128, 236, 255 and 255.
 //
 // Development evidence on this host only. It is not an equipped run, a GPU
 // observation or a size measurement. Build first:
@@ -82,7 +94,7 @@ function item(bytes) {
   head.writeUInt32LE(bytes.length, 4);
   return Buffer.concat([head, bytes]);
 }
-function part10(instance, dataset) {
+function part10(instance, dataset, modality = "OT") {
   const meta = Buffer.concat([
     element(2, 1, "OB", Buffer.from([0, 1])),
     element(2, 2, "UI", uid(SC_SOP)),
@@ -94,7 +106,7 @@ function part10(instance, dataset) {
   length.writeUInt32LE(meta.length);
   return Buffer.concat([
     Buffer.alloc(128), Buffer.from("DICM"), element(2, 0, "UL", length), meta,
-    element(8, 0x16, "UI", uid(SC_SOP)), element(8, 0x18, "UI", uid(instance)), element(8, 0x60, "CS", text("OT")),
+    element(8, 0x16, "UI", uid(SC_SOP)), element(8, 0x18, "UI", uid(instance)), element(8, 0x60, "CS", text(modality)),
     element(0x20, 0xd, "UI", uid(STUDY)), element(0x20, 0xe, "UI", uid(SERIES)),
     ...dataset,
   ]);
@@ -140,16 +152,37 @@ function rangeInstance() {
   ]);
 }
 
-const FILES = { "/files/voi.dcm": voiLutInstance(), "/files/rgb.dcm": rgbInstance(), "/files/range.dcm": rangeInstance() };
+const PT_ROW = [0, 2, 4, 12, 13, 24, 26, 28];
+function percentileInstance() {
+  const stored = Array.from({ length: 256 }, (_, at) => (at < PT_ROW.length ? PT_ROW[at] : 4));
+  return part10("2.25.300014", [
+    element(0x28, 2, "US", words([1])), element(0x28, 4, "CS", text("MONOCHROME2")), element(0x28, 8, "IS", text("1")),
+    element(0x28, 0x10, "US", words([16])), element(0x28, 0x11, "US", words([16])),
+    element(0x28, 0x100, "US", words([16])), element(0x28, 0x101, "US", words([16])),
+    element(0x28, 0x102, "US", words([15])), element(0x28, 0x103, "US", words([0])),
+    element(0x28, 0x1050, "DS", text("40")), element(0x28, 0x1051, "DS", text("400")),
+    element(0x28, 0x1052, "DS", text("0")), element(0x28, 0x1053, "DS", text("0.25")),
+    element(0x7fe0, 0x10, "OW", words(stored)),
+  ], "PT");
+}
+
+const FILES = {
+  "/files/voi.dcm": voiLutInstance(),
+  "/files/rgb.dcm": rgbInstance(),
+  "/files/range.dcm": rangeInstance(),
+  "/files/pt.dcm": percentileInstance(),
+};
 
 const HARNESS = `<!DOCTYPE html>
 <meta charset="utf-8">
 <title>ocelli packaged stack workers</title>
 <script type="module">
-import { openStackDecodePool, startStackRenderWorker, connectStackRenderWorker, postStackFetch } from "/core/stack-workers.js";
+import { INCUMBENT_PET_WINDOW, openStackDecodePool, startStackRenderWorker, connectStackRenderWorker, postStackFetch } from "/core/stack-workers.js";
 import { readFrameFacts } from "/core/frame-facts.js";
 const origin = location.origin;
-const pool = openStackDecodePool({}, { modules: { render: origin + "/render/ocelli_wasm.js", decode: origin + "/decode/ocelli_wasm.js" }, decodeWorkers: 2 });
+const modules = { render: origin + "/render/ocelli_wasm.js", decode: origin + "/decode/ocelli_wasm.js" };
+const pool = openStackDecodePool({}, { modules, decodeWorkers: 2 });
+const ptPool = openStackDecodePool({}, { modules, decodeWorkers: 1, ptWindow: INCUMBENT_PET_WINDOW });
 function reply(worker, kind, id) {
   return new Promise((resolve) => {
     const listen = (event) => {
@@ -162,13 +195,13 @@ function reply(worker, kind, id) {
     worker.addEventListener("message", listen);
   });
 }
-async function view(name, url, slot) {
+async function view(name, url, slot, from = pool) {
   const canvas = document.createElement("canvas");
   canvas.id = name; canvas.width = 120; canvas.height = 120;
   canvas.style.width = "120px"; canvas.style.height = "120px";
   document.body.append(canvas);
-  const render = startStackRenderWorker(pool);
-  const link = connectStackRenderWorker(pool, render);
+  const render = startStackRenderWorker(from);
+  const link = connectStackRenderWorker(from, render);
   const offscreen = canvas.transferControlToOffscreen();
   const ready = reply(render, "ready", 1);
   render.postMessage({ kind: "bind", id: 1, canvas: offscreen, width: 120, height: 120, dpr: 1 }, [offscreen]);
@@ -179,7 +212,7 @@ async function view(name, url, slot) {
   const stack = await stacked;
   if (!stack.ok) return { name, stack };
   const presented = reply(render, "presented", 3);
-  const fetched = await postStackFetch(pool, slot, link, { id: 3, source: { url: origin + url, frame: 0 }, index: 0, epoch: stack.epoch });
+  const fetched = await postStackFetch(from, slot, link, { id: 3, source: { url: origin + url, frame: 0 }, index: 0, epoch: stack.epoch });
   const shown = await presented;
   const facts = fetched.ok ? readFrameFacts(fetched.facts) : null;
   await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -187,7 +220,8 @@ async function view(name, url, slot) {
     shown: { ok: shown.ok, kind: shown.kind, code: shown.code ?? null },
     facts: facts && { kind: facts.kind, columns: facts.columns, rows: facts.rows, windowSource: facts.windowSource, window: facts.window } };
 }
-window.views = Promise.all([view("voi", "/files/voi.dcm", 0), view("rgb", "/files/rgb.dcm", 1), view("range", "/files/range.dcm", 0)]);
+window.views = Promise.all([view("voi", "/files/voi.dcm", 0), view("rgb", "/files/rgb.dcm", 1), view("range", "/files/range.dcm", 0),
+  view("pt", "/files/pt.dcm", 0, ptPool)]);
 window.grid = (name, columns, rows, points) => {
   const canvas = document.getElementById(name);
   const copy = document.createElement("canvas"); copy.width = canvas.width; copy.height = canvas.height;
@@ -275,6 +309,14 @@ try {
     "the range window's LINEAR_EXACT bytes at stored 0, 38, 73, 100, 149");
   console.log(`AC18 range: 0, 65, 125, 171, 255, canvas sha256 ${digest(range.all)}`);
   console.log("AC18: the packaged workers drew the VOI LUT, RGB and range frames, read in Chromium");
+
+  assert.equal(byName.pt.modality, "PT");
+  assert.equal(byName.pt.facts.windowSource, "percentile");
+  assert.deepEqual(byName.pt.facts.window, { center: 3.25, width: 6.5, fn: "linear_exact", source: "percentile", fileIndex: null });
+  const pt = await page.evaluate(() => window.grid("pt", 16, 16, [[0, 0], [1, 0], [2, 0], [3, 0], [4, 0], [5, 0], [6, 0], [7, 0]]));
+  assert.deepEqual(pt.points, [0, 19, 39, 118, 128, 236, 255, 255].map((v) => [v, v, v, 255]),
+    "F-303 AC8's ramp bytes at modality 0, 0.5, 1, 3, 3.25, 6, 6.5, 7");
+  console.log(`F-303 AC14 percentile: 0, 19, 39, 118, 128, 236, 255, 255, canvas sha256 ${digest(pt.all)}`);
 } finally {
   await browser.close();
   server.close();

@@ -141,9 +141,9 @@ function fakeDecode(options: FakeOptions = {}): FakeDecode {
       aspect.setUint32(28, 0, true);
       return SAMPLE_BYTES;
     },
-    set_window_rules: (rule: number, pt: number) => {
-      calls.push(`set_window_rules:${rule}:${pt}`);
-      return rule <= 1 && pt === 0 ? 1 : 0;
+    set_window_rules: (rule: number, pt: number, upper: number, target: number, min: number) => {
+      calls.push(pt === 0 ? `set_window_rules:${rule}:${pt}` : `set_window_rules:${rule}:${pt}:${upper}:${target}:${min}`);
+      return rule <= 1 && pt <= 1 ? 1 : 0;
     },
     sample_ptr: () => SAMPLE,
     facts_ptr: () => FACTS,
@@ -192,7 +192,11 @@ afterEach(() => {
   vi.doUnmock(MODULE_URL);
 });
 
-async function boot(fake: FakeDecode, defaultWindow = "auto"): Promise<(data: unknown) => void> {
+async function boot(
+  fake: FakeDecode,
+  defaultWindow = "auto",
+  extra: Record<string, unknown> = {},
+): Promise<(data: unknown) => void> {
   vi.resetModules();
   replies = [];
   vi.doMock(MODULE_URL, () => fake.namespace);
@@ -209,6 +213,7 @@ async function boot(fake: FakeDecode, defaultWindow = "auto"): Promise<(data: un
     module: MODULE_URL,
     defaultWindow,
     fetch: { credentials: "same-origin", headers: {}, cache: "default" },
+    ...extra,
   });
   return send;
 }
@@ -547,6 +552,59 @@ describe("F-300 AC22 decode half, and the VOI LUT wire", () => {
     send(fetchMessage(1, 1, URL_A, 0));
     await reply(1);
     expect(fake.calls.filter((name) => name.startsWith("set_window_rules"))).toEqual(["set_window_rules:1:0"]);
+  });
+
+  for (const [name, ptWindow] of [
+    ["sampleTarget 0", { upper: 0.995, sampleTarget: 0, minCount: 10 }],
+    ["sampleTarget 2.5", { upper: 0.995, sampleTarget: 2.5, minCount: 10 }],
+    ["sampleTarget 2^32 + 5", { upper: 0.995, sampleTarget: 2 ** 32 + 5, minCount: 10 }],
+    ["minCount -1", { upper: 0.995, sampleTarget: 200_000, minCount: -1 }],
+    ["upper 0", { upper: 0, sampleTarget: 200_000, minCount: 10 }],
+  ] as const) {
+    it(`F-303: refuses a start whose ptWindow has ${name}, and stores nothing`, async () => {
+      const fake = fakeDecode();
+      const send = await boot(fake, "auto", { ptWindow });
+      expect(replies).toContainEqual({ kind: "refused", code: "InvalidValue" });
+      // The refused start stored nothing, so a valid start is still the first.
+      const before = replies.length;
+      send({
+        kind: "start",
+        module: MODULE_URL,
+        defaultWindow: "auto",
+        fetch: { credentials: "same-origin", headers: {}, cache: "default" },
+      });
+      expect(replies).toHaveLength(before);
+      connect(send, 1);
+      fetchStub(async () => new Response(part10("2.25.3", 1)));
+      send(fetchMessage(1, 1, URL_A, 0));
+      await reply(1);
+      expect(fake.calls.filter((call) => call.startsWith("set_window_rules"))).toEqual(["set_window_rules:0:0"]);
+    });
+  }
+
+  it("F-303: admits upper 1, the closed end of (0, 1], and passes it to the module", async () => {
+    const fake = fakeDecode();
+    const send = await boot(fake, "auto", { ptWindow: { upper: 1, sampleTarget: 200_000, minCount: 10 } });
+    expect(replies.filter((message) => message.kind === "refused")).toEqual([]);
+    connect(send, 1);
+    fetchStub(async () => new Response(part10("2.25.3", 1)));
+    send(fetchMessage(1, 1, URL_A, 0));
+    await reply(1);
+    expect(fake.calls.filter((name) => name.startsWith("set_window_rules"))).toEqual([
+      "set_window_rules:0:1:1:200000:10",
+    ]);
+  });
+
+  it("F-303: passes the start message's PET rule to the decode module whole", async () => {
+    const fake = fakeDecode();
+    const send = await boot(fake, "auto", { ptWindow: { upper: 0.995, sampleTarget: 200_000, minCount: 10 } });
+    connect(send, 1);
+    fetchStub(async () => new Response(part10("2.25.3", 1)));
+    send(fetchMessage(1, 1, URL_A, 0));
+    await reply(1);
+    expect(fake.calls.filter((name) => name.startsWith("set_window_rules"))).toEqual([
+      "set_window_rules:0:1:0.995:200000:10",
+    ]);
   });
 });
 

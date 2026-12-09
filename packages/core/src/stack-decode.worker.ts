@@ -14,7 +14,7 @@
  *
  * ## Messages, caller to worker
  *
- *   start      { kind, module, defaultWindow, fetch }      once, first
+ *   start      { kind, module, defaultWindow, fetch, ptWindow? }   once, first
  *   connect    { kind, portId, port }                       one view's port
  *   disconnect { kind, portId }
  *   fetch      { kind, id, portId, generation, url, frame, index, epoch }
@@ -90,7 +90,7 @@ import {
 import { FRAME_FACTS_BYTES, readFrameFactsRecord } from "./frame-facts.js";
 import { OcelliError } from "./ocelli-error.js";
 import { PANIC_FALLBACK_CODE, readPanicRecord } from "./panic.js";
-import type { FetchRefusal, StackFetchSettings } from "./stack-workers.js";
+import type { FetchRefusal, PercentileWindowRule, StackFetchSettings } from "./stack-workers.js";
 
 /** The native `MAX_STAGED_BYTES`, `remote.rs`, the same 64 MiB bound. */
 export const MAX_FETCH_BYTES = 64 * 1024 * 1024;
@@ -198,6 +198,8 @@ interface FetchJob {
 
 let moduleUrl: string | null = null;
 let windowRule = 0;
+/** F-303. The PET percentile rule, null when off. */
+let ptWindow: PercentileWindowRule | null = null;
 let fetchOptions: StackFetchSettings = { credentials: "same-origin", headers: {}, cache: "default" };
 let glue: DecodeGlue | null = null;
 let memory: { memory: WebAssembly.Memory } | null = null;
@@ -278,7 +280,11 @@ async function ensureInstance(): Promise<void> {
       if (Object.hasOwn(glue, "install_panic_hook")) call("install_panic_hook")();
       panicPtr = call("panic_record_ptr")();
       panicLen = call("panic_record_len")();
-      if (call("set_window_rules")(windowRule, 0, 0, 0, 0) !== 1) {
+      const rules: [number, number, number, number, number] =
+        ptWindow === null
+          ? [windowRule, 0, 0, 0, 0]
+          : [windowRule, 1, ptWindow.upper, ptWindow.sampleTarget, ptWindow.minCount];
+      if (call("set_window_rules")(...rules) !== 1) {
         throw new OcelliError("InvalidValue", "the decode module refused the window rules");
       }
     })();
@@ -721,8 +727,13 @@ function abortPort(portId: number | null): void {
   }
 }
 
+/** An integer from 1 to 2^32 - 1, a count the decode module takes as u32. */
+function countInRange(value: unknown): boolean {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= U32_MAX;
+}
+
 function onStart(data: Record<string, unknown>): void {
-  exactKeys(data, ["kind", "module", "defaultWindow", "fetch"]);
+  exactKeys(data, ["kind", "module", "defaultWindow", "fetch"], ["ptWindow"]);
   if (moduleUrl !== null) throw new OcelliError("InvalidOptions", "the decode worker is already started");
   if (typeof data.module !== "string" || data.module.length === 0) {
     throw new OcelliError("InvalidValue", "start module is not a URL");
@@ -734,8 +745,29 @@ function onStart(data: Record<string, unknown>): void {
   if (options === null || typeof options !== "object") {
     throw new OcelliError("InvalidValue", "start fetch options are missing");
   }
+  // F-303. The pool checked the rule before this worker started, and the
+  // ranges are checked again here before anything is stored. The decode
+  // module cannot be relied on for them: its u32 parameters take a JS
+  // number through ToInt32, so 2.5, 2^32 + 5 and -1 would arrive as 2, 5
+  // and 2^32 - 1, each a valid count.
+  const rule = data.ptWindow as Partial<Record<keyof PercentileWindowRule, unknown>> | null | undefined;
+  if (
+    rule !== undefined &&
+    rule !== null &&
+    (typeof rule !== "object" ||
+      typeof rule.upper !== "number" ||
+      !(rule.upper > 0 && rule.upper <= 1) ||
+      !countInRange(rule.sampleTarget) ||
+      !countInRange(rule.minCount))
+  ) {
+    throw new OcelliError("InvalidValue", "start ptWindow is not a percentile window rule");
+  }
   moduleUrl = data.module;
   windowRule = data.defaultWindow === "range" ? 1 : 0;
+  ptWindow =
+    rule === undefined || rule === null
+      ? null
+      : { upper: rule.upper as number, sampleTarget: rule.sampleTarget as number, minCount: rule.minCount as number };
   fetchOptions = { credentials: options.credentials, headers: { ...options.headers }, cache: options.cache };
 }
 

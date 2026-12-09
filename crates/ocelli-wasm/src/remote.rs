@@ -62,13 +62,14 @@
 //! C.7.5.1.1.2, or an automatic window the pool refuses, is not a frame
 //! refusal. F-300: it records the range window, `window_source` 3,
 //! LINEAR_EXACT over the frame's post-modality minimum and maximum, and
-//! every pair-less monochrome frame records it under the range rule of
-//! [`StagedDecode::set_window_rules`]. A frame whose post-modality values
-//! are all equal forms no window, because LINEAR_EXACT needs `w > 0`, and
-//! is recorded with `window_source` 2 and the no-window disposition, so
-//! the samples still transfer and a series or request window the page
-//! sends can still draw it. The folder viewer's workers admit codes 0 to 2
-//! today, F-300 slice G admits 3 and maps 5 to their `voi-lut` refusal.
+//! every pair-less monochrome frame that the PET rule does not window
+//! records it under the range rule of [`StagedDecode::set_window_rules`].
+//! A frame whose post-modality values are all equal forms no window,
+//! because LINEAR_EXACT needs `w > 0`, and is recorded with
+//! `window_source` 2 and the no-window disposition, so the samples still
+//! transfer and a series or request window the page sends can still draw
+//! it. The folder viewer's workers admit codes 0 to 3, refuse 5 by name
+//! as `voi-lut`, and refuse 4, because they never turn the PET rule on.
 
 // Tag and VR are ocelli-dicom's own public re-exports. Every pixel-chain
 // type is ocelli-pixel's, because the LUT chain exists once, there. This
@@ -100,10 +101,11 @@ use ocelli_dicom::{
 };
 use ocelli_pixel::{
     ByteOrder, ColorTransform, DecodedLayout, DecodedPhotometric, DisplayScale, IccError,
-    IccProfile, IccTransform, ImageDimensions, LutDescriptor, ModalityTransform,
+    IccProfile, IccTransform, ImageDimensions, LutDescriptor, ModalityTransform, PercentileRule,
     PhotometricInterpretation, PixelDataEncoding, PixelRepresentation, PlanarConfiguration,
     PresentationMask, Rgb, SampleLayout, StoredBits, StoredPixelDescription, StoredRange,
-    VoiFunction, WindowPreset, auto_window, range_window,
+    VoiFunction, WindowPreset, auto_window, percentile_scratch_len, positive_percentile_window,
+    range_window,
 };
 
 /// 64 MiB, the same bound the render session's bulk slot applies. A larger
@@ -114,12 +116,13 @@ pub const MAX_STAGED_BYTES: u32 = 64 * 1024 * 1024;
 // They live in `crate::facts_record`, which every build compiles, so the
 // shell's generated reader is written from them under default features.
 // Code 2 is the no-window disposition, 3 the range window of
-// [`StagedDecode::set_window_rules`], 4 is reserved for F-303 and 5 is the
-// VOI LUT item that travels as the wire of [`StagedDecode::voi_lut_ptr`].
+// [`StagedDecode::set_window_rules`], 4 the F-303 percentile window of a PT
+// frame under that call's PET rule, and 5 the VOI LUT item that travels as
+// the wire of [`StagedDecode::voi_lut_ptr`].
 use crate::facts_record::offsets as facts;
 pub use crate::facts_record::{
-    AUTO_WINDOW_SOURCE, FACTS_BYTES, FILE_WINDOW_SOURCE, RANGE_WINDOW_SOURCE,
-    REFUSED_AUTO_WINDOW_SOURCE, VOI_LUT_WINDOW_SOURCE,
+    AUTO_WINDOW_SOURCE, FACTS_BYTES, FILE_WINDOW_SOURCE, PERCENTILE_WINDOW_SOURCE,
+    RANGE_WINDOW_SOURCE, REFUSED_AUTO_WINDOW_SOURCE, VOI_LUT_WINDOW_SOURCE,
 };
 
 /// The record's `window_index` when no stored pair was selected.
@@ -537,6 +540,10 @@ struct Staged {
     kind: SampleKind,
     /// Actual source modality eligibility, captured during the one parse.
     is_ct: bool,
+    /// F-303. Modality (0008,0060) is `PT`, compared ASCII
+    /// case-insensitively after the CS value's spaces are trimmed, the
+    /// incumbent's `trim().toUpperCase() === 'PT'`.
+    is_pt: bool,
     /// The frame description the decoders read.
     desc: FrameDesc,
     /// The stored-sample description unpack reads through.
@@ -562,6 +569,11 @@ struct Staged {
     stored_scratch: Vec<Stored>,
     /// Pre-sized RGB scratch for colour frames, written per decode.
     rgb_scratch: Vec<Rgb>,
+    /// F-303. The percentile window's scratch, reserved to
+    /// `percentile_scratch_len` while the PET rule is on and this instance
+    /// is PT monochrome, and empty otherwise. A decode clears and refills
+    /// it and never grows it.
+    percentile_scratch: Vec<f32>,
     /// Pre-sized one-frame byte buffer, written per decode.
     frame_bytes: Vec<u8>,
     /// The native Pixel Data value serialized once at staging, OB bytes as
@@ -607,6 +619,26 @@ struct Staged {
     samples_address: u32,
     /// The facts record's write address, fixed at stage time.
     facts_address: u32,
+}
+
+/// F-303. Size the staged instance's percentile scratch for `rule`.
+///
+/// A PT monochrome instance under a rule gets a scratch of
+/// [`percentile_scratch_len`] over its per-frame stored count, every
+/// decode's own sample count, reserved once here and kept while the rule
+/// still fits it. Any other instance, or no rule, holds none. Called at
+/// stage time and from [`StagedDecode::set_window_rules`], never from a
+/// decode.
+fn reserve_percentile_scratch(staged: &mut Staged, rule: Option<&PercentileRule>) {
+    match rule {
+        Some(rule) if staged.is_pt && staged.kind == SampleKind::Monochrome => {
+            let needed = percentile_scratch_len(staged.stored_scratch.len(), rule);
+            if staged.percentile_scratch.capacity() < needed {
+                staged.percentile_scratch = Vec::with_capacity(needed);
+            }
+        }
+        _ => staged.percentile_scratch = Vec::new(),
+    }
 }
 
 // The waveform, headers, checks and frame requests name the same retained
@@ -670,6 +702,9 @@ pub struct StagedDecode {
     /// F-300. The default-window rule [`Self::set_window_rules`] stored, for
     /// every later decode of this route, whatever is staged.
     window_rule: WindowRule,
+    /// F-303. The PET percentile rule [`Self::set_window_rules`] stored, or
+    /// `None` when the rule is off, the default.
+    pt_rule: Option<PercentileRule>,
 }
 
 /// F-300. Which computed window a pair-less monochrome frame records.
@@ -681,7 +716,8 @@ enum WindowRule {
     /// The automatic window, falling back to the range window when the
     /// automatic window refuses. The library default.
     Auto,
-    /// The range window for every pair-less monochrome frame.
+    /// The range window for every pair-less monochrome frame that the PET
+    /// rule does not window.
     Range,
 }
 
@@ -703,6 +739,7 @@ impl StagedDecode {
             next_address: 0,
             next_ticket: 0,
             window_rule: WindowRule::Auto,
+            pt_rule: None,
         }
     }
 
@@ -943,6 +980,9 @@ impl StagedDecode {
             })
             .unwrap_or_default();
         let is_ct = modality == "CT";
+        // F-303. `semantic_text` has already trimmed the CS value's leading
+        // and trailing spaces, PS3.5 6.2, so the incumbent's trim is done.
+        let is_pt = modality.eq_ignore_ascii_case("PT");
         let prepared = prepare_instance(&metadata, object, path, &uid)?;
         let signed =
             prepared.description.bits.pixel_representation() == PixelRepresentation::Signed;
@@ -981,6 +1021,7 @@ impl StagedDecode {
             frames,
             kind: prepared.kind,
             is_ct,
+            is_pt,
             desc: prepared.desc,
             description: prepared.description,
             byte_order: prepared.byte_order,
@@ -996,6 +1037,7 @@ impl StagedDecode {
             } else {
                 Vec::new()
             },
+            percentile_scratch: Vec::new(),
             frame_bytes: vec![0_u8; prepared.frame_bytes],
             native_words,
             encoded,
@@ -1017,6 +1059,7 @@ impl StagedDecode {
         staged.samples_address = self.address_for(&staged.samples);
         staged.facts_address = self.address_for(staged.facts.as_slice());
         staged.aspect_address = self.address_for(staged.aspect_wire.as_slice());
+        reserve_percentile_scratch(&mut staged, self.pt_rule.as_ref());
         // F-247, the review pass 1 ruling. An unmasked instance retains no
         // mask buffer: the wire's maximum is reserved at the first masked
         // decode of this instance, outside the render loop, and the address
@@ -1427,6 +1470,7 @@ impl StagedDecode {
             }
         }
         let window_rule = self.window_rule;
+        let pt_rule = self.pt_rule;
         let encoded = staged.encoded.as_ref().map_err(|error| *error)?;
 
         // Decode the named frame into the pre-sized one-frame buffer.
@@ -1528,10 +1572,39 @@ impl StagedDecode {
             }
         }
 
-        // The window the record carries: the frame's VOI LUT item, the
-        // frame's own usable pair, a computed window over this frame's own
-        // samples, or the colour no-window form documented at the top of
-        // this module.
+        // F-303. A pair whose VOI LUT Function cannot be read, an
+        // unrecognised value among them, PS3.3 C.11.2.1.3, is refused here,
+        // before the percentile is consulted, as a pair whose centre and
+        // width counts disagree already is above. So a malformed attribute
+        // is refused whatever the rule and the pixels.
+        if let Some(window) = window {
+            window.function?;
+        }
+
+        // F-303. The PET percentile window, for a PT monochrome frame while
+        // the rule is on, over the stored values through stage 1, PS3.3
+        // C.11.1, so it ranks exactly the values written above. It is
+        // computed only when no VOI LUT item governs stage 2: the incumbent
+        // replaces the viewport's window and keeps its VOI LUT, which its
+        // renderer applies over any window. Any refusal, too few positive
+        // values among them, falls through to F-300's order below.
+        let percentile = match (pt_rule.as_ref(), modality) {
+            (Some(rule), Some(transform)) if staged.is_pt && voi_lut.is_none() => {
+                positive_percentile_window(
+                    &staged.stored_scratch,
+                    transform,
+                    rule,
+                    &mut staged.percentile_scratch,
+                )
+                .ok()
+            }
+            _ => None,
+        };
+
+        // The window the record carries: the frame's VOI LUT item, the PET
+        // percentile window, the frame's own usable pair, a computed window
+        // over this frame's own samples, or the colour no-window form
+        // documented at the top of this module.
         let (center, width, fn_code, window_source, window_index) = if voi_lut.is_some() {
             // F-300. The item travels as the VOI LUT wire below and the
             // record carries no window, PS3.3 C.11.2.
@@ -1540,6 +1613,17 @@ impl StagedDecode {
                 0.0,
                 WINDOW_FN_LINEAR,
                 VOI_LUT_WINDOW_SOURCE,
+                AUTO_WINDOW_INDEX,
+            )
+        } else if let Some(percentile) = percentile {
+            // F-303. Drawn LINEAR_EXACT, PS3.3 C.11.2.1.3.2, the operator's
+            // decision 2 of 2026-12-03, and recorded over the file's pair,
+            // as the incumbent's `withPetWindow` replaces the default VOI.
+            (
+                percentile.center,
+                percentile.width,
+                WINDOW_FN_LINEAR_EXACT,
+                PERCENTILE_WINDOW_SOURCE,
                 AUTO_WINDOW_INDEX,
             )
         } else if let Some(window) = window {
@@ -1725,14 +1809,22 @@ impl StagedDecode {
     ///
     /// `default_rule` 0 is the automatic window, falling back to the range
     /// window when it refuses, the library default. 1 is the range window
-    /// for every pair-less monochrome frame. A frame's own pair and its VOI
-    /// LUT item always win over either rule. The three `pt_` parameters are
-    /// F-303's PET window and are read only once `pt_enabled` 1 is admitted,
-    /// so the export's shape never changes after publication.
+    /// for every pair-less monochrome frame that the PET rule below does not
+    /// window. A frame's own pair and its VOI LUT item always win over
+    /// either rule.
+    ///
+    /// F-303. `pt_enabled` 1 turns on the PET percentile window, the rule
+    /// `PercentileRule::new(pt_upper, pt_sample_target, pt_min_count)`
+    /// builds, for every PT monochrome frame without a VOI LUT item. It wins
+    /// over the frame's pair, and a frame it forms no window for falls
+    /// through to the order above. `pt_enabled` 0 turns it off and the three
+    /// `pt_` values are then not read. The scratch a staged PT instance
+    /// needs is reserved here, so no decode allocates it.
     ///
     /// Returns 1 when the rules are stored, and 0, with the previous rules
-    /// kept, for a `default_rule` other than 0 or 1 or a `pt_enabled` other
-    /// than 0. A repeated identical call answers 1 and changes nothing.
+    /// kept whole, for a `default_rule` other than 0 or 1, a `pt_enabled`
+    /// other than 0 or 1, or a PET rule `PercentileRule::new` refuses. A
+    /// repeated identical call answers 1 and changes nothing.
     #[must_use]
     pub fn set_window_rules(
         &mut self,
@@ -1742,18 +1834,24 @@ impl StagedDecode {
         pt_sample_target: u32,
         pt_min_count: u32,
     ) -> u32 {
-        // F-303 reads these. Until then only `pt_enabled` 0 is admitted, so
-        // they are named and not stored.
-        let _ = (pt_upper, pt_sample_target, pt_min_count);
         let rule = match default_rule {
             0 => WindowRule::Auto,
             1 => WindowRule::Range,
             _ => return 0,
         };
-        if pt_enabled != 0 {
-            return 0;
-        }
+        let pt_rule = match pt_enabled {
+            0 => None,
+            1 => match PercentileRule::new(pt_upper, pt_sample_target, pt_min_count) {
+                Ok(pt_rule) => Some(pt_rule),
+                Err(_) => return 0,
+            },
+            _ => return 0,
+        };
         self.window_rule = rule;
+        self.pt_rule = pt_rule;
+        if let Some(staged) = self.staged.as_mut().and_then(StagedSource::image_mut) {
+            reserve_percentile_scratch(staged, pt_rule.as_ref());
+        }
         1
     }
 
@@ -2884,7 +2982,8 @@ mod exports {
     }
 
     /// F-300. 1 when the rules are stored, 0 when refused with the previous
-    /// rules kept. F-300 admits `pt_enabled` 0 only, F-303 admits 1.
+    /// rules kept. F-303: `pt_enabled` 1 turns on the PET percentile window
+    /// with the three `pt_` values as its rule.
     #[wasm_bindgen(js_name = set_window_rules)]
     pub fn set_window_rules(
         default_rule: u32,

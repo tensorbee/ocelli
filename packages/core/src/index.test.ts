@@ -227,6 +227,8 @@ const PUBLISHED: readonly string[] = [
   "FRAME_FACTS_BYTES",
   "readFrameFacts",
   "openStackDecodePool",
+  // ./stack-workers.js, F-303
+  "INCUMBENT_PET_WINDOW",
   // ./matrix.js, F-114
   "certifyRow",
   // ./startup.js, F-111

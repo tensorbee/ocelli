@@ -135,7 +135,6 @@ describe("readFrameFacts, AC12", () => {
     ["an RGB sample length of columns * rows * 4", record({ ...base(), kind: 1, sampleLen: 4 * 3 * 4 })],
     ["a non-finite centre", record({ ...base(), center: Number.NaN })],
     ["an infinite width", record({ ...base(), width: Number.POSITIVE_INFINITY })],
-    ["code 4 before F-303", record({ ...base(), source: 4 })],
     ["code 6", record({ ...base(), source: 6 })],
     ["window function 3", record({ ...base(), fn: 3 })],
     ["parse count 0", record({ ...base(), parseCount: 0 })],
@@ -162,6 +161,21 @@ describe("readFrameFacts, AC12", () => {
       windowSource: "range",
       window: { source: "range", fn: "linear_exact", center: 1023.5, width: 4095, fileIndex: null },
     });
+  });
+
+  it("reads F-303's code 4 as the percentile window, LINEAR_EXACT", () => {
+    // F-303 AC1's window on the route, width 6.5 and centre 3.25.
+    const facts = readFrameFacts(
+      record({ ...base(), center: 3.25, width: 6.5, fn: 1, source: 4, index: 0xffff_ffff }),
+    );
+    expect(facts).toMatchObject({
+      windowSource: "percentile",
+      window: { source: "percentile", fn: "linear_exact", center: 3.25, width: 6.5, fileIndex: null },
+    });
+  });
+
+  it("returns null for a percentile record with no width", () => {
+    expect(readFrameFacts(record({ ...base(), center: 0, width: 0, fn: 1, source: 4 }))).toBeNull();
   });
 
   it("reads a VOI LUT record as voi-lut with no window", () => {

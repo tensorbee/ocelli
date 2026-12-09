@@ -311,11 +311,12 @@ export type { DecodePool, WorkerHandle } from "./pool.js";
 // render worker start and the per-view connection are internal, F-301's.
 export { FRAME_FACTS_BYTES, readFrameFacts } from "./frame-facts.js";
 export type { FrameFacts, FrameKind, FrameWindow, FrameWindowSource } from "./frame-facts.js";
-export { openStackDecodePool } from "./stack-workers.js";
+export { INCUMBENT_PET_WINDOW, openStackDecodePool } from "./stack-workers.js";
 export type {
   DefaultWindowRule,
   FetchRefusal,
   FrameSource,
+  PercentileWindowRule,
   StackDecodePool,
   StackFetchOptions,
   StackModuleUrls,

@@ -655,7 +655,8 @@ function parseFactsRecord(record) {
     // F-300. 3 is the range window, a computed LINEAR_EXACT window over
     // the frame's post-modality extremes, admitted and drawn like any
     // record window. 5 is a VOI LUT Sequence item, refused by name below.
-    // 4 is reserved for F-303's percentile window and stays refused here.
+    // 4 is F-303's percentile window, which these workers never turn on,
+    // and stays refused here.
     (windowSource > 3 && windowSource !== 5) ||
     icc > 2 ||
     (icc === 2 ? iccKind < ICC_KIND_MIN || iccKind > ICC_KIND_MAX : iccKind !== 0) ||
