@@ -423,7 +423,14 @@ the same release viewer.
 The hosted Ubuntu scope runs CPU and tierless workflows and records
 which named GPU outcomes remain unmeasured. It uses locally generated
 MPEG-2 ES and TS fixtures with an independently verified 60-frame
-manifest. The equipped macOS scope requires the complete set of physical
-GPU cases and a separate native AVC and Main 8 HEVC Scrubber receipt. Its
-MPEG-2 Scrubber input comes from the approved corpus. Browser-library
-Main 10 remains a separate open qualification.
+manifest. Both equipped profiles require the complete set of physical GPU
+cases, the approved Chrome stable identity for their platform and the
+approved corpus for the MPEG-2 Scrubber input. The release viewer's
+`--native-video-capability` line, checked against
+`native-video-hosts.json`, picks the profile (F-310, D-38). The
+`equipped-native` profile, today the macOS one, also requires a separate
+native AVC and Main 8 HEVC Scrubber receipt and runs 60 commands. The
+`equipped` profile runs the 59 portable commands and seals
+`video/native-scrubber` and its four cases as unavailable by name, so the
+native workflows read as unavailable on that host rather than pending.
+Browser-library Main 10 remains a separate open qualification.

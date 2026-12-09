@@ -96,6 +96,9 @@ struct Request {
     display: DisplayHeaders,
     /// `X-Ocelli-Page`, read only by `/file`.
     page: Option<PageToken>,
+    /// F-310 amendment. `X-Ocelli-Hold: compare-<n>`, the page's compare
+    /// number, read by `/file`, `/compare-hold` and `/metadata/compare`.
+    compare_hold: Option<u32>,
     /// `X-Ocelli-Points`, read only by `/value`.
     points: PointsHeader,
     /// `X-Ocelli-Shape` as it arrived, read only by `/measure`.
@@ -709,6 +712,11 @@ fn route(
         }
         ("POST", "/metadata/compare") => {
             let reply = compare_route(viewer, &request);
+            retire_request_body(charge, request.body);
+            (reply, None)
+        }
+        ("POST", "/compare-hold") => {
+            let reply = compare_hold_route(viewer, &request);
             retire_request_body(charge, request.body);
             (reply, None)
         }
@@ -3489,6 +3497,7 @@ fn decode_for_value(
 fn file_route(viewer: &Viewer, request: Request, charge: &mut BodyCharge<'_>) -> Reply {
     let frame = request.frame.frame;
     let page = request.page;
+    let compare_hold = request.compare_hold;
     let body = request.body;
     // The one inspection of the post, run by a decode worker for the process
     // server and in place otherwise, so both paths run the same code.
@@ -3522,6 +3531,11 @@ fn file_route(viewer: &Viewer, request: Request, charge: &mut BodyCharge<'_>) ->
                     // every frame is held.
                     if let Some(replies) = replies {
                         viewer.keep_inspect(id, replies);
+                    }
+                    // F-310 amendment. Held before the id is answered, so no
+                    // decode of it can run first.
+                    if let (Some(compare), Some(page)) = (compare_hold, page) {
+                        viewer.hold_for_compare(id, page, compare);
                     }
                     reply.file_id = Some(id.header_value());
                     reply.held_flag = Some(1);
@@ -3671,25 +3685,74 @@ fn headers_route(viewer: &Viewer, request: &Request) -> Reply {
 /// gives, and an incomplete comparison is 400 `compare-incomplete`. The
 /// row JSON is the reply and is never logged.
 fn compare_route(viewer: &Viewer, request: &Request) -> Reply {
+    let (named, reply) = match compare_ids(request) {
+        Ok([a, b]) => (vec![a, b], compare_held(viewer, a, b)),
+        Err(refused) => (Vec::new(), refused),
+    };
+    // F-310 amendment. The compare has settled, whatever it answered and
+    // even when its body named no two ids, so the holds of its page
+    // numbered at or before it leave now.
+    viewer.release_compare(&named, request.page, request.compare_hold);
+    reply
+}
+
+/// The two held ids a compare body names, or the refusal it answers.
+fn compare_ids(request: &Request) -> Result<[FileId; 2], Reply> {
     let refused = || text_reply(400, Some("compare"), "the body must name two held file ids");
     let Ok(body) = serde_json::from_slice::<serde_json::Value>(&request.body) else {
-        return refused();
+        return Err(refused());
     };
     let Some(fields) = body.as_object() else {
-        return refused();
+        return Err(refused());
     };
-    let Some(a) = fields.get("a").and_then(serde_json::Value::as_str) else {
-        return refused();
+    let side = |name: &str| {
+        fields
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .and_then(FileId::parse)
+            .ok_or_else(refused)
     };
-    let Some(b) = fields.get("b").and_then(serde_json::Value::as_str) else {
-        return refused();
+    Ok([side("a")?, side("b")?])
+}
+
+/// F-310 amendment. `X-Ocelli-Hold: compare-<n>`, a decimal `u32` without
+/// a sign or a leading zero.
+fn parse_compare_hold(text: &str) -> Option<u32> {
+    let digits = text.strip_prefix("compare-")?;
+    let canonical = digits.bytes().all(|byte| byte.is_ascii_digit())
+        && !digits.is_empty()
+        && (digits == "0" || !digits.starts_with('0'));
+    if !canonical {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// F-310 amendment. Place or renew the hold of the page's compare on a file
+/// it already posted. 200 with no body when the posted bytes are held, 410 when they
+/// are not, so the page posts the file again with the hold.
+fn compare_hold_route(viewer: &Viewer, request: &Request) -> Reply {
+    let (Some(id), Some(page), Some(compare)) =
+        (request.file_id, request.page, request.compare_hold)
+    else {
+        return text_reply(
+            400,
+            Some("compare-hold"),
+            "a compare hold names one file id, its page and its compare",
+        );
     };
-    let Some(a) = FileId::parse(a) else {
-        return refused();
-    };
-    let Some(b) = FileId::parse(b) else {
-        return refused();
-    };
+    if !request.body.is_empty() {
+        return text_reply(400, Some("compare-hold"), "a compare hold has no body");
+    }
+    if viewer.hold_for_compare(id, page, compare) {
+        bare(200, "text/plain; charset=utf-8", Vec::new())
+    } else {
+        gone()
+    }
+}
+
+/// The rows of two held ids, or the refusal `/metadata/compare` answers.
+fn compare_held(viewer: &Viewer, a: FileId, b: FileId) -> Reply {
     // Each side is read as /headers reads it, so a posted video that has
     // since been prepared as a video source is compared through its
     // metadata Part 10 rather than answered gone while it is still held.
@@ -4701,6 +4764,7 @@ fn read_request_charged(
             file_id: None,
             display: DisplayHeaders::default(),
             page: None,
+            compare_hold: None,
             points: PointsHeader::Absent,
             shape: None,
             region: None,
@@ -4904,6 +4968,7 @@ fn read_request_charged(
         file_id: parsed.file_id,
         display: parsed.display,
         page: parsed.page,
+        compare_hold: parsed.compare_hold,
         points: parsed.points,
         shape: parsed.shape,
         region: parsed.region,
@@ -5662,6 +5727,7 @@ struct HeaderParts {
     frame: FrameRequest,
     file_id: Option<FileId>,
     page: Option<PageToken>,
+    compare_hold: Option<u32>,
     points: PointsHeader,
     shape: Option<String>,
     region: Option<String>,
@@ -5864,6 +5930,8 @@ fn parse_header(header: &str) -> Result<HeaderParts, Reply> {
     let mut seen_index = false;
     let mut seen_series = false;
     let mut seen_page = false;
+    let mut seen_hold = false;
+    let mut compare_hold = None;
     let mut seen_overlays = false;
     let mut display = DisplayHeaders::default();
     let mut page = None;
@@ -5911,6 +5979,9 @@ fn parse_header(header: &str) -> Result<HeaderParts, Reply> {
         } else if name.eq_ignore_ascii_case("x-ocelli-page") {
             once(&mut seen_page)?;
             page = Some(PageToken::parse(text).ok_or_else(header_unusable)?);
+        } else if name.eq_ignore_ascii_case("x-ocelli-hold") {
+            once(&mut seen_hold)?;
+            compare_hold = Some(parse_compare_hold(text).ok_or_else(header_unusable)?);
         } else if name.eq_ignore_ascii_case("x-ocelli-frame") {
             once(&mut seen_frame)?;
             frame.frame = text.parse::<u32>().map_err(|_| header_unusable())?;
@@ -5999,6 +6070,7 @@ fn parse_header(header: &str) -> Result<HeaderParts, Reply> {
         frame,
         file_id,
         page,
+        compare_hold,
         points,
         shape,
         region,
@@ -7160,6 +7232,7 @@ mod tests {
                 file_id: None,
                 display: DisplayHeaders::default(),
                 page: None,
+                compare_hold: None,
                 points: PointsHeader::Absent,
                 shape: None,
                 region: None,
@@ -7960,6 +8033,7 @@ mod tests {
             file_id: None,
             display: DisplayHeaders::default(),
             page: None,
+            compare_hold: None,
             points: PointsHeader::Absent,
             shape: None,
             region: None,
@@ -8784,6 +8858,7 @@ mod tests {
                 file_id: None,
                 display: DisplayHeaders::default(),
                 page: None,
+                compare_hold: None,
                 points: PointsHeader::Absent,
                 shape: None,
                 region: None,
@@ -14982,6 +15057,195 @@ mod video_http_tests {
             // census returns to the test's own held lease alone.
             assert_eq!(f.viewer.memory_census().inflight, before);
         }
+        Ok(())
+    }
+
+    /// F-310 amendment, the ordering traced on the Linux host. A prefetch
+    /// decode retires b's posted bytes, so the first compare is 410. The
+    /// page holds both files again for the retry, a `/histogram` on the new
+    /// a completes its decode first, and the retried compare must still
+    /// read a. Without the hold that decode retired a and the retry was 410
+    /// again.
+    #[test]
+    fn compare_retry_reads_a_file_whose_decode_completed_before_it() -> Result<(), String> {
+        let f = fixture(8, 1024 * 1024, false)?;
+        let a = f
+            .viewer
+            .insert_posted(compare_instance(false)?, None, None, Some(f.page))
+            .ok_or("a")?;
+        let b = f
+            .viewer
+            .insert_posted(compare_instance(false)?, None, None, Some(f.page))
+            .ok_or("b")?;
+        // The prefetch decode of b.
+        drop(
+            f.viewer
+                .store_frame(b, 0, crate::held::test_packed_frame()?),
+        );
+        let first = ask_compare_without_file_header(&f, compare_body(a, b).as_bytes())?;
+        assert_eq!(status(&first)?, 410);
+        // The retry holds both files again, as `POST /file` with
+        // `X-Ocelli-Hold: compare-1` does.
+        let held = |label: &str| -> Result<FileId, String> {
+            let id = f
+                .viewer
+                .insert_posted(compare_instance(false)?, None, None, Some(f.page))
+                .ok_or(format!("{label} again"))?;
+            assert!(f.viewer.hold_for_compare(id, f.page, 1));
+            Ok(id)
+        };
+        let (again_a, again_b) = (held("a")?, held("b")?);
+        // The /histogram on the new a, which completes a's decode.
+        drop(
+            f.viewer
+                .store_frame(again_a, 0, crate::held::test_packed_frame()?),
+        );
+        assert!(f.viewer.file_bytes(again_a).is_some());
+        // The page's compare carries its page and number, as `sendCompare`
+        // sends them.
+        let wanted = compare_body(again_a, again_b);
+        let retried = ask_raw(
+            &f,
+            &format!(
+                "POST /metadata/compare HTTP/1.1\r\nHost: local\r\nConnection: close\r\nContent-Length: {}\r\nX-Ocelli-Page: {}\r\nX-Ocelli-Hold: compare-1\r\n\r\n",
+                wanted.len(),
+                f.page.header_value()
+            ),
+            wanted.as_bytes(),
+        )?;
+        assert_eq!(status(&retried)?, 200, "the retried compare lost a file");
+        // Settled, so the holds leave and a's bytes go as the decode would
+        // have dropped them. b was never decoded and stays held.
+        assert!(f.viewer.compare_holds().is_empty());
+        assert!(f.viewer.file_bytes(again_a).is_none());
+        assert!(f.viewer.file_bytes(again_b).is_some());
+        Ok(())
+    }
+
+    /// The header is how the page asks for the hold, and only `compare-<n>`
+    /// is a hold. `/compare-hold` places one on a file already posted, and
+    /// the compare that names the page and its number releases every hold
+    /// of the page numbered at or before it, a refused compare included.
+    #[test]
+    fn a_file_post_with_the_compare_hold_header_is_held_until_a_compare_names_it()
+    -> Result<(), String> {
+        let f = fixture(8, 1024 * 1024, false)?;
+        let page = f.page.header_value();
+        let bytes = f
+            .viewer
+            .file_bytes(f.file)
+            .ok_or("fixture bytes")?
+            .as_slice()
+            .to_vec();
+        let post = |hold: &str| {
+            ask_raw(
+                &f,
+                &format!(
+                    "POST /file HTTP/1.1\r\nHost: local\r\nConnection: close\r\nContent-Length: {}\r\nX-Ocelli-Page: {page}\r\n{hold}\r\n",
+                    bytes.len()
+                ),
+                &bytes,
+            )
+        };
+        let posted = post("X-Ocelli-Hold: compare-3\r\n")?;
+        assert_eq!(status(&posted)?, 200);
+        let id = FileId::parse(reply_header(&posted, "X-Ocelli-File").ok_or("posted id")?)
+            .ok_or("posted id form")?;
+        assert_eq!(f.viewer.compare_holds(), [id.header_value()]);
+        let plain = post("")?;
+        assert_eq!(status(&plain)?, 200);
+        let plain = FileId::parse(reply_header(&plain, "X-Ocelli-File").ok_or("plain id")?)
+            .ok_or("plain id form")?;
+        assert_eq!(f.viewer.compare_holds(), [id.header_value()]);
+        for refused in [
+            "always",
+            "compare",
+            "compare-",
+            "compare-03",
+            "compare--1",
+            "compare-4294967296",
+        ] {
+            let other = post(&format!("X-Ocelli-Hold: {refused}\r\n"))?;
+            assert_eq!(status(&other)?, 400, "{refused}");
+        }
+        let hold = |file: &str, extra: &str| {
+            ask_raw(
+                &f,
+                &format!(
+                    "POST /compare-hold HTTP/1.1\r\nHost: local\r\nConnection: close\r\nContent-Length: 0\r\n{file}{extra}\r\n"
+                ),
+                &[],
+            )
+        };
+        let renewed = hold(
+            &format!("X-Ocelli-File: {}\r\n", plain.header_value()),
+            &format!("X-Ocelli-Page: {page}\r\nX-Ocelli-Hold: compare-3\r\n"),
+        )?;
+        assert_eq!(status(&renewed)?, 200);
+        assert_eq!(
+            f.viewer.compare_holds(),
+            [id, plain].map(FileId::header_value)
+        );
+        let missing = FileId {
+            generation: plain.generation,
+            serial: plain.serial + 100,
+        };
+        let gone = hold(
+            &format!("X-Ocelli-File: {}\r\n", missing.header_value()),
+            &format!("X-Ocelli-Page: {page}\r\nX-Ocelli-Hold: compare-3\r\n"),
+        )?;
+        assert_eq!(status(&gone)?, 410);
+        assert_eq!(reply_header(&gone, "X-Ocelli-Error"), Some("file-gone"));
+        let unnamed = hold(
+            &format!("X-Ocelli-File: {}\r\n", plain.header_value()),
+            &format!("X-Ocelli-Page: {page}\r\n"),
+        )?;
+        assert_eq!(status(&unnamed)?, 400);
+        assert_eq!(
+            reply_header(&unnamed, "X-Ocelli-Error"),
+            Some("compare-hold")
+        );
+        // Review pass 2, N1. A compare whose body names no two ids still
+        // settles, and releases the page's holds numbered at or before it.
+        let compare = |number: u32, wanted: &[u8]| {
+            ask_raw(
+                &f,
+                &format!(
+                    "POST /metadata/compare HTTP/1.1\r\nHost: local\r\nConnection: close\r\nContent-Length: {}\r\nX-Ocelli-Page: {page}\r\nX-Ocelli-Hold: compare-{number}\r\n\r\n",
+                    wanted.len()
+                ),
+                wanted,
+            )
+        };
+        let malformed = compare(2, b"not json")?;
+        assert_eq!(status(&malformed)?, 400);
+        assert_eq!(reply_header(&malformed, "X-Ocelli-Error"), Some("compare"));
+        assert_eq!(
+            f.viewer.compare_holds(),
+            [id, plain].map(FileId::header_value)
+        );
+        let malformed = compare(3, b"{}")?;
+        assert_eq!(status(&malformed)?, 400);
+        assert!(f.viewer.compare_holds().is_empty());
+        // Holds again, for the refused compare below.
+        let renewed = hold(
+            &format!("X-Ocelli-File: {}\r\n", id.header_value()),
+            &format!("X-Ocelli-Page: {page}\r\nX-Ocelli-Hold: compare-4\r\n"),
+        )?;
+        assert_eq!(status(&renewed)?, 200);
+        // The fixture's own instance is out of order, so this compare is
+        // refused, and the refusal settles the compare all the same.
+        let wanted = compare_body(id, f.file);
+        let refused = ask_raw(
+            &f,
+            &format!(
+                "POST /metadata/compare HTTP/1.1\r\nHost: local\r\nConnection: close\r\nContent-Length: {}\r\nX-Ocelli-Page: {page}\r\nX-Ocelli-Hold: compare-4\r\n\r\n",
+                wanted.len()
+            ),
+            wanted.as_bytes(),
+        )?;
+        assert_eq!(status(&refused)?, 400);
+        assert!(f.viewer.compare_holds().is_empty());
         Ok(())
     }
 

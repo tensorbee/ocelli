@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { constants, createReadStream } from "node:fs";
-import { access, readFile } from "node:fs/promises";
-import { createRequire } from "node:module";
-import { dirname, isAbsolute, join } from "node:path";
+import { createReadStream } from "node:fs";
+import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { browserIdentity } from "./chrome-identity.mjs";
+import { resolveNativeVideo } from "./native-video-capability.mjs";
 
 const script = "examples/folder-viewer/tests/browser/video.mjs";
 const args = ["--native-scrubber"];
@@ -50,41 +49,6 @@ function verifiedRequest(request, chromeVersion) {
   assert.equal(artifactDigest, hashJson(productIdentity));
 }
 
-function lockVersion(lock, packageName) {
-  const root = lock.packages?.[""];
-  const version = root?.dependencies?.[packageName] ?? root?.devDependencies?.[packageName];
-  assert.match(version, /^\d+\.\d+\.\d+$/u, `expected an exact locked ${packageName} version`);
-  assert.equal(lock.packages[`node_modules/${packageName}`]?.version, version);
-  return version;
-}
-
-async function browserIdentity(repo, chromeVersion) {
-  const benchLockPath = join(repo, "tools/bench/package-lock.json");
-  const oracleLockPath = join(repo, "tools/oracle/package-lock.json");
-  const [benchLock, oracleLock] = await Promise.all([benchLockPath, oracleLockPath]
-    .map(async path => JSON.parse(await readFile(path, "utf8"))));
-  const playwright = lockVersion(benchLock, "playwright");
-  assert.equal(lockVersion(oracleLock, "playwright"), playwright);
-  const require = createRequire(join(repo, "tools/bench/package.json"));
-  assert.equal(require("playwright/package.json").version, playwright, "installed Playwright differs from the lock");
-  const core = benchLock.packages["node_modules/playwright-core"]?.version;
-  assert.equal(benchLock.packages["node_modules/playwright"].dependencies["playwright-core"], core);
-  assert.equal(oracleLock.packages["node_modules/playwright-core"]?.version, core);
-  assert.equal(require("playwright-core/package.json").version, core, "installed Playwright Core differs from the lock");
-  const { registry } = require("playwright-core/lib/coreBundle");
-  const launcher = registry.registry.findExecutable("chrome").executablePath("javascript");
-  assert(launcher && isAbsolute(launcher), "the locked Playwright Chrome channel cannot be resolved");
-  await access(launcher, constants.X_OK);
-  const contents = dirname(dirname(launcher));
-  const info = join(contents, "Info.plist");
-  const installed = execFileSync("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleShortVersionString", info],
-    { encoding: "utf8" }).trim();
-  assert.equal(installed, chromeVersion, "Chrome stable differs from the approved recording version");
-  const framework = join(contents, "Frameworks/Google Chrome Framework.framework/Versions/Current/Google Chrome Framework");
-  const [chromeLauncherSha256, chromeFrameworkSha256] = await Promise.all([fileHash(launcher), fileHash(framework)]);
-  return { playwright, chrome: installed, chromeLauncherSha256, chromeFrameworkSha256 };
-}
-
 export function verifyNativePreflightProof(request, chromeVersion, proof) {
   verifiedRequest(request, chromeVersion);
   for (const field of ["productIdentity", "artifactDigest", "assets"]) {
@@ -108,8 +72,10 @@ export function verifyNativePreflightProof(request, chromeVersion, proof) {
 
 async function inspect(request, chromeVersion) {
   verifiedRequest(request, chromeVersion);
-  assert.equal(process.platform, "darwin", "the equipped native preflight requires macOS");
   const { repo, tree, viewer, corpus } = request;
+  const capability = resolveNativeVideo(viewer);
+  assert.equal(capability.state, "available",
+    `the equipped native preflight requires an available native video backend, the viewer reports none on ${capability.host}`);
   const importer = relative => import(pathToFileURL(join(repo, relative)).href);
   const manifest = join(repo, fixedManifest);
   const [{ bindWorkflowProduct }, { verifyVideoScrubberInputs }] = await Promise.all([

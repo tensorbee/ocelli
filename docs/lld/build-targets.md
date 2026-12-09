@@ -1207,6 +1207,10 @@ The macOS folder viewer links the platform VideoToolbox, CoreMedia,
 CoreVideo and IOSurface frameworks through its local C adapter. The
 generated C ABI is private to that target. The platform adapter has no
 link from the Linux folder viewer or the Wasm package modules.
+`ocelli-folder-viewer --native-video-capability` prints which backend the
+binary compiled, whether its adapter registered and whether it decoded the
+priming clip, and exits without a listener. Verification reads that line
+rather than the target name (F-310).
 
 **AC27, no software H.264 or HEVC decoder in a shipped graph, recorded
 S49.** Each command is `cargo tree ... -e normal --prefix none --locked`,

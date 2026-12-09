@@ -13,7 +13,8 @@ import { collectMoreWorkflowRows } from "./rendered-workflows.mjs";
 import { observeServedAssets } from "./workflow-case-receipts.mjs";
 import { validateInventory } from "./workflow-coverage.mjs";
 import { normalizeStandingEvidence } from "./assemble-workflow-proof.mjs";
-import { nativeVideoInvocation, nativeVideoProfile, nativeVideoScope, normalizeNativeVideo } from "./native-video-case-receipts.mjs";
+import { equippedProfile, nativeVideoInvocation, nativeVideoProfile, nativeVideoScope, normalizeNativeVideo }
+  from "./native-video-case-receipts.mjs";
 import { verifyMpeg2FixtureAuthority } from "./mpeg2-scrubber-case-receipts.mjs";
 
 const repo = fileURLToPath(new URL("../../../../", import.meta.url));
@@ -244,7 +245,7 @@ export async function runInventory({ proofPath, proofSha256, viewer, profile = "
     }
   }
   const mpeg2Authority = verifyMpeg2FixtureAuthority({ mode: fixture.mode, profile, manifestBytes, sha256: fixture.sha256 });
-  const nativeDeclaration = profile === "portable"
+  const nativeDeclaration = profile !== nativeVideoProfile
     ? commands(nativeVideoProfile).find(row => row.invocation === nativeVideoInvocation) : undefined;
   assert.deepEqual(counts, { completed: executedInvocations.length, failed: 0, unverified: 0 },
     "not every standing browser command completed successfully");
@@ -288,6 +289,13 @@ export async function runInventory({ proofPath, proofSha256, viewer, profile = "
       scopePolicy, invocations, workflows: catalogue.workflows, renderedRows, viewerEvidence, profile, nativeDeclaration,
       referenceProfiles: catalogue.referenceProfiles, referenceEvidence: proof.referenceEvidence,
       scopedObservations: proof.scopedObservations, mpeg2Authority, hostedDeviceCases: deviceCasesPending });
+    if (profile === equippedProfile) {
+      // F-310. The sealed receipt names the same unavailable workflows the
+      // catalogue does, so neither can drop one.
+      assert.equal(standing.nativeVideo?.state, "unavailable", "equipped receipt lacks its unavailable native video");
+      assert.deepEqual(standing.nativeVideo.workflows, validated.unavailableNativeWorkflows,
+        "sealed unavailable native workflows differ from the catalogue");
+    }
     return { tree: expectedTree, artifactDigest, workflows: renderedRows.length, profile, ...validated,
       ...(hosted ? { executionScope: "hosted-cpu", deviceCasesPending } : {}) };
   } finally {

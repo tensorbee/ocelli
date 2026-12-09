@@ -65,7 +65,7 @@ const checker = join(plan.repo, browser, "workflow-commands.py");
 assert.equal(sha(await readFile(checker)), plan.checkerSha256);
 assert.equal(sha(await readFile(join(plan.repo, "bin/ocelli.sh"))), plan.gateSha256);
 const options = [];
-if (receipt.profile === "equipped-native") options.push("--profile", "equipped-native");
+if (receipt.profile !== undefined && receipt.profile !== "portable") options.push("--profile", receipt.profile);
 if (receipt.executionScope === "hosted-cpu") {
   assert.equal(plan.executionScope, "hosted-cpu");
   assert.deepEqual(plan.deviceCasesPending, receipt.deviceCasesPending);

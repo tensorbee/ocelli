@@ -242,9 +242,30 @@ viewer_browser_capture() {
       ;;
     *) echo "Unknown viewer browser capture profile." >&2; return 1 ;;
   esac
-  if [ "${OCELLI_F262_EQUIPPED:-0}" = 1 ]; then
-      if [ "$(uname -s)" != Darwin ]; then
-          echo "The equipped viewer browser profile requires macOS and VideoToolbox." >&2
+  # F-310. workflow-gate.sh derives OCELLI_F262_PROFILE from the release
+  # viewer's own native video capability, so this only re-checks that the
+  # selector agrees with equipped mode. `equipped` is the portable commands
+  # with the equipped bindings, `equipped-native` adds the native Scrubber.
+  case "${OCELLI_F262_EQUIPPED:-0}" in
+    0|1) ;;
+    *) echo "OCELLI_F262_EQUIPPED must be 0 or 1." >&2; return 1 ;;
+  esac
+  case "${OCELLI_F262_PROFILE:-portable}" in
+    portable)
+      if [ "${OCELLI_F262_EQUIPPED:-0}" = 1 ]; then
+          echo "Equipped mode needs the equipped or equipped-native viewer browser profile." >&2
+          return 1
+      fi
+      ;;
+    equipped)
+      if [ "${OCELLI_F262_EQUIPPED:-0}" != 1 ]; then
+          echo "The equipped viewer browser profiles require OCELLI_F262_EQUIPPED=1." >&2
+          return 1
+      fi
+      ;;
+    equipped-native)
+      if [ "${OCELLI_F262_EQUIPPED:-0}" != 1 ]; then
+          echo "The equipped viewer browser profiles require OCELLI_F262_EQUIPPED=1." >&2
           return 1
       fi
       if [ ! -f "$ROOT/crates/ocelli-wasm/pkg-video/ocelli_wasm.js" ] ||
@@ -260,10 +281,9 @@ viewer_browser_capture() {
           echo "The equipped profile needs the approved video corpus, the common asset manifest and a fresh video report path." >&2
           return 1
       fi
-  elif [ "${OCELLI_F262_EQUIPPED:-0}" != 0 ]; then
-      echo "OCELLI_F262_EQUIPPED must be 0 or 1." >&2
-      return 1
-  fi
+      ;;
+    *) echo "OCELLI_F262_PROFILE must be portable, equipped or equipped-native." >&2; return 1 ;;
+  esac
   local fusion_browser_tier
   if [ "${OCELLI_F254_TIER:-C}" = A ]; then
       fusion_browser_tier=--tier-a
@@ -342,7 +362,7 @@ viewer_browser_capture() {
   node examples/folder-viewer/tests/browser/metadata.mjs &&
   node examples/folder-viewer/tests/browser/compare.mjs &&
   node examples/folder-viewer/tests/browser/launcher.mjs &&
-  if [ "${OCELLI_F262_EQUIPPED:-0}" = 1 ]; then
+  if [ "${OCELLI_F262_PROFILE:-portable}" = equipped-native ]; then
     OCELLI_VIEWER_BINARY="$viewer_browser_binary" OCELLI_VIDEO_MANIFEST="$ROOT/corpus/manifest.tsv" \
       node examples/folder-viewer/tests/browser/video.mjs --native-scrubber &&
     :
@@ -505,6 +525,7 @@ run_gate() {
     # that runs it is the `viewer-browser` job, which installs both.
     viewer-browser)
       # A skipped or incomplete capture cannot satisfy the workflow gate.
+      if [ "${OCELLI_F262_EQUIPPED:-0}" = 1 ]; then equipped_host_refusal || return 1; fi
       env -u OCELLI_F262_CAPTURE_PROFILE \
         bash "$ROOT/examples/folder-viewer/tests/browser/workflow-gate.sh" || return 1
       ;;
@@ -672,6 +693,10 @@ run_gate() {
                  # leave the required gate.
                  python3 -B -m unittest discover -s scripts/tests \
                    -p test_sprint_workflow.py &&
+                 # F-310. The unavailable capability in the ledger, the
+                 # trailer and check-commit's closed vocabulary.
+                 python3 -B -m unittest discover -s scripts/tests \
+                   -p test_verify_ledger.py &&
                  # F-X020. The sprint-plan writer protects hand-curated prose,
                  # and these tests cover its bootstrap, refusal, forced
                  # replacement and read-only check modes.
@@ -830,6 +855,36 @@ run_gate() {
   esac
 }
 
+# F-310. The equipped chain is bash, the dev launcher refuses win32 and the
+# launcher check resolves the listener with lsof and ps, so a Windows host
+# is refused by name before any gate runs. F-312 owns the port.
+equipped_host_refusal() {
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*|Windows_NT)
+      echo "Equipped verification does not run on Windows yet: bin/ocelli.sh and workflow-gate.sh are bash, bin/folder-viewer-dev.mjs refuses win32, and launcher.mjs resolves the listener with lsof and ps. F-312 owns the port." >&2
+      return 1
+      ;;
+  esac
+}
+
+# F-310. After an equipped `viewer-browser` passes, name what it did not run.
+# The record is the one workflow-gate.sh wrote for the staged tree, so a
+# record from another tree is never read.
+native_video_unavailable_line() {
+  local tree record
+  tree=$(git -C "$ROOT" write-tree 2>/dev/null) || return 0
+  record="$ROOT/target/viewer-browser/capability-$tree.json"
+  [ -f "$record" ] || return 0
+  python3 -c '
+import json, sys
+body = json.load(open(sys.argv[1]))
+native = body["nativeVideo"]
+if native["state"] == "unavailable":
+    print("UNAVAILABLE native-video on %s: %s (%d cases). Not a pass for that capability."
+          % (native["host"], ", ".join(native["invocations"]), len(native["cases"])))
+' "$record"
+}
+
 # Exit 3 from a gate means SKIPPED WITH A REASON, and it is counted and named
 # separately from a pass. A gate that could not run must never read as one that
 # ran and was happy, which is the whole reason this project distrusts a green
@@ -925,6 +980,7 @@ gates_cmd() {
         selected+=("$name")
       done ;;
     --sprint|--all)
+      equipped_host_refusal || return 1
       if [ "${OCELLI_F262_EQUIPPED:-0}" != 1 ] ||
          [[ ! ${OCELLI_F262_CHROME_VERSION:-} =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
         echo "Complete verification requires OCELLI_F262_EQUIPPED=1 and the approved OCELLI_F262_CHROME_VERSION." >&2
@@ -949,6 +1005,10 @@ gates_cmd() {
   echo
   if [ ${#skipped[@]} -ne 0 ]; then
     printf '%sSKIPPED%s  %s\n' "$DIM" "$OFF" "${skipped[*]}"
+  fi
+  if [ "${OCELLI_F262_EQUIPPED:-0}" = 1 ] && [[ " ${selected[*]} " == *" viewer-browser "* ]] &&
+     [[ " ${failed[*]} ${skipped[*]} " != *" viewer-browser "* ]]; then
+    native_video_unavailable_line
   fi
   if [ ${#failed[@]} -eq 0 ]; then
     if [ ${#skipped[@]} -eq 0 ]; then
@@ -1434,7 +1494,8 @@ if named:
     ;;
   viewer-browser-capture)
     [ "$#" -eq 0 ] || { echo "viewer-browser-capture takes no arguments." >&2; exit 2; }
-    command node examples/folder-viewer/tests/browser/workflow-coverage.mjs --preflight || exit 1
+    command node examples/folder-viewer/tests/browser/workflow-coverage.mjs \
+      --profile "${OCELLI_F262_PROFILE:-portable}" --preflight || exit 1
     viewer_browser_capture
     ;;
   ""|-h|--help|help) usage ;;

@@ -6,7 +6,7 @@ description: "Close a sprint. Validates readiness, merges to main, creates the s
 
 Canonical source: `.claude/commands/close-sprint.md`.
 
-Source SHA-256: `d084d4f35b9fecfefd973405d954bec4a866afcb71ea702f0ec5bdfbbe8737d4`.
+Source SHA-256: `c5cb943166724f0b54e043ce31467c1c0a35a2f55208ebd0c7974b79d35b4cb3`.
 
 Arguments: $ARGUMENTS
 

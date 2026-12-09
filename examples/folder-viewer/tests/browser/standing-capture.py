@@ -18,6 +18,14 @@ GATE = "bin/ocelli.sh"
 NODE_PREFIX = "examples/folder-viewer/tests/browser/"
 PORTABLE = "portable"
 EQUIPPED = "equipped-native"
+# F-310. The portable commands with every equipped binding, on a host whose
+# viewer has no native video backend. The native Scrubber is sealed as
+# unavailable by name rather than run.
+EQUIPPED_NO_NATIVE = "equipped"
+PROFILES = (PORTABLE, EQUIPPED_NO_NATIVE, EQUIPPED)
+CAPABILITY = "examples/folder-viewer/tests/browser/native-video-capability.mjs"
+CHROME_IDENTITY = "examples/folder-viewer/tests/browser/chrome-identity.mjs"
+WORKFLOWS = "examples/folder-viewer/tests/browser/workflows.json"
 NATIVE = "video/native-scrubber"
 MANIFEST = "corpus/manifest.tsv"
 ASSETS_FILE = "asset-expectations.json"
@@ -162,6 +170,11 @@ def registered_commands(repo, checker, profile, hosted_cpu=False):
             return [row for row in rows if row["invocation"] not in pending]
         return rows
     require(not hosted_cpu, "the hosted CPU scope is separate from the equipped profile")
+    if profile == EQUIPPED_NO_NATIVE:
+        rows = checker.inventory(repo, profile)
+        require(rows == checker.inventory(repo) and all(row["invocation"] != NATIVE for row in rows),
+                "the equipped profile must register exactly the portable commands")
+        return rows
     rows = checker.inventory(repo, profile)
     native = rows[-1]
     require(len(rows) == 60 and len({row["invocation"] for row in rows}) == 60 and
@@ -190,6 +203,52 @@ def equipped_environment(out, config):
         "OCELLI_WORKFLOW_RECEIPTS_ASSETS": str(out / ASSETS_FILE),
         "OCELLI_VIDEO_BROWSER_REPORT": str(out / NATIVE_REPORT),
     }
+
+
+def resolve_native_video(repo, viewer):
+    """Run the viewer's own capability mode, through the one Node decision."""
+    node = shutil.which("node")
+    require(node is not None, "the standing Node executable cannot be resolved")
+    process = subprocess.run([node, str(Path(repo) / CAPABILITY), "--viewer", str(viewer)], cwd=repo,
+                             check=True, stdout=subprocess.PIPE)
+    return json.loads(process.stdout)
+
+
+def check_native_video_record(profile, supplied, observed, binary_sha256):
+    """The profile follows the observed capability, never the other way round."""
+    if profile == EQUIPPED:
+        require(observed["state"] == "available",
+                "equipped-native requires an available native video capability, "
+                f"the viewer reports none on {observed['host']}")
+    else:
+        require(profile == EQUIPPED_NO_NATIVE, "only the equipped profiles carry a native video record")
+        require(observed["state"] == "unavailable",
+                "an available native video capability must run the equipped-native profile")
+    require(observed["profile"] == profile, "native video record names another profile")
+    require(supplied == observed, "supplied native video record differs from the viewer's own report")
+    require(observed["binarySha256"] == binary_sha256,
+            "native video record was taken from another viewer binary")
+
+
+def host_preflight(repo, chrome_version, host):
+    """Chrome stable's identity, for both equipped profiles."""
+    node = shutil.which("node")
+    require(node is not None, "the standing Node executable cannot be resolved")
+    process = subprocess.run([node, str(Path(repo) / CHROME_IDENTITY), "--repo", str(repo),
+                              "--chrome-version", chrome_version], cwd=repo, check=True, stdout=subprocess.PIPE)
+    chrome = json.loads(process.stdout)
+    require(chrome["chrome"] == chrome_version and bool(chrome["playwright"]) and
+            chrome["chromeIdentityPlatform"] == host and
+            all(re.fullmatch("[0-9a-f]{64}", chrome[field]) for field in
+                ("chromeLauncherSha256", "chromeFrameworkSha256")),
+            "host preflight lacks the approved Chrome stable identity for this host")
+    return chrome
+
+
+def native_workflows(repo):
+    catalogue = json.loads((Path(repo) / WORKFLOWS).read_text())
+    return sorted(row["workflow"] for row in catalogue["workflows"]
+                  if any(case.get("invocation") == NATIVE for case in row["cases"]))
 
 
 def native_preflight(plan, node):
@@ -487,13 +546,27 @@ def capture_invocation(out, node, binary, python, fusion, argv):
 
 def capture(args):
     profile = args.profile
-    repo = args.repo.resolve() if profile == EQUIPPED else args.repo.absolute()
+    repo = args.repo.resolve() if profile != PORTABLE else args.repo.absolute()
     out = args.out.resolve()
     require(not out.is_relative_to(repo.resolve()), "capture must use a fresh external output directory")
     exact_tree(repo, args.tree)
     proof, before_raw = bind_product(args.before_proof, args.before_sha256, args.tree)
     viewer = args.viewer.resolve()
     require(sha(viewer) == proof["productIdentity"]["binarySha256"], "pre-gate viewer bytes differ")
+    equipped_host = None
+    if profile != PORTABLE:
+        require(args.native_video_record and args.native_video_record_sha256 and args.chrome_version and
+                re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", args.chrome_version),
+                "equipped capture requires the native video record, its digest and the Chrome version")
+        require(sha(args.native_video_record) == args.native_video_record_sha256,
+                "independently recorded native video record digest differs")
+        record = get_json(args.native_video_record)
+        check_native_video_record(profile, record, resolve_native_video(repo, viewer),
+                                  proof["productIdentity"]["binarySha256"])
+        equipped_host = {"record": record, "chrome": host_preflight(repo, args.chrome_version, record["host"])}
+    else:
+        require(not (args.native_video_record or args.native_video_record_sha256),
+                "a native video record requires an equipped profile")
     checker = standing_checker(repo)
     hosted = args.hosted_cpu
     require(not hosted or profile == PORTABLE, "hosted CPU capture uses the portable product")
@@ -556,11 +629,23 @@ def capture(args):
         new_json(out / "native-preflight-gate.json", native_before)
         new_json(out / ASSETS_FILE, proof["assets"])
         config["assetManifestSha256"] = sha(out / ASSETS_FILE)
+    elif profile == EQUIPPED_NO_NATIVE:
+        require(not (args.video_corpus or args.native_preflight or args.native_preflight_sha256),
+                "native capture operands require the equipped-native profile")
+        require(os.environ.get("OCELLI_F262_EQUIPPED") in (None, "1"),
+                "existing equipped setting disagrees with the selected profile")
+        plan["profile"] = EQUIPPED_NO_NATIVE
+        native_telemetry = {"OCELLI_F262_EQUIPPED": "1"}
     else:
         require(not (args.video_corpus or args.native_preflight or args.native_preflight_sha256 or args.chrome_version),
                 "native capture operands require the equipped profile")
         require(os.environ.get("OCELLI_F262_EQUIPPED", "0") in ("", "0"),
                 "portable capture cannot inherit an equipped run")
+    if equipped_host is not None:
+        plan["equippedHost"] = equipped_host
+    require(os.environ.get("OCELLI_F262_PROFILE") in (None, profile),
+            "existing viewer browser profile disagrees with the selected profile")
+    native_telemetry = {**native_telemetry, "OCELLI_F262_PROFILE": profile}
     if selected:
         if fixture_authority:
             plan["mpeg2Fixtures"] = str(args.mpeg2_fixtures.resolve())
@@ -570,7 +655,7 @@ def capture(args):
             require(sha(out / MPEG2_AUTHORITY) == fixture_authority["sha256"], "fixture authority changed before capture")
         new_json(out / WAVEFORM_ASSETS, proof["waveformAssets"])
         new_json(out / MPEG2_ASSETS, proof["mpeg2Assets"])
-        if profile == PORTABLE:
+        if profile != EQUIPPED:
             new_json(out / ASSETS_FILE, proof["assets"])
         plan["namedCapture"] = {"invocations": selected, "assetManifest": sidecar(out / ASSETS_FILE)}
     new_json(out / "registration.json", plan)
@@ -711,6 +796,23 @@ def seal(args):
                 "native completion no longer matches the observed direct command")
         last["nativeVideo"] = binding
         extra["profile"] = EQUIPPED
+    if profile == EQUIPPED_NO_NATIVE:
+        require(aggregate["direct"] == {"status": 0, "signal": None} and len(rows) == len(plan["commands"]) and
+                all(row["status"] == "completed" and row["direct"] == {"status": 0, "signal": None} for row in rows) and
+                all(row["invocation"] != NATIVE for row in rows),
+                "equipped standing seal requires every portable direct command green")
+        record = plan["equippedHost"]["record"]
+        extra["profile"] = EQUIPPED_NO_NATIVE
+        extra["nativeVideo"] = {"state": record["state"], "reason": record["reason"],
+                                "invocations": record["invocations"], "cases": record["cases"],
+                                "workflows": native_workflows(repo)}
+    if profile != PORTABLE:
+        host = plan["equippedHost"]
+        require(resolve_native_video(repo, Path(plan["viewer"])) == host["record"],
+                "native video capability changed during the standing gate")
+        require(host_preflight(repo, host["chrome"]["chrome"], host["record"]["host"]) == host["chrome"],
+                "Chrome stable identity changed during the standing gate")
+        extra["equippedHost"] = host
     if "namedCapture" in plan:
         extra["namedCapture"] = seal_named(out, plan, rows)
     receipt = out / "standing-receipt.json"
@@ -744,7 +846,9 @@ def main():
     run.add_argument("--viewer", type=Path, required=True)
     run.add_argument("--before-proof", type=Path, required=True)
     run.add_argument("--before-sha256", required=True)
-    run.add_argument("--profile", choices=[PORTABLE, EQUIPPED], default=PORTABLE)
+    run.add_argument("--profile", choices=PROFILES, default=PORTABLE)
+    run.add_argument("--native-video-record", type=Path)
+    run.add_argument("--native-video-record-sha256")
     run.add_argument("--video-corpus", type=Path)
     run.add_argument("--native-preflight", type=Path)
     run.add_argument("--native-preflight-sha256")

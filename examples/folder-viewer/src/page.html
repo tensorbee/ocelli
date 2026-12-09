@@ -6294,7 +6294,13 @@ function keepId(ids, id) {
   else forgetIds([id]);
 }
 
-async function ensureFile(file) {
+// `hold` is "compare-<n>" when compare n of the compare sheet asks, so the
+// server keeps the posted bytes whole until a compare of this page numbered
+// n or later settles, even when a decode of the same id completes first
+// (F-310 amendment). A file already posted, or in flight for another asker,
+// has the hold placed or renewed on its id, and one the server no longer
+// holds is posted again with the hold.
+async function ensureFile(file, hold) {
   if (changedFiles.has(file)) throw changedError();
   // A file of an open the page has moved on from is not posted again, so a
   // late 410 for its old id cannot put back what beginOpen's forget
@@ -6308,19 +6314,31 @@ async function ensureFile(file) {
   // that posts again. The refusal comes before the posted-id lookup, so a
   // late asker is refused rather than handed an id to post against.
   if (!openFiles.has(file)) throw abortError();
-  if (filePosts.has(file)) return filePosts.get(file);
+  if (filePosts.has(file)) return hold ? renewHold(file, filePosts.get(file), hold) : filePosts.get(file);
   const pending = posting.get(file);
-  if (pending) return pending;
-  const job = postFile(file).finally(() => {
+  if (pending) return hold ? pending.then(id => id && renewHold(file, id, hold)) : pending;
+  const job = postFile(file, hold).finally(() => {
     if (posting.get(file) === job) posting.delete(file);
   });
   posting.set(file, job);
   return job;
 }
 
-async function postFile(file) {
+// Place or renew compare `hold` on an id this page already posted. A 410
+// means the server no longer holds the bytes, so the file is posted again
+// with the hold. Any other answer leaves the compare's own reply to decide.
+async function renewHold(file, id, hold) {
+  const response = await fetch("/compare-hold", { method: "POST",
+    headers: { "X-Ocelli-Page": PAGE_TOKEN, "X-Ocelli-Hold": hold, "X-Ocelli-File": id }, body: new Uint8Array(0) });
+  void response.body?.cancel().catch(() => {});
+  if (response.status !== 410) return id;
+  if (filePosts.get(file) === id) filePosts.delete(file);
+  return ensureFile(file, hold);
+}
+
+async function postFile(file, hold) {
   const ids = openIds;
-  const response = await countedFilePost(file);
+  const response = await countedFilePost(file, hold);
   if (!response.ok) {
     const message = await response.text();
     throw new Error(message || "the file could not be held");
@@ -6338,10 +6356,12 @@ async function postFile(file) {
 }
 
 // Every `POST /file` goes through here, so the checks can wait for none.
-async function countedFilePost(file) {
+async function countedFilePost(file, hold) {
+  const headers = { "X-Ocelli-Page": PAGE_TOKEN };
+  if (hold) headers["X-Ocelli-Hold"] = hold;
   filePostsOpen += 1;
   try {
-    return await fetch("/file", { method: "POST", headers: { "X-Ocelli-Page": PAGE_TOKEN }, body: file });
+    return await fetch("/file", { method: "POST", headers, body: file });
   } finally {
     filePostsOpen -= 1;
   }
@@ -17493,18 +17513,21 @@ function compareSelectionChanged() {
   fetchCompare(compareState.token, a, b);
 }
 
-function sendCompare(ids, signal) {
+// The page and compare number let the server release every hold of this
+// page's compares up to this one when it settles (F-310 amendment).
+function sendCompare(ids, signal, token) {
   return fetch("/metadata/compare", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "X-Ocelli-Page": PAGE_TOKEN, "X-Ocelli-Hold": "compare-" + token },
     body: JSON.stringify({ a: ids[0], b: ids[1] }),
     signal
   });
 }
 
 // Both held ids, or null when the process declined to hold either file.
-async function compareIds(a, b) {
-  const ids = [await ensureFile(a.file), await ensureFile(b.file)];
+async function compareIds(a, b, token) {
+  const hold = "compare-" + token;
+  const ids = [await ensureFile(a.file, hold), await ensureFile(b.file, hold)];
   return ids[0] && ids[1] ? ids : null;
 }
 
@@ -17533,25 +17556,25 @@ async function fetchCompare(token, a, b) {
   compareStatus(COMPARE_RUNNING);
   let response;
   try {
-    let ids = await compareIds(a, b);
+    let ids = await compareIds(a, b, token);
     if (!live()) return;
     if (!ids) {
       compareStatus(COMPARE_UNHELD);
       return;
     }
-    response = await sendCompare(ids, abort.signal);
+    response = await sendCompare(ids, abort.signal, token);
     if (!live()) return;
     if (response.status === 410) {
       void response.body?.cancel().catch(() => {});
       if (filePosts.get(a.file) === ids[0]) filePosts.delete(a.file);
       if (filePosts.get(b.file) === ids[1]) filePosts.delete(b.file);
-      ids = await compareIds(a, b);
+      ids = await compareIds(a, b, token);
       if (!live()) return;
       if (!ids) {
         compareStatus(COMPARE_UNHELD);
         return;
       }
-      response = await sendCompare(ids, abort.signal);
+      response = await sendCompare(ids, abort.signal, token);
       if (!live()) return;
     }
   } catch (error) {

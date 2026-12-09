@@ -50,6 +50,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import tomllib
 from dataclasses import dataclass
@@ -1531,6 +1532,162 @@ def _auto_window_peak_accepts_an_invalid_case(box: Sandbox) -> None:
     )
 
 
+# -- F-310, native video as a per-host capability ---------------------------
+
+_NATIVE_CAPABILITY = "examples/folder-viewer/tests/browser/native-video-capability.mjs"
+_STANDING_CAPTURE = "examples/folder-viewer/tests/browser/standing-capture.py"
+_MAC_CAPABILITY_LINE = ('{"schema":"ocelli-native-video-capability-v1",'
+                        '"backend":"videotoolbox","registered":true,"primed":true}')
+_NO_CAPABILITY_LINE = ('{"schema":"ocelli-native-video-capability-v1",'
+                       '"backend":"none","registered":false,"primed":null}')
+
+
+def _native_video_snippet(host: str, line: str, expected: str, accepted: str) -> list[str]:
+    """Resolve a stub viewer printing `line` as `host`, through the real module.
+
+    Exits 0 when the module refuses with the host table's sentence, and 1
+    naming what it accepted otherwise.
+    """
+    argv = [
+        "node", "--input-type=module", "-e",
+        "import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';\n"
+        "import { tmpdir } from 'node:os'; import { join } from 'node:path';\n"
+        f"import {{ resolveNativeVideo }} from './{_NATIVE_CAPABILITY}';\n"
+        "const dir = mkdtempSync(join(tmpdir(), 'ocelli-f310-probe-'));\n"
+        "const stub = join(dir, 'viewer');\n"
+        f"writeFileSync(stub, \"#!/bin/sh\\nprintf '%s\\\\n' '\" + {json.dumps(line)} + \"'\\n\");\n"
+        "chmodSync(stub, 0o755);\n"
+        "let message = '';\n"
+        f"try {{ resolveNativeVideo(stub, {{ host: {json.dumps(host)} }}); }}\n"
+        "catch (error) { message = error.message; }\n"
+        "rmSync(dir, { recursive: true, force: true });\n"
+        f"if (message === {json.dumps(expected)}) process.exit(0);\n"
+        f"console.error({json.dumps(accepted)} + ': ' + message); process.exit(1);",
+    ]
+    return argv
+
+
+def _native_video_linux_table_claims_videotoolbox(box: Sandbox) -> None:
+    box.substitute("examples/folder-viewer/tests/browser/native-video-hosts.json",
+                   '"linux": "none"', '"linux": "videotoolbox"')
+
+
+def _native_video_one_direction(box: Sandbox) -> None:
+    box.substitute(_NATIVE_CAPABILITY, '  if (expected === "none") {',
+                   '  if (expected === "none" || backend === "none") {')
+
+
+def _standing_capture_snippet(profile: str, state: str, expected: str, accepted: str) -> list[str]:
+    """Call the recorder's own record check with an observed record."""
+    available = state == "available"
+    record = {
+        "schema": "ocelli-native-video-record-v1", "host": "linux",
+        "expected": "none", "backend": "none", "registered": available,
+        "primed": True if available else None, "state": state,
+        "reason": None if available else "no-backend-declared-for-linux",
+        "profile": "equipped-native" if available else "equipped",
+        "binarySha256": "a" * 64, "invocations": ["video/native-scrubber"],
+        "cases": ["video_h264_mp4", "video_h264_ts", "video_hevc_main_mp4",
+                  "video_hevc_main_ts"],
+    }
+    argv = [
+        "python3", "-c",
+        "import importlib.util, sys\n"
+        f"spec = importlib.util.spec_from_file_location('capture', {_STANDING_CAPTURE!r})\n"
+        "module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)\n"
+        f"record = {record!r}\n"
+        "try:\n"
+        f"    module.check_native_video_record({profile!r}, record, record, 'a' * 64)\n"
+        "    message = ''\n"
+        "except ValueError as error:\n"
+        "    message = str(error)\n"
+        f"if message == {expected!r}:\n"
+        "    sys.exit(0)\n"
+        f"print({accepted!r} + ': ' + message, file=sys.stderr)\n"
+        "sys.exit(1)\n",
+    ]
+    return argv
+
+
+def _standing_capture_native_without_backend(box: Sandbox) -> None:
+    box.substitute(_STANDING_CAPTURE,
+                   '        require(observed["state"] == "available",',
+                   '        require(True,')
+
+
+def _standing_capture_equipped_with_backend(box: Sandbox) -> None:
+    box.substitute(_STANDING_CAPTURE,
+                   '        require(observed["state"] == "unavailable",',
+                   '        require(True,')
+
+
+def _capability_tree(box: Sandbox) -> str:
+    return box.git("write-tree").stdout.strip()
+
+
+def _capability_record(box: Sandbox, tree: str, named_tree: str, native: dict) -> None:
+    body = {"schema": "ocelli-viewer-capability-tree-v1", "tree": named_tree,
+            "nativeVideo": native}
+    box.write(f"target/viewer-browser/capability-{tree}.json", json.dumps(body))
+
+
+def _linux_native_record() -> dict:
+    return {
+        "schema": "ocelli-native-video-record-v1", "host": "linux",
+        "expected": "none", "backend": "none", "registered": False,
+        "primed": None, "state": "unavailable",
+        "reason": "no-backend-declared-for-linux", "profile": "equipped",
+        "binarySha256": "a" * 64, "invocations": ["video/native-scrubber"],
+        "cases": ["video_h264_mp4", "video_h264_ts", "video_hevc_main_mp4",
+                  "video_hevc_main_ts"],
+    }
+
+
+def _capability_record_other_tree(box: Sandbox) -> None:
+    tree = _capability_tree(box)
+    _capability_record(box, tree, "0" * 40, _linux_native_record())
+
+
+def _capability_record_other_host(box: Sandbox) -> None:
+    """A record consistent with its own host's row, made on another host."""
+    tree = _capability_tree(box)
+    if sys.platform == "linux":
+        native = {**_linux_native_record(), "host": "darwin",
+                  "expected": "videotoolbox", "backend": "videotoolbox",
+                  "registered": True, "primed": True, "state": "available",
+                  "reason": None, "profile": "equipped-native"}
+    else:
+        native = _linux_native_record()
+    _capability_record(box, tree, tree, native)
+
+
+def _capability_host_table_broken(box: Sandbox) -> None:
+    """This host's healthy record, read against a table missing a host."""
+    healthy_capability_record(box)
+    box.write("examples/folder-viewer/tests/browser/native-video-hosts.json",
+              json.dumps({"schema": "ocelli-native-video-hosts-v1",
+                          "hosts": {"darwin": "videotoolbox"}}))
+
+
+def _capability_record_unknown_host(box: Sandbox) -> None:
+    tree = _capability_tree(box)
+    _capability_record(box, tree, tree, {**_linux_native_record(), "host": "plan9"})
+
+
+def _check_commit_unavailable(value: str) -> str:
+    """check-commit over one trailer, through the real function."""
+    return (
+        "import argparse, sys; sys.path.insert(0, 'scripts')\n"
+        "import verify_ledger\n"
+        "tree = '1' * 40\n"
+        "line = ('Ocelli-Verify: profile=sprint gates=fmt corpus=pass '\n"
+        f"        f'tree={{tree[:12]}} unavailable={value}')\n"
+        "verify_ledger.git = lambda *args: 'subject\\n\\n' + line if args[0] == 'log' else tree\n"
+        "sys.exit(verify_ledger.cmd_check_commit(argparse.Namespace(\n"
+        "    rev='HEAD', require_corpus=False, require_comparison=False)))\n"
+    )
+
+
 def _aspect_check_accepts_any_ratio(box: Sandbox) -> None:
     box.substitute(
         "examples/folder-viewer/tests/browser/aspect.mjs",
@@ -2372,7 +2529,31 @@ def _hook_out_of_phase(box: Sandbox) -> None:
     box.write("docs/sprints/allocation.json", json.dumps(data, indent=2) + "\n")
 
 
+def healthy_capability_record(box: Sandbox) -> None:
+    """F-310. The equipped gate's record for the tree the index holds now.
+
+    A sprint or release record reads it, and `target/` is ignored, so a fresh
+    sandbox never has one. `verify_ledger.py` refuses a record made on
+    another host, so this is the healthy record of the host the probe runs
+    on: on darwin VideoToolbox available and nothing unavailable, the
+    trailer a sprint record carried before F-310, and on linux native video
+    unavailable by name. Write it after staging, because it is keyed on the
+    staged tree.
+    """
+    tree = _capability_tree(box)
+    if sys.platform == "darwin":
+        native = {**_linux_native_record(), "host": "darwin",
+                  "expected": "videotoolbox", "backend": "videotoolbox",
+                  "registered": True, "primed": True, "state": "available",
+                  "reason": None, "profile": "equipped-native"}
+    else:
+        native = {**_linux_native_record(), "host": sys.platform,
+                  "reason": f"no-backend-declared-for-{sys.platform}"}
+    _capability_record(box, tree, tree, native)
+
+
 def _ledger_record(box: Sandbox, corpus: str) -> None:
+    healthy_capability_record(box)
     box.run(["python3", "scripts/verify_ledger.py", "record",
              "--gates", "fmt,clippy", "--corpus", corpus,
              "--profile", "sprint"])
@@ -8510,6 +8691,7 @@ names = ['package.json', 'README.md', 'LICENSE-MIT',
          'LICENSE-APACHE', 'NOTICE', 'dist/index.js',
          'dist/index.test.js', 'dist/index.test.d.ts',
          'dist/x.spec.js', 'dist/__tests__/a.js']
+names += list(p.CORE_REQUIRED)
 wanted = ['dist/index.test.js', 'dist/index.test.d.ts',
           'dist/x.spec.js', 'dist/__tests__/a.js']
 bad = []
@@ -8532,6 +8714,7 @@ m = {'name': '@ocelli/core', 'version': '0.1.0',
 names = ['package.json', 'README.md', 'LICENSE-MIT',
          'LICENSE-APACHE', 'NOTICE', 'dist/index.js',
          'dist/latest.js', 'dist/contest.d.ts']
+names += list(p.CORE_REQUIRED)
 bad = p.check_tarball('core', m, names)
 print('\\n'.join(bad))
 sys.exit(1 if bad else 0)
@@ -8942,6 +9125,8 @@ def names_for(name):
             for value in node.values():
                 walk(value)
     walk(manifest.get('exports', {}))
+    if name == p.CORE_PACKAGE:
+        wanted += list(p.CORE_REQUIRED)
     if name == 'wasm':
         wanted += ['dist/ocelli_wasm.js', 'dist/ocelli_wasm_bg.wasm',
                    'dist/decode/ocelli_wasm.js',
@@ -9030,6 +9215,8 @@ def names_for(name):
             for value in node.values():
                 walk(value)
     walk(manifest.get('exports', {}))
+    if name == p.CORE_PACKAGE:
+        wanted += list(p.CORE_REQUIRED)
     if name == 'wasm':
         wanted += ['dist/ocelli_wasm.js', 'dist/ocelli_wasm_bg.wasm',
                    'dist/decode/ocelli_wasm.js',
@@ -14526,6 +14713,164 @@ GUARDS: tuple[Guard, ...] = (
               "that. They are reached instead by ledger.assert's equivalents.",
     ),
 
+    # -- F-310, a sprint receipt names the capability its host did not run --
+    Guard(
+        id="ledger.native-video",
+        file="scripts/verify_ledger.py",
+        gate="-",
+        spec="deviation D-38, F-310 AC11 and AC12, and HLD 27.2 R6",
+        refuses="A sprint or release record with no native video capability "
+                "record for its tree, a record naming another tree, a "
+                "malformed record, one `decideNativeVideo` could not have "
+                "produced against the host table, one made on another "
+                "host, a malformed host table, and a trailer whose "
+                "unavailable field names anything outside native-video at "
+                "darwin, linux or win32.",
+        claims=(r"no native video capability record for tree",
+                r"the native video capability record names tree",
+                r"the native video capability record for tree is malformed",
+                r"the native video capability record was made on",
+                r"the native video host table is malformed",
+                r"names an unavailable capability outside the closed set"),
+        probes=(
+            Probe("ledger.record-without-capability-record", None,
+                  script("python3", "scripts/verify_ledger.py", "record",
+                         "--profile", "sprint", "--corpus", "pass"),
+                  "no native video capability record for tree",
+                  control=script("python3", "scripts/verify_ledger.py",
+                                 "record", "--profile", "feature",
+                                 "--corpus", "pass"),
+                  note="A hand-typed flag an agent can omit is the wrong "
+                       "implementation this rejects. The control records "
+                       "the feature profile, which needs no record."),
+            Probe("ledger.capability-record-other-tree",
+                  _capability_record_other_tree,
+                  script("python3", "scripts/verify_ledger.py", "record",
+                         "--profile", "sprint", "--corpus", "pass"),
+                  "names tree 000000000000",
+                  control_status=1,
+                  control_expect="no native video capability record for tree",
+                  note="Keying on file presence alone is the wrong "
+                       "implementation. A healthy sandbox has no record, so "
+                       "the control gives the absent refusal instead."),
+            Probe("ledger.capability-record-malformed",
+                  _capability_record_unknown_host,
+                  script("python3", "scripts/verify_ledger.py", "record",
+                         "--profile", "sprint", "--corpus", "pass"),
+                  "is malformed",
+                  control_status=1,
+                  control_expect="no native video capability record for tree"),
+            Probe("ledger.capability-record-other-host",
+                  _capability_record_other_host,
+                  script("python3", "scripts/verify_ledger.py", "record",
+                         "--profile", "sprint", "--corpus", "pass"),
+                  "not on this host",
+                  control_status=1,
+                  control_expect="no native video capability record for tree",
+                  note="Review pass 1, S2. Trusting the record's own host is "
+                       "the wrong implementation, since a Mac's record copied "
+                       "to Linux would then claim native video there."),
+            Probe("ledger.capability-host-table-malformed",
+                  _capability_host_table_broken,
+                  script("python3", "scripts/verify_ledger.py", "record",
+                         "--profile", "sprint", "--corpus", "pass"),
+                  "the native video host table is malformed",
+                  control_status=1,
+                  control_expect="no native video capability record for tree"),
+            Probe("ledger.check-commit-unknown-unavailable", None,
+                  python_snippet("check-commit-plan9",
+                                 _check_commit_unavailable("native-video@plan9")),
+                  "outside the closed set: native-video@plan9",
+                  level=1,
+                  control=python_snippet(
+                      "check-commit-linux",
+                      _check_commit_unavailable("native-video@linux"))),
+            Probe("ledger.check-commit-unknown-capability", None,
+                  python_snippet("check-commit-gpu",
+                                 _check_commit_unavailable("gpu@linux")),
+                  "outside the closed set: gpu@linux",
+                  level=1,
+                  control=python_snippet(
+                      "check-commit-linux",
+                      _check_commit_unavailable("native-video@linux"))),
+        ),
+    ),
+    Guard(
+        id="viewer-browser.native-video-capability",
+        file="examples/folder-viewer/tests/browser/native-video-capability.mjs",
+        gate="viewer-browser",
+        spec="deviation D-38, F-310 decisions 1, 2 and 6, and HLD 31's rule "
+             "that a feature which cannot run marks itself unavailable",
+        refuses="A viewer whose observed native video backend disagrees with "
+                "native-video-hosts.json in either direction: a host that "
+                "declares none reporting a backend, and a host that declares "
+                "one reporting none, an unregistered backend or an unprimed "
+                "one.",
+        claims=(),
+        silent="The file is under examples/, which scripts/guards/discover.py "
+               "does not scan, so the census finds no refusal site to claim. "
+               "The probes drive `resolveNativeVideo` over a stub viewer "
+               "process, and native-video-capability.test.mjs covers every "
+               "row of the plan's state table.",
+        probes=(
+            Probe("native-video.linux-claims-videotoolbox",
+                  _native_video_linux_table_claims_videotoolbox,
+                  script(*_native_video_snippet(
+                      "linux", _MAC_CAPABILITY_LINE,
+                      "host linux declares no native video backend, the viewer reports videotoolbox",
+                      "native video accepted a Linux viewer claiming VideoToolbox")),
+                  "native video accepted a Linux viewer claiming VideoToolbox",
+                  level=1,
+                  note="AC4. The mutation sets the host table's linux row to "
+                       "videotoolbox, so trusting the binary over the table "
+                       "is what goes red."),
+            Probe("native-video.darwin-backend-absent",
+                  _native_video_one_direction,
+                  script(*_native_video_snippet(
+                      "darwin", _NO_CAPABILITY_LINE,
+                      "host darwin requires the videotoolbox native video backend, the viewer reports none",
+                      "native video downgraded a darwin host with no backend")),
+                  "native video downgraded a darwin host with no backend",
+                  level=1,
+                  note="AC5. The host is passed as darwin, so this runs on "
+                       "every host. The same refusal on a real Mac with the "
+                       "real platform mapping is the operator's AC5 run."),
+        ),
+    ),
+    Guard(
+        id="viewer-browser.standing-capture-native-profile",
+        file="examples/folder-viewer/tests/browser/standing-capture.py",
+        gate="viewer-browser",
+        spec="deviation D-38, F-310 decision 3 and AC6 and AC7",
+        refuses="An equipped-native capture whose viewer reports no native "
+                "video backend, and an equipped capture whose viewer reports "
+                "an available one, so the profile always follows the "
+                "observed capability.",
+        claims=(),
+        silent="The file is under examples/, which scripts/guards/discover.py "
+               "does not scan. The probes call the recorder's own "
+               "`check_native_video_record`.",
+        probes=(
+            Probe("standing-capture.native-profile-without-backend",
+                  _standing_capture_native_without_backend,
+                  script(*_standing_capture_snippet(
+                      "equipped-native", "unavailable",
+                      "equipped-native requires an available native video capability, "
+                      "the viewer reports none on linux",
+                      "the recorder ran equipped-native without a backend")),
+                  "the recorder ran equipped-native without a backend",
+                  level=1),
+            Probe("standing-capture.equipped-with-available-backend",
+                  _standing_capture_equipped_with_backend,
+                  script(*_standing_capture_snippet(
+                      "equipped", "available",
+                      "an available native video capability must run the equipped-native profile",
+                      "the recorder let an available backend run the smaller profile")),
+                  "the recorder let an available backend run the smaller profile",
+                  level=1),
+        ),
+    ),
+
     # -- the hooks, executable for the first time ---------------------------
     Guard(
         id="hooks.pre-commit",
@@ -16117,6 +16462,7 @@ GUARDS: tuple[Guard, ...] = (
                     "     'files': ['dist']};\n"
                     "names = ['package.json', 'README.md', 'LICENSE-MIT',\n"
                     "         'LICENSE-APACHE', 'NOTICE'];\n"
+                    "names += list(p.CORE_REQUIRED);\n"
                     "bad = p.check_tarball('core', m, names);\n"
                     "print('\\n'.join(bad));\n"
                     "sys.exit(1 if bad else 0)\n"),
@@ -16131,6 +16477,7 @@ GUARDS: tuple[Guard, ...] = (
                     "     'files': ['dist']};\n"
                     "names = ['package.json', 'README.md', 'LICENSE-MIT',\n"
                     "         'LICENSE-APACHE', 'NOTICE', 'dist/index.js'];\n"
+                    "names += list(p.CORE_REQUIRED);\n"
                     "bad = p.check_tarball('core', m, names);\n"
                     "print('\\n'.join(bad));\n"
                     "sys.exit(1 if bad else 0)\n"),
@@ -16345,6 +16692,7 @@ GUARDS: tuple[Guard, ...] = (
                     "names = ['package.json', 'README.md', 'LICENSE-MIT',\n"
                     "         'LICENSE-APACHE', 'NOTICE',\n"
                     "         'dist/ocelli_wasm_bg.wasm']\n"
+                    "names += list(p.CORE_REQUIRED)\n"
                     "bad = p.check_tarball('core', m, names)\n"
                     "print('\\n'.join(bad))\n"
                     "wanted = ('THIRD_PARTY_LICENSES', 'THIRD_PARTY_NOTICES')\n"
@@ -16363,6 +16711,7 @@ GUARDS: tuple[Guard, ...] = (
                     "         'LICENSE-APACHE', 'NOTICE',\n"
                     "         'dist/ocelli_wasm_bg.wasm',\n"
                     "         'THIRD_PARTY_LICENSES', 'THIRD_PARTY_NOTICES']\n"
+                    "names += list(p.CORE_REQUIRED)\n"
                     "bad = p.check_tarball('core', m, names)\n"
                     "print('\\n'.join(bad))\n"
                     "sys.exit(1 if bad else 0)\n"),

@@ -63,6 +63,26 @@ TRAILER_VERIFY = "Ocelli-Verify"
 TRAILER_AGENT = "Ocelli-Generated-By"
 CORPUS_STATES = {"pass", "fail", "absent", "skipped"}
 
+# F-310. A sprint or release verification names what its host could not run.
+# `workflow-gate.sh` writes one record per tree after the equipped inventory
+# passes. The vocabulary is closed, today exactly `native-video`.
+CAPABILITY_DIR = ROOT / "target" / "viewer-browser"
+CAPABILITY_PROFILES = {"sprint", "release"}
+CAPABILITY_HOSTS = ("darwin", "linux", "win32")
+NATIVE_VIDEO_INVOCATIONS = ["video/native-scrubber"]
+NATIVE_VIDEO_CASES = ["video_h264_mp4", "video_h264_ts", "video_hevc_main_mp4",
+                      "video_hevc_main_ts"]
+NATIVE_VIDEO_RECORD_KEYS = {
+    "schema", "host", "expected", "backend", "registered", "primed", "state",
+    "reason", "profile", "binarySha256", "invocations", "cases",
+}
+# The closed host table `native-video-capability.mjs` decides from.
+NATIVE_VIDEO_HOSTS = (ROOT / "examples" / "folder-viewer" / "tests" / "browser"
+                      / "native-video-hosts.json")
+_HOST = "(?:" + "|".join(CAPABILITY_HOSTS) + ")"
+UNAVAILABLE_VALUE = re.compile(
+    rf"native-video@{_HOST}(?:,native-video@{_HOST})*")
+
 
 class DuplicateJsonKey(ValueError):
     pass
@@ -995,6 +1015,92 @@ def valid_comparison(entry: dict) -> bool:
             and comparison.get("verdict") == "pass")
 
 
+def recording_host() -> str:
+    """The platform this process records on, named as Node names it."""
+    return sys.platform
+
+
+def _declared_backends() -> dict:
+    try:
+        table = json.loads(NATIVE_VIDEO_HOSTS.read_text(),
+                           object_pairs_hook=_unique_object)
+    except (OSError, UnicodeDecodeError, ValueError):
+        table = None
+    hosts = table.get("hosts") if isinstance(table, dict) else None
+    if (not isinstance(table, dict)
+            or table.get("schema") != "ocelli-native-video-hosts-v1"
+            or not isinstance(hosts, dict)
+            or set(hosts) != set(CAPABILITY_HOSTS)
+            or not all(isinstance(value, str) for value in hosts.values())):
+        sys.exit("the native video host table is malformed")
+    return hosts
+
+
+def _consistent(native: dict, declared: str) -> bool:
+    """The record is one `decideNativeVideo` can produce for its host.
+
+    Available needs the host's declared backend, registered and primed.
+    Unavailable needs a host that declares none and a viewer that reports
+    none. Either needs the viewer binary's SHA-256.
+    """
+    digest = native["binarySha256"]
+    if not (isinstance(digest, str)
+            and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+            and native["expected"] == declared):
+        return False
+    if native["state"] == "available":
+        return (declared != "none" and native["backend"] == declared
+                and native["registered"] is True and native["primed"] is True)
+    return declared == "none" and native["backend"] == "none"
+
+
+def capability_evidence(tree: str) -> tuple[str, list[dict]]:
+    """The host and the unavailable capabilities of one tree's equipped run."""
+    path = CAPABILITY_DIR / f"capability-{tree}.json"
+    if not path.is_file():
+        sys.exit(f"no native video capability record for tree {tree[:12]}, "
+                 f"run gate --sprint")
+    try:
+        body = json.loads(path.read_text(), object_pairs_hook=_unique_object)
+    except (UnicodeDecodeError, ValueError):
+        body = None
+    if isinstance(body, dict) and "tree" in body and body["tree"] != tree:
+        sys.exit(f"the native video capability record names tree "
+                 f"{str(body.get('tree'))[:12]}, not {tree[:12]}")
+    native = body.get("nativeVideo") if isinstance(body, dict) else None
+    host = native.get("host") if isinstance(native, dict) else None
+    available = {"state": "available", "reason": None,
+                 "profile": "equipped-native"}
+    unavailable = {"state": "unavailable",
+                   "reason": f"no-backend-declared-for-{host}",
+                   "profile": "equipped",
+                   "invocations": NATIVE_VIDEO_INVOCATIONS,
+                   "cases": NATIVE_VIDEO_CASES}
+    shaped = (
+        isinstance(body, dict)
+        and set(body) == {"schema", "tree", "nativeVideo"}
+        and body["schema"] == "ocelli-viewer-capability-tree-v1"
+        and isinstance(native, dict) and set(native) == NATIVE_VIDEO_RECORD_KEYS
+        and native["schema"] == "ocelli-native-video-record-v1"
+        and host in CAPABILITY_HOSTS
+        and native["invocations"] == NATIVE_VIDEO_INVOCATIONS
+        and native["cases"] == NATIVE_VIDEO_CASES
+        and any(all(native[key] == value for key, value in state.items())
+                for state in (available, unavailable)))
+    if not shaped or not _consistent(native, _declared_backends()[host]):
+        sys.exit(f"the native video capability record for tree {tree[:12]} "
+                 f"is malformed")
+    if host != recording_host():
+        sys.exit(f"the native video capability record was made on {host}, "
+                 f"not on this host {recording_host()}")
+    if native["state"] == "available":
+        return host, []
+    return host, [{"capability": "native-video", "host": host,
+                   "reason": native["reason"],
+                   "invocations": native["invocations"],
+                   "cases": native["cases"]}]
+
+
 def cmd_record(args: argparse.Namespace) -> int:
     if args.corpus not in CORPUS_STATES:
         sys.exit(f"--corpus must be one of {sorted(CORPUS_STATES)}")
@@ -1006,6 +1112,8 @@ def cmd_record(args: argparse.Namespace) -> int:
         "profile": args.profile,
         "agent": args.agent or os.environ.get("OCELLI_AGENT", "unknown"),
     }
+    if args.profile in CAPABILITY_PROFILES:
+        entry["host"], entry["unavailable"] = capability_evidence(tree)
     if args.comparison_report:
         entry["comparison"] = comparison_evidence(args.comparison_report)
     data[tree] = entry
@@ -1067,8 +1175,12 @@ def cmd_trailer(args: argparse.Namespace) -> int:
         return 1
     comparison = entry.get("comparison")
     suffix = ""
+    unavailable = entry.get("unavailable") or []
+    if unavailable:
+        suffix = " unavailable=" + ",".join(
+            f"{item['capability']}@{item['host']}" for item in unavailable)
     if valid_comparison(entry):
-        suffix = (f" comparison={comparison['reportSha256']}"
+        suffix += (f" comparison={comparison['reportSha256']}"
                   f" comparison-views={comparison['claimedVerdictViews']}"
                   f" comparison-verdict={comparison['verdict']}")
     print(f"{TRAILER_VERIFY}: profile={entry['profile']} "
@@ -1110,6 +1222,12 @@ def cmd_check_commit(args: argparse.Namespace) -> int:
         return 1
     if args.require_corpus and corpus != "pass":
         print(f"FAIL: {args.rev} records corpus={corpus}, 'pass' required.")
+        return 1
+
+    unavailable = fields.get("unavailable")
+    if unavailable is not None and not UNAVAILABLE_VALUE.fullmatch(unavailable):
+        print(f"FAIL: {args.rev} names an unavailable capability outside "
+              f"the closed set: {unavailable}")
         return 1
 
     comparison_fields = {

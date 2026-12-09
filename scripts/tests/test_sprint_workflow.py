@@ -320,6 +320,52 @@ class CloseInventory(unittest.TestCase):
         self.assertEqual(dirty_code, 1, dirty_output)
         self.assertIn("working tree is not clean", dirty_output)
 
+    def test_unavailable_capability_is_printed_and_accepted(self) -> None:
+        # F-310 AC13, Open question 2 answered (a): a Linux sprint receipt
+        # closes, and the preflight names what did not run.
+        features = {"F-045": _feature(), "F-046": _feature()}
+        code, output = self.close(features, verifications=[{
+            "profile": "sprint", "result": "pass", "gates": "test",
+            "corpus": "pass", "tree": TREE, "host": "linux",
+            "unavailable": [{
+                "capability": "native-video", "host": "linux",
+                "reason": "no-backend-declared-for-linux",
+                "invocations": ["video/native-scrubber"],
+                "cases": ["video_h264_mp4", "video_h264_ts",
+                          "video_hevc_main_mp4", "video_hevc_main_ts"],
+            }],
+        }])
+        self.assertEqual(code, 0, output)
+        self.assertIn("UNAVAILABLE native-video on linux: video/native-scrubber "
+                      "(4 cases)", output)
+
+
+class RecordVerification(unittest.TestCase):
+    def record(self, entry: dict | None) -> dict:
+        import verify_ledger
+        data = {"verifications": []}
+        with patch.object(sprint_workflow, "load", lambda sprint=None: data), \
+             patch.object(sprint_workflow, "save", lambda value: None), \
+             patch.object(sprint_workflow, "staged_tree", lambda: TREE), \
+             patch.object(verify_ledger, "entry_for", lambda tree: entry), \
+             redirect_stdout(io.StringIO()):
+            sprint_workflow.cmd_record_verification(argparse.Namespace(
+                profile="sprint", result="fail", gates="viewer-browser",
+                corpus="pass"))
+        return data["verifications"][-1]
+
+    def test_host_and_unavailable_travel_with_the_receipt(self) -> None:
+        unavailable = [{"capability": "native-video", "host": "linux"}]
+        recorded = self.record({"host": "linux", "unavailable": unavailable})
+        self.assertEqual(recorded["host"], "linux")
+        self.assertEqual(recorded["unavailable"], unavailable)
+        self.assertEqual(recorded["result"], "fail")
+
+    def test_an_entry_without_them_adds_nothing(self) -> None:
+        recorded = self.record(None)
+        self.assertNotIn("host", recorded)
+        self.assertNotIn("unavailable", recorded)
+
 
 if __name__ == "__main__":
     unittest.main()

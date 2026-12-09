@@ -190,6 +190,11 @@ plane. The viewer uses `CacheTier::Decoded`, because the frames are what the
 budget limits. The posted bytes share that budget until the viewer removes
 them with `Lru::remove`. They are not a second cache and they are not
 `CacheTier::Encoded`. No production cache in this crate uses that tier.
+A compare hold, `X-Ocelli-Hold: compare-<n>` on `POST /file` or `POST
+/compare-hold`, keeps an id's posted bytes in the LRU past the decode that
+would retire them, until a compare of that page numbered at or after the
+hold settles. They stay charged to the same budget, and
+`docs/lld/dicom-ingest.md` gives the release rules.
 
 F-203's volume worker is the second external consumer, and it lives in the
 browser rather than in this process. Its residency budget is 256 MiB of

@@ -23,10 +23,12 @@ machine that runs the gate has one.
 from __future__ import annotations
 
 import itertools
+import json
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -1180,6 +1182,49 @@ class TheGatesArrayHasOneReader(unittest.TestCase):
         self.assertIn("ALL:1", output)
         self.assertEqual([line for line in output.splitlines() if line.startswith("SELECT:")],
                          ["SELECT:viewer-browser"])
+
+    @unittest.skipUnless(BASH, "no bash on this machine")
+    def test_windows_is_refused_by_name_before_any_gate(self) -> None:
+        # F-310, Open question 1 answered (b). The three blockers are named
+        # and no gate is selected.
+        output = bash_says(
+            f"set --; source {self.RUNNER} >/dev/null; "
+            "run_gate() { printf 'SELECT:%s\\n' \"$1\"; }; "
+            "uname() { echo MINGW64_NT-10.0-19045; }; "
+            "rc=0; OCELLI_F262_EQUIPPED=1 OCELLI_F262_CHROME_VERSION=1.2.3.4 "
+            "gates_cmd --sprint 2>&1 || rc=$?; printf 'SPRINT:%s\\n' \"$rc\"")
+        self.assertIn("SPRINT:1", output)
+        self.assertNotIn("SELECT:", output)
+        for blocker in ("bin/ocelli.sh and workflow-gate.sh are bash",
+                        "bin/folder-viewer-dev.mjs refuses win32",
+                        "lsof and ps", "F-312"):
+            self.assertIn(blocker, output)
+        linux = bash_says(
+            f"set --; source {self.RUNNER} >/dev/null; "
+            "uname() { echo Linux; }; equipped_host_refusal; printf 'RC:%s\\n' $?")
+        self.assertEqual(linux.strip(), "RC:0")
+
+    @unittest.skipUnless(BASH, "no bash on this machine")
+    def test_equipped_summary_names_the_unavailable_capability(self) -> None:
+        # F-310 AC9. The line is read from the record for the staged tree.
+        tree = "3" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            records = Path(directory) / "target" / "viewer-browser"
+            records.mkdir(parents=True)
+            (records / f"capability-{tree}.json").write_text(json.dumps({
+                "schema": "ocelli-viewer-capability-tree-v1", "tree": tree,
+                "nativeVideo": {"host": "linux", "state": "unavailable",
+                                "invocations": ["video/native-scrubber"],
+                                "cases": ["a", "b", "c", "d"]}}))
+            script = (
+                f"set --; source {self.RUNNER} >/dev/null; ROOT={directory}; "
+                "run_gate() { return 0; }; "
+                f"git() {{ echo {tree}; }}; ")
+            equipped = bash_says(script + "OCELLI_F262_EQUIPPED=1 gates_cmd viewer-browser")
+            portable = bash_says(script + "OCELLI_F262_EQUIPPED=0 gates_cmd viewer-browser")
+        self.assertIn("UNAVAILABLE native-video on linux: video/native-scrubber "
+                      "(4 cases). Not a pass for that capability.", equipped)
+        self.assertNotIn("UNAVAILABLE", portable)
 
     def test_an_entry_outside_the_name_class_is_refused(self) -> None:
         """Refused, and not dropped. Dropping it was the defect.

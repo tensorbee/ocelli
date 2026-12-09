@@ -40,6 +40,7 @@ function makeWitness(index) {
       seed: want(0, 8),
       selected: [want(59, 9), { path: "/preview", method: "POST", status: 200, request: { file, page: null, sample: 59 },
         frame: 59, extent: [720, 576, 3], bytes: 1244160, sha256: digest(3) }],
+      superseded: [],
     },
     boundary: { pageErrors: 0, pixelMessages: 0, videoWorkerCommands: [], portableRequests: [] } };
 }
@@ -71,6 +72,24 @@ for (const [description, edit] of [
   ["preview length", row => { row.transport.selected[1].bytes -= 1; }],
   ["preview sample", row => { row.transport.selected[1].frame = 58; }],
   ["extra preview", row => { row.transport.selected.push(row.transport.selected[1]); }],
+  ["superseded list absent", row => { delete row.transport.superseded; }],
+  ["superseded want never answered", row => { row.transport.superseded.push(stale(null)); }],
+  ["superseded 200 that claims a skipped body", row => { row.transport.superseded.push({ ...stale(200), body: "skipped" }); }],
+  ["superseded 409 that claims a retired body", row => { row.transport.superseded.push({ ...stale(409), body: "retired" }); }],
+  ["superseded want answered 302", row => { row.transport.superseded.push(stale(302)); }],
+  ["superseded want with a body", row => { row.transport.superseded.push({ ...stale(409), bytes: 3 }); }],
+  ["superseded want to another route", row => { row.transport.superseded.push({ ...stale(409), path: "/video-frame" }); }],
+  // Review pass 2, S1. A product refusal mid-scrub is not a supersede.
+  ["superseded want answered 500", row => { row.transport.superseded.push({ ...stale(500), error: null }); }],
+  ["superseded want refused video-payload", row => { row.transport.superseded.push({ ...stale(409), error: "video-payload" }); }],
+  ["superseded preview answered 500", row => { row.transport.superseded.push(routeRow("/preview", 500, null)); }],
+  ["superseded source refused video-demux", row => { row.transport.superseded.push(routeRow("/video-source", 422, "video-demux")); }],
+  ["superseded preview refused video-stale", row => { row.transport.superseded.push(routeRow("/preview", 409, "video-stale")); }],
+  ["superseded want after the selected one", row => { row.transport.superseded.push(stale(409, 10)); }],
+  ["superseded want as late as the selected one", row => { row.transport.superseded.push(stale(409, 9)); }],
+  ["superseded want with no issue", row => { row.transport.superseded.push(stale(409, null)); }],
+  ["superseded preview with an issue", row => { row.transport.superseded.push({ ...routeRow("/preview", 409, "video-frame-required"), issue: 3 }); }],
+  ["superseded 200 with a refusal code", row => { row.transport.superseded.push({ ...stale(200), error: "video-stale" }); }],
   ["preview before want", row => { row.transport.selected.reverse(); }],
   ["missing cache hit", row => { row.transport.selected[0].ack.hit = false; }],
   ["old issue", row => { row.transport.selected[0].request.issue = row.transport.selected[0].ack.issue = 8; }],
@@ -285,13 +304,136 @@ test("eager bodies preserve the exact failure for the observed request and ignor
   const page = new EventEmitter(), origin = "http://127.0.0.1:1234";
   const requests = recordMpeg2Requests(page, origin);
   const failure = new Error("preview body was unavailable");
-  const response = async () => ({ status: () => 409, body: async () => { throw failure; } });
+  const response = async () => ({ status: () => 200, headers: () => ({}), body: async () => { throw failure; } });
   const request = { method: () => "POST", headers: () => ({}), response };
   page.emit("request", { ...request, url: () => "http://127.0.0.1:5678/preview" });
   page.emit("request", { ...request, url: () => origin + "/preview" });
   page.emit("request", { ...request, url: () => origin + "/preview" });
   assert.equal(requests.length, 2);
   // The first response is irrelevant to this selected frame. A failure in
-  // the second must still be surfaced unchanged when control consumes it.
-  await assert.rejects(requests[1].observation, error => error === failure);
+  // the second is kept unchanged on its entry, so the receipt that needs it
+  // raises it, and the observation records the retired body.
+  assert.deepEqual(await requests[1].observation, { path: "/preview", method: "POST", url: origin + "/preview",
+    status: 200, superseded: true, error: null, body: "retired", issue: null });
+  assert.equal(requests[1].failure, failure);
+});
+
+function stale(status, issue = 5) {
+  return { path: "/video-want", method: "POST", url: "http://127.0.0.1:1234/video-want", status,
+    superseded: true, error: status === null || status === 200 ? null : "video-stale",
+    body: status === 200 ? "retired" : "skipped", issue };
+}
+
+// A superseded row on another route, refused or answered as given.
+function routeRow(path, status, error) {
+  return { path, method: "POST", url: `http://127.0.0.1:1234${path}`, status, superseded: true, error,
+    body: status === 200 ? "retired" : "skipped", issue: null };
+}
+
+// F-310 amendment, operator 2026-12-09. The Linux run's command 04 failed on
+// a /video-want the page superseded: its 409 arrived and the browser retired
+// the body before the eager read. The recorder takes the URL, status and
+// refusal code from the headers and never asks for that body.
+test("a superseded 409 want is recorded without its body and the receipt keeps it", async () => {
+  const page = new EventEmitter(), origin = "http://127.0.0.1:1234";
+  const requests = recordMpeg2Requests(page, origin);
+  let asked = 0;
+  const retired = async () => { asked += 1; throw new Error("No data found for resource with given identifier"); };
+  page.emit("request", {
+    url: () => origin + "/video-want",
+    method: () => "POST",
+    headers: () => ({ "x-ocelli-file": "2.a", "x-ocelli-frame": "41", "x-ocelli-video-slot": "0", "x-ocelli-video-issue": "5" }),
+    response: async () => ({ status: () => 409, headers: () => ({ "x-ocelli-error": "video-stale" }),
+      json: retired, body: retired }),
+  });
+  const observed = await requests[0].observation;
+  assert.equal(asked, 0, "the superseded body was read");
+  assert.deepEqual(observed, stale(409));
+  const witness = makeWitness(0);
+  witness.transport.superseded.push(observed);
+  verifyMpeg2ScrubberWitness(witness, es);
+});
+
+test("an aborted want the server never answered refuses the receipt", async () => {
+  const page = new EventEmitter(), origin = "http://127.0.0.1:1234";
+  const requests = recordMpeg2Requests(page, origin);
+  page.emit("request", { url: () => origin + "/video-want", method: () => "POST", headers: () => ({ "x-ocelli-video-issue": "5" }),
+    response: async () => null });
+  const observed = await requests[0].observation;
+  assert.deepEqual(observed, stale(null));
+  const witness = makeWitness(0);
+  witness.transport.superseded.push(observed);
+  assert.throws(() => verifyMpeg2ScrubberWitness(witness, es), /superseded and the server never answered it, so the receipt cannot prove every want was answered/u);
+});
+
+test("a superseded 200 want whose body the browser retired stays in the receipt as answered", async () => {
+  const page = new EventEmitter(), origin = "http://127.0.0.1:1234";
+  const requests = recordMpeg2Requests(page, origin);
+  const failure = new Error("No data found for resource with given identifier");
+  page.emit("request", { url: () => origin + "/video-want", method: () => "POST", headers: () => ({ "x-ocelli-video-issue": "5" }),
+    response: async () => ({ status: () => 200, headers: () => ({}), json: async () => { throw failure; } }) });
+  const observed = await requests[0].observation;
+  assert.deepEqual(observed, stale(200));
+  assert.equal(requests[0].failure, failure);
+  const witness = makeWitness(0);
+  witness.transport.superseded.push(observed);
+  verifyMpeg2ScrubberWitness(witness, es);
+});
+
+test("a 200 want whose CDP body was lost is read from the page's tee'd copy by its header key", async () => {
+  const page = new EventEmitter(), origin = "http://127.0.0.1:1234";
+  const asked = [];
+  const ack = { file: "1", page: "p", slot: 0, sample: 0, issue: 3, epoch: 1, hit: true };
+  page.waitForFunction = async (_probe, key) => { asked.push(key); return { jsonValue: async () => JSON.stringify(ack) }; };
+  const requests = recordMpeg2Requests(page, origin);
+  const headers = { "x-ocelli-file": "1", "x-ocelli-page": "p", "x-ocelli-frame": "0", "x-ocelli-video-slot": "0",
+    "x-ocelli-video-issue": "3", "x-ocelli-video-epoch": "1" };
+  page.emit("request", { url: () => origin + "/video-want", method: () => "POST", headers: () => headers,
+    response: async () => ({ status: () => 200, headers: () => ({}), json: async () => { throw new Error("No data found"); } }) });
+  const observed = await requests[0].observation;
+  assert.deepEqual(asked, [JSON.stringify(["/video-want", [["x-ocelli-file", "1"], ["x-ocelli-frame", "0"],
+    ["x-ocelli-page", "p"], ["x-ocelli-video-epoch", "1"], ["x-ocelli-video-issue", "3"], ["x-ocelli-video-slot", "0"]]])]);
+  assert.equal(observed.superseded, undefined);
+  assert.deepEqual(observed.ack, ack);
+  assert.deepEqual(observed.request, { file: "1", page: "p", slot: 0, sample: 0, issue: 3, epoch: 1 });
+  assert.equal(requests[0].failure, undefined);
+});
+
+test("a lost 200 body the page never copied keeps CDP's own failure", async () => {
+  const page = new EventEmitter(), origin = "http://127.0.0.1:1234";
+  const failure = new Error("No data found");
+  page.waitForFunction = async () => { throw new Error("Timeout 5000ms exceeded"); };
+  const requests = recordMpeg2Requests(page, origin);
+  page.emit("request", { url: () => origin + "/video-source", method: () => "POST", headers: () => ({}),
+    response: async () => ({ status: () => 200, headers: () => ({}), json: async () => { throw failure; } }) });
+  assert.equal((await requests[0].observation).body, "retired");
+  assert.equal(requests[0].failure, failure);
+});
+
+test("a 200 preview whose CDP body was lost takes its byte count and SHA-256 from the page's copy", async () => {
+  const page = new EventEmitter(), origin = "http://127.0.0.1:1234";
+  const asked = [];
+  const kept = { bytes: 720 * 576 * 3, sha256: "b".repeat(64) };
+  page.waitForFunction = async (_probe, key) => { asked.push(key); return { jsonValue: async () => JSON.stringify(kept) }; };
+  const requests = recordMpeg2Requests(page, origin);
+  page.emit("request", { url: () => origin + "/preview", method: () => "POST",
+    headers: () => ({ "x-ocelli-window-center": "40", "x-ocelli-file": "2.a", "content-type": "x", "x-ocelli-invert": "1",
+      "x-ocelli-frame": "59" }),
+    response: async () => ({ status: () => 200, headers: () => ({}),
+      body: async () => { throw new Error("No data found"); },
+      headerValue: async name => ({ "x-ocelli-frame": "59", "x-ocelli-width": "720",
+        "x-ocelli-height": "576", "x-ocelli-channels": "3" })[name] ?? null }) });
+  const observed = await requests[0].observation;
+  assert.deepEqual(asked, [JSON.stringify(["/preview", [["x-ocelli-file", "2.a"], ["x-ocelli-frame", "59"],
+    ["x-ocelli-invert", "1"], ["x-ocelli-window-center", "40"]]])]);
+  assert.equal(requests[0].failure, undefined);
+  assert.deepEqual({ bytes: observed.bytes, sha256: observed.sha256, frame: observed.frame, extent: observed.extent },
+    { ...kept, frame: 59, extent: [720, 576, 3] });
+});
+
+test("the supersede refusals and the frame-first preview are kept, in request order before the selected want", () => {
+  const witness = makeWitness(0);
+  witness.transport.superseded.push(stale(409, 1), routeRow("/preview", 409, "video-frame-required"),
+    routeRow("/video-source", 409, "video-stale"), stale(200, 8), routeRow("/preview", 200, null));
+  verifyMpeg2ScrubberWitness(witness, es);
 });
