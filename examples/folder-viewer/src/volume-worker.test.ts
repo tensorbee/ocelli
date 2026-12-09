@@ -2755,6 +2755,8 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     expect(names.get(65)).toBe("slab-capacity");
     expect(names.get(66)).toBe("slab-incomplete");
     expect(names.get(67)).toBe("slab-probe");
+    // F-314: a VOI LUT Sequence refuses the volume route by name.
+    expect(names.get(100)).toBe("voi-lut-sequence");
   });
 
   it("answers every code in REFUSAL_NAMES exactly once", async () => {

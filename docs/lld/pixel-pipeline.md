@@ -183,6 +183,35 @@ Negative, fractional and overflowing values are refused. Lookup clamps below
 the first mapped input and above the last entry. Descriptor construction owns
 its data. Lookup borrows it.
 
+### No Modality LUT Sequence for XA and XRF, F-314
+
+`ocelli-dicom` never hands this stage a Modality LUT Sequence for X-Ray
+Angiographic (`1.2.840.10008.5.1.4.1.1.12.1`), X-Ray Radiofluoroscopic
+(`1.2.840.10008.5.1.4.1.1.12.2`), Enhanced XA (`1.2.840.10008.5.1.4.1.1.12.1.1`)
+or Enhanced XRF (`1.2.840.10008.5.1.4.1.1.12.2.1`) Image Storage, read from the
+top-level SOP Class UID (0008,0016). Stage 1 is then the declared rescale, or
+the identity when neither Rescale Slope nor Rescale Intercept is present,
+PS3.3 C.11.1. PS3.3 A.14.3, Table A.14-1, requires the XA Modality LUT module
+only for Pixel Intensity Relationship LOG, and C.8.7.1.1.2 says that table maps
+the stored values back to values proportional to X-ray beam intensity, so the
+stored values are the display ones. Enhanced XA, Table A.47-2, has no Pixel
+Value Transformation functional group, and C.7.6.16.2.13.1 keeps its Pixel
+Intensity Relationship LUT out of the display pipeline. cornerstone3D 5.8.2
+skips the sequence for the first and last classes only, so the other two are
+deviation D-39.
+
+The skip lives in one resolver, `modality_lut_element` in
+`crates/ocelli-dicom/src/frame_open.rs`, and every reader of the sequence goes
+through it: `modality_lut_item` for `open_frame` and `frame_modality_lut`,
+`frame_lut_tables` for the remote decode route's staged tables, the VOI LUT
+Descriptor's signedness, which reads the VOI input as the pixels' own
+signedness once no table applies, PS3.3 C.11.2.1.1, and
+`frame_has_modality_lut_sequence` for the folder viewer's preview and the
+volume route's Modality LUT refusal. A skipped
+sequence is not read, so a malformed one on these classes no longer refuses
+the frame. The fixtures are `crates/ocelli-dicom/tests/xa_modality_lut.rs` and
+the F-314 cases in `crates/ocelli-wasm/tests/remote_independent.rs`.
+
 ## VOI stage
 
 `VoiTransform::new` gives a VOI LUT Sequence precedence over all window
