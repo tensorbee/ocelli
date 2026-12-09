@@ -6822,6 +6822,40 @@
       "notes": "Requested by the operator on 2026-12-09 on the Linux development host, because Ocelli is meant to be OS-agnostic and today gate --sprint and gate --all refuse any host but macOS: bin/ocelli.sh equipped mode checks uname for Darwin because the folder viewer's native H.264 and HEVC receipts run through VideoToolbox. Option 1 of three the lead offered. Scheduled in S52 so the S52 sprint close can run on Linux. Estimate is provisional."
     },
     {
+      "fid": "F-313",
+      "eid": "E38.82",
+      "phase": "P1",
+      "epic": "E38 Showcase viewer",
+      "epic_key": "E38",
+      "story": "A slice changed during a segmentation edit repaints at the edit's revision: a preview refused as seg-stale is retried at the current revision once the edit settles, with a named notice after a bounded wait, so the folder viewer never stays on the old picture",
+      "sprint": "S52",
+      "weeks": 1,
+      "layer": "Build",
+      "milestone": "M22",
+      "depends_eids": [],
+      "depends_fids": [],
+      "notes": "Filed by the lead on 2026-12-09 after the operator chose to fix it in S52. A slice change during an in-flight segmentation edit left the new slice's preview refused seg-stale with no retry, so the slice never repainted. Found while making viewer-browser pass on Linux, it predates S52."
+    },
+    {
+      "fid": "F-314",
+      "eid": "E17.15",
+      "phase": "P1",
+      "epic": "E17 Migration & rollout",
+      "epic_key": "E17",
+      "story": "No Modality LUT Sequence for XA and XRF images: the sequence is skipped for X-Ray Angiographic, X-Ray Radiofluoroscopic, Enhanced XA and Enhanced XRF on every route, the volume route reads the Modality LUT tag it names and refuses a VOI LUT Sequence by name, deviation D-39",
+      "sprint": "S52",
+      "weeks": 1,
+      "layer": "Rust",
+      "milestone": "M22",
+      "depends_eids": [
+        "E17.7"
+      ],
+      "depends_fids": [
+        "F-300"
+      ],
+      "notes": "Filed by the lead on 2026-12-09 after the operator chose to skip the sequence for all four XA and XRF SOP classes, wider than cornerstone 5.8.2, recorded as D-39. Folds in the volume route's mislabelled tag and, by the operator's later ruling, a named refusal of a VOI LUT Sequence on the volume route."
+    },
+    {
       "fid": "F-311",
       "eid": "E4.16",
       "phase": "P1",

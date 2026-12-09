@@ -430,7 +430,9 @@ class DecodeExports(unittest.TestCase):
         # F-249 plan Approach step 7 and AC14: the three metadata exports
         # join the panic surface. F-247's AC24 write set: the presentation
         # mask's two exports join beside them, and nothing else changes.
-        # F-299 AC15: Part 10 by URL's two join last, and nothing else.
+        # F-299 AC15: Part 10 by URL's two join next. F-300's plan, steps 6
+        # and 7 and its interface block, adds the window rules, the modality
+        # text and the VOI LUT table's pointer and length last.
         self.assertEqual(
             pin_and_size_check.DECODE_EXPORTS,
             (
@@ -445,6 +447,10 @@ class DecodeExports(unittest.TestCase):
                 "mask_len",
                 "stage_part10",
                 "staged_identity",
+                "set_window_rules",
+                "stage_modality",
+                "voi_lut_ptr",
+                "voi_lut_len",
             ),
         )
 
