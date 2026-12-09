@@ -99,7 +99,11 @@
  *                                           whose buffer joins the
  *                                           transfer list, and an
  *                                           unmasked frame omits the
- *                                           field whole
+ *                                           field whole. F-300: a frame
+ *                                           whose record is window
+ *                                           source 5 carries `voiLut`,
+ *                                           its VOI LUT item's wire, the
+ *                                           same way
  *   facts  { kind, id, frame, facts, generation }
  *                                           plain, no transfer list, the
  *                                           facts association for the
@@ -654,23 +658,18 @@ function parseFactsRecord(record) {
     // page applies a request window to them, so the code is admitted.
     // F-300. 3 is the range window, a computed LINEAR_EXACT window over
     // the frame's post-modality extremes, admitted and drawn like any
-    // record window. 5 is a VOI LUT Sequence item, refused by name below.
+    // record window. 5 is a VOI LUT Sequence item governing stage 2, a
+    // record with no window whose table travels on the frame message.
     // 4 is F-303's percentile window, which these workers never turn on,
     // and stays refused here.
     (windowSource > 3 && windowSource !== 5) ||
+    (windowSource === 5 && (windowCenter !== 0 || windowWidth !== 0)) ||
     icc > 2 ||
     (icc === 2 ? iccKind < ICC_KIND_MIN || iccKind > ICC_KIND_MAX : iccKind !== 0) ||
     parseCount === 0 ||
     presentationCode >= PRESENTATION_TOKENS.length
   ) {
     throw "attribute";
-  }
-  // F-300. A VOI LUT Sequence item governs this frame's stage 2. These
-  // workers keep no table install, so the frame is refused by its existing
-  // name rather than drawn through a window that is not its own. The
-  // package's stack workers draw it through its table.
-  if (windowSource === 5) {
-    throw "voi-lut";
   }
   return {
     kind,
@@ -1110,6 +1109,28 @@ async function runDecode(request) {
     }
     mask = bulkModule.exportDecodedFrame(memoryHolder, maskPtr, maskLen);
   }
+  // F-300. A frame whose record names a VOI LUT Sequence item (window
+  // source 5) carries the item's wire, written by `decode_staged` into the
+  // buffer reserved at the first decode that carries one. Its length is 0
+  // for every other frame. The wire travels as its own field on the frame
+  // message, the mask's rule, and the render worker installs it after the
+  // commit. A code 5 record with no wire, or a wire beside any other
+  // record, is refused `voi-lut`, so the page never draws an item's frame
+  // without its table.
+  const voiLutPtr = guarded("voi_lut_ptr")();
+  const voiLutLen = guarded("voi_lut_len")();
+  let voiLut = null;
+  if ((voiLutLen > 0) !== (facts.windowSource === 5)) {
+    throw "voi-lut";
+  }
+  if (voiLutLen > 0) {
+    const voiLutEnd = voiLutPtr + voiLutLen;
+    if (!Number.isSafeInteger(voiLutPtr) || voiLutPtr <= 0 || voiLutPtr > U32_MAX
+      || !Number.isSafeInteger(voiLutEnd) || voiLutEnd > memoryHolder.memory.buffer.byteLength) {
+      throw "attribute";
+    }
+    voiLut = bulkModule.exportDecodedFrame(memoryHolder, voiLutPtr, voiLutLen);
+  }
   const aspect = readDisplayAspect(request.frame);
   factsCache.set(request.frame, { facts, aspect });
   nextFrameId += 1;
@@ -1122,6 +1143,10 @@ async function runDecode(request) {
   if (mask !== null) {
     handoff.message.mask = mask;
     handoff.transfer.push(mask);
+  }
+  if (voiLut !== null) {
+    handoff.message.voiLut = voiLut;
+    handoff.transfer.push(voiLut);
   }
   postPort(handoff.message, handoff.transfer);
   const factsMessage = {

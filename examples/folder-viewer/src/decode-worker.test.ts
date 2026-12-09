@@ -63,6 +63,8 @@ const ASPECT_PTR = 12288;
 // decode fixture never overwrites the panic record region (review pass 1,
 // N2).
 const MASK_PTR = 32768;
+/** F-300. Where the mocked instance writes a VOI LUT item's wire. */
+const VOI_LUT_PTR = 36864;
 const ASPECT = { rowStep: 2, columnStep: 1, source: 2, status: 0, sourceFrame: 0, duplicates: 1 };
 const PANIC_PTR = 16384;
 const MEMORY_BYTES = 65536;
@@ -149,6 +151,8 @@ interface GlueConfig {
   aspectRead?: (frame: number, memory: { buffer: ArrayBuffer }) => void;
   /** F-247. The mask wire bytes the fake decode writes at MASK_PTR. */
   maskBytes?: Uint8Array;
+  /** F-300. The VOI LUT wire bytes the fake decode writes at VOI_LUT_PTR. */
+  voiLutBytes?: Uint8Array;
 }
 
 interface GlueFixture {
@@ -280,6 +284,7 @@ function makeGlue(config: GlueConfig = {}): GlueFixture {
         write(FACTS_PTR, config.factsRecord ?? factsRecordBytes());
         write(SAMPLE_PTR, config.sampleBytes ?? sampleBytes());
         if (config.maskBytes !== undefined) write(MASK_PTR, config.maskBytes);
+        if (config.voiLutBytes !== undefined) write(VOI_LUT_PTR, config.voiLutBytes);
         return config.sampleLen ?? SAMPLE_LEN;
       }),
     sample_ptr: () => {
@@ -310,6 +315,16 @@ function makeGlue(config: GlueConfig = {}): GlueFixture {
     mask_len: () => {
       calls.push("mask_len");
       return config.maskBytes?.byteLength ?? 0;
+    },
+    // F-300. The VOI LUT wire's pointer and length, 0 for a frame whose
+    // record does not name an item.
+    voi_lut_ptr: () => {
+      calls.push("voi_lut_ptr");
+      return VOI_LUT_PTR;
+    },
+    voi_lut_len: () => {
+      calls.push("voi_lut_len");
+      return config.voiLutBytes?.byteLength ?? 0;
     },
   };
   if (config.withProbeTrigger === true) {
@@ -495,6 +510,8 @@ describe("the decode worker's staged decode path", () => {
       "facts_ptr",
       "mask_ptr",
       "mask_len",
+      "voi_lut_ptr",
+      "voi_lut_len",
       "display_aspect_staged:0",
       "display_aspect_ptr",
       "decode_staged:1",
@@ -502,6 +519,8 @@ describe("the decode worker's staged decode path", () => {
       "facts_ptr",
       "mask_ptr",
       "mask_len",
+      "voi_lut_ptr",
+      "voi_lut_len",
       "display_aspect_staged:1",
       "display_aspect_ptr",
       "decode_staged:2",
@@ -509,6 +528,8 @@ describe("the decode worker's staged decode path", () => {
       "facts_ptr",
       "mask_ptr",
       "mask_len",
+      "voi_lut_ptr",
+      "voi_lut_len",
       "display_aspect_staged:2",
       "display_aspect_ptr",
     ]);
@@ -596,20 +617,43 @@ describe("the decode worker's staged decode path", () => {
     const reply = await waitReply(2, "facts");
     expect(reply.facts).toMatchObject({ windowSource: 3, windowCenter: 74.5, windowWidth: 149, windowFn: 1 });
     expect(portCalls).toHaveLength(2);
+    // No item, so the frame message carries no VOI LUT field.
+    expect(Object.hasOwn(portCalls[0]!.message, "voiLut")).toBe(false);
   });
 
-  it("refuses a VOI LUT item's frame by its voi-lut name and posts nothing, F-300", async () => {
-    // F-300 plan item 9: window_source 5 is a VOI LUT Sequence item
-    // governing stage 2. These workers install no table, so the frame is
-    // refused under the existing voi-lut name, never drawn through a window.
-    const fixture = makeGlue({
-      factsRecord: factsRecordBytes({ windowSource: 5, windowCenter: 0, windowWidth: 0, windowIndex: 0xffff_ffff }),
-    });
-    const { realm, portCalls } = await bootStaged(fixture);
-    selfPosts = [];
-    send(realm, { kind: "decode", generation: 1, id: 2, frame: 0, ...DECODE_IDENTITY });
-    expect(await waitRefusal("voi-lut")).toMatchObject({ id: 2 });
-    expect(portCalls).toHaveLength(0);
+  it("carries a VOI LUT item's wire on the frame message and refuses a mismatch by name, F-300", async () => {
+    // F-300 AC9's record: window_source 5, no window. The wire is AC6's
+    // 8-bit item, PS3.3 C.11.2.1.1: declared count 4, first mapped -2,
+    // 8 bits, n 4, then the f32 values 0, 85, 170, 255, 16 + 16 bytes.
+    const wire = Uint8Array.from([
+      4, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff, 8, 0, 0, 0, 4, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0xaa, 0x42, 0, 0, 0x2a, 0x43, 0, 0, 0x7f, 0x43,
+    ]);
+    const lutRecord = factsRecordBytes({ windowSource: 5, windowCenter: 0, windowWidth: 0, windowIndex: 0xffff_ffff });
+    const item = makeGlue({ factsRecord: lutRecord, voiLutBytes: wire });
+    const itemBoot = await bootStaged(item);
+    send(itemBoot.realm, { kind: "decode", generation: 1, id: 2, frame: 0, ...DECODE_IDENTITY });
+    const reply = await waitReply(2, "facts");
+    expect(reply.facts).toMatchObject({ windowSource: 5, windowCenter: 0, windowWidth: 0 });
+    const framePost = itemBoot.portCalls[0];
+    const voiLut = framePost!.message.voiLut as ArrayBuffer | undefined;
+    expect(voiLut).toBeInstanceOf(ArrayBuffer);
+    expect(new Uint8Array(voiLut!)).toEqual(wire);
+    const transfer = framePost!.transfer as ArrayBuffer[];
+    expect(transfer).toHaveLength(2);
+    expect(transfer[1]).toBe(voiLut);
+    expect(Object.hasOwn(itemBoot.portCalls[1]!.message.facts as object, "voiLut")).toBe(false);
+
+    // A code 5 record with no wire, and a wire beside any other record,
+    // are refused by name and publish nothing.
+    for (const config of [{ factsRecord: lutRecord }, { voiLutBytes: wire }]) {
+      const fixture = makeGlue(config);
+      const { realm, portCalls } = await bootStaged(fixture);
+      selfPosts = [];
+      send(realm, { kind: "decode", generation: 1, id: 2, frame: 0, ...DECODE_IDENTITY });
+      expect(await waitRefusal("voi-lut")).toMatchObject({ id: 2 });
+      expect(portCalls).toHaveLength(0);
+    }
   });
 
   it("maps the presentation notice code to the plain facts token, F-247", async () => {
@@ -846,11 +890,14 @@ describe("the decode worker's refusals", () => {
       { windowCenter: NaN },
       { windowFn: 5 },
       { invert: 2 },
-      // window_source 2 is admitted since AC36 and 3 since F-300. 5 is
-      // refused by its own name, so the attribute refusals are 4, F-303's
-      // percentile window, and 6, the first code past the vocabulary.
+      // window_source 2 is admitted since AC36, and 3 and 5 since F-300,
+      // so the refused sources are 4, F-303's percentile window, and 6,
+      // the first code past the vocabulary.
       { windowSource: 4 },
       { windowSource: 6 },
+      // F-300. A VOI LUT record carries no window.
+      { windowSource: 5, windowCenter: 40, windowWidth: 0 },
+      { windowSource: 5, windowCenter: 0, windowWidth: 400 },
       { icc: 3 },
       { icc: 2, iccKind: 0 },
       { icc: 0, iccKind: 9 },

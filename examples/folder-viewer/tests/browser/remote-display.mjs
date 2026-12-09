@@ -1,4 +1,4 @@
-/* global openFiles, remoteDisplayBusy, remoteOwner, remotePairs, fileSerial, requestAnimationFrame, structuredClone, remoteFlushBatch, self, MessagePort, MessageChannel, OffscreenCanvas, PointerEvent */
+/* global remoteChooseWindow, remoteViewAction, openFiles, remoteDisplayBusy, remoteOwner, remotePairs, fileSerial, requestAnimationFrame, structuredClone, remoteFlushBatch, self, MessagePort, MessageChannel, OffscreenCanvas, PointerEvent */
 // F-202 normal-worker single and multiframe controls. Synthetic files remain in memory.
 // PS3.3 C.11.2.1.3.2: LINEAR_EXACT centre127.5/width255 maps stored
 // 0,64,128,255 to the same display bytes. Large quadrant interiors avoid
@@ -322,14 +322,19 @@ function modalityLutInstance(uid) {
   ]);
 }
 
-// F-300 AC9 and AC19, PS3.3 C.11.2. A 6 by 1 signed instance storing -3,
-// -2, -1, 0, 1, 2, rescale 1 and 0, Window 40/400 AND a VOI LUT Sequence
-// item, 8-bit entries, first mapped -2 (the SS word 0xFFFE), data 0, 85,
-// 170, 255. The item governs stage 2, so the decode module records window
-// source 5. The folder viewer's workers install no table, so the frame is
-// refused by the code voi-lut rather than drawn through the pair beside the
-// item through LINEAR. Mirrors
-// `voi_lut_instance` of remote_independent.rs.
+// F-300 AC6, AC9 and AC19, PS3.3 C.11.2.1.1, C.11.2.1.2 and C.11.6. A 6 by 1
+// signed instance storing -3, -2, -1, 0, 1, 2, rescale 1 and 0, Window
+// 40/400 AND a VOI LUT Sequence item, 8-bit entries, first mapped -2 (the
+// SS word 0xFFFE), data 0, 85, 170, 255. The decode module chooses the item
+// over the pair, an alternative C.11.2.1.2.2 permits, so it records window
+// source 5 and the render session draws the frame through the table. An
+// input below the first mapped value takes the first entry and one above the last mapped value takes the last, so the
+// modality values -3, -2, -1, 0, 1, 2 map to 0, 0, 85, 170, 255, 255. The
+// declared output range is 0 to 2^8 - 1, so round(v * 255 / 255) leaves
+// each byte at v, and the presentation stage is IDENTITY for MONOCHROME2,
+// PS3.3 C.11.6, so the drawn bytes are those values. The pair beside the
+// item through LINEAR, C.11.2.1.2, would draw about 100 to 104 instead.
+// Mirrors `voi_lut_instance` of remote_independent.rs.
 function voiLutInstance(uid) {
   const stored = Buffer.alloc(12);
   [-3, -2, -1, 0, 1, 2].forEach((value, at) => stored.writeInt16LE(value, at * 2));
@@ -1591,18 +1596,70 @@ async function main() {
         assert.deepEqual(lutted.map((rgba) => rgba[0]), [0, 0, 85, 255, 255],
           "the Modality LUT values 10, 10, 20, 40, 40 through window 25/30 LINEAR_EXACT");
         console.log("F-300 AC19: the Modality LUT frame draws 0, 0, 85, 255, 255, read in the browser");
-        // A VOI LUT Sequence item governs stage 2. These workers install no
-        // table, so the frame is refused by its existing voi-lut name and
-        // never drawn through the window pair beside the item, plan item 9.
-        await wpage.click("#remote-local");
-        await state(wpage, IDLE);
-        await wpage.locator("#remote-list button", { hasText: VOILUT }).click();
-        await state(wpage, FETCHED);
-        await wpage.click("#remote-display");
-        await state(wpage, "The remote frame could not be decoded. Code voi-lut.");
-        assert.notEqual(await wpage.evaluate(() => remoteOwner?.publishedFacts?.windowSource ?? null), 5,
-          "no window source 5 frame was published");
-        console.log("F-300 AC19: the VOI LUT frame is refused with the code voi-lut, read in the browser");
+        // The folder viewer draws a VOI LUT Sequence item through the
+        // session's table rather than the pair beside it, an alternative
+        // PS3.3 C.11.2.1.2.2 permits. The bytes follow C.11.2.1.1 and C.11.6.
+        await showOn(wpage, VOILUT);
+        assert.equal(await wpage.evaluate(() => remoteOwner.publishedFacts.windowSource), 5,
+          "the item's record is window source 5");
+        const tabled = await gridOn(wpage, 6, 1, [[0, 0], [1, 0], [2, 0], [3, 0], [4, 0], [5, 0]]);
+        assert.deepEqual(tabled.map((rgba) => rgba[0]), [0, 0, 85, 170, 255, 255],
+          "the VOI LUT item's bytes at -3, -2, -1, 0, 1, 2");
+        // Window controls are refused by name while the table is stage 2:
+        // the W/L tool, a preset key and a window override.
+        const VOI_ACTIVE = "The remote frame draws through its own VOI LUT, so window and preset changes are unavailable on it. Code voi-lut-active.";
+        await wpage.click("#tool-wl");
+        await state(wpage, VOI_ACTIVE);
+        await wpage.evaluate(() => { document.getElementById("remote-state").textContent = ""; });
+        await wpage.keyboard.press("1");
+        await state(wpage, VOI_ACTIVE);
+        await wpage.evaluate(() => { document.getElementById("remote-state").textContent = ""; });
+        assert.equal(await wpage.evaluate(() => remoteChooseWindow(activeViewport(), { override: { center: 0, width: 10, fn: "linear" } })), false);
+        await state(wpage, VOI_ACTIVE);
+        assert.deepEqual((await gridOn(wpage, 6, 1, [[0, 0], [2, 0], [3, 0], [5, 0]])).map((rgba) => rgba[0]),
+          [0, 85, 170, 255], "the refused controls left the table's bytes");
+        // The camera still moves under the installed table. The probe sits
+        // inside pixel 3 horizontally and a quarter of the canvas width
+        // below its centre. At fit the 6 by 1 frame is W / 6 tall, so the
+        // probe is in the margin, and at zoom 4 the frame is W * 2 / 3 tall
+        // and the probe reads pixel 3's table byte, 170.
+        // Functions, never strings: the page's CSP forbids string evaluation.
+        const probe = (want = null) => {
+          const canvas = activeViewport().dom.remoteWrap.querySelector("canvas");
+          const copy = document.createElement("canvas"); copy.width = canvas.width; copy.height = canvas.height;
+          const ctx = copy.getContext("2d"); ctx.drawImage(canvas, 0, 0);
+          const w = canvas.width, h = canvas.height;
+          const below = Math.min(w / 4, h / 2 - 2);
+          const byte = ctx.getImageData(Math.floor(w / 2 + w / 48), Math.floor(h / 2 + below), 1, 1).data[0];
+          return want === null ? byte : byte === want;
+        };
+        assert.equal(await wpage.evaluate(probe), 0, "the probe is in the margin at fit");
+        assert.equal(await wpage.evaluate(() => {
+          remoteViewAction(activeViewport(), "zoom", 4);
+          return remoteOwner.camera.zoom;
+        }), 4, "the zoom applies under the installed table");
+        await wpage.waitForFunction(probe, 170);
+        // A pointer pan of a twelfth of the cell to the right moves pixel 2,
+        // the table's 85, under the same probe.
+        await wpage.click("#tool-pan");
+        const cell = await wpage.locator(".cell.active").boundingBox();
+        assert.ok(cell);
+        await wpage.mouse.move(cell.x + cell.width / 2, cell.y + cell.height / 2);
+        await wpage.mouse.down();
+        await wpage.mouse.move(cell.x + cell.width / 2 + cell.width / 12, cell.y + cell.height / 2, { steps: 4 });
+        await wpage.mouse.up();
+        await wpage.waitForFunction(probe, 85);
+        assert.equal(await wpage.evaluate(() => remoteOwner.frameFailed), false, "the camera batches were not refused");
+        console.log("F-300 AC19: the VOI LUT frame draws 0, 0, 85, 170, 255, 255, refuses window controls by name, zooms and pans");
+        // Show local and Display replace the source, and the next frame
+        // without an item draws through its own stage 2, so the table does
+        // not survive a source change. The within-source commit drop is
+        // session.rs's `a_voi_lut_belongs_to_its_frame_across_commits_and_resident_shows`.
+        await showOn(wpage, MODLUT);
+        const after = await gridOn(wpage, 5, 1, [[0, 0], [1, 0], [2, 0], [3, 0], [4, 0]]);
+        assert.deepEqual(after.map((rgba) => rgba[0]), [0, 0, 85, 255, 255],
+          "the Modality LUT frame after the VOI LUT frame draws its own window");
+        console.log("F-300 AC19: a Modality LUT frame after the VOI LUT frame draws 0, 0, 85, 255, 255");
         await wpage.close();
       }
 

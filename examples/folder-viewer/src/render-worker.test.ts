@@ -219,6 +219,10 @@ interface GlueConfig {
   /** A message the mock `accept_presentation_mask` throws before answering,
    * the allocation-refusal and trap path. */
   maskThrow?: string;
+  /** F-300. The code the mock `accept_voi_lut` returns, default 1. */
+  voiLutCode?: number;
+  /** F-300. A glue without `accept_voi_lut`. */
+  withoutVoiLut?: boolean;
 }
 
 interface GlueFixture {
@@ -236,6 +240,15 @@ interface GlueFixture {
     ticket: number;
     len: number;
     enable: boolean;
+    index: number;
+    epoch: number;
+    content: bigint;
+  }>;
+  /** F-300. Every `accept_voi_lut` call's own arguments, in order. */
+  voiLutAccepts: Array<{
+    ticket: number;
+    len: number;
+    enable: number;
     index: number;
     epoch: number;
     content: bigint;
@@ -314,6 +327,7 @@ function makeGlue(config: GlueConfig = {}): GlueFixture {
   const residencies: string[] = [];
   const stackKeySnapshots: Uint8Array[] = [];
   const maskAccepts: GlueFixture["maskAccepts"] = [];
+  const voiLutAccepts: GlueFixture["voiLutAccepts"] = [];
   let inits = 0;
   let nextTicket = 0;
   let selected = 0;
@@ -551,6 +565,20 @@ function makeGlue(config: GlueConfig = {}): GlueFixture {
       return config.maskCode ?? 1;
     },
   };
+  if (config.withoutVoiLut !== true) {
+    glue.accept_voi_lut = (
+      ticket: number,
+      len: number,
+      enable: number,
+      index: number,
+      epoch: number,
+      content: bigint,
+    ) => {
+      calls.push(`accept_voi_lut:${ticket}:${len}:${enable}:${index}:${epoch}:${content}`);
+      voiLutAccepts.push({ ticket, len, enable, index, epoch, content });
+      return config.voiLutCode ?? 1;
+    };
+  }
   if (config.withProbeTrigger === true) {
     glue.panic_probe_trigger = () => {
       calls.push("panic_probe_trigger");
@@ -570,6 +598,7 @@ function makeGlue(config: GlueConfig = {}): GlueFixture {
     inits: () => inits,
     selected: () => selected,
     maskAccepts,
+    voiLutAccepts,
   };
 }
 
@@ -1164,11 +1193,13 @@ describe("the render worker's commit path", () => {
       { ...FACTS, invert: 2 },
       { ...FACTS, windowSource: 7 },
       // The boundaries themselves, not only a far value: the facts check
-      // admits 0, 1, 2 and 3 since F-300, refuses 5 by its own name in the
-      // commit, and refuses 4, F-303's code, and 6, the first code past the
-      // vocabulary, as attributes.
+      // admits 0, 1, 2, 3 and 5 since F-300 and refuses 4, F-303's code,
+      // and 6, the first code past the vocabulary, as attributes.
       { ...FACTS, windowSource: 4 },
       { ...FACTS, windowSource: 6 },
+      // F-300. A VOI LUT record is monochrome and carries no window.
+      { ...FACTS, windowSource: 5 },
+      { ...FACTS, kind: 1, sampleLen: 48, windowSource: 5, windowCenter: 0, windowWidth: 0 },
       { ...FACTS, icc: 3 },
       { ...FACTS, icc: 2, iccKind: 0 },
       { ...FACTS, icc: 0, iccKind: 9 },
@@ -1219,24 +1250,100 @@ describe("the render worker's commit path", () => {
       { ...FACTS, windowSource: 3, windowCenter: 74.5, windowWidth: 149, windowFn: 1, windowIndex: 0xffffffff });
     expect(relay.facts).toMatchObject({ windowSource: 3, windowCenter: 74.5, windowWidth: 149, windowFn: 1 });
     expect(fixture.commits).toHaveLength(1);
+    // No table rides the frame, so no VOI LUT accept runs.
+    expect(fixture.voiLutAccepts).toHaveLength(0);
   });
 
-  it("refuses a VOI LUT item's frame by its voi-lut name before any commit, F-300", async () => {
-    // F-300 plan item 9: window_source 5 is a VOI LUT Sequence item
-    // governing stage 2, and this worker installs no table. The frame is
-    // refused by name before the commit and keeps no record, so a later
-    // show of it misses again rather than drawing it through a window.
-    const fixture = makeGlue();
-    const { realm, port } = await bootReady(fixture);
-    const intent = await showMiss(realm, 2, 0, 1);
-    sendPort(port, frameMessage(0));
-    sendPort(port, factsMessage(2 * intent + 1, 0,
-      { ...FACTS, windowSource: 5, windowCenter: 0, windowWidth: 0, windowIndex: 0xffffffff }));
-    expect(await waitRefusal("voi-lut", 2)).toMatchObject({ id: 2 });
-    expect(fixture.commits).toHaveLength(0);
-    expect(fixture.calls.some((call) => call.startsWith("publishCpu"))).toBe(false);
-    send(realm, { kind: "show", id: 3, generation: 1, frame: 0 });
-    expect(await waitReply(3, "status")).toMatchObject({ ok: true, resident: false, frame: 0 });
+  describe("a VOI LUT item's frame, F-300", () => {
+    const LUT_FACTS = { ...FACTS, windowSource: 5, windowCenter: 0, windowWidth: 0, windowIndex: 0xffffffff };
+    /** AC6's 8-bit item wire, PS3.3 C.11.2.1.1: declared count 4, first
+     * mapped -2, 8 bits, n 4, then the f32 values 0, 85, 170, 255. */
+    function voiLutWire(): ArrayBuffer {
+      return Uint8Array.from([
+        4, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff, 8, 0, 0, 0, 4, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0xaa, 0x42, 0, 0, 0x2a, 0x43, 0, 0, 0x7f, 0x43,
+      ]).buffer;
+    }
+
+    it("installs the item after the commit with the frame's identity, before the relay", async () => {
+      const fixture = makeGlue();
+      const { realm, port } = await bootReady(fixture);
+      const intent = await showMiss(realm, 2, 0, 1);
+      sendPort(port, { ...frameMessage(0), voiLut: voiLutWire() });
+      sendPort(port, factsMessage(2 * intent + 1, 0, { ...LUT_FACTS }));
+      const relay = await waitFacts(2, "decode");
+      expect(relay.facts).toMatchObject({ windowSource: 5 });
+      expect(fixture.voiLutAccepts).toEqual([
+        { ticket: expect.any(Number), len: 32, enable: 1, index: 0, epoch: EPOCH, content: CONTENT },
+      ]);
+      const commitAt = fixture.calls.findIndex((call) => call.startsWith("commit_"));
+      const acceptAt = fixture.calls.findIndex((call) => call.startsWith("accept_voi_lut"));
+      expect(commitAt).toBeGreaterThanOrEqual(0);
+      expect(acceptAt).toBeGreaterThan(commitAt);
+    });
+
+    it("refuses a record and wire that disagree by name, before any commit", async () => {
+      for (const [message, facts] of [
+        [frameMessage(0), { ...LUT_FACTS }],
+        [{ ...frameMessage(0), voiLut: voiLutWire() }, { ...FACTS }],
+      ] as const) {
+        const fixture = makeGlue();
+        const { realm, port } = await bootReady(fixture);
+        const intent = await showMiss(realm, 2, 0, 1);
+        sendPort(port, message);
+        sendPort(port, factsMessage(2 * intent + 1, 0, facts));
+        expect(await waitRefusal("voi-lut", 2)).toMatchObject({ id: 2 });
+        expect(fixture.commits).toHaveLength(0);
+        expect(fixture.voiLutAccepts).toHaveLength(0);
+      }
+    });
+
+    it("refuses the frame by name when the session refuses its item or the glue lacks the accept", async () => {
+      for (const config of [{ voiLutCode: 2 }, { voiLutCode: 0 }, { voiLutCode: 3 }, { withoutVoiLut: true }]) {
+        const fixture = makeGlue(config);
+        const { realm, port } = await bootReady(fixture);
+        const intent = await showMiss(realm, 2, 0, 1);
+        sendPort(port, { ...frameMessage(0), voiLut: voiLutWire() });
+        sendPort(port, factsMessage(2 * intent + 1, 0, { ...LUT_FACTS }));
+        expect(await waitRefusal("voi-lut", 2)).toMatchObject({ id: 2 });
+        expect(fixture.calls.some((call) => call.startsWith("publishCpu"))).toBe(false);
+        // A glue without the accept is refused before the commit, and a
+        // session refusal comes after it.
+        expect(fixture.commits).toHaveLength("withoutVoiLut" in config ? 0 : 1);
+        // No kept record, so a later show of the frame misses and decodes
+        // again rather than drawing the samples without their table.
+        send(realm, { kind: "show", id: 3, generation: 1, frame: 0 });
+        expect(await waitReply(3, "status")).toMatchObject({ ok: true, resident: false, frame: 0 });
+      }
+    });
+
+    it("forgets an earlier kept record of the index when its new table is refused", async () => {
+      // Frame 0 is first kept without a table. Its entry is then evicted,
+      // the next show misses, and the redecode carries an item the session
+      // refuses. A later show must miss again, not serve the old record as
+      // a resident hit over samples committed without their table.
+      const config: GlueConfig = { voiLutCode: 2 };
+      const fixture = makeGlue(config);
+      const { realm, port } = await bootReady(fixture);
+      await deliverFrame(realm, port, 2, 0, 1);
+      config.resident = false;
+      const intent = await showMiss(realm, 3, 0, 1);
+      sendPort(port, { ...frameMessage(0), voiLut: voiLutWire() });
+      sendPort(port, factsMessage(2 * intent + 1, 0, { ...LUT_FACTS }));
+      expect(await waitRefusal("voi-lut", 3)).toMatchObject({ id: 3 });
+      config.resident = true;
+      await showMiss(realm, 4, 0, 1);
+    });
+
+    it("refuses a VOI LUT field that is not a wire header", async () => {
+      const fixture = makeGlue();
+      const { realm, port } = await bootReady(fixture);
+      await showMiss(realm, 2, 0, 1);
+      sendPort(port, { ...frameMessage(0), voiLut: new ArrayBuffer(15) });
+      expect(await waitRefusal("LengthMismatch")).toBeDefined();
+      sendPort(port, { ...frameMessage(0), voiLut: new Uint8Array(32) });
+      expect(await waitRefusal("InvalidValue")).toBeDefined();
+    });
   });
 
   it("refuses a frame whose transfer length contradicts its handoff meta before any export", async () => {

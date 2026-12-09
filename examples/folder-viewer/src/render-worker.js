@@ -413,8 +413,10 @@ const REQUEST_KEYS = {
 /** The landed decode worker's two port message shapes, this worker's input
  * contract. Anything else is refused. F-247: a masked frame carries one
  * more own field, `mask`, the wire buffer the session accepts after the
- * frame commit, and an unmasked frame omits the field whole. */
-const PORT_FRAME_KEYS = ["kind", "frameId", "buffer", "meta", "mask"];
+ * frame commit, and an unmasked frame omits the field whole. F-300: a
+ * frame whose facts name a VOI LUT Sequence item (window source 5) carries
+ * `voiLut`, the item's wire, the same way. */
+const PORT_FRAME_KEYS = ["kind", "frameId", "buffer", "meta", "mask", "voiLut"];
 const PORT_FACTS_KEYS = ["kind", "id", "frame", "facts", "aspect", "generation"];
 const HANDOFF_META_KEYS = ["series", "instance", "frame", "bytes"];
 
@@ -454,6 +456,9 @@ let pendingCapture = null;
  * mask, or null when the loaded glue lacks it. Detected at instantiation
  * like the two cached-frame routes. */
 let maskAccept = null;
+/** F-300. The guarded VOI LUT accept, or null when the loaded glue lacks
+ * it. Detected at instantiation like the mask accept. */
+let voiLutAccept = null;
 /** F-247. Whether the drawn frame applies its accepted mask. The page's
  * toggle owns the flag, sent on the commands envelope's `mask` field, and
  * the default is the page's own default, on. Each applied flag-only accept
@@ -691,6 +696,11 @@ async function ensureInstance() {
     if (Object.hasOwn(glue, "accept_presentation_mask") && typeof glue.accept_presentation_mask === "function") {
       maskAccept = guarded("accept_presentation_mask");
     }
+    // F-300. Own-property detected like the mask accept. A glue without it
+    // refuses a window source 5 frame by name and draws nothing.
+    if (Object.hasOwn(glue, "accept_voi_lut") && typeof glue.accept_voi_lut === "function") {
+      voiLutAccept = guarded("accept_voi_lut");
+    }
     bulkSinkAdapter = bulkModule.sessionBulkSink(bulkExports);
     const applySelection = requireExport("apply_commands");
     const applyFrame = Object.hasOwn(glue, "apply_frame_commands_with_aspect")
@@ -776,6 +786,37 @@ function acceptPresentationMask(buffer, enable, frame, content) {
     // Build the view AFTER the allocation. Use it immediately. Let it go.
     new Uint8Array(instanceExports.memory.buffer, ptr, len).set(new Uint8Array(buffer));
     const code = maskAccept(ticket, len, enable, frame, stackEpoch, content);
+    if (code !== 1) bulkSinkAdapter.releaseAllocated?.(ticket);
+    return code;
+  } catch (error) {
+    bulkSinkAdapter.releaseAllocated?.(ticket);
+    throw error;
+  }
+}
+
+/**
+ * F-300. Copy the held VOI LUT wire into the session's bulk slot and accept
+ * it for the just-committed frame, the mask accept's ticketed shape. The
+ * export answers 1 installed or unchanged, 0 stale, 2 when the wire is
+ * refused and 3 when its length is not the outstanding allocation's. The
+ * slot is released on any answer other than 1. The session keeps the
+ * accepted table on the frame's cache entry, drops any installed table at
+ * the next commit or show of a frame without one, and reinstalls it on a
+ * resident show of this frame, so this worker sends it once per decoded
+ * frame and never sends `enable 0`.
+ */
+function acceptVoiLut(buffer, frame, content) {
+  // `commitHeld` refuses a glue without the accept before the commit.
+  const len = buffer.byteLength;
+  const ptr = bulkSinkAdapter.alloc(len);
+  if (ptr === 0) {
+    throw invalid("AllocationRefused", "allocation refused");
+  }
+  const ticket = bulkSinkAdapter.allocationTicket?.() ?? 0;
+  try {
+    // Build the view AFTER the allocation. Use it immediately. Let it go.
+    new Uint8Array(instanceExports.memory.buffer, ptr, len).set(new Uint8Array(buffer));
+    const code = voiLutAccept(ticket, len, 1, frame, stackEpoch, content);
     if (code !== 1) bulkSinkAdapter.releaseAllocated?.(ticket);
     return code;
   } catch (error) {
@@ -1308,12 +1349,14 @@ function validateFacts(facts) {
     // 2 is the image's own window refused, the local route's window refusal
     // with the no-window disposition. The page applies a request window to
     // the transferred samples, so the code is admitted here. F-300: 3 is
-    // the range window, drawn like any other record window. 5 is a VOI LUT
-    // Sequence item, refused by name in `commitHeld`. 4 is F-303's
-    // percentile window, which these workers never turn on, and stays
-    // refused here.
+    // the range window, drawn like any other record window, and 5 is a VOI
+    // LUT Sequence item governing stage 2, a monochrome record with no
+    // window whose table rides the frame message. 4 is F-303's percentile
+    // window, which these workers never turn on, and stays refused here.
     (facts.windowSource !== 0 && facts.windowSource !== 1 && facts.windowSource !== 2
       && facts.windowSource !== 3 && facts.windowSource !== 5) ||
+    (facts.windowSource === 5
+      && (facts.kind !== 0 || facts.windowCenter !== 0 || facts.windowWidth !== 0)) ||
     !Number.isSafeInteger(facts.windowIndex) ||
     facts.windowIndex < 0 ||
     facts.windowIndex > U32_MAX ||
@@ -1950,10 +1993,12 @@ function commitHeld(held, factsMessage, miss) {
   if (facts.sampleLen !== held.meta.bytes) {
     throw "attribute";
   }
-  // F-300. A VOI LUT Sequence item governs this frame's stage 2, and this
-  // worker installs no table. Refused by name before the commit, so the
-  // frame is never drawn through a window that is not its own.
-  if (facts.windowSource === 5) {
+  // F-300. A record naming a VOI LUT item needs the item's wire, and a
+  // wire needs that record and a glue that can accept it. Refused by name
+  // before the commit, so an item's frame is never drawn through a window
+  // instead of its table.
+  if ((held.voiLut instanceof ArrayBuffer) !== (facts.windowSource === 5)
+    || (held.voiLut instanceof ArrayBuffer && voiLutAccept === null)) {
     throw "voi-lut";
   }
   if (!sourceReady) {
@@ -2012,6 +2057,25 @@ function commitHeld(held, factsMessage, miss) {
       // The accept released its own slot on the way out, so the refusal
       // never strands the outstanding allocation.
       facts.presentation = "refused-mask";
+    }
+  }
+  // F-300. The frame's own VOI LUT item, installed as stage 2 after the
+  // commit with the same frame identity. Unlike the mask, a refused item
+  // refuses the frame by name: drawing it through a window instead of its
+  // table would be a quietly different image. Nothing publishes, and any
+  // kept record of this index is forgotten.
+  if (held.voiLut instanceof ArrayBuffer) {
+    let code = 0;
+    try {
+      code = acceptVoiLut(held.voiLut, held.frame, facts.content);
+    } finally {
+      // A refused table leaves no kept record for this index, so a later
+      // show of it misses and decodes again instead of a resident show
+      // drawing the committed samples without their table.
+      if (code !== 1) keptFrames.delete(held.frame);
+    }
+    if (code !== 1) {
+      throw "voi-lut";
     }
   }
   keptFrames.set(held.frame, { facts, aspect });
@@ -2085,7 +2149,19 @@ function validatePortMessage(data) {
       }
       mask = data.mask;
     }
-    return { kind: "frame", frameId, buffer: data.buffer, meta, mask };
+    // F-300. A VOI LUT item's wire, at least its 16-byte header. The
+    // session validates the rest when it accepts it after the commit.
+    let voiLut;
+    if (Object.hasOwn(data, "voiLut")) {
+      if (!(data.voiLut instanceof ArrayBuffer)) {
+        throw invalid("InvalidValue", "render port frame VOI LUT is not an ArrayBuffer");
+      }
+      if (data.voiLut.byteLength < 16) {
+        throw invalid("LengthMismatch", "render port frame VOI LUT is shorter than its header");
+      }
+      voiLut = data.voiLut;
+    }
+    return { kind: "frame", frameId, buffer: data.buffer, meta, mask, voiLut };
   }
   if (data.kind === "facts") {
     optionsModule.refuseUnknownOptions("RenderPortFacts", data, PORT_FACTS_KEYS);
@@ -2180,6 +2256,7 @@ async function dispatchPort(data) {
       buffer: message.buffer,
       meta: message.meta,
       mask: message.mask,
+      voiLut: message.voiLut,
     };
   } catch (error) {
     // A failed port envelope retires the FIFO-held buffer: a rejected frame

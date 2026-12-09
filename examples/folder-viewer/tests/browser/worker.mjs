@@ -448,8 +448,9 @@ async function assertWorkerSourceAllowlists() {
       assert.ok(!/\bmask:/.test(line), `the decode worker's facts message names no mask field: ${line.trim()}`);
     }
   }
-  assert.ok(renderSource.includes('PORT_FRAME_KEYS = ["kind", "frameId", "buffer", "meta", "mask"]'),
-    "the render worker's port frame allowlist names the mask field");
+  // F-300 adds the VOI LUT item's wire field beside the mask.
+  assert.ok(renderSource.includes('PORT_FRAME_KEYS = ["kind", "frameId", "buffer", "meta", "mask", "voiLut"]'),
+    "the render worker's port frame allowlist names the mask and VOI LUT fields");
   for (const line of renderSource.split("\n")) {
     if (/post\(\{|kind: "facts"/.test(line)) {
       assert.ok(!/\bmask:/.test(line), `the render worker's page relay names no mask field: ${line.trim()}`);

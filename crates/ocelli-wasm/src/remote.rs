@@ -68,8 +68,9 @@
 //! because LINEAR_EXACT needs `w > 0`, and is recorded with
 //! `window_source` 2 and the no-window disposition, so the samples still
 //! transfer and a series or request window the page sends can still draw
-//! it. The folder viewer's workers admit codes 0 to 3, refuse 5 by name
-//! as `voi-lut`, and refuse 4, because they never turn the PET rule on.
+//! it. The folder viewer's workers admit codes 0 to 3 and 5, drawing a
+//! code 5 frame through the VOI LUT wire its frame message carries, and
+//! refuse 4, because they never turn the PET rule on.
 
 // Tag and VR are ocelli-dicom's own public re-exports. Every pixel-chain
 // type is ocelli-pixel's, because the LUT chain exists once, there. This

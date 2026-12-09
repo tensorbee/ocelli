@@ -4125,7 +4125,11 @@ function remoteFactsRelay(pair, reply) {
     || !Number.isInteger(facts.windowFn) || facts.windowFn < 0 || facts.windowFn > 2
     // Native RGB may carry the zero-width "no window applied" disposition.
     // Mono still requires its usable window, and RGB never creates one.
-    || (facts.kind === 0 && facts.windowSource !== 2 && !remoteWindowFromFacts(facts))) {
+    // F-300. A VOI LUT item's record (window source 5) is monochrome with
+    // no window, because its table governs stage 2 in the render session.
+    || (facts.windowSource === 5 && (facts.kind !== 0 || facts.windowCenter !== 0 || facts.windowWidth !== 0))
+    || (facts.kind === 0 && facts.windowSource !== 2 && facts.windowSource !== 5
+      && !remoteWindowFromFacts(facts))) {
     remoteFailOwner(owner, pair, "The remote frame facts are unusable.");
     return;
   }
@@ -4145,6 +4149,11 @@ function remoteFactsRelay(pair, reply) {
     }
     owner.remoteWindow = requested;
   }
+  // F-300. The item's table is stage 2, so no window rides this frame's
+  // batches: a window command under an installed table is refused whole.
+  // A code 5 record has no window of its own, so the first replay falls
+  // back to the owner's window, and this null is what it reads and sends.
+  if (remoteVoiLutActive(owner)) owner.remoteWindow = null;
   // F-247. The frame's own presentation notice, from the facts' plain
   // token, onto the remote cell's corner.
   paintOverlays(owner.vp);
@@ -4577,6 +4586,22 @@ function remoteWaveformUp(vp, event) {
   remoteQueueWaveform(vp, waveform);
 }
 
+// F-300. Whether the shown remote frame's stage 2 is its own VOI LUT
+// Sequence item, window source 5. The render session refuses a window
+// command while the table is installed, so the page refuses window
+// controls by name first and pan, zoom, rotate, flip and invert still apply.
+function remoteVoiLutActive(owner) {
+  return owner?.facts?.kind === 0 && owner.facts.windowSource === 5;
+}
+
+// F-300. Refuse a window control by name on a VOI LUT frame. True when the
+// control was refused.
+function remoteRefuseVoiLut(owner) {
+  if (!remoteVoiLutActive(owner)) return false;
+  remoteState("The remote frame draws through its own VOI LUT, so window and preset changes are unavailable on it. Code voi-lut-active.");
+  return true;
+}
+
 // The record's own presentation, resolved once. The record's window values
 // are the disposition, whatever their source says, its windowFn keeps its
 // kind-specific meaning, and an inverted record starts inverted. The Fit
@@ -4794,6 +4819,7 @@ function remotePointerDown(vp, event) {
     || document.visibilityState === "hidden" || vp.dom.remoteWrap.hidden || drag || grip || move || draft) return;
   const mode = event.button === 0 && !event.ctrlKey ? owner.tool : pointerMode(event);
   if (mode === "wl" && owner.facts.kind !== 0) { remoteState("Colour W/L is unavailable on the remote frame."); return; }
+  if (mode === "wl" && remoteRefuseVoiLut(owner)) return;
   if (mode !== "pan" && mode !== "zoom" && mode !== "wl") {
     remoteState("The " + mode + " tool is not available on the remote frame.");
     return;
@@ -6752,6 +6778,7 @@ function setTool(next) {
       }
       if (!remoteViewReady(vp, owner, pair)) return;
       if (owner.facts.kind !== 0) { remoteState("Colour W/L is unavailable on the remote frame."); return; }
+      if (remoteRefuseVoiLut(owner)) return;
     }
     if (next !== "pan" && next !== "zoom" && next !== "wl") { remoteState("The " + next + " tool is not available on the remote frame."); return; }
     if (drag?.remote) remoteEndGesture(drag);
@@ -11831,6 +11858,7 @@ function chooseRow(vp, number) {
     }
     if (!remoteViewReady(vp, owner, pair)) return;
     if (owner.facts.kind !== 0) { remoteState("Colour presets are unavailable on the remote frame."); return; }
+    if (remoteRefuseVoiLut(owner)) return;
     const row = remoteCatalogue(owner)[number - 1];
     if (row) remoteChoosePreset(owner, row.id);
     return;
@@ -12114,6 +12142,7 @@ function remoteChooseWindow(vp, next, options = {}) {
     if (options.owner !== undefined && options.owner !== owner) return false;
     if (owner.vp !== activeViewport()) return false;
     if (owner.facts.kind !== 0) { remoteState("Colour presets are unavailable on the remote frame."); return false; }
+    if (remoteRefuseVoiLut(owner)) return false;
     const row = remoteCatalogue(owner).find((item) => item.id === next.preset);
     if (!row) { remoteState("This preset is not available on the remote source."); return false; }
     vp.windowChoice = (vp.windowChoice || 0) + 1;
@@ -12130,6 +12159,7 @@ function remoteChooseWindow(vp, next, options = {}) {
     return true;
   }
   if (next.override) {
+    if (remoteRefuseVoiLut(owner)) return false;
     const fn = typeof next.override.fn === "string" ? next.override.fn : "";
     const window = remoteNormalizeWindow(next.override.center, next.override.width, fn);
     if (!window) { remoteState("The remote window is outside its native function domain."); return false; }
