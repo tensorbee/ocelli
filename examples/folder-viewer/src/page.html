@@ -1553,9 +1553,11 @@ const SVGNS = "http://www.w3.org/2000/svg";
 // here runs and the query flags are inert on every code path whatever the
 // query string carries. Each flag is consumed the first time it is used.
 // The volume flag is D8's, the F-202 pair's armed-only shape carried to the
-// volume worker's spawn.
+// volume worker's spawn. F-313's flag shortens SEG_STALE_WAIT_MS, so a
+// browser test reaches the bound without a 30 second hold.
 const REMOTE_TEST_FLAG_NAMES = ["ocelli-test-trap-decode", "ocelli-test-trap-render",
-  "ocelli-test-wrong-uid", "ocelli-test-probe-adapter", "ocelli-test-trap-volume"];
+  "ocelli-test-wrong-uid", "ocelli-test-probe-adapter", "ocelli-test-trap-volume",
+  "ocelli-test-seg-stale-wait"];
 if (window.__ocelliTestArming === true) {
   const asked = new URLSearchParams(window.location.search);
   window.__ocelliTestFlags = REMOTE_TEST_FLAG_NAMES.filter((name) => asked.has(name));
@@ -1957,6 +1959,14 @@ const segEditUnavailable = new Set();
 const editorialUndo = [];
 const editorialRedo = [];
 let segEditJob = null;
+// F-313. The longest a viewport's draw waits for an in-flight edit after a
+// seg-stale refusal. No existing page timeout bounds a native round trip,
+// so this one is the edit's own. Past it the refusal is shown by name. The
+// armed test flag alone shortens it, and an unarmed page always waits 30 s.
+const SEG_STALE_WAIT_MS = remoteTestTrapArm("ocelli-test-seg-stale-wait") === true ? 1000 : 30000;
+// F-313. The seg-stale refusal the pump last wrote to the editor notice, so
+// a later accepted paint of that viewport under another key clears it.
+let segStaleNotice = null;
 let segEditGesture = null;
 let segEditToken = 0;
 let seriesList = [];
@@ -6927,6 +6937,7 @@ async function readFolder(fileList) {
   cancelSegGesture();
   segEditJob = null;
   segNotice.textContent = "";
+  segStaleNotice = null;
   // A replacement folder invalidates every retained fusion source.
   if (viewports.some((vp) => vp.mprFusion)) volumeDispose();
   // The one point where the open folder's mark state starts afresh.
@@ -7149,8 +7160,15 @@ function segEditorReason(vp) {
   return "";
 }
 
+// F-313. The viewports whose cache key can name an edit revision. The
+// redraw on an adopted revision uses the same predicate, so a cell that
+// cannot edit but shows the series is redrawn too.
+function segEditKeyed(vp) {
+  return Boolean(vp) && Number.isInteger(vp.cell) && !vp.tileMode && !mprCell(vp) && !remoteOwns(vp);
+}
+
 function segEditRevision(image, vp) {
-  if (!image || !vp || !Number.isInteger(vp.cell) || vp.tileMode || mprCell(vp) || remoteOwns(vp)) return "";
+  if (!image || !segEditKeyed(vp)) return "";
   const session = segEditSessions.get(image.seriesKey);
   return session?.visible && session.revision !== "0" ? session.revision : "";
 }
@@ -7328,7 +7346,7 @@ async function requestSegEdit(session, cell, image, action, view, seedRevision, 
 
 function redrawSegSession(session) {
   for (const vp of shownViewports()) {
-    if (vp.seriesKey !== session.series.key || segEditorReason(vp)) continue;
+    if (vp.seriesKey !== session.series.key || !segEditKeyed(vp)) continue;
     vp.prefetchAbort.abort();
     void showIndex(vp, vp.viewIndex);
   }
@@ -7354,6 +7372,30 @@ function editorialCommit(entry) {
 function commitAnnotationHistory(next) {
   annState = next;
   editorialCommit({});
+}
+
+// F-313. Resolves "settled" when the edit job finishes, "released" when the
+// viewport's main signal aborts, and "timeout" after SEG_STALE_WAIT_MS.
+// `vp.segStaleWait` names the job and the wanted index while the wait
+// stands.
+function segStaleWait(vp, job, index) {
+  const signal = vp.mainAbort.signal;
+  return new Promise((resolve) => {
+    const wait = { job, index };
+    let timer = 0;
+    const finish = (outcome) => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      if (vp.segStaleWait === wait) vp.segStaleWait = null;
+      resolve(outcome);
+    };
+    const onAbort = () => finish("released");
+    if (signal.aborted) { resolve("released"); return; }
+    vp.segStaleWait = wait;
+    signal.addEventListener("abort", onAbort, { once: true });
+    timer = setTimeout(() => finish("timeout"), SEG_STALE_WAIT_MS);
+    job.settled.then(() => finish("settled"));
+  });
 }
 
 async function runSegEdit(vp, action, view = null, historyStep = null) {
@@ -7389,9 +7431,13 @@ async function runSegEdit(vp, action, view = null, historyStep = null) {
       const to = redo ? editorialUndo : editorialRedo;
       if (from.at(-1) === historyStep) { from.pop(); to.push(historyStep); }
     } else if (reply.history) editorialCommit({ session, owner });
-    // A commit under a retired frame keeps its session identity without
-    // adopting the reply in a replacement viewport.
-    if (stillVisible() || historyStep) redrawSegSession(session);
+    // F-313. Every shown viewport of the series whose key can name an edit
+    // revision names the new one from here, so each is redrawn: the slice a
+    // reader moved to while the edit was in flight, and a second cell of the
+    // series that cannot edit, in Linear, 1:1 or under a presentation state.
+    // The notice and the selected segment describe the edit's own frame and
+    // stay with it.
+    redrawSegSession(session);
     if (stillVisible()) {
       if (Number.isInteger(reply.selected) && reply.selected > 0) document.getElementById("seg-segment").value = reply.selected;
       segNotice.textContent = action.kind === "select"
@@ -8957,6 +9003,9 @@ async function pumpMain(vp) {
   vp.mainTail = tail;
   vp.mainBusy = true;
   let accepted = false;
+  // F-313. The key a seg-stale retry was spent on, so each wanted state
+  // gets its own single retry.
+  let staleRetried = "";
   try {
     for (;;) {
       const token = vp.loadToken;
@@ -9066,6 +9115,12 @@ async function pumpMain(vp) {
             ? await publishVideoGrid(vp, image, vp)
             : applyGrey(vp, grey, image, key);
         }
+        // F-313. A paint of this viewport under another key ends the
+        // refusal the notice still names, the edit's own landing among them.
+        if (accepted && segStaleNotice?.vp === vp && segStaleNotice.key !== key) {
+          if (segNotice.textContent === segStaleNotice.text) segNotice.textContent = "";
+          segStaleNotice = null;
+        }
         if (moved()) {
           if (supersededByChoice()) break;
           continue;
@@ -9094,7 +9149,28 @@ async function pumpMain(vp) {
         }
         if (videoImage(image)) { retainedVideoFault(vp, image, error); break; }
         if (error?.name === "SegEdit") {
-          if (vp.cell === activeCell) segNotice.textContent = error.message;
+          // F-313. A slice changed while an edit is in flight asks under the
+          // revision the page still names, and the native session, which has
+          // already committed the edit, refuses it seg-stale. The pump waits
+          // for that edit to settle and asks once more under the key the
+          // viewport names then, so the slice is drawn at the edit's result
+          // rather than left on the old picture behind a refusal. Any
+          // navigation, folder replacement or page exit aborts the main
+          // signal and ends the wait at once, and a wait past the bound
+          // shows the refusal by name.
+          const job = segEditJob;
+          if (error.code === "seg-stale" && staleRetried !== key && job
+              && job.session === segEditSessions.get(image.seriesKey)) {
+            staleRetried = key;
+            // A state change that reached this pump without aborting the
+            // main signal is owed its own draw, so a lapsed bound names no
+            // refusal for a key the viewport has left.
+            if (await segStaleWait(vp, job, wanted) !== "timeout" || moved()) continue;
+          }
+          if (vp.cell === activeCell) {
+            segNotice.textContent = error.message;
+            if (error.code === "seg-stale") segStaleNotice = { vp, key, text: error.message };
+          }
           break;
         }
         if (error?.name === "AcquiredSeg" && acquiredSegControls) {
@@ -10104,6 +10180,7 @@ async function requestGrey(image, options) {
       const message = await response.text();
       const error = new Error(edit ? message + " (" + segRefusal + ")" : message);
       error.name = edit ? "SegEdit" : "AcquiredSeg";
+      error.code = segRefusal;
       throw error;
     }
     if (response.status === 410) throw new Error(FILE_GONE);
