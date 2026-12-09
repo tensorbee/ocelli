@@ -552,6 +552,16 @@ budget.** The CPU raster reads the session's own sample buffer, and the
 sample outside the budget and 4 inside it. A release that removes its
 cached copy leaves it on screen.
 
+**One frame can be released, F-302.** `release_frame(series, instance,
+frame)` removes the entry under that `FrameKey` through `ImageCache::remove`
+and returns 1 when it was held and 0 when it was not, so a repeat changes
+nothing. It emits no `Released` event, since the release is the caller's
+own act, and ends in the band comparison below. The displayed frame stays,
+by the rule above. A stack view's render worker calls it with the key the
+view installed, and its `release` message calls `release_series` for every
+series of every stack it installed, so a view releases what it cached
+without blanking its canvas.
+
 Each insert's events are pushed in the order `ImageCache` returned them,
 then the session compares the pressure band with the last one it reported
 and pushes one `cache.pressure` on a crossing. A release, a budget change

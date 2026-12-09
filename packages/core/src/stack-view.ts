@@ -170,6 +170,22 @@ export interface StackView {
   canvasToImage(x: number, y: number): StackPoint | null;
   pixelMap(): StackPixelMap | null;
   onView(listener: (map: StackPixelMap | null) => void): () => void;
+  /**
+   * F-302. Release the cached frame of the entry at `index` in the current
+   * stack, and every index whose entry is the same frame of the same file.
+   * True when the render worker's cache held it. The frame on screen stays
+   * drawn, so a `show` of that index with no other `show` in flight still
+   * resolves at once. Every other released index is fetched by its next
+   * `show`.
+   */
+  releaseFrame(index: number): Promise<boolean>;
+  /**
+   * F-302. Release every frame this view's render worker caches, of every
+   * stack it was given, and resolve the count. The frame on screen stays
+   * drawn, so a `show` of that index with no other `show` in flight still
+   * resolves at once. Every other index is fetched by its next `show`.
+   */
+  release(): Promise<number>;
   clear(): Promise<void>;
   destroy(): void;
 }
@@ -211,6 +227,8 @@ interface Reply {
   readonly state?: ArrayBuffer;
   readonly lutActive?: boolean;
   readonly buffer?: ArrayBuffer;
+  /** F-302. The frames a `release` or `release-frame` released. */
+  readonly count?: number;
 }
 
 class Trapped extends Error {}
@@ -1054,6 +1072,37 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
     }
   }
 
+  /** F-302. Forget the kept facts of every index of the current stack keyed `key`. */
+  function forgetKey(key: { series: bigint; frame: number }): void {
+    entries.forEach((entry, index) => {
+      if (entry.frame === key.frame && seriesByUrl.get(entry.url) === key.series) kept.delete(index);
+    });
+  }
+
+  /**
+   * F-302. Post one release to the bound render worker and resolve the count
+   * it reports. `forget` drops the kept facts the release made stale, once
+   * at the call and again at the reply, while the stack is still the one the
+   * call was made in, since the worker may have cached a frame before it ran
+   * the release. Resolves 0, and never rejects, when the canvas never bound,
+   * the view failed or was destroyed, the worker trapped or was ended, or
+   * the worker refused the message. A trapped worker is sent nothing.
+   */
+  function releaseRequest(message: Record<string, unknown>, forget: () => void): Promise<number> {
+    forget();
+    if (!available || failure !== null) return Promise.resolve(0);
+    const atGeneration = generation;
+    return mounted
+      .then(async (ok) => {
+        if (!ok || destroyed || trapped || worker === null) return 0;
+        const reply = await request(message);
+        if (reply.ok !== true || typeof reply.count !== "number") return 0;
+        if (!destroyed && generation === atGeneration) forget();
+        return reply.count;
+      })
+      .catch(() => 0);
+  }
+
   function scheduleFlush(): void {
     if (flushHandle !== null || destroyed || !available) return;
     const run = (): void => {
@@ -1309,6 +1358,19 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
       return () => {
         viewListeners.delete(own);
       };
+    },
+    releaseFrame(index: number): Promise<boolean> {
+      live();
+      const source = entries[checkIndex(index)] as FrameSource;
+      // `ensureStack`'s key. A URL it has not keyed was never cached.
+      const series = seriesByUrl.get(source.url);
+      if (series === undefined) return Promise.resolve(false);
+      const key = { series, instance: 1, frame: source.frame };
+      return releaseRequest({ kind: "release-frame", ...key }, () => forgetKey(key)).then((count) => count === 1);
+    },
+    release(): Promise<number> {
+      live();
+      return releaseRequest({ kind: "release" }, () => kept.clear());
     },
     clear(): Promise<void> {
       live();

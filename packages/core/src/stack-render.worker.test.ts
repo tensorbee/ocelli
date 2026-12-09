@@ -39,6 +39,11 @@ interface FakeRender {
   readonly inverts: number[];
   /** F-301. What every `drain_events` answers, null for an empty ring. */
   ring: Uint8Array | null;
+  /**
+   * F-302. A release answers as if it released and keeps the frame
+   * committed, so a resident show answers from the worker's own kept map.
+   */
+  releaseKeeps: boolean;
 }
 
 /** Count the packed records and read the Scroll steps, transport only. */
@@ -64,7 +69,16 @@ function fakeRender(): FakeRender {
   let selected = 0;
   let lutInstalled = false;
   const committed = new Set<number>();
-  const fake: FakeRender = { namespace: {}, calls, trapOnPublish: false, voiAnswer: 1, batches: [], inverts: [], ring: null };
+  const fake: FakeRender = {
+    namespace: {},
+    calls,
+    trapOnPublish: false,
+    voiAnswer: 1,
+    batches: [],
+    inverts: [],
+    ring: null,
+    releaseKeeps: false,
+  };
   const record = (name: string, args: unknown[]): void => {
     calls.push({ name, args });
   };
@@ -138,7 +152,7 @@ function fakeRender(): FakeRender {
     },
     release_series: (...args: unknown[]) => {
       record("release_series", args);
-      committed.clear();
+      if (!fake.releaseKeeps) committed.clear();
       return 1;
     },
     // F-301. Keeps the frame without selecting, installing or drawing it.
@@ -154,7 +168,12 @@ function fakeRender(): FakeRender {
       record("set_colour_invert", args);
       return 1;
     },
-    release_frame: () => 0,
+    // F-302. `boot` keys frame k at index k, so the frame names the index.
+    release_frame: (...args: unknown[]) => {
+      record("release_frame", args);
+      if (fake.releaseKeeps) return committed.has(args[2] as number) ? 1 : 0;
+      return committed.delete(args[2] as number) ? 1 : 0;
+    },
     request_frame_pressure: () => 0,
     accept_presentation_mask: (...args: unknown[]) => {
       record("accept_presentation_mask", args);
@@ -189,6 +208,8 @@ interface Reply {
   epoch?: number;
   resident?: boolean;
   memoryBytes?: number | null;
+  /** F-302. A `released` reply's frame count. */
+  count?: number;
 }
 
 let replies: Reply[] = [];
@@ -802,4 +823,123 @@ describe("F-301, the render worker's view protocol", () => {
     await new Promise((resolve) => setTimeout(resolve, 40));
     expect(replies.filter((r) => r.kind === "events")).toHaveLength(1);
   });
+});
+
+describe("F-302 AC5, the render worker's release messages", () => {
+  it("release-frame releases the view's key, answers the count, and keeps the frame on screen drawn", async () => {
+    const fake = fakeRender();
+    const { send, decodePort, epoch } = await boot(fake, 3);
+    const port = decodePort();
+    deliver(port, frameMessage(1, 0, epoch, 0xaan));
+    await reply("presented", 1);
+    deliver(port, frameMessage(2, 1, epoch, 0xbbn));
+    await reply("presented", 2);
+    send({ kind: "release-frame", id: 3, series: 1n, instance: 1, frame: 0 });
+    expect(await reply("released", 3)).toEqual({ kind: "released", id: 3, ok: true, count: 1 });
+    expect(fake.calls.filter((call) => call.name === "release_frame").map((call) => call.args)).toEqual([[1n, 1, 0]]);
+    send({ kind: "release-frame", id: 4, series: 1n, instance: 1, frame: 0 });
+    expect((await reply("released", 4)).count).toBe(0);
+    send({ kind: "show", id: 5, index: 0 });
+    expect((await reply("shown", 5)).resident).toBe(false);
+    // Frame 1 is on screen. Releasing it leaves it drawn: a resize republishes it.
+    send({ kind: "release-frame", id: 6, series: 1n, instance: 1, frame: 1 });
+    expect((await reply("released", 6)).count).toBe(1);
+    const publishes = names(fake).filter((name) => name === "publishCpuCanvas").length;
+    send({ kind: "resize", id: 7, width: 300, height: 100, dpr: 1 });
+    expect((await reply("resized", 7)).ok).toBe(true);
+    expect(names(fake).filter((name) => name === "publishCpuCanvas")).toHaveLength(publishes + 1);
+  });
+
+  it("refuses a malformed release-frame before any export call", async () => {
+    const fake = fakeRender();
+    const { send } = await boot(fake);
+    send({ kind: "release-frame", id: 3, series: 1n, instance: 1, frame: 0, index: 0 });
+    expect(await reply("refused", 3)).toEqual(expect.objectContaining({ code: "UnknownOption" }));
+    send({ kind: "release-frame", id: 4, series: 1, instance: 1, frame: 0 });
+    expect(await reply("refused", 4)).toEqual(expect.objectContaining({ code: "InvalidValue" }));
+    expect(names(fake)).not.toContain("release_frame");
+  });
+
+  it("release releases every series of every stack installed, then only the current stack's", async () => {
+    const fake = fakeRender();
+    const { send, decodePort, epoch } = await boot(fake);
+    const port = decodePort();
+    deliver(port, frameMessage(1, 0, epoch, 0xaan));
+    await reply("presented", 1);
+    send({ kind: "stack", id: 3, keys: [{ series: 2n, instance: 1, frame: 0 }] });
+    const next = (await reply("stack", 3)).epoch ?? 0;
+    deliver(port, frameMessage(4, 0, next, 0xbbn));
+    await reply("presented", 4);
+    send({ kind: "release", id: 5 });
+    // The fake answers 1 per series.
+    expect(await reply("released", 5)).toEqual({ kind: "released", id: 5, ok: true, count: 2 });
+    expect(fake.calls.filter((call) => call.name === "release_series").map((call) => call.args)).toEqual([[1n], [2n]]);
+    expect(names(fake)).not.toContain("clearCpuCanvas");
+    send({ kind: "show", id: 6, index: 0 });
+    expect((await reply("shown", 6)).resident).toBe(false);
+    // N1: an older stack's frame is refused stale, so only the current
+    // stack's series is released by the next release.
+    send({ kind: "release", id: 7 });
+    expect((await reply("released", 7)).count).toBe(1);
+    expect(fake.calls.filter((call) => call.name === "release_series").map((call) => call.args)).toEqual([[1n], [2n], [2n]]);
+  });
+
+  it("S3: release-frame forgets the worker's kept index, and only that frame of the series", async () => {
+    const fake = fakeRender();
+    fake.releaseKeeps = true;
+    const { send, decodePort, epoch } = await boot(fake, 3);
+    const port = decodePort();
+    // One series, frames 0 and 1: a multiframe file.
+    deliver(port, frameMessage(1, 0, epoch, 0xaan));
+    await reply("presented", 1);
+    deliver(port, frameMessage(2, 1, epoch, 0xbbn));
+    await reply("presented", 2);
+    deliver(port, frameMessage(3, 2, epoch, 0xccn));
+    await reply("presented", 3);
+    send({ kind: "release-frame", id: 4, series: 1n, instance: 1, frame: 0 });
+    expect((await reply("released", 4)).count).toBe(1);
+    // The session still holds frame 0 here, so only the kept map answers.
+    send({ kind: "show", id: 5, index: 0 });
+    expect((await reply("shown", 5)).resident).toBe(false);
+    send({ kind: "show", id: 6, index: 1 });
+    expect((await reply("shown", 6)).resident).toBe(true);
+  });
+
+  it("S3: release forgets every kept frame of the worker", async () => {
+    const fake = fakeRender();
+    fake.releaseKeeps = true;
+    const { send, decodePort, epoch } = await boot(fake, 3);
+    const port = decodePort();
+    deliver(port, frameMessage(1, 0, epoch, 0xaan));
+    await reply("presented", 1);
+    deliver(port, frameMessage(2, 1, epoch, 0xbbn));
+    await reply("presented", 2);
+    send({ kind: "release", id: 3 });
+    expect((await reply("released", 3)).ok).toBe(true);
+    send({ kind: "show", id: 4, index: 0 });
+    expect((await reply("shown", 4)).resident).toBe(false);
+  });
+
+  for (const message of [
+    { kind: "release-frame", id: 9, series: 1n, instance: 1, frame: 0 },
+    { kind: "release", id: 9 },
+  ]) {
+    it(`S1: ${message.kind} drains the ring, so its cache events leave without a publish`, async () => {
+      const fake = fakeRender();
+      const { send, decodePort, epoch } = await boot(fake);
+      deliver(decodePort(), frameMessage(1, 0, epoch, 0xaan));
+      await reply("presented", 1);
+      // Let the present's own flush run against the empty ring.
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      const before = replies.filter((r) => r.kind === "events").length;
+      const ring = new Uint8Array(16 + 48);
+      new DataView(ring.buffer).setUint32(0, 1, true);
+      fake.ring = ring;
+      send(message);
+      await reply("released", 9);
+      await vi.waitFor(() => expect(replies.filter((r) => r.kind === "events").length).toBe(before + 1));
+      const at = replies.findIndex((r) => r.kind === "released");
+      expect(replies.slice(at).some((r) => r.kind === "events")).toBe(true);
+    });
+  }
 });

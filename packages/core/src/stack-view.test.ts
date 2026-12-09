@@ -170,6 +170,16 @@ function facts(kind: "monochrome" | "rgb" = "monochrome", window: FrameFacts["wi
   };
 }
 
+interface FakeKey {
+  readonly series: bigint;
+  readonly instance: number;
+  readonly frame: number;
+}
+
+function keyText(key: FakeKey): string {
+  return `${key.series}:${key.instance}:${key.frame}`;
+}
+
 /** A render worker that answers the bookkeeping messages and nothing else. */
 function fakeRender(): FakeWorker {
   const render = new FakeWorker();
@@ -179,6 +189,9 @@ function fakeRender(): FakeWorker {
   // echoes, as the real render worker does. A new worker starts at 0.
   let displaySeq = 0;
   const resident = new Map<number, FrameFacts>();
+  // F-302. The keys of the installed stack, so a one-frame release drops
+  // every index the session keys the same, as the session's cache does.
+  let keys: FakeKey[] = [];
   Object.assign(render, {
     resident,
     setCamera: (next: number[]) => (camera = next),
@@ -192,9 +205,29 @@ function fakeRender(): FakeWorker {
         return;
       case "stack":
         epoch += 1;
+        keys = message.keys as FakeKey[];
         resident.clear();
         render.emit({ kind: "stack", id, ok: true, epoch });
         return;
+      case "release-frame": {
+        const wanted = keyText(message as unknown as FakeKey);
+        let count = 0;
+        for (const index of [...resident.keys()]) {
+          const key = keys[index];
+          if (key !== undefined && keyText(key) === wanted) {
+            resident.delete(index);
+            count = 1;
+          }
+        }
+        render.emit({ kind: "released", id, ok: true, count });
+        return;
+      }
+      case "release": {
+        const held = new Set([...resident.keys()].map((index) => keyText(keys[index] as FakeKey)));
+        resident.clear();
+        render.emit({ kind: "released", id, ok: true, count: held.size });
+        return;
+      }
       case "show": {
         const kept = resident.get(message.index as number);
         render.emit(
@@ -2253,5 +2286,427 @@ describe("F-305 review pass 1, S2: the two lines a mutation alone did not reach"
       for (const release of worker.sent("release")) worker.emit({ kind: "released", id: release.id, released: true });
     }
     await cleared;
+  });
+});
+
+/** Show `index` through a fetch the test answers, and wait for the result. */
+async function showFetched(w: World, index: number): Promise<void> {
+  const shown = w.view.show(index);
+  await settle();
+  const posted = fetches(w.decode);
+  answer(w, posted[posted.length - 1] as Message);
+  expect(await shown).toEqual(expect.objectContaining({ status: "shown", index, resident: false }));
+}
+
+/** Hold every release request a render worker is sent, to answer later. */
+function holdReleases(render: FakeWorker): Message[] {
+  const held: Message[] = [];
+  const base = render.responder;
+  render.responder = (message) => {
+    if (message.kind === "release-frame" || message.kind === "release") held.push(message);
+    else base?.(message);
+  };
+  return held;
+}
+
+describe("F-302 AC5, releaseFrame and release on the view", () => {
+  it("releaseFrame(i) makes the next show(i) fetch and leaves show(j) resident", async () => {
+    const w = await world();
+    await showFetched(w, 0);
+    await showFetched(w, 1);
+    await showFetched(w, 2);
+    expect(await w.view.releaseFrame(0)).toBe(true);
+    // The key setStack installed at 0: the first URL is series 1, instance 1.
+    expect(w.render().sent("release-frame")).toEqual([
+      expect.objectContaining({ series: 1n, instance: 1, frame: 0 }),
+    ]);
+    const before = fetches(w.decode).length;
+    expect(await w.view.show(1)).toEqual(expect.objectContaining({ status: "shown", index: 1, resident: true }));
+    expect(fetches(w.decode)).toHaveLength(before);
+    // The released index goes straight to a fetch, with no resident show asked first.
+    const shows = w.render().sent("show").length;
+    await showFetched(w, 0);
+    expect(fetches(w.decode)).toHaveLength(before + 1);
+    expect(w.render().sent("show")).toHaveLength(shows);
+    // An index never cached releases nothing.
+    expect(await w.view.releaseFrame(5)).toBe(false);
+  });
+
+  it("a show in the same task as releaseFrame goes straight to a fetch", async () => {
+    const w = await world();
+    await showFetched(w, 0);
+    await showFetched(w, 1);
+    const shows = w.render().sent("show").length;
+    const released = w.view.releaseFrame(0);
+    await showFetched(w, 0);
+    expect(await released).toBe(true);
+    expect(w.render().sent("show")).toHaveLength(shows);
+  });
+
+  it("D1: the released index on screen still resolves at once, and another released index fetches", async () => {
+    const w = await world();
+    await showFetched(w, 0);
+    await showFetched(w, 1);
+    expect(await w.view.releaseFrame(1)).toBe(true);
+    expect(await w.view.releaseFrame(0)).toBe(true);
+    const before = fetches(w.decode).length;
+    const messages = w.render().messages.length;
+    expect(await w.view.show(1)).toEqual(expect.objectContaining({ status: "shown", index: 1, resident: true }));
+    expect(fetches(w.decode)).toHaveLength(before);
+    expect(w.render().messages).toHaveLength(messages);
+    await showFetched(w, 0);
+    expect(fetches(w.decode)).toHaveLength(before + 1);
+  });
+
+  it("S2: releasing frame 0 of a multiframe file keeps frame 1 of the same file", async () => {
+    const w = await world();
+    const multi = "http://ocelli.test/multi.dcm";
+    w.view.setStack([
+      { url: multi, frame: 0 },
+      { url: multi, frame: 1 },
+      { url: "http://ocelli.test/other.dcm", frame: 0 },
+    ]);
+    await settle();
+    await showFetched(w, 0);
+    await showFetched(w, 1);
+    await showFetched(w, 2);
+    expect(await w.view.releaseFrame(0)).toBe(true);
+    expect(w.render().sent("release-frame").at(-1)).toEqual(expect.objectContaining({ frame: 0 }));
+    const before = fetches(w.decode).length;
+    expect(await w.view.show(1)).toEqual(expect.objectContaining({ status: "shown", index: 1, resident: true }));
+    expect(fetches(w.decode)).toHaveLength(before);
+  });
+
+  it("releaseFrame drops every index whose entry is the same frame of the same file", async () => {
+    const w = await world();
+    const same = { url: "http://ocelli.test/same.dcm", frame: 3 };
+    w.view.setStack([same, ENTRIES[1] as (typeof ENTRIES)[number], same]);
+    await settle();
+    await showFetched(w, 0);
+    await showFetched(w, 1);
+    expect(await w.view.releaseFrame(2)).toBe(true);
+    const before = fetches(w.decode).length;
+    const shows = w.render().sent("show").length;
+    await showFetched(w, 0);
+    expect(fetches(w.decode)).toHaveLength(before + 1);
+    expect(w.render().sent("show")).toHaveLength(shows);
+  });
+
+  it("release() makes every next show fetch while the bitmap, the index and the map stay", async () => {
+    const w = await world();
+    await showFetched(w, 0);
+    await showFetched(w, 1);
+    await showFetched(w, 2);
+    const canvas = canvasOf(w.host);
+    const map = w.view.pixelMap();
+    expect(await w.view.release()).toBe(3);
+    expect(w.render().sent("release")).toHaveLength(1);
+    expect(w.render().sent("clear")).toHaveLength(0);
+    expect(canvas.parent).toBe(w.host);
+    expect(w.view.index).toBe(2);
+    expect(w.view.pixelMap()).toBe(map);
+    const before = fetches(w.decode).length;
+    const shows = w.render().sent("show").length;
+    await showFetched(w, 0);
+    await showFetched(w, 1);
+    expect(fetches(w.decode)).toHaveLength(before + 2);
+    expect(w.render().sent("show")).toHaveLength(shows);
+    expect(await w.view.release()).toBe(2);
+  });
+
+  it("an index of length, a fraction or a destroyed view throws, with nothing posted", async () => {
+    const w = await world();
+    const before = w.render().messages.length;
+    expect(() => w.view.releaseFrame(ENTRIES.length)).toThrow(expect.objectContaining({ code: "InvalidValue" }));
+    expect(() => w.view.releaseFrame(-1)).toThrow(expect.objectContaining({ code: "InvalidValue" }));
+    expect(() => w.view.releaseFrame(0.5)).toThrow(expect.objectContaining({ code: "InvalidValue" }));
+    expect(w.render().messages.length).toBe(before);
+    w.view.destroy();
+    expect(() => w.view.releaseFrame(0)).toThrow(expect.objectContaining({ code: "InvalidOptions" }));
+    expect(() => w.view.release()).toThrow(expect.objectContaining({ code: "InvalidOptions" }));
+  });
+
+  it("a release in flight across setStack resolves against the old keys and keeps the new stack's facts", async () => {
+    const w = await world();
+    await showFetched(w, 0);
+    const held = holdReleases(w.render());
+    const released = w.view.releaseFrame(0);
+    await settle();
+    expect(held).toHaveLength(1);
+    w.view.setStack(ENTRIES);
+    await settle();
+    await showFetched(w, 0);
+    await showFetched(w, 1);
+    const message = held[0] as Message;
+    w.render().emit({ kind: "released", id: message.id, ok: true, count: 1 });
+    expect(await released).toBe(true);
+    const before = fetches(w.decode).length;
+    expect(await w.view.show(0)).toEqual(expect.objectContaining({ status: "shown", index: 0, resident: true }));
+    expect(fetches(w.decode)).toHaveLength(before);
+  });
+
+  it("a frame cached before the worker released it is not kept after the reply", async () => {
+    const w = await world();
+    await showFetched(w, 0);
+    const held = holdReleases(w.render());
+    const released = w.view.release();
+    await settle();
+    // A prefetch the worker cached before it ran the release.
+    w.view.prefetch([4]);
+    await settle();
+    const prefetched = fetches(w.decode).filter((fetch) => fetch.prefetch === true);
+    answer(w, prefetched[0] as Message);
+    await settle();
+    const message = held[0] as Message;
+    residentOf(w.render()).clear();
+    w.render().emit({ kind: "released", id: message.id, ok: true, count: 2 });
+    expect(await released).toBe(2);
+    const before = fetches(w.decode).length;
+    const shows = w.render().sent("show").length;
+    await showFetched(w, 4);
+    expect(fetches(w.decode)).toHaveLength(before + 1);
+    expect(w.render().sent("show")).toHaveLength(shows);
+  });
+
+  describe("every lifecycle state settles the release, and nothing leaks", () => {
+    const node = (globalThis as unknown as {
+      process: {
+        on(name: "unhandledRejection", listener: (reason: unknown) => void): void;
+        off(name: "unhandledRejection", listener: (reason: unknown) => void): void;
+      };
+    }).process;
+    const rejections: unknown[] = [];
+    const onRejection = (reason: unknown): void => {
+      rejections.push(reason);
+    };
+    beforeEach(() => {
+      rejections.length = 0;
+      node.on("unhandledRejection", onRejection);
+    });
+    afterEach(() => {
+      node.off("unhandledRejection", onRejection);
+    });
+
+    it("U: without OffscreenCanvas both resolve nothing released and nothing starts", async () => {
+      vi.stubGlobal("OffscreenCanvas", undefined);
+      const { pool } = openPool();
+      const host = new FakeHost();
+      const view = createStackView(host as unknown as HTMLElement, { pool, renderWorker: () => fakeRender() as unknown as Worker });
+      view.setStack(ENTRIES);
+      expect(await view.releaseFrame(0)).toBe(false);
+      expect(await view.release()).toBe(0);
+      expect(renders).toHaveLength(0);
+      expect(rejections).toEqual([]);
+    });
+
+    it("M: a release made while the bind is pending is posted after it and resolves", async () => {
+      const { pool } = openPool();
+      const host = new FakeHost();
+      let render: FakeWorker | null = null;
+      const view = createStackView(host as unknown as HTMLElement, {
+        pool,
+        renderWorker: () => {
+          const made = fakeRender();
+          const base = made.responder;
+          made.responder = (message) => {
+            if (message.kind !== "bind") base?.(message);
+          };
+          render = made;
+          return made as unknown as Worker;
+        },
+      });
+      view.setStack(ENTRIES);
+      const all = view.release();
+      const one = view.releaseFrame(0);
+      await settle();
+      const made = render as unknown as FakeWorker;
+      expect(made.sent("release")).toHaveLength(0);
+      made.emit({ kind: "ready", id: (made.sent("bind")[0] as Message).id, ok: true });
+      expect(await all).toBe(0);
+      expect(await one).toBe(false);
+      expect(made.sent("release")).toHaveLength(1);
+      expect(made.sent("release-frame")).toHaveLength(1);
+      expect(rejections).toEqual([]);
+    });
+
+    it("T: a trapped worker is sent nothing and both resolve nothing released", async () => {
+      const w = await world();
+      await showFetched(w, 0);
+      const trapped = w.render();
+      trapped.emit({ kind: "trap", code: 1 });
+      await settle();
+      expect(await w.view.releaseFrame(0)).toBe(false);
+      expect(await w.view.release()).toBe(0);
+      expect(trapped.sent("release")).toHaveLength(0);
+      expect(trapped.sent("release-frame")).toHaveLength(0);
+      expect(rejections).toEqual([]);
+    });
+
+    it("T: a trap reply with a release in flight settles it, and destroy afterwards dispatches nothing", async () => {
+      const w = await world();
+      await showFetched(w, 0);
+      holdReleases(w.render());
+      const all = w.view.release();
+      const one = w.view.releaseFrame(0);
+      await settle();
+      w.render().emit({ kind: "trap", code: 1 });
+      expect(await all).toBe(0);
+      expect(await one).toBe(false);
+      w.view.destroy();
+      await settle();
+      expect(w.host.named("error")).toEqual([]);
+      expect(rejections).toEqual([]);
+    });
+
+    it("R: a release during a recovery waits for the replacement, posts to it alone and resolves", async () => {
+      const { pool } = openPool();
+      const host = new FakeHost();
+      const all: FakeWorker[] = [];
+      const view = createStackView(host as unknown as HTMLElement, {
+        pool,
+        renderWorker: () => {
+          const made = fakeRender();
+          if (all.length >= 1) {
+            const base = made.responder;
+            made.responder = (message) => {
+              if (message.kind !== "bind") base?.(message);
+            };
+          }
+          all.push(made);
+          return made as unknown as Worker;
+        },
+      });
+      view.setStack(ENTRIES);
+      await settle();
+      const first = all[0] as FakeWorker;
+      first.emit({ kind: "trap", code: 1 });
+      await settle();
+      const shown = view.show(0);
+      await settle();
+      const second = all[1] as FakeWorker;
+      const released = view.release();
+      await settle();
+      expect(second.sent("release")).toHaveLength(0);
+      second.emit({ kind: "ready", id: (second.sent("bind")[0] as Message).id, ok: true });
+      expect(await released).toBe(0);
+      expect(second.sent("release")).toHaveLength(1);
+      expect(first.sent("release")).toHaveLength(0);
+      view.destroy();
+      expect((await shown).status).toBe("refused");
+      expect(rejections).toEqual([]);
+    });
+
+    it("T then R: a trap reply settles a release in flight, and after the recovery a release reaches the new worker only", async () => {
+      const w = await world();
+      await showFetched(w, 0);
+      const first = w.render();
+      holdReleases(first);
+      const released = w.view.release();
+      await settle();
+      expect(first.sent("release")).toHaveLength(1);
+      first.emit({ kind: "trap", code: 1 });
+      expect(await released).toBe(0);
+      const shown = w.view.show(3);
+      await settle();
+      const posted = fetches(w.decode);
+      answer(w, posted[posted.length - 1] as Message);
+      expect((await shown).status).toBe("shown");
+      const second = w.render();
+      expect(second).not.toBe(first);
+      expect(await w.view.releaseFrame(3)).toBe(true);
+      expect(second.sent("release-frame")).toHaveLength(1);
+      expect(first.sent("release-frame")).toHaveLength(0);
+      expect(rejections).toEqual([]);
+    });
+
+    it("F and G: a builder that throws at once leaves both resolving nothing released", async () => {
+      const { pool } = openPool();
+      const host = new FakeHost();
+      const view = createStackView(host as unknown as HTMLElement, {
+        pool,
+        renderWorker: () => {
+          throw new Error("SecurityError: worker-src");
+        },
+      });
+      // G: called synchronously in the one-microtask gap.
+      view.setStack(ENTRIES);
+      const inGap = [view.releaseFrame(0), view.release()] as const;
+      await settle();
+      // F: after the failure.
+      expect(await view.releaseFrame(1)).toBe(false);
+      expect(await view.release()).toBe(0);
+      expect(await inGap[0]).toBe(false);
+      expect(await inGap[1]).toBe(0);
+      expect(rejections).toEqual([]);
+    });
+
+    it("F: a refused bind leaves both resolving nothing released", async () => {
+      const { pool } = openPool();
+      const host = new FakeHost();
+      let render: FakeWorker | null = null;
+      const view = createStackView(host as unknown as HTMLElement, {
+        pool,
+        renderWorker: () => {
+          const made = fakeRender();
+          made.responder = (message) => {
+            if (message.kind === "bind") made.emit({ kind: "ready", id: message.id, ok: false, code: "refused" });
+          };
+          render = made;
+          return made as unknown as Worker;
+        },
+      });
+      view.setStack(ENTRIES);
+      const pending = view.release();
+      await settle();
+      expect(await pending).toBe(0);
+      expect(await view.releaseFrame(0)).toBe(false);
+      expect((render as unknown as FakeWorker).sent("release")).toHaveLength(0);
+      expect(rejections).toEqual([]);
+    });
+
+    it("D: a destroy with a release in flight settles it and dispatches nothing", async () => {
+      const w = await world();
+      await showFetched(w, 0);
+      const render = w.render();
+      holdReleases(render);
+      const all = w.view.release();
+      const one = w.view.releaseFrame(0);
+      await settle();
+      w.view.destroy();
+      expect(await all).toBe(0);
+      expect(await one).toBe(false);
+      // A late reply from the ended worker reaches nothing.
+      for (const message of [...render.sent("release"), ...render.sent("release-frame")]) {
+        render.emit({ kind: "released", id: message.id, ok: true, count: 1 });
+      }
+      await settle();
+      expect(w.host.named("error")).toEqual([]);
+      expect(rejections).toEqual([]);
+    });
+
+    it("P: a closed pool leaves the render worker's cache to release", async () => {
+      const w = await world();
+      await showFetched(w, 0);
+      w.pool.close();
+      expect(await w.view.releaseFrame(0)).toBe(true);
+      expect(await w.view.release()).toBe(0);
+      expect(rejections).toEqual([]);
+    });
+
+    it("a release the render worker refuses resolves nothing released and keeps nothing it dropped", async () => {
+      const w = await world();
+      await showFetched(w, 0);
+      await showFetched(w, 1);
+      const render = w.render();
+      render.responder = (message) => {
+        if (message.kind === "release-frame" || message.kind === "release") {
+          render.emit({ kind: "refused", id: message.id, code: "InvalidValue" });
+        }
+      };
+      expect(await w.view.releaseFrame(0)).toBe(false);
+      expect(await w.view.release()).toBe(0);
+      expect(w.host.named("error")).toEqual([]);
+      expect(rejections).toEqual([]);
+    });
   });
 });

@@ -117,6 +117,11 @@ files by URL into an element you own. `@ocelli/react` wraps it as
 `useStackView` and `OcelliStackView`. You serve the two `@ocelli/wasm`
 modules from your own origin.
 
+A stack view keeps the frames it decoded in its own cache. On a study
+change, call `release()` on each view you hold and `releaseBodies()` on the
+pool before the new study's first `show`. `releaseFrame(index)` drops one
+frame. Neither blanks the frame on screen.
+
 To draw your own shapes over a stack view, read its pixel map, which says
 where the drawn image sits in the element, and redraw when `onView` calls
 you. This puts a rectangle around the image, in image pixels:

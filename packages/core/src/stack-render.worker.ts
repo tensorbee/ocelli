@@ -27,6 +27,8 @@
  *   status     { kind, id }
  *   display    { kind, id, seq, buffer, invert, window, fileLut } F-301, one per animation frame
  *   clear      { kind, id }                                    F-301
+ *   release-frame { kind, id, series, instance, frame }        F-302, one cached frame
+ *   release    { kind, id }                                    F-302, every installed series
  *
  * ## Decode worker to this worker, on a connected port
  *
@@ -75,6 +77,7 @@
  *   cached    { kind, id, ok, index, epoch, facts?, code? }  a prefetched port frame, F-301
  *   displayed { kind, id, ok, seq, state?, code? }  F-301
  *   cleared   { kind, id, ok }  F-301
+ *   released  { kind, id, ok, count }  F-302, frames released
  *   events    { kind, buffer }  F-301, the drained ring, once per animation frame
  *   refused   { kind, id?, code }
  *   trap      { kind, code }
@@ -145,7 +148,14 @@ import {
 } from "./bulk.js";
 import { packCommands, sessionCommandSink, type CommandSink, type PackedCommand } from "./commands.js";
 import type { VoiFunction } from "./viewport.js";
-import { frameResident, setFrameBudget, showResident, type FrameCacheExports } from "./frame-cache.js";
+import {
+  frameResident,
+  releaseFrame,
+  releaseSeries,
+  setFrameBudget,
+  showResident,
+  type FrameCacheExports,
+} from "./frame-cache.js";
 import { readFrameFactsRecord, type FrameFactsRecord } from "./frame-facts.js";
 import { EVENT_HEADER_BYTES, EVENT_RING_DROPPED_OFFSET } from "./generated.js";
 import { OcelliError } from "./ocelli-error.js";
@@ -299,6 +309,10 @@ let displaySeq = 0;
 let lutInstalled = false;
 /** F-301. The series of the current stack, released by `clear`. */
 let stackSeries = new Set<bigint>();
+/** F-302. The current stack's keys by index, so a one-frame release finds its kept indices. */
+let stackKeys: readonly StackFrameKey[] = [];
+/** F-302. Every series of every stack this worker installed, released by `release`. */
+const installedSeries = new Set<bigint>();
 let flushArmed = false;
 
 function post(message: unknown, transfer: Transferable[] = []): void {
@@ -860,6 +874,8 @@ function onStack(message: Record<string, unknown>): void {
   const epoch = writeStack(bulkExports(), keys as StackFrameKey[]);
   stackEpoch = epoch;
   stackSeries = new Set((keys as StackFrameKey[]).map((key) => key.series));
+  stackKeys = keys as StackFrameKey[];
+  for (const series of stackSeries) installedSeries.add(series);
   current = null;
   lutInstalled = false;
   kept.clear();
@@ -999,6 +1015,52 @@ function onClear(message: Record<string, unknown>): void {
   for (const wanted of latest.values()) wanted.live = false;
   if (glue !== null) drainRing();
   post({ kind: "cleared", id, ok: true });
+}
+
+/**
+ * F-302. Release one cached frame by the key the view installed, and forget
+ * every kept index of the current stack with that key, so a resident show
+ * of it is answered not resident. The frame on screen stays drawn: the
+ * session keeps its committed samples outside the cache. A band crossing's
+ * `cache.pressure` leaves with the next drain.
+ */
+function onReleaseFrame(message: Record<string, unknown>): void {
+  exactKeys(message, ["kind", "id", "series", "instance", "frame"]);
+  const id = u32Of(message.id, "id");
+  const key = { series: message.series as bigint, instance: message.instance as number, frame: message.frame as number };
+  // `releaseFrame` checks the three before the export call.
+  const released = glue !== null && releaseFrame(cacheExports(), key);
+  for (const index of [...kept.keys()]) {
+    const installed = stackKeys[index];
+    if (installed !== undefined && installed.series === key.series && installed.instance === key.instance && installed.frame === key.frame) {
+      kept.delete(index);
+    }
+  }
+  if (glue !== null) drainRing();
+  post({ kind: "released", id, ok: true, count: released ? 1 : 0 });
+}
+
+/**
+ * F-302. Release every series this worker installed, of every stack, and
+ * forget every kept frame. The frame on screen stays drawn. Each series
+ * that held a frame pushes its `cache.released`. Afterwards only the
+ * current stack's series can be cached again, since a frame of an older
+ * epoch is refused stale, so the installed set shrinks to the current
+ * stack's and the set stays bounded by what was installed since the last
+ * release.
+ */
+function onRelease(message: Record<string, unknown>): void {
+  exactKeys(message, ["kind", "id"]);
+  const id = u32Of(message.id, "id");
+  let count = 0;
+  if (glue !== null) {
+    for (const series of installedSeries) count += releaseSeries(cacheExports(), series);
+    drainRing();
+    installedSeries.clear();
+    for (const series of stackSeries) installedSeries.add(series);
+  }
+  kept.clear();
+  post({ kind: "released", id, ok: true, count });
 }
 
 function onCommands(message: Record<string, unknown>): void {
@@ -1189,6 +1251,12 @@ async function dispatch(data: unknown): Promise<void> {
         return;
       case "clear":
         onClear(message);
+        return;
+      case "release-frame":
+        onReleaseFrame(message);
+        return;
+      case "release":
+        onRelease(message);
         return;
       case "status":
         exactKeys(message, ["kind", "id"]);

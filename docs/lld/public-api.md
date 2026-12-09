@@ -671,6 +671,11 @@ from a miss. `releaseSeries(wasm, series)` returns the frames released.
 `releaseStudy(wasm, series)` takes the caller's list of series, validates
 every entry before the first call, skips duplicates and sums the counts,
 one export call per series, because the cache holds no study.
+`releaseFrame(wasm, key)`, F-302, releases the one frame a `StackFrameKey`
+of `series`, `instance` and `frame` names, and returns true when it was
+held and false when it was not, so a repeat is a no-op. The displayed frame
+stays. It pushes no `cache.released`, since the release is the caller's own
+act, and pushes `cache.pressure` only when the release crosses a band.
 `requestFramePressure(wasm)` asks for one `cache.pressure` reading.
 
 `FrameCommitMeta` gains an optional `content`, a `bigint` `u64`. A meta with
@@ -957,6 +962,68 @@ the session's `cache_frame` export, never committed, selected or
 published, and answered `cached { ok, index, epoch, facts }`. Every
 `presented`, `shown`, `displayed` and `resized` reply for a frame on screen
 carries `seq` and `state`, the readback copy.
+
+F-302 adds the view's release calls. `releaseFrame(index)` releases the
+cached frame of the entry at `index` in the current stack and resolves true
+when the render worker's cache held it, false otherwise. The view sends the
+key it installed for that entry, so every index whose entry is the same
+frame of the same URL is released with it. `release()` releases every frame
+the render worker caches, of every stack the view gave it, through
+`releaseSeries` per series, and resolves the frame count. Neither blanks the
+canvas. The frame on screen stays drawn, since the session keeps its
+committed samples outside the cache, so `index`, `facts`, `pixelMap()` and
+the readback stay, a resize redraws it, and a `show` of that index with no
+other `show` in flight still resolves at once. Every other released index is
+fetched by its next `show`, with no resident show asked first, and is
+prefetched again by `prefetch`. An index outside the stack throws
+`InvalidValue`, and either call on a destroyed view throws
+`InvalidOptions`, each with nothing posted. Both resolve and never reject:
+false or 0 without `OffscreenCanvas`, after a failed mount, when the
+worker refused the message, when the worker has trapped, which is sent
+nothing, and when a trap, a recovery or `destroy` ends the worker before
+it answers. A release made while the canvas binds, or while a recovery
+binds a replacement, is posted once the bind is accepted. The view forgets
+its kept facts for what it released at the call and again at the reply,
+unless `setStack` or `clear` replaced the stack meanwhile, so a frame the
+worker cached before it ran the release is not taken as kept. A release in
+flight across `setStack` reaches the worker before the new stack's frames,
+so it releases what the old stack cached and leaves the new stack's frames
+cached. The pool closing does not touch the render worker's cache.
+
+The render worker messages F-302 adds: `release-frame { id, series,
+instance, frame }` calls `releaseFrame` with that key and forgets every kept
+index of the current stack keyed the same, and `release { id }` calls
+`releaseSeries` for every series of every stack the worker installed and
+forgets every kept frame. Both answer `released { ok, count }`. A
+malformed `release-frame` is refused before any export call, an unknown
+field `UnknownOption` and a series that is not a `bigint` in `u64`
+`InvalidValue`.
+
+`StackDecodePool.releaseBodies()`, F-302, is the page-level purge of the
+decode workers. It posts an untagged `release` to every decode worker of
+the pool, which drops its staged body whichever views' ports it served and
+aborts every fetch in flight, for every view, so a `show` waiting on one
+resolves `refused` `aborted`. It resolves the number of workers that held a
+body. A `release-refused` answer, a decode worker's trap and the pool's
+close count nothing, and a closed pool resolves 0 with nothing posted.
+
+### Purge pattern
+
+The library holds no registry of views, so a page-wide purge is the app's:
+it keeps its own set of views, as it keeps their `onClear` handlers, and
+calls each. The migration target's cache calls map as follows.
+
+| Incumbent | Ocelli |
+|-----------|--------|
+| `imageCache.purgeCache()` on a study change | `view.release()` on each view the app holds, then `pool.releaseBodies()`, then `view.setStack(newEntries)` |
+| `dataSetCacheManager.purge()` | `pool.releaseBodies()` |
+| a purge on sign-out, 401, permission change or another tab's clear | `view.destroy()` from each view's `onClear` handler, then `pool.close()` |
+| a load landing after a purge is dropped (`purgeEpoch`) | `setStack` and `clear` install a new epoch, and the render worker refuses an older epoch's frame before it is cached, so the app keeps no epoch of its own |
+| `removeImageLoadObject(imageId)` | `view.releaseFrame(index)` |
+| `dataSetCacheManager.unload(uri)` | nothing per file: a decode worker holds one staged body, replaced by its next fetch and dropped by `releaseBodies()` |
+
+`releaseBodies()` aborts every view's fetch in flight, so a study change
+calls it before the new study's first `show`, not after.
 
 `@ocelli/react` adds `useStackView(host, options)`, one view per mount
 destroyed on unmount, and `OcelliStackView`, which calls `setStack` when

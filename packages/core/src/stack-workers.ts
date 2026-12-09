@@ -162,6 +162,13 @@ export interface StackDecodePool {
   readonly size: number;
   /** Terminates the decode workers. Views are the caller's. */
   close(): void;
+  /**
+   * F-302. The page-level purge: every decode worker drops its staged
+   * body, whichever views it served, and aborts every fetch in flight, so
+   * a `show` waiting on one resolves `refused` `aborted`. Resolves the
+   * number of workers that held a body. A closed pool resolves 0.
+   */
+  releaseBodies(): Promise<number>;
 }
 
 /** How one posted fetch ended. Internal to `@ocelli/core`. */
@@ -225,8 +232,11 @@ interface Slot {
   worker: Worker;
   /** Posted and not yet answered, keyed by port id and generation. */
   pending: Map<string, Pending>;
-  /** F-301. Posted releases not yet answered, keyed by release id. */
-  releases: Map<number, () => void>;
+  /**
+   * F-301. Posted releases not yet answered, keyed by release id. F-302:
+   * settled true only by a `released` reply that released a body.
+   */
+  releases: Map<number, (released: boolean) => void>;
 }
 
 interface PoolState {
@@ -423,9 +433,15 @@ export function openStackDecodePool(owner: object, options: StackWorkerOptions):
       for (const slot of state.slots) {
         for (const pending of slot.pending.values()) pending.resolve({ ok: false, refusal: { code: "aborted" } });
         slot.pending.clear();
-        for (const settle of slot.releases.values()) settle();
+        for (const settle of slot.releases.values()) settle(false);
         slot.releases.clear();
       }
+    },
+    releaseBodies(): Promise<number> {
+      if (state.closed) return Promise.resolve(0);
+      return Promise.all(state.slots.map((slot) => postRelease(state, slot, {}))).then(
+        (answers) => answers.filter(Boolean).length,
+      );
     },
   });
   pools.set(pool, state);
@@ -474,7 +490,7 @@ function listen(state: PoolState, index: number, worker: Worker): void {
       const settle = slot.releases.get(data.id);
       if (settle !== undefined) {
         slot.releases.delete(data.id);
-        settle();
+        settle(data.kind === "released" && data.released === true);
       }
     }
     // staged, decoded, stage-refused and decode-refused answer messages no pool function sends yet, so they are ignored here.
@@ -525,7 +541,7 @@ function replaceTrapped(state: PoolState, index: number, trap: Record<string, un
   slot.pending = new Map();
   // A trapped worker answers no release. Its body went with it, so each
   // waiting release is settled now.
-  for (const settle of slot.releases.values()) settle();
+  for (const settle of slot.releases.values()) settle(false);
   slot.releases.clear();
   listen(state, index, worker);
   for (const link of state.links.values()) {
@@ -721,14 +737,20 @@ export function postStackRelease(pool: StackDecodePool, link: StackPoolLink): Pr
   if (linked === undefined || !linked.connected) {
     throw new OcelliError("InvalidOptions", "the view is not connected to this pool");
   }
-  const waits = state.slots.map(
-    (slot) =>
-      new Promise<void>((resolve) => {
-        state.lastRelease = state.lastRelease >= U32_MAX ? 1 : state.lastRelease + 1;
-        const id = state.lastRelease;
-        slot.releases.set(id, resolve);
-        slot.worker.postMessage({ kind: "release", id, portId: link.portId });
-      }),
-  );
+  const waits = state.slots.map((slot) => postRelease(state, slot, { portId: link.portId }));
   return Promise.all(waits).then(() => undefined);
+}
+
+/**
+ * Post one release to one decode worker and resolve whether it released a
+ * body. Untagged, it is F-302's page-level purge, tagged with a port it is
+ * F-301's `clear`. A refusal, a trap and the pool's close resolve false.
+ */
+function postRelease(state: PoolState, slot: Slot, tag: { readonly portId?: number }): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    state.lastRelease = state.lastRelease >= U32_MAX ? 1 : state.lastRelease + 1;
+    const id = state.lastRelease;
+    slot.releases.set(id, resolve);
+    slot.worker.postMessage({ kind: "release", id, ...tag });
+  });
 }

@@ -43,7 +43,9 @@
 //     node packages/core/browser/stack.mjs
 //
 // F-305's rows are `--overlay`, the overlay surface over a real view, and
-// `--overlay-skew`, the overlay's lag behind a scripted pan.
+// `--overlay-skew`, the overlay's lag behind a scripted pan. F-302's row is
+// `--release`, a view's frame releases and the pool's body release on the
+// real render and decode modules.
 
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
@@ -58,7 +60,7 @@ const require = createRequire(import.meta.url);
 const { chromium } = require("../../../tools/oracle/node_modules/playwright");
 
 const ROOT = fileURLToPath(new URL("../../..", import.meta.url));
-const MODES = [null, "--dpr", "--dpr-change", "--session-clear", "--cine", "--memory", "--overlay", "--overlay-skew"];
+const MODES = [null, "--dpr", "--dpr-change", "--session-clear", "--cine", "--memory", "--overlay", "--overlay-skew", "--release"];
 const MODE = process.argv[2] ?? null;
 if (!MODES.includes(MODE)) throw new Error(`unknown mode ${MODE}, expected one of ${MODES.slice(1).join(", ")}`);
 const MOUNTS = {
@@ -475,7 +477,7 @@ function pageMain({ createStackView, openStackDecodePool, imageToElement }) {
       });
       nextTop += 1100;
       document.body.append(host);
-      const counts = { presented: 0, resized: 0, errors: [], pressure: [], evicted: 0 };
+      const counts = { presented: 0, resized: 0, errors: [], pressure: [], evicted: 0, released: 0 };
       host.addEventListener("frame.presented", () => (counts.presented += 1));
       host.addEventListener("viewport.resized", () => (counts.resized += 1));
       host.addEventListener("error", (event) => counts.errors.push(event.detail && event.detail.code));
@@ -484,6 +486,7 @@ function pageMain({ createStackView, openStackDecodePool, imageToElement }) {
         counts.pressure.push({ used: Number(payload.used), budget: Number(payload.budget), entries: payload.entries });
       });
       host.addEventListener("cache.evicted", () => (counts.evicted += 1));
+      host.addEventListener("cache.released", () => (counts.released += 1));
       // The page starts the render worker itself through the renderWorker
       // option, so it can ask that worker for its status. A status id from
       // the top of the u32 range cannot meet the view's own request ids
@@ -528,6 +531,15 @@ function pageMain({ createStackView, openStackDecodePool, imageToElement }) {
     },
     async clear(name) {
       await entry(name).view.clear();
+    },
+    releaseFrame(name, index) {
+      return entry(name).view.releaseFrame(index);
+    },
+    release(name) {
+      return entry(name).view.release();
+    },
+    releaseBodies(workers) {
+      return poolOf(workers).releaseBodies();
     },
     // AC25's memory half: the render worker's own status reply, which
     // carries the render module's memory.buffer.byteLength.
@@ -1550,6 +1562,66 @@ async function overlaySkewRun(browser) {
   await context.close();
 }
 
+// F-302 AC5 and AC6 on the real modules. Four 64 by 64 frames, each its
+// own URL and so its own series, 16384 cached bytes each, under a budget of
+// five frames, 81920 bytes. Three cached frames are 49152 bytes, at or above
+// half the budget, the elevated band, and two are 32768, below half, the low
+// band, so releasing one of three crosses a band. Development evidence on
+// this host only.
+async function releaseRow(browser) {
+  const frameBytes = 64 * 64 * 4;
+  const { errors, t, context } = await viewPage(browser);
+  await t("make", "release", 200, 200, { workers: 1, budget: 5 * frameBytes });
+  await t("stack", "release", Array.from({ length: 4 }, (_, n) => `/mem/${n}.dcm`));
+  await t("display", "release", DISPLAY);
+  for (const n of [0, 1, 2]) assert.equal((await t("show", "release", n)).resident, false);
+  await t("settle");
+  const fetchesOf = (n) => REQUESTS.get(`/mem/${n}.dcm`) ?? 0;
+  const pressureBefore = (await t("counts", "release")).pressure.length;
+  assert.equal(await t("releaseFrame", "release", 0), true, "AC5 frame 0 was cached");
+  await t("settle");
+  const afterOne = await t("counts", "release");
+  assert.equal(afterOne.released, 0, "AC3 a one-frame release reports no cache.released");
+  assert.equal(afterOne.pressure.length, pressureBefore + 1, "AC3 the band crossing pushes one cache.pressure");
+  assert.equal(afterOne.pressure.at(-1).used, 2 * frameBytes, "AC3 used drops by one frame");
+  assert.equal(await t("releaseFrame", "release", 0), false, "AC5 a second release finds nothing");
+  const before = [0, 1].map(fetchesOf);
+  assert.equal((await t("show", "release", 1)).resident, true, "AC5 frame 1 stays resident");
+  assert.equal(fetchesOf(1), before[1], "AC5 frame 1 fetched nothing");
+  assert.equal((await t("show", "release", 0)).resident, false, "AC5 frame 0 is fetched again");
+  assert.equal(fetchesOf(0), before[0] + 1, "AC5 frame 0 fetched once more");
+  await t("settle");
+  const drawn = sha((await t("read", "release")).data);
+  const beforeAll = await t("counts", "release");
+  assert.equal(beforeAll.released, 0, "AC5 a one-frame release reports no cache.released");
+  const count = await t("release", "release");
+  assert.equal(count, 3, "AC5 release() frees frames 0, 1 and 2");
+  await t("settle");
+  assert.equal(sha((await t("read", "release")).data), drawn, "AC5 the frame on screen stays drawn");
+  const afterAll = await t("counts", "release");
+  const released = afterAll.released;
+  assert.equal(released, 3, "AC5 one cache.released per series that held a frame");
+  // The first series released leaves two frames, below half: one crossing.
+  assert.equal(afterAll.pressure.length, beforeAll.pressure.length + 1, "AC5 release() crosses one band");
+  assert.equal(afterAll.pressure.at(-1).used, 2 * frameBytes);
+  const again = fetchesOf(1);
+  assert.equal((await t("show", "release", 1)).resident, false, "AC5 every next show fetches");
+  assert.equal(fetchesOf(1), again + 1);
+  console.log(
+    `F-302 AC5: releaseFrame true then false with one cache.pressure at ${afterOne.pressure.at(-1).used} bytes and no cache.released, frame 1 resident with no fetch, frame 0 fetched again, release() freed ${count} frames with ${released} cache.released events and one cache.pressure, the bitmap unchanged`,
+  );
+  const bodies = await t("releaseBodies", 1);
+  const second = await t("releaseBodies", 1);
+  assert.equal(bodies, 1, "AC6 the one decode worker held a body");
+  assert.equal(second, 0, "AC6 a second purge finds none");
+  const fetched = fetchesOf(2);
+  assert.equal((await t("show", "release", 2)).resident, false);
+  assert.equal(fetchesOf(2), fetched + 1, "AC6 the next show fetches its file again");
+  console.log(`F-302 AC6: releaseBodies() resolved ${bodies} then ${second}, and the next show fetched its file again`);
+  assert.deepEqual(errors, []);
+  await context.close();
+}
+
 const browser = await chromium.launch();
 try {
   if (MODE === null) await f300Rows(browser);
@@ -1561,6 +1633,7 @@ try {
   if (MODE === "--memory") await memoryRun(browser);
   if (MODE === "--overlay") await overlayRows(browser);
   if (MODE === "--overlay-skew") await overlaySkewRun(browser);
+  if (MODE === "--release") await releaseRow(browser);
 } finally {
   await browser.close();
   server.close();
