@@ -7922,3 +7922,51 @@ describe decode digests.
 platform's stale rows and re-record. Two review nitpicks stay open: the
 re-exec marker is inherited by children of the re-executed process, and a
 record run's temporary file is created with mode 0600.
+
+## F-298, first release on npm only, completed 2026-12-08
+
+**What was built.** `docs/RELEASE.md`, `/release`, `/release-notes` and the
+release-policy LLD publish `@ocelli/wasm`, `@ocelli/core` and
+`@ocelli/react` to npm only. Every crates.io step, the namespace reservation
+included, sits in an `ocelli:crates-deferred` block under D-37. Both release
+documents carry one eleven-item preflight in the same order, and the
+milestone table records that nothing was published before M22.
+`scripts/package_check.py` refuses a `cargo publish` or `cargo info` outside
+the deferred block, an npm publish order that differs from the packed set,
+and a missing or duplicated marker while D-37 stands.
+
+**HLD sections implemented.** Section 1's published package names, npm side.
+
+**Deviations.** D-37, crates.io publication deferred.
+
+**Crates / packages modified.** The release documents and commands, their
+generated `.agents` and `.opencode` adapters, `scripts/package_check.py`, the
+`packages` guard entry and probe budget, the guard runbook and the
+release-policy LLD.
+
+**Tests added.** Eleven `packages.release-*` probes with controls, covering
+an unpacked package in the publish order, a reordered list, cargo steps
+outside the block, toolchain and option spellings, a moved scope phrase, and
+missing or duplicated markers in either document. Targeted mutants of the
+order, marker and cargo checks each turned their probe red.
+
+**Fixture provenance.** No pixel arithmetic.
+
+**Verification.** Recorded against the final staged tree in the verify
+ledger. Development verification on Linux x86_64.
+
+**Corpus.** Not applicable to this change. The feature profile's corpus gate
+ran and passed.
+
+**Tier coverage.** Not applicable, release policy only.
+
+**LLD updated.** Release policy.
+
+**User-facing documentation.** No change. The Use book's sentence that no
+package is on npm stays true until F-308 publishes, and F-308 updates it and
+the README install section.
+
+**Notes for future sessions.** Whether the publishing account can publish
+under the `@ocelli` scope is AC12, the operator's check before F-308. The
+story that lifts D-37 also removes the marker refusals in
+`scripts/package_check.py`.

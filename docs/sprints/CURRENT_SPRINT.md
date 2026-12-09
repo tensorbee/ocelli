@@ -7,7 +7,7 @@
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-298 | E19.16 | First release on npm only | Build | 1w | pending |
+| F-298 | E19.16 | First release on npm only | Build | 1w | done |
 | F-299 | E17.6 | Part 10 by URL | TS | 1w | pending |
 | F-300 | E17.7 | Shipped workers and image facts | All | 2w | pending |
 | F-301 | E17.8 | StackViewport drawing into the caller's element, and its React binding | All | 3w | pending |

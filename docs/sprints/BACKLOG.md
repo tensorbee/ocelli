@@ -475,7 +475,7 @@ viewer. Every Phase 1.5 sprint from S52 moved two sprints later.
 
 | F-ID | Epic ref | Sprint | Story | Layer | Est | Depends on | Status |
 |------|----------|--------|-------|-------|-----|------------|--------|
-| F-298 | E19.16 | S52 | First release on npm only: docs/RELEASE.md and /release amended so the first 0.x release publishes @ocelli/wasm, @ocelli/core and @ocelli/react to npm and defers the crates.io publish, with the packages gate and release preflight following the amended list | Build | 1w | - | pending |
+| F-298 | E19.16 | S52 | First release on npm only: docs/RELEASE.md and /release amended so the first 0.x release publishes @ocelli/wasm, @ocelli/core and @ocelli/react to npm and defers the crates.io publish, with the packages gate and release preflight following the amended list | Build | 1w | - | done |
 | F-299 | E17.6 | S52 | Part 10 by URL: @ocelli/core loads a Part 10 file from any same-origin URL on the browser decode route, with study, series and instance UIDs optional, as the legacy wado-image-loader's wadouri scheme does | TS | 1w | - | pending |
 | F-300 | E17.7 | S52 | Shipped workers and image facts: the decode and render workers ship in the @ocelli/core package, a typed public facts record reports what a loaded image is, and Modality LUT Sequence, VOI LUT Sequence and a refused automatic window display as the legacy loader displays them | All | 2w | - | pending |
 | F-301 | E17.8 | S52 | StackViewport drawing into the caller's element, and its React binding: enable and disable on an element, show image N, VOI, invert, zoom, pan, fit and resize, image to canvas transforms and their inverse, rows and columns, clear, two viewports sharing one display state, and cine at 30 fps measured | All | 3w | F-300 | pending |

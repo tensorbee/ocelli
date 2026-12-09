@@ -35,6 +35,7 @@ Repository bootstrap. Nothing is published.
 - The React viewer example, when built and served by a static host, reaches its bundled wasm core through that host alone, and no emitted file spells the checkout path or a `/@fs` route. The wasm builds remap checkout, registry and toolchain paths, and package and release tooling reject unremapped builder paths before publication.
 - The embedding Content Security Policy is documented and browser-proven, and the local folder viewer serves strict page-specific script and style hashes.
 - Release tooling packages the wasm module and its notice files separately as `@ocelli/wasm`, alongside the matching `@ocelli/core` version.
+- The first release publishes `@ocelli/wasm`, `@ocelli/core` and `@ocelli/react` to npm only. crates.io publication is deferred under D-37, and the packages gate refuses a crates.io step outside the deferred block of the release documents.
 - Folder viewer colour frames draw through the library colour stage with per-channel window and invert and named refusals.
 - Matrix and tone-curve ICC profiles apply in the native CPU colour path. Unsupported kinds stay named and unapplied.
 - The viewer calculates scoped DICOM conformance findings in a browser worker for supported local and DICOMweb images. Findings omit file values and image display runs independently.
