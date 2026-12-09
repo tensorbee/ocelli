@@ -509,6 +509,8 @@ const REFUSAL_NAMES = new Map([
   [97, "seg-fractional"],
   [98, "seg-labelmap"],
   [99, "fractional-resize-unpresented"],
+  // F-314. VOI LUT not supported on the volume route, PS3.3 C.11.2.
+  [100, "voi-lut-sequence"],
 ]);
 
 /** A trap marker thrown by the export guard once the instance is poisoned. */

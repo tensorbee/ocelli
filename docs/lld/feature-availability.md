@@ -361,7 +361,9 @@ the tier resolves once per worker, so an MPR cell's bind never runs a second
 detection. Tier C is `Available` through `present_cpu_plane` into the cell's
 own slot, with the same named-plane and oblique answers the F-X004 contract
 declares. A sheared or tilted stack is refused as a volume source before any
-plane is read, on every tier. A displayed single-frame DICOMweb image can
+plane is read, on every tier, and so is a series carrying a VOI LUT Sequence,
+`voi-lut-sequence`, F-314, because no tier applies a VOI LUT table to a
+volume plane. A displayed single-frame DICOMweb image can
 enter MPR through the same volume worker. The route validates complete
 instance membership and each returned identity, keeps at most two upstream
 operations live, and reuses the selected instance without fetching it again.

@@ -324,7 +324,10 @@ pub fn frame_voi_function(
 /// A Modality LUT Sequence replaces rescale, so identity slope is wrong.
 /// The caller refuses the frame when this answers `true`, wherever the
 /// sequence stands: in the frame's own Pixel Value Transformation Sequence
-/// or at the top level through the same fallback.
+/// or at the top level through the same fallback. A zero-length element
+/// counts as present. F-314: the sequence of an XA, XRF, Enhanced XA or
+/// Enhanced XRF instance never stands, deviation D-39, through the one
+/// resolver [`frame_modality_lut`] also reads.
 ///
 /// # Errors
 ///
@@ -334,12 +337,9 @@ pub fn frame_has_modality_lut_sequence(
     multi: &MultiframeMetadata<'_>,
     frame: usize,
 ) -> Result<bool, FramePresentationError> {
-    group_has(
-        multi,
-        frame,
-        PIXEL_VALUE_TRANSFORMATION,
-        MODALITY_LUT_SEQUENCE,
-    )
+    crate::frame_open::modality_lut_element(multi, frame)
+        .map(|element| element.is_some())
+        .map_err(lut_refusal)
 }
 
 /// The frame's Modality LUT Sequence item, PS3.3 C.11.1 and C.11.1.1.1.
@@ -827,7 +827,6 @@ const RESCALE_INTERCEPT: Tag = Tag(0x0028, 0x1052);
 const WINDOW_CENTER: Tag = Tag(0x0028, 0x1050);
 const WINDOW_WIDTH: Tag = Tag(0x0028, 0x1051);
 const VOI_FUNCTION: Tag = Tag(0x0028, 0x1056);
-const MODALITY_LUT_SEQUENCE: Tag = Tag(0x0028, 0x3000);
 const FRAME_VOI_LUT_SEQUENCE: Tag = Tag(0x0028, 0x9132);
 const PIXEL_VALUE_TRANSFORMATION: Tag = Tag(0x0028, 0x9145);
 

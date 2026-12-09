@@ -3896,3 +3896,117 @@ fn f303_a_malformed_pair_beside_a_voi_lut_item_is_not_read() {
     assert_eq!(u32_at(&facts, 36), 5, "window_source 5, the VOI LUT item");
     assert_eq!(f32_at(&facts, 24).to_bits(), 0, "no width");
 }
+
+/// F-314. A 1 by 5 monochrome instance of `class` with Pixel Intensity
+/// Relationship LOG and the Modality LUT Sequence of
+/// [`modality_lut_instance`]'s second case, first mapped 2, data `[10, 20,
+/// 30, 40]`, stored `[0, 2, 3, 5, 7]`, no rescale. `pair` adds Window
+/// Center 4 and Window Width 8, LINEAR.
+fn xa_instance(class: &str, pair: bool) -> Vec<u8> {
+    let lut_item = item(
+        [
+            us_words(0x3002, &[4, 2, 16]),
+            us_words(0x3006, &[10, 20, 30, 40]),
+        ]
+        .concat(),
+    );
+    let mut dataset = vec![
+        text(8, 0x16, "UI", class),
+        text(8, 0x18, "UI", INSTANCE),
+        text(0x20, 0x0d, "UI", STUDY),
+        text(0x20, 0x0e, "UI", SERIES),
+        us(2, 1),
+        text(0x28, 4, "CS", "MONOCHROME2"),
+        text(0x28, 8, "IS", "1"),
+        us(0x10, 1),
+        us(0x11, 5),
+        us(0x100, 16),
+        us(0x101, 16),
+        us(0x102, 15),
+        us(0x103, 0),
+        text(0x28, 0x1040, "CS", "LOG"),
+    ];
+    if pair {
+        dataset.push(text(0x28, 0x1050, "DS", "4"));
+        dataset.push(text(0x28, 0x1051, "DS", "8"));
+    }
+    dataset.push(el(0x28, 0x3000, "SQ", lut_item));
+    dataset.push(el(
+        0x7fe0,
+        0x10,
+        "OW",
+        [0_u16, 2, 3, 5, 7]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect(),
+    ));
+    flat_instance(&dataset.concat())
+}
+
+/// F-314 AC9 and AC10, deviation D-39. PS3.3 A.14.3 Table A.14-1 makes the
+/// XA Modality LUT module required for Pixel Intensity Relationship LOG,
+/// and PS3.3 C.8.7.1.1.2 says it scales the stored values back to values
+/// proportional to beam intensity, so the stored values are the display
+/// ones. For XA, XRF, Enhanced XA and Enhanced XRF the decode route skips
+/// the sequence and, with no rescale, stage 1 is the identity, PS3.3
+/// C.11.1: `[0, 2, 3, 5, 7]`. The CT control applies it, PS3.3 C.11.1.1.1:
+/// 0 is below the first mapped 2 and takes 10, 2 is entry 0 = 10, 3 is
+/// entry 1 = 20, 5 is entry 3 = 40, 7 is above 5 and takes 40.
+#[test]
+fn xa_and_xrf_skip_the_modality_lut_on_the_decode_route() {
+    for (class, expected) in [
+        (
+            "1.2.840.10008.5.1.4.1.1.12.1",
+            [0.0_f32, 2.0, 3.0, 5.0, 7.0],
+        ),
+        ("1.2.840.10008.5.1.4.1.1.12.2", [0.0, 2.0, 3.0, 5.0, 7.0]),
+        ("1.2.840.10008.5.1.4.1.1.12.1.1", [0.0, 2.0, 3.0, 5.0, 7.0]),
+        ("1.2.840.10008.5.1.4.1.1.12.2.1", [0.0, 2.0, 3.0, 5.0, 7.0]),
+        ("1.2.840.10008.5.1.4.1.1.2", [10.0, 10.0, 20.0, 40.0, 40.0]),
+    ] {
+        let mut route = StagedDecode::new();
+        stage_preset_fixture(&mut route, &multipart(xa_instance(class, false)));
+        assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(20));
+        assert_eq!(sample_floats(&route), expected.to_vec(), "{class}");
+    }
+}
+
+/// F-314 AC11. The facts record's window source over the skipped sequence.
+/// Under the range rule a pair-less XA frame records `window_source` 3 over
+/// the identity values 0 to 7, PS3.3 C.11.2.1.3.2: centre `0 + 7 / 2 = 3.5`
+/// (0x4060_0000) and width 7 (0x40e0_0000). LINEAR_EXACT draws 0 at
+/// `0 <= 3.5 - 3.5` and 7 at `((7 - 3.5) / 7 + 0.5) * 255 = 255`, so the
+/// first width is kept. A range over the table's output would read centre
+/// 25 and width 30. With a file pair the record carries the pair,
+/// `window_source` 0, centre 4 and width 8.
+#[test]
+fn xa_window_source_reads_the_identity_values() {
+    let mut route = StagedDecode::new();
+    assert_eq!(route.set_window_rules(1, 0, 0.0, 0, 0), 1);
+    stage_preset_fixture(
+        &mut route,
+        &multipart(xa_instance("1.2.840.10008.5.1.4.1.1.12.1", false)),
+    );
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(20));
+    let facts = route.facts();
+    assert_eq!(u32_at(facts, 36), 3, "window_source 3, the range rule");
+    assert_eq!(f32_at(facts, 20).to_bits(), 0x4060_0000, "centre 3.5");
+    assert_eq!(f32_at(facts, 24).to_bits(), 0x40e0_0000, "width 7");
+    assert_eq!(u32_at(facts, 28), 1, "window_fn LINEAR_EXACT");
+
+    assert_eq!(route.release_body(), 1);
+    stage_preset_fixture(
+        &mut route,
+        &multipart(xa_instance("1.2.840.10008.5.1.4.1.1.12.1", true)),
+    );
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(20));
+    let facts = route.facts();
+    assert_eq!(u32_at(facts, 36), 0, "window_source 0, the file pair");
+    assert_eq!(f32_at(facts, 20).to_bits(), 4.0_f32.to_bits(), "centre 4");
+    assert_eq!(f32_at(facts, 24).to_bits(), 8.0_f32.to_bits(), "width 8");
+    assert_eq!(
+        sample_floats(&route),
+        vec![0.0, 2.0, 3.0, 5.0, 7.0],
+        "identity samples"
+    );
+}

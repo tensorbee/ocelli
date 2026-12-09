@@ -51,8 +51,9 @@ use ocelli_codec::{FrameDesc, FrameDescInput, PixelDataVr, Registry};
 use ocelli_core::{Pt, Stored, World};
 use ocelli_dicom::{
     DicomwebSource, DispatchPath, ExpectedInstanceIdentity, MetadataElement, MetadataSet,
-    MetadataValue, ParsedDicom, SourceBatch, SourceResponseKind, SourceResponseLimits, Tag, VR,
-    parse_part10, project_metadata, requested_instance_identity,
+    MetadataValue, MultiframeMetadata, ParsedDicom, SourceBatch, SourceResponseKind,
+    SourceResponseLimits, Tag, VR, frame_has_modality_lut_sequence, group_has, parse_part10,
+    project_metadata, requested_instance_identity,
 };
 use ocelli_pixel::{
     AutoWindowError, AutoWindowPool, ByteOrder, ImageDimensions, LutChain, ModalityTransform,
@@ -113,10 +114,15 @@ mod segmentation;
 /// budget. No sentence claims a peak equal to the budget.
 pub const VOLUME_RESIDENCY_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Modality LUT Sequence, PS3.3 C.11.1. Its presence refuses the series.
-const MODALITY_LUT_SEQUENCE: Tag = Tag(0x0028, 0x3010);
 /// Number of Frames, PS3.3 C.7.6.6. Above one the source is multiframe.
 const NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
+/// F-314. VOI LUT Sequence, PS3.6 (0028,3010). Its presence refuses the
+/// series, [`VolumeRefusal::VoiLutSequence`].
+const VOI_LUT_SEQUENCE: Tag = Tag(0x0028, 0x3010);
+/// F-314. Frame VOI LUT Sequence, PS3.6 (0028,9132), the functional group
+/// a VOI LUT Sequence stands in for an enhanced instance, PS3.3
+/// C.7.6.16.2.10.
+const FRAME_VOI_LUT: Tag = Tag(0x0028, 0x9132);
 
 /// Why a construct or a stage answer is a refusal.
 ///
@@ -388,6 +394,11 @@ pub enum VolumeRefusal {
     PlaneNotPresented,
     /// A refused fractional resize also lost the old presentation.
     FractionalResizeUnpresented,
+    /// F-314. VOI LUT not supported on the volume route: a slice carries a
+    /// VOI LUT Sequence (0028,3010), PS3.3 C.11.2, which the volume route
+    /// does not apply, so the series refuses before construction rather
+    /// than drawing through a window pair the table overrides.
+    VoiLutSequence,
 }
 
 impl VolumeRefusal {
@@ -526,6 +537,9 @@ impl VolumeRefusal {
             Self::FractionalPlane => 74,
             Self::PlaneNotPresented => 75,
             Self::FractionalResizeUnpresented => 99,
+            // F-314, the next code after 99, checked free across every
+            // worktree's `volume.rs` and `volume-worker.js` on 2026-12-09.
+            Self::VoiLutSequence => 100,
         }
     }
 
@@ -644,6 +658,7 @@ impl VolumeRefusal {
             Self::FractionalPlane => "fractional-plane",
             Self::PlaneNotPresented => "plane-not-presented",
             Self::FractionalResizeUnpresented => "fractional-resize-unpresented",
+            Self::VoiLutSequence => "voi-lut-sequence",
         }
     }
 }
@@ -7029,11 +7044,30 @@ fn plane_record(metadata: &MetadataSet) -> Result<PlaneRecord, VolumeRefusal> {
         .get(FRAME_OF_REFERENCE_UID)
         .and_then(semantic_frame_uid)
         .unwrap_or_default();
-    let modality_lut = if metadata.get(MODALITY_LUT_SEQUENCE).is_some() {
-        ModalityLutKind::Sequence
-    } else {
-        ModalityLutKind::Rescale
-    };
+    // PS3.3 C.11.1. A Modality LUT Sequence (0028,3000) refuses the series,
+    // read through `ocelli_dicom`'s one resolver, so the F-314 rule holds
+    // here as on every route: an XA, XRF, Enhanced XA or Enhanced XRF
+    // instance's sequence is not applied, deviation D-39, and its rescale
+    // stands. F-314 also corrects this read, which named (0028,3010), the
+    // VOI LUT Sequence.
+    let multi = MultiframeMetadata::new(metadata).map_err(|_| VolumeRefusal::Attribute)?;
+    // F-314, the operator's decision of 2026-12-09. A VOI LUT Sequence
+    // (0028,3010), PS3.3 C.11.2, refuses the series by name, read where the
+    // Modality LUT Sequence is read: the frame's Frame VOI LUT functional
+    // group, the shared item, then the top level, PS3.3 C.7.6.16. A
+    // zero-length element counts as present. The XA and XRF rule of D-39
+    // concerns the Modality LUT alone and does not reach this check.
+    if group_has(&multi, 0, FRAME_VOI_LUT, VOI_LUT_SEQUENCE)
+        .map_err(|_| VolumeRefusal::Attribute)?
+    {
+        return Err(VolumeRefusal::VoiLutSequence);
+    }
+    let modality_lut =
+        if frame_has_modality_lut_sequence(&multi, 0).map_err(|_| VolumeRefusal::Attribute)? {
+            ModalityLutKind::Sequence
+        } else {
+            ModalityLutKind::Rescale
+        };
     let rescale_slope = optional_rescale(metadata, Tag(0x0028, 0x1053), 1.0)?;
     let rescale_intercept = optional_rescale(metadata, Tag(0x0028, 0x1052), 0.0)?;
     let plane = frame_plane(
@@ -9504,6 +9538,12 @@ mod tests {
 
     const FRAME_OF_REFERENCE: &str = "2.25.203";
     const CT_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
+    /// F-314. PS3.6 Table 6-1, Modality LUT Sequence, (0028,3000), SQ.
+    /// Written as a literal from the data dictionary, never read from the
+    /// code under test.
+    const PS3_6_MODALITY_LUT_SEQUENCE: (u16, u16) = (0x0028, 0x3000);
+    /// F-314. PS3.6 Table 6-1, VOI LUT Sequence, (0028,3010), SQ.
+    const PS3_6_VOI_LUT_SEQUENCE: (u16, u16) = (0x0028, 0x3010);
     const EXPLICIT_LE: &str = "1.2.840.10008.1.2.1";
     const EXPLICIT_BE: &str = "1.2.840.10008.1.2.2";
     const RLE: &str = "1.2.840.10008.1.2.5";
@@ -9621,7 +9661,19 @@ mod tests {
         intercept: &'static str,
         number_of_frames: Option<&'static str>,
         frame_of_reference: &'static str,
+        /// Plants a Modality LUT Sequence, PS3.6 (0028,3000), as
+        /// [`PS3_6_MODALITY_LUT_SEQUENCE`] writes it.
         modality_lut_sequence: bool,
+        /// F-314. Plants a VOI LUT Sequence, PS3.6 (0028,3010), as
+        /// [`PS3_6_VOI_LUT_SEQUENCE`] writes it.
+        voi_lut_sequence: bool,
+        /// F-314. Plants a VOI LUT Sequence inside a Shared Functional
+        /// Groups Sequence (5200,9229) item's Frame VOI LUT Sequence
+        /// (0028,9132), PS3.3 C.7.6.16.2.10, instead of the top level.
+        shared_voi_lut_sequence: bool,
+        /// F-314. The SOP Class UID (0008,0016) and Media Storage SOP Class
+        /// UID (0002,0002).
+        sop_class: &'static str,
         drop_frame_of_reference: bool,
         /// Image Orientation (Patient), PS3.3 C.7.6.2.1-1, the row cosine
         /// triplet then the column cosine triplet.
@@ -9662,6 +9714,9 @@ mod tests {
                 number_of_frames: None,
                 frame_of_reference: FRAME_OF_REFERENCE,
                 modality_lut_sequence: false,
+                voi_lut_sequence: false,
+                shared_voi_lut_sequence: false,
+                sop_class: CT_IMAGE_STORAGE,
                 drop_frame_of_reference: false,
                 iop: "1\\0\\0\\0\\1\\0",
                 spacing: "0.8\\1.6",
@@ -9678,7 +9733,7 @@ mod tests {
         let instance_uid = format!("2.25.203.{}", spec.instance);
         let meta = [
             el(0x0002, 0x0001, "OB", &[0, 1]),
-            text(0x0002, 0x0002, "UI", CT_IMAGE_STORAGE),
+            text(0x0002, 0x0002, "UI", spec.sop_class),
             text(0x0002, 0x0003, "UI", &instance_uid),
             text(0x0002, 0x0010, "UI", spec.syntax),
             text(0x0002, 0x0012, "UI", "2.25.249099"),
@@ -9722,7 +9777,7 @@ mod tests {
                 us(group, element, value)
             }
         };
-        file.extend(text(0x0008, 0x0016, "UI", CT_IMAGE_STORAGE));
+        file.extend(text(0x0008, 0x0016, "UI", spec.sop_class));
         file.extend(text(0x0008, 0x0018, "UI", &instance_uid));
         file.extend(text(0x0020, 0x000D, "UI", "2.25.20301"));
         file.extend(text(0x0020, 0x000E, "UI", "2.25.20302"));
@@ -9767,7 +9822,32 @@ mod tests {
         file.extend(text(0x0028, 0x1052, "DS", spec.intercept));
         file.extend(text(0x0028, 0x1053, "DS", spec.slope));
         if spec.modality_lut_sequence {
-            file.extend(el(0x0028, 0x3010, "SQ", &[]));
+            let (group, element) = PS3_6_MODALITY_LUT_SEQUENCE;
+            file.extend(el(group, element, "SQ", &[]));
+        }
+        if spec.voi_lut_sequence {
+            let (group, element) = PS3_6_VOI_LUT_SEQUENCE;
+            file.extend(el(group, element, "SQ", &[]));
+        }
+        if spec.shared_voi_lut_sequence {
+            // PS3.6: Frame VOI LUT Sequence (0028,9132) and Shared
+            // Functional Groups Sequence (5200,9229), each one item.
+            let (group, element) = PS3_6_VOI_LUT_SEQUENCE;
+            let item = |body: &[u8]| {
+                let mut out = Vec::new();
+                out.extend(0xFFFE_u16.to_le_bytes());
+                out.extend(0xE000_u16.to_le_bytes());
+                out.extend(
+                    u32::try_from(body.len())
+                        .unwrap_or_else(|_| unreachable!("tiny fixture"))
+                        .to_le_bytes(),
+                );
+                out.extend_from_slice(body);
+                out
+            };
+            let frame_voi = item(&el(group, element, "SQ", &[]));
+            let shared = item(&el(0x0028, 0x9132, "SQ", &frame_voi));
+            file.extend(el(0x5200, 0x9229, "SQ", &shared));
         }
         if spec.encapsulated_pixel {
             file.extend(encapsulated_pixel(&spec.pixel));
@@ -12583,6 +12663,107 @@ mod tests {
         let events = drained_events();
         assert_eq!(events.len(), 1);
         assert_eq!(refusal_code(&events, 0), 21, "ModalityLutSequence");
+    }
+
+    /// F-314, the operator's decision of 2026-12-09. A VOI LUT Sequence,
+    /// PS3.6 (0028,3010), on any slice refuses the series by name before
+    /// construction, code 100 `voi-lut-sequence`: the volume route does not
+    /// apply a VOI LUT table, PS3.3 C.11.2, and drawing the plane through a
+    /// window pair in its place would be a quietly wrong picture. It is not a
+    /// Modality LUT Sequence, PS3.6 (0028,3000), so it never answers code 21.
+    /// The sequence is read as the Modality LUT check reads, the top level
+    /// and the Frame VOI LUT functional group alike, and the shared-group
+    /// case is the second series here.
+    #[test]
+    fn a_voi_lut_sequence_refuses_by_name() {
+        for (series, shared) in [(31_u32, false), (36, true)] {
+            reset();
+            for instance in 0..3_u32 {
+                stage_slice(
+                    series,
+                    instance,
+                    &SliceSpec {
+                        instance,
+                        ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                        pixel: vec![20, 21, 22, 23, 24, 25],
+                        voi_lut_sequence: instance == 1 && !shared,
+                        shared_voi_lut_sequence: instance == 1 && shared,
+                        ..SliceSpec::default()
+                    },
+                );
+            }
+            assert_eq!(volume_construct(series, 1), 0, "shared {shared}");
+            let events = drained_events();
+            assert_eq!(events.len(), 1);
+            assert_eq!(event(&events, 0).0, 3, "the refused kind");
+            assert_eq!(
+                refusal_code(&events, 0),
+                100,
+                "VoiLutSequence, shared {shared}"
+            );
+        }
+    }
+
+    /// F-314. The control for [`a_voi_lut_sequence_refuses_by_name`]: the
+    /// same three slices with no VOI LUT Sequence anywhere construct.
+    #[test]
+    fn a_series_without_a_voi_lut_sequence_constructs() {
+        reset();
+        for instance in 0..3_u32 {
+            stage_slice(
+                37,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    pixel: vec![20, 21, 22, 23, 24, 25],
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_eq!(volume_construct(37, 1), 1);
+        let events = drained_events();
+        for index in 0..events.len() {
+            assert_ne!(event(&events, index).0, 3, "refused");
+        }
+    }
+
+    /// F-314, deviation D-39. PS3.3 A.14.3 Table A.14-1 and C.8.7.1.1.2: an
+    /// X-Ray Angiographic, X-Ray Radiofluoroscopic, Enhanced XA or Enhanced
+    /// XRF instance's Modality LUT Sequence maps the stored values back to
+    /// beam intensity and is not applied, so on the volume route it does not
+    /// refuse the series either: stage 1 is the slices' shared rescale,
+    /// slope 1 and intercept 0, and the series constructs. The CT control in
+    /// [`a_modality_lut_sequence_refuses_by_name`] still refuses.
+    #[test]
+    fn xa_and_xrf_modality_lut_sequences_do_not_refuse_the_volume() {
+        for (series, class) in [
+            (32_u32, "1.2.840.10008.5.1.4.1.1.12.1"),
+            (33, "1.2.840.10008.5.1.4.1.1.12.2"),
+            (34, "1.2.840.10008.5.1.4.1.1.12.1.1"),
+            (35, "1.2.840.10008.5.1.4.1.1.12.2.1"),
+        ] {
+            reset();
+            for instance in 0..3_u32 {
+                stage_slice(
+                    series,
+                    instance,
+                    &SliceSpec {
+                        instance,
+                        ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                        pixel: vec![20, 21, 22, 23, 24, 25],
+                        modality_lut_sequence: true,
+                        sop_class: class,
+                        ..SliceSpec::default()
+                    },
+                );
+            }
+            assert_eq!(volume_construct(series, 1), 1, "{class}");
+            let events = drained_events();
+            for index in 0..events.len() {
+                assert_ne!(event(&events, index).0, 3, "{class} refused");
+            }
+        }
     }
 
     #[test]
@@ -19857,6 +20038,7 @@ mod tests {
             VolumeRefusal::FractionalResizeUnpresented => {
                 codes.push(VolumeRefusal::FractionalResizeUnpresented.code());
             }
+            VolumeRefusal::VoiLutSequence => codes.push(VolumeRefusal::VoiLutSequence.code()),
             VolumeRefusal::Volume(_) => {}
         }
     }
@@ -20083,6 +20265,7 @@ mod tests {
             VolumeRefusal::FractionalPlane,
             VolumeRefusal::PlaneNotPresented,
             VolumeRefusal::FractionalResizeUnpresented,
+            VolumeRefusal::VoiLutSequence,
         ] {
             push_outer_code(&mut codes, &token);
         }

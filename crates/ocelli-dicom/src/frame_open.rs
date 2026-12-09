@@ -36,6 +36,7 @@ const VOI_LUT_FUNCTION: Tag = Tag(0x0028, 0x1056);
 const LOSSY_IMAGE_COMPRESSION: Tag = Tag(0x0028, 0x2110);
 const BURNED_IN_ANNOTATION: Tag = Tag(0x0028, 0x0301);
 pub(crate) const MODALITY_LUT_SEQUENCE: Tag = Tag(0x0028, 0x3000);
+const SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
 const LUT_DESCRIPTOR: Tag = Tag(0x0028, 0x3002);
 const LUT_DATA: Tag = Tag(0x0028, 0x3006);
 pub(crate) const VOI_LUT_SEQUENCE: Tag = Tag(0x0028, 0x3010);
@@ -890,13 +891,42 @@ pub(crate) fn modality_lut_item(
     frame: usize,
     signed: bool,
 ) -> Result<Option<LutDescriptor>, FrameOpenError> {
-    optional_lut(
-        multi,
-        frame,
-        PIXEL_VALUE_TRANSFORMATION,
-        MODALITY_LUT_SEQUENCE,
-        signed,
-    )
+    let Some((element, _)) = modality_lut_element(multi, frame)? else {
+        return Ok(None);
+    };
+    lut_of_element(element, MODALITY_LUT_SEQUENCE, signed)
+}
+
+/// The SOP classes whose Modality LUT Sequence is not applied, F-314 and
+/// deviation D-39: X-Ray Angiographic, X-Ray Radiofluoroscopic, Enhanced XA
+/// and Enhanced XRF Image Storage.
+///
+/// PS3.3 A.14.3, Table A.14-1, requires the XA Modality LUT module only
+/// when Pixel Intensity Relationship is LOG, and PS3.3 C.8.7.1.1.2 says that
+/// table scales the stored values back to values proportional to X-ray beam
+/// intensity, a quantitative space, so the stored values are the display
+/// ones. Enhanced XA, PS3.3 Table A.47-2, has no Pixel Value Transformation
+/// functional group, and PS3.3 C.7.6.16.2.13.1 keeps its Pixel Intensity
+/// Relationship LUT out of the display pipeline. cornerstone3D 5.8.2 skips
+/// only the first and the last of these.
+const MODALITY_LUT_SKIPPED_CLASSES: [&str; 4] = [
+    "1.2.840.10008.5.1.4.1.1.12.1",
+    "1.2.840.10008.5.1.4.1.1.12.2",
+    "1.2.840.10008.5.1.4.1.1.12.1.1",
+    "1.2.840.10008.5.1.4.1.1.12.2.1",
+];
+
+/// Whether the instance's SOP Class UID (0008,0016) is one of
+/// [`MODALITY_LUT_SKIPPED_CLASSES`]. An absent, empty or multi-valued UID is
+/// not, and the sequence applies as PS3.3 C.11.1 gives it.
+fn modality_lut_skipped(metadata: &MetadataSet) -> bool {
+    metadata
+        .get(SOP_CLASS_UID)
+        .and_then(MetadataElement::semantic_text)
+        .is_some_and(|values| match values.as_slice() {
+            [class] => MODALITY_LUT_SKIPPED_CLASSES.contains(class),
+            _ => false,
+        })
 }
 
 /// The frame's VOI LUT Sequence item, PS3.3 C.11.2 and C.11.2.1.1.
@@ -941,12 +971,10 @@ fn voi_second_is_signed(
         optional_decimals(multi, frame, PIXEL_VALUE_TRANSFORMATION, RESCALE_INTERCEPT)?,
         RESCALE_INTERCEPT,
     )?;
-    let modality_lut = has_sequence(
-        multi,
-        frame,
-        PIXEL_VALUE_TRANSFORMATION,
-        MODALITY_LUT_SEQUENCE,
-    )?;
+    let modality_lut = match modality_lut_element(multi, frame)? {
+        None => false,
+        Some((element, _)) => sequence_present(element, MODALITY_LUT_SEQUENCE)?,
+    };
     Ok(voi_input_is_signed(signed, modality_lut, slope, intercept))
 }
 
@@ -954,10 +982,18 @@ fn voi_second_is_signed(
 /// `frame`, F-300, without reading its table, and whether it recurs: a
 /// Shared Functional Groups or top-level element is the same element for
 /// every frame that falls back to it, a per-frame item is one frame's own.
+///
+/// The one resolver every reader of the sequence goes through. F-314: `None`
+/// for an instance of [`MODALITY_LUT_SKIPPED_CLASSES`], wherever the
+/// sequence stands and whatever it holds, so stage 1 is its rescale or the
+/// identity, PS3.3 C.11.1, on every route.
 pub(crate) fn modality_lut_element<'a>(
     multi: &'a MultiframeMetadata<'a>,
     frame: usize,
 ) -> Result<Option<(&'a MetadataElement, bool)>, FrameOpenError> {
+    if modality_lut_skipped(multi.metadata()) {
+        return Ok(None);
+    }
     resolved_recurring(
         multi,
         frame,
@@ -1428,15 +1464,10 @@ pub(crate) fn lut_data(element: &MetadataElement) -> Option<&[u16]> {
     }
 }
 
-fn has_sequence(
-    multi: &MultiframeMetadata<'_>,
-    frame: usize,
-    group: Tag,
-    sequence_tag: Tag,
-) -> Result<bool, FrameOpenError> {
-    let Some(element) = resolved(multi, frame, group, sequence_tag)? else {
-        return Ok(false);
-    };
+/// Whether a present LUT Sequence element holds an item. A zero-length
+/// element is absent, a sequence with no item refuses, PS3.3 C.11.1 and
+/// C.11.2 make both Type 1C.
+fn sequence_present(element: &MetadataElement, sequence_tag: Tag) -> Result<bool, FrameOpenError> {
     match element.value() {
         MetadataValue::Empty => Ok(false),
         MetadataValue::Sequence(items) if items.is_empty() => Err(attribute(sequence_tag)),
