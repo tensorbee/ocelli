@@ -229,6 +229,11 @@ const PUBLISHED: readonly string[] = [
   "openStackDecodePool",
   // ./stack-workers.js, F-303
   "INCUMBENT_PET_WINDOW",
+  // ./stack-view.js, F-301
+  "createStackView",
+  // ./stack-view.js, F-305
+  "elementToImage",
+  "imageToElement",
   // ./matrix.js, F-114
   "certifyRow",
   // ./startup.js, F-111

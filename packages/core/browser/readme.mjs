@@ -3,18 +3,14 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import { basename, extname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { extname, join } from "node:path";
 
 import ts from "typescript";
 
-const root = fileURLToPath(new URL("../../..", import.meta.url));
-const packages = ["core", "react", "wasm"];
+import { installPacks, listen, mime, root, withConsumerDir } from "./consumer-kit.mjs";
+
 const files = [
   ["index.html", "html"],
   ["main.js", "js"],
@@ -22,7 +18,6 @@ const files = [
   ["qido.js", "js"],
 ];
 const publicImports = new Set(["@ocelli/core", "@ocelli/wasm"]);
-const portHost = "127.0.0.1";
 
 function rejectDynamicImports(node, filename) {
   if (ts.isCallExpression(node)) {
@@ -66,43 +61,13 @@ function prepareExamples(consumer) {
   return app;
 }
 
-function installPacks(consumer) {
-  execFileSync("npm", ["run", "build", "--workspace", "@ocelli/core", "--workspace", "@ocelli/react"], {
-    cwd: root,
-    stdio: "inherit",
-  });
-  writeFileSync(join(consumer, "package.json"), JSON.stringify({ private: true, type: "module" }));
-  const tarballs = packages.map((name) => {
-    const target = join(consumer, name);
-    mkdirSync(target);
-    execFileSync("npm", ["pack", "--quiet", "--pack-destination", target], {
-      cwd: join(root, "packages", name),
-      encoding: "utf8",
-    });
-    const packs = readdirSync(target).filter((file) => file.endsWith(".tgz"));
-    assert.equal(packs.length, 1, `Expected one @ocelli/${name} tarball`);
-    return join(target, packs[0]);
-  });
-  execFileSync("npm", ["install", "--no-audit", "--no-fund", ...tarballs], { cwd: consumer, stdio: "inherit" });
-  for (const file of tarballs) {
-    const sha256 = createHash("sha256").update(readFileSync(file)).digest("hex");
-    console.log(`${basename(file)} sha256 ${sha256}`);
-  }
-}
-
 const studies = [
   { "0020000D": { vr: "UI", Value: ["2.25.2941"] } },
   { "0020000D": { vr: "UI", Value: ["2.25.2942"] } },
 ];
 
-const mime = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "text/javascript; charset=utf-8",
-  ".wasm": "application/wasm",
-};
-
 function serveApp(dist) {
-  return createServer((request, response) => {
+  return (request, response) => {
     const url = new URL(request.url, "http://localhost");
     if (url.pathname === "/dicomweb/studies") {
       if (url.searchParams.get("limit") !== "20" || request.headers.accept !== "application/dicom+json") {
@@ -124,7 +89,7 @@ function serveApp(dist) {
     } catch {
       response.writeHead(404).end();
     }
-  });
+  };
 }
 
 const html = `<!doctype html><meta charset="utf-8"><output id="status">Loading Ocelli…</output>`;
@@ -155,12 +120,8 @@ export default {
 
   const require = createRequire(new URL("../../../tools/bench/package.json", import.meta.url));
   const { chromium } = require("playwright");
-  const server = serveApp(join(app, "dist"));
-  await new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, portHost, resolve);
-  });
-  const url = `http://${portHost}:${server.address().port}`;
+  const served = await listen(serveApp(join(app, "dist")));
+  const url = served.origin;
   try {
     const browser = await chromium.launch();
     try {
@@ -196,7 +157,7 @@ export default {
       await browser.close();
     }
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await served.close();
   }
 }
 
@@ -204,10 +165,5 @@ if (process.argv[2] === "--check") {
   prepareExamples(process.argv[3]);
   console.log("OK: packed README JavaScript parses and imports from public package entries");
 } else {
-  const consumer = realpathSync(mkdtempSync(join(tmpdir(), "ocelli-readme-")));
-  try {
-    await browserProof(consumer);
-  } finally {
-    rmSync(consumer, { recursive: true, force: true });
-  }
+  await withConsumerDir("ocelli-readme-", browserProof);
 }

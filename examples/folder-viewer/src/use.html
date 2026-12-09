@@ -161,6 +161,7 @@
           <li><a href="#js-bytes">Bytes into the core</a></li>
           <li><a href="#js-dicomweb">DICOMweb</a></li>
           <li><a href="#js-seam">The element seam</a></li>
+          <li><a href="#js-stack">The stack view</a></li>
         </ol>
       </li>
       <li><a href="#react">React with @ocelli/react</a></li>
@@ -565,6 +566,23 @@ element.addEventListener("frame.presented", (event) =&gt; {
 
 dispatchOnElement(element, decoded);             // a name outside OCELLI_EVENTS returns false
 disableElement(element);</code></pre>
+
+    <h3 id="js-stack"><span class="num">5.8</span>The stack view</h3>
+    <p><code>createStackView(element, { pool })</code> draws a stack of Part 10 files by URL into an element you own. It enables the element, adds one <code>&lt;canvas&gt;</code> that fills it, and starts one render worker for the view on the decode pool you pass, so views opened with the same pool share its decode workers. Every frame draws on the CPU. Without <code>OffscreenCanvas</code> nothing is added and every <code>show</code> resolves <code>refused</code> with <code>no-offscreen-canvas</code>.</p>
+<pre><code>import { createStackView, openStackDecodePool } from "@ocelli/core";
+
+const pool = openStackDecodePool(window, { modules });
+const view = createStackView(element, { pool });   // frameBudgetBytes defaults to 128 MiB
+view.setStack(urls.map((url) =&gt; ({ url, frame: 0 })));
+view.setDisplay({ window: null, invert: false, zoom: 1, pan: { x: 0, y: 0 } });
+
+const result = await view.show(3);      // shown, superseded or refused with a code
+view.prefetch([4, 5, 6, 7]);            // kept for later shows, never drawn
+view.canvasToImage(event.offsetX, event.offsetY);
+await view.clear();                     // blank, and release this view's frames
+view.destroy();                         // the canvas is gone before this returns</code></pre>
+    <p><code>setDisplay</code> copies what you pass and compares it by value, so you can keep and change your own object. At most one batch posts per animation frame and at most one waits for the render worker, so a fast pan keeps only your latest display pending, and a <code>show</code> posts a pending one first. A <code>null</code> window uses each frame's own window at that frame. A colour frame takes no window, and <code>invert</code> inverts what is drawn, so a MONOCHROME1 frame, which draws minimum white, inverts to minimum black. <code>zoom</code> and <code>pan</code> are relative to fit, and <code>fit()</code> resets them.</p>
+    <p>A frame with its own VOI LUT keeps it. A window you set on that frame is refused, and the element receives an <code>error</code> event whose <code>detail.code</code> is <code>voi-lut-active</code>. <code>useFileVoiLut(false)</code> drops the file's table so your window applies. <code>imageToCanvas</code>, <code>canvasToImage</code> and <code>fitScale</code> read the camera the render worker last presented. For an overlay of your own, <code>pixelMap()</code> gives where the drawn image sits as an affine from image pixels to the element's CSS pixels, <code>onView</code> calls you each time that changes, and <code>imageToElement</code> and <code>elementToImage</code> convert points with one map. Image <code>(0, 0)</code> is the top-left corner of the first pixel, and the view adds no pointer, wheel or key listener, so your own shapes and pointer handling run on top unchanged. The map is null before the first frame and after <code>clear()</code>. A resize of the element or a change of the device pixel ratio refits and redraws once, keeping your zoom and pan.</p>
   </section>
 
   <section class="chapter" id="react">
@@ -607,6 +625,11 @@ pump?.enqueue({ kind: "ApplyPreset", preset: "lung" });   // sent on the next fr
 const checkpoint = pump?.checkpoint();                       // snapshot and slice index
 if (checkpoint) pump?.restore(checkpoint);</code></pre>
     <p>Outside React, <code>createViewportPump(session, options)</code> gives the same <code>ViewportPump</code> with <code>enqueue</code>, <code>start</code>, <code>stop</code>, <code>flushNow</code>, <code>checkpoint</code> and <code>restore</code>. <code>examples/viewer-react/src/App.tsx</code> is the boundary demo's mount.</p>
+    <p><code>OcelliStackView</code> draws a stack through <a href="#js-stack">the stack view</a>. It creates one view when it mounts and destroys it when it unmounts, and calls the view only when <code>entries</code> or <code>display</code> change by value or <code>index</code> changes. <code>viewRef</code> hands you the view for <code>prefetch</code> and <code>useFileVoiLut</code>. <code>useStackView(ref, { pool })</code> gives the same view in your own component. The <code>overlay</code> prop renders above the image into a layer that ignores the pointer unless a child sets <code>pointer-events: auto</code>, and receives the view's pixel map or <code>null</code>. <code>useStackPixelMap(view)</code> gives that map as state in your own component.</p>
+<pre><code>import { OcelliStackView } from "@ocelli/react";
+
+&lt;OcelliStackView pool={pool} entries={entries} index={index} display={display}
+  onShown={(result) =&gt; console.log(result.status)} /&gt;</code></pre>
   </section>
 
   <section class="chapter" id="rust-parse">

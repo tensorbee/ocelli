@@ -239,6 +239,10 @@ const config = tseslint.config(
       // record rather than for a bundle.
       "tools/bench/out/**",
       "corpus/**",
+      // F-304. The browser consumer template compiles only against the
+      // installed tarballs, so the runner type-checks it with its own pinned
+      // TypeScript in a temp directory outside the workspace.
+      "packages/core/browser/stack-consumer/**",
     ],
   },
   js.configs.recommended,

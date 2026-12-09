@@ -343,9 +343,12 @@ function decodeNamespace(): Record<string, unknown> {
 }
 
 /** Import one real decode worker into a stubbed realm and wrap it as a Worker. */
-async function realDecodeWorker(posted: unknown[]): Promise<Worker> {
+async function realDecodeWorker(
+  posted: unknown[],
+  namespace: () => Record<string, unknown> = decodeNamespace,
+): Promise<Worker> {
   vi.resetModules();
-  vi.doMock(DECODE_URL, () => decodeNamespace());
+  vi.doMock(DECODE_URL, () => namespace());
   const listeners: ((event: { data: unknown }) => void)[] = [];
   vi.stubGlobal("self", {
     onmessage: null,
@@ -737,5 +740,152 @@ describe("F-300 review pass 2 S2 and C1, every postStackFetch promise settles", 
     });
     pool.close();
     expect(await outcome).toEqual({ ok: false, refusal: { code: "aborted" } });
+  });
+});
+
+describe("F-302 AC6, releaseBodies() is the page-level purge of staged bodies", () => {
+  /** A decode worker with nothing staged: every release answers released false. */
+  function emptyWorker(): Worker & Recorded {
+    const listeners: ((event: { data: unknown }) => void)[] = [];
+    const worker = recordedWorker();
+    const post = (worker as unknown as { postMessage: (data: unknown) => void }).postMessage;
+    return Object.assign(worker, {
+      addEventListener: (type: string, listener: (event: { data: unknown }) => void) => {
+        if (type === "message") listeners.push(listener);
+      },
+      postMessage: (data: { kind: string; id: number }) => {
+        post(data);
+        if (data.kind !== "release") return;
+        setTimeout(() => listeners.forEach((listener) => listener({ data: { kind: "released", id: data.id, released: false } })), 0);
+      },
+    });
+  }
+
+  it("drops a body staged for two views' ports once, calling release_body, and a second call drops none", async () => {
+    const posted: unknown[] = [];
+    let releases = 0;
+    const real = await realDecodeWorker(posted, () => {
+      const namespace = decodeNamespace();
+      const release = namespace.release_body as () => number;
+      return {
+        ...namespace,
+        release_body: () => {
+          releases += 1;
+          return release();
+        },
+      };
+    });
+    const empty = emptyWorker();
+    vi.stubGlobal("fetch", async () => new Response("P10"));
+    const pool = openStackDecodePool({}, {
+      modules: MODULES,
+      decodeWorkers: 2,
+      decodeWorker: (index) => (index === 0 ? real : empty),
+    });
+    const linkA = connectStackRenderWorker(pool, recordedWorker());
+    const linkB = connectStackRenderWorker(pool, recordedWorker());
+    const source = { url: "https://viewer.test/files/a.dcm", frame: 0 };
+    expect((await postStackFetch(pool, 0, linkA, { id: 1, source, index: 0, epoch: 1 })).ok).toBe(true);
+    expect((await postStackFetch(pool, 0, linkB, { id: 2, source, index: 0, epoch: 1 })).ok).toBe(true);
+    // One body, served to both ports. Nothing has released it yet.
+    expect(releases).toBe(0);
+    expect(await pool.releaseBodies()).toBe(1);
+    expect(releases).toBe(1);
+    // Untagged: no port names it, so the body went whatever ports it served.
+    const sent = empty.messages.map((entry) => entry.data as Record<string, unknown>).filter((data) => data.kind === "release");
+    expect(sent).toHaveLength(1);
+    expect(Object.keys(sent[0] as object).sort()).toEqual(["id", "kind"]);
+    expect(await pool.releaseBodies()).toBe(0);
+    expect(releases).toBe(1);
+    pool.close();
+  });
+
+  it("a closed pool resolves 0 and posts nothing", async () => {
+    const worker = emptyWorker();
+    const pool = openStackDecodePool({}, { modules: MODULES, decodeWorkers: 1, decodeWorker: () => worker });
+    pool.close();
+    const before = worker.messages.length;
+    expect(await pool.releaseBodies()).toBe(0);
+    expect(worker.messages.length).toBe(before);
+  });
+
+  it("closing the pool with a release in flight resolves it with nothing counted", async () => {
+    const pool = openStackDecodePool({}, { modules: MODULES, decodeWorkers: 2, decodeWorker: () => recordedWorker() });
+    const pending = pool.releaseBodies();
+    pool.close();
+    expect(await pending).toBe(0);
+  });
+
+  it("a release-refused answer counts nothing, and a decode worker's trap settles its release", async () => {
+    const listeners: ((event: { data: unknown }) => void)[][] = [[], []];
+    const workers: (Worker & Recorded)[] = [];
+    const pool = openStackDecodePool({}, {
+      modules: MODULES,
+      decodeWorkers: 2,
+      decodeWorker: (index) => {
+        const worker = recordedWorker();
+        Object.assign(worker, {
+          addEventListener: (type: string, listener: (event: { data: unknown }) => void) => {
+            if (type === "message") listeners[index]?.push(listener);
+          },
+        });
+        workers.push(worker);
+        return worker;
+      },
+    });
+    const pending = pool.releaseBodies();
+    const ids = workers.map((worker) => (worker.messages.at(-1)?.data as { id: number }).id);
+    for (const listener of listeners[0] ?? []) listener({ data: { kind: "release-refused", id: ids[0], code: "UnknownOption" } });
+    // A snapshot: the respawned worker's listener joins the same list.
+    for (const listener of [...(listeners[1] ?? [])]) listener({ data: { kind: "trap", code: 1 } });
+    expect(await pending).toBe(0);
+    pool.close();
+  });
+});
+
+describe("F-302 S4, releaseBodies() aborts every view's fetch in flight", () => {
+  it("view A's fetch in flight resolves aborted, and nothing of the old study is staged afterwards", async () => {
+    const posted: unknown[] = [];
+    let stages = 0;
+    const real = await realDecodeWorker(posted, () => {
+      const namespace = decodeNamespace();
+      const stage = namespace.stage_part10 as (...args: unknown[]) => number;
+      return {
+        ...namespace,
+        stage_part10: (...args: unknown[]) => {
+          stages += 1;
+          return stage(...args);
+        },
+      };
+    });
+    let deliver: (response: Response) => void = () => undefined;
+    // The fetch honours its signal, as the browser's does.
+    vi.stubGlobal(
+      "fetch",
+      (_url: string, init: { signal?: AbortSignal }) =>
+        new Promise<Response>((resolve, reject) => {
+          deliver = resolve;
+          init.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+        }),
+    );
+    const pool = openStackDecodePool({}, { modules: MODULES, decodeWorkers: 1, decodeWorker: () => real });
+    const linkA = connectStackRenderWorker(pool, recordedWorker());
+    connectStackRenderWorker(pool, recordedWorker());
+    const outcome = postStackFetch(pool, 0, linkA, {
+      id: 1,
+      source: { url: "https://viewer.test/old/a.dcm", frame: 0 },
+      index: 0,
+      epoch: 1,
+    });
+    // No view names the purge: it is untagged, page level.
+    const bodies = pool.releaseBodies();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // A late response of the old study arrives after the purge.
+    deliver(new Response("P10"));
+    expect(await outcome).toEqual({ ok: false, refusal: { code: "aborted" } });
+    expect(await bodies).toBe(0);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(stages).toBe(0);
+    pool.close();
   });
 });

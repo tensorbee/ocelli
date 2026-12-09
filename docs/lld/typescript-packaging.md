@@ -14,6 +14,8 @@ What `@ocelli/core`, `@ocelli/wasm` and `@ocelli/react` publish, and what proves
 | `@ocelli/react` | The React binding | `@ocelli/core` at an exact version |
 
 `@ocelli/react` publishes the viewport pump, the hook and the host component.
+F-301 adds `useStackView` and `OcelliStackView` with its props type
+`OcelliStackViewProps`, the binding of `@ocelli/core`'s `createStackView`.
 `jsdom` and `@testing-library/react` are workspace devDependencies used by the
 component test. Neither is a dependency of the published package. `@ocelli/core`
 now also publishes F-021's
@@ -320,6 +322,64 @@ The browser proof,
 `node packages/core/browser/readme.mjs`, builds those files with Vite
 against local tarballs. It checks the real wasm load, the visible error
 when the request is aborted, and a bounded two-row QIDO response.
+
+### The browser consumer proof
+
+F-304. `node packages/core/browser/stack-consumer.mjs --floor` and
+`--corpus` show that an app outside the workspace draws a stack through the
+packed tarballs. The install, the static server and the temp directory
+lifecycle live in `packages/core/browser/consumer-kit.mjs`, which the README
+proof above shares.
+
+- **The template.** `packages/core/browser/stack-consumer/` is a React app
+  in the migration target's Split pattern: one `openStackDecodePool` of two
+  workers, two `OcelliStackView` panes sharing it and one `StackDisplay`. Its
+  `package.json` pins the target's toolchain exactly, Vite 8.4.0,
+  `@vitejs/plugin-react` 6.3.0, React and React DOM 18.3.1, TypeScript 7.0.2
+  and their React types, and the runner fills the three `@ocelli/*`
+  dependencies with tarball paths. It is outside every workspace
+  `tsconfig` and is ignored by ESLint, because it compiles only against the
+  installed tarballs. A trailing `frame=N` on a pane's URL is split off as
+  the 0-based `frame`, the target's `imageIdFor` rule.
+- **The layout.** The app builds at `base: '/app/'`. The runner copies
+  `node_modules/@ocelli/wasm/dist` to `/vendor/ocelli-wasm/` beside it, and
+  serves the files at `/files/`. Every response carries the policy read from
+  the `ocelli:csp` block above. Vite bundles both packaged workers from
+  `new URL(..., import.meta.url)` inside the installed `@ocelli/core` with no
+  configuration, and `vite dev` draws the same bytes with no
+  `optimizeDeps.exclude`. Dev mode runs without the policy, since Vite's
+  inline React refresh preamble needs `'unsafe-inline'`.
+- **Two comparisons.** Independent: sampled pixels equal values computed
+  from the file by the consumer's own dcmjs through HLD 18.1, PS3.3
+  C.11.2.1.2's LINEAR, the cornerstone3D 1024-wide ramp grey LINEAR draws
+  through for parity (`crates/ocelli-render/src/colour.rs`, `preset_index`)
+  and the mapping of `viewport.md`, and the RGB frame's hand values. Consistent: each
+  screenshot equals the bytes `crates/ocelli-wasm/tests/consumer_bytes.rs`
+  draws natively for the same file, frame and extent, over every pixel.
+- **What it refuses.** The template keeps the target's `skipLibCheck`, and a
+  second `tsc --noEmit --skipLibCheck false` checks the installed
+  declarations, so a `.d.ts` naming a workspace-only type fails. That run
+  also lists every file it read and refuses one whose real path is outside
+  the consumer directory, TypeScript's own library files aside, so a `paths`
+  mapping to the workspace fails. A recorder plugin the runner adds to `vite
+  build` lists every module id the main and worker bundles resolve and
+  refuses any whose real path is outside the consumer directory, apart from
+  a named list of Vite virtual ids. A `resolve.alias` to the workspace fails,
+  and so does one through a link inside the consumer that reaches another
+  checkout. The template renders under `StrictMode`, as the target's entry
+  does, so dev mode remounts each view on its host and a hook cleanup that no
+  longer destroys the view fails. Each refusal has a `--mutate` mode, and a
+  mutated run that passes exits 1. Every run executes the `--self-test`
+  arithmetic first and stops if it fails.
+- **The arm.** `examples/folder-viewer/tests/browser/workflow-gate.sh` runs
+  `--floor` in `viewer-browser-hosted`, which generates the three synthetic
+  files and checks each against its manifest digest, and `--corpus` in
+  `viewer-browser`, which adds the real CT. The run packs both release
+  modules, so it is not in `packages`.
+
+The RGB frame is the synthetic `sc_rgb_interleaved.dcm`. The corpus holds no
+real colour row, so this proof does not meet the backlog's "a real RGB
+frame".
 
 ### Why the consumer install is outside the workspace
 

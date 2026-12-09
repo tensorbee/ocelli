@@ -392,6 +392,29 @@ comparison stay outside it. The example adds no standing subject or
 threshold. Use separate native and built WASM resource controls to record
 peak live allocations.
 
+## Stack view cine and memory, F-301
+
+Two subjects, `stack_view.cine_rate` and `stack_view.worker_memory`, carry
+F-301's AC24 and AC25. Their driver is `node packages/core/browser/stack.mjs
+--cine` and `--memory`. `--cine` runs two 512 by 512 CSS views at ratio 2
+on one pool of 2 decode workers, 100 synthetic 512 by 512 CT frames and 100
+synthetic 128 by 128 PT frames, in four runs: both views on the CT series
+and one on each, each resident and cold with `prefetch` of the next four
+indices. It paces `show` on a 1000/30 ms due time at each animation frame,
+and prints per view the shows resolved in a 10 s window after a 1 s
+warm-up, the 50th and 95th percentile show-to-resolution latency and the
+long tasks over 50 ms. `--memory` reads every `cache.pressure` event on the
+host and checks `used` against a 131,072-byte budget, eight 64 by 64
+frames. For the memory half of AC25 the page starts the render worker
+through the view's `renderWorker` option and posts it `status`. The reply's
+`memoryBytes` is the render module's `memory.buffer.byteLength`, read after
+show 100 and after show 200, and the growth must be at most one frame's
+16,384 bytes.
+
+Both subjects are recorded only from the operator's equipped Mac batch. A
+Linux or headless run is a development diagnostic. It records no figure,
+and the story makes no performance claim from one.
+
 ## Timing is taken outside production code
 
 The obvious wasm implementation is a `#[wasm_bindgen] pub fn bench_mark()` in

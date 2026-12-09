@@ -207,6 +207,25 @@ numbers to the exported SEG's consecutive numbers. The same
 annotation history controls visit committed segmentation edits and
 marks in order.
 
+## Stack view, F-301
+
+| Feature | Tier A | Tier B | Tier C |
+|---------|--------|--------|--------|
+| `createStackView` drawing a stack into the caller's element | Degraded, fallback the CPU raster | Degraded, fallback the CPU raster | Available |
+| Colour invert on the stack route | Degraded, fallback the CPU raster | Degraded, fallback the CPU raster | Available |
+| `clearCpuCanvas` | Degraded, fallback the CPU raster | Degraded, fallback the CPU raster | Available |
+
+Every frame draws on the CPU raster whatever tier the session resolves, so
+the view resolves no tier and makes no GPU claim. Its `drawing` reads
+`"available"` with `route: "cpu"`, the route naming the fallback. Without
+`OffscreenCanvas`, a module worker or `transferControlToOffscreen` the view
+is unavailable on every tier: nothing is appended or started and every
+`show` is refused `no-offscreen-canvas`, never drawn some other way. A
+render worker that cannot start or bind, a closed pool or a page policy
+that refuses the worker included, makes the view unavailable the same way:
+its canvas is removed, `drawing` reads `"unavailable"` and every later
+`show` is refused `render-worker-unavailable`.
+
 ## Ownership of the remaining work
 
 | Work | Owner |

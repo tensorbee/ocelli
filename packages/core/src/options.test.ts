@@ -134,6 +134,10 @@ function optionTypeNames(): string[] {
     "RenderedSecondaryCapture",
     "StackFrameKey",
     "StackModuleUrls",
+    "StackDisplay",
+    "StackDisplay.pan",
+    "StackEntry",
+    "StackWindow",
   ]);
   const pattern = /export (?:interface|type) ([A-Za-z]*(?:Options|Request))\b/g;
   for (const name of readdirSync(SRC)) {
