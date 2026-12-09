@@ -2,7 +2,7 @@
 // The source's pixel spacing is (row 0.8, column 1.6), origin (0,0,0).
 // The SEG's is (row 1.6, column 0.8), origin (0.8,0.4,0). Its middle
 // column covers displayed column 1 in both rows, including index -0.25.
-/* global remoteStagedMeta, mprCell */
+/* global remoteStagedMeta, mprCell, SEG_STALE_WAIT_MS */
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -1747,6 +1747,92 @@ async function proveEditingMprLimit(page, fixture, tier, devices) {
   await canvasEquals(page, source);
 }
 
+// F-313 AC7 to AC9. The seg-stale wait's bound, reached through the armed
+// test flag that shortens it to one second, so no run holds for 30 seconds.
+// An edit's reply is held after the native commit while the slice changes.
+// AC8 changes the view state through the page's own field without aborting
+// the main signal, the way a path that only re-enters the pump does, and the
+// lapsed bound then asks again under the new key instead of naming a
+// refusal for the old one. AC7 lets the second bound lapse and observes the
+// named refusal with no wait standing. AC9 releases the reply and the
+// repaint at the edit's revision clears that refusal.
+async function editingStaleBound(url, binary, chromium, scratch) {
+  const folder = join(scratch, "stale-bound");
+  mkdirSync(folder);
+  writeEditingFixtures(folder, 267);
+  const browser = await chromium.launch({ headless: true, args: TIER_C_ARGS });
+  const armed = await startViewer(binary, { OCELLI_TEST_ARMING: "1" });
+  try {
+    const unarmed = await browser.newPage();
+    await unarmed.goto(url + "?ocelli-test-seg-stale-wait");
+    assert.equal(await unarmed.evaluate(() => SEG_STALE_WAIT_MS), 30000, "an unarmed page keeps the product bound");
+    await unarmed.close();
+    const page = await browser.newPage({ viewport: { width: 1550, height: 1000 } });
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.goto(armed.url + "?ocelli-test-seg-stale-wait");
+    assert.equal(await page.evaluate(() => SEG_STALE_WAIT_MS), 1000);
+    await page.locator("#folder").setInputFiles(folder);
+    await editingPixels(page);
+    await page.locator("#seg-editor summary").click();
+    await page.locator("#seg-edit-tool").selectOption("brush");
+    const brushAt = async ([x, y]) => {
+      const at = await page.evaluate(([column, row]) => imageToClient(viewports[activeCell], { x: column, y: row }), [x, y]);
+      await page.mouse.move(at.x, at.y);
+      await page.mouse.down();
+      await page.mouse.up();
+    };
+    const editReply = () => page.waitForResponse(response => new URL(response.url()).pathname === "/seg-edit");
+    const first = editReply();
+    await brushAt([2.5, 2.5]);
+    assert.ok((await first).ok());
+    await editingPixels(page, [7, 11, 12, 13, 17]);
+
+    let release, reportHeld;
+    const gate = new Promise(resolve => { release = resolve; });
+    const held = new Promise(resolve => { reportHeld = resolve; });
+    await page.route(new URL("seg-edit", armed.url).href, async route => {
+      const response = await route.fetch();
+      reportHeld(response.ok());
+      await gate;
+      await route.fulfill({ response });
+    }, { times: 1 });
+    try {
+      const landed = editReply();
+      await brushAt([0.5, 0.5]);
+      assert.equal(await held, true);
+      const refusal = (invert) => page.waitForResponse(response => new URL(response.url()).pathname === "/preview"
+        && response.headers()["x-ocelli-error"] === "seg-stale"
+        && (response.request().headers()["x-ocelli-invert"] === "1") === invert);
+      const plain = refusal(false);
+      await page.evaluate(() => document.activeElement?.blur());
+      await page.keyboard.press("ArrowRight");
+      await (await plain).finished();
+      await page.waitForFunction(() => viewports[activeCell].segStaleWait?.index === 1);
+      const inverted = refusal(true);
+      await page.evaluate(() => { viewports[activeCell].invert = true; });
+      await (await inverted).finished();
+      await page.waitForFunction(() => !viewports[activeCell].segStaleWait
+        && /seg-stale/u.test(document.getElementById("seg-edit-status").textContent));
+      assert.equal(await page.evaluate(() => viewports[activeCell].viewIndex), 1);
+      release();
+      assert.ok((await landed).ok());
+      await page.waitForFunction(() => {
+        const vp = viewports[activeCell];
+        return vp.paintedImage === currentImage(vp) && vp.paintedKey === cacheKey(currentImage(vp), vp);
+      });
+      assert.doesNotMatch(await page.locator("#seg-edit-status").textContent(), /seg-stale/u);
+    } finally {
+      release();
+    }
+    assert.deepEqual(errors, []);
+    return { bound: 1000, unarmedBound: 30000, namedRefusal: true, cleared: true };
+  } finally {
+    await browser.close();
+    await stopByPid(armed.pid);
+  }
+}
+
 async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = null, receipts = null) {
   const folder = join(scratch, "editing");
   mkdirSync(folder);
@@ -1823,6 +1909,53 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
       await page.waitForFunction(expected => viewports[activeCell].viewIndex === expected
         && viewports[activeCell].paintedImage === currentImage(viewports[activeCell]), index);
     };
+    // F-313. The shown slice is painted under the key the viewport names now,
+    // so a picture of a revision the session has left does not count.
+    const currentPaint = index => page.waitForFunction(expected => {
+      const vp = viewports[activeCell];
+      return vp.viewIndex === expected && vp.paintedImage === currentImage(vp)
+        && vp.paintedKey === cacheKey(currentImage(vp), vp);
+    }, index);
+    // F-313. The next edit is held until release, which forces a slice
+    // change into the window before the page adopts the new revision. By
+    // default the edit reaches the native session and commits there first,
+    // and only its reply is held. With `beforeCommit` the request itself is
+    // held, so a preview sent meanwhile is drawn at the old revision.
+    const holdEditReply = async (beforeCommit = false) => {
+      let release, reportHeld;
+      const gate = new Promise(resolve => { release = resolve; });
+      const held = new Promise(resolve => { reportHeld = resolve; });
+      await page.route(new URL("seg-edit", url).href, async route => {
+        if (beforeCommit) {
+          reportHeld(true);
+          await gate;
+        }
+        const response = await route.fetch();
+        if (!beforeCommit) {
+          reportHeld(response.ok());
+          await gate;
+        }
+        await route.fulfill({ response });
+      }, { times: 1 });
+      return { held, release };
+    };
+    // F-313. A seg-stale refusal of the preview is read in full, and the page
+    // has acted on it before a held reply is released: the pump is parked on
+    // the edit for the wanted index, or, without the retry, the editor notice
+    // names the refusal. This pins the refusal before the revision lands.
+    const staleRefusal = () => page.waitForResponse(response => new URL(response.url()).pathname === "/preview"
+      && response.headers()["x-ocelli-error"] === "seg-stale");
+    const refusalHandled = async (refused, index) => {
+      const response = await refused;
+      assert.equal(response.status(), 409);
+      await response.finished();
+      await page.waitForFunction(expected => viewports[activeCell].segStaleWait?.index === expected
+        || /seg-stale/u.test(document.getElementById("seg-edit-status").textContent), index);
+    };
+    const pressDuringEdit = async key => {
+      await page.evaluate(() => document.activeElement?.blur());
+      await page.keyboard.press(key);
+    };
 
     await page.locator("#tool-pan").click();
     await mouse([[2.5, 2.5], [2.8, 2.9]]);
@@ -1897,12 +2030,29 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
     const chosen = await gesture("select", [[2.5, 2.5]]);
     assert.equal(chosen.selected, 1);
     await page.locator("#seg-label").fill("Edited foreground");
+    // F-313 AC1. The next slice's preview still names the old revision while
+    // the reply is held, and the native session refuses it seg-stale. The
+    // slice is still painted at the edit's revision once the reply lands,
+    // and the refusal is not left as the editor's notice. A second slice
+    // change while the pump waits is not held up by the edit: its own
+    // preview goes out and is refused before the reply is released.
+    const heldLabel = await holdEditReply();
     const label = actionReply("label");
     await page.locator("#seg-label-apply").click();
+    assert.equal(await heldLabel.held, true);
+    const stalePreview = staleRefusal();
+    await pressDuringEdit("ArrowRight");
+    await refusalHandled(stalePreview, 1);
+    const staleNext = staleRefusal();
+    await pressDuringEdit("ArrowRight");
+    await refusalHandled(staleNext, 2);
+    heldLabel.release();
     assert.ok((await label).ok());
-    await editingPixels(page, all);
-
-    await step("ArrowRight", 1);
+    await currentPaint(2);
+    assert.doesNotMatch(await page.locator("#seg-edit-status").textContent(), /seg-stale/u);
+    await editingPixels(page);
+    await step("ArrowLeft", 1);
+    await currentPaint(1);
     await editingPixels(page);
     const polygon = await gesture("polygon", [[1.1, 1.1], [3.9, 1.1], [3.9, 3.9], [1.1, 3.9], [1.1, 1.1]]);
     assert.equal(polygon.changed, 9);
@@ -1929,7 +2079,25 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
       await page.locator("#seg-label-apply").click();
       assert.ok((await done).ok());
     };
-    await setSegment(17, "Retained white segment", "white");
+    // F-313 AC2. An edit from slice 0 is held before the native session
+    // commits it, so the return to slice 1 is drawn at the old revision. The
+    // landing reply redraws slice 1 at the edit's revision although the
+    // edit's own slice is no longer shown.
+    await step("ArrowLeft", 0);
+    await editingPixels(page, all);
+    const heldSegment = await holdEditReply(true);
+    await page.locator("#seg-segment").fill("17");
+    await page.locator("#seg-label").fill("Retained white segment");
+    await page.locator("#seg-colour").selectOption("white");
+    const named = actionReply("label");
+    await page.locator("#seg-label-apply").click();
+    assert.equal(await heldSegment.held, true);
+    await pressDuringEdit("ArrowRight");
+    await page.waitForFunction(() => viewports[activeCell].viewIndex === 1
+      && viewports[activeCell].paintedImage === currentImage(viewports[activeCell]));
+    heldSegment.release();
+    assert.ok((await named).ok());
+    await currentPaint(1);
     await page.locator("#seg-radius").fill("0.25");
     assert.equal((await gesture("brush", [[2.5, 2.5]])).changed, 1);
     await editingPixels(page, all);
@@ -2003,6 +2171,53 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
       }
     } finally {
       releaseReply();
+    }
+
+    // F-313 S1. A second cell of the same series in 1:1 display cannot edit,
+    // but its key names the session's revision, so an edit from the first
+    // cell redraws it at the new revision.
+    await page.locator("#tool-pan").click();
+    await tool.selectOption("");
+    await page.locator("#layout").click();
+    await page.locator('#layout-picker [aria-label="2 by 1"]').click();
+    await page.locator('.cell[data-cell="1"]').click();
+    await page.waitForFunction(() => activeCell === 1);
+    await page.locator("#series-list button", { hasText: "Editing series" }).click();
+    await page.waitForFunction(() => viewports[1].seriesKey === viewports[0].seriesKey
+      && viewports[1].paintedImage === currentImage(viewports[1]));
+    await page.locator("#one-to-one").click();
+    await page.waitForFunction(() => viewports[1].zoomMode === "one"
+      && viewports[1].paintedImage === currentImage(viewports[1]));
+    assert.equal(await page.locator("#seg-editor-limit").textContent(), "Leave 1:1 display to edit a segmentation.");
+    await page.locator('.cell[data-cell="0"]').click();
+    await page.waitForFunction(() => activeCell === 0);
+    await gesture("brush", [[2.5, 2.5]]);
+    await page.waitForFunction(() => {
+      const vp = viewports[1], key = cacheKey(currentImage(vp), vp);
+      return key.includes("\0edit:") && vp.paintedImage === currentImage(vp) && vp.paintedKey === key;
+    });
+
+    // F-313 N2. A pump parked on an in-flight edit does not hold up a
+    // replacement folder's first draw: the replacement aborts the main
+    // signal, which ends the wait before the edit's reply is released.
+    const third = join(scratch, "third");
+    mkdirSync(third);
+    writeEditingFixtures(third, 266);
+    const heldBrush = await holdEditReply();
+    try {
+      const brushed = actionReply("brush");
+      await mouse([[0.5, 0.5]]);
+      assert.equal(await heldBrush.held, true);
+      const refused = staleRefusal();
+      await pressDuringEdit("ArrowRight");
+      await refusalHandled(refused, 1);
+      await page.locator("#folder").setInputFiles(third);
+      await page.waitForFunction(() => viewports[0].seriesKey === "uid:2.25.266002"
+        && viewports[0].paintedImage === currentImage(viewports[0]));
+      heldBrush.release();
+      assert.ok((await brushed).ok());
+    } finally {
+      heldBrush.release();
     }
     assert.deepEqual(errors, []);
     return { editing: true, chronologicalUndoRedo: true, staleReplyDiscarded: true, exportedBytes: bytes.length,
@@ -2079,7 +2294,10 @@ async function main() {
       );
     } else if (tier) result = await mprOverlay(server.url, chromium, fixtures, tier);
     else if (editingTier) result = await editingWorkflow(server.url, chromium, scratch, editingTier, fixtures.acquired);
-    else if (process.argv.includes("--editing")) result = await editingWorkflow(server.url, chromium, scratch, "C", null, receipts);
+    else if (process.argv.includes("--editing")) {
+      result = await editingWorkflow(server.url, chromium, scratch, "C", null, receipts);
+      result.staleBound = await editingStaleBound(server.url, binary, chromium, scratch);
+    }
     else if (process.argv.includes("--rt-acquired")) {
       result = await acquiredRtOverlay(server.url, chromium, makeRtFixtures(scratch), receipts);
     } else if (process.argv.includes("--surface-acquired")) {

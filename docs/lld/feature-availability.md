@@ -207,6 +207,22 @@ numbers to the exported SEG's consecutive numbers. The same
 annotation history controls visit committed segmentation edits and
 marks in order.
 
+A slice change while an edit is in flight sends the new slice's preview
+under the revision the page still names. Once the native session has
+committed the edit, it refuses that preview `seg-stale`. The page
+waits for the edit to settle and asks once more under the revision the
+reply carries, once for each slice and view state. Navigation, a
+replacement folder or leaving the page ends the wait at once, and a
+wait longer than 30 seconds ends in the named refusal, unless the view
+state changed meanwhile, which asks again under the new key. A later
+repaint of that viewport under another key clears the refusal. When a reply's
+revision is adopted, the page redraws every shown viewport of the series
+whose preview can carry an edit revision, so a picture drawn at the old
+revision is replaced. That includes a second cell that cannot edit
+because it is in Linear, 1:1 or under a presentation state. Tile, MPR
+and remote cells never draw the edit. A second refusal is shown as a
+named notice (F-313).
+
 ## Ownership of the remaining work
 
 | Work | Owner |
