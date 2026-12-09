@@ -280,6 +280,75 @@ function multiValuedWindowInstance(uid) {
   ]);
 }
 
+// F-300 AC3 and AC19, PS3.3 C.7.5.1.1.2, C.11.1 and C.11.2.1.3.2. A 10 by
+// 15 unsigned MONOCHROME2 instance storing 0 to 149 in row-major order,
+// rescale 1 and 0, no window pair, and a Pixel Padding Range Limit with no
+// Pixel Padding Value, so the padding range cannot be read and the
+// automatic window refuses. The frame falls back to the range window,
+// centre 74.5 and width 149, LINEAR_EXACT: 0 takes ymin, and otherwise
+// y = ((x - 74.5) / 149 + 0.5) * 255 = x * 255 / 149, so 38 draws 65.03,
+// 73 draws 124.93, 100 draws 171.14 and 149 draws 255. Mirrors
+// `padding_limit_without_value_instance` of remote_independent.rs.
+function rangeWindowInstance(uid) {
+  const stored = Buffer.alloc(300);
+  for (let value = 0; value < 150; value++) stored.writeUInt16LE(value, value * 2);
+  const head = monoHead({ uid, photometric: "MONOCHROME2", columns: 10, rows: 15, representation: 0, slope: "1", intercept: "0", center: null, width: null, fn: null });
+  // Pixel Padding Range Limit (0028,0121) sits after Pixel Representation
+  // (0028,0103) and before the rescale pair, in ascending tag order.
+  head.splice(14, 0, shortEl(0x28, 0x121, "US", u16(149)));
+  return flatInstance(uid, [...head, longEl(0x7fe0, 0x10, "OW", stored)]);
+}
+
+// F-300 AC5 and AC19, PS3.3 C.11.1 and C.11.1.1.1. A 5 by 1 unsigned
+// instance storing 0, 2, 3, 5, 7 with a Modality LUT Sequence item, 16-bit
+// entries, first mapped 2, data 10, 20, 30, 40, so the modality values are
+// 10, 10, 20, 40, 40. Rescale slope 2 and intercept 7 sit beside it and
+// are ignored, HLD 18.1. Window 25/30 LINEAR_EXACT, PS3.3 C.11.2.1.3.2:
+// 10 <= 25 - 15 takes ymin 0, 20 draws ((20 - 25) / 30 + 0.5) * 255 = 85
+// and 40 draws (15 / 30 + 0.5) * 255 = 255. Indexing without subtracting
+// the first mapped value gives 10, 30, 40, 40, 40 and draws 0, 170, 255.
+function modalityLutInstance(uid) {
+  const stored = Buffer.alloc(10);
+  [0, 2, 3, 5, 7].forEach((value, at) => stored.writeUInt16LE(value, at * 2));
+  const item = (bytes) => {
+    const header = Buffer.alloc(8);
+    header.writeUInt16LE(0xfffe, 0); header.writeUInt16LE(0xe000, 2); header.writeUInt32LE(bytes.length, 4);
+    return Buffer.concat([header, bytes]);
+  };
+  return flatInstance(uid, [
+    ...monoHead({ uid, photometric: "MONOCHROME2", columns: 5, rows: 1, representation: 0, slope: "2", intercept: "7", center: "25", width: "30", fn: "LINEAR_EXACT" }),
+    longEl(0x28, 0x3000, "SQ", item(Buffer.concat([usWords(0x3002, [4, 2, 16]), usWords(0x3006, [10, 20, 30, 40])]))),
+    longEl(0x7fe0, 0x10, "OW", stored)
+  ]);
+}
+
+// F-300 AC9 and AC19, PS3.3 C.11.2. A 6 by 1 signed instance storing -3,
+// -2, -1, 0, 1, 2, rescale 1 and 0, Window 40/400 AND a VOI LUT Sequence
+// item, 8-bit entries, first mapped -2 (the SS word 0xFFFE), data 0, 85,
+// 170, 255. The item governs stage 2, so the decode module records window
+// source 5. The folder viewer's workers install no table, so the frame is
+// refused by the code voi-lut rather than drawn through the pair beside the
+// item through LINEAR. Mirrors
+// `voi_lut_instance` of remote_independent.rs.
+function voiLutInstance(uid) {
+  const stored = Buffer.alloc(12);
+  [-3, -2, -1, 0, 1, 2].forEach((value, at) => stored.writeInt16LE(value, at * 2));
+  const item = (bytes) => {
+    const header = Buffer.alloc(8);
+    header.writeUInt16LE(0xfffe, 0); header.writeUInt16LE(0xe000, 2); header.writeUInt32LE(bytes.length, 4);
+    return Buffer.concat([header, bytes]);
+  };
+  return flatInstance(uid, [
+    ...monoHead({ uid, photometric: "MONOCHROME2", columns: 6, rows: 1, representation: 1, slope: "1", intercept: "0", center: "40", width: "400", fn: null }),
+    longEl(0x28, 0x3010, "SQ", item(Buffer.concat([usWords(0x3002, [4, 0xfffe, 8]), usWords(0x3006, [0, 85, 170, 255])]))),
+    longEl(0x7fe0, 0x10, "OW", stored)
+  ]);
+}
+
+const RANGEWIN = "2.25.202112";
+const MODLUT = "2.25.202113";
+const VOILUT = "2.25.202114";
+
 const AUTOWIN = "2.25.202101";
 const MULTIVAL = "2.25.202102";
 const LEXACT = "2.25.202103";
@@ -716,7 +785,9 @@ async function main() {
       { uid: MONO2, part10: windowedMonoInstance(MONO2, "MONOCHROME2") }, { uid: SLOPE2, part10: slopeTwoInstance(SLOPE2) },
       { uid: BROKEN_RLE, part10: brokenRleInstance(BROKEN_RLE) },
       { uid: SHUTTER_MONO1, part10: windowedMonoInstance(SHUTTER_MONO1, "MONOCHROME1", rectangularShutter(2, 4, 1, 1)) },
-      { uid: SHUTTER_PALETTE, part10: paletteInstance(SHUTTER_PALETTE, rectangularShutter(1, 1, 2, 2)) }] });
+      { uid: SHUTTER_PALETTE, part10: paletteInstance(SHUTTER_PALETTE, rectangularShutter(1, 1, 2, 2)) },
+      { uid: RANGEWIN, part10: rangeWindowInstance(RANGEWIN) }, { uid: MODLUT, part10: modalityLutInstance(MODLUT) },
+      { uid: VOILUT, part10: voiLutInstance(VOILUT) }] });
   const nativePort = await freePort();
   let viewer, browser, proxy;
   const observations = [];
@@ -1505,6 +1576,33 @@ async function main() {
         assert.deepEqual(slope.map((rgba) => rgba[0]), [128, 153],
           "the slope 2 modality values 40 and 80 draw 128 and 153");
         console.log("AC2: the slope 2 instance draws 128 and 153 through the rescale, read in the browser");
+        // F-300 AC19. The folder viewer's workers admit window source 3
+        // and draw the range window's hand bytes.
+        await showOn(wpage, RANGEWIN);
+        assert.equal(await wpage.evaluate(() => remoteOwner.publishedFacts.windowSource), 3,
+          "the refused automatic window records the range window");
+        const ranged = await gridOn(wpage, 10, 15, [[0, 0], [8, 3], [3, 7], [0, 10], [9, 14]]);
+        assert.deepEqual(ranged.map((rgba) => rgba[0]), [0, 65, 125, 171, 255],
+          "the range window's LINEAR_EXACT bytes at stored 0, 38, 73, 100, 149");
+        console.log("F-300 AC19: the range window frame draws 0, 65, 125, 171, 255, read in the browser");
+        // A Modality LUT Sequence is stage 1 on the decode route.
+        await showOn(wpage, MODLUT);
+        const lutted = await gridOn(wpage, 5, 1, [[0, 0], [1, 0], [2, 0], [3, 0], [4, 0]]);
+        assert.deepEqual(lutted.map((rgba) => rgba[0]), [0, 0, 85, 255, 255],
+          "the Modality LUT values 10, 10, 20, 40, 40 through window 25/30 LINEAR_EXACT");
+        console.log("F-300 AC19: the Modality LUT frame draws 0, 0, 85, 255, 255, read in the browser");
+        // A VOI LUT Sequence item governs stage 2. These workers install no
+        // table, so the frame is refused by its existing voi-lut name and
+        // never drawn through the window pair beside the item, plan item 9.
+        await wpage.click("#remote-local");
+        await state(wpage, IDLE);
+        await wpage.locator("#remote-list button", { hasText: VOILUT }).click();
+        await state(wpage, FETCHED);
+        await wpage.click("#remote-display");
+        await state(wpage, "The remote frame could not be decoded. Code voi-lut.");
+        assert.notEqual(await wpage.evaluate(() => remoteOwner?.publishedFacts?.windowSource ?? null), 5,
+          "no window source 5 frame was published");
+        console.log("F-300 AC19: the VOI LUT frame is refused with the code voi-lut, read in the browser");
         await wpage.close();
       }
 

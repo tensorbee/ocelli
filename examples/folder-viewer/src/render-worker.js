@@ -1307,8 +1307,11 @@ function validateFacts(facts) {
     (facts.invert !== 0 && facts.invert !== 1) ||
     // 2 is the image's own window refused, the local route's window refusal
     // with the no-window disposition. The page applies a request window to
-    // the transferred samples, so the code is admitted here.
-    (facts.windowSource !== 0 && facts.windowSource !== 1 && facts.windowSource !== 2) ||
+    // the transferred samples, so the code is admitted here. F-300: 3 is
+    // the range window, drawn like any other record window. 5 is a VOI LUT
+    // Sequence item, refused by name in `commitHeld`. 4 is F-303's.
+    (facts.windowSource !== 0 && facts.windowSource !== 1 && facts.windowSource !== 2
+      && facts.windowSource !== 3 && facts.windowSource !== 5) ||
     !Number.isSafeInteger(facts.windowIndex) ||
     facts.windowIndex < 0 ||
     facts.windowIndex > U32_MAX ||
@@ -1367,7 +1370,7 @@ function replyRefusal(id, error) {
   }
   let code = "decode";
   if (error === "staged" || error === "attribute" || error === "frame" || error === "capture-unsettled" ||
-      WAVEFORM_CODES.has(error)) {
+      error === "voi-lut" || WAVEFORM_CODES.has(error)) {
     code = error;
   } else if (error instanceof errorModule.OcelliError) {
     code = error.code;
@@ -1944,6 +1947,12 @@ function commitHeld(held, factsMessage, miss) {
   const aspect = validateAspect(factsMessage.aspect, held.frame);
   if (facts.sampleLen !== held.meta.bytes) {
     throw "attribute";
+  }
+  // F-300. A VOI LUT Sequence item governs this frame's stage 2, and this
+  // worker installs no table. Refused by name before the commit, so the
+  // frame is never drawn through a window that is not its own.
+  if (facts.windowSource === 5) {
+    throw "voi-lut";
   }
   if (!sourceReady) {
     const keys = [];

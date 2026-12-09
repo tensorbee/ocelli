@@ -647,9 +647,9 @@ describe("F-300 review pass 2 S2 and C1, every postStackFetch promise settles", 
       epoch: 1,
     });
     await vi.waitFor(() => expect(posted).toHaveLength(0));
-    // F-302's releaseBodies() sends release with its own id, here the same one.
+    // F-302's releaseBodies() will send release with its own id, here the same one.
     real.postMessage({ kind: "release", id: 5, stray: true });
-    await vi.waitFor(() => expect(posted).toContainEqual(expect.objectContaining({ id: 5, code: "UnknownOption" })));
+    await vi.waitFor(() => expect(posted).toContainEqual(expect.objectContaining({ kind: "release-refused", id: 5, code: "UnknownOption" })));
     deliver(new Response("P10"));
     expect(await outcome).toMatchObject({ ok: true });
     pool.close();

@@ -8,7 +8,7 @@ use ocelli_folder_viewer::{
     AutoSource, FrameRequest, preview_first_frame, preview_frame, window_preset_from_token,
 };
 use ocelli_viewport::boundary::{VOI_FUNCTION_LINEAR, VOI_FUNCTION_LINEAR_EXACT};
-use ocelli_wasm::remote::{AUTO_WINDOW_INDEX, REFUSED_AUTO_WINDOW_SOURCE, StagedDecode};
+use ocelli_wasm::remote::{AUTO_WINDOW_INDEX, RANGE_WINDOW_SOURCE, StagedDecode};
 
 const STUDY: &str = "2.25.202001";
 const SERIES: &str = "2.25.202002";
@@ -192,8 +192,7 @@ fn the_two_routes_apply_one_automatic_window_to_a_padded_instance() {
 /// so no range is named. Same shape as `padded_instance`, 15 by 10 pixels
 /// storing 0 to 149, rescale slope 1 and intercept 0. Its Modality is CT,
 /// PS3.3 C.7.3.1.1, the one eligibility the preset branches need, so the
-/// preset case below and the browser's preset case resolve the Soft tissue
-/// preset against this instance.
+/// preset case below resolves the Soft tissue preset against this instance.
 fn padding_unreadable_instance() -> Vec<u8> {
     let meta = [
         el(2, 1, "OB", vec![0, 1]),
@@ -309,10 +308,9 @@ fn an_unmasked_instance_allocates_no_mask_wire() {
 /// Both routes refuse only the image's own automatic window when the
 /// padding attributes cannot be read, PS3.3 C.7.5.1.1.2. The local route
 /// refuses with its window error and keeps the frame, F-227's padding
-/// rule. The remote route's record names the same refusal with
-/// `window_source` 2, the record's refused automatic-window source, and
-/// still transfers the samples, so a window the page sends can draw the
-/// frame.
+/// rule. The remote route's record falls back to the range window,
+/// `window_source` 3, F-300 AC3, and still transfers the samples, so a
+/// window the page sends can also draw the frame.
 #[test]
 fn the_two_routes_refuse_only_the_automatic_window_when_the_padding_is_unreadable() {
     let file = padding_unreadable_instance();
@@ -325,12 +323,20 @@ fn the_two_routes_refuse_only_the_automatic_window_when_the_padding_is_unreadabl
     let route = decoded_remote(&file);
     let facts = route.facts();
     assert_eq!(facts.len(), 76);
-    assert_eq!(f32::from_bits(u32_at(facts, 20)).to_bits(), 0, "no centre");
-    assert_eq!(f32::from_bits(u32_at(facts, 24)).to_bits(), 0, "no width");
+    // F-300 AC3. The refused automatic window falls back to the range
+    // window over the post-modality values 0 to 149, PS3.3 C.11.1:
+    // width = 149 - 0 = 149, centre = 0 + 149 / 2 = 74.5, LINEAR_EXACT.
+    assert_eq!(u32_at(facts, 20), 0x4295_0000, "range centre 74.5");
+    assert_eq!(u32_at(facts, 24), 0x4315_0000, "range width 149");
+    assert_eq!(
+        u32_at(facts, 28),
+        u32::from(VOI_FUNCTION_LINEAR_EXACT),
+        "LINEAR_EXACT"
+    );
     assert_eq!(
         u32_at(facts, 36),
-        REFUSED_AUTO_WINDOW_SOURCE,
-        "the image's own window refused"
+        RANGE_WINDOW_SOURCE,
+        "the image's own window refused, the range window recorded"
     );
     assert_eq!(u32_at(facts, 40), AUTO_WINDOW_INDEX, "no stored pair");
     // The samples still transfer: all 150 stored values, 0 to 149 as f32.
@@ -397,8 +403,8 @@ fn a_request_window_draws_measured_equal_bytes_over_the_padding_unreadable_insta
     let facts = route.facts();
     assert_eq!(
         u32_at(facts, 36),
-        REFUSED_AUTO_WINDOW_SOURCE,
-        "the record carries the refusal, the request window still draws"
+        RANGE_WINDOW_SOURCE,
+        "the record carries the range window, a request window still draws"
     );
     // The transferred samples through the decode route's real draw at the
     // requested pair, the route's own quantizer, never a restated one.

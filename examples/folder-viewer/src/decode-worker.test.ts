@@ -579,6 +579,39 @@ describe("the decode worker's staged decode path", () => {
     });
   });
 
+  it("admits the range window source and relays its LINEAR_EXACT window, F-300", async () => {
+    // F-300 AC3's record: window_source 3, centre 74.5, width 149,
+    // window_fn 1 (LINEAR_EXACT) and the automatic index.
+    const fixture = makeGlue({
+      factsRecord: factsRecordBytes({
+        windowSource: 3,
+        windowCenter: 74.5,
+        windowWidth: 149,
+        windowFn: 1,
+        windowIndex: 0xffff_ffff,
+      }),
+    });
+    const { realm, portCalls } = await bootStaged(fixture);
+    send(realm, { kind: "decode", generation: 1, id: 2, frame: 0, ...DECODE_IDENTITY });
+    const reply = await waitReply(2, "facts");
+    expect(reply.facts).toMatchObject({ windowSource: 3, windowCenter: 74.5, windowWidth: 149, windowFn: 1 });
+    expect(portCalls).toHaveLength(2);
+  });
+
+  it("refuses a VOI LUT item's frame by its voi-lut name and posts nothing, F-300", async () => {
+    // F-300 plan item 9: window_source 5 is a VOI LUT Sequence item
+    // governing stage 2. These workers install no table, so the frame is
+    // refused under the existing voi-lut name, never drawn through a window.
+    const fixture = makeGlue({
+      factsRecord: factsRecordBytes({ windowSource: 5, windowCenter: 0, windowWidth: 0, windowIndex: 0xffff_ffff }),
+    });
+    const { realm, portCalls } = await bootStaged(fixture);
+    selfPosts = [];
+    send(realm, { kind: "decode", generation: 1, id: 2, frame: 0, ...DECODE_IDENTITY });
+    expect(await waitRefusal("voi-lut")).toMatchObject({ id: 2 });
+    expect(portCalls).toHaveLength(0);
+  });
+
   it("maps the presentation notice code to the plain facts token, F-247", async () => {
     // Code 1 is the absent shutter display value, C.7.6.11's undefined
     // case, and the facts object carries it as the plain token string.
@@ -813,9 +846,11 @@ describe("the decode worker's refusals", () => {
       { windowCenter: NaN },
       { windowFn: 5 },
       { invert: 2 },
-      // window_source 2 is admitted since AC36, so the first refused source
-      // is 3.
-      { windowSource: 3 },
+      // window_source 2 is admitted since AC36 and 3 since F-300. 5 is
+      // refused by its own name, so the attribute refusals are 4, F-303's
+      // percentile window, and 6, the first code past the vocabulary.
+      { windowSource: 4 },
+      { windowSource: 6 },
       { icc: 3 },
       { icc: 2, iccKind: 0 },
       { icc: 0, iccKind: 9 },

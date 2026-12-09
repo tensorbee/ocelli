@@ -652,13 +652,24 @@ function parseFactsRecord(record) {
     // 2 is the image's own window refused, the local route's window refusal
     // with the no-window disposition. The samples still transfer and the
     // page applies a request window to them, so the code is admitted.
-    windowSource > 2 ||
+    // F-300. 3 is the range window, a computed LINEAR_EXACT window over
+    // the frame's post-modality extremes, admitted and drawn like any
+    // record window. 5 is a VOI LUT Sequence item, refused by name below.
+    // 4 is reserved for F-303's percentile window and stays refused here.
+    (windowSource > 3 && windowSource !== 5) ||
     icc > 2 ||
     (icc === 2 ? iccKind < ICC_KIND_MIN || iccKind > ICC_KIND_MAX : iccKind !== 0) ||
     parseCount === 0 ||
     presentationCode >= PRESENTATION_TOKENS.length
   ) {
     throw "attribute";
+  }
+  // F-300. A VOI LUT Sequence item governs this frame's stage 2. These
+  // workers keep no table install, so the frame is refused by its existing
+  // name rather than drawn through a window that is not its own. The
+  // package's stack workers draw it through its table.
+  if (windowSource === 5) {
+    throw "voi-lut";
   }
   return {
     kind,

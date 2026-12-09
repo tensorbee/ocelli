@@ -108,7 +108,10 @@ VOLUME_PKG = ROOT / "crates" / "ocelli-wasm" / "pkg-volume"
 # first masked decode of the staged instance, and the last decode's wire
 # length, 0 for an unmasked frame. F-299 adds Part 10 by URL's two: the
 # stage of one whole Part 10 object and the staged identity triple the
-# worker reads back when the file supplied it.
+# worker reads back when the file supplied it. F-300 adds four: the window
+# rules with their final five-parameter shape, the staged instance's
+# Modality as text, and the VOI LUT item wire's address and length, the
+# length 0 for a frame that carries no item.
 DECODE_EXPORTS = (
     "install_panic_hook",
     "ocelli_version",
@@ -121,6 +124,10 @@ DECODE_EXPORTS = (
     "mask_len",
     "stage_part10",
     "staged_identity",
+    "set_window_rules",
+    "stage_modality",
+    "voi_lut_ptr",
+    "voi_lut_len",
 )
 DECODE_ABSENT = ("attachOffscreenCanvas",)
 RITK_VENDOR = ROOT / "vendor" / "ritk-codecs-0.6.0"
@@ -1004,6 +1011,9 @@ VOLUME_EXPORTS = (
     # because the session surface is render-worker implies and the volume
     # feature does not name video-worker.
     "accept_presentation_mask",
+    # F-300's VOI LUT item accept, compiled into the volume build for the
+    # same reason as the mask accept beside it.
+    "accept_voi_lut",
     # The panic surface every worker carries.
     "install_panic_hook",
     "ocelli_version",

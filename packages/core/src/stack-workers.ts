@@ -401,6 +401,7 @@ function listen(state: PoolState, index: number, worker: Worker): void {
     } else if (data.kind === "trap") {
       replaceTrapped(state, index, data);
     }
+    // staged, decoded, released, release-refused, stage-refused and decode-refused answer messages no pool function sends yet, so they are ignored here. F-302's releaseBodies() will read released and release-refused.
   });
 }
 

@@ -1163,9 +1163,12 @@ describe("the render worker's commit path", () => {
       { ...FACTS, windowFn: 3 },
       { ...FACTS, invert: 2 },
       { ...FACTS, windowSource: 7 },
-      // The boundary itself, not only a far value: the facts check admits
-      // 0, 1 and 2 and refuses 3, the first code past the admitted set.
-      { ...FACTS, windowSource: 3 },
+      // The boundaries themselves, not only a far value: the facts check
+      // admits 0, 1, 2 and 3 since F-300, refuses 5 by its own name in the
+      // commit, and refuses 4, F-303's code, and 6, the first code past the
+      // vocabulary, as attributes.
+      { ...FACTS, windowSource: 4 },
+      { ...FACTS, windowSource: 6 },
       { ...FACTS, icc: 3 },
       { ...FACTS, icc: 2, iccKind: 0 },
       { ...FACTS, icc: 0, iccKind: 9 },
@@ -1194,7 +1197,7 @@ describe("the render worker's commit path", () => {
     // route's window refusal with the no-window disposition, centre 0 and
     // width 0. The samples still transfer and the page applies a request
     // window to them, so the check admits the code and the relay carries
-    // the record's fields whole. 3 and above stay refused.
+    // the record's fields whole.
     const fixture = makeGlue();
     const { realm, port } = await bootReady(fixture);
     const intent = await showMiss(realm, 2, 0, 1);
@@ -1205,6 +1208,35 @@ describe("the render worker's commit path", () => {
       windowCenter: 0,
       windowWidth: 0,
     });
+  });
+
+  it("admits the range window source and commits its frame, F-300", async () => {
+    // F-300 AC3's record, window_source 3, the LINEAR_EXACT range window.
+    const fixture = makeGlue();
+    const { realm, port } = await bootReady(fixture);
+    const intent = await showMiss(realm, 2, 0, 1);
+    const relay = await deliverDecode(port, 2, intent, 0,
+      { ...FACTS, windowSource: 3, windowCenter: 74.5, windowWidth: 149, windowFn: 1, windowIndex: 0xffffffff });
+    expect(relay.facts).toMatchObject({ windowSource: 3, windowCenter: 74.5, windowWidth: 149, windowFn: 1 });
+    expect(fixture.commits).toHaveLength(1);
+  });
+
+  it("refuses a VOI LUT item's frame by its voi-lut name before any commit, F-300", async () => {
+    // F-300 plan item 9: window_source 5 is a VOI LUT Sequence item
+    // governing stage 2, and this worker installs no table. The frame is
+    // refused by name before the commit and keeps no record, so a later
+    // show of it misses again rather than drawing it through a window.
+    const fixture = makeGlue();
+    const { realm, port } = await bootReady(fixture);
+    const intent = await showMiss(realm, 2, 0, 1);
+    sendPort(port, frameMessage(0));
+    sendPort(port, factsMessage(2 * intent + 1, 0,
+      { ...FACTS, windowSource: 5, windowCenter: 0, windowWidth: 0, windowIndex: 0xffffffff }));
+    expect(await waitRefusal("voi-lut", 2)).toMatchObject({ id: 2 });
+    expect(fixture.commits).toHaveLength(0);
+    expect(fixture.calls.some((call) => call.startsWith("publishCpu"))).toBe(false);
+    send(realm, { kind: "show", id: 3, generation: 1, frame: 0 });
+    expect(await waitReply(3, "status")).toMatchObject({ ok: true, resident: false, frame: 0 });
   });
 
   it("refuses a frame whose transfer length contradicts its handoff meta before any export", async () => {
