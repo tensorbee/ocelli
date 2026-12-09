@@ -755,7 +755,7 @@ _S46 to S55, 8 stories, 52 engineer-weeks._
 
 One viewer exposes every developed user-facing library feature through real workflows, with explicit tier limits and measured or source-qualified cornerstone3D parity. S47 to S50 are the next four implementation waves, not a measured calendar forecast.
 
-_S47 to S51, 32 stories, 123 engineer-weeks._
+_S47 to S54, 34 stories, 129 engineer-weeks._
 
 #### Sprint S47
 
@@ -850,11 +850,11 @@ _S47 to S51, 32 stories, 123 engineer-weeks._
 
 dicom-tools-demo's viewer runs on Ocelli instead of cornerstone-core 2.6.1 with complete feature parity, and @ocelli/wasm, @ocelli/core and @ocelli/react 0.1 publish to npm through /release. Ordered ahead of Phase 1.5 by the operator on 2026-12-02 and replanned at the S51 close on 2026-12-08.
 
-_S52 to S53, 12 stories, 18 engineer-weeks._
+_S52 to S53, 13 stories, 19 engineer-weeks._
 
 #### Sprint S52
 
-**Goal**: First release on npm only: docs/RELEASE.md and /release amended so the first 0.x release publishes @ocelli/wasm, @ocelli/core and @ocelli/react to npm and defers the crates.io publish, with the packages gate and release preflight following the amended list, Part 10 by URL: @ocelli/core loads a Part 10 file from any same-origin URL on the browser decode route, with study, series and instance UIDs optional, as the legacy wado-image-loader's wadouri scheme does, Shipped workers and image facts: the decode and render workers ship in the @ocelli/core package, a typed public facts record reports what a loaded image is, and Modality LUT Sequence, VOI LUT Sequence and a refused automatic window display as the legacy loader displays them, StackViewport drawing into the caller's element, and its React binding: enable and disable on an element, show image N, VOI, invert, zoom, pan, fit and resize, image to canvas transforms and their inverse, rows and columns, clear, two viewports sharing one display state, and cine at 30 fps measured, Single-frame eviction exported from @ocelli/core, and cache purge documented, for an app that clears its cache on study change and sign-out, PET percentile window computed in the worker, as the migration target computes it today, with a hand-computed fixture, Browser consumer proof outside the workspace: installed tarballs, a same-origin Content Security Policy, and a real CT and a real RGB frame loaded by URL and drawn into a StackViewport, Overlay surface for apps, option A: a public pixel map of image to element transforms and its inverse, a change notice on every display change, and a layer above the canvas, so the app's own shape editors, pointer handling and hit-testing run unchanged on an Ocelli viewport, Migration guide from cornerstone-core 2.6.1: every legacy cornerstone call and image field the migration target uses mapped to its Ocelli call, with a worked example, Platform-aware corpus decode digests: corpus/decode-digests.tsv records the platform and the imagecodecs version beside each lossy row's decode digest, lossless rows stay one exact digest on every platform, and Linux x86_64 carries its own reviewed digest for each of the sixteen lossy JPEG 2000, HTJ2K and JPEG XL rows instead of a standing exception, with the Mac arm64 digests unchanged and authoritative for the equipped verification.
+**Goal**: First release on npm only: docs/RELEASE.md and /release amended so the first 0.x release publishes @ocelli/wasm, @ocelli/core and @ocelli/react to npm and defers the crates.io publish, with the packages gate and release preflight following the amended list, Part 10 by URL: @ocelli/core loads a Part 10 file from any same-origin URL on the browser decode route, with study, series and instance UIDs optional, as the legacy wado-image-loader's wadouri scheme does, Shipped workers and image facts: the decode and render workers ship in the @ocelli/core package, a typed public facts record reports what a loaded image is, and Modality LUT Sequence, VOI LUT Sequence and a refused automatic window display as the legacy loader displays them, StackViewport drawing into the caller's element, and its React binding: enable and disable on an element, show image N, VOI, invert, zoom, pan, fit and resize, image to canvas transforms and their inverse, rows and columns, clear, two viewports sharing one display state, and cine at 30 fps measured, Single-frame eviction exported from @ocelli/core, and cache purge documented, for an app that clears its cache on study change and sign-out, PET percentile window computed in the worker, as the migration target computes it today, with a hand-computed fixture, Browser consumer proof outside the workspace: installed tarballs, a same-origin Content Security Policy, and a real CT and a real RGB frame loaded by URL and drawn into a StackViewport, Overlay surface for apps, option A: a public pixel map of image to element transforms and its inverse, a change notice on every display change, and a layer above the canvas, so the app's own shape editors, pointer handling and hit-testing run unchanged on an Ocelli viewport, Migration guide from cornerstone-core 2.6.1: every legacy cornerstone call and image field the migration target uses mapped to its Ocelli call, with a worked example, Platform-aware corpus decode digests: corpus/decode-digests.tsv records the platform and the imagecodecs version beside each lossy row's decode digest, lossless rows stay one exact digest on every platform, and Linux x86_64 carries its own reviewed digest for each of the sixteen lossy JPEG 2000, HTJ2K and JPEG XL rows instead of a standing exception, with the Mac arm64 digests unchanged and authoritative for the equipped verification, Capability-based equipped verification: gate --sprint and gate --all run on any host that has a physical GPU adapter, the approved Chrome version and the corpus, with native video as a declared per-host capability, so the VideoToolbox receipts run where a native backend exists and report unavailable by name elsewhere, recorded as a deviation and a WORKFLOW.md change.
 
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
@@ -868,6 +868,7 @@ _S52 to S53, 12 stories, 18 engineer-weeks._
 | F-305 | E17.12 | Overlay surface for apps, option A: a public pixel map of image to element transforms and its inverse, a change notice on every display change, and a layer above the canvas, so the app's own shape editors, pointer handling and hit-testing run unchanged on an Ocelli viewport | All | 1w |
 | F-306 | E17.13 | Migration guide from cornerstone-core 2.6.1: every legacy cornerstone call and image field the migration target uses mapped to its Ocelli call, with a worked example | TS | 1w |
 | F-309 | E2.9 | Platform-aware corpus decode digests: corpus/decode-digests.tsv records the platform and the imagecodecs version beside each lossy row's decode digest, lossless rows stay one exact digest on every platform, and Linux x86_64 carries its own reviewed digest for each of the sixteen lossy JPEG 2000, HTJ2K and JPEG XL rows instead of a standing exception, with the Mac arm64 digests unchanged and authoritative for the equipped verification | Test | 1w |
+| F-310 | E38.81 | Capability-based equipped verification: gate --sprint and gate --all run on any host that has a physical GPU adapter, the approved Chrome version and the corpus, with native video as a declared per-host capability, so the VideoToolbox receipts run where a native backend exists and report unavailable by name elsewhere, recorded as a deviation and a WORKFLOW.md change | Build | 1w |
 
 #### Sprint S53
 
@@ -880,12 +881,14 @@ _S52 to S53, 12 stories, 18 engineer-weeks._
 
 #### Sprint S54
 
-**Goal**: Adaptive per-LOD sample count with opacity correction, Residency budget, prefetch and eviction policy.
+**Goal**: Adaptive per-LOD sample count with opacity correction, Residency budget, prefetch and eviction policy, Linux native video backend for the folder viewer: H.264 and HEVC decoded through a hardware decode API behind the same native video ABI the VideoToolbox backend implements, under a licence the licence gate accepts, with its own equipped receipts on a Linux host, Windows native video backend for the folder viewer: H.264 and HEVC decoded through Media Foundation behind the same native video ABI the VideoToolbox backend implements, with its own equipped receipts on a Windows host.
 
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
 | F-121 | E30.3 | Adaptive per-LOD sample count with opacity correction | Rust | 8w |
 | F-122 | E30.4 | Residency budget, prefetch and eviction policy | Rust | 8w |
+| F-311 | E4.16 | Linux native video backend for the folder viewer: H.264 and HEVC decoded through a hardware decode API behind the same native video ABI the VideoToolbox backend implements, under a licence the licence gate accepts, with its own equipped receipts on a Linux host | Rust | 3w |
+| F-312 | E4.17 | Windows native video backend for the folder viewer: H.264 and HEVC decoded through Media Foundation behind the same native video ABI the VideoToolbox backend implements, with its own equipped receipts on a Windows host | Rust | 3w |
 
 #### Sprint S55
 

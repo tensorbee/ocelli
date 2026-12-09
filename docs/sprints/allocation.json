@@ -6805,6 +6805,59 @@
       "depends_eids": [],
       "depends_fids": [],
       "notes": "Filed by the operator's ruling on 2026-12-08 when the S52 development host moved to Linux. scripts/corpus_check.py --decode-digests compares one digest per file, recorded from Python imagecodecs on the Mac's arm64 build. On Linux x86_64 with the same imagecodecs 2026.10.10 and matching input files, syntax/j2k_lossy.dcm, j2k_lossy_empty_bot.dcm, htj2k_lossy.dcm, htj2k_lossy_empty_bot.dcm, jpegxl_lossy.dcm, jpegxl_lossy_empty_bot.dcm and jpegxl_xyb_rgb8.dcm decode to different bytes, so gate corpus fails on exactly those seven rows. Ocelli's decoders are not involved. Until this lands, corpus/decode-digests.tsv is not edited, the Mac digests stay authoritative, and a Linux gate corpus run is never recorded as passing. Placed in S52 ahead of every other S52 story by the operator on 2026-12-08, because without it no S52 story can complete on the Linux host: verify_ledger.py assert refuses corpus=fail and a Linux corpus run may not be recorded as pass. Estimate is provisional."
+    },
+    {
+      "fid": "F-310",
+      "eid": "E38.81",
+      "phase": "P1",
+      "epic": "E38 Showcase viewer",
+      "epic_key": "E38",
+      "story": "Capability-based equipped verification: gate --sprint and gate --all run on any host that has a physical GPU adapter, the approved Chrome version and the corpus, with native video as a declared per-host capability, so the VideoToolbox receipts run where a native backend exists and report unavailable by name elsewhere, recorded as a deviation and a WORKFLOW.md change",
+      "sprint": "S52",
+      "weeks": 1,
+      "layer": "Build",
+      "milestone": "M22",
+      "depends_eids": [],
+      "depends_fids": [],
+      "notes": "Requested by the operator on 2026-12-09 on the Linux development host, because Ocelli is meant to be OS-agnostic and today gate --sprint and gate --all refuse any host but macOS: bin/ocelli.sh equipped mode checks uname for Darwin because the folder viewer's native H.264 and HEVC receipts run through VideoToolbox. Option 1 of three the lead offered. Scheduled in S52 so the S52 sprint close can run on Linux. Estimate is provisional."
+    },
+    {
+      "fid": "F-311",
+      "eid": "E4.16",
+      "phase": "P1",
+      "epic": "E4 Pixel pipeline & codecs",
+      "epic_key": "E4",
+      "story": "Linux native video backend for the folder viewer: H.264 and HEVC decoded through a hardware decode API behind the same native video ABI the VideoToolbox backend implements, under a licence the licence gate accepts, with its own equipped receipts on a Linux host",
+      "sprint": "S54",
+      "weeks": 3,
+      "layer": "Rust",
+      "milestone": "M21",
+      "depends_eids": [
+        "E38.81"
+      ],
+      "depends_fids": [
+        "F-310"
+      ],
+      "notes": "Requested by the operator on 2026-12-09 on the Linux development host, because Ocelli is meant to be OS-agnostic and today gate --sprint and gate --all refuse any host but macOS: bin/ocelli.sh equipped mode checks uname for Darwin because the folder viewer's native H.264 and HEVC receipts run through VideoToolbox. Option 2, Linux half, scheduled by the operator for a future sprint. Candidate routes are VA-API, NVDEC or GStreamer dynamically linked. A GPL FFmpeg build is refused by scripts/licence_check.py. Estimate is provisional."
+    },
+    {
+      "fid": "F-312",
+      "eid": "E4.17",
+      "phase": "P1",
+      "epic": "E4 Pixel pipeline & codecs",
+      "epic_key": "E4",
+      "story": "Windows native video backend for the folder viewer: H.264 and HEVC decoded through Media Foundation behind the same native video ABI the VideoToolbox backend implements, with its own equipped receipts on a Windows host",
+      "sprint": "S54",
+      "weeks": 3,
+      "layer": "Rust",
+      "milestone": "M21",
+      "depends_eids": [
+        "E38.81"
+      ],
+      "depends_fids": [
+        "F-310"
+      ],
+      "notes": "Requested by the operator on 2026-12-09 on the Linux development host, because Ocelli is meant to be OS-agnostic and today gate --sprint and gate --all refuse any host but macOS: bin/ocelli.sh equipped mode checks uname for Darwin because the folder viewer's native H.264 and HEVC receipts run through VideoToolbox. Option 2, Windows half, scheduled by the operator for a future sprint. Needs a Windows host for its receipts. Estimate is provisional."
     }
   ]
 }
