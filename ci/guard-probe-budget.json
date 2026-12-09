@@ -211,7 +211,7 @@
       "tunable": false
     },
     "scripts/prose_check.py:INCLUDE_PREFIXES": {
-      "digest": "7c373c0c4f66d30c",
+      "digest": "a2518ed325f7c75a",
       "guard": "prose",
       "tunable": false
     },
@@ -353,6 +353,7 @@
     "errors": 19,
     "example-dev": 1,
     "folder-viewer-dev": 6,
+    "guide-census": 40,
     "hooks.commit-msg": 3,
     "hooks.pre-commit": 1,
     "hooks.pre-push": 1,

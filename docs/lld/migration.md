@@ -1,7 +1,7 @@
 # Migration
 
-**F-IDs that contributed:** F-108, F-106, F-107, F-109
-**Last updated:** 2026-11-03
+**F-IDs that contributed:** F-108, F-106, F-107, F-109, F-306
+**Last updated:** 2026-12-09
 
 The library enables on a plain DOM element. `enableElement` in
 `packages/core` registers one element and dispatches Ocelli event names on
@@ -34,3 +34,13 @@ gives that cornerstone name an Ocelli name. `ELEMENT_ENABLED` becomes
 `viewport.mounted`. `CAMERA_MODIFIED` stays, because that row does not name
 an Ocelli event. A template literal stays. The function does not write a
 file and it does not copy the 103-row map.
+
+F-306 adds `docs/guides/legacy-cornerstone.md`, user documentation for an
+application on cornerstone-core 2.6.1 with cornerstoneWADOImageLoader
+4.1.5. This document stays the design record for cornerstone3D event
+names. The guide maps each legacy name to the stack view of F-301 and its
+siblings, and states the behaviour that differs with the source of each
+number. `docs/guides/legacy-cornerstone-names.json` is its committed name
+list, and `scripts/guide_census.py` checks the guide against that list and
+against the built declarations in the `packages` gate. With `--target` it
+also checks the list against the migration target's source, read only.

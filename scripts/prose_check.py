@@ -45,7 +45,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 INCLUDE_PREFIXES = (".claude/plans/", ".claude/reviews/", ".claude/commands/",
                     ".claude/skills/", "docs/sprints/", "docs/lld/",
-                    "docs/runbooks/", "docs/spikes/")
+                    "docs/runbooks/", "docs/spikes/", "docs/guides/")
 INCLUDE_EXACT = {"README.md", "CLAUDE.md", "AGENTS.md", ".claude/WORKFLOW.md",
                  "corpus/README.md", "docs/hld/DEVIATIONS.md",
                  "docs/RELEASE.md", "docs/SOURCE-POLICY.md",

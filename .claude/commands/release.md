@@ -69,6 +69,10 @@ Refuse before any tag or push if one fails:
    not anyone intended it.**
 11. Fetch remote tags. The exact tag must be absent locally and on `origin`.
     Refuse an already-published version rather than treating it as success.
+12. **`python3 scripts/guide_census.py` passes with no flag.** The
+    `packages` gate runs it with `--allow-pending`, so a migration guide
+    still carrying a `pending` placeholder passes every development profile.
+    This run refuses one, so an unfilled guide cannot ship (F-306).
 
 ## Final approval
 

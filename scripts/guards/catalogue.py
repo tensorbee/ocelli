@@ -8636,6 +8636,82 @@ print('\\n'.join(bad))
 sys.exit(1 if bad else 0)
 """
 
+# F-306. The migration guide's census, at level 1. The inputs come from AC1
+# and AC2 of `.claude/plans/F-306-design.md`, a listed name with no call-map
+# row and a checked name the built declarations do not export, and not from
+# the checker's parsing. The controls are the same calls with the row present
+# and the name exported.
+_GUIDE_MAP = """\
+import sys
+sys.path.insert(0, 'scripts')
+import guide_census as g
+entries = [{{'id': 'C13', 'legacy': 'cornerstone.enable', 'kind': 'call',
+            'evidence': 'access', 'keys': ['Cornerstone.enable']}},
+           {{'id': 'C14', 'legacy': 'cornerstone.disable', 'kind': 'call',
+            'evidence': 'access', 'keys': ['Cornerstone.disable']}}]
+rows = ['| C13 | `cornerstone.enable(el)` | `createStackView` | `createStackView` |']
+{extra}
+text = g.MAP_START + '\\n' + '\\n'.join(rows) + '\\n' + g.MAP_END
+parsed, bad = g.call_map(text)
+bad += g.map_problems(entries, parsed)
+print('\\n'.join(bad))
+sys.exit(1 if bad else 0)
+"""
+_GUIDE_MAP_MISSING = _GUIDE_MAP.format(extra="")
+_GUIDE_MAP_HEALTHY = _GUIDE_MAP.format(
+    extra="rows.append('| C14 | `cornerstone.disable(el)` | `view.destroy()` | "
+          "`StackView.destroy` |')")
+_GUIDE_PENDING = """\
+import sys
+sys.path.insert(0, 'scripts')
+import guide_census as g
+bad = g.pending_problems({text!r})
+print('\\n'.join(bad))
+sys.exit(1 if bad else 0)
+"""
+_GUIDE_CELL = """\
+import sys
+sys.path.insert(0, 'scripts')
+import guide_census as g
+rows = [{{'id': 'C15', 'legacy': 'x', 'ocelli': '`view.{call}(index)`',
+          'names': '`StackView.show`'}}]
+bad = g.export_problems(rows, {{'StackView': ['show']}})
+print('\\n'.join(bad))
+sys.exit(1 if bad else 0)
+"""
+_GUIDE_EVENT = """\
+import sys
+sys.path.insert(0, 'scripts')
+import guide_census as g
+rows = [{{'id': 'C20', 'legacy': 'x', 'ocelli': '`"viewport.{event}"` fires',
+          'names': '`StackView.resize`'}}]
+bad = g.export_problems(rows, {{'StackView': {{'resize': None}},
+                               'OCELLI_EVENTS': {{'viewport.resized': None}}}})
+print('\\n'.join(bad))
+sys.exit(1 if bad else 0)
+"""
+_GUIDE_VALUE = """\
+import sys
+sys.path.insert(0, 'scripts')
+import guide_census as g
+rows = [{{'id': 'F4', 'legacy': 'x', 'ocelli': '`view.facts.kind === "{value}"`',
+          'names': '`FrameFacts.kind`'}}]
+bad = g.export_problems(rows, {{'StackView': {{'facts': 'FrameFacts'}},
+                               'FrameFacts': {{'kind': 'FrameFacts.kind'}},
+                               'FrameFacts.kind': {{'monochrome': 'literal', 'rgb': 'literal'}}}})
+print('\\n'.join(bad))
+sys.exit(1 if bad else 0)
+"""
+_GUIDE_EXPORTS = """\
+import sys
+sys.path.insert(0, 'scripts')
+import guide_census as g
+rows = [{{'id': 'C13', 'legacy': 'x', 'ocelli': 'y', 'names': '`{name}`'}}]
+bad = g.export_problems(rows, {{'createStackView': [], 'StackView': ['show']}})
+print('\\n'.join(bad))
+sys.exit(1 if bad else 0)
+"""
+
 
 # F-237. The identity is what docs/RELEASE.md item 6 compares to the release
 # HEAD, so each way it can lie is its own probe: absent, unparseable,
@@ -16933,6 +17009,107 @@ GUARDS: tuple[Guard, ...] = (
               "so it proves what Vite emits for a pkg that exists and not "
               "that the real pkg instantiates. The worker-count refusals have "
               "no probe.",
+    ),
+    Guard(
+        id="guide-census",
+        file="scripts/guide_census.py",
+        gate="packages",
+        spec="F-306 AC1 to AC4 in `.claude/plans/F-306-design.md`, and the "
+             "operator's routine choice 32 of 2026-12-03, that the migration "
+             "guide's census uses a committed name list and not a count.",
+        refuses="A name the committed list holds with no row in the guide's "
+                "call map, or with two, a row the list does not hold, a row "
+                "for another legacy name, a row with an empty Ocelli cell or "
+                "a bare nothing, a checked name the built @ocelli/core or "
+                "@ocelli/react declarations do not export, in the checked "
+                "column or the Ocelli cell, an example anchor the worked "
+                "example lacks or no anchor once it exists, a `pending` "
+                "placeholder unless `--allow-pending`, a malformed list, and with "
+                "`--target` a name the target's source uses that the list "
+                "lacks or a listed name whose evidence changed.",
+        claims=("*",),
+        probes=(
+            Probe(
+                "guide-census.missing-row", None,
+                python_snippet("guide_census.map_problems", _GUIDE_MAP_MISSING),
+                "no row in the call map",
+                level=1,
+                control=python_snippet("guide_census.map_problems, healthy",
+                                       _GUIDE_MAP_HEALTHY),
+                note="Level 1. AC1's first negative probe, a listed name the "
+                     "call map omits. The control adds its row."),
+            Probe(
+                "guide-census.unexported-name", None,
+                python_snippet("guide_census.export_problems",
+                               _GUIDE_EXPORTS.format(name="createStackViewport")),
+                "is not exported by the built",
+                level=1,
+                control=python_snippet(
+                    "guide_census.export_problems, healthy",
+                    _GUIDE_EXPORTS.format(name="StackView.show")),
+                note="Level 1. AC2's negative probe, a name renamed in "
+                     "review. The control names an exported member."),
+            Probe(
+                "guide-census.pending-placeholder", None,
+                python_snippet("guide_census.pending_problems",
+                               _GUIDE_PENDING.format(
+                                   text="<!-- pending: F-301 AC24. A figure. -->")),
+                "still carries the placeholder",
+                level=1,
+                control=python_snippet(
+                    "guide_census.pending_problems, healthy",
+                    _GUIDE_PENDING.format(text="The figure is recorded.")),
+                note="Level 1. Review pass 1's S1, a placeholder naming a "
+                     "story other than F-304. The control is a filled guide."),
+            Probe(
+                "guide-census.ocelli-cell-rename", None,
+                python_snippet("guide_census.export_problems, Ocelli cell",
+                               _GUIDE_CELL.format(call="display")),
+                "the Ocelli cell cites",
+                level=1,
+                control=python_snippet(
+                    "guide_census.export_problems, Ocelli cell, healthy",
+                    _GUIDE_CELL.format(call="show")),
+                note="Level 1. Review pass 1's S2, a call renamed in the "
+                     "Ocelli cell while the checked column stays right."),
+            Probe(
+                "guide-census.invented-event", None,
+                python_snippet("guide_census.export_problems, event name",
+                               _GUIDE_EVENT.format(event="refit")),
+                "which `OCELLI_EVENTS` in the built declarations does not hold",
+                level=1,
+                control=python_snippet(
+                    "guide_census.export_problems, event name, healthy",
+                    _GUIDE_EVENT.format(event="resized")),
+                note="Level 1. Review pass 3's S1, an event the catalogue "
+                     "does not name, quoted in an Ocelli cell."),
+            Probe(
+                "guide-census.invented-value", None,
+                python_snippet("guide_census.export_problems, string value",
+                               _GUIDE_VALUE.format(value="colour")),
+                "is not one of the values",
+                level=1,
+                control=python_snippet(
+                    "guide_census.export_problems, string value, healthy",
+                    _GUIDE_VALUE.format(value="rgb")),
+                note="Level 1. Review pass 4's S2, a quoted value its member's "
+                     "string-literal union does not hold. The checked column's "
+                     "form refusals, bracket access and a string with no "
+                     "literal-typed member beside it, and review pass 5's "
+                     "refusal of `==` and `!=`, are driven by the unit "
+                     "suite's ValuesAndCheckedColumn class."),
+        ),
+        covered_by=("scripts/tests/test_guide_census.py "
+                    "(run by the `packages` gate)",),
+        limit="The default run reads the built declarations, which need an "
+              "npm install and a build absent from the `git ls-files` "
+              "sandbox, so it has no level-3 probe. `--target` reads a "
+              "repository outside this one and is not gated, and the unit "
+              "suite drives its refusals over synthetic sources through the "
+              "same Node helper. The helper's own exit 2 on unreadable input "
+              "becomes the run-failure refusal here. The refusal of a guide "
+              "citing no anchor once the worked example exists is driven by "
+              "the unit suite, since the sandbox has no example file.",
     ),
     Guard(
         id="advisories",
