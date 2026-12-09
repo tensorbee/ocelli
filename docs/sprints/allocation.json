@@ -6814,7 +6814,7 @@
       "epic_key": "E38",
       "story": "Capability-based equipped verification: gate --sprint and gate --all run on any host that has a physical GPU adapter, the approved Chrome version and the corpus, with native video as a declared per-host capability, so the VideoToolbox receipts run where a native backend exists and report unavailable by name elsewhere, recorded as a deviation and a WORKFLOW.md change",
       "sprint": "S52",
-      "weeks": 1,
+      "weeks": 2,
       "layer": "Build",
       "milestone": "M22",
       "depends_eids": [],
