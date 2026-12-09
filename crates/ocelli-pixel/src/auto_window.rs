@@ -562,8 +562,8 @@ fn total_order(a: &f32, b: &f32) -> Ordering {
 
 /// The output range the window check evaluates: the 0 to 255 grey scale the
 /// fixtures draw and `ocelli_render`'s `display_index` clamps to.
-const CHECK_YMIN: f32 = 0.0;
-const CHECK_YMAX: f32 = 255.0;
+pub(crate) const CHECK_YMIN: f32 = 0.0;
+pub(crate) const CHECK_YMAX: f32 = 255.0;
 
 /// The middle of the output range, which a Constant window must give for its
 /// constant value: 0.5 * 255 = 127.5, the ramp's value at the centre.
@@ -640,7 +640,7 @@ fn near_middle(center: f32, width: f32, x: f32) -> bool {
 /// PS3.3 C.11.2.1.3.2. This calls the existing [`VoiTransform`], evaluated in
 /// f32 as `ocelli-pixel` evaluates it, so the LUT chain exists once and no
 /// second copy of its arithmetic is made here.
-fn display_bits(center: f32, width: f32, x: f32) -> Option<u32> {
+pub(crate) fn display_bits(center: f32, width: f32, x: f32) -> Option<u32> {
     let voi = VoiTransform::new(
         None,
         &[center],
@@ -656,9 +656,11 @@ fn display_bits(center: f32, width: f32, x: f32) -> Option<u32> {
 
 /// Which way a window search moves the width.
 #[derive(Clone, Copy)]
-enum Search {
+pub(crate) enum Search {
     /// Narrower widths, for the Percentile window, whose upper edge is
-    /// `low_moved + width` in real arithmetic and falls as the width falls.
+    /// `low_moved + width` in real arithmetic and falls as the width falls,
+    /// and for the range window, `crate::range_window`, whose centre is kept
+    /// so both edges move inward.
     Narrow,
     /// Wider widths, for the Constant and Background windows.
     Widen,
@@ -677,7 +679,7 @@ enum Search {
 /// search. Returns `None` when no attempt passes, or when the width leaves the
 /// positive finite range, which ends a narrowing search once the change reaches
 /// `first`. `first` is positive and finite.
-fn search_window(
+pub(crate) fn search_window(
     first: f32,
     search: Search,
     center_of: impl Fn(f32) -> f32,

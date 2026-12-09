@@ -848,13 +848,7 @@ fn modality_of(
     frame: usize,
     signed: bool,
 ) -> Result<ModalityTransform, FrameOpenError> {
-    let lut = optional_lut(
-        multi,
-        frame,
-        PIXEL_VALUE_TRANSFORMATION,
-        MODALITY_LUT_SEQUENCE,
-        signed,
-    )?;
+    let lut = modality_lut_item(multi, frame, signed)?;
     let slope = optional_decimals(multi, frame, PIXEL_VALUE_TRANSFORMATION, RESCALE_SLOPE)?;
     let intercept = optional_decimals(multi, frame, PIXEL_VALUE_TRANSFORMATION, RESCALE_INTERCEPT)?;
     let slope = one_decimal(slope, RESCALE_SLOPE)?;
@@ -881,11 +875,47 @@ fn rescale_or_identity(
     }
 }
 
-fn window_of(
+/// The frame's Modality LUT Sequence item, PS3.3 C.11.1 and C.11.1.1.1.
+///
+/// The one reading of the item that [`open_frame`] and the public
+/// `frame_modality_lut` share. `signed` is Pixel Representation 1: the
+/// descriptor's second value is US or SS as the stored pixels are, PS3.3
+/// C.11.1.1.1. The first item is the one read, as the module holds one item.
+/// `Ok(None)` when the sequence is absent, or present with no value at all
+/// (`MetadataValue::Empty`). The sequence is Type 1C, PS3.3 C.11.1, so a
+/// present sequence with no item, which is how a zero-length SQ element in
+/// a Part 10 file parses, refuses with [`FrameOpenError::Attribute`].
+pub(crate) fn modality_lut_item(
     multi: &MultiframeMetadata<'_>,
     frame: usize,
     signed: bool,
-) -> Result<WindowInput, FrameOpenError> {
+) -> Result<Option<LutDescriptor>, FrameOpenError> {
+    optional_lut(
+        multi,
+        frame,
+        PIXEL_VALUE_TRANSFORMATION,
+        MODALITY_LUT_SEQUENCE,
+        signed,
+    )
+}
+
+/// The frame's VOI LUT Sequence item, PS3.3 C.11.2 and C.11.2.1.1.
+///
+/// The one reading of the item that [`open_frame`] and the public
+/// `frame_voi_lut` share, including the signedness of the descriptor's
+/// second value, which follows the VOI input and not the stored pixels:
+/// [`voi_input_is_signed`] over the frame's rescale and Modality LUT
+/// Sequence. `signed` is Pixel Representation 1. The first item is the one
+/// selected, as `open_frame` selects it. `Ok(None)` when the sequence is
+/// absent, or present with no value at all (`MetadataValue::Empty`). The
+/// sequence is Type 1C, PS3.3 C.11.2, so a present sequence with no item,
+/// which is how a zero-length SQ element in a Part 10 file parses, refuses
+/// with [`FrameOpenError::Attribute`].
+pub(crate) fn voi_lut_item(
+    multi: &MultiframeMetadata<'_>,
+    frame: usize,
+    signed: bool,
+) -> Result<Option<LutDescriptor>, FrameOpenError> {
     let slope = one_decimal(
         optional_decimals(multi, frame, PIXEL_VALUE_TRANSFORMATION, RESCALE_SLOPE)?,
         RESCALE_SLOPE,
@@ -901,13 +931,21 @@ fn window_of(
         MODALITY_LUT_SEQUENCE,
     )?;
     let second_is_signed = voi_input_is_signed(signed, modality_lut, slope, intercept);
-    if let Some(lut) = optional_lut(
+    optional_lut(
         multi,
         frame,
         FRAME_VOI_LUT,
         VOI_LUT_SEQUENCE,
         second_is_signed,
-    )? {
+    )
+}
+
+fn window_of(
+    multi: &MultiframeMetadata<'_>,
+    frame: usize,
+    signed: bool,
+) -> Result<WindowInput, FrameOpenError> {
+    if let Some(lut) = voi_lut_item(multi, frame, signed)? {
         let voi = VoiTransform::new(
             Some(lut),
             &[],

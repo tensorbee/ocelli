@@ -75,8 +75,8 @@ pub use frame_open::{
 };
 pub use frame_presentation::{
     FramePresentationError, decimal_slots, first_usable_window_index,
-    frame_has_modality_lut_sequence, frame_rescale, frame_voi_function, frame_window_slots,
-    group_has, resolved_decimals, resolved_slots, resolved_text,
+    frame_has_modality_lut_sequence, frame_modality_lut, frame_rescale, frame_voi_function,
+    frame_voi_lut, frame_window_slots, group_has, resolved_decimals, resolved_slots, resolved_text,
 };
 pub use grayscale_presentation_state::{
     GrayscalePresentationState, PresentationArea, PresentationGraphic, PresentationStateError,

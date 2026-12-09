@@ -22,6 +22,7 @@ pub mod icc;
 pub mod image_plane;
 pub mod lut;
 pub mod mask;
+pub mod range_window;
 pub mod stored_pixel;
 
 pub use auto_window::{
@@ -48,6 +49,7 @@ pub use lut::{
     lut_descriptor_clones, modality,
 };
 pub use mask::{MaskDisplay, MaskError, MaskHit, PresentationMask};
+pub use range_window::{RangeWindow, RangeWindowError, range_window};
 pub use stored_pixel::{
     ByteOrder, PhotometricInterpretation, PixelRepresentation, PlanarConfiguration, SampleLayout,
     StoredBits, StoredPixelDescription,

@@ -10,14 +10,18 @@
 //! value readers apply.
 //!
 //! This module holds the one copy of the resolution and policy the decode
-//! route and the local preview and value readers share. It deliberately
-//! does not unify with `ocelli_dicom::open_frame`, whose reading differs by
-//! policy and not by arithmetic: `open_frame` supports a Modality LUT
-//! Sequence and a VOI LUT Sequence by building the stage transforms, while
-//! the policy here reports their presence so a caller can refuse them by
-//! name, and `open_frame` reads its window at slot 0 and refuses a partly
-//! empty multi-value where the position-paired slots here keep empty values
-//! in place per PS3.3 C.11.2.1.2.2. The agreement fixture in
+//! route and the local preview and value readers share. Its window and
+//! rescale readers deliberately do not unify with `ocelli_dicom::open_frame`,
+//! whose reading differs by policy and not by arithmetic: `open_frame` reads
+//! its window at slot 0 and refuses a partly empty multi-value where the
+//! position-paired slots here keep empty values in place per PS3.3
+//! C.11.2.1.2.2. The two LUT item readers, [`frame_modality_lut`] and
+//! [`frame_voi_lut`], are the exception since F-300: they return
+//! `open_frame`'s own reading of a Modality LUT Sequence and a VOI LUT
+//! Sequence item, shared rather than copied, so the remote route and the
+//! local route build the same stage 1 and stage 2 tables.
+//! [`frame_has_modality_lut_sequence`] still reports presence alone for a
+//! caller that refuses the sequence by name. The agreement fixture in
 //! `crates/ocelli-dicom/tests/frame_presentation.rs` pins the two readings
 //! to each other on the complete-group case their policies share.
 
@@ -26,7 +30,7 @@ use dicom_core::Tag;
 use crate::{
     MetadataValue, MultiframeError, MultiframeMetadata, TopLevelFallback, parse_decimal_string,
 };
-use ocelli_pixel::VoiFunction;
+use ocelli_pixel::{LutDescriptor, VoiFunction};
 
 /// A per-frame presentation resolution or policy refusal.
 ///
@@ -336,6 +340,65 @@ pub fn frame_has_modality_lut_sequence(
         PIXEL_VALUE_TRANSFORMATION,
         MODALITY_LUT_SEQUENCE,
     )
+}
+
+/// The frame's Modality LUT Sequence item, PS3.3 C.11.1 and C.11.1.1.1.
+///
+/// The item a Modality LUT Sequence carries wins over Rescale Slope and
+/// Rescale Intercept, so a caller builds stage 1 as
+/// `ModalityTransform::new(Some(lut), ..)` and the rescale it ignores never
+/// reaches the samples. The reading is `open_frame`'s own, shared rather than
+/// copied: per-frame Pixel Value Transformation Sequence first, then the
+/// shared item, then the top level, PS3.3 C.7.6.16, the first item of the
+/// sequence, and the descriptor's second value read as SS when `signed`,
+/// Pixel Representation 1, and as US otherwise, PS3.3 C.11.1.1.1.
+///
+/// # Errors
+///
+/// [`FramePresentationError::Attribute`] when the frame or a present group
+/// cannot be read, when a present sequence holds no item, when the item
+/// lacks its LUT Descriptor or LUT Data, or when they do not form a valid
+/// descriptor (an entry count that disagrees with the data, bits per entry
+/// other than 8 or 16, or an entry outside its declared bits).
+pub fn frame_modality_lut(
+    multi: &MultiframeMetadata<'_>,
+    frame: usize,
+    signed: bool,
+) -> Result<Option<LutDescriptor>, FramePresentationError> {
+    crate::frame_open::modality_lut_item(multi, frame, signed).map_err(lut_refusal)
+}
+
+/// The frame's selected VOI LUT Sequence item, PS3.3 C.11.2 and C.11.2.1.1.
+///
+/// An item governs stage 2 over a Window Center and Window Width pair, the
+/// rule `open_frame` already applies. The reading is `open_frame`'s own:
+/// per-frame Frame VOI LUT Sequence first, then the shared item, then the
+/// top level, PS3.3 C.7.6.16, and the first item selected. `signed` is Pixel
+/// Representation 1. The descriptor's second value is read as SS when the
+/// VOI input can be negative, PS3.3 C.11.2.1.1: unsigned after a Modality
+/// LUT Sequence, the pixel representation when no rescale is declared, and
+/// signed when the pixels are signed or either rescale term is negative.
+///
+/// # Errors
+///
+/// [`FramePresentationError::Attribute`] for [`frame_modality_lut`]'s
+/// reasons, and when a present Rescale Slope or Rescale Intercept is not one
+/// usable decimal.
+pub fn frame_voi_lut(
+    multi: &MultiframeMetadata<'_>,
+    frame: usize,
+    signed: bool,
+) -> Result<Option<LutDescriptor>, FramePresentationError> {
+    crate::frame_open::voi_lut_item(multi, frame, signed).map_err(lut_refusal)
+}
+
+/// Every refusal of the shared LUT item reading is an attribute that is not
+/// usable for this purpose: a frame or group that cannot be read, a missing
+/// item or member, or a descriptor `ocelli-pixel` refuses. None is a policy
+/// over readable values, which is what [`FramePresentationError::Window`]
+/// names.
+fn lut_refusal(_: crate::FrameOpenError) -> FramePresentationError {
+    FramePresentationError::Attribute
 }
 
 /// The first slot holding both a centre and a width, or 0.
