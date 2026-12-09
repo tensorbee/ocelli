@@ -113,7 +113,7 @@ mod checks;
 mod session;
 
 #[cfg(feature = "render-worker")]
-pub use session::{FrameMeta, MAX_BULK_BYTES, Session, SessionError};
+pub use session::{FrameMeta, FramePayloadIdentity, MAX_BULK_BYTES, Session, SessionError};
 
 // F-203 slice C2a fix round 2, review D2 and S4. The codec helpers both the
 // decode worker's remote route and the volume worker's construct route

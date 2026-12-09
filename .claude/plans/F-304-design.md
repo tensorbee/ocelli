@@ -251,3 +251,16 @@ None material and open. Answered by the operator, 2026-12-08, S52 design round, 
 - **Implementers.** Every part is implemented by a Claude agent and reviewed by a separate Claude agent who is not its author, no GLM.
 
 Answered earlier and reused: exact byte equality (routine choice 26, operator decision 5 of 2026-12-03). Routine choices made here and stated above: the target's toolchain pinned in the template, the strict policy only, the gate arms (coordinated with F-301), the native producer location.
+
+## Implementation notes
+
+Recorded after implementation review pass 1, 2026-12-09.
+
+- **AC8, grey rule amended.** The row's "required within 0.5 of the real-valued `y`" is replaced by "each point draws exactly the cornerstone3D 1024-wide ramp byte of its LINEAR value". Grey LINEAR and LINEAR_EXACT draw through that ramp for parity with the reference, `crates/ocelli-render/src/colour.rs:453-460`, so a correct build lands up to `0.5 + 255 / 1023` from `y`. Measured: the multi-frame frame 1 at 0.671 and the corpus CT at 0.564, which the original rule would refuse. The runner restates the ramp from that description and checks it against the LINEAR_EXACT row of `docs/lld/pixel-pipeline.md`.
+- **AC11.** `ShowResult`'s refused arm carries no HTTP status, so the 404 is read from the host's request log beside `code` `http`.
+- **AC8 mutation.** The render worker never windows a colour frame, so "a template that windows the colour view" is unreachable through the API. The run uses `--mutate invert` instead.
+- **AC3 and AC2 strengthened.** A second `tsc --noEmit --skipLibCheck false --listFiles` refuses a declaration that names a workspace-only type, and refuses any file it read whose real path is outside the consumer directory, TypeScript's own library files aside. It also requires at least one file from the installed `@ocelli/core`. A module id recorder on `vite build`, main and worker bundles, takes the real path of every id and refuses any outside the consumer directory, apart from a named list of Vite virtual ids. `--mutate workspace-type`, `paths`, `alias` and `symlink-alias` drive these red, the last through a link inside the consumer to a core outside it.
+- **StrictMode.** The template renders under `StrictMode`, as the target's entry does, so dev mode mounts, unmounts and remounts each view on one host. `--mutate missing-destroy` removes the hook's `destroy()` and goes red.
+- **The self-test runs first.** Every `--floor` and `--corpus` run, the gate arm's included, runs the `--self-test` arithmetic before anything else and stops if it fails.
+- **AC5's observers** cover the AC10 page as well as the first, its `securitypolicyviolation` events and its CDP issues, workers included.
+- **Writes, added.** `crates/ocelli-wasm/src/lib.rs` re-exports `FramePayloadIdentity`, which `Session::apply_frame_commands_with_aspect` takes and `consumer_bytes.rs` must name. The native producer runs with `--features decode-worker`.

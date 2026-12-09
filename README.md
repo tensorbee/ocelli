@@ -117,6 +117,35 @@ files by URL into an element you own. `@ocelli/react` wraps it as
 `useStackView` and `OcelliStackView`. You serve the two `@ocelli/wasm`
 modules from your own origin.
 
+Copy `node_modules/@ocelli/wasm/dist` as it is to a folder your server
+answers on the page's origin, for example `/vendor/ocelli-wasm/`, so each
+glue file keeps its `.wasm` beside it. Name both glue files once, to the
+pool, and give every view the same pool:
+
+```js
+import { openStackDecodePool } from "@ocelli/core";
+
+const vendor = new URL("/vendor/ocelli-wasm/", location.href);
+const pool = openStackDecodePool(window, {
+  modules: {
+    render: new URL("ocelli_wasm.js", vendor).href,
+    decode: new URL("decode/ocelli_wasm.js", vendor).href,
+  },
+});
+```
+
+A stack entry is `{ url, frame }`, with `frame` the 0-based frame of a
+multi-frame file. The view's workers ship inside `@ocelli/core`, and Vite
+finds them with no extra configuration. Send this header on every response,
+the worker scripts included:
+
+```text
+Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'
+```
+
+To blank a view, call `clear()`. Setting the width of its canvas throws,
+because the canvas belongs to the view's worker.
+
 A stack view keeps the frames it decoded in its own cache. On a study
 change, call `release()` on each view you hold and `releaseBodies()` on the
 pool before the new study's first `show`. `releaseFrame(index)` drops one
