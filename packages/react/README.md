@@ -36,6 +36,26 @@ The [Core initialization example](https://github.com/tensorbee/ocelli/tree/main/
 demonstrates version and readiness reporting in a separate worker. That
 worker terminates after reporting its result.
 
+## Stack view
+
+`OcelliStackView` draws a stack of Part 10 files by URL through
+`@ocelli/core`'s `createStackView`. Pass the page's decode pool, the
+entries, the index and the display you want:
+
+```jsx
+import { OcelliStackView } from "@ocelli/react";
+
+export function Stack({ pool, entries, index, display }) {
+  return <OcelliStackView pool={pool} entries={entries} index={index} display={display} />;
+}
+```
+
+The component creates one view when it mounts and destroys it when it
+unmounts. It calls the view only when `entries` or `display` change by
+value, or `index` changes. Use `viewRef` to reach the view for `prefetch`
+and `useFileVoiLut`, or call `useStackView(ref, { pool })` in your own
+component.
+
 ## Licence
 
 MIT or Apache-2.0, at your option.

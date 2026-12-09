@@ -112,8 +112,10 @@ They initialize the matching [WebAssembly package](packages/wasm/README.md) in
 a module worker and make a bounded DICOMweb study query.
 [`@ocelli/react`](packages/react/README.md) supplies React bindings.
 `@ocelli/core` also ships a stack decode worker pool, opened with
-`openStackDecodePool`. You serve the two `@ocelli/wasm` modules from your
-own origin.
+`openStackDecodePool`, and `createStackView`, which draws a stack of Part 10
+files by URL into an element you own. `@ocelli/react` wraps it as
+`useStackView` and `OcelliStackView`. You serve the two `@ocelli/wasm`
+modules from your own origin.
 
 The packages are available as local tarball builds. The package guide shows
 how to build and install them.

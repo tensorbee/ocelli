@@ -28,6 +28,7 @@ import type {
   StackModuleUrls,
   StackWorkerOptions,
 } from "./stack-workers.js";
+import type { StackDisplay, StackPoint, StackViewOptions, StackWindow } from "./stack-view.js";
 
 const OPTION_TEXT_LIMIT = 64;
 
@@ -316,6 +317,41 @@ export const FRAME_SOURCE_KEYS = [
 type MissingFrameSource = Exclude<keyof FrameSource, (typeof FRAME_SOURCE_KEYS)[number]>;
 const frameSourceComplete: [MissingFrameSource] extends [never] ? true : never = true;
 
+/** F-301. `StackEntry` is `FrameSource`, so it shares that list. */
+export const STACK_VIEW_OPTION_KEYS = [
+  "pool",
+  "frameBudgetBytes",
+  "renderWorker",
+] as const satisfies readonly (keyof StackViewOptions)[];
+
+type MissingStackView = Exclude<keyof StackViewOptions, (typeof STACK_VIEW_OPTION_KEYS)[number]>;
+const stackViewComplete: [MissingStackView] extends [never] ? true : never = true;
+
+export const STACK_DISPLAY_KEYS = [
+  "window",
+  "invert",
+  "zoom",
+  "pan",
+] as const satisfies readonly (keyof StackDisplay)[];
+
+type MissingStackDisplay = Exclude<keyof StackDisplay, (typeof STACK_DISPLAY_KEYS)[number]>;
+const stackDisplayComplete: [MissingStackDisplay] extends [never] ? true : never = true;
+
+export const STACK_WINDOW_KEYS = [
+  "center",
+  "width",
+  "fn",
+] as const satisfies readonly (keyof StackWindow)[];
+
+type MissingStackWindow = Exclude<keyof StackWindow, (typeof STACK_WINDOW_KEYS)[number]>;
+const stackWindowComplete: [MissingStackWindow] extends [never] ? true : never = true;
+
+/** `StackDisplay.pan`'s two fields. */
+export const STACK_POINT_KEYS = ["x", "y"] as const satisfies readonly (keyof StackPoint)[];
+
+type MissingStackPoint = Exclude<keyof StackPoint, (typeof STACK_POINT_KEYS)[number]>;
+const stackPointComplete: [MissingStackPoint] extends [never] ? true : never = true;
+
 /** True when every key list names every field of its type. */
 export const OPTION_LISTS_COMPLETE =
   dicomwebClientComplete &&
@@ -337,7 +373,11 @@ export const OPTION_LISTS_COMPLETE =
   percentileWindowRuleComplete &&
   stackModuleUrlsComplete &&
   stackFetchComplete &&
-  frameSourceComplete;
+  frameSourceComplete &&
+  stackViewComplete &&
+  stackDisplayComplete &&
+  stackWindowComplete &&
+  stackPointComplete;
 
 /** Type name to the keys `refuseUnknownOptions` allows for that type. */
 export const OPTION_KEY_LISTS: Readonly<Record<string, readonly string[]>> = {
@@ -361,6 +401,11 @@ export const OPTION_KEY_LISTS: Readonly<Record<string, readonly string[]>> = {
   StackModuleUrls: STACK_MODULE_URL_KEYS,
   StackFetchOptions: STACK_FETCH_OPTION_KEYS,
   FrameSource: FRAME_SOURCE_KEYS,
+  StackViewOptions: STACK_VIEW_OPTION_KEYS,
+  StackDisplay: STACK_DISPLAY_KEYS,
+  StackWindow: STACK_WINDOW_KEYS,
+  StackEntry: FRAME_SOURCE_KEYS,
+  "StackDisplay.pan": STACK_POINT_KEYS,
 };
 
 function shownKey(key: string | symbol): string {

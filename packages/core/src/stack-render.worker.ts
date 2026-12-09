@@ -19,17 +19,19 @@
  *   disconnect { kind, portId }
  *   request    { kind, portId, generation, index, epoch }  the view's newest intent
  *   failed     { kind, portId, generation, id, code }  a request the pool failed
- *   bind       { kind, id, canvas, width, height, dpr } once
+ *   bind       { kind, id, canvas, width, height, dpr, budget? } once
  *   stack      { kind, id, keys }                      writeStack, a new epoch
  *   show       { kind, id, index }                     a resident frame
  *   commands   { kind, id, buffer }                    one packed batch
  *   resize     { kind, id, width, height, dpr }
  *   status     { kind, id }
+ *   display    { kind, id, seq, buffer, invert, window, fileLut } F-301, one per animation frame
+ *   clear      { kind, id }                                    F-301
  *
  * ## Decode worker to this worker, on a connected port
  *
  *   frame { kind, id, generation, index, epoch, frameId, buffer, meta, facts,
- *           aspect, voiLut?, mask? }
+ *           aspect, voiLut?, mask?, prefetch? }
  *
  * The pool posts a `request` here for each of the view's requests before it
  * posts the request to a decode worker, with a generation that only grows
@@ -54,7 +56,8 @@
  * `apply_frame_commands_with_aspect` with the frame's fit and, when the
  * facts name one, its window. No aspect arithmetic is written here. A
  * resident show is answered by `show_resident`, and the session reinstalls
- * the shown frame's own table with no message from this worker. The frame
+ * the shown frame's own cached table. F-301 then applies the frame's own
+ * kept wire as well, since a prefetched frame was cached with none. The frame
  * becomes the one every later batch names only once its stage 2 and its
  * fit and window have applied. A refusal after the commit leaves the
  * previous frame current, so no batch, resize or publish ever draws a frame
@@ -64,13 +67,58 @@
  *
  *   ready     { kind, id, ok, code? }        bind
  *   stack     { kind, id, ok, epoch?, code? }
- *   shown     { kind, id, ok, resident?, code? }
+ *   shown     { kind, id, ok, resident?, facts?, seq?, state?, lutActive?, code? }
  *   applied   { kind, id, ok, count?, code? }
- *   resized   { kind, id, ok, code? }
- *   status    { kind, id, ok, bound, epoch, dropped, poisoned }
- *   presented { kind, id, ok, index, epoch, facts?, code? }  a port frame
+ *   resized   { kind, id, ok, seq?, state?, code? }
+ *   status    { kind, id, ok, bound, epoch, dropped, poisoned, memoryBytes }
+ *   presented { kind, id, ok, index, epoch, facts?, seq?, state?, lutActive?, code? }  a port frame
+ *   cached    { kind, id, ok, index, epoch, facts?, code? }  a prefetched port frame, F-301
+ *   displayed { kind, id, ok, seq, state?, code? }  F-301
+ *   cleared   { kind, id, ok }  F-301
+ *   events    { kind, buffer }  F-301, the drained ring, once per animation frame
  *   refused   { kind, id?, code }
  *   trap      { kind, code }
+ *
+ * ## F-301, the stack view's additions
+ *
+ * Every reply that follows a publish carries `state`, a copy of the
+ * 96-byte readback `copy_state` returns, and `seq`, the display batch that
+ * readback reflects. The view reads its transforms from that copy only.
+ *
+ * `display` is the view's one batch per animation frame. `buffer` is the
+ * packed `Zoom` and `Pan` the view built with `packCommands`. `invert` is
+ * the caller's flag. `SetInvert` is absolute in the core and the session
+ * is told no photometric, so this worker packs `SetInvert(inverse)` for a
+ * frame exactly when `invert` differs from its facts' `monochrome1`: a
+ * MONOCHROME1 frame draws its PS3.3 C.7.6.3.1.2 presentation, minimum
+ * white, and `invert` inverts what is drawn, the folder viewer's rule.
+ * `window` is the caller's `{ center, width, fn }`, with `fn` null for the
+ * shown frame's own function, or null for the window owner "frame
+ * default". This worker owns that flag: at a frame's commit it applies the
+ * facts window only when the owner is "frame default", and never to a
+ * colour frame. `fileLut` false drops the shown frame's VOI LUT item with
+ * `accept_voi_lut(enable 0)` before the batch, and every later commit or
+ * resident show sends `enable 0` too. True installs a frame's own item at
+ * its next commit or resident show. A caller window while an item is
+ * installed is refused whole as `voi-lut-active`, and the drawn bytes and
+ * readback stay. A refused batch keeps the last accepted display.
+ *
+ * Every commit, resident show and resize applies `Fit` at the current CSS
+ * box, then the display batch, then the window, in one batch, so the image
+ * follows a changed box, ratio, extent or aspect and keeps the caller's
+ * zoom and pan, decision 6.
+ *
+ * A frame carrying `prefetch: true` is cached through `cache_frame` and
+ * never committed, selected or published. It is kept for a later resident
+ * show and answered `cached`. The pool tells this worker no request for a
+ * prefetch, so it never makes the view's newest show stale.
+ *
+ * `clear` blanks the canvas with `clearCpuCanvas`, releases every series of
+ * the stack, and sets the epoch to 0, so every late frame of any epoch is
+ * refused stale and the view must send `stack` before its next show.
+ *
+ * The ring is drained once per animation frame, never per publish, and the
+ * copy is posted whole as one `events` message, D4.
  *
  * ## The trap
  *
@@ -96,12 +144,13 @@ import {
   type StackFrameKey,
 } from "./bulk.js";
 import { packCommands, sessionCommandSink, type CommandSink, type PackedCommand } from "./commands.js";
+import type { VoiFunction } from "./viewport.js";
 import { frameResident, setFrameBudget, showResident, type FrameCacheExports } from "./frame-cache.js";
 import { readFrameFactsRecord, type FrameFactsRecord } from "./frame-facts.js";
 import { EVENT_HEADER_BYTES, EVENT_RING_DROPPED_OFFSET } from "./generated.js";
 import { OcelliError } from "./ocelli-error.js";
 import { PANIC_FALLBACK_CODE, readPanicRecord } from "./panic.js";
-import { readViewportState } from "./viewport.js";
+import { VOI_FUNCTIONS, readViewportState } from "./viewport.js";
 
 /** `new_bind_session` builds `StackViewport::try_identity(1)`. */
 const VIEWPORT_ID = 1;
@@ -160,6 +209,18 @@ interface RenderGlue {
   accept_presentation_mask(ticket: number, len: number, enable: boolean, index: number, epoch: number, content: bigint): number;
   accept_voi_lut(ticket: number, len: number, enable: number, index: number, epoch: number, content: bigint): number;
   drain_events(): Uint8Array;
+  cache_frame(
+    ticket: number,
+    len: number,
+    viewport: number,
+    columns: number,
+    rows: number,
+    index: number,
+    epoch: number,
+    content: bigint,
+  ): number;
+  clearCpuCanvas(): void;
+  set_colour_invert(enabled: number): number;
   bindCpuCanvas(canvas: OffscreenCanvas, width: number, height: number, dpr: number): void;
   resizeCpuCanvas(width: number, height: number, dpr: number): number;
   publishCpuCanvas(): void;
@@ -182,6 +243,17 @@ interface Shown {
   readonly epoch: number;
   readonly record: FrameFactsRecord;
   readonly aspect: DisplayAspectRecord;
+  /** F-301. The frame's own VOI LUT wire, kept for a later reinstall. */
+  readonly voiLut?: ArrayBuffer;
+  /** F-301. The frame's own mask wire, kept for a prefetched frame's show. */
+  readonly mask?: ArrayBuffer;
+}
+
+/** F-301. The caller's window. `fn` null is the shown frame's own function. */
+interface CallerWindow {
+  readonly center: number;
+  readonly width: number;
+  readonly fn: VoiFunction | null;
 }
 
 let moduleUrl: string | null = null;
@@ -213,9 +285,24 @@ interface Wanted {
 }
 const latest = new Map<number, Wanted>();
 let tail: Promise<void> = Promise.resolve();
+/** F-301. The packed Zoom and Pan of the last accepted display. */
+let displayBytes = new Uint8Array(0);
+/** F-301. The caller's invert flag of the last accepted display. */
+let callerInvert = false;
+/** F-301. The caller's window, null while the owner is "frame default". */
+let callerWindow: CallerWindow | null = null;
+/** F-301. Whether a frame's own VOI LUT item installs. */
+let fileLut = true;
+/** F-301. The display batch the readback reflects. */
+let displaySeq = 0;
+/** F-301. Whether the frame on screen draws through its own VOI LUT item. */
+let lutInstalled = false;
+/** F-301. The series of the current stack, released by `clear`. */
+let stackSeries = new Set<bigint>();
+let flushArmed = false;
 
-function post(message: unknown): void {
-  self.postMessage(message);
+function post(message: unknown, transfer: Transferable[] = []): void {
+  self.postMessage(message, transfer);
 }
 
 function enqueue(operation: () => Promise<void> | void): void {
@@ -357,7 +444,13 @@ function countRecords(bytes: Uint8Array): number {
   return count;
 }
 
-function drainRing(): void {
+/**
+ * F-301. Drain the ring once and post the copy whole. Runs at most once per
+ * animation frame, D4, so a burst of publishes is one drain and one post.
+ */
+function flushEvents(): void {
+  flushArmed = false;
+  if (glue === null || poisoned) return;
   const drained = call("drain_events")();
   if (drained.byteLength >= EVENT_HEADER_BYTES) {
     dropped =
@@ -367,6 +460,21 @@ function drainRing(): void {
         ((drained[EVENT_RING_DROPPED_OFFSET + 3] ?? 0) << 24)) >>>
       0;
   }
+  if (drained.byteLength > EVENT_HEADER_BYTES) {
+    const copy = drained.slice();
+    post({ kind: "events", buffer: copy.buffer }, [copy.buffer]);
+  }
+}
+
+/** Arm the one drain of the next animation frame. */
+function drainRing(): void {
+  if (flushArmed) return;
+  flushArmed = true;
+  const run = (): void => enqueue(flushEvents);
+  const frame = (self as unknown as { requestAnimationFrame?: (callback: () => void) => number })
+    .requestAnimationFrame;
+  if (typeof frame === "function") frame.call(self, run);
+  else setTimeout(run, 16);
 }
 
 /** Publish the frame on screen through the publisher its kind selects. */
@@ -374,6 +482,72 @@ function publish(frame: Shown): void {
   if (frame.record.facts.kind === "rgb") call("publishCpuColor")(COLOUR_PHOTOMETRIC);
   else call("publishCpuCanvas")();
   drainRing();
+}
+
+/** F-301. The readback a publish leaves, a copy, and the batch it reflects. */
+function readback(): { seq: number; state: ArrayBuffer } {
+  const state = call("copy_state")().slice();
+  return { seq: displaySeq, state: state.buffer };
+}
+
+function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((total, part) => total + part.byteLength, 0));
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.byteLength;
+  }
+  return out;
+}
+
+/**
+ * F-301. The frame's absolute `SetInvert`: inverse exactly when the
+ * caller's flag differs from MONOCHROME1, PS3.3 C.7.6.3.1.2. A colour
+ * frame's facts never read MONOCHROME1, so its invert is the caller's.
+ */
+function invertFor(frame: Shown, invert: boolean): Uint8Array {
+  const inverse = invert !== frame.record.facts.monochrome1;
+  return packCommands(VIEWPORT_ID, [{ kind: "SetInvert", invert: inverse ? "inverse" : "identity" }]);
+}
+
+/**
+ * F-301. The window `frame` draws through: none for colour or under an
+ * installed VOI LUT item, the caller's while the caller owns it, else the
+ * frame's own facts window when it has one.
+ */
+function windowFor(frame: Shown, lut: boolean): Uint8Array {
+  const { facts } = frame.record;
+  if (facts.kind === "rgb" || lut) return new Uint8Array(0);
+  const chosen =
+    callerWindow !== null
+      ? { center: callerWindow.center, width: callerWindow.width, fn: callerWindow.fn ?? facts.window?.fn ?? "linear" }
+      : facts.window;
+  if (chosen === null) return new Uint8Array(0);
+  return packCommands(VIEWPORT_ID, [
+    { kind: "SetWindow", centre: chosen.center, width: chosen.width, function: chosen.fn },
+  ]);
+}
+
+/**
+ * F-301. Make `frame`'s stage 2 follow the view's file LUT setting: its own
+ * item installs when it has one and the setting is on, and otherwise
+ * `enable 0` names it so no table outlives its frame. Returns whether an
+ * item is installed.
+ */
+function applyFileLut(frame: Shown): boolean {
+  const { facts } = frame.record;
+  const { index, epoch, voiLut } = frame;
+  if (voiLut !== undefined && fileLut) {
+    const code = acceptWire(voiLut, (ticket, len) =>
+      call("accept_voi_lut")(ticket, len, 1, index, epoch, facts.content),
+    );
+    if (code !== 1) throw new FrameRefused("voi-lut");
+    return true;
+  }
+  if (call("accept_voi_lut")(0, 0, 0, index, epoch, facts.content) !== 1) {
+    throw new FrameRefused("voi-lut");
+  }
+  return false;
 }
 
 /** The viewport's selected slice, read from the copied 96-byte state. */
@@ -395,23 +569,24 @@ function select(index: number): void {
 }
 
 /**
- * The frame's own fit and window, through its aspect transaction. A VOI
- * LUT frame, an RGB frame and a frame with no window carry no window.
+ * The frame's fit, then the view's display batch, then its window, through
+ * its aspect transaction, in one batch. F-301: the fit is redone at every
+ * commit, resident show and resize, so the anchor follows the box, and the
+ * caller's zoom and pan apply on top of it. `lut` is whether the frame's
+ * own VOI LUT item is installed, which carries no window.
  */
-function presentFrame(frame: Shown): void {
+function presentFrame(frame: Shown, lut: boolean): void {
   const { facts } = frame.record;
-  const commands: PackedCommand[] = [
+  const fit: PackedCommand[] = [
     { kind: "Fit", width: cssWidth, height: cssHeight, columns: facts.columns, rows: facts.rows },
   ];
-  if (facts.window !== null) {
-    commands.push({
-      kind: "SetWindow",
-      centre: facts.window.center,
-      width: facts.window.width,
-      function: facts.window.fn,
-    });
-  }
-  if (applyBatch(packCommands(VIEWPORT_ID, commands), frame) !== commands.length) {
+  const batch = concatBytes([
+    packCommands(VIEWPORT_ID, fit),
+    displayBytes,
+    invertFor(frame, callerInvert),
+    windowFor(frame, lut),
+  ]);
+  if (applyBatch(batch, frame) !== countRecords(batch)) {
     throw new FrameRefused("attribute");
   }
 }
@@ -480,12 +655,17 @@ function commitFrame(portId: number, data: unknown): void {
   exactKeys(
     message,
     ["kind", "id", "generation", "index", "epoch", "frameId", "buffer", "meta", "facts", "aspect"],
-    ["voiLut", "mask"],
+    ["voiLut", "mask", "prefetch"],
   );
   const id = u32Of(message.id, "id");
   const generation = u32Of(message.generation, "generation");
   const index = u32Of(message.index, "index");
   const epoch = u32Of(message.epoch, "epoch");
+  if (message.prefetch !== undefined) {
+    if (message.prefetch !== true) throw new OcelliError("InvalidValue", "frame prefetch is not true");
+    cacheFrame(message, id, index, epoch);
+    return;
+  }
   try {
     if (!canvasBound) throw new FrameRefused("staged");
     // A frame of an older stack, or of any request but this port's newest,
@@ -545,7 +725,14 @@ function commitFrame(portId: number, data: unknown): void {
       stackEpoch: epoch,
       content: facts.content,
     });
-    const shown: Shown = { index, epoch, record, aspect };
+    const shown: Shown = {
+      index,
+      epoch,
+      record,
+      aspect,
+      ...(voiLut instanceof ArrayBuffer ? { voiLut } : {}),
+      ...(mask instanceof ArrayBuffer ? { mask } : {}),
+    };
     if (mask instanceof ArrayBuffer) {
       // F-247. A refused mask leaves the frame unmasked, its own outcome.
       acceptWire(mask, (ticket, len) =>
@@ -554,21 +741,25 @@ function commitFrame(portId: number, data: unknown): void {
     }
     // F-300. The session dropped any installed table at the commit. This
     // frame's own item installs now, bound to this frame, or `enable 0`
-    // names this frame so no table outlives the frame it came with.
-    if (voiLut instanceof ArrayBuffer) {
-      const code = acceptWire(voiLut, (ticket, len) =>
-        call("accept_voi_lut")(ticket, len, 1, index, epoch, facts.content),
-      );
-      if (code !== 1) throw new FrameRefused("voi-lut");
-    } else if (call("accept_voi_lut")(0, 0, 0, index, epoch, facts.content) !== 1) {
-      throw new FrameRefused("voi-lut");
-    }
-    presentFrame(shown);
+    // names this frame so no table outlives the frame it came with. F-301:
+    // `enable 0` too while the view's file LUT setting is off.
+    const lut = applyFileLut(shown);
+    presentFrame(shown, lut);
     // Only now is this frame the one every later batch names.
     current = shown;
+    lutInstalled = lut;
     kept.set(index, shown);
     publish(shown);
-    post({ kind: "presented", id, ok: true, index, epoch, facts });
+    post({
+      kind: "presented",
+      id,
+      ok: true,
+      index,
+      epoch,
+      facts,
+      lutActive: lut && callerWindow !== null,
+      ...readback(),
+    });
   } catch (error) {
     if (poisoned || error instanceof TrapSignal) return;
     const code = error instanceof FrameRefused ? error.code : error instanceof OcelliError ? error.code : "decode";
@@ -576,9 +767,68 @@ function commitFrame(portId: number, data: unknown): void {
   }
 }
 
+/**
+ * F-301. Cache one prefetched frame without displaying it. The frame must
+ * name the current epoch. Nothing is selected, committed or published, and
+ * the view's newest shown request is untouched. The frame is kept, with
+ * its VOI LUT and mask wires, for a later resident show.
+ */
+function cacheFrame(message: Record<string, unknown>, id: number, index: number, epoch: number): void {
+  try {
+    if (!canvasBound) throw new FrameRefused("staged");
+    if (epoch === 0 || epoch !== stackEpoch) throw new FrameRefused("stale");
+    if (!(message.buffer instanceof ArrayBuffer) || !(message.facts instanceof ArrayBuffer)) {
+      throw new FrameRefused("attribute");
+    }
+    const record = readFrameFactsRecord(message.facts);
+    const meta = message.meta as HandoffMeta | null;
+    if (
+      record === null ||
+      meta === null ||
+      typeof meta !== "object" ||
+      meta.bytes !== record.sampleLen ||
+      meta.bytes !== message.buffer.byteLength
+    ) {
+      throw new FrameRefused("attribute");
+    }
+    const aspect = aspectOf(message.aspect, meta.frame);
+    const { voiLut, mask } = message;
+    if (voiLut !== undefined && (!(voiLut instanceof ArrayBuffer) || voiLut.byteLength < VOI_LUT_HEADER_BYTES)) {
+      throw new FrameRefused("attribute");
+    }
+    if (mask !== undefined && (!(mask instanceof ArrayBuffer) || mask.byteLength < MASK_HEADER_BYTES)) {
+      throw new FrameRefused("attribute");
+    }
+    if ((voiLut !== undefined) !== (record.facts.windowSource === "voi-lut")) {
+      throw new FrameRefused("attribute");
+    }
+    const { facts } = record;
+    const code = acceptWire(message.buffer, (ticket, len) =>
+      call("cache_frame")(ticket, len, VIEWPORT_ID, facts.columns, facts.rows, index, epoch, facts.content),
+    );
+    if (code !== 1) throw new FrameRefused("cache");
+    kept.set(index, {
+      index,
+      epoch,
+      record,
+      aspect,
+      ...(voiLut instanceof ArrayBuffer ? { voiLut } : {}),
+      ...(mask instanceof ArrayBuffer ? { mask } : {}),
+    });
+    drainRing();
+    post({ kind: "cached", id, ok: true, index, epoch, facts });
+  } catch (error) {
+    if (poisoned || error instanceof TrapSignal) return;
+    const code = error instanceof FrameRefused ? error.code : error instanceof OcelliError ? error.code : "decode";
+    post({ kind: "cached", id, ok: false, index, epoch, code });
+  }
+}
+
 async function onBind(message: Record<string, unknown>): Promise<void> {
-  exactKeys(message, ["kind", "id", "canvas", "width", "height", "dpr"]);
+  exactKeys(message, ["kind", "id", "canvas", "width", "height", "dpr"], ["budget"]);
   const id = u32Of(message.id, "id");
+  // F-301. The view's `frameBudgetBytes`, in place of the default.
+  const budget = message.budget === undefined ? null : u32Of(message.budget, "budget");
   if (canvasBound) throw new OcelliError("InvalidOptions", "the render worker canvas binds once");
   const { canvas, width, height, dpr } = message;
   if (typeof canvas !== "object" || canvas === null) throw new OcelliError("InvalidValue", "bind canvas is missing");
@@ -586,7 +836,13 @@ async function onBind(message: Record<string, unknown>): Promise<void> {
     throw new OcelliError("InvalidValue", "bind extent is not numeric");
   }
   await ensureInstance();
+  if (budget !== null) setFrameBudget(cacheExports(), budget);
   call("bindCpuCanvas")(canvas as OffscreenCanvas, width, height, dpr);
+  // F-301. The view's invert reaches colour frames as 255 - v per channel,
+  // PS3.3 C.11.6.1. The session's default draws colour as stored.
+  if (call("set_colour_invert")(1) !== 1) {
+    throw new OcelliError("ExportUnavailable", "the render module refused colour invert");
+  }
   canvasBound = true;
   cssWidth = width;
   cssHeight = height;
@@ -603,7 +859,9 @@ function onStack(message: Record<string, unknown>): void {
   if (!canvasBound) throw new OcelliError("InvalidOptions", "the stack needs a bound canvas");
   const epoch = writeStack(bulkExports(), keys as StackFrameKey[]);
   stackEpoch = epoch;
+  stackSeries = new Set((keys as StackFrameKey[]).map((key) => key.series));
   current = null;
+  lutInstalled = false;
   kept.clear();
   post({ kind: "stack", id, ok: true, epoch });
 }
@@ -628,15 +886,119 @@ function onShow(message: Record<string, unknown>): void {
   }
   select(index);
   // The session reinstalls this frame's own VOI LUT item, or drops any
-  // installed one, at the show. No message from this worker is involved.
+  // installed one, at the show.
   if (!showResident(cacheExports(), residency)) {
     post({ kind: "shown", id, ok: true, resident: false });
     return;
   }
-  presentFrame(frame);
+  // F-301. A prefetched frame was cached with no table and no mask, and a
+  // table the file LUT setting dropped left its entry too, so a frame with
+  // its own VOI LUT wire has it applied, or dropped, here. An identical
+  // accept is a session no-op. A frame with no wire sends nothing: the
+  // session dropped any installed table at the show, F-300's rule.
+  const lut = frame.voiLut === undefined ? false : applyFileLut(frame);
+  if (frame.mask !== undefined) {
+    acceptWire(frame.mask, (ticket, len) =>
+      call("accept_presentation_mask")(ticket, len, true, index, stackEpoch, facts.content),
+    );
+  }
+  presentFrame(frame, lut);
   current = frame;
+  lutInstalled = lut;
   publish(frame);
-  post({ kind: "shown", id, ok: true, resident: true });
+  post({
+    kind: "shown",
+    id,
+    ok: true,
+    resident: true,
+    facts,
+    lutActive: lut && callerWindow !== null,
+    ...readback(),
+  });
+}
+
+/** F-301. One display batch, the view's one per animation frame. */
+function onDisplay(message: Record<string, unknown>): void {
+  exactKeys(message, ["kind", "id", "seq", "buffer", "invert", "window", "fileLut"]);
+  const id = u32Of(message.id, "id");
+  const seq = u32Of(message.seq, "seq");
+  if (!(message.buffer instanceof ArrayBuffer)) throw new OcelliError("InvalidValue", "display buffer is not an ArrayBuffer");
+  if (typeof message.fileLut !== "boolean") throw new OcelliError("InvalidValue", "display fileLut is not a boolean");
+  if (typeof message.invert !== "boolean") throw new OcelliError("InvalidValue", "display invert is not a boolean");
+  const invert = message.invert;
+  const bytes = new Uint8Array(message.buffer.slice(0));
+  countRecords(bytes);
+  const window = callerWindowOf(message.window);
+  const nextLut = message.fileLut;
+  const frame = current;
+  if (frame === null) {
+    displayBytes = bytes;
+    callerInvert = invert;
+    callerWindow = window;
+    fileLut = nextLut;
+    displaySeq = seq;
+    post({ kind: "displayed", id, ok: true, seq });
+    return;
+  }
+  let lut = lutInstalled;
+  // The caller's window is refused whole while the frame's own item draws.
+  if (window !== null && lut && nextLut) {
+    post({ kind: "displayed", id, ok: false, seq, code: "voi-lut-active" });
+    return;
+  }
+  const { facts } = frame.record;
+  if (lut && !nextLut) {
+    if (call("accept_voi_lut")(0, 0, 0, frame.index, frame.epoch, facts.content) !== 1) {
+      post({ kind: "displayed", id, ok: false, seq, code: "voi-lut" });
+      return;
+    }
+    lut = false;
+    lutInstalled = false;
+  }
+  const previousWindow = callerWindow;
+  callerWindow = window;
+  const batch = concatBytes([bytes, invertFor(frame, invert), windowFor(frame, lut)]);
+  if (applyBatch(batch, frame) !== countRecords(batch)) {
+    callerWindow = previousWindow;
+    post({ kind: "displayed", id, ok: false, seq, code: "CommitRefused" });
+    return;
+  }
+  displayBytes = bytes;
+  callerInvert = invert;
+  fileLut = nextLut;
+  displaySeq = seq;
+  publish(frame);
+  post({ kind: "displayed", id, ok: true, ...readback() });
+}
+
+function callerWindowOf(value: unknown): CallerWindow | null {
+  if (value === null) return null;
+  if (typeof value !== "object" || Array.isArray(value)) throw new OcelliError("InvalidValue", "display window is not an object");
+  const window = value as Record<string, unknown>;
+  exactKeys(window, ["center", "width", "fn"]);
+  const { center, width, fn } = window;
+  if (typeof center !== "number" || !Number.isFinite(center) || typeof width !== "number" || !Number.isFinite(width) || width <= 0) {
+    throw new OcelliError("InvalidValue", "display window is not a finite centre and positive width");
+  }
+  if (fn !== null && !(VOI_FUNCTIONS as readonly unknown[]).includes(fn)) {
+    throw new OcelliError("InvalidValue", "display window function is not a VOI function");
+  }
+  return { center, width, fn: fn as VoiFunction | null };
+}
+
+/** F-301. Blank the canvas, release the stack's series, refuse every late frame. */
+function onClear(message: Record<string, unknown>): void {
+  exactKeys(message, ["kind", "id"]);
+  const id = u32Of(message.id, "id");
+  if (canvasBound) call("clearCpuCanvas")();
+  for (const series of stackSeries) call("release_series")(series);
+  current = null;
+  lutInstalled = false;
+  kept.clear();
+  stackEpoch = 0;
+  for (const wanted of latest.values()) wanted.live = false;
+  if (glue !== null) drainRing();
+  post({ kind: "cleared", id, ok: true });
 }
 
 function onCommands(message: Record<string, unknown>): void {
@@ -673,8 +1035,10 @@ function onResize(message: Record<string, unknown>): void {
   cssWidth = width;
   cssHeight = height;
   if (current !== null) {
-    presentFrame(current);
+    presentFrame(current, lutInstalled);
     publish(current);
+    post({ kind: "resized", id, ok: true, ...readback() });
+    return;
   }
   post({ kind: "resized", id, ok: true });
 }
@@ -820,6 +1184,12 @@ async function dispatch(data: unknown): Promise<void> {
       case "resize":
         onResize(message);
         return;
+      case "display":
+        onDisplay(message);
+        return;
+      case "clear":
+        onClear(message);
+        return;
       case "status":
         exactKeys(message, ["kind", "id"]);
         post({
@@ -830,6 +1200,9 @@ async function dispatch(data: unknown): Promise<void> {
           epoch: stackEpoch,
           dropped,
           poisoned,
+          // F-301 AC25's memory half: the render module's linear memory in
+          // bytes, null before the module loads. A count, never a pixel.
+          memoryBytes: memory === null ? null : memory.memory.buffer.byteLength,
         });
         return;
       default:

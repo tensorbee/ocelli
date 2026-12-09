@@ -636,6 +636,51 @@ layer's own display holding while any cut, grid or reference node in it is
 visible. A cell in an MPR mode and a remote-owned cell are excluded as
 sources, both refusing the toggles by name.
 
+## The stack view's CPU canvas, F-301
+
+`createStackView`'s render worker draws every frame on the CPU raster. Four
+things here are its.
+
+- **Clear.** `clearCpuCanvas` calls `clearRect` once over the bound
+  context's extent, zeroes the published pixels, and calls
+  `Session::clear_cpu_source`, which drops the committed source and zeroes
+  the drawn and presented bytes. A later resize or settle therefore draws
+  nothing back, and `clearCpuCanvas` never assigns the canvas's `width` or
+  `height`. A frame shown afterwards draws again.
+- **Readback.** Every presented, resident shown, displayed and resized
+  reply for a frame on screen carries a copy of the 96-byte state and the
+  display batch it reflects. The view's `imageToCanvas`, `canvasToImage`
+  and `fitScale` read that copy only, through the camera's closed-form
+  inverse. The view holds no second copy of "The mapping".
+- **Refit.** Every commit, resident show and resize applies `Fit` at the
+  current CSS box first, then the caller's `Zoom` and `Pan`, then the
+  frame's `SetInvert`, then the window, as one batch. A changed box, ratio,
+  extent or aspect therefore keeps the image centred and keeps the caller's
+  zoom and pan, and `fit()` after pan and zoom reads the fresh camera back
+  exactly.
+- **Colour invert.** `Session::draw_cpu_rgb` draws through D-29's
+  `ColourWindow` at centre 128 and width 256 with the presentation's
+  explicit inverse. With invert off that window is the skipped identity, so
+  the stored bytes draw unchanged whatever window the caller set. With it on,
+  LINEAR 128 and 256 is exact on `0 ..= 255` and the inverse gives `255 - v`
+  per channel, PS3.3 C.11.6.1, so stored `(10, 128, 250)` draws `(245, 127,
+  5)`. The fixture is `rgb_invert_draws_255_minus_each_stored_channel_and_ignores_the_window`
+  in `session.rs`. This holds only once `set_colour_invert(1)` has turned
+  it on, which the stack render worker does at bind. The session's default
+  draws colour as stored under any invert, so the folder viewer's remote
+  route, which refuses colour invert by name and never calls it, keeps its
+  colour bytes when an earlier MONOCHROME1 frame left the invert set.
+
+The stack session is told no photometric interpretation, and `set_invert`
+is absolute, as "Presentation" says. The render worker therefore packs
+`SetInvert(inverse)` for a frame exactly when the caller's `invert` differs
+from the frame's MONOCHROME1 fact, so MONOCHROME1 draws minimum white.
+
+`cache_frame` is the session export a prefetched frame takes. It checks the
+ticket, length, viewport, epoch, stack key and shape as a commit does,
+inserts the frame into the frame cache, and touches nothing displayed. A
+budget of 0 keeps nothing.
+
 ## What this file does not own
 
 The TypeScript names are F-100. This crate does not depend on wgpu.

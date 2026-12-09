@@ -225,6 +225,8 @@ interface Slot {
   worker: Worker;
   /** Posted and not yet answered, keyed by port id and generation. */
   pending: Map<string, Pending>;
+  /** F-301. Posted releases not yet answered, keyed by release id. */
+  releases: Map<number, () => void>;
 }
 
 interface PoolState {
@@ -232,6 +234,8 @@ interface PoolState {
   readonly links: Map<number, LinkState>;
   readonly start: (index: number) => Worker;
   closed: boolean;
+  /** F-301. The last release id, so a `released` reply names its release. */
+  lastRelease: number;
 }
 
 const pools = new WeakMap<StackDecodePool, PoolState>();
@@ -398,9 +402,9 @@ export function openStackDecodePool(owner: object, options: StackWorkerOptions):
     });
     return worker;
   };
-  const state: PoolState = { slots: [], links: new Map(), start, closed: false };
+  const state: PoolState = { slots: [], links: new Map(), start, closed: false, lastRelease: 0 };
   const opened = openDecodePool(owner, size, (index) => {
-    const slot: Slot = { worker: start(index), pending: new Map() };
+    const slot: Slot = { worker: start(index), pending: new Map(), releases: new Map() };
     state.slots.push(slot);
     listen(state, index, slot.worker);
     // The handle follows the slot, so `close` ends a respawned worker too.
@@ -419,6 +423,8 @@ export function openStackDecodePool(owner: object, options: StackWorkerOptions):
       for (const slot of state.slots) {
         for (const pending of slot.pending.values()) pending.resolve({ ok: false, refusal: { code: "aborted" } });
         slot.pending.clear();
+        for (const settle of slot.releases.values()) settle();
+        slot.releases.clear();
       }
     },
   });
@@ -462,8 +468,16 @@ function listen(state: PoolState, index: number, worker: Worker): void {
       });
     } else if (data.kind === "trap") {
       replaceTrapped(state, index, data);
+    } else if ((data.kind === "released" || data.kind === "release-refused") && typeof data.id === "number") {
+      // F-301. `postStackRelease` waits on these. Another release id is
+      // not this pool's and settles nothing.
+      const settle = slot.releases.get(data.id);
+      if (settle !== undefined) {
+        slot.releases.delete(data.id);
+        settle();
+      }
     }
-    // staged, decoded, released, release-refused, stage-refused and decode-refused answer messages no pool function sends yet, so they are ignored here. F-302's releaseBodies() will read released and release-refused.
+    // staged, decoded, stage-refused and decode-refused answer messages no pool function sends yet, so they are ignored here.
   });
 }
 
@@ -509,6 +523,10 @@ function replaceTrapped(state: PoolState, index: number, trap: Record<string, un
   const worker = state.start(index);
   slot.worker = worker;
   slot.pending = new Map();
+  // A trapped worker answers no release. Its body went with it, so each
+  // waiting release is settled now.
+  for (const settle of slot.releases.values()) settle();
+  slot.releases.clear();
   listen(state, index, worker);
   for (const link of state.links.values()) {
     if (!link.connected) continue;
@@ -617,7 +635,19 @@ export function postStackFetch(
   pool: StackDecodePool,
   worker: number,
   link: StackPoolLink,
-  request: { readonly id: number; readonly source: FrameSource; readonly index: number; readonly epoch: number },
+  request: {
+    readonly id: number;
+    readonly source: FrameSource;
+    readonly index: number;
+    readonly epoch: number;
+    /**
+     * F-301. A prefetch: the render worker caches the frame without
+     * displaying it. The render worker is not told the request, so a
+     * prefetch never makes the view's newest shown request stale, and the
+     * decode worker echoes the flag on the frame.
+     */
+    readonly prefetch?: boolean;
+  },
 ): Promise<StackFetchOutcome> {
   const state = poolState(pool);
   const slot = state.slots[worker];
@@ -641,15 +671,21 @@ export function postStackFetch(
   if (linked.generation >= U32_MAX) {
     throw new OcelliError("AllocationRefused", "the view's request generations are exhausted");
   }
+  if (request.prefetch !== undefined && typeof request.prefetch !== "boolean") {
+    throw invalid("fetch prefetch is not a boolean");
+  }
+  const prefetch = request.prefetch === true;
   linked.generation += 1;
   const generation = linked.generation;
-  linked.render.postMessage({
-    kind: "request",
-    portId: link.portId,
-    generation,
-    index: request.index,
-    epoch: request.epoch,
-  });
+  if (!prefetch) {
+    linked.render.postMessage({
+      kind: "request",
+      portId: link.portId,
+      generation,
+      index: request.index,
+      epoch: request.epoch,
+    });
+  }
   const message = Object.freeze({
     kind: "fetch",
     id: request.id,
@@ -659,9 +695,40 @@ export function postStackFetch(
     frame: source.frame,
     index: request.index,
     epoch: request.epoch,
+    ...(prefetch ? { prefetch: true } : {}),
   });
   return new Promise<StackFetchOutcome>((resolve) => {
     slot.pending.set(pendingKey(link.portId, generation), { message, link: linked, resolve });
     slot.worker.postMessage(message);
   });
+}
+
+/**
+ * Post one release tagged with the view's port to every decode worker of
+ * the pool, F-301's `clear`. Internal to `@ocelli/core`.
+ *
+ * Each worker removes the port from its staged body's served set and
+ * releases the body only when no other view's port is left, F-300's port
+ * scoping, so another view's staged body and its fetch in flight are
+ * untouched. The promise resolves once every worker answered, or once the
+ * pool closed or a worker trapped, since neither leaves a body to release.
+ */
+export function postStackRelease(pool: StackDecodePool, link: StackPoolLink): Promise<void> {
+  // A closed pool holds no body to release, so the release is complete.
+  if (pools.get(pool)?.closed === true) return Promise.resolve();
+  const state = poolState(pool);
+  const linked = state.links.get(link.portId);
+  if (linked === undefined || !linked.connected) {
+    throw new OcelliError("InvalidOptions", "the view is not connected to this pool");
+  }
+  const waits = state.slots.map(
+    (slot) =>
+      new Promise<void>((resolve) => {
+        state.lastRelease = state.lastRelease >= U32_MAX ? 1 : state.lastRelease + 1;
+        const id = state.lastRelease;
+        slot.releases.set(id, resolve);
+        slot.worker.postMessage({ kind: "release", id, portId: link.portId });
+      }),
+  );
+  return Promise.all(waits).then(() => undefined);
 }

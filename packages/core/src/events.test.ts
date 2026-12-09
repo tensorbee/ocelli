@@ -269,11 +269,15 @@ describe("F-103 event catalogue", () => {
     // listen on their own cancellation signals, not a second catalogue.
     // F-300's stack decode pool listens to its own decode workers' replies
     // and traps, a worker protocol and not a second catalogue.
+    // F-301's stack view listens to its own render worker's replies, its
+    // device pixel ratio query and the window's resize, and decodes the
+    // ring through decodeNamedEvent, so it declares no catalogue either.
     // events.ts stays the only catalogue.
     expect([...listeners].sort()).toEqual([
       "dicomweb-viewer.ts",
       "dicomweb.ts",
       "pointer.ts",
+      "stack-view.ts",
       "stack-workers.ts",
       "video-folder-page.ts",
       "video-folder.ts",

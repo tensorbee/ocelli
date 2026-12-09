@@ -987,6 +987,7 @@ const LIBRARY_FILES: &[&str] = &[
     "shadow",
     "snapshot",
     "sr",
+    "stack-view",
     "stack-workers",
     "startup",
     "tid1500",

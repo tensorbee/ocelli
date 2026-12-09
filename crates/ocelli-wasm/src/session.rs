@@ -97,6 +97,12 @@ enum CpuShade {
     Converted,
 }
 
+/// D-29's identity colour pair, centre 128 and width 256. LINEAR there is
+/// `y = x` over `0 ..= 255`, PS3.3 C.11.2.1.2, so with invert off the window
+/// is skipped and the stack's colour draws as stored.
+const COLOUR_IDENTITY_CENTRE: f32 = 128.0;
+const COLOUR_IDENTITY_WIDTH: f32 = 256.0;
+
 /// The stack viewport, its one bulk slot, and its event ring.
 #[derive(Debug)]
 pub struct Session {
@@ -149,6 +155,11 @@ pub struct Session {
     /// displayed frame's VOI LUT item, restored when the item drops. `None`
     /// while no item is installed.
     window_under_lut: Option<(f32, f32, VoiFunction)>,
+    /// F-301. Whether the explicit invert reaches a colour frame. Off by
+    /// default, so a colour frame draws as stored under any invert, which
+    /// is the folder viewer's remote route, where colour invert is refused
+    /// by name. `set_colour_invert` turns it on for the stack view.
+    colour_invert: bool,
 }
 
 impl Session {
@@ -171,6 +182,7 @@ impl Session {
             cpu_rgba: Vec::new(),
             cpu_present: Vec::new(),
             stack_epoch: 0,
+            colour_invert: false,
             snapshot_code: 0,
             frames: ImageCache::new(0),
             last_band: PressureBand::Low,
@@ -345,6 +357,13 @@ impl Session {
         self.commit_current_frame(ticket, len, meta)
     }
 
+    /// F-301. Let the explicit invert reach colour frames, or stop it. Off
+    /// is the default and draws colour as stored. The flag is read at the
+    /// next colour draw and draws nothing itself.
+    pub fn set_colour_invert(&mut self, enabled: bool) {
+        self.colour_invert = enabled;
+    }
+
     /// Install 16-byte little-endian FrameKeys and return a nonzero epoch.
     ///
     /// # Errors
@@ -393,6 +412,98 @@ impl Session {
         self.clear_selected_source();
         self.note_command_changed();
         Ok(self.stack_epoch)
+    }
+
+    /// Cache one frame of the current epoch under the stack key at `index`
+    /// without displaying it, F-301's prefetch.
+    ///
+    /// The ticketed slot is consumed. The frame is admitted under the same
+    /// rules `commit_current_frame` uses, a nonzero current epoch, this
+    /// session's viewport and one or three f32 samples per pixel, and goes
+    /// into the frame cache exactly as `commit_cached_frame` would put it
+    /// there. Nothing displayed changes: the committed samples, the adopted
+    /// payload, the mask, the VOI LUT item, the selection, the generation
+    /// and the drawn bytes all stay, so nothing publishes. A cache whose
+    /// budget is zero is off and keeps nothing. The cache's own admission
+    /// may still refuse or evict, and those events leave through the ring.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Stale`] for a ticket that is not the outstanding
+    /// one, [`SessionError::Length`], [`SessionError::Viewport`],
+    /// [`SessionError::Shape`], and [`SessionError::Selection`] for a zero
+    /// or stale epoch or an index outside the stack.
+    pub fn cache_frame(
+        &mut self,
+        ticket: u32,
+        len: u32,
+        meta: FrameMeta,
+        index: u32,
+        epoch: u32,
+        content: u64,
+    ) -> Result<(), SessionError> {
+        if !self.ticket_is_current(ticket) {
+            return Err(SessionError::Stale);
+        }
+        let Some(bulk) = self.bulk.take() else {
+            return Err(SessionError::Stale);
+        };
+        if usize::try_from(len).ok() != Some(bulk.bytes.len()) {
+            return Err(SessionError::Length);
+        }
+        if meta.viewport != u32::from(self.viewport.id()) {
+            return Err(SessionError::Viewport);
+        }
+        if epoch == 0 || epoch != self.stack_epoch {
+            return Err(SessionError::Selection);
+        }
+        let Some(key) = self.stack_key_at(index) else {
+            return Err(SessionError::Selection);
+        };
+        // The commit's own shape rule: one or three f32 samples per pixel.
+        let pixels = u64::from(meta.columns) * u64::from(meta.rows);
+        let mono = pixels
+            .checked_mul(4)
+            .and_then(|bytes| usize::try_from(bytes).ok());
+        let rgb = pixels
+            .checked_mul(12)
+            .and_then(|bytes| usize::try_from(bytes).ok());
+        let actual = Some(bulk.bytes.len());
+        if actual != mono && actual != rgb {
+            return Err(SessionError::Shape);
+        }
+        if self.frames.pressure().budget == 0 {
+            return Ok(());
+        }
+        let samples: Vec<Stored> = bulk
+            .bytes
+            .chunks_exact(4)
+            .map(|chunk| {
+                let mut word = [0_u8; 4];
+                word.copy_from_slice(chunk);
+                Stored(f32::from_le_bytes(word))
+            })
+            .collect();
+        let committed = CommittedFrame::new(meta.columns, meta.rows, samples);
+        let events = self.frames.insert(key, ContentId(content), committed);
+        self.emit(&events);
+        self.note_counters(&events);
+        self.emit_band();
+        Ok(())
+    }
+
+    /// Drop the committed frame and zero the drawn bytes, F-301's
+    /// `clearCpuCanvas`.
+    ///
+    /// The source clear `configure_stack` runs, so the committed samples,
+    /// the adopted payload, the mask and any VOI LUT item go, and a settle,
+    /// an interaction or a resize after it draws nothing. The drawn and the
+    /// presented buffers keep their length and read zero, so nothing
+    /// allocates. The frame cache is the caller's to release and stays.
+    pub fn clear_cpu_source(&mut self) {
+        self.clear_selected_source();
+        self.cpu_rgba.fill(0);
+        self.cpu_present.fill(0);
     }
 
     fn clear_selected_source(&mut self) {
@@ -1534,6 +1645,14 @@ impl Session {
     /// The resolution itself is built inside that draw, before the pixel loop.
     /// Kind 6 is not written here.
     ///
+    /// F-301. Colour is shown as stored. When [`Self::set_colour_invert`]
+    /// has turned colour invert on, the session's explicit invert
+    /// applies per channel through D-29's [`CpuRaster::converted_colour_window`]
+    /// at the identity pair, centre 128 and width 256, so an inverted
+    /// channel draws `255 - v`, PS3.3 C.11.6.1. Invert off is the window
+    /// D-29 skips, so those bytes are unchanged. The VOI window never
+    /// reaches colour.
+    ///
     /// # Errors
     ///
     /// [`RasterError`] from the raster. [`RasterError::Unavailable`] when the
@@ -1551,9 +1670,15 @@ impl Session {
                 viewport,
                 cpu,
                 cpu_rgba,
+                colour_invert,
                 ..
             } = self;
             let view = *viewport.view();
+            let window = CpuRaster::converted_colour_window(
+                COLOUR_IDENTITY_CENTRE,
+                COLOUR_IDENTITY_WIDTH,
+                *colour_invert && viewport.presentation().explicit_inverse(),
+            )?;
             let Some(raster) = cpu.as_mut() else {
                 return Err(RasterError::Canvas);
             };
@@ -1562,8 +1687,9 @@ impl Session {
             let Some(slot) = cpu_rgba.get_mut(..needed) else {
                 return Err(RasterError::Extent);
             };
-            let outcome = raster.raster_rgb_into(
+            let outcome = raster.raster_rgb_windowed_into(
                 &view,
+                &window,
                 stored,
                 RasterGrid { source, target },
                 quality,
@@ -2355,6 +2481,57 @@ pub(crate) mod bind {
             u32::from(
                 session
                     .commit_cached_frame(ticket, len, meta, index, epoch, content)
+                    .is_ok(),
+            )
+        })
+        .unwrap_or(0)
+    }
+
+    /// F-301. 1 lets the explicit invert reach colour frames, the stack
+    /// view's setting, and 0 draws colour as stored, the default. Any other
+    /// value is refused with 0 and changes nothing. Returns 1 when set.
+    #[wasm_bindgen(js_name = set_colour_invert)]
+    pub fn set_colour_invert(enabled: u32) -> u32 {
+        if enabled > 1 {
+            return 0;
+        }
+        with_session(|session| {
+            session.set_colour_invert(enabled == 1);
+            1
+        })
+        .unwrap_or(0)
+    }
+
+    /// Cache one frame of the current epoch without displaying it, F-301's
+    /// prefetch. 1 accepted, which the cache keeps unless its budget is
+    /// zero or its own admission refuses, and 0 refused as
+    /// `Session::cache_frame` refuses.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a wasm-bindgen export takes the frame's metadata as flat numbers, as \
+                  commit_cached_frame does"
+    )]
+    #[wasm_bindgen(js_name = cache_frame)]
+    pub fn cache_frame(
+        ticket: u32,
+        len: u32,
+        viewport: u32,
+        columns: u32,
+        rows: u32,
+        index: u32,
+        epoch: u32,
+        content: u64,
+    ) -> u32 {
+        with_session(|session| {
+            let meta = FrameMeta {
+                viewport,
+                columns,
+                rows,
+                generation: 0,
+            };
+            u32::from(
+                session
+                    .cache_frame(ticket, len, meta, index, epoch, content)
                     .is_ok(),
             )
         })
@@ -3321,6 +3498,8 @@ mod tests {
             after_invalidation,
             Ok(result) if result.wrote && result.extent == [1, 1] && result.generation == 4 && result.refining
         ));
+        // F-301. Colour invert is off by default, so the invert leaves
+        // colour as stored.
         assert_eq!(
             session.presented_frame(),
             &[40, 50, 60, 255, 40, 50, 60, 255]
@@ -3434,6 +3613,119 @@ mod tests {
         ));
         assert_eq!(session.cpu_frame(), &[255, 255, 255, 255]);
         assert_eq!(session.viewport().flags() & 8, 0);
+    }
+
+    /// F-301 AC6, the colour invert on the stack's RGB route, PS3.3
+    /// C.11.6.1 and D-29.
+    ///
+    /// One 1 by 1 interleaved RGB frame storing (10, 128, 250), device 1 by
+    /// 1 at ratio 1. Colour is shown as stored, so the window is D-29's
+    /// identity pair, centre 128 and width 256. PS3.3 C.11.2.1.2 LINEAR
+    /// there has c' = 127.5 and w' = 255, so y = ((x - 127.5) / 255 +
+    /// 0.5) times 255 = x and each channel stays itself. PS3.3 C.11.6.1 INVERSE over
+    /// 0 to 255 then gives 255 - y: (245, 127, 5). Invert off keeps the
+    /// stored bytes exactly. A monochrome window sent to the session never
+    /// reaches a colour frame.
+    #[test]
+    fn rgb_invert_draws_255_minus_each_stored_channel_and_ignores_the_window() {
+        let _clone_guard = clone_guard();
+        let mut session = Session::new(require_viewport(7));
+        assert!(session.bind_cpu(1.0, 1.0, 1.0).is_ok());
+        let mut bytes = Vec::new();
+        for value in [10.0_f32, 128.0, 250.0] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let (address, ticket) = slot(&mut session, 12);
+        fill(&mut session, address, &bytes);
+        let meta = FrameMeta {
+            viewport: 7,
+            columns: 1,
+            rows: 1,
+            generation: 1,
+        };
+        assert_eq!(session.commit_frame(ticket, 12, meta), Ok(()));
+        assert!(session.select_supported_color(1).is_ok());
+        assert!(session.draw_committed_rgb().is_ok());
+        assert_eq!(session.cpu_frame(), &[10, 128, 250, 255]);
+        // Off by default: an invert leaves colour as stored, the remote
+        // route's refusal. Then the stack view's setting turns it on.
+        invert_committed(&mut session);
+        assert!(session.draw_committed_rgb().is_ok());
+        assert_eq!(session.cpu_frame(), &[10, 128, 250, 255]);
+        let bytes = command_bytes(9, &[0]);
+        let len = u32::try_from(bytes.len()).unwrap_or(0);
+        let (address, ticket) = slot(&mut session, len);
+        fill(&mut session, address, &bytes);
+        assert_ne!(session.apply_commands(ticket, len), 0);
+        session.set_colour_invert(true);
+        assert!(session.draw_committed_rgb().is_ok());
+        assert_eq!(session.cpu_frame(), &[10, 128, 250, 255]);
+
+        // Centre 40, width 400, LINEAR: a window a monochrome frame would
+        // draw through. Whether the session keeps it or not, colour does
+        // not read it.
+        let mut window = Vec::new();
+        window.extend_from_slice(&40.0_f64.to_le_bytes());
+        window.extend_from_slice(&400.0_f64.to_le_bytes());
+        window.push(0);
+        let bytes = command_bytes(7, &window);
+        let len = u32::try_from(bytes.len()).unwrap_or(0);
+        let (address, ticket) = slot(&mut session, len);
+        fill(&mut session, address, &bytes);
+        let _applied = session.apply_commands(ticket, len);
+        assert!(session.draw_committed_rgb().is_ok());
+        assert_eq!(session.cpu_frame(), &[10, 128, 250, 255]);
+
+        invert_committed(&mut session);
+        assert!(session.draw_committed_rgb().is_ok());
+        assert_eq!(session.cpu_frame(), &[245, 127, 5, 255]);
+        assert_eq!(session.presented_frame(), &[245, 127, 5, 255]);
+        // The interaction draw reads the same route and the same invert.
+        assert!(session.draw_interaction().is_ok());
+        assert_eq!(session.cpu_frame(), &[245, 127, 5, 255]);
+
+        let bytes = command_bytes(9, &[0]);
+        let len = u32::try_from(bytes.len()).unwrap_or(0);
+        let (address, ticket) = slot(&mut session, len);
+        fill(&mut session, address, &bytes);
+        assert_ne!(session.apply_commands(ticket, len), 0);
+        assert!(session.draw_committed_rgb().is_ok());
+        assert_eq!(session.cpu_frame(), &[10, 128, 250, 255]);
+    }
+
+    /// F-301 AC19, the session half of `clearCpuCanvas`. The cleared
+    /// session holds no committed frame, so a settle, an interaction and
+    /// a resize draw nothing, and the drawn and presented bytes read zero.
+    /// The cache is the caller's to release and stays.
+    #[test]
+    fn clear_cpu_source_drops_the_committed_frame_and_the_drawn_bytes() {
+        let _clone_guard = clone_guard();
+        let mut session = Session::new(require_viewport(7));
+        assert!(session.bind_cpu(2.0, 1.0, 1.0).is_ok());
+        commit_stored(&mut session, &[40.0, 80.0], 2, 1, 1);
+        assert!(session.draw_committed_mono().is_ok());
+        assert_ne!(session.presented_frame(), &[0_u8; 8]);
+        session.clear_cpu_source();
+        assert!(session.last_meta().is_none());
+        assert!(session.stored_samples().is_empty());
+        assert_eq!(session.cpu_frame(), &[0_u8; 8]);
+        assert_eq!(session.presented_frame(), &[0_u8; 8]);
+        assert!(matches!(
+            session.draw_settled_committed(),
+            Err(RasterError::Canvas)
+        ));
+        assert!(matches!(
+            session.draw_interaction(),
+            Err(RasterError::Canvas)
+        ));
+        assert!(session.resize_cpu(4.0, 2.0, 1.0).is_ok());
+        assert!(matches!(
+            session.draw_committed_mono(),
+            Err(RasterError::Canvas)
+        ));
+        // A later commit draws again.
+        commit_stored(&mut session, &[40.0, 80.0], 2, 1, 2);
+        assert!(session.draw_committed_mono().is_ok());
     }
 
     fn commit_stored(
@@ -3872,6 +4164,70 @@ mod tests {
             let copied = session.copy_ring(&mut out);
             out.truncate(copied);
             out
+        }
+
+        /// F-301's cache-only accept for a prefetched frame. With index 0
+        /// displayed, a 1 by 1 frame cached at index 1 leaves the displayed
+        /// frame, the selection, the generation and the drawn bytes exactly
+        /// as they were, is resident under its content, and a resident show
+        /// of index 1 then draws its sample. A frame of an older epoch, a
+        /// foreign ticket and a wrong length cache nothing.
+        #[test]
+        fn cache_frame_keeps_a_frame_without_touching_the_display() {
+            let keys = [key(1, 1), key(1, 2)];
+            let (mut session, epoch) = cached_session(&keys);
+            assert_eq!(session.set_frame_budget(1024), 1);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 1, 1, &[40.0]);
+            assert!(session.draw_committed_mono().is_ok());
+            let drawn = session.presented_frame().to_vec();
+            let generation = session.viewport().generation();
+            let mut state = [0_u8; super::STATE_BYTES];
+            assert_ne!(session.copy_state(&mut state), 0);
+
+            let meta = FrameMeta {
+                viewport: 7,
+                columns: 1,
+                rows: 1,
+                generation: 0,
+            };
+            let bytes = 90.0_f32.to_le_bytes();
+            let (address, ticket) = slot(&mut session, 4);
+            fill(&mut session, address, &bytes);
+            assert_eq!(
+                session.cache_frame(ticket, 4, meta, 1, epoch + 1, CONTENTS[1]),
+                Err(SessionError::Selection)
+            );
+            assert!(!session.frame_resident(1, epoch, CONTENTS[1], 1, 1));
+            let (address, ticket) = slot(&mut session, 4);
+            fill(&mut session, address, &bytes);
+            assert_eq!(
+                session.cache_frame(ticket + 1, 4, meta, 1, epoch, CONTENTS[1]),
+                Err(SessionError::Stale)
+            );
+            assert_eq!(
+                session.cache_frame(ticket, 8, meta, 1, epoch, CONTENTS[1]),
+                Err(SessionError::Length)
+            );
+            assert!(!session.frame_resident(1, epoch, CONTENTS[1], 1, 1));
+
+            let (address, ticket) = slot(&mut session, 4);
+            fill(&mut session, address, &bytes);
+            assert_eq!(
+                session.cache_frame(ticket, 4, meta, 1, epoch, CONTENTS[1]),
+                Ok(())
+            );
+            assert!(session.frame_resident(1, epoch, CONTENTS[1], 1, 1));
+            // The display is untouched: samples, generation, state and bytes.
+            assert_eq!(session.stored_samples().first().map(|v| v.0), Some(40.0));
+            assert_eq!(session.viewport().generation(), generation);
+            let mut after = [0_u8; super::STATE_BYTES];
+            assert_ne!(session.copy_state(&mut after), 0);
+            assert_eq!(after, state);
+            assert_eq!(session.presented_frame(), &drawn[..]);
+
+            scroll(&mut session, 1);
+            assert_eq!(session.show_resident(1, epoch, CONTENTS[1], 1, 1), Ok(1));
+            assert_eq!(session.stored_samples().first().map(|v| v.0), Some(90.0));
         }
 
         /// The kind of every event in a drained ring. Events start at 16.

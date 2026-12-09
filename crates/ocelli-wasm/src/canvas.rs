@@ -2668,6 +2668,44 @@ pub fn publish_cpu_canvas() -> Result<(), String> {
     publish_after(stage_committed, true).map(|_| ())
 }
 
+/// Clear the bound canvas to transparent black and drop the retained image
+/// and the committed frame, so a resize or a settle republishes nothing.
+/// F-301.
+///
+/// The session drops its committed samples through
+/// `Session::clear_cpu_source`, the retained image is zeroed, and the bound
+/// context clears its whole bitmap with one `clearRect`. The canvas `width`
+/// and `height` are never assigned. The frame cache is not touched: the
+/// caller releases its series.
+///
+/// # Errors
+///
+/// The other canvas exports' string convention: no bound canvas, or the
+/// busy error when the session or the canvas slot is in use.
+#[wasm_bindgen(js_name = clearCpuCanvas)]
+pub fn clear_cpu_canvas() -> Result<(), String> {
+    canvas_is_bound()?;
+    if with_session(crate::session::Session::clear_cpu_source).is_none() {
+        return Err("session is busy".to_owned());
+    }
+    CPU_CANVAS.with(|slot| {
+        let Ok(slot) = slot.try_borrow() else {
+            return Err("cpu canvas is busy".to_owned());
+        };
+        let Some(publication) = slot.publication.as_ref() else {
+            return Err("no cpu canvas is bound".to_owned());
+        };
+        let _zeroed = publication.pixels.fill(0, 0, publication.pixels.length());
+        publication.context.clear_rect(
+            0.0,
+            0.0,
+            f64::from(publication.extent[0]),
+            f64::from(publication.extent[1]),
+        );
+        Ok(())
+    })
+}
+
 /// Select the CPU raster's interpolation mode, F-246.
 ///
 /// `0` is nearest and `1` is linear. This is the canvas export the render

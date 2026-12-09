@@ -10,7 +10,8 @@
  * a commit drops an installed VOI LUT item (`session.rs`, F-300 decision 6),
  * a window command under an installed item applies nothing
  * (`apply_frame_commands_with_aspect` refuses `Sequence`), the selected
- * slice moves only by `Scroll`, and `configure_stack` answers a fresh epoch.
+ * slice moves only by `Scroll`, `configure_stack` answers a fresh epoch,
+ * and a resident show drops an installed item, since it caches none.
  * Frames arrive on real `MessageChannel` ports.
  */
 
@@ -32,6 +33,12 @@ interface FakeRender {
   trapOnPublish: boolean;
   /** What `accept_voi_lut(enable 1)` answers. */
   voiAnswer: number;
+  /** F-301. The record kinds of every applied batch, in order. */
+  readonly batches: number[][];
+  /** F-301. The byte of every applied `SetInvert`, 1 inverse, in order. */
+  readonly inverts: number[];
+  /** F-301. What every `drain_events` answers, null for an empty ring. */
+  ring: Uint8Array | null;
 }
 
 /** Count the packed records and read the Scroll steps, transport only. */
@@ -57,13 +64,17 @@ function fakeRender(): FakeRender {
   let selected = 0;
   let lutInstalled = false;
   const committed = new Set<number>();
-  const fake: FakeRender = { namespace: {}, calls, trapOnPublish: false, voiAnswer: 1 };
+  const fake: FakeRender = { namespace: {}, calls, trapOnPublish: false, voiAnswer: 1, batches: [], inverts: [], ring: null };
   const record = (name: string, args: unknown[]): void => {
     calls.push({ name, args });
   };
   const slot = (len: number): Uint8Array => new Uint8Array(memory.buffer, POINTER, len).slice();
   const apply = (bytes: Uint8Array): number => {
     const list = records(bytes);
+    fake.batches.push(list.map((command) => command.kind));
+    for (let offset = 0; offset + 8 <= bytes.byteLength; offset += 8 + (bytes[offset + 4] ?? 0)) {
+      if ((bytes[offset] ?? 0) === COMMAND_ID.SetInvert) fake.inverts.push(bytes[offset + 8] ?? -1);
+    }
     if (lutInstalled && list.some((command) => command.kind === COMMAND_ID.SetWindow)) return 0;
     for (const command of list) if (command.kind === COMMAND_ID.Scroll) selected += command.step;
     return list.length;
@@ -119,9 +130,30 @@ function fakeRender(): FakeRender {
     frame_resident: (index: number, presentedEpoch: number) => (presentedEpoch === epoch && committed.has(index) ? 1 : 0),
     show_resident: (...args: unknown[]) => {
       record("show_resident", args);
-      return args[1] === epoch && committed.has(args[0] as number) ? 1 : 0;
+      const hit = args[1] === epoch && committed.has(args[0] as number);
+      // The session installs the shown frame's cached table or drops any
+      // installed one. This fake caches none, so a hit drops it.
+      if (hit) lutInstalled = false;
+      return hit ? 1 : 0;
     },
-    release_series: () => 0,
+    release_series: (...args: unknown[]) => {
+      record("release_series", args);
+      committed.clear();
+      return 1;
+    },
+    // F-301. Keeps the frame without selecting, installing or drawing it.
+    cache_frame: (...args: unknown[]) => {
+      record("cache_frame", args);
+      const index = args[5] as number;
+      if (args[6] !== epoch || args[1] !== allocated) return 0;
+      committed.add(index);
+      return 1;
+    },
+    clearCpuCanvas: () => record("clearCpuCanvas", []),
+    set_colour_invert: (...args: unknown[]) => {
+      record("set_colour_invert", args);
+      return 1;
+    },
     release_frame: () => 0,
     request_frame_pressure: () => 0,
     accept_presentation_mask: (...args: unknown[]) => {
@@ -134,7 +166,10 @@ function fakeRender(): FakeRender {
       lutInstalled = args[2] === 1;
       return 1;
     },
-    drain_events: () => new Uint8Array(16),
+    drain_events: () => {
+      record("drain_events", []);
+      return (fake.ring ?? new Uint8Array(16)).slice();
+    },
     bindCpuCanvas: (...args: unknown[]) => record("bindCpuCanvas", args),
     resizeCpuCanvas: () => 1,
     publishCpuCanvas: () => {
@@ -153,6 +188,7 @@ interface Reply {
   code?: string | number;
   epoch?: number;
   resident?: boolean;
+  memoryBytes?: number | null;
 }
 
 let replies: Reply[] = [];
@@ -327,7 +363,7 @@ describe("F-300 AC10, one frame's VOI LUT never draws another", () => {
     expect(accepts[1]?.args).toEqual([0, 0, 0, 1, epoch, 0xbbn]);
   });
 
-  it("re-applies nothing itself on a resident show, the session owns the table", async () => {
+  it("re-applies nothing itself on a resident show of a frame with no table, the session owns it", async () => {
     const fake = fakeRender();
     const { send, decodePort, epoch } = await boot(fake);
     const port = decodePort();
@@ -337,11 +373,32 @@ describe("F-300 AC10, one frame's VOI LUT never draws another", () => {
     const b = frameMessage(2, 1, epoch, 0xbbn);
     deliver(port, b);
     await reply("presented", 2);
+    send({ kind: "show", id: 3, index: 0 });
+    expect((await reply("shown", 3)).resident).toBe(true);
+    const before = fake.calls.filter((call) => call.name === "accept_voi_lut").length;
+    send({ kind: "show", id: 4, index: 1 });
+    expect((await reply("shown", 4)).resident).toBe(true);
+    expect(names(fake)).toContain("show_resident");
+    expect(fake.calls.filter((call) => call.name === "accept_voi_lut")).toHaveLength(before);
+  });
+
+  it("F-301: re-applies a frame's own kept VOI LUT wire on its resident show, enable 1 naming it", async () => {
+    // A prefetched frame is cached with no table, so the wire the frame
+    // arrived with is applied at its show. The session answers an
+    // identical item as a no-op.
+    const fake = fakeRender();
+    const { send, decodePort, epoch } = await boot(fake);
+    const port = decodePort();
+    deliver(port, frameMessage(1, 0, epoch, 0xaan, { voi: true }));
+    await reply("presented", 1);
+    deliver(port, frameMessage(2, 1, epoch, 0xbbn));
+    await reply("presented", 2);
     const before = fake.calls.filter((call) => call.name === "accept_voi_lut").length;
     send({ kind: "show", id: 3, index: 0 });
     expect((await reply("shown", 3)).resident).toBe(true);
-    expect(names(fake)).toContain("show_resident");
-    expect(fake.calls.filter((call) => call.name === "accept_voi_lut")).toHaveLength(before);
+    const accepts = fake.calls.filter((call) => call.name === "accept_voi_lut");
+    expect(accepts).toHaveLength(before + 1);
+    expect(accepts.at(-1)?.args.slice(1)).toEqual([32, 1, 0, epoch, 0xaan]);
   });
 
   it("refuses only a window batch under the item, and pan and zoom still apply", async () => {
@@ -581,5 +638,168 @@ describe("F-300 review pass 1, RP1 and RP2, a refused or late frame never draws"
     port.postMessage(one.message, one.transfer);
     expect((await reply("presented", 1)).code).toBe("stale");
     expect(names(fake).filter((name) => name === "publishCpuCanvas")).toHaveLength(published);
+  });
+});
+
+describe("F-301, the render worker's view protocol", () => {
+  async function windowBatch(): Promise<ArrayBuffer> {
+    const { packCommands } = await import("./commands.js");
+    return packCommands(1, [
+      { kind: "Zoom", factor: 2 },
+      { kind: "Pan", x: 0, y: 0 },
+    ]).slice().buffer;
+  }
+
+  it("keeps a display posted before any frame and commits the next frame under it, after Fit", async () => {
+    const fake = fakeRender();
+    const { send, decodePort, epoch } = await boot(fake);
+    send({ kind: "display", id: 3, seq: 1, buffer: await windowBatch(), invert: false, window: { center: 10, width: 20, fn: null }, fileLut: true });
+    expect((await reply("displayed", 3)).ok).toBe(true);
+    expect(names(fake)).not.toContain("publishCpuCanvas");
+    deliver(decodePort(), frameMessage(4, 0, epoch, 0xaan));
+    expect((await reply("presented", 4)).ok).toBe(true);
+    // Fit first, then the caller's batch, the frame's invert, the window.
+    expect(fake.batches.at(-1)).toEqual([
+      COMMAND_ID.Fit,
+      COMMAND_ID.Zoom,
+      COMMAND_ID.Pan,
+      COMMAND_ID.SetInvert,
+      COMMAND_ID.SetWindow,
+    ]);
+  });
+
+  it("packs SetInvert inverse for MONOCHROME1 exactly when the caller's invert is off, PS3.3 C.7.6.3.1.2", async () => {
+    const fake = fakeRender();
+    const { send, decodePort, epoch } = await boot(fake);
+    const port = decodePort();
+    const one = frameMessage(1, 0, epoch, 0xaan);
+    // The facts record's invert field, offset 32, reads MONOCHROME1.
+    new DataView(one.message.facts as ArrayBuffer).setUint32(32, 1, true);
+    deliver(port, one);
+    expect((await reply("presented", 1)).ok).toBe(true);
+    expect(fake.inverts.at(-1)).toBe(1);
+    send({ kind: "display", id: 3, seq: 1, buffer: await windowBatch(), invert: true, window: null, fileLut: true });
+    expect((await reply("displayed", 3)).ok).toBe(true);
+    expect(fake.inverts.at(-1)).toBe(0);
+    // MONOCHROME2 under the same caller invert packs inverse.
+    deliver(port, frameMessage(4, 0, epoch, 0xbbn));
+    expect((await reply("presented", 4)).ok).toBe(true);
+    expect(fake.inverts.at(-1)).toBe(1);
+  });
+
+  it("refuses a caller window by name while the file's VOI LUT draws, and publishes nothing", async () => {
+    const fake = fakeRender();
+    const { send, decodePort, epoch } = await boot(fake);
+    deliver(decodePort(), frameMessage(1, 0, epoch, 0xaan, { voi: true }));
+    await reply("presented", 1);
+    const published = names(fake).filter((name) => name === "publishCpuCanvas").length;
+    send({ kind: "display", id: 3, seq: 1, buffer: await windowBatch(), invert: false, window: { center: 10, width: 20, fn: null }, fileLut: true });
+    expect(await reply("displayed", 3)).toEqual(
+      expect.objectContaining({ ok: false, code: "voi-lut-active" }),
+    );
+    expect(names(fake).filter((name) => name === "publishCpuCanvas")).toHaveLength(published);
+  });
+
+  it("fileLut false drops the LUT with enable 0, then windows the frame with one publish", async () => {
+    const fake = fakeRender();
+    const { send, decodePort, epoch } = await boot(fake);
+    deliver(decodePort(), frameMessage(1, 0, epoch, 0xaan, { voi: true }));
+    await reply("presented", 1);
+    const published = names(fake).filter((name) => name === "publishCpuCanvas").length;
+    send({ kind: "display", id: 3, seq: 1, buffer: await windowBatch(), invert: false, window: { center: 10, width: 20, fn: null }, fileLut: false });
+    expect((await reply("displayed", 3)).ok).toBe(true);
+    const accepts = fake.calls.filter((call) => call.name === "accept_voi_lut");
+    expect(accepts.at(-1)?.args).toEqual([0, 0, 0, 0, epoch, 0xaan]);
+    expect(fake.batches.at(-1)).toContain(COMMAND_ID.SetWindow);
+    expect(names(fake).filter((name) => name === "publishCpuCanvas")).toHaveLength(published + 1);
+  });
+
+  it("caches a prefetched frame without commit or publish, then shows it resident", async () => {
+    const fake = fakeRender();
+    const { send, decodePort, epoch } = await boot(fake);
+    const port = decodePort();
+    deliver(port, frameMessage(1, 0, epoch, 0xaan));
+    await reply("presented", 1);
+    const before = names(fake);
+    const cached = frameMessage(2, 1, epoch, 0xbbn, { voi: true });
+    cached.message.prefetch = true;
+    port.postMessage(cached.message, cached.transfer);
+    expect((await reply("cached", 2)).ok).toBe(true);
+    const after = names(fake).slice(before.length);
+    expect(after).toContain("cache_frame");
+    expect(after).not.toContain("commit_cached_frame");
+    expect(after).not.toContain("publishCpuCanvas");
+    expect(after).not.toContain("accept_voi_lut");
+    send({ kind: "show", id: 3, index: 1 });
+    expect((await reply("shown", 3)).resident).toBe(true);
+    // The kept wire installs at the show, enable 1 naming frame 1.
+    expect(fake.calls.filter((call) => call.name === "accept_voi_lut").at(-1)?.args.slice(1)).toEqual([
+      32,
+      1,
+      1,
+      epoch,
+      0xbbn,
+    ]);
+  });
+
+  it("refuses a prefetched frame of an older epoch as stale and keeps nothing", async () => {
+    const fake = fakeRender();
+    const { decodePort, epoch } = await boot(fake);
+    const port = decodePort();
+    const old = frameMessage(1, 1, epoch + 1, 0xbbn);
+    old.message.prefetch = true;
+    port.postMessage(old.message, old.transfer);
+    expect((await reply("cached", 1)).code).toBe("stale");
+    expect(names(fake)).not.toContain("cache_frame");
+  });
+
+  it("status reports the render module's linear memory in bytes, AC25's memory half", async () => {
+    const fake = fakeRender();
+    const { send } = await boot(fake);
+    send({ kind: "status", id: 9 });
+    // The fake's memory is WebAssembly.Memory({ initial: 2 }), two 64 KiB pages.
+    expect((await reply("status", 9)).memoryBytes).toBe(131072);
+  });
+
+  it("turns colour invert on at bind, before any frame draws", async () => {
+    const fake = fakeRender();
+    await boot(fake);
+    const call = fake.calls.find((entry) => entry.name === "set_colour_invert");
+    // boot awaits the bind's ready, so the call ran inside the bind.
+    expect(call?.args).toEqual([1]);
+  });
+
+  it("clear empties the canvas, releases the stack's series and makes the old epoch stale", async () => {
+    const fake = fakeRender();
+    const { send, decodePort, epoch } = await boot(fake);
+    const port = decodePort();
+    deliver(port, frameMessage(1, 0, epoch, 0xaan));
+    await reply("presented", 1);
+    send({ kind: "clear", id: 3 });
+    expect((await reply("cleared", 3)).ok).toBe(true);
+    expect(names(fake)).toContain("clearCpuCanvas");
+    expect(fake.calls.find((call) => call.name === "release_series")?.args).toEqual([1n]);
+    deliver(port, frameMessage(4, 1, epoch, 0xbbn));
+    expect((await reply("presented", 4)).code).toBe("stale");
+  });
+
+  it("posts one drained ring batch per flush however many publishes armed it", async () => {
+    const fake = fakeRender();
+    const { send, decodePort, epoch } = await boot(fake);
+    deliver(decodePort(), frameMessage(1, 0, epoch, 0xaan));
+    await reply("presented", 1);
+    // Let the present's own flush run against the empty ring.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const ring = new Uint8Array(16 + 48);
+    new DataView(ring.buffer).setUint32(0, 1, true);
+    fake.ring = ring;
+    const publishes = names(fake).filter((name) => name === "publishCpuCanvas").length;
+    send({ kind: "display", id: 3, seq: 1, buffer: await windowBatch(), invert: false, window: null, fileLut: true });
+    send({ kind: "display", id: 4, seq: 2, buffer: await windowBatch(), invert: false, window: null, fileLut: true });
+    expect((await reply("displayed", 4)).ok).toBe(true);
+    expect(names(fake).filter((name) => name === "publishCpuCanvas")).toHaveLength(publishes + 2);
+    await vi.waitFor(() => expect(replies.some((r) => r.kind === "events")).toBe(true));
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(replies.filter((r) => r.kind === "events")).toHaveLength(1);
   });
 });

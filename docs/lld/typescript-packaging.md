@@ -14,6 +14,8 @@ What `@ocelli/core`, `@ocelli/wasm` and `@ocelli/react` publish, and what proves
 | `@ocelli/react` | The React binding | `@ocelli/core` at an exact version |
 
 `@ocelli/react` publishes the viewport pump, the hook and the host component.
+F-301 adds `useStackView` and `OcelliStackView` with its props type
+`OcelliStackViewProps`, the binding of `@ocelli/core`'s `createStackView`.
 `jsdom` and `@testing-library/react` are workspace devDependencies used by the
 component test. Neither is a dependency of the published package. `@ocelli/core`
 now also publishes F-021's

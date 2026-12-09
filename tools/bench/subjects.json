@@ -351,6 +351,30 @@
       "subject_story": "F-253",
       "feeds": ["F-253"],
       "note": "An increase is worse. The workload is the runner's own series, written by geometricCtPart10 in tools/bench/src/viewer_mpr_work.mjs: 128 axial slices of 256 by 256 16-bit pixels with the image plane geometry PS3.3 C.7.6.2.1.1 and the one Frame of Reference UID PS3.3 C.7.4.1.1.1 names, 16,777,216 bytes assembled against the volume worker's 268,435,456-byte VOLUME_RESIDENCY_BYTES. The slices sit 1.0 mm apart along patient z, so the runner's held 5.0 mm thickness is a five-sample slab, and the ArrowDown step at that thickness posts one slab message whose slabFacts reply the page consumes. No corpus data in git: the runner writes the series to a fresh temporary directory and removes it. The runner lands in this story while it is in progress, as scripts/bench_check.py allows, and no figure is recorded until the end-of-sprint batch (ruling OQ3). Tier C refuses the slab by name, so this runner fills no C row, and the A and B rows wait for a run on a host that resolves them."
+    },
+    {
+      "id": "stack_view.cine_rate",
+      "title": "Shows presented per second per view, and show-to-presented latency, for two stack views paced at 30 per second",
+      "definition_hld": "23-performance-rules.md section 26",
+      "definition": "Two createStackView views side by side in one page, each 512 by 512 CSS at devicePixelRatio 2, on one shared pool of 2 decode workers. Series 1 is 100 synthetic 512 by 512 MONOCHROME2 16-bit CT frames with a file window pair, one Part 10 file per frame on a local same-origin route, and series 2 is 100 synthetic 128 by 128 PT frames. One run shows series 1 in both views and one shows series 1 and series 2. The default 128 MiB frame budget holds every frame. The resident run shows every index once first, and is invalid unless each timed show resolves resident. The cold run starts each view on an empty cache and after each show(i) resolves calls prefetch([i + 1, i + 2, i + 3, i + 4]). The clock is the target's cine pacing: a main-thread due time advancing by 1000/30 ms from performance.now(), and at each requestAnimationFrame one show(i + 1) per view whose previous show resolved. A sample starts at the show call and ends at that show's resolution on the main thread. The figures are the presented shows per second per view over a 10 s window after a 1 s warm-up, the 50th and 95th percentile latency and the count of long tasks over 50 ms, median of three runs. A hidden document, a non-resident timed show in the resident run or a debug module refuses the observation.",
+      "unit": "frames_per_second",
+      "dimensions": ["host", "profile", "series", "tier"],
+      "tiers": ["C"],
+      "subject_story": "F-301",
+      "feeds": ["F-301"],
+      "note": "F-301 AC24. The driver is node packages/core/browser/stack.mjs --cine, and the operator runs it in the equipped Mac batch. Every frame draws on the CPU raster whatever tier the page resolves, so the one row is C. A Linux run is a development diagnostic and never a figure. The threshold, at least 29.5 per second per view and a 95th percentile at most 33.4 ms, is the story's acceptance criterion and is not recorded here as a baseline."
+    },
+    {
+      "id": "stack_view.worker_memory",
+      "title": "The stack view's cache use against its budget, and its render worker's linear memory growth over repeated shows",
+      "definition_hld": "23-performance-rules.md section 26",
+      "definition": "One createStackView view with frameBudgetBytes set, showing a synthetic stack 200 times. The cache half reads every cache.pressure event's used and budget on the host and records the largest used. The memory half reads the render worker's memory.buffer.byteLength after the first 100 shows and after the second 100, and records the growth.",
+      "unit": "bytes",
+      "dimensions": ["host", "profile", "series", "tier"],
+      "tiers": ["C"],
+      "subject_story": "F-301",
+      "feeds": ["F-301"],
+      "note": "F-301 AC25. The driver is node packages/core/browser/stack.mjs --memory, which records both halves. The memory half is the render worker's status reply, whose memoryBytes is the render module's memory.buffer.byteLength, posted by the page to the worker it supplies through the renderWorker option. The criterion is used at most frameBudgetBytes at every reading and a growth of at most one frame's bytes over the second 100 shows."
     }
   ]
 }

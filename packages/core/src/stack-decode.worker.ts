@@ -17,7 +17,7 @@
  *   start      { kind, module, defaultWindow, fetch, ptWindow? }   once, first
  *   connect    { kind, portId, port }                       one view's port
  *   disconnect { kind, portId }
- *   fetch      { kind, id, portId, generation, url, frame, index, epoch }
+ *   fetch      { kind, id, portId, generation, url, frame, index, epoch, prefetch? }
  *   stage      { kind, id, portId, body, boundary, study, series, instance }
  *   decode     { kind, id, portId, generation, stage, frame, index, epoch }
  *   release    { kind, id, portId? }
@@ -66,7 +66,12 @@
  * ## Worker to render worker, on the requesting view's port
  *
  *   frame { kind, id, generation, index, epoch, frameId, buffer, meta, facts,
- *           aspect, voiLut?, mask? }  transfer [buffer, facts, voiLut?, mask?]
+ *           aspect, voiLut?, mask?, prefetch? }  transfer [buffer, facts, voiLut?, mask?]
+ *
+ * F-301. A `fetch` carrying `prefetch: true` is a view's prefetch. The flag
+ * is echoed on its frame and changes nothing else here, so the render
+ * worker can cache that frame without displaying it whichever of the
+ * frame and the pool's messages reaches it first.
  *
  * ## The trap
  *
@@ -183,6 +188,8 @@ interface FrameTarget {
   readonly frame: number;
   readonly index: number;
   readonly epoch: number;
+  /** F-301. Echoed on the frame, a prefetch the render worker caches only. */
+  readonly prefetch?: boolean;
 }
 
 interface FetchJob {
@@ -193,6 +200,7 @@ interface FetchJob {
   readonly frame: number;
   readonly index: number;
   readonly epoch: number;
+  readonly prefetch: boolean;
   readonly controller: AbortController;
 }
 
@@ -441,6 +449,7 @@ function decodeAndPost(target: FrameTarget): { facts: ArrayBuffer; frames: numbe
     message.mask = mask;
     transfer.push(mask);
   }
+  if (target.prefetch === true) message.prefetch = true;
   current.served.add(target.portId);
   port.postMessage(message, transfer);
   return { facts: forCaller, frames: current.frames, modality: current.modality };
@@ -599,8 +608,11 @@ async function runFetch(job: FetchJob): Promise<void> {
 }
 
 function onFetch(data: Record<string, unknown>): void {
-  exactKeys(data, ["kind", "id", "portId", "generation", "url", "frame", "index", "epoch"]);
+  exactKeys(data, ["kind", "id", "portId", "generation", "url", "frame", "index", "epoch"], ["prefetch"]);
   const id = u32Of(data.id, "id");
+  if (data.prefetch !== undefined && data.prefetch !== true) {
+    throw new OcelliError("InvalidValue", "fetch prefetch is not true");
+  }
   const portId = portOf(data.portId);
   const generation = u32Of(data.generation, "generation");
   if (typeof data.url !== "string") throw new OcelliError("InvalidValue", "fetch url is not a string");
@@ -621,6 +633,7 @@ function onFetch(data: Record<string, unknown>): void {
     frame: u32Of(data.frame, "frame"),
     index: u32Of(data.index, "index"),
     epoch: u32Of(data.epoch, "epoch"),
+    prefetch: data.prefetch === true,
     controller: new AbortController(),
   };
   // Same port only: a newer request from this view supersedes its older

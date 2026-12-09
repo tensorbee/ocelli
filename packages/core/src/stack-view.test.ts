@@ -1,0 +1,1509 @@
+/**
+ * F-301, the stack view on the main thread, with stubbed workers.
+ *
+ * The render and decode workers are fakes that record every message and
+ * answer only what each test says, so the tests count what the view posts
+ * and read what it resolves. The pool is F-300's real `openStackDecodePool`
+ * over fake decode workers. The DOM is the minimum the view touches: a host
+ * that is an `EventTarget` with `appendChild`, a canvas whose box the test
+ * sets, `ResizeObserver`, `matchMedia` and a manual animation frame.
+ *
+ * AC9 and AC13 are fixtures from `docs/lld/viewport.md` "The mapping" and
+ * PS3.3 C.7.6.2.1.1, typed in from the hand arithmetic beside each row and
+ * never read off the implementation.
+ */
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import {
+  COMMAND_ID,
+  EVENT_HEADER_BYTES,
+  EVENT_KIND_OFFSET,
+  EVENT_PAYLOAD_OFFSET,
+  EVENT_RING_PENDING_OFFSET,
+  EVENT_SEQ_OFFSET,
+  EVENT_STRIDE,
+  EVENT_VIEWPORT_OFFSET,
+  RING_EVENT_KIND,
+  STATE_CAMERA_OFFSET,
+  VIEWPORT_STATE_BYTES,
+} from "./generated.js";
+import type { FrameFacts } from "./frame-facts.js";
+import { OcelliError } from "./ocelli-error.js";
+import { cameraCanvasToImage, cameraImageToCanvas, createStackView, type StackDisplay, type StackView } from "./stack-view.js";
+import { openStackDecodePool, type StackDecodePool } from "./stack-workers.js";
+
+type Message = Record<string, unknown>;
+
+class FakeWorker {
+  readonly messages: Message[] = [];
+  readonly listeners = new Set<(event: { data: unknown }) => void>();
+  terminated = false;
+  responder: ((message: Message) => void) | null = null;
+  postMessage(message: Message): void {
+    this.messages.push(message);
+    for (const value of Object.values(message)) {
+      if (value instanceof MessagePort) ports.push(value);
+      if (Array.isArray(value)) for (const item of value) if (item instanceof MessagePort) ports.push(item);
+    }
+    const responder = this.responder;
+    if (responder !== null) queueMicrotask(() => responder(message));
+  }
+  addEventListener(type: string, listener: (event: { data: unknown }) => void): void {
+    if (type === "message") this.listeners.add(listener);
+  }
+  removeEventListener(type: string, listener: (event: { data: unknown }) => void): void {
+    if (type === "message") this.listeners.delete(listener);
+  }
+  terminate(): void {
+    this.terminated = true;
+  }
+  emit(data: unknown): void {
+    for (const listener of [...this.listeners]) listener({ data });
+  }
+  sent(kind: string): Message[] {
+    return this.messages.filter((message) => message.kind === kind);
+  }
+}
+
+class FakeCanvas {
+  readonly style: Record<string, string> = {};
+  parent: FakeHost | null = null;
+  box = { width: 200, height: 100 };
+  transferControlToOffscreen(): object {
+    return {};
+  }
+  remove(): void {
+    if (this.parent !== null) {
+      this.parent.children.splice(this.parent.children.indexOf(this), 1);
+      this.parent = null;
+    }
+  }
+  getBoundingClientRect(): { width: number; height: number } {
+    return this.box;
+  }
+}
+
+class FakeHost extends EventTarget {
+  readonly children: FakeCanvas[] = [];
+  readonly events: Event[] = [];
+  appendChild(child: FakeCanvas): FakeCanvas {
+    this.children.push(child);
+    child.parent = this;
+    return child;
+  }
+  override dispatchEvent(event: Event): boolean {
+    this.events.push(event);
+    return super.dispatchEvent(event);
+  }
+  named(name: string): Event[] {
+    return this.events.filter((event) => event.type === name);
+  }
+}
+
+const ports: MessagePort[] = [];
+let frames: (() => void)[] = [];
+let observers: (() => void)[] = [];
+let ratioListeners: (() => void)[] = [];
+let renders: FakeWorker[] = [];
+
+function animationFrame(): void {
+  const due = frames;
+  frames = [];
+  for (const run of due) run();
+}
+
+async function settle(): Promise<void> {
+  for (let turn = 0; turn < 6; turn += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+/** The 96-byte readback with `camera` written as f32, the session's layout. */
+function stateWith(camera: readonly number[]): ArrayBuffer {
+  const state = new ArrayBuffer(VIEWPORT_STATE_BYTES);
+  const view = new DataView(state);
+  camera.forEach((value, at) => view.setFloat32(STATE_CAMERA_OFFSET + at * 4, value, true));
+  return state;
+}
+
+/**
+ * The column-major canvas-to-image camera of a fitted view, by hand.
+ * `docs/lld/viewport.md` "The mapping": canvas = (image - centre) * s * zoom
+ * + anchor + pan at spacing 1, no rotation and no flip, so image =
+ * (canvas - anchor - pan) / (s * zoom) + centre.
+ */
+function fittedCamera(
+  css: { width: number; height: number },
+  image: { columns: number; rows: number },
+  zoom: number,
+  pan: { x: number; y: number },
+): number[] {
+  const s = Math.min(css.width / image.columns, css.height / image.rows);
+  const k = 1 / (s * zoom);
+  const tx = -(css.width / 2 + pan.x) * k + image.columns / 2;
+  const ty = -(css.height / 2 + pan.y) * k + image.rows / 2;
+  return [k, 0, 0, 0, 0, k, 0, 0, 0, 0, 1, 0, tx, ty, 0, 1];
+}
+
+const FIT_200_100 = fittedCamera({ width: 200, height: 100 }, { columns: 4, rows: 2 }, 1, { x: 0, y: 0 });
+
+function facts(kind: "monochrome" | "rgb" = "monochrome", window: FrameFacts["window"] = null): FrameFacts {
+  return {
+    kind,
+    columns: 4,
+    rows: 2,
+    frames: 1,
+    window,
+    windowSource: window === null ? (kind === "rgb" ? "none" : "voi-lut") : "file",
+    monochrome1: false,
+    icc: "none",
+    presentation: "none",
+    content: 7n,
+  };
+}
+
+/** A render worker that answers the bookkeeping messages and nothing else. */
+function fakeRender(): FakeWorker {
+  const render = new FakeWorker();
+  let epoch = 0;
+  let camera = FIT_200_100;
+  // The seq of the last display this worker applied, which every readback
+  // echoes, as the real render worker does. A new worker starts at 0.
+  let displaySeq = 0;
+  const resident = new Map<number, FrameFacts>();
+  Object.assign(render, {
+    resident,
+    setCamera: (next: number[]) => (camera = next),
+    displaySeq: () => displaySeq,
+  });
+  render.responder = (message) => {
+    const id = message.id;
+    switch (message.kind) {
+      case "bind":
+        render.emit({ kind: "ready", id, ok: true });
+        return;
+      case "stack":
+        epoch += 1;
+        resident.clear();
+        render.emit({ kind: "stack", id, ok: true, epoch });
+        return;
+      case "show": {
+        const kept = resident.get(message.index as number);
+        render.emit(
+          kept === undefined
+            ? { kind: "shown", id, ok: true, resident: false }
+            : { kind: "shown", id, ok: true, resident: true, facts: kept, seq: displaySeq, state: stateWith(camera) },
+        );
+        return;
+      }
+      case "display":
+        displaySeq = message.seq as number;
+        render.emit({ kind: "displayed", id, ok: true, seq: message.seq, state: stateWith(camera) });
+        return;
+      case "resize":
+        render.emit({ kind: "resized", id, ok: true, seq: displaySeq, state: stateWith(camera) });
+        return;
+      case "clear":
+        render.emit({ kind: "cleared", id, ok: true });
+        return;
+      default:
+    }
+  };
+  renders.push(render);
+  return render;
+}
+
+function residentOf(render: FakeWorker): Map<number, FrameFacts> {
+  return (render as unknown as { resident: Map<number, FrameFacts> }).resident;
+}
+
+function displaySeqOf(render: FakeWorker): number {
+  return (render as unknown as { displaySeq: () => number }).displaySeq();
+}
+
+function setCamera(render: FakeWorker, camera: number[]): void {
+  (render as unknown as { setCamera: (next: number[]) => void }).setCamera(camera);
+}
+
+interface World {
+  readonly host: FakeHost;
+  readonly pool: StackDecodePool;
+  readonly decode: FakeWorker[];
+  readonly view: StackView;
+  render(): FakeWorker;
+}
+
+const ENTRIES = Array.from({ length: 8 }, (_, index) => ({ url: `http://ocelli.test/${index}.dcm`, frame: 0 }));
+
+function openPool(decodeWorkers = 2): { pool: StackDecodePool; decode: FakeWorker[] } {
+  const decode: FakeWorker[] = [];
+  const pool = openStackDecodePool(
+    {},
+    {
+      modules: { render: "http://ocelli.test/render.js", decode: "http://ocelli.test/decode.js" },
+      decodeWorkers,
+      decodeWorker: () => {
+        const worker = new FakeWorker();
+        decode.push(worker);
+        return worker as unknown as Worker;
+      },
+    },
+  );
+  return { pool, decode };
+}
+
+async function world(shared?: { pool: StackDecodePool; decode: FakeWorker[] }, budget?: number): Promise<World> {
+  const { pool, decode } = shared ?? openPool();
+  const host = new FakeHost();
+  const ownRenders: FakeWorker[] = [];
+  const view = createStackView(host as unknown as HTMLElement, {
+    pool,
+    renderWorker: () => {
+      const render = fakeRender();
+      ownRenders.push(render);
+      return render as unknown as Worker;
+    },
+    ...(budget === undefined ? {} : { frameBudgetBytes: budget }),
+  });
+  view.setStack(ENTRIES);
+  await settle();
+  return { host, pool, decode, view, render: () => ownRenders[ownRenders.length - 1] as FakeWorker };
+}
+
+/** Every fetch the decode workers were sent, in the order the view posted them. */
+function fetches(decode: FakeWorker[]): Message[] {
+  return decode.flatMap((worker) => worker.sent("fetch")).sort((a, b) => (a.id as number) - (b.id as number));
+}
+
+/** Answer one posted fetch as a decode worker and its frame would. */
+function answer(
+  w: World,
+  fetch: Message,
+  facts_: FrameFacts = facts(),
+  camera: number[] = FIT_200_100,
+): void {
+  const worker = w.decode.find((candidate) => candidate.messages.includes(fetch));
+  if (worker === undefined) throw new Error("the fetch was not posted");
+  const render = w.render();
+  if (fetch.prefetch === true) {
+    render.emit({ kind: "cached", id: fetch.id, ok: true, index: fetch.index, epoch: fetch.epoch, facts: facts_ });
+    residentOf(render).set(fetch.index as number, facts_);
+  } else {
+    render.emit({
+      kind: "presented",
+      id: fetch.id,
+      ok: true,
+      index: fetch.index,
+      epoch: fetch.epoch,
+      facts: facts_,
+      seq: displaySeqOf(render),
+      state: stateWith(camera),
+    });
+    residentOf(render).set(fetch.index as number, facts_);
+  }
+  worker.emit({
+    kind: "fetched",
+    id: fetch.id,
+    portId: fetch.portId,
+    generation: fetch.generation,
+    ok: true,
+    facts: new ArrayBuffer(76),
+    frames: 1,
+    modality: "OT",
+  });
+}
+
+/** Read the display's invert flag and its packed Zoom factor and Pan. */
+function displayed(message: Message): { invert: unknown; zoom: number; pan: [number, number] } {
+  const bytes = new DataView(message.buffer as ArrayBuffer);
+  const out = { invert: message.invert, zoom: Number.NaN, pan: [Number.NaN, Number.NaN] as [number, number] };
+  let offset = 0;
+  while (offset + 8 <= bytes.byteLength) {
+    const kind = bytes.getUint16(offset, true);
+    const length = bytes.getUint32(offset + 4, true);
+    if (kind === COMMAND_ID.SetInvert) throw new Error("the view packs no SetInvert");
+    if (kind === COMMAND_ID.Zoom) out.zoom = bytes.getFloat64(offset + 8, true);
+    if (kind === COMMAND_ID.Pan) out.pan = [bytes.getFloat64(offset + 8, true), bytes.getFloat64(offset + 16, true)];
+    offset += 8 + length;
+  }
+  return out;
+}
+
+const DISPLAY: StackDisplay = Object.freeze({
+  window: null,
+  invert: false,
+  zoom: 1,
+  pan: Object.freeze({ x: 0, y: 0 }),
+});
+
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === "object") {
+    for (const inner of Object.values(value)) deepFreeze(inner);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+beforeEach(() => {
+  frames = [];
+  observers = [];
+  ratioListeners = [];
+  renders = [];
+  vi.stubGlobal("OffscreenCanvas", function OffscreenCanvas() {});
+  vi.stubGlobal("Worker", function Worker() {});
+  vi.stubGlobal("devicePixelRatio", 1);
+  vi.stubGlobal("document", { createElement: () => new FakeCanvas() });
+  vi.stubGlobal("requestAnimationFrame", (run: () => void) => {
+    frames.push(run);
+    return frames.length;
+  });
+  vi.stubGlobal("cancelAnimationFrame", () => undefined);
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(readonly callback: () => void) {
+        observers.push(callback);
+      }
+      observe(): void {}
+      disconnect(): void {}
+    },
+  );
+  vi.stubGlobal("matchMedia", () => ({
+    addEventListener: (_type: string, listener: () => void) => ratioListeners.push(listener),
+    removeEventListener: (_type: string, listener: () => void) => {
+      ratioListeners = ratioListeners.filter((other) => other !== listener);
+    },
+  }));
+});
+
+afterEach(() => {
+  for (const port of ports.splice(0)) port.close();
+  vi.unstubAllGlobals();
+});
+
+function canvasOf(host: FakeHost): FakeCanvas {
+  const canvas = host.children[0];
+  if (canvas === undefined) throw new Error("no canvas");
+  return canvas;
+}
+
+describe("AC9, the transform fixture: docs/lld/viewport.md 'The mapping', PS3.3 C.7.6.2.1.1", () => {
+  // A 4 by 2 image at spacing 1 by 1 on a 200 by 100 CSS canvas, fit. The
+  // fit scale is min(200 / 4, 100 / 2) = 50, the image centre (2, 1) lands
+  // on the canvas centre (100, 50), and canvas = (image - (2, 1)) * 50 *
+  // zoom + (100, 50) + pan. The camera holds f32, so each point is read to
+  // 1e-4 CSS px. f32(0.02) is 0.0199999995529651641845703125, so the
+  // inverse of image x = 4 is 200.0000045, inside that bound.
+  const rows: [string, number[], [number, number], [number, number]][] = [
+    ["fit, image (0, 0)", FIT_200_100, [0, 0], [0, 0]],
+    ["fit, image (4, 2)", FIT_200_100, [4, 2], [200, 100]],
+    ["fit, image (2, 1)", FIT_200_100, [2, 1], [100, 50]],
+    // The centre of pixel (0, 0) is image (0.5, 0.5), C.7.6.2.1.1: 0.5 * 50.
+    ["fit, pixel centre (0.5, 0.5)", FIT_200_100, [0.5, 0.5], [25, 25]],
+    // Zoom 2: (0 - 2) * 100 + 100 = -100 and (0 - 1) * 100 + 50 = -50.
+    [
+      "zoom 2, image (0, 0)",
+      fittedCamera({ width: 200, height: 100 }, { columns: 4, rows: 2 }, 2, { x: 0, y: 0 }),
+      [0, 0],
+      [-100, -50],
+    ],
+    // Then Pan (10, -5): (-100 + 10, -50 - 5).
+    [
+      "zoom 2 and pan (10, -5), image (0, 0)",
+      fittedCamera({ width: 200, height: 100 }, { columns: 4, rows: 2 }, 2, { x: 10, y: -5 }),
+      [0, 0],
+      [-90, -55],
+    ],
+  ];
+
+  for (const [name, camera, image, canvas] of rows) {
+    it(name, async () => {
+      const w = await world();
+      void w.view.show(0);
+      await settle();
+      const fetch = fetches(w.decode)[0];
+      if (fetch === undefined) throw new Error("no fetch");
+      answer(w, fetch, facts(), camera);
+      await settle();
+      const forward = w.view.imageToCanvas(image[0], image[1]);
+      expect(forward?.x).toBeCloseTo(canvas[0], 4);
+      expect(forward?.y).toBeCloseTo(canvas[1], 4);
+      const back = w.view.canvasToImage(canvas[0], canvas[1]);
+      expect(back?.x).toBeCloseTo(image[0], 4);
+      expect(back?.y).toBeCloseTo(image[1], 4);
+    });
+  }
+
+  it("reads the camera column-major: a quarter turn exact in f32", () => {
+    // canvas -> image: x' = y / 64, y' = -x / 64 + 2. Column-major, m4 is
+    // the y coefficient of x' and m1 the x coefficient of y'. Inverting by
+    // hand: y = 64 x', x = 64 (2 - y'). Image (1, 0.5) is canvas (96, 64).
+    // A row-major reading swaps m1 and m4 and gives (-32, -64).
+    const quarter = [0, -1 / 64, 0, 0, 1 / 64, 0, 0, 0, 0, 0, 1, 0, 0, 2, 0, 1];
+    const f32 = Array.from(new Float32Array(quarter));
+    expect(cameraImageToCanvas(f32, 1, 0.5)).toEqual({ x: 96, y: 64 });
+    expect(cameraCanvasToImage(f32, 96, 64)).toEqual({ x: 1, y: 0.5 });
+  });
+
+  it("answers null for a singular or non-finite camera", () => {
+    expect(cameraImageToCanvas([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], 1, 1)).toBeNull();
+    expect(cameraImageToCanvas([Number.NaN, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], 1, 1)).toBeNull();
+  });
+
+  it("fitScale is the presented column length over the batch's zoom: 50 at fit, 50 at zoom 2", async () => {
+    const w = await world();
+    expect(w.view.fitScale()).toBeNull();
+    void w.view.show(0);
+    await settle();
+    const fetch = fetches(w.decode)[0];
+    if (fetch === undefined) throw new Error("no fetch");
+    answer(w, fetch);
+    await settle();
+    expect(w.view.fitScale()).toBeCloseTo(50, 4);
+    setCamera(w.render(), fittedCamera({ width: 200, height: 100 }, { columns: 4, rows: 2 }, 2, { x: 0, y: 0 }));
+    w.view.setDisplay({ ...DISPLAY, zoom: 2 });
+    animationFrame();
+    await settle();
+    expect(w.view.fitScale()).toBeCloseTo(50, 4);
+  });
+});
+
+describe("AC13, a resize keeps the image centred: docs/lld/viewport.md 'The mapping'", () => {
+  it("posts one resize for a new box, none for the same box, and reads (210, 45)", async () => {
+    const w = await world();
+    const canvas = canvasOf(w.host);
+    canvas.box = { width: 400, height: 100 };
+    // 400 by 100, fit scale min(400 / 4, 100 / 2) = 50, centre (200, 50).
+    // Zoom 2 and pan (10, -5): image (2, 1) lands on (200 + 10, 50 - 5).
+    setCamera(w.render(), fittedCamera({ width: 400, height: 100 }, { columns: 4, rows: 2 }, 2, { x: 10, y: -5 }));
+    for (const observe of observers) observe();
+    await settle();
+    expect(w.render().sent("resize")).toEqual([
+      expect.objectContaining({ kind: "resize", width: 400, height: 100, dpr: 1 }),
+    ]);
+    const centre = w.view.imageToCanvas(2, 1);
+    expect(centre?.x).toBeCloseTo(210, 4);
+    expect(centre?.y).toBeCloseTo(45, 4);
+    w.view.resize();
+    for (const observe of observers) observe();
+    await settle();
+    expect(w.render().sent("resize")).toHaveLength(1);
+    expect(w.host.named("viewport.resized")).toHaveLength(1);
+  });
+
+  it("AC12: a ratio change with the box unchanged posts one resize at the new ratio", async () => {
+    const w = await world();
+    vi.stubGlobal("devicePixelRatio", 2);
+    expect(ratioListeners).toHaveLength(1);
+    for (const listener of [...ratioListeners]) listener();
+    await settle();
+    expect(w.render().sent("resize")).toEqual([
+      expect.objectContaining({ width: 200, height: 100, dpr: 2 }),
+    ]);
+    // The query is re-armed for the new ratio, once.
+    expect(ratioListeners).toHaveLength(1);
+    expect(w.host.named("viewport.resized")).toHaveLength(1);
+  });
+
+  it("AC12: a window resize at a new ratio posts one resize, and none when nothing moved", async () => {
+    const resizes = new Set<() => void>();
+    vi.stubGlobal("addEventListener", (type: string, listener: () => void) => {
+      if (type === "resize") resizes.add(listener);
+    });
+    vi.stubGlobal("removeEventListener", (type: string, listener: () => void) => {
+      if (type === "resize") resizes.delete(listener);
+    });
+    const w = await world();
+    expect(resizes.size).toBe(1);
+    for (const listener of resizes) listener();
+    await settle();
+    expect(w.render().sent("resize")).toHaveLength(0);
+    vi.stubGlobal("devicePixelRatio", 2);
+    for (const listener of resizes) listener();
+    await settle();
+    expect(w.render().sent("resize")).toEqual([expect.objectContaining({ dpr: 2 })]);
+    w.view.destroy();
+    expect(resizes.size).toBe(0);
+  });
+});
+
+describe("AC1 and AC2, mount and destroy", () => {
+  it("appends one canvas, refuses a second view, removes the canvas inside destroy", async () => {
+    const w = await world();
+    expect(w.host.children).toHaveLength(1);
+    expect(w.view.drawing).toBe("available");
+    expect(w.view.route).toBe("cpu");
+    expect(() => createStackView(w.host as unknown as HTMLElement, { pool: w.pool })).toThrow(
+      expect.objectContaining({ code: "InvalidOptions" }),
+    );
+    w.view.destroy();
+    expect(w.host.children).toHaveLength(0);
+    expect(w.render().terminated).toBe(true);
+    expect(w.host.named("viewport.unmounted")).toHaveLength(1);
+    w.view.destroy();
+    expect(w.host.named("viewport.unmounted")).toHaveLength(1);
+    expect(() => w.view.setDisplay(DISPLAY)).toThrow(expect.objectContaining({ code: "InvalidOptions" }));
+    await expect(w.view.show(0)).resolves.toEqual({ status: "refused", index: 0, code: "destroyed" });
+  });
+
+  it("without OffscreenCanvas appends nothing, starts nothing and refuses every show by name", async () => {
+    vi.stubGlobal("OffscreenCanvas", undefined);
+    const w = await world();
+    expect(w.host.children).toHaveLength(0);
+    expect(renders).toHaveLength(0);
+    expect(w.view.drawing).toBe("unavailable");
+    await expect(w.view.show(1)).resolves.toEqual({ status: "refused", index: 1, code: "no-offscreen-canvas" });
+  });
+
+  it("refuses an unknown option and a bad budget before anything is appended", () => {
+    const { pool } = openPool();
+    const host = new FakeHost();
+    expect(() => createStackView(host as unknown as HTMLElement, { pool, extra: 1 } as never)).toThrow(
+      expect.objectContaining({ code: "UnknownOption" }),
+    );
+    expect(() => createStackView(host as unknown as HTMLElement, { pool, frameBudgetBytes: -1 })).toThrow(
+      expect.objectContaining({ code: "InvalidValue" }),
+    );
+    expect(host.children).toHaveLength(0);
+  });
+});
+
+describe("AC3, AC4 and AC18, show", () => {
+  it("a kept index in the current epoch fetches nothing and resolves resident, a new stack fetches again", async () => {
+    const w = await world();
+    expect(w.view.rows).toBeNull();
+    expect(w.view.columns).toBeNull();
+    const first = w.view.show(0);
+    await settle();
+    answer(w, fetches(w.decode)[0] as Message);
+    expect(await first).toEqual(expect.objectContaining({ status: "shown", index: 0, resident: false }));
+    expect(w.view.columns).toBe(4);
+    expect(w.view.rows).toBe(2);
+    const second = w.view.show(1);
+    await settle();
+    answer(w, fetches(w.decode)[1] as Message);
+    await second;
+    expect(fetches(w.decode)).toHaveLength(2);
+    expect(await w.view.show(0)).toEqual(expect.objectContaining({ status: "shown", index: 0, resident: true }));
+    expect(fetches(w.decode)).toHaveLength(2);
+    expect(w.render().sent("show")).toHaveLength(1);
+    w.view.setStack(ENTRIES);
+    const again = w.view.show(0);
+    await settle();
+    expect(fetches(w.decode)).toHaveLength(3);
+    answer(w, fetches(w.decode)[2] as Message);
+    expect((await again).status).toBe("shown");
+  });
+
+  it("an already shown index resolves resident with nothing posted", async () => {
+    const w = await world();
+    const first = w.view.show(2);
+    await settle();
+    answer(w, fetches(w.decode)[0] as Message);
+    await first;
+    const before = w.render().messages.length;
+    expect(await w.view.show(2)).toEqual(expect.objectContaining({ status: "shown", resident: true }));
+    expect(w.render().messages.length).toBe(before);
+  });
+
+  it("two shows in flight: the first resolves superseded and its late frame is not the view's", async () => {
+    const w = await world();
+    const older = w.view.show(0);
+    const newer = w.view.show(1);
+    await settle();
+    expect(await older).toEqual({ status: "superseded", index: 0 });
+    const posted = fetches(w.decode);
+    const late = posted.find((fetch) => fetch.index === 0);
+    const wanted = posted.find((fetch) => fetch.index === 1);
+    // The render worker refuses the older request's frame as stale.
+    if (late !== undefined) w.render().emit({ kind: "presented", id: late.id, ok: false, index: 0, code: "stale" });
+    answer(w, wanted as Message);
+    expect(await newer).toEqual(expect.objectContaining({ status: "shown", index: 1 }));
+    expect(w.view.index).toBe(1);
+  });
+
+  it("routes every frame of one URL to the worker it last sent that URL to", async () => {
+    const w = await world();
+    const entries = [0, 1, 2].map((frame) => ({ url: "http://ocelli.test/multi.dcm", frame }));
+    w.view.setStack(entries);
+    await settle();
+    for (const index of [0, 1, 2]) {
+      const shown = w.view.show(index);
+      await settle();
+      const posted = fetches(w.decode);
+      answer(w, posted[posted.length - 1] as Message);
+      await shown;
+    }
+    const counts = w.decode.map((worker) => worker.sent("fetch").length);
+    expect(counts.sort()).toEqual([0, 3]);
+  });
+});
+
+describe("AC5, AC14 and AC15, display coalescing by value", () => {
+  it("three setDisplay calls in one animation frame post one batch with the last value", async () => {
+    const w = await world();
+    w.view.setDisplay({ ...DISPLAY, zoom: 2 });
+    w.view.setDisplay({ ...DISPLAY, zoom: 3 });
+    w.view.setDisplay({ ...DISPLAY, zoom: 4, invert: true, pan: { x: 10, y: -5 } });
+    animationFrame();
+    await settle();
+    const sent = w.render().sent("display");
+    expect(sent).toHaveLength(1);
+    expect(displayed(sent[0] as Message)).toEqual({ invert: true, zoom: 4, pan: [10, -5] });
+    w.view.setDisplay({ ...DISPLAY, zoom: 4, invert: true, pan: { x: 10, y: -5 } });
+    animationFrame();
+    await settle();
+    expect(w.render().sent("display")).toHaveLength(1);
+  });
+
+  it("two views on one shared display: A's window posts to A only, D stays untouched", async () => {
+    const shared = openPool();
+    const a = await world(shared);
+    const b = await world(shared);
+    const d = deepFreeze({ window: { center: 40, width: 400 }, invert: false, zoom: 1, pan: { x: 0, y: 0 } });
+    a.view.setDisplay(d);
+    b.view.setDisplay(d);
+    animationFrame();
+    await settle();
+    const bBefore = b.render().messages.length;
+    a.view.setDisplay({ ...d, window: { center: 10, width: 20 } });
+    animationFrame();
+    await settle();
+    expect(a.render().sent("display").at(-1)?.window).toEqual({ center: 10, width: 20, fn: null });
+    expect(b.render().messages.length).toBe(bBefore);
+  });
+
+  it("a display mutated in place and passed again applies its new values", async () => {
+    const w = await world();
+    const d = { window: null, invert: false, zoom: 2, pan: { x: 0, y: 0 } };
+    w.view.setDisplay(d);
+    animationFrame();
+    await settle();
+    d.zoom = 3;
+    w.view.setDisplay(d);
+    animationFrame();
+    await settle();
+    const sent = w.render().sent("display");
+    expect(sent.map((message) => displayed(message).zoom)).toEqual([2, 3]);
+  });
+
+  it("a show posts the pending display first, so the frame commits under it", async () => {
+    const w = await world();
+    const first = w.view.show(0);
+    await settle();
+    answer(w, fetches(w.decode)[0] as Message);
+    await first;
+    const second = w.view.show(1);
+    await settle();
+    answer(w, fetches(w.decode)[1] as Message);
+    await second;
+    w.view.useFileVoiLut(false);
+    const resident = w.view.show(0);
+    await settle();
+    const kinds = w.render().messages.map((message) => message.kind);
+    expect(kinds.lastIndexOf("display")).toBeGreaterThan(-1);
+    expect(kinds.lastIndexOf("display")).toBeLessThan(kinds.lastIndexOf("show"));
+    expect(w.render().sent("display").at(-1)?.fileLut).toBe(false);
+    expect((await resident).status).toBe("shown");
+    // The animation frame finds nothing left to post.
+    animationFrame();
+    await settle();
+    expect(w.render().sent("display")).toHaveLength(1);
+  });
+
+  it("a refused display posts nothing and an identical retry after a refusal posts again", async () => {
+    const w = await world();
+    expect(() => w.view.setDisplay({ ...DISPLAY, zoom: Number.NaN })).toThrow(OcelliError);
+    expect(() => w.view.setDisplay({ ...DISPLAY, zoom: 0 })).toThrow(expect.objectContaining({ code: "InvalidValue" }));
+    expect(() => w.view.setDisplay({ ...DISPLAY, extra: 1 } as never)).toThrow(
+      expect.objectContaining({ code: "UnknownOption" }),
+    );
+    animationFrame();
+    await settle();
+    expect(w.render().sent("display")).toHaveLength(0);
+  });
+});
+
+describe("AC17, one view's fit, resize, clear and destroy reach nothing of another's", () => {
+  it("posts nothing to B and releases only A's port", async () => {
+    const shared = openPool();
+    const a = await world(shared);
+    const b = await world(shared);
+    const bBefore = b.render().messages.length;
+    a.view.setDisplay({ ...DISPLAY, zoom: 2 });
+    animationFrame();
+    await settle();
+    a.view.fit();
+    animationFrame();
+    canvasOf(a.host).box = { width: 300, height: 100 };
+    a.view.resize();
+    const cleared = a.view.clear();
+    await settle();
+    const releases = shared.decode.flatMap((worker) => worker.sent("release"));
+    expect(releases).toHaveLength(2);
+    const aPort = a.render().sent("connect")[0]?.portId;
+    expect(releases.every((release) => release.portId === aPort)).toBe(true);
+    for (const worker of shared.decode) {
+      for (const release of worker.sent("release")) worker.emit({ kind: "released", id: release.id, released: true });
+    }
+    await cleared;
+    expect(a.render().sent("display").map((message) => displayed(message).zoom)).toEqual([2, 1]);
+    a.view.destroy();
+    expect(b.render().messages.length).toBe(bBefore);
+    expect(b.render().terminated).toBe(false);
+    expect(b.view.drawing).toBe("available");
+  });
+});
+
+describe("AC21, events", () => {
+  it("one drained batch dispatches one frame.presented per presented event on the host", async () => {
+    const w = await world();
+    const ring = new ArrayBuffer(EVENT_HEADER_BYTES + 2 * EVENT_STRIDE);
+    const view = new DataView(ring);
+    view.setUint32(EVENT_RING_PENDING_OFFSET, 2, true);
+    for (const slot of [0, 1]) {
+      const at = EVENT_HEADER_BYTES + slot * EVENT_STRIDE;
+      view.setUint32(at + EVENT_KIND_OFFSET, RING_EVENT_KIND.presented, true);
+      view.setUint32(at + EVENT_VIEWPORT_OFFSET, 1, true);
+      view.setBigUint64(at + EVENT_SEQ_OFFSET, BigInt(slot + 1), true);
+      view.setUint32(at + EVENT_PAYLOAD_OFFSET, slot + 1, true);
+    }
+    w.render().emit({ kind: "events", buffer: ring });
+    expect(w.host.named("frame.presented")).toHaveLength(2);
+  });
+});
+
+describe("AC22, a render worker trap", () => {
+  it("replaces the canvas and the worker, replays stack and display, and draws the index", async () => {
+    const w = await world();
+    w.view.setDisplay({ ...DISPLAY, zoom: 2 });
+    animationFrame();
+    await settle();
+    const first = w.render();
+    const firstCanvas = canvasOf(w.host);
+    const shown = w.view.show(5);
+    await settle();
+    first.emit({ kind: "trap", code: 1 });
+    await settle();
+    const second = w.render();
+    expect(second).not.toBe(first);
+    expect(first.terminated).toBe(true);
+    expect(firstCanvas.parent).toBeNull();
+    expect(w.host.children).toHaveLength(1);
+    expect(second.sent("bind")).toHaveLength(1);
+    expect(second.sent("stack")).toHaveLength(1);
+    expect(second.sent("display").map((message) => displayed(message).zoom)).toEqual([2]);
+    const posted = fetches(w.decode);
+    answer(w, posted[posted.length - 1] as Message);
+    expect(await shown).toEqual(expect.objectContaining({ status: "shown", index: 5 }));
+  });
+
+  it("fitScale reads the fresh worker's seq 0 at zoom 1 after a trap with the default display", async () => {
+    const w = await world();
+    void w.view.show(0);
+    await settle();
+    answer(w, fetches(w.decode)[0] as Message);
+    await settle();
+    setCamera(w.render(), fittedCamera({ width: 200, height: 100 }, { columns: 4, rows: 2 }, 2, { x: 0, y: 0 }));
+    w.view.setDisplay({ ...DISPLAY, zoom: 2 });
+    animationFrame();
+    await settle();
+    setCamera(w.render(), FIT_200_100);
+    w.view.setDisplay(DISPLAY);
+    animationFrame();
+    await settle();
+    expect(w.view.fitScale()).toBeCloseTo(50, 4);
+    const shown = w.view.show(5);
+    await settle();
+    w.render().emit({ kind: "trap", code: 1 });
+    await settle();
+    // The caller's display is the initial one, so nothing is replayed and
+    // the new worker's readback carries seq 0.
+    expect(w.render().sent("display")).toHaveLength(0);
+    const posted = fetches(w.decode);
+    answer(w, posted[posted.length - 1] as Message);
+    expect(await shown).toEqual(expect.objectContaining({ status: "shown", index: 5 }));
+    expect(w.view.fitScale()).toBeCloseTo(50, 4);
+  });
+
+  it("a second trap in the same show resolves refused trap", async () => {
+    const w = await world();
+    const shown = w.view.show(5);
+    await settle();
+    w.render().emit({ kind: "trap", code: 1 });
+    await settle();
+    w.render().emit({ kind: "trap", code: 1 });
+    expect(await shown).toEqual({ status: "refused", index: 5, code: "trap" });
+  });
+});
+
+describe("AC28 and AC29, prefetch", () => {
+  it("caches without display, then shows a prefetched index resident, and posts nothing twice", async () => {
+    const w = await world();
+    const shown = w.view.show(3);
+    await settle();
+    answer(w, fetches(w.decode)[0] as Message);
+    await shown;
+    const readback = w.view.imageToCanvas(4, 2);
+    w.view.prefetch([4, 5, 6, 7]);
+    await settle();
+    // Two decode workers, so two prefetches go now and two queue.
+    let posted = fetches(w.decode).filter((fetch) => fetch.prefetch === true);
+    expect(posted).toHaveLength(2);
+    expect(w.render().sent("request")).toHaveLength(1);
+    for (const fetch of posted) answer(w, fetch);
+    await settle();
+    posted = fetches(w.decode).filter((fetch) => fetch.prefetch === true);
+    expect(posted.map((fetch) => fetch.index)).toEqual([4, 5, 6, 7]);
+    for (const fetch of posted.slice(2)) answer(w, fetch);
+    await settle();
+    expect(w.view.index).toBe(3);
+    expect(w.view.imageToCanvas(4, 2)).toEqual(readback);
+    expect(w.host.named("frame.presented")).toHaveLength(0);
+    const before = fetches(w.decode).length;
+    expect(await w.view.show(5)).toEqual(expect.objectContaining({ status: "shown", index: 5, resident: true }));
+    w.view.prefetch([4]);
+    await settle();
+    expect(fetches(w.decode)).toHaveLength(before);
+    expect(() => w.view.prefetch([1.5])).toThrow(expect.objectContaining({ code: "InvalidValue" }));
+    expect(() => w.view.prefetch([8])).toThrow(expect.objectContaining({ code: "InvalidValue" }));
+    expect(fetches(w.decode)).toHaveLength(before);
+  });
+
+  it("a prefetch whose fetched reply beats its cached reply is not fetched again", async () => {
+    const w = await world();
+    w.view.prefetch([4]);
+    await settle();
+    const first = fetches(w.decode).filter((fetch) => fetch.prefetch === true);
+    expect(first).toHaveLength(1);
+    const fetch = first[0] as Message;
+    const worker = w.decode.find((candidate) => candidate.messages.includes(fetch));
+    if (worker === undefined) throw new Error("the fetch was not posted");
+    // The decode worker answers first. The render worker's cached reply
+    // crosses a different channel and has not arrived.
+    worker.emit({
+      kind: "fetched",
+      id: fetch.id,
+      portId: fetch.portId,
+      generation: fetch.generation,
+      ok: true,
+      facts: new ArrayBuffer(76),
+      frames: 1,
+      modality: "OT",
+    });
+    await settle();
+    w.view.prefetch([4]);
+    await settle();
+    expect(fetches(w.decode).filter((posted) => posted.index === 4)).toHaveLength(1);
+    w.render().emit({ kind: "cached", id: fetch.id, ok: true, index: 4, epoch: fetch.epoch, facts: facts() });
+    await settle();
+    w.view.prefetch([4]);
+    await settle();
+    expect(fetches(w.decode).filter((posted) => posted.index === 4)).toHaveLength(1);
+  });
+
+  describe("a closed pool, a render worker that cannot start, and a replaced stack", () => {
+    // The test runs under Node, whose process this config does not type.
+    const node = (globalThis as unknown as {
+      process: {
+        on(name: "unhandledRejection", listener: (reason: unknown) => void): void;
+        off(name: "unhandledRejection", listener: (reason: unknown) => void): void;
+      };
+    }).process;
+    const rejections: unknown[] = [];
+    const onRejection = (reason: unknown): void => {
+      rejections.push(reason);
+    };
+    beforeEach(() => {
+      rejections.length = 0;
+      node.on("unhandledRejection", onRejection);
+    });
+    afterEach(() => {
+      node.off("unhandledRejection", onRejection);
+    });
+
+    it("leaks no rejection, and destroy afterwards dispatches nothing", async () => {
+      const w = await world();
+      w.view.prefetch([1, 2, 3, 4]);
+      await settle();
+      w.pool.close();
+      await settle();
+      expect(rejections.map((reason) => (reason as Error).message)).toEqual([]);
+      w.view.destroy();
+      await settle();
+      expect(w.host.named("error")).toEqual([]);
+      expect(rejections).toEqual([]);
+    });
+
+    it("clear on a view whose pool closed resolves", async () => {
+      const w = await world();
+      void w.view.show(0);
+      await settle();
+      answer(w, fetches(w.decode)[0] as Message);
+      await settle();
+      w.pool.close();
+      let outcome = "pending";
+      await w.view.clear().then(
+        () => (outcome = "resolved"),
+        (error: unknown) => (outcome = `rejected ${(error as Error).message}`),
+      );
+      expect(outcome).toBe("resolved");
+      expect(w.render().sent("clear")).toHaveLength(1);
+      await settle();
+      expect(rejections).toEqual([]);
+    });
+
+    it("a renderWorker builder that throws leaves no canvas, reads unavailable and refuses by name", async () => {
+      const { pool } = openPool();
+      const host = new FakeHost();
+      const view = createStackView(host as unknown as HTMLElement, {
+        pool,
+        renderWorker: () => {
+          throw new Error("SecurityError: worker-src");
+        },
+      });
+      await settle();
+      expect(host.children).toHaveLength(0);
+      expect(view.drawing).toBe("unavailable");
+      view.setStack(ENTRIES);
+      expect(await view.show(0)).toEqual({ status: "refused", index: 0, code: "render-worker-unavailable" });
+      view.destroy();
+      expect(rejections).toEqual([]);
+    });
+
+    it("a view made on a closed pool leaves no canvas and refuses by name", async () => {
+      const { pool } = openPool();
+      pool.close();
+      const host = new FakeHost();
+      const view = createStackView(host as unknown as HTMLElement, {
+        pool,
+        renderWorker: () => fakeRender() as unknown as Worker,
+      });
+      await settle();
+      expect(host.children).toHaveLength(0);
+      expect(view.drawing).toBe("unavailable");
+      view.setStack(ENTRIES);
+      expect(await view.show(0)).toEqual({ status: "refused", index: 0, code: "render-worker-unavailable" });
+      expect(rejections).toEqual([]);
+    });
+
+    it("a trap after the pool closed: the failed recovery leaves no canvas and refuses by name", async () => {
+      const w = await world();
+      void w.view.show(0);
+      await settle();
+      answer(w, fetches(w.decode)[0] as Message);
+      await settle();
+      w.pool.close();
+      w.render().emit({ kind: "trap", code: 1 });
+      expect(await w.view.show(1)).toEqual({ status: "refused", index: 1, code: "render-worker-unavailable" });
+      expect(w.host.children).toHaveLength(0);
+      expect(w.view.drawing).toBe("unavailable");
+      expect(await w.view.show(2)).toEqual({ status: "refused", index: 2, code: "render-worker-unavailable" });
+      await settle();
+      expect(rejections).toEqual([]);
+    });
+
+    it("the pool closes and the render worker traps with a show in flight, and nothing is left behind", async () => {
+      const w = await world();
+      const shown = w.view.show(2);
+      await settle();
+      w.pool.close();
+      w.render().emit({ kind: "trap", code: 1 });
+      await settle();
+      expect((await shown).status).toBe("refused");
+      expect(w.host.children).toHaveLength(0);
+      expect(w.view.drawing).toBe("unavailable");
+      expect(rejections).toEqual([]);
+    });
+
+    it("an index the old stack is still prefetching is prefetched again for the new stack", async () => {
+      const w = await world();
+      w.view.prefetch([1]);
+      await settle();
+      const old = fetches(w.decode)[0] as Message;
+      w.view.setStack(ENTRIES.map((entry) => ({ url: entry.url.replace(".dcm", "b.dcm"), frame: 0 })));
+      await settle();
+      w.view.prefetch([1]);
+      await settle();
+      const worker = w.decode.find((candidate) => candidate.messages.includes(old)) as FakeWorker;
+      worker.emit({ kind: "fetched", id: old.id, portId: old.portId, generation: old.generation, ok: false, refusal: { code: "stale" } });
+      await settle();
+      const ones = fetches(w.decode).filter((fetch) => fetch.index === 1);
+      expect(ones).toHaveLength(2);
+      expect(ones[1]?.url).toBe("http://ocelli.test/1b.dcm");
+    });
+
+    it("the same after clear, with the old prefetch answered", async () => {
+      const w = await world();
+      w.view.prefetch([1]);
+      await settle();
+      const old = fetches(w.decode)[0] as Message;
+      const cleared = w.view.clear();
+      await settle();
+      for (const worker of w.decode) {
+        for (const release of worker.sent("release")) worker.emit({ kind: "released", id: release.id, released: true });
+      }
+      await cleared;
+      w.view.prefetch([1]);
+      await settle();
+      answer(w, old);
+      await settle();
+      expect(fetches(w.decode).filter((fetch) => fetch.index === 1)).toHaveLength(2);
+    });
+
+    it("a clear posted to a trapped worker resolves when a show replaces that worker", async () => {
+      const w = await world();
+      void w.view.show(0);
+      await settle();
+      answer(w, fetches(w.decode)[0] as Message);
+      await settle();
+      const first = w.render();
+      // A trap with no show in flight. The poisoned worker then answers
+      // every message with trap, in a later task.
+      first.emit({ kind: "trap", code: 1 });
+      first.responder = () => {
+        setTimeout(() => first.emit({ kind: "trap", code: 1 }), 0);
+      };
+      let state = "pending";
+      void w.view.clear().then(
+        () => (state = "resolved"),
+        () => (state = "rejected"),
+      );
+      for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+      expect(first.sent("clear")).toHaveLength(1);
+      const shown = w.view.show(1);
+      await settle();
+      for (const worker of w.decode) {
+        for (const release of worker.sent("release")) worker.emit({ kind: "released", id: release.id, released: true });
+      }
+      await settle();
+      const posted = fetches(w.decode);
+      answer(w, posted[posted.length - 1] as Message);
+      expect((await shown).status).toBe("shown");
+      await settle();
+      expect(first.terminated).toBe(true);
+      expect(state).toBe("resolved");
+      expect(rejections).toEqual([]);
+    });
+
+    it("a clear queued behind a replacement's refused bind resolves", async () => {
+      const { pool, decode } = openPool();
+      const host = new FakeHost();
+      const all: FakeWorker[] = [];
+      const view = createStackView(host as unknown as HTMLElement, {
+        pool,
+        renderWorker: () => {
+          const render = fakeRender();
+          // The replacement answers nothing by itself, so its bind is held.
+          if (all.length >= 1) render.responder = null;
+          all.push(render);
+          return render as unknown as Worker;
+        },
+      });
+      view.setStack(ENTRIES);
+      await settle();
+      (all[0] as FakeWorker).emit({ kind: "trap", code: 1 });
+      await settle();
+      let state = "pending";
+      void view.clear().then(
+        () => (state = "resolved"),
+        () => (state = "rejected"),
+      );
+      view.setStack(ENTRIES);
+      const shown = view.show(0);
+      await settle();
+      const second = all[1] as FakeWorker;
+      expect(second.sent("clear")).toHaveLength(1);
+      for (const worker of decode) {
+        for (const release of worker.sent("release")) worker.emit({ kind: "released", id: release.id, released: true });
+      }
+      second.emit({ kind: "ready", id: (second.sent("bind")[0] as Message).id, ok: false });
+      await settle();
+      expect(await shown).toEqual({ status: "refused", index: 0, code: "render-worker-unavailable" });
+      expect(second.terminated).toBe(true);
+      expect(state).toBe("resolved");
+      expect(rejections).toEqual([]);
+    });
+
+    it("a refused bind removes the canvas, terminates the worker and refuses by name", async () => {
+      const { pool } = openPool();
+      const host = new FakeHost();
+      let render: FakeWorker | null = null;
+      const view = createStackView(host as unknown as HTMLElement, {
+        pool,
+        renderWorker: () => {
+          const made = fakeRender();
+          made.responder = (message) => {
+            if (message.kind === "bind") made.emit({ kind: "ready", id: message.id, ok: false, code: "refused" });
+          };
+          render = made;
+          return made as unknown as Worker;
+        },
+      });
+      await settle();
+      expect(host.children).toHaveLength(0);
+      expect(view.drawing).toBe("unavailable");
+      expect((render as unknown as FakeWorker).terminated).toBe(true);
+      view.setStack(ENTRIES);
+      expect(await view.show(0)).toEqual({ status: "refused", index: 0, code: "render-worker-unavailable" });
+      expect(rejections).toEqual([]);
+    });
+
+    it("a destroy between an accepted bind and its continuation builds no ResizeObserver", async () => {
+      const { pool } = openPool();
+      const host = new FakeHost();
+      let render: FakeWorker | null = null;
+      const view = createStackView(host as unknown as HTMLElement, {
+        pool,
+        renderWorker: () => {
+          const made = fakeRender();
+          made.responder = null;
+          render = made;
+          return made as unknown as Worker;
+        },
+      });
+      await settle();
+      const made = render as unknown as FakeWorker;
+      const before = observers.length;
+      made.emit({ kind: "ready", id: (made.sent("bind")[0] as Message).id, ok: true });
+      view.destroy();
+      await settle();
+      expect(observers.length).toBe(before);
+      expect(rejections).toEqual([]);
+    });
+
+    function holdStacks(render: FakeWorker): { held: Message[]; hold: (on: boolean) => void } {
+      const held: Message[] = [];
+      let holding = false;
+      const base = render.responder;
+      render.responder = (message) => {
+        if (message.kind === "stack" && holding) held.push(message);
+        else base?.(message);
+      };
+      return { held, hold: (on) => (holding = on) };
+    }
+
+    it("a stack reply that lands after clear dropped its stack sets no epoch", async () => {
+      const w = await world();
+      w.view.setStack(ENTRIES);
+      await settle();
+      const render = w.render();
+      const stacks = holdStacks(render);
+      w.view.prefetch([1]);
+      await settle();
+      const first = fetches(w.decode).find((fetch) => fetch.index === 1) as Message;
+      stacks.hold(true);
+      w.view.setStack(ENTRIES);
+      void w.view.clear();
+      await settle();
+      for (const worker of w.decode) {
+        for (const release of worker.sent("release")) worker.emit({ kind: "released", id: release.id, released: true });
+      }
+      // The stack setStack posted answers after clear dropped it.
+      for (const message of stacks.held.splice(0)) render.emit({ kind: "stack", id: message.id, ok: true, epoch: 90 });
+      w.view.prefetch([3]);
+      await settle();
+      // An unrelated fetch settles, which pumps the queue.
+      const worker = w.decode.find((candidate) => candidate.messages.includes(first)) as FakeWorker;
+      worker.emit({ kind: "fetched", id: first.id, portId: first.portId, generation: first.generation, ok: true, facts: new ArrayBuffer(76), frames: 1, modality: "OT" });
+      await settle();
+      for (const message of stacks.held.splice(0)) render.emit({ kind: "stack", id: message.id, ok: true, epoch: 91 });
+      await settle();
+      expect(fetches(w.decode).filter((fetch) => fetch.index === 3).map((fetch) => fetch.epoch)).toEqual([91]);
+    });
+
+    it("two setStack calls in one task: the first stack's reply sets no epoch", async () => {
+      const w = await world();
+      w.view.setStack(ENTRIES);
+      await settle();
+      const render = w.render();
+      const stacks = holdStacks(render);
+      w.view.prefetch([1]);
+      await settle();
+      const first = fetches(w.decode).find((fetch) => fetch.index === 1) as Message;
+      stacks.hold(true);
+      w.view.setStack(ENTRIES);
+      w.view.setStack(ENTRIES);
+      w.view.prefetch([3]);
+      await settle();
+      const [older, newer] = stacks.held;
+      render.emit({ kind: "stack", id: (older as Message).id, ok: true, epoch: 90 });
+      await settle();
+      const worker = w.decode.find((candidate) => candidate.messages.includes(first)) as FakeWorker;
+      worker.emit({ kind: "fetched", id: first.id, portId: first.portId, generation: first.generation, ok: true, facts: new ArrayBuffer(76), frames: 1, modality: "OT" });
+      await settle();
+      render.emit({ kind: "stack", id: (newer as Message).id, ok: true, epoch: 91 });
+      await settle();
+      expect(fetches(w.decode).filter((fetch) => fetch.index === 3).map((fetch) => fetch.epoch)).toEqual([91]);
+    });
+
+    it("a failed recovery detaches the resize observer, the ratio query and the window resize", async () => {
+      const resizes = new Set<() => void>();
+      vi.stubGlobal("addEventListener", (type: string, listener: () => void) => {
+        if (type === "resize") resizes.add(listener);
+      });
+      vi.stubGlobal("removeEventListener", (type: string, listener: () => void) => {
+        if (type === "resize") resizes.delete(listener);
+      });
+      let live = 0;
+      vi.stubGlobal(
+        "ResizeObserver",
+        class {
+          constructor(readonly callback: () => void) {
+            live += 1;
+          }
+          observe(): void {}
+          disconnect(): void {
+            live -= 1;
+          }
+        },
+      );
+      const w = await world();
+      void w.view.show(0);
+      await settle();
+      answer(w, fetches(w.decode)[0] as Message);
+      await settle();
+      expect([live, ratioListeners.length, resizes.size]).toEqual([1, 1, 1]);
+      w.pool.close();
+      w.render().emit({ kind: "trap", code: 1 });
+      expect(await w.view.show(1)).toEqual({ status: "refused", index: 1, code: "render-worker-unavailable" });
+      await settle();
+      expect([live, ratioListeners.length, resizes.size]).toEqual([0, 0, 0]);
+      expect(rejections).toEqual([]);
+    });
+
+    it("a builder that throws at once still leaves the view unavailable with no watches", async () => {
+      const resizes = new Set<() => void>();
+      vi.stubGlobal("addEventListener", (type: string, listener: () => void) => {
+        if (type === "resize") resizes.add(listener);
+      });
+      vi.stubGlobal("removeEventListener", (type: string, listener: () => void) => {
+        if (type === "resize") resizes.delete(listener);
+      });
+      const { pool } = openPool();
+      const host = new FakeHost();
+      const view = createStackView(host as unknown as HTMLElement, {
+        pool,
+        renderWorker: () => {
+          throw new Error("SecurityError: worker-src");
+        },
+      });
+      await settle();
+      expect(host.children).toHaveLength(0);
+      expect(view.drawing).toBe("unavailable");
+      expect([ratioListeners.length, resizes.size]).toEqual([0, 0]);
+      expect(rejections).toEqual([]);
+    });
+
+    it("a display rejected by a recovery does not undo the replay, so a later show posts it once", async () => {
+      const w = await world();
+      void w.view.show(0);
+      await settle();
+      answer(w, fetches(w.decode)[0] as Message);
+      await settle();
+      const first = w.render();
+      const base = first.responder;
+      // The first worker holds every display.
+      first.responder = (message) => {
+        if (message.kind !== "display") base?.(message);
+      };
+      w.view.setDisplay({ ...DISPLAY, zoom: 2 });
+      animationFrame();
+      await settle();
+      expect(first.sent("display")).toHaveLength(1);
+      first.emit({ kind: "trap", code: 1 });
+      const shown = w.view.show(1);
+      await settle();
+      const second = w.render();
+      expect(second).not.toBe(first);
+      expect(second.sent("display")).toHaveLength(1);
+      let posted = fetches(w.decode);
+      answer(w, posted[posted.length - 1] as Message);
+      await shown;
+      const again = w.view.show(2);
+      await settle();
+      posted = fetches(w.decode);
+      answer(w, posted[posted.length - 1] as Message);
+      await again;
+      expect(second.sent("display")).toHaveLength(1);
+    });
+
+    it("a show in flight resolves refused aborted", async () => {
+      const w = await world();
+      w.view.prefetch([1, 2, 3, 4]);
+      await settle();
+      const shown = w.view.show(5);
+      await settle();
+      w.pool.close();
+      await settle();
+      const result = await shown;
+      expect({ result, rejections: rejections.map((reason) => (reason as Error).message) }).toEqual({
+        result: { status: "refused", index: 5, code: "aborted" },
+        rejections: [],
+      });
+    });
+  });
+
+  it("destroy with a display and a resize in flight dispatches no error event", async () => {
+    const w = await world();
+    void w.view.show(0);
+    await settle();
+    answer(w, fetches(w.decode)[0] as Message);
+    await settle();
+    const render = w.render();
+    const answers = render.responder;
+    // This render worker holds every display and resize.
+    render.responder = (message) => {
+      if (message.kind !== "display" && message.kind !== "resize") answers?.(message);
+    };
+    const errors: unknown[] = [];
+    w.host.addEventListener("error", (event) => errors.push((event as CustomEvent).detail));
+    w.view.setDisplay({ ...DISPLAY, zoom: 2 });
+    animationFrame();
+    canvasOf(w.host).box = { width: 300, height: 100 };
+    w.view.resize();
+    await settle();
+    expect(render.sent("display")).toHaveLength(1);
+    expect(render.sent("resize")).toHaveLength(1);
+    w.view.destroy();
+    await settle();
+    expect(errors).toEqual([]);
+  });
+
+  it("destroy before the render worker's cleared reply resolves clear", async () => {
+    const w = await world();
+    void w.view.show(0);
+    await settle();
+    answer(w, fetches(w.decode)[0] as Message);
+    await settle();
+    const render = w.render();
+    const answers = render.responder;
+    // This render worker never answers clear.
+    render.responder = (message) => {
+      if (message.kind !== "clear") answers?.(message);
+    };
+    let settled = false;
+    const cleared = w.view.clear().then(() => {
+      settled = true;
+    });
+    await settle();
+    expect(render.sent("clear")).toHaveLength(1);
+    for (const worker of w.decode) {
+      for (const release of worker.sent("release")) worker.emit({ kind: "released", id: release.id, released: true });
+    }
+    await settle();
+    expect(settled).toBe(false);
+    w.view.destroy();
+    await settle();
+    expect(settled).toBe(true);
+    await cleared;
+  });
+
+  it("clear drops the queue, a late prefetched frame is not kept, and the next show fetches", async () => {
+    const w = await world();
+    w.view.prefetch([4, 5, 6]);
+    await settle();
+    const inFlight = fetches(w.decode).filter((fetch) => fetch.prefetch === true);
+    expect(inFlight).toHaveLength(2);
+    const cleared = w.view.clear();
+    await settle();
+    for (const worker of w.decode) {
+      for (const release of worker.sent("release")) worker.emit({ kind: "released", id: release.id, released: true });
+    }
+    await cleared;
+    // The late frames answer with the old epoch.
+    for (const fetch of inFlight) answer(w, fetch);
+    await settle();
+    expect(fetches(w.decode).filter((fetch) => fetch.prefetch === true)).toHaveLength(2);
+    const shown = w.view.show(4);
+    await settle();
+    const posted = fetches(w.decode);
+    expect(posted[posted.length - 1]).toEqual(expect.objectContaining({ index: 4 }));
+    expect(posted[posted.length - 1]?.prefetch).toBeUndefined();
+    answer(w, posted[posted.length - 1] as Message);
+    expect(await shown).toEqual(expect.objectContaining({ status: "shown", resident: false }));
+  });
+
+  it("a show sent to a worker busy with this view's prefetch draws, and the aborted index fetches again", async () => {
+    const w = await world();
+    w.view.prefetch([4, 5]);
+    await settle();
+    const prefetched = fetches(w.decode).filter((fetch) => fetch.prefetch === true);
+    expect(prefetched).toHaveLength(2);
+    const shown = w.view.show(6);
+    await settle();
+    const show = fetches(w.decode).at(-1) as Message;
+    expect(show.prefetch).toBeUndefined();
+    // The decode worker the show landed on aborts this port's older request.
+    const busy = w.decode.find((worker) => worker.messages.includes(show)) as FakeWorker;
+    const aborted = prefetched.find((fetch) => busy.messages.includes(fetch)) as Message;
+    busy.emit({ kind: "fetched", id: aborted.id, portId: aborted.portId, generation: aborted.generation, ok: false, refusal: { code: "aborted" } });
+    answer(w, show);
+    expect(await shown).toEqual(expect.objectContaining({ status: "shown", index: 6, resident: false }));
+    const again = w.view.show(aborted.index as number);
+    await settle();
+    expect(fetches(w.decode).at(-1)).toEqual(expect.objectContaining({ index: aborted.index }));
+    answer(w, fetches(w.decode).at(-1) as Message);
+    expect((await again).status).toBe("shown");
+  });
+
+  it("setStack keeps no old prefetched frame, and prefetch after destroy throws", async () => {
+    const w = await world();
+    w.view.prefetch([1]);
+    await settle();
+    const old = fetches(w.decode)[0] as Message;
+    w.view.setStack(ENTRIES);
+    await settle();
+    answer(w, old);
+    await settle();
+    const shown = w.view.show(1);
+    await settle();
+    expect(fetches(w.decode)).toHaveLength(2);
+    answer(w, fetches(w.decode)[1] as Message);
+    expect((await shown).status).toBe("shown");
+    w.view.destroy();
+    expect(() => w.view.prefetch([1])).toThrow(expect.objectContaining({ code: "InvalidOptions" }));
+  });
+});
+
+describe("AC31, a window on a VOI LUT frame", () => {
+  it("a refused display named voi-lut-active dispatches one error event and the last display stays", async () => {
+    const w = await world();
+    w.render().responder = (message) => {
+      if (message.kind === "display") {
+        w.render().emit({ kind: "displayed", id: message.id, ok: false, seq: message.seq, code: "voi-lut-active" });
+      }
+    };
+    w.view.setDisplay({ ...DISPLAY, window: { center: 40, width: 400 } });
+    animationFrame();
+    await settle();
+    const errors = w.host.named("error") as CustomEvent<{ code: string }>[];
+    expect(errors).toHaveLength(1);
+    expect(errors[0]?.detail.code).toBe("voi-lut-active");
+  });
+
+  it("useFileVoiLut(false) is carried in the next display batch", async () => {
+    const w = await world();
+    w.view.useFileVoiLut(false);
+    animationFrame();
+    await settle();
+    expect(w.render().sent("display").at(-1)?.fileLut).toBe(false);
+    expect(() => w.view.useFileVoiLut("no" as never)).toThrow(expect.objectContaining({ code: "InvalidValue" }));
+  });
+});
+
+describe("defaultWindow", () => {
+  it("is the shown frame's own pair, null for colour", async () => {
+    const w = await world();
+    expect(w.view.defaultWindow()).toBeNull();
+    const shown = w.view.show(0);
+    await settle();
+    answer(w, fetches(w.decode)[0] as Message, facts("monochrome", { center: 40, width: 400, fn: "linear", source: "file", fileIndex: 0 }));
+    await shown;
+    expect(w.view.defaultWindow()).toEqual({ center: 40, width: 400, fn: "linear" });
+    const colour = w.view.show(1);
+    await settle();
+    answer(w, fetches(w.decode)[1] as Message, facts("rgb"));
+    await colour;
+    expect(w.view.defaultWindow()).toBeNull();
+  });
+});

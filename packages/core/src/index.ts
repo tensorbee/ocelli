@@ -323,6 +323,18 @@ export type {
   StackWorkerOptions,
 } from "./stack-workers.js";
 
+// F-301. A stack drawn into the caller's element, on the CPU route.
+export { createStackView } from "./stack-view.js";
+export type {
+  ShowResult,
+  StackDisplay,
+  StackEntry,
+  StackPoint,
+  StackView,
+  StackViewOptions,
+  StackWindow,
+} from "./stack-view.js";
+
 export { certifyRow } from "./matrix.js";
 export type { MatrixInput, MatrixObservation, MatrixStatus, MatrixTier } from "./matrix.js";
 

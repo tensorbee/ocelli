@@ -41,6 +41,15 @@ fi
 node --test "$harness"/*.test.mjs
 "$python" -B "$harness/workflow-commands-test.py"
 
+# F-301. The packaged stack workers and the stack view on real glue in
+# Chromium, on the render and decode modules and @ocelli/core the prepare
+# step built. Both scopes run every row. The --cine driver is the
+# operator's measurement and is not a gate row.
+node packages/core/browser/stack.mjs
+for mode in --dpr --dpr-change --session-clear --memory; do
+  node packages/core/browser/stack.mjs "$mode"
+done
+
 evidence=$(mktemp -d "${TMPDIR:-/tmp}/ocelli-viewer-workflows.XXXXXXXX")
 printf 'Viewer workflow evidence is in %s\n' "$evidence"
 

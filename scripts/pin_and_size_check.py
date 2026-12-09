@@ -977,6 +977,9 @@ VOLUME_EXPORTS = (
     "bindCpuCanvas",
     "resizeCpuCanvas",
     "publishCpuCanvas",
+    # F-301's canvas clear, which the volume build compiles with every
+    # canvas export render-worker implies. It returns no pixel.
+    "clearCpuCanvas",
     "publishCpuColor",
     "publishCpuInteraction",
     "publishCpuStamped",
@@ -995,6 +998,12 @@ VOLUME_EXPORTS = (
     "commit_selected_frame",
     "set_frame_budget",
     "commit_cached_frame",
+    # F-301's cache-only accept for a prefetched frame. It stores samples
+    # in the session cache and returns a code, never a pixel.
+    "cache_frame",
+    # F-301's opt-in that lets the explicit invert reach colour frames. The
+    # session's default draws colour as stored.
+    "set_colour_invert",
     "frame_resident",
     "show_resident",
     "release_series",
