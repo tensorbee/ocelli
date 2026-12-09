@@ -56,6 +56,35 @@ value, or `index` changes. Use `viewRef` to reach the view for `prefetch`
 and `useFileVoiLut`, or call `useStackView(ref, { pool })` in your own
 component.
 
+Pass `overlay` to draw above the image. It receives the view's pixel map,
+or `null` before the first frame and after `clear()`, and the layer it
+renders into ignores the pointer unless a child sets `pointer-events:
+auto`:
+
+```jsx
+import { imageToElement } from "@ocelli/core";
+
+<OcelliStackView
+  pool={pool}
+  entries={entries}
+  index={index}
+  display={display}
+  overlay={(map) => {
+    if (map === null) return null;
+    const from = imageToElement(map, 0, 0);
+    const to = imageToElement(map, map.columns, map.rows);
+    return (
+      <svg style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }}>
+        <rect x={from.x} y={from.y} width={to.x - from.x} height={to.y - from.y} fill="none" stroke="yellow" />
+      </svg>
+    );
+  }}
+/>
+```
+
+`useStackPixelMap(view)` returns the same map as state in your own
+component.
+
 ## Licence
 
 MIT or Apache-2.0, at your option.

@@ -30,7 +30,16 @@ import {
 } from "./generated.js";
 import type { FrameFacts } from "./frame-facts.js";
 import { OcelliError } from "./ocelli-error.js";
-import { cameraCanvasToImage, cameraImageToCanvas, createStackView, type StackDisplay, type StackView } from "./stack-view.js";
+import {
+  cameraCanvasToImage,
+  cameraImageToCanvas,
+  createStackView,
+  elementToImage,
+  imageToElement,
+  type StackDisplay,
+  type StackPixelMap,
+  type StackView,
+} from "./stack-view.js";
 import { openStackDecodePool, type StackDecodePool } from "./stack-workers.js";
 
 type Message = Record<string, unknown>;
@@ -1505,5 +1514,744 @@ describe("defaultWindow", () => {
     answer(w, fetches(w.decode)[1] as Message, facts("rgb"));
     await colour;
     expect(w.view.defaultWindow()).toBeNull();
+  });
+});
+
+// F-305, the overlay surface, option A. Every expected value below is typed
+// in from `docs/lld/viewport.md` "The mapping" and PS3.3 C.7.6.2.1.1 by the
+// hand arithmetic beside it, never read off the implementation. The map is
+// image pixels to canvas CSS pixels, x' = a x + c y + e and y' = b x + d y +
+// f, the inverse of the presented column-major camera.
+
+/** Show index 0 and answer it presented under `camera`. */
+async function presentedWorld(camera: number[] = FIT_200_100, frame: FrameFacts = facts()): Promise<World> {
+  const w = await world();
+  const shown = w.view.show(0);
+  await settle();
+  answer(w, fetches(w.decode)[0] as Message, frame, camera);
+  await shown;
+  return w;
+}
+
+function expectAffine(map: StackPixelMap | null, want: [number, number, number, number, number, number]): void {
+  expect(map).not.toBeNull();
+  const { a, b, c, d, e, f } = (map as StackPixelMap).affine;
+  [a, b, c, d, e, f].forEach((value, at) => expect(value).toBeCloseTo(want[at] as number, 4));
+}
+
+function expectPoint(point: { x: number; y: number } | null, want: [number, number], digits = 4): void {
+  expect(point).not.toBeNull();
+  expect(point?.x).toBeCloseTo(want[0], digits);
+  expect(point?.y).toBeCloseTo(want[1], digits);
+}
+
+/** A display reply the test releases by hand, so the map's timing is visible. */
+function holdDisplays(render: FakeWorker): { release(ok?: boolean): void } {
+  const answerAll = render.responder;
+  const held: Message[] = [];
+  render.responder = (message) => {
+    if (message.kind === "display") held.push(message);
+    else answerAll?.(message);
+  };
+  return {
+    release(ok = true) {
+      for (const message of held.splice(0)) {
+        if (ok) answerAll?.(message);
+        else render.emit({ kind: "displayed", id: message.id, ok: false, seq: message.seq, code: "CommitRefused" });
+      }
+    },
+  };
+}
+
+describe("F-305 AC1 to AC3, the pixel map: docs/lld/viewport.md 'The mapping', PS3.3 C.7.6.2.1.1", () => {
+  it("AC1: fit is a 50, d 50, e 0, f 0, and zoom 2 with pan (10, -5) is a 100, d 100, e -90, f -55", async () => {
+    // 4 by 2 image on 200 by 100 CSS, fit scale min(200 / 4, 100 / 2) = 50,
+    // centre (2, 1) on (100, 50): canvas = (image - (2, 1)) * 50 + (100, 50)
+    // = 50 image. The camera is f32, so f32(0.02) inverts to 50.0000011.
+    const w = await presentedWorld();
+    const fit = w.view.pixelMap();
+    expectAffine(fit, [50, 0, 0, 50, 0, 0]);
+    expect(fit?.rows).toBe(2);
+    expect(fit?.columns).toBe(4);
+    expect(fit?.scale).toBeCloseTo(50, 4);
+    // Zoom 2 and pan (10, -5): canvas = (image - (2, 1)) * 100 + (110, 45),
+    // so e = -200 + 110 = -90 and f = -100 + 45 = -55. Image (2, 1) is
+    // (110, 45).
+    setCamera(w.render(), fittedCamera({ width: 200, height: 100 }, { columns: 4, rows: 2 }, 2, { x: 10, y: -5 }));
+    w.view.setDisplay({ ...DISPLAY, zoom: 2, pan: { x: 10, y: -5 } });
+    animationFrame();
+    await settle();
+    const zoomed = w.view.pixelMap() as StackPixelMap;
+    expectAffine(zoomed, [100, 0, 0, 100, -90, -55]);
+    expect(zoomed.scale).toBeCloseTo(100, 4);
+    expectPoint(imageToElement(zoomed, 2, 1), [110, 45]);
+    expectPoint(elementToImage(zoomed, 110, 45), [2, 1]);
+  });
+
+  it("AC1 exactly, where f32 holds the camera: 256 by 128 CSS, zoom 2, pan (16, -8)", async () => {
+    // Fit min(256 / 4, 128 / 2) = 64, zoom 2 gives 128 per image pixel, a
+    // camera step of 1/128, exact in f32. canvas = (image - (2, 1)) * 128 +
+    // (128 + 16, 64 - 8), so e = -256 + 144 = -112 and f = -128 + 56 = -72,
+    // and image (2, 1) is (144, 56).
+    const camera = fittedCamera({ width: 256, height: 128 }, { columns: 4, rows: 2 }, 2, { x: 16, y: -8 });
+    const w = await presentedWorld(camera);
+    const map = w.view.pixelMap() as StackPixelMap;
+    expect(map.affine).toEqual({ a: 128, b: 0, c: 0, d: 128, e: -112, f: -72 });
+    expect(map.scale).toBe(128);
+    expect(imageToElement(map, 2, 1)).toEqual({ x: 144, y: 56 });
+    expect(elementToImage(map, 144, 56)).toEqual({ x: 2, y: 1 });
+  });
+
+  it("AC2: a quarter turn then fit is a 0, b 25, c -25, d 0, e 125, f 0", async () => {
+    // Step 3 sends (dx, dy) to (-dy, dx). The turned bounds are 2 by 4, fit
+    // min(200 / 2, 100 / 4) = 25. canvas = R (image - (2, 1)) 25 + (100,
+    // 50) = (100 - 25 (y - 1), 50 + 25 (x - 2)) = (125 - 25 y, 25 x). Its
+    // inverse is the camera: image x = cy / 25, image y = 5 - cx / 25, so
+    // m0 0, m1 -1/25, m4 1/25, m5 0, m12 0, m13 5, column-major.
+    const quarter = [0, -1 / 25, 0, 0, 1 / 25, 0, 0, 0, 0, 0, 1, 0, 0, 5, 0, 1];
+    const w = await presentedWorld(quarter);
+    const map = w.view.pixelMap() as StackPixelMap;
+    expectAffine(map, [0, 25, -25, 0, 125, 0]);
+    expect(map.scale).toBeCloseTo(25, 4);
+    // (4, 2): (125 - 50, 100). Transposed b and c would give (175, -100).
+    expectPoint(imageToElement(map, 4, 2), [75, 100]);
+    for (const corner of [[0, 0], [4, 0], [0, 2], [4, 2]] as const) {
+      const there = imageToElement(map, corner[0], corner[1]);
+      expectPoint(elementToImage(map, there.x, there.y), [corner[0], corner[1]], 9);
+    }
+  });
+
+  it("AC2 exactly: F-301's f32-exact quarter turn, image (1, 0.5) at (96, 64)", async () => {
+    // image x = cy / 64, image y = 2 - cx / 64, so cy = 64 x and cx = 128 -
+    // 64 y: a 0, b 64, c -64, d 0, e 128, f 0.
+    const quarter = [0, -1 / 64, 0, 0, 1 / 64, 0, 0, 0, 0, 0, 1, 0, 0, 2, 0, 1];
+    const w = await presentedWorld(quarter);
+    const map = w.view.pixelMap() as StackPixelMap;
+    expect(map.affine).toEqual({ a: 0, b: 64, c: -64, d: 0, e: 128, f: 0 });
+    expect(imageToElement(map, 1, 0.5)).toEqual({ x: 96, y: 64 });
+    expect(elementToImage(map, 96, 64)).toEqual({ x: 1, y: 0.5 });
+  });
+
+  it("AC3: the centre of pixel (0, 0) is image (0.5, 0.5), element (25, 25), and the cell covers [0, 50)", async () => {
+    const w = await presentedWorld();
+    const map = w.view.pixelMap() as StackPixelMap;
+    // 0.5 * 50 = 25. An index-space map would put it at (1, 1) * 50.
+    expectPoint(imageToElement(map, 0.5, 0.5), [25, 25]);
+    expectPoint(imageToElement(map, 0, 0), [0, 0]);
+    expectPoint(imageToElement(map, 1, 1), [50, 50]);
+    expectPoint(elementToImage(map, 25, 25), [0.5, 0.5]);
+  });
+
+  it("AC3 exactly: at 64 per pixel the centre of pixel (0, 0) is (32, 32)", async () => {
+    const w = await presentedWorld(fittedCamera({ width: 256, height: 128 }, { columns: 4, rows: 2 }, 1, { x: 0, y: 0 }));
+    const map = w.view.pixelMap() as StackPixelMap;
+    expect(imageToElement(map, 0.5, 0.5)).toEqual({ x: 32, y: 32 });
+    expect(imageToElement(map, 1, 1)).toEqual({ x: 64, y: 64 });
+    expect(elementToImage(map, 32, 32)).toEqual({ x: 0.5, y: 0.5 });
+  });
+
+  it("pixel spacing 2\\1, F-301 AC10: image (0, 0) at (50, 0), a 25, d 50", async () => {
+    // Rows 2 mm apart, columns 1 mm: 4 by 4 mm in 200 by 100, 25 per mm.
+    // canvas x = 50 + 25 x, canvas y = 50 y, so the camera is image x =
+    // (cx - 50) / 25 and image y = cy / 50.
+    const aspect = [1 / 25, 0, 0, 0, 0, 1 / 50, 0, 0, 0, 0, 1, 0, -2, 0, 0, 1];
+    const w = await presentedWorld(aspect);
+    const map = w.view.pixelMap() as StackPixelMap;
+    expectAffine(map, [25, 0, 0, 50, 50, 0]);
+    expect(map.scale).toBeCloseTo(25, 4);
+    expectPoint(imageToElement(map, 0.5, 0.5), [62.5, 25]);
+  });
+});
+
+describe("F-305 AC10, a singular or non-finite map", () => {
+  const base: StackPixelMap = Object.freeze({
+    rows: 2,
+    columns: 4,
+    affine: Object.freeze({ a: 50, b: 0, c: 0, d: 50, e: 0, f: 0 }),
+    scale: 50,
+    generation: 1,
+  });
+  const withAffine = (affine: Partial<StackPixelMap["affine"]>): StackPixelMap => ({
+    ...base,
+    affine: { ...base.affine, ...affine },
+  });
+
+  it("elementToImage answers null for determinant 0 and for any non-finite entry", () => {
+    // a d - b c = 0 when both columns are parallel: (2, 1) and (4, 2).
+    expect(elementToImage(withAffine({ a: 2, b: 1, c: 4, d: 2 }), 1, 1)).toBeNull();
+    expect(elementToImage(withAffine({ a: 0, d: 0 }), 1, 1)).toBeNull();
+    for (const key of ["a", "b", "c", "d", "e", "f"] as const) {
+      expect(elementToImage(withAffine({ [key]: Number.NaN }), 1, 1)).toBeNull();
+      expect(elementToImage(withAffine({ [key]: Number.POSITIVE_INFINITY }), 1, 1)).toBeNull();
+    }
+    // 1e200 squared overflows the determinant to Infinity.
+    expect(elementToImage(withAffine({ a: 1e200, d: 1e200 }), 1, 1)).toBeNull();
+  });
+
+  it("imageToElement on a finite map answers finite numbers", () => {
+    for (const [x, y] of [[0, 0], [4, 2], [-1e6, 1e6], [0.5, 0.5]] as const) {
+      const point = imageToElement(withAffine({ a: 0, b: 25, c: -25, d: 0, e: 125, f: 0 }), x, y);
+      expect(Number.isFinite(point.x) && Number.isFinite(point.y)).toBe(true);
+    }
+    expect(imageToElement(base, 2, 1)).toEqual({ x: 100, y: 50 });
+  });
+});
+
+describe("F-305 AC4, onView follows the presented bitmap, never the requested display", () => {
+  it("is null before the first presented frame, then fires once with it", async () => {
+    const w = await world();
+    const seen: (StackPixelMap | null)[] = [];
+    w.view.onView((map) => seen.push(map));
+    expect(w.view.pixelMap()).toBeNull();
+    const shown = w.view.show(0);
+    await settle();
+    expect(seen).toEqual([]);
+    answer(w, fetches(w.decode)[0] as Message);
+    await shown;
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toBe(w.view.pixelMap());
+    expectAffine(seen[0] ?? null, [50, 0, 0, 50, 0, 0]);
+  });
+
+  it("a setDisplay with zoom 2 fires nothing until the worker's reply for that batch arrives", async () => {
+    const w = await presentedWorld();
+    const before = w.view.pixelMap() as StackPixelMap;
+    const seen: (StackPixelMap | null)[] = [];
+    w.view.onView((map) => seen.push(map));
+    const held = holdDisplays(w.render());
+    setCamera(w.render(), fittedCamera({ width: 200, height: 100 }, { columns: 4, rows: 2 }, 2, { x: 0, y: 0 }));
+    w.view.setDisplay({ ...DISPLAY, zoom: 2 });
+    await settle();
+    animationFrame();
+    await settle();
+    expect(w.render().sent("display")).toHaveLength(1);
+    expect(seen).toEqual([]);
+    expect(w.view.pixelMap()).toBe(before);
+    held.release();
+    await settle();
+    expect(seen).toHaveLength(1);
+    expectAffine(seen[0] ?? null, [100, 0, 0, 100, -100, -50]);
+    expect((seen[0] as StackPixelMap).generation).toBeGreaterThan(before.generation);
+  });
+
+  it("a refused batch fires nothing and keeps the map", async () => {
+    const w = await presentedWorld();
+    const before = w.view.pixelMap();
+    const seen: (StackPixelMap | null)[] = [];
+    w.view.onView((map) => seen.push(map));
+    const held = holdDisplays(w.render());
+    w.view.setDisplay({ ...DISPLAY, zoom: 2 });
+    animationFrame();
+    await settle();
+    held.release(false);
+    await settle();
+    animationFrame();
+    expect(seen).toEqual([]);
+    expect(w.view.pixelMap()).toBe(before);
+  });
+
+  it("an identical display, a republished camera and a resident reshow fire nothing", async () => {
+    const w = await presentedWorld();
+    const before = w.view.pixelMap();
+    const seen: (StackPixelMap | null)[] = [];
+    w.view.onView((map) => seen.push(map));
+    // A window change republishes the same camera.
+    w.view.setDisplay({ ...DISPLAY, window: { center: 40, width: 400 } });
+    animationFrame();
+    await settle();
+    expect(w.render().sent("display")).toHaveLength(1);
+    w.view.setDisplay({ ...DISPLAY, window: { center: 40, width: 400 } });
+    animationFrame();
+    await settle();
+    expect(w.render().sent("display")).toHaveLength(1);
+    // A resize whose camera is unchanged.
+    canvasOf(w.host).box = { width: 200, height: 101 };
+    for (const observe of observers) observe();
+    await settle();
+    expect(w.render().sent("resize")).toHaveLength(1);
+    await w.view.show(0);
+    animationFrame();
+    expect(seen).toEqual([]);
+    expect(w.view.pixelMap()).toBe(before);
+  });
+
+  it("a presented resize with a new camera, and a new frame of another extent, each fire once", async () => {
+    const w = await presentedWorld();
+    const seen: (StackPixelMap | null)[] = [];
+    w.view.onView((map) => seen.push(map));
+    // 400 by 100: fit min(400 / 4, 100 / 2) = 50, centre (200, 50), so e =
+    // 200 - 100 = 100.
+    setCamera(w.render(), fittedCamera({ width: 400, height: 100 }, { columns: 4, rows: 2 }, 1, { x: 0, y: 0 }));
+    canvasOf(w.host).box = { width: 400, height: 100 };
+    for (const observe of observers) observe();
+    await settle();
+    animationFrame();
+    expect(seen).toHaveLength(1);
+    expectAffine(seen[0] ?? null, [50, 0, 0, 50, 100, 0]);
+    // An 8 by 4 frame under the same camera: rows and columns change.
+    const shown = w.view.show(1);
+    await settle();
+    const wider: FrameFacts = { ...facts(), columns: 8, rows: 4 };
+    answer(w, fetches(w.decode)[1] as Message, wider, fittedCamera({ width: 400, height: 100 }, { columns: 4, rows: 2 }, 1, { x: 0, y: 0 }));
+    await shown;
+    animationFrame();
+    expect(seen).toHaveLength(2);
+    expect(seen[1]?.columns).toBe(8);
+    expect(seen[1]?.rows).toBe(4);
+    expect((seen[1] as StackPixelMap).generation).toBeGreaterThan((seen[0] as StackPixelMap).generation);
+  });
+
+  it("clear fires null once, ignores a readback posted before the worker cleared, and a later frame fires again", async () => {
+    const w = await presentedWorld();
+    const seen: (StackPixelMap | null)[] = [];
+    w.view.onView((map) => seen.push(map));
+    const render = w.render();
+    const answerAll = render.responder;
+    let heldClear: Message | null = null;
+    render.responder = (message) => {
+      if (message.kind === "clear") heldClear = message;
+      else answerAll?.(message);
+    };
+    const cleared = w.view.clear();
+    expect(seen).toEqual([null]);
+    expect(w.view.pixelMap()).toBeNull();
+    await settle();
+    // Replies the worker posted before it handled the clear: a redraw and a
+    // frame presented by a show the clear overtook.
+    render.emit({ kind: "displayed", id: 0xfffffff0, ok: true, seq: 0, state: stateWith(FIT_200_100) });
+    render.emit({
+      kind: "presented",
+      id: 0xfffffff1,
+      ok: true,
+      index: 1,
+      epoch: 1,
+      facts: facts(),
+      seq: 0,
+      state: stateWith(FIT_200_100),
+    });
+    animationFrame();
+    expect(seen).toEqual([null]);
+    expect(w.view.pixelMap()).toBeNull();
+    const pending = heldClear as Message | null;
+    if (pending === null) throw new Error("the clear was not posted");
+    render.responder = answerAll;
+    answerAll?.(pending);
+    const released = (): void => {
+      for (const worker of w.decode) {
+        for (const release of worker.sent("release")) worker.emit({ kind: "released", id: release.id, released: true });
+      }
+    };
+    await settle();
+    released();
+    await cleared;
+    const again = w.view.clear();
+    await settle();
+    released();
+    await again;
+    expect(seen).toEqual([null]);
+    w.view.setStack(ENTRIES);
+    const shown = w.view.show(0);
+    await settle();
+    const posted = fetches(w.decode);
+    answer(w, posted[posted.length - 1] as Message);
+    await shown;
+    animationFrame();
+    expect(seen).toHaveLength(2);
+    expectAffine(seen[1] ?? null, [50, 0, 0, 50, 0, 0]);
+  });
+
+  it("an unsubscribed listener and every listener after destroy are never called", async () => {
+    const w = await presentedWorld();
+    const seen: string[] = [];
+    const stop = w.view.onView(() => seen.push("first"));
+    w.view.onView(() => seen.push("second"));
+    stop();
+    stop();
+    setCamera(w.render(), fittedCamera({ width: 200, height: 100 }, { columns: 4, rows: 2 }, 2, { x: 0, y: 0 }));
+    w.view.setDisplay({ ...DISPLAY, zoom: 2 });
+    animationFrame();
+    await settle();
+    expect(seen).toEqual(["second"]);
+    const render = w.render();
+    w.view.destroy();
+    render.emit({ kind: "displayed", id: 1, ok: true, seq: 1, state: stateWith(FIT_200_100) });
+    await settle();
+    expect(seen).toEqual(["second"]);
+    expect(w.view.pixelMap()).toBeNull();
+    const late = vi.fn();
+    w.view.onView(late)();
+    expect(late).not.toHaveBeenCalled();
+  });
+
+  it("a listener that throws is reported, and the next listener and the show still settle", async () => {
+    const reported: unknown[] = [];
+    vi.stubGlobal("reportError", (error: unknown) => reported.push(error));
+    const w = await world();
+    const seen: string[] = [];
+    w.view.onView(() => {
+      throw new Error("app");
+    });
+    w.view.onView(() => seen.push("second"));
+    const shown = w.view.show(0);
+    await settle();
+    answer(w, fetches(w.decode)[0] as Message);
+    expect((await shown).status).toBe("shown");
+    animationFrame();
+    expect(seen).toEqual(["second"]);
+    expect(reported).toEqual([expect.objectContaining({ message: "app" })]);
+  });
+
+  it("a listener that destroys the view stops the rest, and the show settles", async () => {
+    const w = await world();
+    const seen: string[] = [];
+    w.view.onView(() => {
+      seen.push("first");
+      w.view.destroy();
+    });
+    w.view.onView(() => seen.push("second"));
+    const shown = w.view.show(0);
+    await settle();
+    answer(w, fetches(w.decode)[0] as Message);
+    expect((await shown).status).toBe("refused");
+    expect(seen).toEqual(["first"]);
+    expect(w.view.pixelMap()).toBeNull();
+  });
+
+  it("a trap drops the map with the canvas, and the recovered frame fires the recovered camera", async () => {
+    const w = await presentedWorld();
+    const seen: (StackPixelMap | null)[] = [];
+    w.view.onView((map) => seen.push(map));
+    const shown = w.view.show(5);
+    await settle();
+    w.render().emit({ kind: "trap", code: 1 });
+    await settle();
+    expect(seen).toEqual([null]);
+    const posted = fetches(w.decode);
+    answer(w, posted[posted.length - 1] as Message);
+    expect((await shown).status).toBe("shown");
+    animationFrame();
+    expect(seen).toHaveLength(2);
+    expectAffine(seen[1] ?? null, [50, 0, 0, 50, 0, 0]);
+  });
+
+  it("a failed mount and a closed pool leave the map null and call no listener", async () => {
+    const w = await world();
+    const seen: unknown[] = [];
+    w.view.onView((map) => seen.push(map));
+    w.render().emit({ kind: "trap", code: 1 });
+    w.pool.close();
+    expect((await w.view.show(0)).status).toBe("refused");
+    expect(w.view.pixelMap()).toBeNull();
+    expect(seen).toEqual([]);
+  });
+});
+
+describe("F-305 AC8, the view adds no input listener to the host, the canvas or the window", () => {
+  it("records only resize and message listeners", async () => {
+    const added: string[] = [];
+    const record = (where: string) =>
+      function (this: unknown, type: string) {
+        added.push(`${where} ${type}`);
+      };
+    const hostAdd = vi.spyOn(FakeHost.prototype, "addEventListener").mockImplementation(record("host"));
+    vi.stubGlobal("addEventListener", record("window"));
+    vi.stubGlobal("removeEventListener", () => undefined);
+    vi.stubGlobal("document", {
+      createElement: () => Object.assign(new FakeCanvas(), { addEventListener: record("canvas") }),
+    });
+    try {
+      const w = await presentedWorld();
+      w.view.onView(() => undefined);
+      w.view.setDisplay({ ...DISPLAY, zoom: 2 });
+      animationFrame();
+      await settle();
+      w.view.destroy();
+    } finally {
+      hostAdd.mockRestore();
+    }
+    const input = /^(?:\S+) (?:pointer|mouse|wheel|key|contextmenu|touch|click|dblclick)/;
+    expect(added.filter((entry) => input.test(entry))).toEqual([]);
+    expect(added).toEqual(["window resize"]);
+  });
+});
+
+describe("F-305 follow-up, at most one display batch in flight", () => {
+  it("a burst of 100 setDisplay calls during one batch in flight posts exactly one more, the last value", async () => {
+    const w = await presentedWorld();
+    const held = holdDisplays(w.render());
+    w.view.setDisplay({ ...DISPLAY, zoom: 1.5 });
+    animationFrame();
+    await settle();
+    expect(w.render().sent("display")).toHaveLength(1);
+    for (let step = 1; step <= 100; step += 1) {
+      w.view.setDisplay({ ...DISPLAY, zoom: 2 + step / 100, pan: { x: step, y: 0 } });
+      animationFrame();
+      await settle();
+    }
+    expect(w.render().sent("display")).toHaveLength(1);
+    held.release();
+    await settle();
+    const posted = w.render().sent("display");
+    expect(posted).toHaveLength(2);
+    expect(displayed(posted[1] as Message)).toEqual({ invert: false, zoom: 3, pan: [100, 0] });
+    held.release();
+    await settle();
+    animationFrame();
+    await settle();
+    expect(w.render().sent("display")).toHaveLength(2);
+  });
+
+  it("a refused batch in flight still posts the pending one, and a lone refusal is not re-posted", async () => {
+    const w = await presentedWorld();
+    const held = holdDisplays(w.render());
+    w.view.setDisplay({ ...DISPLAY, zoom: 2 });
+    animationFrame();
+    await settle();
+    w.view.setDisplay({ ...DISPLAY, zoom: 4 });
+    animationFrame();
+    await settle();
+    held.release(false);
+    await settle();
+    const posted = w.render().sent("display");
+    expect(posted.map((message) => displayed(message).zoom)).toEqual([2, 4]);
+    held.release(false);
+    await settle();
+    animationFrame();
+    await settle();
+    expect(w.render().sent("display")).toHaveLength(2);
+    expect(w.host.named("error")).toHaveLength(2);
+  });
+
+  it("a show posts the newest display at once, past a batch in flight", async () => {
+    const w = await presentedWorld();
+    const held = holdDisplays(w.render());
+    w.view.setDisplay({ ...DISPLAY, zoom: 2 });
+    animationFrame();
+    await settle();
+    w.view.setDisplay({ ...DISPLAY, zoom: 3 });
+    animationFrame();
+    await settle();
+    expect(w.render().sent("display")).toHaveLength(1);
+    void w.view.show(1);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(w.render().sent("display").map((message) => displayed(message).zoom)).toEqual([2, 3]);
+    held.release();
+    await settle();
+    expect(w.render().sent("display")).toHaveLength(2);
+  });
+
+  it("a trap with a batch pending settles everything and the replay is posted once with the last value", async () => {
+    const w = await presentedWorld();
+    const first = w.render();
+    holdDisplays(first);
+    w.view.setDisplay({ ...DISPLAY, zoom: 2 });
+    animationFrame();
+    await settle();
+    w.view.setDisplay({ ...DISPLAY, zoom: 5 });
+    animationFrame();
+    await settle();
+    first.emit({ kind: "trap", code: 1 });
+    await settle();
+    expect(first.sent("display")).toHaveLength(1);
+    const shown = w.view.show(2);
+    await settle();
+    const second = w.render();
+    expect(second).not.toBe(first);
+    expect(second.sent("display").map((message) => displayed(message).zoom)).toEqual([5]);
+    const posted = fetches(w.decode);
+    answer(w, posted[posted.length - 1] as Message);
+    expect((await shown).status).toBe("shown");
+    animationFrame();
+    await settle();
+    expect(second.sent("display")).toHaveLength(1);
+    expect(first.sent("display")).toHaveLength(1);
+  });
+
+  it("a destroy with a batch in flight and one pending posts nothing more and dispatches nothing", async () => {
+    const w = await presentedWorld();
+    const render = w.render();
+    const held = holdDisplays(render);
+    w.view.setDisplay({ ...DISPLAY, zoom: 2 });
+    animationFrame();
+    await settle();
+    w.view.setDisplay({ ...DISPLAY, zoom: 5 });
+    animationFrame();
+    await settle();
+    const errors = w.host.named("error").length;
+    w.view.destroy();
+    held.release(false);
+    await settle();
+    animationFrame();
+    await settle();
+    expect(render.sent("display")).toHaveLength(1);
+    expect(w.host.named("error")).toHaveLength(errors);
+  });
+});
+
+describe("F-305 follow-up, a trap during a show with a batch in flight", () => {
+  it("the ended worker's settle posts nothing to the new worker, whose one display is the replay", async () => {
+    const w = await presentedWorld();
+    const first = w.render();
+    holdDisplays(first);
+    w.view.setDisplay({ ...DISPLAY, zoom: 2 });
+    animationFrame();
+    await settle();
+    const shown = w.view.show(5);
+    await settle();
+    w.view.setDisplay({ ...DISPLAY, zoom: 5 });
+    animationFrame();
+    await settle();
+    first.emit({ kind: "trap", code: 1 });
+    await settle();
+    const second = w.render();
+    expect(second).not.toBe(first);
+    const posted = fetches(w.decode);
+    answer(w, posted[posted.length - 1] as Message);
+    expect((await shown).status).toBe("shown");
+    animationFrame();
+    await settle();
+    expect(second.sent("display").map((message) => displayed(message).zoom)).toEqual([5]);
+  });
+});
+
+describe("F-305, onView lifecycle on immediate delivery", () => {
+  const zoomCamera = (zoom: number): number[] =>
+    fittedCamera({ width: 200, height: 100 }, { columns: 4, rows: 2 }, zoom, { x: 0, y: 0 });
+  /** Emit one readback of `camera` as a displayed reply nobody waits on. */
+  const readbackOf = (w: World, camera: number[]): void =>
+    w.render().emit({ kind: "displayed", id: 0xffffff00, ok: true, seq: 0, state: stateWith(camera) });
+
+  it("delivers each changed readback as it arrives, synchronously", async () => {
+    const w = await presentedWorld();
+    const seen: (StackPixelMap | null)[] = [];
+    w.view.onView((map) => seen.push(map));
+    readbackOf(w, zoomCamera(2));
+    expect(seen).toHaveLength(1);
+    readbackOf(w, zoomCamera(4));
+    expect(seen).toHaveLength(2);
+    // Zoom 4 is 200 per image pixel, centre (2, 1) on (100, 50).
+    expectAffine(seen[1] ?? null, [200, 0, 0, 200, -300, -150]);
+    expect(w.view.pixelMap()).toBe(seen[1]);
+  });
+
+  it("a failed recovery mount delivers null at once, and nothing after", async () => {
+    const w = await presentedWorld();
+    const seen: (StackPixelMap | null)[] = [];
+    w.view.onView((map) => seen.push(map));
+    w.render().emit({ kind: "trap", code: 1 });
+    w.pool.close();
+    expect((await w.view.show(0)).status).toBe("refused");
+    animationFrame();
+    await settle();
+    expect(seen).toEqual([null]);
+    expect(w.view.pixelMap()).toBeNull();
+  });
+
+  it("destroy delivers nothing, and a late readback delivers nothing", async () => {
+    const w = await presentedWorld();
+    const seen: (StackPixelMap | null)[] = [];
+    w.view.onView((map) => seen.push(map));
+    const render = w.render();
+    w.view.destroy();
+    render.emit({ kind: "displayed", id: 0xffffff00, ok: true, seq: 0, state: stateWith(zoomCamera(2)) });
+    await settle();
+    expect(seen).toEqual([]);
+  });
+
+  it("D1: a listener that calls clear() leaves every listener on null, in order", async () => {
+    const w = await world();
+    const firstSeen: (number | null)[] = [];
+    const secondSeen: (number | null)[] = [];
+    w.view.onView((map) => {
+      firstSeen.push(map?.generation ?? null);
+      if (map !== null) void w.view.clear();
+    });
+    w.view.onView((map) => secondSeen.push(map?.generation ?? null));
+    const shown = w.view.show(0);
+    await settle();
+    answer(w, fetches(w.decode)[0] as Message);
+    await shown;
+    animationFrame();
+    await settle();
+    expect(w.view.pixelMap()).toBeNull();
+    expect(firstSeen).toEqual([1, null]);
+    expect(secondSeen).toEqual([null]);
+  });
+
+  it("N1: a listener removed during a delivery is not called, and one function subscribed twice is called twice", async () => {
+    const w = await presentedWorld();
+    const seen: string[] = [];
+    const tally = (): void => {
+      seen.push("twice");
+    };
+    const stopTally = w.view.onView(tally);
+    w.view.onView(tally);
+    let stopLater: () => void = () => undefined;
+    w.view.onView(() => {
+      seen.push("remover");
+      stopLater();
+    });
+    stopLater = w.view.onView(() => seen.push("removed"));
+    readbackOf(w, zoomCamera(2));
+    animationFrame();
+    expect(seen).toEqual(["twice", "twice", "remover"]);
+    stopTally();
+    readbackOf(w, zoomCamera(3));
+    animationFrame();
+    expect(seen.slice(3)).toEqual(["twice", "remover"]);
+  });
+});
+
+describe("F-305 review pass 1, S2: the two lines a mutation alone did not reach", () => {
+  it("P1: show, then a display in flight and one held, then a trap: the new worker receives the newest once", async () => {
+    const w = await presentedWorld();
+    const first = w.render();
+    holdDisplays(first);
+    const shown = w.view.show(5);
+    await settle();
+    w.view.setDisplay({ ...DISPLAY, zoom: 2 });
+    animationFrame();
+    await settle();
+    w.view.setDisplay({ ...DISPLAY, zoom: 5 });
+    animationFrame();
+    await settle();
+    expect(first.sent("display")).toHaveLength(1);
+    first.emit({ kind: "trap", code: 1 });
+    await settle();
+    const second = w.render();
+    expect(second).not.toBe(first);
+    const posted = fetches(w.decode);
+    answer(w, posted[posted.length - 1] as Message);
+    expect((await shown).status).toBe("shown");
+    animationFrame();
+    await settle();
+    expect(second.sent("display").map((message) => displayed(message).zoom)).toEqual([5]);
+  });
+
+  it("P4: after the worker's cleared reply, a frame shown before the decode release answers is delivered", async () => {
+    const w = await presentedWorld();
+    const seen: (StackPixelMap | null)[] = [];
+    w.view.onView((map) => seen.push(map));
+    const cleared = w.view.clear();
+    await settle();
+    // The render worker has answered cleared. No decode worker has answered
+    // its release, so the clear is still running.
+    expect(w.render().sent("clear")).toHaveLength(1);
+    w.view.setStack(ENTRIES);
+    const shown = w.view.show(0);
+    await settle();
+    const posted = fetches(w.decode);
+    answer(w, posted[posted.length - 1] as Message);
+    expect((await shown).status).toBe("shown");
+    animationFrame();
+    expect(seen).toHaveLength(2);
+    expect(seen[0]).toBeNull();
+    expectAffine(seen[1] ?? null, [50, 0, 0, 50, 0, 0]);
+    expect(w.view.pixelMap()).toBe(seen[1]);
+    for (const worker of w.decode) {
+      for (const release of worker.sent("release")) worker.emit({ kind: "released", id: release.id, released: true });
+    }
+    await cleared;
   });
 });

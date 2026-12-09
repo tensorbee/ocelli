@@ -41,6 +41,9 @@
 //     bin/ocelli.sh wasm && bin/ocelli.sh wasm-decode
 //     npm run build --workspace @ocelli/core
 //     node packages/core/browser/stack.mjs
+//
+// F-305's rows are `--overlay`, the overlay surface over a real view, and
+// `--overlay-skew`, the overlay's lag behind a scripted pan.
 
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
@@ -55,7 +58,7 @@ const require = createRequire(import.meta.url);
 const { chromium } = require("../../../tools/oracle/node_modules/playwright");
 
 const ROOT = fileURLToPath(new URL("../../..", import.meta.url));
-const MODES = [null, "--dpr", "--dpr-change", "--session-clear", "--cine", "--memory"];
+const MODES = [null, "--dpr", "--dpr-change", "--session-clear", "--cine", "--memory", "--overlay", "--overlay-skew"];
 const MODE = process.argv[2] ?? null;
 if (!MODES.includes(MODE)) throw new Error(`unknown mode ${MODE}, expected one of ${MODES.slice(1).join(", ")}`);
 const MOUNTS = {
@@ -218,6 +221,13 @@ const FILES = {
   "/files/aspect.dcm": monoInstance("2.25.301005", { spacing: "2\\1" }),
   "/files/bright.dcm": monoInstance("2.25.301006", { pixels: new Array(8).fill(200) }),
   "/files/rgbpair.dcm": rgbPairInstance(),
+  // F-305 AC9. A 16 by 16 checkerboard, pixel (i, j) 255 when i + j is odd
+  // and 0 otherwise. Window 128 and 256 draws each stored value as itself.
+  "/files/checker.dcm": monoInstance("2.25.305001", {
+    columns: 16,
+    rows: 16,
+    pixels: Array.from({ length: 256 }, (_, at) => ((at % 16) + Math.floor(at / 16)) % 2 === 1 ? 255 : 0),
+  }),
 };
 
 /** F-301. Instances generated on first request, by route and number. */
@@ -407,7 +417,7 @@ async function f300Rows(browser) {
 // `pageMain` runs in the page, serialised into `VIEW_PAGE`, so it names no
 // node binding. It makes views on host elements and answers plain values:
 // show results without facts, sampled RGBA, bitmaps and event counts.
-function pageMain({ createStackView, openStackDecodePool }) {
+function pageMain({ createStackView, openStackDecodePool, imageToElement }) {
   const origin = window.location.origin;
   const modules = { render: origin + "/render/ocelli_wasm.js", decode: origin + "/decode/ocelli_wasm.js" };
   const pools = new Map();
@@ -560,6 +570,210 @@ function pageMain({ createStackView, openStackDecodePool }) {
       return JSON.parse(JSON.stringify(entry(name).counts));
     },
     read,
+    /**
+     * F-305. The target's layering: a wrapper sized by the app holding the
+     * view's host and, after it, an overlay layer, both filling it, the
+     * layer with `pointer-events: none`. The overlay is re-rendered from
+     * `onView` only: `rect` an SVG rectangle from image (0, 0) to (columns,
+     * rows), `checker` an app-style 16 by 16 2D canvas placed with CSS
+     * `matrix(a, b, c, d, e, f)`, `bar` a 2 CSS px red bar centred on the
+     * image's left edge, over the top 20 CSS px.
+     */
+    wrapped(name, width, height, kind) {
+      const wrapper = document.createElement("div");
+      wrapper.id = name;
+      Object.assign(wrapper.style, {
+        position: "absolute",
+        left: "0px",
+        top: nextTop + "px",
+        width: width + "px",
+        height: height + "px",
+      });
+      nextTop += 1100;
+      const host = document.createElement("div");
+      Object.assign(host.style, { position: "absolute", inset: "0px" });
+      const layer = document.createElement("div");
+      Object.assign(layer.style, { position: "absolute", inset: "0px", pointerEvents: "none" });
+      wrapper.append(host, layer);
+      document.body.append(wrapper);
+      const counts = { presented: 0, resized: 0, errors: [], pressure: [], evicted: 0, views: 0 };
+      host.addEventListener("frame.presented", () => (counts.presented += 1));
+      host.addEventListener("error", (event) => counts.errors.push(event.detail && event.detail.code));
+      const view = createStackView(host, { pool: poolOf(2) });
+      let draw = () => undefined;
+      if (kind === "rect") {
+        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        Object.assign(svg.style, { position: "absolute", left: "0px", top: "0px", overflow: "visible" });
+        svg.setAttribute("width", String(width));
+        svg.setAttribute("height", String(height));
+        const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+        rect.setAttribute("fill", "none");
+        svg.append(rect);
+        layer.append(svg);
+        draw = (map) => {
+          if (map === null) return rect.setAttribute("visibility", "hidden");
+          const from = imageToElement(map, 0, 0);
+          const to = imageToElement(map, map.columns, map.rows);
+          rect.setAttribute("visibility", "visible");
+          rect.setAttribute("x", String(Math.min(from.x, to.x)));
+          rect.setAttribute("y", String(Math.min(from.y, to.y)));
+          rect.setAttribute("width", String(Math.abs(to.x - from.x)));
+          rect.setAttribute("height", String(Math.abs(to.y - from.y)));
+        };
+      } else if (kind === "checker") {
+        const paint = document.createElement("canvas");
+        paint.width = 16;
+        paint.height = 16;
+        const context = paint.getContext("2d");
+        for (let j = 0; j < 16; j += 1) {
+          for (let i = 0; i < 16; i += 1) {
+            context.fillStyle = (i + j) % 2 === 1 ? "#ffffff" : "#000000";
+            context.fillRect(i, j, 1, 1);
+          }
+        }
+        Object.assign(paint.style, {
+          position: "absolute",
+          left: "0px",
+          top: "0px",
+          width: "16px",
+          height: "16px",
+          transformOrigin: "0 0",
+          imageRendering: "pixelated",
+        });
+        layer.append(paint);
+        draw = (map) => {
+          if (map === null) return (paint.style.visibility = "hidden");
+          const { a, b, c, d, e, f } = map.affine;
+          paint.style.visibility = "visible";
+          paint.style.transform = `matrix(${a}, ${b}, ${c}, ${d}, ${e}, ${f})`;
+        };
+      } else if (kind === "bar") {
+        const bar = document.createElement("div");
+        Object.assign(bar.style, { position: "absolute", top: "0px", width: "2px", height: "20px", background: "#ff0000" });
+        layer.append(bar);
+        draw = (map) => {
+          if (map === null) return (bar.style.visibility = "hidden");
+          bar.style.visibility = "visible";
+          bar.style.left = imageToElement(map, 0, 0).x - 1 + "px";
+        };
+      }
+      view.onView((map) => {
+        counts.views += 1;
+        counts.lastViewAt = performance.now();
+        draw(map);
+      });
+      views.set(name, { view, host, counts, render: () => null, wrapper, layer });
+      return { drawing: view.drawing, canvases: host.querySelectorAll("canvas").length };
+    },
+    /** The SVG rectangle's box in wrapper CSS pixels. */
+    overlayBox(name) {
+      const { wrapper, layer } = entry(name);
+      const outer = wrapper.getBoundingClientRect();
+      const box = layer.querySelector("rect").getBoundingClientRect();
+      return { left: box.left - outer.left, top: box.top - outer.top, right: box.right - outer.left, bottom: box.bottom - outer.top };
+    },
+    /** The lit columns and rows of the view's own bitmap, in device pixels. */
+    async litBox(name) {
+      const bitmap = await read(name);
+      let left = null;
+      let right = null;
+      let top = null;
+      let bottom = null;
+      for (let y = 0; y < bitmap.height; y += 1) {
+        for (let x = 0; x < bitmap.width; x += 1) {
+          if (bitmap.data[(y * bitmap.width + x) * 4] === 0) continue;
+          left = left === null ? x : Math.min(left, x);
+          right = right === null ? x + 1 : Math.max(right, x + 1);
+          top = top ?? y;
+          bottom = y + 1;
+        }
+      }
+      return { width: bitmap.width, height: bitmap.height, left, right, top, bottom };
+    },
+    pixelMap(name) {
+      return entry(name).view.pixelMap();
+    },
+    hide(name, part, hidden) {
+      const target = part === "host" ? entry(name).host : entry(name).layer;
+      target.style.visibility = hidden ? "hidden" : "visible";
+    },
+    /** Decode a PNG and return its red channel. */
+    async pngRed(base64) {
+      const bytes = Uint8Array.from(window.atob(base64), (char) => char.charCodeAt(0));
+      const bitmap = await window.createImageBitmap(new window.Blob([bytes], { type: "image/png" }));
+      const copy = new OffscreenCanvas(bitmap.width, bitmap.height);
+      const context = copy.getContext("2d");
+      context.drawImage(bitmap, 0, 0);
+      const data = context.getImageData(0, 0, bitmap.width, bitmap.height).data;
+      const red = new Array(bitmap.width * bitmap.height);
+      for (let at = 0; at < red.length; at += 1) red[at] = data[at * 4];
+      return { width: bitmap.width, height: bitmap.height, red };
+    },
+    /**
+     * Two rows of a PNG: red and green along `imageRow`, and red minus
+     * green along `barRow`, so the red bar reads high and grey reads 0.
+     */
+    async pngRows(base64, cssWidth, imageRow, barRow) {
+      const bytes = Uint8Array.from(window.atob(base64), (char) => char.charCodeAt(0));
+      const bitmap = await window.createImageBitmap(new window.Blob([bytes], { type: "image/png" }));
+      const copy = new OffscreenCanvas(bitmap.width, bitmap.height);
+      const context = copy.getContext("2d");
+      context.drawImage(bitmap, 0, 0);
+      // A screencast frame may be scaled, so rows are named in CSS pixels.
+      const scale = bitmap.width / cssWidth;
+      const row = (y) => context.getImageData(0, Math.round(y * scale), bitmap.width, 1).data;
+      const lit = Array.from(row(imageRow)).filter((_, at) => at % 4 === 1);
+      const bar = row(barRow);
+      const red = [];
+      for (let x = 0; x < bitmap.width; x += 1) red.push(bar[x * 4] - bar[x * 4 + 1]);
+      return { width: bitmap.width, height: bitmap.height, scale, lit, red };
+    },
+    /** Record the app wrapper's pointer, wheel and click events. */
+    listen(name) {
+      const { wrapper, layer } = entry(name);
+      const heard = [];
+      const record = (event) =>
+        heard.push({ type: event.type, target: event.target.tagName.toLowerCase(), prevented: event.defaultPrevented });
+      wrapper.addEventListener("pointerdown", record);
+      wrapper.addEventListener("click", record);
+      wrapper.addEventListener(
+        "wheel",
+        (event) => {
+          event.preventDefault();
+          heard.push({ type: "wheel", target: event.target.tagName.toLowerCase(), prevented: event.defaultPrevented });
+        },
+        { passive: false },
+      );
+      const handle = document.createElement("button");
+      handle.type = "button";
+      Object.assign(handle.style, { position: "absolute", left: "10px", top: "10px", width: "20px", height: "20px", pointerEvents: "auto" });
+      layer.append(handle);
+      entry(name).heard = heard;
+    },
+    heard(name) {
+      return entry(name).heard;
+    },
+    /** Wait until no onView has arrived for `ms`, and answer the time of the last. */
+    async quiet(name, ms) {
+      const { counts } = entry(name);
+      for (;;) {
+        await wait(20);
+        const last = counts.lastViewAt ?? 0;
+        if (performance.now() - last >= ms) return last;
+      }
+    },
+    /**
+     * F-305 AC6's drag: at each of `count` animation frames `setDisplay`
+     * with pan x advanced by `total / count` CSS pixels.
+     */
+    async drag(name, total, count) {
+      const { view } = entry(name);
+      for (let step = 1; step <= count; step += 1) {
+        await frames(1);
+        view.setDisplay({ window: null, invert: false, zoom: 1, pan: { x: (total * step) / count, y: 0 } });
+      }
+      return performance.now();
+    },
     /** RGBA at the device pixel under each image pixel's centre. */
     async sample(name, pixels) {
       const bitmap = await read(name);
@@ -679,9 +893,9 @@ const VIEW_PAGE = `<!DOCTYPE html>
 <title>ocelli stack view</title>
 <body style="margin:0">
 <script type="module">
-import { createStackView } from "/core/stack-view.js";
+import { createStackView, imageToElement } from "/core/stack-view.js";
 import { openStackDecodePool } from "/core/stack-workers.js";
-(${String(pageMain)})({ createStackView, openStackDecodePool });
+(${String(pageMain)})({ createStackView, openStackDecodePool, imageToElement });
 </script>
 `;
 
@@ -1135,6 +1349,207 @@ async function memoryRun(browser) {
   assert.deepEqual(errors, []);
   await context.close();
 }
+// F-305 AC5, AC8 and AC9, the overlay surface over a real view.
+//
+// AC5: bright.dcm, 4 by 2 every pixel 200, in a 200 by 100 wrapper. The
+// SVG rectangle from imageToElement(map, 0, 0) to (columns, rows) is
+// measured in CSS pixels and times the ratio, against the lit box of the
+// view's own bitmap in device pixels, both clipped to the canvas. Fit is
+// scale 50, (0, 0) to (200, 100). Zoom 3 with pan (250, 130) is scale 150
+// with image (0, 0) at (100 - 300 + 250, 50 - 150 + 130) = (50, 30), so its
+// left and top edges are inside and its right and bottom clipped. Pan (30,
+// 10) at zoom 1 puts (0, 0) at (30, 10). Each edge inside the canvas lies
+// within one device pixel of the lit box.
+//
+// AC9: checker.dcm in a 128 by 128 wrapper, fit min(128 / 16, 128 / 16) =
+// 8 CSS pixels per image pixel, and an app canvas of the same checkerboard
+// placed with matrix(a, b, c, d, e, f). Two element screenshots, one with
+// the layer hidden and one with the host hidden, and along every cell row
+// and cell column the 15 interior cell edges of each lie within one device
+// pixel of the other's.
+const OVERLAY_CASES = [
+  ["fit", { ...DISPLAY }],
+  ["zoom 3, pan (250, 130)", { ...DISPLAY, zoom: 3, pan: { x: 250, y: 130 } }],
+  ["pan (30, 10)", { ...DISPLAY, pan: { x: 30, y: 10 } }],
+];
+const OVERLAY_EXPECTED = { fit: [0, 0, 200, 100], "zoom 3, pan (250, 130)": [50, 30, 650, 330], "pan (30, 10)": [30, 10, 230, 110] };
+
+/** Interior edges along a row or column of grey values: where a step crosses 128. */
+function edges(values) {
+  const found = [];
+  for (let at = 1; at < values.length; at += 1) {
+    if ((values[at - 1] >= 128) !== (values[at] >= 128)) found.push(at);
+  }
+  return found;
+}
+
+async function overlayRows(browser) {
+  await mkdir(SHOTS, { recursive: true });
+  for (const ratio of [1, 1.25, 2]) {
+    const { errors, t, context, page } = await viewPage(browser, { deviceScaleFactor: ratio });
+    await t("wrapped", "over", 200, 100, "rect");
+    await t("stack", "over", ["/files/bright.dcm"]);
+    for (const [label, display] of OVERLAY_CASES) {
+      await t("display", "over", display);
+      if ((await t("pixelMap", "over")) === null) await t("show", "over", 0);
+      await t("settle");
+      const box = await t("overlayBox", "over");
+      const lit = await t("litBox", "over");
+      const want = OVERLAY_EXPECTED[label];
+      const got = [box.left, box.top, box.right, box.bottom];
+      got.forEach((value, at) => assert.ok(Math.abs(value - want[at]) < 1e-3, `AC5 ${label} at ${ratio}: rectangle ${JSON.stringify(got)}`));
+      const clip = (value, extent) => Math.min(Math.max(value * ratio, 0), extent);
+      const overlay = [clip(box.left, lit.width), clip(box.top, lit.height), clip(box.right, lit.width), clip(box.bottom, lit.height)];
+      const drawn = [lit.left, lit.top, lit.right, lit.bottom];
+      overlay.forEach((value, at) =>
+        assert.ok(Math.abs(value - drawn[at]) <= 1, `AC5 ${label} at ${ratio}: overlay ${JSON.stringify(overlay)} against lit ${JSON.stringify(drawn)}`),
+      );
+      console.log(`F-305 AC5 ${label} at ${ratio}: overlay ${overlay.map((v) => v.toFixed(2)).join(", ")} device px, lit ${drawn.join(", ")}`);
+    }
+    await shot(page, "over", `f305-ac5-${ratio}.png`);
+
+    // AC8. A pointerdown on the canvas, under the layer, reaches the app's
+    // wrapper unprevented with the canvas as its target, the wrapper's
+    // non-passive wheel listener can prevent the scroll, and a child the
+    // app opted in with pointer-events auto takes its own click.
+    await t("listen", "over");
+    await t("display", "over", DISPLAY);
+    await t("settle");
+    const origin = await page.locator("#over").boundingBox();
+    const scrollBefore = await page.evaluate(() => window.scrollY);
+    await page.mouse.move(origin.x + 150, origin.y + 60);
+    await page.mouse.down();
+    await page.mouse.up();
+    await page.mouse.wheel(0, 120);
+    await t("wait", 100);
+    const scrollAfter = await page.evaluate(() => window.scrollY);
+    await page.mouse.click(origin.x + 20, origin.y + 20);
+    const heard = await t("heard", "over");
+    assert.deepEqual(heard.find((event) => event.type === "pointerdown"), { type: "pointerdown", target: "canvas", prevented: false }, "AC8 pointerdown");
+    assert.deepEqual(heard.find((event) => event.type === "wheel"), { type: "wheel", target: "canvas", prevented: true }, "AC8 wheel");
+    assert.equal(scrollAfter, scrollBefore, "AC8 the prevented wheel scrolled nothing");
+    assert.ok(heard.some((event) => event.type === "click" && event.target === "button"), `AC8 the opted-in child: ${JSON.stringify(heard)}`);
+    console.log(`F-305 AC8 at ${ratio}: ${JSON.stringify(heard)}`);
+
+    // AC9.
+    await t("wrapped", "checker", 128, 128, "checker");
+    await t("stack", "checker", ["/files/checker.dcm"]);
+    await t("display", "checker", DISPLAY);
+    await t("show", "checker", 0);
+    await t("settle");
+    const map = await t("pixelMap", "checker");
+    assert.ok(Math.abs(map.affine.a - 8) < 1e-4 && Math.abs(map.affine.d - 8) < 1e-4, `AC9 scale ${JSON.stringify(map.affine)}`);
+    const capture = async () => (await page.locator("#checker").screenshot()).toString("base64");
+    await t("hide", "checker", "layer", true);
+    const image = await t("pngRed", await capture());
+    await t("hide", "checker", "layer", false);
+    await t("hide", "checker", "host", true);
+    const paint = await t("pngRed", await capture());
+    await t("hide", "checker", "host", false);
+    await shot(page, "checker", `f305-ac9-${ratio}.png`);
+    assert.equal(image.width, paint.width);
+    const side = image.width;
+    let worst = 0;
+    let counted = 0;
+    for (let cell = 0; cell < 16; cell += 1) {
+      const centre = Math.floor((cell + 0.5) * 8 * ratio);
+      const lines = [
+        [(grid) => grid.red.slice(centre * side, centre * side + side), "row"],
+        [(grid) => Array.from({ length: side }, (_, y) => grid.red[y * side + centre]), "column"],
+      ];
+      for (const [line, axis] of lines) {
+        const a = edges(line(image));
+        const b = edges(line(paint));
+        assert.equal(a.length, 15, `AC9 ${axis} ${cell} at ${ratio}: image edges ${JSON.stringify(a)}`);
+        assert.equal(b.length, 15, `AC9 ${axis} ${cell} at ${ratio}: overlay edges ${JSON.stringify(b)}`);
+        a.forEach((edge, at) => {
+          worst = Math.max(worst, Math.abs(edge - b[at]));
+          counted += 1;
+        });
+      }
+    }
+    assert.ok(worst <= 1, `AC9 at ${ratio}: largest edge offset ${worst} device px`);
+    console.log(`F-305 AC9 at ${ratio}: ${counted} cell edges, largest offset ${worst} device px`);
+    assert.deepEqual(errors, []);
+    await context.close();
+  }
+}
+
+// F-305 AC6, the overlay's lag behind a pan, measured. At ratio 2 a 200
+// CSS pixel pan over 60 animation frames through setDisplay, the overlay
+// re-rendered from onView only, recorded with CDP Page.startScreencast.
+// bright.dcm in an 800 by 200 wrapper fits at 100, so image (0, 0) starts
+// at (200, 0). Per captured frame, the image's left edge (the first column
+// lit in a row 150 CSS pixels down) against the centre of the red bar the
+// overlay centres on that edge (a row 10 CSS pixels down), in device
+// pixels, signed positive when the overlay is ahead of a pan to the right.
+// Hard acceptance: 100 ms after the last onView the offset is at most one
+// device pixel. The plan states no bound on how long after the last
+// setDisplay that last onView comes, so the time is printed and not
+// asserted. The drag figures are a record. A Linux run is a
+// development observation, the drag figure is the equipped Mac batch.
+async function overlaySkewRun(browser) {
+  const ratio = 2;
+  const { errors, t, context, page } = await viewPage(browser, { deviceScaleFactor: ratio, viewport: { width: 900, height: 300 } });
+  await t("wrapped", "skew", 800, 200, "bar");
+  await t("stack", "skew", ["/files/bright.dcm"]);
+  await t("display", "skew", DISPLAY);
+  await t("show", "skew", 0);
+  await t("settle");
+  const box = await page.locator("#skew").boundingBox();
+  const measure = async (base64) => {
+    const rows = await t("pngRows", base64, 900, box.y + 150, box.y + 10);
+    const left = Math.round(box.x * rows.scale);
+    const lit = rows.lit.findIndex((value, at) => at >= left && value >= 100);
+    const bar = rows.red.map((value, at) => (value > 128 ? at : -1)).filter((at) => at >= 0);
+    if (lit < 0 || bar.length === 0) return null;
+    const centre = (bar[0] + bar[bar.length - 1] + 1) / 2;
+    // Frame pixels to device pixels.
+    // Positive when the bar is right of the image edge, ahead of a pan to
+    // the right.
+    const signed = ((centre - lit) / rows.scale) * ratio;
+    return { offset: Math.abs(signed), signed, lit, centre, scale: rows.scale };
+  };
+  const cdp = await context.newCDPSession(page);
+  const captured = [];
+  cdp.on("Page.screencastFrame", (frame) => {
+    captured.push(frame.data);
+    cdp.send("Page.screencastFrameAck", { sessionId: frame.sessionId }).catch(() => undefined);
+  });
+  await cdp.send("Page.enable");
+  await cdp.send("Page.startScreencast", { format: "png", maxWidth: 900 * ratio, maxHeight: 300 * ratio, everyNthFrame: 1 });
+  await t("wait", 200);
+  const settledBefore = captured.length;
+  const lastSet = await t("drag", "skew", 200, 60);
+  // The last onView, once none has arrived for 300 ms. A screenshot taken
+  // meanwhile stalls the page's animation frames, so none is taken until
+  // the map is quiet.
+  const lastView = await t("quiet", "skew", 300);
+  await t("wait", 100);
+  await cdp.send("Page.stopScreencast");
+  const settled = await measure((await page.screenshot()).toString("base64"));
+  const during = [];
+  for (const frame of captured.slice(settledBefore)) {
+    const result = await measure(frame);
+    if (result !== null) during.push(result.signed);
+  }
+  const over = during.filter((signed) => Math.abs(signed) > 1);
+  const ahead = during.filter((signed) => signed > 1).length;
+  const lead = Math.max(0, ...during);
+  const lag = Math.max(0, ...during.map((signed) => -signed));
+  console.log(
+    `F-305 AC6 drag at ${ratio}: ${during.length} captured frames, ${over.length} with an offset over one device px, ${ahead} of them with the overlay ahead, largest lead ${lead.toFixed(2)} and largest lag ${lag.toFixed(2)} device px. Development observation, not the equipped figure`,
+  );
+  const settle = lastView - lastSet;
+  console.log(
+    `F-305 AC6 settle: the last onView ${settle.toFixed(1)} ms after the last setDisplay, offset ${settled === null ? "unmeasured" : settled.offset.toFixed(2)} device px 100 ms after the last onView`,
+  );
+  assert.ok(settled !== null, "AC6 the settled frame shows the image edge and the bar");
+  assert.ok(settled.offset <= 1, `AC6 settled offset ${settled.offset} device px, lit ${settled.lit}, bar centre ${settled.centre}`);
+  assert.deepEqual(errors, []);
+  await context.close();
+}
+
 const browser = await chromium.launch();
 try {
   if (MODE === null) await f300Rows(browser);
@@ -1144,6 +1559,8 @@ try {
   if (MODE === "--session-clear") await sessionClearRow(browser);
   if (MODE === "--cine") await cineRun(browser);
   if (MODE === "--memory") await memoryRun(browser);
+  if (MODE === "--overlay") await overlayRows(browser);
+  if (MODE === "--overlay-skew") await overlaySkewRun(browser);
 } finally {
   await browser.close();
   server.close();

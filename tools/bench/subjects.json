@@ -375,6 +375,18 @@
       "subject_story": "F-301",
       "feeds": ["F-301"],
       "note": "F-301 AC25. The driver is node packages/core/browser/stack.mjs --memory, which records both halves. The memory half is the render worker's status reply, whose memoryBytes is the render module's memory.buffer.byteLength, posted by the page to the worker it supplies through the renderWorker option. The criterion is used at most frameBudgetBytes at every reading and a growth of at most one frame's bytes over the second 100 shows."
+    },
+    {
+      "id": "stack_view.overlay_skew",
+      "title": "The offset between an app overlay re-rendered from onView and the stack view's drawn image, during a scripted pan and once it settles",
+      "definition_hld": "09-migration.md section 12 and 23-performance-rules.md section 26",
+      "definition": "One createStackView view in an 800 by 200 CSS wrapper at devicePixelRatio 2, in a 900 by 300 page, showing one 4 by 2 MONOCHROME2 frame of value 200, fit at 100 CSS pixels per image pixel. An overlay layer above the view holds a 2 CSS pixel red bar over the top 20 CSS pixels, centred on imageToElement(map, 0, 0).x and moved only from onView. The drag calls setDisplay once per requestAnimationFrame for 60 frames with pan x advancing by 200 / 60 CSS pixels, from 0 to 200. CDP Page.startScreencast records PNG frames from before the first setDisplay until 100 ms after the last onView, the last being the one after which none arrives for 300 ms. Per captured frame the offset is the distance in device pixels between the first column lit in the row 150 CSS pixels down and the red bar's centre in the row 10 CSS pixels down. The offset is signed, positive when the bar is right of the edge, ahead of the pan. The figures are the number of captured frames, the number with an offset over one device pixel and how many of those are ahead, the largest lead and the largest lag, the time from the last setDisplay to the last onView, and the offset in a screenshot taken 100 ms after the last onView.",
+      "unit": "device_pixels",
+      "dimensions": ["host", "profile", "tier"],
+      "tiers": ["C"],
+      "subject_story": "F-305",
+      "feeds": ["F-305"],
+      "note": "F-305 AC6. The driver is node packages/core/browser/stack.mjs --overlay-skew, and the drag figure is the operator's equipped Mac batch. Every frame draws on the CPU raster, so the one row is C. A Linux run is a development diagnostic and never a figure. The acceptance criterion is the settled half, an offset of at most one device pixel 100 ms after the last change. The lead during the drag is recorded, and the response to it is decided after it is measured."
     }
   ]
 }

@@ -786,7 +786,16 @@ key is `UnknownOption` and a bad value `InvalidValue`, before anything is
 posted. The view never keeps or writes the caller's object. It compares
 the copy by value with the last display it posted and posts at most one
 batch per animation frame, so an equal display posts nothing and a mutated
-one passed again applies. A `show` posts a pending batch at once, so the
+one passed again applies. At most one batch is in flight. A display wanted
+while one awaits its reply is held, latest wins, and posted when that reply
+arrives, so a fast pan never queues batches the render worker must draw
+one by one. A refused batch is not posted again unless a newer display was
+wanted. A trap or destroy settle posts nothing. The held display is
+dropped, and the recovery replays the caller's newest display. The view
+forgets the ended worker's batch, so a batch that worker never answered is
+never posted to the new one. A display set while the new worker binds is
+posted to it as well as the replay, which repeats the same value. A `show` posts a pending batch at once, past one in
+flight, so the
 frame it shows commits under the caller's newest display. `zoom` and `pan` are the `Zoom` and `Pan`
 commands, relative to fit. `fit()` sets them back to 1 and 0 and keeps the
 window and invert.
@@ -822,6 +831,83 @@ by 2 inverse. The camera is f32, so a point is exact to f32 rounding.
 by the zoom of the display batch the readback reflects. A render worker
 replaced after a trap reflects seq 0, the initial display at zoom 1, until
 the replayed display is accepted.
+
+F-305 adds the overlay surface, option A. `pixelMap()` answers a frozen
+`StackPixelMap` of `rows`, `columns`, `affine`, `scale` and `generation`,
+or null before the first frame presented, after `clear()`, while the canvas
+is replaced after a trap, and after `destroy()`. `affine` is `{ a, b, c, d,
+e, f }`, image pixels to canvas CSS pixels as `x' = a x + c y + e` and `y' =
+b x + d y + f`, the CSS `matrix(a, b, c, d, e, f)` order. It is the
+closed-form inverse of the readback camera in `f64`, `a = m5 / det`, `b =
+-m1 / det`, `c = -m4 / det` and `d = m0 / det`, with `(e, f)` the canvas
+point of image `(0, 0)` and `det = m0 m5 - m4 m1`, so it agrees with
+`imageToCanvas` to f64 rounding. `rows` and `columns` are the extent of the
+frame the readback's bitmap draws, taken from the `presented` or resident
+`shown` reply that carried its facts, which is the drawn frame even when a
+newer `show` superseded it. `scale` is `hypot(a, b)`. `generation` is a
+count this view advances at every change it reports, not the display
+batch's `seq`, since a resize or a new frame changes the map without a new
+batch.
+
+`onView(listener)` calls `listener` with each new map, compared by value on
+`rows`, `columns` and the six numbers, and with null once when the map
+drops. A refused batch, an unchanged camera republished by a window change
+or a resize, and a resident reshow call nothing, and a batch posted but not
+answered calls nothing until its reply arrives. The call is synchronous,
+from the reply's message handler, before the reply settles any waiter, so
+each map reaches the listeners as soon as its readback arrives and no
+older map is delivered after a newer one. A drop to null is delivered at
+once, on `clear()` and when a trap's recovery or a failed mount removes
+the canvas. `destroy()` calls nobody. A listener that throws is reported
+through `reportError` and the rest still run. A listener that destroys the
+view, or moves the map on, for example by calling `clear()`, stops the
+rest, which the newer call has already reached. A listener removed during a
+delivery is not called. `onView` returns a function that removes that
+subscription only, and the same function subscribed twice is called
+twice. `destroy()` removes every
+listener before it does anything else, so nothing is called afterwards,
+and `onView` after `destroy()` subscribes nothing. `pixelMap()` and
+`onView` do not throw after `destroy()`, unlike the other calls, so a React
+store reading them during unmount sees null.
+
+`clear()` drops the map at once and ignores every readback the render
+worker posted before its `cleared` reply, so a frame presented by a `show`
+the clear overtook never brings the map back for a canvas the clear blanks.
+
+`imageToElement(map, x, y)` and `elementToImage(map, x, y)` are pure
+functions of one snapshot, so an overlay render reads one consistent map.
+`elementToImage` subtracts `(e, f)` and solves the 2 by 2 system by
+Cramer's rule over `a d - b c`, and answers null when that determinant
+is zero or any number is not finite. Image space is the corner origin of "The mapping" in `viewport.md`,
+so the centre of pixel `(i, j)` is `(i + 0.5, j + 0.5)`, PS3.3
+C.7.6.2.1.1, and a mask whose pixel `(i, j)` covers `[i, i + 1) x [j, j +
+1)` moves between the two spaces with no half-pixel shift. Element pixels
+are canvas CSS pixels from the canvas's top-left. The canvas fills its
+host, so they are the host's pixels when the host has no border or
+padding. `@ocelli/core` exports both functions and the types `StackAffine`
+and `StackPixelMap`.
+
+The view adds no `pointer`, `mouse`, `wheel`, `key` or `contextmenu`
+listener to the host, the canvas or the window, so an app's own handlers on
+a wrapper receive every event and may `preventDefault`. Its window
+listener is `resize` only.
+
+The readback is posted when the render worker has drawn, before the
+browser composites that worker's canvas, and the main thread repaints the
+overlay on its own frames, so during a pan the overlay and the bitmap can
+differ by a few frames in either direction, and on the development host
+the overlay mostly lags. F-305 AC6 measures that with `stack.mjs
+--overlay-skew`, the row `stack_view.overlay_skew` in
+`tools/bench/subjects.json`, as a signed offset, and requires the overlay
+within one device pixel of the bitmap 100 ms after the last `onView`. On
+the Linux development host, headless Chromium at ratio 2, a 200 CSS pixel
+pan over 60 frames with immediate delivery left 30 to 40 of 40 to 42
+captured frames more than one device pixel apart at a load average near
+0.5. The overlay lagged by up to 26 device pixels and led by at most 2,
+and the last `onView` came 62 to 96 ms after the last `setDisplay`. Two
+runs at a load average of 5.5 to 5.7 left 17 of 31 and 23 of 35 apart,
+lagging by up to 34 and leading by up to 20. These are development
+numbers, not a bound. The figure on the equipped Mac is still owed.
 
 The view watches its canvas with a `ResizeObserver`, a
 `(resolution: Ndppx)` media query and the window's `resize`, and
@@ -877,6 +963,20 @@ destroyed on unmount, and `OcelliStackView`, which calls `setStack` when
 `entries` changes by value, `show` when `index` changes, and `setDisplay`
 when `display` changes by value. `viewRef` receives the view, and null when
 it is destroyed.
+
+F-305. `OcelliStackView` renders an outer `<div>` that takes `className`
+and no inline style, so the caller's class positions and sizes it,
+`absolute inset-0` inside a positioned parent included. Inside it a box
+with `position: relative`, width and height 100% holds the view's host
+`<div>`, in flow at width and height 100%, and after it, when the
+`overlay` prop is given, an overlay `<div>` with `position: absolute` and
+`inset: 0`. The host has no border or padding, and the overlay sets
+`pointer-events: none`, so an app opts each child in with `pointer-events:
+auto`. `overlay(map)` is called with the view's `pixelMap()` and again at
+every `onView`, null before the first frame and after `clear()`.
+`useStackPixelMap(view)` is that subscription alone, through
+`useSyncExternalStore`, for a port that keeps its own component around
+`useStackView`.
 
 ## Browser matrix
 

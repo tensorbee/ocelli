@@ -10,8 +10,10 @@
  *
  * The view holds no module-level state and never writes into the caller's
  * objects. `setDisplay` copies the values, compares them by value with the
- * last batch posted, and posts at most one batch per animation frame. A
- * `show` posts a pending batch at once, so the frame it shows commits under
+ * last batch posted, and posts at most one batch per animation frame, with
+ * at most one awaiting its reply. A display wanted meanwhile is held, latest
+ * wins, until that reply. A `show` posts a pending batch at once, past one
+ * in flight, so the frame it shows commits under
  * the caller's newest display. The window owner is the caller while `display.window` is set, and "frame
  * default" while it is null, when each frame's own facts window applies at
  * that frame's commit. The render worker owns that flag.
@@ -23,6 +25,13 @@
  * canvas point `(x, y)` is the image point `(m0 x + m4 y + m12, m1 x + m5 y
  * + m13)` and `imageToCanvas` is its closed-form 2 by 2 inverse. That
  * inverse is the only geometry arithmetic in the shell.
+ *
+ * F-305. `pixelMap()` is that same inverse written as an affine from image
+ * pixels to canvas CSS pixels, taken from each readback as it arrives, so
+ * it follows the presented bitmap and never the requested display.
+ * `onView` reports each change by value, and `imageToElement` and
+ * `elementToImage` are pure functions of one snapshot. The view adds no
+ * input listener, so an app's own overlay and pointer handling run on top.
  *
  * Every frame draws on the CPU raster, so `route` is `"cpu"` on every tier
  * and no GPU claim is made. Without `OffscreenCanvas`, a module worker or a
@@ -108,6 +117,30 @@ export interface StackPoint {
   readonly y: number;
 }
 
+/**
+ * Image pixels to canvas CSS pixels: `x' = a x + c y + e` and `y' = b x + d
+ * y + f`, the CSS `matrix(a, b, c, d, e, f)` order. F-305.
+ */
+export interface StackAffine {
+  readonly a: number;
+  readonly b: number;
+  readonly c: number;
+  readonly d: number;
+  readonly e: number;
+  readonly f: number;
+}
+
+/** One snapshot of the presented bitmap's placement. F-305. */
+export interface StackPixelMap {
+  readonly rows: number;
+  readonly columns: number;
+  readonly affine: StackAffine;
+  /** Canvas CSS pixels per image pixel along image x, `hypot(a, b)`. */
+  readonly scale: number;
+  /** Advanced by every change of the map this view reports. */
+  readonly generation: number;
+}
+
 export interface StackView {
   readonly host: HTMLElement;
   /** `"available"` on the CPU route, else `"unavailable"`. */
@@ -135,6 +168,8 @@ export interface StackView {
   fitScale(): number | null;
   imageToCanvas(x: number, y: number): StackPoint | null;
   canvasToImage(x: number, y: number): StackPoint | null;
+  pixelMap(): StackPixelMap | null;
+  onView(listener: (map: StackPixelMap | null) => void): () => void;
   clear(): Promise<void>;
   destroy(): void;
 }
@@ -281,6 +316,87 @@ export function cameraImageToCanvas(camera: readonly number[], x: number, y: num
   return Number.isFinite(point.x) && Number.isFinite(point.y) ? point : null;
 }
 
+/**
+ * The presented camera's inverse as an affine, the same closed form as
+ * {@link cameraImageToCanvas}. `a, b` are the canvas step of one image
+ * column, `c, d` of one image row and `e, f` the canvas point of the image
+ * origin, the top-left corner of texel `(0, 0)`. Null for a camera that is
+ * short, singular or not finite. `+ 0` writes a negative zero as zero.
+ */
+function cameraAffine(camera: readonly number[]): StackAffine | null {
+  const [m0, m1, , , m4, m5, , , , , , , m12, m13] = camera;
+  if (m0 === undefined || m1 === undefined || m4 === undefined || m5 === undefined || m12 === undefined || m13 === undefined) {
+    return null;
+  }
+  const det = m0 * m5 - m4 * m1;
+  if (!Number.isFinite(det) || det === 0) return null;
+  const a = m5 / det + 0;
+  const b = -m1 / det + 0;
+  const c = -m4 / det + 0;
+  const d = m0 / det + 0;
+  const e = -(a * m12 + c * m13) + 0;
+  const f = -(b * m12 + d * m13) + 0;
+  const affine = { a, b, c, d, e, f };
+  return Object.values(affine).every(Number.isFinite) ? Object.freeze(affine) : null;
+}
+
+function sameMapValue(
+  one: StackPixelMap,
+  extent: { readonly rows: number; readonly columns: number },
+  affine: StackAffine,
+): boolean {
+  return one.rows === extent.rows && one.columns === extent.columns && sameAffine(one.affine, affine);
+}
+
+function sameAffine(one: StackAffine, other: StackAffine): boolean {
+  return (
+    Object.is(one.a, other.a) &&
+    Object.is(one.b, other.b) &&
+    Object.is(one.c, other.c) &&
+    Object.is(one.d, other.d) &&
+    Object.is(one.e, other.e) &&
+    Object.is(one.f, other.f)
+  );
+}
+
+/**
+ * Image pixels to element CSS pixels through one map snapshot: `(a x + c y
+ * + e, b x + d y + f)`. F-305. Image space puts the origin on the top-left
+ * corner of texel `(0, 0)`, so the centre of pixel `(i, j)` is `(i + 0.5,
+ * j + 0.5)`, PS3.3 C.7.6.2.1.1.
+ */
+export function imageToElement(map: StackPixelMap, x: number, y: number): StackPoint {
+  const { a, b, c, d, e, f } = map.affine;
+  return { x: a * x + c * y + e, y: b * x + d * y + f };
+}
+
+/**
+ * Element CSS pixels to image pixels, the inverse of {@link imageToElement}:
+ * subtract `(e, f)`, then `[d, -c; -b, a] / (a d - b c)`. Null when the
+ * determinant is zero or any number is not finite. F-305.
+ */
+export function elementToImage(map: StackPixelMap, x: number, y: number): StackPoint | null {
+  const { a, b, c, d, e, f } = map.affine;
+  if (![a, b, c, d, e, f].every(Number.isFinite)) return null;
+  const det = a * d - b * c;
+  if (!Number.isFinite(det) || det === 0) return null;
+  const dx = x - e;
+  const dy = y - f;
+  const point = { x: (d * dx - c * dy) / det, y: (a * dy - b * dx) / det };
+  return Number.isFinite(point.x) && Number.isFinite(point.y) ? point : null;
+}
+
+/** Report a listener's throw the way a DOM event listener's is reported. */
+function reportListenerError(error: unknown): void {
+  if (typeof reportError === "function") {
+    reportError(error);
+    return;
+  }
+  queueMicrotask(() => {
+    throw error;
+  });
+}
+
 function canDraw(): boolean {
   if (typeof OffscreenCanvas !== "function" || typeof Worker !== "function" || typeof document === "undefined") {
     return false;
@@ -388,6 +504,20 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
   let displaySeq = 0;
   const zoomBySeq = new Map<number, number>([[0, 1]]);
   let flushHandle: number | null = null;
+  /**
+   * The display batch awaiting its reply, 0 for none. At most one is in
+   * flight, so a burst of `setDisplay` never queues batches the render
+   * worker must work through one by one. A batch wanted meanwhile sets
+   * `displayPending` and is posted, latest wins, when the reply arrives. A
+   * trap or destroy settle posts nothing: the held display is dropped, and
+   * a recovery replays the newest display. `unmount` forgets the flight, so
+   * a settle from an ended worker never posts its held display to the new
+   * one. A display set while the new worker binds is posted to it as well
+   * as the replay, a harmless repeat.
+   */
+  let displayFlight = 0;
+  let displayFlights = 0;
+  let displayPending = false;
   let readback: Readback | null = null;
 
   let sentBox: { width: number; height: number; dpr: number } | null = null;
@@ -399,6 +529,19 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
   };
 
   let clearing: Promise<void> | null = null;
+
+  /**
+   * F-305. The map of the bitmap the render worker last presented, with the
+   * extent of the frame that bitmap draws. Both drop to null when the canvas
+   * is blanked or removed. `blanking` is set from a `clear()` until its
+   * `cleared` reply, so a readback the worker posted before it cleared never
+   * puts back a map for a canvas the clear blanks.
+   */
+  let map: StackPixelMap | null = null;
+  let drawnExtent: { readonly rows: number; readonly columns: number } | null = null;
+  let mapGeneration = 0;
+  let blanking = false;
+  const viewListeners = new Set<(next: StackPixelMap | null) => void>();
 
   function nextId(): number {
     lastId = lastId >= U32_MAX ? 1 : lastId + 1;
@@ -421,6 +564,55 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
     if (state === null) return;
     readback = { camera: [...state.camera], seq: reply.seq };
     for (const seq of zoomBySeq.keys()) if (seq < reply.seq) zoomBySeq.delete(seq);
+    if (blanking) return;
+    // A presented or resident shown frame names its own extent, and every
+    // other readback redraws the frame already drawn.
+    if (reply.ok === true && reply.facts !== undefined) {
+      drawnExtent = { rows: reply.facts.rows, columns: reply.facts.columns };
+    }
+    const affine = cameraAffine(readback.camera);
+    if (drawnExtent === null || affine === null) {
+      publishMap(null);
+      return;
+    }
+    if (map !== null && sameMapValue(map, drawnExtent, affine)) return;
+    mapGeneration = mapGeneration >= Number.MAX_SAFE_INTEGER ? 1 : mapGeneration + 1;
+    publishMap(
+      Object.freeze({
+        rows: drawnExtent.rows,
+        columns: drawnExtent.columns,
+        affine,
+        scale: Math.hypot(affine.a, affine.b),
+        generation: mapGeneration,
+      }),
+    );
+  }
+
+  /**
+   * Store `next` and call each listener once, unless nothing changed. A
+   * listener that throws is reported and the rest still run. A listener
+   * that destroys the view, or moves the map on, for example by calling
+   * `clear()`, stops the rest, which the newer call has already reached.
+   */
+  function publishMap(next: StackPixelMap | null): void {
+    if (next === null && map === null) return;
+    map = next;
+    if (destroyed) return;
+    for (const listener of [...viewListeners]) {
+      if (destroyed || map !== next) return;
+      if (!viewListeners.has(listener)) continue;
+      try {
+        listener(next);
+      } catch (error) {
+        reportListenerError(error);
+      }
+    }
+  }
+
+  /** Drop the map with the bitmap it described. */
+  function dropMap(): void {
+    drawnExtent = null;
+    publishMap(null);
   }
 
   function onEvents(buffer: ArrayBuffer): void {
@@ -445,6 +637,7 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
       return;
     }
     if (data.lutActive === true) dispatchError("voi-lut-active");
+    if (data.kind === "cleared") blanking = false;
     takeReadback(data);
     if (typeof data.id !== "number") return;
     const settle = waiters.get(data.id);
@@ -565,6 +758,11 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
   function unmount(): void {
     canvas?.remove();
     canvas = null;
+    // The canvas the map described is gone, and a new worker clears nothing.
+    blanking = false;
+    dropMap();
+    displayFlight = 0;
+    displayPending = false;
     // A terminated worker answers nothing, so every request still waiting
     // on it is rejected as a trap rejects it, before the terminate. Every
     // caller already handles that: a clear resolves, a display restores
@@ -870,17 +1068,38 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
    * under the caller's newest display and not the one before it.
    */
   function flushPending(): void {
-    if (flushHandle === null) return;
-    if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(flushHandle);
-    else clearTimeout(flushHandle);
-    flushHandle = null;
+    if (flushHandle === null && !displayPending) return;
+    if (flushHandle !== null) {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(flushHandle);
+      else clearTimeout(flushHandle);
+      flushHandle = null;
+    }
+    // A show posts the newest display ahead of itself even past a batch in
+    // flight, so the frame it shows commits under that display.
+    displayPending = false;
+    flushDisplay(true);
+  }
+
+  /** Clear the flight `flight` if it is still current, and post what waited on it. */
+  function landDisplay(flight: number): void {
+    if (displayFlight !== flight) return;
+    displayFlight = 0;
+    if (!displayPending) return;
+    displayPending = false;
     flushDisplay();
   }
 
-  function flushDisplay(): void {
+  function flushDisplay(force = false): void {
     if (destroyed || trapped || worker === null) return;
     const next = wanted;
     if (sameWanted(next, sent)) return;
+    if (displayFlight !== 0 && !force) {
+      displayPending = true;
+      return;
+    }
+    displayFlights = displayFlights >= Number.MAX_SAFE_INTEGER ? 1 : displayFlights + 1;
+    const flight = displayFlights;
+    displayFlight = flight;
     displaySeq = displaySeq >= U32_MAX ? 1 : displaySeq + 1;
     const seq = displaySeq;
     // The render worker packs `SetInvert` per frame, since MONOCHROME1
@@ -893,7 +1112,10 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
     zoomBySeq.set(seq, next.zoom);
     sent = next;
     void mounted.then((ok) => {
-      if (!ok || destroyed) return;
+      if (!ok || destroyed) {
+        landDisplay(flight);
+        return;
+      }
       request(
         {
           kind: "display",
@@ -908,13 +1130,15 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
         .then((reply) => {
           if (reply.ok === true) {
             accepted = next;
-            return;
+          } else {
+            if (sameWanted(sent, next)) sent = accepted;
+            dispatchError(String(reply.code ?? "refused"));
           }
-          if (sameWanted(sent, next)) sent = accepted;
-          dispatchError(String(reply.code ?? "refused"));
+          landDisplay(flight);
         })
         .catch(() => {
           if (sameWanted(sent, next)) sent = accepted;
+          landDisplay(flight);
         });
     });
   }
@@ -1072,12 +1296,28 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
       live();
       return readback === null ? null : cameraCanvasToImage(readback.camera, x, y);
     },
+    pixelMap(): StackPixelMap | null {
+      return destroyed ? null : map;
+    },
+    onView(listener: (next: StackPixelMap | null) => void): () => void {
+      if (typeof listener !== "function") throw new OcelliError("InvalidValue", "onView takes a function");
+      if (destroyed) return () => undefined;
+      // A wrapper per call, so the same function subscribed twice is two
+      // subscriptions and each returned function removes only its own.
+      const own = (next: StackPixelMap | null): void => listener(next);
+      viewListeners.add(own);
+      return () => {
+        viewListeners.delete(own);
+      };
+    },
     clear(): Promise<void> {
       live();
       if (clearing !== null) return clearing;
       supersede();
       dropEpoch();
+      dropMap();
       if (!available) return Promise.resolve();
+      blanking = true;
       const run = mounted.then(async (ok) => {
         if (!ok || destroyed || link === null) return;
         const joined = link;
@@ -1085,12 +1325,15 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
       });
       clearing = run.finally(() => {
         clearing = null;
+        // The `cleared` reply has arrived, or none is coming.
+        blanking = false;
       });
       return clearing;
     },
     destroy(): void {
       if (destroyed) return;
       destroyed = true;
+      viewListeners.clear();
       canvas?.remove();
       canvas = null;
       const pending = showing as ShowTicket | null;

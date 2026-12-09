@@ -117,6 +117,29 @@ files by URL into an element you own. `@ocelli/react` wraps it as
 `useStackView` and `OcelliStackView`. You serve the two `@ocelli/wasm`
 modules from your own origin.
 
+To draw your own shapes over a stack view, read its pixel map, which says
+where the drawn image sits in the element, and redraw when `onView` calls
+you. This puts a rectangle around the image, in image pixels:
+
+```js
+import { imageToElement } from "@ocelli/core";
+
+view.onView((map) => {
+  if (map === null) return;
+  const from = imageToElement(map, 0, 0);
+  const to = imageToElement(map, map.columns, map.rows);
+  Object.assign(box.style, {
+    left: `${from.x}px`,
+    top: `${from.y}px`,
+    width: `${to.x - from.x}px`,
+    height: `${to.y - from.y}px`,
+  });
+});
+```
+
+`elementToImage` turns a pointer position back into image pixels. In React,
+`OcelliStackView` takes an `overlay` render prop for the same layer.
+
 The packages are available as local tarball builds. The package guide shows
 how to build and install them.
 

@@ -32,3 +32,4 @@ export type {
 export { OcelliStackView } from "./OcelliStackView.js";
 export type { OcelliStackViewProps } from "./OcelliStackView.js";
 export { useStackView } from "./useStackView.js";
+export { useStackPixelMap } from "./useStackPixelMap.js";

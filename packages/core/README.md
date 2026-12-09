@@ -164,9 +164,41 @@ view copies it, so you can keep and change your own object. A `null`
 window uses each frame's own window. A frame with its own VOI LUT keeps it,
 and a window you set on that frame raises an `error` event on the element
 whose `detail.code` is `voi-lut-active`. Call `useFileVoiLut(false)` to use your
-window instead. `imageToCanvas` and `canvasToImage` convert points for
-overlays. `clear()` blanks the canvas and releases the view's frames, and
+window instead. `imageToCanvas` and `canvasToImage` convert points.
+`clear()` blanks the canvas and releases the view's frames, and
 `destroy()` removes the canvas at once.
+
+### Draw your own overlay
+
+`pixelMap()` returns where the drawn image sits, as an affine from image
+pixels to the element's CSS pixels, and `onView` calls you whenever that
+changes. `imageToElement` and `elementToImage` convert points with one
+map, so your shapes, pointer handling and hit tests stay in your code.
+Image `(0, 0)` is the top-left corner of the first pixel, so the centre of
+pixel `(i, j)` is `(i + 0.5, j + 0.5)`.
+
+```js
+import { imageToElement } from "@ocelli/core";
+
+const rect = document.querySelector("#overlay rect");
+view.onView((map) => {
+  if (map === null) return rect.setAttribute("visibility", "hidden");
+  const from = imageToElement(map, 0, 0);
+  const to = imageToElement(map, map.columns, map.rows);
+  rect.setAttribute("visibility", "visible");
+  rect.setAttribute("x", String(from.x));
+  rect.setAttribute("y", String(from.y));
+  rect.setAttribute("width", String(to.x - from.x));
+  rect.setAttribute("height", String(to.y - from.y));
+});
+```
+
+Place the overlay over the element with `pointer-events: none`. The view
+adds no pointer, wheel or key listener of its own. A map changes only when
+the drawn image changes, and it reaches you as soon as the view learns of
+it. During a fast pan the overlay can trail the drawn image by a few
+frames, and it settles once the pan stops. The map is
+null before the first frame and after `clear()`.
 
 Every frame draws on the CPU. A browser without `OffscreenCanvas` draws
 nothing, and every `show` resolves `refused` with `no-offscreen-canvas`. If

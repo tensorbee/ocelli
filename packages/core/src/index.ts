@@ -325,10 +325,14 @@ export type {
 
 // F-301. A stack drawn into the caller's element, on the CPU route.
 export { createStackView } from "./stack-view.js";
+// F-305. The overlay surface: one map snapshot and its two pure helpers.
+export { elementToImage, imageToElement } from "./stack-view.js";
 export type {
   ShowResult,
+  StackAffine,
   StackDisplay,
   StackEntry,
+  StackPixelMap,
   StackPoint,
   StackView,
   StackViewOptions,

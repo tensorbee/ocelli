@@ -1,5 +1,8 @@
 // @vitest-environment jsdom
 /**
+ * F-305 AC7 and AC8 are at the end: the overlay slot above the canvas host,
+ * fed from `onView`, and pointer pass-through.
+ *
  * F-301 AC23. `useStackView` makes one view per mount and destroys it on
  * unmount. `OcelliStackView` calls `setStack` only when `entries` changes
  * by value, `show` when `index` changes, and `setDisplay` when `display`
@@ -8,22 +11,45 @@
  */
 import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { StackDecodePool, StackDisplay, StackEntry, StackView } from "@ocelli/core";
+import type { StackDecodePool, StackDisplay, StackEntry, StackPixelMap, StackView } from "@ocelli/core";
 
 interface Recorded {
   readonly calls: string[];
   readonly host: HTMLElement;
+  /** Present `map` as the render worker's readback would, F-305. */
+  readonly present: (map: StackPixelMap | null) => void;
+  readonly listeners: () => number;
 }
 
 const made: Recorded[] = [];
 
 vi.mock("@ocelli/core", () => ({
   createStackView(host: HTMLElement): StackView {
-    const record: Recorded = { calls: [], host };
+    let map: StackPixelMap | null = null;
+    const listeners = new Set<(next: StackPixelMap | null) => void>();
+    // The real view appends its canvas into the host, so a pointer event
+    // can start on it.
+    host.appendChild(host.ownerDocument.createElement("canvas"));
+    const record: Recorded = {
+      calls: [],
+      host,
+      present(next) {
+        map = next;
+        for (const listener of [...listeners]) listener(next);
+      },
+      listeners: () => listeners.size,
+    };
     made.push(record);
     let length = 0;
     const view = {
       host,
+      pixelMap: () => map,
+      onView(listener: (next: StackPixelMap | null) => void) {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
       get length() {
         return length;
       },
@@ -100,5 +126,117 @@ describe("F-301 AC23, OcelliStackView", () => {
     expect(seen[0]?.host).toBe(made[0]?.host);
     view.unmount();
     expect(seen.at(-1)).toBeNull();
+  });
+});
+
+const MAP: StackPixelMap = Object.freeze({
+  rows: 2,
+  columns: 4,
+  affine: Object.freeze({ a: 50, b: 0, c: 0, d: 50, e: 0, f: 0 }),
+  scale: 50,
+  generation: 1,
+});
+
+describe("F-305 AC7, the overlay slot", () => {
+  it("renders after and above the canvas host, null first, then each presented map, then null after clear", async () => {
+    const seen: (StackPixelMap | null)[] = [];
+    const overlay = (map: StackPixelMap | null) => {
+      seen.push(map);
+      return <svg data-testid="mask" data-columns={map?.columns ?? "none"} />;
+    };
+    const view = render(
+      <OcelliStackView pool={pool} entries={entries()} index={0} display={display()} className="box" overlay={overlay} />,
+    );
+    await act(async () => undefined);
+    const host = made[0]?.host as HTMLElement;
+    const box = host.parentElement as HTMLElement;
+    const outer = box.parentElement as HTMLElement;
+    expect(outer.className).toBe("box");
+    // The caller's class positions the outer element, so it carries no
+    // inline style that would override it.
+    expect(outer.getAttribute("style")).toBeNull();
+    expect(box.style.position).toBe("relative");
+    expect([box.style.width, box.style.height]).toEqual(["100%", "100%"]);
+    expect([host.style.width, host.style.height]).toEqual(["100%", "100%"]);
+    const layer = outer.querySelector("[data-ocelli-stack-overlay]") as HTMLElement;
+    expect(layer).not.toBeNull();
+    // After the host in document order, so it paints above the canvas.
+    expect(Array.from(box.children)).toEqual([host, layer]);
+    expect(layer.style.position).toBe("absolute");
+    expect(layer.style.inset).toBe("0px");
+    expect(seen.every((map) => map === null)).toBe(true);
+    expect(view.getByTestId("mask").getAttribute("data-columns")).toBe("none");
+
+    await act(async () => made[0]?.present(MAP));
+    expect(seen.at(-1)).toBe(MAP);
+    expect(view.getByTestId("mask").getAttribute("data-columns")).toBe("4");
+
+    await act(async () => made[0]?.present(null));
+    expect(seen.at(-1)).toBeNull();
+    expect(view.getByTestId("mask").getAttribute("data-columns")).toBe("none");
+
+    view.unmount();
+    expect(made[0]?.listeners()).toBe(0);
+  });
+
+  it("renders no overlay layer without the prop", async () => {
+    render(<OcelliStackView pool={pool} entries={entries()} index={0} display={display()} />);
+    await act(async () => undefined);
+    const host = made[0]?.host as HTMLElement;
+    expect(host.parentElement?.querySelector("[data-ocelli-stack-overlay]")).toBeNull();
+  });
+});
+
+describe("F-305 AC8, pointer pass-through", () => {
+  it("a pointerdown on the canvas reaches the app's wrapper unprevented, and the layer opts children in", async () => {
+    const received: { type: string; prevented: boolean }[] = [];
+    const clicked: string[] = [];
+    const view = render(
+      <div
+        data-testid="wrapper"
+        onPointerDown={(event) => received.push({ type: event.type, prevented: event.defaultPrevented })}
+      >
+        <OcelliStackView
+          pool={pool}
+          entries={entries()}
+          index={0}
+          display={display()}
+          overlay={() => (
+            <button type="button" data-testid="handle" style={{ pointerEvents: "auto" }} onClick={() => clicked.push("handle")} />
+          )}
+        />
+      </div>,
+    );
+    await act(async () => undefined);
+    const host = made[0]?.host as HTMLElement;
+    const canvas = host.querySelector("canvas") as HTMLCanvasElement;
+    const event = new PointerEvent("pointerdown", { bubbles: true, cancelable: true });
+    canvas.dispatchEvent(event);
+    expect(received).toEqual([{ type: "pointerdown", prevented: false }]);
+    expect(event.defaultPrevented).toBe(false);
+    const layer = host.parentElement?.querySelector("[data-ocelli-stack-overlay]") as HTMLElement;
+    expect(layer.style.pointerEvents).toBe("none");
+    const handle = view.getByTestId("handle");
+    expect(handle.style.pointerEvents).toBe("auto");
+    handle.click();
+    expect(clicked).toEqual(["handle"]);
+  });
+});
+
+describe("F-305 review pass 1, S1: a className that positions the view wins", () => {
+  it("keeps 'absolute inset-0' on the outer element with no inline position over it", async () => {
+    const parent = document.createElement("div");
+    parent.className = "relative";
+    document.body.append(parent);
+    render(
+      <OcelliStackView pool={pool} entries={entries()} index={0} display={display()} className="absolute inset-0" overlay={() => null} />,
+      { container: parent },
+    );
+    await act(async () => undefined);
+    const outer = parent.firstElementChild as HTMLElement;
+    expect(outer.className).toBe("absolute inset-0");
+    expect(outer.style.position).toBe("");
+    expect(outer.contains(made[0]?.host as HTMLElement)).toBe(true);
+    parent.remove();
   });
 });

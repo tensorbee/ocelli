@@ -651,7 +651,10 @@ things here are its.
   reply for a frame on screen carries a copy of the 96-byte state and the
   display batch it reflects. The view's `imageToCanvas`, `canvasToImage`
   and `fitScale` read that copy only, through the camera's closed-form
-  inverse. The view holds no second copy of "The mapping".
+  inverse. The view holds no second copy of "The mapping". F-305's
+  `pixelMap()` is the same inverse written as an affine, image pixels to
+  canvas CSS pixels, and moves only when a reply with a readback arrives,
+  never when a display is requested.
 - **Refit.** Every commit, resident show and resize applies `Fit` at the
   current CSS box first, then the caller's `Zoom` and `Pan`, then the
   frame's `SetInvert`, then the window, as one batch. A changed box, ratio,

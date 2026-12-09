@@ -256,3 +256,48 @@ README: an overlay example, a rectangle in image px drawn over the view. `use.ht
 - R7 OQ1, option A or B: option A (operator, 2026-12-03).
 - R7 OQ2, skew response: decided after AC6 measures (INDEX routine 28).
 - R7 OQ3, helper names: `imageToElement` and `elementToImage` (routine 29). The guide maps them to the target's `toElement` and `toImage`.
+
+## Implementation notes
+
+Recorded by the implementer on 2026-12-09, against `work/f-305-claude` at base `7e004f58`.
+
+### Write-list additions
+
+- `tools/bench/subjects.json`, the row `stack_view.overlay_skew`, the bench row for AC6, registered the way F-301 registered `stack_view.cine_rate` and `stack_view.worker_memory`. `python3 scripts/bench_check.py` passes.
+- `packages/core/README.md`, `packages/react/README.md`, `examples/folder-viewer/src/use.html` and `examples/folder-viewer/src/more.html`, by `/implement-feature` section 7, since each documents the stack view or `OcelliStackView`.
+- `packages/core/src/index.test.ts`, the published runtime surface, for the two helpers.
+- `packages/react/src/useStackPixelMap.test.tsx`, beside the new hook.
+
+### Contradictions between this plan and the tree
+
+1. A readback rides on four replies, `presented`, resident `shown`, `displayed` and `resized`, not on `presented` alone. AC4's held reply is therefore `displayed`.
+2. The batch `seq` does not advance on a resize or a new frame, so it cannot identify the map. `generation` is a count the view advances at every change it reports.
+3. The 96-byte readback carries no rows or columns. They come from the facts of the reply that drew the frame, which is the drawn frame even when a newer `show` superseded it.
+4. AC1's "exactly" cannot hold from an f32 camera, since f32(0.02) inverts to 50.0000011. The fixtures check the plan's values to 1e-4 and add exact cases where f32 holds the camera, 64 and 128 pixels per image pixel.
+5. "An overlay is never ahead of the bitmap" is false as measured. The readback is posted when the worker has drawn, before the browser composites the worker's canvas, so the overlay can lead. F-301 also posted one display batch per animation frame whether or not the last was answered, so on this host the last `onView` came 2.2 to 3.3 s after the last `setDisplay`. That backlog is fixed in `stack-view.ts`: at most one batch is in flight and a display wanted meanwhile is held, latest wins. AC6's settled half is measured from the last `onView`.
+
+### Choices the plan left open
+
+- The map drops to null when a trap removes the canvas, and the recovered frame fires the recovered camera.
+- `clear()` ignores every readback the worker posted before its `cleared` reply.
+- `pixelMap()` and `onView` do not throw after `destroy()`, so a React store reading them during unmount sees null.
+- A listener's throw is reported through `reportError`.
+- AC9's "zoom 8" is read as 8 CSS pixels per image pixel at fit, since zoom 8 over fit would show 2 by 2 cells.
+- `OcelliStackView`'s `className` moved from the host to the new outer `div`.
+
+### The overlay offset: a ruling, a signed re-measure, and its reversal, S52
+
+1. **First ruling.** After F-305 review pass 1 the operator ruled that `onView` deliver each map on the animation frame after its readback arrives, to approximate the frame the render worker's canvas reaches the screen. It was implemented with a fake `requestAnimationFrame` in the unit tests.
+2. **Signed re-measure.** `stack.mjs --overlay-skew` was changed to report the offset signed, positive when the overlay is ahead of a pan to the right. The figures before it were unsigned, and the earlier notes called the offset a lead. The signed runs show the overlay mostly lags. With frame delivery, four runs under a load average of 3 to 5.5 from other work on the host left 11 to 17 of 19 to 25 captured frames more than one device pixel apart, lagging by up to 46 device pixels and leading by up to 34, with the last `onView` 93 to 141 ms after the last `setDisplay`. Two runs with immediate delivery under the same load left 17 of 31 and 23 of 35 apart, lagging by up to 34 and 26 and leading by up to 20 and 2. The deferral did not reduce the offset on this host.
+3. **Reversal.** The operator saw the signed figures and reversed the ruling. `onView` delivers the newest map synchronously as its readback arrives, and the animation-frame deferral and its tests are removed. Two runs after the reversal at a load average near 0.5 left 40 of 42 and 30 of 40 captured frames apart, lagging by up to 26 device pixels and leading by at most 2, with the last `onView` 96 and 62 ms after the last `setDisplay` and the offset 0.00 device pixels 100 ms after it.
+
+Every figure here is a Linux development number, headless Chromium at ratio 2, not a bound. The figure on the equipped Mac is still owed.
+
+The plan states no bound on how long after the last `setDisplay` the map keeps moving, so `--overlay-skew` prints that time and does not assert it.
+
+### Review pass 1 fixes
+
+- D1: `publishMap` stops once a listener moves the map on, so a listener that calls `clear()` leaves every listener on null.
+- D2: the held display is not posted on a trap or destroy settle, and a display set during the recovery's bind reaches the new worker as well as the replay. The LLD and the comment now say so.
+- S1: `OcelliStackView`'s outer `div` carries no inline style. An inner `position: relative` box fills it, so a `className` such as `absolute inset-0` positions the view. A Chromium layout probe measured the outer, host and canvas at 400 by 320 in a 400 by 320 parent.
+- S2, N1: tests pin the `unmount` flight reset (P1), the `cleared` blanking reset (P4), the unsubscribe check during a delivery and the per-call subscription wrapper.
