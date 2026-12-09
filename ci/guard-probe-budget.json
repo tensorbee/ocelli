@@ -176,7 +176,7 @@
       "tunable": false
     },
     "scripts/pin_and_size_check.py:DECODE_EXPORTS": {
-      "digest": "95223b5b4ad306b4",
+      "digest": "96fef8030ff724cb",
       "guard": "pins",
       "tunable": false
     },
