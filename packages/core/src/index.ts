@@ -307,6 +307,21 @@ export {
 } from "./pool.js";
 export type { DecodePool, WorkerHandle } from "./pool.js";
 
+// F-300. The packaged stack workers and the facts record they carry. The
+// render worker start and the per-view connection are internal, F-301's.
+export { FRAME_FACTS_BYTES, readFrameFacts } from "./frame-facts.js";
+export type { FrameFacts, FrameKind, FrameWindow, FrameWindowSource } from "./frame-facts.js";
+export { openStackDecodePool } from "./stack-workers.js";
+export type {
+  DefaultWindowRule,
+  FetchRefusal,
+  FrameSource,
+  StackDecodePool,
+  StackFetchOptions,
+  StackModuleUrls,
+  StackWorkerOptions,
+} from "./stack-workers.js";
+
 export { certifyRow } from "./matrix.js";
 export type { MatrixInput, MatrixObservation, MatrixStatus, MatrixTier } from "./matrix.js";
 

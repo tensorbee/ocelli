@@ -267,11 +267,14 @@ describe("F-103 event catalogue", () => {
     // catalogue. F-241's video source listens to its own worker's protocol
     // messages. Its private Folder page owner and bounded JSON reader also
     // listen on their own cancellation signals, not a second catalogue.
+    // F-300's stack decode pool listens to its own decode workers' replies
+    // and traps, a worker protocol and not a second catalogue.
     // events.ts stays the only catalogue.
     expect([...listeners].sort()).toEqual([
       "dicomweb-viewer.ts",
       "dicomweb.ts",
       "pointer.ts",
+      "stack-workers.ts",
       "video-folder-page.ts",
       "video-folder.ts",
       "video.ts",

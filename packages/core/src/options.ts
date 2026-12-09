@@ -21,6 +21,12 @@ import type { ResidentFrameRequest } from "./frame-cache.js";
 import type { RenderedSecondaryCapture, SecondaryCaptureRequest } from "./secondary-capture.js";
 import type { KeyObjectRequest } from "./tid2010.js";
 import type { VideoSourceOptions, VideoDicomwebRequest } from "./video.js";
+import type {
+  FrameSource,
+  StackFetchOptions,
+  StackModuleUrls,
+  StackWorkerOptions,
+} from "./stack-workers.js";
 
 const OPTION_TEXT_LIMIT = 64;
 
@@ -260,6 +266,42 @@ const videoDicomwebRequestComplete: [MissingVideoDicomwebRequest] extends [never
   ? true
   : never = true;
 
+export const STACK_WORKER_OPTION_KEYS = [
+  "modules",
+  "decodeWorkers",
+  "defaultWindow",
+  "decodeWorker",
+  "fetch",
+] as const satisfies readonly (keyof StackWorkerOptions)[];
+
+type MissingStackWorker = Exclude<keyof StackWorkerOptions, (typeof STACK_WORKER_OPTION_KEYS)[number]>;
+const stackWorkerComplete: [MissingStackWorker] extends [never] ? true : never = true;
+
+export const STACK_MODULE_URL_KEYS = [
+  "render",
+  "decode",
+] as const satisfies readonly (keyof StackModuleUrls)[];
+
+type MissingStackModuleUrls = Exclude<keyof StackModuleUrls, (typeof STACK_MODULE_URL_KEYS)[number]>;
+const stackModuleUrlsComplete: [MissingStackModuleUrls] extends [never] ? true : never = true;
+
+export const STACK_FETCH_OPTION_KEYS = [
+  "credentials",
+  "headers",
+  "cache",
+] as const satisfies readonly (keyof StackFetchOptions)[];
+
+type MissingStackFetch = Exclude<keyof StackFetchOptions, (typeof STACK_FETCH_OPTION_KEYS)[number]>;
+const stackFetchComplete: [MissingStackFetch] extends [never] ? true : never = true;
+
+export const FRAME_SOURCE_KEYS = [
+  "url",
+  "frame",
+] as const satisfies readonly (keyof FrameSource)[];
+
+type MissingFrameSource = Exclude<keyof FrameSource, (typeof FRAME_SOURCE_KEYS)[number]>;
+const frameSourceComplete: [MissingFrameSource] extends [never] ? true : never = true;
+
 /** True when every key list names every field of its type. */
 export const OPTION_LISTS_COMPLETE =
   dicomwebClientComplete &&
@@ -276,7 +318,11 @@ export const OPTION_LISTS_COMPLETE =
   residentFrameComplete &&
   stackFrameKeyComplete &&
   videoSourceComplete &&
-  videoDicomwebRequestComplete;
+  videoDicomwebRequestComplete &&
+  stackWorkerComplete &&
+  stackModuleUrlsComplete &&
+  stackFetchComplete &&
+  frameSourceComplete;
 
 /** Type name to the keys `refuseUnknownOptions` allows for that type. */
 export const OPTION_KEY_LISTS: Readonly<Record<string, readonly string[]>> = {
@@ -295,6 +341,10 @@ export const OPTION_KEY_LISTS: Readonly<Record<string, readonly string[]>> = {
   StackFrameKey: STACK_FRAME_KEY_KEYS,
   VideoSourceOptions: VIDEO_SOURCE_OPTION_KEYS,
   VideoDicomwebRequest: VIDEO_DICOMWEB_REQUEST_KEYS,
+  StackWorkerOptions: STACK_WORKER_OPTION_KEYS,
+  StackModuleUrls: STACK_MODULE_URL_KEYS,
+  StackFetchOptions: STACK_FETCH_OPTION_KEYS,
+  FrameSource: FRAME_SOURCE_KEYS,
 };
 
 function shownKey(key: string | symbol): string {

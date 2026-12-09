@@ -223,6 +223,10 @@ const PUBLISHED: readonly string[] = [
   "MAX_DECODE_WORKERS",
   "openDecodePool",
   "threadingEscalation",
+  // ./frame-facts.js and ./stack-workers.js, F-300
+  "FRAME_FACTS_BYTES",
+  "readFrameFacts",
+  "openStackDecodePool",
   // ./matrix.js, F-114
   "certifyRow",
   // ./startup.js, F-111

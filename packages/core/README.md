@@ -112,6 +112,30 @@ For a DICOMweb service on another origin, include that origin in
 Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' https://pacs.example
 ```
 
+## Stack decode pool
+
+`@ocelli/core` ships a stack decode worker, `dist/stack-decode.worker.js`,
+so a page does not write its own. Serve both `@ocelli/wasm` modules from
+your own origin and name them when you open the page's one decode pool:
+
+- `modules.render` is the URL of `@ocelli/wasm`'s `dist/ocelli_wasm.js`.
+- `modules.decode` is the URL of `@ocelli/wasm`'s `dist/decode/ocelli_wasm.js`.
+
+`openStackDecodePool(owner, { modules })` starts between 1 and 4 decode
+workers, by default as many as `navigator.hardwareConcurrency` reports, up
+to 4. Every option is checked before a worker starts, and an unknown option
+throws. One owner holds one pool. `close()` stops the decode workers.
+
+`defaultWindow` chooses the window for a frame that stores no window
+values: `"auto"` (the default) or `"range"`, the frame's lowest to highest
+value. A frame's own window values always win. `fetch: { credentials,
+headers, cache }` sets how the decode workers request files. By default
+they send cookies to the same origin only and use the browser's normal
+HTTP cache. Your Content Security Policy's `worker-src` must allow the
+worker script.
+
+A later release adds the stack view that draws through this pool.
+
 ## Search DICOMweb studies
 
 Pass your DICOMweb root and WADO-URI endpoint to this example. It requests

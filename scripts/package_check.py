@@ -75,6 +75,17 @@ MODULE_REQUIRED = (
     "dist/decode/ocelli_wasm.js",
     "dist/decode/ocelli_wasm_bg.wasm",
 )
+# F-300 AC14. The core package carries the two stack workers and the two
+# modules their callers import, with declarations, so a page that installs
+# the tarballs can start them without writing a worker of its own.
+CORE_PACKAGE = "core"
+CORE_REQUIRED = tuple(
+    f"dist/{stem}{suffix}"
+    for stem in ("stack-decode.worker", "stack-render.worker",
+                 "frame-facts", "stack-workers")
+    for suffix in (".js", ".d.ts"))
+PACKAGE_REQUIRED = {MODULE_PACKAGE: MODULE_REQUIRED,
+                    CORE_PACKAGE: CORE_REQUIRED}
 BUILD_ID_PATH = "dist/build-id.json"
 BUILD_ID_MODULES = ("dist/ocelli_wasm_bg.wasm",
                     "dist/decode/ocelli_wasm_bg.wasm")
@@ -164,10 +175,9 @@ def check_tarball(name: str, manifest: dict, names: list[str]) -> list[str]:
         if required not in present:
             problems.append(f"@ocelli/{name} tarball has no {required}")
 
-    if name == MODULE_PACKAGE:
-        for required in MODULE_REQUIRED:
-            if required not in present:
-                problems.append(f"@ocelli/{name} tarball has no {required}")
+    for required in PACKAGE_REQUIRED.get(name, ()):
+        if required not in present:
+            problems.append(f"@ocelli/{name} tarball has no {required}")
 
     for path in names:
         for prefix in FORBIDDEN_PREFIXES:

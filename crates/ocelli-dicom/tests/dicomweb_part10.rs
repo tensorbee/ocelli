@@ -196,3 +196,22 @@ fn instance_identity_refuses_each_malformed_member() {
         );
     }
 }
+
+/// AC2, F-299 review pass 1 N1. PS3.5 6.2 pads a UI value with one trailing
+/// NULL to reach an even length, so exactly one is stripped. The 8-byte
+/// value `2.25.3` followed by two NULLs is already even and its second NULL
+/// is not a pad, so the remaining `2.25.3\0` fails PS3.5 9.1 and refuses.
+#[test]
+fn instance_identity_refuses_a_uid_with_two_trailing_nulls() {
+    let Some(object) = object(&part10(&data_set(
+        b"2.25.1",
+        b"2.25.2",
+        Some(b"2.25.3\0\0"),
+    ))) else {
+        return;
+    };
+    assert_eq!(
+        instance_identity(&object),
+        Err(ExpectedIdentityError::InvalidValue)
+    );
+}

@@ -111,6 +111,9 @@ Start with the [JavaScript examples for `@ocelli/core`](packages/core/README.md)
 They initialize the matching [WebAssembly package](packages/wasm/README.md) in
 a module worker and make a bounded DICOMweb study query.
 [`@ocelli/react`](packages/react/README.md) supplies React bindings.
+`@ocelli/core` also ships a stack decode worker pool, opened with
+`openStackDecodePool`. You serve the two `@ocelli/wasm` modules from your
+own origin.
 
 The packages are available as local tarball builds. The package guide shows
 how to build and install them.

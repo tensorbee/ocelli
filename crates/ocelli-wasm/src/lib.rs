@@ -102,6 +102,10 @@ mod volume;
 
 pub mod panic;
 
+// F-300. The decode module's facts record layout. Every build compiles it,
+// so the shell's generated reader is checked under default features.
+pub mod facts_record;
+
 #[cfg(all(feature = "conformance-worker", target_arch = "wasm32"))]
 mod checks;
 

@@ -110,33 +110,20 @@ use ocelli_pixel::{
 /// `alloc`, or a resolved sample buffer past it, is refused by name.
 pub const MAX_STAGED_BYTES: u32 = 64 * 1024 * 1024;
 
-/// The facts record's fixed length. A wire contract with the page, asserted
-/// as a literal in the tests beside the offset table.
-pub const FACTS_BYTES: usize = 76;
+// The facts record's length, offsets and `window_source` codes, F-300.
+// They live in `crate::facts_record`, which every build compiles, so the
+// shell's generated reader is written from them under default features.
+// Code 2 is the no-window disposition, 3 the range window of
+// [`StagedDecode::set_window_rules`], 4 is reserved for F-303 and 5 is the
+// VOI LUT item that travels as the wire of [`StagedDecode::voi_lut_ptr`].
+use crate::facts_record::offsets as facts;
+pub use crate::facts_record::{
+    AUTO_WINDOW_SOURCE, FACTS_BYTES, FILE_WINDOW_SOURCE, RANGE_WINDOW_SOURCE,
+    REFUSED_AUTO_WINDOW_SOURCE, VOI_LUT_WINDOW_SOURCE,
+};
 
 /// The record's `window_index` when no stored pair was selected.
 pub const AUTO_WINDOW_INDEX: u32 = 0xffff_ffff;
-
-/// The record's `window_source` when no window could be formed for a
-/// pair-less monochrome frame: neither the rule's computed window nor the
-/// range window, F-300, which a frame of equal values cannot form. Carried
-/// by name so the page can still apply a series or request window to the
-/// transferred samples. The record's centre and width then carry the
-/// no-window disposition, centre 0 and width 0.
-pub const REFUSED_AUTO_WINDOW_SOURCE: u32 = 2;
-
-/// F-300. The record's `window_source` for the range window, the
-/// minimum-to-maximum window over the frame's post-modality values drawn
-/// LINEAR_EXACT, `ocelli_pixel::range_window`. Written for a pair-less
-/// monochrome frame whose automatic window refuses, and for every pair-less
-/// monochrome frame under the range rule of [`StagedDecode::set_window_rules`].
-pub const RANGE_WINDOW_SOURCE: u32 = 3;
-
-/// F-300. The record's `window_source` when the frame's VOI LUT Sequence
-/// item governs stage 2, PS3.3 C.11.2. The record then carries no window,
-/// centre 0 and width 0, and the item travels as the VOI LUT wire,
-/// [`StagedDecode::voi_lut_ptr`]. Code 4 is reserved for F-303.
-pub const VOI_LUT_WINDOW_SOURCE: u32 = 5;
 
 /// F-247. The facts record's presentation notice code, written to the
 /// reserved u32 at offset 72. The closed vocabulary mirrors the local
@@ -186,29 +173,6 @@ fn voi_wire_len(entries: usize) -> Option<usize> {
     VOI_LUT_HEADER_BYTES.checked_add(entries.checked_mul(4)?)
 }
 
-/// Facts record field offsets, in bytes. The two `u64` fields at 52 and 60
-/// are not 8-aligned, which is why the record is written bytewise and never
-/// through a `repr(C)` cast.
-mod facts {
-    pub const KIND: usize = 0;
-    pub const COLUMNS: usize = 4;
-    pub const ROWS: usize = 8;
-    pub const FRAMES: usize = 12;
-    pub const SAMPLE_LEN: usize = 16;
-    pub const WINDOW_CENTER: usize = 20;
-    pub const WINDOW_WIDTH: usize = 24;
-    pub const WINDOW_FN: usize = 28;
-    pub const INVERT: usize = 32;
-    pub const WINDOW_SOURCE: usize = 36;
-    pub const WINDOW_INDEX: usize = 40;
-    pub const ICC: usize = 44;
-    pub const ICC_KIND: usize = 48;
-    pub const CONTENT: usize = 52;
-    pub const SERIES: usize = 60;
-    pub const PARSE_COUNT: usize = 68;
-    pub const RESERVED: usize = 72;
-}
-
 /// Why a stage or a decode wrote nothing.
 ///
 /// `code` is the viewer's stable refusal vocabulary the plan fixes.
@@ -223,7 +187,10 @@ mod facts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RemoteError {
-    /// The requested or parsed identity triple disagrees.
+    /// The requested or parsed identity triple disagrees, or, on
+    /// [`StagedDecode::stage_part10`] with no requested triple, the file's
+    /// own triple is not readable: a UID that is absent, not UI, multi-valued
+    /// or not PS3.5 9.1 syntax after its one PS3.5 6.2 NULL pad.
     WrongUid,
     /// The body is not a readable bounded Part 10 instance response.
     NotPart10,
@@ -1580,7 +1547,7 @@ impl StagedDecode {
                 window.center,
                 window.width,
                 window.function?,
-                0_u32,
+                FILE_WINDOW_SOURCE,
                 window.index,
             )
         } else if let Some(transform) = modality {
@@ -1626,14 +1593,20 @@ impl StagedDecode {
                         auto.center,
                         auto.width,
                         WINDOW_FN_LINEAR_EXACT,
-                        1_u32,
+                        AUTO_WINDOW_SOURCE,
                         AUTO_WINDOW_INDEX,
                     ),
                     Err(_) => ranged(),
                 },
             }
         } else {
-            (0.0, 0.0, WINDOW_FN_LINEAR, 1_u32, AUTO_WINDOW_INDEX)
+            (
+                0.0,
+                0.0,
+                WINDOW_FN_LINEAR,
+                AUTO_WINDOW_SOURCE,
+                AUTO_WINDOW_INDEX,
+            )
         };
 
         // The record, written bytewise at the approved offsets. The
