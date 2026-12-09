@@ -55,8 +55,8 @@ pub use dicomweb::{
     ExpectedInstanceIdentity, RemoteOverlayEnvelopeError, SeriesSource, SourceBatch, SourceError,
     SourceResponse, SourceResponseKind, SourceResponseLimits, VIDEO_INSTANCE_LIMITS,
     VIDEO_RESPONSE_DECODED_MAX, VIDEO_RESPONSE_ENCODED_MAX, VideoComposeError,
-    VideoInstanceRequest, VideoResponseRepresentation, compose_video_instance, is_valid_uid,
-    requested_instance_identity,
+    VideoInstanceRequest, VideoResponseRepresentation, compose_video_instance, instance_identity,
+    is_valid_uid, requested_instance_identity,
 };
 pub use display_aspect::{
     DisplayAspectSource, DisplayAspectStatus, FrameDisplayAspect, frame_display_aspect,

@@ -315,6 +315,30 @@ pub enum RemoteOverlayEnvelopeError {
     TransferSyntax,
 }
 
+/// Reads a parsed instance's own identity triple, F-299.
+///
+/// The parsed StudyInstanceUID, SeriesInstanceUID, and SOPInstanceUID must
+/// each be present with the UI VR and exactly one value, survive the
+/// PS3.5 6.2 one-NULL pad rule and the PS3.5 9.1 syntax rule. This is the
+/// one reading rule [`requested_instance_identity`] also applies, for a
+/// caller that has no requested triple, such as a Part 10 object fetched by
+/// URL.
+///
+/// # Errors
+///
+/// Returns [`ExpectedIdentityError::InvalidValue`] for any absent, wrongly
+/// typed, wrongly multiplied, or syntactically invalid member. No payload
+/// value is echoed.
+pub fn instance_identity(
+    object: &DefaultDicomObject,
+) -> Result<ExpectedInstanceIdentity, ExpectedIdentityError> {
+    Ok(ExpectedInstanceIdentity {
+        study_uid: instance_uid_text(object, TAG_STUDY_INSTANCE_UID)?,
+        series_uid: instance_uid_text(object, TAG_SERIES_INSTANCE_UID)?,
+        instance_uid: instance_uid_text(object, TAG_SOP_INSTANCE_UID)?,
+    })
+}
+
 /// Validates a parsed instance's identity against the requested triple.
 ///
 /// The parsed StudyInstanceUID, SeriesInstanceUID, and SOPInstanceUID must
@@ -333,20 +357,11 @@ pub fn requested_instance_identity(
     object: &DefaultDicomObject,
     expected: &ExpectedInstanceIdentity,
 ) -> Result<ExpectedInstanceIdentity, ExpectedIdentityError> {
-    let study_uid = instance_uid_text(object, TAG_STUDY_INSTANCE_UID)?;
-    let series_uid = instance_uid_text(object, TAG_SERIES_INSTANCE_UID)?;
-    let instance_uid = instance_uid_text(object, TAG_SOP_INSTANCE_UID)?;
-    if study_uid != expected.study_uid
-        || series_uid != expected.series_uid
-        || instance_uid != expected.instance_uid
-    {
+    let parsed = instance_identity(object)?;
+    if parsed != *expected {
         return Err(ExpectedIdentityError::InvalidValue);
     }
-    Ok(ExpectedInstanceIdentity {
-        study_uid,
-        series_uid,
-        instance_uid,
-    })
+    Ok(parsed)
 }
 
 /// The approved 32 MiB encoded-response cap of the DICOMweb video
@@ -592,11 +607,13 @@ impl DicomwebSource {
     /// # Errors
     ///
     /// Returns [`SourceError::UnsupportedRepresentation`] unless `kind` is
-    /// [`SourceResponseKind::QidoJson`] or [`SourceResponseKind::WadoRsInstances`].
+    /// [`SourceResponseKind::QidoJson`], [`SourceResponseKind::WadoUriPart10`]
+    /// or [`SourceResponseKind::WadoRsInstances`].
     /// Returns [`SourceError::SizeLimit`] when the encoded body, decoded data
     /// sets, or part count exceed the supplied limits, and
     /// [`SourceError::InvalidPart10`] with the failing part index for
-    /// structural Part 10 failures.
+    /// structural Part 10 failures. A WADO-URI body is one Part 10 object,
+    /// PS3.10 7.1, preamble and `DICM` included, so its failures name part 0.
     pub fn consume_borrowed(
         &self,
         raw: &[u8],
@@ -610,6 +627,17 @@ impl DicomwebSource {
             SourceResponseKind::QidoJson => {
                 parse_qido_json(raw, Some(limits.max_rows)).map(SourceBatch::Query)
             }
+            SourceResponseKind::WadoUriPart10 => parse_part10_with_limits(
+                raw,
+                &ParseLimits {
+                    decoded_dataset_max: limits.decoded_max,
+                },
+            )
+            .map(|object| SourceBatch::Instances(vec![object]))
+            .map_err(|error| match error {
+                ParseError::SizeLimit => SourceError::SizeLimit,
+                error => SourceError::InvalidPart10 { part: 0, error },
+            }),
             SourceResponseKind::WadoRsInstances { boundary } => {
                 let parts = parse_multipart(raw, boundary, Some(limits.max_parts))?;
                 let mut instances = Vec::with_capacity(parts.len());

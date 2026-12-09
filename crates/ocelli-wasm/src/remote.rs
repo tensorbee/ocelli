@@ -78,8 +78,8 @@ use ocelli_dicom::{
     SourceResponseKind, SourceResponseLimits, Tag, VR, first_usable_window_index,
     frame_display_aspect, frame_has_modality_lut_sequence, frame_presentation_mask, frame_rescale,
     frame_voi_function, frame_window_slots, group_has, has_icc_profile, icc_profile,
-    metadata_rows_json_parsed_with_pixel_lengths, palette_color_lut, project_metadata,
-    requested_instance_identity,
+    instance_identity, metadata_rows_json_parsed_with_pixel_lengths, palette_color_lut,
+    project_metadata, requested_instance_identity,
 };
 #[cfg(any(test, not(target_arch = "wasm32")))]
 use ocelli_dicom::{
@@ -728,30 +728,113 @@ impl StagedDecode {
         }
         let expected = ExpectedInstanceIdentity::try_new(study, series, instance)
             .map_err(|_| RemoteError::WrongUid)?;
-        let declared_len = usize::try_from(len).map_err(|_| RemoteError::Staged)?;
-        {
-            if self.staged.is_some() {
-                return Err(RemoteError::Staged);
-            }
-            let slot = self.slot.as_ref().ok_or(RemoteError::Staged)?;
-            if ticket == 0 || ticket != slot.ticket {
-                return Err(RemoteError::Staged);
-            }
-            if declared_len != slot.body.len() {
-                return Err(RemoteError::Staged);
-            }
-        }
-        let body = match self.slot.as_ref() {
-            Some(slot) => slot.body.as_slice(),
-            None => return Err(RemoteError::Staged),
-        };
+        let body = self.admitted_body(ticket, len)?;
         let kind = SourceResponseKind::WadoRsInstances {
             boundary: boundary.to_owned(),
         };
         let mut parse_count = 0_u32;
-        let mut parsed = parse_bounded(body, &kind, &mut parse_count)?;
+        let parsed = parse_bounded(body, &kind, &mut parse_count)?;
+        requested_instance_identity(parsed.object(), &expected)
+            .map_err(|_| RemoteError::WrongUid)?;
+        self.stage_parsed(parsed, expected, parse_count)
+    }
+
+    /// F-299. Parse the outstanding body once as one WADO-URI Part 10
+    /// object, PS3.10 7.1, and stage the instance.
+    ///
+    /// The body is the whole file, preamble and `DICM` included, with no
+    /// multipart wrapper, so this is a second entry point beside
+    /// [`Self::stage_body`] and neither sniffs the other's shape. Three empty
+    /// strings take the identity triple from the file through
+    /// [`instance_identity`], the one reading rule. Three non-empty strings
+    /// are proven equal to the file's triple, as `stage_body` proves them.
+    /// Any other mix is refused before the parse. Every line after the
+    /// identity is [`Self::stage_parsed`], shared with `stage_body`.
+    ///
+    /// Returns the image declared frame count, or 1 for a kept waveform.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::Staged`] for the slot-state refusals,
+    /// [`RemoteError::WrongUid`] for a partial or malformed requested
+    /// triple, an identity mismatch, or a file whose own triple is not
+    /// readable, [`RemoteError::NotPart10`] for a body that is not one
+    /// readable bounded Part 10 object, [`RemoteError::TooLarge`] past a
+    /// declared cap, and [`RemoteError::Attribute`] for image attributes this
+    /// route cannot resolve.
+    pub fn stage_part10(
+        &mut self,
+        ticket: u32,
+        len: u32,
+        study: &str,
+        series: &str,
+        instance: &str,
+    ) -> Result<u32, RemoteError> {
+        if let Some(staged) = self.staged.as_mut().and_then(StagedSource::image_mut) {
+            staged.aspect_ready = false;
+        }
+        let requested = match (study.is_empty(), series.is_empty(), instance.is_empty()) {
+            (true, true, true) => None,
+            (false, false, false) => Some(
+                ExpectedInstanceIdentity::try_new(study, series, instance)
+                    .map_err(|_| RemoteError::WrongUid)?,
+            ),
+            _ => return Err(RemoteError::WrongUid),
+        };
+        let body = self.admitted_body(ticket, len)?;
+        let mut parse_count = 0_u32;
+        let parsed = parse_bounded(body, &SourceResponseKind::WadoUriPart10, &mut parse_count)?;
+        let expected = match requested {
+            Some(requested) => requested_instance_identity(parsed.object(), &requested),
+            None => instance_identity(parsed.object()),
+        }
+        .map_err(|_| RemoteError::WrongUid)?;
+        self.stage_parsed(parsed, expected, parse_count)
+    }
+
+    /// F-299. The staged source's identity triple, the file's own when
+    /// [`Self::stage_part10`] read it from the file.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::NotStaged`] when no source is staged.
+    pub fn staged_identity(&self) -> Result<&ExpectedInstanceIdentity, RemoteError> {
+        match &self.staged {
+            Some(StagedSource::Image(image)) => Ok(&image.expected),
+            Some(StagedSource::Waveform(waveform)) => Ok(&waveform.expected),
+            None => Err(RemoteError::NotStaged),
+        }
+    }
+
+    /// The outstanding body, when `ticket` and `len` name it and nothing is
+    /// staged. The slot-state refusals of both stage entry points, which
+    /// change nothing.
+    fn admitted_body(&self, ticket: u32, len: u32) -> Result<&[u8], RemoteError> {
+        let declared_len = usize::try_from(len).map_err(|_| RemoteError::Staged)?;
+        if self.staged.is_some() {
+            return Err(RemoteError::Staged);
+        }
+        let slot = self.slot.as_ref().ok_or(RemoteError::Staged)?;
+        if ticket == 0 || ticket != slot.ticket || declared_len != slot.body.len() {
+            return Err(RemoteError::Staged);
+        }
+        Ok(slot.body.as_slice())
+    }
+
+    /// Stage one parsed instance whose identity is already proven.
+    ///
+    /// The post-parse tail both stage entry points share, so the two routes
+    /// resolve, pre-size and keep an instance identically. A waveform keeps
+    /// its record and releases the slot. An image resolves its attributes,
+    /// copies its frame bytes out and empties the kept parse's Pixel Data.
+    /// A refusal here leaves any previous state exactly as it was.
+    fn stage_parsed(
+        &mut self,
+        mut parsed: ParsedDicom,
+        expected: ExpectedInstanceIdentity,
+        parse_count: u32,
+    ) -> Result<u32, RemoteError> {
         let object = parsed.object();
-        requested_instance_identity(object, &expected).map_err(|_| RemoteError::WrongUid)?;
         if remote_waveform::is_waveform(object) {
             #[cfg(not(target_arch = "wasm32"))]
             let waveform = remote_waveform::prepare(object, expected, parse_count);
@@ -760,7 +843,6 @@ impl StagedDecode {
                 parsed: Some(Box::new(parsed)),
                 expected,
             };
-            drop(kind);
             self.slot = None;
             #[cfg(not(target_arch = "wasm32"))]
             let waveform = waveform?;
@@ -2289,6 +2371,17 @@ fn put_parse_count(facts: &mut [u8; FACTS_BYTES], parse_count: u32) {
     put_u32(facts, facts::PARSE_COUNT, parse_count);
 }
 
+/// F-299. One staged identity on the wire: study, series and instance
+/// joined by `\`, PS3.5 6.2's value delimiter, which PS3.5 9.1 keeps out
+/// of every UID, so the three split back unambiguously.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn identity_wire(identity: &ExpectedInstanceIdentity) -> String {
+    format!(
+        "{}\\{}\\{}",
+        identity.study_uid, identity.series_uid, identity.instance_uid
+    )
+}
+
 const fn next_nonzero(current: u32) -> u32 {
     let next = current.wrapping_add(1);
     if next == 0 { 1 } else { next }
@@ -2357,6 +2450,29 @@ mod exports {
         instance: &str,
     ) -> Result<u32, String> {
         with(|staged| staged.stage_body(ticket, len, boundary, study, series, instance))
+            .ok_or_else(|| refused(RemoteError::Staged))?
+            .map_err(refused)
+    }
+
+    /// F-299. Stage the outstanding body as one WADO-URI Part 10 object.
+    /// Three empty strings take the identity from the file.
+    #[wasm_bindgen(js_name = stage_part10)]
+    pub fn stage_part10(
+        ticket: u32,
+        len: u32,
+        study: &str,
+        series: &str,
+        instance: &str,
+    ) -> Result<u32, String> {
+        with(|staged| staged.stage_part10(ticket, len, study, series, instance))
+            .ok_or_else(|| refused(RemoteError::Staged))?
+            .map_err(refused)
+    }
+
+    /// F-299. The staged triple, study, series and instance joined by `\`.
+    #[wasm_bindgen(js_name = staged_identity)]
+    pub fn staged_identity() -> Result<String, String> {
+        with(|staged| staged.staged_identity().map(super::identity_wire))
             .ok_or_else(|| refused(RemoteError::Staged))?
             .map_err(refused)
     }
@@ -2559,6 +2675,28 @@ mod exports {
     #[wasm_bindgen(js_name = release_metadata)]
     pub fn release_metadata() -> u32 {
         with(|staged| staged.release_metadata()).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod identity_wire_tests {
+    use super::*;
+
+    /// F-299. PS3.5 6.2: the backslash is the value delimiter and no UID,
+    /// PS3.5 9.1, contains one, so the wire splits into exactly the triple.
+    #[test]
+    fn the_staged_identity_wire_is_the_triple_joined_by_backslash() {
+        let identity = ExpectedInstanceIdentity::try_new("2.25.1", "2.25.22", "2.25.333");
+        assert!(identity.is_ok(), "a well-formed triple");
+        let Ok(identity) = identity else {
+            return;
+        };
+        let wire = identity_wire(&identity);
+        assert_eq!(wire, "2.25.1\\2.25.22\\2.25.333");
+        assert_eq!(
+            wire.split('\\').collect::<Vec<_>>(),
+            ["2.25.1", "2.25.22", "2.25.333"]
+        );
     }
 }
 

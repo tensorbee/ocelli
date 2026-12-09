@@ -2755,3 +2755,279 @@ fn a_colour_sample_buffer_past_the_cap_refuses_too_large() {
     assert_eq!(RemoteError::TooLarge.code(), "too-large");
     assert_eq!(route.stage_kind(), Err(RemoteError::Staged));
 }
+
+// F-299. Part 10 by URL, the Rust half. `stage_part10` admits one WADO-URI
+// Part 10 object, PS3.10 7.1, preamble and `DICM` included, with no
+// multipart wrapper, and reads the identity from the file when the caller
+// passes none.
+
+/// A 4 by 3 unsigned 16-bit CT, PS3.3 C.7.6.3: Columns 4, Rows 3, stored
+/// values 0 to 11, Rescale Slope 1 and Intercept -1024, both exact in f32,
+/// so each transferred sample is the stored value minus 1024.
+fn f299_ct_instance() -> Vec<u8> {
+    let stored = (0_u16..12).flat_map(u16::to_le_bytes).collect();
+    flat_instance(
+        &[
+            text(8, 0x16, "UI", SOP),
+            text(8, 0x18, "UI", INSTANCE),
+            text(8, 0x60, "CS", "CT"),
+            text(0x20, 0x0d, "UI", STUDY),
+            text(0x20, 0x0e, "UI", SERIES),
+            us(2, 1),
+            text(0x28, 4, "CS", "MONOCHROME2"),
+            text(0x28, 8, "IS", "1"),
+            us(0x10, 3),
+            us(0x11, 4),
+            us(0x100, 16),
+            us(0x101, 16),
+            us(0x102, 15),
+            us(0x103, 0),
+            text(0x28, 0x1050, "DS", "40"),
+            text(0x28, 0x1051, "DS", "400"),
+            text(0x28, 0x1052, "DS", "-1024"),
+            text(0x28, 0x1053, "DS", "1"),
+            el(0x7fe0, 0x10, "OW", stored),
+        ]
+        .concat(),
+    )
+}
+
+/// Allocate, fill and ticket one body. Answers the ticket and the length.
+fn f299_fill(route: &mut StagedDecode, body: &[u8]) -> (u32, u32) {
+    let len = u32::try_from(body.len()).unwrap_or_else(|_| unreachable!("tiny body"));
+    let address = route.alloc(len);
+    assert_ne!(address, 0, "admit a small synthetic body before any write");
+    let ticket = route.bulk_ticket();
+    route
+        .bulk_mut(address)
+        .unwrap_or_else(|| unreachable!("admitted slot"))
+        .copy_from_slice(body);
+    (ticket, len)
+}
+
+/// AC4. Three empty strings take the triple from the file. The staged
+/// identity is the file's, and frame 0 decodes 4 * 3 = 12 samples of four
+/// bytes each, 48 bytes, equal sample for sample and fact for fact to the
+/// same object staged through `stage_body` in a multipart wrapper.
+#[test]
+fn f299_stage_part10_reads_the_file_identity_and_decodes_as_stage_body() {
+    let file = f299_ct_instance();
+    let mut by_url = StagedDecode::new();
+    assert_eq!(
+        by_url.staged_identity().map_err(|error| error.code()).err(),
+        Some("not-staged")
+    );
+    let (ticket, len) = f299_fill(&mut by_url, &file);
+    assert_eq!(by_url.stage_part10(ticket, len, "", "", ""), Ok(1));
+    let identity = by_url.staged_identity();
+    assert!(identity.is_ok(), "a staged instance has an identity");
+    let Ok(identity) = identity else {
+        return;
+    };
+    assert_eq!(
+        (
+            identity.study_uid.as_str(),
+            identity.series_uid.as_str(),
+            identity.instance_uid.as_str()
+        ),
+        (STUDY, SERIES, INSTANCE)
+    );
+    assert_eq!(by_url.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(48));
+    assert_eq!(by_url.parse_count(), 1);
+    let expected: Vec<u8> = (0_u16..12)
+        .map(|stored| f32::from(stored) - 1024.0)
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    assert_eq!(by_url.samples(), expected.as_slice());
+
+    let mut by_multipart = StagedDecode::new();
+    let (ticket, len) = f299_fill(&mut by_multipart, &multipart(file));
+    assert_eq!(
+        by_multipart.stage_body(ticket, len, BOUNDARY, STUDY, SERIES, INSTANCE),
+        Ok(1)
+    );
+    assert_eq!(
+        by_multipart.decode_staged(0, STUDY, SERIES, INSTANCE),
+        Ok(48)
+    );
+    assert_eq!(by_url.samples(), by_multipart.samples());
+    assert_eq!(by_url.facts(), by_multipart.facts());
+}
+
+/// AC5. The right triple stages. One wrong, well-formed UID refuses
+/// `wrong-uid` after the parse, leaves the slot ticketed and nothing
+/// staged, so a retry on the same slot stages. A partial triple refuses
+/// `wrong-uid` before any parse: over bytes that are not Part 10 the parse
+/// would have answered `not-part10`, and over a valid file a partial triple
+/// read as "take it from the file" would have staged.
+#[test]
+fn f299_stage_part10_proves_a_supplied_triple_and_refuses_a_partial_one() {
+    let file = f299_ct_instance();
+
+    let mut route = StagedDecode::new();
+    let (ticket, len) = f299_fill(&mut route, &file);
+    assert_eq!(
+        route.stage_part10(ticket, len, STUDY, SERIES, INSTANCE),
+        Ok(1)
+    );
+
+    let mut route = StagedDecode::new();
+    let (ticket, len) = f299_fill(&mut route, &file);
+    let wrong = "2.25.2029999";
+    assert_ne!(wrong, INSTANCE, "the expected UID must actually differ");
+    assert_eq!(
+        route
+            .stage_part10(ticket, len, STUDY, SERIES, wrong)
+            .map_err(|error| error.code()),
+        Err("wrong-uid")
+    );
+    assert_eq!(route.bulk_ticket(), ticket, "the slot stays ticketed");
+    assert_eq!(
+        route.stage_kind().map_err(|error| error.code()),
+        Err("staged"),
+        "nothing is staged"
+    );
+    assert_eq!(
+        route.staged_identity().map_err(|error| error.code()).err(),
+        Some("not-staged")
+    );
+    assert_eq!(route.stage_part10(ticket, len, "", "", ""), Ok(1));
+
+    for (study, series, instance) in [
+        ("", SERIES, INSTANCE),
+        (STUDY, "", INSTANCE),
+        (STUDY, SERIES, ""),
+    ] {
+        let mut route = StagedDecode::new();
+        let (ticket, len) = f299_fill(&mut route, &file);
+        assert_eq!(
+            route
+                .stage_part10(ticket, len, study, series, instance)
+                .map_err(|error| error.code()),
+            Err("wrong-uid"),
+            "a partial triple over a valid file"
+        );
+        let mut route = StagedDecode::new();
+        let (ticket, len) = f299_fill(&mut route, b"not a Part 10 body");
+        assert_eq!(
+            route
+                .stage_part10(ticket, len, study, series, instance)
+                .map_err(|error| error.code()),
+            Err("wrong-uid"),
+            "a partial triple refuses before the parse"
+        );
+    }
+}
+
+/// AC6. Two entry points, two contracts. A multipart body to
+/// `stage_part10` and a Part 10 body to `stage_body` each refuse
+/// `not-part10`, and so does a file with no 128-byte preamble and no
+/// `DICM`, PS3.10 7.1.
+#[test]
+fn f299_each_entry_point_refuses_the_other_body_shape() {
+    let file = f299_ct_instance();
+
+    let mut route = StagedDecode::new();
+    let (ticket, len) = f299_fill(&mut route, &multipart(file.clone()));
+    assert_eq!(
+        route
+            .stage_part10(ticket, len, "", "", "")
+            .map_err(|error| error.code()),
+        Err("not-part10")
+    );
+
+    let mut route = StagedDecode::new();
+    let (ticket, len) = f299_fill(&mut route, &file);
+    assert_eq!(
+        route
+            .stage_body(ticket, len, BOUNDARY, STUDY, SERIES, INSTANCE)
+            .map_err(|error| error.code()),
+        Err("not-part10")
+    );
+
+    let bare = file
+        .get(132..)
+        .unwrap_or_else(|| unreachable!("the file is longer than its prefix"));
+    let mut route = StagedDecode::new();
+    let (ticket, len) = f299_fill(&mut route, bare);
+    assert_eq!(
+        route
+            .stage_part10(ticket, len, "", "", "")
+            .map_err(|error| error.code()),
+        Err("not-part10")
+    );
+}
+
+/// AC7. Float Pixel Data (7FE0,0008), PS3.3 C.7.6.3.1.1 and C.7.6.24, is
+/// the only pixel element: 4 by 3 OF values, 32-bit IEEE floats. This route
+/// decodes (7FE0,0010) Pixel Data only, so the stage refuses `attribute`
+/// and nothing is staged to draw, never a silent black frame. The control
+/// carries the same image attributes with the 4 by 3 frame as 16-bit
+/// (7FE0,0010) Pixel Data instead and stages, so the refusal is the pixel
+/// element's and not a missing image attribute's.
+#[test]
+fn f299_float_pixel_data_alone_refuses_attribute() {
+    fn float_instance(pixel: Vec<u8>) -> Vec<u8> {
+        flat_instance(
+            &[
+                text(8, 0x16, "UI", SOP),
+                text(8, 0x18, "UI", INSTANCE),
+                text(8, 0x60, "CS", "CT"),
+                text(0x20, 0x0d, "UI", STUDY),
+                text(0x20, 0x0e, "UI", SERIES),
+                us(2, 1),
+                text(0x28, 4, "CS", "MONOCHROME2"),
+                text(0x28, 8, "IS", "1"),
+                us(0x10, 3),
+                us(0x11, 4),
+                us(0x100, 16),
+                us(0x101, 16),
+                us(0x102, 15),
+                us(0x103, 0),
+                text(0x28, 0x1052, "DS", "0"),
+                text(0x28, 0x1053, "DS", "1"),
+                pixel,
+            ]
+            .concat(),
+        )
+    }
+    let floats: Vec<u8> = (0_u16..12)
+        .map(f32::from)
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let mut of = Vec::new();
+    of.extend(0x7fe0_u16.to_le_bytes());
+    of.extend(0x0008_u16.to_le_bytes());
+    of.extend(b"OF");
+    of.extend([0, 0]);
+    of.extend(
+        u32::try_from(floats.len())
+            .unwrap_or_else(|_| unreachable!("tiny value"))
+            .to_le_bytes(),
+    );
+    of.extend(floats);
+
+    let control = float_instance(el(
+        0x7fe0,
+        0x10,
+        "OW",
+        (0_u16..12).flat_map(u16::to_le_bytes).collect(),
+    ));
+    let mut route = StagedDecode::new();
+    let (ticket, len) = f299_fill(&mut route, &control);
+    assert_eq!(route.stage_part10(ticket, len, "", "", ""), Ok(1));
+
+    let mut route = StagedDecode::new();
+    let (ticket, len) = f299_fill(&mut route, &float_instance(of));
+    assert_eq!(
+        route
+            .stage_part10(ticket, len, "", "", "")
+            .map_err(|error| error.code()),
+        Err("attribute")
+    );
+    assert_eq!(
+        route.stage_kind().map_err(|error| error.code()),
+        Err("staged")
+    );
+    assert!(route.samples().is_empty(), "nothing to draw");
+}

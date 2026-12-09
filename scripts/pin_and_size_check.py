@@ -106,7 +106,9 @@ VOLUME_PKG = ROOT / "crates" / "ocelli-wasm" / "pkg-volume"
 # JSON's address and its release after the worker's copy out. F-247 adds the
 # presentation mask's two: the wire buffer's address, reserved at the
 # first masked decode of the staged instance, and the last decode's wire
-# length, 0 for an unmasked frame.
+# length, 0 for an unmasked frame. F-299 adds Part 10 by URL's two: the
+# stage of one whole Part 10 object and the staged identity triple the
+# worker reads back when the file supplied it.
 DECODE_EXPORTS = (
     "install_panic_hook",
     "ocelli_version",
@@ -117,6 +119,8 @@ DECODE_EXPORTS = (
     "release_metadata",
     "mask_ptr",
     "mask_len",
+    "stage_part10",
+    "staged_identity",
 )
 DECODE_ABSENT = ("attachOffscreenCanvas",)
 RITK_VENDOR = ROOT / "vendor" / "ritk-codecs-0.6.0"

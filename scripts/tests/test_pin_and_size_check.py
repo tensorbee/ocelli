@@ -430,6 +430,7 @@ class DecodeExports(unittest.TestCase):
         # F-249 plan Approach step 7 and AC14: the three metadata exports
         # join the panic surface. F-247's AC24 write set: the presentation
         # mask's two exports join beside them, and nothing else changes.
+        # F-299 AC15: Part 10 by URL's two join last, and nothing else.
         self.assertEqual(
             pin_and_size_check.DECODE_EXPORTS,
             (
@@ -442,8 +443,26 @@ class DecodeExports(unittest.TestCase):
                 "release_metadata",
                 "mask_ptr",
                 "mask_len",
+                "stage_part10",
+                "staged_identity",
             ),
         )
+
+    def test_a_missing_part10_by_url_export_is_refused(self):
+        # F-299 AC15. Each of the two is refused alone when the bindings
+        # omit it while every other decode export is present.
+        for missing in ("stage_part10", "staged_identity"):
+            names = [
+                name for name in pin_and_size_check.DECODE_EXPORTS
+                if name != missing
+            ]
+            text = "\n".join(
+                f"export function {name}(): void;" for name in names)
+            with tempfile.TemporaryDirectory() as directory:
+                package = self.bindings(directory, text)
+                problems = pin_and_size_check.check_decode_exports(package)
+            self.assertEqual(
+                problems, [f"decode bindings do not export {missing}"])
 
     def test_a_missing_metadata_export_is_refused(self):
         for missing in ("metadata", "metadata_ptr", "release_metadata"):

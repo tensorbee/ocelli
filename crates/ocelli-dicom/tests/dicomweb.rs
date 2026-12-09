@@ -848,17 +848,23 @@ fn f245_source_unsupported_kinds_never_fall_back() {
         max_parts: 1,
         max_rows: 0,
     };
-    let kinds = [
-        SourceResponseKind::WadoUriPart10,
-        SourceResponseKind::WadoRsFrames {
-            boundary: String::from("f245"),
-            media_type: String::from("application/octet-stream"),
-        },
-    ];
+    // F-299 admits WadoUriPart10 through the bounded parse, so the frames
+    // kind is the one borrowed representation left without an arm. The
+    // admitted kind must refuse these bytes as Part 10, never fall back.
+    let kinds = [SourceResponseKind::WadoRsFrames {
+        boundary: String::from("f245"),
+        media_type: String::from("application/octet-stream"),
+    }];
     for kind in kinds.iter() {
         let result = DicomwebSource.consume_borrowed(raw, kind, &limits);
         assert_eq!(result.err(), Some(SourceError::UnsupportedRepresentation));
     }
+    let admitted =
+        DicomwebSource.consume_borrowed(raw, &SourceResponseKind::WadoUriPart10, &limits);
+    assert!(matches!(
+        admitted,
+        Err(SourceError::InvalidPart10 { part: 0, .. })
+    ));
 }
 
 // F-241 shared native expected-identity controls. The identity UIDs are
