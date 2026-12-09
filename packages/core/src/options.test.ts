@@ -127,7 +127,7 @@ const frameMeta: FrameCommitMeta = {
 };
 
 function optionTypeNames(): string[] {
-  const found = new Set<string>(["FrameCommitMeta", "RenderedSecondaryCapture"]);
+  const found = new Set<string>(["FrameCommitMeta", "RenderedSecondaryCapture", "StackFrameKey"]);
   const pattern = /export (?:interface|type) ([A-Za-z]*(?:Options|Request))\b/g;
   for (const name of readdirSync(SRC)) {
     if (!name.endsWith(".ts") || name.endsWith(".test.ts")) {

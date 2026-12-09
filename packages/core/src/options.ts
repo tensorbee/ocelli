@@ -8,7 +8,7 @@
 
 import { OcelliError } from "./ocelli-error.js";
 import type { DicomwebProviderOptions } from "./dicomweb-viewer.js";
-import type { FrameCommitMeta } from "./bulk.js";
+import type { FrameCommitMeta, StackFrameKey } from "./bulk.js";
 import type { CursorControllerOptions } from "./cursor.js";
 import type {
   DicomwebBoundedDeliveryOptions,
@@ -215,6 +215,15 @@ type MissingResidentFrame = Exclude<
 >;
 const residentFrameComplete: [MissingResidentFrame] extends [never] ? true : never = true;
 
+export const STACK_FRAME_KEY_KEYS = [
+  "series",
+  "instance",
+  "frame",
+] as const satisfies readonly (keyof StackFrameKey)[];
+
+type MissingStackFrameKey = Exclude<keyof StackFrameKey, (typeof STACK_FRAME_KEY_KEYS)[number]>;
+const stackFrameKeyComplete: [MissingStackFrameKey] extends [never] ? true : never = true;
+
 export const VIDEO_SOURCE_OPTION_KEYS = [
   "canvas",
   "moduleUrl",
@@ -265,6 +274,7 @@ export const OPTION_LISTS_COMPLETE =
   renderedSecondaryCaptureComplete &&
   frameCommitComplete &&
   residentFrameComplete &&
+  stackFrameKeyComplete &&
   videoSourceComplete &&
   videoDicomwebRequestComplete;
 
@@ -282,6 +292,7 @@ export const OPTION_KEY_LISTS: Readonly<Record<string, readonly string[]>> = {
   RenderedSecondaryCapture: RENDERED_SECONDARY_CAPTURE_KEYS,
   FrameCommitMeta: FRAME_COMMIT_META_KEYS,
   ResidentFrameRequest: RESIDENT_FRAME_REQUEST_KEYS,
+  StackFrameKey: STACK_FRAME_KEY_KEYS,
   VideoSourceOptions: VIDEO_SOURCE_OPTION_KEYS,
   VideoDicomwebRequest: VIDEO_DICOMWEB_REQUEST_KEYS,
 };

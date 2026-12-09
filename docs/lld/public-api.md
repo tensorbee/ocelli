@@ -135,7 +135,8 @@ An options object in `@ocelli/core` refuses a key it does not declare.
 
 **The in-scope rule.** Every exported interface or type alias in
 `packages/core/src` whose name ends in `Options` or `Request`, plus
-`FrameCommitMeta`. `OPTION_KEY_LISTS` maps these eleven names to their keys:
+`FrameCommitMeta`, `RenderedSecondaryCapture` and `StackFrameKey`.
+`OPTION_KEY_LISTS` maps these fifteen names to their keys:
 
 | Type | Checked by |
 |------|------------|
@@ -149,9 +150,19 @@ An options object in `@ocelli/core` refuses a key it does not declare.
 | `KeyObjectRequest` | `writeKeyObject` |
 | `SecondaryCaptureRequest` | `writeSecondaryCapture` |
 | `FrameCommitMeta` | `writeFrame` with a ticketed sink, and `acceptTransferredFrame` |
-| `ResidentFrameRequest` | `frameResident` |
+| `ResidentFrameRequest` | `frameResident` and `showResident` |
+| `RenderedSecondaryCapture` | `writeRenderedSecondaryCapture` |
+| `StackFrameKey` | `releaseFrame` |
+| `VideoSourceOptions` | `loadVideo` |
 
-Records such as `HandoffMeta`, `StackFrameKey` and `PackedCommand` are not
+`VideoDicomwebRequest` is the fifteenth name, and the video routes refuse its
+unknown keys through their own normalizer instead: `openDicomweb` rejects
+with `VideoError` code 0 and `loadVideo` rejects with
+`VideoControlRefused("dicomweb")`.
+
+`writeStack` does not check its `StackFrameKey` records, so a key with an
+extra field installs there and `releaseFrame` refuses the same object with
+`UnknownOption`. Records such as `HandoffMeta` and `PackedCommand` are not
 checked.
 
 **What is refused.** An own key from `Reflect.ownKeys`, string or symbol, that
@@ -169,7 +180,7 @@ An array gets the generic message. The keys of
 that path as the owner.
 
 The refusal comes before any fetch, allocation or write. The three QIDO
-searches reject their promise rather than throw synchronously.
+searches and `loadVideo` reject their promise rather than throw synchronously.
 `writeKeyObject` and `writeSecondaryCapture` return `null` for content they
 cannot write, and still throw `UnknownOption` for an unknown key.
 `docs/lld/errors.md`, "Shell errors are a second namespace", lists every

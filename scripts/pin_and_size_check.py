@@ -991,6 +991,8 @@ VOLUME_EXPORTS = (
     "frame_resident",
     "show_resident",
     "release_series",
+    # F-302's one-frame release, beside the series release.
+    "release_frame",
     "request_frame_pressure",
     "content_id",
     "drain_events",

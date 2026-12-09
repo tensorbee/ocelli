@@ -11,6 +11,8 @@
  * series only, one `cache.released` per series that held frames, a series
  * with nothing cached emits no event, and a release that crosses a
  * pressure band pushes `cache.pressure` after `cache.released`.
+ * {@link releaseFrame} releases one frame, F-302, with no `cache.released`
+ * and only a band crossing's `cache.pressure`.
  *
  * Every argument is validated before any export call. A bad number is an
  * `OcelliError` `InvalidValue` and an unknown option key is `UnknownOption`,
@@ -18,8 +20,13 @@
  * {@link showResident}'s `CommitRefused`, thrown from the session's answer.
  */
 
+import type { StackFrameKey } from "./bulk.js";
 import { OcelliError } from "./ocelli-error.js";
-import { RESIDENT_FRAME_REQUEST_KEYS, refuseUnknownOptions } from "./options.js";
+import {
+  RESIDENT_FRAME_REQUEST_KEYS,
+  STACK_FRAME_KEY_KEYS,
+  refuseUnknownOptions,
+} from "./options.js";
 
 /** The session exports this file drives. All of them are new in F-231. */
 export interface FrameCacheExports {
@@ -39,6 +46,7 @@ export interface FrameCacheExports {
     rows: number,
   ): number;
   release_series(series: bigint): number;
+  release_frame(series: bigint, instance: number, frame: number): number;
   request_frame_pressure(): number;
 }
 
@@ -148,6 +156,20 @@ export function showResident(
 /** Release every cached frame of `series` and return the frame count. */
 export function releaseSeries(wasm: FrameCacheExports, series: bigint): number {
   return wasm.release_series(u64(series, "series"));
+}
+
+/**
+ * Release the one cached frame under `key`. Returns `true` when the frame
+ * was held and `false` when it was not, so a repeat is a no-op. The
+ * displayed frame stays. No `cache.released` reports the caller's own act,
+ * and a release that crosses a pressure band pushes `cache.pressure`.
+ */
+export function releaseFrame(wasm: FrameCacheExports, key: StackFrameKey): boolean {
+  refuseUnknownOptions("StackFrameKey", key, STACK_FRAME_KEY_KEYS);
+  const series = u64(key.series, "series");
+  const instance = u32(key.instance, "instance");
+  const frame = u32(key.frame, "frame");
+  return wasm.release_frame(series, instance, frame) === 1;
 }
 
 /**

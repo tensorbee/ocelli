@@ -37,6 +37,7 @@ const PUBLISHED: readonly string[] = [
   "writeStack",
   // ./frame-cache.js, F-231
   "frameResident",
+  "releaseFrame",
   "releaseSeries",
   "releaseStudy",
   "requestFramePressure",

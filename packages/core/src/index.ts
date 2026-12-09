@@ -282,6 +282,7 @@ export type { ElementSeam, SeamEvent } from "./seam.js";
 
 export {
   frameResident,
+  releaseFrame,
   releaseSeries,
   releaseStudy,
   requestFramePressure,

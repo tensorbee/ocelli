@@ -835,6 +835,21 @@ impl Session {
         released
     }
 
+    /// Release one cached frame. The displayed frame is outside the cache
+    /// and stays.
+    ///
+    /// Returns 1 when the frame was held and 0 when it was not. The release
+    /// is the caller's own act, so no `Released` event reports it, and a
+    /// pressure reading is pushed only when the band changed.
+    pub fn release_frame(&mut self, series: u64, instance: u32, frame: u32) -> u32 {
+        let key = FrameKey::new(SeriesId(series), instance, frame);
+        if self.frames.remove(&key).is_none() {
+            return 0;
+        }
+        self.emit_band();
+        1
+    }
+
     /// Push one pressure reading on demand. F-034: a requested reading uses
     /// the pressure event too. Returns 1.
     pub fn request_frame_pressure(&mut self) -> u32 {
@@ -2151,6 +2166,12 @@ pub(crate) mod bind {
     #[wasm_bindgen(js_name = release_series)]
     pub fn release_series(series: u64) -> u32 {
         with_session(|session| session.release_series(series)).unwrap_or(0)
+    }
+
+    /// Release one cached frame. 1 when it was held, 0 when it was not.
+    #[wasm_bindgen(js_name = release_frame)]
+    pub fn release_frame(series: u64, instance: u32, frame: u32) -> u32 {
+        with_session(|session| session.release_frame(series, instance, frame)).unwrap_or(0)
     }
 
     #[wasm_bindgen(js_name = request_frame_pressure)]
@@ -3889,6 +3910,102 @@ mod tests {
             assert_eq!(super::read_u32(&ring, second + 16), 1);
             assert_eq!(read_u64(&ring, second + 16 + 4), frame_bytes(1));
             assert_eq!(read_u64(&ring, second + 16 + 12), 4_194_304);
+        }
+
+        #[test]
+        fn release_frame_releases_one_key_and_reports_only_a_band_crossing() {
+            // F-302 AC1 and AC3. Budget 4,194,304 holds three 1,048,576-byte
+            // frames of series 5, instances 0 to 2, so used reads 3,145,728
+            // and the band is Elevated: 2 * 3,145,728 = 6,291,456 >=
+            // 4,194,304, and 10 * 3,145,728 = 31,457,280 < 9 * 4,194,304 =
+            // 37,748,736. release_frame(5, 1, 0) returns 1 and used drops by
+            // exactly 1,048,576 to 2,097,152, still Elevated because 2 *
+            // 2,097,152 = 4,194,304 >= 4,194,304, so the ring stays empty.
+            // A second call returns 0. Releasing instance 0 then drops used
+            // to 1,048,576, which is Low because 2,097,152 < 4,194,304, so
+            // exactly one pressure reading follows and no released event.
+            let keys = [key(5, 0), key(5, 1), key(5, 2)];
+            let (mut session, epoch) = cached_session(&keys);
+            with_budget(&mut session, 4_194_304);
+            for (index, (content, sample)) in
+                CONTENTS.iter().zip([10.0_f32, 20.0, 30.0]).enumerate()
+            {
+                if index > 0 {
+                    scroll(&mut session, 1);
+                }
+                commit_flat(
+                    &mut session,
+                    u32::try_from(index).unwrap_or(0),
+                    epoch,
+                    *content,
+                    sample,
+                );
+            }
+            assert_eq!(session.frame_cache_pressure().used, 3_145_728);
+            drain(&mut session);
+
+            // Each argument names the key: another series or another frame
+            // of the same instance is not held.
+            assert_eq!(session.release_frame(6, 1, 0), 0);
+            assert_eq!(session.release_frame(5, 1, 1), 0);
+            assert_eq!(session.frame_cache_pressure().used, 3_145_728);
+
+            assert_eq!(session.release_frame(5, 1, 0), 1);
+            assert_eq!(session.frame_cache_pressure().used, 2_097_152);
+            assert!(session.frame_resident(0, epoch, CONTENTS[0], 512, 512));
+            assert!(!session.frame_resident(1, epoch, CONTENTS[1], 512, 512));
+            assert!(session.frame_resident(2, epoch, CONTENTS[2], 512, 512));
+            assert_eq!(drain(&mut session).len(), 16);
+
+            assert_eq!(session.release_frame(5, 1, 0), 0);
+            assert_eq!(session.frame_cache_pressure().used, 2_097_152);
+            assert!(session.frame_resident(0, epoch, CONTENTS[0], 512, 512));
+            assert!(session.frame_resident(2, epoch, CONTENTS[2], 512, 512));
+            assert_eq!(drain(&mut session).len(), 16);
+
+            assert_eq!(session.release_frame(5, 0, 0), 1);
+            assert_eq!(session.frame_cache_pressure().used, FRAME_BYTES);
+            let ring = drain(&mut session);
+            assert_eq!(kinds(&ring), [KIND_PRESSURE]);
+            // The pressure reading: used at 4 and budget at 12.
+            assert_eq!(read_u64(&ring, 16 + 16 + 4), frame_bytes(1));
+            assert_eq!(read_u64(&ring, 16 + 16 + 12), 4_194_304);
+        }
+
+        #[test]
+        fn release_frame_of_the_displayed_frame_keeps_the_committed_samples() {
+            // F-302 AC2. The displayed frame's cache entry is released, the
+            // committed samples stay, and a resize to a new extent draws the
+            // same bytes as a control session that released nothing. A
+            // release that cleared the committed frame would refuse the draw.
+            let keys = [key(5, 0)];
+            let (mut released, epoch) = cached_session(&keys);
+            let (mut control, control_epoch) = cached_session(&keys);
+            for (session, stack_epoch) in [(&mut released, epoch), (&mut control, control_epoch)] {
+                with_budget(session, 4_194_304);
+                commit_flat(session, 0, stack_epoch, CONTENTS[0], 10.0);
+            }
+
+            assert_eq!(released.release_frame(5, 0, 0), 1);
+            assert_eq!(released.frame_cache_pressure().used, 0);
+            assert!(!released.frame_resident(0, epoch, CONTENTS[0], 512, 512));
+            assert!(samples_are(
+                released.stored_samples(),
+                &vec![10.0; 512 * 512]
+            ));
+            assert!(samples_are(
+                control.stored_samples(),
+                &vec![10.0; 512 * 512]
+            ));
+
+            assert_eq!(released.resize_cpu(2.0, 2.0, 1.0), Ok([2, 2]));
+            assert_eq!(control.resize_cpu(2.0, 2.0, 1.0), Ok([2, 2]));
+            let drawn = released.draw_committed_mono();
+            let reference = control.draw_committed_mono();
+            assert!(drawn.is_ok_and(|result| result.wrote && result.extent == [2, 2]));
+            assert!(reference.is_ok_and(|result| result.wrote));
+            assert_eq!(released.cpu_frame().len(), 2 * 2 * 4);
+            assert_eq!(released.cpu_frame(), control.cpu_frame());
         }
 
         #[test]
