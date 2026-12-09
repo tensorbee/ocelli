@@ -4,6 +4,9 @@ JavaScript APIs for Ocelli, a browser library for DICOM medical images.
 The package supplies viewport and session commands, DICOMweb transport,
 and DICOM document helpers.
 
+Coming from cornerstone-core 2.x? See the
+[migration guide](https://github.com/tensorbee/ocelli/blob/main/docs/guides/legacy-cornerstone.md).
+
 ## Install
 
 Use matching versions of `@ocelli/core` and `@ocelli/wasm`. To build local

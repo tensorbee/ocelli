@@ -755,6 +755,7 @@ run_gate() {
     packages)    [ -d node_modules ] || { skip "node_modules is absent, run npm ci"; return 3; }
                  npm run test &&
                  python3 scripts/package_check.py &&
+                 python3 scripts/guide_census.py --allow-pending && python3 -B -m unittest scripts/tests/test_guide_census.py &&
                  python3 scripts/viewer_build_check.py &&
                  python3 -B -m unittest discover -s scripts/tests \
                    -p test_viewer_build_check.py &&

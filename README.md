@@ -177,6 +177,11 @@ view.onView((map) => {
 The packages are available as local tarball builds. The package guide shows
 how to build and install them.
 
+Coming from cornerstone-core 2.x? The
+[migration guide](docs/guides/legacy-cornerstone.md) maps each
+cornerstone-core 2.6.1 and cornerstoneWADOImageLoader 4.1.5 call to its
+Ocelli replacement and lists the behaviour that differs.
+
 ## Licence
 
 [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

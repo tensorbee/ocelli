@@ -7,7 +7,7 @@ description: "Publish a prepared and reviewed version to npm. crates.io publicat
 
 Canonical source: `.claude/commands/release.md`.
 
-Source SHA-256: `b5dfc7d96227c842306d98fd3d37ff8fde0cd7aca477ff62aa75a1e1f7834fac`.
+Source SHA-256: `a195daff5ec66c2f77369a8d107e01572cf40b27a98bf552b7b9ccdd94173243`.
 
 Before acting, read the canonical source completely and follow it using this
 host's available tools. Treat invocation arguments as arguments to that

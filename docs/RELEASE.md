@@ -181,6 +181,11 @@ changelog means one of the two is lying and there is no way to tell which.
     supported behaviour whether or not anyone intended it.
 11. Remote tags are fetched, and the tag does not already exist locally or on
     `origin`.
+12. `python3 scripts/guide_census.py` passes with no flag. The `packages`
+    gate runs it with `--allow-pending`, so the migration guide for
+    cornerstone-core 2.6.1 can carry a `pending` placeholder through every
+    development profile, and this run is the one that refuses it. The npm
+    README links to that guide, so a placeholder would ship to users (F-306).
 
 ## After publication
 
