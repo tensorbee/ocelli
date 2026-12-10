@@ -23,6 +23,7 @@
 | F-315 | E38.83 | Tier A rounds 8-bit unorm ties half up in every shader | Rust | 1w | pending |
 | F-316 | E38.84 | Ray brick slot count capped at the residency bound | Rust | 1w | pending |
 | F-317 | E38.85 | Histogram reply in flight on MPR entry is dropped | Build | 1w | pending |
+| F-318 | E38.86 | A header-refused request closes cleanly | Build | 1w | pending |
 
 `grep -c '^| F-[0-9]' docs/sprints/CURRENT_SPRINT.md` counts the sprint stories.
 `python3 scripts/sprint_workflow.py status` reports the current workflow state.

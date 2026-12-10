@@ -6901,6 +6901,21 @@
       "notes": "Filed by the lead on 2026-12-10 while the operator was away, logged in the S52 questions file. Found by the integrated Linux viewer-browser run, predates S52 (F-203)."
     },
     {
+      "fid": "F-318",
+      "eid": "E38.86",
+      "phase": "P1",
+      "epic": "E38 Showcase viewer",
+      "epic_key": "E38",
+      "story": "A header-refused request closes cleanly instead of resetting the connection: the folder viewer shuts its write half and drains a declared body before closing, on the refusal arm and the busy 503, so a client gets the refusal and not os error 104, predates S52",
+      "sprint": "S52",
+      "weeks": 1,
+      "layer": "Build",
+      "milestone": "M22",
+      "depends_eids": [],
+      "depends_fids": [],
+      "notes": "Filed by the lead on 2026-12-10 while the operator was away, logged in the S52 questions file. Found as a 1 in 20 folder-viewer Rust test flake on Linux, predates S52."
+    },
+    {
       "fid": "F-311",
       "eid": "E4.16",
       "phase": "P1",

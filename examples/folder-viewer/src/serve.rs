@@ -79,10 +79,12 @@ const DECODE_WORKER: &str = include_str!("decode-worker.js");
 const VOLUME_WORKER: &str = include_str!("volume-worker.js");
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
-/// Bytes read and discarded after a 503 so a raw client can finish the response.
+/// Bytes read and discarded after a header-time refusal, the busy 503 among
+/// them, so a client still sending its body is not answered with a reset.
 ///
-/// A body above this cap may see a reset after the 503 on a raw client.
-/// The page's fetch reads the 503.
+/// The write half is shut before the drain, so the reply and the end of
+/// stream reach the client whatever the body's size. A body above this cap
+/// may still see its later writes refused once the socket closes.
 const BUSY_DRAIN_CAP: usize = 64 * 1024;
 const BUSY_DRAIN_WAIT: Duration = Duration::from_millis(200);
 
@@ -496,24 +498,17 @@ fn handle_connection_view(
         let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
         let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
         let mut pending = Vec::new();
-        // Headers only. The declared body is discarded after the 503 is
-        // written, and it is never copied into a buffer of its own.
-        let mut header_end = None;
+        // Headers only. The 503 is closed as every header-time refusal is,
+        // write half first and then the declared body discarded, and the
+        // body is never copied into a buffer of its own.
         let got_headers = match read_header_bytes(&mut stream, &mut pending) {
-            Ok(end) => {
-                header_end = Some(end);
-                true
-            }
-            Err(ReadStop::Reply(_)) => true,
+            Ok(_) | Err(ReadStop::Reply(_)) => true,
             Err(ReadStop::CleanClose) | Err(ReadStop::Io(_)) => false,
         };
         if got_headers {
             let reply = busy_reply();
             let _ = write_reply(&mut stream, &reply, false, main_policy);
-            let _ = stream.flush();
-            if let Some(end) = header_end {
-                discard_busy_body(&mut stream, &pending, end);
-            }
+            close_refused(&mut stream, &pending);
         }
         return Ok(());
     }
@@ -559,6 +554,7 @@ fn connection_session(
             Err(ReadStop::Io(error)) => return Err(error),
             Err(ReadStop::Reply(reply)) => {
                 write_reply(&mut stream, &reply, false, main_policy)?;
+                close_refused(&mut stream, &pending.bytes);
                 return Ok(());
             }
         };
@@ -2200,10 +2196,11 @@ fn busy_reply() -> Reply {
     )
 }
 
-/// Discard an over-cap body so close does not reset the socket.
+/// Discard the unread body of a refused request so close does not reset it.
 ///
-/// The 503 is already written. This reads into an 8 KiB stack array and
-/// drops every byte. It stops at the declared length, at [`BUSY_DRAIN_CAP`],
+/// [`close_refused`] calls this for every header-time refusal, the busy 503
+/// included, after the reply is written and the write half is shut. This
+/// reads into an 8 KiB stack array and drops every byte. It stops at the declared length, at [`BUSY_DRAIN_CAP`],
 /// or after [`BUSY_DRAIN_WAIT`] with no further bytes.
 fn discard_busy_body(stream: &mut TcpStream, pending: &[u8], header_end: usize) {
     let declared = declared_length(pending, header_end);
@@ -2220,6 +2217,26 @@ fn discard_busy_body(stream: &mut TcpStream, pending: &[u8], header_end: usize) 
             Ok(0) | Err(_) => break,
             Ok(n) => left = left.saturating_sub(n),
         }
+    }
+}
+
+/// Close a connection refused from its headers without resetting it.
+///
+/// A refusal decided from the headers alone can leave the declared body in
+/// the socket, and Linux answers a close over unread bytes with a reset that
+/// a client may see in place of the reply it was sent. The write half is
+/// shut first, so the client holds the whole reply and the end of stream
+/// before any wait, and then the unread body is discarded. The busy 503 is
+/// closed here too. A header that never ended declares nothing, so what follows is read
+/// until the end of stream, [`BUSY_DRAIN_CAP`], or [`BUSY_DRAIN_WAIT`] with
+/// no further bytes.
+fn close_refused(stream: &mut TcpStream, pending: &[u8]) {
+    let _ = stream.flush();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    match header_end_at(pending) {
+        Some(end) if declared_length(pending, end) == 0 => {}
+        Some(end) => discard_busy_body(stream, pending, end),
+        None => discard_busy_body(stream, &[], 0),
     }
 }
 
@@ -12384,6 +12401,121 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(runtime_imports(input), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod refused_close_tests {
+    //! F-318. A refusal decided from the headers is closed without a reset.
+    //! Each test is deterministic on Linux loopback and fails without the
+    //! half of `close_refused` it names.
+    use super::*;
+
+    /// A `/preview` header that `parse_header` refuses with a 400 before any
+    /// body is read, declaring `length` body bytes.
+    fn refused_preview(length: usize) -> String {
+        format!(
+            "POST /preview HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Ocelli-Frame: not-a-number\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+        )
+    }
+
+    fn serve_one(
+        viewer: Viewer,
+    ) -> Result<(TcpStream, std::thread::JoinHandle<std::io::Result<()>>), String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let address = listener.local_addr().map_err(|e| e.to_string())?;
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept()?;
+            handle_connection_with(stream, &viewer)
+        });
+        let client = TcpStream::connect(address).map_err(|e| e.to_string())?;
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| e.to_string())?;
+        client
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| e.to_string())?;
+        Ok((client, server))
+    }
+
+    fn viewer(cap: usize) -> Viewer {
+        Viewer::with_connection_cap(ViewerConfig { cache_bytes: 0 }, cap)
+    }
+
+    /// The headers and the whole body in one write, so the body is in the
+    /// socket before the server reads and stays there past the reply. The
+    /// client must read the whole reply and a clean end of stream.
+    fn one_write_reads_the_reply(viewer: Viewer, body: usize) -> Result<Vec<u8>, String> {
+        let (mut client, server) = serve_one(viewer)?;
+        let mut request = refused_preview(body).into_bytes();
+        request.resize(request.len() + body, 0xA5);
+        client.write_all(&request).map_err(|e| e.to_string())?;
+        let mut reply = Vec::new();
+        client
+            .read_to_end(&mut reply)
+            .map_err(|e| format!("the refusal was reset: {e}"))?;
+        server
+            .join()
+            .map_err(|_| "the server thread panicked".to_owned())?
+            .map_err(|e| e.to_string())?;
+        Ok(reply)
+    }
+
+    #[test]
+    fn a_header_refusal_with_its_body_unread_reaches_the_client_whole() -> Result<(), String> {
+        // Linux resets a close over unread bytes and the client sees os
+        // error 104 in place of the reply. A body under BUSY_DRAIN_CAP is
+        // drained before close, so it fails only with no `close_refused` at
+        // all. A body over the cap is left partly unread, so it fails
+        // whenever the write half is not shut before the drain.
+        for body in [20_000, BUSY_DRAIN_CAP * 3] {
+            let reply = one_write_reads_the_reply(viewer(32), body)?;
+            let text = String::from_utf8_lossy(&reply);
+            assert!(text.starts_with("HTTP/1.1 400 "), "{body}: {text}");
+            assert!(text.contains("Connection: close"), "{body}: {text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_header_refusal_lets_a_slow_client_finish_its_body() -> Result<(), String> {
+        // Without the drain the server closes as soon as the reply is out, so
+        // the first late write is answered with a reset and the second fails.
+        let (mut client, server) = serve_one(viewer(32))?;
+        client
+            .write_all(refused_preview(20_000).as_bytes())
+            .map_err(|e| e.to_string())?;
+        let mut reply = Vec::new();
+        client
+            .read_to_end(&mut reply)
+            .map_err(|e| format!("the refusal was reset: {e}"))?;
+        let text = String::from_utf8_lossy(&reply);
+        assert!(text.starts_with("HTTP/1.1 400 "), "{text}");
+        let half = [0xA5_u8; 10_000];
+        for which in ["first", "second"] {
+            std::thread::sleep(Duration::from_millis(30));
+            client
+                .write_all(&half)
+                .map_err(|e| format!("the {which} late write failed: {e}"))?;
+        }
+        server
+            .join()
+            .map_err(|_| "the server thread panicked".to_owned())?
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_busy_503_with_a_body_over_the_drain_cap_reaches_the_client_whole() -> Result<(), String> {
+        // A cap of zero answers every connection busy. The body is over
+        // BUSY_DRAIN_CAP, so the drain alone leaves bytes unread at close and
+        // only the write half shut first keeps the reply readable.
+        let body = BUSY_DRAIN_CAP * 3;
+        let reply = one_write_reads_the_reply(viewer(0), body)?;
+        let text = String::from_utf8_lossy(&reply);
+        assert!(text.starts_with("HTTP/1.1 503 "), "{text}");
+        assert!(text.contains("X-Ocelli-Error: busy"), "{text}");
+        Ok(())
     }
 }
 
