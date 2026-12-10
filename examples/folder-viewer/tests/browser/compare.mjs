@@ -51,7 +51,7 @@
 // does. Both are stopped by PID, through tools/bench's pinned Playwright.
 // `bin/ocelli.sh gate viewer-browser` runs it before launcher.mjs.
 
-/* global Response, allImages, probeActive, changedFiles, displayedImage, compareState, setActive, setLayout, loadSeries, remoteRelease, closeModal, headerRows, Clipboard, Navigator, HTMLCanvasElement, navigator, compareChoiceList, compareSourceKey, compareSame, compareChoice, fillCompareSelect, fillComparePickers, retireCompare, compareStatus, openCompare, closeCompare, resetCompare, compareSourceChanged, compareSelectionChanged, sendCompare, compareIds, compareRefusal, fetchCompare, compareResultText, compareCell, paintCompareRows, selectCompareRow, syncCopyControls, compareTsv, copyCompare */
+/* global Response, allImages, histogram, PAGE_TOKEN, probeActive, changedFiles, displayedImage, compareState, setActive, setLayout, loadSeries, remoteRelease, closeModal, headerRows, Clipboard, Navigator, HTMLCanvasElement, navigator, compareChoiceList, compareSourceKey, compareSame, compareChoice, fillCompareSelect, fillComparePickers, retireCompare, compareStatus, openCompare, closeCompare, resetCompare, compareSourceChanged, compareSelectionChanged, sendCompare, compareIds, compareRefusal, fetchCompare, compareResultText, compareCell, paintCompareRows, selectCompareRow, syncCopyControls, compareTsv, copyCompare */
 
 import { choosePicker } from "./select-picker.mjs";
 import assert from "node:assert/strict";
@@ -291,6 +291,17 @@ async function openFolder(context, url, folder, { setup, wait = "1 series." } = 
   page.on("request", (request) => {
     if (new URL(request.url()).pathname === "/metadata/compare") compares.push(request.postData() || "");
   });
+  // F-310 amendment. Every answer on the compare's hold route, read from the
+  // headers so a body the page cancels is still counted.
+  const route = [];
+  page.on("response", (response) => {
+    const request = response.request();
+    const path = new URL(request.url()).pathname;
+    if (!["/compare-hold", "/file", "/metadata/compare"].includes(path)) return;
+    const sent = request.headers();
+    route.push({ path, status: response.status(), hold: sent["x-ocelli-hold"] ?? null, page: sent["x-ocelli-page"] ?? null,
+      file: sent["x-ocelli-file"] ?? null, error: response.headers()["x-ocelli-error"] ?? null });
+  });
   if (setup) await setup(page);
   await page.goto(url);
   await page.locator("#folder").setInputFiles(folder);
@@ -299,8 +310,75 @@ async function openFolder(context, url, folder, { setup, wait = "1 series." } = 
     const node = document.querySelector('.cell[data-cell="0"] canvas.view');
     return node && node.width === 32 && displayedImage(activeViewport());
   });
-  return { page, surfaces, compares };
+  return { page, surfaces, compares, route };
 }
+
+// The recorded answers to the compares in `route` from index `from`, once
+// there are `count`. A response event can trail the page's own read of the
+// reply, so this reads the live array.
+async function compareAnswers(route, from, count) {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    const answered = route.slice(from).filter((entry) => entry.path === "/metadata/compare");
+    if (answered.length >= count) return answered;
+    if (Date.now() > deadline) throw new Error("a compare request had no recorded answer");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+// The ids this page holds for a.dcm and b.dcm, in that order.
+const pairIds = (page) => page.evaluate(() => ["a.dcm", "b.dcm"].map((name) => {
+  const image = allImages().find((item) => item.file.name === name);
+  return image ? filePosts.get(image.file) ?? null : null;
+}));
+
+// Waits until the histogram panel has committed its ask for the id this page
+// holds for a.dcm. That ask is a decode of the held id, and a completed
+// decode retires the posted bytes when no hold names the id.
+const histogramRetiresA = (page) => page.waitForFunction(() => {
+  const image = allImages().find((item) => item.file.name === "a.dcm");
+  const id = image && filePosts.get(image.file);
+  return Boolean(id && histogram.committed && histogram.committed.startsWith(id + "\0"));
+});
+
+// The held route of one pick, from the compares and route answers recorded
+// from index `from` and the ids the page held before it. F-310 amendment: the
+// sheet places the compare's hold, `compare-<n>`, on every id the compare
+// names before sending it. `/compare-hold` renews an id still held, and a
+// 410 `file-gone` there means the posted bytes left, so the file is posted
+// again carrying the hold. `gone` is the `/compare-hold` answer for each
+// prior id. `oneHold` reads true when every hold request, every post the
+// pick made and every compare carry one well-formed hold and this page's
+// token, every 410 is `file-gone`, every post and the last compare answer
+// 200, and the posts number the files the route found gone.
+async function holdRoute(page, live, from, compares, prior) {
+  await compareAnswers(live, from, compares.length);
+  const route = live.slice(from);
+  const token = await page.evaluate(() => PAGE_TOKEN);
+  const sent = compares.map((body) => JSON.parse(body));
+  const holds = route.filter((entry) => entry.path === "/compare-hold");
+  const posts = route.filter((entry) => entry.path === "/file");
+  const asked = route.filter((entry) => entry.path === "/metadata/compare");
+  const hold = asked[0]?.hold ?? null;
+  const gone = prior.map((id) => holds.find((entry) => entry.file === id)?.status ?? null);
+  const last = sent.at(-1) ?? {};
+  return {
+    count: sent.length,
+    changedA: last.a !== prior[0],
+    changedB: last.b !== prior[1],
+    gone,
+    oneHold: /^compare-[1-9][0-9]*$/u.test(hold ?? "") &&
+      [...holds, ...posts, ...asked].every((entry) => entry.hold === hold && entry.page === token) &&
+      holds.every((entry) => entry.status === 200 || (entry.status === 410 && entry.error === "file-gone")) &&
+      posts.every((entry) => entry.status === 200) && asked.at(-1)?.status === 200 &&
+      posts.length === holds.filter((entry) => entry.status === 410).length,
+  };
+}
+
+// The route both files take when the page holds neither any more: one
+// compare, both prior ids answered 410 at `/compare-hold`, both files posted
+// again under the compare's own hold.
+const REHELD = JSON.stringify({ count: 1, changedA: true, changedB: true, gone: [410, 410], oneHold: true });
 
 // Opens the sheet, then the Compare section, which starts collapsed so the
 // headers table keeps its room.
@@ -475,7 +553,7 @@ async function local(problems, notes, url, chromium, root, named) {
     const context = await browser.newContext({ viewport: { width: 1400, height: 900 } });
     await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
     await context.addInitScript(clipboardProbe);
-    const { page, surfaces, compares } = await openFolder(context, url, join(root, "pair"));
+    const { page, surfaces, compares, route } = await openFolder(context, url, join(root, "pair"));
     await openSheet(page);
 
     // AC5. The headers table paints beside the Compare section.
@@ -493,14 +571,25 @@ async function local(problems, notes, url, chromium, root, named) {
     if (JSON.stringify(await copyState(page)) !== "[true,true,true,true]") problems.push("copy controls are enabled before a comparison");
     if (compares.length) problems.push("a compare request was sent before B was chosen");
 
-    // AC1, a against b. b.dcm's frame is decoded by the prefetch after the
-    // open, so its held id answers 410 and the one retry holds it again.
+    // AC1, a against b, on the held route of the F-310 amendment. b.dcm's
+    // frame is decoded by the prefetch after the open, and the histogram
+    // panel's ask decodes a.dcm's held id after its settle delay. A
+    // completed decode retires the posted bytes when no hold names the id,
+    // so waiting for that ask to commit fixes the order: both prior ids
+    // answer 410 at `/compare-hold`, both files are posted again under the
+    // compare's hold, and the one compare names the new pair and answers
+    // 200. Before F-310 the compare itself answered 410 and one retry held
+    // both files again, two requests.
+    await histogramRetiresA(page);
     const firstBefore = compares.length;
+    const firstRouteBefore = route.length;
+    const firstPrior = await pairIds(page);
     await named?.reach(page, "compare");
     await choose(page, "b", labels[1]);
     await waitStatus(page, SHOWN);
     const firstPair = compares.slice(firstBefore).map((body) => JSON.parse(body));
-    if (firstPair.length !== 2 || firstPair[1].b === firstPair[0].b) problems.push(`the first pair's retry did not hold b.dcm again, ${firstPair.length} requests`);
+    const firstRoute = await holdRoute(page, route, firstRouteBefore, compares.slice(firstBefore), firstPrior);
+    if (JSON.stringify(firstRoute) !== REHELD) problems.push(`AC1: the first pair did not hold both files again under its hold, ${JSON.stringify(firstRoute)}`);
     const ab = await painted(page);
     checkPair(problems, "AC1 a-b", ab, false);
     const abRows = await page.evaluate(() => compareState.rows);
@@ -539,8 +628,7 @@ async function local(problems, notes, url, chromium, root, named) {
         headerCount, paintedCount: ab.length,
         files: [await chosenLabel(page, "a"), await chosenLabel(page, "b")],
         changedCenter: byTag(ab).get("(0028,1050)")?.cells,
-        requests: { count: firstPair.length, changedA: firstPair[0]?.a !== firstPair[1]?.a,
-          changedB: firstPair[0]?.b !== firstPair[1]?.b },
+        requests: firstRoute,
         clipboard: { precedingWrites,
           writes: await page.evaluate(index => window.__writes.length - index, writesBefore),
           lines: tsvLines.length, fourFields: tsvLines.every(line => line.split("\t").length === 4),
@@ -566,9 +654,9 @@ async function local(problems, notes, url, chromium, root, named) {
 
     // The success path with no retry. A held id answers 410 once its file's
     // frames are all decoded and stored, because held.rs retires the
-    // encoded bytes through take_encoded_if_ready. The first pair's retry
-    // held b.dcm again and nothing decodes it since, and d.dcm's second
-    // frame is never decoded here, so b against d takes exactly one request.
+    // encoded bytes through take_encoded_if_ready. The first pair held
+    // b.dcm again and nothing decodes it since, and d.dcm's second frame is
+    // never decoded here, so b against d takes exactly one request.
     await choose(page, "b", "");
     await choose(page, "a", labels[1]);
     const directBefore = compares.length;
@@ -576,19 +664,34 @@ async function local(problems, notes, url, chromium, root, named) {
     await waitStatus(page, SHOWN);
     const direct = compares.slice(directBefore).map((body) => JSON.parse(body));
     if (direct.length !== 1) problems.push(`AC11: b against d took ${direct.length} compare requests, not one`);
-    else if (firstPair.length === 2 && direct[0].a !== firstPair[1].b) problems.push("AC11: b against d did not use the id the first pair's retry held");
+    else if (direct[0].a !== firstPair.at(-1)?.b) problems.push("AC11: b against d did not use the id the first pair held");
 
-    // AC1, the swap. a.dcm is the displayed file. The histogram panel
-    // decodes it again under the id the first pair's retry gave it, after
-    // its settle delay, so this pair takes at most one 410 and the one
-    // retry.
+    // AC1, the swap, b.dcm against a.dcm. b.dcm's id is still held from b
+    // against d. a.dcm is the displayed file, and the histogram panel
+    // decodes it again under the id the first pair gave it after its settle
+    // delay, so this pick can race that decode. The F-310 amendment's hold
+    // settles the race either way: a renewal before the decode completes
+    // answers 200 and the server keeps the bytes through it, and one after
+    // answers 410 `file-gone` and a.dcm is posted again under the compare's
+    // hold. Each prior id answers 200 or 410 at `/compare-hold`, a side
+    // changes id exactly when its id answered 410, and the swap sends one
+    // compare that answers 200. A compare 410 and a retry is the defect
+    // F-310 fixes, and is refused.
     await choose(page, "b", "");
+    const swapPrior = (await pairIds(page)).reverse();
     const swapBefore = compares.length;
+    const swapRouteBefore = route.length;
     await choose(page, "b", labels[0]);
     await waitStatus(page, SHOWN);
     checkPair(problems, "AC1 b-a", await painted(page), true);
-    notes.push(`swap: ${compares.length - swapBefore} compare requests`);
-    if (compares.length - swapBefore > 2) problems.push(`AC1: the swap took ${compares.length - swapBefore} compare requests`);
+    const swapRoute = await holdRoute(page, route, swapRouteBefore, compares.slice(swapBefore), swapPrior);
+    const swapAnswers = route.slice(swapRouteBefore).filter((entry) => entry.path === "/metadata/compare").map((entry) => entry.status);
+    notes.push(`swap: ${swapRoute.count} compare requests, hold answers ${JSON.stringify(swapRoute.gone)}`);
+    if (swapRoute.count !== 1 || JSON.stringify(swapAnswers) !== "[200]" || !swapRoute.oneHold ||
+        !swapRoute.gone.every((status) => status === 200 || status === 410) ||
+        swapRoute.changedA !== (swapRoute.gone[0] === 410) || swapRoute.changedB !== (swapRoute.gone[1] === 410)) {
+      problems.push(`AC1: the swap did not compare once under its hold, ${JSON.stringify({ ...swapRoute, answers: swapAnswers })}`);
+    }
 
     // AC3 (a). A held reply for b is outlived by c, and never paints.
     await choose(page, "b", "");
@@ -652,23 +755,58 @@ async function local(problems, notes, url, chromium, root, named) {
       if ((await page.evaluate(() => document.querySelectorAll("#compare-rows tr").length)) !== 0) problems.push(`${code} left rows painted`);
     }
 
-    // The 410 retry. Both held ids retire together on the server, one 410
-    // forgets both, both files are held again under new ids, and the pair
-    // compares. A second 410 is refused by name.
+    // Both held ids forgotten before the pick. The F-310 amendment's hold
+    // finds both gone at `/compare-hold`, both files are held again under
+    // new ids and the compare's hold, and the pair compares in one request.
     await choose(page, "b", "");
-    const old = await page.evaluate(() => {
-      const ids = allImages().filter((image) => ["a.dcm", "b.dcm"].includes(image.file.name)).map((image) => filePosts.get(image.file));
-      return [...new Set(ids)];
-    });
+    const old = await pairIds(page);
+    if (new Set(old).size !== 2 || old.includes(null)) problems.push(`AC11: the page does not hold a.dcm and b.dcm under two ids, ${JSON.stringify(old)}`);
     await page.evaluate((ids) => fetch("/forget", { method: "POST", body: ids.join("\n") }).then((response) => response.arrayBuffer()), old);
-    const sentBefore = compares.length;
+    const forgetBefore = compares.length;
+    const forgetRouteBefore = route.length;
     await choose(page, "b", labels[1]);
     await waitStatus(page, SHOWN);
+    const forgetRoute = await holdRoute(page, route, forgetRouteBefore, compares.slice(forgetBefore), old);
+    if (JSON.stringify(forgetRoute) !== REHELD) problems.push(`AC11: a pair forgotten before the pick did not hold both files again, ${JSON.stringify(forgetRoute)}`);
+    checkPair(problems, "AC11 held again", await painted(page), false);
+
+    // The 410 retry. Both held ids are forgotten while the compare is in
+    // flight, after the hold was placed, so the server's compare answers
+    // 410 `file-gone`. One 410 forgets both, both files are held again
+    // under new ids and the same hold, and the pair compares. A second 410
+    // is refused by name.
+    await choose(page, "b", "");
+    let inFlight = null;
+    await page.route("**/metadata/compare", async (intercepted) => {
+      if (inFlight) return intercepted.continue();
+      const body = JSON.parse(intercepted.request().postData() || "{}");
+      inFlight = [body.a, body.b];
+      await page.evaluate((ids) => fetch("/forget", { method: "POST", body: ids.join("\n") }).then((response) => response.arrayBuffer()), inFlight);
+      return intercepted.continue();
+    });
+    const sentBefore = compares.length;
+    const sentRouteBefore = route.length;
+    await choose(page, "b", labels[1]);
+    await waitStatus(page, SHOWN);
+    await page.unroute("**/metadata/compare");
     const retried = compares.slice(sentBefore).map((body) => JSON.parse(body));
+    const answered = await compareAnswers(route, sentRouteBefore, retried.length);
     if (retried.length !== 2) problems.push(`AC11: the 410 retry sent ${retried.length} compare requests`);
     else {
-      if (retried[0].a !== old[0] || retried[0].b !== old[1]) problems.push("AC11: the first request did not name the held pair");
-      if ([retried[1].a, retried[1].b].some((id) => old.includes(id))) problems.push("AC11: the retry reused an old id");
+      if (retried[0].a !== inFlight?.[0] || retried[0].b !== inFlight?.[1]) problems.push("AC11: the first request did not name the held pair");
+      if ([retried[1].a, retried[1].b].some((id) => inFlight.includes(id))) problems.push("AC11: the retry reused an old id");
+      const answers = answered.map((entry) => [entry.status, entry.error]);
+      if (JSON.stringify(answers) !== JSON.stringify([[410, "file-gone"], [200, null]])) problems.push(`AC11: the compare and its retry answered ${JSON.stringify(answers)}`);
+      if (answered.length !== 2 || answered[1].hold !== answered[0].hold) problems.push("AC11: the retry did not carry the compare's own hold");
+      // Every post of the pick carries the compare's hold, and the retry
+      // posts both files again after the 410.
+      const picked = route.slice(sentRouteBefore);
+      const posts = picked.filter((entry) => entry.path === "/file");
+      const reposts = picked.slice(picked.indexOf(answered[0])).filter((entry) => entry.path === "/file");
+      const token = await page.evaluate(() => PAGE_TOKEN);
+      if (reposts.length !== 2 || posts.some((entry) => entry.status !== 200 || entry.hold !== answered[0].hold || entry.page !== token)) {
+        problems.push(`AC11: the retry did not post both files again under the compare's hold, ${JSON.stringify(posts)}`);
+      }
     }
     checkPair(problems, "AC11 retried", await painted(page), false);
     await choose(page, "b", "");
@@ -940,7 +1078,7 @@ async function remote(problems, notes, binary, chromium, root) {
   try {
     viewer = await startViewer(binary, { OCELLI_PORT: String(port), OCELLI_VIEWER_STUDIES_SERVICE_URL: upstream.url, OCELLI_VIEWER_WADO_URI_URL: `${upstream.url}/wado` });
     const context = await browser.newContext({ viewport: { width: 1400, height: 900 } });
-    const { page, surfaces, compares } = await openFolder(context, `${origin}/`, join(root, "pair"));
+    const { page, surfaces, compares, route } = await openFolder(context, `${origin}/`, join(root, "pair"));
     await page.evaluate(() => { setLayout(2, 1); loadSeries(viewports[1], viewports[0].seriesKey); setActive(1); });
     await page.click("#source-dicomweb");
     await page.locator("#remote-list button", { hasText: study }).click();
@@ -962,6 +1100,9 @@ async function remote(problems, notes, binary, chromium, root) {
     await page.waitForTimeout(200);
     if (compares.length !== before) problems.push("AC9: a remote side sent a compare request");
     if ((await page.evaluate(() => document.querySelectorAll("#compare-rows tr").length)) !== 0) problems.push("AC9: a remote side painted rows");
+    // The composed pair below needs a.dcm's id retired, the same order the
+    // local first pair waits for, rather than time passing.
+    await histogramRetiresA(page);
 
     // The composed entry point, F-249's sheet opened on the remote-owned
     // cell itself. The remote rows paint, A starts unset and both pickers
@@ -983,15 +1124,17 @@ async function remote(problems, notes, binary, chromium, root) {
     await waitStatus(page, REMOTE);
     await page.waitForTimeout(200);
     if (compares.length !== composedBefore) problems.push("AC9: the sheet over the remote-owned cell sent a compare request for a remote frame");
+    // Both sides carry the ids the folder open held, and both files have
+    // had their frames decoded since, the displayed a.dcm and the
+    // prefetched b.dcm, so held.rs retired the encoded bytes. The F-310
+    // amendment's hold finds both gone at `/compare-hold`, posts both files
+    // again under the compare's hold, and the pick sends one compare.
+    const composedPrior = await pairIds(page);
+    const composedRouteBefore = route.length;
     await choose(page, "b", "pair/b.dcm");
     await waitStatus(page, SHOWN);
-    // Both sides carry the ids the folder open held, and the displayed
-    // a.dcm has had its frames decoded since, so held.rs retired the
-    // encoded bytes and the first send (page.html:12155) answers 410
-    // file-gone. The plan's one retry (page.html:12167) invalidates both
-    // held ids, re-ensures both files exactly once and compares with the
-    // fresh pair, so this pick sends two requests.
-    if (compares.length - composedBefore !== 2) problems.push(`AC9: the local pair in the sheet over the remote-owned cell sent ${compares.length - composedBefore} compare requests, not the 410 retry's two`);
+    const composedRoute = await holdRoute(page, route, composedRouteBefore, compares.slice(composedBefore), composedPrior);
+    if (JSON.stringify(composedRoute) !== REHELD) problems.push(`AC9: the local pair in the sheet over the remote-owned cell did not hold both files again under its hold, ${JSON.stringify(composedRoute)}`);
     await choose(page, "b", "Remote frame in viewport 2");
     await waitStatus(page, REMOTE);
     await page.evaluate(() => setActive(0));

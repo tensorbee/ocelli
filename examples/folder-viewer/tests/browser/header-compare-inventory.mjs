@@ -10,6 +10,12 @@ export const headerCompareCases = {
 const files = ["pair/a.dcm", "pair/b.dcm"];
 const center = ["(0028,1050)", "WindowCenter", "changed", "DS", "40", "DS", "60"];
 const sha256 = /^[a-f0-9]{64}$/u;
+// The F-310 amendment's held route for the first pair. Both prior ids
+// answer 410 at `/compare-hold`, both files are posted again under the
+// compare's own hold, and one compare names the new pair and answers 200.
+// The pre-F-310 shape, two compares with the second a retry after a 410,
+// is not this route and is refused.
+const heldAgain = { count: 1, changedA: true, changedB: true, gone: [410, 410], oneHold: true };
 
 export function isHeaderCompareCase(workflow, item, control) {
   const known = headerCompareCases[workflow];
@@ -36,7 +42,7 @@ export function isHeaderCompareWitness(workflow, witness) {
     return Number.isSafeInteger(witness.headerCount) && witness.headerCount > 0 &&
       isDeepStrictEqual(witness, {
         files, detailsOpen: true, headerCount: witness.headerCount, paintedCount: 34,
-        changedCenter: center, requests: { count: 2, changedA: true, changedB: true },
+        changedCenter: center, requests: heldAgain,
       });
   }
   if (workflow === "headers-explicit-copy") {

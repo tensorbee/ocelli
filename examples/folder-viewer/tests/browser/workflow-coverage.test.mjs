@@ -590,7 +590,7 @@ function namedHeaderComparison() {
   const cases = [
     { files, detailsOpen: true, headerCount: 41, paintedCount: 34,
       changedCenter: ["(0028,1050)", "WindowCenter", "changed", "DS", "40", "DS", "60"],
-      requests: { count: 2, changedA: true, changedB: true } },
+      requests: { count: 1, changedA: true, changedB: true, gone: [410, 410], oneHold: true } },
     { files, clipboard: { precedingWrites: 3, writes: 4, lines: 35, fourFields: true,
       header: "path\tresult\tA pair/a.dcm\tB pair/b.dcm", sha256: digest, expectedSha256: digest } },
   ];
@@ -623,6 +623,8 @@ test("Headers Compare rejects swapped roles, unproved local scope and raster cla
     [value => { value.workflows[0].cases[0].source = "dicomweb"; }, /named local held-pair action/],
     [value => { value.viewerEvidence[0].routeWitness = value.viewerEvidence[1].routeWitness; }, /explicit clipboard evidence/],
     [value => { value.viewerEvidence[0].routeWitness.requests.changedB = false; }, /explicit clipboard evidence/],
+    [value => { value.viewerEvidence[0].routeWitness.requests.gone = [410, 200]; }, /explicit clipboard evidence/],
+    [value => { value.viewerEvidence[0].routeWitness.requests.count = 2; }, /explicit clipboard evidence/],
     [value => { value.viewerEvidence[1].routeWitness.clipboard.writes = 3; }, /explicit clipboard evidence/],
     [value => { value.viewerEvidence[1].routeWitness.clipboard.expectedSha256 = "f".repeat(64); }, /explicit clipboard evidence/],
     [value => { value.viewerEvidence[1].routeWitness.clipboard.lines = 34; }, /explicit clipboard evidence/],
