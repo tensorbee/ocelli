@@ -6886,6 +6886,21 @@
       "notes": "Filed by the lead on 2026-12-10 while the operator was away, logged in the S52 questions file. RenderGraph::new derived 524,286 ray brick slots on the native P400 and never finished, so gate gpu could not run on Linux. Predates S52."
     },
     {
+      "fid": "F-317",
+      "eid": "E38.85",
+      "phase": "P1",
+      "epic": "E38 Showcase viewer",
+      "epic_key": "E38",
+      "story": "A histogram reply in flight when a cell enters an MPR plane is dropped, not committed: histogramCommitTarget refuses the MPR target F-203 added, so the page no longer throws reading image.file of undefined, predates S52",
+      "sprint": "S52",
+      "weeks": 1,
+      "layer": "Build",
+      "milestone": "M22",
+      "depends_eids": [],
+      "depends_fids": [],
+      "notes": "Filed by the lead on 2026-12-10 while the operator was away, logged in the S52 questions file. Found by the integrated Linux viewer-browser run, predates S52 (F-203)."
+    },
+    {
       "fid": "F-311",
       "eid": "E4.16",
       "phase": "P1",

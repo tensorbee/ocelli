@@ -173,6 +173,17 @@
 //            "Not available on a waveform." to #histogram-note, send no
 //            POST /histogram, and re-arm: the CT's graph returns when the
 //            reader goes back.
+//   mpr      the MPR cell's own refusal, beside the remote and waveform
+//            ones. A slice's reply is held in flight while the active cell
+//            enters the axial plane, then released. The MPR target carries
+//            no image, so the commit step must drop the reply there:
+//            nothing commits, no ask stays marked in flight, the exact
+//            sentence "Histograms are not available in an MPR mode,
+//            because the volume worker draws the plane." stands, and the
+//            page raises no error. A commit step that filters only the
+//            remote and waveform targets reads the absent image's file and
+//            throws "Cannot read properties of undefined (reading 'file')"
+//            when the held reply lands.
 //   sameframe the S48 whole-sprint review's D2. One series in two cells on
 //            one frame at two presets shares the histogram token, so the
 //            schedule returns on the committed token and no cell draws.
@@ -200,6 +211,7 @@ import { fileURLToPath } from "node:url";
 
 import { ensureViewerBinary, startViewer, stopViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright } from "./aspect.mjs";
+import { choosePicker } from "./select-picker.mjs";
 import { newRemoteObservationPage, startSyntheticDicomweb } from "./dicomweb.mjs";
 import { observeImagesControl } from "./rendered-workflows.mjs";
 import { createHistogramReceipt, imageHistogramControl, regionHistogramControl } from "./histogram-case-receipts.mjs";
@@ -586,6 +598,48 @@ function writeHideKept(folder) {
  * enables, so an instance without it is refused and the Display wait would
  * time out naming nothing.
  */
+/**
+ * Five 8 by 8 CT slices 2 mm apart on one frame of reference, a stack the
+ * volume worker constructs, so the cell offers the MPR planes. Slice n's
+ * stored values are 10 n plus the pixel index. The elements are in
+ * ascending tag order, PS3.5 7.1.
+ */
+function writeMpr(folder) {
+  const ct = "1.2.840.10008.5.1.4.1.1.2";
+  for (let slice = 1; slice <= 5; slice += 1) {
+    const sop = `2.25.248921${slice}`;
+    const pixels = Buffer.alloc(8 * 8 * 2);
+    for (let at = 0; at < 64; at += 1) pixels.writeUInt16LE(10 * slice + at, at * 2);
+    writeFileSync(join(folder, `mpr-${slice}.dcm`), part10(ct, sop, [
+      el(0x0008, 0x0016, "UI", uid(ct)),
+      el(0x0008, 0x0018, "UI", uid(sop)),
+      el(0x0008, 0x0060, "CS", text("CT")),
+      el(0x0020, 0x000d, "UI", uid("2.25.248920")),
+      el(0x0020, 0x000e, "UI", uid("2.25.248921")),
+      el(0x0020, 0x0011, "IS", text("1")),
+      el(0x0020, 0x0013, "IS", text(String(slice))),
+      el(0x0020, 0x0032, "DS", text(`0\\0\\${2 * (slice - 1)}`)),
+      el(0x0020, 0x0037, "DS", text("1\\0\\0\\0\\1\\0")),
+      el(0x0020, 0x0052, "UI", uid("2.25.248922")),
+      el(0x0028, 0x0002, "US", u16(1)),
+      el(0x0028, 0x0004, "CS", text("MONOCHROME2")),
+      el(0x0028, 0x0010, "US", u16(8)),
+      el(0x0028, 0x0011, "US", u16(8)),
+      el(0x0028, 0x0030, "DS", text("1\\1")),
+      el(0x0028, 0x0100, "US", u16(16)),
+      el(0x0028, 0x0101, "US", u16(16)),
+      el(0x0028, 0x0102, "US", u16(15)),
+      el(0x0028, 0x0103, "US", u16(0)),
+      el(0x0028, 0x1050, "DS", text("100")),
+      el(0x0028, 0x1051, "DS", text("200")),
+      el(0x0028, 0x1052, "DS", text("0")),
+      el(0x0028, 0x1053, "DS", text("1")),
+      el(0x0028, 0x1054, "CS", text("HU")),
+      el(0x7fe0, 0x0010, "OW", pixels),
+    ]));
+  }
+}
+
 function remoteInstance() {
   return monoFile({
     sop: REMOTE_INSTANCE,
@@ -985,6 +1039,7 @@ const TOO_LARGE_REGION = "This region is larger than the 4096 by 4096 sample wal
 const COLOUR_NOTE = "Histograms are available on monochrome images. This image is colour.";
 const FAULT_NOTE = "This image cannot be drawn, so there is no histogram.";
 const REMOTE_NOTE = "Histograms are not available on the remote frame.";
+const MPR_NOTE = "Histograms are not available in an MPR mode, because the volume worker draws the plane.";
 const WAVEFORM_NOTE = "Not available on a waveform.";
 const REMOTE_SHOWN = "Showing the remote frame. Local tools are unavailable on it. Show local returns the local image.";
 const REMOTE_STUDY = "2.25.248901";
@@ -1957,6 +2012,42 @@ async function observeRemote(url, chromium, folder) {
 // waveform re-laid out in an inactive remote cell must not clear the active
 // cell's graph.
 
+/**
+ * The MPR refusal against a reply in flight. The MPR target names no image,
+ * so the reply must drop there without an error.
+ */
+async function observeMpr(url, chromium, folder) {
+  return withBrowser(chromium, async (browser) => {
+    const view = await observedPage(browser, url, folder);
+    const { page, seen, errors } = view;
+    const plane = page.locator(".cell.active .mpr-select");
+    const failed = (what) => new Error(`${what}, page errors ${JSON.stringify(errors)}`);
+    await waitForGraph(page);
+    // The reply in flight. Slice 2's ask is held while the cell enters the
+    // axial plane, then released into the MPR target.
+    view.holdHistogram(() => true);
+    await page.keyboard.press("ArrowDown");
+    await awaitHeld(page, seen, 1);
+    await choosePicker(page, plane, "axial");
+    await page.waitForFunction(() => activeViewport().mprMode === "axial");
+    const entered = await page.evaluate(panelState);
+    if (entered.note !== MPR_NOTE || entered.counts !== "") throw failed(`entering the plane read ${JSON.stringify(entered)}`);
+    const replies = seen.replies.length;
+    await view.releaseHeld();
+    if (seen.replies.length !== replies + 1) throw failed("the held reply was not released");
+    try {
+      await panelSettled(page);
+    } catch {
+      throw failed("the released reply left an ask marked in flight over the plane");
+    }
+    const dropped = await page.evaluate(panelState);
+    if (dropped.note !== MPR_NOTE || dropped.counts !== "" || dropped.caption !== "") throw failed(`the released reply read ${JSON.stringify(dropped)}`);
+    if (errors.length) throw failed("the released reply raised a page error");
+    if ((await page.evaluate(() => histogram.timer)) !== 0) throw failed("the dropped reply scheduled a re-ask");
+    return { dropped };
+  });
+}
+
 async function observeWaveformRemote(url, chromium, folder) {
   return withBrowser(chromium, async (browser) => {
     const view = await observedPage(browser, url, folder);
@@ -2134,6 +2225,7 @@ export function mainProblems(seen) {
   if (!seen.big || seen.big.note !== TOO_LARGE_IMAGE) problems.push(`the big frame note read ${seen.big && seen.big.note}`);
   if (!seen.free || seen.free.note !== TOO_LARGE_REGION) problems.push(`the freeform note read ${seen.free && seen.free.note}`);
   if (!seen.remote || seen.remote.shown.note !== REMOTE_NOTE) problems.push("the remote display did not clear and refuse by name");
+  if (!seen.mpr || seen.mpr.dropped.note !== MPR_NOTE) problems.push("the MPR plane did not drop the reply in flight and refuse by name");
   if (!seen.remote || !seen.remote.fresh || !seen.remote.fresh.caption.startsWith("Rectangle,")) {
     problems.push("the inactive remote release did not re-arm the active cell");
   }
@@ -2175,6 +2267,7 @@ async function main() {
   const hideGoneFolder = mkdtempSync(join(tmpdir(), "ocelli-f248-hide-gone-"));
   const hideKeptFolder = mkdtempSync(join(tmpdir(), "ocelli-f248-hide-kept-"));
   const waveformFolder = mkdtempSync(join(tmpdir(), "ocelli-f248-waveform-"));
+  const mprFolder = mkdtempSync(join(tmpdir(), "ocelli-f248-mpr-"));
   // The remote frame's synthetic DICOMweb upstream. The viewer is pinned to
   // a port chosen before the upstream starts, because the upstream's CORS
   // origin is that viewer origin, and startViewer reads it from the env.
@@ -2202,6 +2295,7 @@ async function main() {
     writeHideGone(hideGoneFolder);
     writeHideKept(hideKeptFolder);
     writeWaveform(waveformFolder);
+    writeMpr(mprFolder);
     seen.main = await withViewer(binary, {}, async (holder) => {
       const { url } = holder.server;
       const named = runId ? await createHistogramReceipt({ runId, binary, url,
@@ -2224,8 +2318,9 @@ async function main() {
       OCELLI_VIEWER_WADO_URI_URL: `${waveformUpstream.url}/wado`,
     }, (holder) => observeWaveformRemote(holder.server.url, chromium, mainFolder));
     seen.waveformLocal = await withViewer(binary, {}, (holder) => observeWaveformLocal(holder.server.url, chromium, waveformFolder));
+    seen.mpr = await withViewer(binary, {}, (holder) => observeMpr(holder.server.url, chromium, mprFolder));
   } finally {
-    for (const dir of [mainFolder, bandFolder, bigFolder, freeFolder, remoteFolder, hideGoneFolder, hideKeptFolder, waveformFolder]) {
+    for (const dir of [mainFolder, bandFolder, bigFolder, freeFolder, remoteFolder, hideGoneFolder, hideKeptFolder, waveformFolder, mprFolder]) {
       rmSync(dir, { recursive: true, force: true });
     }
     await upstream.close().catch(() => {});
@@ -2246,6 +2341,7 @@ async function main() {
   console.log(`remote: ${seen.remote.shown.note}`);
   console.log(`waveform relayout: ${seen.waveformRemote.after.note === "" && seen.waveformRemote.after.counts ? "the active cell's graph stood" : "cleared"}`);
   console.log(`local waveform: click note ${seen.waveformLocal.refused.note}, switch note ${seen.waveformLocal.switched.note}`);
+  console.log(`mpr: ${seen.mpr.dropped.note}`);
   console.log(`same frame switch: band ${seen.sameFrame.switched.band}, asks ${seen.sameFrame.asks}`);
   const problems = mainProblems(seen);
   if (problems.length) {

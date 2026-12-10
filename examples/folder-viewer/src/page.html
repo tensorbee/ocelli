@@ -18133,11 +18133,12 @@ function histogramCaption(reply) {
 // are re-checked, and the drawn marker must still name the reply's image.
 // The `token` is the one captured at the ask, not recomputed here, so a
 // generation bump between the ask and the reply makes the comparison fail.
-// A reply in flight when the remote frame appears or a waveform takes the
-// cell is dropped here.
+// A reply in flight when the remote frame appears, a waveform takes the cell
+// or the cell enters an MPR mode is dropped here. The MPR target names no
+// image, so it is refused before the token is recomputed from one.
 function histogramCommitTarget(token, image) {
   const target = histogramTarget();
-  if (!target || target.remote || target.waveform) return null;
+  if (!target || target.remote || target.waveform || target.mpr) return null;
   if (histogramToken(target.image, target.note) !== token) return null;
   if (target.vp.drawnKey !== noteKey(image)) return null;
   return target;
