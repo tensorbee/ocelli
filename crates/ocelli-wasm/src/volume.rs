@@ -12423,6 +12423,27 @@ mod tests {
         let () = BUDGET_HOLDS_THE_CORPUS_SERIES;
     }
 
+    /// F-316. The ray's compiled slot cap is the most whole bricks this
+    /// budget holds, `max(budget / (edge^3 * bytes_per_voxel))` over the
+    /// three brick widths, with the edges `BrickGrid::new` owns.
+    #[test]
+    fn the_ray_slot_cap_is_the_whole_bricks_the_budget_holds() {
+        use ocelli_cache::{BrickGrid, BrickWidth};
+        let whole = |width: BrickWidth| {
+            let edge = u64::from(BrickGrid::new([1, 1, 1], width).edge);
+            let bytes = edge * edge * edge * u64::try_from(width.bytes_per_voxel()).unwrap_or(0);
+            VOLUME_RESIDENCY_BYTES / bytes
+        };
+        let counts = [
+            whole(BrickWidth::EightBit),
+            whole(BrickWidth::SixteenBit),
+            whole(BrickWidth::Float32),
+        ];
+        assert_eq!(counts, [128, 512, 256]);
+        let most = counts.into_iter().max().unwrap_or(0);
+        assert_eq!(most, u64::from(ocelli_render::RAY_BRICK_SLOT_CAP));
+    }
+
     #[test]
     fn staging_takes_a_ticketed_slot_and_a_foreign_ticket_is_refused() {
         reset();

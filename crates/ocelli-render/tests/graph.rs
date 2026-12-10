@@ -8,12 +8,12 @@
 //! quantisation as 0, 128, 255 and 64.
 
 use ocelli_pixel::{
-    LutChain, LutDescriptor, ModalityTransform, PhotometricInterpretation, PresentationLutEvidence,
-    VoiFunction, VoiTransform,
+    LutChain, LutDescriptor, ModalityTransform, PaletteColorLut, PhotometricInterpretation,
+    PresentationLutEvidence, VoiFunction, VoiTransform,
 };
 use ocelli_render::{
-    BlendMode, Dirty, FrameOutcome, Pass, PassKind, PipelineKey, RenderGraph, StackPass,
-    StoredRoute, Tier, ViewportId, VoiParams,
+    BlendMode, ColourLut, Dirty, FrameOutcome, IccProfilePresence, Interpolation, Pass, PassKind,
+    PipelineKey, RenderGraph, StackPass, StoredRoute, Tier, ViewportId, VoiParams,
 };
 
 #[test]
@@ -586,4 +586,182 @@ fn set_voi_is_the_single_uniform_route_and_rejects_in_order() {
     );
     let red_after = readback(&context, &target, 1).first().copied().unwrap_or(0);
     assert_eq!(red_after, 0);
+}
+
+fn session() -> Option<(ocelli_render::ResolvedAdapter, ocelli_render::GpuContext)> {
+    let mut clock = native_clock();
+    let adapter = pollster::block_on(ocelli_render::resolve_adapter(
+        ocelli_render::TierRequest::Auto,
+        &mut clock,
+    ))?;
+    let context = pollster::block_on(adapter.open()).ok()?;
+    Some((adapter, context))
+}
+
+/// One `Rgba8Unorm` pixel the graph draws into and the test reads back.
+fn unorm8_pixel(device: &wgpu::Device) -> (wgpu::TextureView, wgpu::Texture) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("graph unorm8 pixel"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    (
+        texture.create_view(&wgpu::TextureViewDescriptor::default()),
+        texture,
+    )
+}
+
+/// Two palette entries mapped from stored 8, PS3.3 C.7.6.3.1.5: entry 0 is
+/// red `(255, 0, 0)` and entry 1 is blue `(0, 0, 255)`.
+fn red_blue_palette() -> ColourLut {
+    let channel = |entries: [f32; 2]| LutDescriptor::new(2, 8, 8, entries.to_vec());
+    let (Ok(red), Ok(green), Ok(blue)) = (
+        channel([255.0, 0.0]),
+        channel([0.0, 0.0]),
+        channel([0.0, 255.0]),
+    ) else {
+        unreachable!("two-entry 8-bit descriptors are valid")
+    };
+    let Ok(triple) = PaletteColorLut::new(red, green, blue) else {
+        unreachable!("three matching descriptors form a palette")
+    };
+    let Ok(colour) = ColourLut::palette(
+        triple,
+        PhotometricInterpretation::PaletteColor,
+        IccProfilePresence::Absent,
+    ) else {
+        unreachable!("an 8-bit palette bakes")
+    };
+    colour
+}
+
+/// **F-315 AC11, the stack plane's grey store.** `GRAPH_WGSL`'s
+/// `present_display` with no colour table, through `RenderGraph::tick`.
+///
+/// HLD section 18.3's LINEAR_EXACT window, centre 40, width 400, output 0
+/// to 255, PS3.3 C.11.2.1.3.2, `y = ((x - c) / w + 0.5) * 255`, stored
+/// values pre-applied:
+///
+/// - 40: `(0 / 400 + 0.5) * 255 = 127.5`, an exact tie, 128 half up. Zero
+///   divides to exactly zero under any WGSL division, so every adapter's
+///   window hits the tie and only the store decides it.
+/// - 39: `126.8625`, 127. 41: `128.1375`, 128.
+/// - 140: `(100 / 400 + 0.5) * 255 = 191.25`, 191.
+/// - -60: `(-100 / 400 + 0.5) * 255 = 63.75`, 64.
+///
+/// Before F-315 the shader wrote `127.5 / 255` and the target's own
+/// conversion decided, which the Quadro P400 stores as 127.
+#[test]
+#[ignore = "needs a real adapter, run by the gpu gate"]
+fn the_stack_plane_rounds_an_unorm8_grey_tie_half_up() {
+    let Some(mut context) = context() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let built = RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba8Unorm);
+    assert!(built.is_ok(), "the graph builds: {:?}", built.err());
+    let Ok(mut graph) = built else { return };
+    let inputs = [40.0_f32, 39.0, 41.0, 140.0, -60.0];
+    let (source, target_view, target) = texture_pair(&context, &inputs);
+    let Ok(voi) = VoiParams::from_chain(&chain(VoiFunction::LinearExact)) else {
+        unreachable!("section 18.3's chain is expressible")
+    };
+    let registered = graph.register(
+        &context,
+        target_view,
+        source,
+        Pass::Stack(StackPass {
+            voi,
+            blend: BlendMode::Composite,
+        }),
+        StoredRoute::PreApplied,
+    );
+    assert!(registered.is_ok());
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+    let pixels = readback(&context, &target, 5);
+    let red: Vec<u8> = pixels.iter().step_by(4).copied().collect();
+    assert_eq!(red, [128, 127, 128, 191, 64]);
+}
+
+/// **F-315 AC11, the stack plane's palette blend.** `GRAPH_WGSL`'s linear
+/// palette branch blends four table colours and stores the blend.
+///
+/// Stored 8 and 9 in a 2 by 1 plane read the red and blue entries of
+/// [`red_blue_palette`]. The camera maps the one device pixel's centre
+/// `(0.5, 0.5)` to image `(1.0, 0.5)`, so the linear sample origin is
+/// `(0.5, 0.0)`, texel 0 and texel 1 at weight `0.5` each and no second
+/// row. Red is `0.5 * 255 + 0.5 * 0 = 127.5`, green 0, blue `127.5`,
+/// alpha `0.5 * 255 + 0.5 * 255 = 255`. Half up stores `(128, 0, 128,
+/// 255)`. A driver that rounds the tie down stores `(127, 0, 127, 255)`.
+///
+/// Tier C quantises a blended colour channel with `byte_from_channel`, half
+/// to even since F-239, which stores the same 128 here because 128 is even.
+/// The two rules differ at a tie whose lower code is even, recorded in the
+/// F-315 plan.
+#[test]
+#[ignore = "needs a real adapter, run by the gpu gate"]
+fn the_stack_plane_rounds_an_unorm8_palette_blend_tie_half_up() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let built = RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba8Unorm);
+    assert!(built.is_ok(), "the graph builds: {:?}", built.err());
+    let Ok(mut graph) = built else { return };
+    let (view, texture) = unorm8_pixel(context.device());
+    let Ok(voi) = VoiParams::from_chain(&chain(VoiFunction::Linear)) else {
+        unreachable!("section 18.3's chain is expressible")
+    };
+    let registered = graph.register_stored(
+        &context,
+        &adapter,
+        view,
+        2,
+        1,
+        Pass::Stack(StackPass {
+            voi,
+            blend: BlendMode::Composite,
+        }),
+        StoredRoute::Tabled {
+            first: 0,
+            count: 256,
+        },
+    );
+    assert!(registered.is_ok(), "{registered:?}");
+    let Ok(viewport) = registered else { return };
+    let uploaded = graph.upload_stored(&context, &adapter, viewport, 2, 1, &[8.0, 9.0]);
+    assert!(uploaded.is_ok(), "{uploaded:?}");
+    let selected = graph.select_colour_lut(&context, &adapter, viewport, &red_blue_palette());
+    assert!(selected.is_ok(), "{selected:?}");
+    let half_right = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.5, 0.0, 0.0, 1.0,
+    ];
+    let viewed = graph.set_view(&context, viewport, half_right, 1.0);
+    assert!(viewed.is_ok(), "{viewed:?}");
+    let linear = graph.set_stack_interpolation(&context, viewport, Interpolation::Linear);
+    assert!(linear.is_ok(), "{linear:?}");
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+    let pixel = readback(&context, &texture, 1);
+    assert_eq!(pixel, [128, 0, 128, 255]);
 }

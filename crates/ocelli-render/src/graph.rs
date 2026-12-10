@@ -832,6 +832,12 @@ fn fs_main(@builtin(position) at : vec4<f32>) -> @location(0) vec4<f32> {
 /// Linear reads the four stored texels, runs `lut_chain` on each, and blends
 /// those display values with the same weights as `blend_display`. Palette
 /// linear blends the four table colours. It does not blend stored indices.
+///
+/// F-315. Every colour this module draws from a window or a table leaves
+/// through `unorm8_store`, so an 8-bit unorm target stores each channel
+/// half up, `floor(code + 0.5)`, rather than by the driver's choice at a tie.
+/// The fixed black of a rejected or absent texel is exact and is written
+/// as is. The composite pipeline supplies [`unorm8_constant`].
 const GRAPH_WGSL: &str = r"
 struct ColourParams {
     mode : u32,
@@ -914,17 +920,20 @@ fn present_display(display : f32) -> vec4<f32> {
             reference_ramp_byte(display, voi.invert != 0u),
             ramp
         );
-        return textureLoad(colour_lut, vec2<i32>(index, 0), 0);
+        let texel = textureLoad(colour_lut, vec2<i32>(index, 0), 0);
+        return unorm8_store(unorm8_table(texel.rgb), texel.a);
     }
-    let range = voi.ymax - voi.ymin;
-    let unit = select(0.0, (display - voi.ymin) / range, range > 0.0);
-    return vec4<f32>(unit, unit, unit, 1.0);
+    let unit = unorm8_window(display, voi.ymin, voi.ymax);
+    return unorm8_store(vec3<f32>(unit, unit, unit), 1.0);
 }
 
+// One palette colour, rgb in the carried domain of `unorm8.wgsl` and alpha a
+// unit value, so the linear branch blends codes and stores the blend once.
 fn palette_at(at : vec2<i32>) -> vec4<f32> {
     let stored = textureLoad(stored_tex, at, 0).r;
     let index = table_index(stored - f32(colour.origin), colour.last);
-    return textureLoad(colour_lut, vec2<i32>(index, 0), 0);
+    let texel = textureLoad(colour_lut, vec2<i32>(index, 0), 0);
+    return vec4<f32>(unorm8_table(texel.rgb), texel.a);
 }
 
 @vertex
@@ -982,7 +991,8 @@ fn fs_main(@builtin(position) at : vec4<f32>) -> @location(0) vec4<f32> {
             if (need_x && need_y) {
                 c11 = palette_at(vec2<i32>(i32(x0 + 1.0), i32(y0 + 1.0)));
             }
-            return (1.0 - tx) * (1.0 - ty) * c00 + tx * (1.0 - ty) * c10 + (1.0 - tx) * ty * c01 + tx * ty * c11;
+            let blended = (1.0 - tx) * (1.0 - ty) * c00 + tx * (1.0 - ty) * c10 + (1.0 - tx) * ty * c01 + tx * ty * c11;
+            return unorm8_store(blended.rgb, blended.a);
         }
         let p00 = lut_chain(textureLoad(stored_tex, vec2<i32>(i32(x0), i32(y0)), 0).r);
         var p10 = 0.0;
@@ -1004,8 +1014,8 @@ fn fs_main(@builtin(position) at : vec4<f32>) -> @location(0) vec4<f32> {
     let stored = textureLoad(stored_tex, texel, 0).r;
     var shown = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     if (colour.mode == 2u) {
-        let index = table_index(stored - f32(colour.origin), colour.last);
-        shown = textureLoad(colour_lut, vec2<i32>(index, 0), 0);
+        let entry = palette_at(texel);
+        shown = unorm8_store(entry.rgb, entry.a);
     } else {
         // `present_display` normalises into the colour target, or indexes a
         // preset. A LINEAR body outside `[ymin, ymax]` stays outside it.
@@ -1046,13 +1056,38 @@ fn table_index(value : f32, last : u32) -> i32 {
 }
 ";
 
+/// F-315's 8-bit unorm store, `shaders/unorm8.wgsl`.
+///
+/// `unorm8_store` rounds each channel half up, `floor(255 * unit + 0.5)`,
+/// the rule of `display_index`, when the pipeline constant `unorm8_target`
+/// is true, and returns the colour unchanged otherwise. The fusion, slab,
+/// volume ray and solid surface modules include it. Every pipeline built from
+/// one of them supplies [`unorm8_constant`].
+pub const UNORM8_WGSL: &str = include_str!("../shaders/unorm8.wgsl");
+
+/// Whether a colour target stores 8-bit unorm channels, which is when the
+/// shader quantises. A float target keeps the `f32` value.
+#[must_use]
+pub fn unorm8_target(format: wgpu::TextureFormat) -> bool {
+    matches!(
+        format,
+        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
+    )
+}
+
+/// The pipeline constant `unorm8_target` for a colour target.
+#[must_use]
+pub fn unorm8_constant(format: wgpu::TextureFormat) -> (&'static str, f64) {
+    ("unorm8_target", f64::from(u8::from(unorm8_target(format))))
+}
+
 /// The fragment module tier B compiles, and the module tier A compiles too.
 ///
 /// `VOI_WGSL` is included unchanged. The three window functions are not
 /// re-typed here. The entry point samples a float texture with `textureLoad`
 /// and has no compute entry and no storage buffer.
 pub fn tier_b_fragment_module() -> String {
-    format!("{VOI_WGSL}{TABLE_INDEX_WGSL}{CAMERA_WGSL}{GRAPH_WGSL}")
+    format!("{VOI_WGSL}{TABLE_INDEX_WGSL}{CAMERA_WGSL}{UNORM8_WGSL}{GRAPH_WGSL}")
 }
 
 /// The volume ray module. `VOI_WGSL` and `table_index` are included once, then the ray entry.
@@ -1087,7 +1122,7 @@ fn ray_module_for(slots: u32, signed: bool) -> String {
             "case {index}u: {{ return f32(textureLoad(brick_{index}, coord, 0).r); }}\n        "
         ));
     }
-    format!("{VOI_WGSL}{TABLE_INDEX_WGSL}{RAYCAST_WGSL}")
+    format!("{VOI_WGSL}{TABLE_INDEX_WGSL}{UNORM8_WGSL}{RAYCAST_WGSL}")
         .replace("__RAY_SLOTS__", &array_slots.to_string())
         .replace("__BRICK_BINDINGS__", &bindings)
         .replace("__BRICK_CASES__", &cases)
@@ -1135,11 +1170,42 @@ fn clipped_brick(dims: [u32; 3], coord: [u32; 3], edge: u32) -> Option<[u32; 3]>
 /// has to hold `slots + 2`. The bind-group limit has to hold the bricks
 /// and the residency texture in group 1, so it bounds `slots + 1`. A
 /// smaller ready set is not substituted when the count does not fit.
+/// F-316 bounds both by [`RAY_BRICK_SLOT_CAP`].
 fn brick_slot_count(limits: &wgpu::Limits) -> u32 {
     let sampled = limits.max_sampled_textures_per_shader_stage;
     let group = limits.max_bindings_per_bind_group;
-    sampled.saturating_sub(2).min(group.saturating_sub(1))
+    sampled
+        .saturating_sub(2)
+        .min(group.saturating_sub(1))
+        .min(RAY_BRICK_SLOT_CAP)
 }
+
+/// F-316. The most brick slots a volume ray compiles, whatever the adapter
+/// reports.
+///
+/// The ray binds the level 0 bricks of one residency, and the volume worker
+/// admits a residency only within `VOLUME_RESIDENCY_BYTES` in `ocelli-wasm`,
+/// 256 MiB of assembled volume, HLD section 8's one budget. A whole brick is
+/// `edge^3 * bytes_per_voxel` with the edges of `ocelli_cache::BrickGrid::new`:
+/// 128 at one byte is 2 MiB, 64 at two bytes is 512 KiB and 64 at four bytes
+/// is 1 MiB. The budget therefore holds at most `256 MiB / 512 KiB = 512`
+/// whole bricks, at sixteen bits, and 128 or 256 at the other widths. A
+/// volume whose axes are not multiples of the edge has clipped edge bricks
+/// and can count more, `513 x 513 x 449` at sixteen bits is 648, and a view
+/// of all of them is refused above the cap as it is below 94 today.
+///
+/// The cap changes no frame an adapter draws today. The browser's default
+/// limits compile 14 slots and the M4 Max's Metal device 94, both below it,
+/// and the Quadro P400's Vulkan device, which derived 524,286, never finished
+/// building the module, so it drew no ray at all. A visible set above the
+/// compiled slots is still refused with `RayCapacity` by the worker and
+/// `SampledTextureLimit` by the graph, never drawn as a subset.
+/// `ocelli-wasm` pins this value against its budget.
+///
+/// The ray uniform holds one 16-byte coordinate per slot after a 48-byte
+/// header, so 512 slots is 8240 bytes, inside WebGPU's 16 KiB minimum for
+/// `max_uniform_buffer_binding_size`.
+pub const RAY_BRICK_SLOT_CAP: u32 = 512;
 
 fn clip_error(error: crate::clip::ClipError) -> GraphError {
     match error {
@@ -1763,7 +1829,7 @@ impl RayPipeline {
             &module,
             color,
             "ocelli volume ray composite",
-            &[],
+            &[unorm8_constant(color)],
             None,
         );
         let format = if signed {
@@ -2376,7 +2442,7 @@ impl RenderGraph {
             &module,
             format,
             "ocelli render graph composite",
-            &[],
+            &[unorm8_constant(format)],
             None,
         );
         let slab_source = slab::slab_module();
@@ -2428,7 +2494,7 @@ impl RenderGraph {
                 BlendMode::Average => "ocelli slab average",
                 BlendMode::LabelmapEdgeProjection => "ocelli slab labelmap",
             };
-            let constants = [("slab_blend", f64::from(code))];
+            let constants = [("slab_blend", f64::from(code)), unorm8_constant(format)];
             keys.push(CompiledKey {
                 key,
                 family: PipelineFamily::Fragment,
@@ -8274,8 +8340,8 @@ mod tests {
 #[cfg(test)]
 mod route_tests {
     use super::{
-        ContentKind, EffectiveRoute, Registry, RouteError, SlabPass, StackPass, StoredRoute,
-        brick_slot_count, modality_table_height, route_decision,
+        ContentKind, EffectiveRoute, RAY_BRICK_SLOT_CAP, Registry, RouteError, SlabPass, StackPass,
+        StoredRoute, brick_slot_count, modality_table_height, route_decision,
     };
     use crate::graph::{BlendMode, Pass, SegPass};
 
@@ -8370,6 +8436,43 @@ mod route_tests {
             ..wgpu::Limits::default()
         };
         assert_eq!(brick_slot_count(&floor), 0);
+    }
+
+    /// **F-316's cap, at the limits a device reports.**
+    ///
+    /// The Quadro P400's Vulkan device reports 524,288 sampled textures per
+    /// stage and `u32::MAX` bindings per group, which derived
+    /// `min(524288 - 2, u32::MAX - 1) = 524,286` slots before F-316. The
+    /// residency bound is `256 MiB / (64^3 * 2 bytes) = 268,435,456 /
+    /// 524,288 = 512`, so it derives 512 now. The browser's default limits,
+    /// 16 sampled and 1000 per group, still derive `min(14, 999) = 14`, and
+    /// the M4 Max's 96 still derives 94. 514 sampled is the first limit the
+    /// cap binds at.
+    #[test]
+    fn brick_slots_stop_at_the_residency_bound() {
+        let p400 = wgpu::Limits {
+            max_sampled_textures_per_shader_stage: 524_288,
+            max_bindings_per_bind_group: u32::MAX,
+            ..wgpu::Limits::default()
+        };
+        assert_eq!(brick_slot_count(&p400), 512);
+        let browser = wgpu::Limits::default();
+        assert_eq!(browser.max_sampled_textures_per_shader_stage, 16);
+        assert_eq!(browser.max_bindings_per_bind_group, 1000);
+        assert_eq!(brick_slot_count(&browser), 14);
+        let edge = |sampled| wgpu::Limits {
+            max_sampled_textures_per_shader_stage: sampled,
+            max_bindings_per_bind_group: u32::MAX,
+            ..wgpu::Limits::default()
+        };
+        assert_eq!(brick_slot_count(&edge(513)), 511);
+        assert_eq!(brick_slot_count(&edge(514)), 512);
+        assert_eq!(brick_slot_count(&edge(515)), 512);
+        let uniform = 48 + u64::from(RAY_BRICK_SLOT_CAP) * 16;
+        assert_eq!(uniform, 8240);
+        assert!(
+            uniform <= wgpu::Limits::downlevel_webgl2_defaults().max_uniform_buffer_binding_size
+        );
     }
 
     /// **AC15 and AC16's height arithmetic.**

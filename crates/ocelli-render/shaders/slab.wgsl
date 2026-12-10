@@ -12,7 +12,9 @@
 // same `DeviceCamera` and device-to-image mapping the stack fragment uses,
 // before the texel bounds check, and the nearest texel is indexed with no
 // sampler. A mapped position outside the value texture discards, as an
-// out-of-range texel always has.
+// out-of-range texel always has. F-315's `unorm8.wgsl` is prepended. The
+// windowed value is a display code on an 8-bit unorm target, and
+// `unorm8_store` rounds it half up.
 
 override slab_blend : u32;
 
@@ -71,7 +73,6 @@ fn fs_main(@builtin(position) at : vec4<f32>) -> @location(0) vec4<f32> {
         discard;
     }
     let display = lut_chain(reduced(vec2<i32>(x, y), value_dims.z));
-    let range = voi.ymax - voi.ymin;
-    let unit = select(0.0, (display - voi.ymin) / range, range > 0.0);
-    return vec4<f32>(unit, unit, unit, 1.0);
+    let value = unorm8_window(display, voi.ymin, voi.ymax);
+    return unorm8_store(vec3<f32>(value), 1.0);
 }

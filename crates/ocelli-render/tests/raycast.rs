@@ -559,8 +559,12 @@ struct RayFixture {
 }
 
 fn open_ray() -> Option<RayFixture> {
+    open_ray_in(wgpu::TextureFormat::Rgba32Float)
+}
+
+fn open_ray_in(format: wgpu::TextureFormat) -> Option<RayFixture> {
     let (adapter, mut context) = session()?;
-    let graph = match RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba32Float) {
+    let graph = match RenderGraph::new(&mut context, 1, format) {
         Ok(graph) => graph,
         Err(_) => return None,
     };
@@ -579,10 +583,20 @@ fn camera_row(
     route: StoredRoute,
     chain: &LutChain,
 ) -> Result<(ViewportId, wgpu::Texture), Box<dyn std::error::Error>> {
+    let colour = target(fixture.context.device());
+    camera_row_into(fixture, volume, route, chain, colour)
+}
+
+fn camera_row_into(
+    fixture: &mut RayFixture,
+    volume: &Volume,
+    route: StoredRoute,
+    chain: &LutChain,
+    (view, texture): (wgpu::TextureView, wgpu::Texture),
+) -> Result<(ViewportId, wgpu::Texture), Box<dyn std::error::Error>> {
     fixture
         .graph
         .sync_volume(&fixture.context, &fixture.adapter, VolumeId(1), volume)?;
-    let (view, texture) = target(fixture.context.device());
     let source = dummy_source(fixture.context.device());
     let viewport = fixture.graph.register(
         &fixture.context,
@@ -2338,5 +2352,162 @@ fn solid_surface_graph_keeps_peer_and_old_pixels_after_a_refused_replacement()
     assert_eq!(graph.solid_surface_bytes(row), Some(bytes));
     assert_eq!(bits(&texture), green);
     assert_eq!(bits(&peer_texture), blue);
+    Ok(())
+}
+
+/// One `Rgba8Unorm` pixel, the store F-315 rounds.
+fn unorm8_target(device: &wgpu::Device) -> (wgpu::TextureView, wgpu::Texture) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("raycast unorm8 target"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (view, texture)
+}
+
+fn read_unorm8(context: &ocelli_render::GpuContext, target: &wgpu::Texture) -> [u8; 4] {
+    let device = context.device();
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("raycast unorm8 readback"),
+        size: 256,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("raycast unorm8 readback"),
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: target,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(256),
+                rows_per_image: Some(1),
+            },
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    context.queue().submit(std::iter::once(encoder.finish()));
+    let slice = buffer.slice(..);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = sender.send(result);
+    });
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
+    let _ = receiver.recv();
+    let Ok(data) = slice.get_mapped_range() else {
+        return [0; 4];
+    };
+    let mut pixel = [0_u8; 4];
+    for (slot, byte) in pixel.iter_mut().zip(data.iter()) {
+        *slot = *byte;
+    }
+    pixel
+}
+
+/// **F-315 AC3.** The ray's store of an exact tie is half up.
+///
+/// Stored 64 under LINEAR_EXACT centre 64 width 255 is display
+/// `((64 - 64) / 255 + 0.5) * 255 = 127.5`, PS3.3 C.11.2.1.3.2, and the
+/// ramp opacity there is 0.5, so one front to back step of the single voxel
+/// writes alpha `0.5`, `127.5`, stored 128 half up.
+///
+/// - Grey: `0.5 * 0.5 = 0.25`, `63.75`, 64.
+/// - Stops: index 128 is red, `(1, 0, 0) * 0.5`, `127.5`, 128.
+///
+/// A driver that rounds a tie down stores 127 in alpha and in red.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn the_ray_rounds_an_unorm8_tie_half_up() -> Result<(), Box<dyn std::error::Error>> {
+    use ocelli_render::colour::VolumeRayColour;
+
+    let mut fixture =
+        open_ray_in(wgpu::TextureFormat::Rgba8Unorm).ok_or("expected a real GPU adapter")?;
+    let mut volume = empty_volume([1, 1, 1]);
+    volume.place(0, &[64])?;
+    let route = StoredRoute::Tabled {
+        first: 0,
+        count: 256,
+    };
+    let colour = unorm8_target(fixture.context.device());
+    let (row, texture) = camera_row_into(
+        &mut fixture,
+        &volume,
+        route,
+        &exact_chain(64.0, 255.0),
+        colour,
+    )?;
+    let camera = VolumeRayCamera::fit(&volume, [1, 1], 0.0, 0.0, [0.0; 2], 1.0)?;
+    fixture
+        .graph
+        .set_volume_ray_camera(&fixture.context, row, camera)?;
+    let drawn = FrameOutcome::Submitted {
+        viewports: 1,
+        passes: 1,
+    };
+    assert_eq!(fixture.graph.tick(&fixture.context), drawn);
+    let grey = read_unorm8(&fixture.context, &texture);
+    fixture
+        .graph
+        .set_volume_ray_colour(&fixture.context, row, VolumeRayColour::Stops)?;
+    assert_eq!(fixture.graph.tick(&fixture.context), drawn);
+    let stops = read_unorm8(&fixture.context, &texture);
+    assert_eq!((grey, stops), ([64, 64, 64, 128], [128, 0, 0, 128]));
+    Ok(())
+}
+
+/// **F-315 AC4.** A solid surface's store of an exact tie is half up.
+///
+/// `linear_rgb (0.5, 1.5 / 255, 0.25)` is written as is, so the store sees
+/// `127.5`, `1.5` and `63.75` and keeps alpha 1. Half up is `(128, 2, 64,
+/// 255)`. `f32(1.5 / 255) * 255` is exactly `1.5` in `f32`. A driver that
+/// rounds a tie down stores `(127, 1, 64, 255)`.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn a_solid_surface_rounds_an_unorm8_tie_half_up() -> Result<(), Box<dyn std::error::Error>> {
+    let (_, context) = session().ok_or("expected a real GPU adapter")?;
+    let (target, texture) = unorm8_target(context.device());
+    let pipeline = ocelli_render::SolidSurfacePipeline::new(context.device(), texture.format());
+    let low = Pt::new(-1.0, -1.0, 30.0);
+    let high = Pt::new(1.0, 1.0, 32.0);
+    let triangle = [low, Pt::new(1.0, -1.0, 30.0), Pt::new(0.0, 1.0, 30.0)];
+    let mesh = ocelli_render::SolidSurfaceMesh {
+        vertices: &triangle,
+        triangles: &[[0, 1, 2]],
+        linear_rgb: [0.5, 1.5 / 255.0, 0.25],
+    };
+    let volume = empty_volume([4, 3, 2]);
+    let camera = VolumeRayCamera::fit(&volume, [1, 1], 0.0, 0.0, [0.0; 2], 1.0)?
+        .fit_solid_surface(low, high)?;
+    let row = pipeline.stage(context.device(), &camera, &[mesh], 4096)?;
+    let mut encoder = context
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    pipeline.encode(&mut encoder, &target, &row);
+    context.queue().submit(std::iter::once(encoder.finish()));
+    assert_eq!(read_unorm8(&context, &texture), [128, 2, 64, 255]);
     Ok(())
 }

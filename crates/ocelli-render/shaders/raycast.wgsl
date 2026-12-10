@@ -98,8 +98,7 @@ struct RayColour {
 
 fn sample_colour(display : f32, index : i32) -> vec3<f32> {
     if (ray_colour.mode.x == 0u) {
-        let span = voi.ymax - voi.ymin;
-        return vec3<f32>(select(0.0, (display - voi.ymin) / span, span > 0.0));
+        return vec3<f32>(unorm8_window(display, voi.ymin, voi.ymax));
     }
     let lane = u32(clamp(index, 0, 255));
     let words = ray_colour.rgba[lane / 4u];
@@ -108,7 +107,11 @@ fn sample_colour(display : f32, index : i32) -> vec3<f32> {
     if (component == 0u) { rgba = words.x; }
     if (component == 1u) { rgba = words.y; }
     if (component == 2u) { rgba = words.z; }
-    return vec3<f32>(f32(rgba & 255u), f32((rgba >> 8u) & 255u), f32((rgba >> 16u) & 255u)) / 255.0;
+    return vec3<f32>(
+        unorm8_byte(f32(rgba & 255u)),
+        unorm8_byte(f32((rgba >> 8u) & 255u)),
+        unorm8_byte(f32((rgba >> 16u) & 255u)),
+    );
 }
 
 fn opacity_of(index : i32) -> f32 {
@@ -392,8 +395,14 @@ fn fs_main(@builtin(position) at : vec4<f32>) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
     let pixel = vec2<u32>(at.xy);
+    // F-315. On an 8-bit unorm target `sample_colour` carries display codes,
+    // the premultiplied composite is linear in them, and the store rounds the
+    // colour and the unit alpha half up.
+    var traced = vec4<f32>(0.0);
     if (camera.extent.w == 0u) {
-        return fixed_ray(pixel.x, pixel.y);
+        traced = fixed_ray(pixel.x, pixel.y);
+    } else {
+        traced = camera_ray(pixel);
     }
-    return camera_ray(pixel);
+    return unorm8_store(traced.rgb, traced.a);
 }

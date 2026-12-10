@@ -7,7 +7,7 @@
 use ocelli_volume::SlabImage;
 
 use crate::caps::Tier;
-use crate::graph::{BlendMode, CAMERA_WGSL, PassKind, PipelineKey, UploadError};
+use crate::graph::{BlendMode, CAMERA_WGSL, PassKind, PipelineKey, UNORM8_WGSL, UploadError};
 use crate::voi::VOI_WGSL;
 
 const SLAB_WGSL: &str = include_str!("../shaders/slab.wgsl");
@@ -94,7 +94,7 @@ const fn slab_key(tier: Tier, blend: BlendMode) -> PipelineKey {
 /// `DeviceCamera` declaration and one device-to-image mapping. The entry has
 /// no compute and no storage buffer.
 pub fn slab_module() -> String {
-    format!("{VOI_WGSL}{CAMERA_WGSL}{SLAB_WGSL}")
+    format!("{VOI_WGSL}{CAMERA_WGSL}{UNORM8_WGSL}{SLAB_WGSL}")
 }
 
 /// Admit a slab, or refuse before `upload` runs.
