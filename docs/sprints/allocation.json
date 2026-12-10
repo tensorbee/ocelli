@@ -6856,6 +6856,36 @@
       "notes": "Filed by the lead on 2026-12-09 after the operator chose to skip the sequence for all four XA and XRF SOP classes, wider than cornerstone 5.8.2, recorded as D-39. Folds in the volume route's mislabelled tag and, by the operator's later ruling, a named refusal of a VOI LUT Sequence on the volume route."
     },
     {
+      "fid": "F-315",
+      "eid": "E38.83",
+      "phase": "P1",
+      "epic": "E38 Showcase viewer",
+      "epic_key": "E38",
+      "story": "Tier A rounds 8-bit unorm ties half up in every shader that stores to an 8-bit target, carrying display codes so no division decides a tie and window endpoints are exact, so fused, slab, ray, surface and stack-plane pixels no longer depend on the driver",
+      "sprint": "S52",
+      "weeks": 1,
+      "layer": "Rust",
+      "milestone": "M22",
+      "depends_eids": [],
+      "depends_fids": [],
+      "notes": "Filed by the lead on 2026-12-10. The operator chose to quantise ties in the shader after fusion command 48 failed on the Linux P400, which stores exact unorm ties low. Folded in, while the operator was away: the stack-plane store in GRAPH_WGSL and the raycast white-equals-alpha row, same root cause, the inexact x/255 division."
+    },
+    {
+      "fid": "F-316",
+      "eid": "E38.84",
+      "phase": "P1",
+      "epic": "E38 Showcase viewer",
+      "epic_key": "E38",
+      "story": "Ray brick slot count capped at the residency bound, 512 whole 16-bit bricks of VOLUME_RESIDENCY_BYTES, so render graph creation on a native high-limit adapter finishes and gate gpu runs on any equipped host",
+      "sprint": "S52",
+      "weeks": 1,
+      "layer": "Rust",
+      "milestone": "M22",
+      "depends_eids": [],
+      "depends_fids": [],
+      "notes": "Filed by the lead on 2026-12-10 while the operator was away, logged in the S52 questions file. RenderGraph::new derived 524,286 ray brick slots on the native P400 and never finished, so gate gpu could not run on Linux. Predates S52."
+    },
+    {
       "fid": "F-311",
       "eid": "E4.16",
       "phase": "P1",

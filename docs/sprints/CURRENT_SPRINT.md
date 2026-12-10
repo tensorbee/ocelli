@@ -20,6 +20,8 @@
 | F-310 | E38.81 | Capability-based equipped verification | Build | 2w | pending |
 | F-313 | E38.82 | A slice changed during a segmentation edit repaints at the edit's revision | Build | 1w | pending |
 | F-314 | E17.15 | No Modality LUT Sequence for XA and XRF images | Rust | 1w | pending |
+| F-315 | E38.83 | Tier A rounds 8-bit unorm ties half up in every shader | Rust | 1w | pending |
+| F-316 | E38.84 | Ray brick slot count capped at the residency bound | Rust | 1w | pending |
 
 `grep -c '^| F-[0-9]' docs/sprints/CURRENT_SPRINT.md` counts the sprint stories.
 `python3 scripts/sprint_workflow.py status` reports the current workflow state.
