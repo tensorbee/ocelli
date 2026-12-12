@@ -433,7 +433,8 @@ window.grid = (name, columns, rows, points) => {
 `;
 
 async function serve(request, response) {
-  let path = new URL(request.url, "http://localhost").pathname;
+  const { pathname, searchParams } = new URL(request.url, "http://localhost");
+  let path = pathname;
   // F-299 AC14. Under `/csp/` the mounts answer with the target's policy.
   const policy = path.startsWith("/csp/") ? TARGET_CSP : null;
   if (policy !== null) path = path.slice("/csp".length);
@@ -465,14 +466,17 @@ async function serve(request, response) {
     response.end(F299_FILE);
     return;
   }
-  REQUESTS.set(path, (REQUESTS.get(path) ?? 0) + 1);
+  const cineView = /^\/(ct|pt)\//.test(path) && searchParams.get("cine");
+  const requestKey = cineView ? `${path}?cine=${cineView}` : path;
+  REQUESTS.set(requestKey, (REQUESTS.get(requestKey) ?? 0) + 1);
   // F-301 AC17 and AC19. A delayed route, so a fetch is still in flight
   // when the row clears a view.
   const slow = path.startsWith("/slow/") ? "/files/" + path.slice("/slow/".length) : null;
   if (slow !== null) await new Promise((resolve) => setTimeout(resolve, 500));
   const body = Object.hasOwn(FILES, slow ?? path) ? FILES[slow ?? path] : generated(path);
   if (body !== null && body !== undefined) {
-    response.writeHead(200, { "content-type": "application/dicom", "content-length": body.length });
+    response.writeHead(200, { "content-type": "application/dicom", "content-length": body.length,
+      ...(cineView ? { "cache-control": "no-store" } : {}) });
     response.end(body);
     return;
   }
@@ -947,14 +951,17 @@ function pageMain({ createStackView, openStackDecodePool, imageToElement }) {
     heard(name) {
       return entry(name).heard;
     },
-    /** Wait until no onView has arrived for `ms`, and answer the time of the last. */
-    async quiet(name, ms) {
+    /** Sample the deadline on the page clock after an onView from the drag. */
+    async quiet(name, ms, after) {
       const { counts } = entry(name);
-      for (;;) {
-        await wait(20);
+      const deadline = performance.now() + 30_000;
+      while (performance.now() < deadline) {
         const last = counts.lastViewAt ?? 0;
-        if (performance.now() - last >= ms) return last;
+        const elapsed = performance.now() - last;
+        if (last >= after && elapsed >= ms) return { last, elapsed };
+        await wait(last >= after ? ms - elapsed : 1);
       }
+      throw new Error(`AC6 did not observe a post-drag onView quiet for ${ms} ms`);
     },
     /**
      * F-305 AC6's drag: at each of `count` animation frames `setDisplay`
@@ -1023,9 +1030,17 @@ function pageMain({ createStackView, openStackDecodePool, imageToElement }) {
       const step = 1000 / 30;
       const start = performance.now();
       let due = start;
+      let hidden = document.hidden;
+      let unfocused = !document.hasFocus();
+      const onVisibility = () => { hidden ||= document.hidden; };
+      const onBlur = () => { unfocused = true; };
+      document.addEventListener("visibilitychange", onVisibility);
+      window.addEventListener("blur", onBlur);
       await new Promise((resolve) => {
         const tick = () => {
           const now = performance.now();
+          hidden ||= document.hidden;
+          unfocused ||= !document.hasFocus();
           if (now - start >= (1 + seconds) * 1000) {
             resolve();
             return;
@@ -1057,10 +1072,13 @@ function pageMain({ createStackView, openStackDecodePool, imageToElement }) {
         };
         requestAnimationFrame(tick);
       });
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("blur", onBlur);
       observer.disconnect();
       const windowStart = start + 1000;
       return {
-        hidden: document.hidden,
+        hidden,
+        unfocused,
         longTasks: longTasks.filter((time) => time >= windowStart).length,
         views: state.map((view) => {
           const timed = view.shows.filter((show) => show.begun >= windowStart);
@@ -1457,13 +1475,22 @@ async function cineRun(browser) {
   const runs = [];
   for (const [label, second] of [["split", ct], ["mixed", pt]]) {
     for (const prefetch of [false, true]) {
-      const { errors, t, context } = await viewPage(browser, { deviceScaleFactor: 2, viewport: { width: 1100, height: 600 } });
+      const { errors, t, context, page } = await viewPage(browser, { deviceScaleFactor: 2, viewport: { width: 1100, height: 600 } });
+      const urls = {
+        left: ct.map((path) => `${path}?cine=${label}-${prefetch}-left`),
+        right: second.map((path) => `${path}?cine=${label}-${prefetch}-right`),
+      };
+      const fetchCount = (url) => REQUESTS.get(url) ?? 0;
       await t("make", "left", 512, 512);
       await t("make", "right", 512, 512);
-      await t("stack", "left", ct);
-      await t("stack", "right", second);
+      await t("stack", "left", urls.left);
+      await t("stack", "right", urls.right);
       await t("display", "left", DISPLAY);
       await t("display", "right", DISPLAY);
+      const before = {
+        left: urls.left.filter((url) => fetchCount(url) !== 0).length,
+        right: urls.right.filter((url) => fetchCount(url) !== 0).length,
+      };
       if (!prefetch) {
         // The warm pass: every index shown once, so each timed show is resident.
         for (let n = 0; n < 100; n += 1) {
@@ -1476,22 +1503,31 @@ async function cineRun(browser) {
         await t("prefetch", "left", [1, 2, 3, 4]);
         await t("prefetch", "right", [1, 2, 3, 4]);
       }
+      await page.bringToFront();
       const result = await t("cine", ["left", "right"], 100, prefetch, seconds);
+      assert.deepEqual(errors, []);
+      await context.close();
       const run = `${label} ${prefetch ? "cold with prefetch" : "resident"}`;
       for (const view of result.views) {
+        if (prefetch) {
+          const counts = urls[view.name].map(fetchCount);
+          view.coldFetches = {
+            before: before[view.name],
+            missing: counts.filter((count) => count === 0).length,
+            repeated: counts.filter((count) => count > 1).length,
+          };
+        }
         console.log(
           `F-301 AC24 ${run} ${view.name}: ${view.presented} shown in ${seconds} s, ${view.perSecond.toFixed(1)} per second, p50 ${view.p50?.toFixed(1)} ms, p95 ${view.p95?.toFixed(1)} ms, resident ${view.resident}`,
         );
       }
-      console.log(`F-301 AC24 ${run}: long tasks ${result.longTasks}, hidden ${result.hidden}`);
-      runs.push({ series: label, cold: prefetch, hidden: result.hidden, longTasks: result.longTasks, views: result.views });
+      console.log(`F-301 AC24 ${run}: long tasks ${result.longTasks}, hidden ${result.hidden}, unfocused ${result.unfocused}`);
+      runs.push({ series: label, cold: prefetch, ...result });
       if (!prefetch) {
         for (const view of result.views) {
           if (view.resident !== view.presented) console.log(`F-301 AC24 ${run} ${view.name}: INVALID, a timed show was not resident`);
         }
       }
-      assert.deepEqual(errors, []);
-      await context.close();
     }
   }
   emit(browser, { seconds, runs });
@@ -1538,11 +1574,11 @@ async function memoryRun(browser) {
   for (let n = 100; n < 200; n += 1) await t("show", "memory", n % 17);
   const atTwoHundred = await t("memoryBytes", "memory");
   const readings = (await t("counts", "memory")).pressure;
-  assert.ok(readings.every((reading) => reading.used <= budget), "AC25 used stays at or below the budget");
   console.log(`F-301 AC25 cache half: ${readings.length} pressure readings over 200 shows, max used ${Math.max(0, ...readings.map((r) => r.used))} of ${budget}`);
   assert.ok(Number.isInteger(atHundred) && Number.isInteger(atTwoHundred), `AC25 memory readings ${atHundred} and ${atTwoHundred}`);
   console.log(`F-301 AC25 memory half: render worker memory ${atHundred} bytes after 100 shows, ${atTwoHundred} after 200, growth ${atTwoHundred - atHundred}, bound ${frameBytes}`);
   emit(browser, { frameBytes, budget, readings: readings.length, maxUsed: Math.max(0, ...readings.map((r) => r.used)), atHundred, atTwoHundred });
+  assert.ok(readings.every((reading) => reading.used <= budget), "AC25 used stays at or below the budget");
   assert.ok(atTwoHundred - atHundred <= frameBytes, "AC25 the render worker's memory grows by at most one frame's bytes over the second 100 shows");
   assert.deepEqual(errors, []);
   await context.close();
@@ -1719,15 +1755,14 @@ async function overlaySkewRun(browser) {
   await t("wait", 200);
   const settledBefore = captured.length;
   const lastSet = await t("drag", "skew", 200, 60);
-  // The last onView, once none has arrived for 300 ms. A screenshot taken
-  // meanwhile stalls the page's animation frames, so none is taken until
-  // the map is quiet.
-  const lastView = await t("quiet", "skew", 300);
-  await t("wait", 100);
+  const sample = await t("quiet", "skew", 100, lastSet);
+  const dragEnd = captured.length;
+  const screenshot = await cdp.send("Page.captureScreenshot", { format: "png" });
   await cdp.send("Page.stopScreencast");
-  const settled = await measure((await page.screenshot()).toString("base64"));
+  const { last: lastView } = await t("quiet", "skew", 300, lastSet);
+  const settled = sample.last === lastView ? await measure(screenshot.data) : null;
   const during = [];
-  for (const frame of captured.slice(settledBefore)) {
+  for (const frame of captured.slice(settledBefore, dragEnd)) {
     const result = await measure(frame);
     if (result !== null) during.push(result.signed);
   }
@@ -1740,9 +1775,9 @@ async function overlaySkewRun(browser) {
   );
   const settle = lastView - lastSet;
   console.log(
-    `F-305 AC6 settle: the last onView ${settle.toFixed(1)} ms after the last setDisplay, offset ${settled === null ? "unmeasured" : settled.offset.toFixed(2)} device px 100 ms after the last onView`,
+    `F-305 AC6 settle: the last onView ${settle.toFixed(1)} ms after the last setDisplay, offset ${settled === null ? "unmeasured" : settled.offset.toFixed(2)} device px, capture requested at ${sample.elapsed.toFixed(1)} ms after its onView`,
   );
-  emit(browser, { ratio, captured: during.length, over: over.length, ahead, lead, lag, settleMs: settle, settled: settled === null ? null : settled.offset, settledSigned: settled === null ? null : settled.signed });
+  emit(browser, { ratio, captured: during.length, over: over.length, ahead, lead, lag, settleMs: settle, captureRequestMs: sample.elapsed, settled: settled === null ? null : settled.offset, settledSigned: settled === null ? null : settled.signed });
   assert.ok(settled !== null, "AC6 the settled frame shows the image edge and the bar");
   assert.ok(settled.offset <= 1, `AC6 settled offset ${settled.offset} device px, lit ${settled.lit}, bar centre ${settled.centre}`);
   assert.deepEqual(errors, []);
@@ -1809,8 +1844,12 @@ async function releaseRow(browser) {
   await context.close();
 }
 
-const browser = await chromium.launch({ headless: !STACK_HEADED });
+let browser;
 try {
+  const approved = process.env.OCELLI_F262_CHROME_VERSION ?? "";
+  if (STACK_HEADED) assert.match(approved, /^\d+\.\d+\.\d+\.\d+$/, "set the approved OCELLI_F262_CHROME_VERSION for a headed run");
+  browser = await chromium.launch(STACK_HEADED ? { channel: "chrome", headless: false } : { headless: true });
+  if (STACK_HEADED) assert.equal(browser.version(), approved, "Chrome stable differs from the approved recording version");
   if (MODE === null) await f300Rows(browser);
   if (MODE === null) await f301Rows(browser);
   if (MODE === null || MODE === "--part10-url") await f299Row(browser);
@@ -1823,6 +1862,6 @@ try {
   if (MODE === "--overlay-skew") await overlaySkewRun(browser);
   if (MODE === "--release") await releaseRow(browser);
 } finally {
-  await browser.close();
+  await browser?.close();
   server.close();
 }

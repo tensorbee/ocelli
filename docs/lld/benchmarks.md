@@ -425,16 +425,21 @@ it launches a headed browser. Unset, it prints and does what it did before.
 tiers are not exactly C, and on a served module carrying a `name` section,
 which a debug build keeps and the release strip removes. It refuses each
 before a browser starts, except the module check, which follows the build.
-On the Mac it builds the two modules and `@ocelli/core` and runs the driver
-headed. The cine figure is the lowest per-view median of three driver runs,
-and a hidden document or a non-resident timed show in a resident run refuses
-it. The memory figure is the largest cache `used`, with the render worker's
+On the Mac it builds the two modules and `@ocelli/core` and launches the
+approved Chrome stable version in a headed window. The cine figure is the
+lowest per-view median of three driver runs. A loss of visibility or focus,
+a non-resident timed show in a resident run, or a cold run that starts with
+cached frames or fails to fetch each index exactly once per view refuses
+the observation. The memory figure is the largest cache `used`, with the render worker's
 growth in the detail, since a growth of zero cannot carry a fractional
 tolerance. The overlay figure is the largest absolute offset during the
 drag, the larger of the largest lead and the largest lag, since the settled
 offset is usually 0 and so cannot be a baseline. The settled offset is in
-the detail, and one over one device pixel refuses the observation, since
-that is F-305 AC6's acceptance criterion. `node tools/bench/src/runners/<runner>.mjs
+the detail. The driver requests the settled screenshot at 100 ms after
+the last `onView` and confirms that callback remained the last over 300 ms.
+A request outside the first 60 Hz frame at the 100 ms deadline invalidates
+the sample. A settled offset over one device pixel fails F-305 AC6.
+`node tools/bench/src/runners/<runner>.mjs
 --diagnostic` runs the driver once headless on any host and returns
 `figure: null`.
 

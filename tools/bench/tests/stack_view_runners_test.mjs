@@ -3,6 +3,9 @@
 // and the notes beside them, never from a measurement.
 
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import {
@@ -10,6 +13,7 @@ import {
   isDebugModule,
   parseDriverRecord,
   RECORD_PREFIX,
+  runDriver,
   subjectTiers,
 } from "../src/stack_view_driver.mjs";
 import * as cine from "../src/runners/stack_view_cine_rate.mjs";
@@ -55,6 +59,22 @@ test("exactly one record line for the requested mode", () => {
   assert.throws(() => parseDriverRecord(line, "--cine"), /not --cine/);
 });
 
+test("a failed driver leaves its emitted measurement on the refusal", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ocelli-stack-runner-"));
+  try {
+    const line = RECORD_PREFIX + JSON.stringify({ mode: "--memory", atHundred: 0, atTwoHundred: 65536 });
+    const driver = join(root, "driver.mjs");
+    await writeFile(driver, `console.log(${JSON.stringify(line)}); process.exitCode = 1;\n`);
+    await assert.rejects(runDriver("--memory", { headed: true, driver }), (error) => {
+      assert.match(error.message, /exited 1/u);
+      assert.ok(error.message.includes(line));
+      return true;
+    });
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+
 test("a module with a name section is a debug build", () => {
   const header = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
   // Custom section 0, payload 5 bytes: name length 4, then "name".
@@ -64,14 +84,15 @@ test("a module with a name section is a debug build", () => {
 });
 
 function cineView(name, perSecond, { resident = perSecond * 10, p50 = 5, p95 = 9 } = {}) {
-  return { name, presented: perSecond * 10, perSecond, p50, p95, resident };
+  return { name, presented: perSecond * 10, perSecond, p50, p95, resident,
+    coldFetches: { before: 0, missing: 0, repeated: 0 } };
 }
 function cineRecord(rates, overrides = {}) {
   const runs = [];
   for (const series of ["split", "mixed"]) {
     for (const cold of [false, true]) {
       runs.push({
-        series, cold, hidden: false, longTasks: 1,
+        series, cold, hidden: false, unfocused: false, longTasks: 1,
         views: [cineView("left", rates.left), cineView("right", rates.right)],
         ...(overrides[`${series}|${cold}`] ?? {}),
       });
@@ -93,6 +114,20 @@ test("cine takes the median of three runs and records the lowest view", () => {
 test("a hidden document refuses the cine observation", () => {
   const hidden = cineRecord({ left: 30, right: 30 }, { "mixed|true": { hidden: true } });
   assert.throws(() => cine.foldCine([hidden]), /REFUSED: the document was hidden/);
+});
+
+test("a loss of focus refuses an otherwise valid cine observation", () => {
+  const unfocused = cineRecord({ left: 30, right: 30 }, { "mixed|true": { unfocused: true } });
+  assert.throws(() => cine.foldCine([unfocused]), /REFUSED: the page lost focus/);
+});
+
+test("both cold cine views must start empty and fetch every index once", () => {
+  for (const field of ["before", "missing", "repeated"]) {
+    const record = cineRecord({ left: 30, right: 30 });
+    const view = record.runs.find((run) => run.series === "split" && run.cold).views[1];
+    view.coldFetches[field] = 1;
+    assert.throws(() => cine.foldCine([record]), /REFUSED: cold split right must fetch every index once/);
+  }
 });
 
 test("a non-resident timed show in the resident run refuses the cine observation", () => {
@@ -120,9 +155,10 @@ test("worker memory refuses a reading over budget, no reading and a non-integer"
   assert.throws(() => memory.foldMemory([{ ...MEMORY, maxUsed: 131073 }]), /exceeds the budget/);
   assert.throws(() => memory.foldMemory([{ ...MEMORY, readings: 0, maxUsed: 0 }]), /no cache.pressure reading/);
   assert.throws(() => memory.foldMemory([{ ...MEMORY, atHundred: null }]), /atHundred/);
+  assert.throws(() => memory.foldMemory([{ ...MEMORY, atTwoHundred: MEMORY.atHundred + MEMORY.frameBytes + 1 }]), /over the 16384-byte bound/);
 });
 
-const SKEW = { mode: "--overlay-skew", ratio: 2, captured: 50, over: 3, ahead: 2, lead: 4, lag: 2, settleMs: 20, settled: 0.5, settledSigned: -0.5 };
+const SKEW = { mode: "--overlay-skew", ratio: 2, captured: 50, over: 3, ahead: 2, lead: 4, lag: 2, settleMs: 20, captureRequestMs: 100.1, settled: 0.5, settledSigned: -0.5 };
 
 test("overlay skew records the largest absolute drag offset with the settle beside it", () => {
   // The value is max(|largest lead|, |largest lag|). A lead of 4 and a lag
@@ -131,6 +167,7 @@ test("overlay skew records the largest absolute drag offset with the settle besi
   assert.equal(folded.value, 4);
   assert.equal(skew.foldOverlaySkew([{ ...SKEW, lead: 2, lag: 6 }]).value, 6);
   assert.equal(folded.detail.settled_device_px, 0.5);
+  assert.equal(folded.detail.capture_request_after_on_view_ms, 100.1);
   assert.equal(folded.detail.frames_over_one_ahead, 2);
 });
 
@@ -143,4 +180,10 @@ test("overlay skew refuses a settled offset over one device pixel and keeps one 
 test("overlay skew refuses an unmeasured settle and an empty screencast", () => {
   assert.throws(() => skew.foldOverlaySkew([{ ...SKEW, settled: null }]), /no offset was measured/);
   assert.throws(() => skew.foldOverlaySkew([{ ...SKEW, captured: 0 }]), /captured no measurable frame/);
+});
+
+test("overlay skew refuses a missed sampling deadline even when the late image is aligned", () => {
+  assert.throws(() => skew.foldOverlaySkew([{ ...SKEW, captureRequestMs: 400, settled: 0 }]), /outside the first 60 Hz frame/);
+  assert.throws(() => skew.foldOverlaySkew([{ ...SKEW, captureRequestMs: 99.9 }]), /outside the first 60 Hz frame/);
+  assert.equal(skew.foldOverlaySkew([{ ...SKEW, captureRequestMs: 100 }]).value, 4);
 });

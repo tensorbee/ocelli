@@ -116,11 +116,12 @@ function command(file, args, env = {}) {
     child.stdout.on("data", (chunk) => { stdout += chunk; });
     child.stderr.on("data", (chunk) => { stderr += chunk; });
     child.on("error", reject);
-    child.on("exit", (code) => {
+    child.on("close", (code, signal) => {
       if (code === 0) resolve({ stdout, stderr });
       else {
+        const observations = stdout.split("\n").filter((line) => line.startsWith(RECORD_PREFIX));
         reject(new Error(
-          `${file} ${args.join(" ")} exited ${code}\n${stderr.slice(-4000)}`,
+          [`${file} ${args.join(" ")} exited ${code ?? signal}`, ...observations, stderr.slice(-4000)].join("\n"),
         ));
       }
     });
@@ -136,8 +137,8 @@ export async function buildArtefacts() {
 }
 
 /** One driver process for `mode`, its stdout and its record. */
-export async function runDriver(mode, { headed }) {
-  const { stdout } = await command(process.execPath, [DRIVER, mode], {
+export async function runDriver(mode, { headed, driver = DRIVER }) {
+  const { stdout } = await command(process.execPath, [driver, mode], {
     OCELLI_STACK_JSON: "1",
     OCELLI_STACK_HEADED: headed ? "1" : "0",
   });
@@ -173,11 +174,17 @@ export async function measureStackView(subjectId, mode, fold, {
   if (records.some((record) => record.chromium !== chromium)) {
     throw new Error("the Chromium build changed between the driver's runs");
   }
-  const { value, detail } = fold(records);
+  let figure;
+  try {
+    figure = fold(records);
+  } catch (error) {
+    const observations = records.map((record) => RECORD_PREFIX + JSON.stringify(record));
+    throw new Error([error.message, ...observations].join("\n"), { cause: error });
+  }
   return {
-    value,
+    value: figure.value,
     detail: {
-      ...detail,
+      ...figure.detail,
       tier: "C",
       profile: build ? "release" : "pre-existing",
       headed: true,

@@ -25,11 +25,17 @@ import { diagnoseStackView, entryPoint, measureStackView } from "../stack_view_d
 
 export const id = "stack_view.overlay_skew";
 export const MODE = "--overlay-skew";
+const SETTLE_MS = 100;
+const FRAME_MS = 1000 / 60;
 
 /** One driver record as a value and its detail, or a refusal. */
 export function foldOverlaySkew(records) {
   if (records.length !== 1) throw new Error("the overlay skew subject takes one driver run");
   const [record] = records;
+  if (!Number.isFinite(record.captureRequestMs) ||
+      record.captureRequestMs < SETTLE_MS || record.captureRequestMs >= SETTLE_MS + FRAME_MS) {
+    throw new Error(`REFUSED: capture requested at ${record.captureRequestMs} ms, outside the first 60 Hz frame after the ${SETTLE_MS} ms deadline`);
+  }
   if (record.settled === null || !Number.isFinite(record.settled)) {
     throw new Error("the settled screenshot showed no image edge and bar, so no offset was measured");
   }
@@ -60,6 +66,7 @@ export function foldOverlaySkew(records) {
       largest_lead_device_px: record.lead,
       largest_lag_device_px: record.lag,
       last_set_display_to_last_on_view_ms: record.settleMs,
+      capture_request_after_on_view_ms: record.captureRequestMs,
     },
   };
 }

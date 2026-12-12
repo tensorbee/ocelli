@@ -40,10 +40,16 @@ export function foldCine(records) {
       if (run.hidden !== false) {
         throw new Error("REFUSED: the document was hidden during a timed run, which refuses the observation");
       }
+      if (run.unfocused !== false) {
+        throw new Error("REFUSED: the page lost focus during a timed run, which refuses the observation");
+      }
       if (!Array.isArray(run.views) || run.views.length !== 2) {
         throw new Error("a cine run carries two views");
       }
       for (const view of run.views) {
+        if (run.cold && (view.coldFetches?.before !== 0 || view.coldFetches.missing !== 0 || view.coldFetches.repeated !== 0)) {
+          throw new Error(`REFUSED: cold ${run.series} ${view.name} must fetch every index once from an empty cache: ${JSON.stringify(view.coldFetches)}`);
+        }
         if (!run.cold && view.resident !== view.presented) {
           throw new Error(
             `REFUSED: ${view.resident} of ${view.presented} timed shows in the resident ` +
@@ -56,12 +62,13 @@ export function foldCine(records) {
         const key = `${run.series}|${run.cold}|${view.name}`;
         const cell = cells.get(key) ?? {
           series: SERIES[run.series], cold: run.cold, view: view.name,
-          perSecond: [], p50: [], p95: [], longTasks: [],
+          perSecond: [], p50: [], p95: [], longTasks: [], coldFetches: [],
         };
         cell.perSecond.push(view.perSecond);
         cell.p50.push(view.p50);
         cell.p95.push(view.p95);
         cell.longTasks.push(run.longTasks);
+        if (run.cold) cell.coldFetches.push(view.coldFetches);
         cells.set(key, cell);
       }
     }
@@ -79,6 +86,7 @@ export function foldCine(records) {
       p95_ms: atClockPrecision(median(cell.p95)),
       long_tasks: median(cell.longTasks),
       samples_per_second: cell.perSecond,
+      ...(cell.cold ? { cold_fetches: cell.coldFetches } : {}),
     };
   });
   return {

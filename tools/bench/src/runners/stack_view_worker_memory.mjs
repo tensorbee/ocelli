@@ -5,7 +5,7 @@
 // 64 by 64 frames, reads every cache.pressure event on the host, and reads
 // the render worker's memory.buffer.byteLength after show 100 and show 200.
 // The driver asserts both halves of the criterion and exits non-zero when
-// either fails, and this runner then has no record to read.
+// either fails. The refusal includes any recorded failing observation.
 //
 // The recorded value is the largest cache `used` across the pressure
 // readings, in bytes. The render worker's two readings and their growth are
@@ -38,6 +38,10 @@ export function foldMemory(records) {
   if (record.maxUsed > record.budget) {
     throw new Error(`REFUSED: cache used ${record.maxUsed} exceeds the budget ${record.budget}`);
   }
+  const growth = record.atTwoHundred - record.atHundred;
+  if (growth > record.frameBytes) {
+    throw new Error(`REFUSED: render worker memory grew by ${growth} bytes, over the ${record.frameBytes}-byte bound`);
+  }
   return {
     value: record.maxUsed,
     detail: {
@@ -47,7 +51,7 @@ export function foldMemory(records) {
       pressure_readings: record.readings,
       render_memory_after_100_bytes: record.atHundred,
       render_memory_after_200_bytes: record.atTwoHundred,
-      render_memory_growth_bytes: record.atTwoHundred - record.atHundred,
+      render_memory_growth_bytes: growth,
     },
   };
 }

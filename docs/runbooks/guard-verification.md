@@ -1074,6 +1074,10 @@ it, for the reason `CLAUDE.md` gives about tier C and the LUT chain.
 | 860 | `scripts/mpeg2_scrubber_fixtures.py` | none in this harness | An MPEG-2 Scrubber fixture whose workload, presentation markers, Part 10 fields, encapsulated bytes, source hashes, output hashes, independent probe, encoder versions or final manifest disagree with the verified fixture pair. | - | scripts/tests/test_video_corpus.py |
 | 861 | `tools/oracle/build-stable-page.mjs` | none in this harness | A reference whose lock, profile manifest, installed package versions, codec assets, dependency paths or worker decoder graph differ from the declared development profile. | - | tools/oracle/tests/args_test.mjs |
 | 862 | `tools/bench/src/viewer_fusion_work.mjs` | none in this harness | An overlapping fusion timing request, or an acquisition that has no qualified figure for the requested tier. | - | tools/bench/tests/viewer_fusion_work_test.mjs |
+| 863 | `tools/bench/src/stack_view_driver.mjs` | none in this harness | An unqualified host or tier, a debug module, an unknown subject, an absent, duplicate or mismatched driver record, a changing browser version or a failed observation. | - | tools/bench/tests/stack_view_runners_test.mjs (bench gate) |
+| 864 | `tools/bench/src/runners/stack_view_cine_rate.mjs` | none in this harness | Incomplete or unsupported pairings, a timed view without a presentation, lost visibility or focus, a missed resident cache hit or a cold fetch census that is not exactly once. | - | tools/bench/tests/stack_view_runners_test.mjs (bench gate) |
+| 865 | `tools/bench/src/runners/stack_view_worker_memory.mjs` | none in this harness | A missing or malformed memory observation, a cache reading over budget or render-worker growth larger than one frame. | - | tools/bench/tests/stack_view_runners_test.mjs (bench gate) |
+| 866 | `tools/bench/src/runners/stack_view_overlay_skew.mjs` | none in this harness | A missed capture deadline, an unmeasured edge or bar, a settled offset over one device pixel or missing drag data. | - | tools/bench/tests/stack_view_runners_test.mjs (bench gate) |
 
 Known defects this table names, in full:
 
@@ -1148,6 +1152,9 @@ What a probe above does NOT reach, declared rather than left to be discovered:
 - **`scripts/mpeg2_scrubber_fixtures.py`.** The standing corpus-tests suite drives case-definition drift and swapped independent markers without encoding. The full portable preparation separately verifies positive ES and TS files and records the real generator and decoder identities. The pure tests do not drive every I/O refusal individually.
 - **`tools/oracle/build-stable-page.mjs`.** The argument suite drives the lock refusal before any build output can be created. Inspecting positive package, binary and worker-graph identity requires the explicit isolated reference install. The incumbent reference is unaffected.
 - **`tools/bench/src/viewer_fusion_work.mjs`.** The overlap control executes the actual page-evaluation callback in an isolated realm. The figure control drives the production result boundary with valid and invalid sample groups. Equipped tier durations run separately.
+- **`tools/bench/src/stack_view_driver.mjs`.** The Node suite drives host and tier refusal, malformed records, debug module classification and a failed child that emitted a record. Browser identity and repeatability are checked during the equipped acquisition.
+- **`tools/bench/src/runners/stack_view_cine_rate.mjs`.** The Node suite drives the fold with synthetic records. The browser supplies the real visibility and fetch observations.
+- **`tools/bench/src/runners/stack_view_overlay_skew.mjs`.** The Node suite drives the deadline and offset controls with synthetic records. The equipped browser is required to observe pixels and callback timing.
 
 Declared out of scope. Each of these carries refusals that the census counts and that no gate runs, so calling them guards would inflate the coverage number:
 

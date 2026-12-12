@@ -22361,6 +22361,88 @@ GUARDS: tuple[Guard, ...] = (
               "the production result boundary with valid and invalid "
               "sample groups. Equipped tier durations run separately.",
     ),
+    Guard(
+        id="bench.stack-view-driver",
+        file="tools/bench/src/stack_view_driver.mjs",
+        gate="bench",
+        spec="F-301 AC24 and AC25, F-305 AC6, HLD section 26",
+        refuses="An unqualified host or tier, a debug module, an unknown "
+                "subject, an absent, duplicate or mismatched driver record, "
+                "a changing browser version or a failed observation.",
+        claims=(
+            r"subjects\.json has no row",
+            "and exactly one is a record",
+            "record is for",
+            r"^REFUSED: \$$",
+            "carries a name section",
+            "Chromium build changed",
+            "refusal with no message of its own, js-throw #1",
+        ),
+        covered_by=("tools/bench/tests/stack_view_runners_test.mjs (bench gate)",),
+        limit="The Node suite drives host and tier refusal, malformed records, "
+              "debug module classification and a failed child that emitted "
+              "a record. Browser identity and repeatability are checked "
+              "during the equipped acquisition.",
+    ),
+    Guard(
+        id="bench.stack-view-cine",
+        file="tools/bench/src/runners/stack_view_cine_rate.mjs",
+        gate="bench",
+        spec="F-301 AC24, HLD section 26",
+        refuses="Incomplete or unsupported pairings, a timed view without "
+                "a presentation, lost visibility or focus, a missed resident "
+                "cache hit or a cold fetch census that is not exactly once.",
+        claims=(
+            "record carries four runs",
+            "unknown cine pairing",
+            "document was hidden",
+            "page lost focus",
+            "run carries two views",
+            "must fetch every index once",
+            "resolved resident",
+            "timed no show",
+            "absent from a record",
+        ),
+        covered_by=("tools/bench/tests/stack_view_runners_test.mjs (bench gate)",),
+        limit="The Node suite drives the fold with synthetic records. "
+              "The browser supplies the real visibility and fetch observations.",
+    ),
+    Guard(
+        id="bench.stack-view-memory",
+        file="tools/bench/src/runners/stack_view_worker_memory.mjs",
+        gate="bench",
+        spec="F-301 AC25, HLD section 26",
+        refuses="A missing or malformed memory observation, a cache reading "
+                "over budget or render-worker growth larger than one frame.",
+        claims=(
+            "memory subject takes one driver run",
+            "memory record",
+            r"heard no cache\.pressure reading",
+            "exceeds the budget",
+            "render worker memory grew",
+        ),
+        covered_by=("tools/bench/tests/stack_view_runners_test.mjs (bench gate)",),
+    ),
+    Guard(
+        id="bench.stack-view-overlay",
+        file="tools/bench/src/runners/stack_view_overlay_skew.mjs",
+        gate="bench",
+        spec="F-305 AC6, HLD section 26",
+        refuses="A missed capture deadline, an unmeasured edge or bar, "
+                "a settled offset over one device pixel or missing drag data.",
+        claims=(
+            "overlay skew subject takes one driver run",
+            "outside the first 60 Hz frame",
+            "settled screenshot showed no image edge and bar",
+            "over the one device pixel",
+            "screencast captured no measurable frame",
+            "overlay record",
+        ),
+        covered_by=("tools/bench/tests/stack_view_runners_test.mjs (bench gate)",),
+        limit="The Node suite drives the deadline and offset controls "
+              "with synthetic records. The equipped browser is required "
+              "to observe pixels and callback timing.",
+    ),
 )
 
 
