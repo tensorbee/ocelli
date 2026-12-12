@@ -1,7 +1,7 @@
 # DICOM ingest
 
-**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260, F-259, F-258
-**Last updated:** 2026-12-06
+**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260, F-259, F-258, F-310, F-299
+**Last updated:** 2026-12-10
 
 `ocelli-dicom` owns the first ingest boundary. It accepts an in-memory DICOM
 Part 10 file, resolves its declared transfer syntax, and returns the complete
@@ -152,8 +152,10 @@ placing DICOM content in logs.
 ## The bounded borrowed source path
 
 F-245 adds one borrowed bounded entry beside the owned `consume`. It receives
-explicit limits and returns the same `SourceBatch`, and it accepts only
-`QidoJson` and `WadoRsInstances`:
+explicit limits and returns the same `SourceBatch`, and it accepts
+`QidoJson`, `WadoRsInstances` and `WadoUriPart10`. A WADO-URI Part 10 body is
+parsed through `parse_part10_with_limits` with the route's decoded cap, and
+a parse error maps as the multipart arm's does, with part index 0:
 
 ```rust
 pub struct SourceResponseLimits {

@@ -7970,3 +7970,1346 @@ the README install section.
 under the `@ocelli` scope is AC12, the operator's check before F-308. The
 story that lifts D-37 also removes the marker refusals in
 `scripts/package_check.py`.
+
+## F-300, shipped workers and image facts, completed 2026-12-10
+
+**What was built.** `@ocelli/core` ships a stack decode worker and a stack
+render worker, `openStackDecodePool` opens one decode pool per page that
+every view shares under D-36, and `readFrameFacts` reads the 76-byte facts
+record into a typed `FrameFacts` whose offsets are generated from the Rust
+record. The browser decode route displays a monochrome frame's Modality LUT
+Sequence as stage 1 and carries its VOI LUT Sequence item to the render
+session as a wire, where the CPU raster draws it at DICOM's declared output
+range. A pair-less frame whose automatic window refuses draws at a new
+`range_window`, LINEAR_EXACT over the post-modality minimum and maximum,
+and `set_window_rules` lets a caller make that range rule the default. The
+render session binds an accepted table to its frame's cache entry and
+refuses window commands while it governs. The folder viewer's DICOMweb
+route admits the range window, draws Modality LUT frames and, by the
+operator's amendment, draws a VOI LUT frame through its table with window
+controls refused as `voi-lut-active`.
+
+**HLD sections implemented.** Section 18's LUT chain, stages 1 and 2 with
+PS3.3 C.11.1, C.11.1.1.1, C.11.2.1.1 and C.11.2.1.3.2, on the browser
+route. Sections 9 and 24's worker roles, under D-36.
+
+**Deviations.** D-36, one render worker per view with a shared decode
+pool. None in the arithmetic.
+
+**Crates / packages modified.** `crates/ocelli-pixel` (`range_window`),
+`crates/ocelli-dicom` (`frame_modality_lut`, `frame_voi_lut`, the shared
+LUT item helper), `crates/ocelli-viewport` (`install_voi_lut`,
+`remove_voi_lut`, the snapshot's `voiBinding`), `crates/ocelli-render`
+(`colour.rs`, the VOI LUT byte scaling), `crates/ocelli-wasm` (`remote.rs`,
+`session.rs`, `facts_record.rs`), `packages/core` (`frame-facts.ts`,
+`facts.generated.ts`, `stack-workers.ts`, `stack-decode.worker.ts`,
+`stack-render.worker.ts`), the folder viewer's workers, `page.html` and
+`serve.rs`, `scripts/pin_and_size_check.py` and `scripts/package_check.py`,
+`README.md`, `use.html` and `more.html`.
+
+**Tests added.** Fixtures in `crates/ocelli-pixel/tests/range_window.rs`
+(AC1, AC2), `crates/ocelli-wasm/tests/remote_independent.rs` (AC3 to AC5,
+AC9, AC13) and `remote_display.rs` (AC6, AC7). Session tests in
+`session.rs` and `crates/ocelli-viewport/tests/commands.rs` (AC8).
+`facts_typegen.rs` (AC11). Unit tests in `packages/core/src/`
+`frame-facts.test.ts`, `stack-render.worker.test.ts`,
+`stack-decode.worker.test.ts` and `stack-workers.test.ts` (AC10, AC12, AC14,
+AC16, AC17, AC21 to AC23). The browser row
+`packages/core/browser/stack.mjs` (AC18), and the folder viewer's
+`remote-display.mjs`, `worker.mjs`, worker and page tests (AC19).
+
+**Fixture provenance.** PS3.3 C.11.1 and C.11.2.1.3.2 for the range window
+in `range_window.rs`. PS3.3 C.11.1 and C.11.1.1.1 for the Modality LUT
+Sequence in `remote_independent.rs`, including the first-mapped subtraction
+the incumbent omits. PS3.3 C.11.2.1.1 for the VOI LUT wire and its
+declared-range bytes in `remote_display.rs`, `0, 4, 8, 16` for a 16-bit
+item where the incumbent's shift gives `0, 64, 128, 255`. Every expected
+value is the plan's hand computation.
+
+**Verification.** Feature profile on the final staged completion tree, with
+its exact identity in the commit hook's verification trailer. Development
+verification on Linux x86_64. The review loop converged at pass 23, the
+operator's amendment, with zero defects and zero smells. Passes 1 to 15 are
+tracked in `.claude/reviews/F-300-slices-*`. Passes 16 to 23, slices G and
+H and the amendment, are recorded in the sprint run state only, with no
+tracked review file.
+
+**Corpus.** Not applicable, no corpus row changed. The fixtures are
+synthetic.
+
+**Tier coverage.** Tier A (WebGPU): degraded, the packaged render worker
+and the folder viewer's remote route draw through the CPU raster on every
+tier and no GPU LUT chain is wired to a committed stack frame, and
+`VoiParams::from_chain` already reports a VOI LUT chain unavailable. Tier B
+(WebGL2): degraded, the same CPU raster. Tier C (CPU): full, through
+`LutChain::map_into`, so the LUT arithmetic exists once in `ocelli-pixel`.
+
+**LLD updated.** Public API, pixel pipeline, viewport, frame open,
+TypeScript packaging and feature availability.
+
+**User-facing documentation.** `README.md`'s library section names the two
+packaged workers and the two module URLs a host serves same-origin. Use
+describes the DICOMweb route's Modality LUT frames, the range window and a
+VOI LUT frame drawn through its table with window controls refused as
+`voi-lut-active`. More's window paragraph states the same and that the local
+preview still does not apply a VOI LUT Sequence.
+
+**Deviations from the design plan.** The operator's amendment of 2026-12-09
+replaced plan item 9's folder viewer refusal of a code 5 frame with drawing
+it through its table. Lead decision 6 binds an accepted VOI LUT to its
+frame's cache entry in the session rather than having the worker send
+`enable 0`, and the snapshot gained `voiBinding`. The pool respawns a
+trapped decode worker, fails the request it names with `trap`, and every
+`postStackFetch` promise settles.
+
+**Notes for future sessions.** AC20 was not met as written. The decode
+module measured raw 2,554,726 against 2,551,302 and gzip 1,098,257 against
+1,092,972 after slices G and H. The operator ruled on 2026-12-09 that the
+module is re-baselined once at sprint end to its measured size, and
+6fdd31b3 did that with per-commit attribution, F-300 slices C and D +10931
+raw bytes and slices A and B 0. The render
+module is inside its budget. AC18's equipped Mac run is the sprint
+verification's, not claimed by the Linux run. The local preview does not
+apply a VOI LUT Sequence. A pair-less monochrome frame whose values are all
+equal records `window_source` 2 and draws at a request window.
+
+## F-301, StackViewport drawing into the caller's element, and its React binding, completed 2026-12-10
+
+**What was built.** `createStackView(element, { pool })` in `@ocelli/core`
+appends one canvas to the caller's element, transfers it to its own render
+worker on F-300's shared stack decode pool (D-36), and draws a stack of Part
+10 files by `{ url, frame }` on the CPU raster. It supersedes in-flight
+shows, keeps decoded frames per view with `prefetch`, coalesces a
+caller-owned display by value, refits on a box or device pixel ratio change
+with zoom kept relative to fit, reads its camera back on every presented
+frame for `imageToCanvas`, `canvasToImage` and `fitScale`, recovers once
+from a render worker trap, and is unavailable by name without
+`OffscreenCanvas`. A window on a frame with its own VOI LUT is refused as
+`voi-lut-active` until `useFileVoiLut(false)`. `clearCpuCanvas` blanks
+without touching the canvas size, and colour invert draws `255 - v` per
+channel once the stack render worker turns it on. `@ocelli/react` gains
+`useStackView` and `OcelliStackView`.
+
+**HLD sections implemented.** Section 12's migration surface for a stack
+viewport, section 17.4's boundary (URLs and packed commands down, facts,
+the 96-byte readback and ring events up), section 24's worker protocol under
+D-36, and Appendix B's STACK row on the CPU route.
+
+**Deviations.** D-36, one render worker per view with a shared decode
+pool, raised with F-300. D-29 relied on for colour invert.
+
+**Crates / packages modified.** `crates/ocelli-wasm/src/canvas.rs` and
+`session.rs`, `crates/ocelli-render/src/cpu.rs`,
+`packages/core/src/stack-view.ts` (new), `stack-render.worker.ts`,
+`stack-decode.worker.ts`, `stack-workers.ts`, `options.ts` and `index.ts`,
+`packages/core/browser/stack.mjs`, `packages/react/src/useStackView.ts` and
+`OcelliStackView.tsx` (new), `scripts/pin_and_size_check.py`,
+`tools/bench/subjects.json`, the folder viewer's `workflow-gate.sh`, five
+LLD files, the root and package READMEs, Use and More.
+
+**Tests added.** `fixture` AC9 and AC13 in `stack-view.test.ts` (the
+transform, its inverse and the refit), and AC6 in `session.rs`
+(`rgb_invert_draws_255_minus_each_stored_channel_and_ignores_the_window`).
+`unit` rows for AC1 to AC5, AC14, AC15, AC17, AC18, AC21, AC22, AC28, AC29
+and AC31's event half in `stack-view.test.ts`, AC19's state half in
+`canvas.rs`, AC23 in `OcelliStackView.test.tsx`, and the render worker in
+`stack-render.worker.test.ts`. `browser` rows in `stack.mjs` with `--dpr`,
+`--dpr-change`, `--session-clear` and `--memory` for AC6 to AC12, AC14,
+AC16, AC17, AC19, AC20, AC28, AC30 and AC31, run in both viewer-browser
+scopes. The plan's mutations each went red and were restored.
+
+**Fixture provenance.** PS3.3 C.7.6.2.1.1 and `docs/lld/viewport.md` "The
+mapping" for AC9 and AC13, hand-computed in the plan. PS3.3 10.7.1.3 for
+AC10's non-square spacing. PS3.3 C.11.6.1 and D-29 for AC6's colour invert,
+stored `(10, 128, 250)` drawing `(245, 127, 5)`.
+
+**Verification.** Feature profile on the final staged completion tree,
+with its exact identity in the commit hook's verification trailer.
+Development verification on Linux x86_64. Implementation review pass 7
+ended with zero defects and zero smells
+(`.claude/reviews/F-301-impl-pass-7.md`). At the reviewed commit the two
+folder viewer browser gates were red on Linux for the command 04 harness
+race, which F-310 owned and fixed.
+
+**Corpus.** Not applicable to this change, every browser row uses
+synthetic frames on a local route. The feature profile's corpus gate ran.
+
+**Tier coverage.** Tier A (WebGPU): degraded, the CPU raster draws and
+`drawing` reads `route: "cpu"`, no GPU claim. Tier B (WebGL2): degraded,
+the same CPU raster. Tier C (CPU): full. Without `OffscreenCanvas` or a
+module worker the view is unavailable on every tier, refused by name.
+
+**LLD updated.** Public API, viewport, feature availability, TypeScript
+packaging and benchmarks.
+
+**User-facing documentation.** README "Use the library in a web app"
+names `openStackDecodePool`, `createStackView`, `useStackView` and
+`OcelliStackView`, with `clear()` replacing a canvas width reset.
+`packages/core/README.md` and `packages/react/README.md` gain a "Stack view"
+section. Use adds section 5.8 "The stack view" and the React component.
+More's library paragraph names `createStackView` as a library feature the
+folder viewer does not use.
+
+**Deviations from the design plan.** AC26's export tuple grows by three,
+`clearCpuCanvas`, `cache_frame` and `set_colour_invert`, as the plan's
+implementation note after review pass 1 records. Colour invert is opt-in,
+off by default, so the folder viewer's remote route keeps drawing colour as
+stored. The render module measured 2,275,671 bytes against its 2,317,649
+ceiling in review pass 1.
+
+**Notes for future sessions.** The two subjects' permanent runners, `tools/bench/src/runners/stack_view_cine_rate.mjs` and `stack_view_worker_memory.mjs` over the shared `tools/bench/src/stack_view_driver.mjs`, landed at completion, when `gate bench` refused a done subject without its instrument. They wrap `stack.mjs`, refuse any host but the equipped Mac and record nothing on Linux. AC24, the cine rate in resident and cold
+with prefetch runs, and AC25, the cache bound and render worker memory
+growth, are owed by the operator from the equipped Mac batch through
+`stack.mjs --cine` and `--memory` and the bench subjects
+`stack_view.cine_rate` and `stack_view.worker_memory`. Linux runs of both
+are development diagnostics and record no figure. AC27 is F-304's. F-305
+later held the display flight to one batch in flight, fixing a drag
+backlog this story's per-frame posting built. Review pass 7 nitpicks N1 and
+N2, the one-microtask mount deferral and its comment, are left for the
+whole-sprint review.
+
+## F-302, single-frame eviction exported, and cache purge documented, completed 2026-12-10
+
+**What was built.** The render session's `release_frame(series, instance,
+frame)` removes one cached frame, answers 1 when it was held and 0 when it
+was not, keeps the displayed frame's committed samples, and pushes a
+pressure reading only when the release crosses a band. `@ocelli/core`'s
+`releaseFrame` validates the `StackFrameKey`, a `bigint` series up to
+2^64 - 1 included, before calling the export. `StackView` gains
+`releaseFrame(index)` and `release()`, and `StackDecodePool` gains
+`releaseBodies()`, the page-level purge that drops every decode worker's
+staged body and aborts every fetch in flight. The public API LLD carries a
+purge table from each legacy cornerstone cache call to its Ocelli
+replacement.
+
+**HLD sections implemented.** Section 20's budgeted cache, the session
+frame cache as built, extended by a one-frame release.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `crates/ocelli-wasm/src/session.rs`,
+`packages/core/src/` `frame-cache.ts`, `options.ts`, `stack-view.ts`,
+`stack-render.worker.ts` and `stack-workers.ts`,
+`scripts/pin_and_size_check.py`, `README.md`, and the cache and public API
+LLDs.
+
+**Tests added.** Session tests for AC1 to AC3 in `session.rs`, and the same
+rows on the built module in `packages/core/src/boundary.wasm.test.ts`. AC4
+in `frame-cache.test.ts`, AC5 in `stack-view.test.ts` and
+`stack-render.worker.test.ts`, AC6 in `stack-workers.test.ts`, and the
+`--release` row of `packages/core/browser/stack.mjs`.
+
+**Fixture provenance.** No pixel arithmetic.
+
+**Verification.** Feature profile on the final staged completion tree, with
+its exact identity in the commit hook's verification trailer. Development
+verification on Linux x86_64. Slice A converged at review pass 3
+(`.claude/reviews/F-302-slice-a-pass-3.md`) and slice B at pass 2
+(`.claude/reviews/F-302-sliceb-pass-2.md`), each with zero defects and zero
+smells.
+
+**Corpus.** Not applicable, no corpus row changed.
+
+**Tier coverage.** Not applicable, cache bookkeeping on tiers A, B and C.
+
+**LLD updated.** Cache and public API.
+
+**User-facing documentation.** `README.md`'s stack view section says to call
+`release()` on each view and `releaseBodies()` on the pool on a study
+change, and that `releaseFrame(index)` drops one frame without blanking the
+screen. Use and More no change, the folder viewer does not call it.
+
+**Deviations from the design plan.** `releaseBodies()` also aborts every
+view's fetch in flight, so a `show` waiting on one resolves `refused`
+`aborted`, which the purge needs and the docs order around. `release_frame`
+joined the volume export tuple in `scripts/pin_and_size_check.py`, the list the
+render module's exports are checked against.
+
+**Notes for future sessions.** AC7's purge rows are census rows C7 to C10
+of F-306's `docs/guides/legacy-cornerstone.md`. `writeStack` still accepts an
+extra key on a `StackFrameKey` that `releaseFrame` refuses, the same type
+under two policies, which `docs/lld/public-api.md` records.
+
+## F-303, PET percentile window computed in the worker, completed 2026-12-10
+
+**What was built.** `ocelli_pixel::positive_percentile_window` ports the
+migration target's own PET rule, `petWindow` in dicom-tools'
+`viewer/cornerstone.ts`. It reads every `step`th stored value from index 0,
+with `step = max(1, floor(len / sample_target))`, rescales each through the
+frame's stage 1 transform, keeps finite values above zero, refuses fewer
+than `min_count`, and selects index `min(n - 1, floor(n * upper))` with the
+product in binary64. The window is width the selected value and centre half
+of it, LINEAR_EXACT. The kept values go into a caller scratch reserved once
+and never grown. The decode route applies it to a monochrome PT frame while
+the PET rule of `set_window_rules` is on, records `window_source` 4 over the
+frame's own pair, keeps a VOI LUT Sequence item over the percentile as
+cornerstone-core 2.6.1 does, and falls through to F-300's order on a
+refusal. `@ocelli/core` gains `StackWorkerOptions.ptWindow`,
+`PercentileWindowRule` and `INCUMBENT_PET_WINDOW`, checked by the pool and
+again by the worker, and `readFrameFacts` reads code 4 as `"percentile"`.
+
+**HLD sections implemented.** None as such. The rule is the migration
+target's, not DICOM's. It applies HLD section 18.1's stage 1 rescale and
+section 18.2's LINEAR_EXACT, and keeps SUV out of the LUT chain as 18.1
+says.
+
+**Deviations.** None. The one-byte quantisation difference from
+cornerstone-core 2.6.1 is a measured divergence under decision D14.
+
+**Crates / packages modified.** `crates/ocelli-pixel` (new
+`percentile_window.rs` and its fixture file), `crates/ocelli-wasm`
+(`remote.rs`, `facts_record.rs`, `tests/remote_independent.rs`,
+`tests/remote_display.rs`), `packages/core` (`stack-workers.ts`,
+`stack-decode.worker.ts`, `options.ts`, `frame-facts.ts`, `index.ts`, their
+tests, `browser/stack.mjs`, `README.md`), the folder viewer's
+`decode-worker.js` and `render-worker.js`, and the pixel-pipeline and
+public-api LLDs.
+
+**Tests added.** `fixture`, `crates/ocelli-pixel/tests/percentile_window.rs`
+for AC1 to AC7 and AC9, the incumbent's own three test cases included.
+`fixture`, two rows in `crates/ocelli-wasm/tests/remote_display.rs` for AC8,
+the ramp bytes on the tier C raster with the incumbent's bytes and the
+rejected LINEAR row beside them. `unit`, eight `f303_*` rows in
+`tests/remote_independent.rs` for AC10 to AC12 and the three implementation
+notes. `unit`, the `ptWindow` rows in `stack-workers.test.ts` and
+`stack-decode.worker.test.ts` for AC13. `browser`, the percentile row in
+`packages/core/browser/stack.mjs` for AC14. Mutations of the upper
+percentile, the `> 0` filter, the binary32 product, the stride, the count
+comparison and LINEAR in the record each went red.
+
+**Fixture provenance.** PS3.3 C.11.1 for every rescaled value in AC1 to AC7
+and AC9, PS3.3 C.8.9.4 Table C.8-63 for AC7's zero PET intercept, PS3.3
+C.11.2.1.3.2 for AC8's LINEAR_EXACT display values and bytes, and PS3.3
+C.11.2.1.2 for AC8's rejected LINEAR row. The rank rule, the stride and the
+filter are transcribed from the target's `cornerstone.ts:34-55` and its
+tests at `cornerstone.test.tsx:154-174`, which DICOM does not define.
+
+**Verification.** Feature profile on the final staged completion tree, with
+its exact identity in the commit hook's verification trailer. Development
+verification on Linux x86_64. Review pass 7 is clean, zero defects and zero
+smells, recorded in the sprint run state.
+
+**Corpus.** Not applicable, no corpus row changed. The fixtures are
+synthetic. On Linux the seven lossy decode-digest rows are the known
+platform difference F-309 records.
+
+**Tier coverage.** A (WebGPU): degraded as F-300, the CPU raster draws the
+window, and the computation is decode-side and tier independent. B (WebGL2
+downlevel): degraded, the same. C (CPU): full, AC8's ramp bytes are
+asserted on the tier C raster.
+
+**LLD updated.** `docs/lld/pixel-pipeline.md`, the PET percentile window
+section with the D14 byte divergence. `docs/lld/public-api.md`, `ptWindow`,
+`INCUMBENT_PET_WINDOW` and record code 4.
+
+**User-facing documentation.** `packages/core/README.md`, the `ptWindow`
+sentence under the stack worker options. The root README links that file
+and carries no option list. Use and More no change, the folder viewer does
+not turn the rule on.
+
+**Deviations from the design plan.** Three implementation notes recorded in
+the plan: a VOI LUT Sequence item governs over the percentile window as in
+cornerstone-core 2.6.1, the scratch is also reserved when the rule is set
+over a staged PT instance, and a pair with an unrecognised VOI LUT Function
+is refused `attribute` before the percentile is consulted. The plan's README
+line went into `packages/core/README.md`, where the stack worker options are
+documented.
+
+**Notes for future sessions.** AC15 was not met as the plan wrote it. F-303
+added to a decode module F-300 had already taken past its ceilings. The
+operator ruled on 2026-12-09 that the module is re-baselined once at sprint
+end to its measured size, and 6fdd31b3 did that, attributing +2930 raw
+bytes net to F-303. No review record for F-303's seven passes is tracked
+under `.claude/reviews/`. The sprint run state carries their counts only. The equipped Mac run of `stack.mjs` is
+the sprint verification's, not claimed here. S53's PET pixel comparison has
+a stated tolerance of one byte.
+
+## F-304, browser consumer proof outside the workspace, completed 2026-12-10
+
+**What was built.** `node packages/core/browser/stack-consumer.mjs`
+packs the three packages from the current tree, installs them into a React
+app outside the workspace with the migration target's toolchain pinned
+exactly, builds it at `base: '/app/'` with the wasm modules copied to
+`/vendor/ocelli-wasm/`, and serves it under the strict Content Security
+Policy. Two `OcelliStackView` panes on one decode pool draw a CT and an RGB
+frame, in `vite build` and `vite dev` under `StrictMode`. Each screenshot is
+checked against values computed independently from the file and against
+the bytes the native raster draws. The install, server and temp lifecycle
+moved to `consumer-kit.mjs`, which `readme.mjs` now shares.
+
+**HLD sections implemented.** None directly. It proves the packaged route
+of F-301's STACK row, with HLD 18.1 and 18.3 as the independent
+comparison's arithmetic.
+
+**Deviations.** None. D-36 relied on for the two views sharing one pool.
+
+**Crates / packages modified.** `packages/core/browser/consumer-kit.mjs`,
+`stack-consumer.mjs` and `stack-consumer/` (new), `readme.mjs`,
+`crates/ocelli-wasm/tests/consumer_bytes.rs` (new), the
+`FramePayloadIdentity` re-export in `crates/ocelli-wasm/src/lib.rs`, the
+folder viewer's `workflow-gate.sh`, the root `package.json` and
+`eslint.config.js`, the TypeScript packaging LLD and `README.md`.
+
+**Tests added.** `browser`, the runner's AC4 to AC12 rows in `--floor` and
+`--corpus`, wired into `viewer-browser-hosted` and `viewer-browser`.
+`fixture`, AC8's hand values and the runner's LINEAR self-test, which every
+run executes first. `native`, AC9's producer `consumer_bytes.rs`, ignored
+and run by the runner with `--features decode-worker`. `integration`, AC1 to
+AC3 and AC13 to AC15. `--mutate` modes for invert, a workspace type, a
+`paths` mapping, a `resolve.alias`, a symlinked alias and a missing
+`destroy`, each driving the run red.
+
+**Fixture provenance.** AC8's RGB values hand-computed in the plan from
+PS3.3 C.7.6.3.1.3 and the `rgb_ramp` definition in
+`scripts/corpus_synth.py`. The grey rule is HLD 18.1 with PS3.3 C.11.2.1.2's
+LINEAR, through the cornerstone3D 1024-wide ramp the renderer draws for
+parity, as the plan's implementation note amends it, checked against the
+LINEAR_EXACT row of `docs/lld/pixel-pipeline.md`. The arithmetic under test
+is F-300's and F-301's.
+
+**Verification.** Feature profile on the final staged completion tree,
+with its exact identity in the commit hook's verification trailer.
+Development verification on Linux x86_64. Implementation review pass 4
+ended with zero defects and zero smells
+(`.claude/reviews/F-304-impl-pass-4.md`), with `--floor` and `--corpus`
+passing on Linux.
+
+**Corpus.** The corpus variant draws the real CT and passed on Linux, AC8
+at 0.564 and AC10 at 0.671 from the real-valued `y`. The floor variant
+generates its three synthetic files and checks each against its manifest
+digest.
+
+**Tier coverage.** Tier A (WebGPU): degraded, the packaged render worker
+draws through the CPU raster and the run makes no GPU claim. Tier B
+(WebGL2): degraded, the same. Tier C (CPU): full, the route this story
+proves.
+
+**LLD updated.** TypeScript packaging.
+
+**User-facing documentation.** README "Use the library in a web app"
+shows copying `@ocelli/wasm/dist` to a same-origin `/vendor/ocelli-wasm/`
+path, naming both module URLs to the pool once, and the policy header. Use
+and More no change, the folder viewer does not use the packaged stack view.
+
+**Deviations from the design plan.** AC8's grey rule moved from "within 0.5
+of `y`" to the reference ramp byte, AC11 reads the 404 from the request log
+because `ShowResult` carries no status, and AC8's mutation is `--mutate
+invert`, all in the plan's implementation notes.
+
+**Notes for future sessions.** AC16, the floor and corpus variants passing
+in the sprint verification on the equipped Mac, is owed by the operator.
+The Linux pass is not claimed as equipped evidence. AC17 stays open: the
+corpus holds no real colour row, so the RGB frame is the synthetic
+`sc_rgb_interleaved.dcm`, and closing it needs a licensed real RGB row,
+owned by the operator and the corpus owner. Review pass 4 nitpick N1, a
+dev-mode mount throw failing as a bare 60 s timeout, is left for the
+whole-sprint review.
+
+## F-305, overlay surface for apps, option A, completed 2026-12-10
+
+**What was built.** The stack view publishes a pixel map, the affine from
+image pixels to the caller's element written from the presented camera's
+closed-form inverse, through `pixelMap()` and `onView()`. `onView` delivers
+the newest map as each readback arrives and never for a refused, identical
+or not-yet-presented batch, and drops to null on `clear()` and on a trap.
+`imageToElement` and `elementToImage` convert points, and the latter returns
+null for a singular or non-finite map. `OcelliStackView` takes an `overlay`
+render prop drawn above the canvas with `pointer-events: none` at its root,
+`useStackPixelMap` reads the map in React, and Ocelli adds no pointer, wheel
+or key listener. The story also fixed a display backlog in F-301's view: at
+most one display batch is in flight and later calls are held, latest wins.
+
+**HLD sections implemented.** None directly. The map is `docs/lld/viewport.md`
+"The mapping" read through F-301's presented readback, and no Appendix B
+tool-class row is claimed.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `packages/core/src/stack-view.ts` and its
+test, `packages/core/src/index.ts` and `index.test.ts`,
+`packages/core/browser/stack.mjs`, `packages/react/src/OcelliStackView.tsx`,
+`useStackPixelMap.ts` (new), `index.ts` and tests,
+`tools/bench/subjects.json`, the public API and viewport LLD, the root and
+package READMEs, Use and More.
+
+**Tests added.** `fixture` AC1 to AC3 in `stack-view.test.ts` from
+hand-built readbacks. `unit` AC4, AC7, AC8 and AC10 in `stack-view.test.ts`,
+`OcelliStackView.test.tsx` and `useStackPixelMap.test.tsx`, with a listener
+census for AC8. `browser` AC5, AC8's wheel case and AC9 in `stack.mjs
+--overlay`, and AC6's settled half in `--overlay-skew`. `bench` subject
+`stack_view.overlay_skew`. The plan's four mutations each went red.
+
+**Fixture provenance.** PS3.3 C.7.6.2.1.1 and `docs/lld/viewport.md` "The
+mapping" for AC1 to AC3, values hand-computed in the plan. The fixtures
+check the plan's values to 1e-4, because an f32 camera cannot invert 0.02
+to exactly 50, and add exact cases at 64 and 128 pixels per image pixel
+where f32 holds the camera. No new pixel arithmetic.
+
+**Verification.** Feature profile on the final staged completion tree,
+with its exact identity in the commit hook's verification trailer.
+Development verification on Linux x86_64. Implementation review pass 2
+ended with zero defects and zero smells
+(`.claude/reviews/F-305-impl-pass-2.md`).
+
+**Corpus.** Not applicable, synthetic frames on a local route.
+
+**Tier coverage.** Not applicable, the overlay is DOM. The map follows
+F-301's CPU route on Tier A (WebGPU), Tier B (WebGL2) and Tier C (CPU)
+alike.
+
+**LLD updated.** Public API and viewport.
+
+**User-facing documentation.** README "Use the library in a web app" adds
+the overlay example, a rectangle in image pixels drawn over the view, and
+the React `overlay` prop. `packages/core/README.md` and
+`packages/react/README.md` document the map, the helpers and the slot. Use
+and More name the pixel map and overlay slot in their stack view text, and
+say the folder viewer does not use it.
+
+**Deviations from the design plan.** The readback rides on four replies,
+so AC4's held reply is `displayed`. A view-side `generation` count
+identifies the map, since the batch sequence does not advance on a resize.
+`OcelliStackView`'s `className` moved to a new outer `div`. All are in the
+plan's implementation notes. The operator first ruled `onView` deferred one
+animation frame, then reversed it after a signed re-measure showed the
+overlay mostly lags, so delivery is immediate.
+
+**Notes for future sessions.** The subject's permanent runner, `tools/bench/src/runners/stack_view_overlay_skew.mjs`, landed at completion, when `gate bench` refused a done subject without its instrument. It records the largest absolute offset during the drag, because the settled offset is usually 0 and cannot be a baseline, and refuses the observation when the settled offset is over one device pixel. AC6's drag figure, the offset between the
+image border and the overlay during a scripted pan at ratio 2, is owed by
+the operator from the equipped Mac batch through `stack.mjs --overlay-skew`.
+The Linux runs are development numbers, not bounds. The settled half held on
+Linux at 0.00 device pixels 100 ms after the last change. Review pass 2
+nitpicks N1 to N3, the bench note saying "lead", the LLD's load average
+figure and a defensive `landDisplay` branch, are left for the whole-sprint
+review.
+
+## F-306, migration guide from cornerstone-core 2.6.1, completed 2026-12-10
+
+**What was built.** `docs/guides/legacy-cornerstone.md` is user
+documentation for porting an application from cornerstone-core 2.6.1 with
+cornerstoneWADOImageLoader 4.1.5 to `@ocelli/core` and `@ocelli/react`. It
+maps every legacy call the migration target makes to an Ocelli name or to
+"nothing" with a reason, states the behaviour that differs with each number
+cited to its source, and gives F-304's consumer as the worked example.
+`docs/guides/legacy-cornerstone-names.json` is the committed list of 31
+names. `scripts/guide_census.py` refuses a name with no row, a duplicated
+row, an empty Ocelli cell, an Ocelli identifier the built declarations do
+not export, an example anchor that does not resolve, and any `pending`
+placeholder unless run with `--allow-pending`. `--target` recounts the names
+from the target's source. The `packages` gate runs the census with the flag,
+and the release preflight's twelfth item runs it without, so a guide with a
+placeholder cannot ship.
+
+**HLD sections implemented.** None. User documentation and its census.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `docs/guides/` (new), `scripts/guide_census.py`,
+`scripts/guide_census_ts.mjs`, `scripts/tests/test_guide_census.py`,
+`scripts/prose_check.py`, `scripts/guards/catalogue.py`, the guard probe
+budget and runbook, `bin/ocelli.sh`'s `packages` arm, `docs/RELEASE.md`,
+`/release` and its adapters, `README.md`, `packages/core/README.md` and the
+migration LLD.
+
+**Tests added.** `unit`, 55 in `scripts/tests/test_guide_census.py` over
+synthetic guide, declaration and target sources, with one skipped. Six
+`guide-census` guard probes. `integration`, the census over the real guide
+and built declarations in `gate packages`, and `gate prose` over
+`docs/guides/`.
+
+**Fixture provenance.** No pixel arithmetic. The guide quotes numbers and
+cites the fixture or measurement that owns each one, F-303's AC8 for the PET
+bytes and F-300's AC7 for the VOI LUT bytes among them.
+
+**Verification.** Feature profile on the final staged completion tree, with
+its exact identity in the commit hook's verification trailer. Development
+verification on Linux x86_64. Review pass 11 is clean, zero defects and
+zero smells, in `.claude/reviews/F-306-impl-pass-11.md`. The `--target` run
+was recorded at the target's HEAD `a885d19a`.
+
+**Corpus.** Not applicable, documentation and tooling only.
+
+**Tier coverage.** Not applicable, documentation. The guide states that a
+stack view draws through the CPU raster on every tier under Option A.
+
+**LLD updated.** `docs/lld/migration.md`, one paragraph naming the guide and
+its scope.
+
+**User-facing documentation.** `README.md`, a "Coming from cornerstone-core
+2.x" pointer to the guide. `packages/core/README.md`, one pointer line
+outside the example markers. More no change, it lists no library documents
+and links only the Use page. Use no change, as planned.
+
+**Deviations from the design plan.** Three writes outside the planned write
+list follow from listed ones: the `guide-census` catalogue entry, its probe
+budget and the regenerated runbook. The release preflight item is appended
+as twelfth so no existing number moved. Both are recorded in the plan's
+implementation notes.
+
+**Notes for future sessions.** Two placeholders stay in the guide, owed by
+the operator's equipped Mac. F-301 AC24's cold-cache cine figure with
+prefetch fills the Prefetch section, which AC5 and AC9 cite. F-304 AC16's
+equipped rerun fills the worked example's note. Until both land the
+`packages` gate passes with `--allow-pending` and `/release` refuses. The
+AC4, AC7 and AC8 observations are from F-304's runs on the Linux host. Two
+review nitpicks stay for the whole-sprint review: Loading item 4 describes
+the template inside a list of steps, and item 2's example path
+`/vendor/ocelli/` differs from the template's `/vendor/ocelli-wasm/`. A new
+target commit invalidates AC3's recorded census.
+
+## F-313, a slice change during a segmentation edit repaints, completed 2026-12-10
+
+**What was built.** Changing slice while a segmentation edit was in flight
+sent the new slice's preview under the old revision. It was refused
+`seg-stale` and never repainted, or it was drawn at the old revision and
+never redrawn. The folder viewer now waits for the in-flight edit of the
+same series and asks once more per refused key, through `segStaleWait`,
+which ends on the edit settling, on navigation or a replacement folder, or
+after `SEG_STALE_WAIT_MS`, 30 seconds, with the named refusal. A lapsed
+wait whose view state changed asks again under the new key. When a reply's
+revision is adopted, `redrawSegSession` redraws every shown viewport of the
+series whose key can carry an edit revision, filtered by `segEditKeyed`,
+including a second cell in Linear, 1:1 or under a presentation state. A
+later accepted paint clears the pump's own `seg-stale` notice. The refusal
+code rides the thrown error as `error.code`. The armed test flag
+`ocelli-test-seg-stale-wait` shortens the bound to one second only on a page
+served with `OCELLI_TEST_ARMING=1`.
+
+**HLD sections implemented.** None. DICOM and the HLD say nothing about an
+interactive edit's revision, and the plan records the rule as its own.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `examples/folder-viewer/src/page.html`,
+`examples/folder-viewer/tests/browser/segmentation.mjs`,
+`examples/folder-viewer/src/use.html` and
+`docs/lld/feature-availability.md`.
+
+**Tests added.** Browser cases in `segmentation.mjs`'s editing workflow,
+through one helper, `holdEditReply`, that holds the `/seg-edit` reply after
+the native commit or the request before it: AC1 and AC4 (refused preview
+retried, a second slice change retried on its own), AC2 (drawn before the
+commit, repainted on landing), AC5 (a second cell in 1:1 redrawn), AC6 (a
+replacement folder not held by a parked pump), and `editingStaleBound` for
+AC7 to AC9 (the lapsed bound, the unarmed 30000 ms value, the re-ask under
+`X-Ocelli-Invert: 1` and the notice clear). Mutations removing the retry,
+the redraw gate, the abort listener, the timer, `|| moved()`, the clear and
+the unarmed bound each went red.
+
+**Fixture provenance.** No pixel arithmetic. The native preview draws the
+same pixels it did, and only the page's retry and redraw changed.
+
+**Verification.** Feature profile on the final staged completion tree, with
+its exact identity in the commit hook's verification trailer. Development
+verification on Linux x86_64. Review pass 3 ended with zero defects and zero
+smells (`.claude/reviews/F-313-impl-pass-3.md`).
+
+**Corpus.** Not applicable, no corpus row changed. The browser cases use the
+editing workflow's synthetic series.
+
+**Tier coverage.** Tier A (WebGPU): full, shell only, the native preview
+draws the same pixels on every tier. Tier B (WebGL2): full, same reason.
+Tier C (CPU): full, the tier the browser test runs on.
+
+**LLD updated.** `docs/lld/feature-availability.md`, the segmentation
+editing paragraph on the revision a slice change sees while an edit is in
+flight.
+
+**User-facing documentation.** `use.html`, the segmentation editing
+paragraph: changing slice during an edit shows the new slice at the edit's
+result. README and More describe no flow this changes.
+
+**Deviations from the design plan.** None.
+
+**Notes for future sessions.** Three review nitpicks are left for the
+whole-sprint review. The notice clear identifies the stored refusal by its
+text, so a `runSegEdit` refusal coded `seg-stale` with the same text could be
+cleared by a later paint. `editingStaleBound` creates its `landed` promise
+before the refusals, so a mutant names line 1785 and leaks the viewer
+processes. The plan's AC8 row should say a key change rather than any view
+state change. AC8 sets the viewport's `invert` field directly, because no UI
+action under this fixture changes the key without aborting the main signal.
+
+## F-314, no Modality LUT Sequence for XA and XRF images, completed 2026-12-10
+
+**What was built.** `ocelli-dicom` never applies a Modality LUT Sequence to
+X-Ray Angiographic, X-Ray Radiofluoroscopic, Enhanced XA or Enhanced XRF
+Image Storage, read from the top-level SOP Class UID (0008,0016). Stage 1 is
+the declared rescale, or the identity when neither rescale attribute is
+present. One predicate, `modality_lut_skipped`, and one resolver,
+`modality_lut_element`, in `frame_open.rs` carry the rule, and every reader
+of (0028,3000) goes through them: `modality_lut_item` for `open_frame` and
+`frame_modality_lut`, `frame_lut_tables` for the remote decode route, the
+VOI LUT Descriptor's signedness, and `frame_has_modality_lut_sequence` for
+the folder viewer preview and the volume route. A skipped sequence is not
+read, so a malformed one on these classes no longer refuses the frame. The
+volume route's `plane_record` read (0028,3010) under the Modality LUT's name
+before this story. It now reads (0028,3000), and by the operator's decision
+of 2026-12-09 refuses a slice carrying a VOI LUT Sequence, top level or in
+the Frame VOI LUT functional group, as `voi-lut-sequence`, code 100, before
+construction.
+
+**HLD sections implemented.** Section 18.1's stage 1 precedence, with
+D-39's exception for the four classes.
+
+**Deviations.** D-39. cornerstone3D 5.8.2 skips the sequence for XA and
+Enhanced XRF only, and HLD 18.1 makes the sequence win unconditionally.
+
+**Crates / packages modified.** `crates/ocelli-dicom/src/frame_open.rs`,
+`crates/ocelli-dicom/src/frame_presentation.rs`,
+`crates/ocelli-wasm/src/volume.rs`,
+`examples/folder-viewer/src/volume-worker.js` and its test,
+`examples/folder-viewer/src/use.html`, `docs/hld/DEVIATIONS.md`, and the
+pixel-pipeline, volumes and feature-availability LLDs.
+
+**Tests added.** `fixture`, five in
+`crates/ocelli-dicom/tests/xa_modality_lut.rs` for AC1 to AC8: the four
+classes skipping the sequence on the local route, an XA rescale in place of
+the sequence, a CT control applying it, the public readers agreeing with
+`open_frame`, and the VOI descriptor's signedness. `fixture`, the decode
+route rows `xa_and_xrf_skip_the_modality_lut_on_the_decode_route` and
+`xa_window_source_reads_the_identity_values` in
+`crates/ocelli-wasm/tests/remote_independent.rs`. `unit`, the volume rows
+`a_modality_lut_sequence_refuses_by_name`,
+`a_voi_lut_sequence_refuses_by_name`,
+`a_series_without_a_voi_lut_sequence_constructs` and
+`xa_and_xrf_modality_lut_sequences_do_not_refuse_the_volume` in
+`volume.rs`, and the refusal vocabulary pin in `volume-worker.test.ts`.
+Dropping the XRF UID and a top-level-only VOI LUT check each went red.
+
+**Fixture provenance.** PS3.3 A.14.3, Table A.14-1, and C.8.7.1.1.2 for the
+classes and LOG. PS3.3 C.11.1 for the rescale and the identity, and
+C.11.1.1.1 for the CT control's table, descriptor `[4, 2, 16]` and data
+`[10, 20, 30, 40]` giving stored `[0, 2, 3, 5, 7]` to `[10, 10, 20, 40, 40]`
+and rescale 2 and 7 giving stored 3 to 13. PS3.3 C.11.2.1.1 for the VOI LUT
+Descriptor first value 0xFC00 reading -1024 signed and 64512 unsigned.
+PS3.3 C.11.2 and C.7.6.16 for the volume route's VOI LUT Sequence refusal.
+The review recomputed every value from the standard.
+
+**Verification.** Feature profile on the final staged completion tree, with
+its exact identity in the commit hook's verification trailer. Development
+verification on Linux x86_64. Review pass 1 ended with zero defects and zero
+smells (`.claude/reviews/F-314-impl-pass-1.md`).
+
+**Corpus.** Not applicable, no corpus row changed. The corpus holds no XA or
+RF row, so the fixtures are built in code.
+
+**Tier coverage.** Tier A (WebGPU): n/a, stage 1's parameters are read
+before any tier draws, and every tier shares them. Tier B (WebGL2): n/a, as
+tier A. Tier C (CPU): n/a, as tier A.
+
+**LLD updated.** `docs/lld/pixel-pipeline.md`, the section "No Modality LUT
+Sequence for XA and XRF, F-314". `docs/lld/volumes.md`, the plane record's
+Modality LUT and VOI LUT Sequence refusals. `docs/lld/feature-availability.md`,
+the `voi-lut-sequence` row.
+
+**User-facing documentation.** `use.html`, the stage 1 paragraph naming the
+four classes, the decode route paragraph, and the DICOMweb MPR paragraph
+naming the `voi-lut-sequence` refusal. README and More do not describe
+stage 1 per class.
+
+**Deviations from the design plan.** None.
+
+**Notes for future sessions.** AC12, an oracle comparison on an XA row, is
+unavailable: the corpus holds no XA or RF row and the reference loader
+refuses any Modality LUT Sequence. Owner the operator. The decode module grew
+268 raw bytes with this story, attributed to F-314 in the operator's one-off
+sprint-end decode re-baseline. Three review nitpicks are left for the
+whole-sprint review: a space-padded SOP Class UID is not matched, as
+everywhere in the crate, the Frame VOI LUT citation in `volume.rs` should be
+C.7.6.16.2.10b, and the volume fixtures plant zero-item sequences only.
+
+## F-315, Tier A rounds 8-bit unorm ties half up in every shader, completed 2026-12-10
+
+**What was built.** Every fragment entry that writes a computed colour to an
+8-bit unorm target rounds its own store half up, `floor(x + 0.5)` clamped to
+`0 ..= 255`, so the stored code no longer depends on the driver. The rule
+lives once in `shaders/unorm8.wgsl`, exported as `UNORM8_WGSL`, and
+`fusion.wgsl` `fs_fuse`, `slab.wgsl`, `raycast.wgsl`, `solid-surface.wgsl`
+and the stack plane's `GRAPH_WGSL` include it. On an 8-bit target the colour
+is carried as display codes, not `[0, 1]` units, because WGSL division is
+2.5 ULP and the Quadro P400 measured `255 / 255` as `0.99999994`. The
+pipeline constant `unorm8_target`, which has no default, is set true only for
+`Rgba8Unorm` and `Bgra8Unorm` by `unorm8_target(format)`, so the
+`Rgba32Float` readbacks other tests use are unchanged. On a float target the
+window returns exactly 1 at `display == ymax` and 0 at `ymin`, and a stop
+byte of 255 returns 1, so a white ray sample's premultiplied red equals its
+alpha bit for bit.
+
+**HLD sections implemented.** Section 7's two GPU tiers sharing one WGSL
+path, and section 25.1's systematic bias bound, which a store that sends
+every tie low would breach. The HLD states no rounding rule for the store,
+and the operator's decision of 2026-12-09 supplies it.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `crates/ocelli-render`: `shaders/unorm8.wgsl`
+(new), `fusion.wgsl`, `raycast.wgsl`, `slab.wgsl`, `solid-surface.wgsl`,
+`src/fusion.rs`, `src/graph.rs`, `src/lib.rs`, `src/slab.rs`,
+`src/solid_surface_gpu.rs`, and the tests `byte_ties.rs`, `fusion.rs`,
+`graph.rs`, `raycast.rs`, `slab.rs` and `unorm8.rs` (new).
+`docs/lld/render-graph.md`.
+
+**Tests added.** `fixture`, GPU rows on the P400:
+`fusion_gpu_rounds_an_unorm8_tie_half_up`,
+`the_slab_rounds_an_unorm8_tie_half_up`,
+`the_ray_rounds_an_unorm8_tie_half_up`,
+`a_solid_surface_rounds_an_unorm8_tie_half_up`,
+`the_stack_plane_rounds_an_unorm8_grey_tie_half_up`,
+`the_stack_plane_rounds_an_unorm8_palette_blend_tie_half_up` and
+`the_shipped_store_rounds_each_tie_half_up_on_a_real_adapter`. `unit`,
+`unorm8_target_is_eight_bit_unorm_only` and the module text checks. The
+native GL row `the_shipped_store_rounds_each_tie_half_up_on_native_gl_or_a_recorded_miss`
+recorded a miss on this host. Each row was red against the pre-F-315 shader
+or with `unorm8_target` off. The review's mutations of the rounding, the
+format decision, the alpha store and the float endpoint each went red.
+
+**Fixture provenance.** Hand-computed in the plan's table and recomputed in
+f32 by the review. PS3.3 C.11.2.1.3.2, LINEAR_EXACT, under HLD section
+18.3's centre 40 and width 400, for the slab and stack grey rows: stored 40
+gives 127.5 and stores 128, with controls 39, 41, 140 and -60 at 127, 128,
+191 and 64. PS3.3 C.11.2.1.2 for the window cited beside it. PS3.3
+C.7.6.3.1.5 for the stack plane's palette blend, `0.5 x (255, 0, 0) + 0.5 x
+(0, 0, 255)` storing `(128, 0, 128, 255)`. Fusion, ray and surface ties are
+composite arithmetic with no DICOM section: half opacity storing 128,
+colormap `(1, 3, 255)` at 0.5 storing `(1, 2, 128)`, ray stops `(0.5, 0, 0)`
+at alpha 0.5 storing `(128, 0, 0, 128)`, and surface
+`(0.5, 1.5 / 255, 0.25)` storing `(128, 2, 64, 255)`.
+
+**Verification.** Feature profile on the final staged completion tree, with
+its exact identity in the commit hook's verification trailer. Development
+verification on Linux x86_64. `bin/ocelli.sh gate gpu` on the P400 exited 0
+in 2437 s with F-316's cap. Review pass 1 ended with zero defects and zero
+smells (`.claude/reviews/F-315-impl-pass-1.md`).
+
+**Corpus.** Not applicable, no corpus row changed.
+
+**Tier coverage.** Tier A (WebGPU): full, quantised in the shader on 8-bit
+unorm targets. Exercised natively on the NVIDIA Quadro P400 under Vulkan, and
+in the browser by fusion command 48, `fusion.mjs --tier-a`, which stored the
+half-opacity pixel as 128 in three gate-mode runs. Tier B (WebGL2): full,
+the same WGSL through naga's GLSL backend. Native GL found no adapter on this
+host, a recorded miss, and the browser tier B fusion run on ANGLE over the
+P400 stored 128. Tier C (CPU): n/a for fusion, slab, ray and solid surface,
+which refuse tier C as before. The stack plane is full on tier C through the
+unchanged CPU rules, grey ties up through `display_index` and a blended
+palette channel ties to even through `byte_from_channel`. The M4 Max under
+Metal was not rerun, and it already stored the upper code at every tie.
+
+**LLD updated.** `docs/lld/render-graph.md`, the F-239 tie section, where
+ruling R3 is replaced for 8-bit targets, and the section "The 8-bit unorm
+store, F-315", with its shader audit table.
+
+**User-facing documentation.** No change. README, Use and More describe
+fusion, slab and volume behaviour, not the store's rounding, and no control,
+notice or refusal changes.
+
+**Deviations from the design plan.** None. `GRAPH_WGSL` and the float-target
+white sample were folded in by the lead on 2026-12-10, and the plan records
+both as AC11 and AC12.
+
+**Notes for future sessions.** The stack plane's palette linear blend can
+differ from tier C by one code at a tie whose lower code is even, `126.5`
+storing 127 on tiers A and B and 126 on tier C. This is computed from the two
+rules, not measured by a GPU row. Review nitpick N1 was folded into the
+completion metadata: the LLD now says the `f16` window target moves the
+driver dependence rather than removing it. Nitpicks left for the
+whole-sprint review: the rounding inside `unorm8_table` is not observable on the P400, the
+float-path `byte == 255` case in `unorm8_byte` has no test, and the audit
+table omits `ORTHO_OVERLAY_WGSL`, `volume_surface.wgsl` and `fill_rate.wgsl`,
+none of which can make a tie. The browser WebGPU path handles the override
+in the browser's own pipeline-constant code, which no native row exercises.
+
+## F-316, ray brick slot count capped at the residency bound, completed 2026-12-10
+
+**What was built.** `brick_slot_count` in `crates/ocelli-render/src/graph.rs`
+mins the slot count it derives from the adapter's sampled-texture and
+bind-group limits with the new public `RAY_BRICK_SLOT_CAP`, 512. On the
+Quadro P400 the limits had derived 524,286 slots and a 72,983,478-byte ray
+module, and `RenderGraph::new` did not finish, so `gate gpu` could not pass
+on the Linux host. The cap is the most whole bricks the volume worker's
+residency budget holds: `VOLUME_RESIDENCY_BYTES`, 256 MiB, over
+`BrickGrid::new`'s edges holds 128 bricks at eight bits, 512 at sixteen and
+256 at thirty-two. A test in `ocelli-wasm`, where the budget lives, computes
+that table and pins the cap to its maximum. The uniform at 512 slots is 8240
+bytes, inside wgpu's WebGL2 downlevel 16 KiB limit. A visible set above the
+compiled slots is still refused `RayCapacity`, never drawn as a subset.
+
+**HLD sections implemented.** None. Sections 8 and 20 bound bytes, not
+bindings, and the HLD names no slot bound, so the plan derives one from the
+budget.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `crates/ocelli-render/src/graph.rs`,
+`crates/ocelli-render/src/lib.rs`, `crates/ocelli-wasm/src/volume.rs` and
+`docs/lld/render-graph.md`.
+
+**Tests added.** `unit`, `graph::tests::brick_slots_stop_at_the_residency_bound`
+for the P400, browser default, M4 Max and boundary limits (513, 514 and 515
+sampled derive 511, 512 and 512) and the 8240-byte uniform against the
+WebGL2 downlevel limit. `unit`,
+`volume::tests::the_ray_slot_cap_is_the_whole_bricks_the_budget_holds` in
+`ocelli-wasm`. Removing the `.min`, and a cap of 256 or 1024, each went red.
+
+**Fixture provenance.** No pixel arithmetic. The table `[128, 512, 256]` is
+`256 MiB / (edge^3 x bytes per voxel)` with edges 128, 64 and 64, computed by
+hand in the plan.
+
+**Verification.** Feature profile on the final staged completion tree, with
+its exact identity in the commit hook's verification trailer. Development
+verification on Linux x86_64. `bin/ocelli.sh gate gpu` on the P400 exited 0
+in 2437 s. Review pass 1 ended with zero defects and zero smells
+(`.claude/reviews/F-316-impl-pass-1.md`).
+
+**Corpus.** Not applicable, no corpus row changed.
+
+**Tier coverage.** Tier A (WebGPU): full, the cap applies. Exercised on the
+NVIDIA Quadro P400 under Vulkan, where the graph now builds, and by the
+default-limits and M4 Max limit rows, which still derive 14 and 94. Tier B
+(WebGL2): full, the cap applies and WebGL2's sixteen sampled textures keep
+the count at 14. Tier C (CPU): n/a, the volume ray refuses tier C with
+`TierCUnavailable` before any slot is counted.
+
+**LLD updated.** `docs/lld/render-graph.md`, the brick binding paragraph and
+the section "The ray's brick slot cap, F-316".
+
+**User-facing documentation.** No change. The browser's slot count is
+unchanged, and README, Use and More state no slot count.
+
+**Deviations from the design plan.** None.
+
+**Notes for future sessions.** Graph creation at 512 slots takes about 88 s
+on the P400, two ray pipelines of about 44 s, paid once per test binary
+because the driver caches compiled pipelines. A ray module whose cost does
+not grow with the slot count is HLD section 30's selective residency, owner
+the lead. A volume with clipped edge bricks can pass its whole-brick count,
+`513 x 513 x 449` at sixteen bits is 648 bricks, and is refused
+`RayCapacity` above 512, as it already was at 14 and 94 slots. The first
+`gate gpu` this cap made possible found a one-ULP white-sample difference,
+folded into F-315 as AC12. Review nitpicks N1 and N2 were folded into the
+completion metadata: the "changes no frame" sentence in `graph.rs` and the
+LLD is scoped to the adapters measured, and the uniform's 16 KiB is named as
+wgpu's WebGL2 downlevel limit, inside WebGPU's 64 KiB, in `graph.rs` and the
+plan.
+
+## F-317, a histogram reply in flight on MPR entry is dropped, completed 2026-12-10
+
+**What was built.** `histogramCommitTarget` in the folder viewer's
+`page.html` returns null for the `{ mpr: true }` target F-203 added to
+`histogramTarget()`, beside the remote and waveform shapes, so a
+`/histogram` reply that lands after the cell entered a volume plane is
+dropped instead of throwing `Cannot read properties of undefined (reading
+'file')` in `histogramToken`. The drop clears the in-flight mark when it
+still names the reply's token. The defect predates S52, reproduced on s51
+`f8524c79`, and failed remote segmentation intermittently in the full
+Linux viewer-browser gate.
+
+**HLD sections implemented.** None. Page state handling.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `examples/folder-viewer/src/page.html` and
+`examples/folder-viewer/tests/browser/histogram.mjs`.
+
+**Tests added.** `browser`, the `mpr` case in `histogram.mjs`, which writes
+five ordered CT slices forming a volume, holds a slice's `/histogram` reply
+at the route, enters axial and releases it. Reverting the one line turns it
+red with the gate's exact message. The review drove the same hold across
+acquired, sagittal, coronal, oblique and ray, and across leaving MPR with a
+stale reply rewritten to 7, all clean. That review driver is not committed,
+so AC2's modes other than axial rest on the review's run, not on a tracked
+test.
+
+**Fixture provenance.** No pixel arithmetic.
+
+**Verification.** Feature profile on the final staged completion tree, with
+its exact identity in the commit hook's verification trailer. Development
+verification on Linux x86_64. Remote segmentation in gate mode passed five
+runs. Review pass 1 ended with zero defects and zero smells
+(`.claude/reviews/F-317-impl-pass-1.md`).
+
+**Corpus.** Not applicable, the case writes synthetic slices.
+
+**Tier coverage.** Tier A (WebGPU): n/a, the panel reads native counts and
+the change is page state only. Tier B (WebGL2): n/a, same. Tier C (CPU):
+n/a, same. Ray mode refused `tier-c-unavailable` on this host and returned
+to the stack, and the held reply still dropped cleanly.
+
+**LLD updated.** None. The panel's MPR refusal is already documented.
+
+**User-facing documentation.** More, the Histogram matrix row and section
+now name an MPR mode among the refusals. It omitted MPR since F-203, found by this story's
+review as N3 and fixed with the completion metadata. README and Use need
+no change.
+
+**Deviations from the design plan.** None.
+
+**Notes for future sessions.** Two review nitpicks are left for the
+whole-sprint review. `askHistogram`'s entry filter omits `target.mpr`, which
+is unreachable today because every MPR entry clears the settle timer, and
+the `histogramTarget` and `scheduleHistogram` comments list only the remote
+and waveform shapes. In `histogram.mjs`, `writeMpr` sits between
+`remoteInstance`'s JSDoc and the function, and the closing summary omits the
+MPR refusal.
+
+## F-318, a header-refused request closes cleanly, completed 2026-12-10
+
+**What was built.** The folder viewer's server closed a request it refused
+from its headers alone with the body still unread, which Linux turns into a
+reset, so a client could read `ECONNRESET` (os error 104) in place of the
+4xx, and a client still writing its body saw `EPIPE`. A new `close_refused`
+in `examples/folder-viewer/src/serve.rs` runs after a refusal is written:
+it flushes, shuts the write half, and drains a declared body through
+`discard_busy_body` up to the existing `BUSY_DRAIN_CAP`, 64 KiB, or
+`BUSY_DRAIN_WAIT`, 200 ms, without bytes. A header that never ended drains
+to end of stream, the cap or the wait. The refusal arm of
+`connection_session` and the busy 503 path both go through it. Success and
+keep-alive paths are unchanged.
+
+**HLD sections implemented.** None. RFC 9112 section 9.6 describes the
+hazard.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `examples/folder-viewer/src/serve.rs`.
+
+**Tests added.** `unit`, three in `mod refused_close_tests` driving a raw
+socket against `handle_connection_with`: a header refusal sent with its body
+in one write, under and over the drain cap, a slow client that reads the
+refusal and then finishes its body in two writes, and a busy 503 with a body
+over the cap, busy forced by a connection cap of 0. Removing the shutdown
+turned the one-write and busy tests red 8 of 8, and removing the drain turned
+the slow-client test red 8 of 8.
+
+**Fixture provenance.** No pixel arithmetic.
+
+**Verification.** Feature profile on the final staged completion tree, with
+its exact identity in the commit hook's verification trailer. Development
+verification on Linux x86_64. Review pass 2 ended with zero defects and zero
+smells (`.claude/reviews/F-318-impl-pass-2.md`).
+
+**Corpus.** Not applicable.
+
+**Tier coverage.** Tier A (WebGPU): n/a, native server only. Tier B
+(WebGL2): n/a, same. Tier C (CPU): n/a, same.
+
+**LLD updated.** None. The refusal codes and statuses are unchanged.
+
+**User-facing documentation.** No change. A browser now receives the refusal
+it was already documented to get.
+
+**Deviations from the design plan.** None.
+
+**Notes for future sessions.** The busy path also changed: a busy GET now
+closes at once rather than after the 200 ms drain wait, and a busy chunked
+upload meets `EPIPE` one write sooner. The review judged both safe. macOS,
+browser clients, the IPv6 listener and non-loopback links were not
+exercised. A client dripping one byte just under `BUSY_DRAIN_WAIT` can hold a
+connection slot for the length of the 64 KiB drain, which is within the
+existing header and body read bounds. The two doc lines at `serve.rs` 2203
+and 2230 were rewrapped with the completion metadata. AC5 was observed at
+completion on Linux x86_64: the flaking segmentation test, run alone 460
+times with `--exact` from one built test binary, passed 460 of 460. With
+`close_refused` disabled the same isolated run failed 7 of 30 in review
+pass 1.
+
+## F-310, capability-based equipped verification, completed 2026-12-10
+
+**What was built.** `gate --sprint` and `gate --all` no longer refuse a host
+that is not macOS. The release folder viewer gains a non-serving mode,
+`ocelli-folder-viewer --native-video-capability`, which prints one closed
+JSON line naming its compiled backend, whether it registered and whether it
+decoded the priming clip. `native-video-capability.mjs` checks that answer
+against `examples/folder-viewer/tests/browser/native-video-hosts.json`,
+which declares `videotoolbox` for darwin and `none` for linux and win32, in
+both directions, and derives the profile from it. A host with the backend
+runs `equipped-native`, 60 commands with the native Scrubber last. A host
+that declares none runs the new `equipped` profile, the 59 portable
+commands with every equipped binding, and seals the native Scrubber as
+unavailable by name with its four cases. No environment variable can add a
+backend. Chrome stable's identity moved into `chrome-identity.mjs` and runs
+for both equipped profiles, from `Info.plist` on macOS, from `--version`
+stdout on Linux and from the PE ProductVersion and `chrome.dll` on Windows.
+`workflow-gate.sh` writes the sealed record to
+`target/viewer-browser/capability-<tree>.json`, the gate summary prints
+`UNAVAILABLE native-video on <host>`, and `verify_ledger.py record` for the
+sprint and release profiles refuses without a record for its own tree and
+host. The ledger entry and the sprint run state carry `host` and an
+`unavailable` list, the trailer gains `unavailable=native-video@<host>`, and
+`check-commit` accepts only that closed vocabulary. A Windows host is
+refused up front by name. By the operator's amendment of 2026-12-09 the
+story also carries three Linux fixes. The 1000 ms bounds in `changed.mjs`
+fail only on `equipped-native` and are an observation line elsewhere. The
+folder viewer's server keeps a compare's posted bytes whole through a
+completed decode under `X-Ocelli-Hold: compare-<n>` and `POST
+/compare-hold`, releasing every hold of the page numbered at or before a
+settled compare. The MPEG-2 Scrubber receipt records a superseded request
+by URL, status and refusal code without reading its body, and reads a 200
+body CDP lost from the page's own tee'd copy. A follow-up moved
+`compare.mjs` and its receipt onto the hold route, one compare under one
+hold.
+
+**HLD sections implemented.** None as such. Section 11's corpus render and
+section 27.2's R6 provenance trailer, both already moved to a local
+`/verify` by D-04, now run on any equipped host. Section 31's rule, a
+feature that cannot run marks itself unavailable, is applied to
+verification.
+
+**Deviations.** D-38, raised by this story.
+
+**Crates / packages modified.** `bin/ocelli.sh`, `examples/folder-viewer`
+(`src/native_video_capability.rs` new, `main.rs`, `lib.rs`, `held.rs`,
+`serve.rs`, `page.html`, and `tests/native_video_capability.rs` new), the
+folder viewer browser harness (`native-video-capability.mjs`,
+`native-video-hosts.json` and `chrome-identity.mjs` new, with
+`launch-native-preflight.mjs`, `video.mjs`, `standing-capture.py`,
+`workflow-gate.sh`, `workflow-commands.py`, `workflow-coverage.mjs`,
+`workflow-product.mjs`, `workflow-inventory.mjs`, `workflow-preflight.mjs`,
+`native-video-case-receipts.mjs`, `normalize-standing-named.mjs`,
+`changed.mjs`, `mpeg2-scrubber-case-receipts.mjs`, `auto.mjs`, `marks.mjs`,
+`compare.mjs` and `header-compare-inventory.mjs`), `scripts/verify_ledger.py`,
+`scripts/sprint_workflow.py`, `scripts/guard_probe.py`,
+`scripts/guards/catalogue.py`, `.claude/WORKFLOW.md`, `.claude/commands/verify.md`
+and `close-sprint.md` with their generated adapters, `docs/hld/DEVIATIONS.md`,
+`docs/runbooks/guard-verification.md`, and five LLD files.
+
+**Tests added.** `unit`, AC1 in `examples/folder-viewer/tests/native_video_capability.rs`
+(`viewer_capability_mode_prints_one_line_and_opens_no_listener`,
+`viewer_refuses_an_unknown_argument_with_usage`). AC3 to AC5 in
+`native-video-capability.test.mjs`, every host's row of the state table with
+its exact refusal sentence, plus `resolveNativeVideo` over a stub viewer. AC8
+in `chrome-identity.test.mjs`, fake executables for Linux, an injected exec
+for win32 and darwin, and the `151.0.7922.1370` prefix refusal. AC11 and AC12
+in `scripts/tests/test_verify_ledger.py`, among them
+`test_linux_record_derives_unavailable_and_the_trailer_names_it`,
+`test_mac_record_keeps_the_trailer_bytes_of_today`,
+`test_record_for_another_tree_refuses`, `test_malformed_records_refuse`,
+`test_a_record_made_on_another_host_refuses` and
+`test_closed_unavailable_vocabulary`. AC13 in
+`scripts/tests/test_sprint_workflow.py`,
+`test_unavailable_capability_is_printed_and_accepted` and
+`test_host_and_unavailable_travel_with_the_receipt`. AC17 in
+`changed.test.mjs`. AC18 in `held.rs` `compare_hold_tests` and `serve.rs`
+`compare_retry_reads_a_file_whose_decode_completed_before_it` and
+`a_file_post_with_the_compare_hold_header_is_held_until_a_compare_names_it`.
+AC19 in `mpeg2-scrubber-case-receipts.test.mjs`, the superseded 409, aborted
+want, retired 200 and tee'd copy tests. Guard probes
+`native-video.linux-claims-videotoolbox` (AC4),
+`native-video.darwin-backend-absent` (AC5),
+`standing-capture.native-profile-without-backend` (AC6),
+`standing-capture.equipped-with-available-backend` (AC7), and the `ledger.*`
+capability record and `check-commit` probes (AC11, AC12). The mutations
+recorded in review passes 1 to 5 each went red and were restored.
+
+**Fixture provenance.** No pixel arithmetic.
+
+**Verification.** Feature profile on the final staged completion tree, with
+its exact identity in the commit hook's verification trailer. Development
+verification on Linux x86_64. Review pass 3 ended with zero defects and zero
+smells on the story (`.claude/reviews/F-310-impl-pass-3.md`), and pass 5
+with zero findings on the compare follow-up
+(`.claude/reviews/F-310-impl-pass-5.md`). AC9 was observed on this Linux
+host on staged tree `e181baaf33e0f1627734d0e2775dd5c7df20edad`:
+`OCELLI_F262_EQUIPPED=1 OCELLI_F262_CHROME_VERSION=159.0.8154.58
+bin/ocelli.sh gate viewer-browser` reported 59 completed, 0 failed and 0
+unverified, printed `UNAVAILABLE native-video on linux:
+video/native-scrubber (4 cases). Not a pass for that capability.`, wrote
+`target/viewer-browser/capability-e181baaf33e0f1627734d0e2775dd5c7df20edad.json`
+and exited 0. Its standing receipt sealed profile `equipped`, `equippedHost`
+with Chrome 159.0.8154.58 and `chromeIdentityPlatform` linux, and
+`nativeVideo` unavailable naming `video/native-scrubber` and the four cases.
+AC14 was observed in the fourth portable `gate viewer-browser` run on the
+integrated tree, 59 of 59, exit 0.
+
+**Corpus.** No corpus row changed. The equipped run used the approved local
+MPEG-2 rows as before.
+
+**Tier coverage.** Tier A (WebGPU): n/a, no rendering change, and AC9's
+device case logs name the adapter `nvidia pascal`.
+Tier B (WebGL2): n/a, no rendering change. Tier C (CPU): n/a, no rendering
+change. Native video now follows the tier rule, unavailable by name and
+never a different result.
+
+**LLD updated.** Feature availability, build targets, guards, dicom ingest
+and cache, and the generated guard runbook table.
+
+**User-facing documentation.** No change. README, Use and More describe the
+viewer's VideoToolbox decoding on macOS, which is unchanged, and the compare
+hold changes no documented behaviour. The contributor workflow changed in
+`.claude/WORKFLOW.md` "Equipped viewer verification", `verify.md` and
+`close-sprint.md`.
+
+**Deviations from the design plan.** The AC9 command named Chrome
+151.0.7922.137, the version the plan measured on this host. Chrome stable
+updated before the run, and it ran against 159.0.8154.58. No code names
+either version, `OCELLI_F262_CHROME_VERSION` supplies it, and the unit tests
+keep 151.0.7922.137 as synthetic input. The `native-video.darwin-backend-absent`
+probe passes darwin as the host and so runs on every host, where the plan
+had it run only under darwin. The real platform mapping on a Mac stays the
+operator's run. The plan's AC8 named a live Linux call beside the unit
+tests. That live call is the AC9 run's host preflight, not a test.
+The operator's amendment added AC17 to AC19 and the server change they
+need. The workflow change landed inside the feature commit `0bd24461`, not
+as its own commit, so AC16's separate commit was not met.
+
+**Notes for future sessions.** WORKFLOW.md changed under its "When this file
+changes" procedure. The trigger is the operator's decision of 2026-12-09
+that Ocelli is OS-agnostic, so "Equipped viewer verification" now names an
+equipped host on Linux or macOS and native video as a per-host capability
+under D-38. Open and owned by the operator's equipped Mac: AC2, the
+capability mode printing `videotoolbox`, `true`, `true` there. AC5's probe
+under the real darwin platform mapping. AC10, the Mac run registering 60
+commands with four `scrubber-painted` native rows, no `UNAVAILABLE` line and
+no `unavailable=` in the trailer. AC9 is Linux evidence for the `equipped`
+profile only and says nothing about the Mac. Any change to the viewer
+binary, the host table, the harness files or the ledger invalidates it.
+Rule (c) of Open question 2, `close-preflight` refusing native video
+unavailable when a sprint touches the native video path, is adopted from
+S53 as its own story. F-311 and F-312 each change their host table row and
+owe their own equipped receipts. Review pass 3's nitpick is left for the
+whole-sprint review: the in-page tee key in `watchBoundary` duplicates
+`bodyKey` by hand.
+
+## F-299, Part 10 by URL, completed 2026-12-10
+
+**What was built.** `@ocelli/core`'s packaged stack decode worker loads a
+Part 10 file by URL and a 0-based frame index, `FrameSource { url, frame }`,
+with no study, series or instance UID supplied, as the legacy loader's
+`wadouri` scheme does. The worker fetches the file itself with the pool's
+`StackFetchOptions`, `credentials` `"same-origin"` by default, `headers`
+and `cache` `"default"` by default, refuses a non-2xx status as `http` with
+the body unread, refuses a `Content-Length` above 64 MiB before reading and
+cuts an undeclared stream at the same cap. It releases the previous staged
+file only once the new body is complete, and a second frame of the staged
+URL decodes with no network request. A newer fetch from one view aborts that
+view's older one and never another view's. In Rust, `consume_borrowed`
+accepts `WadoUriPart10` through `parse_part10_with_limits` with the route's
+decoded cap, the multipart arm's error mapping at part index 0. A public
+`instance_identity` reads the three UIDs once, and
+`requested_instance_identity` reads through it and then compares. The
+decode module gains `stage_part10`, which takes the triple from the file or
+proves a supplied one, and `staged_identity`, both sharing `stage_body`'s
+tail through one private `stage_parsed`. The decode route's `voi-lut`,
+`modality-lut` and `reconstruction-busy` refusals reach the caller by name
+in `FetchRefusal`. `scripts/target_part10_check.py` is the read-only check
+the operator runs against the migration target's own files for AC16.
+
+**HLD sections implemented.** Section 24's decode line, refined within
+D-34 so the decode worker fetches the encoded body it stages and the main
+thread sends a URL and a frame index. Section 10's "DICOMweb fetch and
+authentication" stays TypeScript, in the decode worker. Decision D3, the
+body never sits on the main thread.
+
+**Deviations.** None. D-34 and D-36 relied on, the staged body and the
+shared decode pool with per-view ports.
+
+**Crates / packages modified.** `crates/ocelli-dicom` (`dicomweb.rs`,
+`lib.rs`, `tests/dicomweb.rs`, new `tests/dicomweb_part10.rs`),
+`crates/ocelli-wasm` (`remote.rs`, `tests/remote_independent.rs`),
+`scripts/pin_and_size_check.py` and its tests, `packages/core`
+(`stack-decode.worker.ts`, `stack-workers.ts`, `options.ts`, `index.ts` and
+their tests, `browser/stack.mjs`), new `scripts/target_part10_check.py` and
+`scripts/tests/test_target_part10_check.py`, and the DICOMweb, DICOM ingest,
+public API and TypeScript packaging LLDs. The worker handler and the option types landed as
+F-300's slice F, by routine decision 9.
+
+**Tests added.** `unit`, AC1 and AC2 in
+`crates/ocelli-dicom/tests/dicomweb_part10.rs`:
+`wado_uri_part10_is_one_bounded_instance`,
+`wado_uri_part10_without_preamble_refuses_as_part_zero`,
+`instance_identity_reads_the_triple_and_strips_one_null`,
+`instance_identity_refuses_each_malformed_member` and
+`instance_identity_refuses_a_uid_with_two_trailing_nulls`. AC3 is the
+existing `requested_instance_identity` tests and one `instance_uid_text`
+call site per UID tag in `dicomweb.rs`. `unit`, AC4 to AC7 in
+`crates/ocelli-wasm/tests/remote_independent.rs`:
+`f299_stage_part10_reads_the_file_identity_and_decodes_as_stage_body`,
+`f299_stage_part10_proves_a_supplied_triple_and_refuses_a_partial_one`,
+`f299_each_entry_point_refuses_the_other_body_shape` and
+`f299_float_pixel_data_alone_refuses_attribute`. `unit`, AC8 to AC12 in
+`packages/core/src/stack-decode.worker.test.ts`, the `F-299 AC8`,
+`F-299 AC9 and AC10`, `F-299 AC11 and F-300 AC23` and `F-299 AC12` blocks,
+with a stubbed `fetch` and two `MessageChannel` ports, and three rows in
+`F-299, decode_staged's named refusals reach the caller`. `unit`, AC13 in
+`stack-workers.test.ts`, `F-299 AC13, fetch options and frame sources`,
+and the key list census in `options.test.ts`, `every options type has a
+key list`. `browser`, AC14 in `packages/core/browser/stack.mjs`,
+`f299Row`, run in the default mode and alone as `--part10-url`.
+`unit`, twenty-two tests in
+`scripts/tests/test_target_part10_check.py` for the AC16 script. The
+mutations named in `.claude/reviews/F-299-rust-pass-1.md` each went red.
+The final slice's author mutated the AC14 row (worker credentials forced
+`omit`, forced `include`, a page without the CSP), the AC16 script and each
+named refusal's `FETCH_CODES` entry, and each went red. The completion
+review reproduced one `FETCH_CODES` mutation and four AC16 script mutations
+red independently, `.claude/reviews/S52-completion-meta-pass-2.md`.
+
+**Fixture provenance.** No pixel arithmetic. AC4 asserts that a frame
+staged through `stage_part10` decodes sample for sample and fact for fact
+as the same object staged through `stage_body`, whose values are F-202's
+fixtures. AC1 and AC6 cite PS3.10 7.1 for the preamble and `DICM`. AC2
+cites PS3.5 6.2 for the one trailing NULL and PS3.5 9.1 for UID syntax.
+AC7 cites PS3.3 C.7.6.3.1.1 and C.7.6.24 for Float Pixel Data.
+
+**Verification.** Feature profile on the final staged completion tree,
+with its exact identity in the commit hook's verification trailer.
+Development verification on Linux x86_64. The Rust half's review pass 1
+ended with zero defects and zero smells
+(`.claude/reviews/F-299-rust-pass-1.md`), and its two nitpicks were
+addressed. The worker handler was reviewed with F-300's slices E and F,
+converging at pass 4 with zero defects and zero smells
+(`.claude/reviews/F-300-slices-ef-pass-4.md`). The final slice, AC14's
+browser row, the AC16 script and the three named refusals, is reviewed in
+the combined completion review. In the final slice the core vitest suite
+passed 67 files and 1578 tests, and `tsc --build --force` and lint exited 0.
+AC14 passed in headless Chromium on this host, development evidence only.
+The equipped Mac run is the sprint verification's.
+
+**Corpus.** Not applicable, no corpus row changed. The fixtures are
+synthetic.
+
+**Tier coverage.** Tier A (WebGPU): n/a, decode and transport only. Tier B
+(WebGL2): n/a, same. Tier C (CPU): n/a, same. The fetched frame draws
+through F-300's render worker as any staged frame does.
+
+**LLD updated.** DICOMweb, the borrowed `WadoUriPart10` arm,
+`instance_identity` and `stage_part10`. DICOM ingest, the bounded borrowed
+path's accepted kinds. Public API, `FrameSource`, `StackFetchOptions`, the
+URL reuse rule and every `FetchRefusal` code. TypeScript packaging, the
+stack worker rows naming the fetch options and the URL fetch.
+`docs/lld/errors.md` needs no
+change, because `FetchRefusal` is a reply value and not a thrown
+`OcelliError`.
+
+**User-facing documentation.** `README.md`'s library section says a stack
+entry is `{ url, frame }` with `frame` the 0-based frame of a multi-frame
+file. `packages/core/README.md` documents the pool's `fetch: { credentials,
+headers, cache }` option and its defaults. Use and More no change, the
+folder viewer does not open a file by URL (routine decision 12).
+
+**Deviations from the design plan.** `FetchRefusal` carries `trap` and
+`refused`, added with F-300's pool, and `voi-lut`, `modality-lut` and
+`reconstruction-busy`, added in the final slice so a decode refusal keeps
+its `RemoteError` code as the plan requires. A file whose own triple is
+missing or malformed refuses `wrong-uid` under `stage_part10`, the same
+code `stage_body` answers, which review pass 1 judged right. The worker
+message table's one home is the header of `stack-decode.worker.ts`, and
+`docs/lld/public-api.md` points there rather than repeating it. The plan's
+LLD impact was amended at completion to drop the `errors.md` change and add
+`dicom-ingest.md` and `typescript-packaging.md`.
+
+**Notes for future sessions.** AC16 is open, owned by the operator. On the
+operator's machine with the target running and signed in,
+`OCELLI_TARGET_COOKIE='<cookie>' .venv/bin/python scripts/target_part10_check.py
+--base <origin> --study ACC SERIES SOP --refine SOURCE SERIES SOP
+--assurance-item CID ITEM INDEX --assurance-series CID SUBJECT INDEX` must
+print true and true on every route and exit 0. Until it does, Float and
+Double Float Pixel Data and preamble-less files on the target are unproven.
+AC15 was met for the export list, which grew by exactly `stage_part10` and
+`staged_identity`, recorded by c786b373. The plan's "no budget file is
+re-baselined" was superseded by the operator's ruling of 2026-12-09, and
+6fdd31b3 re-baselined the decode module once, attributing +2623 raw bytes
+to F-299 at 0df8ccab. AC14's row runs in `stack.mjs`'s default mode,
+which `examples/folder-viewer/tests/browser/workflow-gate.sh` runs in both
+viewer-browser scopes. No gate runs `test_target_part10_check.py` yet.

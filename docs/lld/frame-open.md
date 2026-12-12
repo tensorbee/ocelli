@@ -1,7 +1,7 @@
 # Frame open
 
-**F-IDs that contributed:** F-191, F-210, F-229, F-239, F-240, F-202, F-241
-**Last updated:** 2026-12-05
+**F-IDs that contributed:** F-191, F-210, F-229, F-239, F-240, F-202, F-241, F-300
+**Last updated:** 2026-12-10
 
 `open_frame` reads one Part 10 object and returns the inputs `LutChain`
 already accepts. It does not map samples. The example helper maps the

@@ -141,13 +141,13 @@ const FETCH_CODES: ReadonlySet<string> = new Set([
   "attribute",
   "not-image",
   "too-large",
+  "voi-lut",
+  "modality-lut",
+  "reconstruction-busy",
 ]);
 /** Every stable `RemoteError` code, `remote.rs`. A foreign string is never forwarded. */
 const REMOTE_CODES: ReadonlySet<string> = new Set([
   ...FETCH_CODES,
-  "reconstruction-busy",
-  "voi-lut",
-  "modality-lut",
   "staged",
   "not-staged",
 ]);

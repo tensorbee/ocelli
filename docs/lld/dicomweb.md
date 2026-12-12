@@ -1,7 +1,7 @@
 # DICOMweb
 
-**F-IDs that contributed:** F-021, F-101, F-198, F-230, F-224, F-245, F-249, F-202, F-257
-**Last updated:** 2026-12-06
+**F-IDs that contributed:** F-021, F-101, F-198, F-230, F-224, F-245, F-249, F-202, F-257, F-299
+**Last updated:** 2026-12-10
 
 The DICOMweb path has two explicit owners. `@ocelli/core` owns HTTP fetch,
 authentication injection, status handling, content negotiation, and
@@ -137,6 +137,18 @@ WADO-URI parses one Part 10 object directly. WADO-RS instance parts each pass
 once through `parse_part10`. Encoded frames retain one owned multipart body
 and ordered payload ranges into it. `part_bytes` borrows each range without a
 second payload allocation or decode.
+
+The bounded borrowed path, `DicomwebSource::consume_borrowed`, also accepts a
+WADO-URI Part 10 body since F-299. It parses through
+`parse_part10_with_limits` with the route's decoded cap, so the 128-byte
+preamble and `DICM` are required, PS3.10 7.1, and a parse error maps as the
+multipart arm's does, with part index 0. `instance_identity` reads an
+instance's Study, Series and SOP Instance UIDs once, each present as UI with
+one value, with one trailing NULL pad stripped, PS3.5 6.2, and in PS3.5 9.1
+syntax, and refuses any other member as `InvalidValue` without echoing it.
+`requested_instance_identity` reads through it and then compares, so the
+reading rule exists once. The decode module's `stage_part10` stages a Part 10
+body fetched by URL through this arm and takes its identity from the file.
 
 `SourceError` reports only a structural class plus a safe attribute or part
 index and the patient-safe `ParseError` class. It stores no response values,

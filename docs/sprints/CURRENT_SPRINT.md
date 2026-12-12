@@ -8,22 +8,22 @@
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
 | F-298 | E19.16 | First release on npm only | Build | 1w | done |
-| F-299 | E17.6 | Part 10 by URL | TS | 1w | pending |
-| F-300 | E17.7 | Shipped workers and image facts | All | 2w | pending |
-| F-301 | E17.8 | StackViewport drawing into the caller's element, and its React binding | All | 3w | pending |
-| F-302 | E17.9 | Single-frame eviction exported, and cache purge documented | TS | 1w | pending |
-| F-303 | E17.10 | PET percentile window computed in the worker | Rust | 1w | pending |
-| F-304 | E17.11 | Browser consumer proof outside the workspace | Build | 1w | pending |
-| F-305 | E17.12 | Overlay surface for apps, option A | All | 1w | pending |
-| F-306 | E17.13 | Migration guide from cornerstone-core 2.6.1 | TS | 1w | pending |
+| F-299 | E17.6 | Part 10 by URL | TS | 1w | done |
+| F-300 | E17.7 | Shipped workers and image facts | All | 2w | done |
+| F-301 | E17.8 | StackViewport drawing into the caller's element, and its React binding | All | 3w | done |
+| F-302 | E17.9 | Single-frame eviction exported, and cache purge documented | TS | 1w | done |
+| F-303 | E17.10 | PET percentile window computed in the worker | Rust | 1w | done |
+| F-304 | E17.11 | Browser consumer proof outside the workspace | Build | 1w | done |
+| F-305 | E17.12 | Overlay surface for apps, option A | All | 1w | done |
+| F-306 | E17.13 | Migration guide from cornerstone-core 2.6.1 | TS | 1w | done |
 | F-309 | E2.9 | Platform-aware corpus decode digests | Test | 1w | done |
-| F-310 | E38.81 | Capability-based equipped verification | Build | 2w | pending |
-| F-313 | E38.82 | A slice changed during a segmentation edit repaints at the edit's revision | Build | 1w | pending |
-| F-314 | E17.15 | No Modality LUT Sequence for XA and XRF images | Rust | 1w | pending |
-| F-315 | E38.83 | Tier A rounds 8-bit unorm ties half up in every shader | Rust | 1w | pending |
-| F-316 | E38.84 | Ray brick slot count capped at the residency bound | Rust | 1w | pending |
-| F-317 | E38.85 | Histogram reply in flight on MPR entry is dropped | Build | 1w | pending |
-| F-318 | E38.86 | A header-refused request closes cleanly | Build | 1w | pending |
+| F-310 | E38.81 | Capability-based equipped verification | Build | 2w | done |
+| F-313 | E38.82 | A slice changed during a segmentation edit repaints at the edit's revision | Build | 1w | done |
+| F-314 | E17.15 | No Modality LUT Sequence for XA and XRF images | Rust | 1w | done |
+| F-315 | E38.83 | Tier A rounds 8-bit unorm ties half up in every shader | Rust | 1w | done |
+| F-316 | E38.84 | Ray brick slot count capped at the residency bound | Rust | 1w | done |
+| F-317 | E38.85 | Histogram reply in flight on MPR entry is dropped | Build | 1w | done |
+| F-318 | E38.86 | A header-refused request closes cleanly | Build | 1w | done |
 
 `grep -c '^| F-[0-9]' docs/sprints/CURRENT_SPRINT.md` counts the sprint stories.
 `python3 scripts/sprint_workflow.py status` reports the current workflow state.
@@ -69,6 +69,33 @@ edited in S52.
   It is not yet a story.
 - **Tier B volume ray browser case.** `volume-ray.mjs` on tier B fails in
   `appearancePeerRollback`, as it did on the S51 base.
+
+## Open rows owned by the operator
+
+- **F-310's Mac rows are open, owned by the operator.** S52 closes on Linux
+  under the operator's answer 2 of 2026-12-09, option (a). Three acceptance
+  rows need the equipped Mac and were not observed. AC2 is the release
+  viewer's `--native-video-capability` printing `videotoolbox`, `true` and
+  `true` there. AC5's probe needs the real darwin platform mapping on a Mac.
+  AC10 is the Mac's `gate viewer-browser` registering 60 commands with the
+  native Scrubber's four `scrubber-painted` rows, printing no `UNAVAILABLE`
+  line, and writing no `unavailable=` trailer field. The Linux equipped run,
+  AC9, is evidence for the `equipped` profile on Linux only and says nothing
+  about the Mac. The operator's next equipped Mac run closes all three.
+- **F-299 AC16**, the migration target's routes served as Part 10 without
+  Float or Double Float Pixel Data. Observed only by the operator running
+  `scripts/target_part10_check.py` against the target on their own data.
+- **F-301 AC24 and AC25**, the cine rate and the cache bound with worker
+  memory, from the equipped Mac batch. AC24's figure also fills a placeholder
+  in F-306's migration guide.
+- **F-304 AC16**, the equipped Mac verification run, whose note fills the
+  guide's second placeholder. Until both placeholders are filled `/release`
+  refuses. **F-304 AC17** stays open until a licensed real RGB row joins the
+  corpus, because the frame used is the synthetic `sc_rgb_interleaved.dcm`.
+- **F-305 AC6**, the overlay's drag offset at ratio 2, from the equipped Mac
+  batch through `stack.mjs --overlay-skew`.
+- **F-314 AC12**, an oracle comparison on an XA row, unavailable until the
+  corpus holds an XA or RF row.
 
 ## Dependency order
 

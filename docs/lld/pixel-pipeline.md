@@ -4,8 +4,8 @@
 **Normative source**: `docs/hld/13-core-types.md` sections 16 and 16.1,
 `docs/hld/15-lut-chain.md` sections 18 through 18.3, DICOM PS3.3 C.7.6.2,
 C.7.6.3, C.7.9 and C.11
-**F-IDs that contributed:** F-018, F-029, F-030, F-041, F-044, F-046, F-216, F-229, F-239, F-240, F-227, F-271, F-279, F-247, F-241, F-277
-**Last updated:** 2026-12-05
+**F-IDs that contributed:** F-018, F-029, F-030, F-041, F-044, F-046, F-216, F-229, F-239, F-240, F-227, F-271, F-279, F-247, F-241, F-277, F-300, F-303, F-314
+**Last updated:** 2026-12-10
 
 Living current-state document. It describes what the code does today.
 
@@ -326,6 +326,30 @@ its own window. An image with any window of its own always draws it. The
 oracle injects its own declared default window through `render-params.json`
 and the reference sidecar, so this policy changes no LUT chain verdict, and
 cornerstone3D 5.8.2's per-image minimum and maximum is not a parity target.
+
+### The range window, F-300
+
+`range_window` forms a stage 2 window for a pair-less monochrome frame from
+its post-modality minimum and maximum, the values `ModalityTransform::apply`
+writes, PS3.3 C.11.1, never the rescaled stored extremes, which swap under a
+negative slope and ignore a Modality LUT Sequence. Its centre is the midpoint
+and its width starts at `max - min`, drawn LINEAR_EXACT, PS3.3
+C.11.2.1.3.2. The window is checked in `f32` to draw the minimum at exactly
+0 and the maximum at exactly 255, and when rounding would draw an extreme
+just inside either, the width is narrowed with the centre kept until both
+draw exactly. An empty frame refuses `Empty`, a non-finite value
+`NonFinite`, and `Constant` covers an all-equal frame, one whose maximum is
+the next `f32` above its minimum, and a search that finds no width. The browser decode route records it as
+`window_source` 3 when a pair-less frame's automatic window refuses, and for
+every pair-less monochrome frame the PET rule does not window once
+`set_window_rules` selects the range rule. A frame with a VOI LUT Sequence
+item records `window_source` 5 and no window, whatever pair stands beside
+it. The render boundary scales a VOI LUT's output to bytes once, in
+`ocelli-render`'s `colour.rs`, by the item's declared range,
+`round(v * 255 / (2^bits - 1))`, PS3.3 C.11.2.1.1, so a 16-bit item's 1024
+draws 4 rather than the incumbent's shifted 64 in a table whose largest
+entry is 4095. `LutChain` itself is not
+normalised, because the GPU path and the local route read it too.
 
 ### The PET percentile window, F-303
 

@@ -45,11 +45,12 @@
 // F-305's rows are `--overlay`, the overlay surface over a real view, and
 // `--overlay-skew`, the overlay's lag behind a scripted pan. F-302's row is
 // `--release`, a view's frame releases and the pool's body release on the
-// real render and decode modules.
+// real render and decode modules. F-299 AC14 runs in the default mode and
+// alone as `--part10-url`.
 
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
@@ -60,9 +61,18 @@ const require = createRequire(import.meta.url);
 const { chromium } = require("../../../tools/oracle/node_modules/playwright");
 
 const ROOT = fileURLToPath(new URL("../../..", import.meta.url));
-const MODES = [null, "--dpr", "--dpr-change", "--session-clear", "--cine", "--memory", "--overlay", "--overlay-skew", "--release"];
+const MODES = [null, "--dpr", "--dpr-change", "--session-clear", "--cine", "--memory", "--overlay", "--overlay-skew", "--release", "--part10-url"];
 const MODE = process.argv[2] ?? null;
 if (!MODES.includes(MODE)) throw new Error(`unknown mode ${MODE}, expected one of ${MODES.slice(1).join(", ")}`);
+// The stack_view bench runners under tools/bench/src/runners/ set these two.
+// OCELLI_STACK_JSON=1 adds one machine-readable line to the --cine, --memory
+// and --overlay-skew output, and OCELLI_STACK_HEADED=1 launches a headed
+// browser. Unset, neither changes anything this driver prints or does.
+const STACK_JSON = process.env.OCELLI_STACK_JSON === "1";
+const STACK_HEADED = process.env.OCELLI_STACK_HEADED === "1";
+function emit(browser, record) {
+  if (STACK_JSON) console.log(`OCELLI_STACK_JSON ${JSON.stringify({ mode: MODE, chromium: browser.version(), ...record })}`);
+}
 const MOUNTS = {
   "/core/": join(ROOT, "packages", "core", "dist"),
   "/render/": join(ROOT, "crates", "ocelli-wasm", "pkg"),
@@ -258,6 +268,108 @@ function generated(path) {
 /** F-301. Fetches served per path, so a row can count what a view asked for. */
 const REQUESTS = new Map();
 
+// F-299 AC14. The target's own policy, `_CSP` in
+// `dicom_tools/viewer/app.py` on `feature/operator-workspace`, read-only,
+// sent on the page that opens the pools. Its `connect-src 'self'` is what
+// makes the decode worker's fetch same-origin, and `worker-src 'self'
+// blob:` is what the packaged workers start under.
+const TARGET_CSP = [
+  "default-src 'self'", "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:",
+  "style-src 'self' 'unsafe-inline'", "img-src 'self' data: blob:", "font-src 'self'", "connect-src 'self'",
+  "worker-src 'self' blob:", "frame-src 'self' blob:", "frame-ancestors 'self'", "object-src 'none'",
+  "base-uri 'self'", "form-action 'self'",
+].join("; ");
+// The target's session is a cookie the page cannot read, so the server sets
+// it HttpOnly and only the browser can attach it to the worker's request.
+const SESSION = randomBytes(16).toString("hex");
+// The target's study route shape, `/files/{acc}/{series}/{sop}.dcm?view=`,
+// with the incumbent's `_cb` token. `_cb=7` is fetched under
+// `credentials: "same-origin"` and `_cb=8` under `"omit"`, the control that
+// shows the server's observation can tell the two apart.
+const F299_PATH = "/files/a/b/c.dcm";
+const F299_FILE = monoInstance("2.25.299014");
+/** Every request the server saw on `F299_PATH`, with its Cookie header. */
+const F299_SEEN = [];
+const F299_PAGE = `<!DOCTYPE html>
+<meta charset="utf-8">
+<title>ocelli F-299 AC14</title>
+<script type="module">
+// Count every main-thread request before the package loads, so a package
+// that fetched the file on the main thread would be seen here.
+const mainThread = [];
+const nativeFetch = window.fetch.bind(window);
+window.fetch = (input, init) => {
+  mainThread.push(String(input instanceof Request ? input.url : input));
+  return nativeFetch(input, init);
+};
+const xhrOpen = XMLHttpRequest.prototype.open;
+XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+  mainThread.push(String(url));
+  return xhrOpen.call(this, method, url, ...rest);
+};
+const violations = [];
+document.addEventListener("securitypolicyviolation", (event) => violations.push(event.effectiveDirective));
+// The policy is live: a fetch to another origin of the same server refuses.
+const other = location.protocol + "//localhost:" + location.port + "${F299_PATH}?view=orig&_cb=probe";
+const crossOrigin = await nativeFetch(other).then(() => "fetched", () => "refused");
+// The package, its workers and the wasm all come from \`/csp/\`, where the
+// server sends the same policy, because the target sends it on every
+// response and a worker runs under its own script's policy.
+const { openStackDecodePool, startStackRenderWorker, connectStackRenderWorker, postStackFetch } = await import("/csp/core/stack-workers.js");
+const origin = location.origin;
+const modules = { render: origin + "/csp/render/ocelli_wasm.js", decode: origin + "/csp/decode/ocelli_wasm.js" };
+function reply(worker, kind, id) {
+  return new Promise((resolve) => {
+    const listen = (event) => {
+      const data = event.data;
+      if (data && (data.kind === kind || data.kind === "refused" || data.kind === "trap") && (data.id === id || data.kind === "trap")) {
+        worker.removeEventListener("message", listen);
+        resolve(data);
+      }
+    };
+    worker.addEventListener("message", listen);
+  });
+}
+async function view(name, credentials, url) {
+  const pool = openStackDecodePool({}, { modules, decodeWorkers: 1, fetch: { credentials } });
+  const canvas = document.createElement("canvas");
+  canvas.id = name; canvas.width = 120; canvas.height = 120;
+  canvas.style.width = "120px"; canvas.style.height = "120px";
+  document.body.append(canvas);
+  const render = startStackRenderWorker(pool);
+  const link = connectStackRenderWorker(pool, render);
+  const offscreen = canvas.transferControlToOffscreen();
+  const ready = reply(render, "ready", 1);
+  render.postMessage({ kind: "bind", id: 1, canvas: offscreen, width: 120, height: 120, dpr: 1 }, [offscreen]);
+  const bound = await ready;
+  if (!bound.ok) return { name, bound };
+  const stacked = reply(render, "stack", 2);
+  render.postMessage({ kind: "stack", id: 2, keys: [{ series: 1n, instance: 1, frame: 0 }] });
+  const stack = await stacked;
+  if (!stack.ok) return { name, stack };
+  const presented = reply(render, "presented", 3);
+  const fetched = await postStackFetch(pool, 0, link, { id: 3, source: { url, frame: 0 }, index: 0, epoch: stack.epoch });
+  const shown = await presented;
+  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  return { name, ok: fetched.ok, refusal: fetched.ok ? null : fetched.refusal,
+    shown: { ok: shown.ok, kind: shown.kind, code: shown.code ?? null } };
+}
+// Relative, as the target's StudyPage writes it, resolved against
+// document.baseURI on the main thread.
+const views = [await view("same-origin", "same-origin", "${F299_PATH}?view=orig&_cb=7"),
+  await view("omit", "omit", "${F299_PATH}?view=orig&_cb=8")];
+window.f299 = { views, mainThread, violations, crossOrigin, cookieVisible: document.cookie.includes("ocelli_session") };
+window.grid = (name, columns, rows, points) => {
+  const canvas = document.getElementById(name);
+  const copy = document.createElement("canvas"); copy.width = canvas.width; copy.height = canvas.height;
+  const context = copy.getContext("2d"); context.drawImage(canvas, 0, 0);
+  const scale = Math.min(canvas.width / columns, canvas.height / rows);
+  const left = (canvas.width - columns * scale) / 2, top = (canvas.height - rows * scale) / 2;
+  return points.map(([x, y]) => [...context.getImageData(Math.floor(left + (x + 0.5) * scale), Math.floor(top + (y + 0.5) * scale), 1, 1).data]);
+};
+</script>
+`;
+
 const HARNESS = `<!DOCTYPE html>
 <meta charset="utf-8">
 <title>ocelli packaged stack workers</title>
@@ -321,7 +433,10 @@ window.grid = (name, columns, rows, points) => {
 `;
 
 async function serve(request, response) {
-  const path = new URL(request.url, "http://localhost").pathname;
+  let path = new URL(request.url, "http://localhost").pathname;
+  // F-299 AC14. Under `/csp/` the mounts answer with the target's policy.
+  const policy = path.startsWith("/csp/") ? TARGET_CSP : null;
+  if (policy !== null) path = path.slice("/csp".length);
   if (path === "/") {
     response.writeHead(200, { "content-type": "text/html" });
     response.end(HARNESS);
@@ -330,6 +445,24 @@ async function serve(request, response) {
   if (path === "/view") {
     response.writeHead(200, { "content-type": "text/html" });
     response.end(VIEW_PAGE);
+    return;
+  }
+  if (path === "/f299") {
+    response.writeHead(200, {
+      "content-type": "text/html",
+      "content-security-policy": TARGET_CSP,
+      "set-cookie": `ocelli_session=${SESSION}; Path=/; HttpOnly; SameSite=Strict`,
+    });
+    response.end(F299_PAGE);
+    return;
+  }
+  if (path === F299_PATH) {
+    F299_SEEN.push({ search: new URL(request.url, "http://localhost").search, cookie: request.headers.cookie ?? null });
+    response.writeHead(200, {
+      "content-type": "application/dicom", "content-length": F299_FILE.length,
+      "cache-control": "no-store", "content-security-policy": TARGET_CSP,
+    });
+    response.end(F299_FILE);
     return;
   }
   REQUESTS.set(path, (REQUESTS.get(path) ?? 0) + 1);
@@ -349,7 +482,10 @@ async function serve(request, response) {
     if (!file.startsWith(directory)) break;
     try {
       const body = await readFile(file);
-      response.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream" });
+      response.writeHead(200, {
+        "content-type": TYPES[extname(file)] ?? "application/octet-stream",
+        ...(policy === null ? {} : { "content-security-policy": policy }),
+      });
       response.end(body);
       return;
     } catch {
@@ -412,6 +548,52 @@ async function f300Rows(browser) {
   assert.deepEqual(pt.points, [0, 19, 39, 118, 128, 236, 255, 255].map((v) => [v, v, v, 255]),
     "F-303 AC8's ramp bytes at modality 0, 0.5, 1, 3, 3.25, 6, 6.5, 7");
   console.log(`F-303 AC14 percentile: 0, 19, 39, 118, 128, 236, 255, 255, canvas sha256 ${digest(pt.all)}`);
+}
+
+// F-299 AC14. The packaged decode worker fetches the target's study route
+// shape under the target's policy, and the server sees the session cookie.
+// The Fetch standard's credentials mode decides whether a request carries
+// cookies: "same-origin" includes them for a same-origin URL and "omit"
+// never does, so the `_cb=8` control must arrive bare. The file is F-301's
+// 4 by 2 monochrome instance under Window 128 and 256, which draws each
+// stored value as itself (PS3.3 C.11.2.1.2, derived at `MONO`).
+async function f299Row(browser) {
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  page.on("console", (message) => {
+    // The policy probe's own refusal is the one expected console error.
+    if (message.type() === "error" && !/Content Security Policy/u.test(message.text())) errors.push(message.text());
+  });
+  F299_SEEN.length = 0;
+  await page.goto(`${origin}/f299`);
+  await page.waitForFunction(() => window.f299 !== undefined, undefined, { timeout: 60_000 });
+  const result = await page.evaluate(() => window.f299);
+  assert.deepEqual(errors, []);
+  assert.equal(result.crossOrigin, "refused", "the target's connect-src 'self' is in force on the page");
+  assert.ok(result.violations.includes("connect-src"), `a connect-src violation was reported: ${JSON.stringify(result.violations)}`);
+  assert.equal(result.cookieVisible, false, "the session cookie is HttpOnly, so no script attached it");
+  for (const entry of result.views) {
+    assert.equal(entry.ok, true, `${entry.name} fetched: ${JSON.stringify(entry)}`);
+    assert.deepEqual(entry.shown, { ok: true, kind: "presented", code: null }, `${entry.name} presented`);
+  }
+  assert.deepEqual(result.mainThread.filter((url) => url.includes("/files/")).filter((url) => !url.includes("_cb=probe")), [],
+    "the main thread fetched no file, the decode worker did");
+  assert.deepEqual(F299_SEEN.map((entry) => entry.search), ["?view=orig&_cb=7", "?view=orig&_cb=8"],
+    "one request per URL, the policy probe never reached the server");
+  const [sameOrigin, omitted] = F299_SEEN;
+  const cookies = (header) => (header ?? "").split(/;\s*/u).filter((pair) => pair !== "");
+  assert.ok(cookies(sameOrigin.cookie).includes(`ocelli_session=${SESSION}`),
+    `credentials "same-origin": the server saw the session cookie, got ${JSON.stringify(sameOrigin.cookie)}`);
+  assert.equal(omitted.cookie, null, `credentials "omit": the server saw no cookie, got ${JSON.stringify(omitted.cookie)}`);
+  const points = [[0, 0], [1, 0], [2, 0], [3, 0], [0, 1], [1, 1], [2, 1], [3, 1]];
+  const drawn = await page.evaluate((at) => window.grid("same-origin", 4, 2, at), points);
+  assert.deepEqual(drawn, MONO.map((v) => [v, v, v, 255]), "the frame draws each stored value as itself");
+  console.log(
+    `F-299 AC14: the packaged decode worker fetched ${F299_PATH}?view=orig&_cb=7 under the target's CSP, the server saw the HttpOnly session cookie under credentials "same-origin" and none under "omit", nothing was fetched on the main thread, and the frame drew 0, 40, 80, 120, 160, 200, 240, 255`,
+  );
+  await context.close();
 }
 
 // F-301. The stack view drawing into the caller's element, on real glue.
@@ -1272,6 +1454,7 @@ async function cineRun(browser) {
   const seconds = 10;
   const ct = Array.from({ length: 100 }, (_, n) => `/ct/${n}.dcm`);
   const pt = Array.from({ length: 100 }, (_, n) => `/pt/${n}.dcm`);
+  const runs = [];
   for (const [label, second] of [["split", ct], ["mixed", pt]]) {
     for (const prefetch of [false, true]) {
       const { errors, t, context } = await viewPage(browser, { deviceScaleFactor: 2, viewport: { width: 1100, height: 600 } });
@@ -1301,6 +1484,7 @@ async function cineRun(browser) {
         );
       }
       console.log(`F-301 AC24 ${run}: long tasks ${result.longTasks}, hidden ${result.hidden}`);
+      runs.push({ series: label, cold: prefetch, hidden: result.hidden, longTasks: result.longTasks, views: result.views });
       if (!prefetch) {
         for (const view of result.views) {
           if (view.resident !== view.presented) console.log(`F-301 AC24 ${run} ${view.name}: INVALID, a timed show was not resident`);
@@ -1310,6 +1494,7 @@ async function cineRun(browser) {
       await context.close();
     }
   }
+  emit(browser, { seconds, runs });
   console.log("F-301 AC24: development diagnostic only, the measurement is the equipped Mac batch");
 }
 
@@ -1357,6 +1542,7 @@ async function memoryRun(browser) {
   console.log(`F-301 AC25 cache half: ${readings.length} pressure readings over 200 shows, max used ${Math.max(0, ...readings.map((r) => r.used))} of ${budget}`);
   assert.ok(Number.isInteger(atHundred) && Number.isInteger(atTwoHundred), `AC25 memory readings ${atHundred} and ${atTwoHundred}`);
   console.log(`F-301 AC25 memory half: render worker memory ${atHundred} bytes after 100 shows, ${atTwoHundred} after 200, growth ${atTwoHundred - atHundred}, bound ${frameBytes}`);
+  emit(browser, { frameBytes, budget, readings: readings.length, maxUsed: Math.max(0, ...readings.map((r) => r.used)), atHundred, atTwoHundred });
   assert.ok(atTwoHundred - atHundred <= frameBytes, "AC25 the render worker's memory grows by at most one frame's bytes over the second 100 shows");
   assert.deepEqual(errors, []);
   await context.close();
@@ -1556,6 +1742,7 @@ async function overlaySkewRun(browser) {
   console.log(
     `F-305 AC6 settle: the last onView ${settle.toFixed(1)} ms after the last setDisplay, offset ${settled === null ? "unmeasured" : settled.offset.toFixed(2)} device px 100 ms after the last onView`,
   );
+  emit(browser, { ratio, captured: during.length, over: over.length, ahead, lead, lag, settleMs: settle, settled: settled === null ? null : settled.offset, settledSigned: settled === null ? null : settled.signed });
   assert.ok(settled !== null, "AC6 the settled frame shows the image edge and the bar");
   assert.ok(settled.offset <= 1, `AC6 settled offset ${settled.offset} device px, lit ${settled.lit}, bar centre ${settled.centre}`);
   assert.deepEqual(errors, []);
@@ -1622,10 +1809,11 @@ async function releaseRow(browser) {
   await context.close();
 }
 
-const browser = await chromium.launch();
+const browser = await chromium.launch({ headless: !STACK_HEADED });
 try {
   if (MODE === null) await f300Rows(browser);
   if (MODE === null) await f301Rows(browser);
+  if (MODE === null || MODE === "--part10-url") await f299Row(browser);
   if (MODE === "--dpr") await dprRows(browser);
   if (MODE === "--dpr-change") await dprChangeRow(browser);
   if (MODE === "--session-clear") await sessionClearRow(browser);

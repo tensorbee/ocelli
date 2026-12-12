@@ -138,7 +138,10 @@ D-39, the four classes against the reference's two and against HLD 18.1's uncond
 
 ## LLD impact
 
-`docs/lld/pixel-pipeline.md`, stage 1.
+`docs/lld/pixel-pipeline.md`, stage 1. `docs/lld/volumes.md`, the volume route's
+VOI LUT Sequence refusal. `docs/lld/feature-availability.md`, the same
+refusal's row. The last two were edited by the story and added to this list
+at completion.
 
 ## User-facing documentation impact
 

@@ -764,6 +764,14 @@ Repository bootstrap. Nothing is published.
 - DICOM video playback is integrated in `@ocelli/core` and the folder viewer. H.264 and supported HEVC in MP4 and MPEG-TS use `VideoDecoder` in the browser library and on the portable folder route. The macOS folder viewer uses VideoToolbox for eligible inputs, including HEVC Main 10. MPEG-2 Main profile decodes in Rust, in `@ocelli/core` through a separate lazily loaded MPEG-2 module named by the `mpeg2ModuleUrl` or `moduleUrl` option, and in the folder viewer in the local process. The folder viewer displays MONOCHROME2 MPEG-2 through its grayscale path. Unsupported browsers, output formats, colour declarations and MPEG-2 forms, including a profile other than Main, are refused by name. Browser-library HEVC Main 10 playback remains unqualified.
 - The folder viewer draws the file's DICOM overlay planes and display shutter on the local route through one toolbar toggle, described on the More page. The remote display applies the same presentation mask to the drawn frame, through the same toggle, and names an overlay it could not read, a shutter value that is absent or an accept that arrived stale on the remote cell's corner notice.
 - The folder viewer displays a fetched remote DICOMweb instance in the active cell through the browser decode and render workers, and the local study, its marks, documents and checks stay as they are.
+- `@ocelli/core` ships its stack decode and render workers with `openStackDecodePool`, one decode pool shared by every view, and `readFrameFacts`, which reports a loaded frame's size, frame count, window and where the window came from.
+- `@ocelli/core`'s stack decode workers load a Part 10 file by URL and 0-based frame index, with no study, series or instance UID supplied. The worker fetches the file itself, sending cookies to the same origin by default, and the pool's `fetch` option sets credentials, headers and the HTTP cache mode. Another frame of the same URL decodes without a second request, and a failed download keeps the file already loaded.
+- On the DICOMweb route, a monochrome frame's Modality LUT Sequence is applied, a VOI LUT Sequence draws through its table at its declared output range with window controls refused while it governs, a frame without a window pair whose automatic window refuses draws at its range window, and `defaultWindow: "range"` makes the range window the default.
+- `@ocelli/core` draws a stack of Part 10 files by URL into an element the page owns with `createStackView`, through one render worker per view on a shared decode pool, with prefetch, fit-relative zoom and pan, colour and MONOCHROME1 invert, and a named refusal for a window on a frame that carries its own VOI LUT. `@ocelli/react` wraps it as `useStackView` and `OcelliStackView`.
+- `@ocelli/core` releases one cached frame with `releaseFrame`, a stack view releases one frame or everything it cached with `releaseFrame(index)` and `release()` without blanking the frame on screen, and the stack decode pool's `releaseBodies()` drops every staged file for a study change.
+- `@ocelli/core`'s stack decode pool takes a `ptWindow` option. With `INCUMBENT_PET_WINDOW` it windows each PT frame from 0 to the 99.5th percentile of its positive values, computed in the decode worker, and `FrameFacts` reports the window's source as `"percentile"`.
+- A stack view publishes a pixel map from image pixels to the page element, with `onView`, `imageToElement` and `elementToImage`, so an app draws and edits its own shapes over the image with its own pointer handling. `OcelliStackView` takes an `overlay` render prop for that layer.
+- A migration guide, `docs/guides/legacy-cornerstone.md`, maps every cornerstone-core 2.6.1 and cornerstoneWADOImageLoader 4.1.5 call a stack viewer application makes to its `@ocelli/core` or `@ocelli/react` replacement, and states where the drawn result differs and by how much. A census checks it against the built packages.
 
 ### Changed
 
@@ -804,6 +812,9 @@ Repository bootstrap. Nothing is published.
   mode, so a browser applied `"default"` and could serve a re-processed
   object from its HTTP cache by heuristic freshness without asking the
   server. A server with validators answers an unchanged object with 304.
+- X-Ray Angiographic, X-Ray Radiofluoroscopic, Enhanced XA and Enhanced XRF images display through their rescale, or the identity, instead of their Modality LUT Sequence, and a series whose slices carry a VOI LUT Sequence refuses MPR by the name `voi-lut-sequence` instead of drawing a plane without its table.
+- On the GPU tiers, stack, fusion, thick slab, volume and surface pixels that fall exactly halfway between two 8-bit display codes round up in the shader, so a tie stored to an 8-bit target no longer depends on the graphics driver.
+- Sprint and release verification run on any equipped Linux or macOS host. The folder viewer reports its native video backend through `--native-video-capability`, the gate checks it against a per-host table, and a host without one runs the 59 portable commands and records `unavailable=native-video@<host>` by name in the gate summary, the verify ledger, the commit trailer and the sprint run state. Windows is refused by name until F-312.
 
 ### Fixed
 
@@ -830,3 +841,7 @@ Repository bootstrap. Nothing is published.
   that also carries `content` is cached as a `writeFrame` commit is. A
   caller that sets none of the keys sees the earlier behaviour.
 - JPEG-LS flat runs decode correctly. The decoder refuses unsupported LSE presets and scans that run out of data or carry padding beyond their final partial byte.
+- In the folder viewer, changing slice while a segmentation edit is in flight shows the new slice at the edit's result, instead of leaving it unpainted or drawn at the revision before the edit.
+- In the folder viewer, a histogram reply that arrives after a cell enters an MPR plane is dropped, so the panel keeps its MPR notice instead of raising a page error and leaving a request marked in flight.
+- The local folder viewer closes a request it refuses from its headers cleanly, so the browser receives the refusal instead of a reset connection.
+- In the folder viewer, comparing the attributes of two local instances no longer fails when a decode of one of them completes before the compare reaches the server, because a compare now holds the files it names until it settles.

@@ -1194,17 +1194,17 @@ fn brick_slot_count(limits: &wgpu::Limits) -> u32 {
 /// and can count more, `513 x 513 x 449` at sixteen bits is 648, and a view
 /// of all of them is refused above the cap as it is below 94 today.
 ///
-/// The cap changes no frame an adapter draws today. The browser's default
-/// limits compile 14 slots and the M4 Max's Metal device 94, both below it,
-/// and the Quadro P400's Vulkan device, which derived 524,286, never finished
-/// building the module, so it drew no ray at all. A visible set above the
-/// compiled slots is still refused with `RayCapacity` by the worker and
-/// `SampledTextureLimit` by the graph, never drawn as a subset.
+/// The cap changes no frame on any adapter measured. The default limits'
+/// sixteen sampled textures compile 14 slots and the M4 Max's Metal device 94,
+/// both below it, and the Quadro P400's Vulkan device, which derived 524,286,
+/// never finished building the module, so it drew no ray at all. A visible
+/// set above the compiled slots is still refused with `RayCapacity` by the
+/// worker and `SampledTextureLimit` by the graph, never drawn as a subset.
 /// `ocelli-wasm` pins this value against its budget.
 ///
 /// The ray uniform holds one 16-byte coordinate per slot after a 48-byte
-/// header, so 512 slots is 8240 bytes, inside WebGPU's 16 KiB minimum for
-/// `max_uniform_buffer_binding_size`.
+/// header, so 512 slots is 8240 bytes, inside wgpu's WebGL2 downlevel 16 KiB
+/// for `max_uniform_buffer_binding_size`, and so inside WebGPU's 64 KiB.
 pub const RAY_BRICK_SLOT_CAP: u32 = 512;
 
 fn clip_error(error: crate::clip::ClipError) -> GraphError {

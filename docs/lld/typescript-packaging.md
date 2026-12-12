@@ -1,7 +1,7 @@
 # TypeScript packaging
 
-**F-IDs that contributed:** F-003, F-004, F-005, F-021, F-X017, F-035, F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-198, F-217, F-218, F-221, F-228, F-230, F-236, F-237, F-266, F-202, F-294
-**Last updated:** 2026-12-05
+**F-IDs that contributed:** F-003, F-004, F-005, F-021, F-X017, F-035, F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-198, F-217, F-218, F-221, F-228, F-230, F-236, F-237, F-266, F-202, F-294, F-300, F-301, F-304, F-299
+**Last updated:** 2026-12-10
 
 What `@ocelli/core`, `@ocelli/wasm` and `@ocelli/react` publish, and what proves it.
 
@@ -122,6 +122,12 @@ F-035's `exportDecodedFrame`, `acceptTransferredFrame` and
 | `fatal.ts` | `CoreStatus` and the never-returns-to-ok latch |
 | `capabilities.ts` | The shell-side probes `wasmSimd128Supported` and `sharedMemoryAvailable`, and the committed SIMD module they validate |
 | `viewport.ts` | F-100's viewport, scene and tool types. No wasm call and no pixels |
+| `frame-facts.ts` | F-300's `readFrameFacts` and `FrameFacts` over the 76-byte facts record |
+| `facts.generated.ts` | The facts record offsets and codes, written by `facts_typegen.rs` |
+| `stack-workers.ts` | `openStackDecodePool`, the shared decode pool and its per-view ports under D-36, and F-299's fetch options |
+| `stack-decode.worker.ts` | The packaged stack decode worker, with F-299's URL fetch |
+| `stack-render.worker.ts` | The packaged stack render worker, one per view, drawing on the CPU raster |
+| `stack-view.ts` | F-301's `createStackView`, which starts a view's render worker and draws into the caller's element |
 
 `packages/core/tsconfig.test.json` and `packages/react/tsconfig.test.json`
 include only the test sources. The core test project also includes

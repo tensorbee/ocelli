@@ -572,7 +572,8 @@ run_gate() {
                    tools/bench/tests/video_playback_composition_test.mjs \
                    tools/bench/tests/comparison_video_test.mjs \
                    tools/bench/tests/comparison_video_reference_bundle_test.mjs \
-                   tools/bench/tests/export_active_window_check_test.mjs ;;
+                   tools/bench/tests/export_active_window_check_test.mjs \
+                   tools/bench/tests/stack_view_runners_test.mjs ;;
     provenance)  python3 scripts/source_provenance_check.py &&
                  python3 -B -m unittest discover -s scripts/tests \
                    -p test_source_provenance_check.py ;;

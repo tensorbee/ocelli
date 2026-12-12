@@ -296,3 +296,18 @@ The operator's Chrome observations were recorded as passed on 2026-11-10: F-208 
 | F-297 | Clip-face shading gradient parity with the reference | S51 | 2w | not measured | 2026-12-08 |
 | F-309 | Platform-aware corpus decode digests | S52 | 1w | not measured | 2026-12-08 |
 | F-298 | First release on npm only | S52 | 1w | not measured | 2026-12-08 |
+| F-300 | Shipped workers and image facts | S52 | 2w | not measured | 2026-12-10 |
+| F-301 | StackViewport drawing into the caller's element, and its React binding | S52 | 3w | not measured | 2026-12-10 |
+| F-302 | Single-frame eviction exported, and cache purge documented | S52 | 1w | not measured | 2026-12-10 |
+| F-303 | PET percentile window computed in the worker | S52 | 1w | not measured | 2026-12-10 |
+| F-304 | Browser consumer proof outside the workspace | S52 | 1w | not measured | 2026-12-10 |
+| F-305 | Overlay surface for apps, option A | S52 | 1w | not measured | 2026-12-10 |
+| F-306 | Migration guide from cornerstone-core 2.6.1 | S52 | 1w | not measured | 2026-12-10 |
+| F-313 | A slice changed during a segmentation edit repaints at the edit's revision | S52 | 1w | not measured | 2026-12-10 |
+| F-314 | No Modality LUT Sequence for XA and XRF images | S52 | 1w | not measured | 2026-12-10 |
+| F-315 | Tier A rounds 8-bit unorm ties half up in every shader | S52 | 1w | not measured | 2026-12-10 |
+| F-316 | Ray brick slot count capped at the residency bound | S52 | 1w | not measured | 2026-12-10 |
+| F-317 | Histogram reply in flight on MPR entry is dropped | S52 | 1w | not measured | 2026-12-10 |
+| F-318 | A header-refused request closes cleanly | S52 | 1w | not measured | 2026-12-10 |
+| F-310 | Capability-based equipped verification | S52 | 2w | not measured | 2026-12-10 |
+| F-299 | Part 10 by URL | S52 | 1w | not measured | 2026-12-10 |

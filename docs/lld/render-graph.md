@@ -1,7 +1,7 @@
 # Render graph
 
-**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253, F-255, F-254, F-256, F-251, F-120, F-296, F-297
-**Last updated:** 2026-12-08
+**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253, F-255, F-254, F-256, F-251, F-120, F-296, F-297, F-315, F-316
+**Last updated:** 2026-12-10
 
 HLD section 22's graph and scheduler, made into `crates/ocelli-render::graph`.
 
@@ -614,6 +614,10 @@ target, where every helper returns the value written before F-315, so the
 has no default, so a pipeline that omits it fails to build. Both fusion
 passes take the constant of the OUTPUT format, so the `Rgba16Float` window
 target holds codes, which `f16` stores exactly for every half up to 1024.
+That moves the driver dependence rather than removing it: a code that is not
+a half is still rounded to `f16` by the driver, which the P400 was measured
+to truncate, and an adapter that rounds to nearest even can store one code
+high. Table-coloured fronts carry integer codes and stay exact.
 Tier B compiles the same WGSL through naga's GLSL backend, and wgpu-hal's
 GLES device processes the override. Tier C has no fusion, slab, ray or solid
 surface pass, and its byte rules are unchanged. Its stack plane draws grey
@@ -675,10 +679,10 @@ budget holds. `VOLUME_RESIDENCY_BYTES` is 256 MiB of assembled volume and
 `BrickGrid::new` owns the edges, so a whole brick is 2 MiB at eight bits, 512
 KiB at sixteen and 1 MiB at thirty-two, and the budget holds 128, 512 and 256
 of them. `ocelli-wasm` pins the cap to that arithmetic. The cap changes no
-frame an adapter drew before it: the browser's default limits compile 14
-slots and the M4 Max's Metal device 94, and the P400 drew no ray at all. A
-visible set above the compiled slots is still refused, never drawn as a
-subset. There is no eviction that would draw it in parts, see the brick
+frame on any adapter measured. The default limits' sixteen sampled textures
+compile 14 slots, the M4 Max's Metal device 94, and the P400 drew no ray at
+all. A visible set above the compiled slots is still refused, never drawn as
+a subset. There is no eviction that would draw it in parts, see the brick
 residency paragraph above.
 
 ## The CPU raster's interpolation mode, F-246

@@ -82,7 +82,8 @@ render loop. Pre-size everything at viewport creation."
   M4 Max. The page's existing retry at zoom 2, 4 and 8 applies.
 - **The uniform.** The ray uniform holds one 16-byte coordinate per slot
   after a 48-byte header, so 512 slots is `48 + 512 * 16 = 8240` bytes,
-  inside WebGPU's 16 KiB minimum `max_uniform_buffer_binding_size`. Before
+  inside wgpu's WebGL2 downlevel 16 KiB `max_uniform_buffer_binding_size`,
+  and so inside WebGPU's 64 KiB. Before
   this story the P400's 524,286 slots asked for an 8 MiB uniform its 64 KiB
   limit could not bind.
 

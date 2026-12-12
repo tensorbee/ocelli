@@ -2200,8 +2200,9 @@ fn busy_reply() -> Reply {
 ///
 /// [`close_refused`] calls this for every header-time refusal, the busy 503
 /// included, after the reply is written and the write half is shut. This
-/// reads into an 8 KiB stack array and drops every byte. It stops at the declared length, at [`BUSY_DRAIN_CAP`],
-/// or after [`BUSY_DRAIN_WAIT`] with no further bytes.
+/// reads into an 8 KiB stack array and drops every byte. It stops at the
+/// declared length, at [`BUSY_DRAIN_CAP`], or after [`BUSY_DRAIN_WAIT`] with
+/// no further bytes.
 fn discard_busy_body(stream: &mut TcpStream, pending: &[u8], header_end: usize) {
     let declared = declared_length(pending, header_end);
     let already = pending.len().saturating_sub(header_end);
@@ -2227,9 +2228,9 @@ fn discard_busy_body(stream: &mut TcpStream, pending: &[u8], header_end: usize) 
 /// a client may see in place of the reply it was sent. The write half is
 /// shut first, so the client holds the whole reply and the end of stream
 /// before any wait, and then the unread body is discarded. The busy 503 is
-/// closed here too. A header that never ended declares nothing, so what follows is read
-/// until the end of stream, [`BUSY_DRAIN_CAP`], or [`BUSY_DRAIN_WAIT`] with
-/// no further bytes.
+/// closed here too. A header that never ended declares nothing, so what
+/// follows is read until the end of stream, [`BUSY_DRAIN_CAP`], or
+/// [`BUSY_DRAIN_WAIT`] with no further bytes.
 fn close_refused(stream: &mut TcpStream, pending: &[u8]) {
     let _ = stream.flush();
     let _ = stream.shutdown(std::net::Shutdown::Write);

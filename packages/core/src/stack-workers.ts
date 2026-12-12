@@ -39,8 +39,8 @@
  * and `dist/decode/ocelli_wasm.js` for the decode workers, served
  * same-origin. Every option is checked before any worker starts.
  *
- * The worker message protocol is internal and documented in
- * `docs/lld/public-api.md` for reviewers. It is not exported, so F-301 may
+ * The worker message protocol is internal and its message table lives in
+ * the header of `stack-decode.worker.ts`, its one home. It is not exported, so F-301 may
  * extend it.
  */
 
@@ -138,8 +138,18 @@ export type FetchRefusal =
         | "unsupported-syntax"
         | "decode"
         | "attribute"
-        | "not-image";
-    };
+        | "not-image"
+        /** A colour frame carries a VOI LUT Sequence, PS3.3 C.11.2, which a colour frame cannot apply. */
+        | "voi-lut"
+        /** A colour frame carries a Modality LUT Sequence, PS3.3 C.11.1, which a colour frame cannot apply. */
+        | "modality-lut";
+    }
+  /**
+   * Every JPEG XL reconstruction workspace in the decode worker was in use.
+   * The file stays staged, so retrying the same request decodes it with no
+   * network request.
+   */
+  | { readonly code: "reconstruction-busy" };
 
 export interface StackWorkerOptions {
   readonly modules: StackModuleUrls;

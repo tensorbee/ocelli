@@ -1,7 +1,7 @@
 # Public API
 
-**F-IDs that contributed:** F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-068, F-069, F-072, F-071, F-073, F-074, F-075, F-076, F-077, F-078, F-079, F-080, F-084, F-081, F-082, F-083, F-085, F-086, F-087, F-088, F-090, F-091, F-089, F-092, F-093, F-094, F-095, F-098, F-099, F-096, F-097, F-196, F-105, F-108, F-106, F-107, F-109, F-112, F-114, F-111, F-115, F-116, F-117, F-118, F-199, F-200, F-201, F-230, F-231, F-236, F-225, F-215, F-245, F-205, F-279, F-247, F-248, F-249, F-263, F-265, F-284, F-202, F-252, F-283, F-241, F-258, F-264
-**Last updated:** 2026-12-06
+**F-IDs that contributed:** F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-068, F-069, F-072, F-071, F-073, F-074, F-075, F-076, F-077, F-078, F-079, F-080, F-084, F-081, F-082, F-083, F-085, F-086, F-087, F-088, F-090, F-091, F-089, F-092, F-093, F-094, F-095, F-098, F-099, F-096, F-097, F-196, F-105, F-108, F-106, F-107, F-109, F-112, F-114, F-111, F-115, F-116, F-117, F-118, F-199, F-200, F-201, F-230, F-231, F-236, F-225, F-215, F-245, F-205, F-279, F-247, F-248, F-249, F-263, F-265, F-284, F-202, F-252, F-283, F-241, F-258, F-264, F-300, F-301, F-302, F-303, F-305, F-299
+**Last updated:** 2026-12-10
 
 The viewport, scene and tool surface. It is a new API, HLD section 2.1.
 F-101 built the wire. F-104 moved every boundary number into one Rust table
@@ -703,6 +703,66 @@ returns null and does not call the starter. `threadingEscalation` returns
 `stable`. `sharedMemory` is false. The product file does not name a
 shared-memory buffer. The render worker is not started here. Tiers A, B
 and C are not applicable.
+
+## Stack decode pool, F-300 and F-299
+
+`openStackDecodePool(owner, options)` opens the page's one stack decode
+pool, which every stack view shares under deviation D-36, and returns a
+`StackDecodePool` of `modules`, `size`, `close()` and F-302's
+`releaseBodies()`. `StackWorkerOptions` is `modules`, the two `@ocelli/wasm`
+glue URLs the caller serves same-origin as `{ render, decode }`,
+`decodeWorkers`, an integer 1 to 4 that defaults to
+`min(navigator.hardwareConcurrency || 1, 4)`, `defaultWindow`, `"auto"` by
+default or `"range"`, F-303's `ptWindow`, a `decodeWorker` builder, and
+`fetch`. The option types have key lists in `OPTION_KEY_LISTS`, so an
+unknown key throws `UnknownOption`, an option group that is not an object
+or a `fetch.headers` that is not a record throws `InvalidOptions`, and any
+other bad value throws `InvalidValue`, all before any worker starts. A
+second pool for the same owner throws `InvalidOptions`. Each decode worker is the package's
+`stack-decode.worker.js`, constructed through `new URL(...,
+import.meta.url)` unless `decodeWorker` is given. Starting and connecting a
+view's render worker is internal, and F-301's `createStackView` does it.
+
+Each view's render worker joins the pool on a port id the pool never
+reuses. Every request names its port. A frame posts on that port only. A
+newer `fetch` from a port aborts that port's older one and never another
+port's, which waits instead. A release tagged with a port drops the staged
+body only when no other port it served remains, and an untagged release
+drops it whatever the set holds. The pool gives each port's requests a
+growing generation, echoed on the frame, so the render worker presents only
+the newest. A decode worker trap fails the request it names with refusal
+`trap`, which a caller never retries automatically, starts a replacement in
+the slot, reconnects every live view and re-posts the other pending
+requests. The message table's one home is the header of `stack-decode.worker.ts`,
+and the protocol is internal to the package.
+
+A `FrameSource` is `{ url, frame }`, an absolute `http:` or `https:` URL or
+one relative to `document.baseURI`, and a 0-based frame. Another scheme, or
+a negative or fractional frame, throws before posting. The decode worker
+fetches the URL itself with `StackFetchOptions`' `credentials`,
+`"same-origin"` by default, `headers`, and `cache`, `"default"` by default.
+A non-2xx status refuses `http` with the status and leaves the body unread,
+a `Content-Length` above 64 MiB refuses `too-large` before reading, and the
+stream is cut at the same cap. The previous body is released only once the
+new one is complete, so a transport refusal leaves it staged, and the new
+body stages through `stage_part10` with the identity taken from the file. A
+URL equal to the staged one decodes another frame with no network request.
+`FetchRefusal` codes are `http`, `network`, `too-large`, `aborted`, `trap`,
+`refused` with its `OcelliError` code, and the decode route's `not-part10`,
+`wrong-uid`, `frame`, `unsupported-syntax`, `decode`, `attribute`,
+`not-image`, `voi-lut` and `modality-lut`, plus `reconstruction-busy`. That
+last one keeps the file staged, so retrying the same request decodes with no
+network request.
+
+`readFrameFacts(record)` reads the 76-byte facts record,
+`FRAME_FACTS_BYTES`, at offsets generated into `facts.generated.ts` by
+`facts_typegen.rs`. It returns `FrameFacts`, `kind`, `columns`, `rows`,
+`frames`, `window`, `windowSource`, `monochrome1`, `icc`, `presentation` and
+`content`, or null for any record that fails validation, among them one of
+the wrong length, kind or sample length, a non-finite window or an unknown
+source code. `windowSource` is `file`,
+`auto`, `none`, `range`, `percentile` or `voi-lut`, record codes 0 to 5, and
+`window` is null for `none` and `voi-lut`.
 
 ## The stack pool's PET window, F-303
 

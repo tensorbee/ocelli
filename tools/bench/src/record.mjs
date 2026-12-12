@@ -61,6 +61,9 @@ export const WORSE = "worse";
  * better, and defaulting it to "an increase is worse" would make that
  * decision silently and in the wrong direction half the time. `bytes` is
  * worse on an increase. `frames_per_second` is better on an increase.
+ * `device_pixels` is worse on an increase, since F-305 AC6's figure is an
+ * offset between an overlay and the image it marks, and a larger one is a
+ * worse match.
  *
  * **The throw is not the guard, though, and it was being counted as one.** It
  * fires inside `withinTolerance`, which `--compare` reaches only for a subject
@@ -79,6 +82,7 @@ export const INCREASE_MEANS = {
   pixels_per_second: BETTER,
   frames_per_second: BETTER,
   bytes: WORSE,
+  device_pixels: WORSE,
 };
 
 /** An empty baseline, in the shape the tracked file uses. */

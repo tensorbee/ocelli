@@ -1,7 +1,7 @@
 # Viewport
 
-**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257
-**Last updated:** 2026-12-06
+**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257, F-300, F-301, F-305
+**Last updated:** 2026-12-10
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
 `RenderGraph::set_view` uploads the CSS matrix `View::camera_matrix` returns
@@ -315,6 +315,20 @@ item and puts the recorded window in its place. An item with no binding names
 no frame, so it is stripped to the window on screen, and the restore refuses
 `ChainUnavailable` when there is none. A table no frame owns is never
 installed.
+
+`Presentation::install_voi_lut` makes a VOI LUT Sequence item stage 2, PS3.3
+C.11.2, replacing a window or another item and keeping stage 1, the
+photometric interpretation, the evidence and the colormap. The chain's
+output range becomes the item's declared `0 ..= 2^bits - 1`, so stage 3
+reflects about it. While an item is installed `set_window` and
+`apply_preset` refuse `Sequence`. `remove_voi_lut` puts a caller's window
+back, normally the one the item replaced, and does nothing when no item is
+installed. The render session's `accept_voi_lut` installs a wire only for
+the displayed commit, by index, epoch and content, keeps the table on that
+frame's cache entry, reinstalls it on a resident show and drops the
+installed table at every commit and at a show of a frame without one. A stale
+identity, a wrong ticket or length, or a refused wire leaves stage 2, the
+bitmap and the readback as they were.
 
 The wasm exports are `snapshot`, `snapshot_error` and `restore_snapshot`.
 `snapshot` copies a byte vector and returns an empty vector on refusal.

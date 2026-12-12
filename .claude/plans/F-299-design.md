@@ -289,7 +289,7 @@ None.
 
 ## LLD impact
 
-`docs/lld/dicomweb.md` (the borrowed `WadoUriPart10` arm, `instance_identity`), `docs/lld/public-api.md` (the `fetch` message, the URL key, `StackFetchOptions`, `FrameSource`, `FetchRefusal`), `docs/lld/errors.md` (`http`, `network`, `aborted` as shell codes).
+`docs/lld/dicomweb.md` (the borrowed `WadoUriPart10` arm, `instance_identity`), `docs/lld/public-api.md` (the `fetch` message, the URL key, `StackFetchOptions`, `FrameSource`, `FetchRefusal`), `docs/lld/errors.md` needs no change, because `FetchRefusal` is a reply value and not a thrown `OcelliError`, and its codes, the three shell codes and the S52 additions `voi-lut`, `modality-lut` and `reconstruction-busy` among them, are listed in `public-api.md`, `docs/lld/dicom-ingest.md` (the bounded borrowed path's accepted kinds, added at the S52 completion round), `docs/lld/typescript-packaging.md` (the worker rows naming the fetch options and the URL fetch, added at the S52 completion round).
 
 ## User-facing documentation impact
 

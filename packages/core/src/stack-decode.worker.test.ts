@@ -35,6 +35,12 @@ interface FakeOptions {
   voiLut?: boolean;
   /** `decode_staged` traps on this call number, 1-based. */
   trapOnDecode?: number;
+  /**
+   * `decode_staged` throws these `RemoteError` codes, one per call, in
+   * order, after the staged instance is found. `remote.rs` documents each
+   * as preserving the staged instance.
+   */
+  decodeRefusals?: string[];
 }
 
 interface FakeDecode {
@@ -117,6 +123,8 @@ function fakeDecode(options: FakeOptions = {}): FakeDecode {
         throw "wrong-uid";
       }
       if (frame >= staged.frames) throw "frame";
+      const refusal = options.decodeRefusals?.shift();
+      if (refusal !== undefined) throw refusal;
       const samples = new Float32Array(memory.buffer, SAMPLE, COLUMNS * ROWS);
       for (let i = 0; i < samples.length; i += 1) samples[i] = frame * 100 + i;
       writeFacts(memory, frame, staged.frames, options.voiLut === true);
@@ -325,6 +333,32 @@ describe("F-299 AC8, a frame of a Part 10 file by URL", () => {
     expect(fetched.inits[0]?.cache).toBe("default");
     expect(fetched.inits[0]?.signal).toBeInstanceOf(AbortSignal);
   });
+});
+
+// `decode_staged`'s documented refusals (`remote.rs`, `RemoteError`):
+// `voi-lut` and `modality-lut` for a colour frame carrying a VOI LUT or a
+// Modality LUT Sequence, PS3.3 C.11.2 and C.11.1, and `reconstruction-busy`,
+// "All JPEG XL reconstruction workspaces are in use. Retry this frame." Each
+// preserves the staged instance, so each reaches the caller by its own name,
+// not as `decode`, and a retry of the same URL needs no network request.
+describe("F-299, decode_staged's named refusals reach the caller", () => {
+  for (const code of ["voi-lut", "modality-lut", "reconstruction-busy"] as const) {
+    it(`replies ${code} by name, posts nothing, and keeps the file staged`, async () => {
+      const fake = fakeDecode({ decodeRefusals: [code] });
+      const send = await boot(fake);
+      const frames = connect(send, 1);
+      const fetched = fetchStub(async () => new Response(part10("2.25.3", 1)));
+      send(fetchMessage(1, 1, URL_A, 0));
+      const answer = await reply(1);
+      expect(answer.ok).toBe(false);
+      expect(answer.refusal).toEqual({ code });
+      send(fetchMessage(2, 1, URL_A, 0));
+      expect((await reply(2)).ok).toBe(true);
+      await vi.waitFor(() => expect(frames).toHaveLength(1));
+      expect(fetched.count()).toBe(1);
+      expect(fake.calls.filter((name) => name === "release_body")).toHaveLength(0);
+    });
+  }
 });
 
 describe("F-299 AC9 and AC10, status and the 64 MiB cap", () => {
