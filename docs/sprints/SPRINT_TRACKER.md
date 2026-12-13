@@ -311,3 +311,6 @@ The operator's Chrome observations were recorded as passed on 2026-11-10: F-208 
 | F-318 | A header-refused request closes cleanly | S52 | 1w | not measured | 2026-12-10 |
 | F-310 | Capability-based equipped verification | S52 | 2w | not measured | 2026-12-10 |
 | F-299 | Part 10 by URL | S52 | 1w | not measured | 2026-12-10 |
+| F-319 | Run the decode-worker integration suite in the test gate | S53 | 1w | not measured | 2026-12-13 |
+| F-320 | Share the registered video source option keys with loadVideo | S53 | 1w | not measured | 2026-12-13 |
+| F-321 | Require native video evidence when a sprint changes native video code | S53 | 1w | not measured | 2026-12-13 |

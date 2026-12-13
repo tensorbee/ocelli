@@ -7,11 +7,11 @@
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-307 | E17.14 | Trial port of dicom-tools-demo onto Ocelli | All | 4w | pending |
+| F-307 | E17.14 | Trial port of dicom-tools-demo onto Ocelli | All | 4w | in-progress |
 | F-308 | E19.17 | Publish the first npm release | Build | 1w | pending |
-| F-319 | E38.87 | Run the decode-worker integration suite in the test gate | Build | 1w | pending |
-| F-320 | E38.88 | Share the registered video source option keys with loadVideo | TS | 1w | pending |
-| F-321 | E38.89 | Require native video evidence when a sprint changes native video code | Build | 1w | pending |
+| F-319 | E38.87 | Run the decode-worker integration suite in the test gate | Build | 1w | done |
+| F-320 | E38.88 | Share the registered video source option keys with loadVideo | TS | 1w | done |
+| F-321 | E38.89 | Require native video evidence when a sprint changes native video code | Build | 1w | done |
 
 `python3 scripts/sprint_workflow.py status` reports the current workflow state.
 `BACKLOG.md` carries each story's full title.
@@ -73,6 +73,13 @@ previous frame, the wrong viewport or the wrong CSS coordinates. Verify
 overlay alignment and pointer hit-testing through navigation, pan and zoom.
 Exercise rectangles, polygons, curve bands, mask extension and key-slice
 interpolation through the target's mask editor.
+
+## Trial status
+
+The local target branch `trial/ocelli-s53` has the trial at `966ff9d8`.
+The browser checks use approved synthetic inputs with both engines.
+The equipped cine comparison stays open while the Mac lacks an idle
+measurement window. F-308 remains in this sprint by operator decision.
 
 ## What done means
 

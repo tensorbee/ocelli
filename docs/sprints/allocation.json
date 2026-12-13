@@ -6743,7 +6743,7 @@
       "phase": "P1",
       "epic": "E17 Migration & rollout",
       "epic_key": "E17",
-      "story": "Trial port of dicom-tools-demo's viewer onto Ocelli: all six viewer sites on four screens at complete functional parity, including the mask editor's rectangles, polygons, curve bands, extend mask and key-slice interpolation, on a new branch from feature/operator-workspace that is never merged or pushed without the operator",
+      "story": "Trial port of dicom-tools-demo's viewer onto Ocelli: all active stack viewer sites on feature/operator-workspace at complete functional parity, including the mask editor's rectangles, polygons, curve bands, extend mask and key-slice interpolation, on a new branch from feature/operator-workspace that is never merged or pushed without the operator",
       "sprint": "S53",
       "weeks": 4,
       "layer": "All",
