@@ -1,7 +1,7 @@
 # The guard harness
 
-**F-IDs that contributed:** F-037, F-X008, F-X009, F-X010, F-X014, F-X015, F-X018, F-X019, F-X020, F-X023, F-110, F-217, F-218, F-219, F-220, F-232, F-281, F-259, F-310
-**Last updated:** 2026-12-10
+**F-IDs that contributed:** F-037, F-X008, F-X009, F-X010, F-X014, F-X015, F-X018, F-X019, F-X020, F-X023, F-110, F-217, F-218, F-219, F-220, F-232, F-281, F-259, F-310, F-321
+**Last updated:** 2026-12-13
 
 A guard is any refusal this repository can produce: a script that exits 1, a
 hook that rejects a commit, a gate that fails.
@@ -1370,9 +1370,16 @@ A sprint or release `record` reads the equipped gate's
 refuses an absent, malformed or other-tree record, so the `unavailable`
 field cannot be omitted by hand. `check-commit` accepts an `unavailable=`
 trailer value only from the closed `native-video@<host>` set.
-`record-verification` copies `host` and `unavailable` into run state, and
-`close-preflight` prints and accepts them under D-38. The `ledger.native-video`
-entry and the two F-310 browser entries claim these refusals (F-310).
+`record-verification` copies `host` and `unavailable` into run state.
+If the latest sprint verification passes and records native video as
+unavailable, `close-preflight` requires a successful diff from the merge
+base of local `main` and `HEAD`. If that diff touches the F-321 paths, including
+either side of a move, preflight requires equipped-native sprint verification.
+A diff outside those paths allows closure with the named unavailability under
+D-38. The `sprint-lifecycle.close-native-video-unavailable`,
+`sprint-lifecycle.close-unchanged-native-video-unavailable` and
+`sprint-lifecycle.close-native-video-base-missing` probes drive the real
+preflight with matching synthetic receipts.
 
 ## Staged unsafe source identity
 

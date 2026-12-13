@@ -366,6 +366,22 @@ def cmd_validate_handoff(args: argparse.Namespace) -> int:
     return 0
 
 
+def native_video_changes() -> list[str]:
+    # The fork-point diff includes the whole sprint. Treat both paths of a
+    # move as changes so moving code out of the protected set is visible.
+    changed = subprocess.run(
+        ["git", "diff", "--name-only", "-z", "--no-renames",
+         "refs/heads/main...HEAD", "--",
+         ":(top,glob)examples/folder-viewer/src/native_video*.rs",
+         ":(top,literal)examples/folder-viewer/platform/",
+         ":(top,literal)examples/folder-viewer/build.rs",
+         ":(top,literal)examples/folder-viewer/tests/browser/launch-native-preflight.mjs",
+         ":(top,literal)examples/folder-viewer/tests/browser/native-video-case-receipts.mjs"],
+        cwd=ROOT, capture_output=True, text=True, check=True,
+    ).stdout
+    return changed.rstrip("\0").split("\0") if changed else []
+
+
 def cmd_close_preflight(args: argparse.Namespace) -> int:
     sprint = args.sprint or active_sprint()
     data = load(sprint)
@@ -447,12 +463,26 @@ def cmd_close_preflight(args: argparse.Namespace) -> int:
         verification = sprint_verifications[-1]
         if verification.get("result") != "pass":
             problems.append("latest sprint-profile verification did not pass")
-        # F-310, deviation D-38. Accepted, and printed by name.
-        for item in verification.get("unavailable") or []:
-            print(f"  UNAVAILABLE {item['capability']} on {item['host']}: "
-                  f"{', '.join(item['invocations'])} "
-                  f"({len(item['cases'])} cases). Accepted under D-38, not a "
-                  f"pass for that capability.")
+        else:
+            for item in verification.get("unavailable") or []:
+                unavailable = (f"UNAVAILABLE {item['capability']} on {item['host']}: "
+                               f"{', '.join(item['invocations'])} "
+                               f"({len(item['cases'])} cases)")
+                if item["capability"] == "native-video":
+                    try:
+                        changed = native_video_changes()
+                    except subprocess.CalledProcessError:
+                        problems.append(
+                            "cannot determine native video changes from main...HEAD")
+                        continue
+                    if changed:
+                        problems.append(
+                            f"{unavailable}. Closing this sprint requires "
+                            "equipped-native sprint verification. "
+                            f"Native video changes: {', '.join(changed)}")
+                        continue
+                print(f"  {unavailable}. Accepted under D-38, "
+                      "not a pass for that capability.")
         verification_tree = verification.get("tree")
         if verification_tree is None:
             problems.append("latest sprint-profile verification records no tree")

@@ -4189,6 +4189,7 @@ def _write_close_state(
         sprint_reviews: list[dict[str, object]] | None = None,
         verifications: list[dict[str, object]] | None = None,
         legacy: bool = False,
+        native_video_unavailable: bool = False,
 ) -> None:
     """Write completed sprint state for close-preflight probes."""
     sprint = re.search(r"^#\s+Current sprint,\s*(S[\d.]+)",
@@ -4216,6 +4217,21 @@ def _write_close_state(
                     "--", *tracked)
     _mark_allocated_backlog_done(box, fids)
     tree = box.git("write-tree").stdout.strip()
+    current_verification = {
+        "profile": "sprint", "result": "pass", "gates": "all",
+        "corpus": "pass", "tree": tree,
+    }
+    if native_video_unavailable:
+        current_verification.update({
+            "host": "linux",
+            "unavailable": [{
+                "capability": "native-video", "host": "linux",
+                "reason": "no-backend-declared-for-linux",
+                "invocations": ["video/native-scrubber"],
+                "cases": ["video_h264_mp4", "video_h264_ts",
+                          "video_hevc_main_mp4", "video_hevc_main_ts"],
+            }],
+        })
     data: dict[str, object] = {
         "sprint": name,
         "phase": "review",
@@ -4227,13 +4243,8 @@ def _write_close_state(
             }
             for fid in fids
         },
-        "verifications": verifications if verifications is not None else [{
-            "profile": "sprint",
-            "result": "pass",
-            "gates": "all",
-            "corpus": "pass",
-            "tree": tree,
-        }],
+        "verifications": verifications if verifications is not None else [
+            current_verification],
     }
     if not legacy:
         data["sprint_reviews"] = (
@@ -4259,6 +4270,40 @@ def _close_preflight(box: Sandbox) -> "subprocess.CompletedProcess[str]":
         _write_close_state(box)
     return box.run(["python3", "scripts/sprint_workflow.py",
                     "close-preflight", sprint.group(1)])
+
+
+def _close_native_video_unavailable(box: Sandbox, *, changed: bool) -> None:
+    # Keep main at the sandbox fork point while constructing sprint history.
+    box.git("checkout", "-q", "--detach")
+    viewer = "examples/folder-viewer"
+    if changed:
+        box.append(f"{viewer}/build.rs", "\n")
+        box.write(f"{viewer}/platform/probe/decoder.c", "/* Synthetic edit. */\n")
+        box.append(f"{viewer}/src/native_video_capability.rs", "\n")
+        box.delete(f"{viewer}/src/native_video_packet.rs")
+        box.git("mv", f"{viewer}/src/native_video_timeline.rs",
+                f"{viewer}/src/probe_timeline.rs")
+        box.git("mv", f"{viewer}/src/video_upload.rs",
+                f"{viewer}/src/native_video_probe.rs")
+        box.append(f"{viewer}/tests/browser/launch-native-preflight.mjs", "\n")
+        box.append(f"{viewer}/tests/browser/native-video-case-receipts.mjs", "\n")
+        box.stage_all()
+        box.git("commit", "-q", "-m", "probe native video edits")
+    box.write(f"{viewer}/src/probe/native_video_other.rs", "// Outside scope.\n")
+    box.write("probe-close-native-video-note.md", "Unrelated sprint change.\n")
+    box.stage_all()
+    box.git("commit", "-q", "-m", "probe unrelated edits after native video work")
+    _write_close_state(box, native_video_unavailable=True)
+
+
+def _close_preflight_detached(box: Sandbox) -> "subprocess.CompletedProcess[str]":
+    try:
+        return _close_preflight(box)
+    finally:
+        # The missing-base probe replaces the main branch with a namesake tag.
+        box.git("update-ref", "-d", "refs/tags/main")
+        box.git("update-ref", "refs/heads/main", box.base)
+        box.git("checkout", "-q", "main")
 
 
 def _close_legacy_state(box: Sandbox) -> None:
@@ -15375,8 +15420,11 @@ GUARDS: tuple[Guard, ...] = (
         gate="-",
         spec="`.claude/WORKFLOW.md`, the sprint lifecycle",
         refuses="An init, start, complete, close or release-notes step taken "
-                "out of order, against a story that is not in the sprint, or "
-                "against notes that are empty, placeholder or stale.",
+                "out of order, against a story outside the sprint, or "
+                "against notes that are empty, placeholder or stale. Also "
+                "refuses closure when native video evidence is unavailable "
+                "and the sprint changed covered native paths, or the "
+                "comparison cannot be resolved.",
         claims=("*",),
         probes=(
             Probe("sprint-lifecycle.not-in-sprint",
@@ -15443,6 +15491,45 @@ GUARDS: tuple[Guard, ...] = (
                   Invoke("sprint_workflow close-preflight",
                          _close_preflight),
                   "feature inventory differs from allocation"),
+            Probe("sprint-lifecycle.close-native-video-unavailable",
+                  lambda box: _close_native_video_unavailable(box, changed=True),
+                  Invoke("sprint_workflow close-preflight on sprint history",
+                         _close_preflight_detached),
+                  "requires equipped-native sprint verification. "
+                  "Native video changes: examples/folder-viewer/build.rs, "
+                  "examples/folder-viewer/platform/probe/decoder.c, "
+                  "examples/folder-viewer/src/native_video_capability.rs, "
+                  "examples/folder-viewer/src/native_video_packet.rs, "
+                  "examples/folder-viewer/src/native_video_probe.rs, "
+                  "examples/folder-viewer/src/native_video_timeline.rs, "
+                  "examples/folder-viewer/tests/browser/launch-native-preflight.mjs, "
+                  "examples/folder-viewer/tests/browser/native-video-case-receipts.mjs",
+                  control=Invoke("sprint_workflow close-preflight", _close_preflight),
+                  expect_absent="Accepted under D-38",
+                  note="An earlier sprint commit changes each native path family, "
+                       "including both directions of a move and a deletion. "
+                       "The clean latest review and Linux verification name HEAD."),
+            Probe("sprint-lifecycle.close-unchanged-native-video-unavailable",
+                  lambda box: _close_native_video_unavailable(box, changed=False),
+                  Invoke("sprint_workflow close-preflight on sprint history",
+                         _close_preflight_detached),
+                  "UNAVAILABLE native-video on linux: video/native-scrubber "
+                  "(4 cases). Accepted under D-38",
+                  control=Invoke("sprint_workflow close-preflight", _close_preflight),
+                  polarity="accept",
+                  note="A committed unrelated edit and a similar Rust filename in "
+                       "a sibling directory keep the Linux receipt acceptable."),
+            Probe("sprint-lifecycle.close-native-video-base-missing",
+                  lambda box: (_close_native_video_unavailable(box, changed=False),
+                               box.git("update-ref", "refs/tags/main", box.base),
+                               box.git("update-ref", "-d", "refs/heads/main")),
+                  Invoke("sprint_workflow close-preflight on sprint history",
+                         _close_preflight_detached),
+                  "cannot determine native video changes from main...HEAD",
+                  control=Invoke("sprint_workflow close-preflight", _close_preflight),
+                  expect_absent="Accepted under D-38",
+                  note="The main branch is missing. A namesake tag cannot serve "
+                       "as the sprint's merge destination."),
             Probe("sprint-lifecycle.close-pending-backlog",
                   _close_pending_backlog,
                   Invoke("sprint_workflow close-preflight",
