@@ -506,7 +506,7 @@ Qualify the packaged stack and target cine after the first npm release milestone
 
 | F-ID | Epic ref | Sprint | Story | Layer | Est | Depends on | Status |
 |------|----------|--------|-------|-------|-----|------------|--------|
-| F-322 | E17.16 | S53.1 | Reach 30 fps in dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on the idle Mac | All | 3w | F-301, F-307 | pending |
+| F-322 | E17.16 | S53.1 | Reach 30 fps in dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on an idle equipped Linux workstation | All | 3w | F-301, F-307 | pending |
 
 ### M14, Out-of-core volume streaming
 

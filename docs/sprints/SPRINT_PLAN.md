@@ -890,17 +890,17 @@ _S52 to S53, 22 stories, 29 engineer-weeks._
 
 ### M23, Stack cine performance follow-up
 
-Qualify two linked stack views at 30 fps on the equipped Mac and compare the migration target's two engines.
+Qualify two linked stack views at 30 fps on equipped Linux and compare the migration target's two engines.
 
 _S53.1 to S53.1, 1 stories, 3 engineer-weeks._
 
 #### Sprint S53.1
 
-**Goal**: Reach 30 fps in dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on the idle Mac.
+**Goal**: Reach 30 fps in dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on an idle equipped Linux workstation.
 
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
-| F-322 | E17.16 | Reach 30 fps in dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on the idle Mac | All | 3w |
+| F-322 | E17.16 | Reach 30 fps in dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on an idle equipped Linux workstation | All | 3w |
 
 #### Sprint S54
 
