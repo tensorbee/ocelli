@@ -8,7 +8,7 @@
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
 | F-307 | E17.14 | Trial port of dicom-tools-demo onto Ocelli | All | 4w | done |
-| F-308 | E19.17 | Publish the first npm release | Build | 1w | in-progress |
+| F-308 | E19.17 | Publish the first npm release | Build | 1w | done |
 | F-319 | E38.87 | Run the decode-worker integration suite in the test gate | Build | 1w | done |
 | F-320 | E38.88 | Share the registered video source option keys with loadVideo | TS | 1w | done |
 | F-321 | E38.89 | Require native video evidence when a sprint changes native video code | Build | 1w | done |
@@ -82,7 +82,9 @@ background activity. The operator accepted this as the S53 trial and 0.1.0
 release limitation. S53.1 assigns F-322 the idle-host comparison of both
 engines, cache and worker memory qualification, and performance repairs
 to reach at least 29.5 fps and at most 33.4 ms p95 per Ocelli view.
-F-308 remains in S53.
+F-308 published all three npm packages and verified the
+[GitHub release](https://github.com/tensorbee/ocelli/releases/tag/v0.1.0)
+at the reviewed commit `ae85c832`.
 
 ## What done means
 

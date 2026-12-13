@@ -17274,7 +17274,13 @@ GUARDS: tuple[Guard, ...] = (
                      "a step later in the paragraph. The exemption holds "
                      "only in the phrase's own position."),
         ),
-        limit="The consumer install, node import, two tsc resolutions and "
+        covered_by=("scripts/tests/test_release_wasm.py",),
+        limit="F-308's post-publication controls run in the standing "
+              "suite: unrelated npm failures, tag absence or wrong target, "
+              "missing tagged manifest, registry download failure, and "
+              "manifest mismatch or unreadable archive. The live path "
+              "runs in the package gate. "
+              "The consumer install, node import, two tsc resolutions and "
               "publish dry run need an npm install. `node_modules` is ignored "
               "and therefore absent from the `git ls-files` sandbox, so those "
               "steps have no level-3 probe. The `packages` gate runs them "

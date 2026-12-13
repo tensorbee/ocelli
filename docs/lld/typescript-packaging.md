@@ -433,18 +433,17 @@ high, because they depend on dcmjs.
 
 ## `npm publish --dry-run`
 
-The last step, and it publishes nothing. It is the only step that exercises the
-registry-facing path at all, including the `publishConfig.access` setting all
-three packages carry.
+The final step runs npm's dry run against the public registry for all three
+packages, including their `publishConfig.access` setting. `/release` owns
+publication.
 
-**An earlier draft refused to run where npm credentials existed, and that was
-removed before it landed.** The theory was defence against a future edit
-removing the `--dry-run`. The cost is that any developer logged into npm for an
-unrelated project would have had this gate fail on them, and a gate that fails
-for reasons nobody can act on is a gate that gets disabled, which `AGENTS.md`
-makes a change to `.claude/WORKFLOW.md`. The protection against publishing here
-is that this command cannot publish. `/release` owns publishing and this story
-does not touch it.
+After publication, npm can reject the dry run because that exact version
+already exists. The gate requires an annotated release tag for the version,
+downloads the exact public npm tarball with npm's integrity check, and
+compares its manifest with the tagged manifest. The wasm package also has
+to carry the tag's commit and tree in its build identity and match its
+recorded module digests. The local tarball and independent consumer checks
+still run on the current tree. Other dry-run errors fail the gate.
 
 ## The absent-core seam
 

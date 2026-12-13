@@ -50,6 +50,8 @@ import advisory_check
 
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGES = ["core", "react", "wasm"]
+PUBLIC_NPM = ["--registry=https://registry.npmjs.org/",
+              "--@ocelli:registry=https://registry.npmjs.org/"]
 
 # Present in the tarball or the package is not publishable. The two licence
 # files matter as much as the code: the manifest says "MIT OR Apache-2.0" and a
@@ -314,7 +316,8 @@ def wasm_identity_problems(build_id_bytes: bytes | None,
     return problems
 
 
-def wasm_identity_from_tarball(tarball: Path, version: str) -> list[str]:
+def wasm_identity_from_tarball(tarball: Path, version: str, *,
+                               revision: str | None = None) -> list[str]:
     """Read the build id and the module bytes out of the packed tarball."""
     wanted = {BUILD_ID_PATH, *BUILD_ID_MODULES}
     files: dict[str, bytes] = {}
@@ -328,11 +331,12 @@ def wasm_identity_from_tarball(tarball: Path, version: str) -> list[str]:
                     files[name] = extracted.read()
     if BUILD_ID_PATH in files:
         build_id_bytes = files.pop(BUILD_ID_PATH)
-    head = run(["git", "rev-parse", "HEAD"], ROOT)
+    head = run(["git", "rev-parse", f"{revision}^{{commit}}" if revision else "HEAD"], ROOT)
     if head.returncode != 0:
         return ["cannot read the git HEAD to check the module's build id "
                 f"against: {head.stderr.strip()}"]
-    tree = run(["git", "write-tree"], ROOT)
+    tree = run(["git", "rev-parse", f"{revision}^{{tree}}"] if revision
+               else ["git", "write-tree"], ROOT)
     if tree.returncode != 0:
         return ["cannot read the git write-tree of the index to check the "
                 f"module's build id against: {tree.stderr.strip()}"]
@@ -953,6 +957,59 @@ def release_policy_problems(release_md: str, command_md: str) -> list[str]:
             + _cargo_problems(release_md, command_md))
 
 
+def registry_publish_problems(name: str, version: str, work: Path) -> list[str]:
+    """Exercise npm's dry run, including when a tagged version already exists."""
+    package = f"@ocelli/{name}"
+    dry = run(["npm", "publish", "--dry-run", *PUBLIC_NPM], ROOT / "packages" / name)
+    if dry.returncode == 0:
+        return []
+
+    duplicate = f"You cannot publish over the previously published versions: {version}."
+    if not any(line.removeprefix("npm error ") == duplicate
+               for line in dry.stderr.splitlines()):
+        return [f"{package} publish dry run failed:\n{dry.stderr.strip()}"]
+
+    # An occupied version is expected only for a recorded release. npm pack
+    # downloads that exact public version and verifies its registry integrity.
+    revision = f"refs/tags/v{version}"
+    tag = run(["git", "cat-file", "-t", revision], ROOT)
+    if tag.returncode != 0 or tag.stdout.strip() != "tag":
+        return [f"{package}@{version} already exists without annotated release tag {revision}"]
+
+    target = run(["git", "rev-parse", "--verify", f"{revision}^{{commit}}"], ROOT)
+    if target.returncode != 0:
+        return [f"{package}@{version} release tag does not point to a commit"]
+    commit = target.stdout.strip()
+    local = run(["git", "show", f"{commit}:packages/{name}/package.json"], ROOT)
+    if local.returncode != 0:
+        return [f"{package}@{version} release tag has no package manifest"]
+
+    destination = work / f"published-{name}"
+    destination.mkdir()
+    packed = run(["npm", "pack", f"{package}@{version}", "--ignore-scripts",
+                  "--prefer-online", *PUBLIC_NPM,
+                  "--pack-destination", str(destination)], destination)
+    if packed.returncode != 0:
+        return [f"{package}@{version} registry pack failed:\n{packed.stderr.strip()}"]
+    tarball = destination / f"ocelli-{name}-{version}.tgz"
+    try:
+        with tarfile.open(tarball) as archive:
+            member = archive.extractfile("package/package.json")
+            manifest = json.loads(member.read()) if member is not None else None
+        if (manifest != json.loads(local.stdout) or not isinstance(manifest, dict)
+                or manifest.get("name") != package or manifest.get("version") != version):
+            return [f"{package}@{version} registry manifest disagrees with {revision}"]
+        if name == MODULE_PACKAGE:
+            problems = wasm_identity_from_tarball(tarball, version, revision=commit)
+            if problems:
+                return problems
+    except (OSError, tarfile.TarError, KeyError, ValueError) as error:
+        return [f"{package}@{version} registry tarball could not be verified: {error}"]
+
+    print(f"OK: {package}@{version} is already published and matches {revision}")
+    return []
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--no-publish-dry-run", action="store_true")
@@ -1005,25 +1062,9 @@ def main() -> int:
         if len(tarballs) == len(PACKAGES) and not problems:
             problems += check_consumer(work, tarballs)
 
-    # `npm publish --dry-run` does everything a publish does except publish.
-    # It is the only step that exercises the registry-facing path at all,
-    # including the `publishConfig.access` setting both packages carry.
-    #
-    # An earlier draft refused to run when NPM_TOKEN or an authenticated
-    # .npmrc was present, on the theory that a future edit might remove the
-    # --dry-run. That guard was removed: a developer logged into npm for any
-    # unrelated project would have had this gate fail on them, and a gate that
-    # fails for reasons nobody can act on is a gate that gets disabled, which
-    # AGENTS.md makes a WORKFLOW.md change. Publishing is /release's, and the
-    # protection against publishing here is that this command cannot.
-    if not args.no_publish_dry_run and not problems:
-        for name in PACKAGES:
-            dry = run(["npm", "publish", "--dry-run"],
-                      ROOT / "packages" / name)
-            if dry.returncode != 0:
-                problems.append(
-                    f"@ocelli/{name} publish dry run failed:\n"
-                    f"{dry.stderr.strip()}")
+        if not args.no_publish_dry_run and not problems:
+            for name in PACKAGES:
+                problems += registry_publish_problems(name, version, work)
 
     if problems:
         print("FAIL: npm packaging")

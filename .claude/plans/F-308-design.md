@@ -147,3 +147,13 @@ independent review of the release candidate while publication is open.
 Publication requires the separate release invocation and explicit go after
 preflight. Sprint closure evidence is rerun after publication and completion
 metadata.
+
+## Post-publication check
+
+During closure, npm's dry run refused the published 0.1.0 versions. Keep
+the full local package and consumer checks and run the dry run for every
+package. When npm reports that exact version already exists, require its
+annotated release tag and compare the registry tarball's manifest with the
+tagged manifest. For wasm, also verify the archived build identity against
+the tag and the actual module digests. Any other dry-run error remains a
+failure. The TypeScript CI checkout includes the tags needed for this check.

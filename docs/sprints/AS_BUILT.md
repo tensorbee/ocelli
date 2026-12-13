@@ -9434,3 +9434,48 @@ criteria, plus cache and worker memory qualification.
 **Notes for future sessions.** F-299 AC16 retains the operator-owned
 live-route observation. The local trial branch can be used to repeat the
 comparison. Target merge and push remain operator-controlled.
+
+## F-308, First npm release, completed 2026-12-13
+
+**What was built.** Ocelli 0.1.0 shipped as the public npm packages
+`@ocelli/wasm`, `@ocelli/core` and `@ocelli/react`, published in that
+order. The [GitHub release](https://github.com/tensorbee/ocelli/releases/tag/v0.1.0)
+points through the annotated `v0.1.0` tag to
+`ae85c83229fef8672058cab53fb4f0d6e1202f65`.
+
+**HLD sections implemented.** Sections 1, 12, 25 and 27, and decision D14.
+**Deviations.** D-04, D-11, D-37 and D-38 apply. crates.io remains deferred.
+**Crates / packages modified.** Released the existing versioned npm packages.
+The package gate verifies an occupied npm version against its annotated
+release tag, and the TypeScript CI job fetches the tags for that check.
+**Tests added.** The package guard checks an unrelated npm error, an occupied
+version without an annotated tag, and a registry manifest that disagrees with
+the tagged manifest. The release used the existing equipped gates, guide
+census, release-note renderer, package checks and cold WASM build.
+**Fixture provenance.** No pixel arithmetic was added. The release oracle
+used the approved corpus and its declared synthetic views.
+**Verification.** All 37 equipped release gates passed on the tagged tree,
+including 60 browser commands and 76 recorded workflows with native
+VideoToolbox coverage. The oracle
+passed all 74 judged views. The cold WASM build matched both packaged
+modules and the build ID named the release commit. npm served all three
+0.1.0 versions with integrity digests matching the approved tarballs.
+The published release body matched the notes rendered from the tagged
+commit byte for byte.
+**Corpus.** Pass. The manifest verified 145 files.
+**Tier coverage.** The release packages carry the same declared availability
+and limitations across A, B and C. The packaged stack viewer uses the CPU
+route and the equipped browser gate exercised its supported tiers.
+**LLD updated.** TypeScript packaging describes the post-publication check.
+**User-facing documentation.** `CHANGELOG.md`, the migration guide,
+`README.md` and the viewer Use book describe installation, the trial and
+the measured release limitations.
+**Deviations from the design plan.** The guide records the operator-accepted
+busy-host observation of 15 fps per view. F-322 in S53.1 owns the qualified
+cine comparison and performance work. The operator authorized prepublication
+verification and review on the exact release candidate.
+**Notes for future sessions.** npm required an interactive two-factor
+challenge for each upload. The registry reported HTTP 202 while processing
+accepted uploads. Version and integrity verification followed publication.
+The post-publication package gate takes a verified registry duplicate through
+the tagged-manifest and wasm build identity checks.
