@@ -1536,7 +1536,7 @@ async function cineRun(browser) {
     }
   }
   emit(browser, { seconds, runs });
-  console.log("F-301 AC24: development diagnostic only, the measurement is the equipped Mac batch");
+  console.log("F-301 AC24: development diagnostic only, the measurement is an equipped headed batch");
 }
 
 // Slice F, AC25 and AC30. 64 by 64 frames, stored as 4 bytes per pixel in
@@ -1725,8 +1725,7 @@ async function overlayRows(browser) {
 // Hard acceptance: 100 ms after the last onView the offset is at most one
 // device pixel. The plan states no bound on how long after the last
 // setDisplay that last onView comes, so the time is printed and not
-// asserted. The drag figures are a record. A Linux run is a
-// development observation, the drag figure is the equipped Mac batch.
+// asserted. The drag figure comes from an equipped headed batch.
 async function overlaySkewRun(browser) {
   const ratio = 2;
   const { errors, t, context, page } = await viewPage(browser, { deviceScaleFactor: ratio, viewport: { width: 900, height: 300 } });

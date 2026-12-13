@@ -411,9 +411,20 @@ through the view's `renderWorker` option and posts it `status`. The reply's
 show 100 and after show 200, and the growth must be at most one frame's
 16,384 bytes.
 
-Both subjects are recorded only from the operator's equipped Mac batch. A
-Linux or headless run is a development diagnostic. It records no figure,
-and the story makes no performance claim from one.
+Record these subjects on equipped macOS or Linux with approved Chrome stable
+and a foreground window. Leave the existing baseline on its recorded host
+class and record Linux figures against the Linux host class. Headless
+diagnostics carry no figure.
+
+With the [equipped settings](../../.claude/WORKFLOW.md#equipped-viewer-verification)
+exported, run the three measurements from the repository root.
+
+```bash
+bin/ocelli.sh bench --compare stack_view.cine_rate stack_view.worker_memory stack_view.overlay_skew
+```
+
+A Linux run without a matching baseline reports `incomparable`. Keep its
+raw observation for review before accepting the first Linux baseline.
 
 The runners `stack_view_cine_rate.mjs`, `stack_view_worker_memory.mjs` and
 `stack_view_overlay_skew.mjs`, the last for F-305 AC6's
@@ -421,13 +432,14 @@ The runners `stack_view_cine_rate.mjs`, `stack_view_worker_memory.mjs` and
 wrap the driver rather than copying it. With `OCELLI_STACK_JSON=1` the driver
 adds one `OCELLI_STACK_JSON` line per mode, and with `OCELLI_STACK_HEADED=1`
 it launches a headed browser. Unset, it prints and does what it did before.
-`run` refuses with `REFUSED` on any host that is not darwin, on a row whose
-tiers are not exactly C, and on a served module carrying a `name` section,
-which a debug build keeps and the release strip removes. It refuses each
-before a browser starts, except the module check, which follows the build.
-On the Mac it builds the two modules and `@ocelli/core` and launches the
-approved Chrome stable version in a headed window. The cine figure is the
-lowest per-view median of three driver runs. A loss of visibility or focus,
+`run` refuses with `REFUSED` on an unqualified host, on a row whose tiers
+are not exactly C, and on a served module carrying a `name` section,
+which a debug build keeps and the release strip removes. Linux requires
+`OCELLI_F262_EQUIPPED=1` and the approved `OCELLI_F262_CHROME_VERSION`.
+The runner checks the host and tier before building the two modules and
+`@ocelli/core`. It checks the modules before launching Chrome stable in a
+headed window, then checks that Chrome reports the approved version. The
+cine figure is the lowest per-view median of three driver runs. A loss of visibility or focus,
 a non-resident timed show in a resident run, or a cold run that starts with
 cached frames or fails to fetch each index exactly once per view refuses
 the observation. The memory figure is the largest cache `used`, with the render worker's

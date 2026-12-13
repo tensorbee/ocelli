@@ -36,19 +36,33 @@ test("each runner names its subject and its driver mode", () => {
   }
 });
 
-test("a Linux host is a development diagnostic and never a figure", async () => {
+const equipped = {
+  OCELLI_F262_EQUIPPED: "1",
+  OCELLI_F262_CHROME_VERSION: "123.0.4567.89",
+};
+
+test("each Linux stack runner refuses an unqualified figure before building", async () => {
   for (const [module, id] of RUNNERS) {
-    assert.match(figureRefusal(id, { platform: "linux", tiers: ["C"] }), /development diagnostic/);
-    // The refusal comes before any build or browser, so this returns at once.
-    await assert.rejects(() => module.run({ platform: "linux", build: true }), /^Error: REFUSED: .*never a figure/);
+    assert.equal(figureRefusal(id, { platform: "linux", tiers: ["C"], env: equipped }), null);
+    for (const env of [
+      {},
+      { ...equipped, OCELLI_F262_EQUIPPED: "0" },
+      { ...equipped, OCELLI_F262_CHROME_VERSION: "" },
+      { ...equipped, OCELLI_F262_CHROME_VERSION: "stable" },
+    ]) {
+      await assert.rejects(
+        () => module.run({ platform: "linux", build: true, env }),
+        /^Error: REFUSED: .*requires equipped macOS or Linux/,
+      );
+    }
   }
 });
 
-test("only darwin on tier C may record", () => {
+test("figures use tier C on qualified systems", () => {
   assert.equal(figureRefusal("x", { platform: "darwin", tiers: ["C"] }), null);
-  assert.match(figureRefusal("x", { platform: "win32", tiers: ["C"] }), /equipped Mac batch/);
+  assert.match(figureRefusal("x", { platform: "win32", tiers: ["C"], env: equipped }), /requires equipped macOS or Linux/);
   assert.match(figureRefusal("x", { platform: "darwin", tiers: ["A"] }), /CPU raster/);
-  assert.match(figureRefusal("x", { platform: "darwin", tiers: ["A", "C"] }), /CPU raster/);
+  assert.match(figureRefusal("x", { platform: "linux", tiers: ["A", "C"], env: equipped }), /CPU raster/);
 });
 
 test("exactly one record line for the requested mode", () => {
@@ -57,6 +71,21 @@ test("exactly one record line for the requested mode", () => {
   assert.throws(() => parseDriverRecord("noise\n", "--memory"), /0 OCELLI_STACK_JSON lines/);
   assert.throws(() => parseDriverRecord(`${line}\n${line}\n`, "--memory"), /2 OCELLI_STACK_JSON lines/);
   assert.throws(() => parseDriverRecord(line, "--cine"), /not --cine/);
+});
+
+test("the driver receives the approved Chrome version for a headed run", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ocelli-stack-runner-"));
+  try {
+    const driver = join(root, "driver.mjs");
+    await writeFile(driver, `console.log(${JSON.stringify(RECORD_PREFIX)} + JSON.stringify({
+      mode: "--memory", chromium: process.env.OCELLI_F262_CHROME_VERSION,
+      headed: process.env.OCELLI_STACK_HEADED,
+    }));\n`);
+    const { record } = await runDriver("--memory", { headed: true, driver, env: equipped });
+    assert.deepEqual(record, { mode: "--memory", chromium: equipped.OCELLI_F262_CHROME_VERSION, headed: "1" });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("a failed driver leaves its emitted measurement on the refusal", async () => {

@@ -13,10 +13,8 @@
 // render module does not grow, and a zero baseline cannot carry the
 // fractional tolerance ci/bench-baseline.json compares against.
 //
-// A figure exists only from the operator's equipped Mac batch. On any other
-// host `run` refuses before a browser starts. Run it directly with
-// --diagnostic for one headless development run that records nothing:
-// node tools/bench/src/runners/stack_view_worker_memory.mjs --diagnostic
+// The equipped macOS or Linux batch records the figure. The headless
+// diagnostic returns observations with no figure.
 
 import { diagnoseStackView, entryPoint, measureStackView } from "../stack_view_driver.mjs";
 

@@ -16,10 +16,8 @@
 // over one device pixel and how many lead, and the settle time are the
 // detail as well. The response to the lead is decided after it is measured.
 //
-// A figure exists only from the operator's equipped Mac batch. On any other
-// host `run` refuses before a browser starts. Run it directly with
-// --diagnostic for one headless development run that records nothing:
-// node tools/bench/src/runners/stack_view_overlay_skew.mjs --diagnostic
+// The equipped macOS or Linux batch records the figure. The headless
+// diagnostic returns observations with no figure.
 
 import { diagnoseStackView, entryPoint, measureStackView } from "../stack_view_driver.mjs";
 

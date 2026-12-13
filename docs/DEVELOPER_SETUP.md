@@ -17,17 +17,27 @@ gives it neither.
 | cargo-deny | 0.19.0 | The Rust half of the licence gate |
 | A WebGPU-capable browser | | Chrome or Edge. Required for the oracle |
 
+Install the native tools for your platform, then install the shared
+toolchain and locked dependencies from the repository root.
+
+```bash
+# Ubuntu
+sudo apt-get update
+sudo apt-get install build-essential pkg-config git curl lsof procps ffmpeg dcmtk libopenjp2-tools
+
+# macOS
+brew install ffmpeg dcmtk openjpeg
+```
+
 ```bash
 rustup toolchain install 1.97.1
 cargo install wasm-pack
 cargo install cargo-deny --version 0.19.0 --locked
 uv sync --locked
-brew install dcmtk                  # macOS
 npm ci
 ```
 
-`dcmtk` is optional but useful for corpus triage. See the `dicom-tooling`
-skill.
+`dcmtk` helps with corpus triage. See the `dicom-tooling` skill.
 
 ## First run
 
@@ -104,6 +114,31 @@ bin/ocelli.sh gate --list     # what each one covers, and which needs a GPU
 bin/ocelli.sh gate --floor    # what CI runs
 bin/ocelli.sh gate --all      # everything, including corpus and oracle
 ```
+
+## Equipped verification on Linux or macOS
+
+Install the local browser dependencies and the approved Chrome stable build.
+On Ubuntu, use Playwright's `install-deps chromium` if browser system
+libraries are missing. Run the equipped checks in a graphical desktop
+session with a physical GPU, the approved corpus and the browser version
+approved for the sprint. On Linux, `google-chrome --version` shows the
+installed version.
+
+```bash
+npm ci --prefix tools/oracle
+npm ci --prefix tools/bench
+(cd tools/oracle && npx playwright install chromium)
+uv run scripts/populate_corpus.py
+bin/ocelli.sh corpus
+```
+
+In that session, export `OCELLI_F262_EQUIPPED=1` and set
+`OCELLI_F262_CHROME_VERSION` to the approved four-part version. Follow
+[/verify](../.claude/commands/verify.md) for staging and recording the
+sprint or release profile, including the comparison report. Keep the
+release module and approved Chrome settings for headed stack measurements.
+The [workflow](../.claude/WORKFLOW.md#equipped-viewer-verification) defines
+the evidence for native video on each platform.
 
 ## Running the example viewer
 

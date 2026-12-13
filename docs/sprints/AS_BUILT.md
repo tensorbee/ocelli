@@ -9479,3 +9479,11 @@ challenge for each upload. The registry reported HTTP 202 while processing
 accepted uploads. Version and integrity verification followed publication.
 The post-publication package gate takes a verified registry duplicate through
 the tagged-manifest and wasm build identity checks.
+
+## Development workflow, independent Linux verification
+
+**Notes for future sessions.** The Linux target-workstation handoff exposed a
+Mac-only check in headed tier C stack benchmarks. Equipped Linux and macOS
+now use the same stack driver and keep machine-specific baseline entries.
+The Linux path needs its first equipped recording. F-311 still owns Linux
+native H.264 and HEVC evidence. F-312 owns the Windows port.

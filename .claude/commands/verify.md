@@ -18,6 +18,10 @@ The gate. Nothing is completed, pushed or released without it.
 inner loop and **is not acceptable for completion**.
 `--full` is `--profile sprint`. Both the sprint and release profiles
 require [equipped viewer verification](../WORKFLOW.md#equipped-viewer-verification).
+Run either profile end to end on an equipped Linux or macOS host and record
+the corpus, comparison and capability receipts from that host. The sprint
+closure rules require native video evidence for changes to native video
+paths. Linux gains that backend and its equipped proof in F-311.
 
 ## What runs
 
