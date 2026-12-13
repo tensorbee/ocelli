@@ -104,9 +104,14 @@ def load(path: Path = ALLOCATION) -> dict:
     return json.loads(path.read_text())
 
 
+def sprint_order(sprint: str) -> tuple[int, ...]:
+    """Order S53, S53.1, S53.2 and S54 by their integer components."""
+    return tuple(int(part) for part in sprint[1:].split("."))
+
+
 def sprint_groups(data: dict) -> "OrderedDict[str, list[dict]]":
     planned = [s for s in data["stories"] if s["sprint"]]
-    planned.sort(key=lambda s: (int(s["sprint"][1:]), s["fid"]))
+    planned.sort(key=lambda story: (sprint_order(story["sprint"]), story["fid"]))
     groups: "OrderedDict[str, list[dict]]" = OrderedDict()
     for story in planned:
         groups.setdefault(story["sprint"], []).append(story)
@@ -162,7 +167,7 @@ def render(data: dict) -> str:
 
 
 ROW = re.compile(r"^\|\s*(F-X?\d{3}[a-z]?)\s*\|(.*)$")
-HEAD = re.compile(r"^####\s+Sprint\s+(S\d+)\s*$")
+HEAD = re.compile(r"^####\s+Sprint\s+(S\d+(?:\.\d+)?)\s*$")
 
 #: Which cell of a sprint table row carries the estimate, counting from the
 #: F-ID as cell 0. `render` writes `| fid | eid | story | layer | Nw |`.
@@ -207,7 +212,7 @@ def parse_plan(text: str) -> dict[str, list[tuple[str, str]]]:
 
 
 MILESTONE_LINE = re.compile(
-    r"^_(S\d+) to (S\d+), (\d+) stories, (\d+) engineer-weeks\._$", re.M)
+    r"^_(S\d+(?:\.\d+)?) to (S\d+(?:\.\d+)?), (\d+) stories, (\d+) engineer-weeks\._$", re.M)
 MILESTONE_HEAD = re.compile(r"^### (M\w+), ")
 GOAL_LINE = re.compile(r"^\*\*Goal\*\*: (.+)$")
 

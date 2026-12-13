@@ -1,7 +1,7 @@
 # DICOMweb
 
-**F-IDs that contributed:** F-021, F-101, F-198, F-230, F-224, F-245, F-249, F-202, F-257, F-299
-**Last updated:** 2026-12-10
+**F-IDs that contributed:** F-021, F-101, F-198, F-230, F-224, F-245, F-249, F-202, F-257, F-299, F-319
+**Last updated:** 2026-12-13
 
 The DICOMweb path has two explicit owners. `@ocelli/core` owns HTTP fetch,
 authentication injection, status handling, content negotiation, and
@@ -350,3 +350,8 @@ The Rust implementation has no browser API, `wasm-bindgen`, or target-specific
 code. It uses the workspace `serde` and `serde_json` dependencies and compiles
 as part of `ocelli-dicom` for native and `wasm32-unknown-unknown`. Fetch
 remains in the TypeScript shell.
+
+The CPU CI floor runs the standalone decode-worker suite through
+`bin/ocelli.sh gate test` with default features disabled. This exercises
+the native `remote_independent` integration target, including its Part 10
+and multipart cases. Browser evidence comes from the viewer-browser gate.

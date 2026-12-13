@@ -105,6 +105,22 @@ class VerificationAttempt(unittest.TestCase):
 TREE = "a" * 40
 
 
+NATIVE_VIDEO_PATH = "examples/folder-viewer/src/native_video.rs"
+
+
+def _sprint_receipt(host: str) -> dict:
+    unavailable = [{
+        "capability": "native-video", "host": "linux",
+        "reason": "no-backend-declared-for-linux",
+        "invocations": ["video/native-scrubber"],
+        "cases": ["video_h264_mp4", "video_h264_ts",
+                  "video_hevc_main_mp4", "video_hevc_main_ts"],
+    }] if host == "linux" else []
+    return {"profile": "sprint", "result": "pass", "gates": "test",
+            "corpus": "pass", "tree": TREE, "host": host,
+            "unavailable": unavailable}
+
+
 def _feature(state: str = "completed") -> dict:
     return {
         "state": state,
@@ -126,6 +142,8 @@ class CloseInventory(unittest.TestCase):
         dirty: str = "",
         verifications: list[dict] | None = None,
         sprint_reviews: list[dict] | None = None,
+        diff: str = "",
+        diff_status: int = 0,
     ) -> tuple[int, str]:
         statuses = statuses or {fid: "done" for fid in allocated}
         data = {
@@ -156,6 +174,11 @@ class CloseInventory(unittest.TestCase):
                 completed.stdout = head + "\n"
             elif args[:2] == ["git", "write-tree"]:
                 completed.stdout = tree + "\n"
+            elif args[:2] == ["git", "diff"]:
+                completed.stdout = diff
+                completed.returncode = diff_status
+                if check and diff_status:
+                    raise subprocess.CalledProcessError(diff_status, args)
             elif args[:3] == ["git", "worktree", "list"]:
                 completed.stdout = f"worktree {sprint_workflow.ROOT}\n"
             else:
@@ -321,23 +344,42 @@ class CloseInventory(unittest.TestCase):
         self.assertIn("working tree is not clean", dirty_output)
 
     def test_unavailable_capability_is_printed_and_accepted(self) -> None:
-        # F-310 AC13, Open question 2 answered (a): a Linux sprint receipt
-        # closes, and the preflight names what did not run.
-        features = {"F-045": _feature(), "F-046": _feature()}
-        code, output = self.close(features, verifications=[{
-            "profile": "sprint", "result": "pass", "gates": "test",
-            "corpus": "pass", "tree": TREE, "host": "linux",
-            "unavailable": [{
-                "capability": "native-video", "host": "linux",
-                "reason": "no-backend-declared-for-linux",
-                "invocations": ["video/native-scrubber"],
-                "cases": ["video_h264_mp4", "video_h264_ts",
-                          "video_hevc_main_mp4", "video_hevc_main_ts"],
-            }],
-        }])
+        code, output = self.close(
+            {"F-045": _feature(), "F-046": _feature()},
+            verifications=[_sprint_receipt("linux")])
         self.assertEqual(code, 0, output)
         self.assertIn("UNAVAILABLE native-video on linux: video/native-scrubber "
                       "(4 cases)", output)
+
+    def test_changed_native_video_requires_latest_sprint_receipt(self) -> None:
+        features = {"F-045": _feature(), "F-046": _feature()}
+        linux = _sprint_receipt("linux")
+        darwin = _sprint_receipt("darwin")
+        code, output = self.close(
+            features, diff=NATIVE_VIDEO_PATH + "\0",
+            verifications=[darwin, linux, {**darwin, "profile": "release"}])
+        self.assertEqual(code, 1, output)
+        self.assertIn(
+            "UNAVAILABLE native-video on linux: video/native-scrubber",
+            output,
+        )
+        self.assertIn("requires equipped-native sprint verification", output)
+        self.assertIn(NATIVE_VIDEO_PATH, output)
+        self.assertNotIn("Accepted under D-38", output)
+        self.assertNotIn("stale", output)
+
+        code, output = self.close(
+            features, diff=NATIVE_VIDEO_PATH + "\0", verifications=[linux, darwin])
+        self.assertEqual(code, 0, output)
+        self.assertIn("OK: S99 is ready to close", output)
+
+    def test_unavailable_capability_with_unknown_diff_refuses(self) -> None:
+        code, output = self.close(
+            {"F-045": _feature(), "F-046": _feature()},
+            verifications=[_sprint_receipt("linux")], diff_status=128)
+        self.assertEqual(code, 1, output)
+        self.assertIn("cannot determine native video changes from main...HEAD", output)
+        self.assertNotIn("Accepted under D-38", output)
 
 
 class RecordVerification(unittest.TestCase):

@@ -28,9 +28,12 @@ Refuse if any fails:
    [equipped viewer verification](../WORKFLOW.md#equipped-viewer-verification).
    It runs the same gates as `--all`. The S01 pre-oracle skip that used to be the one
    difference was removed by F-010, which built the oracle.
-   On a host without native video, `close-preflight` prints the
-   `UNAVAILABLE native-video` line carried by the sprint verification and
-   accepts it under D-38. Name it in the close summary.
+   When sprint verification reports `UNAVAILABLE native-video`,
+   `close-preflight` compares HEAD with its merge base with local `main`.
+   If the sprint changed a native video path from F-321, rerun equipped-native
+   sprint verification on that same tree before closing. If the sprint left
+   those paths intact, preflight accepts the receipt under D-38. Name the
+   unavailability in the close summary.
 4. `python3 scripts/verify_ledger.py check-commit HEAD` passes.
 5. `/sync-status` reports no drift.
 6. No handoff file remains in `.claude/handoffs/`.

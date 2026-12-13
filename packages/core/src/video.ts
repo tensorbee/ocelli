@@ -36,7 +36,7 @@
 
 import { drainRing, type DrainResult } from "./ring.js";
 import { decodeNamedEvent, type OcelliNamedEvent } from "./events.js";
-import { refuseUnknownOptions, VIDEO_DICOMWEB_REQUEST_KEYS } from "./options.js";
+import { refuseUnknownOptions, VIDEO_DICOMWEB_REQUEST_KEYS, VIDEO_SOURCE_OPTION_KEYS } from "./options.js";
 import { OcelliError } from "./ocelli-error.js";
 import { DicomwebClient, DicomwebError, validDicomUid } from "./dicomweb.js";
 import type { DicomwebCacheMode } from "./dicomweb.js";
@@ -126,16 +126,6 @@ export interface VideoMetadata {
     readonly range_source: string;
   } | null;
 }
-
-export const VIDEO_LOAD_KEYS = [
-  "canvas",
-  "moduleUrl",
-  "mpeg2ModuleUrl",
-  "stream",
-  "instance",
-  "dicomweb",
-  "worker",
-] as const;
 
 /**
  * The MPEG-2 transfer syntax UIDs, the family the plain video build does
@@ -3137,7 +3127,7 @@ export function readMetadata(json: Uint8Array): VideoMetadata {
  * error before the canvas transfers.
  */
 export async function loadVideo(options: VideoSourceOptions): Promise<VideoSource> {
-  refuseUnknownOptions("VideoSourceOptions", options, VIDEO_LOAD_KEYS);
+  refuseUnknownOptions("VideoSourceOptions", options, VIDEO_SOURCE_OPTION_KEYS);
   const canvas = options.canvas;
   if (typeof canvas !== "object" || canvas === null || typeof canvas.transferControlToOffscreen !== "function") {
     throw new VideoControlRefused("canvas", "the presentation canvas is not an untransferred HTMLCanvasElement");

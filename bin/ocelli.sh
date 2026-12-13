@@ -60,7 +60,7 @@ USAGE
 GATES=(
   "fmt|no|cargo fmt --all --check"
   "clippy|no|cargo clippy --workspace --all-targets -- -D warnings"
-  "test|no|cargo test --workspace, beside it the video-worker, mpeg2-worker and volume-worker suites and the volume-worker host lint of ocelli-wasm (F-242, F-203)"
+  "test|no|cargo test --workspace, beside it the decode-worker, video-worker, mpeg2-worker and volume-worker suites and the volume-worker host lint of ocelli-wasm (F-319, F-242, F-203)"
   "vendor-tests|no|both vendored crates' library tests, offline and locked (F-239, D-31)"
   "bindgen|no|wasm-bindgen confined to ocelli-wasm (HLD 15.3, decision D2)"
   "unsafe|no|no unsafe outside the two permitted files (HLD 27.2 R5)"
@@ -380,6 +380,8 @@ run_gate() {
     # it. All CPU-only. The instrument's own measurement still runs
     # separately on the developer host; a gate run is not a measurement.
     test)        cargo test --workspace &&
+                 # F-319. Exercise the decode-only build apart from workspace feature unification.
+                 cargo test -p ocelli-wasm --no-default-features --features decode-worker &&
                  # F-242, review pass 2 S5. The workspace suite above runs
                  # default features, and `mod video` compiles only under
                  # video-worker, so the two video builds' own suites run

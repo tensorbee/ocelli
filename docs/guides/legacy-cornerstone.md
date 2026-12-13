@@ -156,8 +156,8 @@ is a `FrameFacts`.
 | F4 | `image.color`, `viewer/StackViewport.tsx:619` | `view.facts.kind === "rgb"` | `FrameFacts.kind` |
 | F5 | `image.data.string('x00080060')`, the Modality, `viewer/cornerstone.ts:36` | the decode worker reads the Modality itself for the PT rule. `FrameFacts` carries no Modality, and `facts.window.source === "percentile"` says the PET rule drew the frame | `StackWorkerOptions.ptWindow`, `FrameWindow.source` |
 | F6 | `image.imageId`, declared at `viewer/cornerstone.ts:19` and read only by the test double | nothing, an entry is its own identity | nothing |
-| V1 | `viewport.scale`, element pixels per image pixel, `viewer/StackViewport.tsx:235`, `:303`, `:602`, `:631`, `:661` | `display.zoom`, relative to fit: `zoom = scale / view.fitScale()` | `StackDisplay.zoom`, `StackView.fitScale` |
-| V2 | `viewport.translation { x, y }`, image pixels, `viewer/StackViewport.tsx:632`, `:662` | `display.pan`, element CSS pixels: `pan = translation * scale` | `StackDisplay.pan` |
+| V1 | `viewport.scale`, element pixels per image pixel, `viewer/StackViewport.tsx:235`, `:303`, `:602`, `:631`, `:661` | `display.zoom`, the app scale divided by the fitted base scale | `StackDisplay.zoom`, `StackView.fitScale` |
+| V2 | `viewport.translation { x, y }`, image pixels, `viewer/StackViewport.tsx:632`, `:662` | `display.pan`, element CSS pixels: multiply each translation by its axis magnification | `StackDisplay.pan` |
 | V3 | `viewport.voi { windowWidth, windowCenter }`, `viewer/StackViewport.tsx:587-629` | `display.window`, `{ center, width }`, or null for each frame's own window | `StackDisplay.window`, `StackWindow.center`, `StackWindow.width` |
 | V4 | `viewport.invert`, `viewer/StackViewport.tsx:633` | `display.invert` | `StackDisplay.invert` |
 
@@ -254,12 +254,19 @@ PET pixel comparison during the port has a stated tolerance of one byte.
 
 ### Zoom
 
-cornerstone-core's `scale` is element pixels per image pixel. Ocelli's `zoom`
-is relative to fit, so `zoom = scale / view.fitScale()`, and `zoom` 1 is
-the fitted image. Across a resize Ocelli keeps zoom relative to fit, so a
-resized panel refits, where cornerstone-core keeps its absolute scale (the
-operator, 2026-12-08). A port that wants the absolute scale back
-recomputes `zoom` from `fitScale()` on `viewport.resized`.
+cornerstone-core's `scale` is the smaller magnification in element pixels
+per image pixel. Ocelli's `zoom` is the app scale divided by the fitted
+base scale, so 1 fits the image. Across a resize Ocelli keeps that
+fit-relative zoom. The trial preserves the app's
+chosen absolute zoom for manually positioned views and refits a centered
+view that was already fitted. The legacy 2.6.1 transform multiplies the
+base scale by the ratio of the larger to smaller physical spacing on the
+larger-spacing axis. Derive that ratio from the lengths of the two
+presented affine axes. Divide the fitted column magnification by its axis
+factor to recover the fitted base scale. For pan, multiply the app's two
+image-pixel translations by their respective CSS magnifications. At a
+base scale of 4 with row spacing 0.5 mm and column spacing 0.25 mm, moving
+by (7, -3) image pixels sets pan to (28, -24) CSS pixels.
 
 The application's clamp (`viewer/StackViewport.tsx:72-75`) is:
 
@@ -343,7 +350,7 @@ Ocelli side from `crates/ocelli-pixel/src/lut.rs`, `range_window.rs` and
 | 1 | The Modality LUT is indexed `n.lut[e]` with the stored value itself, without subtracting the first value mapped. The two agree only when the first value mapped is 0 | The entry is the one whose input, counted from the first value mapped, is at or below the stored value | C.11.1.1.1 |
 | 2 | With a fractional Rescale Slope or Intercept, the modality value is rounded with `Math.round` before the VOI LUT lookup, `a.lut[Math.round(e)-a.firstValueMapped]` | No rounding. The entry whose input is at or below the value, `LutDescriptor::lookup_index` | C.11.2.1.1 |
 | 3 | With a Modality LUT Sequence and no window pair, the default window is the stored extremes with slope 1 and intercept 0, `C=A.maxPixelValue*A.slope+A.intercept`, so it ignores the LUT | Under `defaultWindow: "range"` the window spans the LUT's output, the post-modality values `range_window` reads | C.11.1, C.11.2.1.3.2 |
-| 4 | The Modality LUT Sequence is skipped for X-Ray Angiographic Image Storage (`1.2.840.10008.5.1.4.1.1.12.1`) and Enhanced XRF Image Storage (`1.2.840.10008.5.1.4.1.1.12.2.1`), the loader's `me(sopClassUID)` | Applied for every SOP class that carries it. Ocelli has no SOP class test | C.11.1 |
+| 4 | The Modality LUT Sequence is skipped for X-Ray Angiographic Image Storage (`1.2.840.10008.5.1.4.1.1.12.1`) and Enhanced XRF Image Storage (`1.2.840.10008.5.1.4.1.1.12.2.1`), the loader's `me(sopClassUID)` | The sequence is skipped for those two classes and for X-Ray Radiofluoroscopic Image Storage (`1.2.840.10008.5.1.4.1.1.12.2`) and Enhanced XA Image Storage (`1.2.840.10008.5.1.4.1.1.12.1.1`). The frame uses rescale, or identity when rescale is absent | C.11.1 |
 | 5 | A VOI LUT item's output is shifted right by the bit length of its largest entry less 8, `a.lut[...]>>o` | Scaled by the declared output range, `round(v * 255 / (2^bits - 1))` | C.11.2.1.1 |
 
 For row 5, F-300's AC7 measures a 16-bit item holding `[0, 1024, 2048,
@@ -367,13 +374,14 @@ frame in the view's cache without drawing it, below every `show`, and the
 kept frames count against `frameBudgetBytes` like any other. After
 `setStack` or `clear` the indices must be asked for again.
 
-<!-- pending: F-301 AC24. The cold-cache cine figure with prefetch, from
-the operator's equipped run, is written here when it is recorded. -->
-
-**Pending F-301 AC24.** The cine rate a port should expect on its first
-play-through is the cold-cache run with prefetch, measured on the equipped
-host by the operator. No figure is given until that run is recorded, and a
-resident-cache figure is not a substitute for it.
+**Cine performance in 0.1.0.** The packaged viewer presented 15 frames
+per second per view in one 10-second run for each synthetic workload and
+cache mode on an Apple M4 Max with background activity, using Chrome stable
+159.0.8154.58. Each view used a 512 by 512 CSS canvas at device pixel ratio
+2. Cold-cache runs with four-frame prefetch had 42.4 to 46.2 ms p95
+show-to-presented latency across CT/CT and CT/PT. Treat 15 fps as an
+observed release limitation. The idle-host comparison with the incumbent
+and qualification of the 30 fps target are scheduled for follow-up.
 
 ## Multi-frame files by URL
 

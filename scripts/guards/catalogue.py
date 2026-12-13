@@ -57,6 +57,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from gen_sprint_plan import sprint_order
+
 from .sandbox import Sandbox, SandboxError
 
 Runner = Callable[[Sandbox], "subprocess.CompletedProcess[str]"]
@@ -2164,7 +2166,7 @@ def _sprint_plan_wrong_sprint(box: Sandbox) -> None:
     watched it, so the branch that actually matters was proved only by the
     absent-file one above.
     """
-    head = re.compile(r"^####\s+Sprint\s+S\d+\s*$")
+    head = re.compile(r"^####\s+Sprint\s+S\d+(?:\.\d+)?\s*$")
     story = re.compile(r"^\|\s*F-X?\d{3}[a-z]?\s*\|")
     lines = box.read("docs/sprints/SPRINT_PLAN.md").splitlines(keepends=True)
 
@@ -2191,7 +2193,7 @@ def _sprint_plan_wrong_milestone_summary(box: Sandbox) -> None:
     hand-maintained line that looks generated.
     """
     text = box.read("docs/sprints/SPRINT_PLAN.md")
-    line = re.search(r"^_S\d+ to S\d+, \d+ stories, (\d+) engineer-weeks\._$",
+    line = re.search(r"^_S\d+(?:\.\d+)? to S\d+(?:\.\d+)?, \d+ stories, (\d+) engineer-weeks\._$",
                      text, re.M)
     if line is None:
         raise AssertionError("SPRINT_PLAN.md carries no milestone summary line")
@@ -2225,7 +2227,7 @@ def _sprint_plan_row_in_two_sprints(box: Sandbox) -> None:
     table left `--check` at exit 0. A story planned into two sprints is a
     planning error that reads as a plan.
     """
-    head = re.compile(r"^####\s+Sprint\s+S\d+\s*$")
+    head = re.compile(r"^####\s+Sprint\s+S\d+(?:\.\d+)?\s*$")
     story = re.compile(r"^\|\s*F-X?\d{3}[a-z]?\s*\|")
     lines = box.read("docs/sprints/SPRINT_PLAN.md").splitlines(keepends=True)
     heads = [i for i, line in enumerate(lines) if head.match(line.rstrip("\n"))]
@@ -2250,7 +2252,7 @@ def _sprint_plan_milestone_summary_deleted(box: Sandbox) -> None:
     each sits under now, and an absent line is refused by milestone.
     """
     text = box.read("docs/sprints/SPRINT_PLAN.md")
-    line = re.search(r"^_S\d+ to S\d+, \d+ stories, \d+ engineer-weeks\._$",
+    line = re.search(r"^_S\d+(?:\.\d+)? to S\d+(?:\.\d+)?, \d+ stories, \d+ engineer-weeks\._$",
                      text, re.M)
     if line is None:
         raise AssertionError("SPRINT_PLAN.md carries no milestone summary line")
@@ -2260,7 +2262,7 @@ def _sprint_plan_milestone_summary_deleted(box: Sandbox) -> None:
 def _sprint_plan_extra_milestone_summary(box: Sandbox) -> None:
     """Add a second summary line under a milestone that already has one."""
     text = box.read("docs/sprints/SPRINT_PLAN.md")
-    line = re.search(r"^_S\d+ to S\d+, \d+ stories, \d+ engineer-weeks\._$",
+    line = re.search(r"^_S\d+(?:\.\d+)? to S\d+(?:\.\d+)?, \d+ stories, \d+ engineer-weeks\._$",
                      text, re.M)
     if line is None:
         raise AssertionError("SPRINT_PLAN.md carries no milestone summary line")
@@ -2277,7 +2279,7 @@ def _sprint_plan_unplanned_milestone_summary(box: Sandbox) -> None:
     line's shape and is refused by name.
     """
     text = box.read("docs/sprints/SPRINT_PLAN.md")
-    line = re.search(r"^_S\d+ to S\d+, \d+ stories, \d+ engineer-weeks\._$",
+    line = re.search(r"^_S\d+(?:\.\d+)? to S\d+(?:\.\d+)?, \d+ stories, \d+ engineer-weeks\._$",
                      text, re.M)
     if line is None:
         raise AssertionError("SPRINT_PLAN.md carries no milestone summary line")
@@ -2310,7 +2312,7 @@ def _sprint_plan_row_absent(box: Sandbox) -> None:
     title, so the missing-title refusal does not fire. A check that walked
     only the plan's own rows would stay green.
     """
-    head = re.compile(r"^####\s+Sprint\s+S\d+\s*$")
+    head = re.compile(r"^####\s+Sprint\s+S\d+(?:\.\d+)?\s*$")
     story = re.compile(r"^\|\s*F-X?\d{3}[a-z]?\s*\|")
     lines = box.read("docs/sprints/SPRINT_PLAN.md").splitlines(keepends=True)
     heads = [i for i, line in enumerate(lines) if head.match(line.rstrip("\n"))]
@@ -2338,7 +2340,7 @@ def _sprint_plan_row_unplanned(box: Sandbox) -> None:
         raise SandboxError(
             "the allocation plans F-999 into a sprint, so this fixture "
             "would reach the wrong-sprint refusal")
-    head = re.compile(r"^####\s+Sprint\s+S\d+\s*$")
+    head = re.compile(r"^####\s+Sprint\s+S\d+(?:\.\d+)?\s*$")
     story = re.compile(r"^\|\s*F-X?\d{3}[a-z]?\s*\|")
     lines = box.read("docs/sprints/SPRINT_PLAN.md").splitlines(keepends=True)
     heads = [i for i, line in enumerate(lines) if head.match(line.rstrip("\n"))]
@@ -2393,18 +2395,18 @@ def _sprint_plan_goal_order_drift(box: Sandbox) -> None:
     """
     allocation = json.loads(box.read("docs/sprints/allocation.json"))
     planned = [story for story in allocation["stories"] if story["sprint"]]
-    planned.sort(key=lambda story: (int(story["sprint"][1:]), story["fid"]))
+    planned.sort(key=lambda story: (sprint_order(story["sprint"]), story["fid"]))
     titles_by_sprint: dict[str, list[str]] = {}
-    sprint_order: list[str] = []
+    ordered_sprints: list[str] = []
     for story in planned:
         sprint = story["sprint"]
         if sprint not in titles_by_sprint:
-            sprint_order.append(sprint)
+            ordered_sprints.append(sprint)
             titles_by_sprint[sprint] = []
         titles_by_sprint[sprint].append(story["story"].replace(";", ","))
 
     lines = box.read("docs/sprints/SPRINT_PLAN.md").splitlines(keepends=True)
-    head = re.compile(r"^####\s+Sprint\s+(S\d+)\s*$")
+    head = re.compile(r"^####\s+Sprint\s+(S\d+(?:\.\d+)?)\s*$")
     goal = re.compile(r"^\*\*Goal\*\*: (.+)$")
     current = ""
     goals: dict[str, list[int]] = {}
@@ -2416,7 +2418,7 @@ def _sprint_plan_goal_order_drift(box: Sandbox) -> None:
         if current and goal.match(line.rstrip("\n")):
             goals.setdefault(current, []).append(index)
 
-    for sprint in sprint_order:
+    for sprint in ordered_sprints:
         indexes = goals.get(sprint, [])
         if len(indexes) != 1:
             continue
@@ -4189,6 +4191,7 @@ def _write_close_state(
         sprint_reviews: list[dict[str, object]] | None = None,
         verifications: list[dict[str, object]] | None = None,
         legacy: bool = False,
+        native_video_unavailable: bool = False,
 ) -> None:
     """Write completed sprint state for close-preflight probes."""
     sprint = re.search(r"^#\s+Current sprint,\s*(S[\d.]+)",
@@ -4216,6 +4219,21 @@ def _write_close_state(
                     "--", *tracked)
     _mark_allocated_backlog_done(box, fids)
     tree = box.git("write-tree").stdout.strip()
+    current_verification = {
+        "profile": "sprint", "result": "pass", "gates": "all",
+        "corpus": "pass", "tree": tree,
+    }
+    if native_video_unavailable:
+        current_verification.update({
+            "host": "linux",
+            "unavailable": [{
+                "capability": "native-video", "host": "linux",
+                "reason": "no-backend-declared-for-linux",
+                "invocations": ["video/native-scrubber"],
+                "cases": ["video_h264_mp4", "video_h264_ts",
+                          "video_hevc_main_mp4", "video_hevc_main_ts"],
+            }],
+        })
     data: dict[str, object] = {
         "sprint": name,
         "phase": "review",
@@ -4227,13 +4245,8 @@ def _write_close_state(
             }
             for fid in fids
         },
-        "verifications": verifications if verifications is not None else [{
-            "profile": "sprint",
-            "result": "pass",
-            "gates": "all",
-            "corpus": "pass",
-            "tree": tree,
-        }],
+        "verifications": verifications if verifications is not None else [
+            current_verification],
     }
     if not legacy:
         data["sprint_reviews"] = (
@@ -4259,6 +4272,40 @@ def _close_preflight(box: Sandbox) -> "subprocess.CompletedProcess[str]":
         _write_close_state(box)
     return box.run(["python3", "scripts/sprint_workflow.py",
                     "close-preflight", sprint.group(1)])
+
+
+def _close_native_video_unavailable(box: Sandbox, *, changed: bool) -> None:
+    # Keep main at the sandbox fork point while constructing sprint history.
+    box.git("checkout", "-q", "--detach")
+    viewer = "examples/folder-viewer"
+    if changed:
+        box.append(f"{viewer}/build.rs", "\n")
+        box.write(f"{viewer}/platform/probe/decoder.c", "/* Synthetic edit. */\n")
+        box.append(f"{viewer}/src/native_video_capability.rs", "\n")
+        box.delete(f"{viewer}/src/native_video_packet.rs")
+        box.git("mv", f"{viewer}/src/native_video_timeline.rs",
+                f"{viewer}/src/probe_timeline.rs")
+        box.git("mv", f"{viewer}/src/video_upload.rs",
+                f"{viewer}/src/native_video_probe.rs")
+        box.append(f"{viewer}/tests/browser/launch-native-preflight.mjs", "\n")
+        box.append(f"{viewer}/tests/browser/native-video-case-receipts.mjs", "\n")
+        box.stage_all()
+        box.git("commit", "-q", "-m", "probe native video edits")
+    box.write(f"{viewer}/src/probe/native_video_other.rs", "// Outside scope.\n")
+    box.write("probe-close-native-video-note.md", "Unrelated sprint change.\n")
+    box.stage_all()
+    box.git("commit", "-q", "-m", "probe unrelated edits after native video work")
+    _write_close_state(box, native_video_unavailable=True)
+
+
+def _close_preflight_detached(box: Sandbox) -> "subprocess.CompletedProcess[str]":
+    try:
+        return _close_preflight(box)
+    finally:
+        # The missing-base probe replaces the main branch with a namesake tag.
+        box.git("update-ref", "-d", "refs/tags/main")
+        box.git("update-ref", "refs/heads/main", box.base)
+        box.git("checkout", "-q", "main")
 
 
 def _close_legacy_state(box: Sandbox) -> None:
@@ -15375,8 +15422,11 @@ GUARDS: tuple[Guard, ...] = (
         gate="-",
         spec="`.claude/WORKFLOW.md`, the sprint lifecycle",
         refuses="An init, start, complete, close or release-notes step taken "
-                "out of order, against a story that is not in the sprint, or "
-                "against notes that are empty, placeholder or stale.",
+                "out of order, against a story outside the sprint, or "
+                "against notes that are empty, placeholder or stale. Also "
+                "refuses closure when native video evidence is unavailable "
+                "and the sprint changed covered native paths, or the "
+                "comparison cannot be resolved.",
         claims=("*",),
         probes=(
             Probe("sprint-lifecycle.not-in-sprint",
@@ -15443,6 +15493,45 @@ GUARDS: tuple[Guard, ...] = (
                   Invoke("sprint_workflow close-preflight",
                          _close_preflight),
                   "feature inventory differs from allocation"),
+            Probe("sprint-lifecycle.close-native-video-unavailable",
+                  lambda box: _close_native_video_unavailable(box, changed=True),
+                  Invoke("sprint_workflow close-preflight on sprint history",
+                         _close_preflight_detached),
+                  "requires equipped-native sprint verification. "
+                  "Native video changes: examples/folder-viewer/build.rs, "
+                  "examples/folder-viewer/platform/probe/decoder.c, "
+                  "examples/folder-viewer/src/native_video_capability.rs, "
+                  "examples/folder-viewer/src/native_video_packet.rs, "
+                  "examples/folder-viewer/src/native_video_probe.rs, "
+                  "examples/folder-viewer/src/native_video_timeline.rs, "
+                  "examples/folder-viewer/tests/browser/launch-native-preflight.mjs, "
+                  "examples/folder-viewer/tests/browser/native-video-case-receipts.mjs",
+                  control=Invoke("sprint_workflow close-preflight", _close_preflight),
+                  expect_absent="Accepted under D-38",
+                  note="An earlier sprint commit changes each native path family, "
+                       "including both directions of a move and a deletion. "
+                       "The clean latest review and Linux verification name HEAD."),
+            Probe("sprint-lifecycle.close-unchanged-native-video-unavailable",
+                  lambda box: _close_native_video_unavailable(box, changed=False),
+                  Invoke("sprint_workflow close-preflight on sprint history",
+                         _close_preflight_detached),
+                  "UNAVAILABLE native-video on linux: video/native-scrubber "
+                  "(4 cases). Accepted under D-38",
+                  control=Invoke("sprint_workflow close-preflight", _close_preflight),
+                  polarity="accept",
+                  note="A committed unrelated edit and a similar Rust filename in "
+                       "a sibling directory keep the Linux receipt acceptable."),
+            Probe("sprint-lifecycle.close-native-video-base-missing",
+                  lambda box: (_close_native_video_unavailable(box, changed=False),
+                               box.git("update-ref", "refs/tags/main", box.base),
+                               box.git("update-ref", "-d", "refs/heads/main")),
+                  Invoke("sprint_workflow close-preflight on sprint history",
+                         _close_preflight_detached),
+                  "cannot determine native video changes from main...HEAD",
+                  control=Invoke("sprint_workflow close-preflight", _close_preflight),
+                  expect_absent="Accepted under D-38",
+                  note="The main branch is missing. A namesake tag cannot serve "
+                       "as the sprint's merge destination."),
             Probe("sprint-lifecycle.close-pending-backlog",
                   _close_pending_backlog,
                   Invoke("sprint_workflow close-preflight",
@@ -17185,7 +17274,13 @@ GUARDS: tuple[Guard, ...] = (
                      "a step later in the paragraph. The exemption holds "
                      "only in the phrase's own position."),
         ),
-        limit="The consumer install, node import, two tsc resolutions and "
+        covered_by=("scripts/tests/test_release_wasm.py",),
+        limit="F-308's post-publication controls run in the standing "
+              "suite: unrelated npm failures, tag absence or wrong target, "
+              "missing tagged manifest, registry download failure, and "
+              "manifest mismatch or unreadable archive. The live path "
+              "runs in the package gate. "
+              "The consumer install, node import, two tsc resolutions and "
               "publish dry run need an npm install. `node_modules` is ignored "
               "and therefore absent from the `git ls-files` sandbox, so those "
               "steps have no level-3 probe. The `packages` gate runs them "

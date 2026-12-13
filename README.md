@@ -174,8 +174,14 @@ view.onView((map) => {
 `elementToImage` turns a pointer position back into image pixels. In React,
 `OcelliStackView` takes an `overlay` render prop for the same layer.
 
-The packages are available as local tarball builds. The package guide shows
-how to build and install them.
+Install the released browser packages from npm.
+
+```sh
+npm install @ocelli/core@0.1.0 @ocelli/wasm@0.1.0
+```
+
+React applications can also install `@ocelli/react@0.1.0`. The package guide
+shows how to build and install local tarballs from a source checkout.
 
 Coming from cornerstone-core 2.x? The
 [migration guide](docs/guides/legacy-cornerstone.md) maps each

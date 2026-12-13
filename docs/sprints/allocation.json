@@ -144,6 +144,14 @@
       "goal": "dicom-tools-demo's viewer runs on Ocelli instead of cornerstone-core 2.6.1 with complete feature parity, and @ocelli/wasm, @ocelli/core and @ocelli/react 0.1 publish to npm through /release. Ordered ahead of Phase 1.5 by the operator on 2026-12-02 and replanned at the S51 close on 2026-12-08."
     },
     {
+      "key": "M23",
+      "title": "Stack cine performance follow-up",
+      "epics": [
+        "E17"
+      ],
+      "goal": "Qualify two linked stack views at 30 fps on the equipped Mac and compare the migration target's two engines."
+    },
+    {
       "key": "M14",
       "title": "Out-of-core volume streaming",
       "epics": [
@@ -6631,7 +6639,7 @@
       "phase": "P1",
       "epic": "E17 Migration & rollout",
       "epic_key": "E17",
-      "story": "StackViewport drawing into the caller's element, and its React binding: enable and disable on an element, show image N, VOI, invert, zoom, pan, fit and resize, image to canvas transforms and their inverse, rows and columns, clear, two viewports sharing one display state, and cine at 30 fps measured",
+      "story": "StackViewport drawing into the caller's element, and its React binding: enable and disable on an element, show image N, VOI, invert, zoom, pan, fit and resize, image to canvas transforms and their inverse, rows and columns, clear, two viewports sharing one display state, and cine with a 30 fps target",
       "sprint": "S52",
       "weeks": 3,
       "layer": "All",
@@ -6743,7 +6751,7 @@
       "phase": "P1",
       "epic": "E17 Migration & rollout",
       "epic_key": "E17",
-      "story": "Trial port of dicom-tools-demo's viewer onto Ocelli: all six viewer sites on four screens at complete functional parity, including the mask editor's rectangles, polygons, curve bands, extend mask and key-slice interpolation, on a new branch from feature/operator-workspace that is never merged or pushed without the operator",
+      "story": "Trial port of dicom-tools-demo's viewer onto Ocelli: all active stack viewer sites on feature/operator-workspace at complete functional parity, including the mask editor's rectangles, polygons, curve bands, extend mask and key-slice interpolation, on a new branch from feature/operator-workspace that is never merged or pushed without the operator",
       "sprint": "S53",
       "weeks": 4,
       "layer": "All",
@@ -6971,6 +6979,27 @@
         "F-310"
       ],
       "notes": "S52 operator ruling on 2026-12-09. Cover a sprint that changed native video and a sprint that did not."
+    },
+    {
+      "fid": "F-322",
+      "eid": "E17.16",
+      "phase": "P1",
+      "epic": "E17 Migration & rollout",
+      "epic_key": "E17",
+      "story": "Reach 30 fps in dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on the idle Mac",
+      "sprint": "S53.1",
+      "weeks": 3,
+      "layer": "All",
+      "milestone": "M23",
+      "depends_eids": [
+        "E17.8",
+        "E17.14"
+      ],
+      "depends_fids": [
+        "F-301",
+        "F-307"
+      ],
+      "notes": "Operator decision 2026-12-13. S53 accepts the observed 15 fps as a release limitation. F-322 takes F-301 AC24 and AC25 and F-307 AC7 equipped observations. Before optimizing, profile rasterization and pixel copy separately. Record before and after p50, p95 and actual presented frames for two 512 by 512 CSS views at DPR 2, CT/CT and CT/PT, resident and cold with prefetch, median of three runs on idle approved Chrome. Require at least 29.5 fps and p95 at most 33.4 ms per Ocelli view, with pixel parity and the existing cache and worker memory bounds. Record the incumbent using the same target procedure and preserve raw rows. Estimate provisional."
     },
     {
       "fid": "F-311",

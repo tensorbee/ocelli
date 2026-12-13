@@ -53,6 +53,86 @@ COLD = {"dist/ocelli_wasm_bg.wasm": DIGEST,
         "dist/decode/ocelli_wasm_bg.wasm": DIGEST}
 
 
+class PublishDryRunTest(unittest.TestCase):
+    duplicate = subprocess.CompletedProcess([], 1, "", "npm error You cannot publish "
+                                            "over the previously published versions: 0.1.0.\n")
+    annotated_tag = subprocess.CompletedProcess([], 0, "tag\n", "")
+    commit = subprocess.CompletedProcess([], 0, TAG_SHA + "\n", "")
+
+    def test_unrelated_npm_failure_does_not_use_the_published_path(self):
+        failure = subprocess.CompletedProcess([], 1, "", "npm error E403 forbidden")
+        with mock.patch.object(package_check, "run", return_value=failure) as run:
+            problems = package_check.registry_publish_problems("core", "0.1.0", Path("unused"))
+
+        run.assert_called_once()
+        self.assertIn("E403 forbidden", problems[0])
+
+    def test_occupied_version_requires_annotated_release_tag(self):
+        lightweight_tag = subprocess.CompletedProcess([], 0, "commit\n", "")
+        with mock.patch.object(package_check, "run", side_effect=[self.duplicate, lightweight_tag]):
+            problems = package_check.registry_publish_problems("core", "0.1.0", Path("unused"))
+
+        self.assertIn("without annotated release tag", problems[0])
+
+    def test_occupied_version_requires_a_commit_tag(self):
+        non_commit = subprocess.CompletedProcess([], 1, "", "expected a commit")
+        with mock.patch.object(package_check, "run", side_effect=[self.duplicate, self.annotated_tag, non_commit]):
+            problems = package_check.registry_publish_problems("core", "0.1.0", Path("unused"))
+
+        self.assertIn("release tag does not point to a commit", problems[0])
+
+    def test_published_version_needs_a_tagged_manifest_and_registry_download(self):
+        prior = [self.duplicate, self.annotated_tag, self.commit]
+        missing = subprocess.CompletedProcess([], 1, "", "manifest not found")
+        refused = subprocess.CompletedProcess([], 1, "", "registry unavailable")
+        tagged = subprocess.CompletedProcess([], 0, "{}", "")
+        with tempfile.TemporaryDirectory() as directory:
+            for replies, expects in (([missing], "release tag has no package manifest"),
+                                     ([tagged, refused], "registry pack failed")):
+                with self.subTest(expects=expects):
+                    with mock.patch.object(package_check, "run", side_effect=prior + replies):
+                        problems = package_check.registry_publish_problems("core", "0.1.0", Path(directory))
+                    self.assertIn(expects, problems[0])
+
+    def test_published_manifest_matches_the_tag(self):
+        manifest = {"name": "@ocelli/core", "version": "0.1.0", "license": "MIT"}
+        tagged_manifest = subprocess.CompletedProcess([], 0, json.dumps(manifest), "")
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            for sample in ("matching", "different", "damaged"):
+                with self.subTest(sample=sample):
+                    case = work / sample
+                    case.mkdir()
+                    published = manifest if sample == "matching" else {**manifest, "license": "Apache-2.0"}
+                    source = json.dumps(published).encode()
+                    prior = iter([self.duplicate, self.annotated_tag, self.commit, tagged_manifest])
+
+                    def execute(command, cwd):
+                        if command[0] == "npm":
+                            self.assertIn("--registry=https://registry.npmjs.org/", command)
+                            self.assertIn("--@ocelli:registry=https://registry.npmjs.org/", command)
+                        if command[:2] != ["npm", "pack"]:
+                            return next(prior)
+                        tarball = case / "published-core/ocelli-core-0.1.0.tgz"
+                        if sample == "damaged":
+                            tarball.write_bytes(b"damaged archive")
+                            return subprocess.CompletedProcess([], 0, "", "")
+                        with tarfile.open(tarball, "w:gz") as archive:
+                            member = tarfile.TarInfo("package/package.json")
+                            member.size = len(source)
+                            archive.addfile(member, io.BytesIO(source))
+                        return subprocess.CompletedProcess([], 0, "", "")
+
+                    with mock.patch.object(package_check, "run", side_effect=execute):
+                        problems = package_check.registry_publish_problems("core", "0.1.0", case)
+                    if sample == "matching":
+                        self.assertEqual(problems, [])
+                    elif sample == "different":
+                        self.assertIn("registry manifest disagrees", problems[0])
+                    else:
+                        self.assertIn("registry tarball could not be verified", problems[0])
+
+
 def build_id(git_sha: str = TAG_SHA, tree: str = TAG_TREE,
              dirty: bool = False) -> dict:
     return {"version": "0.1.0", "git_sha": git_sha, "tree": tree,

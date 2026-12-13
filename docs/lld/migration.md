@@ -1,7 +1,7 @@
 # Migration
 
-**F-IDs that contributed:** F-108, F-106, F-107, F-109, F-306
-**Last updated:** 2026-12-09
+**F-IDs that contributed:** F-108, F-106, F-107, F-109, F-306, F-307
+**Last updated:** 2026-12-13
 
 The library enables on a plain DOM element. `enableElement` in
 `packages/core` registers one element and dispatches Ocelli event names on
@@ -44,3 +44,39 @@ number. `docs/guides/legacy-cornerstone-names.json` is its committed name
 list, and `scripts/guide_census.py` checks the guide against that list and
 against the built declarations in the `packages` gate. With `--target` it
 also checks the list against the migration target's source, read only.
+
+## Trial of the legacy application
+
+The local dicom-tools-demo trial starts from `feature/operator-workspace`.
+Its Study, Refine, Assurance and Release viewers share the target's
+`StackViewport`. A per-view flag selects the engine. The application
+keeps ownership of linked display state, mask shapes, report bounds, routes
+and session state. The Ocelli path installs the three local tarballs and
+shares one decode pool on the page. Each view owns its render worker and
+destroys its canvas on session clear before the app's generic canvas reset.
+
+The adapter moves the trailing client frame selector into the stack entry.
+The consumer expects a complete Part 10 file at the URL that precedes it.
+The trial exercised this contract on synthetic responses. The F-299 AC16
+check of live route responses remains operator-owned.
+Overlay drawing and hit testing use the currently presented frame's affine
+in CSS pixels. Changing the requested slice suppresses interaction with
+the old frame and cancels an unfinished mask gesture. A completed rectangle
+draft retains the dimensions captured on its drawing slice while the user
+edits its range.
+
+The legacy scale uses the shorter physical axis as its unit. The trial
+reads both magnifications from the presented affine, uses their ratio to
+recover the base fit, and translates each legacy pan component into CSS
+pixels using its own axis magnification. A centered fitted frame refits
+when the host size changes. See the legacy guide for the conversion and
+the local trial for browser evidence at DPR 2.
+
+The local trial commit is `966ff9d808a030806c803f9397e9619b0977bb18`.
+The production browser matrix exercised all nine target stack sites using
+synthetic inputs. The packaged cine driver observed 15 fps per view at
+DPR 2 on the Apple M4 Max with background activity. One run per pairing
+and cache mode gave 41.2 to 46.2 ms p95 across all views. Cold prefetch
+fetched each of the 100 indices once per view. The operator accepted
+this as the S53 and 0.1.0 limitation. S53.1 owns the idle-host comparison
+of both engines and qualification against the original 30 fps target.
