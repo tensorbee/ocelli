@@ -394,8 +394,12 @@ Mutations, each red then restored: transpose the camera read (AC9), drop the rat
 - Threshold: at least 29.5 presented per second per view (295 in 10 s) and a 95th percentile latency at most 33.4 ms, median of three runs.
 - Validity: release render module from `bin/ocelli.sh wasm`, Chrome stable at the approved version (`OCELLI_F262_CHROME_VERSION`), page visible and focused, idle host, no other browser tabs. A hidden document, a non-resident `show` or a debug module refuses the observation.
 - A miss is recorded and not tuned around. Routine 20 decides the response after it is measured.
-- The incumbent's rate on the same workload is not a threshold here. F-307 measures it on the port, with this instrument.
+- The incumbent's rate on the same workload is a comparison. F-322 measures it on the port using the same presentation rules.
 - A Linux run is a development diagnostic and never acceptance.
+
+S53 accepted 15 fps in the observed busy-host run as a 0.1.0
+limitation. F-322 in S53.1 owns the original equipped AC24 and AC25
+observations and the work required to meet the targets above.
 
 What invalidates evidence: any change to `stack-view.ts`, the render worker, `canvas.rs`, `session.rs` or `cpu.rs`, the module build, or the Chrome version. Completion metadata edits require a fresh verification of the staged tree.
 

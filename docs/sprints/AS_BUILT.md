@@ -9399,3 +9399,38 @@ close-sprint command and workflow describe the guard.
 **Deviations from the design plan.** None.
 **Notes for future sessions.** The workflow prose has its own commit.
 The guard uses the qualified local main ref and both sides of moves.
+
+## F-307, Legacy application stack trial, completed 2026-12-13
+
+**What was built.** The local dicom-tools-demo branch `trial/ocelli-s53`
+uses the public 0.1.0 packages behind a per-view flag at all nine stack
+call sites. It retains linked navigation, display, mask editing, report
+bounds and session reset. The trial keeps the incumbent available.
+The target branch ends at `966ff9d808a030806c803f9397e9619b0977bb18`.
+
+**HLD sections implemented.** Section 12 and decision D3.
+**Deviations.** D-07, D-11 and D-36 apply.
+**Crates / packages modified.** Target frontend stack and session integration,
+target browser and unit tests, Ocelli migration and delivery records.
+**Tests added.** The target suite covered per-view flags, synthetic Part 10
+route shapes, linked views, masks, report bounds, display updates and
+session clearing. Typecheck, production build and 904 frontend tests passed.
+Headed Chrome at DPR 2 exercised the final app asset, including CT, PT and RGB.
+**Fixture provenance.** Synthetic Part 10 volumes from the F-301 recipe and
+the manifest synthetic RGB fixture. No pixel arithmetic was added.
+**Verification.** The completion commit records the feature floor and corpus
+results for its staged tree. Independent review checked the target behavior
+and the revised migration evidence.
+**Corpus.** Pass. The manifest verified 145 files.
+**Tier coverage.** The packaged viewer uses the CPU stack route across A, B
+and C. The browser cases exercised that route and the selectable incumbent.
+**LLD updated.** `docs/lld/migration.md`.
+**User-facing documentation.** The migration guide and changelog record the
+15 fps observation and its test conditions.
+**Deviations from the design plan.** The operator accepted 15 fps per view
+as an S53 and 0.1.0 limitation from the busy-host packaged DPR 2 runs.
+F-322 in S53.1 owns the equipped comparison and original performance
+criteria, plus cache and worker memory qualification.
+**Notes for future sessions.** F-299 AC16 retains the operator-owned
+live-route observation. The local trial branch can be used to repeat the
+comparison. Target merge and push remain operator-controlled.

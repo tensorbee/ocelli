@@ -41,6 +41,8 @@ import re
 import sys
 from pathlib import Path
 
+from gen_sprint_plan import sprint_order
+
 try:
     import openpyxl
 except ImportError:  # pragma: no cover
@@ -342,21 +344,21 @@ def load_additions() -> list[dict]:
 
 def check_addition_order(rows: list[dict]) -> list[str]:
     """An addition must land strictly after everything it depends on."""
-    number = {r["fid"]: int(r["sprint"][1:]) for r in rows if r["sprint"]}
+    sprints = {row["fid"]: row["sprint"] for row in rows if row["sprint"]}
     problems = []
     for row in rows:
         if not row.get("added"):
             continue
-        mine = number.get(row["fid"])
+        mine = sprints.get(row["fid"])
         for dep in row["depends_fids_declared"]:
-            theirs = number.get(dep)
+            theirs = sprints.get(dep)
             if theirs is None:
                 problems.append(
                     f"{row['fid']} depends on {dep}, which carries no sprint")
-            elif mine is not None and theirs >= mine:
+            elif mine is not None and sprint_order(theirs) >= sprint_order(mine):
                 problems.append(
                     f"{row['fid']} is in {row['sprint']} and depends on {dep} "
-                    f"in S{theirs:02d}. An addition must land strictly after "
+                    f"in {theirs}. An addition must land strictly after "
                     f"what it depends on.")
     return problems
 

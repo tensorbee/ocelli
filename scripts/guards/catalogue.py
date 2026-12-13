@@ -57,6 +57,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from gen_sprint_plan import sprint_order
+
 from .sandbox import Sandbox, SandboxError
 
 Runner = Callable[[Sandbox], "subprocess.CompletedProcess[str]"]
@@ -2164,7 +2166,7 @@ def _sprint_plan_wrong_sprint(box: Sandbox) -> None:
     watched it, so the branch that actually matters was proved only by the
     absent-file one above.
     """
-    head = re.compile(r"^####\s+Sprint\s+S\d+\s*$")
+    head = re.compile(r"^####\s+Sprint\s+S\d+(?:\.\d+)?\s*$")
     story = re.compile(r"^\|\s*F-X?\d{3}[a-z]?\s*\|")
     lines = box.read("docs/sprints/SPRINT_PLAN.md").splitlines(keepends=True)
 
@@ -2191,7 +2193,7 @@ def _sprint_plan_wrong_milestone_summary(box: Sandbox) -> None:
     hand-maintained line that looks generated.
     """
     text = box.read("docs/sprints/SPRINT_PLAN.md")
-    line = re.search(r"^_S\d+ to S\d+, \d+ stories, (\d+) engineer-weeks\._$",
+    line = re.search(r"^_S\d+(?:\.\d+)? to S\d+(?:\.\d+)?, \d+ stories, (\d+) engineer-weeks\._$",
                      text, re.M)
     if line is None:
         raise AssertionError("SPRINT_PLAN.md carries no milestone summary line")
@@ -2225,7 +2227,7 @@ def _sprint_plan_row_in_two_sprints(box: Sandbox) -> None:
     table left `--check` at exit 0. A story planned into two sprints is a
     planning error that reads as a plan.
     """
-    head = re.compile(r"^####\s+Sprint\s+S\d+\s*$")
+    head = re.compile(r"^####\s+Sprint\s+S\d+(?:\.\d+)?\s*$")
     story = re.compile(r"^\|\s*F-X?\d{3}[a-z]?\s*\|")
     lines = box.read("docs/sprints/SPRINT_PLAN.md").splitlines(keepends=True)
     heads = [i for i, line in enumerate(lines) if head.match(line.rstrip("\n"))]
@@ -2250,7 +2252,7 @@ def _sprint_plan_milestone_summary_deleted(box: Sandbox) -> None:
     each sits under now, and an absent line is refused by milestone.
     """
     text = box.read("docs/sprints/SPRINT_PLAN.md")
-    line = re.search(r"^_S\d+ to S\d+, \d+ stories, \d+ engineer-weeks\._$",
+    line = re.search(r"^_S\d+(?:\.\d+)? to S\d+(?:\.\d+)?, \d+ stories, \d+ engineer-weeks\._$",
                      text, re.M)
     if line is None:
         raise AssertionError("SPRINT_PLAN.md carries no milestone summary line")
@@ -2260,7 +2262,7 @@ def _sprint_plan_milestone_summary_deleted(box: Sandbox) -> None:
 def _sprint_plan_extra_milestone_summary(box: Sandbox) -> None:
     """Add a second summary line under a milestone that already has one."""
     text = box.read("docs/sprints/SPRINT_PLAN.md")
-    line = re.search(r"^_S\d+ to S\d+, \d+ stories, \d+ engineer-weeks\._$",
+    line = re.search(r"^_S\d+(?:\.\d+)? to S\d+(?:\.\d+)?, \d+ stories, \d+ engineer-weeks\._$",
                      text, re.M)
     if line is None:
         raise AssertionError("SPRINT_PLAN.md carries no milestone summary line")
@@ -2277,7 +2279,7 @@ def _sprint_plan_unplanned_milestone_summary(box: Sandbox) -> None:
     line's shape and is refused by name.
     """
     text = box.read("docs/sprints/SPRINT_PLAN.md")
-    line = re.search(r"^_S\d+ to S\d+, \d+ stories, \d+ engineer-weeks\._$",
+    line = re.search(r"^_S\d+(?:\.\d+)? to S\d+(?:\.\d+)?, \d+ stories, \d+ engineer-weeks\._$",
                      text, re.M)
     if line is None:
         raise AssertionError("SPRINT_PLAN.md carries no milestone summary line")
@@ -2310,7 +2312,7 @@ def _sprint_plan_row_absent(box: Sandbox) -> None:
     title, so the missing-title refusal does not fire. A check that walked
     only the plan's own rows would stay green.
     """
-    head = re.compile(r"^####\s+Sprint\s+S\d+\s*$")
+    head = re.compile(r"^####\s+Sprint\s+S\d+(?:\.\d+)?\s*$")
     story = re.compile(r"^\|\s*F-X?\d{3}[a-z]?\s*\|")
     lines = box.read("docs/sprints/SPRINT_PLAN.md").splitlines(keepends=True)
     heads = [i for i, line in enumerate(lines) if head.match(line.rstrip("\n"))]
@@ -2338,7 +2340,7 @@ def _sprint_plan_row_unplanned(box: Sandbox) -> None:
         raise SandboxError(
             "the allocation plans F-999 into a sprint, so this fixture "
             "would reach the wrong-sprint refusal")
-    head = re.compile(r"^####\s+Sprint\s+S\d+\s*$")
+    head = re.compile(r"^####\s+Sprint\s+S\d+(?:\.\d+)?\s*$")
     story = re.compile(r"^\|\s*F-X?\d{3}[a-z]?\s*\|")
     lines = box.read("docs/sprints/SPRINT_PLAN.md").splitlines(keepends=True)
     heads = [i for i, line in enumerate(lines) if head.match(line.rstrip("\n"))]
@@ -2393,18 +2395,18 @@ def _sprint_plan_goal_order_drift(box: Sandbox) -> None:
     """
     allocation = json.loads(box.read("docs/sprints/allocation.json"))
     planned = [story for story in allocation["stories"] if story["sprint"]]
-    planned.sort(key=lambda story: (int(story["sprint"][1:]), story["fid"]))
+    planned.sort(key=lambda story: (sprint_order(story["sprint"]), story["fid"]))
     titles_by_sprint: dict[str, list[str]] = {}
-    sprint_order: list[str] = []
+    ordered_sprints: list[str] = []
     for story in planned:
         sprint = story["sprint"]
         if sprint not in titles_by_sprint:
-            sprint_order.append(sprint)
+            ordered_sprints.append(sprint)
             titles_by_sprint[sprint] = []
         titles_by_sprint[sprint].append(story["story"].replace(";", ","))
 
     lines = box.read("docs/sprints/SPRINT_PLAN.md").splitlines(keepends=True)
-    head = re.compile(r"^####\s+Sprint\s+(S\d+)\s*$")
+    head = re.compile(r"^####\s+Sprint\s+(S\d+(?:\.\d+)?)\s*$")
     goal = re.compile(r"^\*\*Goal\*\*: (.+)$")
     current = ""
     goals: dict[str, list[int]] = {}
@@ -2416,7 +2418,7 @@ def _sprint_plan_goal_order_drift(box: Sandbox) -> None:
         if current and goal.match(line.rstrip("\n")):
             goals.setdefault(current, []).append(index)
 
-    for sprint in sprint_order:
+    for sprint in ordered_sprints:
         indexes = goals.get(sprint, [])
         if len(indexes) != 1:
             continue

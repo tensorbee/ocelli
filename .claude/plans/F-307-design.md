@@ -85,8 +85,8 @@ Any Ocelli API defect exposed by the port is filed through sprint intake.
 | AC3 | Compare default and manual VOI, invert, PET window and colour behavior. Exercise pan, zoom, fit, resize, Reload and variant switching | Approved synthetic mono, PT and RGB frames through both flags. Record rendered frame diffs on matched presentation plus expected F-303 PET rounding | A valid-looking frame shows the wrong variant, window or pixel interpretation | Independent review on equipped Mac |
 | AC4 | Navigate then pan, zoom and resize at DPR 2. Drag rectangles, polygons and curve bands, extend masks and interpolate between key slices | Real browser SVG and painted preview over a nonconstant synthetic frame with independent image and CSS landmarks. Compare saved shapes and hit tests with incumbent. Include edit/scroll/return and a cancelled drag | An old frame transform, double DPR or wrong slice revision quietly shifts an edit | Independent review on equipped Mac |
 | AC5 | Load a delayed frame, clear or switch ownership, and deliver the old result. Retry a failed load | Target browser control with delayed synthetic routes and session reset, plus target frontend unit suite | A late response repaints after clear or Reload keeps a stale cache entry | Implementation and independent review |
-| AC6 | Exercise the actual target Part 10 routes for study, refine, assurance item and assurance series | Operator uses `scripts/target_part10_check.py` against authorized local inputs. Record only route verdicts. Extend synthetic coverage for any added route shape | Synthetic success conceals a real route returning float Pixel Data or a non-Part 10 response | External, operator. This remains an open F-299 observation beyond synthetic trial coverage |
-| AC7 | Measure cine on the idle Mac, with both engines on the F-301 workload and shape | Release modules and `OCELLI_STACK_HEADED=1 OCELLI_STACK_JSON=1 node packages/core/browser/stack.mjs --cine` with the approved `OCELLI_F262_CHROME_VERSION` for the Ocelli baseline, plus an equivalent target driver observing paint as well as requested index for both engines | A timer tick or prefetched frame is counted as a presentation | External, equipped Mac and independent reviewer |
+| AC6 | Exercise the Study, Refine, Assurance item and Assurance series URL shapes with synthetic Part 10 responses | Target browser parity matrix through each route shape, with the trailing client frame selector separated from the file URL where applicable | A shared wrapper works with a standalone fixture URL while an actual trial call site supplies a different URL shape | Integrated, independent reviewer |
+| AC7 | Record the actual packaged DPR 2 cine result and its host conditions as a limitation of the S53 trial | One full-duration packaged run for each F-301 pairing and cache mode, with presented counts, latency, focus and cold fetch census. Follow-up F-322 owns the original idle Mac procedure and two-engine comparison | A timer tick or prefetched frame is counted as a presentation, or the diagnostic is reported as a qualified pass | Integrated, independent reviewer |
 
 ## Approach
 
@@ -115,9 +115,11 @@ synthetic fixture set and approved corpus rows only.
 
 Run target `npm run typecheck`, `npm test` and `npm run build`, then the
 target browser matrix against the incumbent and trial at the same target
-base and input. Use Ocelli's `bin/ocelli.sh gate packages`, the F-301 cine
-procedure with warm/resident and cold/prefetch runs and its 29.5 fps and
-33.4 ms limits. Report incumbent timing as a comparison. Preserve artifacts
+base and input. Use Ocelli's `bin/ocelli.sh gate packages` and document
+the observed packaged DPR 2 cine result with the host conditions. On
+2026-12-13 the operator accepted the observed 15 fps as a trial and 0.1.0
+limitation. F-322 in S53.1 owns the full equipped baseline and target
+comparison with the original 29.5 fps and 33.4 ms targets. Preserve artifacts
 by source and package digests, browser, route fixture set and test revision.
 Any change in those inputs invalidates the affected rows. After completion
 metadata, run the feature profile on the staged tree.

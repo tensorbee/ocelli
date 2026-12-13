@@ -845,3 +845,10 @@ Repository bootstrap. Nothing is published.
 - In the folder viewer, a histogram reply that arrives after a cell enters an MPR plane is dropped, so the panel keeps its MPR notice instead of raising a page error and leaving a request marked in flight.
 - The local folder viewer closes a request it refuses from its headers cleanly, so the browser receives the refusal instead of a reset connection.
 - In the folder viewer, comparing the attributes of two local instances no longer fails when a decode of one of them completes before the compare reaches the server, because a compare now holds the files it names until it settles.
+
+### Known limitations
+
+- The packaged stack viewer presented 15 fps per view on an Apple M4 Max
+  with background activity, at device pixel ratio 2 with two 512 by 512 CSS
+  viewports. The migration guide describes the workloads and reports
+  cold-cache latency. The 30 fps target awaits idle-host qualification.

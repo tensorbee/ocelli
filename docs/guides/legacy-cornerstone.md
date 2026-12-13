@@ -374,13 +374,14 @@ frame in the view's cache without drawing it, below every `show`, and the
 kept frames count against `frameBudgetBytes` like any other. After
 `setStack` or `clear` the indices must be asked for again.
 
-<!-- pending: F-301 AC24. The cold-cache cine figure with prefetch, from
-the operator's equipped run, is written here when it is recorded. -->
-
-**Pending F-301 AC24.** The cine rate a port should expect on its first
-play-through is the cold-cache run with prefetch, measured on the equipped
-host by the operator. No figure is given until that run is recorded, and a
-resident-cache figure is not a substitute for it.
+**Cine performance in 0.1.0.** The packaged viewer presented 15 frames
+per second per view in one 10-second run for each synthetic workload and
+cache mode on an Apple M4 Max with background activity, using Chrome stable
+159.0.8154.58. Each view used a 512 by 512 CSS canvas at device pixel ratio
+2. Cold-cache runs with four-frame prefetch had 42.4 to 46.2 ms p95
+show-to-presented latency across CT/CT and CT/PT. Treat 15 fps as an
+observed release limitation. The idle-host comparison with the incumbent
+and qualification of the 30 fps target are scheduled for follow-up.
 
 ## Multi-frame files by URL
 

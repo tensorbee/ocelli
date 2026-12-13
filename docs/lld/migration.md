@@ -56,7 +56,9 @@ shares one decode pool on the page. Each view owns its render worker and
 destroys its canvas on session clear before the app's generic canvas reset.
 
 The adapter moves the trailing client frame selector into the stack entry.
-The server returns a complete Part 10 file at the URL that precedes it.
+The consumer expects a complete Part 10 file at the URL that precedes it.
+The trial exercised this contract on synthetic responses. The F-299 AC16
+check of live route responses remains operator-owned.
 Overlay drawing and hit testing use the currently presented frame's affine
 in CSS pixels. Changing the requested slice suppresses interaction with
 the old frame and cancels an unfinished mask gesture. A completed rectangle
@@ -69,3 +71,12 @@ recover the base fit, and translates each legacy pan component into CSS
 pixels using its own axis magnification. A centered fitted frame refits
 when the host size changes. See the legacy guide for the conversion and
 the local trial for browser evidence at DPR 2.
+
+The local trial commit is `966ff9d808a030806c803f9397e9619b0977bb18`.
+The production browser matrix exercised all nine target stack sites using
+synthetic inputs. The packaged cine driver observed 15 fps per view at
+DPR 2 on the Apple M4 Max with background activity. One run per pairing
+and cache mode gave 41.2 to 46.2 ms p95 across all views. Cold prefetch
+fetched each of the 100 indices once per view. The operator accepted
+this as the S53 and 0.1.0 limitation. S53.1 owns the idle-host comparison
+of both engines and qualification against the original 30 fps target.

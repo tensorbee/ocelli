@@ -7,7 +7,7 @@
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-307 | E17.14 | Trial port of dicom-tools-demo onto Ocelli | All | 4w | in-progress |
+| F-307 | E17.14 | Trial port of dicom-tools-demo onto Ocelli | All | 4w | done |
 | F-308 | E19.17 | Publish the first npm release | Build | 1w | pending |
 | F-319 | E38.87 | Run the decode-worker integration suite in the test gate | Build | 1w | done |
 | F-320 | E38.88 | Share the registered video source option keys with loadVideo | TS | 1w | done |
@@ -51,8 +51,7 @@ operator gives separate approval before the release workflow's first external ac
   Float or Double Float Pixel Data. Observed only by the operator running
   `scripts/target_part10_check.py` against the target on their own data.
 - **F-301 AC24 and AC25**, the cine rate and the cache bound with worker
-  memory, from the equipped Mac batch. AC24's figure also fills a placeholder
-  in F-306's migration guide.
+  memory, are assigned to F-322 in S53.1 for the equipped Mac batch.
 - **F-304 AC17** stays open until a licensed real RGB row joins the
   corpus. The consumer uses the synthetic `sc_rgb_interleaved.dcm`.
 
@@ -78,8 +77,12 @@ interpolation through the target's mask editor.
 
 The local target branch `trial/ocelli-s53` has the trial at `966ff9d8`.
 The browser checks use approved synthetic inputs with both engines.
-The equipped cine comparison stays open while the Mac lacks an idle
-measurement window. F-308 remains in this sprint by operator decision.
+The packaged DPR 2 workload presented 15 fps per view on the Mac with
+background activity. The operator accepted this as the S53 trial and 0.1.0
+release limitation. S53.1 assigns F-322 the idle-host comparison of both
+engines, cache and worker memory qualification, and performance repairs
+to reach at least 29.5 fps and at most 33.4 ms p95 per Ocelli view.
+F-308 remains in S53.
 
 ## What done means
 
@@ -87,4 +90,4 @@ F-307 demonstrates parity at all active target stack viewer sites. F-308 runs th
 release preflight, including the migration guide census, and verifies
 publication of `@ocelli/wasm`, `@ocelli/core` and `@ocelli/react` 0.1.0.
 The release notes include oracle evidence and the cornerstone comparison.
-The pending F-301 AC24 placeholder is an open input to that preflight.
+The migration guide reports the observed cine limitation and its test conditions.

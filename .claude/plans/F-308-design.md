@@ -30,9 +30,9 @@ workflow and release workflow give release publication its own operator boundary
 ## Problem and reproducer
 
 The workspace at `81d03e14` already declares 0.1.0. It has no
-`## v0.1.0` changelog section. `python3 scripts/guide_census.py` exits
-1 because the guide still contains both forms of the F-301 AC24 placeholder.
-The trial port must pass before this release. The release notes need current
+`## v0.1.0` changelog section. At that base the guide census refused
+the AC24 placeholder. The revised guide reports the observed limitation,
+and the strict census must pass. The trial port must pass before release. The release notes need current
 comparison results and the review needs a passing receipt for the final tree.
 
 ## Scope, API and compatibility
@@ -71,15 +71,16 @@ GitHub release tag and body. Version changes need their own story.
 
 | ID | Trigger and expected behavior | Test / observation | Wrong implementation rejected | Evidence stage / owner |
 |----|-------------------------------|--------------------|-------------------------------|------------------------|
-| AC1 | Trial passes and guide cites the observed AC24 result with no placeholder | F-307 reviewed receipt, F-301 Mac release-mode cine measure, `python3 scripts/guide_census.py` | A development check using the pending flag permits an unfinished guide | Integrated, sprint owner |
+| AC1 | Trial passes under its revised scope and guide documents the observed 0.1.0 cine limitation | F-307 reviewed receipt, packaged DPR 2 cine observation with host conditions, `python3 scripts/guide_census.py` | A development observation is reported as an equipped pass or a pending marker ships | Integrated, sprint owner |
 | AC2 | Release notes state the artifact scope, oracle and cornerstone comparison and actual limitations | `python3 scripts/sprint_workflow.py release-notes v0.1.0 --check` and deterministic render compared against current evidence | Passing old tree's comparison becomes a claim about the release | Integrated, independent reviewer |
 | AC3 | Exact clean SHA passes every release preflight item | Equipped `gate --all`, corpus and comparison receipts, commit check, pin and redistribution scans, cold `release_wasm.py HEAD`, package contents and registry/tag availability | A warm artifact from a nearby commit or skipped capability is offered as exact evidence | External, release operator |
 | AC4 | Immediately after approved preflight, publish each npm package in the documented order and verify it and the GitHub release | Separate recorded operator go and official release workflow. Verify each version, GitHub tag SHA and byte-for-byte notes | A dry run or partially published release is called complete | External, release operator |
 
 ## Approach
 
-Apply the approved Mac's release-mode F-301 AC24 procedure. Fill the guide
-only from passing evidence. Prepare the release note section for independent
+Document the packaged 15 fps observation and its host conditions under
+the operator's 2026-12-13 decision. F-322 owns the qualified F-301 AC24
+procedure and target comparison in S53.1. Prepare the release notes for independent
 review, then run the existing release procedure on the exact candidate.
 Report actual unavailable corpus rows and applicable paths. Cite the
 current measured cornerstone3D 5.8.2 comparison and the target's distinct
@@ -88,8 +89,8 @@ verification in the canonical evidence stores.
 
 ## Dependencies, write ownership and resources
 
-F-298 and F-304 are completed. F-307, the F-301 AC24 observation and the
-separately invoked release workflow are prerequisites. The release preparation
+F-298 and F-304 are completed. F-307 and the separately invoked release
+workflow are prerequisites. The release preparation
 owns `CHANGELOG.md` and coordinates the guide update with F-307. Shared
 ledger edits belong to the integrator. Run release/browser evidence serially
 on the approved equipped Mac (Apple M4 Max, approved corpus and Chrome stable 159.0.8154.58).
@@ -116,7 +117,7 @@ the affected evidence.
 
 | Category | What it proves | Where |
 |----------|----------------|-------|
-| Browser and bench | Published-path stack behavior and guide cine result | F-304 outside-workspace consumer and F-301 equipped Mac procedure |
+| Browser and bench | Published-path stack behavior and documented 0.1.0 cine limitation | F-304 outside-workspace consumer and F-307 packaged DPR 2 diagnostic |
 | Golden | Current tree passes the oracle and comparison | Equipped release gates |
 | Release | Version, artifacts, publication and notes agree with the reviewed SHA | Release preflight and external verification |
 
@@ -135,8 +136,8 @@ release policy and migration architecture.
 
 ## User-facing documentation impact
 
-Write the `v0.1.0` changelog section and complete the guide's AC24 entry
-from the actual observation.
+Write the `v0.1.0` changelog section and document the observed cine
+limitation in the migration guide.
 
 ## Open questions
 

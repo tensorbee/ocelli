@@ -141,6 +141,24 @@ class PlanFixture:
 
 
 class MilestoneSummary(PlanFixture, unittest.TestCase):
+    def test_numbered_followups_sort_and_parse_between_whole_sprints(self):
+        data = self.shared_sprint()
+        base, followup = data["stories"]
+        data["stories"] = [
+            {**base, "fid": "F-004", "sprint": "S54"},
+            {**followup, "fid": "F-003", "sprint": "S53.10"},
+            {**base, "sprint": "S53"},
+            {**followup, "sprint": "S53.2"},
+        ]
+        self.assertEqual(list(gen_sprint_plan.sprint_groups(data)),
+                         ["S53", "S53.2", "S53.10", "S54"])
+        with mock.patch.object(gen_sprint_plan, "HOOKS", []):
+            text = gen_sprint_plan.render(data)
+        self.assertIn("_S53.2 to S53.10, 2 stories, 6 engineer-weeks._", text)
+        status, _ = self.write_plan_check(
+            data, text.split("## Goals per sprint", 1)[-1])
+        self.assertEqual(status, 0)
+
     def test_a_shared_sprint_counts_each_story_under_its_own_milestone(self):
         # S2 holds one M2 story first and one M1 story. Counting the whole of
         # S2 under its first story's milestone gave M1 one story over S1 and
