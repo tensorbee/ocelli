@@ -71,7 +71,7 @@ The application injects three scripts from `/vendor/` (`VENDOR_SCRIPTS`,
 1. Install the three packages, `@ocelli/core`, `@ocelli/react` and
    `@ocelli/wasm`, from their tarballs.
 2. Copy `@ocelli/wasm`'s `dist` to a same-origin path the server already
-   serves, for example `/vendor/ocelli/`, and name the two glue files when
+   serves, for example `/vendor/ocelli-wasm/`, and name the two glue files when
    you open the page's one decode pool:
 
 ```ts
@@ -79,8 +79,8 @@ import { INCUMBENT_PET_WINDOW, openStackDecodePool } from "@ocelli/core";
 
 const pool = openStackDecodePool(window, {
   modules: {
-    render: "/vendor/ocelli/ocelli_wasm.js",
-    decode: "/vendor/ocelli/decode/ocelli_wasm.js",
+    render: "/vendor/ocelli-wasm/ocelli_wasm.js",
+    decode: "/vendor/ocelli-wasm/decode/ocelli_wasm.js",
   },
   defaultWindow: "range",
   ptWindow: INCUMBENT_PET_WINDOW,
@@ -100,22 +100,22 @@ worker starts, and an unknown key throws.
    already allows `script-src 'self' 'wasm-unsafe-eval'`, `worker-src
    'self'` and `connect-src 'self'`, which is everything Ocelli needs.
 
-4. F-304's template, `packages/core/browser/stack-consumer/`, is an app
-   outside the workspace with the application's toolchain pinned, Vite
-   8.4.0, `@vitejs/plugin-react` 6.3.0, React 18.3.1 and TypeScript 7.0.2.
-   It builds at `base: '/app/'`, as the application is served, and
-   `node_modules/@ocelli/wasm/dist` is copied to `/vendor/ocelli-wasm/`
-   beside it. Vite bundles both packaged workers from the installed
-   `@ocelli/core` with no configuration, and `vite dev` draws the same
-   bytes as the build with no `optimizeDeps.exclude`
-   (`docs/lld/typescript-packaging.md`, "The browser consumer proof"). Its
-   runner checks that the app and both workers under `/app/`, and both glue
-   files and both modules under `/vendor/ocelli-wasm/`, are each answered
-   200 (F-304's AC4), and that the
-   dev server draws both views byte-identical to the build (AC6). The dev
-   server runs without the strict policy, because Vite's inline React
-   refresh preamble needs `'unsafe-inline'`, so the policy belongs on the
-   production server.
+F-304's template, `packages/core/browser/stack-consumer/`, is an app
+outside the workspace with the application's toolchain pinned, Vite
+8.4.0, `@vitejs/plugin-react` 6.3.0, React 18.3.1 and TypeScript 7.0.2.
+It builds at `base: '/app/'`, as the application is served, and
+`node_modules/@ocelli/wasm/dist` is copied to `/vendor/ocelli-wasm/`
+beside it. Vite bundles both packaged workers from the installed
+`@ocelli/core` with no configuration, and `vite dev` draws the same
+bytes as the build with no `optimizeDeps.exclude`
+(`docs/lld/typescript-packaging.md`, "The browser consumer proof"). Its
+runner checks that the app and both workers under `/app/`, and both glue
+files and both modules under `/vendor/ocelli-wasm/`, are each answered
+200 (F-304's AC4), and that the
+dev server draws both views byte-identical to the build (AC6). The dev
+server runs without the strict policy, because Vite's inline React
+refresh preamble needs `'unsafe-inline'`, so the policy belongs on the
+production server.
 
 ## The call map
 
@@ -532,13 +532,12 @@ view to the page's set and deletes it when it is passed null.
 It renders under `StrictMode`, as the application's entry does, so the
 dev server mounts, unmounts and remounts each view on one host.
 
-<!-- pending: F-304 AC16. The equipped rerun of F-304's runner on the
-operator's Mac, which the observations cited in this guide await, is
-recorded here in sprint verification. -->
-
-**Pending F-304 AC16.** The observations above are from F-304's runs on
-the Linux host. The equipped rerun on the operator's Mac is recorded here
-in sprint verification.
+**F-304 AC16 passed on the equipped Mac.** On 2026-12-12,
+`node packages/core/browser/stack-consumer.mjs --floor` and `--corpus`
+both exited 0. The separately installed tarballs drew both views, the
+production app and worker responses carried the same-origin policy, and
+Vite dev drew the same pixels as the build. The corpus variant uses a real
+CT and a synthetic RGB frame.
 
 ## Where the application mounts viewers
 

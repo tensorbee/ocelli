@@ -14,8 +14,8 @@
 // and `255 * (n / 255)` lies within 1e-5 of n, so no tie is left for the
 // driver to decide.
 //
-// With `unorm8_target` false every helper returns the value the shader wrote
-// before F-315, so a float target's readback is unchanged.
+// Float targets bypass byte quantization. Window and byte conversion keep
+// exact endpoint values.
 //
 // `unorm8_target` has no default. Every pipeline built from a module that
 // includes this text supplies it, so a pipeline cannot omit it silently.

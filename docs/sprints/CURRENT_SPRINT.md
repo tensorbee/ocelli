@@ -70,28 +70,28 @@ edited in S52.
 - **Tier B volume ray browser case.** `volume-ray.mjs` on tier B fails in
   `appearancePeerRollback`, as it did on the S51 base.
 
+## Equipped Mac observations
+
+- **F-304 AC16 passed.** The separate tarball consumer's floor and corpus
+  variants each exited 0 on 2026-12-12, and both retained the production
+  same-origin policy and the Vite dev pixel check.
+
+- **F-310 AC2, AC5 and AC10 passed.** The release viewer reported
+  `videotoolbox`, registered and primed, and the real darwin probe
+  selected `equipped-native`. The gate completed all 60 commands and
+  recorded four `scrubber-painted` rows through the native platform.
+
 ## Open rows owned by the operator
 
-- **F-310's Mac rows are open, owned by the operator.** S52 closes on Linux
-  under the operator's answer 2 of 2026-12-09, option (a). Three acceptance
-  rows need the equipped Mac and were not observed. AC2 is the release
-  viewer's `--native-video-capability` printing `videotoolbox`, `true` and
-  `true` there. AC5's probe needs the real darwin platform mapping on a Mac.
-  AC10 is the Mac's `gate viewer-browser` registering 60 commands with the
-  native Scrubber's four `scrubber-painted` rows, printing no `UNAVAILABLE`
-  line, and writing no `unavailable=` trailer field. The Linux equipped run,
-  AC9, is evidence for the `equipped` profile on Linux only and says nothing
-  about the Mac. The operator's next equipped Mac run closes all three.
 - **F-299 AC16**, the migration target's routes served as Part 10 without
   Float or Double Float Pixel Data. Observed only by the operator running
   `scripts/target_part10_check.py` against the target on their own data.
 - **F-301 AC24 and AC25**, the cine rate and the cache bound with worker
   memory, from the equipped Mac batch. AC24's figure also fills a placeholder
   in F-306's migration guide.
-- **F-304 AC16**, the equipped Mac verification run, whose note fills the
-  guide's second placeholder. Until both placeholders are filled `/release`
-  refuses. **F-304 AC17** stays open until a licensed real RGB row joins the
-  corpus, because the frame used is the synthetic `sc_rgb_interleaved.dcm`.
+- **F-304 AC17** stays open until a licensed real RGB row joins the
+  corpus. The consumer uses the synthetic `sc_rgb_interleaved.dcm`.
+
 - **F-305 AC6**, the overlay's drag offset at ratio 2, from the equipped Mac
   batch through `stack.mjs --overlay-skew`.
 - **F-314 AC12**, an oracle comparison on an XA row, unavailable until the
@@ -121,7 +121,7 @@ needs a hand-computed fixture.
 ## What "done" means
 
 Each API story is proven through the built package from outside the
-workspace, not only through workspace tests. F-304 is the proof that an
-installed tarball draws a real CT and a real RGB frame under a same-origin
-Content Security Policy. Nothing is published in S52. Publication is F-308
+workspace. F-304 proves that installed tarballs draw a real CT and a
+synthetic RGB frame under a same-origin Content Security Policy. AC17
+requires a licensed real RGB fixture. Publication is F-308
 in S53, behind the operator's separate go.

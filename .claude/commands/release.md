@@ -82,7 +82,9 @@ deferred under D-37 and that no crate is published.
 
 **Ask for a separate, explicit go or no-go immediately before the first
 external mutation.** Approval given earlier in the feature or the sprint does
-not carry to this boundary. npm has no unpublish after 72 hours.
+not carry to this boundary. npm permanently reserves each published package
+and version pair, even if you later unpublish it.
+[npm Unpublish Policy](https://docs.npmjs.com/policies/unpublish/)
 
 ## Publish, in this order
 

@@ -7929,7 +7929,7 @@ record run's temporary file is created with mode 0600.
 release-policy LLD publish `@ocelli/wasm`, `@ocelli/core` and
 `@ocelli/react` to npm only. Every crates.io step, the namespace reservation
 included, sits in an `ocelli:crates-deferred` block under D-37. Both release
-documents carry one eleven-item preflight in the same order, and the
+documents carry one twelve-item preflight in the same order, and the
 milestone table records that nothing was published before M22.
 `scripts/package_check.py` refuses a `cargo publish` or `cargo info` outside
 the deferred block, an npm publish order that differs from the packed set,
@@ -8396,14 +8396,13 @@ of `y`" to the reference ramp byte, AC11 reads the 404 from the request log
 because `ShowResult` carries no status, and AC8's mutation is `--mutate
 invert`, all in the plan's implementation notes.
 
-**Notes for future sessions.** AC16, the floor and corpus variants passing
-in the sprint verification on the equipped Mac, is owed by the operator.
-The Linux pass is not claimed as equipped evidence. AC17 stays open: the
+**Notes for future sessions.** AC16 passed on the equipped Mac on
+2026-12-12. `node packages/core/browser/stack-consumer.mjs --floor` and
+`--corpus` each exited 0 on feature tree `fc712bb129cc`. AC17 stays open: the
 corpus holds no real colour row, so the RGB frame is the synthetic
 `sc_rgb_interleaved.dcm`, and closing it needs a licensed real RGB row,
-owned by the operator and the corpus owner. Review pass 4 nitpick N1, a
-dev-mode mount throw failing as a bare 60 s timeout, is left for the
-whole-sprint review.
+owned by the operator and the corpus owner. The consumer runner now prints
+captured page errors if a dev-mode mount fails, addressing review pass 4 N1.
 
 ## F-305, overlay surface for apps, option A, completed 2026-12-10
 
@@ -8546,16 +8545,14 @@ budget and the regenerated runbook. The release preflight item is appended
 as twelfth so no existing number moved. Both are recorded in the plan's
 implementation notes.
 
-**Notes for future sessions.** Two placeholders stay in the guide, owed by
-the operator's equipped Mac. F-301 AC24's cold-cache cine figure with
-prefetch fills the Prefetch section, which AC5 and AC9 cite. F-304 AC16's
-equipped rerun fills the worked example's note. Until both land the
-`packages` gate passes with `--allow-pending` and `/release` refuses. The
-AC4, AC7 and AC8 observations are from F-304's runs on the Linux host. Two
-review nitpicks stay for the whole-sprint review: Loading item 4 describes
-the template inside a list of steps, and item 2's example path
-`/vendor/ocelli/` differs from the template's `/vendor/ocelli-wasm/`. A new
-target commit invalidates AC3's recorded census.
+**Notes for future sessions.** The equipped Mac's F-304 AC16 results
+are recorded in the worked example's note. F-301 AC24's cold-cache cine
+figure with prefetch is due in the Prefetch section, which AC5 and AC9 cite.
+The `packages` gate allows the pending entry before release. The
+AC4, AC7 and AC8 observations are from F-304's runs on the Linux host.
+The Loading section now describes the template below the numbered steps
+and uses the template's `/vendor/ocelli-wasm/` path. A new target commit
+invalidates AC3's recorded census.
 
 ## F-313, a slice change during a segmentation edit repaints, completed 2026-12-10
 
@@ -8714,10 +8711,10 @@ stage 1 per class.
 unavailable: the corpus holds no XA or RF row and the reference loader
 refuses any Modality LUT Sequence. Owner the operator. The decode module grew
 268 raw bytes with this story, attributed to F-314 in the operator's one-off
-sprint-end decode re-baseline. Three review nitpicks are left for the
-whole-sprint review: a space-padded SOP Class UID is not matched, as
-everywhere in the crate, the Frame VOI LUT citation in `volume.rs` should be
-C.7.6.16.2.10b, and the volume fixtures plant zero-item sequences only.
+sprint-end decode re-baseline. The Mac completion corrected the Frame
+VOI LUT citation in `volume.rs` to C.7.6.16.2.10b and added a populated shared
+functional group fixture. SOP Class UID matching follows the crate-wide
+padding policy.
 
 ## F-315, Tier A rounds 8-bit unorm ties half up in every shader, completed 2026-12-10
 
@@ -8813,12 +8810,12 @@ differ from tier C by one code at a tie whose lower code is even, `126.5`
 storing 127 on tiers A and B and 126 on tier C. This is computed from the two
 rules, not measured by a GPU row. Review nitpick N1 was folded into the
 completion metadata: the LLD now says the `f16` window target moves the
-driver dependence rather than removing it. Nitpicks left for the
-whole-sprint review: the rounding inside `unorm8_table` is not observable on the P400, the
-float-path `byte == 255` case in `unorm8_byte` has no test, and the audit
-table omits `ORTHO_OVERLAY_WGSL`, `volume_surface.wgsl` and `fill_rate.wgsl`,
-none of which can make a tie. The browser WebGPU path handles the override
-in the browser's own pipeline-constant code, which no native row exercises.
+driver dependence to the half-float conversion. The audit table includes
+`ORTHO_OVERLAY_WGSL`, `volume_surface.wgsl` and `fill_rate.wgsl`. The P400
+path has limited visibility into the rounding inside `unorm8_table`, and
+the float-path `byte == 255` case in `unorm8_byte` has no dedicated test.
+The browser WebGPU path applies the override through browser pipeline
+constants, outside native test coverage.
 
 ## F-316, ray brick slot count capped at the residency bound, completed 2026-12-10
 
@@ -8945,13 +8942,10 @@ no change.
 
 **Deviations from the design plan.** None.
 
-**Notes for future sessions.** Two review nitpicks are left for the
-whole-sprint review. `askHistogram`'s entry filter omits `target.mpr`, which
-is unreachable today because every MPR entry clears the settle timer, and
-the `histogramTarget` and `scheduleHistogram` comments list only the remote
-and waveform shapes. In `histogram.mjs`, `writeMpr` sits between
-`remoteInstance`'s JSDoc and the function, and the closing summary omits the
-MPR refusal.
+**Notes for future sessions.** The Mac completion added `target.mpr` to
+the `askHistogram` entry filter and documented MPR in both close-to-source
+comments. The paired browser test keeps `remoteInstance`'s JSDoc with its
+function and names MPR in its final verdict.
 
 ## F-318, a header-refused request closes cleanly, completed 2026-12-10
 
@@ -9003,9 +8997,9 @@ it was already documented to get.
 
 **Notes for future sessions.** The busy path also changed: a busy GET now
 closes at once rather than after the 200 ms drain wait, and a busy chunked
-upload meets `EPIPE` one write sooner. The review judged both safe. macOS,
-browser clients, the IPv6 listener and non-loopback links were not
-exercised. A client dripping one byte just under `BUSY_DRAIN_WAIT` can hold a
+upload meets `EPIPE` one write sooner. The Linux review judged both safe.
+The original review used IPv4 loopback. A client dripping one byte just
+under `BUSY_DRAIN_WAIT` can hold a
 connection slot for the length of the 64 KiB drain, which is within the
 existing header and body read bounds. The two doc lines at `serve.rs` 2203
 and 2230 were rewrapped with the completion metadata. AC5 was observed at
@@ -9013,6 +9007,15 @@ completion on Linux x86_64: the flaking segmentation test, run alone 460
 times with `--exact` from one built test binary, passed 460 of 460. With
 `close_refused` disabled the same isolated run failed 7 of 30 in review
 pass 1.
+
+The first equipped Mac sprint run reproduced an errno 54 reset in the
+one-write refusal test. The same focused test reported 84 resets in 300
+isolated repetitions. After the handler shut the read half at the end of
+the existing bounded drain, the focused suite passed all three cases, the
+400 case passed 300 of 300 and the busy 503 case passed 300 of 300.
+The original segmentation regression passed all 460 paced iterations on
+the Mac. Independent review pass 12 covered the repair. The connection
+drain cap and timeout kept their existing values.
 
 ## F-310, capability-based equipped verification, completed 2026-12-10
 
@@ -9157,12 +9160,12 @@ as its own commit, so AC16's separate commit was not met.
 changes" procedure. The trigger is the operator's decision of 2026-12-09
 that Ocelli is OS-agnostic, so "Equipped viewer verification" now names an
 equipped host on Linux or macOS and native video as a per-host capability
-under D-38. Open and owned by the operator's equipped Mac: AC2, the
-capability mode printing `videotoolbox`, `true`, `true` there. AC5's probe
-under the real darwin platform mapping. AC10, the Mac run registering 60
-commands with four `scrubber-painted` native rows, no `UNAVAILABLE` line and
-no `unavailable=` in the trailer. AC9 is Linux evidence for the `equipped`
-profile only and says nothing about the Mac. Any change to the viewer
+under D-38. The equipped Mac viewer gate on tree
+`5beeea440e35` passed AC2, AC5 and AC10. The release viewer reported
+`videotoolbox` with `registered` and `primed` both true. The darwin probe
+selected `equipped-native`, and the sealed gate completed 60 commands with
+four `scrubber-painted` native-platform rows. AC9 records the separate
+Linux `equipped` scope. Any change to the viewer
 binary, the host table, the harness files or the ledger invalidates it.
 Rule (c) of Open question 2, `close-preflight` refusing native video
 unavailable when a sprint touches the native video path, is adopted from
@@ -9300,9 +9303,9 @@ LLD impact was amended at completion to drop the `errors.md` change and add
 `dicom-ingest.md` and `typescript-packaging.md`.
 
 **Notes for future sessions.** AC16 is open, owned by the operator. On the
-operator's machine with the target running and signed in,
-`OCELLI_TARGET_COOKIE='<cookie>' .venv/bin/python scripts/target_part10_check.py
---base <origin> --study ACC SERIES SOP --refine SOURCE SERIES SOP
+operator's machine with the target running and signed in, supply
+`OCELLI_TARGET_COOKIE` in the checker's environment.
+`.venv/bin/python scripts/target_part10_check.py --base <origin> --study ACC SERIES SOP --refine SOURCE SERIES SOP
 --assurance-item CID ITEM INDEX --assurance-series CID SUBJECT INDEX` must
 print true and true on every route and exit 0. Until it does, Float and
 Double Float Pixel Data and preamble-less files on the target are unproven.
@@ -9312,4 +9315,5 @@ re-baselined" was superseded by the operator's ruling of 2026-12-09, and
 6fdd31b3 re-baselined the decode module once, attributing +2623 raw bytes
 to F-299 at 0df8ccab. AC14's row runs in `stack.mjs`'s default mode,
 which `examples/folder-viewer/tests/browser/workflow-gate.sh` runs in both
-viewer-browser scopes. No gate runs `test_target_part10_check.py` yet.
+viewer-browser scopes. The `corpus-tests` gate runs
+`scripts/tests/test_target_part10_check.py` with synthetic inputs.

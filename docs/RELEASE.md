@@ -62,8 +62,9 @@ Within npm, `@ocelli/wasm` publishes first, then `@ocelli/core`, which
 peer-depends on it at the same version, then `@ocelli/react`, which depends
 on `@ocelli/core`. A failed module publish stops the release before the shell
 that peer-depends on it, and a failed shell publish stops it before the
-binding. npm has no unpublish after 72 hours. Order the irreversible steps
-from most recoverable to least.
+binding. npm permanently reserves each published package and version
+pair, even if you later unpublish it. Order the irreversible steps from
+most recoverable to least. [npm Unpublish Policy](https://docs.npmjs.com/policies/unpublish/)
 
 ### crates.io, deferred
 

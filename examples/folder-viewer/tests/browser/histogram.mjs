@@ -589,16 +589,6 @@ function writeHideKept(folder) {
 }
 
 /**
- * The remote DICOMweb instance, the 64 by 64 quadrant frame F-202's display
- * path shows: PS3.3 C.11.2.1.3.2's LINEAR_EXACT centre 127.5 width 255 maps
- * the stored 0, 64, 128, 255 quadrants to the same display bytes. The
- * StudyInstanceUID is required: the route's validation proves the parsed
- * StudyInstanceUID, SeriesInstanceUID and SOP Instance UID against the
- * requested triple, and that validation runs before the Display button
- * enables, so an instance without it is refused and the Display wait would
- * time out naming nothing.
- */
-/**
  * Five 8 by 8 CT slices 2 mm apart on one frame of reference, a stack the
  * volume worker constructs, so the cell offers the MPR planes. Slice n's
  * stored values are 10 n plus the pixel index. The elements are in
@@ -640,6 +630,16 @@ function writeMpr(folder) {
   }
 }
 
+/**
+ * The remote DICOMweb instance, the 64 by 64 quadrant frame F-202's display
+ * path shows: PS3.3 C.11.2.1.3.2's LINEAR_EXACT centre 127.5 width 255 maps
+ * the stored 0, 64, 128, 255 quadrants to the same display bytes. The
+ * StudyInstanceUID is required: the route's validation proves the parsed
+ * StudyInstanceUID, SeriesInstanceUID and SOP Instance UID against the
+ * requested triple, and that validation runs before the Display button
+ * enables, so an instance without it is refused and the Display wait would
+ * time out naming nothing.
+ */
 function remoteInstance() {
   return monoFile({
     sop: REMOTE_INSTANCE,
@@ -2350,7 +2350,7 @@ async function main() {
     return;
   }
   if (seen.main.packet) console.log(seen.main.packet);
-  console.log("the histogram panel follows the frame, the selection, the cell and the series, refuses by name across the remote frame, the local waveform and the colour and fault paths, clears and re-arms, draws the window band over unchanged bars and moves it with the active cell on a shared frame, and posts nothing after the page's pagehide");
+  console.log("the histogram panel follows the frame, the selection, the cell and the series, refuses by name across remote frames, local waveforms, MPR planes and the colour and fault paths, clears and re-arms, draws the window band over unchanged bars and moves it with the active cell on a shared frame, and posts nothing after the page's pagehide");
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

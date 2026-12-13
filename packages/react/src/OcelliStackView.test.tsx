@@ -116,6 +116,48 @@ describe("F-301 AC23, OcelliStackView", () => {
     expect(made).toHaveLength(1);
   });
 
+  it("keeps the stack and display when record fields are reordered", async () => {
+    const initial = { ...display(), window: { center: 20, width: 40 } };
+    const view = render(<OcelliStackView pool={pool} entries={entries()} index={0} display={initial} />);
+    await act(async () => undefined);
+    const calls = made[0]?.calls ?? [];
+    expect(calls).toEqual(["setDisplay 1", "setStack 2", "show 0"]);
+
+    const reorderedEntries = entries().map(({ url, frame }) => ({ frame, url }));
+    const reorderedDisplay = { pan: { y: 0, x: 0 }, zoom: 1, invert: false, window: { width: 40, center: 20 } };
+    view.rerender(<OcelliStackView pool={pool} entries={reorderedEntries} index={0} display={reorderedDisplay} />);
+    await act(async () => undefined);
+    expect(calls).toEqual(["setDisplay 1", "setStack 2", "show 0"]);
+
+    view.rerender(<OcelliStackView pool={pool} entries={reorderedEntries.reverse()} index={0} display={reorderedDisplay} />);
+    await act(async () => undefined);
+    expect(calls.slice(3)).toEqual(["setStack 2", "show 0"]);
+  });
+
+  it("applies changes to valid options provided by prototype getters", async () => {
+    class Entry implements StackEntry {
+      get url() { return "http://ocelli.test/0.dcm"; }
+      get frame() { return 0; }
+    }
+    class NextEntry extends Entry {
+      override get url() { return "http://ocelli.test/1.dcm"; }
+    }
+    const view = render(<OcelliStackView pool={pool} entries={[new Entry()]} index={0} display={display()} />);
+    await act(async () => undefined);
+    view.rerender(<OcelliStackView pool={pool} entries={[new NextEntry()]} index={0} display={display()} />);
+    await act(async () => undefined);
+    expect(made[0]?.calls).toEqual(["setDisplay 1", "setStack 1", "show 0", "setStack 1", "show 0"]);
+  });
+
+  it("forwards a new unknown own field to the core setter", async () => {
+    const view = render(<OcelliStackView pool={pool} entries={entries()} index={0} display={display()} />);
+    await act(async () => undefined);
+    const withExtra = Object.defineProperty(display(), "typo", { value: undefined });
+    view.rerender(<OcelliStackView pool={pool} entries={entries()} index={0} display={withExtra} />);
+    await act(async () => undefined);
+    expect(made[0]?.calls).toEqual(["setDisplay 1", "setStack 2", "show 0", "setDisplay 1"]);
+  });
+
   it("hands the view to viewRef and null on unmount", async () => {
     const seen: (StackView | null)[] = [];
     const view = render(

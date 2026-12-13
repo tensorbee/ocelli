@@ -17957,7 +17957,8 @@ function histogramRegionNote(vp, image) {
 // The source of truth: the pair (active viewport's current image, selected
 // region mark). Null when nothing can be asked for, `{ remote: true }` while
 // a remote frame owns the active cell, `{ waveform: true }` while a local
-// waveform owns it, else the image, the mark and the viewport. A frame
+// waveform owns it, or `{ mpr: true }` while the cell shows an MPR plane.
+// Otherwise the target carries the image, the mark and the viewport. A frame
 // `drawable()` rejects commits no grey, so the drawn gate below never opens
 // for it and nothing is sent. The waveform terms are the load in flight
 // (signalRequest), the display (signalDisplayed) and the image itself
@@ -18199,8 +18200,8 @@ function histogramRefuseColour() {
 
 // One trigger of the panel: start or reset the settle timer, so scrubbing
 // asks once, after it settles. Nothing is sent while the drawn gate is
-// closed, the panel is hidden, the source is colour, a remote frame or a
-// local waveform owns the cell, and an ask whose token equals the last
+// closed, the panel is hidden, the source is colour, or the cell shows
+// a remote frame, a local waveform or an MPR plane. An ask whose token equals the last
 // issued or committed one is skipped entirely.
 function scheduleHistogram() {
   const target = histogramTarget();
@@ -18260,7 +18261,7 @@ function scheduleHistogram() {
 async function askHistogram() {
   histogram.timer = 0;
   const target = histogramTarget();
-  if (!target || target.remote || target.waveform || document.body.classList.contains("no-inspector")) return;
+  if (!target || target.remote || target.waveform || target.mpr || document.body.classList.contains("no-inspector")) return;
   if (target.image.info && target.image.info.colour) {
     histogramRefuseColour();
     return;

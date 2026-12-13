@@ -43,6 +43,10 @@ flushes, shuts the write half, and drains a declared body through
 end of stream, the cap or the wait. The busy 503 path goes through the same
 function. Success and keep-alive paths are unchanged.
 
+The equipped Mac test still observed resets after the existing bounded drain. The
+handler now shuts the read half after that drain and before dropping the
+socket. The existing cap, wait and half-close order apply to both refusals.
+
 ## Numbered acceptance inventory
 
 1. A header refusal sent with its body in one write reaches the client whole,

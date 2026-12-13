@@ -6916,6 +6916,63 @@
       "notes": "Filed by the lead on 2026-12-10 while the operator was away, logged in the S52 questions file. Found as a 1 in 20 folder-viewer Rust test flake on Linux, predates S52."
     },
     {
+      "fid": "F-319",
+      "eid": "E38.87",
+      "phase": "P1",
+      "epic": "E38 Showcase viewer",
+      "epic_key": "E38",
+      "story": "Run the decode-worker integration suite in gate test with the decode-worker feature enabled, including the gated remote_independent test target",
+      "sprint": "S53",
+      "weeks": 1,
+      "layer": "Build",
+      "milestone": "M22",
+      "depends_eids": [
+        "E38.12"
+      ],
+      "depends_fids": [
+        "F-202"
+      ],
+      "notes": "S52 handoff item 4a. Prove the test arm executes the feature-gated tests and propagates a failing test exit."
+    },
+    {
+      "fid": "F-320",
+      "eid": "E38.88",
+      "phase": "P1",
+      "epic": "E38 Showcase viewer",
+      "epic_key": "E38",
+      "story": "Use the registered VIDEO_SOURCE_OPTION_KEYS in loadVideo so the option completeness check guards the same keys the entry point accepts",
+      "sprint": "S53",
+      "weeks": 1,
+      "layer": "TS",
+      "milestone": "M22",
+      "depends_eids": [
+        "E4.11"
+      ],
+      "depends_fids": [
+        "F-241"
+      ],
+      "notes": "S52 handoff item 5b. Exercise every registered key and the existing unknown-key refusal through loadVideo."
+    },
+    {
+      "fid": "F-321",
+      "eid": "E38.89",
+      "phase": "P1",
+      "epic": "E38 Showcase viewer",
+      "epic_key": "E38",
+      "story": "Refuse close-preflight when native video is unavailable and the sprint changed native video code, with a clear reason naming the missing equipped evidence",
+      "sprint": "S53",
+      "weeks": 1,
+      "layer": "Build",
+      "milestone": "M22",
+      "depends_eids": [
+        "E38.81"
+      ],
+      "depends_fids": [
+        "F-310"
+      ],
+      "notes": "S52 operator ruling on 2026-12-09. Cover a sprint that changed native video and a sprint that did not."
+    },
+    {
       "fid": "F-311",
       "eid": "E4.16",
       "phase": "P1",

@@ -27,7 +27,9 @@ import type {
   StackDisplay,
   StackEntry,
   StackPixelMap,
+  StackPoint,
   StackView,
+  StackWindow,
 } from "@ocelli/core";
 
 import { useStackPixelMap } from "./useStackPixelMap.js";
@@ -50,9 +52,41 @@ const BOX: CSSProperties = { position: "relative", width: "100%", height: "100%"
 const FILL: CSSProperties = { width: "100%", height: "100%" };
 const LAYER: CSSProperties = { position: "absolute", inset: 0, pointerEvents: "none" };
 
-/** A value key: equal for equal values, whatever the object identity. */
-function valueKey(value: unknown): string {
-  return JSON.stringify(value);
+/** Key actual option values, leaving invalid inputs for the core setter to refuse. */
+function optionKey(value: unknown, fields: Record<string, unknown>): string {
+  if (value === null || typeof value !== "object" || Array.isArray(value) ||
+      Reflect.ownKeys(value).some((key) => !Object.hasOwn(fields, key))) {
+    return "invalid";
+  }
+  return JSON.stringify(Object.values(fields).map((field) => {
+    if (field === null || typeof field === "string" || typeof field === "boolean") return field;
+    if (field === undefined) return ["undefined"];
+    if (typeof field === "number" && Number.isFinite(field)) return Object.is(field, -0) ? ["-0"] : field;
+    return ["invalid"];
+  }));
+}
+
+function stackValueKey(entries: readonly StackEntry[]): string {
+  if (!Array.isArray(entries)) return "invalid";
+  return JSON.stringify(entries.map((entry: StackEntry) => optionKey(entry, {
+    url: entry?.url,
+    frame: entry?.frame,
+  } satisfies Record<keyof StackEntry, unknown>)));
+}
+
+function displayValueKey(display: StackDisplay): string {
+  const window = display?.window;
+  const pan = display?.pan;
+  return optionKey(display, {
+    window: window === null ? null : optionKey(window, {
+      center: window?.center,
+      width: window?.width,
+      fn: window?.fn,
+    } satisfies Record<keyof StackWindow, unknown>),
+    invert: display?.invert,
+    zoom: display?.zoom,
+    pan: optionKey(pan, { x: pan?.x, y: pan?.y } satisfies Record<keyof StackPoint, unknown>),
+  } satisfies Record<keyof StackDisplay, unknown>);
 }
 
 export function OcelliStackView({
@@ -85,12 +119,12 @@ export function OcelliStackView({
     return () => ref?.(null);
   }, [view]);
 
-  const displayKey = valueKey(display);
+  const displayKey = displayValueKey(display);
   useEffect(() => {
     view?.setDisplay(latest.current.display);
   }, [view, displayKey]);
 
-  const entriesKey = valueKey(entries);
+  const entriesKey = stackValueKey(entries);
   useEffect(() => {
     view?.setStack(latest.current.entries);
   }, [view, entriesKey]);

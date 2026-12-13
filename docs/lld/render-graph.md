@@ -637,6 +637,9 @@ The tie the fixture draws, `127.5`, stores 128 under both.
 | `labelmap.wgsl` | the graph's colour format | not needed, it copies an `Rgba8Unorm` texel, `n / 255` |
 | `voi.wgsl` | none | not needed, no entry point, its `f32` output feeds the others |
 | `GRAPH_WGSL` in `graph.rs` | the graph's colour format | quantised, the grey store, the colour-table read and the palette linear blend. The fixed black of a rejected or absent texel is exact |
+| `ORTHO_OVERLAY_WGSL` in `graph.rs` | the graph's colour format | the fragment copies an `Rgba8Unorm` overlay texel. For 8-bit source and destination, fixed-function alpha blending of their byte codes has denominator 255, so it cannot yield a half-integer code |
+| `volume_surface.wgsl` | the surface format | copies the prepared cell texel |
+| `fill_rate.wgsl` | the probe format | the fill-rate shader measures fragment throughput and supplies no viewer pixels |
 
 The fixtures are hand-computed. `fusion_gpu_rounds_an_unorm8_tie_half_up` is
 red on the P400 against the pre-F-315 shader and green after it.
@@ -678,10 +681,9 @@ binary on that host.
 budget holds. `VOLUME_RESIDENCY_BYTES` is 256 MiB of assembled volume and
 `BrickGrid::new` owns the edges, so a whole brick is 2 MiB at eight bits, 512
 KiB at sixteen and 1 MiB at thirty-two, and the budget holds 128, 512 and 256
-of them. `ocelli-wasm` pins the cap to that arithmetic. The cap changes no
-frame on any adapter measured. The default limits' sixteen sampled textures
-compile 14 slots, the M4 Max's Metal device 94, and the P400 drew no ray at
-all. A visible set above the compiled slots is still refused, never drawn as
+of them. `ocelli-wasm` pins the cap to that arithmetic. The measured
+default and M4 Max limits compile 14 and 94 slots, both below the cap.
+The P400 drew no ray before the cap because module creation did not complete. A visible set above the compiled slots is still refused, never drawn as
 a subset. There is no eviction that would draw it in parts, see the brick
 residency paragraph above.
 

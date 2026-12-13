@@ -438,6 +438,11 @@ async function serve(request, response) {
   // F-299 AC14. Under `/csp/` the mounts answer with the target's policy.
   const policy = path.startsWith("/csp/") ? TARGET_CSP : null;
   if (policy !== null) path = path.slice("/csp".length);
+  if (path === "/favicon.ico") {
+    // Headed Chrome requests an icon even when the synthetic page has none.
+    response.writeHead(204).end();
+    return;
+  }
   if (path === "/") {
     response.writeHead(200, { "content-type": "text/html" });
     response.end(HARNESS);

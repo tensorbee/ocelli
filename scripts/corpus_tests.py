@@ -43,12 +43,12 @@ would give that job a green tick having run only the stdlib suite. A developer
 running `bin/ocelli.sh gate --floor` on a machine with no DCMTK still gets the
 skip, which is the behaviour they want.
 
-`scripts/tests/test_corpus_check.py` needs nothing but the standard library,
-so it always runs and can always fail. Only the generator suite has
-prerequisites to be absent.
+`scripts/tests/test_corpus_check.py` needs only the standard library and
+always runs. The video and Part 10 suites need the resolved DICOM
+interpreter. The generator suite also needs the native codec tools.
 
 Usage:
-  uv run scripts/corpus_tests.py                 # run both suites
+  uv run scripts/corpus_tests.py                 # run the corpus tooling suites
   uv run scripts/corpus_tests.py --which         # show the resolved interpreter
 """
 
@@ -247,7 +247,7 @@ def main() -> int:
     failed |= not ok
 
     if interpreter is not None:
-        for pattern in ("test_video_synth.py", "test_video_corpus.py"):
+        for pattern in ("test_video_synth.py", "test_video_corpus.py", "test_target_part10_check.py"):
             ok, verdict = run_suite(interpreter, pattern)
             verdicts.append(verdict)
             failed |= not ok

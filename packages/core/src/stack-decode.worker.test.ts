@@ -352,6 +352,7 @@ describe("F-299, decode_staged's named refusals reach the caller", () => {
       const answer = await reply(1);
       expect(answer.ok).toBe(false);
       expect(answer.refusal).toEqual({ code });
+      expect(frames).toHaveLength(0);
       send(fetchMessage(2, 1, URL_A, 0));
       expect((await reply(2)).ok).toBe(true);
       await vi.waitFor(() => expect(frames).toHaveLength(1));

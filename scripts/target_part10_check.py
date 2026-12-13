@@ -21,7 +21,9 @@ from the file: no URL, no identifier, no header and no byte of the body.
   because a claim about an unreadable body is no claim. Parsed means the file
   meta carries a Transfer Syntax UID that is a valid UID, PS3.10 7.1 Type 1,
   no top-level element was cut short of its declared length, and exactly one
-  of the three pixel elements is present.
+  of the three pixel elements is present. This checks the element values
+  pydicom reads. The reader can ignore trailing bytes and does not validate
+  every byte of a sequence delimiter or deflate terminator.
 
 A route that answers anything but 200, or that could not be reached, prints
 `not observed` with the HTTP status when there is one. The request goes
@@ -55,15 +57,12 @@ target issues, and encoding them here keeps any other value from breaking
 the URL or reaching the output. The frontend's trailing `frame=` is not
 sent, because the target's routes take no frame parameter.
 
-Usage, on the operator's machine with the target running and signed in:
+Usage, on the operator's machine with the target running and signed in.
+Supply `OCELLI_TARGET_COOKIE` in the checker's environment.
 
-  OCELLI_TARGET_COOKIE='<the Cookie header value>' \\
     .venv/bin/python scripts/target_part10_check.py --base http://127.0.0.1:8000 \\
       --study ACC SERIES SOP --refine SOURCE SERIES SOP \\
       --assurance-item CID ITEM INDEX --assurance-series CID SUBJECT INDEX
-
-The cookie is read from the environment and not from an argument, so it is
-not left in the shell history or the process table.
 """
 
 from __future__ import annotations

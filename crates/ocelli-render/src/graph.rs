@@ -1194,10 +1194,10 @@ fn brick_slot_count(limits: &wgpu::Limits) -> u32 {
 /// and can count more, `513 x 513 x 449` at sixteen bits is 648, and a view
 /// of all of them is refused above the cap as it is below 94 today.
 ///
-/// The cap changes no frame on any adapter measured. The default limits'
-/// sixteen sampled textures compile 14 slots and the M4 Max's Metal device 94,
-/// both below it, and the Quadro P400's Vulkan device, which derived 524,286,
-/// never finished building the module, so it drew no ray at all. A visible
+/// The measured default and M4 Max limits compile 14 and 94 slots, both
+/// below the cap. Before the cap the Quadro P400's Vulkan device derived
+/// 524,286 slots and never finished building the module, so it drew no ray.
+/// A visible
 /// set above the compiled slots is still refused with `RayCapacity` by the
 /// worker and `SampledTextureLimit` by the graph, never drawn as a subset.
 /// `ocelli-wasm` pins this value against its budget.

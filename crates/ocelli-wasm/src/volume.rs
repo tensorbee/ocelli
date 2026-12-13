@@ -121,7 +121,7 @@ const NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
 const VOI_LUT_SEQUENCE: Tag = Tag(0x0028, 0x3010);
 /// F-314. Frame VOI LUT Sequence, PS3.6 (0028,9132), the functional group
 /// a VOI LUT Sequence stands in for an enhanced instance, PS3.3
-/// C.7.6.16.2.10.
+/// C.7.6.16.2.10b.
 const FRAME_VOI_LUT: Tag = Tag(0x0028, 0x9132);
 
 /// Why a construct or a stage answer is a refusal.
@@ -9669,7 +9669,7 @@ mod tests {
         voi_lut_sequence: bool,
         /// F-314. Plants a VOI LUT Sequence inside a Shared Functional
         /// Groups Sequence (5200,9229) item's Frame VOI LUT Sequence
-        /// (0028,9132), PS3.3 C.7.6.16.2.10, instead of the top level.
+        /// (0028,9132), PS3.3 C.7.6.16.2.10b, instead of the top level.
         shared_voi_lut_sequence: bool,
         /// F-314. The SOP Class UID (0008,0016) and Media Storage SOP Class
         /// UID (0002,0002).
@@ -9845,7 +9845,12 @@ mod tests {
                 out.extend_from_slice(body);
                 out
             };
-            let frame_voi = item(&el(group, element, "SQ", &[]));
+            // PS3.3 C.11.2.1.1, two entries starting at zero and
+            // stored as 16-bit values. The refusal is for a populated LUT.
+            let descriptor = [2, 0, 0, 0, 16, 0];
+            let mut lut = el(0x0028, 0x3002, "US", &descriptor);
+            lut.extend(el(0x0028, 0x3006, "OW", &[0, 0, 255, 255]));
+            let frame_voi = item(&el(group, element, "SQ", &item(&lut)));
             let shared = item(&el(0x0028, 0x9132, "SQ", &frame_voi));
             file.extend(el(0x5200, 0x9229, "SQ", &shared));
         }

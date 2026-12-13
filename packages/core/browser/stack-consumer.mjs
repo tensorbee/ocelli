@@ -820,6 +820,7 @@ async function devMode(browser, app, host, baseline) {
     stdio: ["ignore", "pipe", "pipe"],
   });
   child = vite;
+  const errors = [];
   let output = "";
   vite.stdout.on("data", (chunk) => (output += chunk));
   vite.stderr.on("data", (chunk) => (output += chunk));
@@ -831,7 +832,6 @@ async function devMode(browser, app, host, baseline) {
     }
     const context = await browser.newContext({ viewport: { width: 640, height: 400 }, deviceScaleFactor: DPR });
     const page = await context.newPage();
-    const errors = [];
     page.on("pageerror", (error) => errors.push(error.message));
     await page.goto(`${base}/app/${query("/files/ct.dcm?_cb=1", "/files/rgb.dcm?_cb=1")}`);
     const one = await waitCount(page, 1, 1);
@@ -849,6 +849,7 @@ async function devMode(browser, app, host, baseline) {
     await context.close();
   } catch (error) {
     console.error(output);
+    if (errors.length > 0) console.error(`Vite dev page errors: ${errors.join("\n")}`);
     throw error;
   } finally {
     vite.kill("SIGTERM");

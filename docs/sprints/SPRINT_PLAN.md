@@ -850,7 +850,7 @@ _S47 to S54, 34 stories, 129 engineer-weeks._
 
 dicom-tools-demo's viewer runs on Ocelli instead of cornerstone-core 2.6.1 with complete feature parity, and @ocelli/wasm, @ocelli/core and @ocelli/react 0.1 publish to npm through /release. Ordered ahead of Phase 1.5 by the operator on 2026-12-02 and replanned at the S51 close on 2026-12-08.
 
-_S52 to S53, 19 stories, 26 engineer-weeks._
+_S52 to S53, 22 stories, 29 engineer-weeks._
 
 #### Sprint S52
 
@@ -878,12 +878,15 @@ _S52 to S53, 19 stories, 26 engineer-weeks._
 
 #### Sprint S53
 
-**Goal**: Trial port of dicom-tools-demo's viewer onto Ocelli: all six viewer sites on four screens at complete functional parity, including the mask editor's rectangles, polygons, curve bands, extend mask and key-slice interpolation, on a new branch from feature/operator-workspace that is never merged or pushed without the operator, First npm release: @ocelli/wasm, @ocelli/core and @ocelli/react 0.1.0 published through /release with the operator's separate go, release notes carrying the oracle evidence and the cornerstone comparison.
+**Goal**: Trial port of dicom-tools-demo's viewer onto Ocelli: all six viewer sites on four screens at complete functional parity, including the mask editor's rectangles, polygons, curve bands, extend mask and key-slice interpolation, on a new branch from feature/operator-workspace that is never merged or pushed without the operator, First npm release: @ocelli/wasm, @ocelli/core and @ocelli/react 0.1.0 published through /release with the operator's separate go, release notes carrying the oracle evidence and the cornerstone comparison, Run the decode-worker integration suite in gate test with the decode-worker feature enabled, including the gated remote_independent test target, Use the registered VIDEO_SOURCE_OPTION_KEYS in loadVideo so the option completeness check guards the same keys the entry point accepts, Refuse close-preflight when native video is unavailable and the sprint changed native video code, with a clear reason naming the missing equipped evidence.
 
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
 | F-307 | E17.14 | Trial port of dicom-tools-demo's viewer onto Ocelli: all six viewer sites on four screens at complete functional parity, including the mask editor's rectangles, polygons, curve bands, extend mask and key-slice interpolation, on a new branch from feature/operator-workspace that is never merged or pushed without the operator | All | 4w |
 | F-308 | E19.17 | First npm release: @ocelli/wasm, @ocelli/core and @ocelli/react 0.1.0 published through /release with the operator's separate go, release notes carrying the oracle evidence and the cornerstone comparison | Build | 1w |
+| F-319 | E38.87 | Run the decode-worker integration suite in gate test with the decode-worker feature enabled, including the gated remote_independent test target | Build | 1w |
+| F-320 | E38.88 | Use the registered VIDEO_SOURCE_OPTION_KEYS in loadVideo so the option completeness check guards the same keys the entry point accepts | TS | 1w |
+| F-321 | E38.89 | Refuse close-preflight when native video is unavailable and the sprint changed native video code, with a clear reason naming the missing equipped evidence | Build | 1w |
 
 #### Sprint S54
 

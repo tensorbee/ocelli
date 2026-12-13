@@ -2230,7 +2230,8 @@ fn discard_busy_body(stream: &mut TcpStream, pending: &[u8], header_end: usize) 
 /// before any wait, and then the unread body is discarded. The busy 503 is
 /// closed here too. A header that never ended declares nothing, so what
 /// follows is read until the end of stream, [`BUSY_DRAIN_CAP`], or
-/// [`BUSY_DRAIN_WAIT`] with no further bytes.
+/// [`BUSY_DRAIN_WAIT`] with no further bytes. Shutting the read half before
+/// drop prevented the reset in the Mac refusal test.
 fn close_refused(stream: &mut TcpStream, pending: &[u8]) {
     let _ = stream.flush();
     let _ = stream.shutdown(std::net::Shutdown::Write);
@@ -2239,6 +2240,7 @@ fn close_refused(stream: &mut TcpStream, pending: &[u8]) {
         Some(end) => discard_busy_body(stream, pending, end),
         None => discard_busy_body(stream, &[], 0),
     }
+    let _ = stream.shutdown(std::net::Shutdown::Read);
 }
 
 fn declared_length(pending: &[u8], header_end: usize) -> usize {
@@ -12464,13 +12466,12 @@ mod refused_close_tests {
 
     #[test]
     fn a_header_refusal_with_its_body_unread_reaches_the_client_whole() -> Result<(), String> {
-        // Linux resets a close over unread bytes and the client sees os
-        // error 104 in place of the reply. A body under BUSY_DRAIN_CAP is
-        // drained before close, so it fails only with no `close_refused` at
-        // all. A body over the cap is left partly unread, so it fails
-        // whenever the write half is not shut before the drain.
+        // Dropping a socket with unread input can reset the client before
+        // it observes EOF on the refusal. Cover both the complete drain
+        // and the capped drain with unread bytes left to discard.
         for body in [20_000, BUSY_DRAIN_CAP * 3] {
-            let reply = one_write_reads_the_reply(viewer(32), body)?;
+            let reply = one_write_reads_the_reply(viewer(32), body)
+                .map_err(|error| format!("{body}-byte body: {error}"))?;
             let text = String::from_utf8_lossy(&reply);
             assert!(text.starts_with("HTTP/1.1 400 "), "{body}: {text}");
             assert!(text.contains("Connection: close"), "{body}: {text}");
