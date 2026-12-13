@@ -248,9 +248,12 @@ smaller profile. After an `equipped` run the gate prints
 the sprint and release profiles reads the run's record from
 `target/viewer-browser/capability-<tree>.json`. The ledger entry, the
 `unavailable=native-video@<host>` trailer field and the sprint run state
-carry it. `close-preflight` prints it and accepts it, and so does
-`/release`. Windows is refused up front by name until F-312 ports the bash
-chain.
+carry it. `/release` accepts it under D-38. `close-preflight` prints it
+and requires equipped-native sprint verification if the sprint diff from
+its merge base with local `main` changes a native video path from F-321.
+Other sprints can close with the named unavailability. An unavailable
+native-video receipt requires a resolvable comparison. Windows is refused
+up front by name until F-312 ports the bash chain.
 
 The standalone `gate viewer-browser` runs the portable browser scope when
 equipped mode is unset. Ubuntu CI runs `gate viewer-browser-hosted` for the
