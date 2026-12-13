@@ -462,8 +462,38 @@ fn preset_index(lut: &ColourLut, chain: &LutChain, display: f32, last: u32, ramp
     if lut.preset_id() == Some(PresetId::Grey) && ramp {
         reference_ramp_index(display, chain.inverts())
     } else {
-        display_index(display, last)
+        display_index(voi_lut_display_byte_value(chain, display), last)
     }
+}
+
+/// F-300. A VOI LUT Sequence's output in display bytes, by DICOM's declared
+/// output range, PS3.3 C.11.2.1.1: the descriptor's third value declares
+/// the range `0 ..= 2^bits - 1`, which [`ocelli_pixel::VoiTransform::output_range`]
+/// carries, and the byte is `round(v * 255 / (2^bits - 1))`, the operator's
+/// answer to F-300's Open question 1. A window chain's range is already the
+/// 0 to 255 display range and is returned unchanged.
+///
+/// The one place a VOI LUT's output is scaled to bytes. `ocelli-pixel`'s
+/// `LutChain` is not normalised, because the GPU path and the local route
+/// read it too.
+///
+/// Exactness. Every entry is an integer at most 65,535, and so is the
+/// presentation stage's reflection `ymax - v`, so `v * 255` is at most
+/// 16,711,425, below 2^24, and is exact in `f32`. The one division then
+/// rounds once. An 8-bit item divides by 255 and returns `v` exactly. A
+/// 16-bit item's quotient is `v / 257`, which is never a half, because
+/// `2v = 257 * (2k + 1)` has an odd right side, and its distance from a
+/// half is at least `1 / 514`, far above one `f32` unit below 256, so
+/// [`display_index`]'s round half up gives the nearest byte.
+fn voi_lut_display_byte_value(chain: &LutChain, display: f32) -> f32 {
+    if chain.voi().lut().is_none() {
+        return display;
+    }
+    let (_, declared_max) = chain.voi().output_range();
+    if declared_max.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+        return display;
+    }
+    display * 255.0 / declared_max
 }
 
 pub(crate) fn linear_byte_ramp(chain: &LutChain) -> bool {
@@ -842,6 +872,53 @@ mod tests {
         let nearest = super::display_index(chain.apply(sample).0, 255);
         let byte = u8::try_from(nearest).unwrap_or(0);
         assert_eq!(channel_byte(&destination, 0), byte);
+    }
+
+    #[test]
+    fn a_sixteen_bit_voi_lut_scales_by_its_declared_range_and_reflects_first() {
+        // F-300, PS3.3 C.11.2.1.1 and C.11.6. A 16-bit VOI LUT item, first
+        // mapped 0, data [0, 1024, 65535], declares the output range 0 to
+        // 2^16 - 1 = 65,535. MONOCHROME2: round(1024 * 255 / 65535) =
+        // round(3.984) = 4 and 65535 -> 255. MONOCHROME1 reflects inside
+        // the declared range first, PS3.3 C.11.6, 65535 - 1024 = 64511, so
+        // round(64511 * 255 / 65535) = round(251.016) = 251, 65535 - 0 ->
+        // 255 and 65535 - 65535 -> 0. Scaling before the reflection would
+        // reflect about 255 and give the same bytes only for an 8-bit item.
+        use ocelli_core::Stored;
+        use ocelli_pixel::{
+            LutChain, LutDescriptor, ModalityTransform, PhotometricInterpretation,
+            PresentationLutEvidence, VoiFunction, VoiTransform,
+        };
+        for (photometric, expected) in [
+            (PhotometricInterpretation::Monochrome2, [0_u8, 4, 255]),
+            (PhotometricInterpretation::Monochrome1, [255, 251, 0]),
+        ] {
+            let item = LutDescriptor::new(3, 0, 16, vec![0.0, 1024.0, 65535.0]);
+            let modality = ModalityTransform::new(None, Some(1.0), Some(0.0));
+            let (Ok(item), Ok(modality)) = (item, modality) else {
+                unreachable!("a legal 16-bit item and the identity rescale");
+            };
+            let voi = VoiTransform::new(Some(item), &[], &[], 0, VoiFunction::Linear, 0.0, 1.0);
+            let Ok(voi) = voi else {
+                unreachable!("an item is always a stage 2");
+            };
+            let chain = LutChain::new(modality, voi, photometric, PresentationLutEvidence::Absent);
+            let Ok(chain) = chain else {
+                unreachable!("a monochrome chain");
+            };
+            let lut = grey_lut(photometric);
+            let mut destination = [ocelli_pixel::Rgb::BLACK; 3];
+            assert!(
+                lut.map_preset_into(
+                    &chain,
+                    &[Stored(0.0), Stored(1.0), Stored(2.0)],
+                    &mut destination
+                )
+                .is_ok()
+            );
+            let bytes = [0, 1, 2].map(|index| channel_byte(&destination, index));
+            assert_eq!(bytes, expected, "{photometric:?}");
+        }
     }
 
     fn grey_lut(photometric: ocelli_pixel::PhotometricInterpretation) -> super::ColourLut {

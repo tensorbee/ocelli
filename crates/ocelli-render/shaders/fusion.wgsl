@@ -1,5 +1,10 @@
 // Two volumes on one plane. Volume B is in front.
-// `lut_chain` and `table_index` are prepended. This file does not re-type them.
+// `lut_chain`, `table_index` and F-315's `unorm8.wgsl` are prepended. This
+// file does not re-type them. On an 8-bit unorm target the colours are carried
+// as display codes, so the `Rgba16Float` window target holds codes, which it
+// stores exactly for every half up to 1024. `fs_fuse` composites those codes
+// and `unorm8_store` rounds the result half up. On a float target both passes
+// carry unit values, as before F-315.
 // The stored plane holds modality values, because the graph pre-applies stage
 // 1 on the CPU when it packs, and the route flag is 0. A texel holds 0 when
 // presence is 0. That texel is not windowed.
@@ -23,11 +28,9 @@ fn windowed_rgb(texel : vec2<i32>) -> vec3<f32> {
     let display = lut_chain(stored);
     if (fusion.use_table == 1u) {
         let index = table_index(display, fusion.last);
-        return textureLoad(colour_lut, vec2<i32>(index, 0), 0).rgb;
+        return unorm8_table(textureLoad(colour_lut, vec2<i32>(index, 0), 0).rgb);
     }
-    let range = voi.ymax - voi.ymin;
-    let unit = select(0.0, (display - voi.ymin) / range, range > 0.0);
-    return vec3<f32>(unit);
+    return vec3<f32>(unorm8_window(display, voi.ymin, voi.ymax));
 }
 
 @vertex
@@ -78,11 +81,11 @@ fn fs_fuse(@builtin(position) at : vec4<f32>) -> @location(0) vec4<f32> {
     let opacity_pet = fusion.opacity_pet;
     let opacity_ct = fusion.opacity_ct;
     if (!pet_on) {
-        return vec4<f32>(ct * opacity_ct, 1.0);
+        return unorm8_store(ct * opacity_ct, 1.0);
     }
     if (!ct_on) {
-        return vec4<f32>(pet * opacity_pet, 1.0);
+        return unorm8_store(pet * opacity_pet, 1.0);
     }
     let out = pet * opacity_pet + ct * opacity_ct * (1.0 - opacity_pet);
-    return vec4<f32>(out, 1.0);
+    return unorm8_store(out, 1.0);
 }

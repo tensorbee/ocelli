@@ -81,6 +81,9 @@ const ICC_LUT = "2.25.203008";
 const ICC_SPACE = "2.25.203009";
 const ICC_LAB = "2.25.203010";
 const PAD_LIMIT = "2.25.203011";
+// F-300. The same padding shape with every stored value 64, so no range
+// window exists and the record keeps window_source 2.
+const PAD_CONSTANT = "2.25.203012";
 const FETCHED = "The remote instance is fetched and validated. Choose Display to show it. The local image is unchanged.";
 const SHOWN = "Showing the remote frame. Local tools are unavailable on it. Show local returns the local image.";
 const IDLE = "The DICOMweb panel is idle.";
@@ -269,13 +272,15 @@ function colourBandImage(uid, profile) {
 // Value, PS3.3
 // C.7.5.1.1.2: a limit alone cannot name a range, so the padding attributes
 // cannot be read and the image's own automatic window is refused. The
-// decode record carries window_source 2 with the no-window disposition and
-// the samples still transfer. Its Modality is CT, the one eligibility the
+// decode record carries window_source 3, the range window over the stored
+// values, and the samples still transfer. The constant twin, every stored
+// value 64, has no range window and records window_source 2 with the
+// no-window disposition. Its Modality is CT, the one eligibility the
 // decode stage's preset catalogue needs, so the staged source publishes
 // the three named presets on both routes, the local process's CT list and
 // the decode stage's stage_presets_json, and the preset case below
 // resolves a preset-chosen cell against the real catalogue.
-function paddingLimitImage(uid) {
+function paddingLimitImage(uid, constant = null) {
   const sop = "1.2.840.10008.5.1.4.1.1.7";
   const meta = Buffer.concat([
     longEl(2, 1, "OB", Buffer.from([0, 1])),
@@ -286,7 +291,7 @@ function paddingLimitImage(uid) {
   ]);
   const groupLength = Buffer.alloc(4); groupLength.writeUInt32LE(meta.length);
   const pixels = Buffer.alloc(150 * 2);
-  for (let value = 0; value < 150; value++) pixels.writeUInt16LE(value, value * 2);
+  for (let value = 0; value < 150; value++) pixels.writeUInt16LE(constant ?? value, value * 2);
   return Buffer.concat([
     Buffer.alloc(128), Buffer.from("DICM"), shortEl(2, 0, "UL", groupLength), meta,
     shortEl(8, 0x16, "UI", text(sop, true)), shortEl(8, 0x18, "UI", text(uid, true)),
@@ -443,8 +448,9 @@ async function assertWorkerSourceAllowlists() {
       assert.ok(!/\bmask:/.test(line), `the decode worker's facts message names no mask field: ${line.trim()}`);
     }
   }
-  assert.ok(renderSource.includes('PORT_FRAME_KEYS = ["kind", "frameId", "buffer", "meta", "mask"]'),
-    "the render worker's port frame allowlist names the mask field");
+  // F-300 adds the VOI LUT item's wire field beside the mask.
+  assert.ok(renderSource.includes('PORT_FRAME_KEYS = ["kind", "frameId", "buffer", "meta", "mask", "voiLut"]'),
+    "the render worker's port frame allowlist names the mask and VOI LUT fields");
   for (const line of renderSource.split("\n")) {
     if (/post\(\{|kind: "facts"/.test(line)) {
       assert.ok(!/\bmask:/.test(line), `the render worker's page relay names no mask field: ${line.trim()}`);
@@ -686,7 +692,8 @@ async function main() {
       { uid: ICC_LUT, part10: colourBandImage(ICC_LUT, iccFixture("lut")) },
       { uid: ICC_SPACE, part10: colourBandImage(ICC_SPACE, minimalIccProfile("CMYK", "XYZ ")) },
       { uid: ICC_LAB, part10: colourBandImage(ICC_LAB, minimalIccProfile("RGB ", "Lab ")) },
-      { uid: PAD_LIMIT, part10: paddingLimitImage(PAD_LIMIT) }] });
+      { uid: PAD_LIMIT, part10: paddingLimitImage(PAD_LIMIT) },
+      { uid: PAD_CONSTANT, part10: paddingLimitImage(PAD_CONSTANT, 64) }] });
   const nativePort = await freePort();
   const proxy = await relay(port, nativePort);
   let viewer, browser;
@@ -929,30 +936,44 @@ async function main() {
     console.log("AC23: lookup-table, unsupported-colour-space and Lab PCS draw device RGB and the panel names each kind");
 
     // -----------------------------------------------------------------
-    // F-202 AC36, the page half of the window_source 2 ruling, over the
-    // padding-unreadable instance three times. Its record carries
-    // window_source 2 with the no-window disposition and the samples still
-    // transfer. Without a window the page refuses with the local route's
-    // own code for it, named in today's decode refusal sentence. With the
-    // request window the displaying cell holds, whether the cell chose an
-    // override or a preset, the page applies it to the transferred samples
-    // the way the local request sends its chosen override window or preset
-    // header, and the bytes are each route's own: the local route quantises
-    // through display_index, nearest with ties up, and the remote route
-    // through its 1024-wide ramp, and at centre 64 width 128 the two
-    // happen to agree on these three points through the C.11.2.1.2 LINEAR
-    // formula: stored 0 sits on the lower bound and draws 0, stored 64
-    // draws 128.503937, which rounds to 129 under both quantizers, and
-    // stored 149 sits past the upper bound and draws 255. At this window the
-    // two quantizers agree on every stored value, which tests/remote_route.rs's
-    // override twin measures over all 150, while the preset case below
-    // differs by one code on some values. The instance declares Rows 15 and Columns 10, the same
-    // shape as remote_route.rs's padding_unreadable_instance, so stored s
-    // sits at column s % 10 of row floor(s / 10), and the read takes
-    // stored 0 at (0, 0), stored 64 at (4, 6) and stored 149 at (9, 14).
+    // F-300 AC3 and AC19. The padding-unreadable instance's own automatic
+    // window refuses, PS3.3 C.7.5.1.1.2, and its record now carries the
+    // range window, window_source 3, centre 74.5 and width 149 over the
+    // stored values 0 to 149, LINEAR_EXACT, C.11.2.1.3.2. The instance
+    // declares Rows 15 and Columns 10, so stored s sits at column s % 10 of
+    // row floor(s / 10), and the read takes stored 0 at (0, 0), stored 64 at
+    // (4, 6) and stored 149 at (9, 14): 0 takes ymin, 64 displays
+    // ((64 - 74.5) / 149 + 0.5) * 255 = 109.53, and the remote route's
+    // 1024-wide ramp takes bin floor(109.53 / 255 * 1024) = 439, and
+    // 439 / 1023 * 255 = 109.43 draws 109, where the nearest byte would be
+    // 110, and 149 draws 255.
     await page.click("#remote-local");
     await state(page, IDLE);
     await page.locator("#remote-list button", { hasText: PAD_LIMIT }).click();
+    await state(page, FETCHED);
+    await page.click("#remote-display");
+    await state(page, SHOWN);
+    assert.equal(await page.evaluate(() => remoteOwner?.publishedFacts?.windowSource), 3,
+      "the refused automatic window records the range window");
+    assert.deepEqual(await remoteGridPixels(page, 10, 15, [[0, 0], [4, 6], [9, 14]]),
+      [0, 109, 255], "the range window draws 0, 109, 255 through the ramp");
+    console.log("F-300 AC19: the padding-unreadable instance draws its range window, 0, 109, 255");
+
+    // F-202 AC36, the page half of the window_source 2 ruling, now over the
+    // constant twin, whose every stored value is 64, so no range window
+    // exists, LINEAR_EXACT needs w > 0, and the record keeps window_source 2
+    // with the no-window disposition while the samples still transfer.
+    // Without a window the page refuses with the local route's own code for
+    // it. With the request window the displaying cell holds, an override or
+    // a preset, the page applies it to the transferred samples. At the
+    // override 64/128 LINEAR, C.11.2.1.2, stored 64 draws 128.503937, which
+    // rounds to 129 under both routes' quantizers. At the Soft tissue
+    // preset 40/400 LINEAR stored 64 draws 143.1579, and the remote route's
+    // 1024-wide ramp takes bin floor(143.1579 / 255 * 1024) = 574, and
+    // 574 / 1023 * 255 = 143.079 draws 143.
+    await page.click("#remote-local");
+    await state(page, IDLE);
+    await page.locator("#remote-list button", { hasText: PAD_CONSTANT }).click();
     await state(page, FETCHED);
     await page.click("#remote-display");
     await state(page, WINDOW_REFUSAL);
@@ -960,58 +981,35 @@ async function main() {
       "the refused frame drew nothing");
     assert.equal(await lastFactsWindowSource(page), 2,
       "the refused record carried window_source 2 to the page");
-    console.log("AC36: without a window the padding-unreadable instance refuses, Code window");
+    console.log("AC36: without a window the constant padding-unreadable instance refuses, Code window");
 
-    // With the request window. The cell's chosen window is the local
-    // request's window, sent as the applied pair, and the frame draws at
-    // it. The block leaves the state it found: the override window is
-    // cleared afterwards, so no later display inherits it.
     await page.evaluate(() => {
       activeViewport().overrideWindow = { center: 64, width: 128, fn: "LINEAR" };
     });
-    await page.locator("#remote-list button", { hasText: PAD_LIMIT }).click();
+    await page.locator("#remote-list button", { hasText: PAD_CONSTANT }).click();
     await state(page, FETCHED);
     await page.click("#remote-display");
     await state(page, SHOWN);
     assert.equal(await page.evaluate(() => remoteOwner?.publishedFacts?.windowSource), 2,
       "the accepted record still carries the refused own window");
     assert.deepEqual(await remoteGridPixels(page, 10, 15, [[0, 0], [4, 6], [9, 14]]),
-      [0, 129, 255], "the request window draws the bytes both routes' quantizers agree on here");
+      [129, 129, 129], "the request window draws stored 64 at 129");
     await page.evaluate(() => { activeViewport().overrideWindow = null; });
-    console.log("AC36: with the cell's request window the transferred samples draw 0, 129, 255, the bytes both routes' quantizers agree on at this window");
+    console.log("AC36: with the cell's request window the constant frame draws 129");
 
-    // With the request window a preset chose, the lead ruling after review
-    // pass 2: the remote route's request window follows the same rule the
-    // local request does, and the bytes are each route's own. The cell's
-    // active preset resolves against the catalogue the decode stage
-    // published for this CT, and the frame draws at the preset's own pair,
-    // centre 40 and width 400 LINEAR, the pair the local request's preset
-    // header names. PS3.3 C.11.2.1.2 LINEAR, y = ((x - (c - 0.5)) / (w - 1)
-    // + 0.5) * 255, gives the continuous display values 102.2556 at stored
-    // 0, 143.1579 at stored 64 and 197.4812 at stored 149. The remote grey
-    // byte then goes through the pinned renderer's 1024-wide ramp,
-    // ocelli-render's reference_ramp_index: bin = floor(display / 255 *
-    // 1024) / 1023 and the byte is round(bin * 255), so 410 gives 102.199
-    // to 102, 574 gives 143.079 to 143 and 793 gives 197.669 to 198. The
-    // local route quantises through display_index instead, nearest with
-    // ties up, and at stored 149 draws 197 where this ramp draws 198, the
-    // one-code divergence tests/remote_route.rs's preset twin measures over
-    // every stored value. The block clears the preset after, so no later
-    // display inherits it. Show local first, because the
-    // override case left its frame displayed and its owner active.
     await page.click("#remote-local");
     await state(page, IDLE);
     await page.evaluate(() => { activeViewport().activePreset = "soft_tissue"; });
-    await page.locator("#remote-list button", { hasText: PAD_LIMIT }).click();
+    await page.locator("#remote-list button", { hasText: PAD_CONSTANT }).click();
     await state(page, FETCHED);
     await page.click("#remote-display");
     await state(page, SHOWN);
     assert.deepEqual(await remoteGridPixels(page, 10, 15, [[0, 0], [4, 6], [9, 14]]),
-      [102, 143, 198], "the preset-chosen cell draws the preset's window, the remote route's ramp bytes");
+      [143, 143, 143], "the preset-chosen cell draws the preset's window, the remote route's ramp byte");
     assert.equal(await page.evaluate(() => remoteOwner?.publishedFacts?.windowSource), 2,
       "the preset case's record still carries the refused own window");
     await page.evaluate(() => { activeViewport().activePreset = null; });
-    console.log("AC36: a preset-chosen cell draws the preset's window remotely, 102, 143, 198, the remote route's ramp bytes");
+    console.log("AC36: a preset-chosen cell draws the preset's window remotely, 143");
 
     // ---------------------------------------------------------------
     // F-202 AC25 and AC26, the real wasm traps. The trap modules are the

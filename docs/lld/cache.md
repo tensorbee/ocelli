@@ -1,7 +1,7 @@
 # Cache
 
-**F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227, F-246, F-248, F-275, F-279, F-203, F-277, F-251, F-257, F-120
-**Last updated:** 2026-12-07
+**F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227, F-246, F-248, F-275, F-279, F-203, F-277, F-251, F-257, F-120, F-302, F-310
+**Last updated:** 2026-12-10
 
 One budget, three tiers, explicit eviction. HLD section 8's sentence, and HLD
 section 20's `Budgeted` trait and `Lru<K, V>`, made into `crates/ocelli-cache`.
@@ -190,6 +190,11 @@ plane. The viewer uses `CacheTier::Decoded`, because the frames are what the
 budget limits. The posted bytes share that budget until the viewer removes
 them with `Lru::remove`. They are not a second cache and they are not
 `CacheTier::Encoded`. No production cache in this crate uses that tier.
+A compare hold, `X-Ocelli-Hold: compare-<n>` on `POST /file` or `POST
+/compare-hold`, keeps an id's posted bytes in the LRU past the decode that
+would retire them, until a compare of that page numbered at or after the
+hold settles. They stay charged to the same budget, and
+`docs/lld/dicom-ingest.md` gives the release rules.
 
 F-203's volume worker is the second external consumer, and it lives in the
 browser rather than in this process. Its residency budget is 256 MiB of
@@ -551,6 +556,16 @@ budget.** The CPU raster reads the session's own sample buffer, and the
 `Lru` has no pin, so a frame both displayed and cached costs 8 bytes per
 sample outside the budget and 4 inside it. A release that removes its
 cached copy leaves it on screen.
+
+**One frame can be released, F-302.** `release_frame(series, instance,
+frame)` removes the entry under that `FrameKey` through `ImageCache::remove`
+and returns 1 when it was held and 0 when it was not, so a repeat changes
+nothing. It emits no `Released` event, since the release is the caller's
+own act, and ends in the band comparison below. The displayed frame stays,
+by the rule above. A stack view's render worker calls it with the key the
+view installed, and its `release` message calls `release_series` for every
+series of every stack it installed, so a view releases what it cached
+without blanking its canvas.
 
 Each insert's events are pushed in the order `ImageCache` returned them,
 then the session compares the pressure band with the last one it reported

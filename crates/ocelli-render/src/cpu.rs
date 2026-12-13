@@ -421,6 +421,32 @@ impl CpuRaster {
         quality: RasterQuality,
         out: &mut [u8],
     ) -> Result<RasterResult, RasterError> {
+        self.raster_color_windowed(
+            view,
+            color,
+            &ColourWindow::initial(),
+            stored,
+            grid,
+            quality,
+            out,
+        )
+    }
+
+    /// [`Self::raster_color_into`] with `window` applied to the prepared
+    /// stage 4 output before the byte sink, through the one map step both
+    /// colour entries share. [`ColourWindow::initial`] is skipped, so that
+    /// window draws exactly what [`Self::raster_color_into`] draws.
+    #[allow(clippy::too_many_arguments)]
+    fn raster_color_windowed(
+        &mut self,
+        view: &View,
+        color: RasterColor<'_>,
+        window: &ColourWindow,
+        stored: &[Stored],
+        grid: RasterGrid,
+        quality: RasterQuality,
+        out: &mut [u8],
+    ) -> Result<RasterResult, RasterError> {
         let RasterGrid { source, target } = grid;
         let transform = match color {
             RasterColor::Unsupported => return Err(RasterError::Unavailable),
@@ -443,7 +469,7 @@ impl CpuRaster {
             return Err(RasterError::Unavailable);
         }
         let map = index_map(view, source)?;
-        self.prepare_color(transform, stored, pixels, columns)?;
+        self.prepare_color(transform, window, stored, pixels, columns)?;
         self.write_color(source, target, &map, out)?;
         Ok(self.finish(target, quality))
     }
@@ -467,10 +493,36 @@ impl CpuRaster {
         quality: RasterQuality,
         out: &mut [u8],
     ) -> Result<RasterResult, RasterError> {
+        self.raster_rgb_windowed_into(view, &ColourWindow::initial(), stored, grid, quality, out)
+    }
+
+    /// [`Self::raster_rgb_into`] through D-29's colour window, F-301.
+    ///
+    /// The stack view shows colour as stored and honours invert, so its
+    /// caller passes the identity pair with the session's invert. `window`
+    /// runs on the prepared stage 4 output in the existing colour scratch,
+    /// before the byte sink, the map step [`Self::raster_color_into`]
+    /// already runs. No new formula and no allocation: the arithmetic is
+    /// [`ColourWindow`]'s, and [`ColourWindow::initial`] is skipped, so
+    /// that window draws exactly what [`Self::raster_rgb_into`] draws.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::raster_rgb_into`].
+    pub fn raster_rgb_windowed_into(
+        &mut self,
+        view: &View,
+        window: &ColourWindow,
+        stored: &[Stored],
+        grid: RasterGrid,
+        quality: RasterQuality,
+        out: &mut [u8],
+    ) -> Result<RasterResult, RasterError> {
         let transform = interleaved_native_rgb()?;
-        self.raster_color_into(
+        self.raster_color_windowed(
             view,
             RasterColor::supported(&transform)?,
+            window,
             stored,
             grid,
             quality,
@@ -795,6 +847,7 @@ impl CpuRaster {
     fn prepare_color(
         &mut self,
         transform: &ColorTransform,
+        window: &ColourWindow,
         stored: &[Stored],
         pixels: usize,
         columns: usize,
@@ -802,13 +855,7 @@ impl CpuRaster {
         let Some(destination) = self.rgb_scratch.get_mut(..pixels) else {
             return Err(RasterError::Extent);
         };
-        map_colour(
-            transform,
-            &ColourWindow::initial(),
-            stored,
-            destination,
-            columns,
-        )
+        map_colour(transform, window, stored, destination, columns)
     }
 
     fn write_mono(

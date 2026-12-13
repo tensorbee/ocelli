@@ -4,6 +4,7 @@ use ocelli_core::{Pt, World};
 use ocelli_viewport::view::f32_from_f64;
 use wgpu::util::DeviceExt;
 
+use crate::graph::{UNORM8_WGSL, unorm8_constant};
 use crate::{SOLID_SURFACE_WGSL, SolidSurfaceCamera};
 
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -66,15 +67,20 @@ impl SolidSurfacePipeline {
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ocelli opaque indexed surface"),
-            source: wgpu::ShaderSource::Wgsl(SOLID_SURFACE_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(format!("{UNORM8_WGSL}{SOLID_SURFACE_WGSL}").into()),
         });
+        let constants = [unorm8_constant(format)];
+        let stage = wgpu::PipelineCompilationOptions {
+            constants: &constants,
+            ..wgpu::PipelineCompilationOptions::default()
+        };
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("ocelli opaque surface depth pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("solid_surface_vertex"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                compilation_options: stage.clone(),
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: 12,
                     step_mode: wgpu::VertexStepMode::Vertex,
@@ -93,7 +99,7 @@ impl SolidSurfacePipeline {
             fragment: Some(wgpu::FragmentState {
                 module: &module,
                 entry_point: Some("solid_surface_fragment"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                compilation_options: stage,
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: None,

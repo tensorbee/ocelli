@@ -18,6 +18,7 @@ mod dicomweb;
 mod display;
 mod link;
 mod measure;
+mod native_video_capability;
 mod preview;
 mod synthetic;
 mod value;
@@ -67,6 +68,7 @@ pub use measure::{
     livewire_frame, measure_frame, parse_livewire_body, parse_spline_body, region_extent_frame,
     spline_frame,
 };
+pub use native_video_capability::{NATIVE_VIDEO_CAPABILITY_SCHEMA, native_video_capability};
 pub use ocelli_geom::SplineType;
 pub use preview::{
     AutoSource, CornerTokens, FRAME_LIST_CAP, FrameFacts, FrameRequest, Preview, PreviewError,

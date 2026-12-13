@@ -13,13 +13,14 @@
 //! Explanation pair by position).
 
 use dicom_core::{PrimitiveValue, VR};
+use ocelli_core::{Modality, Stored};
 use ocelli_dicom::{
     FramePresentationError, MetadataElement, MetadataSet, MultiframeMetadata, Tag, WindowInput,
-    decimal_slots, first_usable_window_index, frame_has_modality_lut_sequence, frame_rescale,
-    frame_voi_function, frame_window_slots, group_has, open_frame, parse_part10, project_metadata,
-    resolved_decimals, resolved_slots, resolved_text,
+    decimal_slots, first_usable_window_index, frame_has_modality_lut_sequence, frame_modality_lut,
+    frame_rescale, frame_voi_function, frame_voi_lut, frame_window_slots, group_has, open_frame,
+    parse_part10, project_metadata, resolved_decimals, resolved_slots, resolved_text,
 };
-use ocelli_pixel::VoiFunction;
+use ocelli_pixel::{ModalityTransform, VoiFunction, VoiTransform};
 
 const NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
 const RESCALE_INTERCEPT: Tag = Tag(0x0028, 0x1052);
@@ -799,4 +800,294 @@ fn concat_bytes(parts: &[&[u8]]) -> Vec<u8> {
         bytes.extend_from_slice(part);
     }
     bytes
+}
+
+const LUT_DESCRIPTOR: Tag = Tag(0x0028, 0x3002);
+const LUT_DATA: Tag = Tag(0x0028, 0x3006);
+const VOI_LUT_SEQUENCE: Tag = Tag(0x0028, 0x3010);
+
+/// One LUT item, PS3.3 C.11.1.1.1 and C.11.2.1.1: the three-value LUT
+/// Descriptor as US words and the LUT Data as US words.
+fn lut_item(descriptor: [u16; 3], data: &[u16]) -> MetadataSet {
+    let mut item = MetadataSet::new();
+    insert(
+        &mut item,
+        LUT_DESCRIPTOR,
+        MetadataElement::from_primitive(
+            VR::US,
+            &PrimitiveValue::U16(descriptor.iter().copied().collect()),
+        ),
+    );
+    insert(
+        &mut item,
+        LUT_DATA,
+        MetadataElement::from_primitive(
+            VR::US,
+            &PrimitiveValue::U16(data.iter().copied().collect()),
+        ),
+    );
+    item
+}
+
+/// The bit patterns of `values` through one stage's `apply`.
+fn drawn(values: &[f32], apply: impl Fn(f32) -> f32) -> Vec<u32> {
+    values.iter().map(|value| bits(apply(*value))).collect()
+}
+
+#[test]
+fn frame_modality_lut_returns_the_item_that_wins_over_rescale() {
+    // PS3.3 C.11.1 and C.11.1.1.1. Frame 0's own Pixel Value
+    // Transformation Sequence carries a Modality LUT Sequence item with
+    // descriptor 4 entries, first mapped 2, 16 bits, data [10, 20, 30, 40],
+    // beside Rescale Slope 2 and Intercept 7, which the sequence overrides.
+    // Stored [0, 2, 3, 5, 7]: 0 is below the first mapped value and takes
+    // the first entry, 10. 2 is entry 0, 10. 3 is entry 1, 20. 5 is entry 3,
+    // the last, 40. 7 is past the last and takes the last entry, 40. The
+    // incumbent's `lut[e]` without subtracting the first mapped value gives
+    // [10, 30, 40, 40, 40]. Frame 1 carries rescale only and has no item.
+    let metadata = enhanced(
+        vec![
+            frame_item(vec![(
+                PIXEL_VALUE_TRANSFORMATION,
+                group_element(vec![
+                    (
+                        MODALITY_LUT_SEQUENCE,
+                        MetadataElement::sequence(vec![lut_item([4, 2, 16], &[10, 20, 30, 40])]),
+                    ),
+                    (RESCALE_SLOPE, text(VR::DS, "2")),
+                    (RESCALE_INTERCEPT, text(VR::DS, "7")),
+                ]),
+            )]),
+            frame_item(vec![rescale_group(Some("1"), Some("0"))]),
+        ],
+        None,
+    );
+    let multi = require(MultiframeMetadata::new(&metadata));
+    let Some(lut) = require(frame_modality_lut(&multi, 0, false)) else {
+        unreachable!("frame 0 carries a Modality LUT Sequence item")
+    };
+    assert_eq!(lut.values(), &[10.0, 20.0, 30.0, 40.0]);
+    let modality = require(ModalityTransform::new(Some(lut), Some(2.0), Some(7.0)));
+    assert_eq!(
+        drawn(&[0.0, 2.0, 3.0, 5.0, 7.0], |x| modality.apply(Stored(x)).0),
+        drawn(&[10.0, 10.0, 20.0, 40.0, 40.0], |x| x)
+    );
+    assert_eq!(require(frame_modality_lut(&multi, 1, false)), None);
+}
+
+#[test]
+fn frame_modality_lut_reads_the_first_mapped_value_by_pixel_representation() {
+    // PS3.3 C.11.1.1.1: the descriptor's second value is US or SS as Pixel
+    // Representation is 0 or 1. Raw 0xFFFE is -2 signed and 65534 unsigned.
+    // Data [10, 20, 30, 40]. Signed: stored -1 is entry 1, 20. Unsigned:
+    // stored -1 is below 65534 and takes the first entry, 10.
+    let mut metadata = enhanced(vec![frame_item(vec![])], None);
+    insert(
+        &mut metadata,
+        MODALITY_LUT_SEQUENCE,
+        MetadataElement::sequence(vec![lut_item([4, 0xFFFE, 16], &[10, 20, 30, 40])]),
+    );
+    let multi = require(MultiframeMetadata::new(&metadata));
+    for (signed, expected) in [(true, 20.0_f32), (false, 10.0_f32)] {
+        let lut = require(frame_modality_lut(&multi, 0, signed));
+        let modality = require(ModalityTransform::new(lut, None, None));
+        assert_eq!(bits(modality.apply(Stored(-1.0)).0), bits(expected));
+    }
+}
+
+#[test]
+fn frame_voi_lut_reads_the_first_mapped_value_by_the_voi_input() {
+    // PS3.3 C.11.2.1.1: the VOI LUT Descriptor's second value is SS when the
+    // VOI input, the modality output, can be negative. Frame 0 stores
+    // unsigned pixels with Rescale Intercept -1024, so the input can be
+    // negative and raw 0xFFFE is -2. Descriptor 4 entries, 8 bits, data
+    // [0, 85, 170, 255]. Modality [-3, -2, -1, 0, 1, 2]: -3 is below the
+    // first mapped value, 0. -2 is entry 0, 0. -1 entry 1, 85. 0 entry 2,
+    // 170. 1 entry 3, 255. 2 is past the last, 255. The frame also carries
+    // a window pair, which the item governs over, `open_frame`'s rule.
+    //
+    // Frame 1 has rescale 1 and 0 over unsigned pixels, so the input is not
+    // negative and the same raw word is 65534: modality -1 is below it and
+    // draws the first entry, 0, and 65535 is entry 1, 85.
+    let voi_group = || {
+        (
+            FRAME_VOI_LUT_SEQUENCE,
+            group_element(vec![
+                (
+                    VOI_LUT_SEQUENCE,
+                    MetadataElement::sequence(vec![lut_item([4, 0xFFFE, 8], &[0, 85, 170, 255])]),
+                ),
+                (WINDOW_CENTER, text(VR::DS, "40")),
+                (WINDOW_WIDTH, text(VR::DS, "400")),
+            ]),
+        )
+    };
+    let metadata = enhanced(
+        vec![
+            frame_item(vec![rescale_group(Some("1"), Some("-1024")), voi_group()]),
+            frame_item(vec![rescale_group(Some("1"), Some("0")), voi_group()]),
+            frame_item(vec![rescale_group(Some("1"), Some("-1024"))]),
+        ],
+        None,
+    );
+    let multi = require(MultiframeMetadata::new(&metadata));
+    let voi_of = |lut| {
+        require(VoiTransform::new(
+            Some(lut),
+            &[],
+            &[],
+            0,
+            VoiFunction::Linear,
+            0.0,
+            255.0,
+        ))
+    };
+
+    let Some(lut) = require(frame_voi_lut(&multi, 0, false)) else {
+        unreachable!("frame 0 carries a VOI LUT Sequence item")
+    };
+    let voi = voi_of(lut);
+    assert_eq!(
+        drawn(&[-3.0, -2.0, -1.0, 0.0, 1.0, 2.0], |x| voi
+            .apply(Modality(x))
+            .0),
+        drawn(&[0.0, 0.0, 85.0, 170.0, 255.0, 255.0], |x| x)
+    );
+
+    let Some(lut) = require(frame_voi_lut(&multi, 1, false)) else {
+        unreachable!("frame 1 carries a VOI LUT Sequence item")
+    };
+    let voi = voi_of(lut);
+    assert_eq!(
+        drawn(&[-1.0, 65535.0], |x| voi.apply(Modality(x)).0),
+        drawn(&[0.0, 85.0], |x| x)
+    );
+
+    assert_eq!(require(frame_voi_lut(&multi, 2, false)), None);
+}
+
+#[test]
+fn an_unusable_lut_item_is_an_attribute_refusal() {
+    // PS3.3 C.11.1.1.1 and C.11.2.1.1. A present sequence with no item, an
+    // item without its LUT Data, and a descriptor declaring 12 bits per
+    // entry, outside the 8 or 16 the two sections allow, are refused and
+    // never read as an absent LUT.
+    let cases = [
+        MetadataElement::sequence(vec![]),
+        MetadataElement::sequence(vec![{
+            let mut item = MetadataSet::new();
+            insert(
+                &mut item,
+                LUT_DESCRIPTOR,
+                MetadataElement::from_primitive(
+                    VR::US,
+                    &PrimitiveValue::U16([2_u16, 0, 8].into_iter().collect()),
+                ),
+            );
+            item
+        }]),
+        MetadataElement::sequence(vec![lut_item([2, 0, 12], &[0, 1])]),
+    ];
+    for sequence in cases {
+        let mut modality = enhanced(vec![frame_item(vec![])], None);
+        insert(&mut modality, MODALITY_LUT_SEQUENCE, sequence.clone());
+        let multi = require(MultiframeMetadata::new(&modality));
+        assert_eq!(
+            frame_modality_lut(&multi, 0, false),
+            Err(FramePresentationError::Attribute)
+        );
+
+        let mut voi = enhanced(vec![frame_item(vec![])], None);
+        insert(&mut voi, VOI_LUT_SEQUENCE, sequence);
+        let multi = require(MultiframeMetadata::new(&voi));
+        assert_eq!(
+            frame_voi_lut(&multi, 0, false),
+            Err(FramePresentationError::Attribute)
+        );
+    }
+}
+
+#[test]
+fn a_zero_length_lut_sequence_in_a_part10_file_is_refused() {
+    // PS3.3 C.11.1 and C.11.2: Modality LUT Sequence and VOI LUT Sequence
+    // are Type 1C, so a present one carries an item. A zero-length SQ
+    // element in a real Explicit VR Little Endian file is a present sequence
+    // with no item, and both resolvers refuse it as `open_frame` does,
+    // rather than reading it as absent and falling through to rescale or a
+    // window pair.
+    let mut data = require(image_pixels("MONOCHROME2"));
+    data.extend(require(long_le((0x0028, 0x3000), *b"SQ", &[])));
+    data.extend(require(long_le((0x0028, 0x3010), *b"SQ", &[])));
+    let parsed = require(parse_part10(&require(part10(data))));
+    let metadata = require(project_metadata(&parsed));
+    let multi = require(MultiframeMetadata::new(&metadata));
+    assert_eq!(
+        frame_modality_lut(&multi, 0, false),
+        Err(FramePresentationError::Attribute)
+    );
+    assert_eq!(
+        frame_voi_lut(&multi, 0, false),
+        Err(FramePresentationError::Attribute)
+    );
+    assert!(matches!(
+        open_frame(&parsed, 0),
+        Err(ocelli_dicom::FrameOpenError::Attribute {
+            group: 0x0028,
+            element: 0x3000
+        })
+    ));
+}
+
+#[test]
+fn frame_voi_lut_selects_the_first_item() {
+    // PS3.3 C.11.2.1.2.2 lets a VOI LUT Sequence carry several items as
+    // alternative views, and `open_frame` applies the first. Two items, both
+    // 4 entries from 0 at 8 bits, data [0, 85, 170, 255] then
+    // [255, 170, 85, 0]: modality 1 draws 85 from the first and 170 from the
+    // second.
+    let mut metadata = enhanced(vec![frame_item(vec![])], None);
+    insert(
+        &mut metadata,
+        VOI_LUT_SEQUENCE,
+        MetadataElement::sequence(vec![
+            lut_item([4, 0, 8], &[0, 85, 170, 255]),
+            lut_item([4, 0, 8], &[255, 170, 85, 0]),
+        ]),
+    );
+    let multi = require(MultiframeMetadata::new(&metadata));
+    let Some(lut) = require(frame_voi_lut(&multi, 0, false)) else {
+        unreachable!("the frame carries a VOI LUT Sequence")
+    };
+    assert_eq!(lut.values(), &[0.0, 85.0, 170.0, 255.0]);
+}
+
+#[test]
+fn frame_voi_lut_without_rescale_follows_pixel_representation() {
+    // PS3.3 C.11.2.1.1: with no rescale the VOI input is the stored value,
+    // so the descriptor's second value is SS when Pixel Representation is 1
+    // and US when it is 0. Raw 0xFFFE, data [0, 85, 170, 255] at 8 bits.
+    // Signed: first mapped -2, modality -1 is entry 1, 85. Unsigned: first
+    // mapped 65534, modality -1 is below it and draws the first entry, 0.
+    let mut metadata = enhanced(vec![frame_item(vec![])], None);
+    insert(
+        &mut metadata,
+        VOI_LUT_SEQUENCE,
+        MetadataElement::sequence(vec![lut_item([4, 0xFFFE, 8], &[0, 85, 170, 255])]),
+    );
+    let multi = require(MultiframeMetadata::new(&metadata));
+    for (signed, expected) in [(true, 85.0_f32), (false, 0.0_f32)] {
+        let Some(lut) = require(frame_voi_lut(&multi, 0, signed)) else {
+            unreachable!("the frame carries a VOI LUT Sequence")
+        };
+        let voi = require(VoiTransform::new(
+            Some(lut),
+            &[],
+            &[],
+            0,
+            VoiFunction::Linear,
+            0.0,
+            255.0,
+        ));
+        assert_eq!(bits(voi.apply(Modality(-1.0)).0), bits(expected));
+    }
 }

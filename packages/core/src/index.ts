@@ -282,6 +282,7 @@ export type { ElementSeam, SeamEvent } from "./seam.js";
 
 export {
   frameResident,
+  releaseFrame,
   releaseSeries,
   releaseStudy,
   requestFramePressure,
@@ -305,6 +306,38 @@ export {
   threadingEscalation,
 } from "./pool.js";
 export type { DecodePool, WorkerHandle } from "./pool.js";
+
+// F-300. The packaged stack workers and the facts record they carry. The
+// render worker start and the per-view connection are internal, F-301's.
+export { FRAME_FACTS_BYTES, readFrameFacts } from "./frame-facts.js";
+export type { FrameFacts, FrameKind, FrameWindow, FrameWindowSource } from "./frame-facts.js";
+export { INCUMBENT_PET_WINDOW, openStackDecodePool } from "./stack-workers.js";
+export type {
+  DefaultWindowRule,
+  FetchRefusal,
+  FrameSource,
+  PercentileWindowRule,
+  StackDecodePool,
+  StackFetchOptions,
+  StackModuleUrls,
+  StackWorkerOptions,
+} from "./stack-workers.js";
+
+// F-301. A stack drawn into the caller's element, on the CPU route.
+export { createStackView } from "./stack-view.js";
+// F-305. The overlay surface: one map snapshot and its two pure helpers.
+export { elementToImage, imageToElement } from "./stack-view.js";
+export type {
+  ShowResult,
+  StackAffine,
+  StackDisplay,
+  StackEntry,
+  StackPixelMap,
+  StackPoint,
+  StackView,
+  StackViewOptions,
+  StackWindow,
+} from "./stack-view.js";
 
 export { certifyRow } from "./matrix.js";
 export type { MatrixInput, MatrixObservation, MatrixStatus, MatrixTier } from "./matrix.js";

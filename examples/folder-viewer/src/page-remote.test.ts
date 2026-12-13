@@ -32,7 +32,7 @@ const FACTS = {
 const LIFECYCLE = ["remoteTestTrapArm", "remoteWaveformView", "remoteLayoutWaveform", "remoteSendWaveformResize", "remoteCanvasFault", "remoteWaveformRefusalCode", "remoteImageRefusalCode", "remoteWaveformInput", "remoteWaveformPoint", "remoteClearWaveformPoints", "remoteClearWaveformInput", "remoteQueueWaveform", "remoteWaveformResult", "remoteWaveformText", "remoteWaveformScale", "remoteWaveformWheel", "remoteWaveformReadout", "remoteWaveformDown", "remoteWaveformMove", "remoteWaveformUp","pixelDelta","remoteWaveformKeys", "remoteWaveformMetadata", "remoteWaveformRelay", "remoteWaveformRefused", "remoteSendWaveformView","positionRemotePanel", "remoteOwns", "remoteLocalAction", "remotePrepareActivation", "remoteSyncViewportChrome", "remoteDeferred", "remoteNextRpcId", "remoteSyncActions",
   "remotePairEnsure", "remotePost", "remotePairWire", "remoteStillOwner", "remoteFailOwner", "remoteDisplay",
   "remoteParsePresets", "remoteCatalogue", "remoteSyncPresets", "remoteChoosePreset", "remoteNormalizeWindow", "remoteWindowCandidate", "chooseRow", "typingTarget", "oneToOneView", "togglePlay", "remoteStageReply", "remoteStageRender", "remoteRenderStageReply", "remoteSelectFrame", "remoteStepFrame", "remoteScheduleBatch", "remoteFrameCurrent", "remoteRecoverIntent", "remoteShowFrame", "remoteShowReply",
-  "remoteDecodeRefusal", "remoteFactsRelay", "remoteWindowFromFacts", "requestWindowChoice", "remoteRequestWindow", "remoteIccNotice", "remoteIccKindName", "remoteInitialPresentation", "remoteReplayView", "remoteViewAction", "remoteViewReady",
+  "remoteDecodeRefusal", "remoteFactsRelay", "remoteVoiLutActive", "remoteRefuseVoiLut", "remoteWindowFromFacts", "requestWindowChoice", "remoteRequestWindow", "remoteIccNotice", "remoteIccKindName", "remoteInitialPresentation", "remoteReplayView", "remoteViewAction", "remoteViewReady",
   "remoteEndGesture", "remoteLostPointerCapture", "remoteVisibilityChanged", "remotePointerCurrent", "remotePointerPoint", "remoteZoomAt", "remotePointerDown", "remotePointerMove", "onPointerDown", "onPointerMove", "onPointerUp", "beginSegGesture", "moveSegGesture", "endSegGesture", "hideSegCursor", "cancelSegGesture", "pointerMode", "setTool", "viewportAt", "pointReadout",
   "remoteNextChoice", "remoteQueueBatch", "remoteQueueMaskFlag", "remoteFlushBatch", "remoteSettle", "remoteSettleReply", "showRemoteFrame", "fitView", "resetView", "zoomCentre",
   // F-246. The selector's remote trial path and its refusal handling.
@@ -475,7 +475,9 @@ async function published(overrides: Record<string, unknown> = {}) {
   for (const callback of h.raf.splice(0)) callback();
   expect(pair.render.kinds()).toEqual(["stage", "commands", "show", "commands"]);
   const expected = { ...FACTS, ...(overrides.fixtureFacts as Partial<typeof FACTS> | undefined) };
-  expect((h.context.remoteOwner as Record<string, unknown>).remoteWindow).toEqual(expected.kind !== 0 ? null
+  // F-300. A VOI LUT item's record (window source 5) carries no window,
+  // so like a colour record its owner holds none.
+  expect((h.context.remoteOwner as Record<string, unknown>).remoteWindow).toEqual(expected.kind !== 0 || expected.windowSource === 5 ? null
     : { center: expected.windowCenter, width: expected.windowWidth, fn: ["linear", "linear_exact", "sigmoid"][expected.windowFn] });
   acknowledgePresentation({ pair });
   expect(pair.render.kinds()).toEqual(["stage", "commands", "show", "commands", "settle"]);
@@ -1580,6 +1582,27 @@ describe("remote navigation UI and refusals", () => {
     expect(run.h.state.textContent).toBe("The remote frame facts are unusable.");
   });
 
+  it.each([
+    ["a window width", { windowSource: 5, windowCenter: 0, windowWidth: 400 }],
+    ["a window centre", { windowSource: 5, windowCenter: 40, windowWidth: 0 }],
+    ["colour", { windowSource: 5, windowCenter: 0, windowWidth: 0, kind: 1 }],
+  ])("rejects a VOI LUT record carrying %s without publishing, F-300", async (_name, forged) => {
+    // F-300. A code 5 record is monochrome with no window, the contract
+    // both workers check, so forged facts that break it are unusable.
+    const run = await published({ fixtureFrames: 2 });
+    run.h.call("remoteSelectFrame", run.vp, 1);
+    selectBeforeShow(run.h, run.pair);
+    const show = lastRemoteMessage(run.pair.render, "show");
+    run.pair.render.deliver({ kind: "status", id: show.id, ok: true, resident: false, generation: 7, intent: 6, frame: 1 });
+    const before = run.pair.render.messages.length;
+    run.pair.render.deliver({ kind: "facts", id: show.id, generation: 7, intent: 6, frame: 1,
+      facts: { ...FACTS, frames: 2, windowIndex: 0xffffffff, ...forged } });
+    for (const callback of run.h.raf.splice(0)) callback();
+    expect(run.pair.render.messages.length).toBe(before);
+    expect((run.h.context.remoteOwner as Record<string, unknown>).publishedFrame).toBe(0);
+    expect(run.h.state.textContent).toBe("The remote frame facts are unusable.");
+  });
+
   it("refuses an oversized staged extent and releases the generation actually acquired", async () => {
     const built = fullHarness();
     const work = built.h.call<Promise<boolean>>("remoteDisplay");
@@ -2203,7 +2226,7 @@ it("resets a reused worker source after accepted rotation/flips while same-sourc
 
 
 function replayGold(values: { rotation?: number; fitRotation?: number; flipH?: boolean; flipV?: boolean;
-  zoom?: number; panX?: number; panY?: number; centre?: number; invert?: "identity" | "inverse"; colour?: boolean; width?: number; fn?: "linear" | "linear_exact" | "sigmoid"; preset?: "bone" | "lung" | "soft_tissue"; columns?: number; rows?: number } = {}): Uint8Array {
+  zoom?: number; panX?: number; panY?: number; centre?: number; invert?: "identity" | "inverse"; colour?: boolean; voiLut?: boolean; width?: number; fn?: "linear" | "linear_exact" | "sigmoid"; preset?: "bone" | "lung" | "soft_tissue"; columns?: number; rows?: number } = {}): Uint8Array {
   return packCommands(1, [
     { kind: "Rotate", radians: values.fitRotation ?? 0 },
     { kind: "FlipHorizontal", enabled: values.flipH ?? false }, { kind: "FlipVertical", enabled: values.flipV ?? false },
@@ -2211,7 +2234,8 @@ function replayGold(values: { rotation?: number; fitRotation?: number; flipH?: b
     { kind: "Rotate", radians: values.rotation ?? 0 }, { kind: "Zoom", factor: values.zoom ?? 1 },
     { kind: "Pan", x: values.panX ?? 0, y: values.panY ?? 0 },
     ...(values.colour ? [] : [
-      ...(values.preset ? [{ kind: "ApplyPreset" as const, preset: values.preset }]
+      // F-300. A VOI LUT frame's batches carry no window command.
+      ...(values.voiLut ? [] : values.preset ? [{ kind: "ApplyPreset" as const, preset: values.preset }]
         : [{ kind: "SetWindow" as const, centre: values.centre ?? 40, width: values.width ?? 400, function: values.fn ?? "linear" as const }]),
       { kind: "SetInvert" as const, invert: values.invert ?? "identity" },
     ]),
@@ -2921,6 +2945,70 @@ describe("remote source windows, catalogue and named refusals", () => {
     click(run, "invert"); expect(run.h.state.textContent).toBe("Colour invert is unavailable on the remote frame.");
     expect(remoteRows(run).hidden).toBe(true); expect(run.h.raf).toHaveLength(0);
     expect(run.pair.render.messages.length).toBe(count); expect(run.pair.decode.messages.length).toBe(decodes);
+  });
+
+  it("refuses window controls by name on a VOI LUT frame and still zooms, F-300", async () => {
+    // F-300 AC9's record: window source 5. The folder viewer draws the VOI
+    // LUT Sequence item rather than a pair beside it, an alternative PS3.3
+    // C.11.2.1.2.2 permits, so the record carries no window and the
+    // session refuses a window command while the table is installed.
+    const run = await published({ fixtureFacts: { windowSource: 5, windowCenter: 0, windowWidth: 0, windowIndex: 0xffffffff },
+      window: { devicePixelRatio: 1, innerHeight: 800 } });
+    domOf(run.vp).cell.getBoundingClientRect = () => ({ left: 100, top: 50, width: 800, height: 600, right: 900, bottom: 650 });
+    // The first presentation carries the camera and invert, no SetWindow.
+    expect(new Uint8Array(lastRemoteMessage(run.pair.render, "commands").buffer as ArrayBuffer))
+      .toEqual(replayGold({ voiLut: true }));
+    const ACTIVE = "The remote frame draws through its own VOI LUT, so window and preset changes are unavailable on it. Code voi-lut-active.";
+    const count = run.pair.render.messages.length, decodes = run.pair.decode.messages.length;
+    click(run, "tool-wl"); expect(run.h.state.textContent).toBe(ACTIVE);
+    run.h.state.textContent = "";
+    run.h.context.activeProfile = "scroll-left";
+    run.h.call("onPointerDown", pointerEvent({ button: 1, clientX: 200, clientY: 200 }));
+    expect(run.h.context.drag).toBeNull(); expect(run.h.state.textContent).toBe(ACTIVE);
+    run.h.state.textContent = "";
+    run.h.call("onKey", { key: "1", preventDefault: vi.fn() }); expect(run.h.state.textContent).toBe(ACTIVE);
+    run.h.state.textContent = "";
+    expect(run.h.call("remoteChooseWindow", run.vp, { override: { center: 0, width: 10, fn: "linear" } })).toBe(false);
+    expect(run.h.state.textContent).toBe(ACTIVE);
+    run.h.state.textContent = "";
+    expect(run.h.call("remoteChooseWindow", run.vp, { preset: "bone" })).toBe(false);
+    expect(run.h.state.textContent).toBe(ACTIVE);
+    expect(run.h.raf).toHaveLength(0);
+    expect(run.pair.render.messages.length).toBe(count); expect(run.pair.decode.messages.length).toBe(decodes);
+    // The camera still moves: the Ctrl-wheel zoom of the DPR test above,
+    // with no window command in its batch.
+    const owner = run.h.context.remoteOwner as { camera: { zoom: number; panX: number; panY: number } };
+    Object.assign(owner.camera, { zoom: 2, panX: 10, panY: -20 });
+    run.h.context.pixelDelta = (e: { deltaY: number }) => e.deltaY;
+    run.h.call("onWheel", { ctrlKey: true, deltaX: 0, deltaY: -Math.log(1.5) / 0.01, clientX: 700, clientY: 350, preventDefault: vi.fn() });
+    expect(flushCamera(run)).toEqual(replayGold({ voiLut: true, zoom: 3, panX: -35, panY: -30 }));
+  });
+
+  it("steps a windowed frame to a VOI LUT frame of the same multiframe with no window in the replay, F-300", async () => {
+    // remote.rs resolves the VOI LUT item per frame, so frame 0 may carry
+    // the pair 40/400 and frame 1 an item. The window frame 0 set on the
+    // owner must not ride frame 1's first replay, because the session
+    // refuses a SetWindow while the item's table is installed.
+    const run = await published({ fixtureFrames: 2 });
+    const owner = run.h.context.remoteOwner as Record<string, unknown>;
+    expect(owner.remoteWindow).toEqual({ center: 40, width: 400, fn: "linear" });
+    run.h.call("remoteSelectFrame", run.vp, 1);
+    selectBeforeShow(run.h, run.pair);
+    const show = lastRemoteMessage(run.pair.render, "show");
+    run.pair.render.deliver({ kind: "status", id: show.id, ok: true, resident: false, generation: 7, intent: 6, frame: 1 });
+    run.pair.render.deliver({ kind: "facts", id: show.id, generation: 7, intent: 6, frame: 1,
+      facts: { ...FACTS, frames: 2, windowSource: 5, windowCenter: 0, windowWidth: 0, windowIndex: 0xffffffff } });
+    for (const callback of run.h.raf.splice(0)) callback();
+    expect(new Uint8Array(lastRemoteMessage(run.pair.render, "commands").buffer as ArrayBuffer))
+      .toEqual(replayGold({ voiLut: true }));
+    expect(owner.remoteWindow).toBeNull();
+    // Publish frame 1, then zoom: a later camera replay reads the owner's
+    // window, so it must carry none either.
+    acknowledgePresentation(run);
+    const settle = lastRemoteMessage(run.pair.render, "settle");
+    run.pair.render.deliver({ kind: "status", id: settle.id, ok: true, published: 1, generation: 7, intent: 6 });
+    run.h.call("remoteViewAction", run.vp, "zoom", 2);
+    expect(flushCamera(run)).toEqual(replayGold({ voiLut: true, zoom: 2 }));
   });
 
   it("names actual one-to-one and cine button/key refusals without local play or camera mutations", async () => {

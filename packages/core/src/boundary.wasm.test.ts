@@ -32,6 +32,7 @@ import {
   frameResident,
   INVERT_BYTE,
   OcelliError,
+  releaseFrame,
   releaseSeries,
   RING_EVENT_KIND,
   sessionBulkSink,
@@ -120,6 +121,7 @@ interface BuiltExports {
     rows: number,
   ): number;
   release_series(series: bigint): number;
+  release_frame(series: bigint, instance: number, frame: number): number;
   request_frame_pressure(): number;
   content_id(ticket: number, len: number, uidLen: number, tsLen: number): bigint | undefined;
   [name: string]: unknown;
@@ -226,6 +228,7 @@ async function loadModule(): Promise<BuiltExports> {
     frame_resident: glue.frame_resident,
     show_resident: glue.show_resident,
     release_series: glue.release_series,
+    release_frame: glue.release_frame,
     request_frame_pressure: glue.request_frame_pressure,
     content_id: glue.content_id,
     // F-246. The Result<(), String> exports throw through the wrapped names,
@@ -1102,7 +1105,10 @@ describe("wasm session boundary", () => {
     // truncated to u32 at any export collides these with their low halves
     // and fails a step below.
     const wasm = await loadModule();
-    const series = 0x1_0000_0005n;
+    // F-302 review pass 1, S1. The series is above 2^53, so a series sent
+    // through a Number at any export rounds to an even neighbour and names
+    // nothing held.
+    const series = 0x20_0000_0000_0005n;
     const first = 0x1_0000_0001n;
     const second = 0x1_0000_0002n;
     const third = 0x1_0000_0003n;
@@ -1209,6 +1215,40 @@ describe("wasm session boundary", () => {
     // Put the removed entry back so the release below has three frames of
     // the series again, and drain the crossings along the way. The
     // selection is already index 1.
+    writeFrame(wasm, sink, frame, {
+      viewport: 1,
+      columns: 512,
+      rows: 512,
+      generation: 0,
+      stackIndex: 1,
+      stackEpoch: epoch,
+      content: second,
+    });
+    drainRing(wasm.drain_events());
+
+    // F-302 AC1 to AC3 on the built module. Indices 1 to 3 hold 3,145,728
+    // of 3,145,728, which is Critical. Releasing the displayed index 1
+    // leaves 2,097,152, which is Elevated because 10 * 2,097,152 =
+    // 20,971,520 < 9 * 3,145,728 = 28,311,552 and 2 * 2,097,152 >=
+    // 3,145,728, so the one crossing pushes one cache.pressure and no
+    // cache.released. A repeat is false and pushes nothing. The
+    // full-width series reaches the export whole, so its low half and its
+    // f64 rounding name nothing held.
+    expect(releaseFrame(wasm, { series: 5n, instance: 1, frame: 0 })).toBe(false);
+    expect(
+      releaseFrame(wasm, { series: BigInt(Number(series)), instance: 1, frame: 0 }),
+    ).toBe(false);
+    expect(releaseFrame(wasm, { series, instance: 1, frame: 0 })).toBe(true);
+    const single = drainRing(wasm.drain_events());
+    expect(single.events.map((raw) => decodeNamedEvent(raw)?.name)).toEqual(["cache.pressure"]);
+    expect(
+      frameResident(wasm, { index: 1, epoch, content: second, columns: 512, rows: 512 }),
+    ).toBe(false);
+    expect(
+      frameResident(wasm, { index: 2, epoch, content: third, columns: 512, rows: 512 }),
+    ).toBe(true);
+    expect(releaseFrame(wasm, { series, instance: 1, frame: 0 })).toBe(false);
+    expect(drainRing(wasm.drain_events()).events).toEqual([]);
     writeFrame(wasm, sink, frame, {
       viewport: 1,
       columns: 512,

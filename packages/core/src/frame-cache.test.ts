@@ -9,8 +9,10 @@
  */
 import { describe, expect, it } from "vitest";
 
+import type { StackFrameKey } from "./bulk.js";
 import {
   frameResident,
+  releaseFrame,
   releaseSeries,
   releaseStudy,
   requestFramePressure,
@@ -54,6 +56,10 @@ function stub(overrides: Partial<FrameCacheExports> = {}): Recorded {
       calls.push(`release_series ${series}`);
       return series === 5n ? 3 : 1;
     },
+    release_frame(series: bigint, instance: number, frame: number): number {
+      calls.push(`release_frame ${series} ${instance} ${frame}`);
+      return instance === 1 ? 1 : 0;
+    },
     request_frame_pressure(): number {
       calls.push("request_frame_pressure");
       return 1;
@@ -74,6 +80,10 @@ function codeOf(drive: () => unknown): string {
   }
   return "no refusal";
 }
+
+// Above 2^53, so a series that went through a Number on its way to the
+// export would round to an even neighbour and read back differently.
+const FRAME_KEY: StackFrameKey = { series: 0x20_0000_0000_0001n, instance: 1, frame: 0 };
 
 const REQUEST: ResidentFrameRequest = {
   index: 1,
@@ -121,6 +131,18 @@ describe("frame cache calls", () => {
     expect(wasm.calls).toEqual(["release_series 4294967301"]);
   });
 
+  it("releases one frame and maps the export's answer to a boolean", () => {
+    // F-302 AC4. The u64 series above 2^53 reaches the export whole, and
+    // the export's 1 and 0 are true and false.
+    const wasm = stub();
+    expect(releaseFrame(wasm, FRAME_KEY)).toBe(true);
+    expect(releaseFrame(wasm, { ...FRAME_KEY, instance: 2, frame: 3 })).toBe(false);
+    expect(wasm.calls).toEqual([
+      "release_frame 9007199254740993 1 0",
+      "release_frame 9007199254740993 2 3",
+    ]);
+  });
+
   it("releases a study once per series and sums the counts", () => {
     // F-231 AC14. Duplicates are skipped, so 5n is called once and the
     // counts of 5n and 6n are summed: 3 + 1.
@@ -147,6 +169,14 @@ describe("frame cache calls", () => {
       (wasm) => releaseSeries(wasm, 2n ** 64n),
       (wasm) => releaseSeries(wasm, -1n),
       (wasm) => releaseStudy(wasm, [1n, 2n ** 64n]),
+      (wasm) => releaseFrame(wasm, { ...FRAME_KEY, series: -1n }),
+      (wasm) => releaseFrame(wasm, { ...FRAME_KEY, series: 2n ** 64n }),
+      (wasm) => releaseFrame(wasm, { ...FRAME_KEY, series: 5 as unknown as bigint }),
+      (wasm) => releaseFrame(wasm, { ...FRAME_KEY, instance: 1.5 }),
+      (wasm) => releaseFrame(wasm, { ...FRAME_KEY, instance: -1 }),
+      (wasm) => releaseFrame(wasm, { ...FRAME_KEY, instance: 2 ** 32 }),
+      (wasm) => releaseFrame(wasm, { ...FRAME_KEY, frame: -1 }),
+      (wasm) => releaseFrame(wasm, { ...FRAME_KEY, frame: 2 ** 32 }),
     ];
     for (const drive of cases) {
       const wasm = stub();
@@ -160,11 +190,17 @@ describe("frame cache calls", () => {
     const refused = { ...REQUEST, series: 1n } as unknown as ResidentFrameRequest;
     expect(codeOf(() => frameResident(wasm, refused))).toBe("UnknownOption");
     expect(wasm.calls).toEqual([]);
+    const extra = { ...FRAME_KEY, index: 1 } as unknown as StackFrameKey;
+    expect(codeOf(() => releaseFrame(wasm, extra))).toBe("UnknownOption");
+    expect(wasm.calls).toEqual([]);
   });
 
   it("refuses a request that is not an object", () => {
     const wasm = stub();
     expect(codeOf(() => showResident(wasm, 7 as unknown as ResidentFrameRequest))).toBe(
+      "InvalidOptions",
+    );
+    expect(codeOf(() => releaseFrame(wasm, null as unknown as StackFrameKey))).toBe(
       "InvalidOptions",
     );
     expect(wasm.calls).toEqual([]);

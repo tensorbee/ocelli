@@ -35,10 +35,11 @@ const RESCALE_SLOPE: Tag = Tag(0x0028, 0x1053);
 const VOI_LUT_FUNCTION: Tag = Tag(0x0028, 0x1056);
 const LOSSY_IMAGE_COMPRESSION: Tag = Tag(0x0028, 0x2110);
 const BURNED_IN_ANNOTATION: Tag = Tag(0x0028, 0x0301);
-const MODALITY_LUT_SEQUENCE: Tag = Tag(0x0028, 0x3000);
+pub(crate) const MODALITY_LUT_SEQUENCE: Tag = Tag(0x0028, 0x3000);
+const SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
 const LUT_DESCRIPTOR: Tag = Tag(0x0028, 0x3002);
 const LUT_DATA: Tag = Tag(0x0028, 0x3006);
-const VOI_LUT_SEQUENCE: Tag = Tag(0x0028, 0x3010);
+pub(crate) const VOI_LUT_SEQUENCE: Tag = Tag(0x0028, 0x3010);
 const PRESENTATION_LUT_SEQUENCE: Tag = Tag(0x2050, 0x0010);
 const PRESENTATION_LUT_SHAPE: Tag = Tag(0x2050, 0x0020);
 const PIXEL_VALUE_TRANSFORMATION: Tag = Tag(0x0028, 0x9145);
@@ -848,13 +849,7 @@ fn modality_of(
     frame: usize,
     signed: bool,
 ) -> Result<ModalityTransform, FrameOpenError> {
-    let lut = optional_lut(
-        multi,
-        frame,
-        PIXEL_VALUE_TRANSFORMATION,
-        MODALITY_LUT_SEQUENCE,
-        signed,
-    )?;
+    let lut = modality_lut_item(multi, frame, signed)?;
     let slope = optional_decimals(multi, frame, PIXEL_VALUE_TRANSFORMATION, RESCALE_SLOPE)?;
     let intercept = optional_decimals(multi, frame, PIXEL_VALUE_TRANSFORMATION, RESCALE_INTERCEPT)?;
     let slope = one_decimal(slope, RESCALE_SLOPE)?;
@@ -881,11 +876,93 @@ fn rescale_or_identity(
     }
 }
 
-fn window_of(
+/// The frame's Modality LUT Sequence item, PS3.3 C.11.1 and C.11.1.1.1.
+///
+/// The one reading of the item that [`open_frame`] and the public
+/// `frame_modality_lut` share. `signed` is Pixel Representation 1: the
+/// descriptor's second value is US or SS as the stored pixels are, PS3.3
+/// C.11.1.1.1. The first item is the one read, as the module holds one item.
+/// `Ok(None)` when the sequence is absent, or present with no value at all
+/// (`MetadataValue::Empty`). The sequence is Type 1C, PS3.3 C.11.1, so a
+/// present sequence with no item, which is how a zero-length SQ element in
+/// a Part 10 file parses, refuses with [`FrameOpenError::Attribute`].
+pub(crate) fn modality_lut_item(
     multi: &MultiframeMetadata<'_>,
     frame: usize,
     signed: bool,
-) -> Result<WindowInput, FrameOpenError> {
+) -> Result<Option<LutDescriptor>, FrameOpenError> {
+    let Some((element, _)) = modality_lut_element(multi, frame)? else {
+        return Ok(None);
+    };
+    lut_of_element(element, MODALITY_LUT_SEQUENCE, signed)
+}
+
+/// The SOP classes whose Modality LUT Sequence is not applied, F-314 and
+/// deviation D-39: X-Ray Angiographic, X-Ray Radiofluoroscopic, Enhanced XA
+/// and Enhanced XRF Image Storage.
+///
+/// PS3.3 A.14.3, Table A.14-1, requires the XA Modality LUT module only
+/// when Pixel Intensity Relationship is LOG, and PS3.3 C.8.7.1.1.2 says that
+/// table scales the stored values back to values proportional to X-ray beam
+/// intensity, a quantitative space, so the stored values are the display
+/// ones. Enhanced XA, PS3.3 Table A.47-2, has no Pixel Value Transformation
+/// functional group, and PS3.3 C.7.6.16.2.13.1 keeps its Pixel Intensity
+/// Relationship LUT out of the display pipeline. cornerstone3D 5.8.2 skips
+/// only the first and the last of these.
+const MODALITY_LUT_SKIPPED_CLASSES: [&str; 4] = [
+    "1.2.840.10008.5.1.4.1.1.12.1",
+    "1.2.840.10008.5.1.4.1.1.12.2",
+    "1.2.840.10008.5.1.4.1.1.12.1.1",
+    "1.2.840.10008.5.1.4.1.1.12.2.1",
+];
+
+/// Whether the instance's SOP Class UID (0008,0016) is one of
+/// [`MODALITY_LUT_SKIPPED_CLASSES`]. An absent, empty or multi-valued UID is
+/// not, and the sequence applies as PS3.3 C.11.1 gives it.
+fn modality_lut_skipped(metadata: &MetadataSet) -> bool {
+    metadata
+        .get(SOP_CLASS_UID)
+        .and_then(MetadataElement::semantic_text)
+        .is_some_and(|values| match values.as_slice() {
+            [class] => MODALITY_LUT_SKIPPED_CLASSES.contains(class),
+            _ => false,
+        })
+}
+
+/// The frame's VOI LUT Sequence item, PS3.3 C.11.2 and C.11.2.1.1.
+///
+/// The one reading of the item that [`open_frame`] and the public
+/// `frame_voi_lut` share, including the signedness of the descriptor's
+/// second value, which follows the VOI input and not the stored pixels:
+/// [`voi_input_is_signed`] over the frame's rescale and Modality LUT
+/// Sequence. `signed` is Pixel Representation 1. The first item is the one
+/// selected, as `open_frame` selects it. `Ok(None)` when the sequence is
+/// absent, or present with no value at all (`MetadataValue::Empty`). The
+/// sequence is Type 1C, PS3.3 C.11.2, so a present sequence with no item,
+/// which is how a zero-length SQ element in a Part 10 file parses, refuses
+/// with [`FrameOpenError::Attribute`].
+pub(crate) fn voi_lut_item(
+    multi: &MultiframeMetadata<'_>,
+    frame: usize,
+    signed: bool,
+) -> Result<Option<LutDescriptor>, FrameOpenError> {
+    let second_is_signed = voi_second_is_signed(multi, frame, signed)?;
+    optional_lut(
+        multi,
+        frame,
+        FRAME_VOI_LUT,
+        VOI_LUT_SEQUENCE,
+        second_is_signed,
+    )
+}
+
+/// Whether the frame's VOI LUT descriptor second value reads as SS, the
+/// one rule [`voi_lut_item`] and [`voi_lut_item_key`] share.
+fn voi_second_is_signed(
+    multi: &MultiframeMetadata<'_>,
+    frame: usize,
+    signed: bool,
+) -> Result<bool, FrameOpenError> {
     let slope = one_decimal(
         optional_decimals(multi, frame, PIXEL_VALUE_TRANSFORMATION, RESCALE_SLOPE)?,
         RESCALE_SLOPE,
@@ -894,20 +971,82 @@ fn window_of(
         optional_decimals(multi, frame, PIXEL_VALUE_TRANSFORMATION, RESCALE_INTERCEPT)?,
         RESCALE_INTERCEPT,
     )?;
-    let modality_lut = has_sequence(
+    let modality_lut = match modality_lut_element(multi, frame)? {
+        None => false,
+        Some((element, _)) => sequence_present(element, MODALITY_LUT_SEQUENCE)?,
+    };
+    Ok(voi_input_is_signed(signed, modality_lut, slope, intercept))
+}
+
+/// The Modality LUT Sequence element [`modality_lut_item`] reads for
+/// `frame`, F-300, without reading its table, and whether it recurs: a
+/// Shared Functional Groups or top-level element is the same element for
+/// every frame that falls back to it, a per-frame item is one frame's own.
+///
+/// The one resolver every reader of the sequence goes through. F-314: `None`
+/// for an instance of [`MODALITY_LUT_SKIPPED_CLASSES`], wherever the
+/// sequence stands and whatever it holds, so stage 1 is its rescale or the
+/// identity, PS3.3 C.11.1, on every route.
+pub(crate) fn modality_lut_element<'a>(
+    multi: &'a MultiframeMetadata<'a>,
+    frame: usize,
+) -> Result<Option<(&'a MetadataElement, bool)>, FrameOpenError> {
+    if modality_lut_skipped(multi.metadata()) {
+        return Ok(None);
+    }
+    resolved_recurring(
         multi,
         frame,
         PIXEL_VALUE_TRANSFORMATION,
         MODALITY_LUT_SEQUENCE,
-    )?;
-    let second_is_signed = voi_input_is_signed(signed, modality_lut, slope, intercept);
-    if let Some(lut) = optional_lut(
-        multi,
-        frame,
-        FRAME_VOI_LUT,
-        VOI_LUT_SEQUENCE,
-        second_is_signed,
-    )? {
+    )
+}
+
+/// The VOI LUT Sequence element [`voi_lut_item`] reads for `frame`, the
+/// descriptor signedness it reads it with, and whether it recurs, as
+/// [`modality_lut_element`], F-300, without reading its table.
+pub(crate) fn voi_lut_element<'a>(
+    multi: &'a MultiframeMetadata<'a>,
+    frame: usize,
+    signed: bool,
+) -> Result<Option<(&'a MetadataElement, bool, bool)>, FrameOpenError> {
+    let Some((element, recurs)) =
+        resolved_recurring(multi, frame, FRAME_VOI_LUT, VOI_LUT_SEQUENCE)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((
+        element,
+        voi_second_is_signed(multi, frame, signed)?,
+        recurs,
+    )))
+}
+
+/// [`resolved`], with whether the element is shared by every frame that
+/// resolves to it rather than one frame's own item.
+fn resolved_recurring<'a>(
+    multi: &'a MultiframeMetadata<'a>,
+    frame: usize,
+    group: Tag,
+    attribute_tag: Tag,
+) -> Result<Option<(&'a MetadataElement, bool)>, FrameOpenError> {
+    match multi.resolve(frame, group, attribute_tag, TopLevelFallback::Allowed) {
+        Ok(value) => Ok(value.map(|resolved| {
+            (
+                resolved.element(),
+                !matches!(resolved.source(), crate::FunctionalGroupSource::PerFrame(_)),
+            )
+        })),
+        Err(error) => Err(map_multi(error)),
+    }
+}
+
+fn window_of(
+    multi: &MultiframeMetadata<'_>,
+    frame: usize,
+    signed: bool,
+) -> Result<WindowInput, FrameOpenError> {
+    if let Some(lut) = voi_lut_item(multi, frame, signed)? {
         let voi = VoiTransform::new(
             Some(lut),
             &[],
@@ -1286,6 +1425,16 @@ fn optional_lut(
     let Some(element) = resolved(multi, frame, group, sequence_tag)? else {
         return Ok(None);
     };
+    lut_of_element(element, sequence_tag, signed)
+}
+
+/// The first item of a present LUT Sequence `element` read as a table, or
+/// `None` for an element with no value, the reading [`optional_lut`] makes.
+pub(crate) fn lut_of_element(
+    element: &MetadataElement,
+    sequence_tag: Tag,
+    signed: bool,
+) -> Result<Option<LutDescriptor>, FrameOpenError> {
     match element.value() {
         MetadataValue::Empty => Ok(None),
         MetadataValue::Sequence(items) => {
@@ -1302,15 +1451,23 @@ fn optional_lut(
     }
 }
 
-fn has_sequence(
-    multi: &MultiframeMetadata<'_>,
-    frame: usize,
-    group: Tag,
-    sequence_tag: Tag,
-) -> Result<bool, FrameOpenError> {
-    let Some(element) = resolved(multi, frame, group, sequence_tag)? else {
-        return Ok(false);
+/// The LUT Data values in a LUT Sequence element's first item, read without
+/// building the table, F-300. `None` when the element is not that shape,
+/// which the full reading then refuses by name.
+pub(crate) fn lut_data(element: &MetadataElement) -> Option<&[u16]> {
+    let MetadataValue::Sequence(items) = element.value() else {
+        return None;
     };
+    match items.first()?.get(LUT_DATA)?.value() {
+        MetadataValue::Unsigned16(values) => Some(values),
+        _ => None,
+    }
+}
+
+/// Whether a present LUT Sequence element holds an item. A zero-length
+/// element is absent, a sequence with no item refuses, PS3.3 C.11.1 and
+/// C.11.2 make both Type 1C.
+fn sequence_present(element: &MetadataElement, sequence_tag: Tag) -> Result<bool, FrameOpenError> {
     match element.value() {
         MetadataValue::Empty => Ok(false),
         MetadataValue::Sequence(items) if items.is_empty() => Err(attribute(sequence_tag)),

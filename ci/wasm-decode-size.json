@@ -1,27 +1,34 @@
 {
-  "bytes": 2429812,
-  "gzip_bytes": 1040926,
+  "bytes": 2557924,
+  "gzip_bytes": 1099838,
   "gzip_level": 9,
   "tolerance": 0.05,
-  "note": "Recorded measurement, not a guess. Re-baselined with --accept-decode-size, which writes this file and nothing else. Cause: F-247 integration on 2026-11-26. F-247's remote half adds the presentation mask builder to the decode module: the overlay plane reader and the display shutter, PresentationMask construction and its wire encode, the CIELab to linear sRGB conversion for a colour shutter presentation value, and the two exports mask_ptr and mask_len. A names-kept twiggy diff against the S49 tip attributes all of the growth to that builder. The raw growth over 2415967 is within the record's 5 percent tolerance. The module still links no wgpu, Naga or ocelli-render, which scripts/decode_graph_check.py enforces. The gzip figure is measured at compression level 9 and both ceilings are the recorded figure times 1 + tolerance. The record is stale when a rebuilt pkg-decode module's raw bytes no longer equal the recorded bytes. The gate never refuses a stale record, and this accept path is the record's only writer.",
-  "artifact_sha256": "f67ad69894f14788c2354739f9fde4c1fac87870f49cb52226c68310f97fac29",
+  "note": "Recorded measurement, not a guess. Re-baselined with --accept-decode-size, which writes this file and nothing else. Cause: S52 sprint end on 2026-12-10, the operator's one-off ruling of 2026-12-09 to re-baseline the decode module once at the end of S52 to its measured size with the growth attributed per feature. Measured on Linux x86_64 at 69eee1f1, rustc 1.97.1, wasm-pack 0.15.0, wasm-opt 125. The S51 tip f8524c79 measured 2541172 raw on the same host, so the previous record of 2429812 had been stale since F-247 and S52 grew the module by 16752 bytes raw. Per first-parent commit, each built and measured: F-299 Part 10 by URL, remote Part 10 staging and instance identity, +2623 at 0df8ccab. F-302 single-frame eviction, 0 at 7672a206. F-300 slices A and B, range window and frame LUT resolvers, 0 at 7389ca33 because nothing exported them yet. F-300 slices C and D, the LUT wire, VOI LUT display and the exports set_window_rules, stage_modality, voi_lut_ptr and voi_lut_len, +10931 at a27a0849. F-303 slice 1, percentile window in ocelli-pixel, -146 at 43169be2. F-303 slice 2, the PET percentile window on the decode route, +3076 at 2f699813. F-314, the XA and XRF Modality LUT skip and the volume route's VOI LUT refusal, +268 at 64d68005. The sum is 16752. The module still links no wgpu, Naga or ocelli-render. The gzip figure is measured at compression level 9 and both ceilings are the recorded figure times 1 + tolerance. The record is stale when a rebuilt pkg-decode module's raw bytes no longer equal the recorded bytes. The gate never refuses a stale record, and this accept path is the record's only writer.",
+  "artifact_sha256": "6cb702f24dccf892f0cb6c38e006b39956f3785d4bac10dd29eada8598765803",
   "rebaselined": {
-    "from": 2415967,
-    "to": 2429812,
-    "delta": 13845,
-    "delta_fraction": 0.0057,
-    "cause": "F-247 integration on 2026-11-26. F-247's remote half adds the presentation mask builder to the decode module: the overlay plane reader and the display shutter, PresentationMask construction and its wire encode, the CIELab to linear sRGB conversion for a colour shutter presentation value, and the two exports mask_ptr and mask_len. A names-kept twiggy diff against the S49 tip attributes all of the growth to that builder. The raw growth over 2415967 is within the record's 5 percent tolerance. The module still links no wgpu, Naga or ocelli-render, which scripts/decode_graph_check.py enforces.",
+    "from": 2429812,
+    "to": 2557924,
+    "delta": 128112,
+    "delta_fraction": 0.0527,
+    "cause": "S52 sprint end on 2026-12-10, the operator's one-off ruling of 2026-12-09 to re-baseline the decode module once at the end of S52 to its measured size with the growth attributed per feature. Measured on Linux x86_64 at 69eee1f1, rustc 1.97.1, wasm-pack 0.15.0, wasm-opt 125. The S51 tip f8524c79 measured 2541172 raw on the same host, so the previous record of 2429812 had been stale since F-247 and S52 grew the module by 16752 bytes raw. Per first-parent commit, each built and measured: F-299 Part 10 by URL, remote Part 10 staging and instance identity, +2623 at 0df8ccab. F-302 single-frame eviction, 0 at 7672a206. F-300 slices A and B, range window and frame LUT resolvers, 0 at 7389ca33 because nothing exported them yet. F-300 slices C and D, the LUT wire, VOI LUT display and the exports set_window_rules, stage_modality, voi_lut_ptr and voi_lut_len, +10931 at a27a0849. F-303 slice 1, percentile window in ocelli-pixel, -146 at 43169be2. F-303 slice 2, the PET percentile window on the decode route, +3076 at 2f699813. F-314, the XA and XRF Modality LUT skip and the volume route's VOI LUT refusal, +268 at 64d68005. The sum is 16752. The module still links no wgpu, Naga or ocelli-render.",
     "previous": {
-      "from": 2410896,
-      "to": 2415967,
-      "delta": 5071,
-      "delta_fraction": 0.0021,
-      "cause": "F-202 integration on 2026-11-25. The record had no gzip -9 figure, so it was incomplete under D9 and AC11, and this accept completes it. The decode module is measured as built with F-202's remote route slices L, S, R1 and R2 on the S49 tip: the remote route's padding pass-through and the shared decode helpers. The raw growth over 2410896 is within the record's 5 percent tolerance. The module still links no wgpu, Naga or ocelli-render, which scripts/decode_graph_check.py enforces.",
-      "completion": "the outgoing record carried no gzip figure measured at compression level 9, so this accept completed it: the measured figure and its level are recorded beside the raw bytes",
+      "from": 2415967,
+      "to": 2429812,
+      "delta": 13845,
+      "delta_fraction": 0.0057,
+      "cause": "F-247 integration on 2026-11-26. F-247's remote half adds the presentation mask builder to the decode module: the overlay plane reader and the display shutter, PresentationMask construction and its wire encode, the CIELab to linear sRGB conversion for a colour shutter presentation value, and the two exports mask_ptr and mask_len. A names-kept twiggy diff against the S49 tip attributes all of the growth to that builder. The raw growth over 2415967 is within the record's 5 percent tolerance. The module still links no wgpu, Naga or ocelli-render, which scripts/decode_graph_check.py enforces.",
       "previous": {
-        "bytes": 2410896,
-        "tolerance": 0.05,
-        "note": "F-249 remote metadata decode-worker release module measured by bin/ocelli.sh wasm-decode on 2026-11-21 as crates/ocelli-wasm/pkg-decode/ocelli_wasm_bg.wasm, 1032615 bytes gzip -9. Deliberate re-baseline approved by the operator on 2026-11-21 under F-249's decision D9 and AC14, after the remote slice's review closed, not a tolerance change. The cause is F-249's metadata walk in the decode module: the exports metadata, metadata_ptr and release_metadata and the ocelli-dicom metadata row walker they link, 206661 bytes above F-202's record of 2204235 measured on 2026-11-20 for F-202's approved decode-worker edges. The module still does not link wgpu, Naga or ocelli-render, which scripts/decode_graph_check.py enforces. This file is not the render budget."
+        "from": 2410896,
+        "to": 2415967,
+        "delta": 5071,
+        "delta_fraction": 0.0021,
+        "cause": "F-202 integration on 2026-11-25. The record had no gzip -9 figure, so it was incomplete under D9 and AC11, and this accept completes it. The decode module is measured as built with F-202's remote route slices L, S, R1 and R2 on the S49 tip: the remote route's padding pass-through and the shared decode helpers. The raw growth over 2410896 is within the record's 5 percent tolerance. The module still links no wgpu, Naga or ocelli-render, which scripts/decode_graph_check.py enforces.",
+        "completion": "the outgoing record carried no gzip figure measured at compression level 9, so this accept completed it: the measured figure and its level are recorded beside the raw bytes",
+        "previous": {
+          "bytes": 2410896,
+          "tolerance": 0.05,
+          "note": "F-249 remote metadata decode-worker release module measured by bin/ocelli.sh wasm-decode on 2026-11-21 as crates/ocelli-wasm/pkg-decode/ocelli_wasm_bg.wasm, 1032615 bytes gzip -9. Deliberate re-baseline approved by the operator on 2026-11-21 under F-249's decision D9 and AC14, after the remote slice's review closed, not a tolerance change. The cause is F-249's metadata walk in the decode module: the exports metadata, metadata_ptr and release_metadata and the ocelli-dicom metadata row walker they link, 206661 bytes above F-202's record of 2204235 measured on 2026-11-20 for F-202's approved decode-worker edges. The module still does not link wgpu, Naga or ocelli-render, which scripts/decode_graph_check.py enforces. This file is not the render budget."
+        }
       }
     }
   }

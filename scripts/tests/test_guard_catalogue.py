@@ -412,6 +412,7 @@ class CatalogueIsWellFormed(unittest.TestCase):
             [
                 "test_guard_catalogue.py",
                 "test_sprint_workflow.py",
+                "test_verify_ledger.py",
                 "test_gen_sprint_plan.py",
                 "test_guard_readers.py",
                 "test_staged_readers.py",

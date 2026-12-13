@@ -20,5 +20,6 @@ fn solid_surface_vertex(@location(0) vertex: vec3<f32>) -> @builtin(position) ve
 
 @fragment
 fn solid_surface_fragment() -> @location(0) vec4<f32> {
-    return vec4<f32>(surface.linear_colour.rgb, 1.0);
+    // F-315. `unorm8.wgsl` is prepended and rounds an 8-bit unorm tie half up.
+    return unorm8_store(unorm8_unit(surface.linear_colour.rgb), 1.0);
 }

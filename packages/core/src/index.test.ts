@@ -37,6 +37,7 @@ const PUBLISHED: readonly string[] = [
   "writeStack",
   // ./frame-cache.js, F-231
   "frameResident",
+  "releaseFrame",
   "releaseSeries",
   "releaseStudy",
   "requestFramePressure",
@@ -222,6 +223,17 @@ const PUBLISHED: readonly string[] = [
   "MAX_DECODE_WORKERS",
   "openDecodePool",
   "threadingEscalation",
+  // ./frame-facts.js and ./stack-workers.js, F-300
+  "FRAME_FACTS_BYTES",
+  "readFrameFacts",
+  "openStackDecodePool",
+  // ./stack-workers.js, F-303
+  "INCUMBENT_PET_WINDOW",
+  // ./stack-view.js, F-301
+  "createStackView",
+  // ./stack-view.js, F-305
+  "elementToImage",
+  "imageToElement",
   // ./matrix.js, F-114
   "certifyRow",
   // ./startup.js, F-111

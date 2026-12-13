@@ -128,6 +128,11 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(equipped[:-1], portable)
         self.assertEqual(equipped[-1]["invocation"], commands.NATIVE_CASE)
         self.assertEqual(equipped[-1]["observation"], "unverified")
+        # F-310. An equipped host without a native backend registers the
+        # portable commands alone, never the native Scrubber.
+        self.assertEqual(commands.inventory(self.repo, commands.EQUIPPED_NO_NATIVE), portable)
+        with self.assertRaisesRegex(ValueError, "unknown viewer browser profile"):
+            commands.inventory(self.repo, "equipped-any")
         with self.assertRaisesRegex(ValueError, "equipped-only registration"):
             self.actual_inventory(f"  node {SCRIPT} &&\n{line}")
         with self.assertRaisesRegex(ValueError, "equipped-only registration"):

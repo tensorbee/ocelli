@@ -1553,9 +1553,11 @@ const SVGNS = "http://www.w3.org/2000/svg";
 // here runs and the query flags are inert on every code path whatever the
 // query string carries. Each flag is consumed the first time it is used.
 // The volume flag is D8's, the F-202 pair's armed-only shape carried to the
-// volume worker's spawn.
+// volume worker's spawn. F-313's flag shortens SEG_STALE_WAIT_MS, so a
+// browser test reaches the bound without a 30 second hold.
 const REMOTE_TEST_FLAG_NAMES = ["ocelli-test-trap-decode", "ocelli-test-trap-render",
-  "ocelli-test-wrong-uid", "ocelli-test-probe-adapter", "ocelli-test-trap-volume"];
+  "ocelli-test-wrong-uid", "ocelli-test-probe-adapter", "ocelli-test-trap-volume",
+  "ocelli-test-seg-stale-wait"];
 if (window.__ocelliTestArming === true) {
   const asked = new URLSearchParams(window.location.search);
   window.__ocelliTestFlags = REMOTE_TEST_FLAG_NAMES.filter((name) => asked.has(name));
@@ -1957,6 +1959,14 @@ const segEditUnavailable = new Set();
 const editorialUndo = [];
 const editorialRedo = [];
 let segEditJob = null;
+// F-313. The longest a viewport's draw waits for an in-flight edit after a
+// seg-stale refusal. No existing page timeout bounds a native round trip,
+// so this one is the edit's own. Past it the refusal is shown by name. The
+// armed test flag alone shortens it, and an unarmed page always waits 30 s.
+const SEG_STALE_WAIT_MS = remoteTestTrapArm("ocelli-test-seg-stale-wait") === true ? 1000 : 30000;
+// F-313. The seg-stale refusal the pump last wrote to the editor notice, so
+// a later accepted paint of that viewport under another key clears it.
+let segStaleNotice = null;
 let segEditGesture = null;
 let segEditToken = 0;
 let seriesList = [];
@@ -4125,7 +4135,11 @@ function remoteFactsRelay(pair, reply) {
     || !Number.isInteger(facts.windowFn) || facts.windowFn < 0 || facts.windowFn > 2
     // Native RGB may carry the zero-width "no window applied" disposition.
     // Mono still requires its usable window, and RGB never creates one.
-    || (facts.kind === 0 && facts.windowSource !== 2 && !remoteWindowFromFacts(facts))) {
+    // F-300. A VOI LUT item's record (window source 5) is monochrome with
+    // no window, because its table governs stage 2 in the render session.
+    || (facts.windowSource === 5 && (facts.kind !== 0 || facts.windowCenter !== 0 || facts.windowWidth !== 0))
+    || (facts.kind === 0 && facts.windowSource !== 2 && facts.windowSource !== 5
+      && !remoteWindowFromFacts(facts))) {
     remoteFailOwner(owner, pair, "The remote frame facts are unusable.");
     return;
   }
@@ -4145,6 +4159,11 @@ function remoteFactsRelay(pair, reply) {
     }
     owner.remoteWindow = requested;
   }
+  // F-300. The item's table is stage 2, so no window rides this frame's
+  // batches: a window command under an installed table is refused whole.
+  // A code 5 record has no window of its own, so the first replay falls
+  // back to the owner's window, and this null is what it reads and sends.
+  if (remoteVoiLutActive(owner)) owner.remoteWindow = null;
   // F-247. The frame's own presentation notice, from the facts' plain
   // token, onto the remote cell's corner.
   paintOverlays(owner.vp);
@@ -4577,6 +4596,22 @@ function remoteWaveformUp(vp, event) {
   remoteQueueWaveform(vp, waveform);
 }
 
+// F-300. Whether the shown remote frame's stage 2 is its own VOI LUT
+// Sequence item, window source 5. The render session refuses a window
+// command while the table is installed, so the page refuses window
+// controls by name first and pan, zoom, rotate, flip and invert still apply.
+function remoteVoiLutActive(owner) {
+  return owner?.facts?.kind === 0 && owner.facts.windowSource === 5;
+}
+
+// F-300. Refuse a window control by name on a VOI LUT frame. True when the
+// control was refused.
+function remoteRefuseVoiLut(owner) {
+  if (!remoteVoiLutActive(owner)) return false;
+  remoteState("The remote frame draws through its own VOI LUT, so window and preset changes are unavailable on it. Code voi-lut-active.");
+  return true;
+}
+
 // The record's own presentation, resolved once. The record's window values
 // are the disposition, whatever their source says, its windowFn keeps its
 // kind-specific meaning, and an inverted record starts inverted. The Fit
@@ -4794,6 +4829,7 @@ function remotePointerDown(vp, event) {
     || document.visibilityState === "hidden" || vp.dom.remoteWrap.hidden || drag || grip || move || draft) return;
   const mode = event.button === 0 && !event.ctrlKey ? owner.tool : pointerMode(event);
   if (mode === "wl" && owner.facts.kind !== 0) { remoteState("Colour W/L is unavailable on the remote frame."); return; }
+  if (mode === "wl" && remoteRefuseVoiLut(owner)) return;
   if (mode !== "pan" && mode !== "zoom" && mode !== "wl") {
     remoteState("The " + mode + " tool is not available on the remote frame.");
     return;
@@ -6268,7 +6304,13 @@ function keepId(ids, id) {
   else forgetIds([id]);
 }
 
-async function ensureFile(file) {
+// `hold` is "compare-<n>" when compare n of the compare sheet asks, so the
+// server keeps the posted bytes whole until a compare of this page numbered
+// n or later settles, even when a decode of the same id completes first
+// (F-310 amendment). A file already posted, or in flight for another asker,
+// has the hold placed or renewed on its id, and one the server no longer
+// holds is posted again with the hold.
+async function ensureFile(file, hold) {
   if (changedFiles.has(file)) throw changedError();
   // A file of an open the page has moved on from is not posted again, so a
   // late 410 for its old id cannot put back what beginOpen's forget
@@ -6282,19 +6324,31 @@ async function ensureFile(file) {
   // that posts again. The refusal comes before the posted-id lookup, so a
   // late asker is refused rather than handed an id to post against.
   if (!openFiles.has(file)) throw abortError();
-  if (filePosts.has(file)) return filePosts.get(file);
+  if (filePosts.has(file)) return hold ? renewHold(file, filePosts.get(file), hold) : filePosts.get(file);
   const pending = posting.get(file);
-  if (pending) return pending;
-  const job = postFile(file).finally(() => {
+  if (pending) return hold ? pending.then(id => id && renewHold(file, id, hold)) : pending;
+  const job = postFile(file, hold).finally(() => {
     if (posting.get(file) === job) posting.delete(file);
   });
   posting.set(file, job);
   return job;
 }
 
-async function postFile(file) {
+// Place or renew compare `hold` on an id this page already posted. A 410
+// means the server no longer holds the bytes, so the file is posted again
+// with the hold. Any other answer leaves the compare's own reply to decide.
+async function renewHold(file, id, hold) {
+  const response = await fetch("/compare-hold", { method: "POST",
+    headers: { "X-Ocelli-Page": PAGE_TOKEN, "X-Ocelli-Hold": hold, "X-Ocelli-File": id }, body: new Uint8Array(0) });
+  void response.body?.cancel().catch(() => {});
+  if (response.status !== 410) return id;
+  if (filePosts.get(file) === id) filePosts.delete(file);
+  return ensureFile(file, hold);
+}
+
+async function postFile(file, hold) {
   const ids = openIds;
-  const response = await countedFilePost(file);
+  const response = await countedFilePost(file, hold);
   if (!response.ok) {
     const message = await response.text();
     throw new Error(message || "the file could not be held");
@@ -6312,10 +6366,12 @@ async function postFile(file) {
 }
 
 // Every `POST /file` goes through here, so the checks can wait for none.
-async function countedFilePost(file) {
+async function countedFilePost(file, hold) {
+  const headers = { "X-Ocelli-Page": PAGE_TOKEN };
+  if (hold) headers["X-Ocelli-Hold"] = hold;
   filePostsOpen += 1;
   try {
-    return await fetch("/file", { method: "POST", headers: { "X-Ocelli-Page": PAGE_TOKEN }, body: file });
+    return await fetch("/file", { method: "POST", headers, body: file });
   } finally {
     filePostsOpen -= 1;
   }
@@ -6752,6 +6808,7 @@ function setTool(next) {
       }
       if (!remoteViewReady(vp, owner, pair)) return;
       if (owner.facts.kind !== 0) { remoteState("Colour W/L is unavailable on the remote frame."); return; }
+      if (remoteRefuseVoiLut(owner)) return;
     }
     if (next !== "pan" && next !== "zoom" && next !== "wl") { remoteState("The " + next + " tool is not available on the remote frame."); return; }
     if (drag?.remote) remoteEndGesture(drag);
@@ -6880,6 +6937,7 @@ async function readFolder(fileList) {
   cancelSegGesture();
   segEditJob = null;
   segNotice.textContent = "";
+  segStaleNotice = null;
   // A replacement folder invalidates every retained fusion source.
   if (viewports.some((vp) => vp.mprFusion)) volumeDispose();
   // The one point where the open folder's mark state starts afresh.
@@ -7102,8 +7160,15 @@ function segEditorReason(vp) {
   return "";
 }
 
+// F-313. The viewports whose cache key can name an edit revision. The
+// redraw on an adopted revision uses the same predicate, so a cell that
+// cannot edit but shows the series is redrawn too.
+function segEditKeyed(vp) {
+  return Boolean(vp) && Number.isInteger(vp.cell) && !vp.tileMode && !mprCell(vp) && !remoteOwns(vp);
+}
+
 function segEditRevision(image, vp) {
-  if (!image || !vp || !Number.isInteger(vp.cell) || vp.tileMode || mprCell(vp) || remoteOwns(vp)) return "";
+  if (!image || !segEditKeyed(vp)) return "";
   const session = segEditSessions.get(image.seriesKey);
   return session?.visible && session.revision !== "0" ? session.revision : "";
 }
@@ -7281,7 +7346,7 @@ async function requestSegEdit(session, cell, image, action, view, seedRevision, 
 
 function redrawSegSession(session) {
   for (const vp of shownViewports()) {
-    if (vp.seriesKey !== session.series.key || segEditorReason(vp)) continue;
+    if (vp.seriesKey !== session.series.key || !segEditKeyed(vp)) continue;
     vp.prefetchAbort.abort();
     void showIndex(vp, vp.viewIndex);
   }
@@ -7307,6 +7372,30 @@ function editorialCommit(entry) {
 function commitAnnotationHistory(next) {
   annState = next;
   editorialCommit({});
+}
+
+// F-313. Resolves "settled" when the edit job finishes, "released" when the
+// viewport's main signal aborts, and "timeout" after SEG_STALE_WAIT_MS.
+// `vp.segStaleWait` names the job and the wanted index while the wait
+// stands.
+function segStaleWait(vp, job, index) {
+  const signal = vp.mainAbort.signal;
+  return new Promise((resolve) => {
+    const wait = { job, index };
+    let timer = 0;
+    const finish = (outcome) => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      if (vp.segStaleWait === wait) vp.segStaleWait = null;
+      resolve(outcome);
+    };
+    const onAbort = () => finish("released");
+    if (signal.aborted) { resolve("released"); return; }
+    vp.segStaleWait = wait;
+    signal.addEventListener("abort", onAbort, { once: true });
+    timer = setTimeout(() => finish("timeout"), SEG_STALE_WAIT_MS);
+    job.settled.then(() => finish("settled"));
+  });
 }
 
 async function runSegEdit(vp, action, view = null, historyStep = null) {
@@ -7342,9 +7431,13 @@ async function runSegEdit(vp, action, view = null, historyStep = null) {
       const to = redo ? editorialUndo : editorialRedo;
       if (from.at(-1) === historyStep) { from.pop(); to.push(historyStep); }
     } else if (reply.history) editorialCommit({ session, owner });
-    // A commit under a retired frame keeps its session identity without
-    // adopting the reply in a replacement viewport.
-    if (stillVisible() || historyStep) redrawSegSession(session);
+    // F-313. Every shown viewport of the series whose key can name an edit
+    // revision names the new one from here, so each is redrawn: the slice a
+    // reader moved to while the edit was in flight, and a second cell of the
+    // series that cannot edit, in Linear, 1:1 or under a presentation state.
+    // The notice and the selected segment describe the edit's own frame and
+    // stay with it.
+    redrawSegSession(session);
     if (stillVisible()) {
       if (Number.isInteger(reply.selected) && reply.selected > 0) document.getElementById("seg-segment").value = reply.selected;
       segNotice.textContent = action.kind === "select"
@@ -8910,6 +9003,9 @@ async function pumpMain(vp) {
   vp.mainTail = tail;
   vp.mainBusy = true;
   let accepted = false;
+  // F-313. The key a seg-stale retry was spent on, so each wanted state
+  // gets its own single retry.
+  let staleRetried = "";
   try {
     for (;;) {
       const token = vp.loadToken;
@@ -9019,6 +9115,12 @@ async function pumpMain(vp) {
             ? await publishVideoGrid(vp, image, vp)
             : applyGrey(vp, grey, image, key);
         }
+        // F-313. A paint of this viewport under another key ends the
+        // refusal the notice still names, the edit's own landing among them.
+        if (accepted && segStaleNotice?.vp === vp && segStaleNotice.key !== key) {
+          if (segNotice.textContent === segStaleNotice.text) segNotice.textContent = "";
+          segStaleNotice = null;
+        }
         if (moved()) {
           if (supersededByChoice()) break;
           continue;
@@ -9047,7 +9149,28 @@ async function pumpMain(vp) {
         }
         if (videoImage(image)) { retainedVideoFault(vp, image, error); break; }
         if (error?.name === "SegEdit") {
-          if (vp.cell === activeCell) segNotice.textContent = error.message;
+          // F-313. A slice changed while an edit is in flight asks under the
+          // revision the page still names, and the native session, which has
+          // already committed the edit, refuses it seg-stale. The pump waits
+          // for that edit to settle and asks once more under the key the
+          // viewport names then, so the slice is drawn at the edit's result
+          // rather than left on the old picture behind a refusal. Any
+          // navigation, folder replacement or page exit aborts the main
+          // signal and ends the wait at once, and a wait past the bound
+          // shows the refusal by name.
+          const job = segEditJob;
+          if (error.code === "seg-stale" && staleRetried !== key && job
+              && job.session === segEditSessions.get(image.seriesKey)) {
+            staleRetried = key;
+            // A state change that reached this pump without aborting the
+            // main signal is owed its own draw, so a lapsed bound names no
+            // refusal for a key the viewport has left.
+            if (await segStaleWait(vp, job, wanted) !== "timeout" || moved()) continue;
+          }
+          if (vp.cell === activeCell) {
+            segNotice.textContent = error.message;
+            if (error.code === "seg-stale") segStaleNotice = { vp, key, text: error.message };
+          }
           break;
         }
         if (error?.name === "AcquiredSeg" && acquiredSegControls) {
@@ -10057,6 +10180,7 @@ async function requestGrey(image, options) {
       const message = await response.text();
       const error = new Error(edit ? message + " (" + segRefusal + ")" : message);
       error.name = edit ? "SegEdit" : "AcquiredSeg";
+      error.code = segRefusal;
       throw error;
     }
     if (response.status === 410) throw new Error(FILE_GONE);
@@ -11831,6 +11955,7 @@ function chooseRow(vp, number) {
     }
     if (!remoteViewReady(vp, owner, pair)) return;
     if (owner.facts.kind !== 0) { remoteState("Colour presets are unavailable on the remote frame."); return; }
+    if (remoteRefuseVoiLut(owner)) return;
     const row = remoteCatalogue(owner)[number - 1];
     if (row) remoteChoosePreset(owner, row.id);
     return;
@@ -12114,6 +12239,7 @@ function remoteChooseWindow(vp, next, options = {}) {
     if (options.owner !== undefined && options.owner !== owner) return false;
     if (owner.vp !== activeViewport()) return false;
     if (owner.facts.kind !== 0) { remoteState("Colour presets are unavailable on the remote frame."); return false; }
+    if (remoteRefuseVoiLut(owner)) return false;
     const row = remoteCatalogue(owner).find((item) => item.id === next.preset);
     if (!row) { remoteState("This preset is not available on the remote source."); return false; }
     vp.windowChoice = (vp.windowChoice || 0) + 1;
@@ -12130,6 +12256,7 @@ function remoteChooseWindow(vp, next, options = {}) {
     return true;
   }
   if (next.override) {
+    if (remoteRefuseVoiLut(owner)) return false;
     const fn = typeof next.override.fn === "string" ? next.override.fn : "";
     const window = remoteNormalizeWindow(next.override.center, next.override.width, fn);
     if (!window) { remoteState("The remote window is outside its native function domain."); return false; }
@@ -17463,18 +17590,21 @@ function compareSelectionChanged() {
   fetchCompare(compareState.token, a, b);
 }
 
-function sendCompare(ids, signal) {
+// The page and compare number let the server release every hold of this
+// page's compares up to this one when it settles (F-310 amendment).
+function sendCompare(ids, signal, token) {
   return fetch("/metadata/compare", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "X-Ocelli-Page": PAGE_TOKEN, "X-Ocelli-Hold": "compare-" + token },
     body: JSON.stringify({ a: ids[0], b: ids[1] }),
     signal
   });
 }
 
 // Both held ids, or null when the process declined to hold either file.
-async function compareIds(a, b) {
-  const ids = [await ensureFile(a.file), await ensureFile(b.file)];
+async function compareIds(a, b, token) {
+  const hold = "compare-" + token;
+  const ids = [await ensureFile(a.file, hold), await ensureFile(b.file, hold)];
   return ids[0] && ids[1] ? ids : null;
 }
 
@@ -17503,25 +17633,25 @@ async function fetchCompare(token, a, b) {
   compareStatus(COMPARE_RUNNING);
   let response;
   try {
-    let ids = await compareIds(a, b);
+    let ids = await compareIds(a, b, token);
     if (!live()) return;
     if (!ids) {
       compareStatus(COMPARE_UNHELD);
       return;
     }
-    response = await sendCompare(ids, abort.signal);
+    response = await sendCompare(ids, abort.signal, token);
     if (!live()) return;
     if (response.status === 410) {
       void response.body?.cancel().catch(() => {});
       if (filePosts.get(a.file) === ids[0]) filePosts.delete(a.file);
       if (filePosts.get(b.file) === ids[1]) filePosts.delete(b.file);
-      ids = await compareIds(a, b);
+      ids = await compareIds(a, b, token);
       if (!live()) return;
       if (!ids) {
         compareStatus(COMPARE_UNHELD);
         return;
       }
-      response = await sendCompare(ids, abort.signal);
+      response = await sendCompare(ids, abort.signal, token);
       if (!live()) return;
     }
   } catch (error) {
@@ -17827,7 +17957,8 @@ function histogramRegionNote(vp, image) {
 // The source of truth: the pair (active viewport's current image, selected
 // region mark). Null when nothing can be asked for, `{ remote: true }` while
 // a remote frame owns the active cell, `{ waveform: true }` while a local
-// waveform owns it, else the image, the mark and the viewport. A frame
+// waveform owns it, or `{ mpr: true }` while the cell shows an MPR plane.
+// Otherwise the target carries the image, the mark and the viewport. A frame
 // `drawable()` rejects commits no grey, so the drawn gate below never opens
 // for it and nothing is sent. The waveform terms are the load in flight
 // (signalRequest), the display (signalDisplayed) and the image itself
@@ -18003,11 +18134,12 @@ function histogramCaption(reply) {
 // are re-checked, and the drawn marker must still name the reply's image.
 // The `token` is the one captured at the ask, not recomputed here, so a
 // generation bump between the ask and the reply makes the comparison fail.
-// A reply in flight when the remote frame appears or a waveform takes the
-// cell is dropped here.
+// A reply in flight when the remote frame appears, a waveform takes the cell
+// or the cell enters an MPR mode is dropped here. The MPR target names no
+// image, so it is refused before the token is recomputed from one.
 function histogramCommitTarget(token, image) {
   const target = histogramTarget();
-  if (!target || target.remote || target.waveform) return null;
+  if (!target || target.remote || target.waveform || target.mpr) return null;
   if (histogramToken(target.image, target.note) !== token) return null;
   if (target.vp.drawnKey !== noteKey(image)) return null;
   return target;
@@ -18068,8 +18200,8 @@ function histogramRefuseColour() {
 
 // One trigger of the panel: start or reset the settle timer, so scrubbing
 // asks once, after it settles. Nothing is sent while the drawn gate is
-// closed, the panel is hidden, the source is colour, a remote frame or a
-// local waveform owns the cell, and an ask whose token equals the last
+// closed, the panel is hidden, the source is colour, or the cell shows
+// a remote frame, a local waveform or an MPR plane. An ask whose token equals the last
 // issued or committed one is skipped entirely.
 function scheduleHistogram() {
   const target = histogramTarget();
@@ -18129,7 +18261,7 @@ function scheduleHistogram() {
 async function askHistogram() {
   histogram.timer = 0;
   const target = histogramTarget();
-  if (!target || target.remote || target.waveform || document.body.classList.contains("no-inspector")) return;
+  if (!target || target.remote || target.waveform || target.mpr || document.body.classList.contains("no-inspector")) return;
   if (target.image.info && target.image.info.colour) {
     histogramRefuseColour();
     return;

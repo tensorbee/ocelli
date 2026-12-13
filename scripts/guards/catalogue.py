@@ -50,6 +50,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import tomllib
 from dataclasses import dataclass
@@ -1531,6 +1532,162 @@ def _auto_window_peak_accepts_an_invalid_case(box: Sandbox) -> None:
     )
 
 
+# -- F-310, native video as a per-host capability ---------------------------
+
+_NATIVE_CAPABILITY = "examples/folder-viewer/tests/browser/native-video-capability.mjs"
+_STANDING_CAPTURE = "examples/folder-viewer/tests/browser/standing-capture.py"
+_MAC_CAPABILITY_LINE = ('{"schema":"ocelli-native-video-capability-v1",'
+                        '"backend":"videotoolbox","registered":true,"primed":true}')
+_NO_CAPABILITY_LINE = ('{"schema":"ocelli-native-video-capability-v1",'
+                       '"backend":"none","registered":false,"primed":null}')
+
+
+def _native_video_snippet(host: str, line: str, expected: str, accepted: str) -> list[str]:
+    """Resolve a stub viewer printing `line` as `host`, through the real module.
+
+    Exits 0 when the module refuses with the host table's sentence, and 1
+    naming what it accepted otherwise.
+    """
+    argv = [
+        "node", "--input-type=module", "-e",
+        "import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';\n"
+        "import { tmpdir } from 'node:os'; import { join } from 'node:path';\n"
+        f"import {{ resolveNativeVideo }} from './{_NATIVE_CAPABILITY}';\n"
+        "const dir = mkdtempSync(join(tmpdir(), 'ocelli-f310-probe-'));\n"
+        "const stub = join(dir, 'viewer');\n"
+        f"writeFileSync(stub, \"#!/bin/sh\\nprintf '%s\\\\n' '\" + {json.dumps(line)} + \"'\\n\");\n"
+        "chmodSync(stub, 0o755);\n"
+        "let message = '';\n"
+        f"try {{ resolveNativeVideo(stub, {{ host: {json.dumps(host)} }}); }}\n"
+        "catch (error) { message = error.message; }\n"
+        "rmSync(dir, { recursive: true, force: true });\n"
+        f"if (message === {json.dumps(expected)}) process.exit(0);\n"
+        f"console.error({json.dumps(accepted)} + ': ' + message); process.exit(1);",
+    ]
+    return argv
+
+
+def _native_video_linux_table_claims_videotoolbox(box: Sandbox) -> None:
+    box.substitute("examples/folder-viewer/tests/browser/native-video-hosts.json",
+                   '"linux": "none"', '"linux": "videotoolbox"')
+
+
+def _native_video_one_direction(box: Sandbox) -> None:
+    box.substitute(_NATIVE_CAPABILITY, '  if (expected === "none") {',
+                   '  if (expected === "none" || backend === "none") {')
+
+
+def _standing_capture_snippet(profile: str, state: str, expected: str, accepted: str) -> list[str]:
+    """Call the recorder's own record check with an observed record."""
+    available = state == "available"
+    record = {
+        "schema": "ocelli-native-video-record-v1", "host": "linux",
+        "expected": "none", "backend": "none", "registered": available,
+        "primed": True if available else None, "state": state,
+        "reason": None if available else "no-backend-declared-for-linux",
+        "profile": "equipped-native" if available else "equipped",
+        "binarySha256": "a" * 64, "invocations": ["video/native-scrubber"],
+        "cases": ["video_h264_mp4", "video_h264_ts", "video_hevc_main_mp4",
+                  "video_hevc_main_ts"],
+    }
+    argv = [
+        "python3", "-c",
+        "import importlib.util, sys\n"
+        f"spec = importlib.util.spec_from_file_location('capture', {_STANDING_CAPTURE!r})\n"
+        "module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)\n"
+        f"record = {record!r}\n"
+        "try:\n"
+        f"    module.check_native_video_record({profile!r}, record, record, 'a' * 64)\n"
+        "    message = ''\n"
+        "except ValueError as error:\n"
+        "    message = str(error)\n"
+        f"if message == {expected!r}:\n"
+        "    sys.exit(0)\n"
+        f"print({accepted!r} + ': ' + message, file=sys.stderr)\n"
+        "sys.exit(1)\n",
+    ]
+    return argv
+
+
+def _standing_capture_native_without_backend(box: Sandbox) -> None:
+    box.substitute(_STANDING_CAPTURE,
+                   '        require(observed["state"] == "available",',
+                   '        require(True,')
+
+
+def _standing_capture_equipped_with_backend(box: Sandbox) -> None:
+    box.substitute(_STANDING_CAPTURE,
+                   '        require(observed["state"] == "unavailable",',
+                   '        require(True,')
+
+
+def _capability_tree(box: Sandbox) -> str:
+    return box.git("write-tree").stdout.strip()
+
+
+def _capability_record(box: Sandbox, tree: str, named_tree: str, native: dict) -> None:
+    body = {"schema": "ocelli-viewer-capability-tree-v1", "tree": named_tree,
+            "nativeVideo": native}
+    box.write(f"target/viewer-browser/capability-{tree}.json", json.dumps(body))
+
+
+def _linux_native_record() -> dict:
+    return {
+        "schema": "ocelli-native-video-record-v1", "host": "linux",
+        "expected": "none", "backend": "none", "registered": False,
+        "primed": None, "state": "unavailable",
+        "reason": "no-backend-declared-for-linux", "profile": "equipped",
+        "binarySha256": "a" * 64, "invocations": ["video/native-scrubber"],
+        "cases": ["video_h264_mp4", "video_h264_ts", "video_hevc_main_mp4",
+                  "video_hevc_main_ts"],
+    }
+
+
+def _capability_record_other_tree(box: Sandbox) -> None:
+    tree = _capability_tree(box)
+    _capability_record(box, tree, "0" * 40, _linux_native_record())
+
+
+def _capability_record_other_host(box: Sandbox) -> None:
+    """A record consistent with its own host's row, made on another host."""
+    tree = _capability_tree(box)
+    if sys.platform == "linux":
+        native = {**_linux_native_record(), "host": "darwin",
+                  "expected": "videotoolbox", "backend": "videotoolbox",
+                  "registered": True, "primed": True, "state": "available",
+                  "reason": None, "profile": "equipped-native"}
+    else:
+        native = _linux_native_record()
+    _capability_record(box, tree, tree, native)
+
+
+def _capability_host_table_broken(box: Sandbox) -> None:
+    """This host's healthy record, read against a table missing a host."""
+    healthy_capability_record(box)
+    box.write("examples/folder-viewer/tests/browser/native-video-hosts.json",
+              json.dumps({"schema": "ocelli-native-video-hosts-v1",
+                          "hosts": {"darwin": "videotoolbox"}}))
+
+
+def _capability_record_unknown_host(box: Sandbox) -> None:
+    tree = _capability_tree(box)
+    _capability_record(box, tree, tree, {**_linux_native_record(), "host": "plan9"})
+
+
+def _check_commit_unavailable(value: str) -> str:
+    """check-commit over one trailer, through the real function."""
+    return (
+        "import argparse, sys; sys.path.insert(0, 'scripts')\n"
+        "import verify_ledger\n"
+        "tree = '1' * 40\n"
+        "line = ('Ocelli-Verify: profile=sprint gates=fmt corpus=pass '\n"
+        f"        f'tree={{tree[:12]}} unavailable={value}')\n"
+        "verify_ledger.git = lambda *args: 'subject\\n\\n' + line if args[0] == 'log' else tree\n"
+        "sys.exit(verify_ledger.cmd_check_commit(argparse.Namespace(\n"
+        "    rev='HEAD', require_corpus=False, require_comparison=False)))\n"
+    )
+
+
 def _aspect_check_accepts_any_ratio(box: Sandbox) -> None:
     box.substitute(
         "examples/folder-viewer/tests/browser/aspect.mjs",
@@ -2372,7 +2529,31 @@ def _hook_out_of_phase(box: Sandbox) -> None:
     box.write("docs/sprints/allocation.json", json.dumps(data, indent=2) + "\n")
 
 
+def healthy_capability_record(box: Sandbox) -> None:
+    """F-310. The equipped gate's record for the tree the index holds now.
+
+    A sprint or release record reads it, and `target/` is ignored, so a fresh
+    sandbox never has one. `verify_ledger.py` refuses a record made on
+    another host, so this is the healthy record of the host the probe runs
+    on: on darwin VideoToolbox available and nothing unavailable, the
+    trailer a sprint record carried before F-310, and on linux native video
+    unavailable by name. Write it after staging, because it is keyed on the
+    staged tree.
+    """
+    tree = _capability_tree(box)
+    if sys.platform == "darwin":
+        native = {**_linux_native_record(), "host": "darwin",
+                  "expected": "videotoolbox", "backend": "videotoolbox",
+                  "registered": True, "primed": True, "state": "available",
+                  "reason": None, "profile": "equipped-native"}
+    else:
+        native = {**_linux_native_record(), "host": sys.platform,
+                  "reason": f"no-backend-declared-for-{sys.platform}"}
+    _capability_record(box, tree, tree, native)
+
+
 def _ledger_record(box: Sandbox, corpus: str) -> None:
+    healthy_capability_record(box)
     box.run(["python3", "scripts/verify_ledger.py", "record",
              "--gates", "fmt,clippy", "--corpus", corpus,
              "--profile", "sprint"])
@@ -8475,6 +8656,29 @@ print("\\n".join(bad))
 sys.exit(1 if bad else 0)
 """
 
+# F-298. The real docs/RELEASE.md and .claude/commands/release.md, as the
+# sandbox copies them from the working tree, with one change applied in
+# memory. The assert makes a stale file that no longer carries the text the
+# change edits fail loudly rather than pass as the control would.
+def _release_policy_input(target: str = "", old: str = "", new: str = "",
+                          more: tuple[tuple[str, str, str], ...] = ()) -> str:
+    change = ""
+    for each_target, each_old, each_new in (
+            ((target, old, new),) if target else ()) + more:
+        change += (f"assert {each_old!r} in {each_target}, 'stale input';\n"
+                   f"{each_target} = {each_target}.replace("
+                   f"{each_old!r}, {each_new!r}, 1);\n")
+    return (
+        "import sys; from pathlib import Path; sys.path.insert(0, 'scripts');\n"
+        "import package_check as p;\n"
+        "release = Path('docs/RELEASE.md').read_text(encoding='utf-8');\n"
+        "command = Path('.claude/commands/release.md').read_text("
+        "encoding='utf-8');\n"
+        + change +
+        "bad = p.release_policy_problems(release, command);\n"
+        "print('\\n'.join(bad)); sys.exit(1 if bad else 0)\n")
+
+
 # AC4. Four packed names, two packages. A suffix rule on `.test.js` only, or
 # a rule that runs for core only, leaves a path unnamed and this exits 0.
 _TEST_FILE_TARBALL = """\
@@ -8487,6 +8691,7 @@ names = ['package.json', 'README.md', 'LICENSE-MIT',
          'LICENSE-APACHE', 'NOTICE', 'dist/index.js',
          'dist/index.test.js', 'dist/index.test.d.ts',
          'dist/x.spec.js', 'dist/__tests__/a.js']
+names += list(p.CORE_REQUIRED)
 wanted = ['dist/index.test.js', 'dist/index.test.d.ts',
           'dist/x.spec.js', 'dist/__tests__/a.js']
 bad = []
@@ -8509,6 +8714,7 @@ m = {'name': '@ocelli/core', 'version': '0.1.0',
 names = ['package.json', 'README.md', 'LICENSE-MIT',
          'LICENSE-APACHE', 'NOTICE', 'dist/index.js',
          'dist/latest.js', 'dist/contest.d.ts']
+names += list(p.CORE_REQUIRED)
 bad = p.check_tarball('core', m, names)
 print('\\n'.join(bad))
 sys.exit(1 if bad else 0)
@@ -8609,6 +8815,82 @@ raw = {{'assets/core-worker-a1.js': worker.encode('utf-8'),
        'assets/ocelli_wasm-c3.js': b'glue',
        'assets/ocelli_wasm_bg-d4.wasm': b'\\x00asm\\x01'}}
 bad = v.present_problems(names, raw, '{_VIEWER_URL}', Path('/w'))
+print('\\n'.join(bad))
+sys.exit(1 if bad else 0)
+"""
+
+# F-306. The migration guide's census, at level 1. The inputs come from AC1
+# and AC2 of `.claude/plans/F-306-design.md`, a listed name with no call-map
+# row and a checked name the built declarations do not export, and not from
+# the checker's parsing. The controls are the same calls with the row present
+# and the name exported.
+_GUIDE_MAP = """\
+import sys
+sys.path.insert(0, 'scripts')
+import guide_census as g
+entries = [{{'id': 'C13', 'legacy': 'cornerstone.enable', 'kind': 'call',
+            'evidence': 'access', 'keys': ['Cornerstone.enable']}},
+           {{'id': 'C14', 'legacy': 'cornerstone.disable', 'kind': 'call',
+            'evidence': 'access', 'keys': ['Cornerstone.disable']}}]
+rows = ['| C13 | `cornerstone.enable(el)` | `createStackView` | `createStackView` |']
+{extra}
+text = g.MAP_START + '\\n' + '\\n'.join(rows) + '\\n' + g.MAP_END
+parsed, bad = g.call_map(text)
+bad += g.map_problems(entries, parsed)
+print('\\n'.join(bad))
+sys.exit(1 if bad else 0)
+"""
+_GUIDE_MAP_MISSING = _GUIDE_MAP.format(extra="")
+_GUIDE_MAP_HEALTHY = _GUIDE_MAP.format(
+    extra="rows.append('| C14 | `cornerstone.disable(el)` | `view.destroy()` | "
+          "`StackView.destroy` |')")
+_GUIDE_PENDING = """\
+import sys
+sys.path.insert(0, 'scripts')
+import guide_census as g
+bad = g.pending_problems({text!r})
+print('\\n'.join(bad))
+sys.exit(1 if bad else 0)
+"""
+_GUIDE_CELL = """\
+import sys
+sys.path.insert(0, 'scripts')
+import guide_census as g
+rows = [{{'id': 'C15', 'legacy': 'x', 'ocelli': '`view.{call}(index)`',
+          'names': '`StackView.show`'}}]
+bad = g.export_problems(rows, {{'StackView': ['show']}})
+print('\\n'.join(bad))
+sys.exit(1 if bad else 0)
+"""
+_GUIDE_EVENT = """\
+import sys
+sys.path.insert(0, 'scripts')
+import guide_census as g
+rows = [{{'id': 'C20', 'legacy': 'x', 'ocelli': '`"viewport.{event}"` fires',
+          'names': '`StackView.resize`'}}]
+bad = g.export_problems(rows, {{'StackView': {{'resize': None}},
+                               'OCELLI_EVENTS': {{'viewport.resized': None}}}})
+print('\\n'.join(bad))
+sys.exit(1 if bad else 0)
+"""
+_GUIDE_VALUE = """\
+import sys
+sys.path.insert(0, 'scripts')
+import guide_census as g
+rows = [{{'id': 'F4', 'legacy': 'x', 'ocelli': '`view.facts.kind === "{value}"`',
+          'names': '`FrameFacts.kind`'}}]
+bad = g.export_problems(rows, {{'StackView': {{'facts': 'FrameFacts'}},
+                               'FrameFacts': {{'kind': 'FrameFacts.kind'}},
+                               'FrameFacts.kind': {{'monochrome': 'literal', 'rgb': 'literal'}}}})
+print('\\n'.join(bad))
+sys.exit(1 if bad else 0)
+"""
+_GUIDE_EXPORTS = """\
+import sys
+sys.path.insert(0, 'scripts')
+import guide_census as g
+rows = [{{'id': 'C13', 'legacy': 'x', 'ocelli': 'y', 'names': '`{name}`'}}]
+bad = g.export_problems(rows, {{'createStackView': [], 'StackView': ['show']}})
 print('\\n'.join(bad))
 sys.exit(1 if bad else 0)
 """
@@ -8919,6 +9201,8 @@ def names_for(name):
             for value in node.values():
                 walk(value)
     walk(manifest.get('exports', {}))
+    if name == p.CORE_PACKAGE:
+        wanted += list(p.CORE_REQUIRED)
     if name == 'wasm':
         wanted += ['dist/ocelli_wasm.js', 'dist/ocelli_wasm_bg.wasm',
                    'dist/decode/ocelli_wasm.js',
@@ -9007,6 +9291,8 @@ def names_for(name):
             for value in node.values():
                 walk(value)
     walk(manifest.get('exports', {}))
+    if name == p.CORE_PACKAGE:
+        wanted += list(p.CORE_REQUIRED)
     if name == 'wasm':
         wanted += ['dist/ocelli_wasm.js', 'dist/ocelli_wasm_bg.wasm',
                    'dist/decode/ocelli_wasm.js',
@@ -14503,6 +14789,164 @@ GUARDS: tuple[Guard, ...] = (
               "that. They are reached instead by ledger.assert's equivalents.",
     ),
 
+    # -- F-310, a sprint receipt names the capability its host did not run --
+    Guard(
+        id="ledger.native-video",
+        file="scripts/verify_ledger.py",
+        gate="-",
+        spec="deviation D-38, F-310 AC11 and AC12, and HLD 27.2 R6",
+        refuses="A sprint or release record with no native video capability "
+                "record for its tree, a record naming another tree, a "
+                "malformed record, one `decideNativeVideo` could not have "
+                "produced against the host table, one made on another "
+                "host, a malformed host table, and a trailer whose "
+                "unavailable field names anything outside native-video at "
+                "darwin, linux or win32.",
+        claims=(r"no native video capability record for tree",
+                r"the native video capability record names tree",
+                r"the native video capability record for tree is malformed",
+                r"the native video capability record was made on",
+                r"the native video host table is malformed",
+                r"names an unavailable capability outside the closed set"),
+        probes=(
+            Probe("ledger.record-without-capability-record", None,
+                  script("python3", "scripts/verify_ledger.py", "record",
+                         "--profile", "sprint", "--corpus", "pass"),
+                  "no native video capability record for tree",
+                  control=script("python3", "scripts/verify_ledger.py",
+                                 "record", "--profile", "feature",
+                                 "--corpus", "pass"),
+                  note="A hand-typed flag an agent can omit is the wrong "
+                       "implementation this rejects. The control records "
+                       "the feature profile, which needs no record."),
+            Probe("ledger.capability-record-other-tree",
+                  _capability_record_other_tree,
+                  script("python3", "scripts/verify_ledger.py", "record",
+                         "--profile", "sprint", "--corpus", "pass"),
+                  "names tree 000000000000",
+                  control_status=1,
+                  control_expect="no native video capability record for tree",
+                  note="Keying on file presence alone is the wrong "
+                       "implementation. A healthy sandbox has no record, so "
+                       "the control gives the absent refusal instead."),
+            Probe("ledger.capability-record-malformed",
+                  _capability_record_unknown_host,
+                  script("python3", "scripts/verify_ledger.py", "record",
+                         "--profile", "sprint", "--corpus", "pass"),
+                  "is malformed",
+                  control_status=1,
+                  control_expect="no native video capability record for tree"),
+            Probe("ledger.capability-record-other-host",
+                  _capability_record_other_host,
+                  script("python3", "scripts/verify_ledger.py", "record",
+                         "--profile", "sprint", "--corpus", "pass"),
+                  "not on this host",
+                  control_status=1,
+                  control_expect="no native video capability record for tree",
+                  note="Review pass 1, S2. Trusting the record's own host is "
+                       "the wrong implementation, since a Mac's record copied "
+                       "to Linux would then claim native video there."),
+            Probe("ledger.capability-host-table-malformed",
+                  _capability_host_table_broken,
+                  script("python3", "scripts/verify_ledger.py", "record",
+                         "--profile", "sprint", "--corpus", "pass"),
+                  "the native video host table is malformed",
+                  control_status=1,
+                  control_expect="no native video capability record for tree"),
+            Probe("ledger.check-commit-unknown-unavailable", None,
+                  python_snippet("check-commit-plan9",
+                                 _check_commit_unavailable("native-video@plan9")),
+                  "outside the closed set: native-video@plan9",
+                  level=1,
+                  control=python_snippet(
+                      "check-commit-linux",
+                      _check_commit_unavailable("native-video@linux"))),
+            Probe("ledger.check-commit-unknown-capability", None,
+                  python_snippet("check-commit-gpu",
+                                 _check_commit_unavailable("gpu@linux")),
+                  "outside the closed set: gpu@linux",
+                  level=1,
+                  control=python_snippet(
+                      "check-commit-linux",
+                      _check_commit_unavailable("native-video@linux"))),
+        ),
+    ),
+    Guard(
+        id="viewer-browser.native-video-capability",
+        file="examples/folder-viewer/tests/browser/native-video-capability.mjs",
+        gate="viewer-browser",
+        spec="deviation D-38, F-310 decisions 1, 2 and 6, and HLD 31's rule "
+             "that a feature which cannot run marks itself unavailable",
+        refuses="A viewer whose observed native video backend disagrees with "
+                "native-video-hosts.json in either direction: a host that "
+                "declares none reporting a backend, and a host that declares "
+                "one reporting none, an unregistered backend or an unprimed "
+                "one.",
+        claims=(),
+        silent="The file is under examples/, which scripts/guards/discover.py "
+               "does not scan, so the census finds no refusal site to claim. "
+               "The probes drive `resolveNativeVideo` over a stub viewer "
+               "process, and native-video-capability.test.mjs covers every "
+               "row of the plan's state table.",
+        probes=(
+            Probe("native-video.linux-claims-videotoolbox",
+                  _native_video_linux_table_claims_videotoolbox,
+                  script(*_native_video_snippet(
+                      "linux", _MAC_CAPABILITY_LINE,
+                      "host linux declares no native video backend, the viewer reports videotoolbox",
+                      "native video accepted a Linux viewer claiming VideoToolbox")),
+                  "native video accepted a Linux viewer claiming VideoToolbox",
+                  level=1,
+                  note="AC4. The mutation sets the host table's linux row to "
+                       "videotoolbox, so trusting the binary over the table "
+                       "is what goes red."),
+            Probe("native-video.darwin-backend-absent",
+                  _native_video_one_direction,
+                  script(*_native_video_snippet(
+                      "darwin", _NO_CAPABILITY_LINE,
+                      "host darwin requires the videotoolbox native video backend, the viewer reports none",
+                      "native video downgraded a darwin host with no backend")),
+                  "native video downgraded a darwin host with no backend",
+                  level=1,
+                  note="AC5. The host is passed as darwin, so this runs on "
+                       "every host. The same refusal on a real Mac with the "
+                       "real platform mapping is the operator's AC5 run."),
+        ),
+    ),
+    Guard(
+        id="viewer-browser.standing-capture-native-profile",
+        file="examples/folder-viewer/tests/browser/standing-capture.py",
+        gate="viewer-browser",
+        spec="deviation D-38, F-310 decision 3 and AC6 and AC7",
+        refuses="An equipped-native capture whose viewer reports no native "
+                "video backend, and an equipped capture whose viewer reports "
+                "an available one, so the profile always follows the "
+                "observed capability.",
+        claims=(),
+        silent="The file is under examples/, which scripts/guards/discover.py "
+               "does not scan. The probes call the recorder's own "
+               "`check_native_video_record`.",
+        probes=(
+            Probe("standing-capture.native-profile-without-backend",
+                  _standing_capture_native_without_backend,
+                  script(*_standing_capture_snippet(
+                      "equipped-native", "unavailable",
+                      "equipped-native requires an available native video capability, "
+                      "the viewer reports none on linux",
+                      "the recorder ran equipped-native without a backend")),
+                  "the recorder ran equipped-native without a backend",
+                  level=1),
+            Probe("standing-capture.equipped-with-available-backend",
+                  _standing_capture_equipped_with_backend,
+                  script(*_standing_capture_snippet(
+                      "equipped", "available",
+                      "an available native video capability must run the equipped-native profile",
+                      "the recorder let an available backend run the smaller profile")),
+                  "the recorder let an available backend run the smaller profile",
+                  level=1),
+        ),
+    ),
+
     # -- the hooks, executable for the first time ---------------------------
     Guard(
         id="hooks.pre-commit",
@@ -15146,7 +15590,15 @@ GUARDS: tuple[Guard, ...] = (
                 "the codec registry claims. F-242 adds two video metadata "
                 "refusals: a mono8 category whose pixel module does not "
                 "match it, and a monochrome picture under a stream syntax "
-                "that is not one of the four MPEG-2 video syntaxes.",
+                "that is not one of the four MPEG-2 video syntaxes. F-309 "
+                "adds the platform-aware decode digest refusals: a lossy row "
+                "with no row for the running platform, a lossless row with a "
+                "platform row or a decoder, a lossy row marked `any`, a "
+                "decoder identity change, a malformed platform, a duplicate "
+                "(path, platform), a five-field violation, a matching digest "
+                "that fails review, a lossy case with no bound, and the "
+                "record command's review, twin, second-decoder and "
+                "existing-row refusals, each of which writes nothing.",
         claims=("*",),
         probes=(
             Probe("corpus.digest-mismatch", _corpus_digest_mismatch,
@@ -15212,7 +15664,26 @@ GUARDS: tuple[Guard, ...] = (
               "`test_metadata_audit_refuses_mono2_outside_mpeg2_and_under_a_"
               "colour_claim`, both in `scripts/tests/test_video_corpus.py`, "
               "which writes the instance and reads it back with pydicom "
-              "exactly as the Part 10 refusal above needs.",
+              "exactly as the Part 10 refusal above needs. F-309 moved the "
+              "count from 51 to 65. Fourteen new sites: the one-hop refusal "
+              "in `_reexec_for_decoders`, driven by `DecoderReexec`, and the "
+              "platform-aware decode digest refusals in `read_decode_table`, "
+              "`select_row`, `verify_decode_digests`, `review_lossy`, "
+              "`second_decoder_review` and `record_platform_digests`. Like "
+              "F-229's, none carries a sandbox probe, because each needs the "
+              "DICOM tooling or the corpus. Each is driven red by its named "
+              "test, run by the `corpus-tests` gate: "
+              "`PlatformDecodeDigests` in `scripts/tests/test_corpus_check.py` "
+              "for the table, selection, identity, review wiring, reference "
+              "and host-key refusals and the record refusals, with stubbed "
+              "decoders, and `PlatformDigestReview` in "
+              "`scripts/tests/test_corpus_synth.py` for the review bound, the "
+              "zero-error rule, a shape or dtype unlike the reference, a "
+              "lossy case with no bound, and the second decoder's bound and "
+              "shape, on real arrays. The bounds "
+              "`LOSSY_REVIEW_MAX_ABS` and `SECOND_DECODER_MAX_ABS` are "
+              "declared in CONSTANTS, so widening one fails the census until "
+              "its recorded value moves in a reviewed diff.",
     ),
     Guard(
         id="corpus-tests",
@@ -16026,7 +16497,8 @@ GUARDS: tuple[Guard, ...] = (
         id="packages",
         file="scripts/package_check.py",
         gate="packages",
-        spec="story E1.3, F-220 and `docs/RELEASE.md`",
+        spec="story E1.3, F-220, `docs/RELEASE.md`, and F-298 with "
+             "deviation D-37",
         refuses="A published package whose version skews from the workspace, "
                 "an advertised exports path absent from the tarball, a "
                 "tarball carrying sources, build state or a test file, a "
@@ -16045,7 +16517,14 @@ GUARDS: tuple[Guard, ...] = (
                 "proof must pin a render-only export on the root entry and "
                 "its absence on ./decode, so a staging edit that swaps the "
                 "two modules is refused. Packed README examples must parse "
-                "as JavaScript and import through the public package entries.",
+                "as JavaScript and import through the public package entries. "
+                "F-298: a docs/RELEASE.md npm publish order that does not "
+                "name exactly the packed packages, once each, module then "
+                "shell then binding, a missing or duplicated release-policy "
+                "marker, and a `cargo publish` or `cargo info` step in "
+                "/release outside its crates.io deferred block while "
+                "docs/RELEASE.md defers crates.io, are refused before the "
+                "build.",
         claims=("*",),
         probes=(
             Probe(
@@ -16059,6 +16538,7 @@ GUARDS: tuple[Guard, ...] = (
                     "     'files': ['dist']};\n"
                     "names = ['package.json', 'README.md', 'LICENSE-MIT',\n"
                     "         'LICENSE-APACHE', 'NOTICE'];\n"
+                    "names += list(p.CORE_REQUIRED);\n"
                     "bad = p.check_tarball('core', m, names);\n"
                     "print('\\n'.join(bad));\n"
                     "sys.exit(1 if bad else 0)\n"),
@@ -16073,6 +16553,7 @@ GUARDS: tuple[Guard, ...] = (
                     "     'files': ['dist']};\n"
                     "names = ['package.json', 'README.md', 'LICENSE-MIT',\n"
                     "         'LICENSE-APACHE', 'NOTICE', 'dist/index.js'];\n"
+                    "names += list(p.CORE_REQUIRED);\n"
                     "bad = p.check_tarball('core', m, names);\n"
                     "print('\\n'.join(bad));\n"
                     "sys.exit(1 if bad else 0)\n"),
@@ -16287,6 +16768,7 @@ GUARDS: tuple[Guard, ...] = (
                     "names = ['package.json', 'README.md', 'LICENSE-MIT',\n"
                     "         'LICENSE-APACHE', 'NOTICE',\n"
                     "         'dist/ocelli_wasm_bg.wasm']\n"
+                    "names += list(p.CORE_REQUIRED)\n"
                     "bad = p.check_tarball('core', m, names)\n"
                     "print('\\n'.join(bad))\n"
                     "wanted = ('THIRD_PARTY_LICENSES', 'THIRD_PARTY_NOTICES')\n"
@@ -16305,6 +16787,7 @@ GUARDS: tuple[Guard, ...] = (
                     "         'LICENSE-APACHE', 'NOTICE',\n"
                     "         'dist/ocelli_wasm_bg.wasm',\n"
                     "         'THIRD_PARTY_LICENSES', 'THIRD_PARTY_NOTICES']\n"
+                    "names += list(p.CORE_REQUIRED)\n"
                     "bad = p.check_tarball('core', m, names)\n"
                     "print('\\n'.join(bad))\n"
                     "sys.exit(1 if bad else 0)\n"),
@@ -16513,6 +16996,194 @@ GUARDS: tuple[Guard, ...] = (
                      "render-only pin removed. A swapped staging would then "
                      "type-check under bundler and node16 with the gate "
                      "green."),
+            Probe(
+                "packages.release-npm-unpacked", None,
+                python_snippet(
+                    "package_check.release_policy_problems, example viewer",
+                    _release_policy_input(
+                        "release", "3. `@ocelli/react`\n",
+                        "3. `@ocelli/react`\n4. `@ocelli/example-viewer`\n")),
+                "a package package_check does not pack",
+                level=1,
+                control=python_snippet(
+                    "package_check.release_policy_problems, healthy",
+                    _release_policy_input()),
+                note="F-298 AC6 (i). The real docs/RELEASE.md npm block also "
+                     "names the private example viewer. The control is the "
+                     "two real documents unchanged."),
+            Probe(
+                "packages.release-npm-order", None,
+                python_snippet(
+                    "package_check.release_policy_problems, core first",
+                    _release_policy_input(
+                        "release",
+                        "1. `@ocelli/wasm`\n2. `@ocelli/core`\n",
+                        "1. `@ocelli/core`\n2. `@ocelli/wasm`\n")),
+                "and must be",
+                level=1,
+                control=python_snippet(
+                    "package_check.release_policy_problems, healthy",
+                    _release_policy_input()),
+                note="F-298 AC6 (ii). `@ocelli/core` before the module it "
+                     "peer-depends on. The same three names in PACKAGES' "
+                     "pack order would also be refused, so a check keyed on "
+                     "pack order fails this probe or its control."),
+            Probe(
+                "packages.release-cargo-deferred", None,
+                python_snippet(
+                    "package_check.release_policy_problems, cargo restored",
+                    _release_policy_input(
+                        "command", "\n\n## Final approval",
+                        "\n12. `cargo publish --workspace --dry-run` "
+                        "succeeds with path patches.\n\n## Final approval")),
+                "runs cargo while crates.io is deferred",
+                level=1,
+                control=python_snippet(
+                    "package_check.release_policy_problems, healthy",
+                    _release_policy_input()),
+                note="F-298 AC6 (iii). The pre-F-298 cargo dry run restored "
+                     "as a /release precondition outside the deferred "
+                     "block, while docs/RELEASE.md still defers crates.io "
+                     "under D-37."),
+            Probe(
+                "packages.release-cargo-scope", None,
+                python_snippet(
+                    "package_check.release_policy_problems, scope step",
+                    _release_policy_input(
+                        "command", "never creates an `sNN` sprint tag.\n",
+                        "never creates an `sNN` sprint tag. Then run "
+                        "`cargo publish --workspace`.\n")),
+                "runs cargo while crates.io is deferred",
+                level=1,
+                control=python_snippet(
+                    "package_check.release_policy_problems, healthy",
+                    _release_policy_input()),
+                note="F-298. The scope paragraph may name `cargo publish` "
+                     "once, as the command no other command may run. A "
+                     "step appended to that paragraph is still refused, so "
+                     "the exemption is one phrase and not the paragraph."),
+            Probe(
+                "packages.release-marker", None,
+                python_snippet(
+                    "package_check.release_policy_problems, no close marker",
+                    _release_policy_input(
+                        "release", "<!-- /ocelli:npm-publish-order -->\n",
+                        "")),
+                "marker must open once and close once",
+                level=1,
+                control=python_snippet(
+                    "package_check.release_policy_problems, healthy",
+                    _release_policy_input()),
+                note="F-298 AC6 (iv). The npm block's closing marker is "
+                     "removed, so a check that read no block and found no "
+                     "problem would pass. It must refuse."),
+            Probe(
+                "packages.release-npm-markers-absent", None,
+                python_snippet(
+                    "package_check.release_policy_problems, no npm block",
+                    _release_policy_input(
+                        "release", "<!-- ocelli:npm-publish-order -->\n", "",
+                        more=(("release",
+                               "<!-- /ocelli:npm-publish-order -->\n",
+                               ""),))),
+                "ocelli:npm-publish-order marker is missing",
+                level=1,
+                control=python_snippet(
+                    "package_check.release_policy_problems, healthy",
+                    _release_policy_input()),
+                note="F-298 review D2. Both npm block markers are removed, "
+                     "the wrong implementation AC6 names: a check that "
+                     "read no block. Red under a mutant that answers an "
+                     "absent block with no problem."),
+            Probe(
+                "packages.release-marker-duplicated", None,
+                python_snippet(
+                    "package_check.release_policy_problems, marker twice",
+                    _release_policy_input(
+                        "release", "<!-- ocelli:npm-publish-order -->\n",
+                        "<!-- ocelli:npm-publish-order -->\n"
+                        "<!-- ocelli:npm-publish-order -->\n")),
+                "opens 2 time(s)",
+                level=1,
+                control=python_snippet(
+                    "package_check.release_policy_problems, healthy",
+                    _release_policy_input()),
+                note="F-298 review D2. The opening npm marker appears twice. "
+                     "Red under a mutant that takes the last marker and "
+                     "skips the count."),
+            Probe(
+                "packages.release-crates-marker-absent", None,
+                python_snippet(
+                    "package_check.release_policy_problems, deferral unmarked",
+                    _release_policy_input(
+                        "release", "<!-- ocelli:crates-deferred -->\n", "",
+                        more=(("release",
+                               "<!-- /ocelli:crates-deferred -->\n", ""),
+                              ("command", "\n\n## Final approval",
+                               "\n12. `cargo publish --workspace --dry-run` "
+                               "succeeds.\n\n## Final approval")))),
+                "docs/RELEASE.md: the ocelli:crates-deferred marker is "
+                "missing",
+                level=1,
+                control=python_snippet(
+                    "package_check.release_policy_problems, healthy",
+                    _release_policy_input()),
+                note="F-298 review D3. Only the two comment lines of "
+                     "docs/RELEASE.md's deferred block are deleted, its D-37 "
+                     "prose kept, and the cargo dry run restored to "
+                     "/release. Two comments must not lift the deferral."),
+            Probe(
+                "packages.release-command-marker-absent", None,
+                python_snippet(
+                    "package_check.release_policy_problems, command unmarked",
+                    _release_policy_input(
+                        "command", "<!-- ocelli:crates-deferred -->\n", "",
+                        more=(("command",
+                               "<!-- /ocelli:crates-deferred -->\n", ""),))),
+                ".claude/commands/release.md: the ocelli:crates-deferred "
+                "marker is missing",
+                level=1,
+                control=python_snippet(
+                    "package_check.release_policy_problems, healthy",
+                    _release_policy_input()),
+                note="F-298 review D3. The /release deferred block loses "
+                     "both markers, so its cargo steps stand outside any "
+                     "block. The missing marker is refused by name."),
+            Probe(
+                "packages.release-cargo-toolchain", None,
+                python_snippet(
+                    "package_check.release_policy_problems, cargo +stable",
+                    _release_policy_input(
+                        "command", "\n\n## Final approval",
+                        "\n12. `cargo +stable publish -p ocelli-core` "
+                        "succeeds.\n\n## Final approval")),
+                "runs cargo while crates.io is deferred",
+                level=1,
+                control=python_snippet(
+                    "package_check.release_policy_problems, healthy",
+                    _release_policy_input()),
+                note="F-298 review N1. A toolchain or option token between "
+                     "`cargo` and `publish` does not hide the subcommand."),
+            Probe(
+                "packages.release-cargo-scope-moved", None,
+                python_snippet(
+                    "package_check.release_policy_problems, phrase moved",
+                    _release_policy_input(
+                        "command", "push a `v*` tag, run `cargo publish`, or",
+                        "push a `v*` tag, or",
+                        more=(("command",
+                               "never creates an `sNN` sprint tag.\n",
+                               "never creates an `sNN` sprint tag. Then run "
+                               "`cargo publish`, for each crate.\n"),))),
+                "runs cargo while crates.io is deferred",
+                level=1,
+                control=python_snippet(
+                    "package_check.release_policy_problems, healthy",
+                    _release_policy_input()),
+                note="F-298 review N2. The exempt phrase is removed from "
+                     "the scope sentence and the same words are written as "
+                     "a step later in the paragraph. The exemption holds "
+                     "only in the phrase's own position."),
         ),
         limit="The consumer install, node import, two tsc resolutions and "
               "publish dry run need an npm install. `node_modules` is ignored "
@@ -16551,7 +17222,15 @@ GUARDS: tuple[Guard, ...] = (
               "The module-and-glue presence refusal for @ocelli/wasm has no "
               "dedicated probe, the same standing as the generic REQUIRED "
               "check beside it, and its addition is recorded in the "
-              "entry_sites count.",
+              "entry_sites count. F-298's release-policy refusals have five "
+              "level-1 probes over the real docs/RELEASE.md and "
+              "/release text with one change each, and six more from the "
+              "F-298 review for absent, duplicated and unmarked blocks and "
+              "two cargo spellings. The duplicate name, the omitted name, "
+              "the non-package line in the npm block and the "
+              "NPM_PUBLISH_ORDER against PACKAGES refusal have no dedicated "
+              "probe, the same standing as the REQUIRED check, and are "
+              "counted in entry_sites.",
     ),
     Guard(
         id="release-wasm",
@@ -16574,7 +17253,7 @@ GUARDS: tuple[Guard, ...] = (
               "minutes, which no probe sandbox carries and no floor probe "
               "may wait on. The tests drive the comparison and the tarball "
               "round trip on synthetic inputs, and the real cold build runs "
-              "when `/release` runs the script at preflight item 8, before "
+              "when `/release` runs the script at preflight item 6, before "
               "any tag, push or publish. The script reads the dirty flag, "
               "the SHA and the tree out of the build id stage.mjs wrote, so "
               "a stage that lied about any of them is caught here only when "
@@ -16679,6 +17358,107 @@ GUARDS: tuple[Guard, ...] = (
               "so it proves what Vite emits for a pkg that exists and not "
               "that the real pkg instantiates. The worker-count refusals have "
               "no probe.",
+    ),
+    Guard(
+        id="guide-census",
+        file="scripts/guide_census.py",
+        gate="packages",
+        spec="F-306 AC1 to AC4 in `.claude/plans/F-306-design.md`, and the "
+             "operator's routine choice 32 of 2026-12-03, that the migration "
+             "guide's census uses a committed name list and not a count.",
+        refuses="A name the committed list holds with no row in the guide's "
+                "call map, or with two, a row the list does not hold, a row "
+                "for another legacy name, a row with an empty Ocelli cell or "
+                "a bare nothing, a checked name the built @ocelli/core or "
+                "@ocelli/react declarations do not export, in the checked "
+                "column or the Ocelli cell, an example anchor the worked "
+                "example lacks or no anchor once it exists, a `pending` "
+                "placeholder unless `--allow-pending`, a malformed list, and with "
+                "`--target` a name the target's source uses that the list "
+                "lacks or a listed name whose evidence changed.",
+        claims=("*",),
+        probes=(
+            Probe(
+                "guide-census.missing-row", None,
+                python_snippet("guide_census.map_problems", _GUIDE_MAP_MISSING),
+                "no row in the call map",
+                level=1,
+                control=python_snippet("guide_census.map_problems, healthy",
+                                       _GUIDE_MAP_HEALTHY),
+                note="Level 1. AC1's first negative probe, a listed name the "
+                     "call map omits. The control adds its row."),
+            Probe(
+                "guide-census.unexported-name", None,
+                python_snippet("guide_census.export_problems",
+                               _GUIDE_EXPORTS.format(name="createStackViewport")),
+                "is not exported by the built",
+                level=1,
+                control=python_snippet(
+                    "guide_census.export_problems, healthy",
+                    _GUIDE_EXPORTS.format(name="StackView.show")),
+                note="Level 1. AC2's negative probe, a name renamed in "
+                     "review. The control names an exported member."),
+            Probe(
+                "guide-census.pending-placeholder", None,
+                python_snippet("guide_census.pending_problems",
+                               _GUIDE_PENDING.format(
+                                   text="<!-- pending: F-301 AC24. A figure. -->")),
+                "still carries the placeholder",
+                level=1,
+                control=python_snippet(
+                    "guide_census.pending_problems, healthy",
+                    _GUIDE_PENDING.format(text="The figure is recorded.")),
+                note="Level 1. Review pass 1's S1, a placeholder naming a "
+                     "story other than F-304. The control is a filled guide."),
+            Probe(
+                "guide-census.ocelli-cell-rename", None,
+                python_snippet("guide_census.export_problems, Ocelli cell",
+                               _GUIDE_CELL.format(call="display")),
+                "the Ocelli cell cites",
+                level=1,
+                control=python_snippet(
+                    "guide_census.export_problems, Ocelli cell, healthy",
+                    _GUIDE_CELL.format(call="show")),
+                note="Level 1. Review pass 1's S2, a call renamed in the "
+                     "Ocelli cell while the checked column stays right."),
+            Probe(
+                "guide-census.invented-event", None,
+                python_snippet("guide_census.export_problems, event name",
+                               _GUIDE_EVENT.format(event="refit")),
+                "which `OCELLI_EVENTS` in the built declarations does not hold",
+                level=1,
+                control=python_snippet(
+                    "guide_census.export_problems, event name, healthy",
+                    _GUIDE_EVENT.format(event="resized")),
+                note="Level 1. Review pass 3's S1, an event the catalogue "
+                     "does not name, quoted in an Ocelli cell."),
+            Probe(
+                "guide-census.invented-value", None,
+                python_snippet("guide_census.export_problems, string value",
+                               _GUIDE_VALUE.format(value="colour")),
+                "is not one of the values",
+                level=1,
+                control=python_snippet(
+                    "guide_census.export_problems, string value, healthy",
+                    _GUIDE_VALUE.format(value="rgb")),
+                note="Level 1. Review pass 4's S2, a quoted value its member's "
+                     "string-literal union does not hold. The checked column's "
+                     "form refusals, bracket access and a string with no "
+                     "literal-typed member beside it, and review pass 5's "
+                     "refusal of `==` and `!=`, are driven by the unit "
+                     "suite's ValuesAndCheckedColumn class."),
+        ),
+        covered_by=("scripts/tests/test_guide_census.py "
+                    "(run by the `packages` gate)",),
+        limit="The default run reads the built declarations, which need an "
+              "npm install and a build absent from the `git ls-files` "
+              "sandbox, so it has no level-3 probe. `--target` reads a "
+              "repository outside this one and is not gated, and the unit "
+              "suite drives its refusals over synthetic sources through the "
+              "same Node helper. The helper's own exit 2 on unreadable input "
+              "becomes the run-failure refusal here. The refusal of a guide "
+              "citing no anchor once the worked example exists is driven by "
+              "the unit suite, since the sandbox has no example file.",
     ),
     Guard(
         id="advisories",
@@ -21581,6 +22361,88 @@ GUARDS: tuple[Guard, ...] = (
               "the production result boundary with valid and invalid "
               "sample groups. Equipped tier durations run separately.",
     ),
+    Guard(
+        id="bench.stack-view-driver",
+        file="tools/bench/src/stack_view_driver.mjs",
+        gate="bench",
+        spec="F-301 AC24 and AC25, F-305 AC6, HLD section 26",
+        refuses="An unqualified host or tier, a debug module, an unknown "
+                "subject, an absent, duplicate or mismatched driver record, "
+                "a changing browser version or a failed observation.",
+        claims=(
+            r"subjects\.json has no row",
+            "and exactly one is a record",
+            "record is for",
+            r"^REFUSED: \$$",
+            "carries a name section",
+            "Chromium build changed",
+            "refusal with no message of its own, js-throw #1",
+        ),
+        covered_by=("tools/bench/tests/stack_view_runners_test.mjs (bench gate)",),
+        limit="The Node suite drives host and tier refusal, malformed records, "
+              "debug module classification and a failed child that emitted "
+              "a record. Browser identity and repeatability are checked "
+              "during the equipped acquisition.",
+    ),
+    Guard(
+        id="bench.stack-view-cine",
+        file="tools/bench/src/runners/stack_view_cine_rate.mjs",
+        gate="bench",
+        spec="F-301 AC24, HLD section 26",
+        refuses="Incomplete or unsupported pairings, a timed view without "
+                "a presentation, lost visibility or focus, a missed resident "
+                "cache hit or a cold fetch census that is not exactly once.",
+        claims=(
+            "record carries four runs",
+            "unknown cine pairing",
+            "document was hidden",
+            "page lost focus",
+            "run carries two views",
+            "must fetch every index once",
+            "resolved resident",
+            "timed no show",
+            "absent from a record",
+        ),
+        covered_by=("tools/bench/tests/stack_view_runners_test.mjs (bench gate)",),
+        limit="The Node suite drives the fold with synthetic records. "
+              "The browser supplies the real visibility and fetch observations.",
+    ),
+    Guard(
+        id="bench.stack-view-memory",
+        file="tools/bench/src/runners/stack_view_worker_memory.mjs",
+        gate="bench",
+        spec="F-301 AC25, HLD section 26",
+        refuses="A missing or malformed memory observation, a cache reading "
+                "over budget or render-worker growth larger than one frame.",
+        claims=(
+            "memory subject takes one driver run",
+            "memory record",
+            r"heard no cache\.pressure reading",
+            "exceeds the budget",
+            "render worker memory grew",
+        ),
+        covered_by=("tools/bench/tests/stack_view_runners_test.mjs (bench gate)",),
+    ),
+    Guard(
+        id="bench.stack-view-overlay",
+        file="tools/bench/src/runners/stack_view_overlay_skew.mjs",
+        gate="bench",
+        spec="F-305 AC6, HLD section 26",
+        refuses="A missed capture deadline, an unmeasured edge or bar, "
+                "a settled offset over one device pixel or missing drag data.",
+        claims=(
+            "overlay skew subject takes one driver run",
+            "outside the first 60 Hz frame",
+            "settled screenshot showed no image edge and bar",
+            "over the one device pixel",
+            "screencast captured no measurable frame",
+            "overlay record",
+        ),
+        covered_by=("tools/bench/tests/stack_view_runners_test.mjs (bench gate)",),
+        limit="The Node suite drives the deadline and offset controls "
+              "with synthetic records. The equipped browser is required "
+              "to observe pixels and callback timing.",
+    ),
 )
 
 
@@ -21660,6 +22522,17 @@ CONSTANTS: tuple[Constant, ...] = (
     Constant("unsafe", "scripts/unsafe_allowlist_check.py", "ALLOWED",
              r"^ALLOWED = \{(.*?)^\}",
              why="HLD 27.2 R5 names exactly two files."),
+    Constant("corpus", "scripts/corpus_check.py", "LOSSY_REVIEW_MAX_ABS",
+             r"^LOSSY_REVIEW_MAX_ABS = \{(.*?)^\}",
+             why="F-309's review bound per lossy case, the Mac's measured "
+                 "maximum with no margin, by the operator's 2026-12-08 "
+                 "answer. Raising one lets a host whose codec rounds "
+                 "further from the reference record its digest."),
+    Constant("corpus", "scripts/corpus_check.py", "SECOND_DECODER_MAX_ABS",
+             r"^SECOND_DECODER_MAX_ABS = (\{.*?\})$",
+             why="F-309's second-decoder agreement bound, the S52 Linux "
+                 "host's measured disagreement. Raising one lets a wrapper, "
+                 "dtype or byte-order fault be recorded."),
     Constant("content", "scripts/staged_content_check.py", "DICOM_SUFFIXES",
              r"^DICOM_SUFFIXES = (\{.*?\})"),
     Constant("content", "scripts/staged_content_check.py", "ARTEFACT_PARTS",

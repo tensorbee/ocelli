@@ -15,7 +15,9 @@ use wgpu::util::DeviceExt;
 use crate::caps::Tier;
 use crate::colour::{byte_from_channel, display_index};
 use crate::gpu::GpuContext;
-use crate::graph::{Dirty, TABLE_INDEX_WGSL, Upload, ViewportId, aligned_row_bytes};
+use crate::graph::{
+    Dirty, TABLE_INDEX_WGSL, UNORM8_WGSL, Upload, ViewportId, aligned_row_bytes, unorm8_constant,
+};
 use crate::probe::ResolvedAdapter;
 use crate::voi::{MODALITY_FOLD, ModalityRoute, VOI_WGSL, VoiParams, VoiParamsError};
 
@@ -240,9 +242,10 @@ pub fn colour_after_voi(
     }
 }
 
-/// `VOI_WGSL`, the shared `table_index`, then the fusion entry points.
+/// `VOI_WGSL`, the shared `table_index`, the F-315 unorm store, then the
+/// fusion entry points.
 pub fn fusion_module() -> String {
-    format!("{VOI_WGSL}{TABLE_INDEX_WGSL}{FUSION_WGSL}")
+    format!("{VOI_WGSL}{TABLE_INDEX_WGSL}{UNORM8_WGSL}{FUSION_WGSL}")
 }
 
 /// Floor stand-in for a published frame and its submit count.
@@ -914,11 +917,14 @@ impl FusionGpu {
             bind_group_layouts: &[Some(&uniform_layout), Some(&source_layout)],
             immediate_size: 0,
         });
+        // F-315. Both passes carry the domain the OUTPUT format decides, so
+        // the window pass writes display codes when the composite rounds them.
+        let carried = unorm8_constant(format);
         let window_pipeline = pipeline(
             device,
             &pipeline_layout,
             &module,
-            wgpu::TextureFormat::Rgba16Float,
+            (wgpu::TextureFormat::Rgba16Float, carried),
             "fs_window",
             "ocelli fusion window",
         );
@@ -926,7 +932,7 @@ impl FusionGpu {
             device,
             &pipeline_layout,
             &module,
-            format,
+            (format, carried),
             "fs_fuse",
             "ocelli fusion composite",
         );
@@ -1866,12 +1872,13 @@ fn pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     module: &wgpu::ShaderModule,
-    format: wgpu::TextureFormat,
+    (format, carried): (wgpu::TextureFormat, (&'static str, f64)),
     entry: &'static str,
     label: &'static str,
 ) -> wgpu::RenderPipeline {
+    let constants = [carried];
     let stage = wgpu::PipelineCompilationOptions {
-        constants: &[],
+        constants: &constants,
         zero_initialize_workgroup_memory: true,
     };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -2175,6 +2182,240 @@ mod format_decision {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// F-315 AC1. The fused store of an exact tie is half up, not the driver's.
+    ///
+    /// Vulkan's float to unorm conversion returns "one of the two" closest
+    /// codes and only SHOULD round to nearest, and WebGPU calls the choice
+    /// implementation-defined, so `r = 127.5` may store 127 or 128. The
+    /// operator's rule is `floor(255 * unit + 0.5)`, the rule of
+    /// `display_index`. LINEAR centre 2 width 2 over 0 to 255 maps stored 0 to
+    /// display 0 and stored 5 to display 255, PS3.3 C.11.2.1.2, so each unit
+    /// below is 0 or 1 and every product is exact in `f32`.
+    ///
+    /// - Front 1 at 0.5 over back 0: `1 * 0.5 + 0 = 0.5`, `127.5`, 128.
+    /// - Front 0 at 0.5 over back 1 at 1: `0 + 1 * 1 * 0.5 = 0.5`, 128.
+    /// - Both 1: `0.5 + 0.5 = 1`, 255. Both 0: 0.
+    /// - Front 1 at 0.25 over back 0: `63.75`, 64. Front 0 over back 1 at 1:
+    ///   `0.75`, `191.25`, 191.
+    /// - Front absent, back colormap entry 255 is `(1, 3, 255)`, at opacity
+    ///   0.5: `(0.5, 1.5, 127.5)`, so `(1, 2, 128)`. Half even would store 0
+    ///   in red. A driver rounding ties down stores `(0, 1, 127)`.
+    #[test]
+    #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+    fn fusion_gpu_rounds_an_unorm8_tie_half_up() -> Result<(), FusionError> {
+        use super::{Decision, Dirty, FusionRequest, decide, stage};
+        use ocelli_core::Pt;
+        use ocelli_pixel::{
+            LutChain, ModalityTransform, PhotometricInterpretation, PresentationLutEvidence,
+            VoiFunction, VoiTransform,
+        };
+        use ocelli_volume::{
+            FrameOfReferenceUid, FusionPlane, Level, SlicePresence, Volume, VoxelKind, VoxelStore,
+        };
+
+        let started = std::time::Instant::now();
+        let mut clock = || u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let Some(adapter) =
+            pollster::block_on(crate::resolve_adapter(crate::TierRequest::Auto, &mut clock))
+        else {
+            println!("this machine resolved tier C, so there is no device");
+            return Ok(());
+        };
+        let tier = adapter.resolution().caps.tier;
+        let context = pollster::block_on(adapter.open()).map_err(|_| FusionError::Unavailable)?;
+        let dims = [2, 2, 1];
+        let spacing = [1.0; 3];
+        let volume = |samples: Option<[u8; 4]>| -> Result<Volume, FusionError> {
+            let mut built = Volume {
+                dims,
+                spacing,
+                origin: Pt::new(0.0, 0.0, 0.0),
+                direction: glam::DMat3::IDENTITY,
+                voxel: VoxelKind::U8,
+                data: VoxelStore::new(dims, VoxelKind::U8),
+                levels: vec![Level {
+                    dims,
+                    spacing,
+                    offset: 0,
+                }],
+                present: SlicePresence::new(1),
+                order: Vec::new(),
+            };
+            if let Some(samples) = samples {
+                built.place(0, &samples).map_err(|_| FusionError::Plane)?;
+            }
+            Ok(built)
+        };
+        // Texels in readback order: (0, 0), (1, 0), (0, 1), (1, 1).
+        let front = volume(Some([5, 5, 0, 0]))?;
+        let back = volume(Some([5, 0, 5, 0]))?;
+        let absent = volume(None)?;
+        let frame = FrameOfReferenceUid("2.25.315".to_owned());
+        let modality =
+            ModalityTransform::new(None, Some(1.0), Some(0.0)).map_err(|_| FusionError::Plane)?;
+        let voi = VoiTransform::new(None, &[2.0], &[2.0], 0, VoiFunction::Linear, 0.0, 255.0)
+            .map_err(|_| FusionError::Plane)?;
+        let chain = LutChain::new(
+            modality,
+            voi,
+            PhotometricInterpretation::Monochrome2,
+            PresentationLutEvidence::Absent,
+        )
+        .map_err(|_| FusionError::Plane)?;
+        let mut table = vec![
+            Rgb {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0
+            };
+            256
+        ];
+        if let Some(last) = table.last_mut() {
+            *last = Rgb {
+                r: 1.0,
+                g: 3.0,
+                b: 255.0,
+            };
+        }
+        let plane = FusionPlane {
+            origin: Pt::new(0.0, 0.0, 0.0),
+            row_dir: (1.0, 0.0, 0.0),
+            column_dir: (0.0, 1.0, 0.0),
+            column_mm: 1.0,
+            row_mm: 1.0,
+            width: 2,
+            height: 2,
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let device = context.device();
+        // (front, front opacity, back colormap, back opacity, four RGBA pixels)
+        type Case<'a> = (&'a Volume, f32, Option<&'a [Rgb]>, f32, [[u8; 4]; 4]);
+        let cases: [Case<'_>; 3] = [
+            (
+                &front,
+                0.5,
+                None,
+                1.0,
+                [
+                    [255, 255, 255, 255],
+                    [128, 128, 128, 255],
+                    [128, 128, 128, 255],
+                    [0, 0, 0, 255],
+                ],
+            ),
+            (
+                &front,
+                0.25,
+                None,
+                1.0,
+                [
+                    [255, 255, 255, 255],
+                    [64, 64, 64, 255],
+                    [191, 191, 191, 255],
+                    [0, 0, 0, 255],
+                ],
+            ),
+            (
+                &absent,
+                1.0,
+                Some(table.as_slice()),
+                0.5,
+                [
+                    [1, 2, 128, 255],
+                    [0, 0, 0, 255],
+                    [1, 2, 128, 255],
+                    [0, 0, 0, 255],
+                ],
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (case, (front, opacity_b, colormap_a, opacity_a, pixels)) in cases.iter().enumerate() {
+            let request = FusionRequest {
+                volume_a: &back,
+                frame_a: &frame,
+                volume_b: front,
+                frame_b: &frame,
+                chain_a: &chain,
+                chain_b: &chain,
+                opacity_a: *opacity_a,
+                opacity_b: *opacity_b,
+                colormap_a: *colormap_a,
+                colormap_b: None,
+                plane: &plane,
+            };
+            let Decision::Encode(stamp) = decide(tier, &request, Dirty::full(), None, None, None)
+            else {
+                return Err(FusionError::Unavailable);
+            };
+            let mut slot = None;
+            stage(
+                &context, &adapter, tier, &mut slot, format, &request, *stamp,
+            )?;
+            let view = slot.as_mut().ok_or(FusionError::Unavailable)?;
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("fused tie readback"),
+                size: 512,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            assert_eq!(view.encode(&mut encoder), 2);
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: view.output().texture(),
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(2),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: 2,
+                    height: 2,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let submission = context.queue().submit(std::iter::once(encoder.finish()));
+            let slice = buffer.slice(..);
+            let (send, receive) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = send.send(result);
+            });
+            let deadline = std::time::Duration::from_secs(10);
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: Some(deadline),
+                })
+                .map_err(|_| FusionError::Unavailable)?;
+            receive
+                .recv_timeout(deadline)
+                .map_err(|_| FusionError::Unavailable)?
+                .map_err(|_| FusionError::Unavailable)?;
+            let data = slice
+                .get_mapped_range()
+                .map_err(|_| FusionError::Unavailable)?;
+            for (offset, expected) in [0_usize, 4, 256, 260].into_iter().zip(pixels) {
+                let got = data.get(offset..offset + 4).unwrap_or_default();
+                if got != expected.as_slice() {
+                    wrong.push((case, offset, got.to_vec(), *expected));
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "(case, offset, stored, expected): {wrong:?}"
+        );
         Ok(())
     }
 

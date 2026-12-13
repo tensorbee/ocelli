@@ -22,6 +22,8 @@ pub mod icc;
 pub mod image_plane;
 pub mod lut;
 pub mod mask;
+pub mod percentile_window;
+pub mod range_window;
 pub mod stored_pixel;
 
 pub use auto_window::{
@@ -48,6 +50,11 @@ pub use lut::{
     lut_descriptor_clones, modality,
 };
 pub use mask::{MaskDisplay, MaskError, MaskHit, PresentationMask};
+pub use percentile_window::{
+    INCUMBENT_PET_RULE, PercentileRule, PercentileRuleError, PercentileWindow,
+    PercentileWindowError, percentile_scratch_len, positive_percentile_window,
+};
+pub use range_window::{RangeWindow, RangeWindowError, range_window};
 pub use stored_pixel::{
     ByteOrder, PhotometricInterpretation, PixelRepresentation, PlanarConfiguration, SampleLayout,
     StoredBits, StoredPixelDescription,

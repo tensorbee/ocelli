@@ -375,6 +375,45 @@ impl StackViewport {
         u32::try_from(count).map_err(|_| CommandError::Overflow)
     }
 
+    /// Install a VOI LUT Sequence item as stage 2, F-300, through
+    /// [`Presentation::install_voi_lut`].
+    ///
+    /// # Errors
+    ///
+    /// [`CommandError::Unavailable`] on a video viewport, whose converted
+    /// samples carry no VOI LUT, and when the chain cannot be rebuilt. The
+    /// stored presentation is unchanged.
+    pub fn install_voi_lut(
+        &mut self,
+        lut: ocelli_pixel::LutDescriptor,
+    ) -> Result<(), CommandError> {
+        if self.video {
+            return Err(CommandError::Unavailable);
+        }
+        self.presentation
+            .install_voi_lut(lut)
+            .map_err(CommandError::from)
+    }
+
+    /// Replace an installed VOI LUT Sequence item with a window, F-300,
+    /// through [`Presentation::remove_voi_lut`]. No item installed is a
+    /// successful no-op.
+    ///
+    /// # Errors
+    ///
+    /// [`CommandError::InvalidWindow`] or [`CommandError::Unavailable`] as
+    /// the presentation refuses. The item stays installed.
+    pub fn remove_voi_lut(
+        &mut self,
+        center: f32,
+        width: f32,
+        function: VoiFunction,
+    ) -> Result<(), CommandError> {
+        self.presentation
+            .remove_voi_lut(center, width, function)
+            .map_err(CommandError::from)
+    }
+
     /// Apply an actual selected-frame presentation batch with its own aspect.
     /// Selection stays on the normal transaction. No source-sized stack clone
     /// or new command/LUT arithmetic is introduced here.
@@ -406,12 +445,21 @@ impl StackViewport {
         {
             return Err(CommandError::Unavailable);
         }
-        // Remote input refuses LUT sequences before entering this route.
-        // Retain that precondition here, before cloning a scalar candidate.
-        if self.presentation.chain().modality().lut().is_some()
-            || self.presentation.chain().voi().lut().is_some()
+        // F-300. An installed VOI LUT Sequence item replaces the window, and
+        // the presentation layer already refuses a window or a preset under
+        // it with `Sequence`, so this guard changes no answer and no state.
+        // It only saves cloning the table into a candidate that would be
+        // discarded. Pan, zoom and every other command still apply, and a
+        // Modality LUT never blocks a window, PS3.3 C.11.2.1.2.
+        if self.presentation.chain().voi().lut().is_some()
+            && parsed.iter().take(count).any(|command| {
+                matches!(
+                    command,
+                    Parsed::SetWindow { .. } | Parsed::ApplyPreset { .. }
+                )
+            })
         {
-            return Err(CommandError::Unavailable);
+            return Err(CommandError::Sequence);
         }
         let mut view = self.view;
         view.set_spacing(column_step, row_step);
@@ -507,7 +555,20 @@ impl StackViewport {
     /// NaN or infinite. [`crate::snapshot::SnapshotError::Encode`] when the
     /// serialiser refuses the record.
     pub fn snapshot(&self) -> Result<Vec<u8>, crate::snapshot::SnapshotError> {
-        crate::snapshot::encode(self)
+        crate::snapshot::encode(self, None)
+    }
+
+    /// [`Self::snapshot`] with the frame an installed VOI LUT Sequence item
+    /// belongs to, F-300. The binding is recorded only beside an item.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::snapshot`].
+    pub fn snapshot_bound(
+        &self,
+        binding: Option<crate::snapshot::VoiBinding>,
+    ) -> Result<Vec<u8>, crate::snapshot::SnapshotError> {
+        crate::snapshot::encode(self, binding)
     }
 
     /// Replace the camera, the display area and the presentation.
@@ -525,6 +586,57 @@ impl StackViewport {
     /// structural decode errors keep their own codes.
     pub fn restore(&mut self, bytes: &[u8]) -> Result<(), crate::snapshot::SnapshotError> {
         let decoded = crate::snapshot::decode(bytes)?;
+        self.assign_snapshot(decoded)
+    }
+
+    /// Restore a snapshot whose VOI LUT Sequence item, if it has one, is
+    /// installed only when `resolve` says its frame is displayed, F-300.
+    ///
+    /// `resolve` receives the record's binding. `Ok(None)` installs the item
+    /// as recorded, and is honoured only for a bound item, since a table no
+    /// frame owns is never installed. `Ok(Some(window))` strips the item and
+    /// restores that window in its place. Returns the binding of an
+    /// installed item.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::restore`], `resolve`'s own refusal, and
+    /// [`crate::snapshot::SnapshotError::ChainUnavailable`] for an unbound
+    /// item `resolve` would keep or a window it cannot take. A refusal
+    /// changes nothing.
+    pub fn restore_bound(
+        &mut self,
+        bytes: &[u8],
+        resolve: impl FnOnce(
+            Option<crate::snapshot::VoiBinding>,
+        )
+            -> Result<Option<(f32, f32, VoiFunction)>, crate::snapshot::SnapshotError>,
+    ) -> Result<Option<crate::snapshot::VoiBinding>, crate::snapshot::SnapshotError> {
+        let mut decoded = crate::snapshot::decode(bytes)?;
+        let mut kept = None;
+        if decoded.presentation.chain().voi().lut().is_some() {
+            match resolve(decoded.binding)? {
+                None => {
+                    kept = Some(
+                        decoded
+                            .binding
+                            .ok_or(crate::snapshot::SnapshotError::ChainUnavailable)?,
+                    );
+                }
+                Some((center, width, function)) => decoded
+                    .presentation
+                    .remove_voi_lut(center, width, function)
+                    .map_err(|_| crate::snapshot::SnapshotError::ChainUnavailable)?,
+            }
+        }
+        self.assign_snapshot(decoded)?;
+        Ok(kept)
+    }
+
+    fn assign_snapshot(
+        &mut self,
+        decoded: crate::snapshot::DecodedSnapshot,
+    ) -> Result<(), crate::snapshot::SnapshotError> {
         if self.video && !video_candidate_is_compatible(&decoded.presentation) {
             return Err(crate::snapshot::SnapshotError::ChainUnavailable);
         }

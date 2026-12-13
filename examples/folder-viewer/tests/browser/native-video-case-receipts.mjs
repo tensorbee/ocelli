@@ -4,6 +4,10 @@ import { createHash } from "node:crypto";
 import { verifyNativeVideoScrubber } from "./video.mjs";
 
 export const nativeVideoProfile = "equipped-native";
+// F-310. An equipped host whose viewer has no native video backend runs
+// the portable commands with the equipped bindings under this profile.
+export const equippedProfile = "equipped";
+export const workflowProfiles = Object.freeze(["portable", equippedProfile, nativeVideoProfile]);
 export const nativeVideoInvocation = "video/native-scrubber";
 export const nativeVideoScript = "examples/folder-viewer/tests/browser/video.mjs";
 export const nativeVideoControl = "#scrub";

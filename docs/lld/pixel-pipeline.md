@@ -4,8 +4,8 @@
 **Normative source**: `docs/hld/13-core-types.md` sections 16 and 16.1,
 `docs/hld/15-lut-chain.md` sections 18 through 18.3, DICOM PS3.3 C.7.6.2,
 C.7.6.3, C.7.9 and C.11
-**F-IDs that contributed:** F-018, F-029, F-030, F-041, F-044, F-046, F-216, F-229, F-239, F-240, F-227, F-271, F-279, F-247, F-241, F-277
-**Last updated:** 2026-12-05
+**F-IDs that contributed:** F-018, F-029, F-030, F-041, F-044, F-046, F-216, F-229, F-239, F-240, F-227, F-271, F-279, F-247, F-241, F-277, F-300, F-303, F-314
+**Last updated:** 2026-12-10
 
 Living current-state document. It describes what the code does today.
 
@@ -183,6 +183,35 @@ Negative, fractional and overflowing values are refused. Lookup clamps below
 the first mapped input and above the last entry. Descriptor construction owns
 its data. Lookup borrows it.
 
+### No Modality LUT Sequence for XA and XRF, F-314
+
+`ocelli-dicom` never hands this stage a Modality LUT Sequence for X-Ray
+Angiographic (`1.2.840.10008.5.1.4.1.1.12.1`), X-Ray Radiofluoroscopic
+(`1.2.840.10008.5.1.4.1.1.12.2`), Enhanced XA (`1.2.840.10008.5.1.4.1.1.12.1.1`)
+or Enhanced XRF (`1.2.840.10008.5.1.4.1.1.12.2.1`) Image Storage, read from the
+top-level SOP Class UID (0008,0016). Stage 1 is then the declared rescale, or
+the identity when neither Rescale Slope nor Rescale Intercept is present,
+PS3.3 C.11.1. PS3.3 A.14.3, Table A.14-1, requires the XA Modality LUT module
+only for Pixel Intensity Relationship LOG, and C.8.7.1.1.2 says that table maps
+the stored values back to values proportional to X-ray beam intensity, so the
+stored values are the display ones. Enhanced XA, Table A.47-2, has no Pixel
+Value Transformation functional group, and C.7.6.16.2.13.1 keeps its Pixel
+Intensity Relationship LUT out of the display pipeline. cornerstone3D 5.8.2
+skips the sequence for the first and last classes only, so the other two are
+deviation D-39.
+
+The skip lives in one resolver, `modality_lut_element` in
+`crates/ocelli-dicom/src/frame_open.rs`, and every reader of the sequence goes
+through it: `modality_lut_item` for `open_frame` and `frame_modality_lut`,
+`frame_lut_tables` for the remote decode route's staged tables, the VOI LUT
+Descriptor's signedness, which reads the VOI input as the pixels' own
+signedness once no table applies, PS3.3 C.11.2.1.1, and
+`frame_has_modality_lut_sequence` for the folder viewer's preview and the
+volume route's Modality LUT refusal. A skipped
+sequence is not read, so a malformed one on these classes no longer refuses
+the frame. The fixtures are `crates/ocelli-dicom/tests/xa_modality_lut.rs` and
+the F-314 cases in `crates/ocelli-wasm/tests/remote_independent.rs`.
+
 ## VOI stage
 
 `VoiTransform::new` gives a VOI LUT Sequence precedence over all window
@@ -297,6 +326,83 @@ its own window. An image with any window of its own always draws it. The
 oracle injects its own declared default window through `render-params.json`
 and the reference sidecar, so this policy changes no LUT chain verdict, and
 cornerstone3D 5.8.2's per-image minimum and maximum is not a parity target.
+
+### The range window, F-300
+
+`range_window` forms a stage 2 window for a pair-less monochrome frame from
+its post-modality minimum and maximum, the values `ModalityTransform::apply`
+writes, PS3.3 C.11.1, never the rescaled stored extremes, which swap under a
+negative slope and ignore a Modality LUT Sequence. Its centre is the midpoint
+and its width starts at `max - min`, drawn LINEAR_EXACT, PS3.3
+C.11.2.1.3.2. The window is checked in `f32` to draw the minimum at exactly
+0 and the maximum at exactly 255, and when rounding would draw an extreme
+just inside either, the width is narrowed with the centre kept until both
+draw exactly. An empty frame refuses `Empty`, a non-finite value
+`NonFinite`, and `Constant` covers an all-equal frame, one whose maximum is
+the next `f32` above its minimum, and a search that finds no width. The browser decode route records it as
+`window_source` 3 when a pair-less frame's automatic window refuses, and for
+every pair-less monochrome frame the PET rule does not window once
+`set_window_rules` selects the range rule. A frame with a VOI LUT Sequence
+item records `window_source` 5 and no window, whatever pair stands beside
+it. The render boundary scales a VOI LUT's output to bytes once, in
+`ocelli-render`'s `colour.rs`, by the item's declared range,
+`round(v * 255 / (2^bits - 1))`, PS3.3 C.11.2.1.1, so a 16-bit item's 1024
+draws 4 rather than the incumbent's shifted 64 in a table whose largest
+entry is 4095. `LutChain` itself is not
+normalised, because the GPU path and the local route read it too.
+
+### The PET percentile window, F-303
+
+`ocelli_pixel::positive_percentile_window` is the migration target's own PET
+rule, `dicom-tools` `frontend/src/viewer/cornerstone.ts` `petWindow`, and
+DICOM does not define it. It sits beside the automatic window and differs
+from it in four ways. It reads indices 0, step, 2 x step with
+`step = max(1, floor(len / sample_target))`, so a frame of fewer than twice
+the target is read whole and no frame is read at more than twice the target,
+400,000 samples at the incumbent's 200,000. It keeps only finite values
+above zero after stage 1, PS3.3 C.11.1, where the automatic window leaves
+out stored zero and the padding range before the rescale. It takes one rank,
+`min(n - 1, floor(n * upper))` with the product one binary64
+multiplication, not two nearest ranks. And its window is `0` to that value,
+width the value and centre half of it, with no verification search.
+`PercentileRule::new` refuses an `upper` outside `(0, 1]`, NaN included, and
+a `sample_target` or `min_count` of 0. `INCUMBENT_PET_RULE` is 0.995,
+200,000 and 10. Fewer than `min_count` kept values refuse with `TooFew`. The
+kept values go into a caller scratch sized by `percentile_scratch_len`, which
+is never grown, and a short scratch refuses with `Scratch`.
+
+The decode route applies it only to a monochrome frame whose Modality
+(0008,0060) is `PT`, compared ASCII case-insensitively after its spaces are
+trimmed, and only while the PET rule of `set_window_rules` is on. It ranks
+the frame's stored values through the frame's stage 1 transform, the values
+the route writes as samples. It wins over the frame's window pair and
+records `window_source` 4, LINEAR_EXACT, PS3.3 C.11.2.1.3.2. A frame with a
+VOI LUT Sequence item keeps the item, as cornerstone-core 2.6.1's LUT
+generator draws a VOI LUT over any window in the incumbent. A refusal falls
+through to F-300's order: the frame's pair, then the default rule's window.
+A pair whose VOI LUT Function cannot be read, an unrecognised value among
+them, PS3.3 C.11.2.1.3, is refused `attribute` before the percentile is
+consulted, with the rule on or off, so the pixels never decide whether a
+malformed attribute is refused.
+The route reserves the scratch when a PT instance is staged under the rule or
+the rule is set over a staged PT instance, so no decode allocates it.
+
+The incumbent rescales in `f64` and stage 1 in `f32`. For a positive slope
+and the zero intercept PS3.3 C.8.9.4 requires of PET, both keep the same
+stored values and select the same stored value, and the width differs by at
+most `2^-22` of itself. No bound is claimed for a nonzero intercept or a
+Modality LUT Sequence, where the ranked values are the table's outputs.
+
+**A measured divergence under decision D14.** The tier C raster quantises
+this LINEAR_EXACT window through the cornerstone3D 1024-wide ramp, not
+through the incumbent's `Uint8ClampedArray` of `255 * ((x - c) / w + 0.5)`.
+At centre 3.25 and width 6.5, modality 0, 0.5, 1, 3, 3.25, 6, 6.5 and 7 draw
+0, 19, 39, 118, 128, 236, 255 and 255 through the ramp and 0, 20, 39, 118,
+128, 235, 255 and 255 in the incumbent, one byte apart at 0.5 and 6.
+`f303_the_percentile_window_draws_the_ramp_bytes_on_tier_c` in
+`crates/ocelli-wasm/tests/remote_display.rs` asserts both rows and that
+difference. The ramp moves a display value by at most `255 / 1023`, so the
+two quantisers never differ by more than one byte.
 
 ## Presentation stage
 

@@ -1,0 +1,8 @@
+{
+  "schema": "ocelli-native-video-hosts-v1",
+  "hosts": {
+    "darwin": "videotoolbox",
+    "linux": "none",
+    "win32": "none"
+  }
+}

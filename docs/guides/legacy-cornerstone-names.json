@@ -1,0 +1,427 @@
+{
+  "about": "F-306. Every cornerstone-core 2.6.1 and cornerstoneWADOImageLoader 4.1.5 name the migration target relies on, read from its non-test source by scripts/guide_census.py --target. Sites are informational and are paths under target.src at target.head.",
+  "target": {
+    "repository": "dicom-tools",
+    "path": "frontend",
+    "branch": "feature/operator-workspace",
+    "head": "a885d19aa224a0288bf822b5ae710c0948c71b15",
+    "src": "src",
+    "wrapper": "viewer/cornerstone.ts",
+    "types": [
+      "Cornerstone",
+      "WadoLoader",
+      "CsImage",
+      "CsViewport",
+      "Globals"
+    ]
+  },
+  "names": [
+    {
+      "id": "C1",
+      "legacy": "window.cornerstone",
+      "kind": "global",
+      "evidence": "access",
+      "keys": [
+        "Globals.cornerstone",
+        "Globals.cornerstoneWADOImageLoader",
+        "Globals.dicomParser"
+      ],
+      "sites": [
+        "viewer/cornerstone.ts:112",
+        "viewer/cornerstone.ts:115",
+        "viewer/cornerstone.ts:116",
+        "viewer/cornerstone.ts:119",
+        "viewer/cornerstone.ts:146",
+        "viewer/cornerstone.ts:151",
+        "viewer/cornerstone.ts:167",
+        "viewer/cornerstone.ts:172"
+      ]
+    },
+    {
+      "id": "C2",
+      "legacy": "cornerstoneWADOImageLoader.external.cornerstone",
+      "kind": "call",
+      "evidence": "access",
+      "keys": [
+        "WadoLoader.external.cornerstone"
+      ],
+      "sites": [
+        "viewer/cornerstone.ts:118"
+      ]
+    },
+    {
+      "id": "C3",
+      "legacy": "cornerstoneWADOImageLoader.external.dicomParser",
+      "kind": "call",
+      "evidence": "access",
+      "keys": [
+        "WadoLoader.external.dicomParser"
+      ],
+      "sites": [
+        "viewer/cornerstone.ts:119"
+      ]
+    },
+    {
+      "id": "C4",
+      "legacy": "cornerstoneWADOImageLoader.configure",
+      "kind": "call",
+      "evidence": "access",
+      "keys": [
+        "WadoLoader.configure"
+      ],
+      "sites": [
+        "viewer/cornerstone.ts:120"
+      ]
+    },
+    {
+      "id": "C5",
+      "legacy": "cornerstone.imageCache.setMaximumSizeBytes",
+      "kind": "call",
+      "evidence": "access",
+      "keys": [
+        "Cornerstone.imageCache.setMaximumSizeBytes"
+      ],
+      "sites": [
+        "viewer/cornerstone.ts:121"
+      ]
+    },
+    {
+      "id": "C6",
+      "legacy": "cornerstoneWADOImageLoader.webWorkerManager.initialize",
+      "kind": "call",
+      "evidence": "access",
+      "keys": [
+        "WadoLoader.webWorkerManager.initialize"
+      ],
+      "sites": [
+        "viewer/cornerstone.ts:122"
+      ]
+    },
+    {
+      "id": "C7",
+      "legacy": "cornerstone.imageCache.purgeCache",
+      "kind": "call",
+      "evidence": "access",
+      "keys": [
+        "Cornerstone.imageCache.purgeCache"
+      ],
+      "sites": [
+        "viewer/cornerstone.ts:146"
+      ]
+    },
+    {
+      "id": "C8",
+      "legacy": "wadouri.dataSetCacheManager.purge",
+      "kind": "call",
+      "evidence": "access",
+      "keys": [
+        "WadoLoader.wadouri.dataSetCacheManager.purge"
+      ],
+      "sites": [
+        "viewer/cornerstone.ts:151"
+      ]
+    },
+    {
+      "id": "C9",
+      "legacy": "cornerstone.imageCache.removeImageLoadObject",
+      "kind": "call",
+      "evidence": "access",
+      "keys": [
+        "Cornerstone.imageCache.removeImageLoadObject"
+      ],
+      "sites": [
+        "viewer/cornerstone.ts:167"
+      ]
+    },
+    {
+      "id": "C10",
+      "legacy": "wadouri.dataSetCacheManager.unload",
+      "kind": "call",
+      "evidence": "access",
+      "keys": [
+        "WadoLoader.wadouri.dataSetCacheManager.unload"
+      ],
+      "sites": [
+        "viewer/cornerstone.ts:172"
+      ]
+    },
+    {
+      "id": "C11",
+      "legacy": "cornerstone.loadAndCacheImage",
+      "kind": "call",
+      "evidence": "access",
+      "keys": [
+        "Cornerstone.loadAndCacheImage"
+      ],
+      "sites": [
+        "viewer/cornerstone.ts:185"
+      ]
+    },
+    {
+      "id": "C12",
+      "legacy": "wadouri:",
+      "kind": "scheme",
+      "evidence": "access",
+      "keys": [
+        "scheme:wadouri:"
+      ],
+      "sites": [
+        "viewer/cornerstone.ts:218"
+      ]
+    },
+    {
+      "id": "C13",
+      "legacy": "cornerstone.enable",
+      "kind": "call",
+      "evidence": "access",
+      "keys": [
+        "Cornerstone.enable"
+      ],
+      "sites": [
+        "viewer/DicomViewport.tsx:51",
+        "viewer/StackViewport.tsx:167"
+      ]
+    },
+    {
+      "id": "C14",
+      "legacy": "cornerstone.disable",
+      "kind": "call",
+      "evidence": "access",
+      "keys": [
+        "Cornerstone.disable"
+      ],
+      "sites": [
+        "viewer/DicomViewport.tsx:59",
+        "viewer/StackViewport.tsx:175"
+      ]
+    },
+    {
+      "id": "C15",
+      "legacy": "cornerstone.displayImage",
+      "kind": "call",
+      "evidence": "access",
+      "keys": [
+        "Cornerstone.displayImage"
+      ],
+      "sites": [
+        "viewer/DicomViewport.tsx:81",
+        "viewer/StackViewport.tsx:246"
+      ]
+    },
+    {
+      "id": "C16",
+      "legacy": "cornerstone.getViewport",
+      "kind": "call",
+      "evidence": "access",
+      "keys": [
+        "Cornerstone.getViewport"
+      ],
+      "sites": [
+        "viewer/StackViewport.tsx:247",
+        "viewer/StackViewport.tsx:273",
+        "viewer/StackViewport.tsx:274",
+        "viewer/StackViewport.tsx:656",
+        "viewer/StackViewport.tsx:658"
+      ]
+    },
+    {
+      "id": "C17",
+      "legacy": "cornerstone.setViewport",
+      "kind": "call",
+      "evidence": "access",
+      "keys": [
+        "Cornerstone.setViewport"
+      ],
+      "sites": [
+        "viewer/StackViewport.tsx:273",
+        "viewer/StackViewport.tsx:287"
+      ]
+    },
+    {
+      "id": "C18",
+      "legacy": "cornerstone.getDefaultViewportForImage",
+      "kind": "call",
+      "evidence": "access",
+      "keys": [
+        "Cornerstone.getDefaultViewportForImage"
+      ],
+      "sites": [
+        "viewer/StackViewport.tsx:234",
+        "viewer/StackViewport.tsx:281",
+        "viewer/StackViewport.tsx:303"
+      ]
+    },
+    {
+      "id": "C19",
+      "legacy": "cornerstone.getImage",
+      "kind": "call",
+      "evidence": "access",
+      "keys": [
+        "Cornerstone.getImage"
+      ],
+      "sites": [
+        "viewer/StackViewport.tsx:659",
+        "viewer/StackViewport.tsx:660",
+        "viewer/StackViewport.tsx:661"
+      ]
+    },
+    {
+      "id": "C20",
+      "legacy": "cornerstone.resize",
+      "kind": "call",
+      "evidence": "access",
+      "keys": [
+        "Cornerstone.resize"
+      ],
+      "sites": [
+        "viewer/StackViewport.tsx:196"
+      ]
+    },
+    {
+      "id": "C21",
+      "legacy": "cornerstone.pixelToCanvas",
+      "kind": "call",
+      "evidence": "access",
+      "keys": [
+        "Cornerstone.pixelToCanvas"
+      ],
+      "sites": [
+        "viewer/StackViewport.tsx:663",
+        "viewer/StackViewport.tsx:664",
+        "viewer/StackViewport.tsx:665",
+        "viewer/StackViewport.tsx:666",
+        "viewer/StackViewport.tsx:667"
+      ]
+    },
+    {
+      "id": "F1",
+      "legacy": "image.getPixelData",
+      "kind": "image-field",
+      "evidence": "access",
+      "keys": [
+        "CsImage.getPixelData"
+      ],
+      "sites": [
+        "viewer/cornerstone.ts:37"
+      ]
+    },
+    {
+      "id": "F2",
+      "legacy": "image.slope",
+      "kind": "image-field",
+      "evidence": "access",
+      "keys": [
+        "CsImage.slope"
+      ],
+      "sites": [
+        "viewer/cornerstone.ts:39"
+      ]
+    },
+    {
+      "id": "F3",
+      "legacy": "image.intercept",
+      "kind": "image-field",
+      "evidence": "access",
+      "keys": [
+        "CsImage.intercept"
+      ],
+      "sites": [
+        "viewer/cornerstone.ts:40"
+      ]
+    },
+    {
+      "id": "F4",
+      "legacy": "image.color",
+      "kind": "image-field",
+      "evidence": "access",
+      "keys": [
+        "CsImage.color"
+      ],
+      "sites": [
+        "viewer/StackViewport.tsx:619"
+      ]
+    },
+    {
+      "id": "F5",
+      "legacy": "image.data.string",
+      "kind": "image-field",
+      "evidence": "access",
+      "keys": [
+        "CsImage.data.string"
+      ],
+      "sites": [
+        "viewer/cornerstone.ts:36"
+      ]
+    },
+    {
+      "id": "F6",
+      "legacy": "image.imageId",
+      "kind": "image-field",
+      "evidence": "declared",
+      "keys": [
+        "CsImage.imageId"
+      ],
+      "sites": [
+        "viewer/cornerstone.ts:19"
+      ]
+    },
+    {
+      "id": "V1",
+      "legacy": "viewport.scale",
+      "kind": "viewport-field",
+      "evidence": "access",
+      "keys": [
+        "CsViewport.scale"
+      ],
+      "sites": [
+        "viewer/StackViewport.tsx:235",
+        "viewer/StackViewport.tsx:303",
+        "viewer/StackViewport.tsx:602",
+        "viewer/StackViewport.tsx:631",
+        "viewer/StackViewport.tsx:661"
+      ]
+    },
+    {
+      "id": "V2",
+      "legacy": "viewport.translation",
+      "kind": "viewport-field",
+      "evidence": "access",
+      "keys": [
+        "CsViewport.translation"
+      ],
+      "sites": [
+        "viewer/StackViewport.tsx:632",
+        "viewer/StackViewport.tsx:662"
+      ]
+    },
+    {
+      "id": "V3",
+      "legacy": "viewport.voi",
+      "kind": "viewport-field",
+      "evidence": "access",
+      "keys": [
+        "CsViewport.voi"
+      ],
+      "sites": [
+        "viewer/StackViewport.tsx:587",
+        "viewer/StackViewport.tsx:600",
+        "viewer/StackViewport.tsx:601",
+        "viewer/StackViewport.tsx:625",
+        "viewer/StackViewport.tsx:628",
+        "viewer/StackViewport.tsx:629"
+      ]
+    },
+    {
+      "id": "V4",
+      "legacy": "viewport.invert",
+      "kind": "viewport-field",
+      "evidence": "access",
+      "keys": [
+        "CsViewport.invert"
+      ],
+      "sites": [
+        "viewer/StackViewport.tsx:633"
+      ]
+    }
+  ]
+}

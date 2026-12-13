@@ -17,7 +17,9 @@ async function fileHash(path) {
 }
 
 function assetsFor(profile) {
-  assert(["portable", "equipped-native"].includes(profile), "unknown viewer workflow profile");
+  // F-310. `equipped` serves the portable asset set, because it runs no
+  // native Scrubber and so loads no video route.
+  assert(["portable", "equipped", "equipped-native"].includes(profile), "unknown viewer workflow profile");
   const paths = [
     ["/", `${viewer}/src/page.html`],
     ["/more", `${viewer}/src/more.html`],

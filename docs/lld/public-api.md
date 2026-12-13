@@ -1,7 +1,7 @@
 # Public API
 
-**F-IDs that contributed:** F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-068, F-069, F-072, F-071, F-073, F-074, F-075, F-076, F-077, F-078, F-079, F-080, F-084, F-081, F-082, F-083, F-085, F-086, F-087, F-088, F-090, F-091, F-089, F-092, F-093, F-094, F-095, F-098, F-099, F-096, F-097, F-196, F-105, F-108, F-106, F-107, F-109, F-112, F-114, F-111, F-115, F-116, F-117, F-118, F-199, F-200, F-201, F-230, F-231, F-236, F-225, F-215, F-245, F-205, F-279, F-247, F-248, F-249, F-263, F-265, F-284, F-202, F-252, F-283, F-241, F-258, F-264
-**Last updated:** 2026-12-06
+**F-IDs that contributed:** F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-068, F-069, F-072, F-071, F-073, F-074, F-075, F-076, F-077, F-078, F-079, F-080, F-084, F-081, F-082, F-083, F-085, F-086, F-087, F-088, F-090, F-091, F-089, F-092, F-093, F-094, F-095, F-098, F-099, F-096, F-097, F-196, F-105, F-108, F-106, F-107, F-109, F-112, F-114, F-111, F-115, F-116, F-117, F-118, F-199, F-200, F-201, F-230, F-231, F-236, F-225, F-215, F-245, F-205, F-279, F-247, F-248, F-249, F-263, F-265, F-284, F-202, F-252, F-283, F-241, F-258, F-264, F-300, F-301, F-302, F-303, F-305, F-299
+**Last updated:** 2026-12-10
 
 The viewport, scene and tool surface. It is a new API, HLD section 2.1.
 F-101 built the wire. F-104 moved every boundary number into one Rust table
@@ -135,7 +135,8 @@ An options object in `@ocelli/core` refuses a key it does not declare.
 
 **The in-scope rule.** Every exported interface or type alias in
 `packages/core/src` whose name ends in `Options` or `Request`, plus
-`FrameCommitMeta`. `OPTION_KEY_LISTS` maps these eleven names to their keys:
+`FrameCommitMeta`, `RenderedSecondaryCapture` and `StackFrameKey`.
+`OPTION_KEY_LISTS` maps these fifteen names to their keys:
 
 | Type | Checked by |
 |------|------------|
@@ -149,9 +150,19 @@ An options object in `@ocelli/core` refuses a key it does not declare.
 | `KeyObjectRequest` | `writeKeyObject` |
 | `SecondaryCaptureRequest` | `writeSecondaryCapture` |
 | `FrameCommitMeta` | `writeFrame` with a ticketed sink, and `acceptTransferredFrame` |
-| `ResidentFrameRequest` | `frameResident` |
+| `ResidentFrameRequest` | `frameResident` and `showResident` |
+| `RenderedSecondaryCapture` | `writeRenderedSecondaryCapture` |
+| `StackFrameKey` | `releaseFrame` |
+| `VideoSourceOptions` | `loadVideo` |
 
-Records such as `HandoffMeta`, `StackFrameKey` and `PackedCommand` are not
+`VideoDicomwebRequest` is the fifteenth name, and the video routes refuse its
+unknown keys through their own normalizer instead: `openDicomweb` rejects
+with `VideoError` code 0 and `loadVideo` rejects with
+`VideoControlRefused("dicomweb")`.
+
+`writeStack` does not check its `StackFrameKey` records, so a key with an
+extra field installs there and `releaseFrame` refuses the same object with
+`UnknownOption`. Records such as `HandoffMeta` and `PackedCommand` are not
 checked.
 
 **What is refused.** An own key from `Reflect.ownKeys`, string or symbol, that
@@ -169,7 +180,7 @@ An array gets the generic message. The keys of
 that path as the owner.
 
 The refusal comes before any fetch, allocation or write. The three QIDO
-searches reject their promise rather than throw synchronously.
+searches and `loadVideo` reject their promise rather than throw synchronously.
 `writeKeyObject` and `writeSecondaryCapture` return `null` for content they
 cannot write, and still throw `UnknownOption` for an unknown key.
 `docs/lld/errors.md`, "Shell errors are a second namespace", lists every
@@ -252,7 +263,9 @@ states in `feature-availability.md`. The plan word `full` is published as
 `TIER_C_DRAWING` publishes that answer. The CPU raster path, F-X003, draws
 tier C through the CPU canvas exports. It is a separate surface rather than a
 fallback declared by this story, so the stack viewport's answer stays
-`unavailable`.
+`unavailable`. F-301's `createStackView`, "Stack view, F-301" below,
+is the surface that draws a stack into the caller's element, on the CPU
+raster through one render worker per view under D-36.
 
 The VOI function is `linear`, `linear_exact` or `sigmoid`. Those names map
 to `VoiFunction::Linear`, `VoiFunction::LinearExact` and
@@ -658,6 +671,11 @@ from a miss. `releaseSeries(wasm, series)` returns the frames released.
 `releaseStudy(wasm, series)` takes the caller's list of series, validates
 every entry before the first call, skips duplicates and sums the counts,
 one export call per series, because the cache holds no study.
+`releaseFrame(wasm, key)`, F-302, releases the one frame a `StackFrameKey`
+of `series`, `instance` and `frame` names, and returns true when it was
+held and false when it was not, so a repeat is a no-op. The displayed frame
+stays. It pushes no `cache.released`, since the release is the caller's own
+act, and pushes `cache.pressure` only when the release crosses a band.
 `requestFramePressure(wasm)` asks for one `cache.pressure` reading.
 
 `FrameCommitMeta` gains an optional `content`, a `bigint` `u64`. A meta with
@@ -685,6 +703,407 @@ returns null and does not call the starter. `threadingEscalation` returns
 `stable`. `sharedMemory` is false. The product file does not name a
 shared-memory buffer. The render worker is not started here. Tiers A, B
 and C are not applicable.
+
+## Stack decode pool, F-300 and F-299
+
+`openStackDecodePool(owner, options)` opens the page's one stack decode
+pool, which every stack view shares under deviation D-36, and returns a
+`StackDecodePool` of `modules`, `size`, `close()` and F-302's
+`releaseBodies()`. `StackWorkerOptions` is `modules`, the two `@ocelli/wasm`
+glue URLs the caller serves same-origin as `{ render, decode }`,
+`decodeWorkers`, an integer 1 to 4 that defaults to
+`min(navigator.hardwareConcurrency || 1, 4)`, `defaultWindow`, `"auto"` by
+default or `"range"`, F-303's `ptWindow`, a `decodeWorker` builder, and
+`fetch`. The option types have key lists in `OPTION_KEY_LISTS`, so an
+unknown key throws `UnknownOption`, an option group that is not an object
+or a `fetch.headers` that is not a record throws `InvalidOptions`, and any
+other bad value throws `InvalidValue`, all before any worker starts. A
+second pool for the same owner throws `InvalidOptions`. Each decode worker is the package's
+`stack-decode.worker.js`, constructed through `new URL(...,
+import.meta.url)` unless `decodeWorker` is given. Starting and connecting a
+view's render worker is internal, and F-301's `createStackView` does it.
+
+Each view's render worker joins the pool on a port id the pool never
+reuses. Every request names its port. A frame posts on that port only. A
+newer `fetch` from a port aborts that port's older one and never another
+port's, which waits instead. A release tagged with a port drops the staged
+body only when no other port it served remains, and an untagged release
+drops it whatever the set holds. The pool gives each port's requests a
+growing generation, echoed on the frame, so the render worker presents only
+the newest. A decode worker trap fails the request it names with refusal
+`trap`, which a caller never retries automatically, starts a replacement in
+the slot, reconnects every live view and re-posts the other pending
+requests. The message table's one home is the header of `stack-decode.worker.ts`,
+and the protocol is internal to the package.
+
+A `FrameSource` is `{ url, frame }`, an absolute `http:` or `https:` URL or
+one relative to `document.baseURI`, and a 0-based frame. Another scheme, or
+a negative or fractional frame, throws before posting. The decode worker
+fetches the URL itself with `StackFetchOptions`' `credentials`,
+`"same-origin"` by default, `headers`, and `cache`, `"default"` by default.
+A non-2xx status refuses `http` with the status and leaves the body unread,
+a `Content-Length` above 64 MiB refuses `too-large` before reading, and the
+stream is cut at the same cap. The previous body is released only once the
+new one is complete, so a transport refusal leaves it staged, and the new
+body stages through `stage_part10` with the identity taken from the file. A
+URL equal to the staged one decodes another frame with no network request.
+`FetchRefusal` codes are `http`, `network`, `too-large`, `aborted`, `trap`,
+`refused` with its `OcelliError` code, and the decode route's `not-part10`,
+`wrong-uid`, `frame`, `unsupported-syntax`, `decode`, `attribute`,
+`not-image`, `voi-lut` and `modality-lut`, plus `reconstruction-busy`. That
+last one keeps the file staged, so retrying the same request decodes with no
+network request.
+
+`readFrameFacts(record)` reads the 76-byte facts record,
+`FRAME_FACTS_BYTES`, at offsets generated into `facts.generated.ts` by
+`facts_typegen.rs`. It returns `FrameFacts`, `kind`, `columns`, `rows`,
+`frames`, `window`, `windowSource`, `monochrome1`, `icc`, `presentation` and
+`content`, or null for any record that fails validation, among them one of
+the wrong length, kind or sample length, a non-finite window or an unknown
+source code. `windowSource` is `file`,
+`auto`, `none`, `range`, `percentile` or `voi-lut`, record codes 0 to 5, and
+`window` is null for `none` and `voi-lut`.
+
+## The stack pool's PET window, F-303
+
+`StackWorkerOptions.ptWindow` takes a `PercentileWindowRule`,
+`{ upper, sampleTarget, minCount }`, or `null`, and defaults to `null`,
+off. `INCUMBENT_PET_WINDOW` is `{ upper: 0.995, sampleTarget: 200000,
+minCount: 10 }`, frozen, and both are exported from `@ocelli/core`.
+`openStackDecodePool` checks the rule before any worker starts: an `upper`
+that is not a number in `(0, 1]` and a `sampleTarget` or `minCount` that is
+not an integer from 1 to 2^32 - 1 throw `InvalidValue`, an unknown key
+throws `UnknownOption`, and a value that is not an object throws
+`InvalidOptions`. `PercentileWindowRule` has its own list in
+`OPTION_KEY_LISTS`, and `options.test.ts` names it beside `StackModuleUrls`
+because its name ends in neither `Options` nor `Request`.
+
+A pool with the rule on adds `ptWindow` to each decode worker's `start`
+message, and a pool without it sends the start message unchanged. The
+worker checks the same ranges again and refuses a start outside them with
+`InvalidValue`, storing nothing, because the decode module takes the two
+counts as u32 through ToInt32 and would read 2.5 as 2. The worker passes
+the rule to the decode module's `set_window_rules` as `pt_enabled` 1 with
+the three values, once at instance start, and a refusal fails the instance
+load with `InvalidValue`. No export is added.
+`readFrameFacts` reads `window_source` 4 as `"percentile"`, a window with
+`source: "percentile"`, the record's function and no file index. The rule
+and the record are described in `docs/lld/pixel-pipeline.md`, "The PET
+percentile window, F-303".
+
+## Stack view, F-301
+
+`createStackView(host, options)` draws a stack into the caller's element.
+It enables `host` through the seam, appends one `<canvas>` filling it,
+transfers that canvas to a render worker of its own and joins the worker to
+the caller's `openStackDecodePool` pool: one render worker per view and one
+decode pool per page, deviation D-36. `StackViewOptions` is `pool`,
+`frameBudgetBytes`, a u32 that defaults to 134,217,728 bytes, and
+`renderWorker`, a builder for tests and CSP. An unknown key is
+`UnknownOption`, a budget that is not a u32 is `InvalidValue`, and a host
+that is already enabled throws `InvalidOptions`, each before anything is
+appended or started. `@ocelli/core` exports `createStackView` and the types
+`StackView`, `StackViewOptions`, `StackEntry`, `StackDisplay`,
+`StackWindow`, `StackPoint` and `ShowResult`.
+
+Every frame draws on the CPU raster, so `route` is `"cpu"` and `drawing`
+is `"available"` on every tier, and no GPU claim is made. Without
+`OffscreenCanvas`, a module worker or `transferControlToOffscreen`, nothing
+is appended or started, `drawing` is `"unavailable"`, and every `show`
+resolves `refused` with code `no-offscreen-canvas`. When the render worker
+cannot start or bind, because the `renderWorker` builder throws, as `new
+Worker` does under a `worker-src` policy that forbids the script, because
+the pool is already closed, or because the bind is refused or traps, the
+canvas is removed, the started worker is terminated, `drawing` becomes
+`"unavailable"`, and every `show` from then on resolves `refused` with
+code `render-worker-unavailable`. The same holds when a trap recovery
+cannot start its replacement worker.
+
+`setStack(entries)` takes up to 4,194,304 `StackEntry` records, F-299's
+`FrameSource` of `url` and `frame`. The view keys each distinct URL as its
+own series, in the order it first sees them, with instance 1 and the
+entry's frame. A new stack is a new epoch: every kept frame of the old one
+is dropped, and a pending `show` resolves `superseded`. `show(index)`
+resolves `{ status: "shown", index, facts, resident }`, `{ status:
+"superseded", index }` when a newer `show`, `setStack` or `clear` overtook
+it, or `{ status: "refused", index, code }`. An index outside the stack
+throws `InvalidValue`. A frame kept in the current epoch shows without a
+fetch and resolves `resident: true`. Otherwise the view sends the URL to
+the decode worker it last sent that URL to, or the next one by round
+robin, and a newer request from the same view aborts that worker's older
+one. `rows`, `columns` and `facts` are the shown frame's, null before the
+first.
+
+`prefetch(indices)` caches frames without drawing them, one at a time on
+each idle decode worker, below every `show`. A kept index, the shown index
+and an index already requested for the current stack are skipped, so after
+`setStack` or `clear` an index the old stack is still fetching is requested
+again. A prefetched frame never
+presents, moves the shown index or changes the readback, and its cache
+entry is subject to `frameBudgetBytes` like any other. An index outside the
+stack throws `InvalidValue` with nothing posted.
+
+`setDisplay(display)` takes `{ window, invert, zoom, pan }`. The view copies
+and checks it: `window` is null or `{ center, width, fn? }` with a finite
+centre, a width above 0 and `fn` one of the three VOI functions, `zoom` is
+finite and above 0, and `pan` is two finite CSS pixel values. An unknown
+key is `UnknownOption` and a bad value `InvalidValue`, before anything is
+posted. The view never keeps or writes the caller's object. It compares
+the copy by value with the last display it posted and posts at most one
+batch per animation frame, so an equal display posts nothing and a mutated
+one passed again applies. At most one batch is in flight. A display wanted
+while one awaits its reply is held, latest wins, and posted when that reply
+arrives, so a fast pan never queues batches the render worker must draw
+one by one. A refused batch is not posted again unless a newer display was
+wanted. A trap or destroy settle posts nothing. The held display is
+dropped, and the recovery replays the caller's newest display. The view
+forgets the ended worker's batch, so a batch that worker never answered is
+never posted to the new one. A display set while the new worker binds is
+posted to it as well as the replay, which repeats the same value. A `show` posts a pending batch at once, past one in
+flight, so the
+frame it shows commits under the caller's newest display. `zoom` and `pan` are the `Zoom` and `Pan`
+commands, relative to fit. `fit()` sets them back to 1 and 0 and keeps the
+window and invert.
+
+The window owner is the caller while `display.window` is set and "frame
+default" while it is null, when each frame's own facts window applies at
+that frame's commit. A colour frame takes no window. `invert` inverts what
+is drawn: the render worker packs `SetInvert` per frame, inverse exactly
+when `invert` differs from the frame's MONOCHROME1 fact, because the core's
+`SetInvert` is absolute and the stack session is told no photometric. A
+MONOCHROME1 frame draws minimum white, PS3.3 C.7.6.3.1.2, and inverted
+draws minimum black. A colour frame inverts each channel, D-29.
+
+While a frame's own VOI LUT item draws, a caller window is refused whole.
+The view dispatches an `error` event on the host, a `CustomEvent` whose
+`detail` is `{ name: "error", code: "voi-lut-active" }`, and the drawn bytes
+and readback stay. A caller window still set when such a frame commits is
+not applied, and the same event fires. `useFileVoiLut(false)` drops the
+item through `accept_voi_lut` with enable 0, in the next display batch, so
+the caller's window applies. `useFileVoiLut(true)`, the default, installs a
+frame's own item at its next commit or resident show. `setStack` keeps the
+setting. `defaultWindow()` is the shown frame's own pair, null for colour
+or for a frame without one.
+
+`imageToCanvas`, `canvasToImage` and `fitScale` read only the 96-byte
+readback the render worker returned with its last presented, shown,
+displayed or resized reply, never a zoom or pan the view holds, and answer
+null before the first. The camera there maps canvas CSS pixels to image
+pixels, "The mapping" in `viewport.md`, so `canvasToImage(x, y)` is `(m0 x
++ m4 y + m12, m1 x + m5 y + m13)` and `imageToCanvas` is its closed-form 2
+by 2 inverse. The camera is f32, so a point is exact to f32 rounding.
+`fitScale()` is the CSS length of one image column at zoom 1. It divides
+by the zoom of the display batch the readback reflects. A render worker
+replaced after a trap reflects seq 0, the initial display at zoom 1, until
+the replayed display is accepted.
+
+F-305 adds the overlay surface, option A. `pixelMap()` answers a frozen
+`StackPixelMap` of `rows`, `columns`, `affine`, `scale` and `generation`,
+or null before the first frame presented, after `clear()`, while the canvas
+is replaced after a trap, and after `destroy()`. `affine` is `{ a, b, c, d,
+e, f }`, image pixels to canvas CSS pixels as `x' = a x + c y + e` and `y' =
+b x + d y + f`, the CSS `matrix(a, b, c, d, e, f)` order. It is the
+closed-form inverse of the readback camera in `f64`, `a = m5 / det`, `b =
+-m1 / det`, `c = -m4 / det` and `d = m0 / det`, with `(e, f)` the canvas
+point of image `(0, 0)` and `det = m0 m5 - m4 m1`, so it agrees with
+`imageToCanvas` to f64 rounding. `rows` and `columns` are the extent of the
+frame the readback's bitmap draws, taken from the `presented` or resident
+`shown` reply that carried its facts, which is the drawn frame even when a
+newer `show` superseded it. `scale` is `hypot(a, b)`. `generation` is a
+count this view advances at every change it reports, not the display
+batch's `seq`, since a resize or a new frame changes the map without a new
+batch.
+
+`onView(listener)` calls `listener` with each new map, compared by value on
+`rows`, `columns` and the six numbers, and with null once when the map
+drops. A refused batch, an unchanged camera republished by a window change
+or a resize, and a resident reshow call nothing, and a batch posted but not
+answered calls nothing until its reply arrives. The call is synchronous,
+from the reply's message handler, before the reply settles any waiter, so
+each map reaches the listeners as soon as its readback arrives and no
+older map is delivered after a newer one. A drop to null is delivered at
+once, on `clear()` and when a trap's recovery or a failed mount removes
+the canvas. `destroy()` calls nobody. A listener that throws is reported
+through `reportError` and the rest still run. A listener that destroys the
+view, or moves the map on, for example by calling `clear()`, stops the
+rest, which the newer call has already reached. A listener removed during a
+delivery is not called. `onView` returns a function that removes that
+subscription only, and the same function subscribed twice is called
+twice. `destroy()` removes every
+listener before it does anything else, so nothing is called afterwards,
+and `onView` after `destroy()` subscribes nothing. `pixelMap()` and
+`onView` do not throw after `destroy()`, unlike the other calls, so a React
+store reading them during unmount sees null.
+
+`clear()` drops the map at once and ignores every readback the render
+worker posted before its `cleared` reply, so a frame presented by a `show`
+the clear overtook never brings the map back for a canvas the clear blanks.
+
+`imageToElement(map, x, y)` and `elementToImage(map, x, y)` are pure
+functions of one snapshot, so an overlay render reads one consistent map.
+`elementToImage` subtracts `(e, f)` and solves the 2 by 2 system by
+Cramer's rule over `a d - b c`, and answers null when that determinant
+is zero or any number is not finite. Image space is the corner origin of "The mapping" in `viewport.md`,
+so the centre of pixel `(i, j)` is `(i + 0.5, j + 0.5)`, PS3.3
+C.7.6.2.1.1, and a mask whose pixel `(i, j)` covers `[i, i + 1) x [j, j +
+1)` moves between the two spaces with no half-pixel shift. Element pixels
+are canvas CSS pixels from the canvas's top-left. The canvas fills its
+host, so they are the host's pixels when the host has no border or
+padding. `@ocelli/core` exports both functions and the types `StackAffine`
+and `StackPixelMap`.
+
+The view adds no `pointer`, `mouse`, `wheel`, `key` or `contextmenu`
+listener to the host, the canvas or the window, so an app's own handlers on
+a wrapper receive every event and may `preventDefault`. Its window
+listener is `resize` only.
+
+The readback is posted when the render worker has drawn, before the
+browser composites that worker's canvas, and the main thread repaints the
+overlay on its own frames, so during a pan the overlay and the bitmap can
+differ by a few frames in either direction, and on the development host
+the overlay mostly lags. F-305 AC6 measures that with `stack.mjs
+--overlay-skew`, the row `stack_view.overlay_skew` in
+`tools/bench/subjects.json`, as a signed offset, and requires the overlay
+within one device pixel of the bitmap 100 ms after the last `onView`. On
+the Linux development host, headless Chromium at ratio 2, a 200 CSS pixel
+pan over 60 frames with immediate delivery left 30 to 40 of 40 to 42
+captured frames more than one device pixel apart at a load average near
+0.5. The overlay lagged by up to 26 device pixels and led by at most 2,
+and the last `onView` came 62 to 96 ms after the last `setDisplay`. Two
+runs at a load average of 5.5 to 5.7 left 17 of 31 and 23 of 35 apart,
+lagging by up to 34 and leading by up to 20. These are development
+numbers, not a bound. The figure on the equipped Mac is still owed.
+
+The view watches its canvas with a `ResizeObserver`, a
+`(resolution: Ndppx)` media query and the window's `resize`, and
+`resize()` asks again. It posts a resize only when the CSS box or the ratio
+changed, and the render worker refits and republishes once, so the image
+stays centred and keeps the caller's zoom and pan. `viewport.resized` fires
+on the host after the reply.
+
+`clear()` drops the epoch, posts `clear` to the render worker, which blanks
+the canvas through `clearCpuCanvas` and releases the stack's series, and
+posts a release for this view's port to every decode worker, F-300's port
+scoping, so another view's staged body and fetch in flight are untouched.
+It resolves when every one answered, or, for the render worker's part,
+when that worker is ended first. A closed pool holds no body, so its
+release half resolves at once. Whenever the view ends a render worker, by
+`destroy`, by replacing it after a trap, or by giving up a worker that could
+not start or bind, it first rejects every request still waiting on that
+worker as a trap does, so the clear resolves, and no display or resize
+waiting on the worker dispatches an `error` event. A frame whose fetch began before the
+clear never draws, and the next `show` sends the stack again. `destroy()`
+removes the canvas and disables the seam before it returns, which fires
+`viewport.unmounted` once, terminates the render worker and disconnects its
+port. A second `destroy` does nothing, and every other call afterwards
+throws `InvalidOptions`, except `show`, which resolves `refused`
+`destroyed`.
+
+A render worker trap during a `show` replaces the canvas and the worker
+once: a new canvas is appended and bound, the caller's newest display is
+posted, the stack is sent again, and the `show` retries. A second trap in
+the same `show` after the replacement bound resolves `refused` `trap`. A
+trap during the replacement's bind, like a refused bind, resolves `refused`
+`render-worker-unavailable` and leaves the view unavailable. A trap with no
+`show` in flight replaces nothing at once: the last frame stays drawn, a
+display set meanwhile is held for the replay, and the next `show` replaces
+the canvas and the worker. That recovery drops the stack's epoch, so
+indices queued for `prefetch` before it are dropped and must be asked for
+again. The render worker drains the
+event ring once per animation frame and posts the copy as one `events`
+message, D4, and the view dispatches each named event on the host.
+
+The render worker messages this story adds, beside F-300's: `bind` takes an
+optional `budget`. `display { id, seq, buffer, invert, window, fileLut }`,
+with `buffer` the packed `Zoom` and `Pan`, answers `displayed { ok, seq,
+state }` or `{ ok: false, code }`, `voi-lut-active` among the codes. `clear`
+answers `cleared`. A port frame carrying `prefetch: true` is cached through
+the session's `cache_frame` export, never committed, selected or
+published, and answered `cached { ok, index, epoch, facts }`. Every
+`presented`, `shown`, `displayed` and `resized` reply for a frame on screen
+carries `seq` and `state`, the readback copy.
+
+F-302 adds the view's release calls. `releaseFrame(index)` releases the
+cached frame of the entry at `index` in the current stack and resolves true
+when the render worker's cache held it, false otherwise. The view sends the
+key it installed for that entry, so every index whose entry is the same
+frame of the same URL is released with it. `release()` releases every frame
+the render worker caches, of every stack the view gave it, through
+`releaseSeries` per series, and resolves the frame count. Neither blanks the
+canvas. The frame on screen stays drawn, since the session keeps its
+committed samples outside the cache, so `index`, `facts`, `pixelMap()` and
+the readback stay, a resize redraws it, and a `show` of that index with no
+other `show` in flight still resolves at once. Every other released index is
+fetched by its next `show`, with no resident show asked first, and is
+prefetched again by `prefetch`. An index outside the stack throws
+`InvalidValue`, and either call on a destroyed view throws
+`InvalidOptions`, each with nothing posted. Both resolve and never reject:
+false or 0 without `OffscreenCanvas`, after a failed mount, when the
+worker refused the message, when the worker has trapped, which is sent
+nothing, and when a trap, a recovery or `destroy` ends the worker before
+it answers. A release made while the canvas binds, or while a recovery
+binds a replacement, is posted once the bind is accepted. The view forgets
+its kept facts for what it released at the call and again at the reply,
+unless `setStack` or `clear` replaced the stack meanwhile, so a frame the
+worker cached before it ran the release is not taken as kept. A release in
+flight across `setStack` reaches the worker before the new stack's frames,
+so it releases what the old stack cached and leaves the new stack's frames
+cached. The pool closing does not touch the render worker's cache.
+
+The render worker messages F-302 adds: `release-frame { id, series,
+instance, frame }` calls `releaseFrame` with that key and forgets every kept
+index of the current stack keyed the same, and `release { id }` calls
+`releaseSeries` for every series of every stack the worker installed and
+forgets every kept frame. Both answer `released { ok, count }`. A
+malformed `release-frame` is refused before any export call, an unknown
+field `UnknownOption` and a series that is not a `bigint` in `u64`
+`InvalidValue`.
+
+`StackDecodePool.releaseBodies()`, F-302, is the page-level purge of the
+decode workers. It posts an untagged `release` to every decode worker of
+the pool, which drops its staged body whichever views' ports it served and
+aborts every fetch in flight, for every view, so a `show` waiting on one
+resolves `refused` `aborted`. It resolves the number of workers that held a
+body. A `release-refused` answer, a decode worker's trap and the pool's
+close count nothing, and a closed pool resolves 0 with nothing posted.
+
+### Purge pattern
+
+The library holds no registry of views, so a page-wide purge is the app's:
+it keeps its own set of views, as it keeps their `onClear` handlers, and
+calls each. The migration target's cache calls map as follows.
+
+| Incumbent | Ocelli |
+|-----------|--------|
+| `imageCache.purgeCache()` on a study change | `view.release()` on each view the app holds, then `pool.releaseBodies()`, then `view.setStack(newEntries)` |
+| `dataSetCacheManager.purge()` | `pool.releaseBodies()` |
+| a purge on sign-out, 401, permission change or another tab's clear | `view.destroy()` from each view's `onClear` handler, then `pool.close()` |
+| a load landing after a purge is dropped (`purgeEpoch`) | `setStack` and `clear` install a new epoch, and the render worker refuses an older epoch's frame before it is cached, so the app keeps no epoch of its own |
+| `removeImageLoadObject(imageId)` | `view.releaseFrame(index)` |
+| `dataSetCacheManager.unload(uri)` | nothing per file: a decode worker holds one staged body, replaced by its next fetch and dropped by `releaseBodies()` |
+
+`releaseBodies()` aborts every view's fetch in flight, so a study change
+calls it before the new study's first `show`, not after.
+
+`@ocelli/react` adds `useStackView(host, options)`, one view per mount
+destroyed on unmount, and `OcelliStackView`, which calls `setStack` when
+`entries` changes by value, `show` when `index` changes, and `setDisplay`
+when `display` changes by value. `viewRef` receives the view, and null when
+it is destroyed.
+
+F-305. `OcelliStackView` renders an outer `<div>` that takes `className`
+and no inline style, so the caller's class positions and sizes it,
+`absolute inset-0` inside a positioned parent included. Inside it a box
+with `position: relative`, width and height 100% holds the view's host
+`<div>`, in flow at width and height 100%, and after it, when the
+`overlay` prop is given, an overlay `<div>` with `position: absolute` and
+`inset: 0`. The host has no border or padding, and the overlay sets
+`pointer-events: none`, so an app opts each child in with `pointer-events:
+auto`. `overlay(map)` is called with the view's `pixelMap()` and again at
+every `onView`, null before the first frame and after `clear()`.
+`useStackPixelMap(view)` is that subscription alone, through
+`useSyncExternalStore`, for a port that keeps its own component around
+`useStackView`.
 
 ## Browser matrix
 

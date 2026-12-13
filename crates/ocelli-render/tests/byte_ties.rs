@@ -11,10 +11,11 @@
 //! - through a table the CPU baked, addressed in WGSL. The grey LINEAR ramp's
 //!   byte is `round_half_even_byte` in `tier_b_fragment_module`, which is ours
 //!   and is ASSERTED here against tier C at every tie in `0 ..= 255`.
-//! - through the render target's own float to `unorm8` conversion, when
-//!   `present_display` returns `unit` with no colour table. That conversion
-//!   belongs to the hardware and its driver, so it is MEASURED here and
-//!   printed, never asserted, which is decision D14.
+//! - through the render target's own float to `unorm8` conversion. That
+//!   conversion belongs to the hardware and its driver, so it is MEASURED
+//!   here and printed, never asserted, which is decision D14. Since F-315
+//!   `present_display` no longer leaves a tie to it on an 8-bit unorm target.
+//!   It rounds the code half up first, and `tests/graph.rs` asserts that.
 
 use ocelli_core::Stored;
 use ocelli_pixel::{
@@ -217,8 +218,9 @@ fn map_read(context: &GpuContext, buffer: &wgpu::Buffer) -> Vec<u8> {
 }
 
 /// The render target's float to `unorm8` store of `(k + 0.5) / 255`, which is
-/// what `present_display` returns as `unit` for display `k + 0.5` over the
-/// `0 ..= 255` range, one pixel per `k` in `0 ..= 254`.
+/// what `present_display` returned as `unit` for display `k + 0.5` over the
+/// `0 ..= 255` range before F-315, and still returns on a float target, one
+/// pixel per `k` in `0 ..= 254`.
 fn hardware_bytes(context: &GpuContext) -> Vec<u8> {
     let device = context.device();
     let width = 256_u32;

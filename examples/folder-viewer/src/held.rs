@@ -611,12 +611,31 @@ struct CacheState {
     kept: BTreeMap<FileId, Arc<KeptReplies>>,
     kept_bytes: usize,
     video_slots: Vec<PageVideoSlots>,
+    /// F-310 amendment. Posted bytes a pending compare will read. While an
+    /// id is here a complete decode keeps its encoded entry in the LRU, so
+    /// the bytes stay charged to the budget and eviction still reaches them.
+    /// A hold belongs to the newest compare of its page that named the id.
+    /// It leaves when a compare of that page numbered at or after it
+    /// settles, when the id is forgotten, or once its posted bytes are no
+    /// longer held. Oldest first.
+    compare_holds: Vec<CompareHold>,
     #[cfg(test)]
     evict_video_after_reserve: bool,
     #[cfg(test)]
     reused: usize,
     #[cfg(test)]
     fresh: usize,
+}
+
+/// One posted id kept whole for a compare, and the frame count its decode
+/// reported once every frame was held, so the release can retire the
+/// encoded entry the decode left in place.
+struct CompareHold {
+    id: FileId,
+    page: PageToken,
+    /// The page's compare number, the newest one that placed or renewed it.
+    compare: u32,
+    frames: Option<u32>,
 }
 
 /// Cloneable handle so a decode worker can take a free buffer.
@@ -1355,6 +1374,7 @@ impl Viewer {
                     kept: BTreeMap::new(),
                     kept_bytes: 0,
                     video_slots: Vec::new(),
+                    compare_holds: Vec::new(),
                     #[cfg(test)]
                     evict_video_after_reserve: false,
                     #[cfg(test)]
@@ -2026,7 +2046,14 @@ impl Viewer {
         let kept = admission.refused.is_none();
         state.absorb(key, sample_len, admission);
         let removed = if kept && packed {
-            take_encoded_if_ready(&mut state, id, frames)
+            if let Some(hold) = state.compare_holds.iter_mut().find(|hold| hold.id == id) {
+                // A pending compare reads these bytes. The release retires
+                // them once every frame is still held.
+                hold.frames = Some(frames);
+                None
+            } else {
+                take_encoded_if_ready(&mut state, id, frames)
+            }
         } else {
             None
         };
@@ -2106,6 +2133,78 @@ impl Viewer {
         self.acquired_seg().release_forgotten(self);
         self.seg_edits().release_forgotten(self);
         forgotten
+    }
+
+    /// F-310 amendment. Keep `id`'s posted bytes whole for compare number
+    /// `compare` of `page`, placing the hold or renewing the page's hold on
+    /// the id to that compare. False when the id's posted bytes are no
+    /// longer held, so there is nothing to keep and the page posts again.
+    /// Placing a hold releases no other, so a hold a live compare renewed
+    /// cannot be pushed out by the same page's next post.
+    pub(crate) fn hold_for_compare(&self, id: FileId, page: PageToken, compare: u32) -> bool {
+        let mut state = self.lock_cache();
+        state.prune_compare_holds();
+        if !state.lru.contains_key(&HeldKey::File(id)) {
+            return false;
+        }
+        match state
+            .compare_holds
+            .iter_mut()
+            .find(|hold| hold.id == id && hold.page == page)
+        {
+            Some(hold) => hold.compare = hold.compare.max(compare),
+            None => state.compare_holds.push(CompareHold {
+                id,
+                page,
+                compare,
+                frames: None,
+            }),
+        }
+        true
+    }
+
+    /// F-310 amendment. A compare settled, whatever its answer, served,
+    /// refused or malformed. With its page and number, every hold of that
+    /// page numbered at or before it leaves: its own, and any a compare the
+    /// page abandoned left behind. A hold a later compare of the page renewed
+    /// stays. With a page and no number, that page's holds on `ids` leave.
+    /// Without a page nothing leaves, since no hold is that compare's to
+    /// release and another page's hold on a shared id must stand. An id
+    /// whose every frame is held loses its encoded bytes as a decode would
+    /// have dropped them.
+    pub(crate) fn release_compare(
+        &self,
+        ids: &[FileId],
+        page: Option<PageToken>,
+        compare: Option<u32>,
+    ) {
+        let Some(page) = page else {
+            return;
+        };
+        let mut state = self.lock_cache();
+        let mut released = Vec::new();
+        while let Some(position) = state.compare_holds.iter().position(|hold| {
+            hold.page == page
+                && match compare {
+                    Some(compare) => hold.compare <= compare,
+                    None => ids.contains(&hold.id),
+                }
+        }) {
+            let hold = state.compare_holds.remove(position);
+            released.extend(state.release_compare_hold(hold));
+        }
+        drop(state);
+        drop(released);
+    }
+
+    /// Ids a pending compare holds, oldest first.
+    #[cfg(test)]
+    pub(crate) fn compare_holds(&self) -> Vec<String> {
+        self.lock_cache()
+            .compare_holds
+            .iter()
+            .map(|hold| hold.id.header_value())
+            .collect()
     }
 
     /// Forget every id posted under `page`, as [`Self::forget`] does. Another
@@ -2595,6 +2694,7 @@ impl CacheState {
         self.drain_recycled();
         for &id in ids {
             self.pages.remove(&id);
+            self.compare_holds.retain(|hold| hold.id != id);
             if let Some(kept) = self.kept.remove(&id) {
                 self.kept_bytes = self.kept_bytes.saturating_sub(kept.bytes());
             }
@@ -2626,6 +2726,31 @@ impl CacheState {
         }
         self.prune_video_slots();
         (forgotten, posted)
+    }
+
+    /// Drop holds whose posted bytes left the cache by eviction, so an
+    /// abandoned hold lasts no longer than the bytes it kept.
+    fn prune_compare_holds(&mut self) {
+        let lru = &self.lru;
+        self.compare_holds
+            .retain(|hold| lru.contains_key(&HeldKey::File(hold.id)));
+    }
+
+    /// One compare hold has left. When another hold still names the id, it
+    /// inherits the frame count and the bytes stay. Otherwise a complete
+    /// decode's encoded entry is retired now and returned to drop outside
+    /// the lock.
+    fn release_compare_hold(&mut self, hold: CompareHold) -> Option<Held> {
+        let frames = hold.frames?;
+        if let Some(other) = self
+            .compare_holds
+            .iter_mut()
+            .find(|other| other.id == hold.id)
+        {
+            other.frames = Some(frames);
+            return None;
+        }
+        take_encoded_if_ready(self, hold.id, frames)
     }
 
     /// Drop page records of ids that hold nothing any more, once the record
@@ -3075,6 +3200,215 @@ fn mix_generation() -> u64 {
     let high = u64::try_from(nanos >> 64).unwrap_or(0);
     let rotate = u32::try_from(tick & 63).unwrap_or(0);
     low.rotate_left(rotate) ^ high ^ tick.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+/// A one-pixel packed frame, the shape a completed decode stores. Shared by
+/// the compare hold tests here and in `serve.rs`.
+#[cfg(test)]
+pub(crate) fn test_packed_frame() -> Result<HeldFrame, String> {
+    use ocelli_pixel::{
+        ImageDimensions, PhotometricInterpretation, PixelRepresentation, SampleLayout, StoredBits,
+        StoredPixelDescription,
+    };
+    let dimensions = ImageDimensions::new(1, 1).map_err(|_| "dimensions")?;
+    let bits = StoredBits::new(16, 16, 15, PixelRepresentation::Unsigned).map_err(|_| "bits")?;
+    let layout =
+        SampleLayout::new(1, PhotometricInterpretation::Monochrome2, None).map_err(|_| "layout")?;
+    Ok(HeldFrame {
+        seg_source: None,
+        pixels: HeldPixels::Packed(crate::preview::PackedPixels {
+            samples: vec![0, 0],
+            description: StoredPixelDescription::new(dimensions, layout, bits),
+            byte_order: ocelli_pixel::ByteOrder::LittleEndian,
+        }),
+        recipe: Err(PreviewError::Window),
+        facts: Err(PreviewError::Window),
+        auto: Err(PreviewError::Window),
+        value: Err(PreviewError::Window),
+        calibration: Err(PreviewError::Window),
+        frames: 1,
+        width: 1,
+        height: 1,
+        mask: Ok(None),
+        shutter_absent_value: false,
+        overlay_bits: 0,
+    })
+}
+
+#[cfg(test)]
+mod compare_hold_tests {
+    use super::*;
+
+    fn viewer() -> Viewer {
+        Viewer::new(ViewerConfig {
+            cache_bytes: 1024 * 1024,
+        })
+    }
+
+    fn post(viewer: &Viewer, page: PageToken) -> Result<FileId, String> {
+        viewer
+            .insert_posted(vec![7; 64], None, None, Some(page))
+            .ok_or_else(|| "post refused".to_owned())
+    }
+
+    fn used(viewer: &Viewer) -> usize {
+        viewer.memory_census().pressure.used
+    }
+
+    fn retained(viewer: &Viewer, ids: &[FileId]) -> usize {
+        let mut state = viewer.lock_cache();
+        ids.iter()
+            .filter_map(|id| state.lru.get(&HeldKey::File(*id)).map(Budgeted::bytes))
+            .sum()
+    }
+
+    #[test]
+    fn a_held_compare_keeps_the_encoded_bytes_through_a_decode_until_it_settles()
+    -> Result<(), String> {
+        let viewer = viewer();
+        let page = PageToken(1);
+        let id = post(&viewer, page)?;
+        let encoded = used(&viewer);
+        assert!(viewer.hold_for_compare(id, page, 1));
+        drop(viewer.store_frame(id, 0, test_packed_frame()?));
+        // The decode completed, and the bytes the compare will read stay,
+        // charged to the same budget beside the frame.
+        assert!(
+            viewer.file_bytes(id).is_some(),
+            "the held compare lost its bytes"
+        );
+        let both = used(&viewer);
+        assert!(both > encoded, "the frame is not charged beside the bytes");
+        viewer.release_compare(&[id], Some(page), Some(1));
+        assert!(
+            viewer.file_bytes(id).is_none(),
+            "the settled compare kept the bytes"
+        );
+        assert_eq!(used(&viewer), both - encoded);
+        assert!(viewer.compare_holds().is_empty());
+        // An id whose bytes the decode already dropped cannot be held, so the
+        // page is told to post it again.
+        assert!(!viewer.hold_for_compare(id, page, 2));
+        assert!(viewer.compare_holds().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_live_compare_keeps_a_file_it_reuses_from_a_compare_the_page_abandoned()
+    -> Result<(), String> {
+        // Review S1. Compare 1 holds a and b and is retired before it sends.
+        // Compare 2 names a again and a new c, and posts c with its hold. The
+        // hold on a is the live compare's, so a decode of a keeps its bytes.
+        let viewer = viewer();
+        let page = PageToken(1);
+        let (a, b) = (post(&viewer, page)?, post(&viewer, page)?);
+        assert!(viewer.hold_for_compare(a, page, 1));
+        assert!(viewer.hold_for_compare(b, page, 1));
+        assert!(viewer.hold_for_compare(a, page, 2));
+        let c = post(&viewer, page)?;
+        assert!(viewer.hold_for_compare(c, page, 2));
+        drop(viewer.store_frame(a, 0, test_packed_frame()?));
+        assert!(
+            viewer.file_bytes(a).is_some(),
+            "live compare 2 lost a to the abandoned compare"
+        );
+        // Compare 1's request arrives late and settles. It releases only what
+        // no later compare renewed.
+        viewer.release_compare(&[a, b], Some(page), Some(1));
+        assert!(
+            viewer.file_bytes(a).is_some(),
+            "a late settle released a renewed hold"
+        );
+        assert_eq!(viewer.compare_holds(), [a, c].map(FileId::header_value));
+        viewer.release_compare(&[a, c], Some(page), Some(2));
+        assert!(viewer.file_bytes(a).is_none());
+        assert!(viewer.compare_holds().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn an_abandoned_compare_is_released_by_the_pages_next_settled_compare_and_by_a_forget()
+    -> Result<(), String> {
+        let viewer = viewer();
+        let page = PageToken(1);
+        let other = PageToken(2);
+        let (a, b) = (post(&viewer, page)?, post(&viewer, page)?);
+        assert!(viewer.hold_for_compare(a, page, 1));
+        assert!(viewer.hold_for_compare(b, page, 1));
+        drop(viewer.store_frame(a, 0, test_packed_frame()?));
+        drop(viewer.store_frame(b, 0, test_packed_frame()?));
+        let kept = retained(&viewer, &[a, b]);
+        assert!(kept > 0, "the decodes dropped the held bytes");
+        // The page never sent compare 1. Compare 2 names two new files, and
+        // placing its holds releases nothing.
+        let (c, d) = (post(&viewer, page)?, post(&viewer, page)?);
+        assert!(viewer.hold_for_compare(c, page, 2));
+        assert!(viewer.hold_for_compare(d, page, 2));
+        assert_eq!(
+            viewer.compare_holds(),
+            [a, b, c, d].map(FileId::header_value)
+        );
+        // Another page's hold is not this page's to release.
+        let e = post(&viewer, other)?;
+        assert!(viewer.hold_for_compare(e, other, 1));
+        // Compare 2 settles, and the abandoned holds leave with their bytes.
+        let before = used(&viewer);
+        viewer.release_compare(&[c, d], Some(page), Some(2));
+        assert_eq!(viewer.compare_holds(), [e.header_value()]);
+        assert!(viewer.file_bytes(a).is_none() && viewer.file_bytes(b).is_none());
+        assert_eq!(used(&viewer), before - kept);
+        // A page that leaves without comparing releases its holds.
+        assert!(viewer.hold_for_compare(c, page, 3));
+        viewer.forget_page(page);
+        assert_eq!(viewer.compare_holds(), [e.header_value()]);
+        viewer.forget(&[e]);
+        assert!(viewer.compare_holds().is_empty());
+        // Nothing the holds kept outlives them.
+        assert_eq!(used(&viewer), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_hold_whose_bytes_were_evicted_leaves_at_the_next_hold() -> Result<(), String> {
+        let viewer = viewer();
+        let page = PageToken(1);
+        let (a, b) = (post(&viewer, page)?, post(&viewer, page)?);
+        assert!(viewer.hold_for_compare(a, page, 1));
+        // Eviction is the cache's to do. Removing the entry stands in for it.
+        drop(viewer.lock_cache().lru.remove(&HeldKey::File(a)));
+        assert!(viewer.hold_for_compare(b, page, 2));
+        assert_eq!(viewer.compare_holds(), [b.header_value()]);
+        Ok(())
+    }
+
+    #[test]
+    fn two_pages_holding_one_id_keep_the_bytes_until_both_settle() -> Result<(), String> {
+        let viewer = viewer();
+        let page = PageToken(1);
+        let id = post(&viewer, page)?;
+        assert!(viewer.hold_for_compare(id, page, 1));
+        assert!(viewer.hold_for_compare(id, PageToken(2), 1));
+        drop(viewer.store_frame(id, 0, test_packed_frame()?));
+        viewer.release_compare(&[id], Some(page), Some(1));
+        // The first page's compare settled, and the second page's hold still
+        // keeps the bytes.
+        assert!(viewer.file_bytes(id).is_some());
+        viewer.release_compare(&[id], Some(PageToken(2)), Some(1));
+        assert!(viewer.file_bytes(id).is_none());
+        // Review pass 2, N2. A compare that names no page releases nothing,
+        // and one with a page and no number releases only that page's holds
+        // on its ids.
+        let other = post(&viewer, page)?;
+        assert!(viewer.hold_for_compare(other, page, 4));
+        assert!(viewer.hold_for_compare(other, PageToken(2), 4));
+        viewer.release_compare(&[other], None, None);
+        assert_eq!(viewer.compare_holds().len(), 2);
+        viewer.release_compare(&[other], Some(PageToken(2)), None);
+        assert_eq!(viewer.compare_holds(), [other.header_value()]);
+        viewer.release_compare(&[other], Some(page), None);
+        assert!(viewer.compare_holds().is_empty());
+        Ok(())
+    }
 }
 
 #[cfg(test)]

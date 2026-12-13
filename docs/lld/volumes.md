@@ -1,7 +1,7 @@
 # Volumes
 
-**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276, F-255, F-254, F-261, F-120, F-296
-**Last updated:** 2026-12-08
+**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276, F-255, F-254, F-261, F-120, F-296, F-314
+**Last updated:** 2026-12-10
 
 HLD section 19's volume, made into `crates/ocelli-volume`. Spacing comes from
 `ImagePositionPatient` projected on the slice normal, DICOM PS3.3
@@ -340,8 +340,21 @@ Rows and Columns are `VolumeError::DescriptionMismatch`.
 records into one `PlaneCandidate`. Every record must share one
 `FrameOfReferenceUID` and one `ImageOrientationPatient`, because the result
 is one candidate and a split set is not one volume, so a split set is
-`NotOneVolume`. A record carrying a Modality LUT Sequence refuses
-`ModalityLutSequence`, and records disagreeing on Rescale Slope or Rescale
+`NotOneVolume`. A record carrying a Modality LUT Sequence (0028,3000) refuses
+`ModalityLutSequence`. The worker reads the sequence through
+`ocelli_dicom::frame_has_modality_lut_sequence`, so an X-Ray Angiographic,
+X-Ray Radiofluoroscopic, Enhanced XA or Enhanced XRF instance's sequence is
+not applied and does not refuse, F-314 and deviation D-39. Until F-314 the
+worker read (0028,3010), the VOI LUT Sequence, under that name, so a real
+Modality LUT Sequence drew rescale-only and a VOI LUT Sequence refused under
+the Modality LUT's name. Since F-314, by the operator's decision of
+2026-12-09, the worker refuses a slice carrying a VOI LUT Sequence
+(0028,3010) by its own name before construction, `voi-lut-sequence`, code
+100, because the volume route does not apply a VOI LUT table, PS3.3 C.11.2,
+and a window pair in its place would draw a quietly wrong plane. It reads the
+sequence where the Modality LUT check reads, the Frame VOI LUT functional
+group (0028,9132), the shared item, then the top level, and the XA and XRF
+rule of D-39 does not reach it. Records disagreeing on Rescale Slope or Rescale
 Intercept refuse `ModalityDisagreement`, compared bit-exactly, because
 interpolating stored units through one slice's transform would be a quietly
 wrong value. The assembled byte size Rows * Columns * slice count * bytes

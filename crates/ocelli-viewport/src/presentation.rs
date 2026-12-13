@@ -8,12 +8,21 @@
 use alloc::vec::Vec;
 
 use ocelli_pixel::{
-    LutChain, LutDescriptor, ModalityTransform, PhotometricInterpretation, PixelError,
-    PresentationLutEvidence, PresentationLutShape, VoiFunction, VoiTransform,
+    LutChain, ModalityTransform, PhotometricInterpretation, PixelError, PresentationLutEvidence,
+    PresentationLutShape, VoiTransform,
 };
+
+/// F-300. The output range a window restored by
+/// [`Presentation::remove_voi_lut`] is validated with, the 8-bit display
+/// range every window chain a viewport builds uses.
+const WINDOW_DISPLAY_RANGE: (f32, f32) = (0.0, 255.0);
 
 // Preserve the established caller path while Pixel owns the one numeric provider.
 pub use ocelli_pixel::WindowPreset;
+// F-300. The render session names the VOI LUT item it installs and the window
+// it keeps under the item through this crate, because the render build links
+// `ocelli-pixel` only through `ocelli-viewport` and `ocelli-render`.
+pub use ocelli_pixel::{LutDescriptor, VoiFunction};
 
 /// `Grey` or `Stops`. The render crate maps these onto its preset tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +136,75 @@ impl Presentation {
         };
         let evidence = PresentationLutEvidence::Shape(shape);
         let voi = self.chain.voi().clone();
+        self.rebuild(voi, evidence)
+    }
+
+    /// Install a VOI LUT Sequence item as stage 2, PS3.3 C.11.2, F-300.
+    ///
+    /// The item replaces whatever stage 2 held, a window or another item.
+    /// Stage 1, the photometric interpretation, the presentation evidence
+    /// and the colormap stay. The chain's output range becomes the item's
+    /// declared `0 ..= 2^bits - 1`, PS3.3 C.11.2.1.1, through
+    /// [`VoiTransform::output_range`], so stage 3 reflects about that range.
+    /// While the item is installed [`Self::set_window`] and
+    /// [`Self::apply_preset`] refuse with [`PresentationError::Sequence`].
+    ///
+    /// # Errors
+    ///
+    /// [`PresentationError::Unavailable`] when the chain cannot be rebuilt.
+    /// The stored presentation is left in place.
+    pub fn install_voi_lut(&mut self, lut: LutDescriptor) -> Result<(), PresentationError> {
+        let Ok(voi) = VoiTransform::new(
+            Some(lut),
+            &[],
+            &[],
+            0,
+            VoiFunction::Linear,
+            WINDOW_DISPLAY_RANGE.0,
+            WINDOW_DISPLAY_RANGE.1,
+        ) else {
+            return Err(PresentationError::Unavailable);
+        };
+        let evidence = self.evidence;
+        self.rebuild(voi, evidence)
+            .map_err(|_| PresentationError::Unavailable)
+    }
+
+    /// Replace an installed VOI LUT Sequence item with a window, F-300.
+    ///
+    /// The window is the caller's, normally the one the item replaced, and
+    /// is validated over the 0 to 255 display range as every viewport
+    /// window is. With no item installed nothing changes and the call
+    /// succeeds, so a caller may drop the item without first asking.
+    ///
+    /// # Errors
+    ///
+    /// [`PresentationError::InvalidWindow`] when the width is outside
+    /// [`VoiTransform::new`]'s domain and [`PresentationError::Unavailable`]
+    /// when the chain cannot be rebuilt. Either leaves the item installed.
+    pub fn remove_voi_lut(
+        &mut self,
+        center: f32,
+        width: f32,
+        function: VoiFunction,
+    ) -> Result<(), PresentationError> {
+        if self.chain.voi().lut().is_none() {
+            return Ok(());
+        }
+        let voi = match VoiTransform::new(
+            None,
+            &[center],
+            &[width],
+            0,
+            function,
+            WINDOW_DISPLAY_RANGE.0,
+            WINDOW_DISPLAY_RANGE.1,
+        ) {
+            Ok(voi) => voi,
+            Err(PixelError::InvalidWindow) => return Err(PresentationError::InvalidWindow),
+            Err(_) => return Err(PresentationError::Unavailable),
+        };
+        let evidence = self.evidence;
         self.rebuild(voi, evidence)
     }
 

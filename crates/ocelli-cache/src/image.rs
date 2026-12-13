@@ -39,7 +39,8 @@ use alloc::vec::Vec;
 use bytemuck::{Pod, Zeroable};
 use ocelli_core::Stored;
 use ocelli_pixel::{
-    ImageDimensions, ImagePlane, PixelError, PresentationMask, StoredPixelDescription,
+    ImageDimensions, ImagePlane, LutDescriptor, PixelError, PresentationMask,
+    StoredPixelDescription,
 };
 
 use crate::lru::{Budgeted, Lru};
@@ -414,6 +415,11 @@ pub struct CommittedFrame {
     /// and the raster also hold, F-247's review pass 1 ruling. The charge
     /// below is that one holding.
     mask: Option<Rc<PresentationMask>>,
+    /// F-300. The frame's own VOI LUT Sequence item, PS3.3 C.11.2, when the
+    /// session accepted one for it, held by reference count with the
+    /// session. A table belongs to its frame, so a resident show restores
+    /// this one and a frame without one draws through its window.
+    voi_lut: Option<Rc<LutDescriptor>>,
 }
 
 impl CommittedFrame {
@@ -427,6 +433,7 @@ impl CommittedFrame {
             rows,
             samples,
             mask: None,
+            voi_lut: None,
         }
     }
 
@@ -471,6 +478,22 @@ impl CommittedFrame {
     pub fn mask_shared(&self) -> Option<Rc<PresentationMask>> {
         self.mask.clone()
     }
+
+    /// Attach or clear the frame's own VOI LUT Sequence item, F-300.
+    ///
+    /// The session calls this on the owned value it removed from the
+    /// cache, as [`Self::set_mask`] is called, after it accepted the item
+    /// for this frame's identity.
+    pub fn set_voi_lut(&mut self, lut: Option<Rc<LutDescriptor>>) {
+        self.voi_lut = lut;
+    }
+
+    /// The frame's VOI LUT item by its shared handle, or `None` when the
+    /// frame draws through its window, F-300.
+    #[must_use]
+    pub fn voi_lut_shared(&self) -> Option<Rc<LutDescriptor>> {
+        self.voi_lut.clone()
+    }
 }
 
 impl Budgeted for CommittedFrame {
@@ -491,10 +514,18 @@ impl Budgeted for CommittedFrame {
         let mask = self.mask.as_deref().map_or(0, |mask| {
             mask.heap_bytes() + size_of::<PresentationMask>() + 2 * size_of::<usize>()
         });
+        // F-300. The item's input and value tables, one `f32` each per
+        // entry, plus the one `Rc` holding, charged as the mask is.
+        let voi_lut = self.voi_lut.as_deref().map_or(0, |lut| {
+            lut.entry_count()
+                .saturating_mul(2 * size_of::<f32>())
+                .saturating_add(size_of::<LutDescriptor>() + 2 * size_of::<usize>())
+        });
         self.samples
             .len()
             .saturating_mul(core::mem::size_of::<Stored>())
             .saturating_add(mask)
+            .saturating_add(voi_lut)
     }
 }
 

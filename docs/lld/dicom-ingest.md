@@ -1,7 +1,7 @@
 # DICOM ingest
 
-**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260, F-259, F-258
-**Last updated:** 2026-12-06
+**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260, F-259, F-258, F-310, F-299
+**Last updated:** 2026-12-10
 
 `ocelli-dicom` owns the first ingest boundary. It accepts an in-memory DICOM
 Part 10 file, resolves its declared transfer syntax, and returns the complete
@@ -152,8 +152,10 @@ placing DICOM content in logs.
 ## The bounded borrowed source path
 
 F-245 adds one borrowed bounded entry beside the owned `consume`. It receives
-explicit limits and returns the same `SourceBatch`, and it accepts only
-`QidoJson` and `WadoRsInstances`:
+explicit limits and returns the same `SourceBatch`, and it accepts
+`QidoJson`, `WadoRsInstances` and `WadoUriPart10`. A WADO-URI Part 10 body is
+parsed through `parse_part10_with_limits` with the route's decoded cap, and
+a parse error maps as the multipart arm's does, with part index 0:
 
 ```rust
 pub struct SourceResponseLimits {
@@ -416,6 +418,27 @@ depth cap, or an out-of-order stream, including after a video is prepared.
 prepared source's sheet keeps the out-of-order notice.
 Pixel Data is never compared, and file meta is not compared. The route
 decodes no pixels, and nothing it compares reaches a log.
+
+A completed decode retires an id's posted bytes, so a compare can lose a
+file to a decode of the same id that finishes first. Each compare of the
+sheet therefore carries the page's compare number as `X-Ocelli-Hold:
+compare-<n>`, a decimal without a leading zero, and any other value is 400.
+A file the compare posts carries it on `POST /file`. A file the page
+already posted has the hold placed or renewed on its id by `POST
+/compare-hold` with `X-Ocelli-File`, `X-Ocelli-Page` and the hold, which
+answers 200 when the posted bytes are held and 410 `file-gone` when they
+are not, and the page then posts the file again with the hold. The viewer
+keeps a held id's posted bytes in the cache through a completed decode,
+charged to the budget and reachable by eviction. The compare request
+carries the page and the hold too, and when it settles, served, refused, or
+refused because its body names no two ids, every hold of that page numbered
+at or before it leaves. A compare that names no page releases no hold, so
+it can never release another page's hold on a shared id. A hold a later
+compare renewed stays, so an abandoned compare cannot release a file the
+live one reuses, and the page's next settled compare releases what the
+abandoned one left. Placing a hold releases nothing. A forget of the id or
+its page releases its holds, and a hold whose posted bytes were evicted is
+dropped at the next hold (F-310 amendment).
 
 ### Browser Checks
 

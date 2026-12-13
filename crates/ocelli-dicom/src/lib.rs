@@ -55,8 +55,8 @@ pub use dicomweb::{
     ExpectedInstanceIdentity, RemoteOverlayEnvelopeError, SeriesSource, SourceBatch, SourceError,
     SourceResponse, SourceResponseKind, SourceResponseLimits, VIDEO_INSTANCE_LIMITS,
     VIDEO_RESPONSE_DECODED_MAX, VIDEO_RESPONSE_ENCODED_MAX, VideoComposeError,
-    VideoInstanceRequest, VideoResponseRepresentation, compose_video_instance, is_valid_uid,
-    requested_instance_identity,
+    VideoInstanceRequest, VideoResponseRepresentation, compose_video_instance, instance_identity,
+    is_valid_uid, requested_instance_identity,
 };
 pub use display_aspect::{
     DisplayAspectSource, DisplayAspectStatus, FrameDisplayAspect, frame_display_aspect,
@@ -74,8 +74,9 @@ pub use frame_open::{
     project_metadata, read_padding, video_stream,
 };
 pub use frame_presentation::{
-    FramePresentationError, decimal_slots, first_usable_window_index,
-    frame_has_modality_lut_sequence, frame_rescale, frame_voi_function, frame_window_slots,
+    FrameLutIndex, FrameLutTables, FrameLutTablesError, FramePresentationError, decimal_slots,
+    first_usable_window_index, frame_has_modality_lut_sequence, frame_lut_tables,
+    frame_modality_lut, frame_rescale, frame_voi_function, frame_voi_lut, frame_window_slots,
     group_has, resolved_decimals, resolved_slots, resolved_text,
 };
 pub use grayscale_presentation_state::{

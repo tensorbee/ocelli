@@ -1,7 +1,7 @@
 # The golden corpus
 
-**F-IDs that contributed:** F-009, F-013, F-014, F-016, F-026, F-030, F-X006, F-X007, F-X012, F-X013, F-217, F-229, F-239, F-244, F-243, F-240, F-241, F-242, F-259
-**Last updated:** 2026-12-06
+**F-IDs that contributed:** F-009, F-013, F-014, F-016, F-026, F-030, F-X006, F-X007, F-X012, F-X013, F-217, F-229, F-239, F-244, F-243, F-240, F-241, F-242, F-259, F-309
+**Last updated:** 2026-12-08
 
 The corpus is the input every later correctness claim is measured on. It lives
 outside git under ignored `corpus/data` behind `corpus/manifest.tsv`, which is
@@ -541,6 +541,46 @@ the manifest.
 dtype, shape and bytes. `scripts/corpus_check.py --decode-digests` compares
 those digests only after the file digest matches the manifest.
 `bin/ocelli.sh gate corpus` runs that step after the file digests.
+
+### Platform-aware decode digests, F-309
+
+The table has five columns, `path`, `file_sha256`, `platform`, `decoder` and
+`decode_sha256`. A lossless row has platform `any` and decoder `-`, and holds
+on every host because the decode is exact. A row is lossy when its manifest
+transfer syntax is in `corpus_synth.LOSSY_TRANSFER_SYNTAXES`, sixteen rows
+today including JPEG-LS near-lossless. The irreversible wavelet, DCT and VarDCT
+paths run floating point inside the compiled codec, and arm64 and x86_64 builds
+of one wheel round differently, so a lossy path carries one row per platform
+key and never an `any` row.
+
+The platform key is `sys.platform` then `platform.machine()`, for example
+`darwin-arm64` or `linux-x86_64`. The decoder field is a comma-separated
+`name=version` list from `importlib.metadata`: `imagecodecs` always, plus
+`pylibjpeg-openjpeg` for the `pylibjpeg` route and `pyjpegls` for the
+`pyjpegls` route. The check selects the running key's row only, with no
+fallback to another key, and fails when the running decoder identity differs
+from the row's, so a codec bump is a deliberate re-record.
+
+A matching lossy digest must also pass `review_lossy` on every run. The decode
+must have the reference's shape and dtype, its worst-pixel absolute error
+against `SYNTAX_REFERENCE` must be at most `LOSSY_REVIEW_MAX_ABS` for its
+source case, and where that bound is above zero the error must be too. Each
+bound is the Mac's measured maximum with no margin: 2 for `j2k_lossy`, from
+the 0.00003 of full scale, 65535, recorded beside `TRANSFORM_MAX`, 41 for `htj2k_lossy`,
+from 0.00063, 18 for `jpegxl_lossy`, from `IMAGECODECS_LOSSY_ERROR`, 21 for
+`jpegxl_xyb_rgb8`, from `JPEGXL_XYB_MAX_ABS`, and for the six rows whose Linux
+digest equals the Mac's, the Mac array's own maximum. Means are printed and
+not gated, because no Mac mean was recorded.
+
+`--record-platform-digests` appends the running key's missing lossy rows,
+and only after every review passes: the reference bound, each `_empty_bot`
+twin digesting the same as its source, and for J2K and HTJ2K a second decoder
+within `SECOND_DECODER_MAX_ABS`, 0 through `imagecodecs.jpeg2k_decode` and 1
+through `imagecodecs.htj2k_decode`. JPEG XL has no second decoder. A failure
+writes nothing, a repeat appends nothing, and a disagreeing existing row is
+refused rather than rewritten. The `darwin-arm64` rows are authoritative for
+the equipped verification on the Mac. The `linux-x86_64` rows were recorded on
+the S52 Linux host, and nine of the sixteen equal the Mac's digest.
 
 JPEG-LS read-back is CharLS through pyjpegls, which is the library that
 encoded those rows. ISO/IEC 14495-1 decoding is exact, so the values do not

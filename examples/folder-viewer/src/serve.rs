@@ -79,10 +79,12 @@ const DECODE_WORKER: &str = include_str!("decode-worker.js");
 const VOLUME_WORKER: &str = include_str!("volume-worker.js");
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
-/// Bytes read and discarded after a 503 so a raw client can finish the response.
+/// Bytes read and discarded after a header-time refusal, the busy 503 among
+/// them, so a client still sending its body is not answered with a reset.
 ///
-/// A body above this cap may see a reset after the 503 on a raw client.
-/// The page's fetch reads the 503.
+/// The write half is shut before the drain, so the reply and the end of
+/// stream reach the client whatever the body's size. A body above this cap
+/// may still see its later writes refused once the socket closes.
 const BUSY_DRAIN_CAP: usize = 64 * 1024;
 const BUSY_DRAIN_WAIT: Duration = Duration::from_millis(200);
 
@@ -96,6 +98,9 @@ struct Request {
     display: DisplayHeaders,
     /// `X-Ocelli-Page`, read only by `/file`.
     page: Option<PageToken>,
+    /// F-310 amendment. `X-Ocelli-Hold: compare-<n>`, the page's compare
+    /// number, read by `/file`, `/compare-hold` and `/metadata/compare`.
+    compare_hold: Option<u32>,
     /// `X-Ocelli-Points`, read only by `/value`.
     points: PointsHeader,
     /// `X-Ocelli-Shape` as it arrived, read only by `/measure`.
@@ -493,24 +498,17 @@ fn handle_connection_view(
         let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
         let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
         let mut pending = Vec::new();
-        // Headers only. The declared body is discarded after the 503 is
-        // written, and it is never copied into a buffer of its own.
-        let mut header_end = None;
+        // Headers only. The 503 is closed as every header-time refusal is,
+        // write half first and then the declared body discarded, and the
+        // body is never copied into a buffer of its own.
         let got_headers = match read_header_bytes(&mut stream, &mut pending) {
-            Ok(end) => {
-                header_end = Some(end);
-                true
-            }
-            Err(ReadStop::Reply(_)) => true,
+            Ok(_) | Err(ReadStop::Reply(_)) => true,
             Err(ReadStop::CleanClose) | Err(ReadStop::Io(_)) => false,
         };
         if got_headers {
             let reply = busy_reply();
             let _ = write_reply(&mut stream, &reply, false, main_policy);
-            let _ = stream.flush();
-            if let Some(end) = header_end {
-                discard_busy_body(&mut stream, &pending, end);
-            }
+            close_refused(&mut stream, &pending);
         }
         return Ok(());
     }
@@ -556,6 +554,7 @@ fn connection_session(
             Err(ReadStop::Io(error)) => return Err(error),
             Err(ReadStop::Reply(reply)) => {
                 write_reply(&mut stream, &reply, false, main_policy)?;
+                close_refused(&mut stream, &pending.bytes);
                 return Ok(());
             }
         };
@@ -709,6 +708,11 @@ fn route(
         }
         ("POST", "/metadata/compare") => {
             let reply = compare_route(viewer, &request);
+            retire_request_body(charge, request.body);
+            (reply, None)
+        }
+        ("POST", "/compare-hold") => {
+            let reply = compare_hold_route(viewer, &request);
             retire_request_body(charge, request.body);
             (reply, None)
         }
@@ -954,9 +958,11 @@ const LIBRARY_FILES: &[&str] = &[
     "dicomweb-viewer",
     "errors",
     "events",
+    "facts.generated",
     "fatal",
     "flag",
     "frame-cache",
+    "frame-facts",
     "generated",
     "index",
     "instance-bytes",
@@ -985,6 +991,8 @@ const LIBRARY_FILES: &[&str] = &[
     "shadow",
     "snapshot",
     "sr",
+    "stack-view",
+    "stack-workers",
     "startup",
     "tid1500",
     "tid2010",
@@ -2188,11 +2196,13 @@ fn busy_reply() -> Reply {
     )
 }
 
-/// Discard an over-cap body so close does not reset the socket.
+/// Discard the unread body of a refused request so close does not reset it.
 ///
-/// The 503 is already written. This reads into an 8 KiB stack array and
-/// drops every byte. It stops at the declared length, at [`BUSY_DRAIN_CAP`],
-/// or after [`BUSY_DRAIN_WAIT`] with no further bytes.
+/// [`close_refused`] calls this for every header-time refusal, the busy 503
+/// included, after the reply is written and the write half is shut. This
+/// reads into an 8 KiB stack array and drops every byte. It stops at the
+/// declared length, at [`BUSY_DRAIN_CAP`], or after [`BUSY_DRAIN_WAIT`] with
+/// no further bytes.
 fn discard_busy_body(stream: &mut TcpStream, pending: &[u8], header_end: usize) {
     let declared = declared_length(pending, header_end);
     let already = pending.len().saturating_sub(header_end);
@@ -2209,6 +2219,28 @@ fn discard_busy_body(stream: &mut TcpStream, pending: &[u8], header_end: usize) 
             Ok(n) => left = left.saturating_sub(n),
         }
     }
+}
+
+/// Close a connection refused from its headers without resetting it.
+///
+/// A refusal decided from the headers alone can leave the declared body in
+/// the socket, and Linux answers a close over unread bytes with a reset that
+/// a client may see in place of the reply it was sent. The write half is
+/// shut first, so the client holds the whole reply and the end of stream
+/// before any wait, and then the unread body is discarded. The busy 503 is
+/// closed here too. A header that never ended declares nothing, so what
+/// follows is read until the end of stream, [`BUSY_DRAIN_CAP`], or
+/// [`BUSY_DRAIN_WAIT`] with no further bytes. Shutting the read half before
+/// drop prevented the reset in the Mac refusal test.
+fn close_refused(stream: &mut TcpStream, pending: &[u8]) {
+    let _ = stream.flush();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    match header_end_at(pending) {
+        Some(end) if declared_length(pending, end) == 0 => {}
+        Some(end) => discard_busy_body(stream, pending, end),
+        None => discard_busy_body(stream, &[], 0),
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Read);
 }
 
 fn declared_length(pending: &[u8], header_end: usize) -> usize {
@@ -3486,6 +3518,7 @@ fn decode_for_value(
 fn file_route(viewer: &Viewer, request: Request, charge: &mut BodyCharge<'_>) -> Reply {
     let frame = request.frame.frame;
     let page = request.page;
+    let compare_hold = request.compare_hold;
     let body = request.body;
     // The one inspection of the post, run by a decode worker for the process
     // server and in place otherwise, so both paths run the same code.
@@ -3519,6 +3552,11 @@ fn file_route(viewer: &Viewer, request: Request, charge: &mut BodyCharge<'_>) ->
                     // every frame is held.
                     if let Some(replies) = replies {
                         viewer.keep_inspect(id, replies);
+                    }
+                    // F-310 amendment. Held before the id is answered, so no
+                    // decode of it can run first.
+                    if let (Some(compare), Some(page)) = (compare_hold, page) {
+                        viewer.hold_for_compare(id, page, compare);
                     }
                     reply.file_id = Some(id.header_value());
                     reply.held_flag = Some(1);
@@ -3668,25 +3706,74 @@ fn headers_route(viewer: &Viewer, request: &Request) -> Reply {
 /// gives, and an incomplete comparison is 400 `compare-incomplete`. The
 /// row JSON is the reply and is never logged.
 fn compare_route(viewer: &Viewer, request: &Request) -> Reply {
+    let (named, reply) = match compare_ids(request) {
+        Ok([a, b]) => (vec![a, b], compare_held(viewer, a, b)),
+        Err(refused) => (Vec::new(), refused),
+    };
+    // F-310 amendment. The compare has settled, whatever it answered and
+    // even when its body named no two ids, so the holds of its page
+    // numbered at or before it leave now.
+    viewer.release_compare(&named, request.page, request.compare_hold);
+    reply
+}
+
+/// The two held ids a compare body names, or the refusal it answers.
+fn compare_ids(request: &Request) -> Result<[FileId; 2], Reply> {
     let refused = || text_reply(400, Some("compare"), "the body must name two held file ids");
     let Ok(body) = serde_json::from_slice::<serde_json::Value>(&request.body) else {
-        return refused();
+        return Err(refused());
     };
     let Some(fields) = body.as_object() else {
-        return refused();
+        return Err(refused());
     };
-    let Some(a) = fields.get("a").and_then(serde_json::Value::as_str) else {
-        return refused();
+    let side = |name: &str| {
+        fields
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .and_then(FileId::parse)
+            .ok_or_else(refused)
     };
-    let Some(b) = fields.get("b").and_then(serde_json::Value::as_str) else {
-        return refused();
+    Ok([side("a")?, side("b")?])
+}
+
+/// F-310 amendment. `X-Ocelli-Hold: compare-<n>`, a decimal `u32` without
+/// a sign or a leading zero.
+fn parse_compare_hold(text: &str) -> Option<u32> {
+    let digits = text.strip_prefix("compare-")?;
+    let canonical = digits.bytes().all(|byte| byte.is_ascii_digit())
+        && !digits.is_empty()
+        && (digits == "0" || !digits.starts_with('0'));
+    if !canonical {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// F-310 amendment. Place or renew the hold of the page's compare on a file
+/// it already posted. 200 with no body when the posted bytes are held, 410 when they
+/// are not, so the page posts the file again with the hold.
+fn compare_hold_route(viewer: &Viewer, request: &Request) -> Reply {
+    let (Some(id), Some(page), Some(compare)) =
+        (request.file_id, request.page, request.compare_hold)
+    else {
+        return text_reply(
+            400,
+            Some("compare-hold"),
+            "a compare hold names one file id, its page and its compare",
+        );
     };
-    let Some(a) = FileId::parse(a) else {
-        return refused();
-    };
-    let Some(b) = FileId::parse(b) else {
-        return refused();
-    };
+    if !request.body.is_empty() {
+        return text_reply(400, Some("compare-hold"), "a compare hold has no body");
+    }
+    if viewer.hold_for_compare(id, page, compare) {
+        bare(200, "text/plain; charset=utf-8", Vec::new())
+    } else {
+        gone()
+    }
+}
+
+/// The rows of two held ids, or the refusal `/metadata/compare` answers.
+fn compare_held(viewer: &Viewer, a: FileId, b: FileId) -> Reply {
     // Each side is read as /headers reads it, so a posted video that has
     // since been prepared as a video source is compared through its
     // metadata Part 10 rather than answered gone while it is still held.
@@ -4698,6 +4785,7 @@ fn read_request_charged(
             file_id: None,
             display: DisplayHeaders::default(),
             page: None,
+            compare_hold: None,
             points: PointsHeader::Absent,
             shape: None,
             region: None,
@@ -4901,6 +4989,7 @@ fn read_request_charged(
         file_id: parsed.file_id,
         display: parsed.display,
         page: parsed.page,
+        compare_hold: parsed.compare_hold,
         points: parsed.points,
         shape: parsed.shape,
         region: parsed.region,
@@ -5659,6 +5748,7 @@ struct HeaderParts {
     frame: FrameRequest,
     file_id: Option<FileId>,
     page: Option<PageToken>,
+    compare_hold: Option<u32>,
     points: PointsHeader,
     shape: Option<String>,
     region: Option<String>,
@@ -5861,6 +5951,8 @@ fn parse_header(header: &str) -> Result<HeaderParts, Reply> {
     let mut seen_index = false;
     let mut seen_series = false;
     let mut seen_page = false;
+    let mut seen_hold = false;
+    let mut compare_hold = None;
     let mut seen_overlays = false;
     let mut display = DisplayHeaders::default();
     let mut page = None;
@@ -5908,6 +6000,9 @@ fn parse_header(header: &str) -> Result<HeaderParts, Reply> {
         } else if name.eq_ignore_ascii_case("x-ocelli-page") {
             once(&mut seen_page)?;
             page = Some(PageToken::parse(text).ok_or_else(header_unusable)?);
+        } else if name.eq_ignore_ascii_case("x-ocelli-hold") {
+            once(&mut seen_hold)?;
+            compare_hold = Some(parse_compare_hold(text).ok_or_else(header_unusable)?);
         } else if name.eq_ignore_ascii_case("x-ocelli-frame") {
             once(&mut seen_frame)?;
             frame.frame = text.parse::<u32>().map_err(|_| header_unusable())?;
@@ -5996,6 +6091,7 @@ fn parse_header(header: &str) -> Result<HeaderParts, Reply> {
         frame,
         file_id,
         page,
+        compare_hold,
         points,
         shape,
         region,
@@ -7157,6 +7253,7 @@ mod tests {
                 file_id: None,
                 display: DisplayHeaders::default(),
                 page: None,
+                compare_hold: None,
                 points: PointsHeader::Absent,
                 shape: None,
                 region: None,
@@ -7957,6 +8054,7 @@ mod tests {
             file_id: None,
             display: DisplayHeaders::default(),
             page: None,
+            compare_hold: None,
             points: PointsHeader::Absent,
             shape: None,
             region: None,
@@ -8781,6 +8879,7 @@ mod tests {
                 file_id: None,
                 display: DisplayHeaders::default(),
                 page: None,
+                compare_hold: None,
                 points: PointsHeader::Absent,
                 shape: None,
                 region: None,
@@ -12309,6 +12408,120 @@ mod tests {
 }
 
 #[cfg(test)]
+mod refused_close_tests {
+    //! F-318. A refusal decided from the headers is closed without a reset.
+    //! Each test is deterministic on Linux loopback and fails without the
+    //! half of `close_refused` it names.
+    use super::*;
+
+    /// A `/preview` header that `parse_header` refuses with a 400 before any
+    /// body is read, declaring `length` body bytes.
+    fn refused_preview(length: usize) -> String {
+        format!(
+            "POST /preview HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Ocelli-Frame: not-a-number\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+        )
+    }
+
+    fn serve_one(
+        viewer: Viewer,
+    ) -> Result<(TcpStream, std::thread::JoinHandle<std::io::Result<()>>), String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let address = listener.local_addr().map_err(|e| e.to_string())?;
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept()?;
+            handle_connection_with(stream, &viewer)
+        });
+        let client = TcpStream::connect(address).map_err(|e| e.to_string())?;
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| e.to_string())?;
+        client
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| e.to_string())?;
+        Ok((client, server))
+    }
+
+    fn viewer(cap: usize) -> Viewer {
+        Viewer::with_connection_cap(ViewerConfig { cache_bytes: 0 }, cap)
+    }
+
+    /// The headers and the whole body in one write, so the body is in the
+    /// socket before the server reads and stays there past the reply. The
+    /// client must read the whole reply and a clean end of stream.
+    fn one_write_reads_the_reply(viewer: Viewer, body: usize) -> Result<Vec<u8>, String> {
+        let (mut client, server) = serve_one(viewer)?;
+        let mut request = refused_preview(body).into_bytes();
+        request.resize(request.len() + body, 0xA5);
+        client.write_all(&request).map_err(|e| e.to_string())?;
+        let mut reply = Vec::new();
+        client
+            .read_to_end(&mut reply)
+            .map_err(|e| format!("the refusal was reset: {e}"))?;
+        server
+            .join()
+            .map_err(|_| "the server thread panicked".to_owned())?
+            .map_err(|e| e.to_string())?;
+        Ok(reply)
+    }
+
+    #[test]
+    fn a_header_refusal_with_its_body_unread_reaches_the_client_whole() -> Result<(), String> {
+        // Dropping a socket with unread input can reset the client before
+        // it observes EOF on the refusal. Cover both the complete drain
+        // and the capped drain with unread bytes left to discard.
+        for body in [20_000, BUSY_DRAIN_CAP * 3] {
+            let reply = one_write_reads_the_reply(viewer(32), body)
+                .map_err(|error| format!("{body}-byte body: {error}"))?;
+            let text = String::from_utf8_lossy(&reply);
+            assert!(text.starts_with("HTTP/1.1 400 "), "{body}: {text}");
+            assert!(text.contains("Connection: close"), "{body}: {text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_header_refusal_lets_a_slow_client_finish_its_body() -> Result<(), String> {
+        // Without the drain the server closes as soon as the reply is out, so
+        // the first late write is answered with a reset and the second fails.
+        let (mut client, server) = serve_one(viewer(32))?;
+        client
+            .write_all(refused_preview(20_000).as_bytes())
+            .map_err(|e| e.to_string())?;
+        let mut reply = Vec::new();
+        client
+            .read_to_end(&mut reply)
+            .map_err(|e| format!("the refusal was reset: {e}"))?;
+        let text = String::from_utf8_lossy(&reply);
+        assert!(text.starts_with("HTTP/1.1 400 "), "{text}");
+        let half = [0xA5_u8; 10_000];
+        for which in ["first", "second"] {
+            std::thread::sleep(Duration::from_millis(30));
+            client
+                .write_all(&half)
+                .map_err(|e| format!("the {which} late write failed: {e}"))?;
+        }
+        server
+            .join()
+            .map_err(|_| "the server thread panicked".to_owned())?
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_busy_503_with_a_body_over_the_drain_cap_reaches_the_client_whole() -> Result<(), String> {
+        // A cap of zero answers every connection busy. The body is over
+        // BUSY_DRAIN_CAP, so the drain alone leaves bytes unread at close and
+        // only the write half shut first keeps the reply readable.
+        let body = BUSY_DRAIN_CAP * 3;
+        let reply = one_write_reads_the_reply(viewer(0), body)?;
+        let text = String::from_utf8_lossy(&reply);
+        assert!(text.starts_with("HTTP/1.1 503 "), "{text}");
+        assert!(text.contains("X-Ocelli-Error: busy"), "{text}");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 // Permanent regression adapted from independent Codex reviewer f244_review.
 mod f239_palette_admission {
     use super::*;
@@ -14979,6 +15192,195 @@ mod video_http_tests {
             // census returns to the test's own held lease alone.
             assert_eq!(f.viewer.memory_census().inflight, before);
         }
+        Ok(())
+    }
+
+    /// F-310 amendment, the ordering traced on the Linux host. A prefetch
+    /// decode retires b's posted bytes, so the first compare is 410. The
+    /// page holds both files again for the retry, a `/histogram` on the new
+    /// a completes its decode first, and the retried compare must still
+    /// read a. Without the hold that decode retired a and the retry was 410
+    /// again.
+    #[test]
+    fn compare_retry_reads_a_file_whose_decode_completed_before_it() -> Result<(), String> {
+        let f = fixture(8, 1024 * 1024, false)?;
+        let a = f
+            .viewer
+            .insert_posted(compare_instance(false)?, None, None, Some(f.page))
+            .ok_or("a")?;
+        let b = f
+            .viewer
+            .insert_posted(compare_instance(false)?, None, None, Some(f.page))
+            .ok_or("b")?;
+        // The prefetch decode of b.
+        drop(
+            f.viewer
+                .store_frame(b, 0, crate::held::test_packed_frame()?),
+        );
+        let first = ask_compare_without_file_header(&f, compare_body(a, b).as_bytes())?;
+        assert_eq!(status(&first)?, 410);
+        // The retry holds both files again, as `POST /file` with
+        // `X-Ocelli-Hold: compare-1` does.
+        let held = |label: &str| -> Result<FileId, String> {
+            let id = f
+                .viewer
+                .insert_posted(compare_instance(false)?, None, None, Some(f.page))
+                .ok_or(format!("{label} again"))?;
+            assert!(f.viewer.hold_for_compare(id, f.page, 1));
+            Ok(id)
+        };
+        let (again_a, again_b) = (held("a")?, held("b")?);
+        // The /histogram on the new a, which completes a's decode.
+        drop(
+            f.viewer
+                .store_frame(again_a, 0, crate::held::test_packed_frame()?),
+        );
+        assert!(f.viewer.file_bytes(again_a).is_some());
+        // The page's compare carries its page and number, as `sendCompare`
+        // sends them.
+        let wanted = compare_body(again_a, again_b);
+        let retried = ask_raw(
+            &f,
+            &format!(
+                "POST /metadata/compare HTTP/1.1\r\nHost: local\r\nConnection: close\r\nContent-Length: {}\r\nX-Ocelli-Page: {}\r\nX-Ocelli-Hold: compare-1\r\n\r\n",
+                wanted.len(),
+                f.page.header_value()
+            ),
+            wanted.as_bytes(),
+        )?;
+        assert_eq!(status(&retried)?, 200, "the retried compare lost a file");
+        // Settled, so the holds leave and a's bytes go as the decode would
+        // have dropped them. b was never decoded and stays held.
+        assert!(f.viewer.compare_holds().is_empty());
+        assert!(f.viewer.file_bytes(again_a).is_none());
+        assert!(f.viewer.file_bytes(again_b).is_some());
+        Ok(())
+    }
+
+    /// The header is how the page asks for the hold, and only `compare-<n>`
+    /// is a hold. `/compare-hold` places one on a file already posted, and
+    /// the compare that names the page and its number releases every hold
+    /// of the page numbered at or before it, a refused compare included.
+    #[test]
+    fn a_file_post_with_the_compare_hold_header_is_held_until_a_compare_names_it()
+    -> Result<(), String> {
+        let f = fixture(8, 1024 * 1024, false)?;
+        let page = f.page.header_value();
+        let bytes = f
+            .viewer
+            .file_bytes(f.file)
+            .ok_or("fixture bytes")?
+            .as_slice()
+            .to_vec();
+        let post = |hold: &str| {
+            ask_raw(
+                &f,
+                &format!(
+                    "POST /file HTTP/1.1\r\nHost: local\r\nConnection: close\r\nContent-Length: {}\r\nX-Ocelli-Page: {page}\r\n{hold}\r\n",
+                    bytes.len()
+                ),
+                &bytes,
+            )
+        };
+        let posted = post("X-Ocelli-Hold: compare-3\r\n")?;
+        assert_eq!(status(&posted)?, 200);
+        let id = FileId::parse(reply_header(&posted, "X-Ocelli-File").ok_or("posted id")?)
+            .ok_or("posted id form")?;
+        assert_eq!(f.viewer.compare_holds(), [id.header_value()]);
+        let plain = post("")?;
+        assert_eq!(status(&plain)?, 200);
+        let plain = FileId::parse(reply_header(&plain, "X-Ocelli-File").ok_or("plain id")?)
+            .ok_or("plain id form")?;
+        assert_eq!(f.viewer.compare_holds(), [id.header_value()]);
+        for refused in [
+            "always",
+            "compare",
+            "compare-",
+            "compare-03",
+            "compare--1",
+            "compare-4294967296",
+        ] {
+            let other = post(&format!("X-Ocelli-Hold: {refused}\r\n"))?;
+            assert_eq!(status(&other)?, 400, "{refused}");
+        }
+        let hold = |file: &str, extra: &str| {
+            ask_raw(
+                &f,
+                &format!(
+                    "POST /compare-hold HTTP/1.1\r\nHost: local\r\nConnection: close\r\nContent-Length: 0\r\n{file}{extra}\r\n"
+                ),
+                &[],
+            )
+        };
+        let renewed = hold(
+            &format!("X-Ocelli-File: {}\r\n", plain.header_value()),
+            &format!("X-Ocelli-Page: {page}\r\nX-Ocelli-Hold: compare-3\r\n"),
+        )?;
+        assert_eq!(status(&renewed)?, 200);
+        assert_eq!(
+            f.viewer.compare_holds(),
+            [id, plain].map(FileId::header_value)
+        );
+        let missing = FileId {
+            generation: plain.generation,
+            serial: plain.serial + 100,
+        };
+        let gone = hold(
+            &format!("X-Ocelli-File: {}\r\n", missing.header_value()),
+            &format!("X-Ocelli-Page: {page}\r\nX-Ocelli-Hold: compare-3\r\n"),
+        )?;
+        assert_eq!(status(&gone)?, 410);
+        assert_eq!(reply_header(&gone, "X-Ocelli-Error"), Some("file-gone"));
+        let unnamed = hold(
+            &format!("X-Ocelli-File: {}\r\n", plain.header_value()),
+            &format!("X-Ocelli-Page: {page}\r\n"),
+        )?;
+        assert_eq!(status(&unnamed)?, 400);
+        assert_eq!(
+            reply_header(&unnamed, "X-Ocelli-Error"),
+            Some("compare-hold")
+        );
+        // Review pass 2, N1. A compare whose body names no two ids still
+        // settles, and releases the page's holds numbered at or before it.
+        let compare = |number: u32, wanted: &[u8]| {
+            ask_raw(
+                &f,
+                &format!(
+                    "POST /metadata/compare HTTP/1.1\r\nHost: local\r\nConnection: close\r\nContent-Length: {}\r\nX-Ocelli-Page: {page}\r\nX-Ocelli-Hold: compare-{number}\r\n\r\n",
+                    wanted.len()
+                ),
+                wanted,
+            )
+        };
+        let malformed = compare(2, b"not json")?;
+        assert_eq!(status(&malformed)?, 400);
+        assert_eq!(reply_header(&malformed, "X-Ocelli-Error"), Some("compare"));
+        assert_eq!(
+            f.viewer.compare_holds(),
+            [id, plain].map(FileId::header_value)
+        );
+        let malformed = compare(3, b"{}")?;
+        assert_eq!(status(&malformed)?, 400);
+        assert!(f.viewer.compare_holds().is_empty());
+        // Holds again, for the refused compare below.
+        let renewed = hold(
+            &format!("X-Ocelli-File: {}\r\n", id.header_value()),
+            &format!("X-Ocelli-Page: {page}\r\nX-Ocelli-Hold: compare-4\r\n"),
+        )?;
+        assert_eq!(status(&renewed)?, 200);
+        // The fixture's own instance is out of order, so this compare is
+        // refused, and the refusal settles the compare all the same.
+        let wanted = compare_body(id, f.file);
+        let refused = ask_raw(
+            &f,
+            &format!(
+                "POST /metadata/compare HTTP/1.1\r\nHost: local\r\nConnection: close\r\nContent-Length: {}\r\nX-Ocelli-Page: {page}\r\nX-Ocelli-Hold: compare-4\r\n\r\n",
+                wanted.len()
+            ),
+            wanted.as_bytes(),
+        )?;
+        assert_eq!(status(&refused)?, 400);
+        assert!(f.viewer.compare_holds().is_empty());
         Ok(())
     }
 

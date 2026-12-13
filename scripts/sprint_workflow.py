@@ -294,14 +294,25 @@ def cmd_record_sprint_review(args: argparse.Namespace) -> int:
 
 
 def cmd_record_verification(args: argparse.Namespace) -> int:
+    import verify_ledger
+
     data = load()
-    data["verifications"].append({
+    tree = staged_tree()
+    verification = {
         "profile": args.profile,
         "result": args.result,
         "gates": args.gates,
         "corpus": args.corpus,
-        "tree": staged_tree(),
-    })
+        "tree": tree,
+    }
+    # F-310. The capability a host could not run travels with the receipt,
+    # so a run state never reads green with no trace of it. A fail result
+    # carries it too.
+    entry = verify_ledger.entry_for(tree) or {}
+    for key in ("host", "unavailable"):
+        if key in entry:
+            verification[key] = entry[key]
+    data["verifications"].append(verification)
     save(data)
     print(f"recorded {args.profile} verification: {args.result}")
     return 0
@@ -436,6 +447,12 @@ def cmd_close_preflight(args: argparse.Namespace) -> int:
         verification = sprint_verifications[-1]
         if verification.get("result") != "pass":
             problems.append("latest sprint-profile verification did not pass")
+        # F-310, deviation D-38. Accepted, and printed by name.
+        for item in verification.get("unavailable") or []:
+            print(f"  UNAVAILABLE {item['capability']} on {item['host']}: "
+                  f"{', '.join(item['invocations'])} "
+                  f"({len(item['cases'])} cases). Accepted under D-38, not a "
+                  f"pass for that capability.")
         verification_tree = verification.get("tree")
         if verification_tree is None:
             problems.append("latest sprint-profile verification records no tree")

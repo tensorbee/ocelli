@@ -1,7 +1,7 @@
 # Render graph
 
-**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253, F-255, F-254, F-256, F-251, F-120, F-296, F-297
-**Last updated:** 2026-12-08
+**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253, F-255, F-254, F-256, F-251, F-120, F-296, F-297, F-315, F-316
+**Last updated:** 2026-12-10
 
 HLD section 22's graph and scheduler, made into `crates/ocelli-render::graph`.
 
@@ -370,7 +370,8 @@ at bind. `set_clip_planes` writes it and does not upload a brick.
 **Every brick in the caller set is bound, or none of this call is.** Room is
 the sampled-texture limit minus two: the residency texture and the folded
 modality table each take a binding, so the compiled slot count is
-`sampled - 2` minned with the bind-group room. A
+`sampled - 2` minned with the bind-group room and with F-316's
+`RAY_BRICK_SLOT_CAP`, 512. A
 limit of zero, a ready count of zero, or a count above that room returns
 `SampledTextureLimit`. A count above the compiled slot count returns the same
 error before any texture for that call is created. The ray does not draw a
@@ -566,8 +567,125 @@ code is even, differ from tier C by one code. `(k + 0.5) / 255` is not exact in
 `f32`, so that count describes this adapter's store of those floats and not a
 tie rule the hardware states. No tier C path is the counterpart of that store,
 because tier C always draws monochrome through a table, and no colour route on
-any tier reaches it. By the lead's ruling R3 the store is recorded as measured
-and not changed.
+any tier reaches it. The lead's ruling R3 recorded that store as measured and
+left it to the driver. F-315 replaces R3 for 8-bit unorm targets, below:
+`present_display` now rounds the grey code half up itself, which is
+`display_index`'s rule and so tier C's monochrome rule too.
+
+## The 8-bit unorm store, F-315
+
+**The stack plane, fusion, the thick slab, the volume ray and solid surfaces
+round their own 8-bit unorm store half up**, so the stored code no longer depends on the
+driver. This is the operator's decision of 2026-12-09. Vulkan's
+float-to-unorm conversion returns one of the two closest codes and only
+should round to nearest, and WebGPU leaves the choice to the implementation,
+so a channel of exactly `k + 0.5` codes may store either neighbour. On this
+repository's two hosts it does both. The M4 Max under Metal stored the upper
+code at all 255 ties (F-239 above). The Linux Quadro P400 under Vulkan stores
+the lower code at all 255, measured by `byte_ties.rs`. That failed fusion
+command 48's half-opacity check, which expects 128.
+
+The rule is `display_index`'s, `floor(x + 0.5)` clamped to `0 ..= 255`,
+ties up, and it lives once, in `shaders/unorm8.wgsl` (`UNORM8_WGSL`). The
+five modules include it. **The colour is carried as display codes**, not as
+`[0, 1]` units, because WGSL division is 2.5 ULP and the P400 divides by a
+reciprocal: `255 / 255` there is `0.99999994`, so a unit value can miss the
+tie the CPU composite hits. `unorm8_window` returns `display - ymin` when the
+output range is 255 and scales by `255 / range` otherwise. `unorm8_table`
+rounds a colour-table texel back to its byte. The volume ray's stop colours
+are whole bytes already. The premultiplied ray composite and the fusion
+composite are linear in the colour, so they run unchanged on codes. Alpha
+stays a unit value and is rounded at `255 * alpha`. The store receives
+`n / 255`, which is within 1e-5 codes of `n`, so there is no tie left.
+
+**On a float target a white sample is exactly 1.** `unorm8_window` returns 1
+at `display == ymax` and 0 at `ymin`, and `unorm8_byte` returns 1 at byte
+255, rather than dividing, because WGSL division is 2.5 ULP and the P400's
+runtime `255 / 255` is `0.99999994`. Those are the correctly rounded
+quotients. The ray composite adds `remaining * c * a` to colour and
+`remaining * a` to alpha, so a white sample's red equals its alpha bit for
+bit, which `volume_camera_corner_ties_have_no_zero_length_neighbours`
+asserts. The interior still divides.
+
+The pipeline constant `unorm8_target` selects this. `unorm8_constant(format)`
+sets it true for `Rgba8Unorm` and `Bgra8Unorm` and false for any other
+target, where every helper returns the value written before F-315, so the
+`Rgba32Float` readbacks the F-041, F-054 and ray tests use are unchanged. It
+has no default, so a pipeline that omits it fails to build. Both fusion
+passes take the constant of the OUTPUT format, so the `Rgba16Float` window
+target holds codes, which `f16` stores exactly for every half up to 1024.
+That moves the driver dependence rather than removing it: a code that is not
+a half is still rounded to `f16` by the driver, which the P400 was measured
+to truncate, and an adapter that rounds to nearest even can store one code
+high. Table-coloured fronts carry integer codes and stay exact.
+Tier B compiles the same WGSL through naga's GLSL backend, and wgpu-hal's
+GLES device processes the override. Tier C has no fusion, slab, ray or solid
+surface pass, and its byte rules are unchanged. Its stack plane draws grey
+through the table `display_index` addresses, ties up like this store, and
+quantises a blended palette channel with `byte_from_channel`, ties to even
+since F-239. So the stack plane's palette blend can differ from tier C by one
+code at a tie whose lower code is even, `126.5` storing 127 here and 126 there.
+The tie the fixture draws, `127.5`, stores 128 under both.
+
+| Shader | Target | F-315 |
+|--------|--------|-------|
+| `fusion.wgsl` `fs_fuse` | the graph's colour format | quantised |
+| `fusion.wgsl` `fs_window` | `Rgba16Float` | not 8-bit unorm, carries the output's domain |
+| `slab.wgsl` | the graph's colour format | quantised |
+| `raycast.wgsl` | the graph's colour format | quantised, colour and alpha |
+| `solid-surface.wgsl` | the caller's format | quantised |
+| `labelmap.wgsl` | the graph's colour format | not needed, it copies an `Rgba8Unorm` texel, `n / 255` |
+| `voi.wgsl` | none | not needed, no entry point, its `f32` output feeds the others |
+| `GRAPH_WGSL` in `graph.rs` | the graph's colour format | quantised, the grey store, the colour-table read and the palette linear blend. The fixed black of a rejected or absent texel is exact |
+| `ORTHO_OVERLAY_WGSL` in `graph.rs` | the graph's colour format | the fragment copies an `Rgba8Unorm` overlay texel. For 8-bit source and destination, fixed-function alpha blending of their byte codes has denominator 255, so it cannot yield a half-integer code |
+| `volume_surface.wgsl` | the surface format | copies the prepared cell texel |
+| `fill_rate.wgsl` | the probe format | the fill-rate shader measures fragment throughput and supplies no viewer pixels |
+
+The fixtures are hand-computed. `fusion_gpu_rounds_an_unorm8_tie_half_up` is
+red on the P400 against the pre-F-315 shader and green after it.
+`a_solid_surface_rounds_an_unorm8_tie_half_up` and
+`the_shipped_store_rounds_each_tie_half_up_on_a_real_adapter` in
+`tests/unorm8.rs`, which draws the shipped `UNORM8_WGSL` at HLD 18.3's ties,
+are red with `unorm8_target` off, which writes the pre-F-315 value, and green
+with it on. `the_slab_rounds_an_unorm8_tie_half_up`,
+`the_ray_rounds_an_unorm8_tie_half_up`,
+`the_stack_plane_rounds_an_unorm8_grey_tie_half_up` and
+`the_stack_plane_rounds_an_unorm8_palette_blend_tie_half_up` drive the
+production passes through `RenderGraph`, and are red on the P400 with
+`unorm8_target` off and green with it on. They became observable on that host
+with F-316's slot cap below. Only `127.5` from a window is drawn as a tie,
+because `0 / w` is exact under any WGSL division. HLD 18.3's other
+mathematical ties, `76.5` at stored -40 for example, come from `-80 / 400`,
+which is not exact in binary, and `-120` gives `25.499998` in `f32` and
+`25.499999999999993` in `f64`, so the window and not the store decides those
+bytes. A value within a few ULP of a tie,
+from an inexact window division for example, may still land either side,
+which is decision D14's measured divergence and is not claimed bit-exact.
+
+## The ray's brick slot cap, F-316
+
+**`RenderGraph::new` compiles at most 512 brick slots**, whatever the adapter
+reports. The ray module declares one `texture_3d` binding and one switch case
+per slot, and the graph compiles two ray pipelines, unsigned and signed, at
+creation. The Quadro P400's Vulkan device reports 524,288 sampled textures
+per stage and `u32::MAX` bindings per group, so the slot count was 524,286,
+the module 72,983,478 bytes, and creation did not finish. Pipeline creation
+cost grows faster than linearly in the slot count on that device. Measured on
+2026-12-10, one ray pipeline took 0.4 s at 14 slots, 2.6 s at 94, 11.8 s at
+256 and 43.6 s at 512, and a 4093-slot graph passed 6.7 GB of resident memory
+in under six minutes and was stopped. The NVIDIA driver caches a compiled
+pipeline per program, so the 88 s a graph takes at 512 is paid once per test
+binary on that host.
+
+`RAY_BRICK_SLOT_CAP` is the most whole bricks the volume worker's residency
+budget holds. `VOLUME_RESIDENCY_BYTES` is 256 MiB of assembled volume and
+`BrickGrid::new` owns the edges, so a whole brick is 2 MiB at eight bits, 512
+KiB at sixteen and 1 MiB at thirty-two, and the budget holds 128, 512 and 256
+of them. `ocelli-wasm` pins the cap to that arithmetic. The measured
+default and M4 Max limits compile 14 and 94 slots, both below the cap.
+The P400 drew no ray before the cap because module creation did not complete. A visible set above the compiled slots is still refused, never drawn as
+a subset. There is no eviction that would draw it in parts, see the brick
+residency paragraph above.
 
 ## The CPU raster's interpolation mode, F-246
 

@@ -49,8 +49,8 @@ import { headersReadCases, headersReadControl, headersReadInvocation, headersRea
 import { sculptCase, verifyFolderSculpt } from "./folder-sculpt-case-receipts.mjs";
 import { pairedRayShadingCase, verifyPairedRayShading } from "./volume-ray-case-receipts.mjs";
 
-import { nativeVideoArgs, nativeVideoCases, nativeVideoControl, nativeVideoInvocation, nativeVideoProfile,
-  nativeVideoScope, nativeVideoScript, verifyNativeVideoCase } from "./native-video-case-receipts.mjs";
+import { equippedProfile, nativeVideoArgs, nativeVideoCases, nativeVideoControl, nativeVideoInvocation, nativeVideoProfile,
+  nativeVideoScope, nativeVideoScript, verifyNativeVideoCase, workflowProfiles } from "./native-video-case-receipts.mjs";
 
 const maskCases = [...localMaskCases, ...remoteMaskCases];
 const [mpeg2ScrubberCase] = mpeg2ScrubberCases;
@@ -267,13 +267,15 @@ function validate({
 }, checkCase) {
   requireFact(gitTree.test(expectedTree) && tree === expectedTree, "inventory", "exact staged tree mismatch");
   requireFact(checkCase || sha256.test(artifactDigest), "inventory", "missing expected candidate artifact identity");
-  requireFact(profile === "portable" || profile === nativeVideoProfile, "inventory", "unknown browser profile");
-  if (profile === "portable") {
+  requireFact(workflowProfiles.includes(profile), "inventory", "unknown browser profile");
+  // Native rows are declared but not run under `portable` and `equipped`.
+  const nativePending = profile !== nativeVideoProfile;
+  if (nativePending) {
     requireFact(!invocations.some(row => row.invocation === nativeVideoInvocation) &&
       !viewerEvidence.some(row => row.invocation === nativeVideoInvocation || row.profile === nativeVideoProfile ||
         row.providerScope === nativeVideoScope), "inventory", "native Scrubber requires the equipped profile");
   }
-  requireFact(profile === "portable" || nativeDeclaration === undefined,
+  requireFact(nativePending || nativeDeclaration === undefined,
     "inventory", "equipped registration must own its native declaration");
   const pendingNativeWorkflows = [];
   const pendingDeviceWorkflows = [];
@@ -611,11 +613,11 @@ function validate({
     const videoCases = nativeVideoCases(key);
     const nativeVideo = videoCases.length > 0 || row.cases.some(item => item.providerScope === nativeVideoScope);
     if (nativeVideo) {
-      const registered = profile === "portable" ? nativeDeclaration : byInvocation.get(nativeVideoInvocation);
+      const registered = nativePending ? nativeDeclaration : byInvocation.get(nativeVideoInvocation);
       requireFact(registered?.invocation === nativeVideoInvocation && registered.script === nativeVideoScript &&
         registered.kind === "browser-candidate" && Array.isArray(registered.args) &&
         tuple(...registered.args) === tuple(...nativeVideoArgs), key, "missing staged equipped native Scrubber declaration");
-      if (profile === "portable" && !checkCase) pendingNativeWorkflows.push(key);
+      if (nativePending && !checkCase) pendingNativeWorkflows.push(key);
       requireFact(videoCases.length === 2 && row.control === nativeVideoControl &&
         row.sources.length === 1 && row.sources[0] === "local" && row.cases.length === 2 &&
         videoCases.every(name => row.cases.some(item => item.case === name)) &&
@@ -629,7 +631,7 @@ function validate({
     const pending = new Set();
     for (const item of row.cases) {
       const identity = tuple(key, item.invocation, item.case, item.source, item.tier);
-      const invocation = nativeVideo && profile === "portable" ? nativeDeclaration : byInvocation.get(item.invocation);
+      const invocation = nativeVideo && nativePending ? nativeDeclaration : byInvocation.get(item.invocation);
       const caseScope = scopedCase ? !Object.hasOwn(item, "tier") : tiers.includes(item.tier);
       requireFact(invocation?.script === item.script && invocation.kind === "browser-candidate" &&
         text(item.case) && row.sources.includes(item.source) && caseScope && !selected.has(identity),
@@ -639,7 +641,7 @@ function validate({
         selected.set(identity, item);
         continue;
       }
-      if (nativeVideo && profile === "portable") continue;
+      if (nativeVideo && nativePending) continue;
       if (hosted && (["A", "B"].includes(item.tier) || hostedDeviceCases.includes(item.invocation))) {
         const { invocation, case: name, source, tier } = item;
         requireFact(["A", "B"].includes(tier), key,
@@ -921,7 +923,7 @@ function validate({
       selected.set(identity, receipt);
     }
     const observations = [...selected.values()];
-    requireFact(checkCase || (nativeVideo && profile === "portable") || row.sources.every(source => {
+    requireFact(checkCase || (nativeVideo && nativePending) || row.sources.every(source => {
       if (observations.some(receipt => receipt.source === source && receipt.outcome === "observed")) return true;
       const positiveCases = row.cases.filter(item => item.source === source && row.tiers[item.tier]?.state !== "unavailable");
       return hosted && positiveCases.length > 0 && positiveCases.every(item => pending.has(item));
@@ -1001,17 +1003,29 @@ function validate({
   requireFact(headersCount === 0 || (headersCount === headersReadCases.size && headersRuns.size === 1), "Headers search",
     "both source actions must belong to one observed acquisition");
   for (const key of byRendered.keys()) requireFact(byWorkflow.has(key), key, "orphan rendered workflow");
-  return { pendingNativeWorkflows: pendingNativeWorkflows.sort(),
+  // F-310. Under `equipped` the native workflows are unavailable on this host
+  // by name rather than pending an equipped run.
+  const nativeWorkflows = profile === equippedProfile
+    ? { unavailableNativeWorkflows: pendingNativeWorkflows.sort() }
+    : { pendingNativeWorkflows: pendingNativeWorkflows.sort() };
+  return { ...nativeWorkflows,
     ...(hosted ? { pendingDeviceWorkflows } : {}) };
 }
 
 // Use a dynamic entry import after this module has finished evaluating.
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const args = process.argv.slice(2);
+  const argv = process.argv.slice(2);
   const acquisition = (async () => {
+    // F-310. workflow-gate.sh passes the profile it derived from the viewer's
+    // native video capability. Equipped mode must agree with it.
+    const explicit = argv[0] === "--profile";
+    const profile = explicit ? argv[1] : "portable";
+    const args = explicit ? argv.slice(2) : argv;
+    requireFact(workflowProfiles.includes(profile), "inventory", "unknown browser profile");
     const equipped = process.env.OCELLI_F262_EQUIPPED ?? "0";
     requireFact(["0", "1"].includes(equipped), "inventory", "OCELLI_F262_EQUIPPED must be 0 or 1");
-    const profile = equipped === "1" ? "equipped-native" : "portable";
+    requireFact((equipped === "1") === (profile !== "portable"), "inventory",
+      `profile ${profile} disagrees with OCELLI_F262_EQUIPPED=${equipped}`);
     if (args.length === 1 && args[0] === "--preflight") {
       const { runCataloguePreflight } = await import("./workflow-preflight.mjs");
       process.stdout.write(JSON.stringify(runCataloguePreflight(profile)) + "\n");

@@ -89,7 +89,7 @@ function verifyGeneratedRows(manifest) {
 }
 
 export function verifyMpeg2FixtureAuthority({ mode, profile, manifestBytes, sha256 }) {
-  assert(["portable", "equipped-native"].includes(profile), "unknown MPEG-2 fixture profile");
+  assert(["portable", "equipped", "equipped-native"].includes(profile), "unknown MPEG-2 fixture profile");
   assert([approvedMode, portableMode].includes(mode), "unrecognized MPEG-2 fixture authority");
   assert(mode !== portableMode || profile === "portable", "portable MPEG-2 fixtures cannot qualify the equipped profile");
   assert.match(sha256, digest);
@@ -110,6 +110,57 @@ function verifyWant(observed, owner, sample) {
   assert(positive(issue), "native MPEG-2 wire issue must be a positive safe integer");
   assert.deepEqual(observed.request, { file: owner.file, page: owner.page, slot: 0, sample, issue, epoch: 1 });
   assert.deepEqual(observed.ack, { ...observed.request, hit: true }, "MPEG-2 acknowledgement has a different owner");
+}
+
+/**
+ * F-310 amendment. A superseded request is in the receipt by URL, status and
+ * refusal code. Every one must have been answered, so an aborted request the
+ * server never answered refuses the receipt.
+ */
+// Review pass 2, S1. The refusals a supersede or the frame-first handshake
+// produces, and nothing else. The server answers an older `/video-want` or
+// `/video-source` 409 `video-stale` (`video_upload.rs`), and a `/preview`
+// for a frame not yet uploaded 409 `video-frame-required`, which the client
+// in `video-folder-page.ts` answers with a want and a retried preview. Any
+// other refusal on scrub traffic is a product failure the receipt refuses.
+const supersededRefusals = {
+  "/video-want": "video-stale",
+  "/video-source": "video-stale",
+  "/preview": "video-frame-required",
+};
+
+/**
+ * Every superseded request of the case. A refusal must be the one its route
+ * gives a supersede, a 200 is one whose body the browser retired after the
+ * page moved on, and a want of either kind must have been issued before the
+ * selected want. A request the server never answered is refused by name.
+ */
+export function verifySuperseded(superseded, selectedIssue) {
+  assert(Array.isArray(superseded), "MPEG-2 receipt does not list its superseded requests");
+  for (const row of superseded) {
+    assert.deepEqual(Object.keys(row).sort(), ["body", "error", "issue", "method", "path", "status", "superseded", "url"],
+      "MPEG-2 superseded request has another shape");
+    assert(row.body === (row.status === 200 ? "retired" : "skipped"), "MPEG-2 superseded body record is not its status's");
+    assert(Object.hasOwn(supersededRefusals, row.path) && row.method === "POST" &&
+      row.superseded === true && new URL(row.url).pathname === row.path, "MPEG-2 superseded request is not one the page sent");
+    // Review pass 1, N2. The client aborts a superseded fetch, so a fast
+    // supersede can leave a request the server never answered. The refusal
+    // names that as its cause.
+    assert(row.status !== null, `MPEG-2 ${row.path} was superseded and the server never answered it, ` +
+      "so the receipt cannot prove every want was answered: the page aborted the request before its reply");
+    if (row.status === 200) {
+      assert.equal(row.error, null, `MPEG-2 ${row.path} answered 200 with a refusal code`);
+    } else {
+      assert(row.status === 409 && row.error === supersededRefusals[row.path],
+        `MPEG-2 ${row.path} was refused ${row.status} ${row.error}, not the ${supersededRefusals[row.path]} a supersede gives`);
+    }
+    if (row.path === "/video-want") {
+      assert(Number.isInteger(row.issue) && row.issue < selectedIssue,
+        `MPEG-2 superseded want issue ${row.issue} is not before the selected want's ${selectedIssue}`);
+    } else {
+      assert.equal(row.issue, null, "MPEG-2 superseded request other than a want carries an issue");
+    }
+  }
 }
 
 export function verifyMpeg2ScrubberWitness(witness, caseName, authority) {
@@ -143,6 +194,7 @@ export function verifyMpeg2ScrubberWitness(witness, caseName, authority) {
   verifyWant(transport.seed, before, 0);
   assert.equal(transport.selected.length, 2, "Scrubber must issue one want and one preview");
   const [want, preview] = transport.selected;
+  verifySuperseded(transport.superseded, want.request.issue);
   verifyWant(want, before, 59);
   assert(want.request.issue > transport.seed.request.issue, "MPEG-2 Scrubber reused a prior issue");
   // This route sends no page header in an ordinary native video preview.
@@ -210,8 +262,49 @@ async function observeFrame(page, sample) {
   });
 }
 
+// The bodies of the `/video-want`, `/video-source` and `/preview` requests
+// the page receives with a 200, keyed by `bodyKey`, tee'd as the page reads
+// them. CDP can lose a 200 body before its reader asks, and this copy is
+// what the receipt falls back to then. A JSON body is kept as its text, and
+// a preview as its byte count and SHA-256, the two facts the receipt reads.
+// The page reads its own branch unchanged.
+// The key is the path and every `x-ocelli-*` request header, sorted by name,
+// so two previews of one frame with different display headers never share
+// a copy (review pass 2, N3). The page and CDP both name headers in lower
+// case.
+function bodyKey(path, headers) {
+  const named = Object.entries(headers).filter(([name]) => name.startsWith("x-ocelli-"))
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+  return JSON.stringify([path, named]);
+}
+
 async function watchBoundary(page) {
   await page.addInitScript(() => {
+    const bodies = window.__f262Mpeg2Bodies = {};
+    const nativeFetch = window.fetch;
+    window.fetch = async function(input, init) {
+      const response = await Reflect.apply(nativeFetch, this, arguments);
+      try {
+        const url = new URL(input instanceof window.Request ? input.url : String(input), location.href);
+        if (response.status !== 200 || !response.body || !["/video-want", "/video-source", "/preview"].includes(url.pathname)) return response;
+        const headers = new window.Headers(init?.headers ?? (input instanceof window.Request ? input.headers : undefined));
+        const named = [...headers.entries()].filter(([name]) => name.startsWith("x-ocelli-"))
+          .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+        const key = JSON.stringify([url.pathname, named]);
+        const [copy, read] = response.body.tee();
+        const kept = url.pathname === "/preview"
+          ? new window.Response(copy).arrayBuffer().then(async bytes => {
+            const digest = new Uint8Array(await window.crypto.subtle.digest("SHA-256", bytes));
+            return JSON.stringify({ bytes: bytes.byteLength,
+              sha256: Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("") });
+          })
+          : new window.Response(copy).text();
+        kept.then(text => { (bodies[key] ??= []).push(text); }, () => {});
+        return new window.Response(read, { status: response.status, statusText: response.statusText, headers: response.headers });
+      } catch {
+        return response;
+      }
+    };
     const result = window.__f262Mpeg2Boundary = { pixelMessages: 0, videoWorkerCommands: [] };
     const seenPixels = value => {
       if (!value || typeof value !== "object" || ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return false;
@@ -239,13 +332,70 @@ async function watchBoundary(page) {
 function field(request, name) { return request.headers()[`x-ocelli-${name}`] ?? null; }
 function readNumber(header) { return header !== null && /^(?:0|[1-9]\d*)$/u.test(header) ? Number(header) : null; }
 
-async function observeNetwork({ request, path }) {
+// F-310 amendment, operator 2026-12-09. A request the page superseded is
+// answered with a refusal, or never answered when the page aborted it, or
+// answered 200 after the page moved on, and the browser may retire its body
+// before any reader asks. Such a request is recorded by URL, status and
+// refusal code. A refusal's body is never read (`body: "skipped"`). A 200
+// whose body the browser retired is recorded as `body: "retired"`, and the
+// read's own failure is kept on the entry, so a request the receipt needs
+// still fails with it. A body CDP lost is first taken from the page's own
+// tee'd copy, so only a body neither side holds is retired.
+function superseded(request, path, response, body) {
+  return { path, method: request.method(), url: request.url(), status: response ? response.status() : null,
+    superseded: true, error: response ? response.headers()["x-ocelli-error"] ?? null : null, body,
+    issue: path === "/video-want" ? readNumber(field(request, "video-issue")) : null };
+}
+
+async function observeNetwork(entry) {
+  const { request, path } = entry;
   const response = await request.response();
-  assert(response, `MPEG-2 Scrubber request has no ${path} response`);
+  if (!response || response.status() !== 200) return superseded(request, path, response, "skipped");
+  try {
+    return await observeConsumed(request, path, response, () => pageJson(entry, response),
+      () => pageBytes(entry, response));
+  } catch (failure) {
+    entry.failure = failure;
+    return superseded(request, path, response, "retired");
+  }
+}
+
+/** The page's tee'd copy of this request's body, else CDP's own failure. */
+async function pageCopy({ request, path, page }, failure) {
+  if (typeof page?.waitForFunction !== "function") throw failure;
+  const key = bodyKey(path, request.headers());
+  const text = await page.waitForFunction(at => window.__f262Mpeg2Bodies?.[at]?.at(-1), key, { timeout: 5000 })
+    .then(handle => handle.jsonValue(), () => null);
+  if (typeof text !== "string") throw failure;
+  return JSON.parse(text);
+}
+
+/** The JSON body CDP holds, else the page's tee'd copy. */
+async function pageJson(entry, response) {
+  try {
+    return await response.json();
+  } catch (failure) {
+    return pageCopy(entry, failure);
+  }
+}
+
+/** A preview body's byte count and SHA-256, from CDP, else the page's copy. */
+async function pageBytes(entry, response) {
+  let bytes;
+  try {
+    bytes = await response.body();
+  } catch (failure) {
+    return pageCopy(entry, failure);
+  }
+  return { bytes: bytes.byteLength, sha256: hash(bytes) };
+}
+
+async function observeConsumed(request, path, response, json = () => response.json(),
+  body = async () => { const bytes = await response.body(); return { bytes: bytes.byteLength, sha256: hash(bytes) }; }) {
   const actual = { path, method: request.method(), status: response.status() };
   const file = field(request, "file"), page = field(request, "page"), sample = readNumber(field(request, "frame"));
   if (path === "/video-source") {
-    const source = await response.json();
+    const source = await json();
     const { file: sourceFile, page: sourcePage, container, codec, producer, samples, bitsStored, photometric } = source;
     return { ...actual, request: { file, page }, facts: { file: sourceFile, page: sourcePage, container, codec,
       producer, samples, bitsStored, photometric, declaredFrames: source.diagnostics.declaredFrames,
@@ -254,12 +404,39 @@ async function observeNetwork({ request, path }) {
   if (path === "/video-want") {
     const slot = readNumber(field(request, "video-slot")), issue = readNumber(field(request, "video-issue"));
     const epoch = readNumber(field(request, "video-epoch"));
-    return { ...actual, request: { file, page, slot, sample, issue, epoch }, ack: await response.json() };
+    return { ...actual, request: { file, page, slot, sample, issue, epoch }, ack: await json() };
   }
-  const bytes = await response.body();
+  const { bytes, sha256 } = await body();
   return { ...actual, request: { file, page, sample }, frame: readNumber(await response.headerValue("x-ocelli-frame")),
     extent: await Promise.all(["width", "height", "channels"].map(async label =>
-      readNumber(await response.headerValue(`x-ocelli-${label}`)))), bytes: bytes.byteLength, sha256: hash(bytes) };
+      readNumber(await response.headerValue(`x-ocelli-${label}`)))), bytes, sha256 };
+}
+
+/** The entries whose request the page consumed, in request order. */
+async function consumedEntries(entries) {
+  const watched = entries.filter(entry => entry.observation);
+  const seen = await Promise.all(watched.map(entry => entry.observation));
+  return watched.filter((_, index) => !seen[index].superseded);
+}
+
+/**
+ * The consumed request the receipt needs, the last match whose body was
+ * read. When no match was consumed and the last one was answered 200 with
+ * its body retired, that read's own failure is raised, so a retired body the
+ * receipt depends on is never reported as a missing request.
+ */
+async function needed(entries, match) {
+  const consumed = (await consumedEntries(entries)).findLast(match);
+  if (consumed) return consumed;
+  const last = entries.findLast(match);
+  if (last?.failure) throw last.failure;
+  return undefined;
+}
+
+/** Every superseded request of the case, in request order. */
+async function supersededObservations(entries) {
+  const seen = await Promise.all(entries.filter(entry => entry.observation).map(entry => entry.observation));
+  return seen.filter(observation => observation.superseded);
 }
 
 export function recordMpeg2Requests(page, origin) {
@@ -267,7 +444,7 @@ export function recordMpeg2Requests(page, origin) {
   page.on("request", request => {
     const address = new URL(request.url());
     if (address.origin !== origin) return;
-    const entry = { request, path: address.pathname };
+    const entry = { request, path: address.pathname, page };
     requests.push(entry);
     if (["/video-source", "/video-want", "/preview"].includes(entry.path)) {
       // Read the actual browser response while its body is still available.
@@ -294,9 +471,9 @@ async function acquireCase({ page, url, fixture, folderPath }) {
   const [min, max, oldValue] = await Promise.all([scrub.getAttribute("min"), scrub.getAttribute("max"), scrub.inputValue()]);
   await scrub.focus();
   const focused = await scrub.evaluate(node => document.activeElement === node);
-  const seed = requests.findLast(({ path, request }) => path === "/video-want" &&
+  const seed = await needed(requests, ({ path, request }) => path === "/video-want" &&
     field(request, "file") === before.file && field(request, "frame") === "0");
-  const source = requests.findLast(({ path, request }) =>
+  const source = await needed(requests, ({ path, request }) =>
     path === "/video-source" && field(request, "file") === before.file);
   assert(source && seed, "missing native MPEG-2 source or seed");
   const floor = requests.length;
@@ -306,8 +483,11 @@ async function acquireCase({ page, url, fixture, folderPath }) {
   const selectedRequests = () => requests.slice(floor).filter(({ path }) => ["/video-want", "/preview"].includes(path));
   const settled = selectedRequests();
   const action = { key, focused, min, max, before: oldValue, after: await scrub.inputValue() };
+  for (const route of ["/video-want", "/preview"]) await needed(settled, entry => entry.path === route);
+  const consumed = await consumedEntries(settled);
   const transport = { source: await source.observation, seed: await seed.observation,
-    selected: await Promise.all(settled.map(entry => entry.observation)) };
+    selected: await Promise.all(consumed.map(entry => entry.observation)),
+    superseded: await supersededObservations(requests) };
   const boundary = { ...await page.evaluate(() => window.__f262Mpeg2Boundary), pageErrors,
     portableRequests: requests.map(row => row.path).filter(path => ["/video-stream", "/video-frame"].includes(path)) };
   assert.equal(selectedRequests().length, settled.length, "MPEG-2 native traffic changed during receipt collection");

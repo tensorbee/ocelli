@@ -4,6 +4,10 @@
  * Magic, version and the error codes are the generated bindings. This file
  * does not restate a second table.
  */
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
 import { describe, expect, it } from "vitest";
 
 import { SNAPSHOT_ERROR as GENERATED_ERROR } from "./generated.js";
@@ -122,5 +126,76 @@ describe("parseSnapshot", () => {
       }),
     );
     expect(parsed).toEqual({ ok: false, code: SNAPSHOT_ERROR.BadEnum });
+  });
+});
+
+/**
+ * F-300. The bytes the Rust session's `snapshot()` writes over an installed
+ * VOI LUT item, checked in by the Rust test
+ * `the_bound_snapshot_bytes_are_the_typescript_fixture`, which fails if they
+ * drift. The binding's content, 0xF000_0000_0000_0001, is above 2^53, so it
+ * travels as decimal digits and survives a parse and re-serialise exactly.
+ */
+describe("a snapshot taken over a VOI LUT item", () => {
+  const fixture = new TextEncoder().encode(
+    readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "snapshot-voi-binding.fixture.json"),
+      "utf8",
+    ),
+  );
+
+  it("parses the Rust writer's bytes with the binding named", () => {
+    const parsed = parseSnapshot(fixture);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) {
+      return;
+    }
+    expect(parsed.snapshot.voiBinding).toEqual({
+      index: 0,
+      epoch: 1,
+      content: "17293822569102704641",
+      center: 40,
+      width: 400,
+      function: "linear",
+    });
+    expect(BigInt(parsed.snapshot.voiBinding?.content ?? "0")).toBe(0xf000_0000_0000_0001n);
+  });
+
+  it("round-trips the content above 2^53 exactly", () => {
+    const parsed = parseSnapshot(fixture);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) {
+      return;
+    }
+    const again = parseSnapshot(bytesOf(parsed.snapshot));
+    expect(again).toEqual(parsed);
+    expect(new TextDecoder().decode(bytesOf(parsed.snapshot))).toContain(
+      '"content":"17293822569102704641"',
+    );
+  });
+
+  it("refuses a content that is not canonical u64 decimal digits", () => {
+    const record = JSON.parse(new TextDecoder().decode(fixture)) as {
+      voiBinding: Record<string, unknown>;
+    };
+    for (const content of [
+      Number("17293822569102704641"),
+      "18446744073709551616",
+      "01",
+      "-1",
+      "1e3",
+      "",
+    ]) {
+      const bad = { ...record, voiBinding: { ...record.voiBinding, content } };
+      expect(parseSnapshot(bytesOf(bad))).toEqual({ ok: false, code: SNAPSHOT_ERROR.Json });
+    }
+    expect(
+      parseSnapshot(bytesOf({ ...record, voiBinding: { ...record.voiBinding, extra: 1 } })),
+    ).toEqual({ ok: false, code: SNAPSHOT_ERROR.Json });
+    expect(
+      parseSnapshot(
+        bytesOf({ ...record, voiBinding: { ...record.voiBinding, content: "18446744073709551615" } }),
+      ).ok,
+    ).toBe(true);
   });
 });

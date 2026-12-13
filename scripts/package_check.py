@@ -75,6 +75,17 @@ MODULE_REQUIRED = (
     "dist/decode/ocelli_wasm.js",
     "dist/decode/ocelli_wasm_bg.wasm",
 )
+# F-300 AC14. The core package carries the two stack workers and the two
+# modules their callers import, with declarations, so a page that installs
+# the tarballs can start them without writing a worker of its own.
+CORE_PACKAGE = "core"
+CORE_REQUIRED = tuple(
+    f"dist/{stem}{suffix}"
+    for stem in ("stack-decode.worker", "stack-render.worker",
+                 "frame-facts", "stack-workers")
+    for suffix in (".js", ".d.ts"))
+PACKAGE_REQUIRED = {MODULE_PACKAGE: MODULE_REQUIRED,
+                    CORE_PACKAGE: CORE_REQUIRED}
 BUILD_ID_PATH = "dist/build-id.json"
 BUILD_ID_MODULES = ("dist/ocelli_wasm_bg.wasm",
                     "dist/decode/ocelli_wasm_bg.wasm")
@@ -164,10 +175,9 @@ def check_tarball(name: str, manifest: dict, names: list[str]) -> list[str]:
         if required not in present:
             problems.append(f"@ocelli/{name} tarball has no {required}")
 
-    if name == MODULE_PACKAGE:
-        for required in MODULE_REQUIRED:
-            if required not in present:
-                problems.append(f"@ocelli/{name} tarball has no {required}")
+    for required in PACKAGE_REQUIRED.get(name, ()):
+        if required not in present:
+            problems.append(f"@ocelli/{name} tarball has no {required}")
 
     for path in names:
         for prefix in FORBIDDEN_PREFIXES:
@@ -766,10 +776,198 @@ def check_consumer(work: Path, tarballs: list[Path]) -> list[str]:
     return problems
 
 
+# The release policy, F-298. docs/RELEASE.md names the npm publish order in a
+# marked block, and /release must not run cargo against a registry while
+# docs/RELEASE.md defers crates.io under D-37. Both are read from the two
+# documents, so a policy edit that drifts from what this gate packs, or a
+# cargo step restored to /release without lifting the deferral, is refused
+# before anything is built.
+RELEASE_POLICY = Path("docs") / "RELEASE.md"
+RELEASE_COMMAND = Path(".claude") / "commands" / "release.md"
+NPM_ORDER_MARKER = "ocelli:npm-publish-order"
+CRATES_DEFERRED_MARKER = "ocelli:crates-deferred"
+# Publish order, not pack order. The module first, then the shell that
+# peer-depends on it, then the binding that depends on the shell.
+NPM_PUBLISH_ORDER = ("wasm", "core", "react")
+_NPM_ORDER_LINE = re.compile(r"\d+\.\s+`?@ocelli/([A-Za-z0-9._-]+)`?")
+# Option tokens between `cargo` and the subcommand, `+stable` or `--locked`,
+# do not hide it.
+_CARGO_REGISTRY = re.compile(
+    r"\bcargo(?:\s+[-+][^\s`]*)*\s+(?:publish|info)\b")
+# The one paragraph that may name `cargo publish` outside the deferred block,
+# and the one phrase in it that may: it forbids every other command to run
+# it, which is a prohibition and not a step.
+_RELEASE_SCOPE_SENTENCE = "This is the only command allowed to create"
+_RELEASE_SCOPE_PHRASE = "run `cargo publish`,"
+# The phrase is exempt only in its own position in the scope sentence.
+_RELEASE_SCOPE_ANCHOR = "push a `v*` tag, " + _RELEASE_SCOPE_PHRASE
+
+
+def _marked_block(text: str, marker: str,
+                  where: Path) -> tuple[tuple[int, int] | None, list[str]]:
+    """The line indices of one marked block's opening and closing comments.
+
+    None and no problem when the marker is entirely absent, so the caller
+    decides whether absence is a refusal. A marker that opens or closes more
+    than once, or closes before it opens, is a problem.
+    """
+    lines = text.splitlines()
+    opens = [i for i, line in enumerate(lines)
+             if line.strip() == f"<!-- {marker} -->"]
+    closes = [i for i, line in enumerate(lines)
+              if line.strip() == f"<!-- /{marker} -->"]
+    if not opens and not closes:
+        return None, []
+    if len(opens) != 1 or len(closes) != 1 or closes[0] < opens[0]:
+        return None, [
+            f"{where}: the {marker} marker must open once and close once "
+            f"after it, and it opens {len(opens)} time(s) and closes "
+            f"{len(closes)} time(s)"]
+    return (opens[0], closes[0]), []
+
+
+def _npm_order_problems(release_md: str) -> list[str]:
+    block, problems = _marked_block(release_md, NPM_ORDER_MARKER,
+                                    RELEASE_POLICY)
+    if problems:
+        return problems
+    if block is None:
+        return [f"{RELEASE_POLICY}: the {NPM_ORDER_MARKER} marker is "
+                f"missing, so the npm publish order cannot be read"]
+    lines = release_md.splitlines()
+    named: list[str] = []
+    for index in range(block[0] + 1, block[1]):
+        line = lines[index].strip()
+        if not line:
+            continue
+        match = _NPM_ORDER_LINE.fullmatch(line)
+        if match is None:
+            problems.append(
+                f"{RELEASE_POLICY}:{index + 1}: {line!r} inside the npm "
+                f"publish order is not a numbered @ocelli package")
+            continue
+        named.append(match.group(1))
+    for name in named:
+        if name not in PACKAGES:
+            problems.append(
+                f"{RELEASE_POLICY}: the npm publish order names "
+                f"@ocelli/{name}, a package package_check does not pack, so "
+                f"/release would publish what this gate never checked")
+    for name in sorted(set(named)):
+        if named.count(name) > 1:
+            problems.append(
+                f"{RELEASE_POLICY}: the npm publish order names "
+                f"@ocelli/{name} {named.count(name)} times")
+    for name in PACKAGES:
+        if name not in named:
+            problems.append(
+                f"{RELEASE_POLICY}: the npm publish order omits "
+                f"@ocelli/{name}, which package_check packs")
+    seen = [name for name in dict.fromkeys(named) if name in NPM_PUBLISH_ORDER]
+    expected = [name for name in NPM_PUBLISH_ORDER if name in seen]
+    if seen != expected:
+        problems.append(
+            f"{RELEASE_POLICY}: the npm publish order is "
+            f"{', '.join('@ocelli/' + n for n in seen)} and must be "
+            f"{', '.join('@ocelli/' + n for n in expected)}, the module "
+            f"before the shell that peer-depends on it and the shell before "
+            f"the binding")
+    return problems
+
+
+def _paragraphs(lines: list[str], skip: tuple[int, int] | None):
+    """Blank-separated runs of lines outside `skip`, as (first index, lines)."""
+    run: list[str] = []
+    start = 0
+    for index, line in enumerate(lines + [""]):
+        inside = skip is not None and skip[0] <= index <= skip[1]
+        if inside or not line.strip():
+            if run:
+                yield start, run
+            run = []
+            continue
+        if not run:
+            start = index
+        run.append(line)
+
+
+def _cargo_problems(release_md: str, command_md: str) -> list[str]:
+    deferred, problems = _marked_block(release_md, CRATES_DEFERRED_MARKER,
+                                       RELEASE_POLICY)
+    if not problems and deferred is None:
+        # Two comments must not be the lifting signal. The story that lifts
+        # D-37 removes this refusal together with the block.
+        problems.append(
+            f"{RELEASE_POLICY}: the {CRATES_DEFERRED_MARKER} marker is "
+            f"missing while D-37 defers crates.io, so nothing says which "
+            f"cargo steps are deferred")
+    block, command_problems = _marked_block(
+        command_md, CRATES_DEFERRED_MARKER, RELEASE_COMMAND)
+    problems += command_problems
+    if not command_problems and block is None:
+        problems.append(
+            f"{RELEASE_COMMAND}: the {CRATES_DEFERRED_MARKER} marker is "
+            f"missing while D-37 defers crates.io, so the deferred cargo "
+            f"steps have nowhere to live")
+    lines = command_md.splitlines()
+    for start, run in _paragraphs(lines, block):
+        stripped = [line.strip() for line in run]
+        # Joined, so a command wrapped across two lines is still seen.
+        text = " ".join(stripped)
+        if _RELEASE_SCOPE_SENTENCE in text and _RELEASE_SCOPE_ANCHOR in text:
+            # Blanked rather than removed, so offsets still map to lines.
+            at = text.index(_RELEASE_SCOPE_ANCHOR) + len(
+                _RELEASE_SCOPE_ANCHOR) - len(_RELEASE_SCOPE_PHRASE)
+            text = (text[:at] + " " * len(_RELEASE_SCOPE_PHRASE)
+                    + text[at + len(_RELEASE_SCOPE_PHRASE):])
+        for match in _CARGO_REGISTRY.finditer(text):
+            offset, row = match.start(), 0
+            while offset > len(stripped[row]):
+                offset -= len(stripped[row]) + 1
+                row += 1
+            problems.append(
+                f"{RELEASE_COMMAND}:{start + row + 1}: "
+                f"{stripped[row]!r} runs cargo while crates.io is deferred "
+                f"({match.group(0)!r} outside the {CRATES_DEFERRED_MARKER} "
+                f"block). Lift D-37 in {RELEASE_POLICY} first")
+    return problems
+
+
+def release_policy_problems(release_md: str, command_md: str) -> list[str]:
+    """docs/RELEASE.md's npm order is the packed set, and /release runs no cargo publish.
+
+    `release_md` is docs/RELEASE.md and `command_md` is
+    .claude/commands/release.md. The npm block must name exactly PACKAGES,
+    once each, in NPM_PUBLISH_ORDER. While D-37 defers crates.io, both files
+    must carry exactly one crates.io deferred block, and the command must
+    name no `cargo publish` or `cargo info` outside it, except the one phrase
+    in its scope sentence that forbids every other command to run it. Every
+    marker missing or duplicated in either file is refused.
+    """
+    problems = []
+    if set(NPM_PUBLISH_ORDER) != set(PACKAGES):
+        problems.append(
+            f"package_check: NPM_PUBLISH_ORDER {NPM_PUBLISH_ORDER} and "
+            f"PACKAGES {PACKAGES} name different packages")
+    return (problems + _npm_order_problems(release_md)
+            + _cargo_problems(release_md, command_md))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--no-publish-dry-run", action="store_true")
     args = parser.parse_args()
+
+    # Before the build and before node_modules is needed, so a policy drift
+    # fails fast on a fresh clone too.
+    policy = release_policy_problems(
+        (ROOT / RELEASE_POLICY).read_text(encoding="utf-8"),
+        (ROOT / RELEASE_COMMAND).read_text(encoding="utf-8"))
+    if policy:
+        print("FAIL: release policy")
+        for problem in policy:
+            print(f"  {problem}")
+        return 1
 
     if not (ROOT / "node_modules").is_dir():
         print("SKIPPED: node_modules is absent, run npm ci")

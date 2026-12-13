@@ -134,6 +134,15 @@ A feature-profile record does not pass `--require-comparison`. The CI
 evidence job stays `check-commit HEAD` and does not render. Pre-push passes
 `--require-comparison`, so a head without that claim is not pushed.
 
+A sprint or release record also reads the native video capability record
+that the equipped `viewer-browser` gate wrote for the same tree,
+`target/viewer-browser/capability-<tree>.json`, and refuses when it is
+absent, malformed, for another tree, or made on another host. A record is malformed when it is not one the gate's host table can produce, for example `available` without the host's declared backend registered and primed. On a host without native video the
+entry carries `host` and `unavailable`, and the trailer ends with
+`unavailable=native-video@<host>`. On a Mac with VideoToolbox the list is
+empty and the trailer is unchanged. See
+[equipped viewer verification](../WORKFLOW.md#equipped-viewer-verification).
+
 This keys on `git write-tree`, the hash of the current index.
 `.githooks/commit-msg` appends the `Ocelli-Verify` and `Ocelli-Generated-By`
 trailers from that entry (HLD 27.2 R6). Pre-commit warns if the receipt is

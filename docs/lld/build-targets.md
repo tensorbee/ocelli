@@ -1,7 +1,7 @@
 # Build targets
 
-**F-IDs that contributed:** F-002, F-004, F-005, F-007, F-008, F-016, F-017, F-021, F-022, F-023, F-026, F-039, F-050, F-101, F-X003, F-X008, F-110, F-198, F-233, F-231, F-239, F-240, F-238, F-244, F-268, F-266, F-245, F-204, F-281, F-247, F-202, F-241, F-242, F-249, F-265, F-260, F-259
-**Last updated:** 2026-12-07
+**F-IDs that contributed:** F-002, F-004, F-005, F-007, F-008, F-016, F-017, F-021, F-022, F-023, F-026, F-039, F-050, F-101, F-X003, F-X008, F-110, F-198, F-233, F-231, F-239, F-240, F-238, F-244, F-268, F-266, F-245, F-204, F-281, F-247, F-202, F-241, F-242, F-249, F-265, F-260, F-259, F-310
+**Last updated:** 2026-12-10
 
 The wasm build pipeline, the size budget, and the invariants that keep the
 core target-agnostic. This describes what the code does today.
@@ -1207,6 +1207,10 @@ The macOS folder viewer links the platform VideoToolbox, CoreMedia,
 CoreVideo and IOSurface frameworks through its local C adapter. The
 generated C ABI is private to that target. The platform adapter has no
 link from the Linux folder viewer or the Wasm package modules.
+`ocelli-folder-viewer --native-video-capability` prints which backend the
+binary compiled, whether its adapter registered and whether it decoded the
+priming clip, and exits without a listener. Verification reads that line
+rather than the target name (F-310).
 
 **AC27, no software H.264 or HEVC decoder in a shipped graph, recorded
 S49.** Each command is `cargo tree ... -e normal --prefix none --locked`,

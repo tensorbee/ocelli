@@ -15,7 +15,12 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 TREE = re.compile(r"[0-9a-f]{40}")
 NATIVE_CASE = "video/native-scrubber"
 EQUIPPED = "equipped-native"
+# F-310. An equipped host whose viewer has no native video backend runs the
+# portable commands with the equipped bindings, and reports the native
+# Scrubber unavailable by name.
+EQUIPPED_NO_NATIVE = "equipped"
 PORTABLE = "portable"
+PROFILES = (PORTABLE, EQUIPPED_NO_NATIVE, EQUIPPED)
 HOSTED_CPU = "hosted-cpu"
 DEVICE_CASES = {
     "documents/remote-volume-capture",
@@ -24,7 +29,7 @@ DEVICE_CASES = {
     "segmentation/remote-segmentation",
     "fusion/direct-remote",
 }
-EQUIPPED_GUARD = 'if [ "${OCELLI_F262_EQUIPPED:-0}" = 1 ]; then'
+EQUIPPED_GUARD = 'if [ "${OCELLI_F262_PROFILE:-portable}" = equipped-native ]; then'
 VARIANTS = {
     ("window-link", ("--browser", "--viewer", "$viewer_browser_binary")): "physical-browser",
     ("fusion", ("$fusion_browser_tier",)): "configured-tier",
@@ -34,7 +39,7 @@ VARIANTS = {
 }
 
 def _inventory(repo, profile):
-    if profile not in {PORTABLE, EQUIPPED}:
+    if profile not in PROFILES:
         raise ValueError("unknown viewer browser profile")
     shell = (repo / "bin/ocelli.sh").read_text()
     _, start, remainder = shell.partition("\nviewer_browser_capture() {\n")
@@ -151,7 +156,7 @@ def main():
     parser.add_argument("repo", type=Path)
     parser.add_argument("--receipt", type=Path)
     parser.add_argument("--tree")
-    parser.add_argument("--profile", choices=[PORTABLE, EQUIPPED], default=PORTABLE)
+    parser.add_argument("--profile", choices=PROFILES, default=PORTABLE)
     parser.add_argument("--hosted-cpu", action="store_true")
     args = parser.parse_args()
     if args.hosted_cpu and args.profile != PORTABLE:

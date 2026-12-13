@@ -72,7 +72,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from guards import sandbox as sb  # noqa: E402
 from guards.catalogue import (DEFECTS, GUARDS, Invoke, Probe,  # noqa: E402
-                              green_comparison_document)
+                              green_comparison_document,
+                              healthy_capability_record)
 from guards.census import (BUDGET, BUDGET_NOTE, ROOT,  # noqa: E402
                            load_budget)
 
@@ -192,6 +193,7 @@ def _prepare_control(box: sb.Sandbox, probe: Probe) -> None:
         box.write("probe-note.txt", "a benign change\n")
         box.stage_all()
         write_green_comparison_report()
+        healthy_capability_record(box)
         box.run(["python3", "scripts/verify_ledger.py", "record",
                  "--gates", "fmt", "--corpus", "pass", "--profile", "sprint",
                  "--comparison-report", ".claude/probe-comparison.json"])
@@ -205,6 +207,7 @@ def _prepare_control(box: sb.Sandbox, probe: Probe) -> None:
         if "--require-comparison" in key:
             write_green_comparison_report()
             argv.extend(["--comparison-report", ".claude/probe-comparison.json"])
+        healthy_capability_record(box)
         box.run(argv)
     elif key.startswith("python3 scripts/verify_ledger.py check-commit HEAD"):
         # The record is taken AFTER staging, because it is keyed on the tree
@@ -218,11 +221,13 @@ def _prepare_control(box: sb.Sandbox, probe: Probe) -> None:
         if "--require-comparison" in key:
             write_green_comparison_report()
             argv.extend(["--comparison-report", ".claude/probe-comparison.json"])
+        healthy_capability_record(box)
         box.run(argv)
         box.git("commit", "-m", "F-000, a probe")
     elif key.endswith("--commit-msg probe-message.txt"):
         box.write("probe-message.txt", "F-000, a probe\n\nOne clause here.\n")
     elif key == "verify_ledger trailer":
+        healthy_capability_record(box)
         box.run(["python3", "scripts/verify_ledger.py", "record",
                  "--gates", "fmt", "--corpus", "pass", "--profile", "sprint"])
     elif key == "sprint_workflow validate-handoff":

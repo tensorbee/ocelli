@@ -1,7 +1,7 @@
 # The guard harness
 
-**F-IDs that contributed:** F-037, F-X008, F-X009, F-X010, F-X014, F-X015, F-X018, F-X019, F-X020, F-X023, F-110, F-217, F-218, F-219, F-220, F-232, F-281, F-259
-**Last updated:** 2026-12-06
+**F-IDs that contributed:** F-037, F-X008, F-X009, F-X010, F-X014, F-X015, F-X018, F-X019, F-X020, F-X023, F-110, F-217, F-218, F-219, F-220, F-232, F-281, F-259, F-310
+**Last updated:** 2026-12-10
 
 A guard is any refusal this repository can produce: a script that exits 1, a
 hook that rejects a commit, a gate that fails.
@@ -1364,6 +1364,15 @@ automatically invalidate evidence. This is an explicit workflow step.
 `close-preflight` refuses an empty allocation, a scratch set that is not the
 allocation, and a completed scratch story whose backlog status is not `done`.
 A carried story stays on the recorded-reason path.
+
+A sprint or release `record` reads the equipped gate's
+`target/viewer-browser/capability-<tree>.json` for the tree it records and
+refuses an absent, malformed or other-tree record, so the `unavailable`
+field cannot be omitted by hand. `check-commit` accepts an `unavailable=`
+trailer value only from the closed `native-video@<host>` set.
+`record-verification` copies `host` and `unavailable` into run state, and
+`close-preflight` prints and accepts them under D-38. The `ledger.native-video`
+entry and the two F-310 browser entries claim these refusals (F-310).
 
 ## Staged unsafe source identity
 

@@ -315,14 +315,31 @@ function writeBig(folder) {
 
 /** The first `count` slices of the outlined cell, stepping with ArrowDown. */
 async function slicesOf(page, count) {
+  await drawn(page);
   await settle(page, { suffix: "  Auto window" });
   const seen = [await sample(page)];
   for (let k = 1; k < count; k += 1) {
     await page.keyboard.press("ArrowDown");
+    await drawn(page);
     await settle(page, { suffix: "  Auto window" });
     seen.push(await sample(page));
   }
   return seen;
+}
+
+/**
+ * Wait until the active cell has drawn the slice it is on, or shows a fault.
+ * Until then the corner names the window of the frame still on screen, by
+ * design, so after a series change the previous series' window is a
+ * correct label for that frame and `settle` alone would accept it.
+ */
+async function drawn(page) {
+  await page.waitForFunction(() => {
+    const vp = activeViewport();
+    if (!vp) return false;
+    if (vp.dom.fault && !vp.dom.fault.hidden) return true;
+    return Boolean(vp.paintedImage && vp.paintedImage === currentImage(vp));
+  }, undefined, { timeout: 8000 }).catch(() => {});
 }
 
 function watchReplies(page) {
@@ -828,6 +845,7 @@ export function observeChangedHeldRequest(binary, chromium, folder) {
     await waitMarked(page, INSIDE);
     await forget;
     await heldRequest.continue();
+    await drawn(page);
     await settle(page, { suffix: "  Auto window" });
     const first = await sample(page);
     // Index 5's own view reads the changed-file sentence.
@@ -920,6 +938,7 @@ export function observeChangedDiscard(binary, chromium, folder) {
     await waitMarked(page, INSIDE);
     await forget;
     await holding.route.fulfill({ response: holding.response });
+    await drawn(page);
     await settle(page, { suffix: "  Auto window" });
     const first = await sample(page);
     await page.waitForTimeout(500);
@@ -1055,6 +1074,7 @@ export function observeChangedMicrotask(binary, chromium, folder) {
     const before = replies.length;
     await page.keyboard.press("s");
     await page.locator("#series-list button", { hasText: "#2" }).click();
+    await drawn(page);
     await settle(page, { suffix: "  Auto window" });
     await forget;
     const first = await sample(page);

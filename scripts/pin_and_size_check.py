@@ -106,7 +106,12 @@ VOLUME_PKG = ROOT / "crates" / "ocelli-wasm" / "pkg-volume"
 # JSON's address and its release after the worker's copy out. F-247 adds the
 # presentation mask's two: the wire buffer's address, reserved at the
 # first masked decode of the staged instance, and the last decode's wire
-# length, 0 for an unmasked frame.
+# length, 0 for an unmasked frame. F-299 adds Part 10 by URL's two: the
+# stage of one whole Part 10 object and the staged identity triple the
+# worker reads back when the file supplied it. F-300 adds four: the window
+# rules with their final five-parameter shape, the staged instance's
+# Modality as text, and the VOI LUT item wire's address and length, the
+# length 0 for a frame that carries no item.
 DECODE_EXPORTS = (
     "install_panic_hook",
     "ocelli_version",
@@ -117,6 +122,12 @@ DECODE_EXPORTS = (
     "release_metadata",
     "mask_ptr",
     "mask_len",
+    "stage_part10",
+    "staged_identity",
+    "set_window_rules",
+    "stage_modality",
+    "voi_lut_ptr",
+    "voi_lut_len",
 )
 DECODE_ABSENT = ("attachOffscreenCanvas",)
 RITK_VENDOR = ROOT / "vendor" / "ritk-codecs-0.6.0"
@@ -966,6 +977,9 @@ VOLUME_EXPORTS = (
     "bindCpuCanvas",
     "resizeCpuCanvas",
     "publishCpuCanvas",
+    # F-301's canvas clear, which the volume build compiles with every
+    # canvas export render-worker implies. It returns no pixel.
+    "clearCpuCanvas",
     "publishCpuColor",
     "publishCpuInteraction",
     "publishCpuStamped",
@@ -984,9 +998,17 @@ VOLUME_EXPORTS = (
     "commit_selected_frame",
     "set_frame_budget",
     "commit_cached_frame",
+    # F-301's cache-only accept for a prefetched frame. It stores samples
+    # in the session cache and returns a code, never a pixel.
+    "cache_frame",
+    # F-301's opt-in that lets the explicit invert reach colour frames. The
+    # session's default draws colour as stored.
+    "set_colour_invert",
     "frame_resident",
     "show_resident",
     "release_series",
+    # F-302's one-frame release, beside the series release.
+    "release_frame",
     "request_frame_pressure",
     "content_id",
     "drain_events",
@@ -998,6 +1020,9 @@ VOLUME_EXPORTS = (
     # because the session surface is render-worker implies and the volume
     # feature does not name video-worker.
     "accept_presentation_mask",
+    # F-300's VOI LUT item accept, compiled into the volume build for the
+    # same reason as the mask accept beside it.
+    "accept_voi_lut",
     # The panic surface every worker carries.
     "install_panic_hook",
     "ocelli_version",

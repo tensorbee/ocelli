@@ -1,7 +1,7 @@
 # Viewport
 
-**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257
-**Last updated:** 2026-12-06
+**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257, F-300, F-301, F-305
+**Last updated:** 2026-12-10
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
 `RenderGraph::set_view` uploads the CSS matrix `View::camera_matrix` returns
@@ -298,6 +298,37 @@ count of zero means 65,536 entries, DICOM PS3.3 C.11.2.1.1, and `values`
 carries the resolved entries. Presentation evidence stays absent, an
 explicit shape, or a sequence. Absent on `MONOCHROME1` is not stored as an
 explicit inverse. DICOM PS3.3 C.11.6 names the two shapes.
+
+F-300 names one optional version 1 field, `voiBinding`, written only beside
+a VOI LUT Sequence item. It records the frame the item belongs to, the stack
+`index`, the stack `epoch` and the frame's `content` identity, and the window
+kept under the item, `center`, `width` and `function`. `content` is a `u64`
+carried as canonical decimal digits, because a JSON number is exact in
+JavaScript only to 2^53, and a reader refuses a sign, a leading zero, any
+other character or a value past 2^64 - 1. The Rust reader and the TypeScript
+`parseSnapshot` both name the field and still refuse any field version 1
+does not name. `StackViewport::snapshot_bound` writes it and
+`StackViewport::restore_bound` reads it. The session installs the item on
+restore only when the named frame, by index, epoch and content, is the one
+displayed, and keeps it on that frame's cache entry. Otherwise it strips the
+item and puts the recorded window in its place. An item with no binding names
+no frame, so it is stripped to the window on screen, and the restore refuses
+`ChainUnavailable` when there is none. A table no frame owns is never
+installed.
+
+`Presentation::install_voi_lut` makes a VOI LUT Sequence item stage 2, PS3.3
+C.11.2, replacing a window or another item and keeping stage 1, the
+photometric interpretation, the evidence and the colormap. The chain's
+output range becomes the item's declared `0 ..= 2^bits - 1`, so stage 3
+reflects about it. While an item is installed `set_window` and
+`apply_preset` refuse `Sequence`. `remove_voi_lut` puts a caller's window
+back, normally the one the item replaced, and does nothing when no item is
+installed. The render session's `accept_voi_lut` installs a wire only for
+the displayed commit, by index, epoch and content, keeps the table on that
+frame's cache entry, reinstalls it on a resident show and drops the
+installed table at every commit and at a show of a frame without one. A stale
+identity, a wrong ticket or length, or a refused wire leaves stage 2, the
+bitmap and the readback as they were.
 
 The wasm exports are `snapshot`, `snapshot_error` and `restore_snapshot`.
 `snapshot` copies a byte vector and returns an empty vector on refusal.
@@ -618,6 +649,54 @@ nodes are new pairs on the `.ref-lines` layer each cell already owns, and
 layer's own display holding while any cut, grid or reference node in it is
 visible. A cell in an MPR mode and a remote-owned cell are excluded as
 sources, both refusing the toggles by name.
+
+## The stack view's CPU canvas, F-301
+
+`createStackView`'s render worker draws every frame on the CPU raster. Four
+things here are its.
+
+- **Clear.** `clearCpuCanvas` calls `clearRect` once over the bound
+  context's extent, zeroes the published pixels, and calls
+  `Session::clear_cpu_source`, which drops the committed source and zeroes
+  the drawn and presented bytes. A later resize or settle therefore draws
+  nothing back, and `clearCpuCanvas` never assigns the canvas's `width` or
+  `height`. A frame shown afterwards draws again.
+- **Readback.** Every presented, resident shown, displayed and resized
+  reply for a frame on screen carries a copy of the 96-byte state and the
+  display batch it reflects. The view's `imageToCanvas`, `canvasToImage`
+  and `fitScale` read that copy only, through the camera's closed-form
+  inverse. The view holds no second copy of "The mapping". F-305's
+  `pixelMap()` is the same inverse written as an affine, image pixels to
+  canvas CSS pixels, and moves only when a reply with a readback arrives,
+  never when a display is requested.
+- **Refit.** Every commit, resident show and resize applies `Fit` at the
+  current CSS box first, then the caller's `Zoom` and `Pan`, then the
+  frame's `SetInvert`, then the window, as one batch. A changed box, ratio,
+  extent or aspect therefore keeps the image centred and keeps the caller's
+  zoom and pan, and `fit()` after pan and zoom reads the fresh camera back
+  exactly.
+- **Colour invert.** `Session::draw_cpu_rgb` draws through D-29's
+  `ColourWindow` at centre 128 and width 256 with the presentation's
+  explicit inverse. With invert off that window is the skipped identity, so
+  the stored bytes draw unchanged whatever window the caller set. With it on,
+  LINEAR 128 and 256 is exact on `0 ..= 255` and the inverse gives `255 - v`
+  per channel, PS3.3 C.11.6.1, so stored `(10, 128, 250)` draws `(245, 127,
+  5)`. The fixture is `rgb_invert_draws_255_minus_each_stored_channel_and_ignores_the_window`
+  in `session.rs`. This holds only once `set_colour_invert(1)` has turned
+  it on, which the stack render worker does at bind. The session's default
+  draws colour as stored under any invert, so the folder viewer's remote
+  route, which refuses colour invert by name and never calls it, keeps its
+  colour bytes when an earlier MONOCHROME1 frame left the invert set.
+
+The stack session is told no photometric interpretation, and `set_invert`
+is absolute, as "Presentation" says. The render worker therefore packs
+`SetInvert(inverse)` for a frame exactly when the caller's `invert` differs
+from the frame's MONOCHROME1 fact, so MONOCHROME1 draws minimum white.
+
+`cache_frame` is the session export a prefetched frame takes. It checks the
+ticket, length, viewport, epoch, stack key and shape as a commit does,
+inserts the frame into the frame cache, and touches nothing displayed. A
+budget of 0 keeps nothing.
 
 ## What this file does not own
 

@@ -111,9 +111,76 @@ Start with the [JavaScript examples for `@ocelli/core`](packages/core/README.md)
 They initialize the matching [WebAssembly package](packages/wasm/README.md) in
 a module worker and make a bounded DICOMweb study query.
 [`@ocelli/react`](packages/react/README.md) supplies React bindings.
+`@ocelli/core` also ships a stack decode worker pool, opened with
+`openStackDecodePool`, and `createStackView`, which draws a stack of Part 10
+files by URL into an element you own. `@ocelli/react` wraps it as
+`useStackView` and `OcelliStackView`. You serve the two `@ocelli/wasm`
+modules from your own origin.
+
+Copy `node_modules/@ocelli/wasm/dist` as it is to a folder your server
+answers on the page's origin, for example `/vendor/ocelli-wasm/`, so each
+glue file keeps its `.wasm` beside it. Name both glue files once, to the
+pool, and give every view the same pool:
+
+```js
+import { openStackDecodePool } from "@ocelli/core";
+
+const vendor = new URL("/vendor/ocelli-wasm/", location.href);
+const pool = openStackDecodePool(window, {
+  modules: {
+    render: new URL("ocelli_wasm.js", vendor).href,
+    decode: new URL("decode/ocelli_wasm.js", vendor).href,
+  },
+});
+```
+
+A stack entry is `{ url, frame }`, with `frame` the 0-based frame of a
+multi-frame file. The view's workers ship inside `@ocelli/core`, and Vite
+finds them with no extra configuration. Send this header on every response,
+the worker scripts included:
+
+```text
+Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'
+```
+
+To blank a view, call `clear()`. Setting the width of its canvas throws,
+because the canvas belongs to the view's worker.
+
+A stack view keeps the frames it decoded in its own cache. On a study
+change, call `release()` on each view you hold and `releaseBodies()` on the
+pool before the new study's first `show`. `releaseFrame(index)` drops one
+frame. Neither blanks the frame on screen.
+
+To draw your own shapes over a stack view, read its pixel map, which says
+where the drawn image sits in the element, and redraw when `onView` calls
+you. This puts a rectangle around the image, in image pixels:
+
+```js
+import { imageToElement } from "@ocelli/core";
+
+view.onView((map) => {
+  if (map === null) return;
+  const from = imageToElement(map, 0, 0);
+  const to = imageToElement(map, map.columns, map.rows);
+  Object.assign(box.style, {
+    left: `${from.x}px`,
+    top: `${from.y}px`,
+    width: `${to.x - from.x}px`,
+    height: `${to.y - from.y}px`,
+  });
+});
+```
+
+`elementToImage` turns a pointer position back into image pixels. In React,
+`OcelliStackView` takes an `overlay` render prop for the same layer.
 
 The packages are available as local tarball builds. The package guide shows
 how to build and install them.
+
+Coming from cornerstone-core 2.x? The
+[migration guide](docs/guides/legacy-cornerstone.md) maps each
+cornerstone-core 2.6.1 and cornerstoneWADOImageLoader 4.1.5 call to its
+Ocelli replacement and lists the behaviour that differs.
 
 ## Licence
 

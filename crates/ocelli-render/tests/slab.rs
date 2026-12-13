@@ -2940,3 +2940,179 @@ fn held_slab_clears_when_a_recovery_installs() {
         "a recovery kept the identity of a binding it dropped"
     );
 }
+
+/// One `Rgba8Unorm` pixel, the store F-315 rounds.
+fn unorm8_pixel(device: &wgpu::Device) -> (wgpu::TextureView, wgpu::Texture) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("slab unorm8 target"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (view, texture)
+}
+
+fn read_unorm8(context: &ocelli_render::GpuContext, target: &wgpu::Texture) -> [u8; 4] {
+    let device = context.device();
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("slab unorm8 readback"),
+        size: 256,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("slab unorm8 readback"),
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: target,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(256),
+                rows_per_image: Some(1),
+            },
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    context.queue().submit(std::iter::once(encoder.finish()));
+    let slice = buffer.slice(..);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = sender.send(result);
+    });
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
+    let _ = receiver.recv();
+    let Ok(data) = slice.get_mapped_range() else {
+        return [0; 4];
+    };
+    let mut pixel = [0_u8; 4];
+    for (slot, byte) in pixel.iter_mut().zip(data.iter()) {
+        *slot = *byte;
+    }
+    pixel
+}
+
+/// **F-315 AC2.** The slab's store of an exact tie is half up.
+///
+/// HLD section 18.3's LINEAR_EXACT window, centre 40, width 400, output 0
+/// to 255, PS3.3 C.11.2.1.3.2: `y = ((x - c) / w + 0.5) * 255`.
+///
+/// - 40: `(0 / 400 + 0.5) * 255 = 127.5`, an exact tie in `f32`, 128.
+///   A zero numerator divides to exactly zero under any WGSL division, so
+///   the tie reaches the store on every adapter. A driver that rounds it
+///   down stores 127, and half to even also gives 128.
+/// - 39: `(-1 / 400 + 0.5) * 255 = 126.8625`, 127.
+/// - 41: `(1 / 400 + 0.5) * 255 = 128.1375`, 128.
+/// - 140: `(100 / 400 + 0.5) * 255 = 191.25`, 191.
+/// - -60: `(-100 / 400 + 0.5) * 255 = 63.75`, 64.
+///
+/// The other mathematical ties of this window, such as -40 at `76.5`, are
+/// not rows. `-80 / 400` is not exact in binary and WGSL division is 2.5
+/// ULP, so the display value the window computes lands a few ULP either
+/// side of the half and the byte is the window's, not the store's. Only
+/// `255 * 0.5` is a tie that every adapter's window arithmetic hits exactly.
+/// The shader carries `y` as a display code, and the rule is
+/// `floor(y + 0.5)`, the rule of `display_index`.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn the_slab_rounds_an_unorm8_tie_half_up() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let mut graph = match RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba8Unorm) {
+        Ok(graph) => graph,
+        Err(_) => return,
+    };
+    let modality = ModalityTransform::new(None, Some(1.0), Some(0.0));
+    let voi = VoiTransform::new(
+        None,
+        &[40.0],
+        &[400.0],
+        0,
+        VoiFunction::LinearExact,
+        0.0,
+        255.0,
+    );
+    let (Ok(modality), Ok(voi)) = (modality, voi) else {
+        unreachable!("section 18.3's window is expressible")
+    };
+    let Ok(chain) = LutChain::new(
+        modality,
+        voi,
+        PhotometricInterpretation::Monochrome2,
+        PresentationLutEvidence::Absent,
+    ) else {
+        unreachable!("section 18.3's chain composes")
+    };
+    let (view, texture) = unorm8_pixel(context.device());
+    let slab = match graph.register(
+        &context,
+        view,
+        dummy_source(context.device(), context.queue()),
+        Pass::Slab(SlabPass {
+            blend: BlendMode::Composite,
+            voi: params(&chain),
+        }),
+        StoredRoute::PreApplied,
+    ) {
+        Ok(id) => id,
+        Err(_) => unreachable!("the slab viewport fits"),
+    };
+    let rows: [(f32, u8); 5] = [
+        (40.0, 128),
+        (39.0, 127),
+        (41.0, 128),
+        (140.0, 191),
+        (-60.0, 64),
+    ];
+    let mut wrong = Vec::new();
+    for (stored, code) in rows {
+        assert!(
+            graph
+                .show_slab(
+                    &context,
+                    &adapter,
+                    slab,
+                    &one_sample(PlaneSample::Present(stored)),
+                    BlendMode::Composite,
+                    None,
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            graph.tick(&context),
+            FrameOutcome::Submitted {
+                viewports: 1,
+                passes: 1
+            }
+        );
+        let pixel = read_unorm8(&context, &texture);
+        if pixel != [code, code, code, 255] {
+            wrong.push((stored, pixel, code));
+        }
+    }
+    assert!(wrong.is_empty(), "(stored, pixel, expected): {wrong:?}");
+}

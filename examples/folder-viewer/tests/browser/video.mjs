@@ -15,6 +15,7 @@ import { startViewer, stopViewer } from "../../../../tools/bench/src/viewer_work
 import { loadPlaywright } from "./aspect.mjs";
 import { observeImagesControl } from "./rendered-workflows.mjs";
 import { observeServedAssets } from "./workflow-case-receipts.mjs";
+import { resolveNativeVideo } from "./native-video-capability.mjs";
 
 const CASES = [
   ["video_h264_mp4", "h264", 8], ["video_h264_ts", "h264", 8],
@@ -883,7 +884,11 @@ function equippedTree() {
 
 export async function runVideoScrubber({ binary, corpus, manifest, assetManifest, output, nativeOnly = false }) {
   assert(binary && corpus && manifest && assetManifest && output, "the Scrubber needs bound product, corpus, assets and output");
-  if (nativeOnly) assert.equal(process.platform, "darwin", "the equipped native Scrubber requires macOS");
+  if (nativeOnly) {
+    const capability = resolveNativeVideo(binary);
+    assert.equal(capability.state, "available",
+      `the equipped native Scrubber requires an available native video backend, the viewer reports none on ${capability.host}`);
+  }
   const tree = nativeOnly ? equippedTree() : undefined;
   const manifestSha256 = digest(await readFile(manifest));
   const assetManifestSha256 = digest(await readFile(assetManifest));

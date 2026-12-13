@@ -100,6 +100,16 @@
       "guard": "ci-floor",
       "tunable": false
     },
+    "scripts/corpus_check.py:LOSSY_REVIEW_MAX_ABS": {
+      "digest": "23da8171655e1797",
+      "guard": "corpus",
+      "tunable": false
+    },
+    "scripts/corpus_check.py:SECOND_DECODER_MAX_ABS": {
+      "digest": "c547398648419683",
+      "guard": "corpus",
+      "tunable": false
+    },
     "scripts/decode_graph_check.py:DECODE_ALLOWED": {
       "digest": "8885b5dab10f22a1",
       "guard": "decode-graph",
@@ -166,7 +176,7 @@
       "tunable": false
     },
     "scripts/pin_and_size_check.py:DECODE_EXPORTS": {
-      "digest": "95223b5b4ad306b4",
+      "digest": "96fef8030ff724cb",
       "guard": "pins",
       "tunable": false
     },
@@ -201,7 +211,7 @@
       "tunable": false
     },
     "scripts/prose_check.py:INCLUDE_PREFIXES": {
-      "digest": "7c373c0c4f66d30c",
+      "digest": "a2518ed325f7c75a",
       "guard": "prose",
       "tunable": false
     },
@@ -291,7 +301,7 @@
       "tunable": false
     }
   },
-  "constants_count": 58,
+  "constants_count": 60,
   "entry_sites": {
     "advisories": 13,
     "backlog": 10,
@@ -333,7 +343,7 @@
     "ci-floor": 27,
     "codec.wasm-runner": 2,
     "content": 9,
-    "corpus": 51,
+    "corpus": 65,
     "corpus-synth": 26,
     "corpus-tests": 2,
     "decode-graph": 54,
@@ -343,6 +353,7 @@
     "errors": 19,
     "example-dev": 1,
     "folder-viewer-dev": 6,
+    "guide-census": 40,
     "hooks.commit-msg": 3,
     "hooks.pre-commit": 1,
     "hooks.pre-push": 1,
@@ -369,7 +380,7 @@
     "oracle.unsupported": 3,
     "oracle.voi": 6,
     "oracle.volume": 31,
-    "packages": 52,
+    "packages": 63,
     "panic-probe": 1,
     "pins": 131,
     "populate-corpus": 10,

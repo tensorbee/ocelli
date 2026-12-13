@@ -745,10 +745,13 @@ mod fusion {
         assert!(!module.contains("@compute"));
         assert!(!module.contains("var<storage"));
         assert!(module.starts_with(ocelli_render::VOI_WGSL));
-        assert!(module.contains("let range = voi.ymax - voi.ymin;"));
-        assert!(
-            module.contains("let unit = select(0.0, (display - voi.ymin) / range, range > 0.0);")
-        );
+        // F-315. The ratio by the chain's output range lives once, in
+        // `unorm8.wgsl`, which carries a display code on an 8-bit target and
+        // the unit ratio on a float one.
+        assert_eq!(module.matches("fn unorm8_window(").count(), 1);
+        assert!(module.contains("unorm8_window(display, voi.ymin, voi.ymax)"));
+        assert!(module.contains("select(0.0, (display - ymin) / range, range > 0.0)"));
+        assert!(module.contains("return unorm8_store(out, 1.0);"));
         assert!(!module.contains("display / 255.0"));
     }
 

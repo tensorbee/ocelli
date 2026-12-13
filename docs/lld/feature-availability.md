@@ -1,7 +1,7 @@
 # Feature availability
 
-**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251, F-264, F-259, F-261, F-257, F-258, F-262
-**Last updated:** 2026-12-07
+**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251, F-264, F-259, F-261, F-257, F-258, F-262, F-300, F-301, F-313, F-314, F-310
+**Last updated:** 2026-12-10
 
 The contract every tier-gated feature declares, and the distinction between a
 working primary path, a declared fallback and an unavailable feature. The
@@ -33,6 +33,7 @@ of any of them.
 | `DeviceState` and `GpuContext::recover` | F-037 in `ocelli-render` | A lost device is an OBSERVED state rather than a later call failing, so a feature can report unavailable for the right reason while a rebuild is pending |
 | `VoiParams::from_chain` | F-041 in `ocelli-render` | The first feature-level refusal of this shape: a chain driven by a Modality LUT Sequence or a VOI LUT Sequence has no HLD section 18.4 uniform to be expressed in, so the GPU path is `Unavailable` and tier C is `Available` through `LutChain::map_into`. The two error variants name WHICH stage, because a caller reporting the feature unavailable has to say |
 | `CpuRaster` | F-X003 in `ocelli-render` | Tier C stack drawing. Monochrome uses `LutChain` and the preset tables. Palette and RGB use `ColorTransform` for a supported space. The native CPU colour path supports F-240's matrix/TRC ICC subset. `RenderGraph::new` still returns `TierCUnavailable`. Representative-host interactive and idle acceptance remains unmeasured |
+| Modality and VOI LUT Sequence on the DICOMweb decode route and the packaged stack workers | F-300 in `ocelli-wasm`, `ocelli-render` and `@ocelli/core` | A monochrome frame's Modality LUT Sequence is stage 1 on the decode route, and its VOI LUT Sequence item draws through the CPU raster at the item's declared output range. The packaged render worker and the folder viewer's remote route draw through that raster on every tier, so tier C is available and tiers A and B are degraded to it. No GPU LUT chain is wired to a committed stack frame, and `VoiParams::from_chain` reports a VOI LUT chain unavailable on the GPU. A colour frame carrying either sequence is refused by name, `voi-lut` or `modality-lut` as `decode_staged` in `ocelli-wasm` throws it, on the decode route and on the packaged stack workers, which forward the refusal by name rather than as `decode` |
 | Overlay planes and display shutters | F-193 and F-247 in `ocelli-dicom`, `ocelli-pixel` and `ocelli-render` | The reader and the frame's display mask are tier-independent. The mask applies after the whole LUT chain through the same CPU raster and the same preview post-pass on tiers A, B and C, so the answer is identical and there is no GPU mask pass. The remote route draws the frame's presentation mask too: the decode route builds it with the same `frame_presentation_mask` decision and transfers the wire, and the render worker accepts it beside the frame after the frame commit, with the page's toggle owning whether it applies. cornerstone3D 5.8.2 parses the overlay plane module as metadata and draws neither overlays nor shutters, which is a named divergence and not a parity claim. The overlay and shutter release comparison is recorded in the F-247 AC19 columns of the controlled-results table in [Benchmarks](benchmarks.md). Window step moved below its existing band and colour frame has no registered band |
 | Folder viewer Fusion | F-254 in the folder viewer and private volume worker | One acquired or named MPR cell with a pair of monochrome volumes that share a nonempty Frame of Reference UID. Local and DICOMweb sources can supply either side. Tiers A and B require a preserving float sample format and an `Rgba16Float` window target. Tier C refuses before sampling. Registration and a CPU substitute are unavailable |
 | `RenderGraph::show_fusion` | F-056 in `ocelli-render` | Two volumes that share a frame of reference. Tier A and tier B draw them when a preserving float sample format and the `Rgba16Float` window target can be bound. Otherwise the bind returns `FusionError::Unavailable` and writes no CPU image. Tier C returns `FusionError::TierCUnavailable` before a sample is read and writes no CPU image |
@@ -207,6 +208,41 @@ numbers to the exported SEG's consecutive numbers. The same
 annotation history controls visit committed segmentation edits and
 marks in order.
 
+A slice change while an edit is in flight sends the new slice's preview
+under the revision the page still names. Once the native session has
+committed the edit, it refuses that preview `seg-stale`. The page
+waits for the edit to settle and asks once more under the revision the
+reply carries, once for each slice and view state. Navigation, a
+replacement folder or leaving the page ends the wait at once, and a
+wait longer than 30 seconds ends in the named refusal, unless the view
+state changed meanwhile, which asks again under the new key. A later
+repaint of that viewport under another key clears the refusal. When a reply's
+revision is adopted, the page redraws every shown viewport of the series
+whose preview can carry an edit revision, so a picture drawn at the old
+revision is replaced. That includes a second cell that cannot edit
+because it is in Linear, 1:1 or under a presentation state. Tile, MPR
+and remote cells never draw the edit. A second refusal is shown as a
+named notice (F-313).
+
+## Stack view, F-301
+
+| Feature | Tier A | Tier B | Tier C |
+|---------|--------|--------|--------|
+| `createStackView` drawing a stack into the caller's element | Degraded, fallback the CPU raster | Degraded, fallback the CPU raster | Available |
+| Colour invert on the stack route | Degraded, fallback the CPU raster | Degraded, fallback the CPU raster | Available |
+| `clearCpuCanvas` | Degraded, fallback the CPU raster | Degraded, fallback the CPU raster | Available |
+
+Every frame draws on the CPU raster whatever tier the session resolves, so
+the view resolves no tier and makes no GPU claim. Its `drawing` reads
+`"available"` with `route: "cpu"`, the route naming the fallback. Without
+`OffscreenCanvas`, a module worker or `transferControlToOffscreen` the view
+is unavailable on every tier: nothing is appended or started and every
+`show` is refused `no-offscreen-canvas`, never drawn some other way. A
+render worker that cannot start or bind, a closed pool or a page policy
+that refuses the worker included, makes the view unavailable the same way:
+its canvas is removed, `drawing` reads `"unavailable"` and every later
+`show` is refused `render-worker-unavailable`.
+
 ## Ownership of the remaining work
 
 | Work | Owner |
@@ -342,7 +378,9 @@ the tier resolves once per worker, so an MPR cell's bind never runs a second
 detection. Tier C is `Available` through `present_cpu_plane` into the cell's
 own slot, with the same named-plane and oblique answers the F-X004 contract
 declares. A sheared or tilted stack is refused as a volume source before any
-plane is read, on every tier. A displayed single-frame DICOMweb image can
+plane is read, on every tier, and so is a series carrying a VOI LUT Sequence,
+`voi-lut-sequence`, F-314, because no tier applies a VOI LUT table to a
+volume plane. A displayed single-frame DICOMweb image can
 enter MPR through the same volume worker. The route validates complete
 instance membership and each returned identity, keeps at most two upstream
 operations live, and reuses the selected instance without fetching it again.
@@ -423,7 +461,14 @@ the same release viewer.
 The hosted Ubuntu scope runs CPU and tierless workflows and records
 which named GPU outcomes remain unmeasured. It uses locally generated
 MPEG-2 ES and TS fixtures with an independently verified 60-frame
-manifest. The equipped macOS scope requires the complete set of physical
-GPU cases and a separate native AVC and Main 8 HEVC Scrubber receipt. Its
-MPEG-2 Scrubber input comes from the approved corpus. Browser-library
-Main 10 remains a separate open qualification.
+manifest. Both equipped profiles require the complete set of physical GPU
+cases, the approved Chrome stable identity for their platform and the
+approved corpus for the MPEG-2 Scrubber input. The release viewer's
+`--native-video-capability` line, checked against
+`native-video-hosts.json`, picks the profile (F-310, D-38). The
+`equipped-native` profile, today the macOS one, also requires a separate
+native AVC and Main 8 HEVC Scrubber receipt and runs 60 commands. The
+`equipped` profile runs the 59 portable commands and seals
+`video/native-scrubber` and its four cases as unavailable by name, so the
+native workflows read as unavailable on that host rather than pending.
+Browser-library Main 10 remains a separate open qualification.

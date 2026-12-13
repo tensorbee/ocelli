@@ -1,7 +1,7 @@
 # The benchmark harness
 
-**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-252, F-253, F-270, F-277, F-247, F-246, F-295, F-254, F-259, F-261, F-273, F-278, F-242
-**Last updated:** 2026-12-07
+**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-252, F-253, F-270, F-277, F-247, F-246, F-295, F-254, F-259, F-261, F-273, F-278, F-242, F-301
+**Last updated:** 2026-12-10
 
 HLD `docs/hld/23-performance-rules.md` section 26 ends with a rule that names an
 instrument:
@@ -391,6 +391,57 @@ decoder. Fixture validation, decoder lookup, output allocation and sample
 comparison stay outside it. The example adds no standing subject or
 threshold. Use separate native and built WASM resource controls to record
 peak live allocations.
+
+## Stack view cine and memory, F-301
+
+Two subjects, `stack_view.cine_rate` and `stack_view.worker_memory`, carry
+F-301's AC24 and AC25. Their driver is `node packages/core/browser/stack.mjs
+--cine` and `--memory`. `--cine` runs two 512 by 512 CSS views at ratio 2
+on one pool of 2 decode workers, 100 synthetic 512 by 512 CT frames and 100
+synthetic 128 by 128 PT frames, in four runs: both views on the CT series
+and one on each, each resident and cold with `prefetch` of the next four
+indices. It paces `show` on a 1000/30 ms due time at each animation frame,
+and prints per view the shows resolved in a 10 s window after a 1 s
+warm-up, the 50th and 95th percentile show-to-resolution latency and the
+long tasks over 50 ms. `--memory` reads every `cache.pressure` event on the
+host and checks `used` against a 131,072-byte budget, eight 64 by 64
+frames. For the memory half of AC25 the page starts the render worker
+through the view's `renderWorker` option and posts it `status`. The reply's
+`memoryBytes` is the render module's `memory.buffer.byteLength`, read after
+show 100 and after show 200, and the growth must be at most one frame's
+16,384 bytes.
+
+Both subjects are recorded only from the operator's equipped Mac batch. A
+Linux or headless run is a development diagnostic. It records no figure,
+and the story makes no performance claim from one.
+
+The runners `stack_view_cine_rate.mjs`, `stack_view_worker_memory.mjs` and
+`stack_view_overlay_skew.mjs`, the last for F-305 AC6's
+`stack_view.overlay_skew`, share `tools/bench/src/stack_view_driver.mjs` and
+wrap the driver rather than copying it. With `OCELLI_STACK_JSON=1` the driver
+adds one `OCELLI_STACK_JSON` line per mode, and with `OCELLI_STACK_HEADED=1`
+it launches a headed browser. Unset, it prints and does what it did before.
+`run` refuses with `REFUSED` on any host that is not darwin, on a row whose
+tiers are not exactly C, and on a served module carrying a `name` section,
+which a debug build keeps and the release strip removes. It refuses each
+before a browser starts, except the module check, which follows the build.
+On the Mac it builds the two modules and `@ocelli/core` and launches the
+approved Chrome stable version in a headed window. The cine figure is the
+lowest per-view median of three driver runs. A loss of visibility or focus,
+a non-resident timed show in a resident run, or a cold run that starts with
+cached frames or fails to fetch each index exactly once per view refuses
+the observation. The memory figure is the largest cache `used`, with the render worker's
+growth in the detail, since a growth of zero cannot carry a fractional
+tolerance. The overlay figure is the largest absolute offset during the
+drag, the larger of the largest lead and the largest lag, since the settled
+offset is usually 0 and so cannot be a baseline. The settled offset is in
+the detail. The driver requests the settled screenshot at 100 ms after
+the last `onView` and confirms that callback remained the last over 300 ms.
+A request outside the first 60 Hz frame at the 100 ms deadline invalidates
+the sample. A settled offset over one device pixel fails F-305 AC6.
+`node tools/bench/src/runners/<runner>.mjs
+--diagnostic` runs the driver once headless on any host and returns
+`figure: null`.
 
 ## Timing is taken outside production code
 

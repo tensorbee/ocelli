@@ -222,11 +222,35 @@ rule rather than a gate pretending to have run.
 
 ### Equipped viewer verification
 
-For `gate --sprint` and `gate --all`, use an equipped Mac with a qualified
-GPU, the approved local corpus and the Chrome stable build approved for
-the native video check. Export `OCELLI_F262_EQUIPPED=1` and set
+For `gate --sprint` and `gate --all`, use an equipped host on Linux or
+macOS: a physical GPU adapter, the approved local corpus and the approved
+Chrome stable build. Export `OCELLI_F262_EQUIPPED=1` and set
 `OCELLI_F262_CHROME_VERSION` to the approved four-part version. The
-viewer gate checks that version against the installed browser.
+viewer gate checks that version against the installed browser on every
+equipped host, from `Info.plist` on macOS and from `--version` on Linux.
+
+Native video is a per-host capability, deviation **D-38**. The gate asks
+the built release viewer, `ocelli-folder-viewer --native-video-capability`,
+and checks its answer against
+`examples/folder-viewer/tests/browser/native-video-hosts.json`. No
+environment variable can add a backend. The answer picks the profile:
+
+- `equipped-native` where the host has the backend, today macOS with
+  VideoToolbox. It runs 60 commands, the last being the native Scrubber.
+- `equipped` where the host declares none, today Linux. It runs the 59
+  portable commands with every equipped binding, and seals the native
+  Scrubber as unavailable by name.
+
+A host whose viewer disagrees with the table in either direction is
+refused, so a Mac whose build lost VideoToolbox cannot quietly run the
+smaller profile. After an `equipped` run the gate prints
+`UNAVAILABLE native-video on <host>`, and `verify_ledger.py record` for
+the sprint and release profiles reads the run's record from
+`target/viewer-browser/capability-<tree>.json`. The ledger entry, the
+`unavailable=native-video@<host>` trailer field and the sprint run state
+carry it. `close-preflight` prints it and accepts it, and so does
+`/release`. Windows is refused up front by name until F-312 ports the bash
+chain.
 
 The standalone `gate viewer-browser` runs the portable browser scope when
 equipped mode is unset. Ubuntu CI runs `gate viewer-browser-hosted` for the

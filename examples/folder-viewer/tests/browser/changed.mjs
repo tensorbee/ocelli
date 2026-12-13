@@ -28,7 +28,8 @@
 //             series with no focus.
 //   probe     a folder of 1,693 files, one series. A click on the series row
 //             must read one byte of each file, at most four at a time, in
-//             under 1 s.
+//             under 1 s on the equipped-native profile. Elsewhere the time
+//             is printed as an observation (F-310 amendment).
 //
 // The script counts the probe's reads by wrapping `Blob.prototype.arrayBuffer`
 // before the page loads. The page reads no other blob that way.
@@ -57,6 +58,31 @@ export const CHANGED_STATUS = "1 file of this series changed on disk after the f
 export const PROBE_FILES = 1693;
 /** The longest a probe of PROBE_FILES may take, in milliseconds. */
 export const PROBE_LIMIT_MS = 1000;
+/**
+ * F-310 amendment, operator 2026-12-09. F-224 AC17 states the bound on the
+ * F-216 host, so it is asserted only on that host's profile. Every other
+ * profile records the measured time as an observation, neither a pass nor a
+ * fail. The read count, concurrency and coalescing checks hold everywhere.
+ */
+export const QUALIFIED_TIMING_PROFILE = "equipped-native";
+/**
+ * How long an unqualified run waits for a sweep to settle before it counts
+ * the reads. A wait, not a bound: the counts are checked either way.
+ */
+const OBSERVATION_WAIT_MS = 10 * PROBE_LIMIT_MS;
+
+/** The timing policy for one run. The gate exports the profile it derived. */
+export function timingPolicy(profile = process.env.OCELLI_F262_PROFILE ?? "portable") {
+  const qualified = profile === QUALIFIED_TIMING_PROFILE;
+  return { profile, qualified, waitMs: qualified ? PROBE_LIMIT_MS : OBSERVATION_WAIT_MS, observations: [] };
+}
+
+/** A timing bound: a problem on the qualified host, an observation elsewhere. */
+function timed(timing, problems, within, sentence) {
+  if (within) return;
+  if (timing.qualified) problems.push(sentence);
+  else timing.observations.push(sentence);
+}
 /** Independent AC17 concurrency ceiling, not the chosen worker count. */
 export const PROBE_WIDTH = 4;
 const SMALL_FILES = 3;
@@ -115,7 +141,7 @@ function grey16(canvas, grey) {
  * selection made, their summed length, the most in flight at once and the
  * time from the first read to the last settling.
  */
-export function changedProblems(seen) {
+export function changedProblems(seen, timing = timingPolicy()) {
   const problems = [];
   const changed = seen && seen.changed;
   if (!changed) {
@@ -234,9 +260,8 @@ export function changedProblems(seen) {
     if (!Number.isInteger(probe.peak) || probe.peak < 1 || probe.peak > PROBE_WIDTH) {
       problems.push(`the probe peak ${probe.peak} reads in flight is outside 1 to ${PROBE_WIDTH}`);
     }
-    if (!(probe.ms < PROBE_LIMIT_MS)) {
-      problems.push(`the probe of ${probe.files} files took ${probe.ms} ms, not under ${PROBE_LIMIT_MS}`);
-    }
+    timed(timing, problems, probe.ms < PROBE_LIMIT_MS,
+      `the probe of ${probe.files} files took ${probe.ms} ms, not under ${PROBE_LIMIT_MS}`);
   }
   return problems;
 }
@@ -676,7 +701,7 @@ export async function observeQueuedProbe(url, chromium, set) {
       document.querySelector(`#series-list button[data-key="${key}"]`).click();
       window.dispatchEvent(new Event("focus"));
     }, `uid:${set.b.tag}.0`);
-    await page.waitForFunction((count) => window.__f224Reads.reads >= count && window.__f224Reads.inFlight === 0, set.count, { polling: 10, timeout: PROBE_LIMIT_MS }).catch(() => {});
+    await page.waitForFunction((count) => window.__f224Reads.reads >= count && window.__f224Reads.inFlight === 0, set.count, { polling: 10, timeout: timingPolicy().waitMs }).catch(() => {});
     await quiet(page);
     const state = await readCounts(page);
     const queue = await page.evaluate(() => window.__f224Queue);
@@ -688,18 +713,19 @@ export async function observeQueuedProbe(url, chromium, set) {
   } finally { await browser.close(); }
 }
 
-export function queuedProbeProblems(seen) {
+export function queuedProbeProblems(seen, timing = timingPolicy()) {
   const problems = [];
   if (!(seen.readsBefore > 0 && seen.readsBefore < PROBE_FILES && seen.inFlightBefore > 0)) problems.push("queued probe: no large sweep was in flight at the switch");
   if (seen.aReads !== PROBE_FILES || seen.bReads !== SMALL_FILES || seen.reads !== PROBE_FILES + SMALL_FILES || seen.bytes !== PROBE_FILES + SMALL_FILES) problems.push("queued probe: final active series did not receive exactly one complete sweep");
-  if (!(seen.selectedToCompleteMs < PROBE_LIMIT_MS)) problems.push("queued probe: final active series was not checked within one second of selection");
+  timed(timing, problems, seen.selectedToCompleteMs < PROBE_LIMIT_MS,
+    `queued probe: final active series was not checked within one second of selection, ${seen.selectedToCompleteMs} ms`);
   if (seen.fault !== CHANGED_SENTENCE || !String(seen.status).endsWith(CHANGED_STATUS)) problems.push("queued probe: the changed file of the final active series was not refused and counted");
   if (!Number.isInteger(seen.peak) || seen.peak < 1 || seen.peak > PROBE_WIDTH) problems.push("queued probe: observed concurrency exceeds the independent ceiling");
   return problems;
 }
 
 /** F-224 AC20 to AC22 observe publication order and probe liveness. */
-export function probePriorityProblems(seen) {
+export function probePriorityProblems(seen, timing = timingPolicy()) {
   const problems = [];
   for (const name of ["fast", "held", "held-scroll", "frames-held", "refused", "focused", "replaced", "reselected", "generation", "activated", "activated-return"]) {
     const item = seen[name];
@@ -708,7 +734,8 @@ export function probePriorityProblems(seen) {
       problems.push(`${name}: a selection must make exactly one one-byte sweep`);
       continue;
     }
-    if (!(item.last - item.selected < PROBE_LIMIT_MS)) problems.push(`${name}: selection-to-probe completion exceeds one second`);
+    timed(timing, problems, item.last - item.selected < PROBE_LIMIT_MS,
+      `${name}: selection-to-probe completion exceeds one second, ${item.last - item.selected} ms`);
   }
   const fast = seen.fast;
   if (!fast || !(fast.published > 0 && fast.paintOpportunity > fast.published && fast.first >= fast.paintOpportunity)) {
@@ -863,7 +890,7 @@ export async function observeProbePriority(url, chromium) {
             }
           }, name);
         }
-        await page.waitForFunction((count) => window.__f224Reads.reads >= count && window.__f224Reads.inFlight === 0, SMALL_FILES, { timeout: PROBE_LIMIT_MS, polling: 10 }).catch(() => {});
+        await page.waitForFunction((count) => window.__f224Reads.reads >= count && window.__f224Reads.inFlight === 0, SMALL_FILES, { timeout: timingPolicy().waitMs, polling: 10 }).catch(() => {});
         const probedWhileHeld = holding && await page.evaluate(() => window.__f224Reads.reads > 0 && window.__f224Publication.published === 0);
         const probedWithoutFrames = name === "frames-held" && await page.evaluate(() => window.__f224Reads.reads > 0 && window.__f224Publication.published > 0 && window.__f224Publication.paintOpportunity === 0);
         if (name === "frames-held") await page.evaluate(() => window.__f224ReleaseFrames());
@@ -1101,7 +1128,14 @@ async function main() {
   }
   const priority = await withViewer(binary, (url) => observeProbePriority(url, chromium));
   console.log(`probe priority: ${JSON.stringify(priority)}`);
-  const problems = [...changedProblems(seen), ...probePriorityProblems(priority), ...queuedProbeProblems(seen.queuedProbe)];
+  const timing = timingPolicy();
+  const problems = [...changedProblems(seen, timing), ...probePriorityProblems(priority, timing),
+    ...queuedProbeProblems(seen.queuedProbe, timing)];
+  // F-310 amendment. Off the qualified host a timing bound is recorded, not
+  // judged, and the line names the profile it was measured under.
+  for (const observation of timing.observations) {
+    console.log(`observation on profile ${timing.profile}, not a pass or fail: ${observation}`);
+  }
   if (problems.length) {
     for (const problem of problems) console.error(problem);
     process.exitCode = 1;

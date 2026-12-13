@@ -89,7 +89,7 @@ export function runCataloguePreflight(profile = "portable") {
   const commands = selected => JSON.parse(execFileSync(process.env.OCELLI_PYTHON || "python3",
     ["-B", browser + "workflow-commands.py", repo, "--profile", selected], { cwd: repo }));
   const invocations = commands(profile);
-  const nativeDeclaration = profile === "portable"
+  const nativeDeclaration = profile !== nativeVideoProfile
     ? commands(nativeVideoProfile).find(row => row.invocation === nativeVideoInvocation) : undefined;
   const more = new JSDOM(listed(paths, "examples/folder-viewer/src/more.html"), { url: appOrigin + "/more" });
   const images = new JSDOM(listed(paths, "examples/folder-viewer/src/page.html"), { url: appOrigin + "/" });

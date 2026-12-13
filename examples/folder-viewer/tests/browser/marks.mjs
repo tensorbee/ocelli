@@ -684,6 +684,12 @@ export async function observePass9(url, chromium, scratch) {
         const now = document.getElementById("status").textContent || "";
         return now !== was && /series\./u.test(now) && (!read || now.includes("Read "));
       }, [before, documents]);
+      // The status is written before the first frame is drawn, and a drag
+      // maps image points through the drawn frame, so wait for that frame.
+      await page.waitForFunction(() => {
+        const vp = activeViewport();
+        return Boolean(vp && vp.imageWidth && vp.scale && vp.paintedImage === currentImage(vp));
+      });
       return page.evaluate(() => document.getElementById("status").textContent);
     };
     // T, a rectangle on slice 0 and one on slice 6, saved by its own page.

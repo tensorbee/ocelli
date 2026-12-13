@@ -18,8 +18,10 @@ use ocelli_render::{
     CpuRaster, PresentationMask, RasterError, RasterGrid, RasterQuality, RasterResult,
 };
 use ocelli_viewport::commands::{CommandError, STATE_BYTES, StackViewport};
+use ocelli_viewport::presentation::{LutDescriptor, VoiFunction};
 use ocelli_viewport::ring::EventRing;
 use ocelli_viewport::scroll::StackSequence;
+use ocelli_viewport::snapshot::{SnapshotError, VoiBinding};
 use std::rc::Rc;
 
 /// 64 MiB. A larger `alloc` is refused and leaves any outstanding buffer.
@@ -70,6 +72,10 @@ pub enum SessionError {
     /// the wire cannot decode, or one whose extent disagrees with the
     /// committed frame. Nothing was stored and the frame draws unmasked.
     Mask,
+    /// The accepted VOI LUT wire is refused, F-300: a header that
+    /// disagrees with its length, or an item `LutDescriptor::new` refuses,
+    /// PS3.3 C.11.2.1.1. Nothing was installed.
+    VoiLut,
 }
 
 #[derive(Debug)]
@@ -90,6 +96,12 @@ enum CpuShade {
     Rgb,
     Converted,
 }
+
+/// D-29's identity colour pair, centre 128 and width 256. LINEAR there is
+/// `y = x` over `0 ..= 255`, PS3.3 C.11.2.1.2, so with invert off the window
+/// is skipped and the stack's colour draws as stored.
+const COLOUR_IDENTITY_CENTRE: f32 = 128.0;
+const COLOUR_IDENTITY_WIDTH: f32 = 256.0;
 
 /// The stack viewport, its one bulk slot, and its event ring.
 #[derive(Debug)]
@@ -139,6 +151,15 @@ pub struct Session {
     /// owns the flag; the mask itself stays stored for a re-enable, which is
     /// the flag-only accept's toggle path.
     mask_enabled: bool,
+    /// F-300. The window stage 2 held when `accept_voi_lut` installed the
+    /// displayed frame's VOI LUT item, restored when the item drops. `None`
+    /// while no item is installed.
+    window_under_lut: Option<(f32, f32, VoiFunction)>,
+    /// F-301. Whether the explicit invert reaches a colour frame. Off by
+    /// default, so a colour frame draws as stored under any invert, which
+    /// is the folder viewer's remote route, where colour invert is refused
+    /// by name. `set_colour_invert` turns it on for the stack view.
+    colour_invert: bool,
 }
 
 impl Session {
@@ -161,6 +182,7 @@ impl Session {
             cpu_rgba: Vec::new(),
             cpu_present: Vec::new(),
             stack_epoch: 0,
+            colour_invert: false,
             snapshot_code: 0,
             frames: ImageCache::new(0),
             last_band: PressureBand::Low,
@@ -168,6 +190,7 @@ impl Session {
             stack_keys: Vec::new(),
             mask: None,
             mask_enabled: true,
+            window_under_lut: None,
         }
     }
 
@@ -334,6 +357,13 @@ impl Session {
         self.commit_current_frame(ticket, len, meta)
     }
 
+    /// F-301. Let the explicit invert reach colour frames, or stop it. Off
+    /// is the default and draws colour as stored. The flag is read at the
+    /// next colour draw and draws nothing itself.
+    pub fn set_colour_invert(&mut self, enabled: bool) {
+        self.colour_invert = enabled;
+    }
+
     /// Install 16-byte little-endian FrameKeys and return a nonzero epoch.
     ///
     /// # Errors
@@ -384,6 +414,98 @@ impl Session {
         Ok(self.stack_epoch)
     }
 
+    /// Cache one frame of the current epoch under the stack key at `index`
+    /// without displaying it, F-301's prefetch.
+    ///
+    /// The ticketed slot is consumed. The frame is admitted under the same
+    /// rules `commit_current_frame` uses, a nonzero current epoch, this
+    /// session's viewport and one or three f32 samples per pixel, and goes
+    /// into the frame cache exactly as `commit_cached_frame` would put it
+    /// there. Nothing displayed changes: the committed samples, the adopted
+    /// payload, the mask, the VOI LUT item, the selection, the generation
+    /// and the drawn bytes all stay, so nothing publishes. A cache whose
+    /// budget is zero is off and keeps nothing. The cache's own admission
+    /// may still refuse or evict, and those events leave through the ring.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Stale`] for a ticket that is not the outstanding
+    /// one, [`SessionError::Length`], [`SessionError::Viewport`],
+    /// [`SessionError::Shape`], and [`SessionError::Selection`] for a zero
+    /// or stale epoch or an index outside the stack.
+    pub fn cache_frame(
+        &mut self,
+        ticket: u32,
+        len: u32,
+        meta: FrameMeta,
+        index: u32,
+        epoch: u32,
+        content: u64,
+    ) -> Result<(), SessionError> {
+        if !self.ticket_is_current(ticket) {
+            return Err(SessionError::Stale);
+        }
+        let Some(bulk) = self.bulk.take() else {
+            return Err(SessionError::Stale);
+        };
+        if usize::try_from(len).ok() != Some(bulk.bytes.len()) {
+            return Err(SessionError::Length);
+        }
+        if meta.viewport != u32::from(self.viewport.id()) {
+            return Err(SessionError::Viewport);
+        }
+        if epoch == 0 || epoch != self.stack_epoch {
+            return Err(SessionError::Selection);
+        }
+        let Some(key) = self.stack_key_at(index) else {
+            return Err(SessionError::Selection);
+        };
+        // The commit's own shape rule: one or three f32 samples per pixel.
+        let pixels = u64::from(meta.columns) * u64::from(meta.rows);
+        let mono = pixels
+            .checked_mul(4)
+            .and_then(|bytes| usize::try_from(bytes).ok());
+        let rgb = pixels
+            .checked_mul(12)
+            .and_then(|bytes| usize::try_from(bytes).ok());
+        let actual = Some(bulk.bytes.len());
+        if actual != mono && actual != rgb {
+            return Err(SessionError::Shape);
+        }
+        if self.frames.pressure().budget == 0 {
+            return Ok(());
+        }
+        let samples: Vec<Stored> = bulk
+            .bytes
+            .chunks_exact(4)
+            .map(|chunk| {
+                let mut word = [0_u8; 4];
+                word.copy_from_slice(chunk);
+                Stored(f32::from_le_bytes(word))
+            })
+            .collect();
+        let committed = CommittedFrame::new(meta.columns, meta.rows, samples);
+        let events = self.frames.insert(key, ContentId(content), committed);
+        self.emit(&events);
+        self.note_counters(&events);
+        self.emit_band();
+        Ok(())
+    }
+
+    /// Drop the committed frame and zero the drawn bytes, F-301's
+    /// `clearCpuCanvas`.
+    ///
+    /// The source clear `configure_stack` runs, so the committed samples,
+    /// the adopted payload, the mask and any VOI LUT item go, and a settle,
+    /// an interaction or a resize after it draws nothing. The drawn and the
+    /// presented buffers keep their length and read zero, so nothing
+    /// allocates. The frame cache is the caller's to release and stays.
+    pub fn clear_cpu_source(&mut self) {
+        self.clear_selected_source();
+        self.cpu_rgba.fill(0);
+        self.cpu_present.fill(0);
+    }
+
     fn clear_selected_source(&mut self) {
         self.adopted_payload = None;
         self.last_meta = None;
@@ -391,6 +513,9 @@ impl Session {
         self.stored_samples.clear();
         // F-247. Source clearing never leaves a mask behind.
         self.clear_displayed_mask();
+        // F-300. Nor a VOI LUT item, which belongs to the cleared frame.
+        // The restore cannot be refused in practice, see `drop_voi_lut`.
+        let _restored = self.drop_voi_lut();
         self.viewport
             .set_loading(!self.viewport.scroll().is_empty());
     }
@@ -447,6 +572,10 @@ impl Session {
         // frame's mask arrives, so a new frame never shows the previous
         // frame's mask and an omitted mask leaves it unmasked.
         self.clear_displayed_mask();
+        // F-300. The same for the VOI LUT item: a table belongs to its
+        // frame, and the new frame's own item, if it has one, arrives
+        // through `accept_voi_lut` after this commit.
+        let _restored = self.drop_voi_lut();
         self.remember_frame(&bulk.bytes);
         self.last_meta = Some(meta);
         self.viewport.set_loading(false);
@@ -549,6 +678,14 @@ impl Session {
     /// The same triple `commit_cached_frame` committed under: the selected
     /// stack index, the stack epoch it committed at and the content id its
     /// bytes carry. A source change before an accept answers false.
+    /// The displayed commit's `(index, epoch, content)` under the current
+    /// stack epoch, F-300.
+    fn displayed_identity(&self) -> Option<(u32, u32, u64)> {
+        self.adopted_payload
+            .filter(|shown| shown.epoch != 0 && shown.epoch == self.stack_epoch)
+            .map(|shown| (shown.index, shown.epoch, shown.content))
+    }
+
     fn displays_identity(&self, index: u32, epoch: u32, content: u64) -> bool {
         match self.adopted_payload {
             Some(displayed) => {
@@ -686,6 +823,161 @@ impl Session {
         Ok(1)
     }
 
+    /// Accept the displayed frame's VOI LUT Sequence item, F-300, PS3.3
+    /// C.11.2, or drop the installed one.
+    ///
+    /// A table belongs to its frame, and the session enforces that. `enable`
+    /// true installs the item the ticketed bulk slot carries as the decode
+    /// module's VOI LUT wire, little-endian `[u32 declared entry count][i32
+    /// first mapped][u32 bits][u32 n][f32; n]`, as stage 2, after the frame
+    /// commit the identity names, the `accept_presentation_mask` precedent.
+    /// The item is also kept on that frame's cache entry, as the F-247 mask
+    /// is, so a resident show of the frame restores its own table with no
+    /// further message. The window stage 2 held is kept as the window under
+    /// the item. A repeated identical accept is a no-op.
+    ///
+    /// `enable` false drops the item from stage 2 and from the frame's cache
+    /// entry and restores the window under it. A slot the caller passes is
+    /// consumed. With no item installed it changes nothing.
+    ///
+    /// Every frame commit drops the installed item, and every resident show
+    /// installs the shown frame's own item or drops it, so one frame's
+    /// table never draws another frame. A source clear drops it too.
+    ///
+    /// Returns 1 on every installed, dropped or unchanged call.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Stale`] when the identity does not name the
+    /// displayed commit or the ticket is not the outstanding slot's, for
+    /// either `enable`, [`SessionError::Length`] when the wire length is not
+    /// the outstanding buffer's, and [`SessionError::VoiLut`] when the wire
+    /// is refused. Each consumes the caller's outstanding slot and leaves
+    /// stage 2, the bitmap and the readback as they were.
+    pub fn accept_voi_lut(
+        &mut self,
+        ticket: u32,
+        len: u32,
+        enable: bool,
+        index: u32,
+        epoch: u32,
+        content: u64,
+    ) -> Result<u32, SessionError> {
+        if !self.displays_identity(index, epoch, content) {
+            if self.ticket_is_current(ticket) {
+                self.bulk = None;
+            }
+            return Err(SessionError::Stale);
+        }
+        if !enable {
+            if self.ticket_is_current(ticket) {
+                self.bulk = None;
+            }
+            self.drop_voi_lut()?;
+            self.keep_voi_lut(index, content, None);
+            return Ok(1);
+        }
+        if !self.ticket_is_current(ticket) {
+            return Err(SessionError::Stale);
+        }
+        let Some(bulk) = self.bulk.take() else {
+            return Err(SessionError::Stale);
+        };
+        if usize::try_from(len).ok() != Some(bulk.bytes.len()) {
+            return Err(SessionError::Length);
+        }
+        let lut = voi_lut_from_wire(&bulk.bytes)?;
+        if self.viewport.presentation().chain().voi().lut() == Some(&lut) {
+            return Ok(1);
+        }
+        self.install_voi_lut(lut.clone())?;
+        self.keep_voi_lut(index, content, Some(Rc::new(lut)));
+        Ok(1)
+    }
+
+    /// Install `lut` as stage 2, keeping the window under it, F-300.
+    ///
+    /// The window under the item is the one already kept when another
+    /// frame's item is installed, otherwise stage 2's own window. An equal
+    /// item already installed changes nothing. A refusal leaves stage 2 as
+    /// it was.
+    fn install_voi_lut(&mut self, lut: LutDescriptor) -> Result<(), SessionError> {
+        let presentation = self.viewport.presentation();
+        if presentation.chain().voi().lut() == Some(&lut) {
+            return Ok(());
+        }
+        let under = match self.window_under_lut {
+            Some(kept) => kept,
+            None => presentation
+                .chain()
+                .voi()
+                .window()
+                .ok_or(SessionError::VoiLut)?,
+        };
+        self.viewport
+            .install_voi_lut(lut)
+            .map_err(|_| SessionError::VoiLut)?;
+        self.window_under_lut = Some(under);
+        self.note_command_changed();
+        Ok(())
+    }
+
+    /// Keep `lut` on the cache entry of the displayed frame at `index`,
+    /// F-300, the F-247 mask's remove, attach and reinsert, so the budget
+    /// charges the table beside the samples it belongs to. An entry already
+    /// evicted stays gone.
+    fn keep_voi_lut(&mut self, index: u32, content: u64, lut: Option<Rc<LutDescriptor>>) {
+        if let Some(key) = self.stack_key_at(index)
+            && let Some(mut frame) = self.frames.remove(&key)
+        {
+            frame.set_voi_lut(lut);
+            let events = self.frames.insert(key, ContentId(content), frame);
+            self.emit(&events);
+            self.note_counters(&events);
+            self.emit_band();
+        }
+    }
+
+    /// Make stage 2 the shown frame's own item, or its window when it has
+    /// none, F-300. A table that cannot be installed is never left as
+    /// another frame's: the installed item is dropped instead. No public
+    /// call sequence reaches that drop with an item installed, since a
+    /// selection change clears it and a same-index show hits the displayed
+    /// frame's own entry, which holds the item.
+    fn show_voi_lut(&mut self, lut: Option<Rc<LutDescriptor>>) {
+        let installed = match lut {
+            Some(lut) => self.install_voi_lut(LutDescriptor::clone(&lut)),
+            None => Err(SessionError::VoiLut),
+        };
+        if installed.is_err() {
+            let _restored = self.drop_voi_lut();
+        }
+    }
+
+    /// Drop an installed VOI LUT item and restore the window under it,
+    /// F-300. Nothing installed changes nothing.
+    ///
+    /// The restore rebuilds the chain the item was installed over, with the
+    /// same photometric interpretation and evidence and the window that
+    /// chain already held, so it cannot be refused in practice. If it were,
+    /// the item stays installed and the call names the refusal.
+    fn drop_voi_lut(&mut self) -> Result<(), SessionError> {
+        let Some((center, width, function)) = self.window_under_lut else {
+            // A table with no window kept under it cannot be dropped, and
+            // the call never reports a drop it did not make.
+            if self.viewport.presentation().chain().voi().lut().is_some() {
+                return Err(SessionError::VoiLut);
+            }
+            return Ok(());
+        };
+        self.viewport
+            .remove_voi_lut(center, width, function)
+            .map_err(|_| SessionError::VoiLut)?;
+        self.window_under_lut = None;
+        self.note_command_changed();
+        Ok(())
+    }
+
     /// Whether the stack key at `index` holds a frame committed from bytes
     /// whose identity is `content` at `columns` by `rows`.
     ///
@@ -754,6 +1046,7 @@ impl Session {
             columns,
             rows,
         };
+        let mut shown_lut = None;
         let shown = match self.frames.get(&key, &source) {
             FrameLookup::Hit(frame) => {
                 // The two buffers are reused, not replaced, so a show
@@ -780,6 +1073,8 @@ impl Session {
                 // out of the video build, where no session ever holds a
                 // mask, and the video build clears instead, the same
                 // behaviour.
+                // F-300. The shown frame's own VOI LUT item, applied below.
+                shown_lut = frame.voi_lut_shared();
                 #[cfg(not(feature = "video-worker"))]
                 {
                     let shown_mask = frame.mask_shared();
@@ -804,6 +1099,9 @@ impl Session {
             FrameLookup::Miss => false,
         };
         if shown {
+            // F-300. A table belongs to its frame: the shown frame draws
+            // through its own item, or through the window when it has none.
+            self.show_voi_lut(shown_lut);
             self.adopt_cpu_source(0);
             self.adopted_payload = Some(FramePayloadIdentity {
                 index,
@@ -833,6 +1131,21 @@ impl Session {
         self.emit(&events);
         self.emit_band();
         released
+    }
+
+    /// Release one cached frame. The displayed frame is outside the cache
+    /// and stays.
+    ///
+    /// Returns 1 when the frame was held and 0 when it was not. The release
+    /// is the caller's own act, so no `Released` event reports it, and a
+    /// pressure reading is pushed only when the band changed.
+    pub fn release_frame(&mut self, series: u64, instance: u32, frame: u32) -> u32 {
+        let key = FrameKey::new(SeriesId(series), instance, frame);
+        if self.frames.remove(&key).is_none() {
+            return 0;
+        }
+        self.emit_band();
+        1
     }
 
     /// Push one pressure reading on demand. F-034: a requested reading uses
@@ -1112,7 +1425,20 @@ impl Session {
     /// Scroll, flags and generation are not in the record.
     #[must_use]
     pub fn snapshot(&mut self) -> Vec<u8> {
-        match self.viewport.snapshot() {
+        // F-300. An installed VOI LUT item is recorded with the frame it
+        // belongs to and the window kept under it.
+        let binding = match (self.displayed_identity(), self.window_under_lut) {
+            (Some((index, epoch, content)), Some((center, width, function))) => Some(VoiBinding {
+                index,
+                epoch,
+                content,
+                center,
+                width,
+                function,
+            }),
+            _ => None,
+        };
+        match self.viewport.snapshot_bound(binding) {
             Ok(bytes) => {
                 self.snapshot_code = 0;
                 bytes
@@ -1141,8 +1467,39 @@ impl Session {
     /// video_show. Generic restore behavior is unchanged.
     #[must_use]
     pub fn restore_snapshot(&mut self, bytes: &[u8]) -> u32 {
-        match self.viewport.restore(bytes) {
-            Ok(()) => {
+        // F-300. A table belongs to its frame. The snapshot's item is
+        // installed only when the frame it was captured on is displayed.
+        // Otherwise it is stripped and the window kept under it, or for an
+        // unbound item the window now on screen, takes its place.
+        let displayed = self.displayed_identity();
+        let fallback = self
+            .window_under_lut
+            .or_else(|| self.viewport.presentation().chain().voi().window());
+        let had_lut = self.viewport.presentation().chain().voi().lut().is_some();
+        let mut record_lut = false;
+        let restored = self.viewport.restore_bound(bytes, |binding| {
+            record_lut = true;
+            match binding {
+                Some(bound) if Some((bound.index, bound.epoch, bound.content)) == displayed => {
+                    Ok(None)
+                }
+                Some(bound) => Ok(Some((bound.center, bound.width, bound.function))),
+                None => fallback.map(Some).ok_or(SnapshotError::ChainUnavailable),
+            }
+        });
+        match restored {
+            Ok(kept) => {
+                // A restore that installs, strips or replaces an item
+                // changes stage 2, so the next draw redraws.
+                if had_lut || record_lut {
+                    self.note_command_changed();
+                }
+                self.window_under_lut = None;
+                if let Some(bound) = kept {
+                    self.window_under_lut = Some((bound.center, bound.width, bound.function));
+                    let lut = self.viewport.presentation().chain().voi().lut().cloned();
+                    self.keep_voi_lut(bound.index, bound.content, lut.map(Rc::new));
+                }
                 if self.viewport.is_video() {
                     self.cpu.as_mut().map(CpuRaster::invalidate);
                 }
@@ -1288,6 +1645,14 @@ impl Session {
     /// The resolution itself is built inside that draw, before the pixel loop.
     /// Kind 6 is not written here.
     ///
+    /// F-301. Colour is shown as stored. When [`Self::set_colour_invert`]
+    /// has turned colour invert on, the session's explicit invert
+    /// applies per channel through D-29's [`CpuRaster::converted_colour_window`]
+    /// at the identity pair, centre 128 and width 256, so an inverted
+    /// channel draws `255 - v`, PS3.3 C.11.6.1. Invert off is the window
+    /// D-29 skips, so those bytes are unchanged. The VOI window never
+    /// reaches colour.
+    ///
     /// # Errors
     ///
     /// [`RasterError`] from the raster. [`RasterError::Unavailable`] when the
@@ -1305,9 +1670,15 @@ impl Session {
                 viewport,
                 cpu,
                 cpu_rgba,
+                colour_invert,
                 ..
             } = self;
             let view = *viewport.view();
+            let window = CpuRaster::converted_colour_window(
+                COLOUR_IDENTITY_CENTRE,
+                COLOUR_IDENTITY_WIDTH,
+                *colour_invert && viewport.presentation().explicit_inverse(),
+            )?;
             let Some(raster) = cpu.as_mut() else {
                 return Err(RasterError::Canvas);
             };
@@ -1316,8 +1687,9 @@ impl Session {
             let Some(slot) = cpu_rgba.get_mut(..needed) else {
                 return Err(RasterError::Extent);
             };
-            let outcome = raster.raster_rgb_into(
+            let outcome = raster.raster_rgb_windowed_into(
                 &view,
+                &window,
                 stored,
                 RasterGrid { source, target },
                 quality,
@@ -1878,6 +2250,37 @@ fn new_bind_session() -> Option<Session> {
     }
 }
 
+/// F-300. Rebuild a VOI LUT item from the decode module's wire through
+/// `LutDescriptor::new`, which validates it, PS3.3 C.11.2.1.1: the declared
+/// count, where 0 means 65,536, must equal `n`, bits per entry must be 8 or
+/// 16, the first mapped value must fit the descriptor's US or SS second
+/// value, and every entry must be a finite integer inside the declared
+/// bits. The wire's length must be exactly `16 + 4n`. No integer cast.
+fn voi_lut_from_wire(wire: &[u8]) -> Result<LutDescriptor, SessionError> {
+    let word = |at: usize| -> Result<[u8; 4], SessionError> {
+        wire.get(at..at + 4)
+            .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+            .ok_or(SessionError::VoiLut)
+    };
+    let declared = u16::try_from(u32::from_le_bytes(word(0)?)).map_err(|_| SessionError::VoiLut)?;
+    let first = i32::from_le_bytes(word(4)?);
+    let bits = u8::try_from(u32::from_le_bytes(word(8)?)).map_err(|_| SessionError::VoiLut)?;
+    let count = usize::try_from(u32::from_le_bytes(word(12)?)).map_err(|_| SessionError::VoiLut)?;
+    let entries = wire.get(16..).ok_or(SessionError::VoiLut)?;
+    if Some(entries.len()) != count.checked_mul(4) {
+        return Err(SessionError::VoiLut);
+    }
+    let values = entries
+        .chunks_exact(4)
+        .map(|bytes| {
+            <[u8; 4]>::try_from(bytes)
+                .map(f32::from_le_bytes)
+                .map_err(|_| SessionError::VoiLut)
+        })
+        .collect::<Result<Vec<f32>, SessionError>>()?;
+    LutDescriptor::new(declared, first, bits, values).map_err(|_| SessionError::VoiLut)
+}
+
 /// The presentation mask accept's wasm ABI answer table, F-247. The bind
 /// export `accept_presentation_mask` maps the session's refusal to the
 /// code the page's render worker names: 1 accepted, 0 stale or no
@@ -1889,7 +2292,7 @@ fn new_bind_session() -> Option<Session> {
 #[must_use]
 fn accept_answer(error: SessionError) -> u32 {
     match error {
-        SessionError::Mask => 2,
+        SessionError::Mask | SessionError::VoiLut => 2,
         SessionError::Length => 3,
         _ => 0,
     }
@@ -2084,6 +2487,57 @@ pub(crate) mod bind {
         .unwrap_or(0)
     }
 
+    /// F-301. 1 lets the explicit invert reach colour frames, the stack
+    /// view's setting, and 0 draws colour as stored, the default. Any other
+    /// value is refused with 0 and changes nothing. Returns 1 when set.
+    #[wasm_bindgen(js_name = set_colour_invert)]
+    pub fn set_colour_invert(enabled: u32) -> u32 {
+        if enabled > 1 {
+            return 0;
+        }
+        with_session(|session| {
+            session.set_colour_invert(enabled == 1);
+            1
+        })
+        .unwrap_or(0)
+    }
+
+    /// Cache one frame of the current epoch without displaying it, F-301's
+    /// prefetch. 1 accepted, which the cache keeps unless its budget is
+    /// zero or its own admission refuses, and 0 refused as
+    /// `Session::cache_frame` refuses.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a wasm-bindgen export takes the frame's metadata as flat numbers, as \
+                  commit_cached_frame does"
+    )]
+    #[wasm_bindgen(js_name = cache_frame)]
+    pub fn cache_frame(
+        ticket: u32,
+        len: u32,
+        viewport: u32,
+        columns: u32,
+        rows: u32,
+        index: u32,
+        epoch: u32,
+        content: u64,
+    ) -> u32 {
+        with_session(|session| {
+            let meta = FrameMeta {
+                viewport,
+                columns,
+                rows,
+                generation: 0,
+            };
+            u32::from(
+                session
+                    .cache_frame(ticket, len, meta, index, epoch, content)
+                    .is_ok(),
+            )
+        })
+        .unwrap_or(0)
+    }
+
     /// 1 when the stack key at `index` answers for the identity and extent.
     /// A query is not a use.
     #[wasm_bindgen(js_name = frame_resident)]
@@ -2147,10 +2601,48 @@ pub(crate) mod bind {
         .unwrap_or(0)
     }
 
+    /// F-300. 1 installed, dropped or unchanged, 0 refused as stale or
+    /// foreign, 2 when the VOI LUT wire is refused (`voi-lut`), and 3 when
+    /// the length is not the outstanding buffer's. Every refusal consumes
+    /// the caller's slot and leaves stage 2 as it was. `enable` 0 drops an
+    /// installed item and restores the window under it. Kept out of the
+    /// video build, as `accept_presentation_mask` is.
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        expect(
+            clippy::too_many_arguments,
+            reason = "a wasm-bindgen export takes the frame's identity as flat numbers, \
+                      as accept_presentation_mask does"
+        )
+    )]
+    #[cfg(not(feature = "video-worker"))]
+    #[wasm_bindgen(js_name = accept_voi_lut)]
+    pub fn accept_voi_lut(
+        ticket: u32,
+        len: u32,
+        enable: u32,
+        index: u32,
+        epoch: u32,
+        content: u64,
+    ) -> u32 {
+        with_session(|session| {
+            session
+                .accept_voi_lut(ticket, len, enable != 0, index, epoch, content)
+                .unwrap_or_else(super::accept_answer)
+        })
+        .unwrap_or(0)
+    }
+
     /// Release every cached frame of `series`. Returns the frame count.
     #[wasm_bindgen(js_name = release_series)]
     pub fn release_series(series: u64) -> u32 {
         with_session(|session| session.release_series(series)).unwrap_or(0)
+    }
+
+    /// Release one cached frame. 1 when it was held, 0 when it was not.
+    #[wasm_bindgen(js_name = release_frame)]
+    pub fn release_frame(series: u64, instance: u32, frame: u32) -> u32 {
+        with_session(|session| session.release_frame(series, instance, frame)).unwrap_or(0)
     }
 
     #[wasm_bindgen(js_name = request_frame_pressure)]
@@ -3006,6 +3498,8 @@ mod tests {
             after_invalidation,
             Ok(result) if result.wrote && result.extent == [1, 1] && result.generation == 4 && result.refining
         ));
+        // F-301. Colour invert is off by default, so the invert leaves
+        // colour as stored.
         assert_eq!(
             session.presented_frame(),
             &[40, 50, 60, 255, 40, 50, 60, 255]
@@ -3119,6 +3613,119 @@ mod tests {
         ));
         assert_eq!(session.cpu_frame(), &[255, 255, 255, 255]);
         assert_eq!(session.viewport().flags() & 8, 0);
+    }
+
+    /// F-301 AC6, the colour invert on the stack's RGB route, PS3.3
+    /// C.11.6.1 and D-29.
+    ///
+    /// One 1 by 1 interleaved RGB frame storing (10, 128, 250), device 1 by
+    /// 1 at ratio 1. Colour is shown as stored, so the window is D-29's
+    /// identity pair, centre 128 and width 256. PS3.3 C.11.2.1.2 LINEAR
+    /// there has c' = 127.5 and w' = 255, so y = ((x - 127.5) / 255 +
+    /// 0.5) times 255 = x and each channel stays itself. PS3.3 C.11.6.1 INVERSE over
+    /// 0 to 255 then gives 255 - y: (245, 127, 5). Invert off keeps the
+    /// stored bytes exactly. A monochrome window sent to the session never
+    /// reaches a colour frame.
+    #[test]
+    fn rgb_invert_draws_255_minus_each_stored_channel_and_ignores_the_window() {
+        let _clone_guard = clone_guard();
+        let mut session = Session::new(require_viewport(7));
+        assert!(session.bind_cpu(1.0, 1.0, 1.0).is_ok());
+        let mut bytes = Vec::new();
+        for value in [10.0_f32, 128.0, 250.0] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let (address, ticket) = slot(&mut session, 12);
+        fill(&mut session, address, &bytes);
+        let meta = FrameMeta {
+            viewport: 7,
+            columns: 1,
+            rows: 1,
+            generation: 1,
+        };
+        assert_eq!(session.commit_frame(ticket, 12, meta), Ok(()));
+        assert!(session.select_supported_color(1).is_ok());
+        assert!(session.draw_committed_rgb().is_ok());
+        assert_eq!(session.cpu_frame(), &[10, 128, 250, 255]);
+        // Off by default: an invert leaves colour as stored, the remote
+        // route's refusal. Then the stack view's setting turns it on.
+        invert_committed(&mut session);
+        assert!(session.draw_committed_rgb().is_ok());
+        assert_eq!(session.cpu_frame(), &[10, 128, 250, 255]);
+        let bytes = command_bytes(9, &[0]);
+        let len = u32::try_from(bytes.len()).unwrap_or(0);
+        let (address, ticket) = slot(&mut session, len);
+        fill(&mut session, address, &bytes);
+        assert_ne!(session.apply_commands(ticket, len), 0);
+        session.set_colour_invert(true);
+        assert!(session.draw_committed_rgb().is_ok());
+        assert_eq!(session.cpu_frame(), &[10, 128, 250, 255]);
+
+        // Centre 40, width 400, LINEAR: a window a monochrome frame would
+        // draw through. Whether the session keeps it or not, colour does
+        // not read it.
+        let mut window = Vec::new();
+        window.extend_from_slice(&40.0_f64.to_le_bytes());
+        window.extend_from_slice(&400.0_f64.to_le_bytes());
+        window.push(0);
+        let bytes = command_bytes(7, &window);
+        let len = u32::try_from(bytes.len()).unwrap_or(0);
+        let (address, ticket) = slot(&mut session, len);
+        fill(&mut session, address, &bytes);
+        let _applied = session.apply_commands(ticket, len);
+        assert!(session.draw_committed_rgb().is_ok());
+        assert_eq!(session.cpu_frame(), &[10, 128, 250, 255]);
+
+        invert_committed(&mut session);
+        assert!(session.draw_committed_rgb().is_ok());
+        assert_eq!(session.cpu_frame(), &[245, 127, 5, 255]);
+        assert_eq!(session.presented_frame(), &[245, 127, 5, 255]);
+        // The interaction draw reads the same route and the same invert.
+        assert!(session.draw_interaction().is_ok());
+        assert_eq!(session.cpu_frame(), &[245, 127, 5, 255]);
+
+        let bytes = command_bytes(9, &[0]);
+        let len = u32::try_from(bytes.len()).unwrap_or(0);
+        let (address, ticket) = slot(&mut session, len);
+        fill(&mut session, address, &bytes);
+        assert_ne!(session.apply_commands(ticket, len), 0);
+        assert!(session.draw_committed_rgb().is_ok());
+        assert_eq!(session.cpu_frame(), &[10, 128, 250, 255]);
+    }
+
+    /// F-301 AC19, the session half of `clearCpuCanvas`. The cleared
+    /// session holds no committed frame, so a settle, an interaction and
+    /// a resize draw nothing, and the drawn and presented bytes read zero.
+    /// The cache is the caller's to release and stays.
+    #[test]
+    fn clear_cpu_source_drops_the_committed_frame_and_the_drawn_bytes() {
+        let _clone_guard = clone_guard();
+        let mut session = Session::new(require_viewport(7));
+        assert!(session.bind_cpu(2.0, 1.0, 1.0).is_ok());
+        commit_stored(&mut session, &[40.0, 80.0], 2, 1, 1);
+        assert!(session.draw_committed_mono().is_ok());
+        assert_ne!(session.presented_frame(), &[0_u8; 8]);
+        session.clear_cpu_source();
+        assert!(session.last_meta().is_none());
+        assert!(session.stored_samples().is_empty());
+        assert_eq!(session.cpu_frame(), &[0_u8; 8]);
+        assert_eq!(session.presented_frame(), &[0_u8; 8]);
+        assert!(matches!(
+            session.draw_settled_committed(),
+            Err(RasterError::Canvas)
+        ));
+        assert!(matches!(
+            session.draw_interaction(),
+            Err(RasterError::Canvas)
+        ));
+        assert!(session.resize_cpu(4.0, 2.0, 1.0).is_ok());
+        assert!(matches!(
+            session.draw_committed_mono(),
+            Err(RasterError::Canvas)
+        ));
+        // A later commit draws again.
+        commit_stored(&mut session, &[40.0, 80.0], 2, 1, 2);
+        assert!(session.draw_committed_mono().is_ok());
     }
 
     fn commit_stored(
@@ -3559,6 +4166,70 @@ mod tests {
             out
         }
 
+        /// F-301's cache-only accept for a prefetched frame. With index 0
+        /// displayed, a 1 by 1 frame cached at index 1 leaves the displayed
+        /// frame, the selection, the generation and the drawn bytes exactly
+        /// as they were, is resident under its content, and a resident show
+        /// of index 1 then draws its sample. A frame of an older epoch, a
+        /// foreign ticket and a wrong length cache nothing.
+        #[test]
+        fn cache_frame_keeps_a_frame_without_touching_the_display() {
+            let keys = [key(1, 1), key(1, 2)];
+            let (mut session, epoch) = cached_session(&keys);
+            assert_eq!(session.set_frame_budget(1024), 1);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 1, 1, &[40.0]);
+            assert!(session.draw_committed_mono().is_ok());
+            let drawn = session.presented_frame().to_vec();
+            let generation = session.viewport().generation();
+            let mut state = [0_u8; super::STATE_BYTES];
+            assert_ne!(session.copy_state(&mut state), 0);
+
+            let meta = FrameMeta {
+                viewport: 7,
+                columns: 1,
+                rows: 1,
+                generation: 0,
+            };
+            let bytes = 90.0_f32.to_le_bytes();
+            let (address, ticket) = slot(&mut session, 4);
+            fill(&mut session, address, &bytes);
+            assert_eq!(
+                session.cache_frame(ticket, 4, meta, 1, epoch + 1, CONTENTS[1]),
+                Err(SessionError::Selection)
+            );
+            assert!(!session.frame_resident(1, epoch, CONTENTS[1], 1, 1));
+            let (address, ticket) = slot(&mut session, 4);
+            fill(&mut session, address, &bytes);
+            assert_eq!(
+                session.cache_frame(ticket + 1, 4, meta, 1, epoch, CONTENTS[1]),
+                Err(SessionError::Stale)
+            );
+            assert_eq!(
+                session.cache_frame(ticket, 8, meta, 1, epoch, CONTENTS[1]),
+                Err(SessionError::Length)
+            );
+            assert!(!session.frame_resident(1, epoch, CONTENTS[1], 1, 1));
+
+            let (address, ticket) = slot(&mut session, 4);
+            fill(&mut session, address, &bytes);
+            assert_eq!(
+                session.cache_frame(ticket, 4, meta, 1, epoch, CONTENTS[1]),
+                Ok(())
+            );
+            assert!(session.frame_resident(1, epoch, CONTENTS[1], 1, 1));
+            // The display is untouched: samples, generation, state and bytes.
+            assert_eq!(session.stored_samples().first().map(|v| v.0), Some(40.0));
+            assert_eq!(session.viewport().generation(), generation);
+            let mut after = [0_u8; super::STATE_BYTES];
+            assert_ne!(session.copy_state(&mut after), 0);
+            assert_eq!(after, state);
+            assert_eq!(session.presented_frame(), &drawn[..]);
+
+            scroll(&mut session, 1);
+            assert_eq!(session.show_resident(1, epoch, CONTENTS[1], 1, 1), Ok(1));
+            assert_eq!(session.stored_samples().first().map(|v| v.0), Some(90.0));
+        }
+
         /// The kind of every event in a drained ring. Events start at 16.
         fn kinds(ring: &[u8]) -> Vec<u32> {
             let mut out = Vec::new();
@@ -3889,6 +4560,102 @@ mod tests {
             assert_eq!(super::read_u32(&ring, second + 16), 1);
             assert_eq!(read_u64(&ring, second + 16 + 4), frame_bytes(1));
             assert_eq!(read_u64(&ring, second + 16 + 12), 4_194_304);
+        }
+
+        #[test]
+        fn release_frame_releases_one_key_and_reports_only_a_band_crossing() {
+            // F-302 AC1 and AC3. Budget 4,194,304 holds three 1,048,576-byte
+            // frames of series 5, instances 0 to 2, so used reads 3,145,728
+            // and the band is Elevated: 2 * 3,145,728 = 6,291,456 >=
+            // 4,194,304, and 10 * 3,145,728 = 31,457,280 < 9 * 4,194,304 =
+            // 37,748,736. release_frame(5, 1, 0) returns 1 and used drops by
+            // exactly 1,048,576 to 2,097,152, still Elevated because 2 *
+            // 2,097,152 = 4,194,304 >= 4,194,304, so the ring stays empty.
+            // A second call returns 0. Releasing instance 0 then drops used
+            // to 1,048,576, which is Low because 2,097,152 < 4,194,304, so
+            // exactly one pressure reading follows and no released event.
+            let keys = [key(5, 0), key(5, 1), key(5, 2)];
+            let (mut session, epoch) = cached_session(&keys);
+            with_budget(&mut session, 4_194_304);
+            for (index, (content, sample)) in
+                CONTENTS.iter().zip([10.0_f32, 20.0, 30.0]).enumerate()
+            {
+                if index > 0 {
+                    scroll(&mut session, 1);
+                }
+                commit_flat(
+                    &mut session,
+                    u32::try_from(index).unwrap_or(0),
+                    epoch,
+                    *content,
+                    sample,
+                );
+            }
+            assert_eq!(session.frame_cache_pressure().used, 3_145_728);
+            drain(&mut session);
+
+            // Each argument names the key: another series or another frame
+            // of the same instance is not held.
+            assert_eq!(session.release_frame(6, 1, 0), 0);
+            assert_eq!(session.release_frame(5, 1, 1), 0);
+            assert_eq!(session.frame_cache_pressure().used, 3_145_728);
+
+            assert_eq!(session.release_frame(5, 1, 0), 1);
+            assert_eq!(session.frame_cache_pressure().used, 2_097_152);
+            assert!(session.frame_resident(0, epoch, CONTENTS[0], 512, 512));
+            assert!(!session.frame_resident(1, epoch, CONTENTS[1], 512, 512));
+            assert!(session.frame_resident(2, epoch, CONTENTS[2], 512, 512));
+            assert_eq!(drain(&mut session).len(), 16);
+
+            assert_eq!(session.release_frame(5, 1, 0), 0);
+            assert_eq!(session.frame_cache_pressure().used, 2_097_152);
+            assert!(session.frame_resident(0, epoch, CONTENTS[0], 512, 512));
+            assert!(session.frame_resident(2, epoch, CONTENTS[2], 512, 512));
+            assert_eq!(drain(&mut session).len(), 16);
+
+            assert_eq!(session.release_frame(5, 0, 0), 1);
+            assert_eq!(session.frame_cache_pressure().used, FRAME_BYTES);
+            let ring = drain(&mut session);
+            assert_eq!(kinds(&ring), [KIND_PRESSURE]);
+            // The pressure reading: used at 4 and budget at 12.
+            assert_eq!(read_u64(&ring, 16 + 16 + 4), frame_bytes(1));
+            assert_eq!(read_u64(&ring, 16 + 16 + 12), 4_194_304);
+        }
+
+        #[test]
+        fn release_frame_of_the_displayed_frame_keeps_the_committed_samples() {
+            // F-302 AC2. The displayed frame's cache entry is released, the
+            // committed samples stay, and a resize to a new extent draws the
+            // same bytes as a control session that released nothing. A
+            // release that cleared the committed frame would refuse the draw.
+            let keys = [key(5, 0)];
+            let (mut released, epoch) = cached_session(&keys);
+            let (mut control, control_epoch) = cached_session(&keys);
+            for (session, stack_epoch) in [(&mut released, epoch), (&mut control, control_epoch)] {
+                with_budget(session, 4_194_304);
+                commit_flat(session, 0, stack_epoch, CONTENTS[0], 10.0);
+            }
+
+            assert_eq!(released.release_frame(5, 0, 0), 1);
+            assert_eq!(released.frame_cache_pressure().used, 0);
+            assert!(!released.frame_resident(0, epoch, CONTENTS[0], 512, 512));
+            assert!(samples_are(
+                released.stored_samples(),
+                &vec![10.0; 512 * 512]
+            ));
+            assert!(samples_are(
+                control.stored_samples(),
+                &vec![10.0; 512 * 512]
+            ));
+
+            assert_eq!(released.resize_cpu(2.0, 2.0, 1.0), Ok([2, 2]));
+            assert_eq!(control.resize_cpu(2.0, 2.0, 1.0), Ok([2, 2]));
+            let drawn = released.draw_committed_mono();
+            let reference = control.draw_committed_mono();
+            assert!(drawn.is_ok_and(|result| result.wrote && result.extent == [2, 2]));
+            assert!(reference.is_ok_and(|result| result.wrote));
+            assert_eq!(released.cpu_frame().len(), 2 * 2 * 4);
+            assert_eq!(released.cpu_frame(), control.cpu_frame());
         }
 
         #[test]
@@ -4958,6 +5725,582 @@ mod tests {
                 Err(SessionError::Mask)
             );
             assert_eq!(super::super::accept_answer(SessionError::Mask), 2);
+        }
+
+        // -----------------------------------------------------------------------
+        // F-300 AC8, the session's VOI LUT state. The frame is 2 by 2, stored
+        // 40, 40, 240 and -160, under the Grey preset at centre 40, width
+        // 400 LINEAR, PS3.3 C.11.2.1.2: 40 is ((40 - 39.5) / 399 + 0.5) *
+        // 255 = 127.819, which the 1024-wide ramp draws as 128, 240 is above
+        // c - 0.5 + (w - 1) / 2 = 239 and draws 255, and -160 is at the lower
+        // bound -160 and draws 0. The item is 8-bit, two entries, first
+        // mapped 40, data [10, 20], PS3.3 C.11.2.1.1: 40 maps to entry 0,
+        // 10, -160 is below the first mapped value and takes the first
+        // entry, 10, and 240 is above the last mapped value 41 and takes
+        // the last, 20. Its declared output range is 0 to 255, so the bytes
+        // are the entries.
+        // -----------------------------------------------------------------------
+
+        fn accept_voi(
+            session: &mut Session,
+            epoch: u32,
+            content: u64,
+        ) -> Result<u32, SessionError> {
+            let mut wire = Vec::new();
+            for field in [2_u32, 40, 8, 2] {
+                wire.extend_from_slice(&field.to_le_bytes());
+            }
+            for entry in [10.0_f32, 20.0] {
+                wire.extend_from_slice(&entry.to_le_bytes());
+            }
+            let len = u32::try_from(wire.len()).unwrap_or(0);
+            let (address, ticket) = slot(session, len);
+            fill(session, address, &wire);
+            session.accept_voi_lut(ticket, len, true, 0, epoch, content)
+        }
+
+        fn set_window_batch(session: &mut Session, centre: f64, width: f64) -> u32 {
+            use ocelli_viewport::boundary::KIND_SET_WINDOW;
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&centre.to_le_bytes());
+            payload.extend_from_slice(&width.to_le_bytes());
+            payload.push(0_u8);
+            let bytes = command_bytes(KIND_SET_WINDOW, &payload);
+            let len = u32::try_from(bytes.len()).unwrap_or(0);
+            let (address, ticket) = slot(session, len);
+            fill(session, address, &bytes);
+            session.apply_commands(ticket, len)
+        }
+
+        #[test]
+        fn a_voi_lut_accept_refuses_stale_installs_blocks_windows_and_restores() {
+            const WINDOW: (u32, u32) = (0x4220_0000, 0x43c8_0000);
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            apply_grey_window(&mut session);
+            let frame = [40.0, 40.0, 240.0, -160.0];
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &frame);
+            assert_eq!(drawn_grey_bytes(&mut session), [128, 128, 255, 0]);
+            let window = super::state_window(&session);
+            assert_eq!((window.0, window.1), WINDOW, "centre 40, width 400");
+            let bitmap = session.presented_frame().to_vec();
+
+            // A stale epoch refuses, consumes the slot, and changes neither
+            // the chain, the bitmap nor the readback.
+            assert_eq!(
+                accept_voi(&mut session, epoch.wrapping_add(1), CONTENTS[0]),
+                Err(SessionError::Stale)
+            );
+            assert_eq!(
+                session.bulk_ticket(),
+                0,
+                "the stale accept consumed its slot"
+            );
+            assert!(
+                session
+                    .viewport()
+                    .presentation()
+                    .chain()
+                    .voi()
+                    .lut()
+                    .is_none()
+            );
+            let idle = session
+                .draw_committed_mono()
+                .unwrap_or_else(|error| unreachable!("the idle draw: {error:?}"));
+            assert!(!idle.wrote, "a refused accept invalidates nothing");
+            assert_eq!(session.presented_frame(), bitmap.as_slice());
+            let window = super::state_window(&session);
+            assert_eq!((window.0, window.1), WINDOW);
+
+            // The valid accept installs the table as stage 2.
+            assert_eq!(accept_voi(&mut session, epoch, CONTENTS[0]), Ok(1));
+            assert_eq!(drawn_grey_bytes(&mut session), [10, 10, 20, 10]);
+            let lut_state = super::state_window(&session);
+            assert_eq!((lut_state.0, lut_state.1), (0, 0), "a LUT has no window");
+
+            // A window batch is refused whole while the LUT governs.
+            assert_eq!(set_window_batch(&mut session, 100.0, 50.0), 0);
+            let after = super::state_window(&session);
+            assert_eq!((after.0, after.1), (0, 0));
+            assert!(
+                session
+                    .viewport()
+                    .presentation()
+                    .chain()
+                    .voi()
+                    .lut()
+                    .is_some()
+            );
+
+            // Dropping the LUT restores the earlier window exactly.
+            assert_eq!(
+                session.accept_voi_lut(0, 0, false, 0, epoch, CONTENTS[0]),
+                Ok(1)
+            );
+            let window = super::state_window(&session);
+            assert_eq!((window.0, window.1), WINDOW, "the earlier window");
+            assert_eq!(drawn_grey_bytes(&mut session), [128, 128, 255, 0]);
+            assert_ne!(set_window_batch(&mut session, 100.0, 50.0), 0);
+            let window = super::state_window(&session);
+            assert_eq!(
+                (window.0, window.1),
+                (100.0_f32.to_bits(), 50.0_f32.to_bits()),
+                "the same batch applies once the LUT is dropped"
+            );
+
+            // The worker's `enable 0` must name the displayed frame. One
+            // naming another frame is refused and the table stays.
+            assert_eq!(accept_voi(&mut session, epoch, CONTENTS[0]), Ok(1));
+            assert_eq!(
+                session.accept_voi_lut(0, 0, false, 0, epoch, CONTENTS[1]),
+                Err(SessionError::Stale)
+            );
+            assert!(
+                session
+                    .viewport()
+                    .presentation()
+                    .chain()
+                    .voi()
+                    .lut()
+                    .is_some()
+            );
+            // Naming the displayed frame, it restores the window under the
+            // table.
+            assert_eq!(
+                session.accept_voi_lut(0, 0, false, 0, epoch, CONTENTS[0]),
+                Ok(1)
+            );
+            commit_at(&mut session, 0, epoch, CONTENTS[1], 2, 2, &frame);
+            assert!(
+                session
+                    .viewport()
+                    .presentation()
+                    .chain()
+                    .voi()
+                    .lut()
+                    .is_none()
+            );
+            let window = super::state_window(&session);
+            assert_eq!(
+                (window.0, window.1),
+                (100.0_f32.to_bits(), 50.0_f32.to_bits()),
+                "enable 0 restored the window under the LUT"
+            );
+        }
+
+        /// Accept a 2-entry 8-bit VOI LUT `[low, high]` first mapped at 40
+        /// for the frame at `index`.
+        fn accept_voi_at(
+            session: &mut Session,
+            index: u32,
+            epoch: u32,
+            content: u64,
+            entries: [f32; 2],
+        ) -> Result<u32, SessionError> {
+            let mut wire = Vec::new();
+            for field in [2_u32, 40, 8, 2] {
+                wire.extend_from_slice(&field.to_le_bytes());
+            }
+            for entry in entries {
+                wire.extend_from_slice(&entry.to_le_bytes());
+            }
+            let len = u32::try_from(wire.len()).unwrap_or(0);
+            let (address, ticket) = slot(session, len);
+            fill(session, address, &wire);
+            session.accept_voi_lut(ticket, len, true, index, epoch, content)
+        }
+
+        fn has_voi_lut(session: &Session) -> bool {
+            session
+                .viewport()
+                .presentation()
+                .chain()
+                .voi()
+                .lut()
+                .is_some()
+        }
+
+        /// F-300, the lead's ruling after review pass 1, S1 and S3: a table
+        /// belongs to its frame and the session enforces it. Samples 40, 40,
+        /// 240 and -160 under the window centre 40 width 400 LINEAR draw
+        /// 128, 128, 255 and 0, PS3.3 C.11.2.1.2.1. Through the 8-bit item
+        /// first mapped at 40, PS3.3 C.11.2.1.1, 40 takes the first entry,
+        /// 240 is above the last mapped value 41 and takes the last, and
+        /// -160 is below 40 and takes the first. `round(v * 255 / 255) = v`.
+        #[test]
+        fn a_voi_lut_belongs_to_its_frame_across_commits_and_resident_shows() {
+            const WINDOWED: [u8; 4] = [128, 128, 255, 0];
+            const TABLE_A: [u8; 4] = [10, 10, 20, 10];
+            const TABLE_B: [u8; 4] = [30, 30, 60, 30];
+            const WINDOW: (u32, u32) = (0x4220_0000, 0x43c8_0000);
+            let (mut session, epoch) = cached_session(&[key(5, 0), key(5, 1)]);
+            with_budget(&mut session, 1 << 22);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            apply_grey_window(&mut session);
+            let frame = [40.0, 40.0, 240.0, -160.0];
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &frame);
+            assert_eq!(
+                accept_voi_at(&mut session, 0, epoch, CONTENTS[0], [10.0, 20.0]),
+                Ok(1)
+            );
+            assert_eq!(drawn_grey_bytes(&mut session), TABLE_A);
+
+            // B without a table, committed with no worker message, draws
+            // through the window and never through A's table.
+            scroll(&mut session, 1);
+            commit_at(&mut session, 1, epoch, CONTENTS[1], 2, 2, &frame);
+            assert!(!has_voi_lut(&session));
+            assert_eq!(drawn_grey_bytes(&mut session), WINDOWED);
+
+            // A resident show of A restores A's own table with no message,
+            // and a show of B drops it again.
+            scroll(&mut session, -1);
+            assert_eq!(session.show_resident(0, epoch, CONTENTS[0], 2, 2), Ok(1));
+            assert_eq!(drawn_grey_bytes(&mut session), TABLE_A);
+            scroll(&mut session, 1);
+            assert_eq!(session.show_resident(1, epoch, CONTENTS[1], 2, 2), Ok(1));
+            assert_eq!(drawn_grey_bytes(&mut session), WINDOWED);
+
+            // B's own table, then a show of A replaces B's table with A's
+            // and keeps the window from before either table.
+            assert_eq!(
+                accept_voi_at(&mut session, 1, epoch, CONTENTS[1], [30.0, 60.0]),
+                Ok(1)
+            );
+            assert_eq!(drawn_grey_bytes(&mut session), TABLE_B);
+            scroll(&mut session, -1);
+            assert_eq!(session.show_resident(0, epoch, CONTENTS[0], 2, 2), Ok(1));
+            assert_eq!(drawn_grey_bytes(&mut session), TABLE_A);
+            assert_eq!(
+                session.accept_voi_lut(0, 0, false, 0, epoch, CONTENTS[0]),
+                Ok(1)
+            );
+            let window = super::state_window(&session);
+            assert_eq!(
+                (window.0, window.1),
+                WINDOW,
+                "the window before both tables"
+            );
+            assert_eq!(drawn_grey_bytes(&mut session), WINDOWED);
+
+            // `enable 0` also dropped A's kept table, while B keeps its own.
+            scroll(&mut session, 1);
+            assert_eq!(session.show_resident(1, epoch, CONTENTS[1], 2, 2), Ok(1));
+            assert_eq!(drawn_grey_bytes(&mut session), TABLE_B);
+            scroll(&mut session, -1);
+            assert_eq!(session.show_resident(0, epoch, CONTENTS[0], 2, 2), Ok(1));
+            assert_eq!(drawn_grey_bytes(&mut session), WINDOWED);
+
+            // A selection change clears the source, so the commit that can
+            // meet an installed table is a new commit at the same index,
+            // the reviewer's case: it draws through the window, never
+            // through the earlier frame's 10, 10, 20, 10.
+            assert_eq!(
+                accept_voi_at(&mut session, 0, epoch, CONTENTS[0], [10.0, 20.0]),
+                Ok(1)
+            );
+            commit_at(&mut session, 0, epoch, CONTENTS[2], 2, 2, &frame);
+            assert!(!has_voi_lut(&session));
+            assert_eq!(drawn_grey_bytes(&mut session), WINDOWED);
+
+            // A second table for the displayed frame replaces the first and
+            // keeps the window from before both.
+            assert_eq!(
+                accept_voi_at(&mut session, 0, epoch, CONTENTS[2], [10.0, 20.0]),
+                Ok(1)
+            );
+            assert_eq!(
+                accept_voi_at(&mut session, 0, epoch, CONTENTS[2], [50.0, 70.0]),
+                Ok(1)
+            );
+            assert_eq!(drawn_grey_bytes(&mut session), [50, 50, 70, 50]);
+            assert_eq!(
+                session.accept_voi_lut(0, 0, false, 0, epoch, CONTENTS[2]),
+                Ok(1)
+            );
+            let window = super::state_window(&session);
+            assert_eq!(
+                (window.0, window.1),
+                WINDOW,
+                "the window before both tables"
+            );
+        }
+
+        /// F-300 review pass 1, S1. A source clear drops the table with the
+        /// frame it belonged to, and a snapshot restore without a table
+        /// forgets the window kept under the earlier one.
+        #[test]
+        fn a_source_clear_and_a_snapshot_restore_forget_the_table() {
+            const WINDOW: (u32, u32) = (0x4220_0000, 0x43c8_0000);
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            apply_grey_window(&mut session);
+            let frame = [40.0, 40.0, 240.0, -160.0];
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &frame);
+            assert_eq!(
+                accept_voi_at(&mut session, 0, epoch, CONTENTS[0], [10.0, 20.0]),
+                Ok(1)
+            );
+            let epoch = install_stack(&mut session, &[key(6, 0)]);
+            assert!(!has_voi_lut(&session), "the clear dropped the table");
+            let window = super::state_window(&session);
+            assert_eq!((window.0, window.1), WINDOW);
+
+            // A snapshot of the window centre 100 width 50, restored while
+            // a table keeps 40 and 400 under it. The next table keeps the
+            // restored window, so `enable 0` brings back 100 and 50.
+            assert_ne!(set_window_batch(&mut session, 100.0, 50.0), 0);
+            let snapshot = session.snapshot();
+            assert!(!snapshot.is_empty());
+            apply_grey_window(&mut session);
+            commit_at(&mut session, 0, epoch, CONTENTS[1], 2, 2, &frame);
+            assert_eq!(
+                accept_voi_at(&mut session, 0, epoch, CONTENTS[1], [10.0, 20.0]),
+                Ok(1)
+            );
+            assert_eq!(session.restore_snapshot(&snapshot), 0);
+            assert!(!has_voi_lut(&session));
+            assert_eq!(
+                accept_voi_at(&mut session, 0, epoch, CONTENTS[1], [10.0, 20.0]),
+                Ok(1)
+            );
+            assert_eq!(
+                session.accept_voi_lut(0, 0, false, 0, epoch, CONTENTS[1]),
+                Ok(1)
+            );
+            let window = super::state_window(&session);
+            assert_eq!(
+                (window.0, window.1),
+                (100.0_f32.to_bits(), 50.0_f32.to_bits()),
+                "the restored window, not the one kept before the restore"
+            );
+        }
+
+        /// F-300 review pass 2, D1, the reviewer's sequence. A snapshot taken
+        /// over A's table records A. Restored while A is displayed, after
+        /// `enable 0`, it reinstalls A's table bound to A, so every later
+        /// commit, show and `enable 0` treats it as A's. Bytes as in
+        /// [`a_voi_lut_belongs_to_its_frame_across_commits_and_resident_shows`].
+        #[test]
+        fn a_snapshot_table_is_bound_to_the_frame_it_was_captured_on() {
+            const WINDOWED: [u8; 4] = [128, 128, 255, 0];
+            const TABLE_A: [u8; 4] = [10, 10, 20, 10];
+            let (mut session, epoch) = cached_session(&[key(5, 0), key(5, 1)]);
+            with_budget(&mut session, 1 << 22);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            apply_grey_window(&mut session);
+            let frame = [40.0, 40.0, 240.0, -160.0];
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &frame);
+            assert_eq!(
+                accept_voi_at(&mut session, 0, epoch, CONTENTS[0], [10.0, 20.0]),
+                Ok(1)
+            );
+            let snapshot = session.snapshot();
+            assert!(!snapshot.is_empty());
+            assert_eq!(
+                session.accept_voi_lut(0, 0, false, 0, epoch, CONTENTS[0]),
+                Ok(1)
+            );
+            assert_eq!(drawn_grey_bytes(&mut session), WINDOWED);
+            assert_eq!(session.restore_snapshot(&snapshot), 0);
+            assert_eq!(drawn_grey_bytes(&mut session), TABLE_A);
+
+            // The restored table is A's: a show of A after B brings it back.
+            scroll(&mut session, 1);
+            commit_at(&mut session, 1, epoch, CONTENTS[1], 2, 2, &frame);
+            assert_eq!(drawn_grey_bytes(&mut session), WINDOWED);
+            scroll(&mut session, -1);
+            assert_eq!(session.show_resident(0, epoch, CONTENTS[0], 2, 2), Ok(1));
+            assert_eq!(drawn_grey_bytes(&mut session), TABLE_A);
+
+            // A new commit at the same index drops it, and `enable 0` then
+            // drops nothing and says so truthfully.
+            commit_at(&mut session, 0, epoch, CONTENTS[2], 2, 2, &frame);
+            assert!(!has_voi_lut(&session));
+            assert_eq!(drawn_grey_bytes(&mut session), WINDOWED);
+            assert_eq!(
+                session.accept_voi_lut(0, 0, false, 0, epoch, CONTENTS[2]),
+                Ok(1)
+            );
+            scroll(&mut session, 1);
+            commit_at(&mut session, 1, epoch, CONTENTS[3], 2, 2, &frame);
+            assert_eq!(drawn_grey_bytes(&mut session), WINDOWED);
+            scroll(&mut session, -1);
+            assert_eq!(session.show_resident(0, epoch, CONTENTS[2], 2, 2), Ok(1));
+            assert_eq!(drawn_grey_bytes(&mut session), WINDOWED);
+        }
+
+        /// F-300 review pass 2, D1. A snapshot of A's table restored while B
+        /// is displayed with its own table never installs A's table on B: it
+        /// is stripped and the window kept under it, centre 40 width 400,
+        /// takes its place.
+        #[test]
+        fn a_snapshot_table_restored_on_another_frame_is_stripped() {
+            const WINDOWED: [u8; 4] = [128, 128, 255, 0];
+            const WINDOW: (u32, u32) = (0x4220_0000, 0x43c8_0000);
+            let (mut session, epoch) = cached_session(&[key(5, 0), key(5, 1)]);
+            with_budget(&mut session, 1 << 22);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            apply_grey_window(&mut session);
+            let frame = [40.0, 40.0, 240.0, -160.0];
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &frame);
+            assert_eq!(
+                accept_voi_at(&mut session, 0, epoch, CONTENTS[0], [10.0, 20.0]),
+                Ok(1)
+            );
+            let snapshot = session.snapshot();
+            scroll(&mut session, 1);
+            commit_at(&mut session, 1, epoch, CONTENTS[1], 2, 2, &frame);
+            assert_eq!(
+                accept_voi_at(&mut session, 1, epoch, CONTENTS[1], [30.0, 60.0]),
+                Ok(1)
+            );
+            assert_eq!(drawn_grey_bytes(&mut session), [30, 30, 60, 30]);
+            assert_eq!(session.restore_snapshot(&snapshot), 0);
+            assert!(!has_voi_lut(&session));
+            let window = super::state_window(&session);
+            assert_eq!((window.0, window.1), WINDOW);
+            assert_eq!(drawn_grey_bytes(&mut session), WINDOWED);
+            // B keeps its own table on its entry, and nothing is left for
+            // `enable 0` to drop.
+            assert_eq!(
+                session.accept_voi_lut(0, 0, false, 1, epoch, CONTENTS[1]),
+                Ok(1)
+            );
+            assert!(!has_voi_lut(&session));
+        }
+
+        /// A content identity above 2^53, 0xF000_0000_0000_0001 =
+        /// 17,293,822,569,102,704,641, which a JavaScript number cannot hold.
+        const WIDE_CONTENT: u64 = 0xF000_0000_0000_0001;
+
+        /// F-300 review pass 3, D1. The bytes `session.snapshot()` writes over
+        /// an installed table are the checked-in fixture the TypeScript
+        /// reader parses, `packages/core/src/snapshot-voi-binding.fixture.json`,
+        /// with the binding's content as the decimal string
+        /// "17293822569102704641". Restoring them on the same frame
+        /// reinstalls the table.
+        #[test]
+        fn the_bound_snapshot_bytes_are_the_typescript_fixture() {
+            const FIXTURE: &[u8] =
+                include_bytes!("../../../packages/core/src/snapshot-voi-binding.fixture.json");
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            with_budget(&mut session, 1 << 22);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            apply_grey_window(&mut session);
+            let frame = [40.0, 40.0, 240.0, -160.0];
+            commit_at(&mut session, 0, epoch, WIDE_CONTENT, 2, 2, &frame);
+            assert_eq!(
+                accept_voi_at(&mut session, 0, epoch, WIDE_CONTENT, [10.0, 20.0]),
+                Ok(1)
+            );
+            let snapshot = session.snapshot();
+            if std::env::var_os("OCELLI_PRINT_SNAPSHOT_FIXTURE").is_some() {
+                println!("{}", String::from_utf8_lossy(&snapshot));
+            }
+            assert_eq!(
+                snapshot.as_slice(),
+                FIXTURE.strip_suffix(b"\n").unwrap_or(FIXTURE)
+            );
+            let text = String::from_utf8_lossy(&snapshot);
+            assert!(text.contains("\"content\":\"17293822569102704641\""));
+            assert_eq!(
+                session.accept_voi_lut(0, 0, false, 0, epoch, WIDE_CONTENT),
+                Ok(1)
+            );
+            assert_eq!(session.restore_snapshot(FIXTURE), 0);
+            assert_eq!(drawn_grey_bytes(&mut session), [10, 10, 20, 10]);
+        }
+
+        /// A session showing A with table `[10, 20]` and its snapshot.
+        fn snapshot_over_a(keys: &[FrameKey]) -> (Session, u32, Vec<u8>) {
+            let (mut session, epoch) = cached_session(keys);
+            with_budget(&mut session, 1 << 22);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            apply_grey_window(&mut session);
+            commit_at(
+                &mut session,
+                0,
+                epoch,
+                CONTENTS[0],
+                2,
+                2,
+                &[40.0, 40.0, 240.0, -160.0],
+            );
+            assert_eq!(
+                accept_voi_at(&mut session, 0, epoch, CONTENTS[0], [10.0, 20.0]),
+                Ok(1)
+            );
+            let snapshot = session.snapshot();
+            assert!(!snapshot.is_empty());
+            (session, epoch, snapshot)
+        }
+
+        /// F-300 review pass 3, S2. The binding names index, epoch AND
+        /// content. A new commit at the same index and epoch with other
+        /// content is another frame, so the restore strips A's table.
+        #[test]
+        fn a_snapshot_table_is_stripped_on_new_content_at_the_same_index() {
+            let (mut session, epoch, snapshot) = snapshot_over_a(&[key(5, 0)]);
+            commit_at(
+                &mut session,
+                0,
+                epoch,
+                CONTENTS[2],
+                2,
+                2,
+                &[40.0, 40.0, 240.0, -160.0],
+            );
+            assert_eq!(session.restore_snapshot(&snapshot), 0);
+            assert!(!has_voi_lut(&session));
+            assert_eq!(drawn_grey_bytes(&mut session), [128, 128, 255, 0]);
+        }
+
+        /// F-300 review pass 3, S2. The same key and content committed again
+        /// under a new stack epoch is a new commit, so the restore strips.
+        #[test]
+        fn a_snapshot_table_is_stripped_under_a_new_stack_epoch() {
+            let (mut session, epoch, snapshot) = snapshot_over_a(&[key(5, 0)]);
+            let restacked = install_stack(&mut session, &[key(5, 0)]);
+            assert_ne!(restacked, epoch);
+            apply_grey_window(&mut session);
+            commit_at(
+                &mut session,
+                0,
+                restacked,
+                CONTENTS[0],
+                2,
+                2,
+                &[40.0, 40.0, 240.0, -160.0],
+            );
+            assert_eq!(session.restore_snapshot(&snapshot), 0);
+            assert!(!has_voi_lut(&session));
+            assert_eq!(drawn_grey_bytes(&mut session), [128, 128, 255, 0]);
+        }
+
+        /// F-300 review pass 3, S2. A version 1 record carrying a table and
+        /// no binding, legacy or hand-made, names no frame, so the session
+        /// strips it to the window on screen and never installs it.
+        #[test]
+        fn an_unbound_version_one_table_is_stripped_at_the_session() {
+            let (mut session, _epoch, snapshot) = snapshot_over_a(&[key(5, 0)]);
+            let text = String::from_utf8_lossy(&snapshot).into_owned();
+            let cut = text.find(",\"voiBinding\":");
+            assert!(cut.is_some());
+            let unbound = format!("{}}}", text.get(..cut.unwrap_or(0)).unwrap_or(""));
+            assert_eq!(
+                session.accept_voi_lut(0, 0, false, 0, session_epoch(&session), CONTENTS[0]),
+                Ok(1)
+            );
+            assert_eq!(session.restore_snapshot(unbound.as_bytes()), 0);
+            assert!(!has_voi_lut(&session));
+            let window = super::state_window(&session);
+            assert_eq!((window.0, window.1), (0x4220_0000, 0x43c8_0000));
+        }
+
+        fn session_epoch(session: &Session) -> u32 {
+            session.stack_epoch
         }
     }
 
