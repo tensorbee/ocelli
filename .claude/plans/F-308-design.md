@@ -137,12 +137,13 @@ release policy and migration architecture.
 ## User-facing documentation impact
 
 Write the `v0.1.0` changelog section and document the observed cine
-limitation in the migration guide.
+limitation in the migration guide. The README and viewer Use book describe
+npm installation and the local tarball path.
 
 ## Open questions
 
-None for implementation preparation. The operator directed the run to
-continue toward close readiness. Publication requires the operator's
-separate invocation and final go after preflight. If release cannot finish
-within the run, a carry requires the operator to explicitly park F-308
-before consolidated sprint review. Record the actual disposition.
+F-308 remains in S53. The operator approved equipped verification and
+independent review of the release candidate while publication is open.
+Publication requires the separate release invocation and explicit go after
+preflight. Sprint closure evidence is rerun after publication and completion
+metadata.

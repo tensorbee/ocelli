@@ -6,6 +6,65 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ## Unreleased
 
+## v0.1.0
+
+### Highlights
+
+Ocelli 0.1.0 is the first npm release of the embeddable 2D DICOM stack
+viewer. The viewer draws into an element you provide and opens Part 10
+frames from URLs. A synthetic dicom-tools-demo trial covered linked
+viewers, frame selection, session clearing, and application-owned mask
+and report overlays. The migration guide maps the API from
+cornerstone-core 2.6.1 and cornerstoneWADOImageLoader 4.1.5.
+
+### Added
+
+- The npm release includes matching 0.1.0 versions of `@ocelli/wasm`,
+  `@ocelli/core` and `@ocelli/react`.
+- Core exports stack views, a shared decode pool, frame facts, cache
+  controls, and display updates for window, invert, zoom and pan.
+- Core and React expose the presented image-to-element mapping so
+  applications can place and hit-test their own overlays.
+
+### Known limitations
+
+- The oracle compared the native Ocelli candidate against cornerstone3D
+  5.8.2. All 71 judged monochrome stack views and three reformat views
+  passed, with every compared pixel within one 8-bit display code. The largest absolute
+  signed mean difference in the informative region was 0.00132 display
+  codes. The report had 59 unmeasured views and 21 unsupported source
+  rows. Colour and ultrasound have no qualified perceptual threshold in
+  this comparison.
+  See [the comparator scope](https://github.com/tensorbee/ocelli/blob/v0.1.0/docs/lld/comparator.md).
+- In a synthetic dual-view cine run on an Apple M4 Max with background
+  activity, the packaged viewer presented 15 frames per second per view
+  at device pixel ratio 2. With four-frame prefetch, cold-cache p95
+  show-to-presented latency was 42.4 to 46.2 ms. The 30 fps target and the idle-host
+  comparison with the incumbent remain follow-up work.
+  See [the migration guide](https://github.com/tensorbee/ocelli/blob/v0.1.0/docs/guides/legacy-cornerstone.md).
+- The packaged stack viewer uses a CPU raster and a dedicated render
+  worker and offscreen canvas per view. Views share a decode pool.
+  A browser without `OffscreenCanvas` cannot draw this route.
+- The stack viewer follows the file's declared DICOM VOI function.
+  The default of LINEAR for a file window can differ from the legacy
+  viewer's LINEAR_EXACT display. With a VOI LUT installed, manual
+  windowing reports `voi-lut-active`. Palette lookup uses stored values.
+- The packaged stack preserves displayed colour under window changes.
+  CPU decoding can apply supported matrix and tone-curve ICC profiles.
+  Unsupported profiles remain unapplied, and ICC on the GPU route is
+  unavailable.
+- The migrated stack route expects complete Part 10 instances and cannot
+  decode Float Pixel Data or Double Float Pixel Data on that route.
+  A frame selector identifies a frame within the complete instance.
+- The supported image routes skip Modality LUT Sequences for XA, XRF,
+  Enhanced XA and Enhanced XRF. Compared with cornerstone-core 2.6.1,
+  standard XRF and Enhanced XA also skip the sequence in Ocelli.
+- The 0.x API carries no stability promise. crates.io publication is
+  deferred. The npm wasm package contains the render and decode modules
+  and third-party notices.
+
+## Development history before 0.1.0
+
 Repository bootstrap. Nothing is published.
 
 ### Added

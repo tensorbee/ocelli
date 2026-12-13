@@ -6986,7 +6986,7 @@
       "phase": "P1",
       "epic": "E17 Migration & rollout",
       "epic_key": "E17",
-      "story": "Restore 30 fps dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on the idle Mac",
+      "story": "Reach 30 fps in dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on the idle Mac",
       "sprint": "S53.1",
       "weeks": 3,
       "layer": "All",

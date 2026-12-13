@@ -8,7 +8,7 @@
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
 | F-307 | E17.14 | Trial port of dicom-tools-demo onto Ocelli | All | 4w | done |
-| F-308 | E19.17 | Publish the first npm release | Build | 1w | pending |
+| F-308 | E19.17 | Publish the first npm release | Build | 1w | in-progress |
 | F-319 | E38.87 | Run the decode-worker integration suite in the test gate | Build | 1w | done |
 | F-320 | E38.88 | Share the registered video source option keys with loadVideo | TS | 1w | done |
 | F-321 | E38.89 | Require native video evidence when a sprint changes native video code | Build | 1w | done |

@@ -896,11 +896,11 @@ _S53.1 to S53.1, 1 stories, 3 engineer-weeks._
 
 #### Sprint S53.1
 
-**Goal**: Restore 30 fps dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on the idle Mac.
+**Goal**: Reach 30 fps in dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on the idle Mac.
 
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
-| F-322 | E17.16 | Restore 30 fps dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on the idle Mac | All | 3w |
+| F-322 | E17.16 | Reach 30 fps in dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on the idle Mac | All | 3w |
 
 #### Sprint S54
 
