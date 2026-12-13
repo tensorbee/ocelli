@@ -16,7 +16,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { COMMAND_ID } from "./generated.js";
 import { DicomwebClient, DicomwebError } from "./dicomweb.js";
 import type { DicomwebCacheMode } from "./dicomweb.js";
+import { loadVideo } from "./index.js";
 import { OcelliError } from "./ocelli-error.js";
+import * as optionsRegistry from "./options.js";
 import {
   VIDEO_DICOMWEB_ENVELOPE_MAGIC,
   VIDEO_DICOMWEB_ENVELOPE_VERSION,
@@ -28,7 +30,6 @@ import {
   VideoControlRefused,
   VideoError,
   VideoSource,
-  loadVideo,
   readMetadata,
 } from "./video.js";
 import type { VideoPresentationChoice } from "./video.js";
@@ -2323,19 +2324,27 @@ it("terminates an owned worker whose geometry setup throws, and never terminates
     });
   });
 
-  it("starts an MPEG-2 stream with the mpeg2 module URL the caller supplied", async () => {
-    await withStubbedWorker(null, async (created) => {
-      const { canvas } = canvasSpy();
-      await loadVideo({
+  it("uses the registered options for an MPEG-2 stream and starts the supplied module", async () => {
+    const { canvas } = canvasSpy();
+    const supplied = new FakeWorker();
+    const guard = vi.spyOn(optionsRegistry, "refuseUnknownOptions");
+    try {
+      const video = await loadVideo({
         canvas,
         moduleUrl: "/wasm/ocelli_wasm.js",
         mpeg2ModuleUrl: "/wasm/mpeg2/ocelli_wasm.js",
         stream: { uid: "1.2.840.10008.1.2.4.100", bitsStored: 8, bytes: new Uint8Array([1, 2, 3]) },
+        worker: () => supplied as unknown as Worker,
       });
-      expect(created).toHaveLength(1);
-      const start = created[0]?.requests.find((request) => request.type === "start");
-      expect(start).toMatchObject({ type: "start", moduleUrl: "/wasm/mpeg2/ocelli_wasm.js" });
-    });
+      video.close();
+
+      expect(supplied.requests[0]).toMatchObject({ type: "start", moduleUrl: "/wasm/mpeg2/ocelli_wasm.js" });
+      expect(worker_requests_of(supplied, "open")).toMatchObject([{ input: { kind: "stream" } }]);
+      const check = guard.mock.calls.find(([owner]) => owner === "VideoSourceOptions");
+      expect(check?.[2]).toBe(optionsRegistry.OPTION_KEY_LISTS.VideoSourceOptions);
+    } finally {
+      guard.mockRestore();
+    }
   });
 
   it("keeps accepting a second MPEG-2 stream on a source the load started on the mpeg2 module", async () => {
@@ -4789,6 +4798,34 @@ describe("loadVideo's initial dicomweb input, one reservation across startup and
       };
     };
   }
+
+  it.each(["zzUnknown", Symbol("zzUnknown")])(
+    "refuses unknown own option %s before startup and accepts the corrected load",
+    async (unknownKey) => {
+      const { canvas, transfers } = countedCanvas();
+      const supplied = new FakeWorker();
+      const worker = vi.fn(() => supplied as unknown as Worker);
+      const fetcher = new ControlledFetch();
+      fetcher.next(uriResponse(PART10));
+      const options = DICOMWEB_LOAD(canvas, { fetch: fetcher.impl }, { worker });
+
+      await expect(loadVideo({ ...options, [unknownKey]: true })).rejects.toMatchObject({
+        name: "OcelliError",
+        code: "UnknownOption",
+        option: String(unknownKey),
+      });
+      expect(transfers()).toBe(0);
+      expect(worker).not.toHaveBeenCalled();
+      expect(fetcher.calls).toHaveLength(0);
+
+      const video = await loadVideo(options);
+      video.close();
+      expect(transfers()).toBe(1);
+      expect(worker).toHaveBeenCalledTimes(1);
+      expect(fetcher.calls).toHaveLength(1);
+      expect(dicomwebOpens(supplied)).toHaveLength(1);
+    },
+  );
 
   it("loads the initial video from WADO-URI and posts the envelope under the pre-ready reservation", async () => {
     await withStubbedWorker(null, async (created) => {
