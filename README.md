@@ -151,6 +151,12 @@ change, call `release()` on each view you hold and `releaseBodies()` on the
 pool before the new study's first `show`. `releaseFrame(index)` drops one
 frame. Neither blanks the frame on screen.
 
+For cine, prefetch the next four frames. A show for an in-flight
+prefetch waits for that frame. On one Linux workstation the packaged
+viewer sustained 29.9 to 30 fps per view on synthetic CT/CT and CT/PT
+stacks at DPR 2. See the [dual-view measurements](docs/lld/benchmarks.md#s531-measurements)
+for the workload and equal-resolution comparison with Cornerstone.
+
 To draw your own shapes over a stack view, read its pixel map, which says
 where the drawn image sits in the element, and redraw when `onView` calls
 you. This puts a rectangle around the image, in image pixels:

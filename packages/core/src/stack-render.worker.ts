@@ -18,6 +18,7 @@
  *   connect    { kind, portId, ports, slot? }          one port per decode worker
  *   disconnect { kind, portId }
  *   request    { kind, portId, generation, index, epoch }  the view's newest intent
+ *   supersede  { kind }                                retire demand before a prefetch join
  *   failed     { kind, portId, generation, id, code }  a request the pool failed
  *   bind       { kind, id, canvas, width, height, dpr, budget? } once
  *   stack      { kind, id, keys }                      writeStack, a new epoch
@@ -1227,6 +1228,12 @@ async function dispatch(data: unknown): Promise<void> {
         return;
       case "request":
         onRequest(message);
+        return;
+      case "supersede":
+        exactKeys(message, ["kind"]);
+        // Preserve the generation fence, including for an old frame that
+        // has not yet reached its port. Cache-only deliveries bypass it.
+        for (const wanted of latest.values()) wanted.live = false;
         return;
       case "failed":
         enqueue(() => onFailed(message));

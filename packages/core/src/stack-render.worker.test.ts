@@ -539,6 +539,25 @@ describe("F-300 review pass 1 D3, only a port's newest request presents", () => 
     expect((await reply("presented", 3)).ok).toBe(true);
   });
 
+  it("superseding a demand leaves a concurrent prefetch admissible", async () => {
+    const fake = fakeRender();
+    const { send, decodePort, epoch } = await boot(fake, 5);
+    const port = decodePort();
+    const cached = frameMessage(1, 4, epoch, 0x14n);
+    cached.message.prefetch = true;
+    const pending = frameMessage(2, 2, epoch, 0x12n);
+    intend(port, pending);
+    send({ kind: "supersede" });
+    port.postMessage(pending.message, pending.transfer);
+    expect((await reply("presented", 2)).code).toBe("stale");
+    port.postMessage(cached.message, cached.transfer);
+    expect((await reply("cached", 1)).ok).toBe(true);
+    expect(names(fake)).not.toContain("publishCpuCanvas");
+    send({ kind: "show", id: 3, index: 4 });
+    expect((await reply("shown", 3)).resident).toBe(true);
+    expect(names(fake).filter((n) => n === "publishCpuCanvas")).toHaveLength(1);
+  });
+
   it("drops a pending request's frame once a resident show superseded it", async () => {
     const fake = fakeRender();
     const { send, decodePort, epoch } = await boot(fake, 3);

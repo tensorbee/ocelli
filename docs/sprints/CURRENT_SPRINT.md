@@ -7,15 +7,15 @@
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-322 | E17.16 | Reach 30 fps in dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on an idle equipped Linux workstation | All | 3w | pending |
+| F-322 | E17.16 | Reach 30 fps in dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on an idle equipped Linux workstation | All | 3w | done |
 
 `python3 scripts/sprint_workflow.py status` reports the current workflow state.
 `BACKLOG.md` carries the full story and its dependencies.
 
-## First step, check and install tools
+## Reproducing the workstation setup
 
-On the Linux workstation, complete this preflight before F-322 design or
-measurement.
+On the Linux workstation, complete this preflight before repeating the
+measurements.
 
 1. Follow the Linux prerequisites in [Developer setup](../DEVELOPER_SETUP.md).
    Check Git and the repository hooks, the pinned Rust toolchain and WASM
@@ -54,7 +54,11 @@ remain recorded in this file at tag `s53`.
 
 ## Dependency order
 
-F-301 and F-307 are done. F-322 is ready for design.
+F-301 and F-307 are done. F-322 reached 29.9 to 30 fps per packaged view
+and 30 to 30.1 fps in the original migration app with the candidate assets.
+The [measurements](../lld/benchmarks.md) separate the matched 512 by 512
+comparison from native DPR 2. Cornerstone still uses less CPU and memory
+during playback and opens a fresh study faster.
 
 ## The defect class this sprint is exposed to
 

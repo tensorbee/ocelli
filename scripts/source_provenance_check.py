@@ -51,6 +51,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -422,8 +423,15 @@ def main() -> int:
         print("FAIL: source-provenance inventory is unavailable")
         return 1
     problems = list(unread)
-    problems.extend(problem for rel, text in files
-                    for problem in check_text(rel, text))
+    if args.staged or not files:
+        findings = [check_text(rel, text) for rel, text in files]
+    else:
+        # Full scans spend most of their time matching patterns. Map the
+        # same in-memory snapshot in inventory order, including all hits.
+        names, contents = zip(*files)
+        with ProcessPoolExecutor(max_workers=3) as pool:
+            findings = list(pool.map(check_text, names, contents, chunksize=8))
+    problems.extend(problem for hits in findings for problem in hits)
 
     if problems:
         print("FAIL: source-provenance policy violated "

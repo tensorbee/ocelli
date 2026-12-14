@@ -397,7 +397,17 @@ impl CpuRaster {
         if let Some(done) = gated {
             return Ok(done);
         }
-        let map = index_map(view, source)?;
+        let (map, aligned) = view
+            .canvas_to_index_with_axis_alignment(source[0], source[1])
+            .map_err(|CoordinateError::Singular| RasterError::Singular)?;
+        if matches!(quality, RasterQuality::Settled { .. })
+            && self.interpolation == Interpolation::Nearest
+            && self.mask.is_none()
+            && aligned
+        {
+            self.expand_mono(presentation, stored, grid, &map, out)?;
+            return Ok(self.finish(target, quality));
+        }
         self.write_mono(presentation, stored, source, target, &map, out)?;
         Ok(self.finish(target, quality))
     }
@@ -856,6 +866,127 @@ impl CpuRaster {
             return Err(RasterError::Extent);
         };
         map_colour(transform, window, stored, destination, columns)
+    }
+
+    // With an axis-aligned inverse, each source column depends only on
+    // x and each row only on y. Use the same device centres and floor as
+    // sample_at. Reuse adjacent samples even on a cropped or panned view.
+    fn expand_mono(
+        &self,
+        presentation: &Presentation,
+        stored: &[Stored],
+        grid: RasterGrid,
+        map: &Transform<Canvas, Index>,
+        out: &mut [u8],
+    ) -> Result<(), RasterError> {
+        let table = match presentation.colormap() {
+            Colormap::Grey => &self.grey,
+            Colormap::Stops => &self.stops,
+        };
+        let chain = presentation.chain();
+        let ramp = crate::colour::linear_byte_ramp(chain);
+        let [width, height] = grid.target;
+        let stride = usize::try_from(width).map_err(|_| RasterError::Extent)?;
+        let (pixels, _) = out.as_chunks_mut::<4>();
+        // No table survives the draw. Only exact unsigned 12-bit samples
+        // can index it. Alpha zero denotes an empty entry.
+        let mut cache = [[0_u8; 4]; 4096];
+        let mut shade = |sample: &Stored| {
+            let resolve = || rgba_of_preset(table, chain, std::slice::from_ref(sample), 0, ramp);
+            let value = f64::from(sample.0);
+            if let Some(code) = texel_of(value, 4096)
+                && f64::from(code).to_bits() == value.to_bits()
+                && let Ok(index) = usize::try_from(code)
+                && let Some(entry) = cache.get_mut(index)
+            {
+                if entry[3] == 0 {
+                    *entry = resolve()?;
+                }
+                Ok(*entry)
+            } else {
+                resolve()
+            }
+        };
+        // Bound column scratch independently of the viewport. A u32::MAX
+        // column is outside even the widest representable source.
+        let mut columns = [u32::MAX; 1024];
+        for left in (0..stride).step_by(columns.len()) {
+            let count = columns.len().min(stride - left);
+            let tile = columns.get_mut(..count).ok_or(RasterError::Extent)?;
+            for (at, column) in tile.iter_mut().enumerate() {
+                let x = u32::try_from(left + at).map_err(|_| RasterError::Extent)?;
+                let css = css_of(x, width, width, self.dpr)?;
+                let point = map.apply(Pt::new(css, 0.0, 0.0));
+                *column =
+                    texel_of(point.x + INDEX_TO_IMAGE_CENTRE, grid.source[0]).unwrap_or(u32::MAX);
+            }
+            // A contiguous source span can be zipped directly with the
+            // destination, without a bounds check or run search per sample.
+            let repeat = tile.chunk_by(|a, b| a == b).next().map_or(1, <[u32]>::len);
+            let contiguous = tile
+                .first()
+                .copied()
+                .filter(|&first| {
+                    first != u32::MAX
+                        && count.is_multiple_of(repeat)
+                        && tile.iter().enumerate().all(|(i, &x)| {
+                            x != u32::MAX
+                                && x.checked_sub(first).and_then(|n| usize::try_from(n).ok())
+                                    == Some(i / repeat)
+                        })
+                })
+                .and_then(|x| usize::try_from(x).ok());
+            let mut previous = None;
+            for (y, row) in (0..height).zip(pixels.chunks_exact_mut(stride)) {
+                let segment = row.get_mut(left..left + count).ok_or(RasterError::Extent)?;
+                let css = css_of(y, height, height, self.dpr)?;
+                let point = map.apply(Pt::new(0.0, css, 0.0));
+                let Some(source_y) = texel_of(point.y + INDEX_TO_IMAGE_CENTRE, grid.source[1])
+                else {
+                    segment.fill(OPAQUE_BLACK);
+                    continue;
+                };
+                if let Some((last, bytes)) = previous
+                    && last == source_y
+                {
+                    segment.copy_from_slice(bytes);
+                    continue;
+                }
+                let start = pixel_index(0, source_y, grid.source[0])?;
+                if let Some(first) = contiguous {
+                    let offset = start + first;
+                    let source = stored
+                        .get(offset..offset + count / repeat)
+                        .ok_or(RasterError::Length)?;
+                    if repeat == 1 {
+                        for (dest, sample) in segment.iter_mut().zip(source) {
+                            *dest = shade(sample)?;
+                        }
+                    } else {
+                        for (dest, sample) in segment.chunks_exact_mut(repeat).zip(source) {
+                            dest.fill(shade(sample)?);
+                        }
+                    }
+                    previous = Some((source_y, &segment[..]));
+                    continue;
+                }
+                let mut remaining = &mut segment[..];
+                for run in tile.chunk_by(|a, b| a == b) {
+                    let (dest, rest) = remaining.split_at_mut(run.len());
+                    remaining = rest;
+                    let rgba = match run.first().copied() {
+                        Some(u32::MAX) | None => OPAQUE_BLACK,
+                        Some(x) => {
+                            let offset = usize::try_from(x).map_err(|_| RasterError::Extent)?;
+                            shade(stored.get(start + offset).ok_or(RasterError::Length)?)?
+                        }
+                    };
+                    dest.fill(rgba);
+                }
+                previous = Some((source_y, &segment[..]));
+            }
+        }
+        Ok(())
     }
 
     fn write_mono(

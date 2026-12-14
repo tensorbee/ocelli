@@ -9487,3 +9487,44 @@ Mac-only check in headed tier C stack benchmarks. Equipped Linux and macOS
 now use the same stack driver and keep machine-specific baseline entries.
 The Linux path needs its first equipped recording. F-311 still owns Linux
 native H.264 and HEVC evidence. F-312 owns the Windows port.
+
+## F-322, Dual-view stack cine at DPR 2, completed 2026-12-13
+
+**What was built.** Settled nearest monochrome draws reuse source rows and
+sample colours when the axes are independent. Full draws exchange retained
+buffers. A stack demand shares matching prefetch work and can reuse the idle
+decoder of the displayed image. The candidate producer uses the recorded
+SwiftShader backend for
+coverage and ray arithmetic. The trial measures completed presentations,
+shared step latency, single-image loads, loading indicators and Chrome costs.
+The cycle script runs the checks and reports medians. The full provenance
+scan distributes the same file inventory across three processes.
+
+**HLD sections implemented.** Sections 12, 16 and 26 and decision D3.
+**Deviations.** D-07, D-11 and D-36 apply.
+**Crates / packages modified.** ocelli-render, ocelli-viewport, ocelli-wasm,
+@ocelli/core and tools/bench, plus ocelli-oracle.
+**Tests added.** Compare the fast path with general sampling, exercise stale
+and shared demands, and reject invalid timing, fetch and geometry evidence.
+Verify ordered provenance findings across batches.
+**Fixture provenance.** Synthetic CT and PT stacks with display expectations
+from PS3.3 C.11.2.1. The oracle uses the approved manifest and synthetic views.
+**Verification.** The feature profile, browser stack tests, WASM boundary,
+CPU canvas and oracle passed. Across three runs per case, median rates
+were 29.9 to 30 fps per packaged view and 30 to 30.1 in the trial.
+The worst packaged median p95 was 19.5 ms. Cache pressure peaked at 131072 bytes with zero worker memory
+growth between shows 100 and 200.
+The release candidate comparison produced 133 views. All 74 judged
+views passed and 59 remained unmeasured.
+**Corpus.** Pass.
+**Tier coverage.** The CPU stack route is common to A, B and C. The
+measurements cover the equipped Linux workstation with Chrome 159.
+**LLD updated.** Benchmarks, migration, render graph, comparator, guards
+and public API.
+**User-facing documentation.** README.md and the legacy Cornerstone guide
+describe the trial. The folder viewer controls and help are unchanged.
+**Deviations from the design plan.** None.
+**Notes for future sessions.** Use trial 966ff9d8. At DPR 2 the incumbent
+draws at CSS resolution. Use DPR 1 for equal backing dimensions. The
+original cold runs failed the fetch census. Cornerstone retained the
+advantage in startup time, playback CPU and total Chrome RSS.

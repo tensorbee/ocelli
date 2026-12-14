@@ -479,12 +479,11 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
   /** Facts of every frame kept in the render worker this epoch. */
   const kept = new Map<number, FrameFacts>();
   /**
-   * Prefetched indices whose fetch settled but whose `cached` reply has not
-   * arrived, with the stack generation they were sent in. The decode worker's
+   * Prefetches waiting for a render cache reply in this epoch. The decode worker's
    * `fetched` and the render worker's `cached` cross different channels, so
    * either may arrive first, and an index here counts as requested.
    */
-  const caching = new Map<number, number>();
+  const caching = new Map<number, Promise<void>>();
   let shownIndex = -1;
   let shownEpoch = 0;
   let shownFacts: FrameFacts | null = null;
@@ -872,10 +871,14 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
     return null;
   }
 
-  /** The worker this view last sent `url` to, else the next by round robin. */
+  /** Keep URL affinity first. For a manual step, reuse the idle decoder
+   * of the displayed frame before starting another WASM instance. */
   function routeShow(url: string): number {
     const preferred = affinity.get(url);
     if (preferred !== undefined) return preferred;
+    const current = entries[shownIndex];
+    const warm = current === undefined ? undefined : affinity.get(current.url);
+    if (warm !== undefined && inflight[warm] === null) return warm;
     const slot = roundRobin % Math.max(1, inflight.length);
     roundRobin = (slot + 1) % Math.max(1, inflight.length);
     return slot;
@@ -910,7 +913,7 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
   function requested(index: number): boolean {
     return (
       queue.includes(index) ||
-      caching.get(index) === generation ||
+      caching.has(index) ||
       inflight.some((flight) => flight !== null && flight.index === index && flight.generation === generation)
     );
   }
@@ -935,11 +938,7 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
       const atGeneration = generation;
       const id = nextId();
       const cached = awaitReply(id);
-      caching.set(index, atGeneration);
-      const settled = (): void => {
-        if (caching.get(index) === atGeneration) caching.delete(index);
-      };
-      cached
+      const ready = cached
         .then((reply) => {
           if (
             reply.ok === true &&
@@ -952,14 +951,18 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
           }
         })
         .catch(() => undefined)
-        .finally(settled);
+        .finally(() => {
+          if (caching.get(index) === ready) caching.delete(index);
+        });
+      caching.set(index, ready);
       // dispatchFetch never throws and its outcome never rejects, a closed
       // pool included, so this chain cannot reject.
       void dispatchFetch(slot, index, true, id).then((outcome) => {
         // A refused or aborted prefetch is never answered on the port.
         if (!outcome.ok) {
+          const settle = waiters.get(id);
           waiters.delete(id);
-          settled();
+          settle?.({ kind: "cached", ok: false });
         }
       });
     }
@@ -998,6 +1001,14 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
         if (ticket.done) return;
         const atEpoch = await ensureStack();
         if (ticket.done) return;
+        // A second fetch would abort the same port's in-flight prefetch.
+        // Join only this index. A failed admission falls through to demand.
+        const ready = caching.get(index);
+        if (ready !== undefined) {
+          await ready;
+          if (ticket.done) return;
+          if (trapped) continue;
+        }
         if (kept.has(index)) {
           const reply = await request({ kind: "show", index });
           if (ticket.done) return;
@@ -1279,7 +1290,12 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
       ) {
         return Promise.resolve({ status: "shown", index, facts: shownFacts, resident: true });
       }
+      // Joining a prefetch delays the next worker request. Retire the
+      // older demand now so its late frame cannot draw during that wait.
+      if (showing !== null && caching.has(index) && !trapped) worker?.postMessage({ kind: "supersede" });
       supersede();
+      const queued = queue.indexOf(index);
+      if (queued !== -1) queue.splice(queued, 1);
       flushPending();
       return new Promise<ShowResult>((resolve) => {
         const ticket: ShowTicket = { index, resolve, done: false };
@@ -1293,7 +1309,7 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
       const checked = indices.map((index) => checkIndex(index));
       if (!available) return;
       for (const index of checked) {
-        if (kept.has(index) || (index === shownIndex && shownEpoch === epoch) || requested(index)) continue;
+        if (showing?.index === index || kept.has(index) || (index === shownIndex && shownEpoch === epoch) || requested(index)) continue;
         queue.push(index);
       }
       if (queue.length === 0) return;

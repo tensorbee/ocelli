@@ -5,7 +5,9 @@ Expected hits come from the prefix rule, not from a run of the checker.
 """
 
 import importlib.util
+import os
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -317,6 +319,32 @@ class Negations(unittest.TestCase):
 
 
 class Tree(unittest.TestCase):
+    def test_full_scan_reports_every_hit_in_index_order(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
+            root = Path(directory)
+            script = root / "scripts" / "source_provenance_check.py"
+            script.parent.mkdir()
+            script.write_bytes((ROOT / script.name).read_bytes())
+            # Span three batches and leave clean files between the hits.
+            for i in range(21):
+                (root / f"{i:02}.md").write_text(BLOCKED if i % 3 == 0 else "clean")
+            subprocess.run(["git", "init", "-q"], cwd=root, env=env, check=True)
+            subprocess.run(["git", "add", "*.md"], cwd=root, env=env, check=True)
+
+            def scan(*args: str) -> str:
+                result = subprocess.run(["python3", str(script), *args], cwd=root, env=env,
+                                        capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                return result.stdout
+
+            full = scan()
+            self.assertEqual(full, scan("--staged"))
+            self.assertEqual([line.strip().split(":")[0] for line in full.splitlines()
+                              if ".md:1:" in line], [f"{i:02}.md" for i in range(0, 21, 3)])
+
+
     def test_the_tracked_tree_stays_clean(self) -> None:
         completed = subprocess.run(
             ["python3", "scripts/source_provenance_check.py"],

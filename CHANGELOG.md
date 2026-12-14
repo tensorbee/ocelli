@@ -6,6 +6,11 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ## Unreleased
 
+Dual-view stack playback reached 29.9 to 30.1 fps per view in the Linux CT/CT and
+CT/PT trials at DPR 2. Stepping through a stack reuses an idle decoder
+and joins matching prefetch work. The trial showed no loading flashes
+during playback. See the [timings and resource costs](docs/lld/benchmarks.md).
+
 ## v0.1.0
 
 ### Highlights

@@ -51,10 +51,6 @@ const REFERENCE_SLAB_MM: f64 = 0.05;
 /// this magnitude against the slab plane is what places the sample.
 const REFERENCE_RAY_LIMIT_MM: f64 = 1.0e6;
 
-/// Divisor for a pixel the volume quad only partly covers.
-/// A pixel whose four samples are all inside keeps its centre colour.
-const REFERENCE_COVERAGE_SAMPLES: u32 = 4;
-
 /// The same four offsets the stack raster uses, measured from the integer
 /// pixel the volume plane samples. They are not CSS pixel-centre offsets.
 const REFERENCE_COVERAGE_OFFSETS: [(f64, f64); 4] = [
@@ -146,6 +142,7 @@ struct SlabPlane {
 
 /// Float32 ray and the constant slab shift for one parallel reformat.
 struct ReferenceCamera {
+    math: super::RasterMath,
     toward_camera: [f64; 3],
     shift: f64,
     focal: [f64; 3],
@@ -313,7 +310,7 @@ fn render_stacks(
             omit(cases, id, "sidecar-absent");
             continue;
         };
-        match render_stack(&paths.corpus_root, sidecar) {
+        match render_stack(&paths.corpus_root, sidecar, super::RasterMath::stack(run)) {
             Ok((rgba, reason)) => push_prepared(prepared, cases, id, rgba, &sidecar.json, reason),
             Err(reason) => omit(cases, id, reason),
         }
@@ -326,6 +323,7 @@ fn render_volumes(
     prepared: &mut Vec<Prepared>,
     cases: &mut Vec<CurrentCase>,
 ) {
+    let math = super::RasterMath::from_renderer(run.json.pointer("/volumePage/rendering/renderer"));
     let Some(volumes) = run.json.pointer("/volumes").and_then(Value::as_array) else {
         return;
     };
@@ -360,7 +358,7 @@ fn render_volumes(
                 continue;
             }
             let result = match &built {
-                Some(Ok(built)) => render_reformat(built, sidecar),
+                Some(Ok(built)) => render_reformat(built, sidecar, math),
                 Some(Err(reason)) => Err(*reason),
                 None => Err("volume-sidecar-absent"),
             };
@@ -372,10 +370,14 @@ fn render_volumes(
     }
 }
 
-fn render_stack(corpus: &Path, sidecar: &Sidecar) -> Result<(Vec<u8>, &'static str), &'static str> {
+fn render_stack(
+    corpus: &Path,
+    sidecar: &Sidecar,
+    math: super::RasterMath,
+) -> Result<(Vec<u8>, &'static str), &'static str> {
     match emission(&sidecar.json) {
         Emission::Skip => Err("photometric-unsupported"),
-        Emission::Mono => render_mono_stack(corpus, sidecar).map(|rgba| (rgba, "mono")),
+        Emission::Mono => render_mono_stack(corpus, sidecar, math).map(|rgba| (rgba, "mono")),
         Emission::Colour => render_colour(corpus, sidecar).map(|rgba| (rgba, "colour-not-scored")),
         Emission::Palette => {
             render_colour(corpus, sidecar).map(|rgba| (rgba, "palette-not-scored"))
@@ -394,8 +396,12 @@ fn emission(sidecar: &Value) -> Emission {
     }
 }
 
-fn render_mono_stack(corpus: &Path, sidecar: &Sidecar) -> Result<Vec<u8>, &'static str> {
-    super::render_row(corpus, sidecar, None)
+fn render_mono_stack(
+    corpus: &Path,
+    sidecar: &Sidecar,
+    math: super::RasterMath,
+) -> Result<Vec<u8>, &'static str> {
+    super::render_row(corpus, sidecar, None, math)
         .map(|(rgba, _, _)| rgba)
         .map_err(stop_reason)
 }
@@ -832,10 +838,14 @@ fn decoded_slice(corpus: &Path, sidecar: &Sidecar) -> Result<DecodedFrame, &'sta
 /// `Volume::reslice_nearest` reads that plane. A ray miss is absent.
 /// A face hit reads that voxel. The displayed byte is the thin composite
 /// of the 1024 colour table. The quad blend runs after that colour.
-fn render_reformat(built: &BuiltVolume, sidecar: &Sidecar) -> Result<Vec<u8>, &'static str> {
+fn render_reformat(
+    built: &BuiltVolume,
+    sidecar: &Sidecar,
+    math: super::RasterMath,
+) -> Result<Vec<u8>, &'static str> {
     let (width, height) = sidecar.frame_size().map_err(|_| "canvas-extent")?;
     let plane = patient_plane(sidecar, width, height)?;
-    let camera = reference_camera(sidecar, &built.volume)?;
+    let camera = reference_camera(sidecar, &built.volume, math)?;
     let shifted = offset_along_normal(&plane, camera.toward_camera, camera.shift)?;
     let mut image = built
         .volume
@@ -1204,21 +1214,18 @@ fn narrow_triple(value: [f64; 3]) -> [f32; 3] {
     ]
 }
 
-/// One rounding after the sum. A float32 running sum is one ULP off on the
-/// coronal face, and that ULP is the difference between a hit and a miss.
-fn dot_rounded(row: [f32; 3], vector: [f32; 3]) -> f32 {
-    let sum = f64::from(row[0]) * f64::from(vector[0])
-        + f64::from(row[1]) * f64::from(vector[1])
-        + f64::from(row[2]) * f64::from(vector[2]);
-    f32_from_f64(sum)
-}
-
-fn mat_vec(matrix: [[f32; 3]; 3], vector: [f32; 3]) -> [f32; 3] {
-    [
-        dot_rounded(matrix[0], vector),
-        dot_rounded(matrix[1], vector),
-        dot_rounded(matrix[2], vector),
-    ]
+/// Subzero rounds each product before summation. One ULP here can
+/// move the exit of a grazing ray onto the slab entry.
+fn mat_vec(camera: &ReferenceCamera, vector: [f32; 3]) -> [f32; 3] {
+    camera.vec_vc_to_is.map(|row| {
+        if camera.math == super::RasterMath::Subzero {
+            return row[0] * vector[0] + row[1] * vector[1] + row[2] * vector[2];
+        }
+        let sum = f64::from(row[0]) * f64::from(vector[0])
+            + f64::from(row[1]) * f64::from(vector[1])
+            + f64::from(row[2]) * f64::from(vector[2]);
+        f32_from_f64(sum)
+    })
 }
 
 /// Inverse of a 3 by 3 matrix in `f64`, after the caller has narrowed and widened.
@@ -1478,7 +1485,7 @@ fn cast_ray(camera: &ReferenceCamera, point: [f64; 3]) -> Option<RayHit> {
         origin[1] - camera.origin_vc[1],
         origin[2] - camera.origin_vc[2],
     ];
-    let origin_is = mat_vec(camera.vec_vc_to_is, delta);
+    let origin_is = mat_vec(camera, delta);
     let dir_is = [
         -camera.vec_vc_to_is[0][2],
         -camera.vec_vc_to_is[1][2],
@@ -1497,7 +1504,7 @@ fn cast_ray(camera: &ReferenceCamera, point: [f64; 3]) -> Option<RayHit> {
         sample[1] - camera.origin_vc[1],
         sample[2] - camera.origin_vc[2],
     ];
-    let sample_is = mat_vec(camera.vec_vc_to_is, sample_delta);
+    let sample_is = mat_vec(camera, sample_delta);
     let texel = [
         clamp_texel(sample_is[0], camera.dims_f32[0], camera.dims[0])?,
         clamp_texel(sample_is[1], camera.dims_f32[1], camera.dims[1])?,
@@ -1521,7 +1528,11 @@ fn slab_shift(camera: &ReferenceCamera) -> Result<f64, &'static str> {
     Ok(shift)
 }
 
-fn reference_camera(sidecar: &Sidecar, volume: &Volume) -> Result<ReferenceCamera, &'static str> {
+fn reference_camera(
+    sidecar: &Sidecar,
+    volume: &Volume,
+    math: super::RasterMath,
+) -> Result<ReferenceCamera, &'static str> {
     let eye =
         super::json_triple(&sidecar.json, "/camera/position").ok_or("camera-placement-refused")?;
     let focal = super::json_triple(&sidecar.json, "/camera/focalPoint")
@@ -1546,6 +1557,7 @@ fn reference_camera(sidecar: &Sidecar, volume: &Volume) -> Result<ReferenceCamer
         f32_from_f64(f64::from(dims[2])),
     ];
     let mut camera = ReferenceCamera {
+        math,
         toward_camera,
         shift: 0.0,
         focal,
@@ -1848,13 +1860,7 @@ fn coverage_hits(x: u32, y: u32, bounds: &QuadBounds) -> u32 {
     hits
 }
 
-fn reference_coverage_byte(value: u8, hits: u32) -> u8 {
-    let scaled =
-        u32::from(value).saturating_mul(hits).saturating_add(2) / REFERENCE_COVERAGE_SAMPLES;
-    u8::try_from(scaled).unwrap_or(u8::MAX)
-}
-
-fn blend_coverage(rgba: &mut [u8], x: u32, y: u32, width: u32, hits: u32) {
+fn blend_coverage(rgba: &mut [u8], x: u32, y: u32, width: u32, hits: u32, math: super::RasterMath) {
     let covered = u32::try_from(REFERENCE_COVERAGE_OFFSETS.len()).unwrap_or(0);
     if hits == covered {
         return;
@@ -1872,9 +1878,9 @@ fn blend_coverage(rgba: &mut [u8], x: u32, y: u32, width: u32, hits: u32) {
         pixel.copy_from_slice(&[0, 0, 0, 255]);
         return;
     }
-    let red = reference_coverage_byte(pixel.first().copied().unwrap_or(0), hits);
-    let green = reference_coverage_byte(pixel.get(1).copied().unwrap_or(0), hits);
-    let blue = reference_coverage_byte(pixel.get(2).copied().unwrap_or(0), hits);
+    let red = math.coverage_byte(pixel.first().copied().unwrap_or(0), hits);
+    let green = math.coverage_byte(pixel.get(1).copied().unwrap_or(0), hits);
+    let blue = math.coverage_byte(pixel.get(2).copied().unwrap_or(0), hits);
     pixel.copy_from_slice(&[red, green, blue, 255]);
 }
 
@@ -1900,7 +1906,7 @@ fn cover_reference_quad(
         let mut x = 0_u32;
         while x < width {
             let hits = coverage_hits(x, y, &bounds);
-            blend_coverage(rgba, x, y, width, hits);
+            blend_coverage(rgba, x, y, width, hits, camera.math);
             x = x.saturating_add(1);
         }
         y = y.saturating_add(1);

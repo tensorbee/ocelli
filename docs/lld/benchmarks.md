@@ -1,7 +1,7 @@
 # The benchmark harness
 
-**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-252, F-253, F-270, F-277, F-247, F-246, F-295, F-254, F-259, F-261, F-273, F-278, F-242, F-301
-**Last updated:** 2026-12-10
+**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-252, F-253, F-270, F-277, F-247, F-246, F-295, F-254, F-259, F-261, F-273, F-278, F-242, F-301, F-322
+**Last updated:** 2026-12-13
 
 HLD `docs/hld/23-performance-rules.md` section 26 ends with a rule that names an
 instrument:
@@ -454,6 +454,249 @@ the sample. A settled offset over one device pixel fails F-305 AC6.
 `node tools/bench/src/runners/<runner>.mjs
 --diagnostic` runs the driver once headless on any host and returns
 `figure: null`.
+
+### Profiling and the application comparison, F-322
+
+Use the same equipped variables as above with release modules. Run the
+following commands separately and keep the browser in front. Choose a
+fresh output directory for each trial batch.
+
+```bash
+OCELLI_STACK_HEADED=1 OCELLI_STACK_PROFILE=1 node packages/core/browser/stack.mjs --cine
+node tools/bench/src/stack_trial.mjs --app ../dicom-tools-s53-trial --out target/f322/before
+node tools/bench/src/build_stack_trial.mjs ../dicom-tools-s53-trial target/f322/build
+node tools/bench/src/stack_trial.mjs --app ../dicom-tools-s53-trial --out target/f322/single --candidate target/f322/build/app_dist --single --matched
+node tools/bench/src/stack_trial.mjs --app ../dicom-tools-s53-trial --out target/f322/single-native --candidate target/f322/build/app_dist --single
+node tools/bench/src/stack_trial.mjs --app ../dicom-tools-s53-trial --out target/f322/after --candidate target/f322/build/app_dist --baseline target/f322/before
+node tools/bench/src/stack_trial.mjs --app ../dicom-tools-s53-trial --out target/f322/matched --candidate target/f322/build/app_dist --baseline target/f322/before --matched
+```
+
+For a repeatable cycle, run from the checkout root with the same equipped
+settings. The short cycle tests the raster, session, workers and instrument,
+builds the trial and measures single images at equal resolution. The full
+cycle also tests the native resolution, paired playback and packaged viewer.
+Pass the two original playback directories in DPR 1 then DPR 2 order.
+Choose a new output directory for each run.
+
+```bash
+bash tools/bench/stack-cycle.sh ../dicom-tools-s53-trial target/step single
+bash tools/bench/stack-cycle.sh ../dicom-tools-s53-trial target/repeat full target/original1 target/original2
+```
+
+Each cycle writes command lines, exit codes, logs, raw observations and
+`summary.csv`. The CSV reports medians of three runs, available CPU sample
+counts and totals for indicators and skips. The playback cost covers both
+panels and both windows together. Rows with a false
+census are diagnostic. The short cycle cannot qualify playback.
+
+For an original DPR 1 playback batch, use the first trial command
+with --matched and another output directory. The --single runs rotate
+the three builds through first, second and third position. Each begins
+in a fresh browser context. Only the opening slice may load before Next.
+Next must fetch one more file and Previous none. No cine timer is active.
+Measure navigation and button clicks through presentation in the page,
+then allow 250 ms for follow-up work before sampling Chrome processes.
+The CPU and RSS samples include these intervals. The opening sample
+starts on a blank tab. CPU time has coarse resolution on short actions.
+
+The diagnostic profile times the generated release glue in memory.
+Each F322 line reports milliseconds from entering the monochrome publisher
+to the retained copy, time in the typed array copy and time in putImageData.
+The first includes draw setup. F322-resident lines time show_resident
+separately. Profiling refuses the scored JSON mode.
+
+The Linux trial serves the checked-in Study page at dicom-tools revision
+966ff9d8 on loopback. It uses the synthetic CT and PT generators shared
+with the packaged driver. The original Ocelli app can fail the cold
+census and rate checks. Keep its raw records for comparison even when
+the command exits 1. Build the candidate from a fresh archive
+of the same frontend. Replace just the three local Ocelli tarball digests
+in that copy before npm ci. The reference always uses the checked-in
+app and its vendored Cornerstone 2.6.1, including in candidate runs.
+Split runs at 30 fps with four-frame prefetch. The two 512 CSS
+pixel square panels at DPR 2 have 1024 square device buffers on Ocelli
+and 512 square buffers on the incumbent. Use --matched for direct speed
+comparisons at DPR 1 with both device buffers exactly 512 square. Both
+modes check window, inversion and exact forward and inverse CSS positions
+at five image landmarks per panel, including the first pixel centre.
+Stop returns each view to slice zero before sampling. The baseline option
+checks the source digest, pinned app, browser and vendor. It requires
+identical RGBA hashes at the original backing size for each engine.
+Matched runs also count pixels differing from Cornerstone in any RGBA
+channel and record the maximum absolute channel difference. This is a
+measurement only. The oracle keeps its existing pixel rules.
+
+For Ocelli the page timestamps the worker show or request and the matching
+successful resident or new presentation. For the incumbent it observes
+loadAndCacheImage and the rendered event for that image on that viewport.
+A second interval starts at the shared index advance in cine.tsx, observed
+when it arms the next 30 Hz timeout. This includes joining any in-flight
+prefetch. Require the index to match the step on both renderers. Both
+the worker and shared step p95 medians must meet the 33.4 ms bound.
+The trial counts completions in each ten-second window after one second of
+warmup. The first window starts from a new context. Keep its fetch counts
+separate even if completing the first traversal takes longer. The second
+window follows a complete traversal and requires no further fetches.
+A DOM observer counts additions of image-loading and slice-loading
+during playback, including warmup. These are element insertions, not
+composited screen frames. The p95 completion gap measures smoothness
+separately from latency.
+
+Raw observations include both panels, CPU seconds from Chrome process
+counters and endpoint Linux RSS in KiB. CPU covers the full playback
+interval including warmup and any extra traversal. A changed process
+inventory leaves CPU unavailable. RSS can count shared mappings twice.
+Neither replaces the worker memory test.
+
+### S53.1 measurements
+
+The equipped host ran Pop!_OS 24.04, Intel Core i7-4770, Quadro P400
+and foreground Chrome 159.0.8154.58. Synthetic CT uses 512 square frames
+and PT uses 128 square frames. Each series has 100 frames. The original
+packaged build at 82081338 spent 127.55 to 132.65 ms before the retained
+copy across the four workload medians, 0.5 ms in the copy and 0.5 to
+0.6 ms in the blit. The trial used dicom-tools 966ff9d8 with checked-in
+frontend tree 8f913a07 and Cornerstone 2.6.1 SHA-256
+`a694f5b35b8ddddc5e8e535f45fdf7b752eefb3f10b5b8069605073302c582b2`.
+
+The packaged viewer at DPR 2 measured the following medians of three
+runs. Each cell gives **count / p50 ms / p95 ms** per ten seconds.
+Original cold counts failed the full fetch census and are diagnostic.
+
+| Package | Series | Cache | Left | Right |
+|---|---|---|---|---|
+| Original | CT/CT | resident | 66 / 132.8 / 154.1 | 67 / 132.2 / 154.5 |
+| Original | CT/CT | cold | 63 / 139.3 / 162.8 | 63 / 142.0 / 160.8 |
+| Original | CT/PT | resident | 64 / 134.1 / 153.4 | 69 / 125.1 / 147.9 |
+| Original | CT/PT | cold | 63 / 136.6 / 156.8 | 66 / 133.7 / 146.8 |
+| Candidate | CT/CT | resident | 300 / 11.5 / 19.5 | 299 / 11.5 / 19.2 |
+| Candidate | CT/CT | cold | 300 / 10.4 / 18.2 | 300 / 10.2 / 18.9 |
+| Candidate | CT/PT | resident | 299 / 12.3 / 19.0 | 300 / 4.1 / 5.8 |
+| Candidate | CT/PT | cold | 300 / 11.0 / 17.7 | 300 / 3.9 / 5.6 |
+
+The separate pressure workload peaked at its 131072 byte cache budget.
+Worker linear memory was 2031616 bytes at both 100 and 200 shows.
+Overlay skew reached 6.32 device pixels during drag and zero after settle.
+
+Each app cell gives **count / p50 / p95 / shared step p95 / gap p95**.
+All times are milliseconds. Each number is the median of three runs.
+Divide the ten-second count by ten for fps. Original Ocelli cold rows are diagnostic only.
+At DPR 2 they missed 51 to 57 of 200 files in the first window. At
+DPR 1 two repetitions per pairing fetched some files more than once. The candidate fetched every file exactly once.
+Each legacy row uses the original checked-in app.
+
+| App and setting | Engine | Series | Cache | Left | Right |
+|---|---|---|---|---|---|
+| original at DPR 1 | legacy | CT/CT | cold | 301 / 11.1 / 16.3 / 18.8 / 35.9 | 301 / 12.4 / 18.6 / 21.2 / 37.6 |
+| original at DPR 1 | legacy | CT/CT | resident | 300 / 14.0 / 16.8 / 19.4 / 35.5 | 300 / 15.6 / 19.5 / 22.4 / 36.9 |
+| original at DPR 1 | legacy | CT/PT | cold | 301 / 10.9 / 16.6 / 19.3 / 37.3 | 301 / 11.1 / 16.7 / 19.7 / 37.4 |
+| original at DPR 1 | legacy | CT/PT | resident | 300 / 13.1 / 16.6 / 19.2 / 36.9 | 300 / 13.4 / 16.9 / 19.6 / 36.9 |
+| original at DPR 1 | ocelli | CT/CT | cold refused | 205 / 42.4 / 62.9 / 64.9 / 65.5 | 204 / 37.8 / 52.0 / 54.6 / 66.8 |
+| original at DPR 1 | ocelli | CT/CT | resident | 242 / 36.3 / 48.1 / 49.6 / 52.6 | 242 / 36.7 / 49.5 / 51.0 / 51.8 |
+| original at DPR 1 | ocelli | CT/PT | cold refused | 222 / 40.1 / 55.7 / 57.9 / 57.9 | 221 / 13.6 / 21.7 / 23.4 / 58.4 |
+| original at DPR 1 | ocelli | CT/PT | resident | 252 / 36.5 / 45.1 / 46.9 / 47.1 | 251 / 13.3 / 22.0 / 23.6 / 47.0 |
+| candidate at DPR 1 | legacy | CT/CT | cold | 301 / 11.7 / 16.6 / 19.2 / 36.5 | 301 / 13.4 / 18.8 / 21.8 / 37.2 |
+| candidate at DPR 1 | legacy | CT/CT | resident | 301 / 10.4 / 16.5 / 19.2 / 36.0 | 301 / 12.9 / 18.7 / 22.0 / 37.3 |
+| candidate at DPR 1 | legacy | CT/PT | cold | 301 / 14.1 / 16.6 / 19.2 / 36.2 | 301 / 14.0 / 16.9 / 19.6 / 36.3 |
+| candidate at DPR 1 | legacy | CT/PT | resident | 301 / 10.3 / 16.3 / 18.7 / 37.0 | 301 / 10.6 / 16.5 / 18.9 / 37.1 |
+| candidate at DPR 1 | ocelli | CT/CT | cold | 300 / 8.1 / 14.6 / 17.4 / 39.9 | 300 / 8.4 / 14.3 / 17.1 / 40.0 |
+| candidate at DPR 1 | ocelli | CT/CT | resident | 300 / 9.2 / 15.4 / 18.5 / 39.8 | 300 / 9.2 / 15.0 / 18.0 / 40.1 |
+| candidate at DPR 1 | ocelli | CT/PT | cold | 301 / 8.5 / 13.6 / 16.9 / 38.5 | 301 / 2.5 / 4.1 / 7.6 / 36.1 |
+| candidate at DPR 1 | ocelli | CT/PT | resident | 301 / 9.2 / 13.9 / 16.9 / 38.7 | 300 / 2.7 / 4.3 / 7.5 / 36.0 |
+| original app at DPR 2 | legacy | CT/CT | cold | 300 / 13.9 / 17.1 / 19.7 / 36.4 | 300 / 15.2 / 18.8 / 21.6 / 37.3 |
+| original app at DPR 2 | legacy | CT/CT | resident | 300 / 11.6 / 17.1 / 19.5 / 36.3 | 300 / 13.2 / 19.7 / 22.4 / 37.4 |
+| original app at DPR 2 | legacy | CT/PT | cold | 300 / 13.1 / 16.5 / 19.3 / 37.0 | 300 / 13.2 / 16.7 / 19.6 / 37.1 |
+| original app at DPR 2 | legacy | CT/PT | resident | 300 / 14.7 / 17.0 / 19.6 / 36.1 | 300 / 15.0 / 17.4 / 20.0 / 36.0 |
+| original app at DPR 2 | ocelli | CT/CT | cold refused | 65 / 147.5 / 164.2 / 167.2 / 180.6 | 65 / 141.2 / 164.8 / 167.6 / 180.5 |
+| original app at DPR 2 | ocelli | CT/CT | resident | 69 / 137.1 / 154.6 / 156.3 / 164.4 | 69 / 136.3 / 155.1 / 157.7 / 165.9 |
+| original app at DPR 2 | ocelli | CT/PT | cold refused | 65 / 150.3 / 169.0 / 171.2 / 171.4 | 64 / 54.2 / 68.2 / 70.7 / 172.9 |
+| original app at DPR 2 | ocelli | CT/PT | resident | 71 / 134.4 / 158.0 / 159.6 / 160.4 | 72 / 51.1 / 74.0 / 75.8 / 160.3 |
+| candidate at DPR 2 | legacy | CT/CT | cold | 301 / 9.0 / 16.4 / 18.6 / 35.9 | 301 / 11.0 / 18.5 / 21.2 / 36.8 |
+| candidate at DPR 2 | legacy | CT/CT | resident | 300 / 14.7 / 17.2 / 19.6 / 35.5 | 300 / 16.3 / 20.0 / 22.9 / 36.7 |
+| candidate at DPR 2 | legacy | CT/PT | cold | 301 / 13.5 / 16.7 / 19.5 / 36.6 | 301 / 13.7 / 17.0 / 19.9 / 36.6 |
+| candidate at DPR 2 | legacy | CT/PT | resident | 300 / 14.8 / 17.0 / 19.5 / 36.5 | 300 / 15.0 / 17.3 / 20.0 / 36.8 |
+| candidate at DPR 2 | ocelli | CT/CT | cold | 301 / 9.6 / 16.4 / 18.8 / 39.8 | 301 / 9.6 / 16.2 / 18.6 / 39.4 |
+| candidate at DPR 2 | ocelli | CT/CT | resident | 301 / 10.6 / 17.0 / 19.9 / 40.1 | 301 / 10.5 / 16.5 / 19.0 / 40.2 |
+| candidate at DPR 2 | ocelli | CT/PT | cold | 301 / 9.6 / 15.0 / 18.2 / 38.4 | 301 / 3.9 / 6.4 / 9.7 / 36.1 |
+| candidate at DPR 2 | ocelli | CT/PT | resident | 300 / 10.4 / 16.1 / 18.6 / 38.9 | 300 / 4.2 / 6.3 / 9.4 / 36.2 |
+
+At equal resolution Ocelli reduced median and p95 latency in every view
+and case. Cornerstone had more regular CT frame spacing. Neither skipped
+a slice in the scored candidate batches. Neither engine inserted a loading indicator in the
+24 candidate-batch trials across both resolutions. One separate replay of the original Ocelli app inserted the
+image overlay 352 times across the CT pair and 179 times across CT/PT.
+The 120 ms loading delay was unchanged.
+
+All ten opening-image landmarks per pair matched Cornerstone in both
+directions. Window and inversion also matched on both panels.
+At DPR 1 the opening images differed from legacy at 25920 CT pixels
+and 1600 PT pixels with maximum channel difference 1 of 255. At DPR 2
+both Ocelli opening images matched their pre-change RGBA hashes on
+every repetition, as they also did at DPR 1.
+
+CPU time includes all Chrome processes and divides the total by completed
+presentations on both panels combined during playback. The tables use
+medians of available samples. One original legacy CT/PT run had a changed
+process inventory. Final RSS sums the process snapshots after playback.
+Both metrics fell short of Cornerstone at equal resolution.
+
+| App and setting | Engine | Series | CPU ms per presentation | CPU samples | Final RSS MiB |
+|---|---|---|---|---|---|
+| original at DPR 1 | legacy | CT/CT | 14.7 | 3 | 1463 |
+| original at DPR 1 | legacy | CT/PT | 15.4 | 3 | 1328 |
+| original at DPR 1 | ocelli | CT/CT | 51.8 | 3 | 1564 |
+| original at DPR 1 | ocelli | CT/PT | 37.4 | 3 | 1474 |
+| candidate at DPR 1 | legacy | CT/CT | 15.0 | 3 | 1461 |
+| candidate at DPR 1 | legacy | CT/PT | 15.4 | 3 | 1326 |
+| candidate at DPR 1 | ocelli | CT/CT | 24.1 | 3 | 1592 |
+| candidate at DPR 1 | ocelli | CT/PT | 21.2 | 3 | 1485 |
+| original app at DPR 2 | legacy | CT/CT | 14.6 | 3 | 1467 |
+| original app at DPR 2 | legacy | CT/PT | 15.2 | 2 | 1332 |
+| original app at DPR 2 | ocelli | CT/CT | 174.3 | 3 | 1619 |
+| original app at DPR 2 | ocelli | CT/PT | 121.6 | 3 | 1497 |
+| candidate at DPR 2 | legacy | CT/CT | 15.0 | 3 | 1467 |
+| candidate at DPR 2 | legacy | CT/PT | 15.6 | 3 | 1331 |
+| candidate at DPR 2 | ocelli | CT/CT | 25.5 | 3 | 1628 |
+| candidate at DPR 2 | ocelli | CT/PT | 22.6 | 3 | 1532 |
+
+#### Loading one image
+
+For a single panel each cell gives **elapsed ms / renderer request ms /
+CPU ms / RSS MiB / RSS change MiB**. The opening elapsed time includes
+Study startup from navigation. Next and Previous start at the click.
+Each CPU value is total Chrome process time for the action and its
+settling interval. The change in RSS is relative to the preceding sample.
+Values in parentheses give the available CPU sample count if fewer than
+three. These are medians of three trials, without a p95 claim.
+
+| DPR | Series | Build | Opening slice | Next, uncached | Previous, cached |
+|---|---|---|---|---|---|
+| 1 | CT | before | 450.9 / 117.4 / 1170 / 1064 / 135 | 99.3 / 90.6 / 180 / 1078 / 14 | 53.3 / 45.7 / 90 / 1078 / 0 |
+| 1 | CT | after | 417.4 / 76.9 / 1100 / 1061 / 134 | 27.4 / 21.1 / 80 / 1067 / 5 | 25.5 / 20.9 / 90 / 1068 / 1 |
+| 1 | CT | legacy | 368.4 / 60.8 / 850 / 1028 / 100 | 32.8 / 21.4 / 130 / 1032 / 5 | 12.9 / 5.4 / 100 / 1032 / 0 |
+| 1 | PT | before | 439.0 / 94.6 / 1120 / 1054 / 125 | 88.1 / 82.5 / 160 / 1062 / 8 | 54.0 / 49.1 / 100 / 1060 / 0 |
+| 1 | PT | after | 383.9 / 44.3 / 1010 / 1052 / 125 | 17.5 / 8.8 / 70 / 1053 / 1 | 13.6 / 7.0 / 80 / 1054 / 1 |
+| 1 | PT | legacy | 355.0 / 58.4 / 840 / 1020 / 90 | 35.6 / 21.3 / 140 / 1022 / 2 | 22.2 / 12.1 / 90 / 1023 / 2 |
+| 2 | CT | before | 569.0 / 238.2 / 1380 / 1075 / 150 | 201.4 / 195.0 / 280 / 1091 / 16 | 160.0 / 153.9 / 200 / 1089 / -2 |
+| 2 | CT | after | 422.5 / 87.6 / 1140 / 1075 / 147 | 30.7 / 23.4 / 80 / 1081 / 6 | 33.5 / 26.6 / 120 / 1081 / 1 |
+| 2 | CT | legacy | 344.8 / 60.8 / 820 / 1026 / 100 | 39.7 / 24.0 / 120 / 1030 / 4 | 22.5 / 13.5 / 110 / 1031 / 1 |
+| 2 | PT | before | 551.4 / 209.6 / 1350 / 1067 / 138 | 173.0 / 164.7 / 270 / 1076 / 9 | 148.7 / 142.9 / 200 / 1075 / -1 |
+| 2 | PT | after | 390.3 / 49.2 / 1070 / 1066 / 139 | 14.9 / 8.7 / 60 / 1067 / 1 | 14.9 / 8.4 / 70 / 1068 / 0 |
+| 2 | PT | legacy | 344.6 / 54.5 / 850 / 1020 / 92 | 34.4 / 20.6 / 110 / 1021 / 2 | 23.2 / 15.2 / 120 / 1023 / 2 |
+
+Four short cycles isolated a change to reading committed samples in
+four-byte words. Narrowing the lookup index separately gave inconsistent
+results and was removed. With just the word reader, uncached CT Next took
+25.5 and 24.9 ms in the two short reruns and 27.4 ms in the full run,
+against 30.7 ms before the follow-up. These are separate batches.
+
+The earlier candidate started a second decoder on the first step to a
+new URL. At DPR 1 Next took 74.6 ms on CT and 59.8 ms on PT in that
+batch. Serial steps now prefer the decoder of the displayed frame when
+idle for this view. The two workers can still prefetch in parallel.
+The single-view test checks backing and CSS size at each presentation,
+then compares the settled window, inversion and five landmarks with
+the same Cornerstone build for each action.
 
 ## Timing is taken outside production code
 

@@ -118,10 +118,12 @@ pub struct Session {
     ring: EventRing,
     cpu: Option<CpuRaster>,
     shade: CpuShade,
-    /// Drawn bytes. A reduced target occupies the prefix. The tail is zero.
+    /// Back buffer. A reduced draw occupies the prefix with a zero tail.
     cpu_rgba: Vec<u8>,
-    /// Device-sized expansion of `cpu_rgba`. The canvas blits this buffer.
+    /// Front buffer. The canvas blits this buffer.
     cpu_present: Vec<u8>,
+    /// A full draw moves to the front. Only reduced draws stay in the back.
+    cpu_reduced: bool,
     stack_epoch: u32,
     /// Last `snapshot` refusal. Zero after a successful snapshot.
     snapshot_code: u32,
@@ -181,6 +183,7 @@ impl Session {
             shade: CpuShade::Mono,
             cpu_rgba: Vec::new(),
             cpu_present: Vec::new(),
+            cpu_reduced: false,
             stack_epoch: 0,
             colour_invert: false,
             snapshot_code: 0,
@@ -1054,9 +1057,12 @@ impl Session {
                 let samples = frame.samples();
                 self.stored_samples.clear();
                 self.stored_samples.extend_from_slice(samples);
-                self.last_frame.clear();
-                for stored in samples {
-                    self.last_frame.extend_from_slice(&stored.0.to_le_bytes());
+                // Reserve the byte mirror once instead of growing its
+                // length for each sample. Stored contains one f32.
+                self.last_frame.resize(samples.len() * 4, 0);
+                let (slots, _) = self.last_frame.as_chunks_mut::<4>();
+                for (slot, stored) in slots.iter_mut().zip(samples) {
+                    *slot = stored.0.to_le_bytes();
                 }
                 self.last_meta = Some(FrameMeta {
                     viewport: u32::from(self.viewport.id()),
@@ -1382,17 +1388,9 @@ impl Session {
         if !bytes.len().is_multiple_of(4) {
             return;
         }
-        let mut offset = 0;
-        while offset + 4 <= bytes.len() {
-            let mut buf = [0_u8; 4];
-            let Some(chunk) = bytes.get(offset..offset + 4) else {
-                self.stored_samples.clear();
-                return;
-            };
-            buf.copy_from_slice(chunk);
-            self.stored_samples.push(Stored(f32::from_le_bytes(buf)));
-            offset += 4;
-        }
+        let (words, _) = bytes.as_chunks::<4>();
+        self.stored_samples
+            .extend(words.iter().map(|word| Stored(f32::from_le_bytes(*word))));
     }
 
     fn adopt_cpu_source(&mut self, requested: u32) {
@@ -1915,7 +1913,11 @@ impl Session {
     /// RGBA of the last CPU draw. The shell does not receive this slice.
     #[must_use]
     pub fn cpu_frame(&self) -> &[u8] {
-        &self.cpu_rgba
+        if self.cpu_reduced {
+            &self.cpu_rgba
+        } else {
+            &self.cpu_present
+        }
     }
 
     /// Stored samples decoded from the last committed frame.
@@ -2068,7 +2070,7 @@ impl Session {
         drawn
     }
 
-    /// Copy a full-size draw directly. For a smaller draw, zero bytes past the
+    /// Exchange buffers on a successful full-size draw. For a smaller draw, zero bytes past the
     /// drawn prefix and replicate that prefix onto the device-sized presentation
     /// buffer using integer cell coverage.
     fn record_presentation(&mut self, drawn: [u32; 2]) -> Result<(), RasterError> {
@@ -2079,13 +2081,16 @@ impl Session {
             return Err(RasterError::OutputLength);
         }
         if drawn == device {
-            self.cpu_present.copy_from_slice(&self.cpu_rgba);
+            core::mem::swap(&mut self.cpu_present, &mut self.cpu_rgba);
+            self.cpu_reduced = false;
             return Ok(());
         }
         if let Some(tail) = self.cpu_rgba.get_mut(prefix..) {
             tail.fill(0);
         }
-        replicate_cells(drawn, device, &self.cpu_rgba, &mut self.cpu_present)
+        replicate_cells(drawn, device, &self.cpu_rgba, &mut self.cpu_present)?;
+        self.cpu_reduced = true;
+        Ok(())
     }
 
     fn sync_cpu_buffer(&mut self) -> Result<[u32; 2], RasterError> {
@@ -3198,8 +3203,12 @@ mod tests {
             ),
             Ok(())
         );
+        let draw_buffer = session.cpu_rgba.as_ptr();
         let seeded = session.draw_committed_rgb();
         assert!(matches!(seeded, Ok(result) if result.wrote && result.extent == [4, 2]));
+        // A full draw publishes by exchanging the two pre-sized buffers.
+        assert_eq!(session.presented_frame().as_ptr(), draw_buffer);
+        assert_eq!(session.cpu_frame(), session.presented_frame());
         let before = session.presented_frame().to_vec();
         assert_eq!(before.len(), 32);
         // The seeded frame must be nonuniform on both axes, or a replication

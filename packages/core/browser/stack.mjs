@@ -48,6 +48,7 @@
 // real render and decode modules. F-299 AC14 runs in the default mode and
 // alone as `--part10-url`.
 
+import { MONO, element, generated, item, monoInstance, part10, text, words } from "./stack-fixtures.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { createHash, randomBytes } from "node:crypto";
@@ -68,7 +69,9 @@ if (!MODES.includes(MODE)) throw new Error(`unknown mode ${MODE}, expected one o
 // OCELLI_STACK_JSON=1 adds one machine-readable line to the --cine, --memory
 // and --overlay-skew output, and OCELLI_STACK_HEADED=1 launches a headed
 // browser. Unset, neither changes anything this driver prints or does.
+const PROFILE = process.env.OCELLI_STACK_PROFILE === "1";
 const STACK_JSON = process.env.OCELLI_STACK_JSON === "1";
+if (PROFILE) assert.ok(MODE === "--cine" && !STACK_JSON, "profiling is separate from scored runs");
 const STACK_HEADED = process.env.OCELLI_STACK_HEADED === "1";
 function emit(browser, record) {
   if (STACK_JSON) console.log(`OCELLI_STACK_JSON ${JSON.stringify({ mode: MODE, chromium: browser.version(), ...record })}`);
@@ -79,57 +82,6 @@ const MOUNTS = {
   "/decode/": join(ROOT, "crates", "ocelli-wasm", "pkg-decode"),
 };
 const TYPES = { ".js": "text/javascript", ".wasm": "application/wasm", ".html": "text/html" };
-const SC_SOP = "1.2.840.10008.5.1.4.1.1.7";
-const STUDY = "2.25.300001";
-const SERIES = "2.25.300002";
-
-function text(value) {
-  return Buffer.from(value.length % 2 ? value + " " : value, "ascii");
-}
-function uid(value) {
-  return Buffer.from(value.length % 2 ? value + "\0" : value, "ascii");
-}
-function words(values, signed = false) {
-  const out = Buffer.alloc(values.length * 2);
-  values.forEach((value, at) => (signed ? out.writeInt16LE(value, at * 2) : out.writeUInt16LE(value, at * 2)));
-  return out;
-}
-/** Explicit VR little endian, PS3.5 7.1.2. */
-function element(group, number, vr, value) {
-  const long = ["OB", "OW", "SQ", "UN", "UT"].includes(vr);
-  const head = Buffer.alloc(long ? 12 : 8);
-  head.writeUInt16LE(group, 0);
-  head.writeUInt16LE(number, 2);
-  head.write(vr, 4, "ascii");
-  if (long) head.writeUInt32LE(value.length, 8);
-  else head.writeUInt16LE(value.length, 6);
-  return Buffer.concat([head, value]);
-}
-function item(bytes) {
-  const head = Buffer.alloc(8);
-  head.writeUInt16LE(0xfffe, 0);
-  head.writeUInt16LE(0xe000, 2);
-  head.writeUInt32LE(bytes.length, 4);
-  return Buffer.concat([head, bytes]);
-}
-function part10(instance, dataset, modality = "OT") {
-  const meta = Buffer.concat([
-    element(2, 1, "OB", Buffer.from([0, 1])),
-    element(2, 2, "UI", uid(SC_SOP)),
-    element(2, 3, "UI", uid(instance)),
-    element(2, 0x10, "UI", uid("1.2.840.10008.1.2.1")),
-    element(2, 0x12, "UI", uid("2.25.300099")),
-  ]);
-  const length = Buffer.alloc(4);
-  length.writeUInt32LE(meta.length);
-  return Buffer.concat([
-    Buffer.alloc(128), Buffer.from("DICM"), element(2, 0, "UL", length), meta,
-    element(8, 0x16, "UI", uid(SC_SOP)), element(8, 0x18, "UI", uid(instance)), element(8, 0x60, "CS", text(modality)),
-    element(0x20, 0xd, "UI", uid(STUDY)), element(0x20, 0xe, "UI", uid(SERIES)),
-    ...dataset,
-  ]);
-}
-
 function voiLutInstance() {
   return part10("2.25.300011", [
     element(0x28, 2, "US", words([1])), element(0x28, 4, "CS", text("MONOCHROME2")), element(0x28, 8, "IS", text("1")),
@@ -184,24 +136,6 @@ function percentileInstance() {
   ], "PT");
 }
 
-/** F-301. A 16-bit unsigned monochrome instance, rescale 1 and 0. */
-function monoInstance(instance, options = {}) {
-  const { columns = 4, rows = 2, pixels = MONO, photometric = "MONOCHROME2", window = [128, 256] } = options;
-  const dataset = [
-    element(0x28, 2, "US", words([1])), element(0x28, 4, "CS", text(photometric)), element(0x28, 8, "IS", text("1")),
-    element(0x28, 0x10, "US", words([rows])), element(0x28, 0x11, "US", words([columns])),
-  ];
-  if (options.spacing !== undefined) dataset.push(element(0x28, 0x30, "DS", text(options.spacing)));
-  dataset.push(
-    element(0x28, 0x100, "US", words([16])), element(0x28, 0x101, "US", words([16])),
-    element(0x28, 0x102, "US", words([15])), element(0x28, 0x103, "US", words([0])),
-    element(0x28, 0x1050, "DS", text(String(window[0]))), element(0x28, 0x1051, "DS", text(String(window[1]))),
-    element(0x28, 0x1052, "DS", text("0")), element(0x28, 0x1053, "DS", text("1")),
-    element(0x7fe0, 0x10, "OW", words(pixels)),
-  );
-  return part10(instance, dataset, options.modality ?? "OT");
-}
-
 /** F-301 AC6. The RGB instance carrying its own window pair, 40 and 400. */
 function rgbPairInstance() {
   return part10("2.25.301007", [
@@ -214,12 +148,6 @@ function rgbPairInstance() {
     element(0x7fe0, 0x10, "OB", Buffer.from(RGB.flat())),
   ]);
 }
-
-// F-301's 4 by 2 stored row-major values. Window 128 and 256 LINEAR, PS3.3
-// C.11.2.1.2: c' = 127.5 and w' = 255, so 0 takes ymin, nothing exceeds
-// c' + w'/2 = 255, and otherwise y = ((x - 127.5) / 255 + 0.5) * 255 = x.
-// Each stored value draws as itself.
-const MONO = [0, 40, 80, 120, 160, 200, 240, 255];
 
 const FILES = {
   "/files/voi.dcm": voiLutInstance(),
@@ -241,29 +169,6 @@ const FILES = {
     pixels: Array.from({ length: 256 }, (_, at) => ((at % 16) + Math.floor(at / 16)) % 2 === 1 ? 255 : 0),
   }),
 };
-
-/** F-301. Instances generated on first request, by route and number. */
-const GENERATED = new Map();
-function generated(path) {
-  const match = /^\/(seq|mem|ct|pt)\/(\d+)\.dcm$/.exec(path);
-  if (match === null) return null;
-  const [, route, digits] = match;
-  const n = Number(digits);
-  if (!GENERATED.has(path)) {
-    const instance = `2.25.3012${["seq", "mem", "ct", "pt"].indexOf(route)}${n}`;
-    if (route === "seq") GENERATED.set(path, monoInstance(instance));
-    if (route === "mem") GENERATED.set(path, monoInstance(instance, { columns: 64, rows: 64, pixels: new Array(4096).fill(10 + (n % 200)) }));
-    if (route === "ct") {
-      const pixels = Array.from({ length: 512 * 512 }, (_, at) => (at + n * 37) % 4096);
-      GENERATED.set(path, monoInstance(instance, { columns: 512, rows: 512, pixels, window: [2048, 4096], modality: "CT" }));
-    }
-    if (route === "pt") {
-      const pixels = Array.from({ length: 128 * 128 }, (_, at) => (at + n * 11) % 1000);
-      GENERATED.set(path, monoInstance(instance, { columns: 128, rows: 128, pixels, window: [400, 800], modality: "PT" }));
-    }
-  }
-  return GENERATED.get(path);
-}
 
 /** F-301. Fetches served per path, so a row can count what a view asked for. */
 const REQUESTS = new Map();
@@ -490,7 +395,23 @@ async function serve(request, response) {
     const file = normalize(join(directory, path.slice(prefix.length)));
     if (!file.startsWith(directory)) break;
     try {
-      const body = await readFile(file);
+      let body = await readFile(file);
+      if (PROFILE && path === "/render/ocelli_wasm.js") {
+        // Time the release glue boundaries without modifying the served WASM.
+        const copy = "getObject(arg0).set(getArrayU8FromWasm0(arg1, arg2));";
+        const blit = "getObject(arg0).putImageData(getObject(arg1), arg2, arg3);";
+        const draw = "wasm.publishCpuCanvas(retptr);";
+        const resident = "const ret = wasm.show_resident(index, epoch, content, columns, rows);";
+        let glue = body.toString();
+        for (const marker of [copy, blit, draw, resident]) assert.equal(glue.split(marker).length, 2);
+        glue = glue.replace(resident, "const t = performance.now(); " + resident +
+          ' console.log("F322-resident", performance.now()-t);')
+          .replace(draw, "start = performance.now(); " + draw)
+          .replace(copy, "copyStart = performance.now(); " + copy + " copyEnd = performance.now();")
+          .replace(blit, "const b = performance.now(); " + blit +
+            ' if (start !== undefined) console.log("F322", copyStart-start, copyEnd-copyStart, performance.now()-b); start = undefined;');
+        body = "let start, copyStart, copyEnd;\n" + glue;
+      }
       response.writeHead(200, {
         "content-type": TYPES[extname(file)] ?? "application/octet-stream",
         ...(policy === null ? {} : { "content-security-policy": policy }),
@@ -1124,6 +1045,9 @@ async function viewPage(browser, contextOptions = {}) {
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(message.text());
   });
+  if (PROFILE) page.on("console", (msg) => {
+    if (msg.text().startsWith("F322 ") || msg.text().startsWith("F322-resident ")) console.log(msg.text());
+  });
   await page.goto(origin + "/view");
   await page.waitForFunction(() => window.ready === true);
   const t = (method, ...args) => page.evaluate(([name, values]) => window.t[name](...values), [method, args]);
@@ -1480,6 +1404,7 @@ async function cineRun(browser) {
   const runs = [];
   for (const [label, second] of [["split", ct], ["mixed", pt]]) {
     for (const prefetch of [false, true]) {
+      if (PROFILE) console.log("profile", label, prefetch);
       const { errors, t, context, page } = await viewPage(browser, { deviceScaleFactor: 2, viewport: { width: 1100, height: 600 } });
       const urls = {
         left: ct.map((path) => `${path}?cine=${label}-${prefetch}-left`),

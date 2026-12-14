@@ -1,6 +1,6 @@
 # Migration
 
-**F-IDs that contributed:** F-108, F-106, F-107, F-109, F-306, F-307
+**F-IDs that contributed:** F-108, F-106, F-107, F-109, F-306, F-307, F-322
 **Last updated:** 2026-12-13
 
 The library enables on a plain DOM element. `enableElement` in
@@ -74,9 +74,12 @@ the local trial for browser evidence at DPR 2.
 
 The local trial commit is `966ff9d808a030806c803f9397e9619b0977bb18`.
 The production browser matrix exercised all nine target stack sites using
-synthetic inputs. The packaged cine driver observed 15 fps per view at
-DPR 2 on the Apple M4 Max with background activity. One run per pairing
-and cache mode gave 41.2 to 46.2 ms p95 across all views. Cold prefetch
-fetched each of the 100 indices once per view. The operator accepted
-this as the S53 and 0.1.0 limitation. S53.1 owns the idle-host comparison
-of both engines and qualification against the original 30 fps target.
+synthetic inputs. The [stack comparison](benchmarks.md#profiling-and-the-application-comparison-f-322)
+uses this checked-in build for the baseline and all Cornerstone runs.
+Ocelli joins a matching in-flight prefetch when a slice becomes current.
+A failed prefetch still permits a demand fetch. A new stack invalidates
+the join, including when the next stack starts on the same index.
+
+The legacy canvas stays at CSS resolution at DPR 2. Compare at DPR 1 for
+equal output grids. Both use the same corner-origin coordinates in CSS
+pixels, with the centre of the first pixel at (0.5, 0.5) in image space.

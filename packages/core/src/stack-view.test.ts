@@ -663,6 +663,21 @@ describe("AC3, AC4 and AC18, show", () => {
     expect(w.view.index).toBe(1);
   });
 
+  it("uses the idle decoder of the displayed frame on a single step to a new URL", async () => {
+    const w = await world();
+    for (const index of [0, 1]) {
+      const shown = w.view.show(index);
+      await settle();
+      const posted = fetches(w.decode);
+      answer(w, posted[index] as Message);
+      expect((await shown).status).toBe("shown");
+    }
+    expect(w.decode.map((worker) => worker.sent("fetch").length).sort()).toEqual([0, 2]);
+    w.view.prefetch([2, 3]);
+    await settle();
+    expect(w.decode.map((worker) => worker.sent("fetch").length).sort()).toEqual([1, 3]);
+  });
+
   it("routes every frame of one URL to the worker it last sent that URL to", async () => {
     const w = await world();
     const entries = [0, 1, 2].map((frame) => ({ url: "http://ocelli.test/multi.dcm", frame }));
@@ -909,6 +924,73 @@ describe("AC28 and AC29, prefetch", () => {
     expect(() => w.view.prefetch([1.5])).toThrow(expect.objectContaining({ code: "InvalidValue" }));
     expect(() => w.view.prefetch([8])).toThrow(expect.objectContaining({ code: "InvalidValue" }));
     expect(fetches(w.decode)).toHaveLength(before);
+  });
+
+  it("joins the requested prefetch while it is decoding, then shows the cached frame", async () => {
+    const w = await world();
+    w.view.prefetch([4]);
+    await settle();
+    const first = fetches(w.decode)[0] as Message;
+    const shown = w.view.show(4);
+    await settle();
+    expect(fetches(w.decode)).toHaveLength(1);
+    answer(w, first);
+    expect(await shown).toMatchObject({ status: "shown", index: 4, resident: true });
+    expect(fetches(w.decode)).toHaveLength(1);
+  });
+
+  it("supersedes the old demand on the worker before waiting for prefetch", async () => {
+    const w = await world();
+    w.view.prefetch([4]);
+    await settle();
+    const old = w.view.show(2);
+    await settle();
+    const next = w.view.show(4);
+    await settle();
+    expect(await old).toEqual({ status: "superseded", index: 2 });
+    const posted = fetches(w.decode);
+    expect(posted.map((fetch) => fetch.index)).toEqual([4, 2]);
+    expect(w.render().messages.at(-1)?.kind).toBe("supersede");
+    expect(w.view.pixelMap()).toBeNull();
+    answer(w, posted[0] as Message);
+    expect(await next).toMatchObject({ status: "shown", index: 4, resident: true });
+  });
+
+  it("a superseded join cannot select a frame after the stack changes", async () => {
+    const w = await world();
+    w.view.prefetch([4]);
+    await settle();
+    const old = fetches(w.decode)[0] as Message;
+    const pending = w.view.show(4);
+    await settle();
+    w.view.setStack(ENTRIES);
+    expect(await pending).toEqual({ status: "superseded", index: 4 });
+    const next = w.view.show(4);
+    await settle();
+    answer(w, old);
+    await settle();
+    expect(w.render().sent("show")).toHaveLength(0);
+    const fresh = fetches(w.decode)[1] as Message;
+    expect(fresh.epoch).not.toBe(old.epoch);
+    answer(w, fresh);
+    expect(await next).toMatchObject({ status: "shown", index: 4, resident: false });
+  });
+
+  it("retries an aborted prefetch for a waiting show", async () => {
+    const w = await world();
+    w.view.prefetch([4]);
+    await settle();
+    const first = fetches(w.decode)[0] as Message;
+    const shown = w.view.show(4);
+    await settle();
+    const worker = w.decode.find((candidate) => candidate.messages.includes(first)) as FakeWorker;
+    worker.emit({ kind: "fetched", id: first.id, portId: first.portId, generation: first.generation,
+      ok: false, refusal: { code: "aborted" } });
+    await settle();
+    const retry = fetches(w.decode)[1] as Message;
+    expect(retry.prefetch).toBeUndefined();
+    answer(w, retry);
+    expect(await shown).toMatchObject({ status: "shown", index: 4, resident: false });
   });
 
   it("a prefetch whose fetched reply beats its cached reply is not fetched again", async () => {

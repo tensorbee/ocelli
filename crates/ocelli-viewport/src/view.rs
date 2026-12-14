@@ -69,6 +69,7 @@ struct IndexMaps {
     to_canvas: Transform<Index, Canvas>,
     to_index: Transform<Canvas, Index>,
     unit_grid: bool,
+    axis_aligned: bool,
 }
 
 /// Pan, zoom, rotation, flip, spacing and the index shift of one stack view.
@@ -440,6 +441,21 @@ impl View {
         Ok((maps.to_index, maps.unit_grid))
     }
 
+    /// Whether the validated inverse maps each axis independently.
+    /// This permits reusing one column map across all rows, even with pan.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::canvas_to_index`].
+    pub fn canvas_to_index_with_axis_alignment(
+        &self,
+        columns: u32,
+        rows: u32,
+    ) -> Result<(Transform<Canvas, Index>, bool), CoordinateError> {
+        let maps = self.index_maps(columns, rows)?;
+        Ok((maps.to_index, maps.axis_aligned))
+    }
+
     /// Voxel index to canvas CSS pixels. The same half-texel rule as
     /// [`Self::canvas_to_index`].
     ///
@@ -529,16 +545,17 @@ impl View {
         if !probe.x.is_finite() || !probe.y.is_finite() || !probe.z.is_finite() {
             return Err(CoordinateError::Singular);
         }
-        let unit_grid = p.to_bits() == 1.0_f64.to_bits()
+        let axis_aligned = q.abs().to_bits() == 0 && r.abs().to_bits() == 0;
+        let unit_grid = axis_aligned
+            && p.to_bits() == 1.0_f64.to_bits()
             && u.to_bits() == 1.0_f64.to_bits()
-            && q.abs().to_bits() == 0
-            && r.abs().to_bits() == 0
             && image_x.abs().to_bits() == 0
             && image_y.abs().to_bits() == 0;
         Ok(IndexMaps {
             to_canvas: forward,
             to_index: back,
             unit_grid,
+            axis_aligned,
         })
     }
 
