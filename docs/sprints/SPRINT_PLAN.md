@@ -892,15 +892,16 @@ _S52 to S53, 22 stories, 29 engineer-weeks._
 
 Qualify two linked stack views at 30 fps on equipped Linux and compare the migration target's two engines.
 
-_S53.1 to S53.1, 1 stories, 3 engineer-weeks._
+_S53.1 to S53.1, 2 stories, 4 engineer-weeks._
 
 #### Sprint S53.1
 
-**Goal**: Reach 30 fps in dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on an idle equipped Linux workstation.
+**Goal**: Reach 30 fps in dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on an idle equipped Linux workstation, A mask or VOI LUT accept attaches only to the cache entry that answers for the displayed content and extent, so a prefetched replacement under the displayed stack key is never relabelled and drawn as the displayed frame, predates S53.1.
 
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
 | F-322 | E17.16 | Reach 30 fps in dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on an idle equipped Linux workstation | All | 3w |
+| F-323 | E17.17 | A mask or VOI LUT accept attaches only to the cache entry that answers for the displayed content and extent, so a prefetched replacement under the displayed stack key is never relabelled and drawn as the displayed frame, predates S53.1 | Rust | 1w |
 
 #### Sprint S54
 

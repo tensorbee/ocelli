@@ -7002,6 +7002,25 @@
       "notes": "Operator decision 2026-12-13. S53 accepts the observed 15 fps as a release limitation. F-322 takes F-301 AC24 and AC25 and F-307 AC7 equipped observations. Before optimizing, profile rasterization and pixel copy separately. Record before and after p50, p95 and actual presented frames for two 512 by 512 CSS views at DPR 2, CT/CT and CT/PT, resident and cold with prefetch, median of three runs on an idle equipped Linux workstation with approved Chrome. Require at least 29.5 fps and p95 at most 33.4 ms per Ocelli view, with pixel parity and the existing cache and worker memory bounds. Record the incumbent using the same target procedure and preserve raw rows. Estimate provisional."
     },
     {
+      "fid": "F-323",
+      "eid": "E17.17",
+      "phase": "P1",
+      "epic": "E17 Migration & rollout",
+      "epic_key": "E17",
+      "story": "A mask or VOI LUT accept attaches only to the cache entry that answers for the displayed content and extent, so a prefetched replacement under the displayed stack key is never relabelled and drawn as the displayed frame, predates S53.1",
+      "sprint": "S53.1",
+      "weeks": 1,
+      "layer": "Rust",
+      "milestone": "M23",
+      "depends_eids": [
+        "E17.8"
+      ],
+      "depends_fids": [
+        "F-301"
+      ],
+      "notes": "Operator decision 2026-12-15. Found by an independent review of the F-322 CPU experiments. At ffe97ca9 crates/ocelli-wasm/src/session.rs:818 and :934 remove whatever entry sits under the displayed frame's stack key and reinsert it under the displayed content id, so a prefetch that replaced the entry is relabelled and a later resident show draws its pixels. Predates S53.1."
+    },
+    {
       "fid": "F-311",
       "eid": "E4.16",
       "phase": "P1",

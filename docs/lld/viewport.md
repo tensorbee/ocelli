@@ -1,7 +1,7 @@
 # Viewport
 
-**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257, F-300, F-301, F-305
-**Last updated:** 2026-12-10
+**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257, F-300, F-301, F-305, F-323
+**Last updated:** 2026-12-16
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
 `RenderGraph::set_view` uploads the CSS matrix `View::camera_matrix` returns
@@ -324,8 +324,10 @@ reflects about it. While an item is installed `set_window` and
 `apply_preset` refuse `Sequence`. `remove_voi_lut` puts a caller's window
 back, normally the one the item replaced, and does nothing when no item is
 installed. The render session's `accept_voi_lut` installs a wire only for
-the displayed commit, by index, epoch and content, keeps the table on that
-frame's cache entry, reinstalls it on a resident show and drops the
+the displayed commit, by index, epoch and content, keeps the table on the
+cache entry that answers for that frame's content id, columns and rows,
+leaves an entry a prefetch replaced under the same key untouched,
+reinstalls it on a resident show and drops the
 installed table at every commit and at a show of a frame without one. A stale
 identity, a wrong ticket or length, or a refused wire leaves stage 2, the
 bitmap and the readback as they were.

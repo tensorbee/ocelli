@@ -734,11 +734,15 @@ impl Session {
     /// new source's cleared mask state. A refused mask stores nothing, so
     /// the just-committed frame draws unmasked. A repeated identical accept
     /// of the same frame is a no-op. The accepted mask charges the cached
-    /// entry beside its samples: the matching cached frame is removed,
-    /// carries the mask and reinserts under the same key, emitting the
-    /// ordinary admission events, so a mask growth past the budget evicts
-    /// or refuses with the displayed masked frame still usable but
-    /// uncached, and an already evicted entry creates no unrelated one.
+    /// entry beside its samples: the cached entry that answers for the
+    /// displayed frame, by content id and extent, is removed, carries the
+    /// mask and reinserts under the same key, emitting the ordinary
+    /// admission events, so a mask growth past the budget evicts or refuses
+    /// with the displayed masked frame still usable but uncached, and an
+    /// already evicted entry creates no unrelated one. An entry a prefetch
+    /// replaced under that key with other content or another extent is left
+    /// untouched: it keeps its own identity and its own pixels and is never
+    /// relabelled as the displayed frame.
     ///
     /// Returns 1 on every accepted or applied call.
     ///
@@ -813,15 +817,26 @@ impl Session {
         self.apply_mask_to_raster();
         // The cache charge follows the acceptance. An entry that was
         // already evicted stays gone: no unrelated entry is created under
-        // the displayed frame's key.
-        if let Some(key) = self.stack_key_at(index)
-            && let Some(mut frame) = self.frames.remove(&key)
-        {
-            frame.set_mask(self.mask.clone());
-            let events = self.frames.insert(key, ContentId(content), frame);
-            self.emit(&events);
-            self.note_counters(&events);
-            self.emit_band();
+        // the displayed frame's key. An entry a prefetch replaced under
+        // that key with other bytes keeps its own identity and its own
+        // pixels: only the entry that answers for the displayed content
+        // and extent carries the mask, so a replacement is never relabelled
+        // as the displayed frame and never answers a later resident show.
+        if let Some(key) = self.stack_key_at(index) {
+            let source = CommittedSource {
+                content: ContentId(content),
+                columns: displayed.columns,
+                rows: displayed.rows,
+            };
+            if self.frames.is_resident(&key, &source)
+                && let Some(mut frame) = self.frames.remove(&key)
+            {
+                frame.set_mask(self.mask.clone());
+                let events = self.frames.insert(key, ContentId(content), frame);
+                self.emit(&events);
+                self.note_counters(&events);
+                self.emit_band();
+            }
         }
         Ok(1)
     }
@@ -834,14 +849,25 @@ impl Session {
     /// module's VOI LUT wire, little-endian `[u32 declared entry count][i32
     /// first mapped][u32 bits][u32 n][f32; n]`, as stage 2, after the frame
     /// commit the identity names, the `accept_presentation_mask` precedent.
-    /// The item is also kept on that frame's cache entry, as the F-247 mask
-    /// is, so a resident show of the frame restores its own table with no
-    /// further message. The window stage 2 held is kept as the window under
-    /// the item. A repeated identical accept is a no-op.
+    /// The item is also kept on the cache entry that answers for that
+    /// frame, by content id and extent, as the F-247 mask is, so a resident
+    /// show of the frame restores its own table with no further message.
+    /// An entry a prefetch replaced under that key with other content or
+    /// another extent is left untouched: it keeps its own identity and its
+    /// own pixels and is never relabelled as the displayed frame. The
+    /// window stage 2 held is kept as the window under the item. A repeated
+    /// identical accept is a no-op.
     ///
-    /// `enable` false drops the item from stage 2 and from the frame's cache
-    /// entry and restores the window under it. A slot the caller passes is
-    /// consumed. With no item installed it changes nothing.
+    /// `enable` false drops an installed item from stage 2 and restores the
+    /// window under it. With no item installed stage 2 stays as it is. The
+    /// call then clears the table on the cache entry that answers for that
+    /// frame: a matching entry that held a table loses it and its charge
+    /// falls by the table's bytes, a matching entry without one keeps its
+    /// charge, and an absent entry or one a prefetch replaced with other
+    /// content or another extent is left alone. A matching entry is removed
+    /// and reinserted, so it becomes the most recently used entry, while an
+    /// absent or replaced entry keeps its recency. A slot the caller passes
+    /// is consumed.
     ///
     /// Every frame commit drops the installed item, and every resident show
     /// installs the shown frame's own item or drops it, so one frame's
@@ -928,17 +954,37 @@ impl Session {
     /// Keep `lut` on the cache entry of the displayed frame at `index`,
     /// F-300, the F-247 mask's remove, attach and reinsert, so the budget
     /// charges the table beside the samples it belongs to. An entry already
-    /// evicted stays gone.
+    /// evicted stays gone. Only the entry that answers for the displayed
+    /// content and extent carries the table: an entry a prefetch replaced
+    /// under that key with other bytes keeps its own identity and its own
+    /// pixels and is left untouched.
     fn keep_voi_lut(&mut self, index: u32, content: u64, lut: Option<Rc<LutDescriptor>>) {
-        if let Some(key) = self.stack_key_at(index)
-            && let Some(mut frame) = self.frames.remove(&key)
-        {
-            frame.set_voi_lut(lut);
-            let events = self.frames.insert(key, ContentId(content), frame);
-            self.emit(&events);
-            self.note_counters(&events);
-            self.emit_band();
+        let Some(displayed) = self
+            .adopted_payload
+            .filter(|shown| shown.index == index && shown.content == content)
+        else {
+            return;
+        };
+        let Some(key) = self.stack_key_at(index) else {
+            return;
+        };
+        let source = CommittedSource {
+            content: ContentId(content),
+            columns: displayed.columns,
+            rows: displayed.rows,
+        };
+        if !self.frames.is_resident(&key, &source) {
+            return;
         }
+        // `is_resident` just peeked this entry, so the remove cannot miss.
+        let Some(mut frame) = self.frames.remove(&key) else {
+            return;
+        };
+        frame.set_voi_lut(lut);
+        let events = self.frames.insert(key, ContentId(content), frame);
+        self.emit(&events);
+        self.note_counters(&events);
+        self.emit_band();
     }
 
     /// Make stage 2 the shown frame's own item, or its window when it has
@@ -4070,7 +4116,7 @@ mod tests {
         };
         use ocelli_core::Stored;
 
-        use super::{FrameMeta, Session, SessionError};
+        use super::{FrameMeta, LutDescriptor, Session, SessionError};
         use super::{KIND_PRESENTED, command_bytes, fill, require_viewport, slot};
 
         /// One frame of the plan's fixtures: 1,048,576 bytes at 512 by 512.
@@ -4140,6 +4186,37 @@ mod tests {
             };
             assert_eq!(
                 session.commit_cached_frame(ticket, len, meta, index, epoch, content),
+                Ok(())
+            );
+        }
+
+        /// Prefetch `samples` as one `columns` by `rows` frame at `index`
+        /// with `content` naming the bytes, F-301's cache-only accept.
+        /// Refusal is an `assert`.
+        fn cache_at(
+            session: &mut Session,
+            index: u32,
+            epoch: u32,
+            content: u64,
+            columns: u32,
+            rows: u32,
+            samples: &[f32],
+        ) {
+            let mut bytes = Vec::new();
+            for value in samples {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            let len = u32::try_from(bytes.len()).unwrap_or(0);
+            let (address, ticket) = slot(session, len);
+            fill(session, address, &bytes);
+            let meta = FrameMeta {
+                viewport: 7,
+                columns,
+                rows,
+                generation: 0,
+            };
+            assert_eq!(
+                session.cache_frame(ticket, len, meta, index, epoch, content),
                 Ok(())
             );
         }
@@ -5189,6 +5266,184 @@ mod tests {
             );
         }
 
+        /// A prefetch that replaces the entry under the displayed frame's
+        /// key is never relabelled as the displayed frame, F-247.
+        ///
+        /// The accept attaches the mask to the cached entry that answers for
+        /// the displayed content and extent. A `cache_frame` between the
+        /// commit and the accept puts other bytes and another content id
+        /// under that key, so the accept must leave that entry alone: its
+        /// content id stays its own and the resident show that follows asks
+        /// for the displayed content and finds a stale entry that F-224
+        /// removes. A relabelled replacement answers that show and draws the
+        /// replacement's pixels, the wrong pixel this pins.
+        #[test]
+        fn a_mask_accept_leaves_a_prefetched_replacement_alone() {
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[10.0; 4]);
+            let unmasked = drawn_grey_bytes(&mut session);
+
+            // The cine's next frame arrives under the displayed key.
+            cache_at(&mut session, 0, epoch, CONTENTS[1], 2, 2, &[200.0; 4]);
+            assert!(session.frame_resident(0, epoch, CONTENTS[1], 2, 2));
+            assert!(!session.frame_resident(0, epoch, CONTENTS[0], 2, 2));
+
+            let mask = overlay_mask(0);
+            assert_eq!(
+                accept_mask(&mut session, 0, epoch, CONTENTS[0], &mask_wire(&mask)),
+                Ok(1)
+            );
+            // The replacement keeps its own content id and extent.
+            assert!(
+                !session.frame_resident(0, epoch, CONTENTS[0], 2, 2),
+                "the replacement was relabelled as the displayed frame"
+            );
+            assert!(session.frame_resident(0, epoch, CONTENTS[1], 2, 2));
+
+            // The mask still applies to the displayed frame itself.
+            let masked = drawn_grey_bytes(&mut session);
+            assert_eq!(masked.first().copied(), Some(255), "the overlay bit");
+            assert_eq!(masked.get(1..), unmasked.get(1..), "the rest of the chain");
+            let masked_frame = session.presented_frame().to_vec();
+
+            // The resident show names the displayed content, finds the
+            // replacement as a stale entry, removes it (F-224), returns 0,
+            // and leaves the committed frame displayed.
+            assert_eq!(session.show_resident(0, epoch, CONTENTS[0], 2, 2), Ok(0));
+            assert!(samples_are(session.stored_samples(), &[10.0; 4]));
+            assert!(session.defer_cpu_presentation().is_ok());
+            assert!(session.draw_settled_committed().is_ok());
+            assert_eq!(
+                session.presented_frame(),
+                &masked_frame[..],
+                "the draw left the displayed frame's masked pixels"
+            );
+        }
+
+        /// S1, the axes half of the extent predicate, F-247. A resident
+        /// frame that is not square must still be found by both axes, so
+        /// the accept charges its own mask beside its own eight samples. A
+        /// transposed predicate misses the entry and charges nothing.
+        #[test]
+        fn a_non_square_frame_is_charged_its_mask_beside_its_samples() {
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 4, &[40.0; 8]);
+            // The samples alone: eight `Stored` samples, one f32 each.
+            assert_eq!(session.frame_cache_pressure().used, 32);
+            drain(&mut session);
+
+            let mask = PresentationMask::new(
+                2,
+                4,
+                Some(vec![0x01].into_boxed_slice()),
+                None,
+                MaskDisplay::PValue(0xFFFF),
+                None,
+            )
+            .unwrap_or_else(|_| unreachable!("the tiny mask builds"));
+            assert_eq!(
+                accept_mask(&mut session, 0, epoch, CONTENTS[0], &mask_wire(&mask)),
+                Ok(1)
+            );
+            let expected =
+                32 + mask.heap_bytes() + size_of::<PresentationMask>() + 2 * size_of::<usize>();
+            assert_eq!(
+                session.frame_cache_pressure().used,
+                expected,
+                "a non-square resident frame still charges its mask"
+            );
+        }
+
+        /// S1, the extent half of the predicate, F-247. A prefetch of the
+        /// same content id at another extent under the displayed key is not
+        /// the entry that answers for the displayed frame, so the accept
+        /// leaves it alone and charges nothing. A content-only predicate
+        /// attaches the displayed frame's mask to the 4 by 1 entry.
+        #[test]
+        fn a_mask_accept_leaves_same_content_other_extent_alone() {
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[10.0; 4]);
+            assert_eq!(session.frame_cache_pressure().used, 16);
+            cache_at(&mut session, 0, epoch, CONTENTS[0], 4, 1, &[200.0; 4]);
+            assert_eq!(session.frame_cache_pressure().used, 16);
+
+            let mask = overlay_mask(0);
+            assert_eq!(
+                accept_mask(&mut session, 0, epoch, CONTENTS[0], &mask_wire(&mask)),
+                Ok(1)
+            );
+            assert_eq!(
+                session.frame_cache_pressure().used,
+                16,
+                "a 2 by 2 mask is not charged to a 4 by 1 entry"
+            );
+            assert!(session.frame_resident(0, epoch, CONTENTS[0], 4, 1));
+        }
+
+        /// A wire-form mask disable, `enable` false, is the same guarded
+        /// arm as the accept, F-247. A prefetch that replaced the entry
+        /// under the displayed key keeps its own content id and extent, the
+        /// displayed frame draws unmasked, and the disabled mask is not
+        /// charged to the replacement. A disable that removes whatever sits
+        /// under the key and relabels it would charge the replacement and
+        /// make it answer for the displayed content.
+        #[test]
+        fn a_mask_disable_leaves_a_prefetched_replacement_alone() {
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[10.0; 4]);
+            let unmasked = drawn_grey_bytes(&mut session);
+
+            let mask = overlay_mask(0);
+            let wire = mask_wire(&mask);
+            assert_eq!(
+                accept_mask(&mut session, 0, epoch, CONTENTS[0], &wire),
+                Ok(1)
+            );
+            // The cine's next frame arrives under the displayed key.
+            cache_at(&mut session, 0, epoch, CONTENTS[1], 2, 2, &[200.0; 4]);
+            assert!(session.frame_resident(0, epoch, CONTENTS[1], 2, 2));
+            assert!(!session.frame_resident(0, epoch, CONTENTS[0], 2, 2));
+            let used = session.frame_cache_pressure().used;
+
+            // The wire-form disable, `enable` false, the same guarded arm.
+            let len = u32::try_from(wire.len()).unwrap_or(0);
+            let (address, ticket) = slot(&mut session, len);
+            fill(&mut session, address, &wire);
+            assert_eq!(
+                session.accept_presentation_mask(ticket, len, false, 0, epoch, CONTENTS[0]),
+                Ok(1)
+            );
+            // The replacement keeps its own content id and extent, and the
+            // disabled mask is not charged to it.
+            assert!(
+                session.frame_resident(0, epoch, CONTENTS[1], 2, 2),
+                "the replacement was relabelled as the displayed frame"
+            );
+            assert!(!session.frame_resident(0, epoch, CONTENTS[0], 2, 2));
+            assert_eq!(
+                session.frame_cache_pressure().used,
+                used,
+                "the disabled mask was charged to the replacement"
+            );
+            assert_eq!(
+                drawn_grey_bytes(&mut session),
+                unmasked,
+                "the disabled session draws the displayed frame unmasked"
+            );
+        }
+
         #[test]
         fn an_identical_reaccept_does_not_charge_twice() {
             let (mut session, epoch) = cached_session(&[key(5, 0)]);
@@ -6036,6 +6291,231 @@ mod tests {
             );
         }
 
+        /// A prefetch that replaces the entry under the displayed frame's
+        /// key is never relabelled as the displayed frame, F-300.
+        ///
+        /// The accept keeps the table on the cached entry that answers for
+        /// the displayed content and extent. A `cache_frame` between the
+        /// commit and the accept puts other bytes and another content id
+        /// under that key, so the accept must leave that entry alone: the
+        /// resident show that follows asks for the displayed content and finds
+        /// a stale entry that F-224 removes, and the displayed frame still
+        /// draws through its own table. A relabelled replacement answers that
+        /// show and draws the replacement's samples through the displayed
+        /// frame's table.
+        #[test]
+        fn a_voi_lut_accept_leaves_a_prefetched_replacement_alone() {
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            let frame = [40.0, 40.0, 240.0, -160.0];
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &frame);
+
+            cache_at(&mut session, 0, epoch, CONTENTS[1], 2, 2, &[200.0; 4]);
+            assert!(session.frame_resident(0, epoch, CONTENTS[1], 2, 2));
+            assert!(!session.frame_resident(0, epoch, CONTENTS[0], 2, 2));
+
+            assert_eq!(accept_voi(&mut session, epoch, CONTENTS[0]), Ok(1));
+            assert!(
+                !session.frame_resident(0, epoch, CONTENTS[0], 2, 2),
+                "the replacement was relabelled as the displayed frame"
+            );
+            assert!(session.frame_resident(0, epoch, CONTENTS[1], 2, 2));
+
+            // The displayed frame still draws through its own table.
+            assert_eq!(drawn_grey_bytes(&mut session), [10, 10, 20, 10]);
+            let table = session.presented_frame().to_vec();
+
+            // The resident show names the displayed content, finds the
+            // replacement as a stale entry, removes it (F-224), returns 0,
+            // and leaves the committed frame displayed.
+            assert_eq!(session.show_resident(0, epoch, CONTENTS[0], 2, 2), Ok(0));
+            assert!(samples_are(session.stored_samples(), &frame));
+            assert!(session.defer_cpu_presentation().is_ok());
+            assert!(session.draw_settled_committed().is_ok());
+            assert_eq!(session.presented_frame(), &table[..]);
+        }
+
+        /// S2, enable 0 after a prefetch replaced the displayed key, F-300.
+        ///
+        /// The disable drops the table from stage 2 and only from the entry
+        /// that answers for the displayed content and extent. The replacement
+        /// keeps its own identity and the displayed content stays absent. A
+        /// disable that removes whatever sits under the key and relabels it
+        /// would make the replacement answer for the displayed content.
+        #[test]
+        fn a_voi_lut_disable_leaves_a_prefetched_replacement_alone() {
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
+            assert_eq!(accept_voi(&mut session, epoch, CONTENTS[0]), Ok(1));
+            assert!(has_voi_lut(&session));
+
+            // The cine's next frame arrives under the displayed key.
+            cache_at(&mut session, 0, epoch, CONTENTS[1], 2, 2, &[200.0; 4]);
+            assert!(session.frame_resident(0, epoch, CONTENTS[1], 2, 2));
+            assert!(!session.frame_resident(0, epoch, CONTENTS[0], 2, 2));
+
+            assert_eq!(
+                session.accept_voi_lut(0, 0, false, 0, epoch, CONTENTS[0]),
+                Ok(1)
+            );
+            // The table leaves stage 2 and the replacement keeps its own
+            // content id and extent.
+            assert!(!has_voi_lut(&session));
+            assert!(
+                !session.frame_resident(0, epoch, CONTENTS[0], 2, 2),
+                "the replacement was relabelled as the displayed frame"
+            );
+            assert!(session.frame_resident(0, epoch, CONTENTS[1], 2, 2));
+        }
+
+        /// S1, the adopted-payload precondition. A direct `keep_voi_lut`
+        /// call whose content is not the displayed one is refused before
+        /// the cache arm: the entry a prefetch put under the key keeps its
+        /// own content, extent, charge and absence of a table. A guard that
+        /// ignores the mismatch attaches the displayed frame's table to
+        /// that entry.
+        #[test]
+        fn keep_voi_lut_refuses_a_triple_that_is_not_the_displayed_one() {
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
+            cache_at(&mut session, 0, epoch, CONTENTS[1], 2, 2, &[200.0; 4]);
+            assert!(session.frame_resident(0, epoch, CONTENTS[1], 2, 2));
+            assert!(!session.frame_resident(0, epoch, CONTENTS[0], 2, 2));
+            let used = session.frame_cache_pressure().used;
+
+            // Index 0 matches the displayed payload, content C1 does not:
+            // the precondition refuses and the C1 entry is not touched.
+            let table = LutDescriptor::new(2, 40, 8, vec![10.0, 20.0])
+                .unwrap_or_else(|_| unreachable!("the tiny table builds"));
+            session.keep_voi_lut(0, CONTENTS[1], Some(std::rc::Rc::new(table)));
+
+            assert_eq!(
+                session.frame_cache_pressure().used,
+                used,
+                "the refused table was charged"
+            );
+            assert!(session.frame_resident(0, epoch, CONTENTS[1], 2, 2));
+            assert!(!session.frame_resident(0, epoch, CONTENTS[0], 2, 2));
+            let key = session
+                .stack_key_at(0)
+                .unwrap_or_else(|| unreachable!("index 0 has a key"));
+            let entry = session
+                .frames
+                .remove(&key)
+                .unwrap_or_else(|| unreachable!("the replacement is resident"));
+            assert!(
+                samples_are(entry.samples(), &[200.0; 4]),
+                "the replacement's pixels"
+            );
+            assert!(
+                entry.voi_lut_shared().is_none(),
+                "the mismatched table was attached"
+            );
+        }
+
+        /// S1, the `keep_voi_lut` arm's extent predicate, F-300. The
+        /// displayed frame is 2 by 4 and the prefetch under its key carries
+        /// the same content id at the transposed 4 by 2 extent, so the two
+        /// axes are the only difference between the entry and the displayed
+        /// frame. The accept leaves the 4 by 2 entry alone and charges
+        /// nothing. A predicate that swaps the axes matches that entry and
+        /// charges it the displayed frame's table.
+        #[test]
+        fn a_voi_lut_accept_leaves_a_same_content_transposed_extent_alone() {
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 4, &[40.0; 8]);
+            // The samples alone: eight `Stored` samples, one f32 each.
+            assert_eq!(session.frame_cache_pressure().used, 32);
+            cache_at(&mut session, 0, epoch, CONTENTS[0], 4, 2, &[200.0; 8]);
+            assert_eq!(session.frame_cache_pressure().used, 32);
+            assert!(session.frame_resident(0, epoch, CONTENTS[0], 4, 2));
+            assert!(!session.frame_resident(0, epoch, CONTENTS[0], 2, 4));
+
+            assert_eq!(accept_voi(&mut session, epoch, CONTENTS[0]), Ok(1));
+            assert!(
+                session.frame_resident(0, epoch, CONTENTS[0], 4, 2),
+                "the transposed entry was removed"
+            );
+            assert_eq!(
+                session.frame_cache_pressure().used,
+                32,
+                "the displayed frame's table was charged to the transposed entry"
+            );
+            let key = session
+                .stack_key_at(0)
+                .unwrap_or_else(|| unreachable!("index 0 has a key"));
+            let entry = session
+                .frames
+                .remove(&key)
+                .unwrap_or_else(|| unreachable!("the transposed entry is resident"));
+            assert!(
+                samples_are(entry.samples(), &[200.0; 8]),
+                "the transposed entry's pixels"
+            );
+            assert!(
+                entry.voi_lut_shared().is_none(),
+                "the table was attached to the transposed entry"
+            );
+        }
+
+        /// N1, the index half of the `keep_voi_lut` guard, F-300. The
+        /// displayed payload is index 0 and the resident entry is index 1,
+        /// with the same content id and extent, so the index alone decides:
+        /// the guard refuses and the index 1 entry keeps its charge and its
+        /// absence of a table. A guard that ignores the index attaches the
+        /// displayed frame's table to that entry.
+        #[test]
+        fn keep_voi_lut_refuses_a_triple_whose_index_is_not_the_displayed_one() {
+            let (mut session, epoch) = cached_session(&[key(5, 0), key(5, 1)]);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
+            cache_at(&mut session, 1, epoch, CONTENTS[0], 2, 2, &[200.0; 4]);
+            assert!(session.frame_resident(1, epoch, CONTENTS[0], 2, 2));
+            let used = session.frame_cache_pressure().used;
+            assert_eq!(used, 32);
+
+            // Index 1 does not match the displayed payload at index 0,
+            // though the content id and the extent both do.
+            let table = LutDescriptor::new(2, 40, 8, vec![10.0, 20.0])
+                .unwrap_or_else(|_| unreachable!("the tiny table builds"));
+            session.keep_voi_lut(1, CONTENTS[0], Some(std::rc::Rc::new(table)));
+
+            assert_eq!(
+                session.frame_cache_pressure().used,
+                used,
+                "the refused table was charged"
+            );
+            assert!(session.frame_resident(1, epoch, CONTENTS[0], 2, 2));
+            let key = session
+                .stack_key_at(1)
+                .unwrap_or_else(|| unreachable!("index 1 has a key"));
+            let entry = session
+                .frames
+                .remove(&key)
+                .unwrap_or_else(|| unreachable!("the index 1 entry is resident"));
+            assert!(
+                samples_are(entry.samples(), &[200.0; 4]),
+                "the index 1 entry's pixels"
+            );
+            assert!(
+                entry.voi_lut_shared().is_none(),
+                "the mismatched table was attached"
+            );
+        }
+
         /// F-300 review pass 1, S1. A source clear drops the table with the
         /// frame it belonged to, and a snapshot restore without a table
         /// forgets the window kept under the earlier one.
@@ -6286,6 +6766,46 @@ mod tests {
             assert_eq!(session.restore_snapshot(&snapshot), 0);
             assert!(!has_voi_lut(&session));
             assert_eq!(drawn_grey_bytes(&mut session), [128, 128, 255, 0]);
+        }
+
+        /// F-323 review pass 2, N4. A snapshot restore is a composition of
+        /// the guarded `keep_voi_lut` arm: the snapshot of A's table
+        /// restored while A is displayed reinstalls the table in stage 2,
+        /// but a prefetch that replaced A's cache entry under the same key
+        /// keeps its own content id and extent and is not charged the table.
+        /// The pre-fix body relabels the replacement as A and charges it.
+        #[test]
+        fn a_snapshot_restore_leaves_a_prefetched_replacement_alone() {
+            const TABLE_A: [u8; 4] = [10, 10, 20, 10];
+            let (mut session, epoch, snapshot) = snapshot_over_a(&[key(5, 0)]);
+            // Drop A's table so the restore is the only attach.
+            assert_eq!(
+                session.accept_voi_lut(0, 0, false, 0, epoch, CONTENTS[0]),
+                Ok(1)
+            );
+            assert!(!has_voi_lut(&session));
+            // The cine's next frame arrives under the displayed key.
+            cache_at(&mut session, 0, epoch, CONTENTS[1], 2, 2, &[200.0; 4]);
+            assert!(session.frame_resident(0, epoch, CONTENTS[1], 2, 2));
+            assert!(!session.frame_resident(0, epoch, CONTENTS[0], 2, 2));
+            let used = session.frame_cache_pressure().used;
+
+            assert_eq!(session.restore_snapshot(&snapshot), 0);
+            // The displayed frame draws through its own restored table.
+            assert!(has_voi_lut(&session));
+            assert_eq!(drawn_grey_bytes(&mut session), TABLE_A);
+            // The replacement keeps its own content id and extent, and the
+            // displayed frame's table is not charged to it.
+            assert!(
+                session.frame_resident(0, epoch, CONTENTS[1], 2, 2),
+                "the replacement was relabelled as the displayed frame"
+            );
+            assert!(!session.frame_resident(0, epoch, CONTENTS[0], 2, 2));
+            assert_eq!(
+                session.frame_cache_pressure().used,
+                used,
+                "the displayed frame's table was charged to the replacement"
+            );
         }
 
         /// F-300 review pass 3, S2. A version 1 record carrying a table and

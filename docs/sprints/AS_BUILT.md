@@ -9528,3 +9528,42 @@ describe the trial. The folder viewer controls and help are unchanged.
 draws at CSS resolution. Use DPR 1 for equal backing dimensions. The
 original cold runs failed the fetch census. Cornerstone retained the
 advantage in startup time, playback CPU and total Chrome RSS.
+
+## F-323, Mask and VOI LUT accepts never relabel a replaced frame, completed 2026-12-16
+
+**What was built.** The render session's mask accept and VOI LUT accept
+attach the mask or table only to the cache entry that answers for the
+displayed frame's content id, columns and rows. Before, both removed
+whatever entry sat under the displayed stack key and reinserted it under
+the displayed content id, so a prefetch that replaced the entry was
+relabelled and a later resident show drew the replacement's samples
+through the displayed frame's mask or table. `keep_voi_lut` also refuses
+unless the adopted payload's index and content match the displayed frame.
+
+**HLD sections implemented.** Sections 8 and 20, cache identity and
+allocation discipline, and section 31 for the resident mask.
+**Deviations.** None.
+**Crates / packages modified.** ocelli-wasm.
+**Tests added.** Ten session tests. A mask accept, a VOI LUT accept, a
+VOI LUT disable, a snapshot restore and a mask disable each leave a
+prefetched replacement under the displayed key alone. A non-square frame
+is charged its own mask, and a same-content entry at another or a
+transposed extent is not charged the displayed frame's mask or table.
+Two direct `keep_voi_lut` calls refuse on content alone and on index
+alone. Nine fail on the pre-fix bodies, and each half of the predicate
+and the guard is shown load-bearing by mutation.
+**Fixture provenance.** No pixel arithmetic. Synthetic 2 by 2 and 2 by 4
+frames with hand-chosen samples, masks and tables, asserting cache
+charges and drawn bytes.
+**Verification.** The feature profile on the final staged tree.
+**Corpus.** See the verification receipt.
+**Tier coverage.** The render session cache is common to tiers A, B and
+C. The tests run the CPU raster, tier C.
+**LLD updated.** Viewport.
+**User-facing documentation.** No change. The defect is internal and
+README.md, the Use book and the More page already describe the restored
+behaviour.
+**Deviations from the design plan.** None.
+**Notes for future sessions.** Seven review passes. A sibling defect, a
+same-content same-extent prefetch dropping the resident entry's mask or
+table, predates this story and is F-324.
