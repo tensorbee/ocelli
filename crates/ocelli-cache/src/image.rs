@@ -910,6 +910,15 @@ impl ImageCache<DecodedFrame> {
     }
 }
 
+/// Whether a held committed frame answers for `source`: the content id and
+/// both extents match exactly. `get` and `peek` share this predicate so the
+/// two reads cannot diverge, F-324.
+fn committed_answers(held: &HeldValue<CommittedFrame>, source: &CommittedSource) -> bool {
+    held.content == source.content
+        && held.value.columns() == source.columns
+        && held.value.rows() == source.rows
+}
+
 impl ImageCache<CommittedFrame> {
     /// Read the committed frame under `key` that answers for `source`.
     pub fn get(
@@ -917,11 +926,24 @@ impl ImageCache<CommittedFrame> {
         key: &FrameKey,
         source: &CommittedSource,
     ) -> FrameLookup<'_, CommittedFrame> {
-        self.lookup(key, |held| {
-            held.content == source.content
-                && held.value.columns() == source.columns
-                && held.value.rows() == source.rows
-        })
+        self.lookup(key, |held| committed_answers(held, source))
+    }
+
+    /// The committed frame under `key` that answers for `source`, or `None`.
+    ///
+    /// A query is not a use, F-324: it reads through [`Lru::peek`], so it
+    /// moves no recency and removes no mismatch. A caller that wants to keep
+    /// a resident entry's presentation state across a re-cache asks here and
+    /// not through [`Self::get`], whose tick would reorder eviction and whose
+    /// stale rule would silently drop the entry.
+    ///
+    /// The answer is exact in all three fields, so a frame from other bytes
+    /// or another extent is not returned even though its key is held.
+    #[must_use]
+    pub fn peek(&self, key: &FrameKey, source: &CommittedSource) -> Option<&CommittedFrame> {
+        self.decoded
+            .peek(key)
+            .and_then(|held| committed_answers(held, source).then_some(&held.value))
     }
 
     /// Whether the key holds a frame that answers for `source`.
@@ -932,14 +954,7 @@ impl ImageCache<CommittedFrame> {
     /// resident even though its key is held.
     #[must_use]
     pub fn is_resident(&self, key: &FrameKey, source: &CommittedSource) -> bool {
-        match self.decoded.peek(key) {
-            Some(held) => {
-                held.content == source.content
-                    && held.value.columns() == source.columns
-                    && held.value.rows() == source.rows
-            }
-            None => false,
-        }
+        self.peek(key, source).is_some()
     }
 }
 
@@ -1097,5 +1112,84 @@ mod released_tests {
             [0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]
         );
         assert!(event.payload[24..].iter().all(|byte| *byte == 0));
+    }
+}
+
+#[cfg(test)]
+mod committed_peek_tests {
+    use super::{
+        CacheEvent, CommittedFrame, CommittedSource, ContentId, FrameKey, ImageCache, SeriesId,
+    };
+    use ocelli_core::Stored;
+
+    fn key(instance: u32) -> FrameKey {
+        FrameKey::new(SeriesId(5), instance, 0)
+    }
+
+    /// One 1 by 1 committed frame holding `value`, four bytes.
+    fn frame(value: f32) -> CommittedFrame {
+        CommittedFrame::new(1, 1, vec![Stored(value)])
+    }
+
+    fn source(content: u64) -> CommittedSource {
+        CommittedSource {
+            content: ContentId(content),
+            columns: 1,
+            rows: 1,
+        }
+    }
+
+    /// F-324 AC7. `peek` answers for the matching frame and is not a use: it
+    /// moves no recency, so the entry it read stays the least recently used
+    /// and is the one a third insert evicts. A `get`-based preserve would tick
+    /// the entry and evict the neighbour instead.
+    #[test]
+    fn peek_returns_the_matching_frame_without_moving_recency() {
+        let mut cache = ImageCache::<CommittedFrame>::new(8);
+        let (a, b, c) = (key(0), key(1), key(2));
+        assert!(cache.insert(a, ContentId(1), frame(10.0)).is_empty());
+        assert!(cache.insert(b, ContentId(2), frame(20.0)).is_empty());
+        assert_eq!(
+            cache
+                .peek(&a, &source(1))
+                .and_then(|held| held.samples().first().map(|stored| stored.0)),
+            Some(10.0)
+        );
+        assert!(cache.is_resident(&a, &source(1)), "is_resident agrees");
+
+        let events = cache.insert(c, ContentId(3), frame(30.0));
+        assert_eq!(
+            events.events(),
+            &[CacheEvent::Evicted { key: a, bytes: 4 }],
+            "the peeked entry is still the least recently used"
+        );
+        assert!(!cache.contains(&a));
+        assert!(cache.is_resident(&b, &source(2)));
+        assert!(cache.is_resident(&c, &source(3)));
+    }
+
+    /// F-324 AC7. A mismatched `peek` removes nothing and charges nothing: it
+    /// is the query `is_resident` already promised. A `get`-based preserve
+    /// would drop the stale entry.
+    #[test]
+    fn peek_does_not_remove_a_mismatched_entry() {
+        let mut cache = ImageCache::<CommittedFrame>::new(8);
+        let a = key(0);
+        assert!(cache.insert(a, ContentId(1), frame(10.0)).is_empty());
+        let used = cache.pressure().used;
+
+        assert!(cache.peek(&a, &source(2)).is_none());
+        assert!(!cache.is_resident(&a, &source(2)));
+        assert!(cache.contains(&a), "a query removes nothing");
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.pressure().used, used);
+
+        assert!(cache.is_resident(&a, &source(1)));
+        assert_eq!(
+            cache
+                .peek(&a, &source(1))
+                .and_then(|held| held.samples().first().map(|stored| stored.0)),
+            Some(10.0)
+        );
     }
 }

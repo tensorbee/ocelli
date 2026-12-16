@@ -60,7 +60,9 @@
  * facts name one, its window. No aspect arithmetic is written here. A
  * resident show is answered by `show_resident`, and the session reinstalls
  * the shown frame's own cached table. F-301 then applies the frame's own
- * kept wire as well, since a prefetched frame was cached with none. The frame
+ * kept wire as well, since a first prefetch of a non-resident frame caches
+ * it bare, while a re-cache of a resident entry with the same content id
+ * and extent keeps that entry's mask and table. The frame
  * becomes the one every later batch names only once its stage 2 and its
  * fit and window have applied. A refusal after the commit leaves the
  * previous frame current, so no batch, resize or publish ever draws a frame
@@ -908,11 +910,13 @@ function onShow(message: Record<string, unknown>): void {
     post({ kind: "shown", id, ok: true, resident: false });
     return;
   }
-  // F-301. A prefetched frame was cached with no table and no mask, and a
-  // table the file LUT setting dropped left its entry too, so a frame with
-  // its own VOI LUT wire has it applied, or dropped, here. An identical
-  // accept is a session no-op. A frame with no wire sends nothing: the
-  // session dropped any installed table at the show, F-300's rule.
+  // F-301. A first prefetch of a non-resident frame caches it with no table
+  // and no mask, and a table the file LUT setting dropped left its entry too,
+  // so a frame with its own VOI LUT wire has it applied, or dropped, here. A
+  // re-cache of a resident entry with the same content id and extent keeps
+  // that entry's mask and table, and an identical accept is a session no-op.
+  // A frame with no wire sends nothing: the session dropped any installed
+  // table at the show, F-300's rule.
   const lut = frame.voiLut === undefined ? false : applyFileLut(frame);
   if (frame.mask !== undefined) {
     acceptWire(frame.mask, (ticket, len) =>

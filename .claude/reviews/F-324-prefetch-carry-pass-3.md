@@ -1,0 +1,89 @@
+# F-324 review, pass 3
+
+**Reviewed**: the worktree of `/data/projects/ocelli-wt/f324` against `ffe97ca9`, unstaged paths `crates/ocelli-cache/src/image.rs`, `crates/ocelli-wasm/src/session.rs`, `packages/core/src/stack-render.worker.ts` and `packages/core/src/stack-render.worker.test.ts`, plus the untracked `.claude/plans/F-324-design.md`. The index tree is `f17632c3fff4608941a1f545da9c2e4882af04fb`, which is `ffe97ca9`'s tree, so the index holds none of this change and the review covers the worktree content only. `git diff --stat` was `4 files changed, 711 insertions(+), 25 deletions(-)` with sha256 `a6eb4d6d8b53a464a58301fe53f3e8eba31deabcfdfcef958ecf96507c809c85` before and after this pass.
+**Author / reviewer**: the author cannot be established from the worktree. The reviewer is this session, independent of the change, of the pass-1 and pass-2 reviews and of the plan.
+**Result**: 0 defects, 0 smells, 1 nitpick.
+
+Environment: native Linux, no GPU and no browser, `CARGO_TARGET_DIR=/data/projects/ocelli-wt/target-micro3-f324`, `-j 3`. No tracked file was edited. Every throwaway copy and probe was under `/tmp/opencode` and is deleted. The worktree `git status` and `git diff --stat` are identical to the state this pass started from.
+
+## Acceptance challenged
+
+- **Pass-1 D1, AC7's rejected implementation**: a `get`-based preserve still fails `cache_frame_displaces_a_resident_entry_of_other_content` (`[]` against `[2]`) and `a_refused_recache_keeps_the_resident_entry_and_reports_only_refusal` (`[3, 4]` against `[3]`). Resolved.
+- **Pass-1 S1, the carry's no-display-change invariant**: `self.mask = committed.mask_shared()` fails at "the session mask is unchanged" and `self.show_voi_lut(committed.voi_lut_shared())` fails at "the installed table is unchanged". Resolved.
+- **Pass-1 D2, the reproducer figures**: the numbered steps now include the control neighbour. The base test run confirms `121` and `32` at AC4 and the `[128, 128, 128, 128]` against `[255, 128, 128, 128]` draw at AC1, and the pass-2 replay confirms the full sequence including the table route. Resolved.
+- **Pass-1 D3, the refused-insert row**: `.claude/plans/F-324-design.md:143` now says the old entry stays resident and unchanged, matching `crates/ocelli-cache/src/lru.rs:177-189`. Resolved.
+- **Pass-2 D1, AC8's rejected implementation**: the same carry applied to `cache_committed_frame` fails `an_omitted_mask_leaves_the_newly_committed_frame_unmasked` at "a same-content re-commit leaves the resident entry unmasked" (`[128, 255, 128, 128]` against `[128, 128, 128, 128]`). Resolved.
+- **Pass-2 S1, the three worker comments**: `packages/core/src/stack-render.worker.ts:63`, `:913` and `packages/core/src/stack-render.worker.test.ts:407` now say a first prefetch of a non-resident frame caches it bare and a same-content same-extent re-cache keeps the entry's mask and table. The packaged worker test still passes, 36 of 36. Resolved.
+- **Pass-2 N1 to N7**: the byte counts at plan `:62`, `:67` and `:192`, the historical `117` at `:192`, the extent wording at `:146`, the pre-change note at `:46`, the two `docs/lld/cache.md` paragraphs at `:257-258`, the old-source RED figures at `:175-177` and `:183`, and the post-refusal sink in the refused test are all present. Resolved.
+- **Each half of the `peek` match**: removing the content comparison fails AC3 at `used` `201` against `16`, `displaced_and_released_frames_are_not_counted_as_evictions`, `residency_is_not_a_use` and `show_resident_displays_and_stale_refuses`. Removing the extent comparison fails AC3 at `used` `189` against `4` and `residency_is_not_a_use`. Both halves matter.
+- **The charge and the event contract**: a displacement that does not release its bytes fails seven tests, with AC4 at `used` `210` against `121` and AC5 at `210` against `105`. A remove, attach and reinsert loses `Displaced` and fails AC4 (`[]` against `[2]`), the displaces test (`[]` against `[2]`), the refused test (`[3, 4]` against `[3]`) and AC3.
+- **The carry's identity**: the carry matches the content id and both extents through `committed_answers` (`crates/ocelli-cache/src/image.rs:916-920`). The accept paths rewrite the entry's content id to the accepted content (`crates/ocelli-wasm/src/session.rs:841-849`, `:953-963`), so under the session's content-id and extent contract the entry's mask and table belong to the content id it holds. A mask accepted for different samples under the same content id, a table installed at a different epoch or for a different stack, a snapshot restore and a `configure_stack` all keep that contract. The one inconsistent entry, an accept that rewrites a prefetched entry of another extent, is pre-existing and already draws its mismatched mask at a resident show without any re-cache, so the carry does not introduce it. The folder viewer never calls `cache_frame`, and its commit path re-accepts at `examples/folder-viewer/src/render-worker.js:2050-2079`.
+- **The carry's placement**: it runs after the ticket, length, viewport, epoch, stack-key, shape and zero-budget checks (`crates/ocelli-wasm/src/session.rs:448-514`), so a refused frame never peeks. It leaves `adopted_payload`, `self.mask`, `self.mask_enabled`, `window_under_lut`, the raster, the generation, the selection and the readback untouched.
+
+## Evidence
+
+| Command / selected cases | Source and input identity | Executed now / prior receipt | Exit and observation |
+|--------------------------|---------------------------|------------------------------|----------------------|
+| `cargo test -p ocelli-wasm -j 3 --lib` | worktree, `ffe97ca9` plus the unstaged diff | executed now | exit 0, `124 passed; 0 failed` |
+| `cargo test -p ocelli-cache -j 3` | worktree | executed now | exit 0, 38 lib, 24 bricks, 4 budget, 3 content_id, 21 image_cache, 2 invariants, 10 shape, 13 telemetry, 0 doc, all passed |
+| `cargo test -p ocelli-wasm -j 3 --lib --no-default-features --features video-worker` | worktree | executed now | exit 0, `280 passed`, no warning line |
+| `cargo fmt --all -- --check` | worktree | executed now | exit 0 |
+| `cargo clippy -p ocelli-cache -p ocelli-wasm --all-targets -j 3 -- -D warnings` | worktree | executed now | exit 0, no warning or error line |
+| `python3 scripts/prose_check.py` | tracked files | executed now | exit 0, `OK: voice rules clean over 2488 file(s)` |
+| `prose_check.scan` over `.claude/plans/F-324-design.md` | untracked plan | executed now | 0 findings |
+| `npx vitest run packages/core/src/stack-render.worker.test.ts` | worktree | executed now | exit 0, 36 of 36 tests passed |
+| base tree plus the appended state tests | `ffe97ca9` in `/tmp/opencode` | executed now | exit 101, `117 passed; 6 failed`: AC1 `[128, 128, 128, 128]` against `[255, 128, 128, 128]`, AC2 `[128, 128, 255, 0]` against `[10, 10, 20, 10]`, AC4 `32` against `121`, AC5 `16` against `105`, AC6 `32` against `217`, AC12 `[128, 128, 128, 128]` against `[255, 10, 10, 10]`. AC3 and the displaces test pass on the base, as the plan says they are guards |
+| base tree plus the `committed_peek_tests` module | `ffe97ca9` | executed now | exit 101, `E0599` no method `peek`, three occurrences |
+| reproducer replay, base | `ffe97ca9`, probe appended | prior receipt (pass 2) | step 2 `32`, step 3 `121`, control `[255, 128, 128, 128]`, step 4 `32`, step 6 `[128, 128, 128, 128]`, table `112`, `16`, `[128, 128, 255, 0]`. The base test run above confirms the same charge and draw figures at AC1, AC4 and AC6 |
+| M1, `get`-based preserve | fixed copy | executed now | exit 101, `122 passed; 2 failed`: displaces `[]` against `[2]`, refused `[3, 4]` against `[3]` |
+| M2, carry sets `self.mask` | fixed copy | executed now | exit 101, `123 passed; 1 failed` at "the session mask is unchanged" |
+| M3, carry installs the table | fixed copy | executed now | exit 101, `123 passed; 1 failed` at "the installed table is unchanged" |
+| M4, carry removed | fixed copy | executed now | exit 101, `118 passed; 6 failed`: AC1, AC2, AC4, AC5, AC6, AC12 |
+| M5, content comparison removed | fixed copy | executed now | exit 101, 4 failed: AC3 `201` against `16`, `displaced_and_released_frames_are_not_counted_as_evictions`, `residency_is_not_a_use`, `show_resident_displays_and_stale_refuses` |
+| M6, extent comparison removed | fixed copy | executed now | exit 101, 2 failed: AC3 `189` against `4`, `residency_is_not_a_use` |
+| M7, remove, attach and reinsert | fixed copy | executed now | exit 101, 4 failed: refused `[3, 4]` against `[3]`, displaces `[]` against `[2]`, AC3 `201` against `16`, AC4 `[]` against `[2]` |
+| M8, a displacement keeps its old charge | fixed copy, `crates/ocelli-cache/src/lru.rs` | executed now | exit 101, 7 failed, AC4 `210` against `121`, AC5 `210` against `105`, AC6 `418` against `217` |
+| M9, the carry on `cache_committed_frame` | fixed copy | executed now | exit 101, 1 failed: AC8 `[128, 255, 128, 128]` against `[128, 128, 128, 128]` |
+| M10, the no-op accept always reattaches | fixed copy | executed now | exit 101, 1 failed: AC9 at "the identical accept invalidated nothing" |
+| M11, the carry only for the displayed index | fixed copy | executed now | exit 101, 2 failed: AC6 `32` against `217`, AC12 `[128, 128, 128, 128]` against `[255, 10, 10, 10]` |
+| M12, the carry enables the stored mask | fixed copy | executed now | exit 101, 1 failed: AC5 `[255, 128, 128, 128]` against `[128, 128, 128, 128]` |
+
+Two harness notes. The first base-tree run reused the worktree's test binary, because cargo's fingerprint did not separate the copy from the worktree, and reported `124 passed`. After `cargo clean -p ocelli-wasm -p ocelli-cache` the base rebuilt and reported the `117 passed; 6 failed` above, which is the receipt used here. The mutation driver's first four runs reported no failed test despite a non-zero exit, so M1 to M4 were re-run by hand in the same copy, with `Compiling ocelli-wasm` in the log, and those are the receipts used.
+
+## Defects
+
+None.
+
+## Smells
+
+None.
+
+## Nitpicks
+
+### N1, the plan's worker line citations are stale after the worker comment edits
+
+**Where**: `.claude/plans/F-324-design.md:94` and `:137`, against `packages/core/src/stack-render.worker.ts:824`, `:827-834`, `:909`, `:920`, `:921-925`, `:926` and `:683`.
+**What**: the plan cites the `cache_frame` call at `822`, `cacheFrame` at `791-840`, `kept` at `825-832`, `show_resident` at `907`, `applyFileLut` at `916`, the mask accept at `917-921`, `presentFrame` at `922` and `prefetch: true` at `679-681`. Those are `ffe97ca9` numbers. The comment-only edits in this change add two lines before `cacheFrame` and two more in `onShow`, so in the reviewed tree the same constructs are at `824`, `793-842`, `827-834`, `909`, `920`, `921-925`, `926` and `681-683`. The pre-change note at `:46` names only `crates/ocelli-wasm/src/session.rs`.
+**Why it is a nitpick**: the substance of the sentence is correct, and the cited region still contains the construct, so a reader finds it. The note's narrow scope invites a reader to trust the worker numbers as current. Documentation only, not a behaviour claim.
+**Evidence**: `awk` over the current and the `ffe97ca9` worker files, and `grep -n` for each construct.
+**Smallest fix**: extend the `:46` note to every citation in the plan, or update the worker numbers.
+
+## Verified clean
+
+- **Pass-1 and pass-2 findings.** All eighteen are resolved, and each was re-checked against the tree or re-run as a mutation: pass-1 D1 (M1), D2 (base replay), D3 (`lru.rs:177-189`), S1 (M2 and M3), N1 to N5 (plan `:144`, `image.rs:916-920`, plan `:160` and `:162`, `session.rs:6424` and the video build, plan `:257` and `:205`). Pass-2 D1 (M9), S1 (the three comments and the 36-test worker run), N1 to N7 (plan `:62`, `:67`, `:192`, `:146`, `:46`, `:257-258`, `:175-177`, `:183`, and the refused test's sink).
+- **The new tests are RED on the base for the stated reason.** AC1, AC2, AC4, AC5, AC6 and AC12 fail at their post-show draw or charge assertion with the exact left and right values above. AC3 and the displaces test pass on the base and reject the wrong fixes. The refused test cannot compile on the base because it calls the new `peek`. The two cache tests cannot compile on the base (`E0599`).
+- **Arithmetic and charge.** `CommittedFrame::bytes` (`image.rs:513-529`) charges the samples, the mask's `heap_bytes` plus `size_of::<PresentationMask>()` plus two `Rc` counters, and the table's `entry_count() * 2 * f32` plus `size_of::<LutDescriptor>()` plus two counters, with the products and the sum saturating. The carry clones the resident `Rc` handles, so the new value's charge equals the old entry's, the old entry is released by `Lru::insert`'s displacement, and only one entry charges the shared allocation. Observed `105`, `121` and `217` in the passing tests this pass, and `112` for the one-table fixture in the pass-2 replay. No double charge and no undercharge. AC4's budget of exactly `121` rejects a doubled charge, and M8 rejects a displacement that keeps its bytes.
+- **Events and eviction.** A same-content same-extent re-cache emits exactly one `Displaced` whose payload is the old entry's bytes, evicts nothing, refuses nothing, and leaves `used` and the band unchanged. `note_counters` ignores a displacement (`session.rs:1249-1265`). A refused insert changes nothing (`lru.rs:177-189`), and the refused test keeps `used` `105`, the entry resident and its mask attached.
+- **Recency.** `ImageCache::peek` (`image.rs:943-947`) reads through `Lru::peek` (`lru.rs:279-281`), which does not tick. The cache test's third insert evicts the peeked entry, which discriminates a ticking read. `is_resident` (`image.rs:956-958`) is `peek(...).is_some()`, the same predicate and the same answer as before, and its only production caller is `frame_resident` (`session.rs:1028`). The volume tier's `is_resident` is a separate method (`crates/ocelli-cache/src/brick.rs:502`) and is untouched.
+- **The carry's placement and owned state.** It runs after every refusal check and before the insert. It reads through `peek`, so it neither ticks recency nor removes a mismatched entry. It touches only the new value's mask and table handles. AC12 checks the session mask, the installed table, the generation, `!wrote` and the presented bytes across the carry, and M2 and M3 reject both wrong carries.
+- **The shipped consumers.** The packaged worker's resident show still calls `show_resident`, then `applyFileLut`, then re-accepts the mask wire, then `presentFrame` (`stack-render.worker.ts:909-926`), and its 36-test suite passes. The folder viewer never calls `cache_frame`, its resident show relies on the entry (`render-worker.js:1663`), and its commit path re-accepts (`render-worker.js:2050-2079`).
+- **Plan quality.** Every normative quotation was checked against its cited file and line: `docs/lld/viewport.md:326-329`, `docs/lld/public-api.md:843-850`, `docs/lld/cache.md:548-558`, `docs/lld/pixel-pipeline.md:1117`, `docs/hld/17-cache-and-allocation.md:20-29`, `image.rs:404-408`, `418-422`, `513-529`, `774-782`, and the pre-change `session.rs` citations at `439`, `490`, `632`, `736-741`, `751`, `803-807`, `817-825`, `860`, `893`, `928-931`, `932-942`, `950-958`, `1030`, `1074-1082`, `1084-1092`, `1107-1111`, `2468` and `2519`. The post-change note at `:46` is accurate (`760-765`, `952-957`, `1098-1106`, `448-520`). The caller citations `stack-view.ts:1312`, `1297-1298`, `1006-1011`, `bulk.ts:384-387`, `render-worker.js:1663` and `2050-2079` and `remote_route.rs:834` are accurate. The tier row names all three tiers. The LLD impact names `cache.md:529-534`, `518-527`, `548-558`, `540-546`, `public-api.md:843-850` and `viewport.md:696-700`. AC1 to AC9 and AC12 are met by passing tests, AC10 by the 36-test worker run, and AC11 is external.
+- **Prose and boundary.** No `unsafe`, no new `as` cast, no em-dash and no prose semicolon in the new comments, the tests or the plan. `cargo fmt --check`, clippy with `-D warnings` and `prose_check.py` are clean. No new trait, generic or `Box<dyn>`. No pixel crosses the boundary and nothing allocates in the render loop, because the `Rc` clones are reference-count bumps and `cache_frame` is a prefetch call.
+
+## Limitations and handoff
+
+- AC11, the folder viewer's resident-show browser case, was not run. No browser and no GPU were used in this pass. It is the operator's to re-run if the folder viewer ever prefetches.
+- The plan is `**Status**: draft`, its header says Sprint S54 while `docs/sprints/CURRENT_SPRINT.md` is S53.1, and no F-324 row exists in the backlog or sprint plan. The open questions at `F-324-design.md:269-272` (sprint and ID, LLD correction ownership, defense in depth, duplicate-key stacks) are unresolved. This pass reviews the code and the plan text, not the design gate or sprint assignment.
+- The session trusts the caller's content id and extent. A caller that passes a content id with an extent or channel count the bytes do not have can reach an entry whose mask extent is another frame's. The accept validates the mask against the displayed commit, not against the cache entry, so such an entry already draws its mismatched mask at a resident show without any re-cache. The carry preserves that pre-existing state rather than introducing it, and no shipped caller does this.
+- The mask's ownership is content-based, not presentation-state-based. An entry keeps the last accepted mask across `configure_stack`, and a resident show restores it even when the current stack's presentation state has none. This is F-247's existing rule, not introduced by F-324, and it is worth the lead's attention if a stack can carry a different presentation state for the same content.
+- A clean pass on this bounded material is not a design approval, a sprint assignment or completion evidence.

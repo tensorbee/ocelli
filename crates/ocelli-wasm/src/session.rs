@@ -430,6 +430,15 @@ impl Session {
     /// budget is zero is off and keeps nothing. The cache's own admission
     /// may still refuse or evict, and those events leave through the ring.
     ///
+    /// F-324. A resident entry under the same key that answers for the same
+    /// content id and extent keeps its presentation state: the new samples
+    /// replace the old and the entry's mask and VOI LUT item are attached to
+    /// the new value by their shared handles, so a later resident show
+    /// restores them and the charge stays the old entry's. The state belongs
+    /// to the content id and extent, so a frame from other bytes or another
+    /// extent takes none of it. The insert is unchanged: a same-content
+    /// re-cache still displaces and still emits `Displaced`.
+    ///
     /// # Errors
     ///
     /// [`SessionError::Stale`] for a ticket that is not the outstanding
@@ -487,7 +496,22 @@ impl Session {
                 Stored(f32::from_le_bytes(word))
             })
             .collect();
-        let committed = CommittedFrame::new(meta.columns, meta.rows, samples);
+        let mut committed = CommittedFrame::new(meta.columns, meta.rows, samples);
+        // F-324. A prefetch of a frame already resident under the same key
+        // replaces its samples, and the entry's presentation state belongs to
+        // the same content id and extent, so it is carried over by its shared
+        // handles. `peek` is the query that does not tick recency and does
+        // not remove a mismatched entry. The charge is therefore the old
+        // entry's, and the insert below still displaces and reports it.
+        let source = CommittedSource {
+            content: ContentId(content),
+            columns: meta.columns,
+            rows: meta.rows,
+        };
+        if let Some(resident) = self.frames.peek(&key, &source) {
+            committed.set_mask(resident.mask_shared());
+            committed.set_voi_lut(resident.voi_lut_shared());
+        }
         let events = self.frames.insert(key, ContentId(content), committed);
         self.emit(&events);
         self.note_counters(&events);
@@ -4111,8 +4135,8 @@ mod tests {
     /// C.7.6.3.1.
     mod session_cache {
         use ocelli_cache::{
-            FrameKey, ImageCache, KIND_BUDGET_CHANGED, KIND_DISPLACED, KIND_EVICTED, KIND_PRESSURE,
-            KIND_REFUSED, KIND_RELEASED, SeriesId,
+            CommittedSource, ContentId, FrameKey, ImageCache, KIND_BUDGET_CHANGED, KIND_DISPLACED,
+            KIND_EVICTED, KIND_PRESSURE, KIND_REFUSED, KIND_RELEASED, SeriesId,
         };
         use ocelli_core::Stored;
 
@@ -5713,6 +5737,49 @@ mod tests {
             scroll(&mut session, 1);
             commit_at(&mut session, 1, epoch, CONTENTS[1], 2, 2, &[40.0; 4]);
             assert_eq!(drawn_grey_bytes(&mut session), [128, 128, 128, 128]);
+
+            // F-324 review pass 2, D1. A commit is not a re-cache. The same
+            // content id re-committed with no mask message writes a bare
+            // entry, so a resident show of it draws the windowed bytes. A
+            // preserve applied to `cache_committed_frame` would carry the
+            // displaced entry's mask onto the re-committed one, and this
+            // show would then draw 255 where the mask sets a bit.
+            assert_eq!(
+                accept_mask(
+                    &mut session,
+                    1,
+                    epoch,
+                    CONTENTS[1],
+                    &mask_wire(&overlay_mask(1))
+                ),
+                Ok(1)
+            );
+            assert_eq!(drawn_grey_bytes(&mut session), [128, 255, 128, 128]);
+            commit_at(&mut session, 1, epoch, CONTENTS[1], 2, 2, &[40.0; 4]);
+            assert_eq!(drawn_grey_bytes(&mut session), [128, 128, 128, 128]);
+            assert_eq!(session.show_resident(1, epoch, CONTENTS[1], 2, 2), Ok(1));
+            assert_eq!(
+                drawn_grey_bytes(&mut session),
+                [128, 128, 128, 128],
+                "a same-content re-commit leaves the resident entry unmasked"
+            );
+
+            // The table route is the same shape: a re-commit with no table
+            // message writes a tableless entry, so the resident show draws
+            // through the window rather than through the table.
+            assert_eq!(
+                accept_voi_at(&mut session, 1, epoch, CONTENTS[1], [10.0, 20.0]),
+                Ok(1)
+            );
+            assert_eq!(drawn_grey_bytes(&mut session), [10, 10, 10, 10]);
+            commit_at(&mut session, 1, epoch, CONTENTS[1], 2, 2, &[40.0; 4]);
+            assert_eq!(drawn_grey_bytes(&mut session), [128, 128, 128, 128]);
+            assert_eq!(session.show_resident(1, epoch, CONTENTS[1], 2, 2), Ok(1));
+            assert_eq!(
+                drawn_grey_bytes(&mut session),
+                [128, 128, 128, 128],
+                "a same-content re-commit leaves the resident entry windowed"
+            );
         }
 
         #[test]
@@ -6830,6 +6897,495 @@ mod tests {
 
         fn session_epoch(session: &Session) -> u32 {
             session.stack_epoch
+        }
+
+        // -----------------------------------------------------------------------
+        // F-324, a same-content same-extent re-cache keeps the resident
+        // entry's mask and VOI LUT item. A prefetch of a frame that is already
+        // resident replaces its samples, and the presentation state belongs to
+        // that content id and extent, so it must survive the replacement, and
+        // so must its charge.
+        // -----------------------------------------------------------------------
+
+        /// F-324. Accept `wire` as the displayed frame's mask under `enable`,
+        /// the wire form's own flag rather than the toggle's ticket-0 form.
+        /// Gated like its one caller, AC5, so the video build does not warn.
+        #[cfg(not(feature = "video-worker"))]
+        fn accept_mask_with_flag(
+            session: &mut Session,
+            index: u32,
+            epoch: u32,
+            content: u64,
+            enable: bool,
+            wire: &[u8],
+        ) -> Result<u32, SessionError> {
+            let len = u32::try_from(wire.len()).unwrap_or(0);
+            let (address, ticket) = slot(session, len);
+            fill(session, address, wire);
+            session.accept_presentation_mask(ticket, len, enable, index, epoch, content)
+        }
+
+        /// F-324 AC1. A same-content same-extent `cache_frame` of the displayed
+        /// frame keeps the entry's mask, so the resident show restores it and
+        /// the draw still writes the overlay maximum where the mask sets a bit.
+        /// Without the fix the maskless `CommittedFrame::new` insert draws the
+        /// windowed bytes instead.
+        #[test]
+        #[cfg(not(feature = "video-worker"))]
+        fn cache_frame_keeps_the_resident_frames_mask_on_a_same_content_recache() {
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
+            let mask = overlay_mask(0);
+            assert_eq!(
+                accept_mask(&mut session, 0, epoch, CONTENTS[0], &mask_wire(&mask)),
+                Ok(1)
+            );
+            assert_eq!(drawn_grey_bytes(&mut session), [255, 128, 128, 128]);
+            drain(&mut session);
+
+            cache_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
+            assert_eq!(session.show_resident(0, epoch, CONTENTS[0], 2, 2), Ok(1));
+            assert_eq!(drawn_grey_bytes(&mut session), [255, 128, 128, 128]);
+        }
+
+        /// F-324 AC2. The same for the frame's own VOI LUT item: the re-cache
+        /// keeps it, so the resident show installs it and the draw maps the
+        /// stored samples through the entries 10 and 20.
+        #[test]
+        fn cache_frame_keeps_the_resident_frames_voi_lut_on_a_same_content_recache() {
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            let frame = [40.0, 40.0, 240.0, -160.0];
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &frame);
+            assert_eq!(
+                accept_voi_at(&mut session, 0, epoch, CONTENTS[0], [10.0, 20.0]),
+                Ok(1)
+            );
+            assert_eq!(drawn_grey_bytes(&mut session), [10, 10, 20, 10]);
+            drain(&mut session);
+
+            cache_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &frame);
+            assert_eq!(session.show_resident(0, epoch, CONTENTS[0], 2, 2), Ok(1));
+            assert_eq!(drawn_grey_bytes(&mut session), [10, 10, 20, 10]);
+        }
+
+        /// F-324 AC3. The preserve compares the content id and the extent. A
+        /// re-cache of other bytes or another extent replaces the entry with a
+        /// maskless and tableless value, and the charge drops to the samples.
+        #[test]
+        fn cache_frame_does_not_keep_a_different_contents_presentation_state() {
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            let frame = [40.0, 40.0, 240.0, -160.0];
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &frame);
+            assert_eq!(
+                accept_mask(
+                    &mut session,
+                    0,
+                    epoch,
+                    CONTENTS[0],
+                    &mask_wire(&overlay_mask(0))
+                ),
+                Ok(1)
+            );
+            assert_eq!(
+                accept_voi_at(&mut session, 0, epoch, CONTENTS[0], [10.0, 20.0]),
+                Ok(1)
+            );
+            assert!(session.frame_cache_pressure().used > 16);
+
+            // Another content id at the same extent is another frame's bytes.
+            cache_at(&mut session, 0, epoch, CONTENTS[1], 2, 2, &frame);
+            assert_eq!(
+                session.frame_cache_pressure().used,
+                16,
+                "the new samples alone, no inherited mask or table"
+            );
+            assert!(session.frame_resident(0, epoch, CONTENTS[1], 2, 2));
+
+            // The extent is part of the identity too.
+            commit_at(&mut session, 0, epoch, CONTENTS[2], 2, 2, &frame);
+            assert_eq!(
+                accept_mask(
+                    &mut session,
+                    0,
+                    epoch,
+                    CONTENTS[2],
+                    &mask_wire(&overlay_mask(0))
+                ),
+                Ok(1)
+            );
+            assert_eq!(
+                accept_voi_at(&mut session, 0, epoch, CONTENTS[2], [10.0, 20.0]),
+                Ok(1)
+            );
+            cache_at(&mut session, 0, epoch, CONTENTS[2], 1, 1, &[40.0]);
+            assert_eq!(
+                session.frame_cache_pressure().used,
+                4,
+                "one 1 by 1 sample alone, no inherited mask or table"
+            );
+        }
+
+        /// F-324 review pass 1, D1. A prefetch of other content at the same
+        /// extent reaches the insert with nothing preserved, so the resident
+        /// value is displaced and reported. A `get`-based preserve would
+        /// remove the resident entry silently before the insert and emit no
+        /// `Displaced` at all.
+        #[test]
+        fn cache_frame_displaces_a_resident_entry_of_other_content() {
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
+            let used_before = session.frame_cache_pressure().used;
+            assert_eq!(used_before, 16);
+            drain(&mut session);
+
+            cache_at(&mut session, 0, epoch, CONTENTS[1], 2, 2, &[40.0; 4]);
+            let ring = drain(&mut session);
+            assert_eq!(
+                kinds(&ring),
+                [KIND_DISPLACED],
+                "a different-content re-cache displaces and does not silently remove"
+            );
+            assert_eq!(
+                read_u64(&ring, 16 + 16 + 16),
+                u64::try_from(used_before).unwrap_or(u64::MAX),
+                "the displaced bytes are the resident entry's"
+            );
+            assert_eq!(session.frame_cache_pressure().used, 16);
+            assert!(session.frame_resident(0, epoch, CONTENTS[1], 2, 2));
+        }
+
+        /// F-324 review pass 1, D1. A refused re-cache leaves the resident
+        /// entry resident and unchanged and reports only its refusal. A
+        /// `get`-based preserve removes the resident entry before the refusal
+        /// is reached, so the refusal leaves nothing behind.
+        #[test]
+        fn a_refused_recache_keeps_the_resident_entry_and_reports_only_refusal() {
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
+            assert_eq!(
+                accept_mask(
+                    &mut session,
+                    0,
+                    epoch,
+                    CONTENTS[0],
+                    &mask_wire(&overlay_mask(0))
+                ),
+                Ok(1)
+            );
+            let masked = session.frame_cache_pressure().used;
+            assert_eq!(masked, 105, "16 samples plus the 89-byte mask charge");
+            // Exactly the resident charge, so a 4 by 4 colour prefetch at 192
+            // bytes cannot admit.
+            assert_eq!(
+                session.set_frame_budget(u32::try_from(masked).unwrap_or(0)),
+                1
+            );
+            drain(&mut session);
+
+            cache_at(&mut session, 0, epoch, CONTENTS[1], 4, 4, &[40.0; 48]);
+            let ring = drain(&mut session);
+            assert_eq!(
+                kinds(&ring),
+                [KIND_REFUSED],
+                "the refused insert reports only its refusal"
+            );
+            assert_eq!(
+                session.frame_cache_pressure().used,
+                masked,
+                "the resident entry and its charge stay"
+            );
+            assert!(
+                session.frame_resident(0, epoch, CONTENTS[0], 2, 2),
+                "the resident entry stays resident"
+            );
+            let resident = session
+                .frames
+                .peek(
+                    &key(5, 0),
+                    &CommittedSource {
+                        content: ContentId(CONTENTS[0]),
+                        columns: 2,
+                        rows: 2,
+                    },
+                )
+                .unwrap_or_else(|| {
+                    unreachable!("the refused insert leaves the resident entry in place")
+                });
+            assert!(
+                samples_are(resident.samples(), &[40.0; 4]),
+                "the resident samples are unchanged"
+            );
+            assert!(resident.mask_shared().is_some(), "the resident mask stays");
+            assert!(resident.voi_lut_shared().is_none());
+
+            // F-324 review pass 2, N7. The sink after the refusal too: the
+            // displayed frame still shows from the resident entry and draws
+            // what that entry holds. The mask restore is compiled out of the
+            // video build, where no session holds one, so the drawn bytes
+            // are asserted outside that build.
+            assert_eq!(session.show_resident(0, epoch, CONTENTS[0], 2, 2), Ok(1));
+            #[cfg(not(feature = "video-worker"))]
+            assert_eq!(
+                drawn_grey_bytes(&mut session),
+                [255, 128, 128, 128],
+                "the refused re-cache leaves the displayed draw as the entry holds it"
+            );
+        }
+
+        /// F-324 AC4. The re-cache re-admits the same value at the same
+        /// charge: `used` is unchanged, the one event is `Displaced` reporting
+        /// the old entry's bytes, and nothing is evicted or refused. A preserve
+        /// that charges the mask twice would refuse the insert at a budget of
+        /// exactly the old total.
+        #[test]
+        fn cache_frame_preserves_the_presentation_charge_on_a_same_content_recache() {
+            let keys = [key(5, 0), key(5, 1)];
+            let (mut session, epoch) = cached_session(&keys);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
+            let mask = overlay_mask(0);
+            assert_eq!(
+                accept_mask(&mut session, 0, epoch, CONTENTS[0], &mask_wire(&mask)),
+                Ok(1)
+            );
+            let masked = session.frame_cache_pressure().used;
+            scroll(&mut session, 1);
+            commit_at(&mut session, 1, epoch, CONTENTS[1], 2, 2, &[40.0; 4]);
+            scroll(&mut session, -1);
+            let used = masked + 16;
+            assert_eq!(session.frame_cache_pressure().used, used);
+            // Exactly full, so a doubled mask charge cannot admit.
+            assert_eq!(
+                session.set_frame_budget(u32::try_from(used).unwrap_or(0)),
+                1
+            );
+            drain(&mut session);
+
+            cache_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
+            let ring = drain(&mut session);
+            assert_eq!(
+                session.frame_cache_pressure().used,
+                used,
+                "the charge is unchanged across the re-cache"
+            );
+            assert_eq!(
+                kinds(&ring),
+                [KIND_DISPLACED],
+                "the re-admission displaces and neither evicts nor refuses"
+            );
+            assert_eq!(
+                read_u64(&ring, 16 + 16 + 16),
+                u64::try_from(masked).unwrap_or(u64::MAX),
+                "the displaced bytes are the masked entry's"
+            );
+            assert!(session.frame_resident(0, epoch, CONTENTS[0], 2, 2));
+            assert!(session.frame_resident(1, epoch, CONTENTS[1], 2, 2));
+        }
+
+        /// F-324 AC5. A mask accepted under `enable` false is stored on the
+        /// entry and the flag is session state. The re-cache keeps the stored
+        /// mask without enabling it, and the flag-only re-enable then draws it.
+        #[test]
+        #[cfg(not(feature = "video-worker"))]
+        fn a_disabled_mask_survives_a_same_content_recache_and_reenables() {
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
+            let mask = overlay_mask(0);
+            assert_eq!(
+                accept_mask_with_flag(
+                    &mut session,
+                    0,
+                    epoch,
+                    CONTENTS[0],
+                    false,
+                    &mask_wire(&mask)
+                ),
+                Ok(1)
+            );
+            assert_eq!(drawn_grey_bytes(&mut session), [128, 128, 128, 128]);
+            let used = session.frame_cache_pressure().used;
+            drain(&mut session);
+
+            cache_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
+            assert_eq!(
+                session.frame_cache_pressure().used,
+                used,
+                "the stored mask is still charged"
+            );
+            // The resident show reads the entry's kept mask. The flag is still
+            // off, so the re-cache does not enable it.
+            assert_eq!(session.show_resident(0, epoch, CONTENTS[0], 2, 2), Ok(1));
+            assert_eq!(
+                drawn_grey_bytes(&mut session),
+                [128, 128, 128, 128],
+                "the re-cache does not enable the stored mask"
+            );
+            // The flag-only re-enable applies the preserved mask.
+            assert_eq!(
+                session.accept_presentation_mask(0, 0, true, 0, epoch, CONTENTS[0]),
+                Ok(1)
+            );
+            assert_eq!(drawn_grey_bytes(&mut session), [255, 128, 128, 128]);
+        }
+
+        /// F-324 AC6. The preserve is not limited to the displayed index. A
+        /// mask and table accepted for the resident entry at index 1 survive a
+        /// same-content prefetch of index 1 while index 0 is displayed, and the
+        /// later resident show of index 1 draws both.
+        #[test]
+        #[cfg(not(feature = "video-worker"))]
+        fn cache_frame_keeps_a_non_displayed_resident_entrys_presentation_state() {
+            let keys = [key(5, 0), key(5, 1)];
+            let (mut session, epoch) = cached_session(&keys);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            let frame = [40.0, 40.0, 240.0, -160.0];
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
+            scroll(&mut session, 1);
+            commit_at(&mut session, 1, epoch, CONTENTS[1], 2, 2, &frame);
+            assert_eq!(
+                accept_mask(
+                    &mut session,
+                    1,
+                    epoch,
+                    CONTENTS[1],
+                    &mask_wire(&overlay_mask(0))
+                ),
+                Ok(1)
+            );
+            assert_eq!(
+                accept_voi_at(&mut session, 1, epoch, CONTENTS[1], [10.0, 20.0]),
+                Ok(1)
+            );
+            let used = session.frame_cache_pressure().used;
+            // Back to index 0: the prefetch below names index 1, which is not
+            // the displayed frame.
+            scroll(&mut session, -1);
+            assert_eq!(session.viewport().scroll().index(), Some(0));
+            drain(&mut session);
+
+            cache_at(&mut session, 1, epoch, CONTENTS[1], 2, 2, &frame);
+            assert_eq!(
+                session.frame_cache_pressure().used,
+                used,
+                "the entry keeps its mask and table charge"
+            );
+            scroll(&mut session, 1);
+            assert_eq!(session.show_resident(1, epoch, CONTENTS[1], 2, 2), Ok(1));
+            assert_eq!(drawn_grey_bytes(&mut session), [255, 10, 20, 10]);
+        }
+
+        /// F-324 review pass 1, S1. The carry runs while another frame is
+        /// displayed, and the display must not change: the session mask, the
+        /// installed table, the generation and the drawn bytes stay exactly as
+        /// they were. Frame A is resident at index 0 with its own mask and
+        /// table, frame B with a different mask and table is displayed, and the
+        /// prefetch names A's own key. A carry that set `self.mask` would leave
+        /// B drawing with A's mask, and one that installed A's table would draw
+        /// B through another frame's table.
+        #[test]
+        #[cfg(not(feature = "video-worker"))]
+        fn cache_frame_leaves_the_displayed_frames_mask_and_table_untouched() {
+            let keys = [key(5, 0), key(5, 1)];
+            let (mut session, epoch) = cached_session(&keys);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            // Frame A at index 0, resident with its own mask and table.
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
+            assert_eq!(
+                accept_mask(
+                    &mut session,
+                    0,
+                    epoch,
+                    CONTENTS[0],
+                    &mask_wire(&overlay_mask(0))
+                ),
+                Ok(1)
+            );
+            assert_eq!(
+                accept_voi_at(&mut session, 0, epoch, CONTENTS[0], [10.0, 20.0]),
+                Ok(1)
+            );
+            // Frame B at index 1 is displayed, with a different mask and table.
+            scroll(&mut session, 1);
+            commit_at(&mut session, 1, epoch, CONTENTS[1], 2, 2, &[40.0; 4]);
+            assert_eq!(
+                accept_mask(
+                    &mut session,
+                    1,
+                    epoch,
+                    CONTENTS[1],
+                    &mask_wire(&overlay_mask(1))
+                ),
+                Ok(1)
+            );
+            assert_eq!(
+                accept_voi_at(&mut session, 1, epoch, CONTENTS[1], [50.0, 60.0]),
+                Ok(1)
+            );
+            let mask_before = session.mask.clone();
+            let table_before = session
+                .viewport()
+                .presentation()
+                .chain()
+                .voi()
+                .lut()
+                .cloned();
+            let generation = session.viewport().generation();
+            assert_eq!(drawn_grey_bytes(&mut session), [50, 255, 50, 50]);
+            let drawn = session.presented_frame().to_vec();
+            drain(&mut session);
+
+            // Prefetch A's own key while B is displayed. A is resident with a
+            // mask and a table, so this reaches the carry.
+            cache_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
+            assert_eq!(session.mask, mask_before, "the session mask is unchanged");
+            assert_eq!(
+                session.viewport().presentation().chain().voi().lut(),
+                table_before.as_ref(),
+                "the installed table is unchanged"
+            );
+            assert_eq!(
+                session.viewport().generation(),
+                generation,
+                "the generation is unchanged"
+            );
+            let redrawn = session
+                .draw_committed_mono()
+                .unwrap_or_else(|error| unreachable!("the committed draw: {error:?}"));
+            assert!(!redrawn.wrote, "nothing publishes");
+            assert_eq!(
+                session.presented_frame(),
+                &drawn[..],
+                "the drawn bytes are unchanged"
+            );
+
+            // The carry did run: A's entry kept its mask and table.
+            scroll(&mut session, -1);
+            assert_eq!(session.show_resident(0, epoch, CONTENTS[0], 2, 2), Ok(1));
+            assert_eq!(drawn_grey_bytes(&mut session), [255, 10, 10, 10]);
         }
     }
 

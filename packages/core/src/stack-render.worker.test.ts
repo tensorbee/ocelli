@@ -404,9 +404,10 @@ describe("F-300 AC10, one frame's VOI LUT never draws another", () => {
   });
 
   it("F-301: re-applies a frame's own kept VOI LUT wire on its resident show, enable 1 naming it", async () => {
-    // A prefetched frame is cached with no table, so the wire the frame
-    // arrived with is applied at its show. The session answers an
-    // identical item as a no-op.
+    // A first prefetch of a non-resident frame caches it with no table, so
+    // the wire the frame arrived with is applied at its show. A re-cache of
+    // a resident entry with the same content id and extent keeps its table,
+    // and the session answers an identical item as a no-op.
     const fake = fakeRender();
     const { send, decodePort, epoch } = await boot(fake);
     const port = decodePort();

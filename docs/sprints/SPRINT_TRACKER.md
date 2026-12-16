@@ -318,3 +318,4 @@ The operator's Chrome observations were recorded as passed on 2026-11-10: F-208 
 | F-308 | First npm release of WASM, Core and React | S53 | 1w | not measured | 2026-12-13 |
 | F-322 | Reach 30 fps in dual-view stack cine at DPR 2 | S53.1 | 3w | not measured | 2026-12-13 |
 | F-323 | Mask and VOI LUT accept never relabel a replaced frame | S53.1 | 1w | not measured | 2026-12-16 |
+| F-324 | Re-cache keeps a resident frame's mask and table | S53.1 | 1w | not measured | 2026-12-16 |

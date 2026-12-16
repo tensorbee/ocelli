@@ -508,6 +508,7 @@ Qualify the packaged stack and target cine after the first npm release milestone
 |------|----------|--------|-------|-------|-----|------------|--------|
 | F-322 | E17.16 | S53.1 | Reach 30 fps in dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on an idle equipped Linux workstation | All | 3w | F-301, F-307 | done |
 | F-323 | E17.17 | S53.1 | A mask or VOI LUT accept attaches only to the cache entry that answers for the displayed content and extent, so a prefetched replacement under the displayed stack key is never relabelled and drawn as the displayed frame, predates S53.1 | Rust | 1w | F-301 | done |
+| F-324 | E17.18 | S53.1 | A same-content, same-extent re-cache of a resident stack frame keeps the mask and VOI LUT table already accepted for it, so a later resident show never draws that frame unmasked or through the wrong window, predates S53.1 | Rust | 1w | F-301 | done |
 
 ### M14, Out-of-core volume streaming
 

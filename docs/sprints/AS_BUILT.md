@@ -9567,3 +9567,46 @@ behaviour.
 **Notes for future sessions.** Seven review passes. A sibling defect, a
 same-content same-extent prefetch dropping the resident entry's mask or
 table, predates this story and is F-324.
+
+## F-324, A re-cache keeps a resident frame's mask and table, completed 2026-12-16
+
+**What was built.** `cache_frame` peeks the resident entry under the
+prefetched frame's stack key. When its content id, columns and rows match,
+the new frame takes the entry's mask and VOI LUT table handles before the
+unchanged insert. Before, a same-content same-extent prefetch replaced the
+entry without them, a repeated identical accept was a no-op, and a later
+resident show drew the frame unmasked or through the window.
+`ImageCache<CommittedFrame>::peek` answers residency without a use, and
+`get`, `peek` and `is_resident` share one `committed_answers` predicate. A
+full commit carries nothing over.
+
+**HLD sections implemented.** Sections 8 and 20, cache identity and
+allocation discipline.
+**Deviations.** None.
+**Crates / packages modified.** ocelli-cache, ocelli-wasm and @ocelli/core,
+comments only in the render worker.
+**Tests added.** Session tests that a same-content re-cache keeps the mask,
+the table and the charge, that a disabled mask survives and re-enables,
+that a non-displayed entry keeps its state, that other content keeps
+nothing, that a different-content re-cache reports `Displaced`, that a
+refused re-cache leaves the entry resident and reports only `Refused`,
+that the display is untouched, and that a same-content full commit with an
+omitted mask or table carries neither. Two cache tests pin `peek`. Each
+half of the match and the commit-path carry are shown load-bearing by
+mutation.
+**Fixture provenance.** No pixel arithmetic. Synthetic 2 by 2 frames with
+hand-chosen samples, masks and tables, asserting cache charges, events
+and drawn bytes.
+**Verification.** The feature profile on the final staged tree.
+**Corpus.** See the verification receipt.
+**Tier coverage.** The render session cache is common to tiers A, B and
+C. The tests run the CPU raster, tier C.
+**LLD updated.** Cache, public API and viewport.
+**User-facing documentation.** No change. The shipped stack worker repairs
+the state from its kept wires and the folder viewer never prefetches, so no
+drawn bytes change today. On a stack that lists one frame twice the cache
+pressure now counts the kept mask and table.
+**Deviations from the design plan.** None.
+**Notes for future sessions.** A stack that lists the same URL and frame
+twice maps both indices to one `FrameKey`, which is the only shipped route
+to a same-content re-cache.

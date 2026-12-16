@@ -7021,6 +7021,25 @@
       "notes": "Operator decision 2026-12-15. Found by an independent review of the F-322 CPU experiments. At ffe97ca9 crates/ocelli-wasm/src/session.rs:818 and :934 remove whatever entry sits under the displayed frame's stack key and reinsert it under the displayed content id, so a prefetch that replaced the entry is relabelled and a later resident show draws its pixels. Predates S53.1."
     },
     {
+      "fid": "F-324",
+      "eid": "E17.18",
+      "phase": "P1",
+      "epic": "E17 Migration & rollout",
+      "epic_key": "E17",
+      "story": "A same-content, same-extent re-cache of a resident stack frame keeps the mask and VOI LUT table already accepted for it, so a later resident show never draws that frame unmasked or through the wrong window, predates S53.1",
+      "sprint": "S53.1",
+      "weeks": 1,
+      "layer": "Rust",
+      "milestone": "M23",
+      "depends_eids": [
+        "E17.8"
+      ],
+      "depends_fids": [
+        "F-301"
+      ],
+      "notes": "Operator decision 2026-12-16, land everything from the F-322 CPU work. Found by the F-323 review. At ffe97ca9 a cache_frame for a frame already resident with the same content id and extent replaces the entry and drops its mask or VOI LUT table, and a repeated identical accept is a no-op, so a later resident show draws it unmasked or windowed. No shipped caller reaches it today. Predates S53.1."
+    },
+    {
       "fid": "F-311",
       "eid": "E4.16",
       "phase": "P1",

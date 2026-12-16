@@ -1,7 +1,7 @@
 # Cache
 
-**F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227, F-246, F-248, F-275, F-279, F-203, F-277, F-251, F-257, F-120, F-302, F-310
-**Last updated:** 2026-12-10
+**F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227, F-246, F-248, F-275, F-279, F-203, F-277, F-251, F-257, F-120, F-302, F-310, F-324
+**Last updated:** 2026-12-16
 
 One budget, three tiers, explicit eviction. HLD section 8's sentence, and HLD
 section 20's `Budgeted` trait and `Lru<K, V>`, made into `crates/ocelli-cache`.
@@ -521,25 +521,35 @@ and `len` are shared. The stale rule is one private `lookup` taking a match
 predicate. `ImageCache<DecodedFrame>::get` presents F-224's `FrameSource`.
 `ImageCache<CommittedFrame>::get` presents a `CommittedSource`, the content
 id with the `columns` and `rows` the commit named, and compares all three
-exactly. `FrameLookup<'a, V>` carries the value type and its three variants
+exactly. `ImageCache<CommittedFrame>::peek` answers the same question
+without a use: it returns the entry only when the same content id and both
+axes match, moves no recency and removes no mismatch. `get` and `peek` share
+the one `committed_answers` predicate, and `is_resident` reads through
+`peek`. `FrameLookup<'a, V>` carries the value type and its three variants
 are unchanged. `set_budget` moves the budget and returns the evictions only,
 least recently used first, because F-034's order puts the budget-changed
 event after them and the caller writes that event.
 
-`CommittedFrame` is columns, rows and the `Stored` samples, and nothing
-else. The session receives no `StoredPixelDescription` and no `ImagePlane`,
+`CommittedFrame` is columns, rows, the `Stored` samples and, once accepted,
+the frame's presentation mask, one `Rc` holding shared with the session
+and the raster, and its VOI LUT table, an `Rc` the entry owns. The session receives no `StoredPixelDescription` and no `ImagePlane`,
 and building a `DecodedFrame` would mean fabricating a geometry. Its
-`bytes` is the sample count times `size_of::<Stored>()`, 4, saturating at
-`usize::MAX`, so a 512 by 512 monochrome frame is 1,048,576 bytes. That is
+`bytes` is the sample count times `size_of::<Stored>()`, 4, plus the
+mask's and the table's own holdings, saturating at `usize::MAX`, so a
+512 by 512 monochrome frame with neither is 1,048,576 bytes. That is
 why this crate depends on `ocelli-core`, which `ocelli-pixel` already did.
 
 `crates/ocelli-wasm/src/session.rs` holds one `ImageCache<CommittedFrame>`
 in the session of the render worker's instance, decision D5 unchanged.
 **The budget is the caller's and the default is 0, which is off.** With a
 budget of 0 a commit inserts nothing and pushes no cache event, so a caller
-that never sets one commits as before. Only `commit_cached_frame`
-fills it, which is `commit_selected_frame` plus a content id, keyed by the
-stack's `FrameKey` at the committed index. A commit with no content id, or
+that never sets one commits as before. `commit_cached_frame` fills it,
+which is `commit_selected_frame` plus a content id, keyed by the stack's
+`FrameKey` at the committed index, and `cache_frame` fills it with a
+prefetched frame that is not displayed. A `cache_frame` whose content id
+and both axes match the resident entry under its key keeps that entry's
+mask and table, so the charge and the state a resident show restores are
+unchanged, F-324. A full commit carries nothing over. A commit with no content id, or
 one whose length is not a multiple of 4 and so holds no samples, is
 displayed and not cached. A `configure_stack` clears the displayed frame
 and keeps the cache, and the epoch gates every query and show, so a stale
