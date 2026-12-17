@@ -5,7 +5,7 @@ M23, stack cine and migration follow-up.
 **Branch**: `sprint/s54`
 **Opened**: 2026-12-17
 **Goal**: Improve large-volume rendering, add native video on Linux, upstream PET
-stack smoothing and remediate dependency advisories.
+stack smoothing, replace Ocelli's dcmjs document paths and remediate dependency advisories.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
@@ -14,6 +14,7 @@ stack smoothing and remediate dependency advisories.
 | F-311 | E4.16 | Linux native video backend for the folder viewer: H.264 and HEVC decoded through a hardware decode API behind the same native video ABI the VideoToolbox backend implements, under a licence the licence gate accepts, with its own equipped receipts on a Linux host | Rust | 3w | pending |
 | F-328 | E17.21 | Upstream the target app's opt-in PET stack smoothing patch into Ocelli and verify playback and mask alignment | All | 1w | pending |
 | F-329 | E19.19 | Audit and remediate known dependency vulnerabilities across Rust, npm and Python | Build | 2w | pending |
+| F-330 | E19.20 | Replace Ocelli's direct dcmjs usage with Rust and WebAssembly DICOM document support | All | 6w | pending |
 
 ## What this sprint is
 
@@ -21,8 +22,9 @@ F-121 adjusts volume ray sampling with level of detail while preserving
 opacity. F-122 sets the residency budget and governs prefetch and eviction.
 F-311 adds H.264 and HEVC hardware decoding to the private folder viewer
 on the Linux workstation used for S53.1. F-328 moves the target app's opt-in PET
-smoothing into the Ocelli package, and F-329 audits and remediates the
-Rust, npm and Python dependency graphs.
+smoothing into the Ocelli package. F-330 ports Ocelli's DICOM document
+readers and writers to Rust/Wasm. F-329 audits and remediates the Rust, npm
+and Python dependency graphs and verifies the final F-330 consumer graph.
 
 ## What is carried in
 
@@ -64,3 +66,8 @@ updated locked graphs and report any remaining issue with its disposition.
 - **F-312** moves to the Windows-only S54.1 by operator decision. It requires
   an equipped Windows host and will start from the shared native ABI that
   lands in S54.
+
+## Execution host
+
+Continue S54 on the equipped Linux workstation used for S53.1. Begin with
+the tool and hardware checks in the handoff.

@@ -42,10 +42,11 @@ across Cargo, the root npm workspaces, the separately locked bench and
 oracle trees, the clean installed npm consumer and the uv lock on the
 supported hosts. Label the ecosystem, consuming path, version, advisory
 ID, severity, affected range and tested disposition. Prioritise runtime
-critical/high findings and exposed development tooling. Remove
-`adm-zip` from the installed Ocelli graph by upgrading the approved
-direct dependency to `dcmjs@1.1.1`. Verify its published ESM, CommonJS
-where used, type declarations and Part 10 behavior.
+critical/high findings and exposed development tooling. F-330 replaces
+Ocelli's direct dcmjs usage. Verify the clean installed
+Ocelli graph contains neither dcmjs nor adm-zip after F-330, including its
+document entry points. Keep the independent oracle dependency graph in
+this audit.
 
 Apply the smallest compatible maintained updates to affected locks.
 Initial candidates are Vite 7.3.8, cross-spawn 7.1.1 and serde_json
@@ -59,7 +60,7 @@ authorised release workflow.
 
 | Consumer / entry point | Concrete provider | Caller context / policy | Observable output |
 |---|---|---|---|
-| Installed Core or React | dcmjs and its published component modules | Read and write TID 1500 measurement reports, TID 2010 Key Objects and Secondary Capture | Same DICOM object semantics and no adm-zip in installed graph |
+| Installed Core or React | F-330 Rust/Wasm document provider | Read and write TID 1500 measurement reports, TID 2010 Key Objects and Secondary Capture | Same DICOM object semantics with neither dcmjs nor adm-zip in the installed graph |
 | Workspace, bench and oracle | Each pinned npm lock | Development-host dependencies and independent reference are part of inventory | Fresh advisory result per lock |
 | Rust native and WASM | Cargo.lock and vendor paths and locks | Existing features and pins with locked artifacts | RustSec dispositions and checked package identity |
 | Python corpus and build tooling | uv.lock | Locked environment and intended platform markers | Audited resolutions and preserved reproducibility |
@@ -89,25 +90,25 @@ or suppress a high result to make a gate pass.
 |----|-------------------------------|--------------------|-------------------------------|------------------------|
 | AC1 | Every new and existing lock resolves to a complete advisory inventory | npm audit for each lock, installed tarball graph and dev/runtime views, cargo deny advisories plus vendored inventory, uv audit with explicit platforms | Root-only suite that omits a consuming graph or treats missing audit as green | Implementation |
 | AC2 | Patched Vite, cross-spawn and serde_json and any other selected remediation replace the affected selections | Before-and-after scan and audit IDs, locked Rust and npm builds with package manifest review | Updating a manifest range while retaining the vulnerable lock node | Implementation |
-| AC3 | Clean installed npm consumer with dcmjs 1.1.1 resolves no adm-zip | Real packed workspace artifacts, consumer dependency tree, runtime import and package checks | Hiding the issue behind a root-only override or old proof exception | Integrated |
-| AC4 | SR, SEG, RTSTRUCT and secondary capture retain their DICOM contracts after dcmjs migration | Existing type, round-trip, Part 10 and negative-case suites, with independent oracle rows where applicable | Comparing only self-round trips or bypassing file byte and metadata semantics | Integrated |
+| AC3 | Clean installed npm consumer after F-330 resolves neither dcmjs nor adm-zip | Real packed workspace artifacts, consumer dependency tree, runtime import and package checks | Hiding the issue behind a root-only override or old proof exception | Integrated |
+| AC4 | Measurement reports, Key Objects and Secondary Capture retain their DICOM contracts after F-330 | Existing type, round-trip, Part 10 and negative-case suites, with independent oracle rows where applicable | Comparing only self-round trips or bypassing file byte and metadata semantics | Integrated |
 | AC5 | Oracle and bench tooling resolve through maintained, documented dependencies and preserve reference meaning | Comparator, locked oracle fixture and counterfactual browser checks, with release-profile smoke | Silently changing the reference or relaxing a tolerance | Equipped integrated |
 | AC6 | Follow-up scans routinely check all supported graphs and preserve blocked findings | Existing CI surface and new checks for missing reports, wrong lock and asymmetric installed graph | A clean partial report masking a missing source | Integrated |
 
 ## Approach
 
 Start with the root lock and dependency paths already identified.
-Probe the approved dcmjs package in isolation, then adapt only the
-existing bridge surface and its declared types. Remove the old
-advisory exception only when the graph and package proof establish
-its disappearance. Keep the recorded reference semantics. Audit
+Use the F-330 package proof when retiring the old adm-zip exception.
+Verify the graph from a real tarball install after F-330. The earlier
+1.1.1 upgrade probe is available as historical evidence. Keep the recorded reference semantics. Audit
 vendored locks and compiled dependency edges, update provenance if a
 vendor revision changes and verify licenses before adopting it. Use
 existing guard tooling instead of a second advisory register.
 
 ## Dependencies, write ownership and resources
 
-F-327 is complete. F-328 shares Core package and consumer smoke checks.
+F-327 is complete. F-330 precedes final consumer remediation evidence.
+F-328 shares Core package and consumer smoke checks.
 Coordinate Cargo.lock with F-121, F-122, F-311 and F-312. This story
 owns dependency inputs and advisory checks. Serialise the oracle and
 GPU observations. Preserve the earlier raw audit records only as
@@ -148,7 +149,7 @@ D-11 governs the pinned oracle reference. No new deviation identified.
 ## LLD impact
 
 Update the guards and TypeScript packaging docs to describe the audited
-graph, dcmjs surface and recurring evidence.
+graph, the Rust/Wasm document provider and recurring evidence.
 
 ## User-facing documentation impact
 
@@ -157,8 +158,8 @@ consumer setup and published dependency table current.
 
 ## Open questions
 
-The operator approved using dcmjs 1.1.1. No new operator decision is
-required to start the audit design. If the unmodified pinned reference
+F-330 supersedes the planned dcmjs upgrade for the published consumer.
+No new operator decision is required to collect dependency evidence. If the unmodified pinned reference
 cannot drop an affected dependency while preserving its measured
 results, report that specific blocker with upgrade and isolation
 evidence before asking for a reference change.

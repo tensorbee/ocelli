@@ -7135,12 +7135,33 @@
       "layer": "Build",
       "milestone": "M23",
       "depends_eids": [
+        "E19.18",
+        "E19.20"
+      ],
+      "depends_fids": [
+        "F-327",
+        "F-330"
+      ],
+      "notes": "Operator requested the comprehensive audit after npm 0.1.1 publication. Inventory direct, transitive and vendored dependencies in Cargo, every npm lock including bench and oracle, the installed published npm consumer graph, and uv for supported platforms. Scan with current advisory data and record advisory IDs, affected versions and consuming paths. Start with critical and high findings, including Vite CVE-2026-140097, cross-spawn, the dcmjs dependency on adm-zip, and RustSec findings for serde_json. Initial checked candidates are Vite 7.3.8, cross-spawn 7.1.1 and serde_json 1.0.157. The operator subsequently chose a Rust/Wasm replacement in the same sprint. Take the final consumer audit after F-330 and require that graph to contain neither dcmjs nor adm-zip. The separately pinned oracle graph remains in the audit inventory. Upgrade, replace or remove affected dependencies, verify the installed-release graph and all affected consumers and rerun the audits. A workspace-only npm override does not remediate an installed consumer. Keep any finding without a compatible fix open with its owner and evidence for the operator. Extend recurring checks where current coverage misses a lock or ecosystem. Two engineer-weeks is provisional."
+    },
+    {
+      "fid": "F-330",
+      "eid": "E19.20",
+      "phase": "P1",
+      "epic": "E19 Hardening & release",
+      "epic_key": "E19",
+      "story": "Replace Ocelli's direct dcmjs usage with Rust and WebAssembly DICOM document support",
+      "sprint": "S54",
+      "weeks": 6,
+      "layer": "All",
+      "milestone": "M23",
+      "depends_eids": [
         "E19.18"
       ],
       "depends_fids": [
         "F-327"
       ],
-      "notes": "Operator requested the comprehensive audit after npm 0.1.1 publication. Inventory direct, transitive and vendored dependencies in Cargo, every npm lock including bench and oracle, the installed published npm consumer graph, and uv for supported platforms. Scan with current advisory data and record advisory IDs, affected versions and consuming paths. Start with critical and high findings, including Vite CVE-2026-140097, cross-spawn, the dcmjs dependency on adm-zip, and RustSec findings for serde_json. Initial checked candidates are Vite 7.3.8, cross-spawn 7.1.1 and serde_json 1.0.157. The operator approved using dcmjs 1.1.1, whose isolated graph removes adm-zip. Verify its major-version compatibility and require the installed Ocelli consumer graph to contain no adm-zip. Upgrade, replace or remove affected dependencies, verify the installed-release graph and all affected consumers and rerun the audits. A workspace-only npm override does not remediate an installed consumer. Keep any finding without a compatible fix open with its owner and evidence for the operator. Extend recurring checks where current coverage misses a lock or ecosystem. Two engineer-weeks is provisional."
+      "notes": "Operator requested this addition to S54 and moved development to the S53.1 Linux workstation. Replace the existing TID 1500, TID 2010 Key Object and Secondary Capture read/write paths. Preserve public entry-point semantics and prove compatibility with previously written objects and an independent DICOM reader. Reuse the existing Rust DICOM crates. Record the scoped deviation from HLD D10 when the design is approved. The pinned reference viewer remains independent. Estimate is provisional."
     },
     {
       "fid": "F-311",
