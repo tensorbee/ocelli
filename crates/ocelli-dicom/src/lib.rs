@@ -49,6 +49,10 @@ pub use conformance::{
     check_conformance_json_bounded, project_conformance, vm_entries,
 };
 pub use dicom_core::VR;
+// The parsed value's own variants. A caller that must know which primitive
+// the parser stored, not only its byte form, names this one type. The
+// decode route's native-word copy is the first such caller.
+pub use dicom_core::PrimitiveValue;
 pub use dicom_object::{DefaultDicomObject, Tag};
 pub use dicomweb::{
     DicomwebSource, EncodedFramePart, EncodedFrames, ExpectedIdentityError,

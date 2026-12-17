@@ -1,6 +1,6 @@
 # Public API
 
-**F-IDs that contributed:** F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-068, F-069, F-072, F-071, F-073, F-074, F-075, F-076, F-077, F-078, F-079, F-080, F-084, F-081, F-082, F-083, F-085, F-086, F-087, F-088, F-090, F-091, F-089, F-092, F-093, F-094, F-095, F-098, F-099, F-096, F-097, F-196, F-105, F-108, F-106, F-107, F-109, F-112, F-114, F-111, F-115, F-116, F-117, F-118, F-199, F-200, F-201, F-230, F-231, F-236, F-225, F-215, F-245, F-205, F-279, F-247, F-248, F-249, F-263, F-265, F-284, F-202, F-252, F-283, F-241, F-258, F-264, F-300, F-301, F-302, F-303, F-305, F-299, F-320, F-322, F-324
+**F-IDs that contributed:** F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-068, F-069, F-072, F-071, F-073, F-074, F-075, F-076, F-077, F-078, F-079, F-080, F-084, F-081, F-082, F-083, F-085, F-086, F-087, F-088, F-090, F-091, F-089, F-092, F-093, F-094, F-095, F-098, F-099, F-096, F-097, F-196, F-105, F-108, F-106, F-107, F-109, F-112, F-114, F-111, F-115, F-116, F-117, F-118, F-199, F-200, F-201, F-230, F-231, F-236, F-225, F-215, F-245, F-205, F-279, F-247, F-248, F-249, F-263, F-265, F-284, F-202, F-252, F-283, F-241, F-258, F-264, F-300, F-301, F-302, F-303, F-305, F-299, F-320, F-322, F-324, F-325
 **Last updated:** 2026-12-16
 
 The viewport, scene and tool surface. It is a new API, HLD section 2.1.
@@ -695,6 +695,27 @@ are `InvalidValue`, and an unknown request key is `UnknownOption`, each
 before any export call. `ResidentFrameRequest` and `FrameCommitMeta`'s new
 key are in F-230's key lists in `options.ts`.
 
+F-325 adds `SampleFormat = "f32" | "u16"` to `@ocelli/core`, exported from
+`index.ts`, and a `sampleFormat` field, optional on `HandoffMeta` and
+required on the render worker's port frame message, which is internal and not
+the exported `FrameMessage` type. `"f32"` is four little-endian bytes per sample, the
+form every route sent before. `"u16"` is one little-endian word per sample and
+is sent only when the decode route proved every sample is an exact unsigned
+integer in `0..=65535`. The stock pool's decode and render workers ship in the same `@ocelli/core`
+build, so they always agree, and a caller that passes its own `decodeWorker`
+factory to `openStackDecodePool` must supply one from the same build. The render worker
+requires the field and refuses a frame without it with `attribute`, and
+`bulk.ts` alone defaults an absent handoff form to `"f32"`. A receiver never
+infers the form from the buffer length: a length that disagrees with the named
+form is refused. The
+bulk sink gains an optional `commitAllocatedU16` method, backed by the
+`commit_cached_frame_u16` export, which `bulk.ts` calls instead of
+`commitAllocated` when the wire names `u16`. A sink
+without it throws `ExportUnavailable` rather than reading the words as f32. The
+four wasm exports are `commit_cached_frame_u16`, `cache_frame_u16`,
+`sample_u16_ptr` and `sample_bytes_u16`, the last two the decode module's
+reserved u16 wire address and length.
+
 ## Decode worker pool
 
 `openDecodePool` opens one to eight decode workers for one owner. The
@@ -723,6 +744,16 @@ second pool for the same owner throws `InvalidOptions`. Each decode worker is th
 `stack-decode.worker.js`, constructed through `new URL(...,
 import.meta.url)` unless `decodeWorker` is given. Starting and connecting a
 view's render worker is internal, and F-301's `createStackView` does it.
+
+F-325 starts only slot 0 for the stock default. A supplied `decodeWorker`
+factory or an explicit `decodeWorkers` count starts every slot eagerly, as
+before, and the stock default creates later slots on first dispatch, so an
+environment error still surfaces at open. A later slot whose stock
+construction throws answers its demand `aborted`, and the next demand for that
+slot tries again. `warmStackDecoder(pool)`, internal to
+`@ocelli/core`, posts one `warm` message to slot 0's worker on the first show,
+once per pool. A custom factory owns its workers and is never warmed, and later
+calls post nothing.
 
 Each view's render worker joins the pool on a port id the pool never
 reuses. Every request names its port. A frame posts on that port only. A

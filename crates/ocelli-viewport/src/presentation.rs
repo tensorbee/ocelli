@@ -59,6 +59,83 @@ pub struct Presentation {
     colormap: Colormap,
 }
 
+/// The identity of one LUT stage.
+///
+/// The descriptor's inputs are derived from its entry count and its first
+/// mapped input, so these scalar fields and the descriptor's unique identity
+/// name everything [`LutDescriptor::lookup`] reads. Nothing is copied.
+///
+/// The identity is [`LutDescriptor::identity`], a process-wide unique value,
+/// rather than the data buffer's address. A freed buffer can be reallocated
+/// at the same address with different contents, so an address cannot name a
+/// descriptor across a replacement. The scalar fields stay beside the
+/// identity because they are cheap and describe what the lookup reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LutIdentity {
+    identity: u64,
+    entries: usize,
+    bits_per_entry: u8,
+    declared_entry_count: u16,
+    first_mapped_input: i32,
+}
+
+impl LutIdentity {
+    fn of(lut: &LutDescriptor) -> Self {
+        let values = lut.values();
+        Self {
+            identity: lut.identity(),
+            entries: values.len(),
+            bits_per_entry: lut.bits_per_entry(),
+            declared_entry_count: lut.declared_entry_count(),
+            first_mapped_input: lut.first_mapped_input(),
+        }
+    }
+}
+
+/// Stage 1 as the value table reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModalityIdentity {
+    Lut(LutIdentity),
+    Rescale { slope: u32, intercept: u32 },
+}
+
+/// Stage 2 as the value table reads it. The output range stage 3 reflects
+/// about is part of a window's selection and part of a LUT's declared range,
+/// so a LUT's identity carries it through `bits_per_entry`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoiIdentity {
+    Lut(LutIdentity),
+    Window {
+        center: u32,
+        width: u32,
+        function: VoiFunction,
+        ymin: u32,
+        ymax: u32,
+    },
+}
+
+/// A cheap, owned identity for everything a cached value table depends on.
+///
+/// [`Presentation::table_identity`] builds it. Equality means every table
+/// entry resolved through one presentation is the entry the other resolves,
+/// so a renderer may keep its table. It is deliberately not [`PartialEq`]
+/// equality of [`Presentation`]: fields the table never reads, such as the
+/// photometric interpretation once the chain is resolved, do not take part.
+///
+/// A LUT stage contributes its descriptor's unique identity, its entry count
+/// and its scalar descriptor fields, so building this copies no LUT data and
+/// moves no [`ocelli_pixel::lut_descriptor_clones`] count. The identity is
+/// assigned from a process-wide counter and is never reused, so a buffer
+/// freed and reallocated at the same address cannot compare equal to the
+/// descriptor that used to live there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableIdentity {
+    colormap: Colormap,
+    inverts: bool,
+    modality: ModalityIdentity,
+    voi: VoiIdentity,
+}
+
 impl Presentation {
     /// Store a chain that has already been built.
     ///
@@ -223,6 +300,63 @@ impl Presentation {
     #[must_use]
     pub const fn colormap(&self) -> Colormap {
         self.colormap
+    }
+
+    /// The inputs [`Self::chain`]'s arithmetic and [`Self::colormap`] depend
+    /// on, as a cheap value a renderer can keep beside a cached table.
+    ///
+    /// A change to anything the table reads changes this, so a renderer that
+    /// compares it invalidates on every change. A LUT stage is named by its
+    /// descriptor's unique identity, its entry count and its scalar
+    /// descriptor fields, and no LUT data is copied: the identity does not
+    /// clone a [`LutDescriptor`], so it moves no
+    /// [`ocelli_pixel::lut_descriptor_clones`] count.
+    ///
+    /// The descriptor identity is never reused, so replacing a LUT with one
+    /// whose buffer the allocator places at the old address still changes
+    /// this. A caller does not have to drop a cached table at that point,
+    /// though the session does so as belt and braces.
+    #[must_use]
+    pub fn table_identity(&self) -> TableIdentity {
+        let chain = &self.chain;
+        let modality = match chain.modality().lut() {
+            Some(lut) => ModalityIdentity::Lut(LutIdentity::of(lut)),
+            None => {
+                // `ModalityTransform::new` selects rescale exactly when no
+                // sequence is present, so this pair is the stage's own.
+                let (slope, intercept) = chain.modality().rescale().unwrap_or((0.0, 0.0));
+                ModalityIdentity::Rescale {
+                    slope: slope.to_bits(),
+                    intercept: intercept.to_bits(),
+                }
+            }
+        };
+        let voi = match chain.voi().lut() {
+            Some(lut) => VoiIdentity::Lut(LutIdentity::of(lut)),
+            None => {
+                // `VoiTransform::new` selects a window exactly when no
+                // sequence is present, so these are the stage's own.
+                let (center, width, function) =
+                    chain
+                        .voi()
+                        .window()
+                        .unwrap_or((0.0, 0.0, VoiFunction::Linear));
+                let (ymin, ymax) = chain.voi().output_range();
+                VoiIdentity::Window {
+                    center: center.to_bits(),
+                    width: width.to_bits(),
+                    function,
+                    ymin: ymin.to_bits(),
+                    ymax: ymax.to_bits(),
+                }
+            }
+        };
+        TableIdentity {
+            colormap: self.colormap,
+            inverts: chain.inverts(),
+            modality,
+            voi,
+        }
     }
 
     /// Photometric interpretation stored for the next rebuild.

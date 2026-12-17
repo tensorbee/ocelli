@@ -975,6 +975,12 @@ fn fit_anisotropic_spacing_shift_flip_quarter_turn_and_zoom() {
     assert_grey_near(&frame, 1, 10);
     assert_grey_near(&frame, 2, 20);
     assert_eq!(rgba_at(&frame, 3), [0, 0, 0, 255]);
+    // The second target row maps to source row 1, so the row-reuse condition
+    // must not copy the first row's bytes.
+    assert_eq!(rgba_at(&frame, 4), [0, 0, 0, 255]);
+    assert_grey_near(&frame, 5, 30);
+    assert_grey_near(&frame, 6, 40);
+    assert_eq!(rgba_at(&frame, 7), [0, 0, 0, 255]);
 
     let mut spacing = View::new();
     spacing.set_spacing(2.0, 1.0);

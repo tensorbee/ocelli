@@ -21,6 +21,7 @@
  *   stage      { kind, id, portId, body, boundary, study, series, instance }
  *   decode     { kind, id, portId, generation, stage, frame, index, epoch }
  *   release    { kind, id, portId? }
+ *   warm       { kind }                                     once, first show
  *
  * `fetch` is F-299's: the URL is fetched here, never on the main thread,
  * read with the 64 MiB cap enforced as the body arrives, and staged through
@@ -66,7 +67,14 @@
  * ## Worker to render worker, on the requesting view's port
  *
  *   frame { kind, id, generation, index, epoch, frameId, buffer, meta, facts,
- *           aspect, voiLut?, mask?, prefetch? }  transfer [buffer, facts, voiLut?, mask?]
+ *           aspect, sampleFormat, voiLut?, mask?, prefetch? }
+ *           transfer [buffer, facts, voiLut?, mask?]
+ *
+ * F-325. `sampleFormat` names `buffer`'s wire form, `"f32"` or `"u16"`, and
+ * `meta.bytes` is that wire's length. It is `"u16"` only when the decode
+ * proved every sample is an exact unsigned integer in `0..=65535`, so the
+ * render worker can build the compact cache entry from the words. The
+ * render worker never infers the form from the length.
  *
  * F-301. A `fetch` carrying `prefetch: true` is a view's prefetch. The flag
  * is echoed on its frame and changes nothing else here, so the render
@@ -120,6 +128,10 @@ interface DecodeGlue {
   decode_staged(frame: number, study: string, series: string, instance: string): number;
   set_window_rules(rule: number, ptEnabled: number, ptUpper: number, ptTarget: number, ptMin: number): number;
   sample_ptr(): number;
+  /** F-325. The u16 wire's write address, 0 before any all-exact decode. */
+  sample_u16_ptr(): number;
+  /** F-325. The last decode's u16 wire length in bytes, 0 when a sample was not exact. */
+  sample_bytes_u16(): number;
   facts_ptr(): number;
   mask_ptr(): number;
   mask_len(): number;
@@ -203,6 +215,16 @@ interface FetchJob {
   readonly prefetch: boolean;
   readonly controller: AbortController;
 }
+
+/**
+ * The body read's scratch. One buffer per worker, grown to the largest body
+ * this worker has read and bounded by `MAX_FETCH_BYTES`, so a stack of
+ * same-shape slices allocates no body buffer per slice. The stream's own
+ * chunks are still the browser's. `readBody` returns a view of
+ * it, and the fetch chain reads one body at a time, so no two jobs hold it at
+ * once.
+ */
+let readScratch = new Uint8Array(0);
 
 let moduleUrl: string | null = null;
 let windowRule = 0;
@@ -414,7 +436,18 @@ function decodeAndPost(target: FrameTarget): { facts: ArrayBuffer; frames: numbe
   if (port === undefined) throw new OcelliError("InvalidValue", "the requesting port is gone");
   const [study, series, instanceUid] = current.identity;
   const sampleLen = call("decode_staged")(target.frame, study, series, instanceUid);
-  const samples = copyRange(call("sample_ptr")(), sampleLen);
+  // F-325. The decode proved, in the same call, whether every sample is an
+  // exact unsigned integer. When it did, the u16 wire is half the f32 wire
+  // and the render worker builds its compact cache entry from the words with
+  // no eligibility pass. The two lengths are cross-checked here: a u16
+  // length that is not exactly half the f32 one would send a wire the render
+  // worker's own rule refuses, so the f32 samples are sent instead.
+  const u16Len = call("sample_bytes_u16")();
+  const useU16 = u16Len !== 0 && sampleLen % 2 === 0 && u16Len === sampleLen / 2;
+  const samples = useU16
+    ? copyRange(call("sample_u16_ptr")(), u16Len)
+    : copyRange(call("sample_ptr")(), sampleLen);
+  const sampleFormat = useU16 ? "u16" : "f32";
   const record = copyRange(call("facts_ptr")(), FRAME_FACTS_BYTES);
   const read = readFrameFactsRecord(record);
   if (read === null || read.sampleLen !== sampleLen) throw "attribute";
@@ -436,7 +469,8 @@ function decodeAndPost(target: FrameTarget): { facts: ArrayBuffer; frames: numbe
     epoch: target.epoch,
     frameId,
     buffer: samples,
-    meta: { series: current.seriesId, instance: current.instanceId, frame: target.frame, bytes: sampleLen },
+    meta: { series: current.seriesId, instance: current.instanceId, frame: target.frame, bytes: samples.byteLength },
+    sampleFormat,
     facts: record,
     aspect,
   };
@@ -485,9 +519,9 @@ function recordStage(url: string | null, frames: number, owner: RequestKey): voi
 }
 
 /** Hold `body` in the slot and stage it through `stage`. A refusal releases it. */
-function stageHeld(body: ArrayBuffer, stage: (ticket: number, len: number) => number): number {
+function stageHeld(body: Uint8Array, stage: (ticket: number, len: number) => number): number {
   releaseBody();
-  const ticket = holdSessionBytes(bulkExports(), new Uint8Array(body), 0);
+  const ticket = holdSessionBytes(bulkExports(), body, 0);
   if (ticket === 0) {
     releaseBody();
     throw new OcelliError("AllocationRefused", "the decode slot refused the body");
@@ -502,7 +536,7 @@ function stageHeld(body: ArrayBuffer, stage: (ticket: number, len: number) => nu
   }
 }
 
-async function readBody(job: FetchJob): Promise<ArrayBuffer> {
+async function readBody(job: FetchJob): Promise<Uint8Array> {
   const { signal } = job.controller;
   let response: Response;
   try {
@@ -532,7 +566,7 @@ async function readBody(job: FetchJob): Promise<ArrayBuffer> {
     throw new Refused({ code: "too-large" });
   }
   const body = response.body;
-  if (body === null) return new ArrayBuffer(0);
+  if (body === null) return new Uint8Array(0);
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -551,13 +585,16 @@ async function readBody(job: FetchJob): Promise<ArrayBuffer> {
     if (error instanceof Refused) throw error;
     throw new Refused(signal.aborted ? { code: "aborted" } : { code: "network" });
   }
-  const whole = new Uint8Array(total);
+  // One scratch per worker, grown once: a same-shape stack allocates no
+  // second body buffer per slice.
+  if (readScratch.byteLength < total) readScratch = new Uint8Array(total);
+  const whole = readScratch.subarray(0, total);
   let offset = 0;
   for (const chunk of chunks) {
     whole.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return whole.buffer;
+  return whole;
 }
 
 function fetchRefusal(error: unknown): FetchRefusal {
@@ -576,7 +613,7 @@ async function runFetch(job: FetchJob): Promise<void> {
   const key = { portId: job.portId, generation: job.generation };
   try {
     aborted();
-    let body: ArrayBuffer | null = null;
+    let body: Uint8Array | null = null;
     if (staged === null || staged.url !== job.url) {
       body = await readBody(job);
       aborted();
@@ -656,7 +693,7 @@ async function onStage(data: Record<string, unknown>): Promise<void> {
   try {
     if (body.byteLength > MAX_FETCH_BYTES) throw "too-large";
     await ensureInstance();
-    const frames = stageHeld(body, (ticket, len) =>
+    const frames = stageHeld(new Uint8Array(body), (ticket, len) =>
       call("stage_body")(ticket, len, boundary ?? "", study ?? "", series ?? "", instanceUid ?? ""),
     );
     recordStage(null, frames, { portId, request: id });
@@ -838,6 +875,14 @@ function dispatch(data: unknown): void {
     switch (message.kind) {
       case "start":
         onStart(message);
+        return;
+      case "warm":
+        // Import and instantiate the decode module now, so the first fetch
+        // does not pay for it. No frame body is fetched or staged.
+        // The serialized queue keeps `active` untouched, and a failure stays
+        // retryable through `ensureInstance`'s own rule.
+        exactKeys(message, ["kind"]);
+        void enqueue(ensureInstance).catch(() => undefined);
         return;
       case "connect":
         onConnect(message);

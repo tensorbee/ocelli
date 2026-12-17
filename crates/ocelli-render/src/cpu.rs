@@ -11,7 +11,7 @@ use ocelli_pixel::{
     PhotometricInterpretation, PixelDataEncoding, PixelError, PlanarConfiguration,
     PresentationMask, Rgb, SampleLayout,
 };
-use ocelli_viewport::presentation::{Colormap, Presentation};
+use ocelli_viewport::presentation::{Colormap, Presentation, TableIdentity};
 use ocelli_viewport::view::{CoordinateError, INDEX_TO_IMAGE_CENTRE, View};
 use std::rc::Rc;
 
@@ -27,6 +27,837 @@ use crate::interpolation::{Interpolation, InterpolationError, available, blend_p
 // left half of texel 0.
 
 const OPAQUE_BLACK: [u8; 4] = [0, 0, 0, 255];
+
+/// The lowest stored sample the preset value table keys, F-325.
+///
+/// The key range covers every signed 16-bit stored integer and every unsigned
+/// 16-bit stored integer, so real CT stays on the table path. A stored sample
+/// outside the range, or one that is not an exact integer, takes the chain
+/// path in [`rgba_of_preset`].
+const PRESET_KEY_MIN: i32 = -32_768;
+
+/// One past the highest stored sample the preset value table keys, F-325.
+const PRESET_KEY_MAX: i32 = 65_536;
+
+/// Entries in one preset value table, F-325.
+///
+/// The table is addressed by an exact stored integer in
+/// `[PRESET_KEY_MIN, PRESET_KEY_MAX)`, the same key the per-draw cache used.
+/// One entry per key, so the length is the key range and not a size the caller
+/// chooses. The range is 98,304 entries.
+const PRESET_ENTRIES: usize = 98_304;
+
+/// The key range is the table length. Checked at compile time so the two
+/// constants cannot drift apart.
+const _: () = assert!(PRESET_KEY_MAX - PRESET_KEY_MIN == 98_304);
+
+/// `PRESET_KEY_MIN` as a table offset, `32,768`.
+///
+/// A compact word is a `u16`, so it is an exact stored integer in
+/// `[0, 65,536)`. Its key is the value minus `PRESET_KEY_MIN`, which is
+/// `word + PRESET_KEY_OFFSET`, and that is below [`PRESET_ENTRIES`] for every
+/// `u16`, so the whole compact range is keyable. Checked at compile time so
+/// the offset cannot drift from the range it encodes.
+const PRESET_KEY_OFFSET: usize = 32_768;
+// 32,768 fits an `i32`, so the cast cannot truncate.
+#[allow(clippy::cast_possible_truncation)]
+const _: () = assert!(PRESET_KEY_OFFSET as i32 + PRESET_KEY_MIN == 0);
+const _: () = assert!(u16::MAX as usize + PRESET_KEY_OFFSET < PRESET_ENTRIES);
+
+/// One resolved preset table entry, F-325.
+///
+/// `generation` names the table generation the entry was resolved under. A
+/// presentation change advances the table generation in O(1), so the whole
+/// 98,304-entry table is invalidated without being cleared. An entry whose
+/// generation does not match is unresolved and is filled on first use.
+#[derive(Clone, Copy, Debug)]
+struct PresetEntry {
+    generation: u32,
+    rgba: [u8; 4],
+}
+
+impl PresetEntry {
+    /// An entry no live table generation can match.
+    const UNRESOLVED: Self = Self {
+        generation: 0,
+        rgba: [0_u8; 4],
+    };
+}
+
+/// One generation word and four RGBA bytes per entry, 786,432 bytes for the
+/// whole table. Checked at compile time so the memory cost cannot grow
+/// silently.
+const _: () = assert!(core::mem::size_of::<PresetEntry>() == 8);
+const _: () = assert!(PRESET_ENTRIES * core::mem::size_of::<PresetEntry>() == 786_432);
+
+/// Columns resolved at once by the settled Nearest monochrome draw.
+///
+/// The column map and the tile scans stay bounded independently of the
+/// viewport, as the per-draw stack scratch did.
+const COLUMN_TILE: usize = 1024;
+
+/// Everything the settled Nearest monochrome draw derives from the view.
+///
+/// Rebuilt only when [`GeometryKey`] changes, so a frame that keeps the same view,
+/// source grid, target extent, device extent and device pixel ratio reuses
+/// the map, both per-axis maps and the tile scans. A changed key refills the
+/// same buffers in place.
+#[derive(Debug)]
+struct MonoGeometry {
+    /// Every input the derived values depend on.
+    ///
+    /// `None` while a rebuild is in progress and after one fails, so a
+    /// partially filled geometry can never be mistaken for a current one.
+    key: Option<GeometryKey>,
+    /// Canvas CSS pixels to source index.
+    map: Transform<Canvas, Index>,
+    /// Whether each axis maps independently, so a column map serves all rows.
+    aligned: bool,
+    /// Source column for each target column, `u32::MAX` outside the image.
+    columns: Vec<u32>,
+    /// Source row for each target row, `u32::MAX` outside the image.
+    rows: Vec<u32>,
+    /// The column tiles and their run and contiguity scans.
+    tiles: Vec<ColumnTile>,
+}
+
+/// The inputs [`MonoGeometry`] and [`LinearGeometry`] are pure functions of.
+///
+/// The view is compared as bits, so two views that differ only in a NaN
+/// payload or a signed zero rebuild instead of sharing a map. The target and
+/// device extents and the device pixel ratio are here because the column and
+/// row maps are built from them, even though the Canvas-to-Index map is not.
+/// One key serves both geometries because both derive from the same inputs,
+/// so a reader has one invalidation rule to check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GeometryKey {
+    view: [u64; 14],
+    source: [u32; 2],
+    target: [u32; 2],
+    device: [u32; 2],
+    dpr: u64,
+}
+
+impl GeometryKey {
+    fn new(view: &View, source: [u32; 2], target: [u32; 2], device: [u32; 2], dpr: f64) -> Self {
+        Self {
+            view: view.cache_key(),
+            source,
+            target,
+            device,
+            dpr: dpr.to_bits(),
+        }
+    }
+}
+
+/// One bounded column tile and its precomputed scans.
+#[derive(Debug, Clone, Copy)]
+struct ColumnTile {
+    /// First target column of the tile.
+    left: usize,
+    /// Columns in the tile.
+    count: usize,
+    /// Length of the tile's first run, the repeat of a contiguous tile.
+    repeat: usize,
+    /// First source column when the tile is a contiguous ascending span.
+    contiguous: Option<usize>,
+}
+
+/// One axis's linear footprint, F-325.
+///
+/// The floor index `blend_points` chose, the fraction past it and whether the
+/// neighbour past the floor is inside the image, which is that function's own
+/// `optional_neighbour` answer. [`Self::OUTSIDE`] is an axis whose coordinate
+/// leaves the image, so the pixel is absent.
+///
+/// F-325. The complement is `1.0 - fraction`, the one subtraction
+/// [`blend_four`] performed per pixel and per channel before the weights. It
+/// is computed where the footprint is, which is once per column and once per
+/// row for an axis-aligned view, from the same `1.0` and the same fraction,
+/// so the bits are the ones the subtraction produced in the loop.
+#[derive(Debug, Clone, Copy)]
+struct AxisFootprint {
+    /// Floor index in source texels, `u32::MAX` when the axis is outside.
+    index: u32,
+    /// Fraction past `index`, zero when the axis is outside.
+    fraction: f32,
+    /// `1.0 - fraction`, the complement [`blend_four`] multiplies.
+    complement: f32,
+    /// Whether the fraction is non-zero, so `index + 1` is read too.
+    neighbour: bool,
+}
+
+impl AxisFootprint {
+    /// The absent answer: this axis samples outside the image.
+    const OUTSIDE: Self = Self {
+        index: u32::MAX,
+        fraction: 0.0,
+        complement: 1.0,
+        neighbour: false,
+    };
+
+    /// Whether the axis has a source texel.
+    const fn inside(self) -> bool {
+        self.index != u32::MAX
+    }
+}
+
+/// One monochrome draw's source samples.
+///
+/// [`MonoSource::Stored`] is the decoded `f32` plane every caller outside the
+/// wasm session passes. [`MonoSource::Compact`] is the frame cache's compact
+/// form, one exact unsigned integer in `0..=65535` per source pixel;
+/// `f32::from(word)` is the value `CommittedFrame::restore_into` writes for
+/// the same word, so a draw reads the identical sample either way and the
+/// session needs no per-frame restore copy before it. The enum is a value,
+/// so a caller may copy it beside the source it borrows.
+#[derive(Clone, Copy, Debug)]
+pub enum MonoSource<'a> {
+    /// One stored sample per source pixel.
+    Stored(&'a [Stored]),
+    /// One exact unsigned integer sample in `0..=65535` per source pixel.
+    Compact(&'a [u16]),
+}
+
+impl MonoSource<'_> {
+    /// The sample count.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match *self {
+            Self::Stored(stored) => stored.len(),
+            Self::Compact(words) => words.len(),
+        }
+    }
+
+    /// Whether the source holds no sample.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The sample at `index`, exactly the value the compact restore writes.
+    ///
+    /// Inlined because the monochrome loops read one sample per pixel.
+    #[inline]
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<Stored> {
+        match *self {
+            Self::Stored(stored) => stored.get(index).copied(),
+            Self::Compact(words) => words.get(index).map(|&word| Stored(f32::from(word))),
+        }
+    }
+}
+
+/// The four corner displays one target pixel blended, kept so the next pixel
+/// can reuse them, F-325.
+///
+/// The aligned draw walks the target in row-major order, and a magnified
+/// source advances by zero or one texel per target column, or retreats by one
+/// on a horizontally flipped row. A pixel on the previous pixel's column has
+/// the same four corners, and a pixel one column past it, or one column before
+/// it on a mirrored row, shares two of them. Reusing the value a corner read already
+/// produced is the same float in the same place, so the blend's bits cannot
+/// move. The row, column and both neighbour flags are part of the entry,
+/// because a corner value is a function of the texel index and whether that
+/// axis read a neighbour at all.
+#[derive(Debug, Clone, Copy)]
+struct CornerCarry {
+    /// Column floor index of the pixel that produced these corners.
+    column: u32,
+    /// Row floor index of that pixel.
+    row: u32,
+    /// Whether that pixel read a column neighbour.
+    column_neighbour: bool,
+    /// Whether that pixel read a row neighbour.
+    row_neighbour: bool,
+    /// Its four corners, in [`blend_four`]'s order.
+    p00: f32,
+    p10: f32,
+    p01: f32,
+    p11: f32,
+}
+
+/// One memoised chain output, F-325.
+///
+/// The linear monochrome draw reads up to four corners per target pixel, and
+/// adjacent target pixels read the same source texels: at 1x a pixel's right
+/// neighbour is the next pixel's left corner, and every row repeats the row
+/// above. The chain's output is a pure function of the stored sample, so one
+/// entry per source texel serves all four reads.
+///
+/// `epoch` names the draw the entry was resolved in. The stored samples are a
+/// different plane every frame, so an entry from an earlier draw can never be
+/// served, and the epoch advances in O(1) instead of clearing 4096 entries.
+///
+/// `texel` is the full source index, a `usize` rather than the `u32` the
+/// mask's hit table takes, so two texels at or above 2^32 that share a slot
+/// cannot be served each other's display. It is written first so the entry
+/// stays one alignment unit: sixteen bytes on a 64-bit target, twelve on
+/// wasm32.
+#[derive(Debug, Clone, Copy)]
+struct TexelDisplay {
+    /// The full source texel index.
+    texel: usize,
+    /// The draw epoch the entry was resolved in.
+    epoch: u32,
+    /// The chain's display output for that texel's stored sample.
+    display: f32,
+}
+
+impl TexelDisplay {
+    /// An entry no live epoch can match.
+    const EMPTY: Self = Self {
+        texel: usize::MAX,
+        epoch: 0,
+        display: 0.0,
+    };
+}
+
+/// Entries in one draw's corner memo, F-325.
+///
+/// A direct-mapped cache over the source texel index. The draw walks the
+/// target in row-major order and reads a window of about two source rows, so
+/// 4096 entries hold every texel the window touches for a source up to 2048
+/// columns wide, and a collision only recomputes one chain call.
+const DISPLAY_MEMO_ENTRIES: usize = 4096;
+
+/// The texel-index mask, one less than a power of two.
+const DISPLAY_MEMO_MASK: usize = DISPLAY_MEMO_ENTRIES - 1;
+
+/// One texel index, one generation word and one display float per entry:
+/// sixteen bytes native and twelve on wasm32, where `usize` is half the
+/// width, so the memo is 65,536 bytes native and 49,152 in the browser.
+/// Checked at compile time so the memory cost cannot grow silently.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(core::mem::size_of::<TexelDisplay>() == 16);
+    assert!(DISPLAY_MEMO_ENTRIES * core::mem::size_of::<TexelDisplay>() == 65_536);
+};
+
+#[cfg(not(target_pointer_width = "64"))]
+const _: () = {
+    assert!(core::mem::size_of::<TexelDisplay>() == 12);
+    assert!(DISPLAY_MEMO_ENTRIES * core::mem::size_of::<TexelDisplay>() == 49_152);
+};
+
+/// The linear monochrome draw's invariants, F-325.
+///
+/// One value per draw, so the per-pixel step reads the resolved preset
+/// address, the chain, the source and the mask's two byte triples without
+/// recomputing them.
+struct LinearMono<'a> {
+    /// The preset table's resolved address for this presentation.
+    preset: crate::colour::PresetAddress<'a>,
+    /// The chain the corner read applies.
+    chain: &'a LutChain,
+    /// The source samples, row major.
+    samples: MonoSource<'a>,
+    /// Source columns, the row stride of `samples`.
+    width: usize,
+    /// The frame's mask, when it has one.
+    mask: Option<&'a PresentationMask>,
+    /// The shutter's display bytes, read once.
+    shutter: Option<[u8; 3]>,
+    /// The overlay's display bytes, read once.
+    overlay: Option<[u8; 3]>,
+    /// The draw's corner memo, F-325.
+    memo: &'a mut [TexelDisplay; DISPLAY_MEMO_ENTRIES],
+    /// The epoch every entry this draw resolves is stamped with.
+    epoch: u32,
+    /// Whether consecutive target columns can share a corner, F-325.
+    ///
+    /// True when the geometry has a fractional column, which is where the
+    /// corner reuse pays. A one-to-one settled draw reads one texel per pixel
+    /// and shares nothing, so it skips the reuse and keeps the per-pixel cost
+    /// it had before the cache.
+    carry_enabled: bool,
+    /// The corners the previous pixel blended, F-325.
+    carry: Option<CornerCarry>,
+}
+
+/// The linear colour draw's invariants, F-325.
+///
+/// The same shape as [`LinearMono`], over the prepared RGB scratch.
+struct LinearColor<'a> {
+    /// The prepared stage-4 RGB, row major.
+    scratch: &'a [Rgb],
+    /// Source columns, the row stride of `scratch`.
+    width: usize,
+    /// The frame's mask, when it has one.
+    mask: Option<&'a PresentationMask>,
+    /// The shutter's display bytes, read once.
+    shutter: Option<[u8; 3]>,
+    /// The overlay's display bytes, read once.
+    overlay: Option<[u8; 3]>,
+}
+
+impl LinearMono<'_> {
+    /// One target pixel's RGBA from its two axis footprints, F-325.
+    ///
+    /// The four corners are read once each, through the same mask
+    /// substitution the per-corner path performs, and blended by
+    /// [`blend_four`], which is [`blend_points`]' weights and sum order. A
+    /// corner whose axis fraction is zero contributes `0.0` with a zero
+    /// weight, the value `optional_neighbour` returns. The blended display
+    /// float then addresses the preset table, [`crate::colour::preset_rgba`].
+    fn pixel(&mut self, column: AxisFootprint, row: AxisFootprint) -> Result<[u8; 4], RasterError> {
+        if !column.inside() || !row.inside() {
+            return Ok(OPAQUE_BLACK);
+        }
+        let base = usize::try_from(row.index).unwrap_or(0) * self.width
+            + usize::try_from(column.index).unwrap_or(0);
+        let carried = if self.carry_enabled { self.carry } else { None };
+        let corners = match carried {
+            Some(carry)
+                if carry.row == row.index
+                    && carry.row_neighbour == row.neighbour
+                    && carry.column == column.index
+                    && carry.column_neighbour == column.neighbour =>
+            {
+                (carry.p00, carry.p10, carry.p01, carry.p11)
+            }
+            Some(carry)
+                if carry.row == row.index
+                    && carry.row_neighbour == row.neighbour
+                    && carry.column_neighbour
+                    && column.neighbour
+                    && carry.column.checked_add(1) == Some(column.index) =>
+            {
+                // The previous pixel's right corners are this pixel's left
+                // ones. Only the two right corners are read.
+                let p10 = self.corner(base + 1)?;
+                let p11 = if row.neighbour {
+                    self.corner(base + self.width + 1)?
+                } else {
+                    0.0
+                };
+                (carry.p10, p10, carry.p11, p11)
+            }
+            Some(carry)
+                if carry.row == row.index
+                    && carry.row_neighbour == row.neighbour
+                    && carry.column_neighbour
+                    && column.neighbour
+                    && column.index.checked_add(1) == Some(carry.column) =>
+            {
+                // The mirrored case: a flip walks the source columns down, so
+                // the previous pixel's left corners are this pixel's right
+                // ones. Only the two left corners are read.
+                let p00 = self.corner(base)?;
+                let p01 = if row.neighbour {
+                    self.corner(base + self.width)?
+                } else {
+                    0.0
+                };
+                (p00, carry.p00, p01, carry.p01)
+            }
+            _ => {
+                let p00 = self.corner(base)?;
+                let p10 = if column.neighbour {
+                    self.corner(base + 1)?
+                } else {
+                    0.0
+                };
+                let p01 = if row.neighbour {
+                    self.corner(base + self.width)?
+                } else {
+                    0.0
+                };
+                let p11 = if column.neighbour && row.neighbour {
+                    self.corner(base + self.width + 1)?
+                } else {
+                    0.0
+                };
+                (p00, p10, p01, p11)
+            }
+        };
+        let (p00, p10, p01, p11) = corners;
+        if self.carry_enabled {
+            self.carry = Some(CornerCarry {
+                column: column.index,
+                row: row.index,
+                column_neighbour: column.neighbour,
+                row_neighbour: row.neighbour,
+                p00,
+                p10,
+                p01,
+                p11,
+            });
+        }
+        let display = blend_four(column, row, p00, p10, p01, p11);
+        Ok(self.preset.rgba(display))
+    }
+
+    /// One corner's display float: a mask hit's own byte, or the chain's
+    /// output for the stored sample.
+    ///
+    /// F-325. The chain's output is memoised per source texel, so the four
+    /// corners of a pixel and the shared corners of adjacent pixels resolve
+    /// it once. A memo entry is served only in the draw that stamped it, so a
+    /// changed presentation or a changed source plane cannot be served a
+    /// stale display float.
+    fn corner(&mut self, texel: usize) -> Result<f32, RasterError> {
+        // The mask's hit table is indexed by the source pixel it was built
+        // for, so it keeps the narrowing it has always used. The memo below
+        // keys the full index instead.
+        let pixel = u32::try_from(texel).unwrap_or(u32::MAX);
+        if let Some(hit) = self.mask.and_then(|mask| mask.hit(pixel)) {
+            // A hit names a present mask, so both byte triples exist.
+            let bytes = match hit {
+                MaskHit::Shutter => self.shutter.unwrap_or(self.overlay.unwrap_or([0, 0, 0])),
+                MaskHit::Overlay => self.overlay.unwrap_or([0, 0, 0]),
+            };
+            return Ok(f32::from(bytes[0]));
+        }
+        let slot = texel & DISPLAY_MEMO_MASK;
+        if let Some(entry) = self.memo.get(slot)
+            && entry.epoch == self.epoch
+            && entry.texel == texel
+        {
+            return Ok(entry.display);
+        }
+        let sample = self.samples.get(texel).ok_or(RasterError::Length)?;
+        let display = self.chain.apply(sample).0;
+        if let Some(entry) = self.memo.get_mut(slot) {
+            *entry = TexelDisplay {
+                texel,
+                epoch: self.epoch,
+                display,
+            };
+        }
+        Ok(display)
+    }
+}
+
+impl LinearColor<'_> {
+    /// One target pixel's RGBA from its two axis footprints, F-325.
+    ///
+    /// The three channels are blended from the same four corners and the same
+    /// weights, each channel through [`blend_four`], so its bits are the ones
+    /// the three [`blend_points`] calls produced.
+    fn pixel(&self, column: AxisFootprint, row: AxisFootprint) -> [u8; 4] {
+        if !column.inside() || !row.inside() {
+            return OPAQUE_BLACK;
+        }
+        let base = usize::try_from(row.index).unwrap_or(0) * self.width
+            + usize::try_from(column.index).unwrap_or(0);
+        let c00 = self.corner(base);
+        let c10 = if column.neighbour {
+            self.corner(base + 1)
+        } else {
+            Rgb::BLACK
+        };
+        let c01 = if row.neighbour {
+            self.corner(base + self.width)
+        } else {
+            Rgb::BLACK
+        };
+        let c11 = if column.neighbour && row.neighbour {
+            self.corner(base + self.width + 1)
+        } else {
+            Rgb::BLACK
+        };
+        let weights = BlendWeights::new(column, row);
+        rgba_from_rgb(Rgb {
+            r: weights.blend(c00.r, c10.r, c01.r, c11.r),
+            g: weights.blend(c00.g, c10.g, c01.g, c11.g),
+            b: weights.blend(c00.b, c10.b, c01.b, c11.b),
+        })
+    }
+
+    /// One corner's prepared RGB, with the mask's own triple substituted.
+    fn corner(&self, texel: usize) -> Rgb {
+        let pixel = u32::try_from(texel).unwrap_or(u32::MAX);
+        if let Some(hit) = self.mask.and_then(|mask| mask.hit(pixel)) {
+            let bytes = match hit {
+                MaskHit::Shutter => self.shutter.unwrap_or(self.overlay.unwrap_or([0, 0, 0])),
+                MaskHit::Overlay => self.overlay.unwrap_or([0, 0, 0]),
+            };
+            return Rgb {
+                r: f32::from(bytes[0]),
+                g: f32::from(bytes[1]),
+                b: f32::from(bytes[2]),
+            };
+        }
+        self.scratch.get(texel).copied().unwrap_or(Rgb::BLACK)
+    }
+}
+
+impl MonoGeometry {
+    /// Build the map and the per-axis maps for one key.
+    ///
+    /// The first build for a raster owns its buffers. A later key change
+    /// reuses them through [`Self::rebuild`], so a pan, zoom or resize within
+    /// the capacity the buffers already hold allocates nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`RasterError::Singular`] when the view is singular,
+    /// [`RasterError::Extent`] or [`RasterError::Canvas`] when a device
+    /// centre is refused.
+    fn build(
+        view: &View,
+        source: [u32; 2],
+        target: [u32; 2],
+        dpr: f64,
+        key: GeometryKey,
+    ) -> Result<Self, RasterError> {
+        let (map, aligned) = view
+            .canvas_to_index_with_axis_alignment(source[0], source[1])
+            .map_err(|CoordinateError::Singular| RasterError::Singular)?;
+        let mut geometry = Self {
+            key: Some(key),
+            map,
+            aligned,
+            columns: Vec::new(),
+            rows: Vec::new(),
+            tiles: Vec::new(),
+        };
+        let _ = geometry.fill(source, target, dpr)?;
+        Ok(geometry)
+    }
+
+    /// Rebuild this geometry for a new key, reusing its buffers.
+    ///
+    /// Returns how many buffers had to grow beyond the capacity they already
+    /// held. A buffer that already fits is cleared and refilled in place, so
+    /// it allocates nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::build`].
+    fn rebuild(
+        &mut self,
+        view: &View,
+        source: [u32; 2],
+        target: [u32; 2],
+        dpr: f64,
+        key: GeometryKey,
+    ) -> Result<u32, RasterError> {
+        let (map, aligned) = view
+            .canvas_to_index_with_axis_alignment(source[0], source[1])
+            .map_err(|CoordinateError::Singular| RasterError::Singular)?;
+        self.key = None;
+        self.map = map;
+        self.aligned = aligned;
+        let growths = self.fill(source, target, dpr)?;
+        self.key = Some(key);
+        Ok(growths)
+    }
+
+    /// Fill the per-axis maps and tile scans in place.
+    fn fill(&mut self, source: [u32; 2], target: [u32; 2], dpr: f64) -> Result<u32, RasterError> {
+        self.columns.clear();
+        self.rows.clear();
+        self.tiles.clear();
+        if !self.aligned {
+            return Ok(0);
+        }
+        let width = usize::try_from(target[0]).map_err(|_| RasterError::Extent)?;
+        let height = usize::try_from(target[1]).map_err(|_| RasterError::Extent)?;
+        let map = self.map;
+        let mut growths = 0_u32;
+        if width > self.columns.capacity() {
+            growths = growths.saturating_add(1);
+        }
+        self.columns.resize(width, u32::MAX);
+        for (x, column) in (0..target[0]).zip(self.columns.iter_mut()) {
+            let css = css_of(x, target[0], target[0], dpr)?;
+            let point = map.apply(Pt::new(css, 0.0, 0.0));
+            *column = texel_of(point.x + INDEX_TO_IMAGE_CENTRE, source[0]).unwrap_or(u32::MAX);
+        }
+        if height > self.rows.capacity() {
+            growths = growths.saturating_add(1);
+        }
+        self.rows.resize(height, u32::MAX);
+        for (y, row) in (0..target[1]).zip(self.rows.iter_mut()) {
+            let css = css_of(y, target[1], target[1], dpr)?;
+            let point = map.apply(Pt::new(0.0, css, 0.0));
+            *row = texel_of(point.y + INDEX_TO_IMAGE_CENTRE, source[1]).unwrap_or(u32::MAX);
+        }
+        let tile_count = width.div_ceil(COLUMN_TILE);
+        if tile_count > self.tiles.capacity() {
+            growths = growths.saturating_add(1);
+        }
+        for left in (0..width).step_by(COLUMN_TILE) {
+            let count = COLUMN_TILE.min(width - left);
+            let Some(tile) = self.columns.get(left..left + count) else {
+                return Err(RasterError::Extent);
+            };
+            let repeat = tile.chunk_by(|a, b| a == b).next().map_or(1, <[u32]>::len);
+            let contiguous = tile
+                .first()
+                .copied()
+                .filter(|&first| {
+                    first != u32::MAX
+                        && count.is_multiple_of(repeat)
+                        && tile.iter().enumerate().all(|(i, &x)| {
+                            x != u32::MAX
+                                && x.checked_sub(first).and_then(|n| usize::try_from(n).ok())
+                                    == Some(i / repeat)
+                        })
+                })
+                .and_then(|x| usize::try_from(x).ok());
+            self.tiles.push(ColumnTile {
+                left,
+                count,
+                repeat,
+                contiguous,
+            });
+        }
+        Ok(growths)
+    }
+}
+
+/// Everything the linear draw derives from the view, F-325.
+///
+/// [`CpuRaster::linear_rows`]' per-axis footprints depend only on the view,
+/// the source and target grids, the device extent and the device pixel ratio,
+/// so they are resolved once per [`GeometryKey`] instead of once per frame.
+/// A frame that keeps its view and extents reuses them, and a changed key
+/// refills the same buffers in place, exactly as [`MonoGeometry`] does for
+/// the settled Nearest draw.
+///
+/// A rotated inverse has no per-axis footprint: each pixel's coordinate is a
+/// function of both its column and its row, so the buffers stay empty and
+/// [`CpuRaster::linear_rows`] keeps the per-pixel `blend_points` call.
+#[derive(Debug)]
+struct LinearGeometry {
+    /// Every input the derived values depend on.
+    ///
+    /// `None` while a rebuild is in progress and after one fails, so a
+    /// partially filled geometry can never be mistaken for a current one.
+    key: Option<GeometryKey>,
+    /// Canvas CSS pixels to source index.
+    map: Transform<Canvas, Index>,
+    /// Whether each axis maps independently, so a column footprint serves all
+    /// rows.
+    aligned: bool,
+    /// Whether any target column reads a column neighbour.
+    ///
+    /// A column whose fraction is zero reads one texel, so consecutive pixels
+    /// cannot share a corner: the corner reuse in the linear monochrome draw
+    /// is skipped for such a geometry, which is the settled one-to-one case.
+    fractional_columns: bool,
+    /// Footprint for each target column.
+    columns: Vec<AxisFootprint>,
+    /// Footprint for each target row.
+    rows: Vec<AxisFootprint>,
+}
+
+impl LinearGeometry {
+    /// Build the map and the per-axis footprints for one key.
+    ///
+    /// The first build for a raster owns its buffers. A later key change
+    /// reuses them through [`Self::rebuild`], so a pan, zoom or resize within
+    /// the capacity the buffers already hold allocates nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`RasterError::Singular`] when the view is singular,
+    /// [`RasterError::Extent`] or [`RasterError::Canvas`] when a device centre
+    /// is refused.
+    fn build(
+        view: &View,
+        source: [u32; 2],
+        target: [u32; 2],
+        device: [u32; 2],
+        dpr: f64,
+        key: GeometryKey,
+    ) -> Result<Self, RasterError> {
+        let (map, aligned) = view
+            .canvas_to_index_with_axis_alignment(source[0], source[1])
+            .map_err(|CoordinateError::Singular| RasterError::Singular)?;
+        let mut geometry = Self {
+            key: Some(key),
+            map,
+            aligned,
+            fractional_columns: false,
+            columns: Vec::new(),
+            rows: Vec::new(),
+        };
+        let _ = geometry.fill(source, target, device, dpr)?;
+        Ok(geometry)
+    }
+
+    /// Rebuild this geometry for a new key, reusing its buffers.
+    ///
+    /// Returns how many buffers had to grow beyond the capacity they already
+    /// held. A buffer that already fits is cleared and refilled in place, so
+    /// it allocates nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::build`].
+    fn rebuild(
+        &mut self,
+        view: &View,
+        source: [u32; 2],
+        target: [u32; 2],
+        device: [u32; 2],
+        dpr: f64,
+        key: GeometryKey,
+    ) -> Result<u32, RasterError> {
+        let (map, aligned) = view
+            .canvas_to_index_with_axis_alignment(source[0], source[1])
+            .map_err(|CoordinateError::Singular| RasterError::Singular)?;
+        self.key = None;
+        self.map = map;
+        self.aligned = aligned;
+        let growths = self.fill(source, target, device, dpr)?;
+        self.key = Some(key);
+        Ok(growths)
+    }
+
+    /// Fill the per-axis footprints in place.
+    ///
+    /// The coordinate and the floor are the ones [`CpuRaster::linear_rows`]
+    /// computed per tile before this cache: the device centre through
+    /// [`css_of`], the same map application with the other axis zero, the
+    /// same narrowing and the same [`column_footprint`] or [`row_footprint`]
+    /// call. A refused footprint is [`AxisFootprint::OUTSIDE`], the absent
+    /// sample that draw answered with opaque black.
+    fn fill(
+        &mut self,
+        source: [u32; 2],
+        target: [u32; 2],
+        device: [u32; 2],
+        dpr: f64,
+    ) -> Result<u32, RasterError> {
+        self.columns.clear();
+        self.rows.clear();
+        self.fractional_columns = false;
+        if !self.aligned {
+            return Ok(0);
+        }
+        let width = usize::try_from(target[0]).map_err(|_| RasterError::Extent)?;
+        let height = usize::try_from(target[1]).map_err(|_| RasterError::Extent)?;
+        let map = self.map;
+        let mut growths = 0_u32;
+        if width > self.columns.capacity() {
+            growths = growths.saturating_add(1);
+        }
+        self.columns.resize(width, AxisFootprint::OUTSIDE);
+        for (x, footprint) in (0..target[0]).zip(self.columns.iter_mut()) {
+            let css_x = css_of(x, target[0], device[0], dpr)?;
+            let index = map.apply(Pt::<Canvas>::new(css_x, 0.0, 0.0));
+            let value = ocelli_viewport::view::f32_from_f64(index.x);
+            *footprint = column_footprint(source[0], value).unwrap_or(AxisFootprint::OUTSIDE);
+        }
+        if height > self.rows.capacity() {
+            growths = growths.saturating_add(1);
+        }
+        self.rows.resize(height, AxisFootprint::OUTSIDE);
+        for (y, footprint) in (0..target[1]).zip(self.rows.iter_mut()) {
+            let css_y = css_of(y, target[1], device[1], dpr)?;
+            let index = map.apply(Pt::<Canvas>::new(0.0, css_y, 0.0));
+            let value = ocelli_viewport::view::f32_from_f64(index.y);
+            *footprint = row_footprint(source[1], value).unwrap_or(AxisFootprint::OUTSIDE);
+        }
+        self.fractional_columns = self.columns.iter().any(|footprint| footprint.neighbour);
+        Ok(growths)
+    }
+}
 
 /// Why a CPU frame was not drawn. The output slice is left untouched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -160,6 +991,53 @@ pub struct CpuRaster {
     /// by reference count beside the session's and the cache entry's
     /// handles on the one accepted mask, F-247's review pass 1 ruling.
     mask: Option<Rc<PresentationMask>>,
+    /// Value-to-RGBA entries for the preset table, one per exact stored
+    /// integer in the key range, F-325. An entry whose generation is not
+    /// [`Self::table_generation`] is unresolved and is filled on first use.
+    /// The generation advances whenever the presentation the entries were
+    /// resolved through changes, because every entry depends on the whole
+    /// chain. Advancing it is O(1), so the 98,304-entry table is not cleared
+    /// on a presentation change.
+    ///
+    /// `None` until the first monochrome draw that reads it, so a raster that
+    /// only ever draws colour never allocates the 768 KiB table. The first
+    /// allocation is this raster's initial preset reservation and is kept for
+    /// the raster's lifetime, so no frame after the first allocates it.
+    value_table: Option<Box<[PresetEntry; PRESET_ENTRIES]>>,
+    /// The generation [`Self::value_table`]'s entries were resolved under.
+    ///
+    /// Starts at one, so [`PresetEntry::UNRESOLVED`] (generation zero) never
+    /// matches a live generation. Wrapping back to zero clears the table and
+    /// restarts at one, which keeps a wrapped entry from being served.
+    table_generation: u32,
+    /// The presentation [`Self::value_table`] was resolved through.
+    ///
+    /// A cheap identity rather than an owned [`Presentation`], because an
+    /// owned one would clone the LUT data buffers. A LUT is named by its
+    /// descriptor's process-wide unique identity, so a freed buffer that is
+    /// reallocated at the same address cannot compare equal to the descriptor
+    /// that used to live there. The session still invalidates explicitly at
+    /// every LUT mutation as belt and braces.
+    table_key: Option<TableIdentity>,
+    /// The settled Nearest monochrome draw's derived geometry, F-325.
+    mono_geometry: Option<MonoGeometry>,
+    /// The linear draws' derived geometry, F-325.
+    ///
+    /// Built on the first linear draw, then reused while [`GeometryKey`] holds.
+    /// The first build is this raster's initial linear reservation and is not
+    /// counted as a growth, exactly as [`Self::mono_geometry`]'s is not.
+    linear_geometry: Option<LinearGeometry>,
+    /// The linear monochrome draw's corner memo, F-325.
+    ///
+    /// One chain output per source texel, served only within the draw that
+    /// stamped it. Allocated on the first linear monochrome draw and kept for
+    /// the raster's lifetime, so no later frame allocates it.
+    display_memo: Option<Box<[TexelDisplay; DISPLAY_MEMO_ENTRIES]>>,
+    /// The epoch [`Self::display_memo`]'s entries are stamped with.
+    ///
+    /// Starts at one, so [`TexelDisplay::EMPTY`] (epoch zero) never matches a
+    /// live draw. Wrapping back to zero clears the memo and restarts at one.
+    linear_epoch: u32,
 }
 
 impl CpuRaster {
@@ -187,6 +1065,13 @@ impl CpuRaster {
             interpolation: Interpolation::Nearest,
             display_scratch: Vec::new(),
             mask: None,
+            value_table: None,
+            table_generation: 1,
+            table_key: None,
+            mono_geometry: None,
+            linear_geometry: None,
+            display_memo: None,
+            linear_epoch: 1,
         };
         raster.resize_storage(css_width, css_height, dpr)?;
         Ok(raster)
@@ -198,7 +1083,19 @@ impl CpuRaster {
         self.device
     }
 
-    /// Times the backing storage has been allocated. A draw does not increment it.
+    /// Times the backing storage has been allocated.
+    ///
+    /// The source scratch and the linear display plane count every
+    /// reservation that grows them, the first included, and a larger
+    /// reservation replaces them. The cached monochrome geometry, the cached
+    /// linear geometry, the display memo and the preset table are not counted
+    /// when a draw first builds them, because that is the raster's initial
+    /// reservation rather than a growth. A rotated draw builds its geometry
+    /// with empty buffers, so the first axis-aligned draw after it counts the
+    /// buffers it then fills as growths. A later key change that fits the
+    /// existing capacity reuses the geometry's buffers and leaves this
+    /// unchanged, and one that needs more capacity grows them in place and
+    /// increments this.
     #[must_use]
     pub const fn allocations(&self) -> u32 {
         self.allocations
@@ -391,24 +1288,66 @@ impl CpuRaster {
         quality: RasterQuality,
         out: &mut [u8],
     ) -> Result<RasterResult, RasterError> {
+        self.raster_mono_into(
+            view,
+            presentation,
+            MonoSource::Stored(stored),
+            grid,
+            quality,
+            out,
+        )
+    }
+
+    /// Draw monochrome samples from either the decoded plane or the frame
+    /// cache's compact form.
+    ///
+    /// [`Self::raster_into`] is this call with [`MonoSource::Stored`]. The
+    /// compact arm reads one `u16` per pixel and converts it with
+    /// `f32::from`, which is exact for every word the cache admits, so the
+    /// drawn bytes are the ones a draw of the restored plane writes.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::raster_into`].
+    pub fn raster_mono_into(
+        &mut self,
+        view: &View,
+        presentation: &Presentation,
+        samples: MonoSource<'_>,
+        grid: RasterGrid,
+        quality: RasterQuality,
+        out: &mut [u8],
+    ) -> Result<RasterResult, RasterError> {
         let RasterGrid { source, target } = grid;
         let gated = self.gate(target, quality, out)?;
-        Self::accept_mono_source(stored, source)?;
+        Self::accept_mono_count(samples.len(), source)?;
         if let Some(done) = gated {
             return Ok(done);
         }
-        let (map, aligned) = view
-            .canvas_to_index_with_axis_alignment(source[0], source[1])
-            .map_err(|CoordinateError::Singular| RasterError::Singular)?;
-        if matches!(quality, RasterQuality::Settled { .. })
+        let settled_nearest = matches!(quality, RasterQuality::Settled { .. })
             && self.interpolation == Interpolation::Nearest
-            && self.mask.is_none()
-            && aligned
-        {
-            self.expand_mono(presentation, stored, grid, &map, out)?;
+            && self.mask.is_none();
+        let (map, aligned) = if settled_nearest {
+            self.mono_geometry_for(view, source, target)?
+        } else if self.interpolation == Interpolation::Linear {
+            // F-325. The linear draw's per-axis footprints are cached on the
+            // same key, so this call resolves them once per camera rather
+            // than once per frame.
+            self.linear_geometry_for(view, source, target)?
+        } else {
+            view.canvas_to_index_with_axis_alignment(source[0], source[1])
+                .map_err(|CoordinateError::Singular| RasterError::Singular)?
+        };
+        if settled_nearest && aligned {
+            let Some(geometry) = self.mono_geometry.take() else {
+                return Err(RasterError::Extent);
+            };
+            let result = self.expand_mono(presentation, samples, grid, &geometry, out);
+            self.mono_geometry = Some(geometry);
+            result?;
             return Ok(self.finish(target, quality));
         }
-        self.write_mono(presentation, stored, source, target, &map, out)?;
+        self.write_mono(presentation, samples, source, target, &map, out)?;
         Ok(self.finish(target, quality))
     }
 
@@ -478,7 +1417,13 @@ impl CpuRaster {
         if !stored_colour_is_a_display_byte(transform, stored) {
             return Err(RasterError::Unavailable);
         }
-        let map = index_map(view, source)?;
+        let (map, _) = if self.interpolation == Interpolation::Linear {
+            // F-325, as `raster_mono_into`: the linear draw's footprints come
+            // from the cached geometry.
+            self.linear_geometry_for(view, source, target)?
+        } else {
+            index_map_aligned(view, source)?
+        };
         self.prepare_color(transform, window, stored, pixels, columns)?;
         self.write_color(source, target, &map, out)?;
         Ok(self.finish(target, quality))
@@ -602,6 +1547,13 @@ impl CpuRaster {
         let (map, unit_grid) = view
             .canvas_to_index_with_grid_match(source[0], source[1])
             .map_err(|CoordinateError::Singular| RasterError::Singular)?;
+        // F-325. The linear tail reads the cached geometry's footprints, so
+        // they are resolved for this view before the draw. The grid match
+        // above cannot report the axis alignment, and the geometry's own map
+        // is the one the rotated fallback reads.
+        if self.interpolation == Interpolation::Linear {
+            self.linear_geometry_for(view, source, target)?;
+        }
         if unit_grid
             && matches!(quality, RasterQuality::Settled { .. })
             && target == source
@@ -682,8 +1634,22 @@ impl CpuRaster {
     /// [`RasterError::Extent`] when the grid is empty or the count overflows.
     /// [`RasterError::Length`] when `stored` is not that count.
     pub fn accept_mono_source(stored: &[Stored], source: [u32; 2]) -> Result<(), RasterError> {
+        Self::accept_mono_count(stored.len(), source)
+    }
+
+    /// Monochrome samples are one value per source pixel, by count.
+    ///
+    /// [`Self::accept_mono_source`]'s length half for a caller that holds
+    /// the sample count and not a `Stored` slice, the compact source's
+    /// shape check.
+    ///
+    /// # Errors
+    ///
+    /// [`RasterError::Extent`] when the grid is empty or the count overflows.
+    /// [`RasterError::Length`] when `count` is not one per source pixel.
+    pub fn accept_mono_count(count: usize, source: [u32; 2]) -> Result<(), RasterError> {
         source_extent(source)?;
-        if stored.len() != pixel_count(source)? {
+        if count != pixel_count(source)? {
             return Err(RasterError::Length);
         }
         Ok(())
@@ -868,18 +1834,246 @@ impl CpuRaster {
         map_colour(transform, window, stored, destination, columns)
     }
 
+    /// The Canvas-to-Index map for one draw, with the derived geometry cached
+    /// beside it, F-325.
+    ///
+    /// The key is every input the map and the per-axis maps depend on: the
+    /// view's own fields as bits, the source grid, the target extent, the
+    /// device extent and the device pixel ratio. A changed key rebuilds the
+    /// whole geometry, so a resized viewport cannot read a column map the old
+    /// extent built. The rebuild keeps the buffers and refills them in place,
+    /// so a pan, zoom or resize within their capacity allocates nothing. The
+    /// first build for a raster allocates them once, and a later growth is
+    /// counted by [`Self::allocations`].
+    ///
+    /// # Errors
+    ///
+    /// [`RasterError::Singular`] when the view is singular,
+    /// [`RasterError::Extent`] or [`RasterError::Canvas`] when a device
+    /// centre is refused.
+    fn mono_geometry_for(
+        &mut self,
+        view: &View,
+        source: [u32; 2],
+        target: [u32; 2],
+    ) -> Result<(Transform<Canvas, Index>, bool), RasterError> {
+        let key = GeometryKey::new(view, source, target, self.device, self.dpr);
+        let current = self
+            .mono_geometry
+            .as_ref()
+            .is_some_and(|geometry| geometry.key == Some(key));
+        if !current {
+            if let Some(geometry) = self.mono_geometry.as_mut() {
+                let growths = geometry.rebuild(view, source, target, self.dpr, key)?;
+                self.allocations = self.allocations.saturating_add(growths);
+            } else {
+                // The first build is this raster's initial geometry
+                // reservation, so its three buffer allocations are not
+                // counted as a growth. Counting them would make a first draw
+                // increment the counter and fail the existing "a draw does
+                // not allocate" assertions, which are left unchanged.
+                self.mono_geometry =
+                    Some(MonoGeometry::build(view, source, target, self.dpr, key)?);
+            }
+        }
+        let geometry = self.mono_geometry.as_ref().ok_or(RasterError::Extent)?;
+        Ok((geometry.map, geometry.aligned))
+    }
+
+    /// The Canvas-to-Index map for one linear draw, with the per-axis
+    /// footprints cached beside it, F-325.
+    ///
+    /// The key is the one [`Self::mono_geometry_for`] uses, so the invalidation
+    /// rule is the same rule and not a second one: the view's fields as bits,
+    /// the source grid, the target extent, the device extent and the device
+    /// pixel ratio. A changed camera, extent or ratio rebuilds the whole
+    /// geometry, so a panned frame cannot read the footprints the old camera
+    /// resolved. The rebuild refills the buffers in place.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::mono_geometry_for`].
+    fn linear_geometry_for(
+        &mut self,
+        view: &View,
+        source: [u32; 2],
+        target: [u32; 2],
+    ) -> Result<(Transform<Canvas, Index>, bool), RasterError> {
+        let key = GeometryKey::new(view, source, target, self.device, self.dpr);
+        let current = self
+            .linear_geometry
+            .as_ref()
+            .is_some_and(|geometry| geometry.key == Some(key));
+        if !current {
+            if let Some(geometry) = self.linear_geometry.as_mut() {
+                let growths = geometry.rebuild(view, source, target, self.device, self.dpr, key)?;
+                self.allocations = self.allocations.saturating_add(growths);
+            } else {
+                // As `mono_geometry_for`: the first build is this raster's
+                // initial linear reservation and is not a growth.
+                self.linear_geometry = Some(LinearGeometry::build(
+                    view,
+                    source,
+                    target,
+                    self.device,
+                    self.dpr,
+                    key,
+                )?);
+            }
+        }
+        let geometry = self.linear_geometry.as_ref().ok_or(RasterError::Extent)?;
+        Ok((geometry.map, geometry.aligned))
+    }
+
+    /// The epoch the next linear monochrome draw stamps its memo entries with.
+    ///
+    /// A wrapped epoch zero would match [`TexelDisplay::EMPTY`], so the wrap is
+    /// the one point at which the memo is cleared. It costs one pass per 2^32
+    /// linear draws.
+    fn next_linear_epoch(&mut self) -> u32 {
+        self.linear_epoch = self.linear_epoch.wrapping_add(1);
+        if self.linear_epoch == 0 {
+            if let Some(memo) = self.display_memo.as_mut() {
+                memo.fill(TexelDisplay::EMPTY);
+            }
+            self.linear_epoch = 1;
+        }
+        self.linear_epoch
+    }
+
+    /// Take the corner memo for one draw, allocating it on first use.
+    ///
+    /// The caller puts it back when the draw returns, so the draw borrows the
+    /// memo while `self` is borrowed immutably by the row loop. The first
+    /// allocation is this raster's initial memo reservation and is not counted
+    /// as a growth, exactly as the geometry's is not.
+    ///
+    /// # Errors
+    ///
+    /// [`RasterError::ScratchAllocation`] when the memo cannot be reserved,
+    /// which replaces the abort an eager `vec!` takes on OOM.
+    fn take_display_memo(
+        &mut self,
+    ) -> Result<Box<[TexelDisplay; DISPLAY_MEMO_ENTRIES]>, RasterError> {
+        if self.display_memo.is_none() {
+            let mut entries = Vec::new();
+            entries
+                .try_reserve_exact(DISPLAY_MEMO_ENTRIES)
+                .map_err(|_| RasterError::ScratchAllocation)?;
+            entries.resize(DISPLAY_MEMO_ENTRIES, TexelDisplay::EMPTY);
+            let boxed: Box<[TexelDisplay]> = entries.into_boxed_slice();
+            let array: Box<[TexelDisplay; DISPLAY_MEMO_ENTRIES]> = boxed
+                .try_into()
+                .map_err(|_| RasterError::ScratchAllocation)?;
+            self.display_memo = Some(array);
+        }
+        self.display_memo
+            .take()
+            .ok_or(RasterError::ScratchAllocation)
+    }
+
+    /// Resolve the value table for this presentation, invalidating it on
+    /// change, F-325.
+    ///
+    /// Every entry depends on the whole chain and the colormap, so the key is
+    /// [`Presentation::table_identity`], which names a LUT by its descriptor's
+    /// unique identity and copies no LUT data. A changed identity advances
+    /// [`Self::table_generation`], which invalidates all 98,304 entries in
+    /// O(1), which is why a window change cannot be served an entry the old
+    /// window resolved, and why a LUT whose buffer lands on a freed address
+    /// cannot be served the old entries. The entries are then filled lazily on
+    /// first use per generation.
+    fn prepare_table(&mut self, presentation: &Presentation) {
+        let identity = presentation.table_identity();
+        if self.table_key == Some(identity) {
+            return;
+        }
+        self.bump_table_generation();
+        self.table_key = Some(identity);
+    }
+
+    /// Advance the table generation, clearing the table on wrap.
+    ///
+    /// A wrapped generation zero would match [`PresetEntry::UNRESOLVED`], so
+    /// the wrap is the one point at which the table is cleared. It costs one
+    /// pass per 2^32 presentation changes.
+    fn bump_table_generation(&mut self) {
+        self.table_generation = self.table_generation.wrapping_add(1);
+        if self.table_generation == 0 {
+            if let Some(table) = self.value_table.as_mut() {
+                table.fill(PresetEntry::UNRESOLVED);
+            }
+            self.table_generation = 1;
+        }
+    }
+
+    /// Take the preset table for one draw, allocating it on first use.
+    ///
+    /// The caller puts it back when the draw returns, so the draw borrows the
+    /// table while `self` is borrowed mutably by the shade loop. The first
+    /// allocation is this raster's initial preset reservation and is not
+    /// counted as a growth, exactly as [`Self::mono_geometry_for`] treats its
+    /// first geometry build: counting it would make a first monochrome draw
+    /// increment [`Self::allocations`] and fail the existing "a draw does not
+    /// allocate" assertions, which are left unchanged. A raster that only ever
+    /// draws colour never reaches this call and never allocates the table.
+    ///
+    /// # Errors
+    ///
+    /// [`RasterError::ScratchAllocation`] when the table cannot be reserved,
+    /// which replaces the abort an eager `vec!` takes on OOM.
+    fn take_value_table(&mut self) -> Result<Box<[PresetEntry; PRESET_ENTRIES]>, RasterError> {
+        if self.value_table.is_none() {
+            let mut table = Vec::new();
+            table
+                .try_reserve_exact(PRESET_ENTRIES)
+                .map_err(|_| RasterError::ScratchAllocation)?;
+            table.resize(PRESET_ENTRIES, PresetEntry::UNRESOLVED);
+            let entries: Box<[PresetEntry]> = table.into_boxed_slice();
+            let array: Box<[PresetEntry; PRESET_ENTRIES]> = entries
+                .try_into()
+                .map_err(|_| RasterError::ScratchAllocation)?;
+            self.value_table = Some(array);
+        }
+        self.value_table
+            .take()
+            .ok_or(RasterError::ScratchAllocation)
+    }
+
+    /// Drop the cached value table because LUT state was replaced outside the
+    /// comparison `prepare_table` makes.
+    ///
+    /// [`Presentation::table_identity`] names a LUT by its descriptor's
+    /// process-wide unique identity, so a replacement already changes the
+    /// key and this call is redundant for every construction path in this
+    /// workspace. It stays as belt and braces, and as the documented hook for
+    /// a caller that replaces LUT state: advancing the generation here means a
+    /// future change to the identity cannot silently serve entries resolved
+    /// through a descriptor that no longer exists.
+    pub fn invalidate_table(&mut self) {
+        self.bump_table_generation();
+        self.table_key = None;
+    }
+
     // With an axis-aligned inverse, each source column depends only on
     // x and each row only on y. Use the same device centres and floor as
     // sample_at. Reuse adjacent samples even on a cropped or panned view.
+    //
+    // F-325. The column map, the row map and the tile scans are cached on
+    // [`GeometryKey`], so a frame that keeps its view and extents resolves them
+    // once. The value table survives the draw and is invalidated only by
+    // [`Self::prepare_table`].
     fn expand_mono(
-        &self,
+        &mut self,
         presentation: &Presentation,
-        stored: &[Stored],
+        samples: MonoSource<'_>,
         grid: RasterGrid,
-        map: &Transform<Canvas, Index>,
+        geometry: &MonoGeometry,
         out: &mut [u8],
     ) -> Result<(), RasterError> {
-        let table = match presentation.colormap() {
+        self.prepare_table(presentation);
+        let mut value_table = self.take_value_table()?;
+        let lut = match presentation.colormap() {
             Colormap::Grey => &self.grey,
             Colormap::Stops => &self.stops,
         };
@@ -888,130 +2082,52 @@ impl CpuRaster {
         let [width, height] = grid.target;
         let stride = usize::try_from(width).map_err(|_| RasterError::Extent)?;
         let (pixels, _) = out.as_chunks_mut::<4>();
-        // No table survives the draw. Only exact unsigned 12-bit samples
-        // can index it. Alpha zero denotes an empty entry.
-        let mut cache = [[0_u8; 4]; 4096];
-        let mut shade = |sample: &Stored| {
-            let resolve = || rgba_of_preset(table, chain, std::slice::from_ref(sample), 0, ramp);
-            let value = f64::from(sample.0);
-            if let Some(code) = texel_of(value, 4096)
-                && f64::from(code).to_bits() == value.to_bits()
-                && let Ok(index) = usize::try_from(code)
-                && let Some(entry) = cache.get_mut(index)
-            {
-                if entry[3] == 0 {
-                    *entry = resolve()?;
-                }
-                Ok(*entry)
-            } else {
-                resolve()
-            }
-        };
-        // Bound column scratch independently of the viewport. A u32::MAX
-        // column is outside even the widest representable source.
-        let mut columns = [u32::MAX; 1024];
-        for left in (0..stride).step_by(columns.len()) {
-            let count = columns.len().min(stride - left);
-            let tile = columns.get_mut(..count).ok_or(RasterError::Extent)?;
-            for (at, column) in tile.iter_mut().enumerate() {
-                let x = u32::try_from(left + at).map_err(|_| RasterError::Extent)?;
-                let css = css_of(x, width, width, self.dpr)?;
-                let point = map.apply(Pt::new(css, 0.0, 0.0));
-                *column =
-                    texel_of(point.x + INDEX_TO_IMAGE_CENTRE, grid.source[0]).unwrap_or(u32::MAX);
-            }
-            // A contiguous source span can be zipped directly with the
-            // destination, without a bounds check or run search per sample.
-            let repeat = tile.chunk_by(|a, b| a == b).next().map_or(1, <[u32]>::len);
-            let contiguous = tile
-                .first()
-                .copied()
-                .filter(|&first| {
-                    first != u32::MAX
-                        && count.is_multiple_of(repeat)
-                        && tile.iter().enumerate().all(|(i, &x)| {
-                            x != u32::MAX
-                                && x.checked_sub(first).and_then(|n| usize::try_from(n).ok())
-                                    == Some(i / repeat)
-                        })
-                })
-                .and_then(|x| usize::try_from(x).ok());
-            let mut previous = None;
-            for (y, row) in (0..height).zip(pixels.chunks_exact_mut(stride)) {
-                let segment = row.get_mut(left..left + count).ok_or(RasterError::Extent)?;
-                let css = css_of(y, height, height, self.dpr)?;
-                let point = map.apply(Pt::new(0.0, css, 0.0));
-                let Some(source_y) = texel_of(point.y + INDEX_TO_IMAGE_CENTRE, grid.source[1])
-                else {
-                    segment.fill(OPAQUE_BLACK);
-                    continue;
-                };
-                if let Some((last, bytes)) = previous
-                    && last == source_y
-                {
-                    segment.copy_from_slice(bytes);
-                    continue;
-                }
-                let start = pixel_index(0, source_y, grid.source[0])?;
-                if let Some(first) = contiguous {
-                    let offset = start + first;
-                    let source = stored
-                        .get(offset..offset + count / repeat)
-                        .ok_or(RasterError::Length)?;
-                    if repeat == 1 {
-                        for (dest, sample) in segment.iter_mut().zip(source) {
-                            *dest = shade(sample)?;
-                        }
-                    } else {
-                        for (dest, sample) in segment.chunks_exact_mut(repeat).zip(source) {
-                            dest.fill(shade(sample)?);
-                        }
-                    }
-                    previous = Some((source_y, &segment[..]));
-                    continue;
-                }
-                let mut remaining = &mut segment[..];
-                for run in tile.chunk_by(|a, b| a == b) {
-                    let (dest, rest) = remaining.split_at_mut(run.len());
-                    remaining = rest;
-                    let rgba = match run.first().copied() {
-                        Some(u32::MAX) | None => OPAQUE_BLACK,
-                        Some(x) => {
-                            let offset = usize::try_from(x).map_err(|_| RasterError::Extent)?;
-                            shade(stored.get(start + offset).ok_or(RasterError::Length)?)?
-                        }
-                    };
-                    dest.fill(rgba);
-                }
-                previous = Some((source_y, &segment[..]));
-            }
-        }
-        Ok(())
+        let generation = self.table_generation;
+        let result = expand_mono_rows(
+            value_table.as_mut(),
+            lut,
+            chain,
+            ramp,
+            samples,
+            generation,
+            grid,
+            geometry,
+            height,
+            stride,
+            pixels,
+        );
+        self.value_table = Some(value_table);
+        result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_mono(
         &mut self,
         presentation: &Presentation,
-        stored: &[Stored],
+        samples: MonoSource<'_>,
         source: [u32; 2],
         target: [u32; 2],
         map: &Transform<Canvas, Index>,
         out: &mut [u8],
     ) -> Result<(), RasterError> {
-        if stored.len() != pixel_count(source)? {
+        if samples.len() != pixel_count(source)? {
             return Err(RasterError::Length);
         }
         if self.interpolation == Interpolation::Linear {
-            return self.write_mono_linear(presentation, stored, source, target, map, out);
+            return self.write_mono_linear(presentation, samples, source, target, out);
         }
-        let table = match presentation.colormap() {
+        self.prepare_table(presentation);
+        let mut value_table = self.take_value_table()?;
+        let lut = match presentation.colormap() {
             Colormap::Grey => &self.grey,
             Colormap::Stops => &self.stops,
         };
         let chain = presentation.chain();
         let ramp = crate::colour::linear_byte_ramp(chain);
         let mask = self.mask.as_ref();
-        self.shade(source, target, map, out, |texel| {
+        let generation = self.table_generation;
+        let table: &mut [PresetEntry; PRESET_ENTRIES] = &mut value_table;
+        let result = self.shade(source, target, map, out, |texel| {
             // F-247. The mask substitutes after the colormap, so its value
             // never passes through the preset table and the user's invert
             // toggle never reaches it.
@@ -1022,8 +2138,11 @@ impl CpuRaster {
                     return Ok([r, g, b, 255]);
                 }
             }
-            rgba_of_preset(table, chain, stored, texel, ramp)
-        })
+            let sample = samples.get(texel).ok_or(RasterError::Length)?;
+            shaded_cached(table, lut, chain, ramp, generation, &sample)
+        });
+        self.value_table = Some(value_table);
+        result
     }
 
     fn write_color(
@@ -1034,7 +2153,7 @@ impl CpuRaster {
         out: &mut [u8],
     ) -> Result<(), RasterError> {
         if self.interpolation == Interpolation::Linear {
-            return self.write_color_linear(source, target, map, out);
+            return self.write_color_linear(source, target, out);
         }
         let scratch = &self.rgb_scratch;
         let mask = self.mask.as_ref();
@@ -1053,13 +2172,20 @@ impl CpuRaster {
         })
     }
 
+    /// The linear monochrome draw, F-325.
+    ///
+    /// The per-axis footprints come from [`LinearGeometry`], so a frame that
+    /// keeps its camera resolves them once, and the corners come from the
+    /// draw's [`TexelDisplay`] memo, so the chain runs once per source texel
+    /// rather than once per corner. The blend, the preset address and the
+    /// bytes are the same steps in the same order as before either cache, so
+    /// the frame is bit-identical.
     fn write_mono_linear(
         &mut self,
         presentation: &Presentation,
-        stored: &[Stored],
+        samples: MonoSource<'_>,
         source: [u32; 2],
         target: [u32; 2],
-        map: &Transform<Canvas, Index>,
         out: &mut [u8],
     ) -> Result<(), RasterError> {
         // F-247. A masked Stops frame blends post-colormap channels: the
@@ -1071,10 +2197,9 @@ impl CpuRaster {
         {
             return self.write_mono_linear_colour_domain(
                 presentation,
-                stored,
+                samples,
                 source,
                 target,
-                map,
                 out,
             );
         }
@@ -1085,49 +2210,61 @@ impl CpuRaster {
         // contributes its own display byte in the chain's output space, the
         // post-inversion P-value, so the preset table after the blend
         // addresses the substituted value the way AC21's edge pins.
-        let ramp = crate::colour::linear_byte_ramp(presentation.chain());
-        let mut y = 0_u32;
-        while y < target[1] {
-            let css_y = css_of(y, target[1], self.device[1], self.dpr)?;
-            let mut x = 0_u32;
-            while x < target[0] {
-                let css_x = css_of(x, target[0], self.device[0], self.dpr)?;
-                let rgba = match self.blended_display_per_corner(
-                    presentation,
-                    stored,
-                    source,
-                    map,
-                    css_x,
-                    css_y,
-                )? {
-                    None => OPAQUE_BLACK,
-                    Some(display) => {
-                        let table = match presentation.colormap() {
-                            Colormap::Grey => &self.grey,
-                            Colormap::Stops => &self.stops,
-                        };
-                        let rgb =
-                            crate::colour::preset_rgb(table, presentation.chain(), display, ramp)
-                                .map_err(|error| match error {
-                                ColourLutError::Length => RasterError::Length,
-                                ColourLutError::Unavailable => RasterError::Unavailable,
-                            })?;
-                        rgba_from_rgb(rgb)
-                    }
-                };
-                write_pixel(out, pixel_index(x, y, target[0])?, rgba)?;
-                x = x.saturating_add(1);
-            }
-            y = y.saturating_add(1);
+        if self.linear_geometry.is_none() {
+            return Err(RasterError::Extent);
         }
-        Ok(())
+        let epoch = self.next_linear_epoch();
+        let mut memo = self.take_display_memo()?;
+        let chain = presentation.chain();
+        let preset = crate::colour::PresetAddress::new(
+            match presentation.colormap() {
+                Colormap::Grey => &self.grey,
+                Colormap::Stops => &self.stops,
+            },
+            chain,
+            crate::colour::linear_byte_ramp(chain),
+        )
+        .map_err(preset_error)?;
+        let mask = self.mask.as_deref();
+        let (pixels, _) = out.as_chunks_mut::<4>();
+        let result = {
+            let mut sample = LinearMono {
+                preset,
+                chain,
+                samples,
+                width: usize::try_from(source[0]).map_err(|_| RasterError::Extent)?,
+                mask,
+                // Read once per draw. The per-pixel path read them per pixel.
+                shutter: mask
+                    .and_then(|mask| mask.shutter_display())
+                    .map(crate::colour::mask_display_bytes),
+                overlay: mask.map(|mask| crate::colour::mask_display_bytes(mask.overlay_display())),
+                memo: &mut memo,
+                epoch,
+                carry_enabled: self
+                    .linear_geometry
+                    .as_ref()
+                    .is_some_and(|geometry| geometry.fractional_columns),
+                carry: None,
+            };
+            match self.linear_geometry.as_ref() {
+                Some(geometry) => {
+                    self.linear_rows(geometry, source, target, pixels, |column, row| {
+                        sample.pixel(column, row)
+                    })
+                }
+                None => Err(RasterError::Extent),
+            }
+        };
+        self.display_memo = Some(memo);
+        result
     }
 
+    /// The linear colour draw, F-325.
     fn write_color_linear(
         &mut self,
         source: [u32; 2],
         target: [u32; 2],
-        map: &Transform<Canvas, Index>,
         out: &mut [u8],
     ) -> Result<(), RasterError> {
         let pixels = pixel_count(source)?;
@@ -1138,59 +2275,77 @@ impl CpuRaster {
         // colour scratch. A masked texel substitutes its own final display
         // RGB at blend time, so the mask value is never colormapped and
         // never user-inverted.
-        let scratch = &self.rgb_scratch;
-        let mask = self.mask.as_ref();
-        let shutter = mask
-            .and_then(|mask| mask.shutter_display())
-            .map(crate::colour::mask_display_bytes);
-        let overlay = mask.map(|mask| crate::colour::mask_display_bytes(mask.overlay_display()));
-        let dpr = self.dpr;
-        let device = self.device;
-        let mut y = 0_u32;
-        while y < target[1] {
-            let css_y = css_of(y, target[1], device[1], dpr)?;
-            let mut x = 0_u32;
-            while x < target[0] {
-                let css_x = css_of(x, target[0], device[0], dpr)?;
-                let (sample_x, sample_y) = centre_sample(map, css_x, css_y);
-                let channel = |plane: usize, column: u32, row: u32| -> Option<f32> {
-                    let texel = pixel_index(column, row, source[0]).ok()?;
-                    let pixel = u32::try_from(texel).unwrap_or(u32::MAX);
-                    if let Some(hit) = mask.and_then(|mask| mask.hit(pixel)) {
-                        // A hit names a present mask, so both triples exist.
-                        let bytes = match hit {
-                            MaskHit::Shutter => shutter.unwrap_or(overlay.unwrap_or([0, 0, 0])),
-                            MaskHit::Overlay => overlay.unwrap_or([0, 0, 0]),
-                        };
-                        return Some(bytes.get(plane).map_or(0.0, |byte| f32::from(*byte)));
-                    }
-                    let rgb = scratch.get(texel).copied()?;
-                    Some(match plane {
-                        0 => rgb.r,
-                        1 => rgb.g,
-                        _ => rgb.b,
-                    })
-                };
-                let blended = |plane: usize| -> Result<Option<f32>, RasterError> {
-                    match blend_points(source[0], source[1], sample_x, sample_y, |column, row| {
-                        channel(plane, column, row)
-                    }) {
-                        Ok(value) => Ok(Some(value)),
-                        Err(InterpolationError::Outside) => Ok(None),
-                        Err(InterpolationError::Unavailable) => Err(RasterError::Unavailable),
-                    }
-                };
-                let red = blended(0)?;
-                let green = blended(1)?;
-                let blue = blended(2)?;
-                let rgba = match (red, green, blue) {
-                    (Some(r), Some(g), Some(b)) => rgba_from_rgb(Rgb { r, g, b }),
-                    _ => OPAQUE_BLACK,
-                };
-                write_pixel(out, pixel_index(x, y, target[0])?, rgba)?;
-                x = x.saturating_add(1);
+        let mask = self.mask.as_deref();
+        let sample = LinearColor {
+            scratch: &self.rgb_scratch,
+            width: usize::try_from(source[0]).map_err(|_| RasterError::Extent)?,
+            mask,
+            shutter: mask
+                .and_then(|mask| mask.shutter_display())
+                .map(crate::colour::mask_display_bytes),
+            overlay: mask.map(|mask| crate::colour::mask_display_bytes(mask.overlay_display())),
+        };
+        let (slots, _) = out.as_chunks_mut::<4>();
+        let geometry = self.linear_geometry.as_ref().ok_or(RasterError::Extent)?;
+        self.linear_rows(geometry, source, target, slots, |column, row| {
+            Ok(sample.pixel(column, row))
+        })
+    }
+
+    /// Fill every target pixel through one linear footprint, F-325.
+    ///
+    /// `pixel` receives the pixel's two axis footprints and returns its RGBA.
+    /// The footprints come from one `blend_points` call per pixel on a rotated
+    /// view, or from [`LinearGeometry`]'s cached per-column and per-row
+    /// footprints when the inverse is axis aligned, where the x coordinate
+    /// depends only on the column.
+    ///
+    /// The axis-aligned path reads each column's footprint once per camera
+    /// change and each row's once per camera change, and walks the output in
+    /// its own row-major order, so no per-pixel coordinate, `f32` narrowing or
+    /// floor is left in the loop.
+    ///
+    /// The hoisted x is `map.apply` with `y` zero rather than the pixel's own
+    /// `css_y`. For an axis-aligned inverse the only term `css_y` can reach is
+    /// `0.0 * css_y`, so the two coordinates differ at most in the sign of a
+    /// zero. [`blend_four`] can then differ only in the sign of a zero sum,
+    /// and the preset table's address is the same for either zero, so the
+    /// bytes cannot move.
+    fn linear_rows(
+        &self,
+        geometry: &LinearGeometry,
+        source: [u32; 2],
+        target: [u32; 2],
+        pixels: &mut [[u8; 4]],
+        mut pixel: impl FnMut(AxisFootprint, AxisFootprint) -> Result<[u8; 4], RasterError>,
+    ) -> Result<(), RasterError> {
+        let width = usize::try_from(target[0]).map_err(|_| RasterError::Extent)?;
+        let height = usize::try_from(target[1]).map_err(|_| RasterError::Extent)?;
+        // `blend_points` refuses only with `Outside`, which is an absent
+        // sample and not a mode error, so every refusal below is the outside
+        // footprint and the pixel is opaque black.
+        if geometry.aligned {
+            let columns = geometry.columns.get(..width).ok_or(RasterError::Extent)?;
+            let rows = geometry.rows.get(..height).ok_or(RasterError::Extent)?;
+            for (row, row_footprint) in pixels.chunks_exact_mut(width).zip(rows) {
+                for (slot, column) in row.iter_mut().zip(columns) {
+                    *slot = pixel(*column, *row_footprint)?;
+                }
             }
-            y = y.saturating_add(1);
+            return Ok(());
+        }
+        let device = self.device;
+        let dpr = self.dpr;
+        let map = geometry.map;
+        for (y, row) in (0..target[1]).zip(pixels.chunks_exact_mut(width)) {
+            let css_y = css_of(y, target[1], device[1], dpr)?;
+            for (slot, x) in row.iter_mut().zip(0..target[0]) {
+                let css_x = css_of(x, target[0], device[0], dpr)?;
+                let (sample_x, sample_y) = centre_sample(&map, css_x, css_y);
+                let (column, rows) = footprint(source[0], source[1], sample_x, sample_y)
+                    .unwrap_or((AxisFootprint::OUTSIDE, AxisFootprint::OUTSIDE));
+                *slot = pixel(column, rows)?;
+            }
         }
         Ok(())
     }
@@ -1214,17 +2369,17 @@ impl CpuRaster {
     /// display scratch. The drawn pixels are the ones the old tail would
     /// have drawn, so the pixels are unchanged and only the `Extent` refusal
     /// is narrower.
+    #[allow(clippy::too_many_arguments)]
     fn write_mono_linear_colour_domain(
         &mut self,
         presentation: &Presentation,
-        stored: &[Stored],
+        samples: MonoSource<'_>,
         source: [u32; 2],
         target: [u32; 2],
-        map: &Transform<Canvas, Index>,
         out: &mut [u8],
     ) -> Result<(), RasterError> {
-        let pixels = stored.len();
-        self.fill_display(presentation, stored)?;
+        let pixels = samples.len();
+        self.fill_display_source(presentation, samples)?;
         if self.rgb_scratch.len() < pixels {
             return Err(RasterError::Extent);
         }
@@ -1245,14 +2400,8 @@ impl CpuRaster {
                     continue;
                 }
                 let display = floats.get(index).copied().unwrap_or(0.0);
-                let rgb =
-                    crate::colour::preset_rgb(table, chain, display, ramp).map_err(|error| {
-                        match error {
-                            ColourLutError::Length => RasterError::Length,
-                            ColourLutError::Unavailable => RasterError::Unavailable,
-                        }
-                    })?;
-                *slot = rgb;
+                *slot =
+                    crate::colour::preset_rgb(table, chain, display, ramp).map_err(preset_error)?;
             }
         }
         // The same per-corner colour blend the RGB route uses. A masked
@@ -1260,7 +2409,7 @@ impl CpuRaster {
         // [`Self::write_color_linear`], so the substitution the plane path
         // performed in `fill_rgb_planes` happens at blend time here, and
         // the second and third display planes are never needed.
-        self.write_color_linear(source, target, map, out)
+        self.write_color_linear(source, target, out)
     }
 
     fn display_linear(
@@ -1289,67 +2438,36 @@ impl CpuRaster {
         }
     }
 
-    /// One target pixel's blended Grey display value, sampled per corner.
-    ///
-    /// F-246's remote monochrome path. The four corner values are the chain's
-    /// own display floats read through [`display_of`] at blend time, the same
-    /// per-corner reading [`Self::display_linear`] performs, so no full
-    /// display plane is materialized. A masked Grey texel substitutes its own
-    /// mask display byte in the chain's output space, the post-inversion
-    /// P-value the plane-based draw used to write before its blend, so the
-    /// mask value never passes through the preset table. The weights and
-    /// their evaluation order are [`blend_points`]' alone.
-    fn blended_display_per_corner(
-        &self,
-        presentation: &Presentation,
-        stored: &[Stored],
-        source: [u32; 2],
-        map: &Transform<Canvas, Index>,
-        css_x: f64,
-        css_y: f64,
-    ) -> Result<Option<f32>, RasterError> {
-        let (x, y) = centre_sample(map, css_x, css_y);
-        let mask = self.mask.as_ref();
-        let shutter = mask
-            .and_then(|mask| mask.shutter_display())
-            .map(crate::colour::mask_display_bytes);
-        let overlay = mask.map(|mask| crate::colour::mask_display_bytes(mask.overlay_display()));
-        let blended = blend_points(source[0], source[1], x, y, |column, row| {
-            let texel = pixel_index(column, row, source[0]).ok()?;
-            let pixel = u32::try_from(texel).unwrap_or(u32::MAX);
-            if let Some(hit) = mask.and_then(|mask| mask.hit(pixel)) {
-                // A hit names a present mask, so both byte triples exist.
-                let bytes = match hit {
-                    MaskHit::Shutter => shutter.unwrap_or(overlay.unwrap_or([0, 0, 0])),
-                    MaskHit::Overlay => overlay.unwrap_or([0, 0, 0]),
-                };
-                return Some(f32::from(bytes[0]));
-            }
-            display_of(presentation, stored, texel).ok()
-        });
-        match blended {
-            Ok(value) => Ok(Some(value)),
-            Err(InterpolationError::Outside) => Ok(None),
-            Err(InterpolationError::Unavailable) => Err(RasterError::Unavailable),
-        }
-    }
-
-    fn fill_display(
+    fn fill_display_source(
         &mut self,
         presentation: &Presentation,
-        stored: &[Stored],
+        samples: MonoSource<'_>,
     ) -> Result<(), RasterError> {
-        if self.display_scratch.len() < stored.len() {
+        if self.display_scratch.len() < samples.len() {
             return Err(RasterError::Extent);
         }
         let chain = presentation.chain();
-        for (index, sample) in stored.iter().copied().enumerate() {
+        for index in 0..samples.len() {
+            let Some(sample) = samples.get(index) else {
+                return Err(RasterError::Length);
+            };
             let Some(slot) = self.display_scratch.get_mut(index) else {
                 return Err(RasterError::Length);
             };
             *slot = chain.apply(sample).0;
         }
         Ok(())
+    }
+
+    /// [`Self::fill_display_source`] for a `Stored` plane, the reference
+    /// draw's call.
+    #[cfg(test)]
+    fn fill_display(
+        &mut self,
+        presentation: &Presentation,
+        stored: &[Stored],
+    ) -> Result<(), RasterError> {
+        self.fill_display_source(presentation, MonoSource::Stored(stored))
     }
 
     fn shade(
@@ -1643,6 +2761,17 @@ fn index_map(view: &View, source: [u32; 2]) -> Result<Transform<Canvas, Index>, 
         })
 }
 
+/// The same map, with whether each axis maps independently, F-325.
+fn index_map_aligned(
+    view: &View,
+    source: [u32; 2],
+) -> Result<(Transform<Canvas, Index>, bool), RasterError> {
+    view.canvas_to_index_with_axis_alignment(source[0], source[1])
+        .map_err(|error| match error {
+            CoordinateError::Singular => RasterError::Singular,
+        })
+}
+
 /// Centre-origin coordinate. Index space already puts `0` on the texel centre.
 fn centre_sample(map: &Transform<Canvas, Index>, css_x: f64, css_y: f64) -> (f32, f32) {
     let index = map.apply(Pt::<Canvas>::new(css_x, css_y, 0.0));
@@ -1650,6 +2779,159 @@ fn centre_sample(map: &Transform<Canvas, Index>, css_x: f64, css_y: f64) -> (f32
         ocelli_viewport::view::f32_from_f64(index.x),
         ocelli_viewport::view::f32_from_f64(index.y),
     )
+}
+
+/// The two-`u16` reconstruction [`f32_from_u32` in the interpolation module]
+/// uses, F-325.
+///
+/// [`floor_fraction` in the interpolation module] returns `value - f32_from_u32(index)`
+/// as the fraction, so a fraction this module rebuilds from the same index is
+/// the same bits. The module is named rather than linked because the kernel is
+/// private to it.
+fn f32_from_u32(value: u32) -> f32 {
+    let high = u16::try_from(value >> 16).unwrap_or(0);
+    let low = u16::try_from(value & 0xffff).unwrap_or(0);
+    f32::from(high) * 65_536.0 + f32::from(low)
+}
+
+/// Whether a fraction is zero, either sign. The interpolation module's own
+/// predicate, so a `-0.0` fraction is the texel centre here too.
+fn fraction_is_zero(value: f32) -> bool {
+    value.abs().to_bits() == 0.0_f32.to_bits()
+}
+
+/// One axis's linear footprint from its floor index, F-325.
+///
+/// The fraction is `value - f32_from_u32(index)`, the subtraction
+/// `floor_fraction` performs, so it is the same bits. A non-zero fraction has
+/// a neighbour because `blend_points` already refused the coordinate
+/// otherwise.
+fn axis_footprint_of(value: f32, index: u32) -> AxisFootprint {
+    let fraction = value - f32_from_u32(index);
+    let one = 1.0_f32;
+    AxisFootprint {
+        index,
+        fraction,
+        complement: one - fraction,
+        neighbour: !fraction_is_zero(fraction),
+    }
+}
+
+/// One column's linear footprint, read off [`blend_points`], F-325.
+///
+/// `blend_points` is this crate's one floor kernel and hands its sampler the
+/// floor index, so the index comes from that call instead of a second copy of
+/// the kernel. Its first sample is the `(column, row)` corner. `Err` is that
+/// call's own answer: the coordinate leaves the image, or its non-zero
+/// fraction has no neighbour past the floor.
+fn column_footprint(width: u32, value: f32) -> Result<AxisFootprint, InterpolationError> {
+    let mut index = 0_u32;
+    let mut first = true;
+    blend_points(width, 1, value, 0.0, |column, _row| {
+        if first {
+            index = column;
+            first = false;
+        }
+        Some(0.0)
+    })?;
+    Ok(axis_footprint_of(value, index))
+}
+
+/// One row's linear footprint, the same call on the other axis, F-325.
+fn row_footprint(height: u32, value: f32) -> Result<AxisFootprint, InterpolationError> {
+    let mut index = 0_u32;
+    let mut first = true;
+    blend_points(1, height, 0.0, value, |_column, row| {
+        if first {
+            index = row;
+            first = false;
+        }
+        Some(0.0)
+    })?;
+    Ok(axis_footprint_of(value, index))
+}
+
+/// Both axes' linear footprints, from one [`blend_points`] call, F-325.
+///
+/// The rotated path's answer. One call replaces the three the colour route
+/// made, and the corner indices are the floors and their neighbours, so no
+/// per-corner `pixel_index` is left either.
+fn footprint(
+    width: u32,
+    height: u32,
+    x: f32,
+    y: f32,
+) -> Result<(AxisFootprint, AxisFootprint), InterpolationError> {
+    let mut column = 0_u32;
+    let mut row = 0_u32;
+    let mut first = true;
+    blend_points(width, height, x, y, |sampled_column, sampled_row| {
+        if first {
+            column = sampled_column;
+            row = sampled_row;
+            first = false;
+        }
+        Some(0.0)
+    })?;
+    Ok((axis_footprint_of(x, column), axis_footprint_of(y, row)))
+}
+
+/// [`blend_points`]' four weights over the two axis footprints, F-325.
+///
+/// `w00 = (1 - tx) * (1 - ty)`, `w10 = tx * (1 - ty)`, `w01 = (1 - tx) * ty`
+/// and `w11 = tx * ty`, in the order that kernel builds them. Each footprint
+/// carries its own `1 - fraction`, so the two subtractions happen once per
+/// axis instead of once per pixel and per channel. The operands and the
+/// multiply are unchanged, so every weight is the same bits.
+#[derive(Debug, Clone, Copy)]
+struct BlendWeights {
+    w00: f32,
+    w10: f32,
+    w01: f32,
+    w11: f32,
+}
+
+impl BlendWeights {
+    fn new(column: AxisFootprint, row: AxisFootprint) -> Self {
+        let (tx, ty) = (column.fraction, row.fraction);
+        let (ux, uy) = (column.complement, row.complement);
+        Self {
+            w00: ux * uy,
+            w10: tx * uy,
+            w01: ux * ty,
+            w11: tx * ty,
+        }
+    }
+
+    /// `w00 * p00 + w10 * p10 + w01 * p01 + w11 * p11`, [`blend_points`]'
+    /// sum order.
+    fn blend(self, p00: f32, p10: f32, p01: f32, p11: f32) -> f32 {
+        self.w00 * p00 + self.w10 * p10 + self.w01 * p01 + self.w11 * p11
+    }
+}
+
+/// [`blend_points`]' weights and sum order over four corner values, F-325.
+///
+/// `w00 * p00 + w10 * p10 + w01 * p01 + w11 * p11`, with the weights built in
+/// the order that kernel pins. A channel blended from the same corners and the
+/// same weights therefore keeps the bits that kernel produced for it.
+fn blend_four(
+    column: AxisFootprint,
+    row: AxisFootprint,
+    p00: f32,
+    p10: f32,
+    p01: f32,
+    p11: f32,
+) -> f32 {
+    BlendWeights::new(column, row).blend(p00, p10, p01, p11)
+}
+
+/// The preset table's refusal as this raster's answer.
+fn preset_error(error: ColourLutError) -> RasterError {
+    match error {
+        ColourLutError::Length => RasterError::Length,
+        ColourLutError::Unavailable => RasterError::Unavailable,
+    }
 }
 
 fn display_of(
@@ -1682,6 +2964,298 @@ fn rgba_of_preset(
 fn rgba_from_rgb(rgb: Rgb) -> [u8; 4] {
     let [r, g, b] = rgb_bytes(rgb);
     [r, g, b, 255]
+}
+
+/// Bias that puts every keyed integer in `[2^23, 2^24)`, F-325.
+///
+/// `PRESET_BIAS` is `2^23 - PRESET_KEY_MIN`, which is `2^23 + 32,768`. Adding
+/// it to a keyed integer lands in `[2^23, 2^23 + 98,304)`, where an `f32` has
+/// a spacing of one, so the low mantissa bits are `value - PRESET_KEY_MIN`.
+/// Shared with the settled Nearest row loop, which writes [`preset_key`] out
+/// for the same reason.
+const PRESET_BIAS: f32 = 8_421_376.0;
+
+/// The `f32` bit pattern of `2^23`, the low end of the biased key range.
+const PRESET_BASE_BITS: u32 = 0x4B00_0000;
+
+/// The preset table slot for one sample, F-325.
+///
+/// Bias so an integer in `[PRESET_KEY_MIN, PRESET_KEY_MAX)` lands exactly in
+/// the low mantissa bits. Subtracting the bias back must reproduce the
+/// original bits exactly, which rejects fractions and negative zero. `None`
+/// when the sample is not an exact integer in the table's own key range, so
+/// the caller resolves it through the chain instead of caching it. The range
+/// covers every signed and unsigned 16-bit stored integer.
+///
+/// Inlined because the settled Nearest row loop reads one key per pixel and a
+/// call there costs more than the key itself. A returned index is below
+/// [`PRESET_ENTRIES`], so it indexes a table of that exact length without a
+/// length check.
+#[inline]
+fn preset_key(sample: &Stored) -> Option<usize> {
+    let value = sample.0;
+    let biased = value + PRESET_BIAS;
+    let recovered = biased - PRESET_BIAS;
+    if recovered.to_bits() != value.to_bits() {
+        return None;
+    }
+    let index = usize::try_from(biased.to_bits().wrapping_sub(PRESET_BASE_BITS)).ok()?;
+    if index < PRESET_ENTRIES {
+        Some(index)
+    } else {
+        None
+    }
+}
+
+/// One sample's RGBA through the cached preset table, F-325.
+///
+/// A resolved entry is a copy. An entry whose generation is not the live one,
+/// and a sample the table cannot key, go through [`rgba_of_preset`], which
+/// keeps the chain's own refusals.
+fn shaded_cached(
+    table: &mut [PresetEntry; PRESET_ENTRIES],
+    lut: &ColourLut,
+    chain: &LutChain,
+    ramp: bool,
+    generation: u32,
+    sample: &Stored,
+) -> Result<[u8; 4], RasterError> {
+    match preset_key(sample) {
+        Some(index) => {
+            if let Some(entry) = table.get(index)
+                && entry.generation == generation
+            {
+                return Ok(entry.rgba);
+            }
+            resolve_entry(table, lut, chain, ramp, generation, index, sample)
+        }
+        None => rgba_of_preset(lut, chain, std::slice::from_ref(sample), 0, ramp),
+    }
+}
+
+/// Resolve one entry [`preset_key`] accepted and store it, F-325.
+///
+/// The cold half of [`shaded_cached`]: a first sighting of a sample, on a
+/// draw whose table generation was advanced by [`CpuRaster::prepare_table`].
+fn resolve_entry(
+    table: &mut [PresetEntry; PRESET_ENTRIES],
+    lut: &ColourLut,
+    chain: &LutChain,
+    ramp: bool,
+    generation: u32,
+    index: usize,
+    sample: &Stored,
+) -> Result<[u8; 4], RasterError> {
+    let resolved = rgba_of_preset(lut, chain, std::slice::from_ref(sample), 0, ramp)?;
+    if let Some(slot) = table.get_mut(index) {
+        *slot = PresetEntry {
+            generation,
+            rgba: resolved,
+        };
+    }
+    Ok(resolved)
+}
+
+/// Fill one settled Nearest monochrome frame from the cached geometry,
+/// F-325.
+///
+/// The column map, the row map and the tile scans are read from
+/// [`MonoGeometry`], so a frame that keeps its view and extents does no
+/// per-column or per-row mapping. The contiguous repeat-one loop copies a
+/// resolved table entry with no chain call, no length check and no `Result`.
+/// A first sighting and a sample the table cannot key keep the chain's
+/// refusals.
+///
+/// F-325. The table is borrowed at its exact length once, so the per-pixel
+/// key [`preset_key`] accepted indexes it directly. The sample count of one
+/// tile row and the source row stride are tile and draw invariants and are
+/// hoisted out of the row loop.
+#[allow(clippy::too_many_arguments)]
+fn expand_mono_rows(
+    table: &mut [PresetEntry; PRESET_ENTRIES],
+    lut: &ColourLut,
+    chain: &LutChain,
+    ramp: bool,
+    source_samples: MonoSource<'_>,
+    generation: u32,
+    grid: RasterGrid,
+    geometry: &MonoGeometry,
+    height: u32,
+    stride: usize,
+    pixels: &mut [[u8; 4]],
+) -> Result<(), RasterError> {
+    // `take_value_table` reserves exactly this length, so the type carries
+    // it. A key `preset_key` returns is below PRESET_ENTRIES, the array's
+    // own length, so the indexing below carries no bounds check.
+    let source_width = usize::try_from(grid.source[0]).map_err(|_| RasterError::Extent)?;
+    for tile in &geometry.tiles {
+        let ColumnTile {
+            left,
+            count,
+            repeat,
+            contiguous,
+        } = *tile;
+        let Some(segment_columns) = geometry.columns.get(left..left + count) else {
+            return Err(RasterError::Extent);
+        };
+        // One tile row of a contiguous tile reads `count / repeat` source
+        // samples. Both are tile constants, so the division is not per row.
+        let samples = count / repeat;
+        let mut previous = None;
+        for (y, row) in (0..height).zip(pixels.chunks_exact_mut(stride)) {
+            let Some(segment) = row.get_mut(left..left + count) else {
+                return Err(RasterError::Extent);
+            };
+            let source_y = geometry
+                .rows
+                .get(usize::try_from(y).unwrap_or(usize::MAX))
+                .copied()
+                .unwrap_or(u32::MAX);
+            if source_y == u32::MAX {
+                segment.fill(OPAQUE_BLACK);
+                continue;
+            }
+            if let Some((last, bytes)) = previous
+                && last == source_y
+            {
+                segment.copy_from_slice(bytes);
+                continue;
+            }
+            // The source row start. `accept_mono_source` proved the grid fits
+            // one `usize`, and `source_y` is inside the row count, so this is
+            // the same product `pixel_index(0, source_y, ..)` returns.
+            let start = usize::try_from(source_y)
+                .ok()
+                .and_then(|row_index| row_index.checked_mul(source_width))
+                .ok_or(RasterError::Extent)?;
+            if let Some(first) = contiguous {
+                let offset = start.checked_add(first).ok_or(RasterError::Length)?;
+                let end = offset.checked_add(samples).ok_or(RasterError::Length)?;
+                // One branch per tile row, not per sample: each arm reads the
+                // row's own slice so the loop keeps its hoisted bounds.
+                match source_samples {
+                    MonoSource::Stored(stored) => {
+                        let source = stored.get(offset..end).ok_or(RasterError::Length)?;
+                        if repeat == 1 {
+                            for (dest, sample) in segment.iter_mut().zip(source) {
+                                // `preset_key`, written out. At one key per pixel
+                                // the call, its spill and its reload cost more
+                                // than the key. The bits comparison, not `==`,
+                                // is what keeps a negative zero on the chain
+                                // path as `preset_key` does, and the range test
+                                // is the array's own bound.
+                                let value = sample.0;
+                                let biased = value + PRESET_BIAS;
+                                let key = biased.to_bits().wrapping_sub(PRESET_BASE_BITS);
+                                if usize::try_from(key).unwrap_or(usize::MAX) < PRESET_ENTRIES
+                                    && (biased - PRESET_BIAS).to_bits() == value.to_bits()
+                                {
+                                    let index = usize::try_from(key).unwrap_or(0);
+                                    // The hit path: one entry copy, no chain
+                                    // call and no `Result`. The cold side keeps
+                                    // the refusals.
+                                    if let Some(entry) = table.get(index)
+                                        && entry.generation == generation
+                                    {
+                                        *dest = entry.rgba;
+                                        continue;
+                                    }
+                                    *dest = resolve_entry(
+                                        table, lut, chain, ramp, generation, index, sample,
+                                    )?;
+                                    continue;
+                                }
+                                *dest = rgba_of_preset(
+                                    lut,
+                                    chain,
+                                    std::slice::from_ref(sample),
+                                    0,
+                                    ramp,
+                                )?;
+                            }
+                        } else {
+                            for (dest, sample) in segment.chunks_exact_mut(repeat).zip(source) {
+                                dest.fill(shaded_cached(
+                                    table, lut, chain, ramp, generation, sample,
+                                )?);
+                            }
+                        }
+                    }
+                    MonoSource::Compact(words) => {
+                        let source = words.get(offset..end).ok_or(RasterError::Length)?;
+                        if repeat == 1 {
+                            for (dest, &word) in segment.iter_mut().zip(source) {
+                                // A compact word is an exact unsigned integer in
+                                // `0..=65535`, and the wide table keys every
+                                // 16-bit stored integer, so the word's key is
+                                // its value minus PRESET_KEY_MIN, which is
+                                // `word + PRESET_KEY_OFFSET`. That is below
+                                // PRESET_ENTRIES for every u16, so the whole
+                                // compact range is keyable and the fallback
+                                // below is unreachable. It stays, correct,
+                                // because removing it would need an `unwrap`.
+                                let index = usize::from(word) + PRESET_KEY_OFFSET;
+                                if let Some(entry) = table.get(index) {
+                                    if entry.generation == generation {
+                                        *dest = entry.rgba;
+                                        continue;
+                                    }
+                                    *dest = resolve_entry(
+                                        table,
+                                        lut,
+                                        chain,
+                                        ramp,
+                                        generation,
+                                        index,
+                                        &Stored(f32::from(word)),
+                                    )?;
+                                    continue;
+                                }
+                                *dest = rgba_of_preset(
+                                    lut,
+                                    chain,
+                                    std::slice::from_ref(&Stored(f32::from(word))),
+                                    0,
+                                    ramp,
+                                )?;
+                            }
+                        } else {
+                            for (dest, &word) in segment.chunks_exact_mut(repeat).zip(source) {
+                                dest.fill(shaded_cached(
+                                    table,
+                                    lut,
+                                    chain,
+                                    ramp,
+                                    generation,
+                                    &Stored(f32::from(word)),
+                                )?);
+                            }
+                        }
+                    }
+                }
+                previous = Some((source_y, &segment[..]));
+                continue;
+            }
+            let mut remaining = &mut segment[..];
+            for run in segment_columns.chunk_by(|a, b| a == b) {
+                let (dest, rest) = remaining.split_at_mut(run.len());
+                remaining = rest;
+                let rgba = match run.first().copied() {
+                    Some(u32::MAX) | None => OPAQUE_BLACK,
+                    Some(x) => {
+                        let offset = usize::try_from(x).map_err(|_| RasterError::Extent)?;
+                        let sample = source_samples
+                            .get(start + offset)
+                            .ok_or(RasterError::Length)?;
+                        shaded_cached(table, lut, chain, ramp, generation, &sample)?
+                    }
+                };
+                dest.fill(rgba);
+            }
+            previous = Some((source_y, &segment[..]));
+        }
+    }
+    Ok(())
 }
 
 /// The byte step both colour entries share.
@@ -1966,5 +3540,1885 @@ mod tests {
         assert_eq!(byte_from_channel(-1.0), 0);
         assert_eq!(byte_from_channel(255.0), 255);
         assert_eq!(byte_from_channel(256.0), 255);
+    }
+}
+
+/// Bit identity of the F-325 linear rewrite against the code it replaced.
+///
+/// The three draws and the per-corner blend are kept here verbatim under
+/// `reference_` names, as `interpolation.rs` keeps the search its
+/// `floor_fraction` replaced. Every test draws the same frame twice, once
+/// through the shipped path and once through the reference, and compares the
+/// bytes exactly. The views are random affine maps: rotation, a non-integer
+/// zoom, pan, several extents and both device pixel ratios, so the
+/// axis-aligned hoist and the rotated fallback are both reached.
+#[cfg(test)]
+mod linear_identity {
+    use super::{
+        Canvas, Colormap, ColourLutError, CpuRaster, DISPLAY_MEMO_ENTRIES, DISPLAY_MEMO_MASK,
+        Index, InterpolationError, LinearMono, MaskHit, MonoSource, OPAQUE_BLACK, Presentation,
+        PresentationMask, Pt, RasterError, RasterGrid, RasterQuality, Rgb, Stored, TexelDisplay,
+        Transform, View, blend_points, centre_sample, css_of, display_of, index_map, pixel_count,
+        pixel_index, preset_tables, rgba_from_rgb, write_pixel,
+    };
+    use crate::colour::{PresetAddress, linear_byte_ramp};
+    use ocelli_pixel::{
+        LutChain, MaskDisplay, ModalityTransform, PhotometricInterpretation,
+        PresentationLutEvidence, VoiFunction, VoiTransform,
+    };
+    use ocelli_viewport::view::{Radians, Zoom, f32_from_f64};
+
+    /// A deterministic xorshift64*, so a failing case reproduces from its seed.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        /// A value in `[0, 1)`, built from 53 random bits with no cast.
+        fn unit(&mut self) -> f64 {
+            let bits = (self.next() >> 11) & 0x000f_ffff_ffff_ffff;
+            let high = u32::try_from(bits >> 21).unwrap_or(0);
+            let low = u32::try_from(bits & 0x001f_ffff).unwrap_or(0);
+            (f64::from(high) * 2_097_152.0 + f64::from(low)) / 9_007_199_254_740_992.0
+        }
+
+        fn between(&mut self, low: f64, high: f64) -> f64 {
+            low + (high - low) * self.unit()
+        }
+    }
+
+    fn mono_samples(columns: u32, rows: u32, rng: &mut Rng) -> Vec<Stored> {
+        let pixels = usize::try_from(u64::from(columns) * u64::from(rows)).unwrap_or(0);
+        let mut out = Vec::with_capacity(pixels);
+        for index in 0..pixels {
+            let value = rng.next() % 4096;
+            let integer = f32::from(u16::try_from(value).unwrap_or(0));
+            // Every seventh sample is not a table key, so the chain path is
+            // reached as well as the cached table. Negative zero is not a
+            // table key either, because `preset_key` rejects it when
+            // subtracting the bias does not reproduce its bits.
+            let sample = if index % 7 == 3 {
+                integer + 0.25
+            } else if index % 11 == 5 {
+                -0.0
+            } else {
+                integer
+            };
+            out.push(Stored(sample));
+        }
+        out
+    }
+
+    fn rgb_samples(columns: u32, rows: u32, rng: &mut Rng) -> Vec<Stored> {
+        let pixels = usize::try_from(u64::from(columns) * u64::from(rows)).unwrap_or(0);
+        let mut out = Vec::with_capacity(pixels.saturating_mul(3));
+        for _ in 0..pixels {
+            for _ in 0..3 {
+                let byte = rng.next() % 256;
+                out.push(Stored(f32::from(u16::try_from(byte).unwrap_or(0))));
+            }
+        }
+        out
+    }
+
+    fn random_view(rng: &mut Rng, css: f64, columns: u32, rows: u32, rotated: bool) -> View {
+        let mut view = View::new();
+        view.fit(css, css, columns, rows);
+        view.set_zoom(Zoom::new(rng.between(0.35, 3.5)));
+        if rotated {
+            view.set_rotation(Radians::new(rng.between(-3.0, 3.0)));
+        }
+        let pan = Pt::<Canvas>::new(
+            rng.between(-css * 0.4, css * 0.4),
+            rng.between(-css * 0.4, css * 0.4),
+            0.0,
+        );
+        assert!(view.set_pan(pan).is_ok());
+        view
+    }
+
+    fn presentation(colormap: Colormap, center: f32, width: f32) -> Presentation {
+        let modality = ModalityTransform::new(None, Some(1.0), Some(0.0));
+        assert!(modality.is_ok());
+        let Ok(modality) = modality else {
+            unreachable!("slope and intercept are finite");
+        };
+        let voi = VoiTransform::new(
+            None,
+            &[center],
+            &[width],
+            0,
+            VoiFunction::Linear,
+            0.0,
+            255.0,
+        );
+        assert!(voi.is_ok());
+        let Ok(voi) = voi else {
+            unreachable!("the window is inside the VOI domain");
+        };
+        let chain = LutChain::new(
+            modality,
+            voi,
+            PhotometricInterpretation::Monochrome2,
+            PresentationLutEvidence::Absent,
+        );
+        assert!(chain.is_ok());
+        let Ok(chain) = chain else {
+            unreachable!("the monochrome chain is in domain");
+        };
+        Presentation::new(
+            chain,
+            PhotometricInterpretation::Monochrome2,
+            PresentationLutEvidence::Absent,
+            colormap,
+        )
+    }
+
+    /// A mask over every third texel, so a masked frame mixes mask bytes with
+    /// table bytes and is not a constant fill.
+    fn mask(columns: u32, rows: u32) -> PresentationMask {
+        let pixels = columns.saturating_mul(rows);
+        let bytes = usize::try_from(pixels.div_ceil(8)).unwrap_or(usize::MAX);
+        let mut overlay = vec![0_u8; bytes];
+        for pixel in 0..pixels {
+            let x = pixel % columns;
+            let y = pixel / columns;
+            if (x + y).is_multiple_of(3)
+                && let Some(byte) =
+                    overlay.get_mut(usize::try_from(pixel / 8).unwrap_or(usize::MAX))
+            {
+                *byte |= 1 << (pixel % 8);
+            }
+        }
+        let built = PresentationMask::new(
+            columns,
+            rows,
+            Some(overlay.into_boxed_slice()),
+            None,
+            MaskDisplay::PValue(65_535),
+            None,
+        );
+        assert!(built.is_ok());
+        match built {
+            Ok(value) => value,
+            Err(_) => unreachable!("the mask matches the source grid"),
+        }
+    }
+
+    /// The linear monochrome draw this rewrite replaced, verbatim.
+    impl CpuRaster {
+        fn reference_mono_linear(
+            &mut self,
+            presentation: &Presentation,
+            stored: &[Stored],
+            source: [u32; 2],
+            target: [u32; 2],
+            map: &Transform<Canvas, Index>,
+            out: &mut [u8],
+        ) -> Result<(), RasterError> {
+            if self.mask.is_some()
+                && let Colormap::Stops = presentation.colormap()
+            {
+                return self.reference_mono_linear_colour_domain(
+                    presentation,
+                    stored,
+                    source,
+                    target,
+                    map,
+                    out,
+                );
+            }
+            let ramp = crate::colour::linear_byte_ramp(presentation.chain());
+            let mut y = 0_u32;
+            while y < target[1] {
+                let css_y = css_of(y, target[1], self.device[1], self.dpr)?;
+                let mut x = 0_u32;
+                while x < target[0] {
+                    let css_x = css_of(x, target[0], self.device[0], self.dpr)?;
+                    let rgba = match self.reference_blended_display_per_corner(
+                        presentation,
+                        stored,
+                        source,
+                        map,
+                        css_x,
+                        css_y,
+                    )? {
+                        None => OPAQUE_BLACK,
+                        Some(display) => {
+                            let table = match presentation.colormap() {
+                                Colormap::Grey => &self.grey,
+                                Colormap::Stops => &self.stops,
+                            };
+                            let rgb = crate::colour::preset_rgb(
+                                table,
+                                presentation.chain(),
+                                display,
+                                ramp,
+                            )
+                            .map_err(|error| match error {
+                                ColourLutError::Length => RasterError::Length,
+                                ColourLutError::Unavailable => RasterError::Unavailable,
+                            })?;
+                            rgba_from_rgb(rgb)
+                        }
+                    };
+                    write_pixel(out, pixel_index(x, y, target[0])?, rgba)?;
+                    x = x.saturating_add(1);
+                }
+                y = y.saturating_add(1);
+            }
+            Ok(())
+        }
+
+        /// The linear colour draw this rewrite replaced, verbatim.
+        fn reference_color_linear(
+            &mut self,
+            source: [u32; 2],
+            target: [u32; 2],
+            map: &Transform<Canvas, Index>,
+            out: &mut [u8],
+        ) -> Result<(), RasterError> {
+            let pixels = pixel_count(source)?;
+            if self.rgb_scratch.len() < pixels {
+                return Err(RasterError::Extent);
+            }
+            let scratch = &self.rgb_scratch;
+            let mask = self.mask.as_ref();
+            let shutter = mask
+                .and_then(|mask| mask.shutter_display())
+                .map(crate::colour::mask_display_bytes);
+            let overlay =
+                mask.map(|mask| crate::colour::mask_display_bytes(mask.overlay_display()));
+            let dpr = self.dpr;
+            let device = self.device;
+            let mut y = 0_u32;
+            while y < target[1] {
+                let css_y = css_of(y, target[1], device[1], dpr)?;
+                let mut x = 0_u32;
+                while x < target[0] {
+                    let css_x = css_of(x, target[0], device[0], dpr)?;
+                    let (sample_x, sample_y) = centre_sample(map, css_x, css_y);
+                    let channel = |plane: usize, column: u32, row: u32| -> Option<f32> {
+                        let texel = pixel_index(column, row, source[0]).ok()?;
+                        let pixel = u32::try_from(texel).unwrap_or(u32::MAX);
+                        if let Some(hit) = mask.and_then(|mask| mask.hit(pixel)) {
+                            let bytes = match hit {
+                                MaskHit::Shutter => shutter.unwrap_or(overlay.unwrap_or([0, 0, 0])),
+                                MaskHit::Overlay => overlay.unwrap_or([0, 0, 0]),
+                            };
+                            return Some(bytes.get(plane).map_or(0.0, |byte| f32::from(*byte)));
+                        }
+                        let rgb = scratch.get(texel).copied()?;
+                        Some(match plane {
+                            0 => rgb.r,
+                            1 => rgb.g,
+                            _ => rgb.b,
+                        })
+                    };
+                    let blended = |plane: usize| -> Result<Option<f32>, RasterError> {
+                        match blend_points(
+                            source[0],
+                            source[1],
+                            sample_x,
+                            sample_y,
+                            |column, row| channel(plane, column, row),
+                        ) {
+                            Ok(value) => Ok(Some(value)),
+                            Err(InterpolationError::Outside) => Ok(None),
+                            Err(InterpolationError::Unavailable) => Err(RasterError::Unavailable),
+                        }
+                    };
+                    let red = blended(0)?;
+                    let green = blended(1)?;
+                    let blue = blended(2)?;
+                    let rgba = match (red, green, blue) {
+                        (Some(r), Some(g), Some(b)) => rgba_from_rgb(Rgb { r, g, b }),
+                        _ => OPAQUE_BLACK,
+                    };
+                    write_pixel(out, pixel_index(x, y, target[0])?, rgba)?;
+                    x = x.saturating_add(1);
+                }
+                y = y.saturating_add(1);
+            }
+            Ok(())
+        }
+
+        /// The masked Stops linear draw this rewrite replaced, verbatim.
+        fn reference_mono_linear_colour_domain(
+            &mut self,
+            presentation: &Presentation,
+            stored: &[Stored],
+            source: [u32; 2],
+            target: [u32; 2],
+            map: &Transform<Canvas, Index>,
+            out: &mut [u8],
+        ) -> Result<(), RasterError> {
+            let pixels = stored.len();
+            self.fill_display(presentation, stored)?;
+            if self.rgb_scratch.len() < pixels {
+                return Err(RasterError::Extent);
+            }
+            {
+                let mask = self.mask.as_ref();
+                let chain = presentation.chain();
+                let table = &self.stops;
+                let ramp = crate::colour::linear_byte_ramp(chain);
+                let floats = &*self.display_scratch;
+                let scratch = &mut self.rgb_scratch;
+                for (index, slot) in scratch.iter_mut().take(pixels).enumerate() {
+                    let pixel = u32::try_from(index).unwrap_or(u32::MAX);
+                    if mask.and_then(|mask| mask.hit(pixel)).is_some() {
+                        continue;
+                    }
+                    let display = floats.get(index).copied().unwrap_or(0.0);
+                    let rgb = crate::colour::preset_rgb(table, chain, display, ramp).map_err(
+                        |error| match error {
+                            ColourLutError::Length => RasterError::Length,
+                            ColourLutError::Unavailable => RasterError::Unavailable,
+                        },
+                    )?;
+                    *slot = rgb;
+                }
+            }
+            self.reference_color_linear(source, target, map, out)
+        }
+
+        /// The per-corner monochrome blend this rewrite replaced, verbatim.
+        fn reference_blended_display_per_corner(
+            &self,
+            presentation: &Presentation,
+            stored: &[Stored],
+            source: [u32; 2],
+            map: &Transform<Canvas, Index>,
+            css_x: f64,
+            css_y: f64,
+        ) -> Result<Option<f32>, RasterError> {
+            let (x, y) = centre_sample(map, css_x, css_y);
+            let mask = self.mask.as_ref();
+            let shutter = mask
+                .and_then(|mask| mask.shutter_display())
+                .map(crate::colour::mask_display_bytes);
+            let overlay =
+                mask.map(|mask| crate::colour::mask_display_bytes(mask.overlay_display()));
+            let blended = blend_points(source[0], source[1], x, y, |column, row| {
+                let texel = pixel_index(column, row, source[0]).ok()?;
+                let pixel = u32::try_from(texel).unwrap_or(u32::MAX);
+                if let Some(hit) = mask.and_then(|mask| mask.hit(pixel)) {
+                    let bytes = match hit {
+                        MaskHit::Shutter => shutter.unwrap_or(overlay.unwrap_or([0, 0, 0])),
+                        MaskHit::Overlay => overlay.unwrap_or([0, 0, 0]),
+                    };
+                    return Some(f32::from(bytes[0]));
+                }
+                display_of(presentation, stored, texel).ok()
+            });
+            match blended {
+                Ok(value) => Ok(Some(value)),
+                Err(InterpolationError::Outside) => Ok(None),
+                Err(InterpolationError::Unavailable) => Err(RasterError::Unavailable),
+            }
+        }
+    }
+
+    /// Bytes one settled draw of `target` writes.
+    fn frame_bytes(target: [u32; 2]) -> usize {
+        let pixels = u64::from(target[0]) * u64::from(target[1]);
+        usize::try_from(pixels).unwrap_or(0).saturating_mul(4)
+    }
+
+    fn opened(css: f64, dpr: f64) -> CpuRaster {
+        let built = CpuRaster::open(css, css, dpr);
+        assert!(built.is_ok());
+        match built {
+            Ok(mut raster) => {
+                assert!(raster.set_interpolation(1).is_ok());
+                raster
+            }
+            Err(_) => unreachable!("the canvas is finite and positive"),
+        }
+    }
+
+    fn settled(raster: &mut CpuRaster, target: [u32; 2]) -> RasterQuality {
+        raster.invalidate();
+        assert_eq!(raster.device(), target);
+        RasterQuality::Settled {
+            generation: raster.generation(),
+        }
+    }
+
+    fn mono_case(
+        columns: u32,
+        rows: u32,
+        css: f64,
+        dpr: f64,
+        seed: u64,
+        colormap: Colormap,
+        masked: bool,
+    ) {
+        let mut rng = Rng(seed);
+        let rotated = rng.next().is_multiple_of(2);
+        let view = random_view(&mut rng, css, columns, rows, rotated);
+        let stored = mono_samples(columns, rows, &mut rng);
+        let presentation = presentation(colormap, f32_from_f64(rng.between(600.0, 2600.0)), 4096.0);
+        let mut raster = opened(css, dpr);
+        if masked {
+            raster.set_mask(Some(std::rc::Rc::new(mask(columns, rows))));
+        }
+        assert!(raster.reserve_source(columns, rows).is_ok());
+        let target = raster.device();
+        let quality = settled(&mut raster, target);
+        let mut shipped = vec![0_u8; frame_bytes(target)];
+        let drawn = raster.raster_into(
+            &view,
+            &presentation,
+            &stored,
+            RasterGrid {
+                source: [columns, rows],
+                target,
+            },
+            quality,
+            &mut shipped,
+        );
+        assert!(drawn.is_ok(), "seed {seed}: {drawn:?}");
+        let map = index_map(&view, [columns, rows]);
+        assert!(map.is_ok(), "seed {seed}");
+        let Ok(map) = map else {
+            unreachable!("asserted above");
+        };
+        let mut reference = vec![0_u8; frame_bytes(target)];
+        let old = raster.reference_mono_linear(
+            &presentation,
+            &stored,
+            [columns, rows],
+            target,
+            &map,
+            &mut reference,
+        );
+        assert!(old.is_ok(), "seed {seed}: {old:?}");
+        assert_eq!(shipped, reference, "seed {seed}, {columns}x{rows}");
+    }
+
+    fn rgb_case(columns: u32, rows: u32, css: f64, dpr: f64, seed: u64, masked: bool) {
+        let mut rng = Rng(seed);
+        let rotated = rng.next().is_multiple_of(2);
+        let view = random_view(&mut rng, css, columns, rows, rotated);
+        let stored = rgb_samples(columns, rows, &mut rng);
+        let mut raster = opened(css, dpr);
+        if masked {
+            raster.set_mask(Some(std::rc::Rc::new(mask(columns, rows))));
+        }
+        assert!(raster.reserve_source(columns, rows).is_ok());
+        let target = raster.device();
+        let quality = settled(&mut raster, target);
+        let mut shipped = vec![0_u8; frame_bytes(target)];
+        let drawn = raster.raster_rgb_into(
+            &view,
+            &stored,
+            RasterGrid {
+                source: [columns, rows],
+                target,
+            },
+            quality,
+            &mut shipped,
+        );
+        assert!(drawn.is_ok(), "seed {seed}: {drawn:?}");
+        let map = index_map(&view, [columns, rows]);
+        assert!(map.is_ok(), "seed {seed}");
+        let Ok(map) = map else {
+            unreachable!("asserted above");
+        };
+        // The shipped draw prepared the scratch with the same transform and
+        // window, so the reference reads exactly that prepared RGB.
+        let mut reference = vec![0_u8; frame_bytes(target)];
+        let old = raster.reference_color_linear([columns, rows], target, &map, &mut reference);
+        assert!(old.is_ok(), "seed {seed}: {old:?}");
+        assert_eq!(shipped, reference, "seed {seed}, {columns}x{rows}");
+    }
+
+    /// One random frame's extent, canvas size and device pixel ratio.
+    fn random_frame(rng: &mut Rng) -> (u32, u32, f64, f64) {
+        let columns = u32::try_from(rng.next() % 90).unwrap_or(0) + 1;
+        let rows = u32::try_from(rng.next() % 90).unwrap_or(0) + 1;
+        let css = rng.between(8.0, 96.0);
+        let dpr = if rng.next().is_multiple_of(2) {
+            1.0
+        } else {
+            rng.between(1.0, 2.5)
+        };
+        (columns, rows, css, dpr)
+    }
+
+    /// Extents and device pixel ratios, both axes and both colormaps.
+    const EXTENTS: [(u32, u32, f64, f64); 7] = [
+        (1, 1, 4.0, 1.0),
+        (3, 5, 9.0, 1.0),
+        (17, 9, 40.0, 1.5),
+        (64, 48, 80.0, 2.0),
+        (129, 77, 100.0, 1.25),
+        (256, 33, 120.0, 1.0),
+        (2, 511, 60.0, 2.0),
+    ];
+
+    /// A realistic signed CT frame: air at -1024, a body of 0 to 1500 and
+    /// some metal at 3000, with every eleventh sample fractional so the chain
+    /// path is reached as well as the preset table.
+    fn signed_ct_samples(columns: u32, rows: u32) -> Vec<Stored> {
+        let pixels = usize::try_from(u64::from(columns) * u64::from(rows)).unwrap_or(0);
+        (0..pixels)
+            .map(|index| {
+                let value = if index % 11 == 0 {
+                    3000.0
+                } else if index % 3 == 0 {
+                    f32::from(u16::try_from(index % 1501).unwrap_or(0))
+                } else {
+                    -1024.0
+                };
+                Stored(value)
+            })
+            .collect()
+    }
+
+    /// Every unsigned 16-bit stored value, cycled over the frame.
+    fn every_u16_sample(columns: u32, rows: u32) -> Vec<Stored> {
+        let pixels = usize::try_from(u64::from(columns) * u64::from(rows)).unwrap_or(0);
+        (0..pixels)
+            .map(|index| Stored(f32::from(u16::try_from(index % 65_536).unwrap_or(0))))
+            .collect()
+    }
+
+    /// Draw one pinned frame through the shipped path and the reference path,
+    /// and require the bytes to be identical.
+    ///
+    /// The reference is the draw this rewrite replaced, kept verbatim above,
+    /// so the assertion is the whole per-pixel pipeline: coordinate, floor,
+    /// four corner chain reads, the weights and sum order, the preset address
+    /// and the bytes.
+    #[allow(clippy::too_many_arguments)]
+    fn pinned_case(
+        label: &str,
+        view: &View,
+        columns: u32,
+        rows: u32,
+        css: [f64; 2],
+        dpr: f64,
+        stored: &[Stored],
+        presentation: &Presentation,
+        mask: Option<std::rc::Rc<PresentationMask>>,
+    ) {
+        let built = CpuRaster::open(css[0], css[1], dpr);
+        assert!(built.is_ok(), "{label}");
+        let Ok(mut raster) = built else {
+            unreachable!("asserted above");
+        };
+        assert!(raster.set_interpolation(1).is_ok(), "{label}");
+        raster.set_mask(mask);
+        assert!(raster.reserve_source(columns, rows).is_ok(), "{label}");
+        let target = raster.device();
+        let quality = settled(&mut raster, target);
+        let mut shipped = vec![0_u8; frame_bytes(target)];
+        let drawn = raster.raster_into(
+            view,
+            presentation,
+            stored,
+            RasterGrid {
+                source: [columns, rows],
+                target,
+            },
+            quality,
+            &mut shipped,
+        );
+        assert!(drawn.is_ok(), "{label}: {drawn:?}");
+        let map = index_map(view, [columns, rows]);
+        assert!(map.is_ok(), "{label}");
+        let Ok(map) = map else {
+            unreachable!("asserted above");
+        };
+        let mut reference = vec![0_u8; frame_bytes(target)];
+        let old = raster.reference_mono_linear(
+            presentation,
+            stored,
+            [columns, rows],
+            target,
+            &map,
+            &mut reference,
+        );
+        assert!(old.is_ok(), "{label}: {old:?}");
+        assert_eq!(shipped, reference, "{label}");
+    }
+
+    #[test]
+    fn linear_mono_is_byte_identical_on_a_flipped_minified_view() {
+        // A horizontal flip walks the source backwards, so the carry takes its
+        // mirrored branch, and a 2x minification steps two texels per target
+        // column, so that branch's adjacency guard must refuse every carry.
+        let grey = presentation(Colormap::Grey, 40.0, 400.0);
+        let (columns, rows) = (64_u32, 64_u32);
+        let css = [32.0_f64, 32.0];
+        let ct = signed_ct_samples(columns, rows);
+        let mut flipped = View::new();
+        flipped.fit(css[0], css[1], columns, rows);
+        flipped.set_flip_horizontal(true);
+        pinned_case(
+            "flipped 2x minified",
+            &flipped,
+            columns,
+            rows,
+            css,
+            1.0,
+            &ct,
+            &grey,
+            None,
+        );
+    }
+
+    /// The linear draw's edge guards, on extents the main sweep does not
+    /// reach.
+    ///
+    /// An 8 by 4 source with 0.9 by 1.0 mm spacing keeps the rows integer and
+    /// the columns fractional, so the forward carry reaches the last row and
+    /// must not read a corner one row past it. A 2 by 8 source drawn into a
+    /// one-column device makes every carried corner belong to one column, so
+    /// the carry must not serve a corner from another source row. Both are
+    /// reachable: a non-square CT at
+    /// a fitted zoom, and the reduced interaction grid of a two-pixel-wide
+    /// canvas. A fitted 3x magnification and anisotropic spacing into a
+    /// one-column device pin the carry's column and row neighbour flags.
+    #[test]
+    fn linear_mono_is_byte_identical_on_thin_and_one_axis_integer_extents() {
+        let grey = presentation(Colormap::Grey, 40.0, 400.0);
+
+        let (columns, rows) = (8_u32, 4_u32);
+        let css = [8.0_f64, 4.0];
+        let ct = signed_ct_samples(columns, rows);
+        let mut spaced = View::new();
+        spaced.fit(css[0], css[1], columns, rows);
+        spaced.set_spacing(0.9, 1.0);
+        pinned_case(
+            "integer rows, fractional columns",
+            &spaced,
+            columns,
+            rows,
+            css,
+            1.0,
+            &ct,
+            &grey,
+            None,
+        );
+
+        let (columns, rows) = (2_u32, 8_u32);
+        let css = [1.0_f64, 8.0];
+        let ct = signed_ct_samples(columns, rows);
+        let mut thin = View::new();
+        thin.fit(css[0], css[1], columns, rows);
+        pinned_case(
+            "one-column device",
+            &thin,
+            columns,
+            rows,
+            css,
+            1.0,
+            &ct,
+            &grey,
+            None,
+        );
+
+        // A fitted 3x magnification puts consecutive columns on one source
+        // index with different fractions, so the carry must compare the
+        // column neighbour flag as well as the index.
+        let (columns, rows) = (16_u32, 16_u32);
+        let css = [48.0_f64, 48.0];
+        let ct = signed_ct_samples(columns, rows);
+        let mut magnified = View::new();
+        magnified.fit(css[0], css[1], columns, rows);
+        pinned_case(
+            "fitted 3x magnification",
+            &magnified,
+            columns,
+            rows,
+            css,
+            1.0,
+            &ct,
+            &grey,
+            None,
+        );
+
+        // Anisotropic spacing into a one-column device carries from the end
+        // of one row to the start of the next, so the carry must compare the
+        // row neighbour flag as well as the index.
+        let (columns, rows) = (2_u32, 8_u32);
+        let css = [1.0_f64, 24.0];
+        let ct = signed_ct_samples(columns, rows);
+        for (label, spacing) in [("tall spacing", (1.0, 6.0)), ("wide spacing", (6.0, 1.0))] {
+            let mut tall = View::new();
+            tall.fit(css[0], css[1], columns, rows);
+            tall.set_spacing(spacing.0, spacing.1);
+            pinned_case(label, &tall, columns, rows, css, 1.0, &ct, &grey, None);
+        }
+    }
+
+    /// Samples spread through the Grey 40/400 window, so a placeholder
+    /// corner that leaks into a blend changes the displayed byte. The
+    /// `signed_ct_samples` air value displays as 0, the placeholder's own
+    /// byte, and would hide such a leak.
+    fn windowed_samples(columns: u32, rows: u32) -> Vec<Stored> {
+        let pixels = u64::from(columns) * u64::from(rows);
+        (0..pixels)
+            .map(|index| {
+                let step = (index * 7919 + 13) % 400;
+                Stored(f32::from(u16::try_from(step).unwrap_or(0)) - 160.0)
+            })
+            .collect()
+    }
+
+    /// The corner carry's guards on every small extent, F-325.
+    ///
+    /// Every source from 2 by 2 to 10 by 10 is drawn into a range of device
+    /// extents, under each flip pair and a range of spacings, plus a
+    /// minified pan and a magnified pan, and each draw must match
+    /// `reference_mono_linear` byte for byte. Small extents put the carry on
+    /// every arm: one source index under consecutive columns, a carry that
+    /// survives a target row, and the mirrored walk. Each of the carry's
+    /// neighbour flag equality comparisons turns this red when it is
+    /// removed, so a guard is pinned by the sweep rather than by one view
+    /// named after it. The mirrored arm's `column.neighbour` check is pinned
+    /// by `linear_mono_is_byte_identical_with_non_finite_samples`, and its
+    /// `carry.column_neighbour` check is redundant.
+    #[test]
+    fn linear_mono_is_byte_identical_on_every_small_extent() {
+        let grey = presentation(Colormap::Grey, 40.0, 400.0);
+        let flips = [(false, false), (true, false), (false, true), (true, true)];
+        let spacings = [
+            (1.0, 1.0),
+            (1.0, 3.0),
+            (3.0, 1.0),
+            (0.9, 1.0),
+            (1.0, 6.0),
+            (6.0, 1.0),
+            (1.7, 0.6),
+        ];
+        for columns in 2_u32..=10 {
+            for rows in 2_u32..=10 {
+                let samples = windowed_samples(columns, rows);
+                for width in [1.0_f64, 2.0, 3.0, 5.0, 8.0, 12.0] {
+                    for height in [1.0_f64, 2.0, 3.0, 5.0, 8.0, 13.0, 24.0] {
+                        let css = [width, height];
+                        for (horizontal, vertical) in flips {
+                            for (x, y) in spacings {
+                                let mut view = View::new();
+                                view.fit(width, height, columns, rows);
+                                view.set_spacing(x, y);
+                                view.set_flip_horizontal(horizontal);
+                                view.set_flip_vertical(vertical);
+                                let label = format!(
+                                    "{columns}x{rows} css {width}x{height} flip \
+                                     {horizontal},{vertical} spacing ({x},{y})"
+                                );
+                                pinned_case(
+                                    &label, &view, columns, rows, css, 1.0, &samples, &grey, None,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // A minified frame panned off the texel grid, and a deep
+        // magnification panned by half texels, each also flipped.
+        let (columns, rows) = (64_u32, 64_u32);
+        let samples = windowed_samples(columns, rows);
+        for (label, css, zoom, pan) in [
+            ("minified pan", [48.0_f64, 48.0], 0.7, (0.85, 0.425)),
+            ("magnified pan", [16.0_f64, 16.0], 48.0, (2.5, 2.5)),
+        ] {
+            for horizontal in [false, true] {
+                let mut view = View::new();
+                view.fit(css[0], css[1], columns, rows);
+                view.set_zoom(Zoom::new(zoom));
+                assert!(view.set_pan(Pt::<Canvas>::new(pan.0, pan.1, 0.0)).is_ok());
+                view.set_flip_horizontal(horizontal);
+                let label = format!("{label} flip {horizontal}");
+                pinned_case(
+                    &label, &view, columns, rows, css, 1.0, &samples, &grey, None,
+                );
+            }
+        }
+    }
+
+    /// The mirrored carry on non-finite samples, F-325.
+    ///
+    /// A mirrored pixel whose column fraction is zero reads no right
+    /// neighbour, and the reference blends a 0.0 there at zero weight. A
+    /// carried display of NaN at that corner would make the blend NaN, so
+    /// the mirrored arm's `column.neighbour` check keeps the carry out. The
+    /// f32 commit path stores a caller's NaN samples unchecked, so the case
+    /// is reachable. NaN fills every third column at each phase, under
+    /// minifying, unit and magnifying zooms and both horizontal flips.
+    #[test]
+    fn linear_mono_is_byte_identical_with_non_finite_samples() {
+        let grey = presentation(Colormap::Grey, 40.0, 400.0);
+        for columns in 2_u32..=12 {
+            for rows in 2_u32..=4 {
+                for phase in 0_u32..3 {
+                    let samples: Vec<Stored> = windowed_samples(columns, rows)
+                        .into_iter()
+                        .zip(0_u32..)
+                        .map(|(sample, index)| {
+                            if (index % columns + phase) % 3 == 0 {
+                                Stored(f32::NAN)
+                            } else {
+                                sample
+                            }
+                        })
+                        .collect();
+                    for width in 2_u32..=12 {
+                        let css = [f64::from(width), 3.0];
+                        for zoom in [1.0_f64, 0.5, 0.6, 2.0 / 3.0, 0.75, 1.5, 3.0] {
+                            for flip in [false, true] {
+                                let mut view = View::new();
+                                view.fit(css[0], css[1], columns, rows);
+                                view.set_zoom(Zoom::new(zoom));
+                                view.set_flip_horizontal(flip);
+                                let label = format!(
+                                    "{columns}x{rows} phase {phase} css {width} zoom {zoom} flip {flip}"
+                                );
+                                pinned_case(
+                                    &label, &view, columns, rows, css, 1.0, &samples, &grey, None,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The pinned views, sources and presentations the linear draw must keep
+    /// byte-identical.
+    ///
+    /// Every case is drawn through both paths. The camera cases use a small
+    /// source so the sweep stays quick; the 7 by 5 case is the one extent the
+    /// task names, into a 512 by 384 device extent.
+    #[test]
+    fn linear_mono_is_byte_identical_on_the_pinned_cases() {
+        let columns = 96_u32;
+        let rows = 64_u32;
+        let css = [120.0_f64, 90.0];
+        let dpr = 1.5_f64;
+        let ct = signed_ct_samples(columns, rows);
+        let wide = every_u16_sample(columns, rows);
+        let grey = presentation(Colormap::Grey, 40.0, 400.0);
+        let stops = presentation(Colormap::Stops, 40.0, 400.0);
+
+        let mut identity = View::new();
+        identity.fit(css[0], css[1], columns, rows);
+        pinned_case(
+            "identity signed CT",
+            &identity,
+            columns,
+            rows,
+            css,
+            dpr,
+            &ct,
+            &grey,
+            None,
+        );
+        pinned_case(
+            "identity all u16",
+            &identity,
+            columns,
+            rows,
+            css,
+            dpr,
+            &wide,
+            &grey,
+            None,
+        );
+
+        for zoom in [2.0_f64, 3.7] {
+            let mut view = identity;
+            view.set_zoom(Zoom::new(zoom));
+            pinned_case(
+                &format!("zoom {zoom}"),
+                &view,
+                columns,
+                rows,
+                css,
+                dpr,
+                &ct,
+                &grey,
+                None,
+            );
+        }
+
+        // A half-pixel pan, so every axis fraction is 0.5 and the corner
+        // reuse's neighbour arms are reached.
+        let mut panned = identity;
+        assert!(panned.set_pan(Pt::<Canvas>::new(0.5, 0.5, 0.0)).is_ok());
+        pinned_case(
+            "half-pixel pan",
+            &panned,
+            columns,
+            rows,
+            css,
+            dpr,
+            &ct,
+            &grey,
+            None,
+        );
+
+        for (label, radians) in [
+            ("rotation 90", std::f64::consts::FRAC_PI_2),
+            ("rotation 30", std::f64::consts::PI / 6.0),
+        ] {
+            let mut view = identity;
+            view.set_rotation(Radians::new(radians));
+            pinned_case(label, &view, columns, rows, css, dpr, &ct, &grey, None);
+        }
+
+        for (label, horizontal, vertical) in [
+            ("flip horizontal", true, false),
+            ("flip vertical", false, true),
+            ("flip both", true, true),
+        ] {
+            let mut view = identity;
+            view.set_flip_horizontal(horizontal);
+            view.set_flip_vertical(vertical);
+            pinned_case(label, &view, columns, rows, css, dpr, &ct, &grey, None);
+        }
+
+        // Non-square pixel spacing, so the two axes scale differently.
+        let mut spaced = identity;
+        spaced.set_spacing(0.7, 1.9);
+        pinned_case(
+            "non-square spacing",
+            &spaced,
+            columns,
+            rows,
+            css,
+            dpr,
+            &ct,
+            &grey,
+            None,
+        );
+
+        // The frame edges: a minified image with all four borders inside the
+        // canvas, and a magnified one panned past the left and top edges.
+        let mut minified = identity;
+        minified.set_zoom(Zoom::new(0.7));
+        assert!(minified.set_pan(Pt::<Canvas>::new(-9.5, 6.5, 0.0)).is_ok());
+        pinned_case(
+            "edges minified",
+            &minified,
+            columns,
+            rows,
+            css,
+            dpr,
+            &ct,
+            &grey,
+            None,
+        );
+        let mut cropped = identity;
+        cropped.set_zoom(Zoom::new(2.0));
+        assert!(
+            cropped
+                .set_pan(Pt::<Canvas>::new(-33.5, -21.5, 0.0))
+                .is_ok()
+        );
+        pinned_case(
+            "edges cropped",
+            &cropped,
+            columns,
+            rows,
+            css,
+            dpr,
+            &ct,
+            &grey,
+            None,
+        );
+
+        // A masked frame on both colormaps. Stops takes the colour-domain
+        // tail; Grey substitutes at the corner read.
+        let overlay = mask(columns, rows);
+        pinned_case(
+            "masked grey",
+            &identity,
+            columns,
+            rows,
+            css,
+            dpr,
+            &ct,
+            &grey,
+            Some(std::rc::Rc::new(overlay)),
+        );
+        pinned_case(
+            "masked stops",
+            &identity,
+            columns,
+            rows,
+            css,
+            dpr,
+            &ct,
+            &stops,
+            Some(std::rc::Rc::new(mask(columns, rows))),
+        );
+
+        // The task's own extent: a 7 by 5 source magnified into 512 by 384.
+        let small_columns = 7_u32;
+        let small_rows = 5_u32;
+        let small = signed_ct_samples(small_columns, small_rows);
+        let small_css = [512.0_f64, 384.0];
+        let mut small_view = View::new();
+        small_view.fit(small_css[0], small_css[1], small_columns, small_rows);
+        pinned_case(
+            "7x5 into 512x384",
+            &small_view,
+            small_columns,
+            small_rows,
+            small_css,
+            1.0,
+            &small,
+            &grey,
+            None,
+        );
+
+        // Every unsigned 16-bit value exactly once: 256 by 256 is 65,536
+        // samples, so the frame is the whole stored range rather than a
+        // prefix of it.
+        let full_columns = 256_u32;
+        let full_rows = 256_u32;
+        let full = every_u16_sample(full_columns, full_rows);
+        let full_css = [256.0_f64, 256.0];
+        let mut full_view = View::new();
+        full_view.fit(full_css[0], full_css[1], full_columns, full_rows);
+        pinned_case(
+            "every u16 value",
+            &full_view,
+            full_columns,
+            full_rows,
+            full_css,
+            1.0,
+            &full,
+            &grey,
+            None,
+        );
+    }
+
+    /// Draw one frame on a raster that already drew another, and require the
+    /// second frame to equal the reference path's frame for the second state
+    /// alone.
+    ///
+    /// A cache that serves the first state's geometry or memo fails here,
+    /// because the reference never reads either cache.
+    fn reused_second_frame(
+        raster: &mut CpuRaster,
+        first: (&View, &Presentation),
+        second: (&View, &Presentation),
+        stored: &[Stored],
+        source: [u32; 2],
+        label: &str,
+    ) {
+        let target = raster.device();
+        let mut out = vec![0_u8; frame_bytes(target)];
+        let quality = settled(raster, target);
+        let drawn = raster.raster_into(
+            first.0,
+            first.1,
+            stored,
+            RasterGrid { source, target },
+            quality,
+            &mut out,
+        );
+        assert!(drawn.is_ok(), "{label} first: {drawn:?}");
+        let quality = settled(raster, target);
+        let drawn = raster.raster_into(
+            second.0,
+            second.1,
+            stored,
+            RasterGrid { source, target },
+            quality,
+            &mut out,
+        );
+        assert!(drawn.is_ok(), "{label} second: {drawn:?}");
+        let map = index_map(second.0, source);
+        assert!(map.is_ok(), "{label}");
+        let Ok(map) = map else {
+            unreachable!("asserted above");
+        };
+        let mut reference = vec![0_u8; frame_bytes(target)];
+        let old =
+            raster.reference_mono_linear(second.1, stored, source, target, &map, &mut reference);
+        assert!(old.is_ok(), "{label}: {old:?}");
+        assert_eq!(out, reference, "{label}");
+    }
+
+    /// Mutation proof for [`super::LinearGeometry`]'s key: a changed camera
+    /// must rebuild the per-axis footprints.
+    #[test]
+    fn the_linear_geometry_rebuilds_when_the_camera_changes() {
+        let columns = 64_u32;
+        let rows = 48_u32;
+        let css = 80.0_f64;
+        let stored = signed_ct_samples(columns, rows);
+        let grey = presentation(Colormap::Grey, 40.0, 400.0);
+        let mut raster = opened(css, 1.25);
+        assert!(raster.reserve_source(columns, rows).is_ok());
+        let mut first = View::new();
+        first.fit(css, css, columns, rows);
+        let mut second = first;
+        second.set_zoom(Zoom::new(3.0));
+        second.set_rotation(Radians::new(0.4));
+        assert!(second.set_pan(Pt::<Canvas>::new(7.5, -3.5, 0.0)).is_ok());
+        reused_second_frame(
+            &mut raster,
+            (&first, &grey),
+            (&second, &grey),
+            &stored,
+            [columns, rows],
+            "camera change",
+        );
+    }
+
+    /// Mutation proof for [`super::TexelDisplay`]'s epoch: a changed window
+    /// must not serve the previous draw's chain output.
+    #[test]
+    fn the_linear_corner_memo_is_not_served_across_draws() {
+        let columns = 64_u32;
+        let rows = 48_u32;
+        let css = 80.0_f64;
+        let stored = signed_ct_samples(columns, rows);
+        let first = presentation(Colormap::Grey, 40.0, 400.0);
+        let second = presentation(Colormap::Grey, 1200.0, 300.0);
+        let mut raster = opened(css, 1.0);
+        assert!(raster.reserve_source(columns, rows).is_ok());
+        let mut view = View::new();
+        view.fit(css, css, columns, rows);
+        view.set_zoom(Zoom::new(2.0));
+        reused_second_frame(
+            &mut raster,
+            (&view, &first),
+            (&view, &second),
+            &stored,
+            [columns, rows],
+            "window change",
+        );
+    }
+
+    /// Mutation proof for [`super::TexelDisplay`]'s texel key: two distinct
+    /// texels that map to the same memo slot must never serve each other's
+    /// chain output.
+    #[test]
+    fn the_linear_corner_memo_does_not_alias_two_texels_in_one_slot() {
+        let texels = 4102_usize;
+        let stored: Vec<Stored> = (0..texels)
+            .map(|index| match index {
+                5 => Stored(5.0),
+                4101 => Stored(400.0),
+                _ => Stored(-1024.0),
+            })
+            .collect();
+        assert_eq!(5 & DISPLAY_MEMO_MASK, 4101 & DISPLAY_MEMO_MASK);
+        let presentation = presentation(Colormap::Grey, 40.0, 400.0);
+        let chain = presentation.chain();
+        let (grey, _) = preset_tables().unwrap_or_else(|error| unreachable!("{error:?}"));
+        let preset = PresetAddress::new(&grey, chain, linear_byte_ramp(chain))
+            .unwrap_or_else(|error| unreachable!("{error:?}"));
+        let mut memo = [TexelDisplay::EMPTY; DISPLAY_MEMO_ENTRIES];
+        let mut mono = LinearMono {
+            preset,
+            chain,
+            samples: MonoSource::Stored(&stored),
+            width: texels,
+            mask: None,
+            shutter: None,
+            overlay: None,
+            memo: &mut memo,
+            epoch: 1,
+            carry_enabled: false,
+            carry: None,
+        };
+        let first = mono
+            .corner(5)
+            .unwrap_or_else(|error| unreachable!("{error:?}"));
+        let second = mono
+            .corner(4101)
+            .unwrap_or_else(|error| unreachable!("{error:?}"));
+        assert_ne!(
+            first.to_bits(),
+            second.to_bits(),
+            "one slot served two texels one display"
+        );
+        let entry = mono
+            .memo
+            .get(4101 & DISPLAY_MEMO_MASK)
+            .unwrap_or_else(|| unreachable!("the slot is inside the memo"));
+        assert_eq!(
+            entry.texel, 4101_usize,
+            "the entry records the slot's second texel"
+        );
+        let again = mono
+            .corner(5)
+            .unwrap_or_else(|error| unreachable!("{error:?}"));
+        assert_eq!(
+            again.to_bits(),
+            first.to_bits(),
+            "the slot mate evicted the first texel"
+        );
+    }
+
+    /// Mutation proof for the texel key's width: a texel at or above 2^32
+    /// must be served only the entry it stamped, never one its slot mate
+    /// stamped. The memo is stamped by hand because a plane that long cannot
+    /// be allocated; the unstamped texel falls through to the source read,
+    /// which fails on the short plane.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn the_linear_corner_memo_keys_texels_above_the_u32_range() {
+        let base = 1_usize << 32;
+        let first = base + 5;
+        let second = base + 4101;
+        assert_eq!(first & DISPLAY_MEMO_MASK, second & DISPLAY_MEMO_MASK);
+        let stored = [Stored(5.0)];
+        let presentation = presentation(Colormap::Grey, 40.0, 400.0);
+        let chain = presentation.chain();
+        let (grey, _) = preset_tables().unwrap_or_else(|error| unreachable!("{error:?}"));
+        let preset = PresetAddress::new(&grey, chain, linear_byte_ramp(chain))
+            .unwrap_or_else(|error| unreachable!("{error:?}"));
+        let mut memo = [TexelDisplay::EMPTY; DISPLAY_MEMO_ENTRIES];
+        let Some(stamped) = memo.get_mut(first & DISPLAY_MEMO_MASK) else {
+            unreachable!("the slot is inside the memo");
+        };
+        *stamped = TexelDisplay {
+            texel: first,
+            epoch: 1,
+            display: 7.0,
+        };
+        let mut mono = LinearMono {
+            preset,
+            chain,
+            samples: MonoSource::Stored(&stored),
+            width: 1,
+            mask: None,
+            shutter: None,
+            overlay: None,
+            memo: &mut memo,
+            epoch: 1,
+            carry_enabled: false,
+            carry: None,
+        };
+        let served = mono
+            .corner(first)
+            .unwrap_or_else(|error| unreachable!("{error:?}"));
+        assert_eq!(
+            served.to_bits(),
+            7.0_f32.to_bits(),
+            "the texel reads the entry it stamped"
+        );
+        assert!(
+            matches!(mono.corner(second), Err(RasterError::Length)),
+            "a texel above 2^32 was served its slot mate's entry"
+        );
+    }
+
+    /// Mutation proof for the key's source extent: a changed source grid must
+    /// rebuild the per-axis footprints.
+    #[test]
+    fn the_linear_geometry_rebuilds_when_the_source_changes() {
+        let first_source = [64_u32, 48];
+        let second_source = [48_u32, 64];
+        let first_stored = signed_ct_samples(first_source[0], first_source[1]);
+        let second_stored = signed_ct_samples(second_source[0], second_source[1]);
+        let grey = presentation(Colormap::Grey, 40.0, 400.0);
+        let css = 80.0_f64;
+        let mut raster = opened(css, 1.0);
+        assert!(raster.reserve_source(64, 64).is_ok());
+        let mut first = View::new();
+        first.fit(css, css, first_source[0], first_source[1]);
+        let mut second = View::new();
+        second.fit(css, css, second_source[0], second_source[1]);
+        let target = raster.device();
+        let mut out = vec![0_u8; frame_bytes(target)];
+        let quality = settled(&mut raster, target);
+        let drawn = raster.raster_into(
+            &first,
+            &grey,
+            &first_stored,
+            RasterGrid {
+                source: first_source,
+                target,
+            },
+            quality,
+            &mut out,
+        );
+        assert!(drawn.is_ok(), "source change first: {drawn:?}");
+        let quality = settled(&mut raster, target);
+        let drawn = raster.raster_into(
+            &second,
+            &grey,
+            &second_stored,
+            RasterGrid {
+                source: second_source,
+                target,
+            },
+            quality,
+            &mut out,
+        );
+        assert!(drawn.is_ok(), "source change second: {drawn:?}");
+        let map = index_map(&second, second_source);
+        assert!(map.is_ok(), "source change");
+        let Ok(map) = map else {
+            unreachable!("asserted above");
+        };
+        let mut reference = vec![0_u8; frame_bytes(target)];
+        let old = raster.reference_mono_linear(
+            &grey,
+            &second_stored,
+            second_source,
+            target,
+            &map,
+            &mut reference,
+        );
+        assert!(old.is_ok(), "source change: {old:?}");
+        assert_eq!(out, reference, "source change");
+    }
+
+    /// Mutation proof for the key's device extent and ratio: a resize must
+    /// rebuild the per-axis footprints.
+    #[test]
+    fn the_linear_geometry_rebuilds_when_the_device_changes() {
+        let columns = 64_u32;
+        let rows = 48_u32;
+        let stored = signed_ct_samples(columns, rows);
+        let grey = presentation(Colormap::Grey, 40.0, 400.0);
+        let css = 80.0_f64;
+        let mut raster = opened(css, 1.0);
+        assert!(raster.reserve_source(columns, rows).is_ok());
+        let mut view = View::new();
+        view.fit(css, css, columns, rows);
+        let first_target = raster.device();
+        let mut out = vec![0_u8; frame_bytes(first_target)];
+        let quality = settled(&mut raster, first_target);
+        let drawn = raster.raster_into(
+            &view,
+            &grey,
+            &stored,
+            RasterGrid {
+                source: [columns, rows],
+                target: first_target,
+            },
+            quality,
+            &mut out,
+        );
+        assert!(drawn.is_ok(), "device change first: {drawn:?}");
+        assert!(raster.resize(css, css, 1.75).is_ok(), "device change");
+        let second_target = raster.device();
+        assert_ne!(first_target, second_target, "device change");
+        out = vec![0_u8; frame_bytes(second_target)];
+        let quality = settled(&mut raster, second_target);
+        let drawn = raster.raster_into(
+            &view,
+            &grey,
+            &stored,
+            RasterGrid {
+                source: [columns, rows],
+                target: second_target,
+            },
+            quality,
+            &mut out,
+        );
+        assert!(drawn.is_ok(), "device change second: {drawn:?}");
+        let map = index_map(&view, [columns, rows]);
+        assert!(map.is_ok(), "device change");
+        let Ok(map) = map else {
+            unreachable!("asserted above");
+        };
+        let mut reference = vec![0_u8; frame_bytes(second_target)];
+        let old = raster.reference_mono_linear(
+            &grey,
+            &stored,
+            [columns, rows],
+            second_target,
+            &map,
+            &mut reference,
+        );
+        assert!(old.is_ok(), "device change: {old:?}");
+        assert_eq!(out, reference, "device change");
+    }
+
+    #[test]
+    fn linear_mono_agrees_with_the_reference_on_several_extents() {
+        for (index, (columns, rows, css, dpr)) in EXTENTS.into_iter().enumerate() {
+            let seed = u64::try_from(index).unwrap_or(0) + 1;
+            mono_case(columns, rows, css, dpr, seed, Colormap::Grey, false);
+            mono_case(columns, rows, css, dpr, seed + 100, Colormap::Grey, true);
+            mono_case(columns, rows, css, dpr, seed + 200, Colormap::Stops, false);
+            mono_case(columns, rows, css, dpr, seed + 300, Colormap::Stops, true);
+        }
+    }
+
+    #[test]
+    fn linear_rgb_agrees_with_the_reference_on_several_extents() {
+        for (index, (columns, rows, css, dpr)) in EXTENTS.into_iter().enumerate() {
+            let seed = u64::try_from(index).unwrap_or(0) + 400;
+            rgb_case(columns, rows, css, dpr, seed, false);
+            rgb_case(columns, rows, css, dpr, seed + 100, true);
+        }
+    }
+
+    #[test]
+    fn linear_mono_agrees_with_the_reference_on_random_views() {
+        let mut rng = Rng(0x5eed_f324_0000_0001);
+        for case in 0..24_u64 {
+            let (columns, rows, css, dpr) = random_frame(&mut rng);
+            let seed = case + 1;
+            mono_case(columns, rows, css, dpr, seed, Colormap::Grey, false);
+            mono_case(columns, rows, css, dpr, seed + 1000, Colormap::Grey, true);
+            mono_case(columns, rows, css, dpr, seed + 2000, Colormap::Stops, false);
+            mono_case(columns, rows, css, dpr, seed + 3000, Colormap::Stops, true);
+        }
+    }
+
+    #[test]
+    fn linear_rgb_agrees_with_the_reference_on_random_views() {
+        let mut rng = Rng(0x5eed_f324_0000_0002);
+        for case in 0..24_u64 {
+            let (columns, rows, css, dpr) = random_frame(&mut rng);
+            let seed = case + 4000;
+            rgb_case(columns, rows, css, dpr, seed, false);
+            rgb_case(columns, rows, css, dpr, seed + 1000, true);
+        }
+    }
+}
+
+/// Bit identity of the widened F-325 preset table against the full chain.
+///
+/// Every signed and unsigned 16-bit stored integer is a key, so the table path
+/// and [`rgba_of_preset`] must produce the same bytes for all of them. The
+/// non-integer, out-of-range and non-finite samples must keep taking the chain
+/// path. The table is shared across the integer loops, so every slot is
+/// resolved before the special values run: a special value the key function
+/// wrongly accepted would read a different integer's entry and fail.
+#[cfg(test)]
+mod preset_key_identity {
+    use super::{
+        CpuRaster, MonoSource, PRESET_ENTRIES, PRESET_KEY_MAX, PRESET_KEY_MIN, PresetEntry,
+        RasterGrid, RasterQuality, View, preset_key, preset_tables, rgba_of_preset, shaded_cached,
+    };
+    use ocelli_core::Stored;
+    use ocelli_pixel::{
+        LutChain, LutDescriptor, ModalityTransform, PhotometricInterpretation,
+        PresentationLutEvidence, VoiFunction, VoiTransform,
+    };
+    use ocelli_viewport::presentation::{Colormap, Presentation};
+
+    fn windowed(colormap: Colormap, function: VoiFunction) -> Presentation {
+        let modality = ModalityTransform::new(None, Some(1.0), Some(0.0));
+        assert!(modality.is_ok());
+        let Ok(modality) = modality else {
+            unreachable!("slope and intercept are finite");
+        };
+        let voi = VoiTransform::new(None, &[40.0], &[400.0], 0, function, 0.0, 255.0);
+        assert!(voi.is_ok());
+        let Ok(voi) = voi else {
+            unreachable!("the window is inside the VOI domain");
+        };
+        let chain = LutChain::new(
+            modality,
+            voi,
+            PhotometricInterpretation::Monochrome2,
+            PresentationLutEvidence::Absent,
+        );
+        assert!(chain.is_ok());
+        let Ok(chain) = chain else {
+            unreachable!("the monochrome chain is in domain");
+        };
+        Presentation::new(
+            chain,
+            PhotometricInterpretation::Monochrome2,
+            PresentationLutEvidence::Absent,
+            colormap,
+        )
+    }
+
+    fn inverted() -> Presentation {
+        let mut presentation = windowed(Colormap::Grey, VoiFunction::Linear);
+        assert!(presentation.set_invert(true).is_ok());
+        presentation
+    }
+
+    fn voi_lut() -> Presentation {
+        let values = (0..4096_u32)
+            .map(|value| f32::from(u16::try_from(value / 16).unwrap_or(0)))
+            .collect();
+        let built = LutDescriptor::new(4096, 0, 8, values);
+        assert!(built.is_ok());
+        let Ok(lut) = built else {
+            unreachable!("the ramp is an 8-bit LUT with integral values");
+        };
+        let mut presentation = windowed(Colormap::Grey, VoiFunction::Linear);
+        assert!(presentation.install_voi_lut(lut).is_ok());
+        presentation
+    }
+
+    fn check(presentation: &Presentation) {
+        let tables = preset_tables();
+        assert!(tables.is_ok());
+        let Ok((grey, stops)) = tables else {
+            unreachable!("the preset tables are available");
+        };
+        let lut = match presentation.colormap() {
+            Colormap::Grey => &grey,
+            Colormap::Stops => &stops,
+        };
+        let chain = presentation.chain();
+        let ramp = crate::colour::linear_byte_ramp(chain);
+        let mut entries = vec![PresetEntry::UNRESOLVED; PRESET_ENTRIES];
+        let table: &mut [PresetEntry; PRESET_ENTRIES] = match (&mut *entries).try_into() {
+            Ok(table) => table,
+            Err(_) => unreachable!("the table has PRESET_ENTRIES entries"),
+        };
+        let generation = 1_u32;
+
+        for value in i16::MIN..=i16::MAX {
+            let sample = Stored(f32::from(value));
+            assert!(
+                preset_key(&sample).is_some(),
+                "i16 {value} is inside the key range"
+            );
+            let cached = shaded_cached(table, lut, chain, ramp, generation, &sample);
+            let full = rgba_of_preset(lut, chain, std::slice::from_ref(&sample), 0, ramp);
+            assert_eq!(cached, full, "i16 {value}");
+        }
+
+        for value in u16::MIN..=u16::MAX {
+            let sample = Stored(f32::from(value));
+            assert!(
+                preset_key(&sample).is_some(),
+                "u16 {value} is inside the key range"
+            );
+            let cached = shaded_cached(table, lut, chain, ramp, generation, &sample);
+            let full = rgba_of_preset(lut, chain, std::slice::from_ref(&sample), 0, ramp);
+            assert_eq!(cached, full, "u16 {value}");
+        }
+
+        // Every table slot was resolved by the integer loops above, so a
+        // special value the key function wrongly accepted reads a different
+        // integer's entry and fails the comparison.
+        for (name, value) in [
+            ("negative zero", -0.0_f32),
+            ("positive fraction", 0.5),
+            ("negative fraction", -0.5),
+            ("above u16 fraction", 65_535.5),
+            ("below key range fraction", -32_768.5),
+            ("above key range fraction", 65_536.5),
+            ("below key range", -32_769.0),
+            ("above key range", 65_536.0),
+            ("large positive", 1.0e9),
+            ("large negative", -1.0e9),
+            ("NaN", f32::NAN),
+            ("positive infinity", f32::INFINITY),
+            ("negative infinity", f32::NEG_INFINITY),
+        ] {
+            let sample = Stored(value);
+            assert!(
+                preset_key(&sample).is_none(),
+                "{name} must take the chain path"
+            );
+            let cached = shaded_cached(table, lut, chain, ramp, generation, &sample);
+            let full = rgba_of_preset(lut, chain, std::slice::from_ref(&sample), 0, ramp);
+            assert_eq!(cached, full, "{name}");
+        }
+    }
+
+    #[test]
+    fn every_sixteen_bit_integer_matches_the_full_chain() {
+        for presentation in [
+            windowed(Colormap::Grey, VoiFunction::Linear),
+            windowed(Colormap::Grey, VoiFunction::LinearExact),
+            windowed(Colormap::Grey, VoiFunction::Sigmoid),
+            inverted(),
+            windowed(Colormap::Stops, VoiFunction::Linear),
+            voi_lut(),
+        ] {
+            check(&presentation);
+        }
+    }
+
+    /// The settled Nearest hot loop is a separate copy of the key, so a whole
+    /// 512 by 512 frame of signed and unsigned 16-bit samples is compared to
+    /// [`rgba_of_preset`] byte for byte. The identity view makes every target
+    /// pixel one source texel, which is the repeat-one contiguous path.
+    #[test]
+    fn nearest_draw_on_sixteen_bit_data_matches_the_full_chain() {
+        const SIDE: u32 = 512;
+        let mut view = View::new();
+        view.fit(f64::from(SIDE), f64::from(SIDE), SIDE, SIDE);
+        let presentation = windowed(Colormap::Grey, VoiFunction::Linear);
+        let tables = preset_tables();
+        assert!(tables.is_ok());
+        let Ok((grey, _)) = tables else {
+            unreachable!("the preset tables are available");
+        };
+        let chain = presentation.chain();
+        let ramp = crate::colour::linear_byte_ramp(chain);
+
+        let mut values = Vec::with_capacity(131_072);
+        for value in i16::MIN..=i16::MAX {
+            values.push(Stored(f32::from(value)));
+        }
+        for value in u16::MIN..=u16::MAX {
+            values.push(Stored(f32::from(value)));
+        }
+        let mut stored = Vec::with_capacity(262_144);
+        stored.extend_from_slice(&values);
+        stored.extend_from_slice(&values);
+
+        let built = CpuRaster::open(f64::from(SIDE), f64::from(SIDE), 1.0);
+        assert!(built.is_ok());
+        let Ok(mut raster) = built else {
+            unreachable!("the canvas is finite and positive");
+        };
+        assert!(raster.set_interpolation(0).is_ok());
+        assert!(raster.reserve_source(SIDE, SIDE).is_ok());
+        let target = raster.device();
+        let bytes = usize::try_from(SIDE * SIDE).unwrap_or(0).saturating_mul(4);
+        let mut out = vec![0_u8; bytes];
+        raster.invalidate();
+        let drawn = raster.raster_into(
+            &view,
+            &presentation,
+            &stored,
+            RasterGrid {
+                source: [SIDE, SIDE],
+                target,
+            },
+            RasterQuality::Settled {
+                generation: raster.generation(),
+            },
+            &mut out,
+        );
+        assert!(drawn.is_ok());
+        let Ok(drawn) = drawn else {
+            unreachable!("the draw was accepted");
+        };
+        assert!(drawn.wrote);
+
+        for (index, sample) in stored.iter().enumerate() {
+            let expected = rgba_of_preset(&grey, chain, std::slice::from_ref(sample), 0, ramp);
+            assert!(expected.is_ok());
+            let Ok(expected) = expected else {
+                unreachable!("the chain accepts the sample");
+            };
+            let start = index.saturating_mul(4);
+            let actual = out.get(start..start.saturating_add(4));
+            assert!(actual.is_some());
+            let Some(actual) = actual else {
+                unreachable!("the frame is four bytes per pixel");
+            };
+            let Ok(actual) = <[u8; 4]>::try_from(actual) else {
+                unreachable!("the slice is four bytes");
+            };
+            assert_eq!(actual, expected, "pixel {index}");
+        }
+    }
+
+    #[test]
+    fn the_key_range_covers_signed_and_unsigned_sixteen_bit() {
+        assert_eq!(PRESET_KEY_MIN, -32_768);
+        assert_eq!(PRESET_KEY_MAX, 65_536);
+        assert_eq!(PRESET_ENTRIES, 98_304);
+        assert!(preset_key(&Stored(-32_768.0)).is_some());
+        assert!(preset_key(&Stored(-1.0)).is_some());
+        assert!(preset_key(&Stored(0.0)).is_some());
+        assert!(preset_key(&Stored(32_767.0)).is_some());
+        assert!(preset_key(&Stored(65_535.0)).is_some());
+        assert!(preset_key(&Stored(-32_769.0)).is_none());
+        assert!(preset_key(&Stored(65_536.0)).is_none());
+    }
+
+    /// The compact arm is a second copy of the table key. A whole 256 by 256
+    /// frame of every `u16` value is drawn through [`MonoSource::Compact`]
+    /// first, then the same values through [`MonoSource::Stored`] on the same
+    /// raster, and both are compared with each other and with
+    /// [`rgba_of_preset`]. Compact first is what makes an off-by-one key
+    /// visible: it fills the table at the wrong slots, so the stored draw
+    /// reads its neighbour's entry. The identity view makes every target
+    /// pixel one source texel, the repeat-one contiguous path.
+    #[test]
+    fn compact_draw_on_every_u16_matches_the_stored_draw() {
+        const SIDE: u32 = 256;
+        let mut view = View::new();
+        view.fit(f64::from(SIDE), f64::from(SIDE), SIDE, SIDE);
+        let presentation = windowed(Colormap::Grey, VoiFunction::Linear);
+        let tables = preset_tables();
+        assert!(tables.is_ok());
+        let Ok((grey, _)) = tables else {
+            unreachable!("the preset tables are available");
+        };
+        let chain = presentation.chain();
+        let ramp = crate::colour::linear_byte_ramp(chain);
+
+        let words: Vec<u16> = (u16::MIN..=u16::MAX).collect();
+        let stored: Vec<Stored> = words.iter().map(|&word| Stored(f32::from(word))).collect();
+        let pixels = usize::try_from(SIDE * SIDE).unwrap_or(0);
+        assert_eq!(words.len(), pixels);
+        let bytes = pixels.saturating_mul(4);
+
+        let built = CpuRaster::open(f64::from(SIDE), f64::from(SIDE), 1.0);
+        assert!(built.is_ok());
+        let Ok(mut raster) = built else {
+            unreachable!("the canvas is finite and positive");
+        };
+        assert!(raster.reserve_source(SIDE, SIDE).is_ok());
+        let target = raster.device();
+        let mut compact_out = vec![0_u8; bytes];
+        let mut stored_out = vec![0_u8; bytes];
+
+        raster.invalidate();
+        let compact = raster.raster_mono_into(
+            &view,
+            &presentation,
+            MonoSource::Compact(&words),
+            RasterGrid {
+                source: [SIDE, SIDE],
+                target,
+            },
+            RasterQuality::Settled {
+                generation: raster.generation(),
+            },
+            &mut compact_out,
+        );
+        assert!(compact.is_ok());
+        let Ok(compact) = compact else {
+            unreachable!("the draw was accepted");
+        };
+        assert!(compact.wrote);
+
+        raster.invalidate();
+        let wide = raster.raster_mono_into(
+            &view,
+            &presentation,
+            MonoSource::Stored(&stored[..]),
+            RasterGrid {
+                source: [SIDE, SIDE],
+                target,
+            },
+            RasterQuality::Settled {
+                generation: raster.generation(),
+            },
+            &mut stored_out,
+        );
+        assert!(wide.is_ok());
+        let Ok(wide) = wide else {
+            unreachable!("the draw was accepted");
+        };
+        assert!(wide.wrote);
+
+        assert_eq!(
+            compact_out, stored_out,
+            "the compact arm and the stored arm differ"
+        );
+        for (index, &word) in words.iter().enumerate() {
+            let sample = Stored(f32::from(word));
+            let expected = rgba_of_preset(&grey, chain, std::slice::from_ref(&sample), 0, ramp);
+            assert!(expected.is_ok());
+            let Ok(expected) = expected else {
+                unreachable!("the chain accepts the sample");
+            };
+            let start = index.saturating_mul(4);
+            let actual = compact_out.get(start..start.saturating_add(4));
+            assert!(actual.is_some());
+            let Some(actual) = actual else {
+                unreachable!("the frame is four bytes per pixel");
+            };
+            let Ok(actual) = <[u8; 4]>::try_from(actual) else {
+                unreachable!("the slice is four bytes");
+            };
+            assert_eq!(actual, expected, "u16 {word}");
+        }
+    }
+
+    /// The 768 KiB preset table is allocated on the first monochrome draw
+    /// that reads it, not at raster creation, and a raster that only ever
+    /// draws colour never allocates it. The first allocation is the raster's
+    /// initial preset reservation, so it is not counted as a growth, exactly
+    /// as [`CpuRaster::mono_geometry_for`] treats its first geometry build,
+    /// and a later monochrome draw reuses the same table.
+    #[test]
+    fn a_colour_only_raster_never_allocates_the_preset_table() {
+        let mut colour =
+            CpuRaster::open(1.0, 1.0, 1.0).unwrap_or_else(|error| unreachable!("{error:?}"));
+        assert!(colour.value_table.is_none());
+        assert!(colour.reserve_source(1, 1).is_ok());
+        let reserved = colour.allocations();
+        let target = colour.device();
+        let mut out = [0_u8; 4];
+        let drawn = colour.raster_rgb_into(
+            &View::new(),
+            &[Stored(10.0), Stored(20.0), Stored(30.0)],
+            RasterGrid {
+                source: [1, 1],
+                target,
+            },
+            RasterQuality::Settled {
+                generation: colour.generation(),
+            },
+            &mut out,
+        );
+        assert!(drawn.is_ok());
+        assert!(colour.value_table.is_none());
+        assert_eq!(colour.allocations(), reserved);
+
+        let mut mono =
+            CpuRaster::open(1.0, 1.0, 1.0).unwrap_or_else(|error| unreachable!("{error:?}"));
+        assert!(mono.value_table.is_none());
+        assert!(mono.reserve_source(1, 1).is_ok());
+        let reserved = mono.allocations();
+        let target = mono.device();
+        let presentation = windowed(Colormap::Grey, VoiFunction::Linear);
+        let mut first = [0_u8; 4];
+        let drawn = mono.raster_into(
+            &View::new(),
+            &presentation,
+            &[Stored(40.0)],
+            RasterGrid {
+                source: [1, 1],
+                target,
+            },
+            RasterQuality::Settled {
+                generation: mono.generation(),
+            },
+            &mut first,
+        );
+        assert!(drawn.is_ok());
+        assert!(mono.value_table.is_some());
+        assert_eq!(mono.allocations(), reserved);
+
+        mono.invalidate();
+        let mut second = [0_u8; 4];
+        let drawn = mono.raster_into(
+            &View::new(),
+            &presentation,
+            &[Stored(40.0)],
+            RasterGrid {
+                source: [1, 1],
+                target,
+            },
+            RasterQuality::Settled {
+                generation: mono.generation(),
+            },
+            &mut second,
+        );
+        assert!(drawn.is_ok());
+        assert!(mono.value_table.is_some());
+        assert_eq!(mono.allocations(), reserved);
+        assert_eq!(second, first);
     }
 }

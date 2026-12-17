@@ -132,19 +132,28 @@ const META = { viewport: 1, columns: 1, rows: 1, generation: 1 };
 
 /**
  * Node has no `OffscreenCanvas` or `ImageData`. `publishCpuCanvas` needs both
- * to retain and blit a frame, so this test supplies the smallest objects the
- * wasm side reads: a canvas with width, height and a 2d context, and an
- * `ImageData` with a clamped array. `putImageData` records the blitted image
- * and counts the blits, which is how the transferred-frame test observes the
- * kept frame's pixels across its refusals. The globals are installed by the
- * tests that call the CPU canvas exports, and the recording changes nothing
- * they observe: those tests read the drained ring, never the recording.
+ * to blit a frame, so this test supplies the smallest objects the wasm side
+ * reads: a canvas with width, height and a 2d context, and an `ImageData`.
+ * The constructor accepts both DOM forms, `new ImageData(width, height)` and
+ * `new ImageData(data, width[, height])`. The second is the one the blit
+ * uses: the wasm side builds a `Uint8ClampedArray` view over the presented
+ * bytes in linear memory and hands it here, and the DOM keeps that array as
+ * the image's own pixels rather than copying it, so this stub does the same.
+ * `putImageData` records the blitted image and counts the blits, which is how
+ * the transferred-frame test observes the kept frame's pixels across its
+ * refusals. The globals are installed by the tests that call the CPU canvas
+ * exports, and the recording changes nothing they observe: those tests read
+ * the drained ring, never the recording.
  */
 class StubImageData {
   readonly data: Uint8ClampedArray;
 
-  constructor(width: number, height: number) {
-    this.data = new Uint8ClampedArray(width * height * 4);
+  constructor(dataOrWidth: Uint8ClampedArray | number, widthOrHeight: number) {
+    if (typeof dataOrWidth === "number") {
+      this.data = new Uint8ClampedArray(dataOrWidth * widthOrHeight * 4);
+    } else {
+      this.data = dataOrWidth;
+    }
   }
 }
 

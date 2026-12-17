@@ -10,6 +10,7 @@
 | F-322 | E17.16 | Reach 30 fps in dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on an idle equipped Linux workstation | All | 3w | done |
 | F-323 | E17.17 | A mask or VOI LUT accept attaches only to the cache entry that answers for the displayed content and extent, so a prefetched replacement under the displayed stack key is never relabelled and drawn as the displayed frame, predates S53.1 | Rust | 1w | done |
 | F-324 | E17.18 | A same-content, same-extent re-cache of a resident stack frame keeps the mask and VOI LUT table already accepted for it, so a later resident show never draws that frame unmasked or through the wrong window, predates S53.1 | Rust | 1w | done |
+| F-325 | E17.19 | Cut renderer CPU per image in dual-stack cine on the CPU raster with output bytes identical, by promoting the reviewed F-322 CPU experiments, and record the matched batch against the incumbent | All | 2w | done |
 
 `python3 scripts/sprint_workflow.py status` reports the current workflow state.
 `BACKLOG.md` carries the full story and its dependencies.

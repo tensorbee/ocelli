@@ -120,6 +120,15 @@ function fakeRender(): FakeRender {
       lutInstalled = false;
       return 1;
     },
+    // F-325. The same accept when the wire is u16 words.
+    commit_cached_frame_u16: (...args: unknown[]) => {
+      record("commit_cached_frame_u16", args);
+      const index = args[5] as number;
+      if (args[6] !== epoch || index !== selected || args[1] !== allocated) return 0;
+      committed.add(index);
+      lutInstalled = false;
+      return 1;
+    },
     configure_stack: () => {
       epoch += 1;
       selected = 0;
@@ -158,6 +167,14 @@ function fakeRender(): FakeRender {
     // F-301. Keeps the frame without selecting, installing or drawing it.
     cache_frame: (...args: unknown[]) => {
       record("cache_frame", args);
+      const index = args[5] as number;
+      if (args[6] !== epoch || args[1] !== allocated) return 0;
+      committed.add(index);
+      return 1;
+    },
+    // F-325. The same cache-only accept when the wire is u16 words.
+    cache_frame_u16: (...args: unknown[]) => {
+      record("cache_frame_u16", args);
       const index = args[5] as number;
       if (args[6] !== epoch || args[1] !== allocated) return 0;
       committed.add(index);
@@ -316,10 +333,12 @@ function frameMessage(
   index: number,
   epoch: number,
   content: bigint,
-  options: { voi?: boolean; rowStep?: number; columnStep?: number; kind?: number } = {},
+  options: { voi?: boolean; rowStep?: number; columnStep?: number; kind?: number; format?: "f32" | "u16" } = {},
 ): { message: Record<string, unknown>; transfer: Transferable[] } {
   const kind = options.kind ?? 0;
-  const buffer = new ArrayBuffer(4 * 2 * (kind === 0 ? 4 : 12));
+  const format = options.format ?? "f32";
+  const wire = 4 * 2 * (kind === 0 ? 4 : 12);
+  const buffer = new ArrayBuffer(format === "u16" ? wire / 2 : wire);
   const record = facts(content, options.voi === true, kind);
   const message: Record<string, unknown> = {
     kind: "frame",
@@ -330,6 +349,7 @@ function frameMessage(
     frameId: id,
     buffer,
     meta: { series: 1, instance: 1, frame: index, bytes: buffer.byteLength },
+    sampleFormat: format,
     facts: record,
     aspect: {
       rowStep: options.rowStep ?? 1,
@@ -962,4 +982,121 @@ describe("F-302 AC5, the render worker's release messages", () => {
       expect(replies.slice(at).some((r) => r.kind === "events")).toBe(true);
     });
   }
+});
+
+/**
+ * F-325. A u16 frame's route through this worker.
+ *
+ * The form is named by the message and never inferred from the length: the
+ * expected wire length is the facts record's f32 length halved, so a u16
+ * frame carrying the f32 length is refused rather than read as words. A
+ * shown u16 frame commits through `commit_cached_frame_u16` and a prefetched
+ * one caches through `cache_frame_u16`; the f32 exports are never called.
+ */
+describe("F-325, a u16 frame's wire", () => {
+  it("commits a shown u16 frame through the u16 export and not the f32 one", async () => {
+    const fake = fakeRender();
+    const { decodePort, epoch } = await boot(fake);
+    deliver(decodePort(), frameMessage(1, 0, epoch, 0xaan, { format: "u16" }));
+    expect((await reply("presented", 1)).ok).toBe(true);
+    const u16 = fake.calls.filter((call) => call.name === "commit_cached_frame_u16");
+    expect(u16).toHaveLength(1);
+    // The four numbers, the two stack positions and the content id after
+    // the copy: a 4 by 2 mono frame is eight pixels, so eight words.
+    expect(u16[0]?.args.slice(1)).toEqual([16, 1, 4, 2, 0, epoch, 0xaan]);
+    expect(fake.calls.filter((call) => call.name === "commit_cached_frame")).toHaveLength(0);
+  });
+
+  it("caches a prefetched u16 frame through cache_frame_u16", async () => {
+    const fake = fakeRender();
+    const { decodePort, epoch } = await boot(fake);
+    const frame = frameMessage(1, 0, epoch, 0xaan, { format: "u16" });
+    frame.message.prefetch = true;
+    deliver(decodePort(), frame);
+    expect((await reply("cached", 1)).ok).toBe(true);
+    const u16 = fake.calls.filter((call) => call.name === "cache_frame_u16");
+    expect(u16).toHaveLength(1);
+    expect(u16[0]?.args.slice(1)).toEqual([16, 1, 4, 2, 0, epoch, 0xaan]);
+    expect(fake.calls.filter((call) => call.name === "cache_frame")).toHaveLength(0);
+  });
+
+  it("refuses a u16 frame whose length is the f32 length", async () => {
+    const fake = fakeRender();
+    const { decodePort, epoch } = await boot(fake);
+    const frame = frameMessage(1, 0, epoch, 0xaan, { format: "u16" });
+    // The same samples on the f32 wire: sixteen bytes for four pixels.
+    frame.message.buffer = new ArrayBuffer(32);
+    (frame.message.meta as { bytes: number }).bytes = 32;
+    frame.transfer[0] = frame.message.buffer as ArrayBuffer;
+    deliver(decodePort(), frame);
+    const answer = await reply("presented", 1);
+    expect(answer.ok).toBe(false);
+    expect(answer.code).toBe("attribute");
+    expect(fake.calls.filter((call) => call.name === "commit_cached_frame_u16")).toHaveLength(0);
+    expect(fake.calls.filter((call) => call.name === "commit_cached_frame")).toHaveLength(0);
+  });
+
+  it("refuses a u16 frame whose buffer and meta disagree", async () => {
+    const fake = fakeRender();
+    const { decodePort, epoch } = await boot(fake);
+    const frame = frameMessage(1, 0, epoch, 0xaan, { format: "u16" });
+    frame.message.buffer = new ArrayBuffer(6);
+    frame.transfer[0] = frame.message.buffer as ArrayBuffer;
+    // meta.bytes names the right wire length, the buffer does not carry it.
+    deliver(decodePort(), frame);
+    const answer = await reply("presented", 1);
+    expect(answer.ok).toBe(false);
+    expect(answer.code).toBe("attribute");
+  });
+
+  it("commits a three-samples-per-pixel u16 frame at pixels * 12 / 2 bytes", async () => {
+    const fake = fakeRender();
+    const { decodePort, epoch } = await boot(fake);
+    // A 4 by 2 colour frame: the f32 wire is pixels * 12, the u16 wire is
+    // half of it, and both the facts record and meta.bytes name that half.
+    const frame = frameMessage(1, 0, epoch, 0xaan, { kind: 1, format: "u16" });
+    expect(frame.message.buffer).toBeInstanceOf(ArrayBuffer);
+    expect((frame.message.buffer as ArrayBuffer).byteLength).toBe(48);
+    deliver(decodePort(), frame);
+    expect((await reply("presented", 1)).ok).toBe(true);
+    const u16 = fake.calls.filter((call) => call.name === "commit_cached_frame_u16");
+    expect(u16).toHaveLength(1);
+    expect(u16[0]?.args.slice(1)).toEqual([48, 1, 4, 2, 0, epoch, 0xaan]);
+    expect(fake.calls.filter((call) => call.name === "commit_cached_frame")).toHaveLength(0);
+    // A colour frame publishes through the colour export.
+    expect(names(fake)).toContain("publishCpuColor");
+  });
+
+  it("refuses a colour u16 frame carrying the one-sample-per-pixel length", async () => {
+    const fake = fakeRender();
+    const { decodePort, epoch } = await boot(fake);
+    const frame = frameMessage(1, 0, epoch, 0xaan, { kind: 1, format: "u16" });
+    // The mono u16 length for the same extent: sixteen bytes, not the
+    // forty-eight the facts record's three samples per pixel require.
+    frame.message.buffer = new ArrayBuffer(16);
+    (frame.message.meta as { bytes: number }).bytes = 16;
+    frame.transfer[0] = frame.message.buffer as ArrayBuffer;
+    deliver(decodePort(), frame);
+    const answer = await reply("presented", 1);
+    expect(answer.ok).toBe(false);
+    expect(answer.code).toBe("attribute");
+    expect(fake.calls.filter((call) => call.name === "commit_cached_frame_u16")).toHaveLength(0);
+  });
+
+  // D1. The render worker requires `sampleFormat` and refuses an absent one
+  // as `attribute`. Only `bulk.ts` defaults an absent handoff form to f32, so
+  // the worker never guesses a form for a frame it receives. A default here
+  // would accept this frame and draw it.
+  it("refuses a frame with no sampleFormat rather than defaulting it to f32", async () => {
+    const fake = fakeRender();
+    const { decodePort, epoch } = await boot(fake);
+    const frame = frameMessage(1, 0, epoch, 0xaan);
+    delete frame.message.sampleFormat;
+    deliver(decodePort(), frame);
+    const answer = await reply("presented", 1);
+    expect(answer.ok).toBe(false);
+    expect(answer.code).toBe("attribute");
+    expect(fake.calls.filter((call) => call.name === "commit_cached_frame")).toHaveLength(0);
+    expect(fake.calls.filter((call) => call.name === "commit_cached_frame_u16")).toHaveLength(0);
+  });
 });

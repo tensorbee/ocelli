@@ -244,6 +244,14 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
+# Per-package optimisation level for the hot render and decode crates, inside
+# the recorded wasm size ceilings.
+[profile.release.package.ocelli-render]
+opt-level = "s"
+
+[profile.release.package.ocelli-pixel]
+opt-level = 3
+
 # F-259: one graph-wide identity per patched reconstruction dependency.
 [patch.crates-io]
 jxl-jbr = { path = "vendor/jxl-jbr-0.2.1" }

@@ -9610,3 +9610,62 @@ pressure now counts the kept mask and table.
 **Notes for future sessions.** A stack that lists the same URL and frame
 twice maps both indices to one `FrameKey`, which is the only shipped route
 to a same-content re-cache.
+
+## F-325, Promote the F-322 CPU experiments, completed 2026-12-16
+
+**What was built.** The CPU raster keeps its value table and geometry across
+draws, keyed by `TableIdentity` and `GeometryKey`, and the linear path keeps
+its footprints and a per-draw corner memo. The canvas present path writes a
+transient view over wasm memory each frame instead of copying into a held
+`ImageData`. Decode takes fast paths for staging, unpack and modality, and
+the automatic window counts a histogram where the fast subset allows. A
+resident show adopts the cache entry's shared sample handle instead of
+copying. The decode worker hands exact 16-bit samples to the render worker
+as a u16 wire, and a cold u16 commit shares one handle with its cache entry
+without filling an f32 plane. F-324's re-cache carry covers the u16 prefetch
+path too. Onepost, wasm SIMD, bulk slot reuse and a GPU tier row were tried
+and left out.
+
+**HLD sections implemented.** Sections 16, 18, 20 and 26 and decisions D3,
+D4 and D5.
+**Deviations.** D-40, the per-frame transient view, and D-41, the one-time
+first-use reservations of the preset table, the corner memo and the geometry,
+are new. D-07, D-11, D-36 and D-39 apply unchanged.
+**Crates / packages modified.** ocelli-core (`Stored::as_le_bytes` and the
+`bytemuck` dependency), ocelli-dicom (the `PrimitiveValue` re-export),
+ocelli-render, ocelli-pixel, ocelli-cache, ocelli-viewport, ocelli-wasm,
+@ocelli/core, @ocelli/react and tools/bench.
+**Tests added.** Cache identity tests for every input that changes the
+table or the geometry, an exhaustive `floor_fraction` check over every f32
+pattern, exhaustive 16-bit unpack checks, histogram and percentile window
+equivalence over random frames, a decoded-sample digest, u16 commit and
+re-cache tests against the f32 route, a stale-plane guard, resident handle
+tests, and worker and bulk tests for the u16 wire. Mutation proofs are
+recorded in the plan's per-area records and in the tests named beside each
+change.
+**Fixture provenance.** No new pixel arithmetic is introduced, so each fast
+path is compared with the general route it replaces, on synthetic, exhaustive
+and random inputs, and those routes keep their existing PS3.3 C.11.1 and
+C.11.2 fixtures. A few new fixtures hand-compute that existing arithmetic,
+for example `the_trial_pt_slice_agrees` (16,368 kept, rank 16,286, width 994,
+centre 497) and the histogram route's left-out and negative-zero cases.
+**Verification.** The feature profile is recorded by the completion gate on
+the final staged tree, with the ten stack modes, the boundary suite and
+`cpu-canvas.mjs`.
+**Corpus.** See the verification receipt.
+**Tier coverage.** The raster and decode changes are tier C. The packaged
+stack view draws the CPU raster on every tier, D-36, so the gain applies on
+A and B as well. The GPU routes are unchanged.
+**LLD updated.** Cache, render graph, pixel pipeline, viewport, public API,
+TypeScript packaging, build targets, feature availability and benchmarks.
+**User-facing documentation.** README.md's cine paragraph cites the
+2026-12-16 matched batch. The Use book's `auto_window` sentence
+(`examples/folder-viewer/src/use.html:797`) now says the window is the one a
+pool of one image would give, through the histogram route when the frame
+admits it. The More page is unchanged because its CPU and tier sentences are
+still true.
+**Deviations from the design plan.** None.
+**Notes for future sessions.** The matched batch recorded 27.8 against 32.7
+CPU ms per image at DPR 1 CT/CT and 34.1 against 36.6 at DPR 2, with the
+incumbent at about 19.7. Each render worker still uses about 8 percent of a
+core after playback stops, cause unknown, left for the next tuning round.

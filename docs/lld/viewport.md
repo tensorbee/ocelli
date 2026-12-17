@@ -1,6 +1,6 @@
 # Viewport
 
-**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257, F-300, F-301, F-305, F-323, F-324
+**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257, F-300, F-301, F-305, F-323, F-324, F-325
 **Last updated:** 2026-12-16
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
@@ -654,7 +654,7 @@ sources, both refusing the toggles by name.
 
 ## The stack view's CPU canvas, F-301
 
-`createStackView`'s render worker draws every frame on the CPU raster. Four
+`createStackView`'s render worker draws every frame on the CPU raster. Five
 things here are its.
 
 - **Clear.** `clearCpuCanvas` calls `clearRect` once over the bound
@@ -663,6 +663,13 @@ things here are its.
   the drawn and presented bytes. A later resize or settle therefore draws
   nothing back, and `clearCpuCanvas` never assigns the canvas's `width` or
   `height`. A frame shown afterwards draws again.
+- **Present.** `blit_presented` builds one `Uint8ClampedArray` view over the
+  session's pre-sized presented buffer and one `ImageData` wrapper for each
+  presented frame, calls `putImageData` immediately after the draw, and retains
+  neither. The view is rebuilt from the current `WebAssembly.Memory.buffer`
+  every time, never cached, because a memory growth detaches the previous
+  buffer. It allocates a JS wrapper object, never pixel storage, recorded as
+  deviation D-40.
 - **Readback.** Every presented, resident shown, displayed and resized
   reply for a frame on screen carries a copy of the 96-byte state and the
   display batch it reflects. The view's `imageToCanvas`, `canvasToImage`
@@ -689,6 +696,9 @@ things here are its.
   draws colour as stored under any invert, so the folder viewer's remote
   route, which refuses colour invert by name and never calls it, keeps its
   colour bytes when an earlier MONOCHROME1 frame left the invert set.
+
+The present path retains no `ImageData` and changes neither the readback nor
+the refit rule above.
 
 The stack session is told no photometric interpretation, and `set_invert`
 is absolute, as "Presentation" says. The render worker therefore packs

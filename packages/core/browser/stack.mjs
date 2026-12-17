@@ -398,16 +398,30 @@ async function serve(request, response) {
       let body = await readFile(file);
       if (PROFILE && path === "/render/ocelli_wasm.js") {
         // Time the release glue boundaries without modifying the served WASM.
+        // The presented-frame copy into a retained image is gone. The segment
+        // between the draw and the blit is now the clamped view over the
+        // presented bytes and the ImageData built over it, so those two glue
+        // lines stand in for the old copy marker and the same three numbers
+        // print: draw, the transient ImageData, putImageData.
         const copy = "getObject(arg0).set(getArrayU8FromWasm0(arg1, arg2));";
+        const view = "const ret = new Uint8ClampedArray(getObject(arg0), arg1 >>> 0, arg2 >>> 0);";
+        const image = "const ret = new ImageData(getObject(arg0), arg1 >>> 0, arg2 >>> 0);";
         const blit = "getObject(arg0).putImageData(getObject(arg1), arg2, arg3);";
         const draw = "wasm.publishCpuCanvas(retptr);";
         const resident = "const ret = wasm.show_resident(index, epoch, content, columns, rows);";
         let glue = body.toString();
-        for (const marker of [copy, blit, draw, resident]) assert.equal(glue.split(marker).length, 2);
+        for (const marker of [blit, draw, resident]) assert.equal(glue.split(marker).length, 2);
+        if (glue.split(copy).length === 2) {
+          glue = glue.replace(copy, "copyStart = performance.now(); " + copy + " copyEnd = performance.now();");
+        } else {
+          assert.equal(glue.split(view).length, 2);
+          assert.equal(glue.split(image).length, 2);
+          glue = glue.replace(view, "copyStart = performance.now(); " + view)
+            .replace(image, image + " copyEnd = performance.now();");
+        }
         glue = glue.replace(resident, "const t = performance.now(); " + resident +
           ' console.log("F322-resident", performance.now()-t);')
           .replace(draw, "start = performance.now(); " + draw)
-          .replace(copy, "copyStart = performance.now(); " + copy + " copyEnd = performance.now();")
           .replace(blit, "const b = performance.now(); " + blit +
             ' if (start !== undefined) console.log("F322", copyStart-start, copyEnd-copyStart, performance.now()-b); start = undefined;');
         body = "let start, copyStart, copyEnd;\n" + glue;

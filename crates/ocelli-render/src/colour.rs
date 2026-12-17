@@ -330,6 +330,94 @@ pub(crate) fn preset_rgb(
     Ok(rgb_at(bytes, index))
 }
 
+/// A preset table resolved for one draw, F-325.
+///
+/// [`preset_index`] reads three draw invariants for every pixel: the table's
+/// last index, whether the Grey preset's ramp addresses it, and whether a VOI
+/// LUT sequence's declared range scales the display value first. Resolving
+/// them once leaves the per-pixel step with the address arithmetic and the
+/// table's own bytes. Every expression is the one the per-pixel form used, on
+/// the same inputs, so the bytes cannot move.
+pub(crate) struct PresetAddress<'a> {
+    /// The preset's RGBA8 texels.
+    bytes: &'a [u8],
+    /// The table's last texel index, [`ColourLut::last_index`].
+    last: u32,
+    /// `Some(inverted)` when the Grey preset's 1024-wide ramp addresses it,
+    /// the direction the chain inverts.
+    ramp: Option<bool>,
+    /// `Some(declared_max)` when a VOI LUT sequence scales the display value
+    /// by its declared output range.
+    scale: Option<f32>,
+}
+
+impl<'a> PresetAddress<'a> {
+    /// Resolve one draw's preset address state.
+    ///
+    /// # Errors
+    ///
+    /// [`ColourLutError::Unavailable`] for a palette table.
+    pub(crate) fn new(
+        lut: &'a ColourLut,
+        chain: &LutChain,
+        ramp: bool,
+    ) -> Result<Self, ColourLutError> {
+        let bytes = match &lut.kind {
+            ColourKind::Preset { bytes, .. } => bytes.as_slice(),
+            ColourKind::Palette { .. } => return Err(ColourLutError::Unavailable),
+        };
+        let ramp = if lut.preset_id() == Some(PresetId::Grey) && ramp {
+            Some(chain.inverts())
+        } else {
+            None
+        };
+        // [`voi_lut_display_byte_value`]'s own test, read once.
+        let scale = match chain.voi().lut() {
+            Some(_) => {
+                let (_, declared_max) = chain.voi().output_range();
+                if declared_max.partial_cmp(&0.0) == Some(core::cmp::Ordering::Greater) {
+                    Some(declared_max)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        Ok(Self {
+            bytes,
+            last: lut.last_index(),
+            ramp,
+            scale,
+        })
+    }
+
+    /// One preset texel's RGBA bytes for a display value the chain produced.
+    ///
+    /// [`preset_rgb`]'s address and the bytes [`rgba_from_rgb` in `cpu`]
+    /// writes, read straight from the table's own three bytes. A preset
+    /// texel's channels are exact integers in `0..=255`, and that byte sink
+    /// rounds an exact integer to itself, so the two forms cannot differ. The
+    /// alpha is the opaque byte the sink appends rather than the table's own,
+    /// which is the same value for every preset.
+    pub(crate) fn rgba(&self, display: f32) -> [u8; 4] {
+        let index = match self.ramp {
+            Some(inverted) => reference_ramp_index(display, inverted),
+            None => {
+                let scaled = match self.scale {
+                    Some(declared_max) => display * 255.0 / declared_max,
+                    None => display,
+                };
+                display_index(scaled, self.last)
+            }
+        };
+        let start = usize::try_from(index).unwrap_or(0).saturating_mul(4);
+        let Some(&[red, green, blue]) = self.bytes.get(start..start.saturating_add(3)) else {
+            return [0, 0, 0, 255];
+        };
+        [red, green, blue, 255]
+    }
+}
+
 /// Map [`Colormap`] onto the two preset tables and build that table.
 ///
 /// Palette colour stays [`ColourLutError::Unavailable`], because a preset is
@@ -510,8 +598,73 @@ pub(crate) fn linear_byte_ramp(chain: &LutChain) -> bool {
     linear && floor_is_zero && ceil_is_byte
 }
 
+/// Steps in the 1024-wide ramp [`reference_ramp_index`] addresses.
+const RAMP_STEPS: usize = 1024;
+
+/// The divisor the ramp's step is scaled by.
+const RAMP_DIVISOR: f32 = 1023.0;
+
+/// `2^23`, so an integral ramp step biased by it lands where an `f32`'s low
+/// mantissa bits are the step itself. The bias [`preset_key` in `cpu`] uses,
+/// without the key range's offset: a step is never negative.
+const RAMP_BIAS: f32 = 8_388_608.0;
+
+/// The `f32` bit pattern of [`RAMP_BIAS`].
+const RAMP_BASE_BITS: u32 = 0x4B00_0000;
+
+/// The ramp's 1024 bytes in each direction, computed once.
+///
+/// [`reference_ramp_index`] maps a display value to a step `k` in
+/// `0..1024` and then rounds `k / 1023 * 255` to a byte with
+/// `round_half_even`. That rounding depends only on `k` and the direction, so
+/// the 2048 possible answers are computed here by the same expressions the
+/// per-pixel code used. The lookup returns the identical byte, and the
+/// per-pixel step keeps the division and the clamp that choose `k`.
+///
+/// The table is process wide because it depends on nothing the raster owns,
+/// not even the window: `k` already carries the window's answer.
+struct RampBytes {
+    /// `round_half_even(k / 1023 * 255)` for a rising ramp.
+    rising: [u8; RAMP_STEPS],
+    /// The same for the inverted ramp, `round_half_even((1 - k / 1023) * 255)`.
+    inverted: [u8; RAMP_STEPS],
+}
+
+impl RampBytes {
+    fn get() -> &'static Self {
+        static TABLE: std::sync::LazyLock<RampBytes> = std::sync::LazyLock::new(|| {
+            let mut rising = [0_u8; RAMP_STEPS];
+            let mut inverted = [0_u8; RAMP_STEPS];
+            for (step, (up, down)) in rising.iter_mut().zip(inverted.iter_mut()).enumerate() {
+                let bin = f32_from_u32(u32::try_from(step).unwrap_or(0)) / RAMP_DIVISOR;
+                *up = ramp_byte(bin);
+                *down = ramp_byte(1.0 - bin);
+            }
+            RampBytes { rising, inverted }
+        });
+        &TABLE
+    }
+}
+
+/// The byte [`reference_ramp_index`] stored for one ramp sample.
+///
+/// `round_half_even` already returned a whole number in 0 to 255. Reading
+/// that integer replaces a walk over every byte code.
+fn ramp_byte(sample: f32) -> u8 {
+    let rounded = round_half_even(sample * 255.0);
+    match exact_f32_integer(rounded) {
+        Ok(integer) => u8::try_from(integer.magnitude).unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
 /// Byte stored by the 1024-wide ramp. `inverted` complements the table entry,
 /// which is how the reference inverts `MONOCHROME1` without a second formula.
+///
+/// The address is the step `floor(coord * 1024)` in `0..1024`, biased so its
+/// mantissa bits are the step. The byte itself is a lookup in [`RampBytes`],
+/// which holds every step's rounding, so this function adds no arithmetic the
+/// per-pixel path did not already perform.
 fn reference_ramp_index(display: f32, inverted: bool) -> u32 {
     if !display.is_finite() {
         return 0;
@@ -531,16 +684,17 @@ fn reference_ramp_index(display: f32, inverted: bool) -> u32 {
     } else if coord > 1.0 - half {
         coord = 1.0 - half;
     }
-    let bin = (coord * width).floor() / 1023.0;
-    let sample = if inverted { 1.0 - bin } else { bin };
-    // `round_half_even` already returned a whole number in 0 to 255.
-    // Reading that integer replaces a walk over every byte code.
-    let rounded = round_half_even(sample * 255.0);
-    let byte = match exact_f32_integer(rounded) {
-        Ok(integer) => u8::try_from(integer.magnitude).unwrap_or(0),
-        Err(_) => 0,
+    // The step is integral, so the bias is exact and its low mantissa bits
+    // are the step. `coord` is finite, so the bias cannot leave the range.
+    let biased = (coord * width).floor() + RAMP_BIAS;
+    let step = usize::try_from(biased.to_bits().wrapping_sub(RAMP_BASE_BITS)).unwrap_or(0);
+    let table = RampBytes::get();
+    let bytes = if inverted {
+        &table.inverted
+    } else {
+        &table.rising
     };
-    u32::from(byte)
+    u32::from(bytes.get(step).copied().unwrap_or(0))
 }
 
 /// Round half to even. `Uint8ClampedArray` uses that rule when the image
@@ -918,6 +1072,172 @@ mod tests {
             );
             let bytes = [0, 1, 2].map(|index| channel_byte(&destination, index));
             assert_eq!(bytes, expected, "{photometric:?}");
+        }
+    }
+
+    /// The pre-table ramp tail, verbatim.
+    ///
+    /// `reference_ramp_index` now reads a 1024-entry table for the rounding.
+    /// This is the expression that filled it, kept so a sweep can prove the
+    /// lookup returns the same byte for every display value.
+    fn per_pixel_ramp_index(display: f32, inverted: bool) -> u32 {
+        use ocelli_core::exact_f32_integer;
+
+        if !display.is_finite() {
+            return 0;
+        }
+        let rising = if inverted { 255.0 - display } else { display };
+        if !rising.is_finite() || rising <= 0.0 {
+            return if inverted { 255 } else { 0 };
+        }
+        if rising >= 255.0 {
+            return if inverted { 0 } else { 255 };
+        }
+        let width = 1024.0_f32;
+        let half = 0.5 / width;
+        let mut coord = rising / 255.0;
+        if coord < half {
+            coord = half;
+        } else if coord > 1.0 - half {
+            coord = 1.0 - half;
+        }
+        let bin = (coord * width).floor() / 1023.0;
+        let sample = if inverted { 1.0 - bin } else { bin };
+        let rounded = super::round_half_even(sample * 255.0);
+        let byte = match exact_f32_integer(rounded) {
+            Ok(integer) => u8::try_from(integer.magnitude).unwrap_or(0),
+            Err(_) => 0,
+        };
+        u32::from(byte)
+    }
+
+    #[test]
+    fn the_ramp_table_holds_every_byte_the_per_pixel_formula_rounded() {
+        let mut values = vec![
+            0.0_f32,
+            -0.0,
+            -1.0,
+            f32::from_bits(1),
+            f32::from_bits(0x7f7f_ffff),
+            1.0,
+            127.5,
+            254.0,
+            254.999_98,
+            255.0,
+            255.5,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::from_bits(0x7fc0_0000),
+            f32::from_bits(0xffc0_0000),
+        ];
+        // Every step boundary and every tenth of a display code between
+        // them, so the clamp and the floor are both exercised.
+        for step in 0..=1024_u32 {
+            let coord = super::f32_from_u32(step) / 1024.0;
+            values.push(coord * 255.0);
+            values.push(coord * 255.0 + f32::from_bits(1));
+        }
+        for tenth in 0..=2550_u32 {
+            values.push(super::f32_from_u32(tenth) * 0.1);
+        }
+        for inverted in [false, true] {
+            for value in &values {
+                assert_eq!(
+                    super::reference_ramp_index(*value, inverted),
+                    per_pixel_ramp_index(*value, inverted),
+                    "{value} inverted {inverted}"
+                );
+            }
+        }
+    }
+
+    /// The byte sink's answer for one preset texel, the form
+    /// [`super::PresetAddress::rgba`] replaced.
+    fn table_rgba(
+        lut: &super::ColourLut,
+        chain: &ocelli_pixel::LutChain,
+        display: f32,
+        ramp: bool,
+    ) -> [u8; 4] {
+        let rgb = super::preset_rgb(lut, chain, display, ramp);
+        let Ok(rgb) = rgb else {
+            unreachable!("a preset table is always available");
+        };
+        let channel = |value: f32| {
+            let byte = super::byte_from_channel(value);
+            assert!(byte.is_some(), "a preset channel is an exact byte: {value}");
+            byte.unwrap_or(u8::MAX)
+        };
+        [channel(rgb.r), channel(rgb.g), channel(rgb.b), 255]
+    }
+
+    #[test]
+    fn the_resolved_preset_address_keeps_the_table_bytes() {
+        use ocelli_pixel::{PhotometricInterpretation, VoiFunction};
+
+        let mut displays = vec![
+            -1.0_f32,
+            -0.0,
+            0.0,
+            f32::from_bits(1),
+            1.0,
+            127.5,
+            254.5,
+            255.0,
+            300.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::from_bits(0x7fc0_0000),
+        ];
+        for tenth in 0..=2560_u32 {
+            displays.push(super::f32_from_u32(tenth) * 0.1);
+        }
+        let window = window_chain(VoiFunction::Linear, PhotometricInterpretation::Monochrome2);
+        let exact = window_chain(
+            VoiFunction::LinearExact,
+            PhotometricInterpretation::Monochrome1,
+        );
+        // A VOI LUT sequence, whose declared range scales the display value
+        // before the address. The 16-bit item declares 0 to 65,535.
+        let item = ocelli_pixel::LutDescriptor::new(3, 0, 16, vec![0.0, 1024.0, 65_535.0]);
+        let modality = ocelli_pixel::ModalityTransform::new(None, Some(1.0), Some(0.0));
+        let (Ok(item), Ok(modality)) = (item, modality) else {
+            unreachable!("a legal 16-bit item and the identity rescale");
+        };
+        let voi =
+            ocelli_pixel::VoiTransform::new(Some(item), &[], &[], 0, VoiFunction::Linear, 0.0, 1.0);
+        let Ok(voi) = voi else {
+            unreachable!("an item is always a stage 2");
+        };
+        let sequence = ocelli_pixel::LutChain::new(
+            modality,
+            voi,
+            PhotometricInterpretation::Monochrome2,
+            ocelli_pixel::PresentationLutEvidence::Absent,
+        );
+        let Ok(sequence) = sequence else {
+            unreachable!("a monochrome chain");
+        };
+        for lut_id in [super::PresetId::Grey, super::PresetId::Stops] {
+            let lut = super::ColourLut::preset(lut_id, PhotometricInterpretation::Monochrome2);
+            let Ok(lut) = lut else {
+                unreachable!("both presets are available");
+            };
+            for chain in [&window, &exact, &sequence] {
+                for ramp in [false, true] {
+                    let address = super::PresetAddress::new(&lut, chain, ramp);
+                    let Ok(address) = address else {
+                        unreachable!("a preset table is always available");
+                    };
+                    for display in &displays {
+                        assert_eq!(
+                            address.rgba(*display),
+                            table_rgba(&lut, chain, *display, ramp),
+                            "{lut_id:?} ramp {ramp} display {display}"
+                        );
+                    }
+                }
+            }
         }
     }
 

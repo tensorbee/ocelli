@@ -1,13 +1,24 @@
 //! Modality and VOI LUT stages from DICOM PS3.3 C.11.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use glam::Vec2;
 use ocelli_core::{Display, Modality, Stored};
 
 /// Clones of [`LutDescriptor`]. Each one copies both owned buffers.
 static LUT_DESCRIPTOR_CLONES: AtomicUsize = AtomicUsize::new(0);
+
+/// Source of every [`LutDescriptor`]'s unique identity.
+///
+/// The counter never wraps in practice, and a value taken from it is never
+/// handed out twice, so a freed descriptor's identity cannot be reused by a
+/// later one even when its buffers land on the same address.
+static NEXT_LUT_IDENTITY: AtomicU64 = AtomicU64::new(1);
+
+fn next_lut_identity() -> u64 {
+    NEXT_LUT_IDENTITY.fetch_add(1, Ordering::Relaxed)
+}
 
 /// How many [`LutDescriptor`] values have been cloned.
 ///
@@ -24,8 +35,14 @@ use crate::{
 };
 
 /// Validated LUT Descriptor and its setup-time-owned LUT Data.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub struct LutDescriptor {
+    /// A process-wide unique identity, never reused.
+    ///
+    /// It is not part of value equality. It exists so a cache can name this
+    /// descriptor without copying its data and without depending on a buffer
+    /// address that the allocator may hand to another descriptor.
+    id: u64,
     inputs: Vec<f32>,
     values: Vec<f32>,
     bits_per_entry: u8,
@@ -42,10 +59,28 @@ pub struct LutDescriptor {
     first_mapped_input: i32,
 }
 
+/// Value equality, which deliberately ignores [`LutDescriptor::identity`].
+///
+/// Two descriptors with the same data and descriptor fields are equal even
+/// though their identities differ. The identity names a cache entry, and a
+/// clone takes a fresh one so a cache keyed on it treats the clone as a new
+/// input and rebuilds rather than serving the original's entries.
+impl PartialEq for LutDescriptor {
+    fn eq(&self, other: &Self) -> bool {
+        self.inputs == other.inputs
+            && self.values == other.values
+            && self.bits_per_entry == other.bits_per_entry
+            && self.declared_entry_count == other.declared_entry_count
+            && self.largest_representable_value == other.largest_representable_value
+            && self.first_mapped_input == other.first_mapped_input
+    }
+}
+
 impl Clone for LutDescriptor {
     fn clone(&self) -> Self {
         LUT_DESCRIPTOR_CLONES.fetch_add(1, Ordering::Relaxed);
         Self {
+            id: next_lut_identity(),
             inputs: self.inputs.clone(),
             values: self.values.clone(),
             bits_per_entry: self.bits_per_entry,
@@ -107,6 +142,7 @@ impl LutDescriptor {
             input += 1.0;
         }
         Ok(Self {
+            id: next_lut_identity(),
             inputs,
             values,
             bits_per_entry,
@@ -114,6 +150,17 @@ impl LutDescriptor {
             largest_representable_value: largest_value,
             first_mapped_input,
         })
+    }
+
+    /// This descriptor's unique identity.
+    ///
+    /// A process-wide counter assigned it when the descriptor was built, and
+    /// no later descriptor, including a clone, ever receives the same value.
+    /// A cache can therefore name a LUT without copying its data and without
+    /// relying on a buffer address, which the allocator may reuse.
+    #[must_use]
+    pub const fn identity(&self) -> u64 {
+        self.id
     }
 
     /// Bits per LUT entry from the descriptor.

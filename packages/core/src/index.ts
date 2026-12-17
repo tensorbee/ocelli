@@ -42,6 +42,7 @@ export type {
   DicomwebResponseSink,
   FrameMessage,
   HandoffMeta,
+  SampleFormat,
   SessionBulkExports,
   WasmMemory,
   StackFrameKey,

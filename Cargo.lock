@@ -1261,6 +1261,7 @@ dependencies = [
 name = "ocelli-core"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "glam",
  "proptest",
  "thiserror",
@@ -1446,6 +1447,7 @@ dependencies = [
  "pollster",
  "serde",
  "serde_json",
+ "sha2",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

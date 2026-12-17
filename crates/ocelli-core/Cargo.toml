@@ -20,6 +20,8 @@ glam = { workspace = true }
 # because Cargo ignores `default-features = false` written here when the
 # workspace entry does not set it.
 thiserror = { workspace = true }
+# Safe byte views of `Stored` for the little-endian wire form.
+bytemuck = { workspace = true }
 
 [dev-dependencies]
 # HLD section 25's round-trip listing is written against proptest.

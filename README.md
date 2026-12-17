@@ -153,9 +153,15 @@ frame. Neither blanks the frame on screen.
 
 For cine, prefetch the next four frames. A show for an in-flight
 prefetch waits for that frame. On one Linux workstation the packaged
-viewer sustained 29.9 to 30 fps per view on synthetic CT/CT and CT/PT
-stacks at DPR 2. See the [dual-view measurements](docs/lld/benchmarks.md#s531-measurements)
-for the workload and equal-resolution comparison with Cornerstone.
+viewer sustained 30 fps per view on synthetic CT/CT and CT/PT stacks at
+DPR 2. The 2026-12-16 matched batch recorded 27.77 CPU ms per image at DPR 1
+CT/CT and 34.14 at DPR 2, against 32.72 and 36.64 before the promotion. The
+batch checks the opening frame against the reference, and the Rust and
+`cpu-canvas.mjs` tests prove byte identity for the promoted paths. The same
+batch recorded the legacy trial, Cornerstone 2.6.1, at 19.6 to 20.1 and 19.7
+ms. See the
+[dual-view measurements](docs/lld/benchmarks.md#f-325-matched-batch-2026-12-16)
+for the workload and the equal-resolution comparison.
 
 To draw your own shapes over a stack view, read its pixel map, which says
 where the drawn image sits in the element, and redraw when `onView` calls

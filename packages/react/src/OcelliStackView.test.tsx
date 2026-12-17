@@ -11,7 +11,14 @@
  */
 import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { StackDecodePool, StackDisplay, StackEntry, StackPixelMap, StackView } from "@ocelli/core";
+import type {
+  StackDecodePool,
+  StackDisplay,
+  StackEntry,
+  StackPixelMap,
+  StackView,
+  StackWindow,
+} from "@ocelli/core";
 
 interface Recorded {
   readonly calls: string[];
@@ -280,5 +287,166 @@ describe("F-305 review pass 1, S1: a className that positions the view wins", ()
     expect(outer.style.position).toBe("");
     expect(outer.contains(made[0]?.host as HTMLElement)).toBe(true);
     parent.remove();
+  });
+});
+
+/** F-325. A stack whose entries and display can be mutated where they stand. */
+interface MutableEntry {
+  url: string;
+  frame: number;
+}
+interface MutableDisplay {
+  window: StackWindow | null;
+  invert: boolean;
+  zoom: number;
+  pan: { x: number; y: number };
+}
+
+const mutableEntries = (): MutableEntry[] => [
+  { url: "http://ocelli.test/0.dcm", frame: 0 },
+  { url: "http://ocelli.test/1.dcm", frame: 0 },
+];
+const mutableDisplay = (zoom = 1): MutableDisplay => ({
+  window: null,
+  invert: false,
+  zoom,
+  pan: { x: 0, y: 0 },
+});
+
+describe("F-325, the per-render key", () => {
+  it("records the setStack and show calls across same, equal, changed and mutated entries", async () => {
+    const held = mutableEntries();
+    const view = render(<OcelliStackView pool={pool} entries={held} index={0} display={display()} />);
+    await act(async () => undefined);
+    const calls = made[0]?.calls ?? [];
+    expect(calls).toEqual(["setDisplay 1", "setStack 2", "show 0"]);
+
+    // The same array with a new index: show only.
+    view.rerender(<OcelliStackView pool={pool} entries={held} index={1} display={display()} />);
+    await act(async () => undefined);
+    expect(calls.slice(3)).toEqual(["show 1"]);
+
+    // The same array and index again: nothing.
+    view.rerender(<OcelliStackView pool={pool} entries={held} index={1} display={display()} />);
+    await act(async () => undefined);
+    expect(calls.slice(4)).toEqual([]);
+
+    // A new array with equal contents: nothing.
+    view.rerender(<OcelliStackView pool={pool} entries={mutableEntries()} index={1} display={display()} />);
+    await act(async () => undefined);
+    expect(calls.slice(4)).toEqual([]);
+
+    // The same array mutated in place, order swapped: the stack and the show.
+    held.reverse();
+    view.rerender(<OcelliStackView pool={pool} entries={held} index={1} display={display()} />);
+    await act(async () => undefined);
+    expect(calls.slice(4)).toEqual(["setStack 2", "show 1"]);
+
+    // The same array mutated in place, one frame changed: the stack and the show.
+    const first = held[0];
+    if (first === undefined) throw new Error("the fixture has no first entry");
+    first.frame = 3;
+    view.rerender(<OcelliStackView pool={pool} entries={held} index={1} display={display()} />);
+    await act(async () => undefined);
+    expect(calls.slice(6)).toEqual(["setStack 2", "show 1"]);
+
+    // A new array with changed contents: the stack and the show.
+    view.rerender(<OcelliStackView pool={pool} entries={mutableEntries().slice(0, 1)} index={0} display={display()} />);
+    await act(async () => undefined);
+    expect(calls.slice(8)).toEqual(["setStack 1", "show 0"]);
+  });
+
+  it("records the setDisplay calls across same, equal and mutated displays", async () => {
+    const held = mutableDisplay();
+    const view = render(<OcelliStackView pool={pool} entries={entries()} index={0} display={held} />);
+    await act(async () => undefined);
+    const calls = made[0]?.calls ?? [];
+    expect(calls).toEqual(["setDisplay 1", "setStack 2", "show 0"]);
+
+    // The same display with a new index: show only.
+    view.rerender(<OcelliStackView pool={pool} entries={entries()} index={1} display={held} />);
+    await act(async () => undefined);
+    expect(calls.slice(3)).toEqual(["show 1"]);
+
+    // A new display with equal contents: nothing.
+    view.rerender(<OcelliStackView pool={pool} entries={entries()} index={1} display={mutableDisplay()} />);
+    await act(async () => undefined);
+    expect(calls.slice(4)).toEqual([]);
+
+    // The same display mutated in place, zoom changed: setDisplay only.
+    held.zoom = 2;
+    view.rerender(<OcelliStackView pool={pool} entries={entries()} index={1} display={held} />);
+    await act(async () => undefined);
+    expect(calls.slice(4)).toEqual(["setDisplay 2"]);
+
+    // The same display mutated in place, pan changed: setDisplay only.
+    held.pan.x = 5;
+    view.rerender(<OcelliStackView pool={pool} entries={entries()} index={1} display={held} />);
+    await act(async () => undefined);
+    expect(calls.slice(5)).toEqual(["setDisplay 2"]);
+
+    // The same display mutated in place, window set: setDisplay only.
+    held.window = { center: 20, width: 40 };
+    view.rerender(<OcelliStackView pool={pool} entries={entries()} index={1} display={held} />);
+    await act(async () => undefined);
+    expect(calls.slice(6)).toEqual(["setDisplay 2"]);
+  });
+
+  it("forwards an entry that gains an unknown own key in place", async () => {
+    const held = mutableEntries().slice(0, 1);
+    const view = render(<OcelliStackView pool={pool} entries={held} index={0} display={display()} />);
+    await act(async () => undefined);
+    const calls = made[0]?.calls ?? [];
+    expect(calls).toEqual(["setDisplay 1", "setStack 1", "show 0"]);
+
+    const only = held[0];
+    if (only === undefined) throw new Error("the fixture has no entry");
+    Object.defineProperty(only, "typo", { value: undefined });
+    view.rerender(<OcelliStackView pool={pool} entries={held} index={0} display={display()} />);
+    await act(async () => undefined);
+    expect(calls.slice(3)).toEqual(["setStack 1", "show 0"]);
+  });
+
+  it("forwards a display, window or pan that gains an unknown own key in place", async () => {
+    // Each in-place typo must reach the core setter, which refuses it. Each
+    // case starts from a valid display, because a key that is already invalid
+    // does not change when a second typo lands.
+    for (const name of ["display", "window", "pan"] as const) {
+      const held: MutableDisplay = { ...mutableDisplay(), window: { center: 20, width: 40 } };
+      const view = render(<OcelliStackView pool={pool} entries={entries()} index={0} display={held} />);
+      await act(async () => undefined);
+      const calls = made[made.length - 1]?.calls ?? [];
+      expect(calls, name).toEqual(["setDisplay 1", "setStack 2", "show 0"]);
+
+      const target = name === "display" ? held : name === "window" ? held.window : held.pan;
+      if (target === null) throw new Error("the fixture has no window");
+      Object.defineProperty(target, "typo", { value: undefined });
+      view.rerender(<OcelliStackView pool={pool} entries={entries()} index={0} display={held} />);
+      await act(async () => undefined);
+      expect(calls.slice(3), name).toEqual(["setDisplay 1"]);
+      view.unmount();
+    }
+  });
+
+  it("does not serialise the stack again on an index-only re-render", async () => {
+    const stack: StackEntry[] = Array.from({ length: 300 }, (_, i) => ({
+      url: `http://ocelli.test/${i}.dcm`,
+      frame: 0,
+    }));
+    // The cine case: the app holds both props and only `index` moves.
+    const held = mutableDisplay();
+    const view = render(<OcelliStackView pool={pool} entries={stack} index={0} display={held} />);
+    await act(async () => undefined);
+    expect(made[0]?.calls).toEqual(["setDisplay 1", "setStack 300", "show 0"]);
+
+    const stringify = vi.spyOn(JSON, "stringify");
+    try {
+      view.rerender(<OcelliStackView pool={pool} entries={stack} index={1} display={held} />);
+      await act(async () => undefined);
+      expect(made[0]?.calls.slice(3)).toEqual(["show 1"]);
+      expect(stringify).not.toHaveBeenCalled();
+    } finally {
+      stringify.mockRestore();
+    }
   });
 });

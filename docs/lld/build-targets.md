@@ -1,7 +1,7 @@
 # Build targets
 
-**F-IDs that contributed:** F-002, F-004, F-005, F-007, F-008, F-016, F-017, F-021, F-022, F-023, F-026, F-039, F-050, F-101, F-X003, F-X008, F-110, F-198, F-233, F-231, F-239, F-240, F-238, F-244, F-268, F-266, F-245, F-204, F-281, F-247, F-202, F-241, F-242, F-249, F-265, F-260, F-259, F-310
-**Last updated:** 2026-12-10
+**F-IDs that contributed:** F-002, F-004, F-005, F-007, F-008, F-016, F-017, F-021, F-022, F-023, F-026, F-039, F-050, F-101, F-X003, F-X008, F-110, F-198, F-233, F-231, F-239, F-240, F-238, F-244, F-268, F-266, F-245, F-204, F-281, F-247, F-202, F-241, F-242, F-249, F-265, F-260, F-259, F-310, F-325
+**Last updated:** 2026-12-16
 
 The wasm build pipeline, the size budget, and the invariants that keep the
 core target-agnostic. This describes what the code does today.
@@ -674,6 +674,17 @@ because `pixel`'s match on the attached `Option` is reachable through
 `map_into` whatever a caller attaches, and the field's lifecycle ships with
 `ColorTransform`'s own.
 
+F-325 measured both modules on 2026-12-16 with
+`python scripts/pin_and_size_check.py --with-size`: render 2,308,077 bytes
+against the 2,317,649 byte ceiling, decode 2,580,037 against 2,685,820, and
+decode gzip 1,107,357 against 1,154,829. Neither size record changed and
+`--accept-size` was not run. `Cargo.toml` adds
+`[profile.release.package.ocelli-render] opt-level = "s"` and
+`[profile.release.package.ocelli-pixel] opt-level = 3` beside the workspace
+`opt-level = "z"`, so the two crates the CPU raster spends its time in are built
+for size and speed respectively, and both modules stay inside the recorded
+ceilings.
+
 ### The other half of A4, cold start
 
 A4 names two figures and the paragraphs above are only the first. **Cold start
@@ -833,7 +844,10 @@ because the alternative is shipping an override nobody can observe. See
 
 F-239 AC29 and F-240 AC13 use the release wasm gate, with the shipping
 `opt-level = "z"`, fat LTO, one codegen unit, abort and stripping profile.
-All three actual gates returned 0. Neither size budget changed.
+All three actual gates returned 0. Neither size budget changed. F-325 keeps that
+shipping profile and adds `[profile.release.package.ocelli-render] opt-level =
+"s"` and `[profile.release.package.ocelli-pixel] opt-level = 3`. Both size
+records remain unchanged.
 
 | Source | Render bytes | Gzip bytes, mtime 0 | Decode bytes | Decode gzip bytes |
 |---|---:|---:|---:|---:|

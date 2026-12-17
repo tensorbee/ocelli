@@ -811,6 +811,42 @@ describe("AC17, one view's fit, resize, clear and destroy reach nothing of anoth
   });
 });
 
+describe("F-325 S2, the first show warms the stock decode pool once", () => {
+  // The stock factory is the only one that warms. The pool starts both slots
+  // for an explicit count, and slot 0's instance is warmed on the first show
+  // and never again, so a later show posts no second warm.
+  function stockPool(): { pool: StackDecodePool; decode: FakeWorker[] } {
+    const decode: FakeWorker[] = [];
+    vi.stubGlobal("Worker", function () {
+      const worker = new FakeWorker();
+      decode.push(worker);
+      return worker;
+    });
+    const pool = openStackDecodePool(
+      {},
+      {
+        modules: { render: "http://ocelli.test/render.js", decode: "http://ocelli.test/decode.js" },
+        decodeWorkers: 2,
+      },
+    );
+    return { pool, decode };
+  }
+
+  it("posts warm once to slot 0 on the first show, and nothing on a second show", async () => {
+    const shared = stockPool();
+    const w = await world(shared);
+    expect(shared.decode.flatMap((worker) => worker.sent("warm"))).toHaveLength(0);
+    void w.view.show(0);
+    await settle();
+    expect(shared.decode.flatMap((worker) => worker.sent("warm"))).toHaveLength(1);
+    expect(shared.decode[0]?.sent("warm")).toHaveLength(1);
+    expect(shared.decode[1]?.sent("warm")).toHaveLength(0);
+    void w.view.show(1);
+    await settle();
+    expect(shared.decode.flatMap((worker) => worker.sent("warm"))).toHaveLength(1);
+  });
+});
+
 describe("AC21, events", () => {
   it("one drained batch dispatches one frame.presented per presented event on the host", async () => {
     const w = await world();

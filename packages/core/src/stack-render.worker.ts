@@ -34,7 +34,13 @@
  * ## Decode worker to this worker, on a connected port
  *
  *   frame { kind, id, generation, index, epoch, frameId, buffer, meta, facts,
- *           aspect, voiLut?, mask?, prefetch? }
+ *           aspect, sampleFormat, voiLut?, mask?, prefetch? }
+ *
+ * F-325. `sampleFormat` names `buffer`'s wire form, `"f32"` or `"u16"`, and
+ * `meta.bytes` is that wire's length. A u16 frame is committed through the
+ * session's u16 exports and cached from its own words. Its length must be
+ * exactly `columns * rows * samplesPerPixel * 2`, read from the facts
+ * record's f32 length, and the form is never inferred from the length.
  *
  * The pool posts a `request` here for each of the view's requests before it
  * posts the request to a decode worker, with a generation that only grows
@@ -48,7 +54,7 @@
  * or a duplicate frame, changes nothing. A resident `show` supersedes every
  * request known so far. The viewport is then selected at the requested
  * index only, and the frame commits at that stack position through
- * `commit_cached_frame`. A `connect` naming a `slot` replaces that slot's
+ * `commit_cached_frame`, or `commit_cached_frame_u16` for a u16 frame. A `connect` naming a `slot` replaces that slot's
  * port, closing it, when the pool started a decode worker in a trapped
  * one's place. The frame's own stage 2 then follows the
  * session's rule, F-300 decision 6: the session drops any installed VOI LUT
@@ -145,6 +151,7 @@ import {
   type BulkSink,
   type DisplayAspectRecord,
   type HandoffMeta,
+  type SampleFormat,
   type SessionBulkExports,
   type SessionStackExports,
   type StackFrameKey,
@@ -199,6 +206,17 @@ interface RenderGlue {
     epoch: number,
     content: bigint,
   ): number;
+  /** F-325. The same commit when the wire is u16 samples. */
+  commit_cached_frame_u16(
+    ticket: number,
+    len: number,
+    viewport: number,
+    columns: number,
+    rows: number,
+    index: number,
+    epoch: number,
+    content: bigint,
+  ): number;
   configure_stack(ticket: number, len: number): number;
   apply_commands(ticket: number, len: number): number;
   apply_frame_commands_with_aspect(
@@ -223,6 +241,17 @@ interface RenderGlue {
   accept_voi_lut(ticket: number, len: number, enable: number, index: number, epoch: number, content: bigint): number;
   drain_events(): Uint8Array;
   cache_frame(
+    ticket: number,
+    len: number,
+    viewport: number,
+    columns: number,
+    rows: number,
+    index: number,
+    epoch: number,
+    content: bigint,
+  ): number;
+  /** F-325. The same cache-only accept when the wire is u16 samples. */
+  cache_frame_u16(
     ticket: number,
     len: number,
     viewport: number,
@@ -366,6 +395,7 @@ function bulkExports(): SessionBulkExports & SessionStackExports {
     commit_frame: (...args) => call("commit_frame")(...args),
     commit_selected_frame: (...args) => call("commit_selected_frame")(...args),
     commit_cached_frame: (...args) => call("commit_cached_frame")(...args),
+    commit_cached_frame_u16: (...args) => call("commit_cached_frame_u16")(...args),
     configure_stack: (ticket: number, len: number) => call("configure_stack")(ticket, len),
   };
 }
@@ -638,6 +668,41 @@ function exactKeys(data: Record<string, unknown>, keys: readonly string[], optio
   }
 }
 
+/**
+ * F-325. The wire form a frame message names, checked.
+ *
+ * The form is never inferred from the buffer's length: a length that is half
+ * the facts record's f32 length proves nothing about the words, so a missing
+ * or foreign value refuses the frame rather than guessing.
+ */
+function sampleFormatOf(value: unknown): SampleFormat {
+  if (value !== "f32" && value !== "u16") throw new FrameRefused("attribute");
+  return value;
+}
+
+/**
+ * F-325. The wire length `format` must carry for `record`.
+ *
+ * `readFrameFactsRecord` already proved `record.sampleLen` is
+ * `columns * rows` times four or twelve, so a u16 frame's expectation is
+ * exactly `columns * rows * samplesPerPixel * 2`: halving is exact because
+ * both admitted f32 lengths are multiples of four. The session repeats the
+ * rule with `u64` products, so a length that slips past this one is still
+ * refused there.
+ *
+ * Beside the length there is nothing to check per sample. Every `u16` is an
+ * exact unsigned integer in `0..=65535`, which is the whole range
+ * `compact_word` admits, so a wire that is the right length is one
+ * `new_compact` would have compacted itself and the entry takes the words
+ * as they are. A f32 frame keeps its own eligibility pass, since a stored
+ * sample may be signed or fractional. So the only claim a u16 frame can
+ * break is the extent's, and that is what this rule and the session's shape
+ * check refuse.
+ */
+function expectedWireBytes(record: FrameFactsRecord, format: SampleFormat): number {
+  return format === "u16" ? record.sampleLen / 2 : record.sampleLen;
+}
+
 /** The forwarded display aspect record, checked as the folder viewer does. */
 function aspectOf(value: unknown, frame: number): DisplayAspectRecord {
   const keys = ["rowStep", "columnStep", "source", "status", "sourceFrame", "duplicates"];
@@ -671,7 +736,7 @@ function commitFrame(portId: number, data: unknown): void {
   if (message.kind !== "frame") throw new OcelliError("InvalidOptions", "render port message is not a frame");
   exactKeys(
     message,
-    ["kind", "id", "generation", "index", "epoch", "frameId", "buffer", "meta", "facts", "aspect"],
+    ["kind", "id", "generation", "index", "epoch", "frameId", "buffer", "meta", "facts", "aspect", "sampleFormat"],
     ["voiLut", "mask", "prefetch"],
   );
   const id = u32Of(message.id, "id");
@@ -707,11 +772,12 @@ function commitFrame(portId: number, data: unknown): void {
     }
     const record = readFrameFactsRecord(message.facts);
     const meta = message.meta as HandoffMeta | null;
+    const format = sampleFormatOf(message.sampleFormat);
     if (
       record === null ||
       meta === null ||
       typeof meta !== "object" ||
-      meta.bytes !== record.sampleLen ||
+      meta.bytes !== expectedWireBytes(record, format) ||
       meta.bytes !== message.buffer.byteLength
     ) {
       throw new FrameRefused("attribute");
@@ -733,7 +799,7 @@ function commitFrame(portId: number, data: unknown): void {
     select(index);
     const sink = bulkSink;
     if (sink === null) throw new OcelliError("CoreLoadFailed", "the render module is not loaded");
-    acceptTransferredFrame(loaded(), sink, message.buffer, meta, {
+    acceptTransferredFrame(loaded(), sink, message.buffer, { ...meta, sampleFormat: format }, {
       viewport: VIEWPORT_ID,
       columns: facts.columns,
       rows: facts.rows,
@@ -799,11 +865,12 @@ function cacheFrame(message: Record<string, unknown>, id: number, index: number,
     }
     const record = readFrameFactsRecord(message.facts);
     const meta = message.meta as HandoffMeta | null;
+    const format = sampleFormatOf(message.sampleFormat);
     if (
       record === null ||
       meta === null ||
       typeof meta !== "object" ||
-      meta.bytes !== record.sampleLen ||
+      meta.bytes !== expectedWireBytes(record, format) ||
       meta.bytes !== message.buffer.byteLength
     ) {
       throw new FrameRefused("attribute");
@@ -821,7 +888,9 @@ function cacheFrame(message: Record<string, unknown>, id: number, index: number,
     }
     const { facts } = record;
     const code = acceptWire(message.buffer, (ticket, len) =>
-      call("cache_frame")(ticket, len, VIEWPORT_ID, facts.columns, facts.rows, index, epoch, facts.content),
+      format === "u16"
+        ? call("cache_frame_u16")(ticket, len, VIEWPORT_ID, facts.columns, facts.rows, index, epoch, facts.content)
+        : call("cache_frame")(ticket, len, VIEWPORT_ID, facts.columns, facts.rows, index, epoch, facts.content),
     );
     if (code !== 1) throw new FrameRefused("cache");
     kept.set(index, {

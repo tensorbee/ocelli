@@ -201,6 +201,35 @@ impl View {
         self.fit_scale * self.zoom
     }
 
+    /// Every camera field as its bits, for a caller's cache key.
+    ///
+    /// The display map is a pure function of these fields and the grid, so
+    /// two views with the same key produce the same map for the same grid.
+    /// Bits and not values. `-0.0` and `0.0` stay apart, and two NaNs with
+    /// different payloads stay apart, so a cache keyed on this can only
+    /// rebuild more often and never serve a map another view built. Value
+    /// equality would instead merge `-0.0` with `0.0` and report every NaN
+    /// unequal to itself, including a NaN compared with the same bits.
+    #[must_use]
+    pub fn cache_key(&self) -> [u64; 14] {
+        [
+            self.pan_x.to_bits(),
+            self.pan_y.to_bits(),
+            self.zoom.to_bits(),
+            self.radians.to_bits(),
+            u64::from(self.flip_horizontal),
+            u64::from(self.flip_vertical),
+            self.column_mm.to_bits(),
+            self.row_mm.to_bits(),
+            self.shift_col.to_bits(),
+            self.shift_row.to_bits(),
+            u64::from(self.fitted),
+            self.anchor_x.to_bits(),
+            self.anchor_y.to_bits(),
+            self.fit_scale.to_bits(),
+        ]
+    }
+
     /// Top-left of the displayed bounds, in canvas pixels.
     #[must_use]
     pub fn offset(&self, columns: u32, rows: u32) -> (f64, f64) {

@@ -407,10 +407,11 @@ impl Budgeted for DecodedFrame {
 /// [`Budgeted::bytes`] charges it, so the budget sees the mask's own bytes
 /// beside the samples it belongs to.
 #[derive(Clone, Debug)]
-pub struct CommittedFrame {
+pub struct CommittedFrame<S = Vec<Stored>> {
     columns: u32,
     rows: u32,
-    samples: Vec<Stored>,
+    samples: S,
+    sample_count: usize,
     /// The mask held by reference count: the one accepted mask the session
     /// and the raster also hold, F-247's review pass 1 ruling. The charge
     /// below is that one holding.
@@ -422,21 +423,7 @@ pub struct CommittedFrame {
     voi_lut: Option<Rc<LutDescriptor>>,
 }
 
-impl CommittedFrame {
-    /// Assemble one committed frame from its extent and its samples.
-    ///
-    /// The commit carries no mask: one arrives only through
-    /// [`Self::set_mask`], after the session validates it.
-    pub fn new(columns: u32, rows: u32, samples: Vec<Stored>) -> Self {
-        Self {
-            columns,
-            rows,
-            samples,
-            mask: None,
-            voi_lut: None,
-        }
-    }
-
+impl<S> CommittedFrame<S> {
     /// The columns the commit named.
     #[must_use]
     pub const fn columns(&self) -> u32 {
@@ -447,11 +434,6 @@ impl CommittedFrame {
     #[must_use]
     pub const fn rows(&self) -> u32 {
         self.rows
-    }
-
-    /// The stored samples.
-    pub fn samples(&self) -> &[Stored] {
-        &self.samples
     }
 
     /// Attach or clear the frame's presentation mask, F-247.
@@ -496,8 +478,192 @@ impl CommittedFrame {
     }
 }
 
-impl Budgeted for CommittedFrame {
-    /// The size of the sample vector, `size_of::<Stored>()` per sample, plus
+impl CommittedFrame {
+    /// Assemble one committed frame from its extent and its samples.
+    ///
+    /// The commit carries no mask: one arrives only through
+    /// [`Self::set_mask`], after the session validates it.
+    pub fn new(columns: u32, rows: u32, samples: Vec<Stored>) -> Self {
+        let sample_count = samples.len();
+        Self {
+            columns,
+            rows,
+            samples,
+            sample_count,
+            mask: None,
+            voi_lut: None,
+        }
+    }
+
+    /// The stored samples.
+    pub fn samples(&self) -> &[Stored] {
+        &self.samples
+    }
+}
+
+/// One sample's compact word, or `None` when it is not an exact unsigned
+/// integer in `0..=65535`.
+///
+/// The rule is the bit-exact round trip through the `2^23` bias: a value that
+/// survives adding and subtracting the bias unchanged has a mantissa that
+/// encodes its integer, and negative zero is refused because its bit pattern
+/// differs from the positive zero the round trip produces. Every `u16` is
+/// admitted, which is why the compact wire form needs no per-sample check on
+/// the side that accepts it, F-325.
+///
+/// This is the one admission rule in the product. [`CommittedFrame::new_compact`]
+/// applies it to stored samples, and the decode route applies it to the f32
+/// samples it exports, so a frame the decode route sends as u16 words is one
+/// `new_compact` would have compacted itself.
+#[must_use]
+pub fn compact_word(value: f32) -> Option<u16> {
+    let bias = 8_388_608.0_f32;
+    let bias_bits = bias.to_bits();
+    let shifted = value + bias;
+    if (shifted - bias).to_bits() != value.to_bits() {
+        return None;
+    }
+    u16::try_from(shifted.to_bits().wrapping_sub(bias_bits)).ok()
+}
+
+/// A compact resident sample store for committed frames.
+///
+/// [`CompactSamples::Full`] holds the original `Vec<Stored>` byte for byte.
+/// [`CompactSamples::U16`] holds samples that are all exact unsigned
+/// integers in `0..=65535`, decoded back to `Stored(f32::from(v))`.
+///
+/// Each buffer is held by reference count. [`CommittedFrame::samples_shared`]
+/// hands a caller a second handle without copying a sample, and a shown
+/// frame's handle owns its samples, so a cache eviction or a replacement
+/// under the key cannot invalidate a frame already on screen. A clone of the
+/// enum is a reference-count bump, not a sample copy.
+#[derive(Clone, Debug)]
+pub enum CompactSamples {
+    /// The original full-precision samples.
+    Full(Rc<Vec<Stored>>),
+    /// Exact unsigned integer samples in `0..=65535`.
+    U16(Rc<Vec<u16>>),
+}
+
+impl CompactSamples {
+    /// The sample count.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Full(samples) => samples.len(),
+            Self::U16(words) => words.len(),
+        }
+    }
+
+    /// Whether the store holds no sample.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Restore the samples into `output`, reusing its capacity.
+    ///
+    /// On a hit with enough capacity this allocates nothing. `f32::from` of
+    /// an admitted `u16` is the exact value the cache stored, so the restored
+    /// plane and a draw that reads the compact form write the same pixels.
+    pub fn restore_into(&self, output: &mut Vec<Stored>) {
+        output.clear();
+        match self {
+            Self::Full(samples) => output.extend_from_slice(samples),
+            Self::U16(words) => {
+                output.reserve(words.len());
+                output.extend(words.iter().map(|&word| Stored(f32::from(word))));
+            }
+        }
+    }
+}
+
+impl CommittedFrame<CompactSamples> {
+    /// Assemble one committed frame, compacting the samples when every one
+    /// is an exact unsigned integer in `0..=65535`.
+    ///
+    /// The commit carries no mask: one arrives only through
+    /// [`Self::set_mask`], after the session validates it.
+    pub fn new_compact(columns: u32, rows: u32, samples: Vec<Stored>) -> Self {
+        let sample_count = samples.len();
+        // One sample's compact word, or `None` when it is not an exact
+        // unsigned integer in `0..=65535`, the rule [`compact_word`] states.
+        // The compact buffer starts empty and grows only once the first
+        // sample passes, so a frame whose first sample falls back, the common
+        // signed CT and fractional RGB shapes, allocates no `u16` storage at
+        // all. The measured eligible 512 by 512 frame is faster on this lazy
+        // push than on a separate eligibility pass or the old reservation
+        // before the check.
+        let mut compact = Vec::new();
+        let mut exact = true;
+        for stored in &samples {
+            let Some(word) = compact_word(stored.0) else {
+                exact = false;
+                break;
+            };
+            compact.push(word);
+        }
+        let samples = if exact {
+            debug_assert_eq!(compact.len(), sample_count);
+            CompactSamples::U16(Rc::new(compact))
+        } else {
+            CompactSamples::Full(Rc::new(samples))
+        };
+        Self {
+            columns,
+            rows,
+            samples,
+            sample_count,
+            mask: None,
+            voi_lut: None,
+        }
+    }
+
+    /// Restore the samples into `output`, reusing its capacity.
+    ///
+    /// On a hit with enough capacity this allocates nothing.
+    pub fn restore_into(&self, output: &mut Vec<Stored>) {
+        self.samples.restore_into(output);
+    }
+
+    /// Assemble one committed frame from its extent and its u16 words.
+    ///
+    /// The words are already the compact form, and the handle is the
+    /// caller's: a session that displays the same frame hands the display
+    /// and this entry one `Rc`, so the commit allocates nothing beyond the
+    /// words' own buffer and a later eviction or a replacement under the key
+    /// cannot change what the session draws. The caller's length rule is the
+    /// session's shape check: one or three words per extent pixel, the same
+    /// counts `new_compact` admits.
+    ///
+    /// The commit carries no mask: one arrives only through
+    /// [`Self::set_mask`], after the session validates it.
+    pub fn new_u16(columns: u32, rows: u32, words: Rc<Vec<u16>>) -> Self {
+        let sample_count = words.len();
+        Self {
+            columns,
+            rows,
+            samples: CompactSamples::U16(words),
+            sample_count,
+            mask: None,
+            voi_lut: None,
+        }
+    }
+
+    /// The samples by shared handle, the resident show's zero-copy handle.
+    ///
+    /// The handle owns its samples, so the caller may keep it across any
+    /// later cache call, including an eviction or a replacement under the
+    /// frame's key, and still read the frame it was handed. A caller that
+    /// keeps it must drop it to let the samples go.
+    #[must_use]
+    pub fn samples_shared(&self) -> CompactSamples {
+        self.samples.clone()
+    }
+}
+
+impl<S> Budgeted for CommittedFrame<S> {
+    /// The decoded sample charge, `size_of::<Stored>()` per sample, plus
     /// the attached mask's own charge, F-247: the bit-plane capacities
     /// `PresentationMask::heap_bytes` counts, plus the mask descriptor's
     /// actual size, the extent and the two display slots the wire carries.
@@ -507,6 +673,11 @@ impl Budgeted for CommittedFrame {
     /// holding is one `Rc` allocation: the pointed-to descriptor plus its
     /// own strong and weak counters, `2 * size_of::<usize>()` beside the
     /// descriptor, review pass 2, N3.
+    ///
+    /// The shared samples holding's own counters are not charged, so the
+    /// charge stays the sample bytes the browser memory bound pins, `16384`
+    /// per 64 by 64 frame at `packages/core/browser/stack.mjs:1482` and
+    /// `packages/core/browser/stack.mjs:1731`.
     ///
     /// The products saturate at `usize::MAX`, so a sample count no buffer
     /// could hold is a value rather than a panic.
@@ -521,8 +692,7 @@ impl Budgeted for CommittedFrame {
                 .saturating_mul(2 * size_of::<f32>())
                 .saturating_add(size_of::<LutDescriptor>() + 2 * size_of::<usize>())
         });
-        self.samples
-            .len()
+        self.sample_count
             .saturating_mul(core::mem::size_of::<Stored>())
             .saturating_add(mask)
             .saturating_add(voi_lut)
@@ -913,19 +1083,19 @@ impl ImageCache<DecodedFrame> {
 /// Whether a held committed frame answers for `source`: the content id and
 /// both extents match exactly. `get` and `peek` share this predicate so the
 /// two reads cannot diverge, F-324.
-fn committed_answers(held: &HeldValue<CommittedFrame>, source: &CommittedSource) -> bool {
+fn committed_answers<S>(held: &HeldValue<CommittedFrame<S>>, source: &CommittedSource) -> bool {
     held.content == source.content
         && held.value.columns() == source.columns
         && held.value.rows() == source.rows
 }
 
-impl ImageCache<CommittedFrame> {
+impl<S> ImageCache<CommittedFrame<S>> {
     /// Read the committed frame under `key` that answers for `source`.
     pub fn get(
         &mut self,
         key: &FrameKey,
         source: &CommittedSource,
-    ) -> FrameLookup<'_, CommittedFrame> {
+    ) -> FrameLookup<'_, CommittedFrame<S>> {
         self.lookup(key, |held| committed_answers(held, source))
     }
 
@@ -940,7 +1110,7 @@ impl ImageCache<CommittedFrame> {
     /// The answer is exact in all three fields, so a frame from other bytes
     /// or another extent is not returned even though its key is held.
     #[must_use]
-    pub fn peek(&self, key: &FrameKey, source: &CommittedSource) -> Option<&CommittedFrame> {
+    pub fn peek(&self, key: &FrameKey, source: &CommittedSource) -> Option<&CommittedFrame<S>> {
         self.decoded
             .peek(key)
             .and_then(|held| committed_answers(held, source).then_some(&held.value))
@@ -1191,5 +1361,290 @@ mod committed_peek_tests {
                 .and_then(|held| held.samples().first().map(|stored| stored.0)),
             Some(10.0)
         );
+    }
+}
+
+#[cfg(test)]
+mod compact_tests {
+    use super::{Budgeted, CommittedFrame, CompactSamples, Stored};
+    use alloc::rc::Rc;
+    use alloc::vec::Vec;
+
+    #[test]
+    fn u16_roundtrip_all_values() {
+        let mut samples: Vec<Stored> = Vec::new();
+        for v in 0_u16..=u16::MAX {
+            samples.push(Stored(f32::from(v)));
+        }
+        let frame = CommittedFrame::new_compact(256, 256, samples.clone());
+        assert!(matches!(&frame.samples, CompactSamples::U16(_)));
+        let mut out: Vec<Stored> = Vec::new();
+        frame.restore_into(&mut out);
+        assert_eq!(out.len(), samples.len());
+        for (a, b) in out.iter().zip(samples.iter()) {
+            assert_eq!(a.0.to_bits(), b.0.to_bits());
+        }
+        assert_eq!(
+            frame.bytes(),
+            samples.len() * core::mem::size_of::<Stored>()
+        );
+    }
+
+    #[test]
+    fn fallback_preserves_bits_and_order() {
+        let bad = f32::from_bits(0x7f80_0001);
+        let inputs = [Stored(1.0), Stored(bad), Stored(2.0)];
+        let frame = CommittedFrame::new_compact(1, 3, inputs.to_vec());
+        assert!(matches!(&frame.samples, CompactSamples::Full(_)));
+        let mut out: Vec<Stored> = Vec::new();
+        frame.restore_into(&mut out);
+        assert_eq!(out.len(), inputs.len());
+        for (a, b) in out.iter().zip(inputs.iter()) {
+            assert_eq!(a.0.to_bits(), b.0.to_bits());
+        }
+        let probes = [
+            -0.0_f32,
+            -1.0_f32,
+            1.5_f32,
+            f32::NAN,
+            f32::INFINITY,
+            65_536.0_f32,
+            f32::from_bits(1),
+            f32::from_bits(0x7f80_0001),
+        ];
+        for p in probes {
+            let single = [Stored(1.0), Stored(p), Stored(2.0)];
+            let f = CommittedFrame::new_compact(1, 3, single.to_vec());
+            assert!(matches!(&f.samples, CompactSamples::Full(_)));
+            let mut o: Vec<Stored> = Vec::new();
+            f.restore_into(&mut o);
+            assert_eq!(o.len(), single.len());
+            for (a, b) in o.iter().zip(single.iter()) {
+                assert_eq!(a.0.to_bits(), b.0.to_bits());
+            }
+        }
+    }
+
+    /// The admission rule on its own, so a mutation in it is red here before
+    /// any route test can hide behind a length check.
+    #[test]
+    fn compact_word_admits_exactly_the_u16_range() {
+        use super::compact_word;
+
+        // Every word in the range is admitted and is its own value.
+        for value in 0_u16..=u16::MAX {
+            assert_eq!(compact_word(f32::from(value)), Some(value), "{value}");
+        }
+        // The refusals: above the range, negative, negative zero, and a
+        // fraction. The positive zero beside the negative one is the pair the
+        // negative zero's refusal is about.
+        assert_eq!(compact_word(0.0), Some(0));
+        for refused in [-0.0_f32, -1.0_f32, 1.5_f32, 65_535.5_f32, 65_536.0_f32] {
+            assert_eq!(compact_word(refused), None, "{refused}");
+        }
+    }
+
+    /// The non-finite and signed shapes beside the range: a NaN, either
+    /// infinity, a subnormal and every signed CT value in `-1024..=-1` are
+    /// refused, so the compact wire never carries a wrapped word.
+    #[test]
+    fn compact_word_refuses_non_finite_and_signed_values() {
+        use super::compact_word;
+
+        for refused in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(compact_word(refused), None, "{refused}");
+        }
+        // The smallest positive subnormal and its negative.
+        let subnormal = f32::MIN_POSITIVE / 2.0;
+        assert!(subnormal > 0.0 && subnormal < f32::MIN_POSITIVE);
+        assert_eq!(compact_word(subnormal), None);
+        assert_eq!(compact_word(-subnormal), None);
+        // Signed CT's own stored range: the values below the u16 floor.
+        for value in -1024_i32..=-1 {
+            let stored = f32::from(i16::try_from(value).unwrap_or(0));
+            assert_eq!(compact_word(stored), None, "{value}");
+        }
+    }
+
+    /// A cache entry built from the u16 wire is the entry `new_compact`
+    /// builds from the same samples, word for word, with the same charge.
+    #[test]
+    fn u16_wire_entry_equals_new_compact() {
+        use super::compact_word;
+
+        const SIDE: usize = 512;
+        let samples: Vec<Stored> = (0..SIDE * SIDE)
+            .map(|index| Stored(f32::from(u16::try_from(index % 65_536).unwrap_or(0))))
+            .collect();
+        let words: Vec<u16> = samples
+            .iter()
+            .map(|stored| match compact_word(stored.0) {
+                Some(word) => word,
+                None => unreachable!("every sample is in the u16 range"),
+            })
+            .collect();
+        let from_f32 = CommittedFrame::new_compact(
+            u32::try_from(SIDE).unwrap_or(0),
+            u32::try_from(SIDE).unwrap_or(0),
+            samples.clone(),
+        );
+        let from_u16 = CommittedFrame::new_u16(
+            u32::try_from(SIDE).unwrap_or(0),
+            u32::try_from(SIDE).unwrap_or(0),
+            Rc::new(words),
+        );
+        match (&from_f32.samples, &from_u16.samples) {
+            (CompactSamples::U16(a), CompactSamples::U16(b)) => {
+                assert_eq!(a.as_slice(), b.as_slice())
+            }
+            _ => unreachable!("both forms are the compact one"),
+        }
+        assert_eq!(from_f32.bytes(), from_u16.bytes());
+        let mut a: Vec<Stored> = Vec::new();
+        let mut b: Vec<Stored> = Vec::new();
+        from_f32.restore_into(&mut a);
+        from_u16.restore_into(&mut b);
+        assert_eq!(a.len(), b.len());
+        for (left, right) in a.iter().zip(b.iter()) {
+            assert_eq!(left.0.to_bits(), right.0.to_bits());
+        }
+    }
+
+    /// Timing measurement for the compact path, ignored by default.
+    ///
+    /// Run in release with `cargo test --release -p ocelli-cache --lib --
+    /// --ignored --nocapture compact_allocation_timing`. The old strategy
+    /// reserves `Vec::with_capacity` before the eligibility check, the lazy
+    /// strategy starts empty and grows on the first eligible sample, and the
+    /// two-pass strategy checks eligibility in a pass that allocates nothing
+    /// and reserves once. All three run on the same eligible 512 by 512
+    /// frame. The lazy strategy is the shipped one because it measured
+    /// fastest on the eligible case.
+    #[test]
+    #[ignore = "timing measurement, run explicitly in release"]
+    fn compact_allocation_timing() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const SIDE: usize = 512;
+        const ROUNDS: usize = 1000;
+        let samples: Vec<Stored> = (0..SIDE * SIDE)
+            .map(|index| Stored(f32::from(u16::try_from(index % 65_536).unwrap_or(0))))
+            .collect();
+        let bias = 8_388_608.0_f32;
+        let bias_bits = bias.to_bits();
+        let old_prealloc = |input: &[Stored]| -> usize {
+            let mut compact = Vec::with_capacity(input.len());
+            let mut exact = true;
+            for stored in input {
+                let v = stored.0;
+                let shifted = v + bias;
+                if (shifted - bias).to_bits() != v.to_bits() {
+                    exact = false;
+                    break;
+                }
+                match u16::try_from(shifted.to_bits().wrapping_sub(bias_bits)) {
+                    Ok(word) => compact.push(word),
+                    Err(_) => {
+                        exact = false;
+                        break;
+                    }
+                }
+            }
+            if exact { black_box(compact.len()) } else { 0 }
+        };
+        let lazy_push = |input: &[Stored]| -> usize {
+            let mut compact = Vec::new();
+            let mut exact = true;
+            for stored in input {
+                let v = stored.0;
+                let shifted = v + bias;
+                if (shifted - bias).to_bits() != v.to_bits() {
+                    exact = false;
+                    break;
+                }
+                match u16::try_from(shifted.to_bits().wrapping_sub(bias_bits)) {
+                    Ok(word) => compact.push(word),
+                    Err(_) => {
+                        exact = false;
+                        break;
+                    }
+                }
+            }
+            if exact { black_box(compact.len()) } else { 0 }
+        };
+        let two_pass = |input: &[Stored]| -> usize {
+            let word = |value: f32| -> Option<u16> {
+                let shifted = value + bias;
+                if (shifted - bias).to_bits() != value.to_bits() {
+                    return None;
+                }
+                u16::try_from(shifted.to_bits().wrapping_sub(bias_bits)).ok()
+            };
+            if input.iter().all(|stored| word(stored.0).is_some()) {
+                let mut compact = Vec::with_capacity(input.len());
+                for stored in input {
+                    if let Some(word) = word(stored.0) {
+                        compact.push(word);
+                    }
+                }
+                black_box(compact.len())
+            } else {
+                0
+            }
+        };
+
+        let mut old = Vec::with_capacity(ROUNDS);
+        let mut lazy = Vec::with_capacity(ROUNDS);
+        let mut new = Vec::with_capacity(ROUNDS);
+        for _ in 0..ROUNDS {
+            let start = Instant::now();
+            black_box(old_prealloc(&samples));
+            old.push(start.elapsed().as_nanos());
+            let start = Instant::now();
+            black_box(lazy_push(&samples));
+            lazy.push(start.elapsed().as_nanos());
+            let start = Instant::now();
+            black_box(two_pass(&samples));
+            new.push(start.elapsed().as_nanos());
+        }
+        old.sort_unstable();
+        lazy.sort_unstable();
+        new.sort_unstable();
+        let median = |ns: &[u128]| ns.get(ROUNDS / 2).copied().unwrap_or(0);
+        println!(
+            "512x512 eligible: old prealloc {} ns, lazy push {} ns, two-pass {} ns",
+            median(&old),
+            median(&lazy),
+            median(&new)
+        );
+        // The shipped function takes the compact path on this frame.
+        let frame = CommittedFrame::new_compact(512, 512, samples);
+        assert!(matches!(&frame.samples, CompactSamples::U16(_)));
+    }
+
+    #[test]
+    fn capacity_reuse() {
+        let mut samples: Vec<Stored> = Vec::new();
+        for v in 0_u16..=u16::MAX {
+            samples.push(Stored(f32::from(v)));
+        }
+        let frame = CommittedFrame::new_compact(256, 256, samples);
+        let mut out: Vec<Stored> = Vec::with_capacity(65_536);
+        let ptr = out.as_ptr();
+        frame.restore_into(&mut out);
+        assert_eq!(out.as_ptr(), ptr);
+        assert_eq!(out.len(), 65_536);
+        let bad = f32::from_bits(0x7f80_0001);
+        let small = [Stored(1.0), Stored(bad), Stored(2.0)];
+        let f2 = CommittedFrame::new_compact(1, 3, small.to_vec());
+        assert!(matches!(&f2.samples, CompactSamples::Full(_)));
+        let ptr2 = out.as_ptr();
+        f2.restore_into(&mut out);
+        assert_eq!(out.as_ptr(), ptr2);
+        assert_eq!(out.len(), small.len());
+        for (a, b) in out.iter().zip(small.iter()) {
+            assert_eq!(a.0.to_bits(), b.0.to_bits());
+        }
     }
 }

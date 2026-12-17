@@ -233,6 +233,31 @@ impl StoredBits {
         self.pixel_representation
     }
 
+    /// [`Word16`] when Bits Allocated is 16, so one sample is exactly one
+    /// word and [`StoredPixelDescription::unpack`] reads it word by word.
+    ///
+    /// `None` for the 8-bit and 32-bit containers, which keep the generic
+    /// per-container path. High Bit is Bits Stored minus one for every value
+    /// this type accepts, [`Self::new`], so the mask and the sign extension
+    /// both fit the word: the mask is Bits Stored ones and the extension
+    /// subtracts `1 << Bits Stored`, at most 65,536, from a masked value of
+    /// at most 65,535.
+    const fn word16(self) -> Option<Word16> {
+        if self.bits_allocated != 16 {
+            return None;
+        }
+        Some(Word16 {
+            mask: if self.bits_stored == 16 {
+                u16::MAX
+            } else {
+                (1_u16 << self.bits_stored) - 1
+            },
+            sign_bit: 1_u16 << (self.bits_stored - 1),
+            bits_stored: self.bits_stored,
+            signed: matches!(self.pixel_representation, PixelRepresentation::Signed),
+        })
+    }
+
     /// Bits that carry the stored sample, PS3.3 C.7.6.3.
     ///
     /// High Bit is Bits Stored minus one for every value this type accepts,
@@ -269,6 +294,72 @@ impl StoredBits {
         }
     }
 }
+
+/// The container-aligned 16-bit shape, resolved once from [`StoredBits`].
+///
+/// Bits Allocated 16 makes every sample exactly one word, the shape of a raw
+/// CT slice, so the mask and the sign extension are word constants and
+/// [`StoredPixelDescription::unpack`] reads the frame without the generic
+/// per-container dispatch. Every other shape stays on the generic path.
+#[derive(Clone, Copy)]
+struct Word16 {
+    /// Container bits above Bits Stored, PS3.3 C.7.6.3.
+    mask: u16,
+    /// The highest stored bit, `1 << (Bits Stored - 1)`.
+    sign_bit: u16,
+    /// Bits Stored, the exponent the signed extension subtracts.
+    bits_stored: u8,
+    /// Whether a sample is extended from `sign_bit`.
+    signed: bool,
+}
+
+impl Word16 {
+    /// One word's stored value: the mask and the sign extension
+    /// [`StoredBits::stored_sample`] applies, through the same conversions.
+    ///
+    /// The unsigned value is [`unsigned_to_f32`] of the masked word. The
+    /// signed one extends from the highest stored bit exactly as the generic
+    /// path's `i64` subtraction does, and then takes the same magnitude
+    /// through [`unsigned_to_f32`], negated for a negative sample. A 16-bit
+    /// container's magnitude is at most 32,768, so the `u32` conversion the
+    /// generic path carries cannot fail here.
+    fn stored_sample(self, raw: u16) -> f32 {
+        let value = raw & self.mask;
+        if !self.signed {
+            return unsigned_to_f32(u32::from(value));
+        }
+        let extended = if value & self.sign_bit == 0 {
+            i32::from(value)
+        } else {
+            i32::from(value) - (1_i32 << u32::from(self.bits_stored))
+        };
+        let magnitude = unsigned_to_f32(extended.unsigned_abs());
+        if extended < 0 { -magnitude } else { magnitude }
+    }
+
+    /// Unpack one word per sample into the destination, in the destination's
+    /// own order.
+    ///
+    /// [`StoredPixelDescription::unpack`] checked both lengths before calling
+    /// this, so the word count is the sample count and the byte remainder is
+    /// empty.
+    fn unpack_into(self, source: &[u8], byte_order: ByteOrder, destination: &mut [Stored]) {
+        let (words, _) = source.as_chunks::<2>();
+        for (word, output) in words.iter().zip(destination.iter_mut()) {
+            let raw = match byte_order {
+                ByteOrder::LittleEndian => u16::from_le_bytes(*word),
+                ByteOrder::BigEndian => u16::from_be_bytes(*word),
+            };
+            *output = Stored(self.stored_sample(raw));
+        }
+    }
+}
+
+/// Count of [`StoredPixelDescription::unpack`] calls that took the 16-bit
+/// word loop. Test only, so the shipped word loop carries no counter and no
+/// atomic operation.
+#[cfg(test)]
+static WORD16_UNPACKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Validated Image Pixel evidence for one decoded frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -324,6 +415,12 @@ impl StoredPixelDescription {
     /// Both lengths are checked before the first destination element is
     /// written. Bits Stored are masked and signed samples are extended from
     /// `BitsStored - 1`, as required by PS3.3 C.7.6.3.
+    ///
+    /// A 16-bit container, the common shape of a raw CT slice, reads through
+    /// the private `Word16` word loop. Every other shape reads through
+    /// `unpack_generic`, one container at a time. The two agree on every
+    /// value, which `every_sixteen_bit_container_unpacks_identically` proves
+    /// exhaustively.
     pub fn unpack(
         &self,
         source: &[u8],
@@ -342,6 +439,28 @@ impl StoredPixelDescription {
             return Err(PixelError::SourceLength);
         }
 
+        match self.bits.word16() {
+            Some(word) => {
+                #[cfg(test)]
+                WORD16_UNPACKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                word.unpack_into(source, byte_order, destination);
+                Ok(())
+            }
+            None => self.unpack_generic(source, byte_order, bytes_per_sample, destination),
+        }
+    }
+
+    /// The generic container loop, one [`read_container`] per sample, which
+    /// every Bits Allocated but 16 takes. [`Self::unpack`] checked both
+    /// lengths before calling it, and passes the container size it has
+    /// already computed.
+    fn unpack_generic(
+        &self,
+        source: &[u8],
+        byte_order: ByteOrder,
+        bytes_per_sample: usize,
+        destination: &mut [Stored],
+    ) -> Result<(), PixelError> {
         for (container, output) in source
             .chunks_exact(bytes_per_sample)
             .zip(destination.iter_mut())
@@ -429,7 +548,7 @@ fn signed_to_f32(value: i64) -> Result<f32, PixelError> {
 mod tests {
     use super::{
         ByteOrder, PhotometricInterpretation, PixelRepresentation, PlanarConfiguration,
-        SampleLayout, StoredBits, StoredPixelDescription,
+        SampleLayout, StoredBits, StoredPixelDescription, WORD16_UNPACKS,
     };
     use crate::{ImageDimensions, PixelError};
     use ocelli_core::Stored;
@@ -770,5 +889,191 @@ mod tests {
             description.unpack_strided(&[0x00; 5], ByteOrder::LittleEndian, 1),
             Err(PixelError::SourceLength)
         ));
+    }
+
+    /// The 16-bit word loop's exhaustive equivalence proof: every container
+    /// value from 0 to 65,535, every Bits Stored from 1 to 16 with its one
+    /// valid High Bit, both pixel representations and both byte orders.
+    /// 4,194,304 cases, each compared with the generic path by `to_bits`.
+    ///
+    /// Every case carries container bits above Bits Stored, so a mask that
+    /// keeps one too many or one too few fails, and every Bits Stored has
+    /// containers with the sign bit set and cleared, so an off-by-one in the
+    /// sign extension fails.
+    #[test]
+    fn every_sixteen_bit_container_unpacks_identically() {
+        let dimensions = ImageDimensions::new(1, 1);
+        let layout = SampleLayout::new(1, PhotometricInterpretation::Monochrome2, None);
+        assert!(dimensions.is_ok());
+        assert!(layout.is_ok());
+        let Ok(dimensions) = dimensions else { return };
+        let Ok(layout) = layout else { return };
+        let mut cases = 0_u32;
+        for bits_stored in 1..=16_u8 {
+            for representation in [PixelRepresentation::Unsigned, PixelRepresentation::Signed] {
+                let bits = StoredBits::new(16, bits_stored, bits_stored - 1, representation);
+                assert!(bits.is_ok());
+                let Ok(bits) = bits else { return };
+                assert!(
+                    bits.word16().is_some(),
+                    "a 16-bit container reads word by word"
+                );
+                let description = StoredPixelDescription::new(dimensions, layout, bits);
+                for container in 0..=u16::MAX {
+                    for byte_order in [ByteOrder::LittleEndian, ByteOrder::BigEndian] {
+                        let source = match byte_order {
+                            ByteOrder::LittleEndian => container.to_le_bytes(),
+                            ByteOrder::BigEndian => container.to_be_bytes(),
+                        };
+                        let mut fast = [Stored(0.0)];
+                        let mut generic = [Stored(0.0)];
+                        assert_eq!(description.unpack(&source, byte_order, &mut fast), Ok(()));
+                        assert_eq!(
+                            description.unpack_generic(&source, byte_order, 2, &mut generic),
+                            Ok(())
+                        );
+                        assert_eq!(
+                            fast.first().map(|value| value.0.to_bits()),
+                            generic.first().map(|value| value.0.to_bits()),
+                            "Bits Stored {bits_stored}, {representation:?}, {byte_order:?}, \
+                             container {container:#06x}"
+                        );
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 65_536 * 16 * 2 * 2);
+    }
+
+    /// The 16-bit word loop over whole frames: for every Bits Stored, both
+    /// pixel representations and both byte orders, one 512 by 512 frame of
+    /// pseudorandom containers. 64 frames and 16,777,216 samples, each
+    /// compared with the generic path by `to_bits`.
+    #[test]
+    fn every_sixteen_bit_shape_unpacks_a_whole_frame_identically() {
+        const SIDE: u32 = 512;
+        let dimensions = ImageDimensions::new(SIDE, SIDE);
+        let layout = SampleLayout::new(1, PhotometricInterpretation::Monochrome2, None);
+        assert!(dimensions.is_ok());
+        assert!(layout.is_ok());
+        let Ok(dimensions) = dimensions else { return };
+        let Ok(layout) = layout else { return };
+        let Ok(side) = usize::try_from(SIDE) else {
+            return;
+        };
+        let Some(samples) = side.checked_mul(side) else {
+            return;
+        };
+
+        // xorshift64, so the frame is the same on every run and every
+        // container bit is exercised without a dependency.
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut containers = Vec::with_capacity(samples);
+        for _ in 0..samples {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let Ok(word) = u16::try_from(state & u64::from(u16::MAX)) else {
+                return;
+            };
+            containers.push(word);
+        }
+        let little: Vec<u8> = containers
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        let big: Vec<u8> = containers
+            .iter()
+            .flat_map(|word| word.to_be_bytes())
+            .collect();
+
+        for bits_stored in 1..=16_u8 {
+            for representation in [PixelRepresentation::Unsigned, PixelRepresentation::Signed] {
+                let bits = StoredBits::new(16, bits_stored, bits_stored - 1, representation);
+                assert!(bits.is_ok());
+                let Ok(bits) = bits else { return };
+                let description = StoredPixelDescription::new(dimensions, layout, bits);
+                for (byte_order, source) in [
+                    (ByteOrder::LittleEndian, little.as_slice()),
+                    (ByteOrder::BigEndian, big.as_slice()),
+                ] {
+                    let mut fast = vec![Stored(0.0); samples];
+                    let mut generic = vec![Stored(0.0); samples];
+                    assert_eq!(description.unpack(source, byte_order, &mut fast), Ok(()));
+                    assert_eq!(
+                        description.unpack_generic(source, byte_order, 2, &mut generic),
+                        Ok(())
+                    );
+                    for (index, (fast_value, generic_value)) in
+                        fast.iter().zip(generic.iter()).enumerate()
+                    {
+                        assert_eq!(
+                            fast_value.0.to_bits(),
+                            generic_value.0.to_bits(),
+                            "sample {index}, Bits Stored {bits_stored}, {representation:?}, \
+                             {byte_order:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Only a 16-bit container takes the word loop. The 8-bit and 32-bit
+    /// containers keep the generic path, which the per-width cases above
+    /// already read through `unpack`.
+    #[test]
+    fn only_sixteen_bit_containers_read_word_by_word() {
+        for (allocated, stored, high) in [(8, 8, 7), (16, 16, 15), (16, 12, 11), (32, 32, 31)] {
+            let bits = StoredBits::new(allocated, stored, high, PixelRepresentation::Unsigned);
+            assert!(bits.is_ok());
+            let Ok(bits) = bits else { return };
+            assert_eq!(
+                bits.word16().is_some(),
+                allocated == 16,
+                "Bits Allocated {allocated} takes the word loop only when it is 16"
+            );
+        }
+    }
+
+    /// The 16-bit dispatch is entered, not only equivalent. A test-only
+    /// counter records every `unpack` call that takes the word loop, so a
+    /// guard forced false fails here by name while the equivalence proofs
+    /// above would still pass with both sides on the generic path.
+    #[test]
+    fn the_sixteen_bit_container_enters_the_word_loop() {
+        let dimensions = ImageDimensions::new(1, 2);
+        let layout = SampleLayout::new(1, PhotometricInterpretation::Monochrome2, None);
+        assert!(dimensions.is_ok());
+        assert!(layout.is_ok());
+        let Ok(dimensions) = dimensions else { return };
+        let Ok(layout) = layout else { return };
+        let bits = StoredBits::new(16, 16, 15, PixelRepresentation::Unsigned);
+        assert!(bits.is_ok());
+        let Ok(bits) = bits else { return };
+        assert!(
+            bits.word16().is_some(),
+            "Bits Allocated 16 is the word-loop shape"
+        );
+        let description = StoredPixelDescription::new(dimensions, layout, bits);
+        let source = [0x34_u8, 0x12, 0x78, 0x56];
+        let before = WORD16_UNPACKS.load(core::sync::atomic::Ordering::Relaxed);
+        let mut destination = [Stored(0.0), Stored(0.0)];
+        assert_eq!(
+            description.unpack(&source, ByteOrder::LittleEndian, &mut destination),
+            Ok(())
+        );
+        assert_eq!(
+            destination.map(|value| value.0.to_bits()),
+            [
+                f32::from(0x1234_u16).to_bits(),
+                f32::from(0x5678_u16).to_bits()
+            ]
+        );
+        assert!(
+            WORD16_UNPACKS.load(core::sync::atomic::Ordering::Relaxed) > before,
+            "a 16-bit container must enter the word loop, not the generic one"
+        );
     }
 }

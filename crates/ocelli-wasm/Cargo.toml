@@ -212,6 +212,10 @@ tier-b-probe = ["render-worker"]
 
 [dev-dependencies]
 ocelli-pixel = { path = "../ocelli-pixel" }
+# The decode equivalence test hashes the decoded samples, so a changed
+# sample byte anywhere in the frame fails by name. Dev only, so the shipped
+# decode module links none of it.
+sha2 = { workspace = true }
 # The volume module's GPU rows run on a real adapter, the render tests' own
 # session shape. pollster drives the one async open, the workspace pin.
 pollster = { workspace = true }

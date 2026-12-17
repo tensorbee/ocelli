@@ -17,7 +17,7 @@ use ocelli_codec::{
 use ocelli_core::Stored;
 #[cfg(any(feature = "decode-worker", not(target_arch = "wasm32")))]
 use ocelli_dicom::{DefaultDicomObject, EncapsulatedFrameIndex};
-use ocelli_dicom::{DispatchPath, MetadataSet, PaddingRange, ParsedDicom, Tag, VR};
+use ocelli_dicom::{DispatchPath, MetadataSet, PaddingRange, ParsedDicom, PrimitiveValue, Tag, VR};
 use ocelli_pixel::{ByteOrder, PhotometricInterpretation, StoredRange};
 
 /// Pixel Data, the one element the projection keeps out of the metadata.
@@ -150,11 +150,31 @@ pub(crate) fn cache_native_words(
         .object()
         .get(PIXEL_DATA)
         .ok_or(SharedCodecError::Attribute)?;
-    if element.vr() == VR::OB {
-        let stored = element
-            .value()
-            .to_bytes()
-            .map_err(|_| SharedCodecError::Decode)?;
+    let value = element
+        .value()
+        .primitive()
+        .ok_or(SharedCodecError::Decode)?;
+    native_bytes(element.vr(), value, order, limit)
+}
+
+/// Count of [`native_bytes`] calls that took the direct copy. Test only, so
+/// the route carries no counter and no atomic operation.
+#[cfg(test)]
+static DIRECT_COPIES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// One Pixel Data value's physical bytes in `order`, bounded by `limit`.
+///
+/// Split out of [`cache_native_words`] so a test can run both
+/// serialisations on the same value, including the shapes the bounded
+/// parse refuses before either reaches the route.
+fn native_bytes(
+    vr: VR,
+    value: &PrimitiveValue,
+    order: ByteOrder,
+    limit: usize,
+) -> Result<Vec<u8>, SharedCodecError> {
+    if vr == VR::OB {
+        let stored = value.to_bytes();
         if stored.len() > limit {
             return Err(SharedCodecError::Decode);
         }
@@ -165,8 +185,31 @@ pub(crate) fn cache_native_words(
         bytes.extend_from_slice(&stored);
         return Ok(bytes);
     }
-    let words = element
-        .value()
+    // PS3.5 8.1.2, the identity case. dicom-parser 0.10.0's `read_value_us`
+    // decodes an OW value into host-order `u16` words, so the value is
+    // `PrimitiveValue::U16` and its own byte form is those words' bytes.
+    // The limit check and the output length are the same arithmetic the
+    // per-word path below does, which is what makes the two byte-identical.
+    // A big-endian host, or a syntax whose words travel big-endian, keeps
+    // the per-word path, which the parser's byte swap makes necessary.
+    if order == ByteOrder::LittleEndian
+        && cfg!(target_endian = "little")
+        && matches!(value, PrimitiveValue::U16(_))
+    {
+        #[cfg(test)]
+        DIRECT_COPIES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let stored = value.to_bytes();
+        if stored.len() > limit {
+            return Err(SharedCodecError::Decode);
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(stored.len())
+            .map_err(|_| SharedCodecError::TooLarge)?;
+        bytes.extend_from_slice(&stored);
+        return Ok(bytes);
+    }
+    let words = value
         .to_multi_int::<u16>()
         .map_err(|_| SharedCodecError::Decode)?;
     let needed = words.len().checked_mul(2).ok_or(SharedCodecError::Decode)?;
@@ -263,4 +306,269 @@ fn padding_bounds(padding: Option<PaddingRange>) -> Result<Option<StoredRange>, 
         low: Stored(low),
         high: Stored(high),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ocelli_dicom::parse_part10;
+
+    const SOP: &str = "1.2.840.10008.5.1.4.1.1.2";
+    const EXPLICIT_LE: &str = "1.2.840.10008.1.2.1";
+    const EXPLICIT_BE: &str = "1.2.840.10008.1.2.2";
+
+    /// The serialisation this module used before the direct copy: the
+    /// value's `u16` words in the syntax's own word order, and OB's own
+    /// bytes. Both paths are compared with it, so a byte-order flip in
+    /// either is a failure by name.
+    fn word_round_trip(vr: VR, value: &PrimitiveValue, order: ByteOrder) -> Vec<u8> {
+        if vr == VR::OB {
+            return value.to_bytes().into_owned();
+        }
+        let words = value
+            .to_multi_int::<u16>()
+            .unwrap_or_else(|_| unreachable!("an integer value has u16 words"));
+        let mut bytes = Vec::new();
+        for word in words {
+            bytes.extend_from_slice(&match order {
+                ByteOrder::LittleEndian => word.to_le_bytes(),
+                ByteOrder::BigEndian => word.to_be_bytes(),
+            });
+        }
+        bytes
+    }
+
+    /// A `U16` value of `words`. `SmallVec`'s own `extend_from_slice` is
+    /// reached through the variant, so this needs no smallvec import.
+    fn u16_value(words: &[u16]) -> PrimitiveValue {
+        let mut value = PrimitiveValue::U16(Default::default());
+        if let PrimitiveValue::U16(inner) = &mut value {
+            inner.extend_from_slice(words);
+        }
+        value
+    }
+
+    /// `0x0102` little endian is `02 01`, so a byte-order mistake cannot
+    /// cancel out.
+    const WORDS: [u16; 4] = [0x0102, 0x0304, 0x1234, 0xff00];
+
+    #[test]
+    fn the_direct_copy_is_the_same_bytes_as_the_word_round_trip() {
+        let u16_even = u16_value(&WORDS);
+        // An odd word count and OB's odd byte length. The bounded parse
+        // refuses an odd element length, PS3.5 6.2, so the seven-byte OB
+        // value never reaches the route. A three-word OW value is six bytes,
+        // an even element length, so it does reach the route, and both
+        // serialisations agree there because each one is the word count times
+        // two bytes.
+        let u16_three = u16_value(&WORDS[..3]);
+        let u8_even = PrimitiveValue::from(vec![1_u8, 2, 3, 4, 5, 6, 7, 8]);
+        let u8_odd = PrimitiveValue::from(vec![1_u8, 2, 3, 4, 5, 6, 7]);
+        let u16_empty = u16_value(&[]);
+        let u8_empty = PrimitiveValue::from(Vec::<u8>::new());
+
+        let cases: [(&str, VR, &PrimitiveValue, ByteOrder); 9] = [
+            (
+                "OW little endian",
+                VR::OW,
+                &u16_even,
+                ByteOrder::LittleEndian,
+            ),
+            ("OW big endian", VR::OW, &u16_even, ByteOrder::BigEndian),
+            (
+                "OW three words",
+                VR::OW,
+                &u16_three,
+                ByteOrder::LittleEndian,
+            ),
+            (
+                "OW three words big endian",
+                VR::OW,
+                &u16_three,
+                ByteOrder::BigEndian,
+            ),
+            // A non-OB value the parser stored as bytes keeps the widening
+            // path, so the guard cannot take the direct copy here.
+            ("OW over bytes", VR::OW, &u8_even, ByteOrder::LittleEndian),
+            (
+                "OW over bytes big endian",
+                VR::OW,
+                &u8_even,
+                ByteOrder::BigEndian,
+            ),
+            ("OB even", VR::OB, &u8_even, ByteOrder::LittleEndian),
+            ("OB odd", VR::OB, &u8_odd, ByteOrder::LittleEndian),
+            ("OW empty", VR::OW, &u16_empty, ByteOrder::LittleEndian),
+        ];
+        for (name, vr, value, order) in cases {
+            assert_eq!(
+                native_bytes(vr, value, order, 64)
+                    .unwrap_or_else(|_| unreachable!("a bounded value serialises")),
+                word_round_trip(vr, value, order),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            native_bytes(VR::OB, &u8_empty, ByteOrder::LittleEndian, 64)
+                .unwrap_or_else(|_| unreachable!("an empty OB value serialises")),
+            Vec::<u8>::new(),
+            "an empty OB value"
+        );
+    }
+
+    /// The direct copy is entered, not only equivalent. A test-only counter
+    /// records every `native_bytes` call that takes it, and this test also
+    /// asserts the guard's three parts for the shape that must take it: a
+    /// little-endian host, a little-endian syntax and a `U16` value. A guard
+    /// forced false fails here by name while the equivalence test above would
+    /// still pass with both sides on the per-word path.
+    #[test]
+    fn the_little_endian_u16_shape_enters_the_direct_copy() {
+        assert_eq!(
+            u16::from_le_bytes([0x01, 0x00]),
+            0x0001,
+            "the direct copy's host guard is the little-endian build"
+        );
+        let value = u16_value(&WORDS);
+        assert!(
+            matches!(value, PrimitiveValue::U16(_)),
+            "the parser stores an OW value as words"
+        );
+        let before = DIRECT_COPIES.load(core::sync::atomic::Ordering::Relaxed);
+        let bytes = native_bytes(VR::OW, &value, ByteOrder::LittleEndian, 64)
+            .unwrap_or_else(|_| unreachable!("a bounded U16 value copies"));
+        assert_eq!(bytes.len(), WORDS.len() * 2);
+        assert!(
+            DIRECT_COPIES.load(core::sync::atomic::Ordering::Relaxed) > before,
+            "OW little endian on a little-endian host must take the direct copy"
+        );
+    }
+
+    #[test]
+    fn the_direct_copy_refuses_exactly_what_the_word_round_trip_refused() {
+        let u16_even = u16_value(&WORDS);
+        let u8_odd = PrimitiveValue::from(vec![1_u8, 2, 3, 4, 5, 6, 7]);
+        // `limit` 0 is `cache_native_words`'s own early return, above both
+        // serialisations, so it is not a case either one decides.
+        for limit in 1..=9 {
+            for (name, vr, value, order) in [
+                ("OW", VR::OW, &u16_even, ByteOrder::LittleEndian),
+                ("OW big endian", VR::OW, &u16_even, ByteOrder::BigEndian),
+                ("OB odd", VR::OB, &u8_odd, ByteOrder::LittleEndian),
+            ] {
+                let reference = word_round_trip(vr, value, order);
+                assert_eq!(
+                    native_bytes(vr, value, order, limit).is_ok(),
+                    reference.len() <= limit,
+                    "{name} at limit {limit}"
+                );
+            }
+        }
+    }
+
+    /// One Explicit VR Little Endian element, the 32-bit length form for
+    /// OB, OW and SQ.
+    fn el_le(group: u16, element: u16, vr: &str, value: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(group.to_le_bytes());
+        out.extend(element.to_le_bytes());
+        out.extend(vr.as_bytes());
+        if ["OB", "OW", "SQ"].contains(&vr) {
+            out.extend([0, 0]);
+            out.extend(u32::try_from(value.len()).unwrap_or(0).to_le_bytes());
+        } else {
+            out.extend(u16::try_from(value.len()).unwrap_or(0).to_le_bytes());
+        }
+        out.extend_from_slice(value);
+        out
+    }
+
+    /// Explicit VR Big Endian Pixel Data: every field is big-endian.
+    fn pixel_be(vr: &str, value: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(0x7fe0_u16.to_be_bytes());
+        out.extend(0x0010_u16.to_be_bytes());
+        out.extend(vr.as_bytes());
+        out.extend([0, 0]);
+        out.extend(u32::try_from(value.len()).unwrap_or(0).to_be_bytes());
+        out.extend_from_slice(value);
+        out
+    }
+
+    /// A UI value padded to even length with the NULL of PS3.5 6.2.
+    fn uid(value: &str) -> Vec<u8> {
+        let mut bytes = value.as_bytes().to_vec();
+        if !bytes.len().is_multiple_of(2) {
+            bytes.push(0);
+        }
+        bytes
+    }
+
+    /// A Part 10 file: preamble, `DICM`, the file meta group (always
+    /// Explicit VR Little Endian) and the data set bytes.
+    fn part10(transfer_syntax: &str, data_set: &[u8]) -> Vec<u8> {
+        let meta = [
+            el_le(2, 1, "OB", &[0, 1]),
+            el_le(2, 2, "UI", &uid(SOP)),
+            el_le(2, 0x10, "UI", &uid(transfer_syntax)),
+        ]
+        .concat();
+        let mut file = vec![0; 128];
+        file.extend(b"DICM");
+        file.extend(el_le(
+            2,
+            0,
+            "UL",
+            &u32::try_from(meta.len()).unwrap_or(0).to_le_bytes(),
+        ));
+        file.extend(meta);
+        file.extend_from_slice(data_set);
+        file
+    }
+
+    #[test]
+    fn the_staged_value_matches_the_word_round_trip_through_the_parser() {
+        let words_le: Vec<u8> = WORDS.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let words_be: Vec<u8> = WORDS.iter().flat_map(|word| word.to_be_bytes()).collect();
+        let cases: [(&str, Vec<u8>, ByteOrder); 4] = [
+            (
+                "OW little endian",
+                part10(EXPLICIT_LE, &el_le(0x7fe0, 0x0010, "OW", &words_le)),
+                ByteOrder::LittleEndian,
+            ),
+            (
+                "OW big endian",
+                part10(EXPLICIT_BE, &pixel_be("OW", &words_be)),
+                ByteOrder::BigEndian,
+            ),
+            (
+                "OB little endian",
+                part10(EXPLICIT_LE, &el_le(0x7fe0, 0x0010, "OB", &words_le)),
+                ByteOrder::LittleEndian,
+            ),
+            (
+                "OW empty",
+                part10(EXPLICIT_LE, &el_le(0x7fe0, 0x0010, "OW", &[])),
+                ByteOrder::LittleEndian,
+            ),
+        ];
+        for (name, file, order) in cases {
+            let parsed = parse_part10(&file)
+                .unwrap_or_else(|error| unreachable!("{name} parses: {error:?}"));
+            let element = parsed
+                .object()
+                .get(PIXEL_DATA)
+                .unwrap_or_else(|| unreachable!("{name} has Pixel Data"));
+            let value = element
+                .value()
+                .primitive()
+                .unwrap_or_else(|| unreachable!("{name} is primitive"));
+            assert_eq!(
+                cache_native_words(&parsed, order, 64)
+                    .unwrap_or_else(|_| unreachable!("{name} stages")),
+                word_round_trip(element.vr(), value, order),
+                "{name}"
+            );
+        }
+    }
 }

@@ -430,132 +430,175 @@ impl AutoWindowPool {
             added,
         } = self;
         let counted = values.len();
-        if counted == 0 {
-            // Every sampled value was left out, so at least one sample was
-            // read and the maximum exists. The unreachable arm keeps the type
-            // total. The window is the one whose lower side maps the largest
-            // left-out value to the output minimum, and its upper side is free.
-            let Some(max_left_out) = left_out_max else {
-                return Err(AutoWindowError::EmptyPool);
-            };
-            let maps_to_minimum = |center, width| {
-                display_bits(center, width, max_left_out) == Some(CHECK_YMIN.to_bits())
-            };
-            let Some((center, width)) = search_window(
-                1.0,
-                Search::Widen,
-                |width| max_left_out + width / 2.0,
-                maps_to_minimum,
-            ) else {
-                return Err(AutoWindowError::UnverifiableWindow);
-            };
-            return Ok(AutoWindow {
-                center,
-                width,
-                low: max_left_out,
-                high: center + width / 2.0,
-                counted: 0,
-                frames: added,
-                basis: AutoWindowBasis::Background,
-            });
-        }
-        let rank_low = counted.div_ceil(100);
-        let rank_high = (99 * counted).div_ceil(100);
-        let mut values = values;
-        let (_, at_low, after_low) = values.select_nth_unstable_by(rank_low - 1, total_order);
-        let low = *at_low;
-        let high = if rank_high == rank_low {
-            low
+        let selection = if counted == 0 {
+            Selection {
+                counted,
+                low: 0.0,
+                high: 0.0,
+                left_out_max,
+            }
         } else {
-            let (_, at_high, _) =
-                after_low.select_nth_unstable_by(rank_high - 1 - rank_low, total_order);
-            *at_high
-        };
-
-        let span = high - low;
-        // The lead's amendment after review pass 5: percentiles fewer than
-        // three f32 units apart are constant to f32 precision and take the
-        // Constant window, centred on the f32 midpoint of the pair. Two
-        // `next_up` steps from `low` reach every value 1 or 2 units above it,
-        // and a span of zero, equal values or the two zeros, is d = 0.
-        let close = span > 0.0 && high <= low.next_up().next_up();
-        let (center, width, basis) = if close {
-            (low + span / 2.0, 1.0, AutoWindowBasis::Constant)
-        } else if span > 0.0 {
-            (low + span / 2.0, span, AutoWindowBasis::Percentile)
-        } else {
-            (low, 1.0, AutoWindowBasis::Constant)
-        };
-        if !center.is_finite() || !width.is_finite() {
-            return Err(AutoWindowError::NonFiniteWindow);
-        }
-        let found = if basis == AutoWindowBasis::Percentile {
-            // The margin of the lead's amendment after review pass 4. The
-            // moved values must draw the output minimum and maximum too, so
-            // the window's edges cannot lie outside them, and the search runs on the
-            // moved pair. The moved pair is strictly ordered, so its
-            // difference is positive, and it is no wider than the finite span.
-            //
-            // The checks at the unmoved `low` and `high` are kept as a
-            // defence, and review pass 5 found mutants removing either one
-            // survive. When the moved value draws its extreme through an edge
-            // branch the unmoved one is further out and takes the same
-            // branch, so the check is implied. When the moved value is on the
-            // ramp, the f32 ramp is non-decreasing in `x`, which bounds the
-            // unmoved value's display on one side only, and that it is
-            // exactly 0.0 or 255.0 has been measured, not proved.
-            let (low_moved, high_moved) = margin_pair(low, high);
-            let maps_extremes = |center, width| {
-                display_bits(center, width, low) == Some(CHECK_YMIN.to_bits())
-                    && display_bits(center, width, low_moved) == Some(CHECK_YMIN.to_bits())
-                    && display_bits(center, width, high_moved) == Some(CHECK_YMAX.to_bits())
-                    && display_bits(center, width, high) == Some(CHECK_YMAX.to_bits())
+            let rank_low = counted.div_ceil(100);
+            let rank_high = (99 * counted).div_ceil(100);
+            let mut values = values;
+            let (_, at_low, after_low) = values.select_nth_unstable_by(rank_low - 1, total_order);
+            let low = *at_low;
+            let high = if rank_high == rank_low {
+                low
+            } else {
+                let (_, at_high, _) =
+                    after_low.select_nth_unstable_by(rank_high - 1 - rank_low, total_order);
+                *at_high
             };
-            search_window(
-                high_moved - low_moved,
-                Search::Narrow,
-                |width| low_moved + width / 2.0,
-                maps_extremes,
-            )
-        } else {
-            // The centre must draw exactly the middle. Each percentile, and
-            // each moved PERCENTILE_MARGIN units away from the other, must
-            // draw within half a grey of it. Stage 1 no longer rounds
-            // differently on any tier now that the GPU routes evaluate it
-            // with `ocelli-pixel`'s own bits, so this is not a tier
-            // allowance any more. The margin's remaining role is the edge
-            // rounding the F-227 review's fifth pass measured: the moved
-            // points sit that much inside the window's ends, so a half
-            // grey of drift at the edges still draws grey 127 or 128. Per
-            // the lead's amendment after review pass 6 this holds for equal
-            // percentiles too, whose outward values are the constant moved
-            // 16 units down and 16 units up.
-            let (low_out, high_out) = outward_pair(low, high);
-            let constant = center;
-            let maps_to_middle = |center, width| {
-                display_bits(center, width, constant) == Some(CHECK_MIDDLE.to_bits())
-                    && [low_out, low, high, high_out]
-                        .into_iter()
-                        .all(|x| near_middle(center, width, x))
-            };
-            search_window(width, Search::Widen, |_| constant, maps_to_middle)
+            Selection {
+                counted,
+                low,
+                high,
+                left_out_max,
+            }
         };
-        let Some((center, width)) = found else {
-            return Err(AutoWindowError::UnverifiableWindow);
-        };
-        Ok(AutoWindow {
-            center,
-            width,
-            low,
-            high,
-            counted,
-            frames: added,
-            basis,
-        })
+        window_from_selection(selection, added)
     }
 }
 
+/// The 1st and 99th nearest-rank percentiles of a counted set, or the
+/// largest left-out modality value when nothing was counted.
+///
+/// `low` and `high` are 0.0 and unused when `counted` is 0, because the
+/// Background window is built from `left_out_max` alone.
+struct Selection {
+    counted: usize,
+    low: f32,
+    high: f32,
+    left_out_max: Option<f32>,
+}
+
+/// The window from a selected pair of percentiles and the largest left-out
+/// value, shared by the pool's `select_nth_unstable_by` route and
+/// [`auto_window`]'s histogram route.
+fn window_from_selection(
+    selection: Selection,
+    added: usize,
+) -> Result<AutoWindow, AutoWindowError> {
+    let Selection {
+        counted,
+        low,
+        high,
+        left_out_max,
+    } = selection;
+    if counted == 0 {
+        // Every sampled value was left out, so at least one sample was
+        // read and the maximum exists. The unreachable arm keeps the type
+        // total. The window is the one whose lower side maps the largest
+        // left-out value to the output minimum, and its upper side is free.
+        let Some(max_left_out) = left_out_max else {
+            return Err(AutoWindowError::EmptyPool);
+        };
+        let maps_to_minimum =
+            |center, width| display_bits(center, width, max_left_out) == Some(CHECK_YMIN.to_bits());
+        let Some((center, width)) = search_window(
+            1.0,
+            Search::Widen,
+            |width| max_left_out + width / 2.0,
+            maps_to_minimum,
+        ) else {
+            return Err(AutoWindowError::UnverifiableWindow);
+        };
+        return Ok(AutoWindow {
+            center,
+            width,
+            low: max_left_out,
+            high: center + width / 2.0,
+            counted: 0,
+            frames: added,
+            basis: AutoWindowBasis::Background,
+        });
+    }
+
+    let span = high - low;
+    // The lead's amendment after review pass 5: percentiles fewer than
+    // three f32 units apart are constant to f32 precision and take the
+    // Constant window, centred on the f32 midpoint of the pair. Two
+    // `next_up` steps from `low` reach every value 1 or 2 units above it,
+    // and a span of zero, equal values or the two zeros, is d = 0.
+    let close = span > 0.0 && high <= low.next_up().next_up();
+    let (center, width, basis) = if close {
+        (low + span / 2.0, 1.0, AutoWindowBasis::Constant)
+    } else if span > 0.0 {
+        (low + span / 2.0, span, AutoWindowBasis::Percentile)
+    } else {
+        (low, 1.0, AutoWindowBasis::Constant)
+    };
+    if !center.is_finite() || !width.is_finite() {
+        return Err(AutoWindowError::NonFiniteWindow);
+    }
+    let found = if basis == AutoWindowBasis::Percentile {
+        // The margin of the lead's amendment after review pass 4. The
+        // moved values must draw the output minimum and maximum too, so
+        // the window's edges cannot lie outside them, and the search runs on the
+        // moved pair. The moved pair is strictly ordered, so its
+        // difference is positive, and it is no wider than the finite span.
+        //
+        // The checks at the unmoved `low` and `high` are kept as a
+        // defence, and review pass 5 found mutants removing either one
+        // survive. When the moved value draws its extreme through an edge
+        // branch the unmoved one is further out and takes the same
+        // branch, so the check is implied. When the moved value is on the
+        // ramp, the f32 ramp is non-decreasing in `x`, which bounds the
+        // unmoved value's display on one side only, and that it is
+        // exactly 0.0 or 255.0 has been measured, not proved.
+        let (low_moved, high_moved) = margin_pair(low, high);
+        let maps_extremes = |center, width| {
+            display_bits(center, width, low) == Some(CHECK_YMIN.to_bits())
+                && display_bits(center, width, low_moved) == Some(CHECK_YMIN.to_bits())
+                && display_bits(center, width, high_moved) == Some(CHECK_YMAX.to_bits())
+                && display_bits(center, width, high) == Some(CHECK_YMAX.to_bits())
+        };
+        search_window(
+            high_moved - low_moved,
+            Search::Narrow,
+            |width| low_moved + width / 2.0,
+            maps_extremes,
+        )
+    } else {
+        // The centre must draw exactly the middle. Each percentile, and
+        // each moved PERCENTILE_MARGIN units away from the other, must
+        // draw within half a grey of it. Stage 1 no longer rounds
+        // differently on any tier now that the GPU routes evaluate it
+        // with `ocelli-pixel`'s own bits, so this is not a tier
+        // allowance any more. The margin's remaining role is the edge
+        // rounding the F-227 review's fifth pass measured: the moved
+        // points sit that much inside the window's ends, so a half
+        // grey of drift at the edges still draws grey 127 or 128. Per
+        // the lead's amendment after review pass 6 this holds for equal
+        // percentiles too, whose outward values are the constant moved
+        // 16 units down and 16 units up.
+        let (low_out, high_out) = outward_pair(low, high);
+        let constant = center;
+        let maps_to_middle = |center, width| {
+            display_bits(center, width, constant) == Some(CHECK_MIDDLE.to_bits())
+                && [low_out, low, high, high_out]
+                    .into_iter()
+                    .all(|x| near_middle(center, width, x))
+        };
+        search_window(width, Search::Widen, |_| constant, maps_to_middle)
+    };
+    let Some((center, width)) = found else {
+        return Err(AutoWindowError::UnverifiableWindow);
+    };
+    Ok(AutoWindow {
+        center,
+        width,
+        low,
+        high,
+        counted,
+        frames: added,
+        basis,
+    })
+}
+
 /// `f32::total_cmp` as a named comparator, so both selections share one.
+/// The pool's `select_nth_unstable_by` and the histogram route's sort use it.
 fn total_order(a: &f32, b: &f32) -> Ordering {
     a.total_cmp(b)
 }
@@ -711,7 +754,261 @@ pub(crate) fn search_window(
     None
 }
 
+/// The histogram covers stored values -65,536 through 65,535: the integers a
+/// container of at most 16 unsigned or 17 signed bits holds.
+const HISTOGRAM_VALUES: usize = 131_072;
+/// The index of stored zero, and the distance from it to either end of the
+/// histogram. Negative values take `HISTOGRAM_ZERO - magnitude` and
+/// non-negative values `HISTOGRAM_ZERO + magnitude`, so ascending indices are
+/// ascending stored values.
+const HISTOGRAM_ZERO: usize = 65_536;
+
+/// The histogram index of an exact integer stored value, or `None` when the
+/// value is fractional, not finite, or outside -65,536 through 65,535.
+///
+/// This is [`ocelli_core::exact_f32_integer`] restricted to the histogram's
+/// range, written out on the bits so the sampling pass pays a few masks per
+/// sample rather than the general decomposition's `u64` path. A magnitude in
+/// 1 through 65,536 is an exact integer exactly when its exponent is in
+/// [127, 150] and its fraction bits below the exponent are zero, and its
+/// magnitude is then the significand shifted down by `150 - exponent`.
+/// Exponents at or above 144 give magnitudes at or above 131,072, which the
+/// range test below refuses, and exponents above 150 are refused outright,
+/// which also refuses NaN and infinity at 255. Below 127 the magnitude is
+/// under one, so the value is fractional or subnormal. Every bit pattern
+/// therefore lands where `exact_f32_integer` and the range test put it; the
+/// equivalence is pinned exhaustively by
+/// `histogram_index_matches_exact_f32_integer_on_every_bits`.
+///
+/// Negative zero succeeds as magnitude zero, index [`HISTOGRAM_ZERO`], and
+/// the stored-zero test leaves it out before it is counted. No `as` cast
+/// appears.
+fn histogram_index(sample: Stored) -> Option<usize> {
+    let bits = sample.0.to_bits();
+    let magnitude_bits = bits & 0x7fff_ffff;
+    if magnitude_bits == 0 {
+        return Some(HISTOGRAM_ZERO);
+    }
+    let exponent_bits = magnitude_bits >> 23;
+    if !(127..=150).contains(&exponent_bits) {
+        return None;
+    }
+    // The fraction bits below the exponent must all be zero, and
+    // `0x7f_ffff >> (exponent - 127)` is the mask of exactly those bits,
+    // the same mask `(1 << (150 - exponent)) - 1` gives.
+    let places = exponent_bits - 127;
+    if magnitude_bits & (0x007f_ffff_u32 >> places) != 0 {
+        return None;
+    }
+    let magnitude =
+        usize::try_from(((magnitude_bits & 0x007f_ffff) | 0x0080_0000) >> (23 - places)).ok()?;
+    // Sign-magnitude to index without a branch on the sign: a negative sample
+    // takes `HISTOGRAM_ZERO - magnitude`, a non-negative one
+    // `HISTOGRAM_ZERO + magnitude`, and either way an out-of-range magnitude
+    // wraps or overshoots to a value the check below refuses. Positive 65,536
+    // lands on index `HISTOGRAM_VALUES` and negative 65,536 on zero, exactly
+    // the two ends `exact_f32_integer` and the range rule give.
+    let up = HISTOGRAM_ZERO + magnitude;
+    let down = HISTOGRAM_ZERO.wrapping_sub(magnitude);
+    let index = if bits >> 31 == 0 { up } else { down };
+    (index < HISTOGRAM_VALUES).then_some(index)
+}
+
+/// Count of [`auto_window`] calls answered by the histogram route. Test
+/// only, so the route carries no counter and no atomic operation.
+#[cfg(test)]
+static HISTOGRAM_WINDOWS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// The stored value at a histogram index, exact for every index in
+/// `0..HISTOGRAM_VALUES`. [`histogram_index`] maps it back to the same index.
+fn histogram_stored(index: usize) -> Stored {
+    let magnitude = index.abs_diff(HISTOGRAM_ZERO);
+    // 65,536 is the one magnitude `u16` cannot hold, and `f32::from(u16)` is
+    // exact for every other one.
+    let value = u16::try_from(magnitude).map_or(65_536.0, f32::from);
+    if index < HISTOGRAM_ZERO {
+        Stored(-value)
+    } else {
+        Stored(value)
+    }
+}
+
+/// [`auto_window`]'s exact histogram route, or `None` when a sampled stored
+/// value is not an exact integer in -65,536 through 65,535, which sends the
+/// caller down the pool's own path.
+///
+/// The histogram counts stored values rather than modality values, so the
+/// modality stage runs once per distinct stored value instead of once per
+/// sample. Each distinct value's modality value is then sorted under
+/// `f32::total_cmp`, and the cumulative counts give the value at each rank.
+/// The k-th element of a total order is unique up to `total_cmp` equality,
+/// which is bit equality, so `low` and `high` are the values
+/// `select_nth_unstable_by` returns, bit for bit. The selection is handed to
+/// [`window_from_selection`], the same remainder `finish` uses, so the window
+/// check exists once.
+///
+/// Every buffer is bounded by the histogram's own size, so none grows with
+/// the frame size: 512 KiB of `u32` counts, a 128 KiB `Vec<bool>` of seen
+/// left-out indices (one byte per entry) allocated only when a padding sample
+/// appears, up to 1 MiB of distinct left-out stored values (at most 131,073
+/// entries, the whole histogram plus negative zero, which a doubling `Vec`
+/// holds in a 262,144-entry capacity), and at most 1 MiB of sort entries. A
+/// frame over the sample cap is strided exactly as
+/// [`AutoWindowPool::add_frame`] strides it.
+fn auto_window_histogram(
+    stored: &[Stored],
+    modality: &ModalityTransform,
+    padding: Option<StoredRange>,
+) -> Option<Result<AutoWindow, AutoWindowError>> {
+    if !padding_is_valid(padding) {
+        return Some(Err(AutoWindowError::InvalidPadding));
+    }
+    if stored.is_empty() {
+        return Some(Err(AutoWindowError::EmptyFrame));
+    }
+    let stride = stored.len().div_ceil(sample_budget(1));
+    let mut counts = alloc::vec![0_u32; HISTOGRAM_VALUES];
+    // Only a padding sample needs the seen bitmap, so a frame with no padding
+    // range allocates none. The pool path's per-index dedup is unchanged.
+    let mut left_out_seen: Option<Vec<bool>> = None;
+    let mut left_out_values: Vec<Stored> = Vec::new();
+    let mut positive_zero_seen = false;
+    let mut negative_zero_seen = false;
+    // The padding bounds are the frame's, not the sample's, so they are
+    // ordered once here. `StoredRange::contains` orders them per call; this
+    // keeps its two comparisons and its either-declared-order rule. The
+    // validity check above already refused a non-finite bound.
+    let padding_bounds =
+        padding.map(|range| (range.low.0.min(range.high.0), range.low.0.max(range.high.0)));
+    // `step_by(stride).copied()` yields indices 0, stride, 2 * stride, and so
+    // on, and the walk below visits the same ones without the adapter's
+    // per-sample state.
+    let len = stored.len();
+    let mut at = 0;
+    while at < len {
+        let Some(&sample) = stored.get(at) else {
+            break;
+        };
+        at += stride;
+        let bits = sample.0.to_bits();
+        if bits & 0x7fff_ffff == 0 {
+            // Positive and negative zero share the histogram index but can
+            // have different modality bits, so each is deduplicated alone.
+            // The bit test is `add_counted`'s, and it is the stored-zero rule
+            // for both zeros, so no histogram index is needed.
+            let seen = if bits == 0 {
+                &mut positive_zero_seen
+            } else {
+                &mut negative_zero_seen
+            };
+            if !*seen {
+                *seen = true;
+                left_out_values.push(sample);
+            }
+            continue;
+        }
+        let index = histogram_index(sample)?;
+        // `histogram_index` accepts only indices below `HISTOGRAM_VALUES`,
+        // which is the length of `counts` and of the `left_out_seen` bitmap
+        // below, so neither `get_mut` can return `None`. Those `?` arms are
+        // unreachable and kept only because `indexing_slicing` is denied.
+        if padding_bounds.is_some_and(|(low, high)| sample.0 >= low && sample.0 <= high) {
+            let seen = left_out_seen.get_or_insert_with(|| alloc::vec![false; HISTOGRAM_VALUES]);
+            let slot = seen.get_mut(index)?;
+            if !*slot {
+                *slot = true;
+                left_out_values.push(sample);
+            }
+        } else {
+            let count = counts.get_mut(index)?;
+            *count = count.saturating_add(1);
+        }
+    }
+    // `add_counted` checks finiteness before its exclusion test, so a
+    // non-finite value is refused even when it is left out. Each distinct
+    // left-out stored value is applied once, in first-occurrence order, which
+    // is the order `add_counted`'s `>=` comparison sees.
+    let mut left_out_max: Option<f32> = None;
+    for sample in left_out_values {
+        let value = modality.apply(sample).0;
+        if !value.is_finite() {
+            return Some(Err(AutoWindowError::NonFiniteModality));
+        }
+        left_out_max = Some(match left_out_max {
+            Some(current) if current >= value => current,
+            _ => value,
+        });
+    }
+
+    let mut counted = 0_usize;
+    let mut pairs: Vec<(f32, u32)> = Vec::new();
+    for (index, &count) in counts.iter().enumerate() {
+        if count == 0 {
+            continue;
+        }
+        // `count` is a `u32` and every target this builds for has a `usize`
+        // of at least 32 bits, so the conversion cannot fail. The fallback
+        // arm is unreachable and keeps the conversion total without an `as`
+        // cast or an indexing panic.
+        counted = counted.saturating_add(usize::try_from(count).unwrap_or(0));
+        let value = modality.apply(histogram_stored(index)).0;
+        if !value.is_finite() {
+            return Some(Err(AutoWindowError::NonFiniteModality));
+        }
+        pairs.push((value, count));
+    }
+    if counted == 0 {
+        return Some(window_from_selection(
+            Selection {
+                counted,
+                low: 0.0,
+                high: 0.0,
+                left_out_max,
+            },
+            1,
+        ));
+    }
+
+    pairs.sort_unstable_by(|left, right| total_order(&left.0, &right.0));
+
+    let rank_low = counted.div_ceil(100);
+    let rank_high = (99 * counted).div_ceil(100);
+    let mut cumulative = 0_usize;
+    let mut low = 0.0_f32;
+    let mut high = 0.0_f32;
+    let mut have_low = false;
+    for (value, count) in pairs {
+        // The same infallible `u32` to `usize` conversion as above.
+        cumulative = cumulative.saturating_add(usize::try_from(count).unwrap_or(0));
+        if !have_low && cumulative >= rank_low {
+            low = value;
+            have_low = true;
+        }
+        if cumulative >= rank_high {
+            high = value;
+            break;
+        }
+    }
+    debug_assert!(have_low);
+    Some(window_from_selection(
+        Selection {
+            counted,
+            low,
+            high,
+            left_out_max,
+        },
+        1,
+    ))
+}
+
 /// A pool of one frame. The per-image window.
+///
+/// The pool's sampled values, every sample up to its sample cap and the
+/// pool's own stride above it, are counted in a bounded histogram when each
+/// sampled stored value is an exact integer in -65,536 through 65,535, and
+/// the ranks are read from its sorted distinct values, exactly the values
+/// `select_nth_unstable_by` selects. A frame with any other sampled value
+/// takes the pool's own path, so the answer is identical either way.
 ///
 /// # Errors
 ///
@@ -722,6 +1019,11 @@ pub fn auto_window(
     modality: &ModalityTransform,
     padding: Option<StoredRange>,
 ) -> Result<AutoWindow, AutoWindowError> {
+    if let Some(window) = auto_window_histogram(stored, modality, padding) {
+        #[cfg(test)]
+        HISTOGRAM_WINDOWS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        return window;
+    }
     let mut pool = AutoWindowPool::new(1)?;
     pool.add_frame(stored, modality, padding)?;
     pool.finish()
@@ -777,9 +1079,12 @@ pub fn auto_window_frame(
 mod tests {
     use alloc::vec;
 
-    use super::{AUTO_WINDOW_SAMPLE_CAP, AutoWindowPool};
+    use super::{
+        AUTO_WINDOW_SAMPLE_CAP, AutoWindowPool, HISTOGRAM_VALUES, HISTOGRAM_WINDOWS,
+        HISTOGRAM_ZERO, auto_window, histogram_index, histogram_stored,
+    };
     use crate::ModalityTransform;
-    use ocelli_core::Stored;
+    use ocelli_core::{Stored, exact_f32_integer};
 
     /// F-277 AC4, the frame route's cap invariant at the boundary sizes.
     /// The stride is `count.div_ceil(2^20)` and the kept samples are
@@ -944,5 +1249,155 @@ mod tests {
     #[test]
     fn thirteen_frame_series_fills_its_reserve_exactly() {
         assert_reserve_filled(13, 80_659);
+    }
+
+    /// The reference implementation of [`histogram_index`]:
+    /// [`ocelli_core::exact_f32_integer`] and the histogram's range rule. The
+    /// subtraction and addition are checked, so a magnitude beyond the
+    /// histogram is refused rather than overflowing in a debug build.
+    fn exact_index(value: f32) -> Option<usize> {
+        let exact = exact_f32_integer(value).ok()?;
+        let magnitude = usize::try_from(exact.magnitude).ok()?;
+        let index = if exact.negative {
+            HISTOGRAM_ZERO.checked_sub(magnitude)?
+        } else {
+            HISTOGRAM_ZERO.checked_add(magnitude)?
+        };
+        (index < HISTOGRAM_VALUES).then_some(index)
+    }
+
+    /// One bit pattern through both routes. `histogram_index` may only ever
+    /// accept what the reference accepts, at the same index: an over-accept
+    /// would count a fractional value, and an under-accept only costs the
+    /// pool path, which gives the same window.
+    #[track_caller]
+    fn assert_index_matches(bits: u32) {
+        let value = f32::from_bits(bits);
+        assert_eq!(
+            histogram_index(Stored(value)),
+            exact_index(value),
+            "bits {bits:#010x}"
+        );
+    }
+
+    /// The fast decomposition against the reference over every exponent, a
+    /// spread of significands including each exponent's fraction boundaries,
+    /// both signs, the histogram's ends and the special values. The
+    /// exhaustive test below covers the rest.
+    #[test]
+    fn histogram_index_matches_exact_f32_integer_on_a_dense_subset() {
+        for sign in [0_u32, 1 << 31] {
+            for exponent in 0..=0xff_u32 {
+                for fraction in [
+                    0,
+                    1,
+                    2,
+                    3,
+                    0x007f_ffff,
+                    0x007f_fffe,
+                    0x0040_0000,
+                    0x0020_0000,
+                    0x0010_0000,
+                    0x0008_0000,
+                    0x0004_0000,
+                    0x0002_0000,
+                    0x0001_0000,
+                    0x0000_8000,
+                    0x0000_4000,
+                    0x0000_0002,
+                ] {
+                    assert_index_matches(sign | (exponent << 23) | fraction);
+                }
+            }
+        }
+        // The histogram's ends, the values either side of them, and the
+        // special values the sampling pass never sends: zero, the fractions,
+        // NaN and the infinities.
+        for value in [
+            -131_073.0,
+            -131_072.0,
+            -65_537.0,
+            -65_536.0,
+            -65_535.0,
+            -3.0,
+            -2.5,
+            -2.0,
+            -1.5,
+            -1.0,
+            -0.5,
+            -0.0,
+            0.0,
+            0.5,
+            1.0,
+            1.5,
+            2.0,
+            2.5,
+            3.0,
+            65_535.0,
+            65_536.0,
+            65_537.0,
+            131_072.0,
+            131_073.0,
+            16_777_216.0,
+            1.0e7,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            assert_index_matches(value.to_bits());
+        }
+        // A pseudo-random spread, so no exponent or significand region is
+        // left to the exhaustive test alone.
+        let mut state = 0x5eed_0f32_u32;
+        for _ in 0..4096 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            assert_index_matches(state);
+        }
+    }
+
+    /// Every f32 bit pattern, both signs, against the reference. 2^32
+    /// comparisons, so this is ignored; run it in release with
+    /// `-- --ignored`.
+    #[test]
+    #[ignore = "exhaustive: all 2^32 f32 bit patterns against exact_f32_integer"]
+    fn histogram_index_matches_exact_f32_integer_on_every_bits() {
+        for bits in 0..=u32::MAX {
+            assert_index_matches(bits);
+        }
+    }
+
+    /// Every histogram index names its own stored value, `index - 65,536`,
+    /// and maps back to itself, over the whole -65,536 to 65,535 range.
+    #[test]
+    fn histogram_stored_round_trips_every_index() {
+        // Every integer in the range is exact in f32, so stepping by one
+        // from -65,536 names each index's value without a cast.
+        let mut expected = -65_536.0_f32;
+        for index in 0..HISTOGRAM_VALUES {
+            let stored = histogram_stored(index);
+            assert_eq!(stored.0.to_bits(), expected.to_bits(), "index {index}");
+            assert_eq!(histogram_index(stored), Some(index), "index {index}");
+            expected += 1.0;
+        }
+    }
+
+    /// An exact integer frame is answered by the histogram route, not the
+    /// pool, so the measured fast path is the one that runs.
+    #[test]
+    fn auto_window_takes_the_histogram_route_for_an_exact_frame() {
+        let modality = ModalityTransform::new(None, Some(1.0), Some(-1024.0));
+        assert!(modality.is_ok());
+        let Ok(modality) = modality else {
+            unreachable!("slope and intercept are finite");
+        };
+        let stored: alloc::vec::Vec<Stored> = (0..4096_u16)
+            .map(|value| Stored(f32::from(value)))
+            .collect();
+        let before = HISTOGRAM_WINDOWS.load(core::sync::atomic::Ordering::Relaxed);
+        assert!(auto_window(&stored, &modality, None).is_ok());
+        assert!(
+            HISTOGRAM_WINDOWS.load(core::sync::atomic::Ordering::Relaxed) > before,
+            "an exact integer frame must take the histogram route"
+        );
     }
 }

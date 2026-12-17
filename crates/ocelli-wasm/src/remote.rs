@@ -79,7 +79,9 @@
 use crate::decode_support::{self, EncodedFrames, PIXEL_DATA, SharedCodecError};
 use crate::remote_waveform::{self, StagedWaveform};
 
-use ocelli_cache::ContentId;
+use core::fmt::Write as _;
+
+use ocelli_cache::{ContentId, compact_word};
 use ocelli_codec::{
     DecodePhotometricInterpretation, DecodeSampleLayout, FrameDesc, FrameDescInput, PixelDataVr,
     Registry,
@@ -105,8 +107,8 @@ use ocelli_pixel::{
     IccProfile, IccTransform, ImageDimensions, LutDescriptor, ModalityTransform, PercentileRule,
     PhotometricInterpretation, PixelDataEncoding, PixelRepresentation, PlanarConfiguration,
     PresentationMask, Rgb, SampleLayout, StoredBits, StoredPixelDescription, StoredRange,
-    VoiFunction, WindowPreset, auto_window, percentile_scratch_len, positive_percentile_window,
-    range_window,
+    VoiFunction, WindowPreset, auto_window, modality, percentile_scratch_len,
+    positive_percentile_window_samples, range_window,
 };
 
 /// 64 MiB, the same bound the render session's bulk slot applies. A larger
@@ -573,8 +575,10 @@ struct Staged {
     /// F-303. The percentile window's scratch, reserved to
     /// `percentile_scratch_len` while the PET rule is on and this instance
     /// is PT monochrome, and empty otherwise. A decode clears and refills
-    /// it and never grows it.
-    percentile_scratch: Vec<f32>,
+    /// it and never grows it. It holds the kept values' `u32` bit patterns,
+    /// where the ordering is the values' own because every kept value is a
+    /// positive finite `f32`.
+    percentile_scratch: Vec<u32>,
     /// Pre-sized one-frame byte buffer, written per decode.
     frame_bytes: Vec<u8>,
     /// The native Pixel Data value serialized once at staging, OB bytes as
@@ -606,6 +610,17 @@ struct Staged {
     voi_address: u32,
     /// The last decode's VOI LUT wire length, 0 when the frame has no item.
     voi_len: u32,
+    /// F-325. The u16 wire's buffer, reserved at this instance's first
+    /// decode whose samples are all exact unsigned integers in
+    /// `0..=65535`, to one word per sample, and written per such decode.
+    /// An instance that never sees one retains no buffer, the F-247 mask
+    /// wire's rule.
+    u16_wire: Vec<u8>,
+    /// The u16 wire buffer's write address, fixed when it is reserved.
+    u16_address: u32,
+    /// The last decode's u16 wire length in bytes, 0 when a sample was not
+    /// an exact unsigned integer in `0..=65535`.
+    u16_len: u32,
     /// F-300. Modality (0008,0060) as stored, trimmed, or empty when absent
     /// or not one value, read once at stage time for [`StagedDecode::stage_modality`].
     modality: String,
@@ -970,7 +985,10 @@ impl StagedDecode {
         let multi = MultiframeMetadata::new(&metadata).map_err(|_| RemoteError::Attribute)?;
         let frames = u32::try_from(multi.frame_count()).map_err(|_| RemoteError::Attribute)?;
         let path = parsed.transfer_syntax().dispatch_path();
-        let uid = parsed.transfer_syntax().uid().to_owned();
+        // Not copied. `TransferSyntaxInfo::uid` returns `&'static str`, the
+        // registry constant the syntax resolved to, so this borrows no part
+        // of `parsed` and allocates no UID owner per staged slice.
+        let uid = parsed.transfer_syntax().uid();
 
         let modality = metadata
             .get(Tag(0x0008, 0x0060))
@@ -984,7 +1002,7 @@ impl StagedDecode {
         // F-303. `semantic_text` has already trimmed the CS value's leading
         // and trailing spaces, PS3.5 6.2, so the incumbent's trim is done.
         let is_pt = modality.eq_ignore_ascii_case("PT");
-        let prepared = prepare_instance(&metadata, object, path, &uid)?;
+        let prepared = prepare_instance(&metadata, object, path, uid)?;
         let signed =
             prepared.description.bits.pixel_representation() == PixelRepresentation::Signed;
         let frame_metadata = cache_frame_metadata(&metadata, &multi, signed)?;
@@ -1049,6 +1067,9 @@ impl StagedDecode {
             voi_wire: Vec::new(),
             voi_address: 0,
             voi_len: 0,
+            u16_wire: Vec::new(),
+            u16_address: 0,
+            u16_len: 0,
             modality,
             aspect_wire: Box::new([0; 32]),
             aspect_address: 0,
@@ -1167,10 +1188,15 @@ impl StagedDecode {
             }
             // The enum's finite const values and closed ASCII strings keep
             // this at most three rows and below the worker's 1024-byte cap.
-            json.push_str(&format!(
+            // Written straight into the one output buffer: a `format!`
+            // temporary per row is a String built per slice that the
+            // caller never sees, and `write!` into a String cannot fail.
+            let _ = write!(
+                json,
                 "{{\"id\":\"{id}\",\"label\":\"{label}\",\"center\":{},\"width\":{},\"function\":\"linear\"}}",
-                preset.center(), preset.width()
-            ));
+                preset.center(),
+                preset.width()
+            );
         }
         json.push(']');
         Ok(json)
@@ -1396,8 +1422,10 @@ impl StagedDecode {
     /// and the frame is decoded, unpacked and mapped into the pre-sized
     /// sample buffer. The facts record is written bytewise at the approved
     /// offsets, and a frame's VOI LUT item into the VOI LUT wire. No
-    /// route-owned buffer is allocated here, except the VOI LUT wire's one
-    /// reservation at the first decode of a frame that carries an item.
+    /// route-owned buffer is allocated here except three one-time
+    /// reservations: the mask wire at the first masked decode, the VOI LUT
+    /// wire at the first decode of a frame that carries an item, and the u16
+    /// wire at the first decode whose samples are all exact.
     ///
     /// Returns the sample byte length.
     ///
@@ -1425,9 +1453,14 @@ impl StagedDecode {
         {
             let staged = self
                 .staged
-                .as_ref()
-                .and_then(StagedSource::image)
+                .as_mut()
+                .and_then(StagedSource::image_mut)
                 .ok_or(RemoteError::WrongUid)?;
+            // F-325. A decode that refuses before its samples are written
+            // must not leave the previous frame's u16 wire answering for
+            // this one. Zero the length before every refusal below, so the
+            // accessor answers zero rather than the last decode's length.
+            staged.u16_len = 0;
             // The retained triple was validated before staging. Exact
             // comparison also refuses malformed foreign strings, without
             // allocating three new UID owners for every frame step.
@@ -1583,24 +1616,78 @@ impl StagedDecode {
         }
 
         // F-303. The PET percentile window, for a PT monochrome frame while
-        // the rule is on, over the stored values through stage 1, PS3.3
-        // C.11.1, so it ranks exactly the values written above. It is
-        // computed only when no VOI LUT item governs stage 2: the incumbent
-        // replaces the viewport's window and keeps its VOI LUT, which its
-        // renderer applies over any window. Any refusal, too few positive
-        // values among them, falls through to F-300's order below.
+        // the rule is on, over the values stage 1 wrote above, PS3.3 C.11.1,
+        // so it ranks exactly what is drawn and applies the modality
+        // transform only once. It is computed only when no VOI LUT item
+        // governs stage 2: the incumbent replaces the viewport's window and
+        // keeps its VOI LUT, which its renderer applies over any window. Any
+        // refusal, too few positive values among them, falls through to
+        // F-300's order below.
         let percentile = match (pt_rule.as_ref(), modality) {
-            (Some(rule), Some(transform)) if staged.is_pt && voi_lut.is_none() => {
-                positive_percentile_window(
-                    &staged.stored_scratch,
-                    transform,
-                    rule,
-                    &mut staged.percentile_scratch,
-                )
-                .ok()
+            (Some(rule), Some(_)) if staged.is_pt && voi_lut.is_none() => {
+                // The fused reader derives its stride from the slice length,
+                // so it must see exactly one four-byte slot per stored
+                // sample. A buffer carrying whole extra slots is refused
+                // rather than ranked with a different stride.
+                let stored_count = staged
+                    .description
+                    .sample_count()
+                    .map_err(|_| RemoteError::Attribute)?;
+                let stored_bytes = stored_count.checked_mul(4).ok_or(RemoteError::Attribute)?;
+                if staged.samples.len() != stored_bytes {
+                    return Err(RemoteError::Decode);
+                }
+                let samples = staged
+                    .samples
+                    .get(..stored_bytes)
+                    .ok_or(RemoteError::Decode)?;
+                positive_percentile_window_samples(samples, rule, &mut staged.percentile_scratch)
+                    .ok()
             }
             _ => None,
         };
+
+        // F-325. The samples just written: when every one is an exact
+        // unsigned integer in `0..=65535` the same frame travels as one
+        // little-endian word per sample, and the render worker builds its
+        // compact cache entry from the words with no eligibility pass of its
+        // own. Until this instance's first eligible decode the probe runs on
+        // every decode, because the guard is the reserved buffer's address.
+        // That first eligible decode scans the samples twice, once to admit
+        // them and once to write the words, and reserves the buffer it never
+        // resizes, so no per-frame allocation belongs to it. Every decode
+        // after the reservation writes in one pass. A frame that is not all
+        // exact reports 0 and leaves the f32 wire the only one it can send.
+        let u16_len = if staged.u16_address == 0 {
+            if !samples_all_exact(staged.samples.as_slice()) {
+                0
+            } else {
+                staged.u16_wire = vec![0_u8; staged.samples.len() / 2];
+                // The address is taken while the buffer is at its full
+                // length, as the mask wire's is.
+                #[cfg(target_arch = "wasm32")]
+                {
+                    staged.u16_address = buffer_address(staged.u16_wire.as_slice());
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.next_address = next_nonzero(self.next_address);
+                    staged.u16_address = self.next_address;
+                }
+                let written =
+                    write_u16_wire(staged.samples.as_slice(), staged.u16_wire.as_mut_slice());
+                match written {
+                    Some(len) => u32::try_from(len).map_err(|_| RemoteError::Attribute)?,
+                    None => 0,
+                }
+            }
+        } else {
+            match write_u16_wire(staged.samples.as_slice(), staged.u16_wire.as_mut_slice()) {
+                Some(len) => u32::try_from(len).map_err(|_| RemoteError::Attribute)?,
+                None => 0,
+            }
+        };
+        staged.u16_len = u16_len;
 
         // The window the record carries: the frame's VOI LUT item, the PET
         // percentile window, the frame's own usable pair, a computed window
@@ -1663,9 +1750,10 @@ impl StagedDecode {
                 // frame's own samples, `window_fn` LINEAR_EXACT and
                 // `window_source` 1. The stored scratch is already unpacked
                 // for the samples, so the window reads it and materialises
-                // only its own pool of at most 2^20 values, nothing
-                // proportional to the frame. The padding range is left
-                // out, PS3.3 C.7.5.1.1.2, exactly as the local route's
+                // only the histogram route's fixed counts or, when a sample
+                // is not an exact integer in -65,536 through 65,535, its own
+                // pool of at most 2^20 values, nothing proportional to the
+                // frame. The padding range is left out, PS3.3 C.7.5.1.1.2, exactly as the local route's
                 // automatic window leaves it out. A padding range that
                 // cannot be read, or an automatic window the pool refuses,
                 // refuses only this image's own automatic window, and the
@@ -1912,6 +2000,41 @@ impl StagedDecode {
         match &self.staged {
             Some(StagedSource::Image(staged)) => staged.samples_address,
             _ => 0,
+        }
+    }
+
+    /// F-325. The write address of the u16 wire buffer, 0 until this
+    /// instance's first decode whose samples are all exact, or when nothing
+    /// is staged. The length is [`Self::sample_bytes_u16`].
+    #[must_use]
+    pub const fn sample_u16_ptr(&self) -> u32 {
+        match &self.staged {
+            Some(StagedSource::Image(staged)) => staged.u16_address,
+            _ => 0,
+        }
+    }
+
+    /// F-325. The last decode's u16 wire length in bytes, 0 when a sample
+    /// was not an exact unsigned integer in `0..=65535`, so the caller sends
+    /// the f32 samples `decode_staged` returned the length of.
+    #[must_use]
+    pub const fn sample_bytes_u16(&self) -> u32 {
+        match &self.staged {
+            Some(StagedSource::Image(staged)) => staged.u16_len,
+            _ => 0,
+        }
+    }
+
+    /// F-325. The last decode's u16 wire, or an empty slice when a sample
+    /// was not exact, for a native test.
+    #[must_use]
+    pub fn u16_wire(&self) -> &[u8] {
+        match self.staged.as_ref().and_then(StagedSource::image) {
+            Some(staged) if staged.u16_len > 0 => {
+                let end = usize::try_from(staged.u16_len).unwrap_or(0);
+                staged.u16_wire.get(..end).unwrap_or(&[])
+            }
+            _ => &[],
         }
     }
 
@@ -2462,22 +2585,89 @@ fn required_u16(metadata: &MetadataSet, tag: Tag) -> Result<u16, RemoteError> {
     }
 }
 
+/// F-325. Whether every sample in `samples` is an exact unsigned integer in
+/// `0..=65535`, the rule [`compact_word`] states.
+///
+/// A slice that is not a whole number of four-byte slots answers false,
+/// which the caller treats as "not exact": the sample buffer is written
+/// whole, so this is a self check rather than a refusal path.
+fn samples_all_exact(samples: &[u8]) -> bool {
+    let (slots, remainder) = samples.as_chunks::<4>();
+    remainder.is_empty()
+        && slots
+            .iter()
+            .all(|slot| compact_word(f32::from_le_bytes(*slot)).is_some())
+}
+
+/// F-325. `samples` as the u16 wire, one little-endian word per exact
+/// unsigned integer in `0..=65535`, or `None` when one sample is not.
+///
+/// `wire` must be exactly `samples.len() / 2` bytes. Every sample is read
+/// once and its word written once, so the eligible frame pays one pass.
+fn write_u16_wire(samples: &[u8], wire: &mut [u8]) -> Option<usize> {
+    let (slots, remainder) = samples.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let (words, tail) = wire.as_chunks_mut::<2>();
+    if !tail.is_empty() || words.len() != slots.len() {
+        return None;
+    }
+    for (slot, word) in slots.iter().zip(words.iter_mut()) {
+        *word = compact_word(f32::from_le_bytes(*slot))?.to_le_bytes();
+    }
+    Some(wire.len())
+}
+
+/// Count of [`write_modality_samples`] calls that took the hoisted rescale
+/// branch. Test only, so stage 1 carries no counter and no atomic operation.
+#[cfg(test)]
+static RESCALE_WRITES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 /// Stage 1 into the pre-sized sample buffer: one little-endian `f32`
 /// modality value per stored sample, PS3.3 C.11.1.
+///
+/// The rescale selection, the common CT shape, hoists its slope and
+/// intercept out of the loop and applies `stored * slope + intercept` in the
+/// one order [`ocelli_pixel::modality`] fixes, the function
+/// [`ModalityTransform::apply`] calls for that selection. A Modality LUT
+/// Sequence item still goes through `ModalityTransform::apply`, which looks
+/// the value up in its table.
+///
+/// The destination splits into four-byte slots once, [`ColorTransform`]'s
+/// `as_chunks` shape, so each sample writes its slot as one array store with
+/// no per-iteration `Option` and no dynamic-length copy.
+///
+/// The length rule is the previous body's, and
+/// `the_sample_buffer_length_rule_matches_the_one_value_at_a_time_body`
+/// compares the two over a grid of length pairs. The destination must hold a
+/// whole number of four-byte slots and at least one slot per stored sample.
+/// Whole slots beyond the stored samples are accepted and left untouched,
+/// which the previous body accepted too. A destination with a trailing
+/// partial slot, or with fewer slots than stored samples, is refused with
+/// [`RemoteError::Decode`], and the slots written before that refusal are
+/// exactly the ones the previous body wrote.
 fn write_modality_samples(
     stored: &[Stored],
     transform: &ModalityTransform,
     samples: &mut [u8],
 ) -> Result<(), RemoteError> {
-    let mut chunks = samples.chunks_exact_mut(4);
-    for value in stored {
-        let Some(slot) = chunks.next() else {
-            return Err(RemoteError::Decode);
-        };
-        let modality = transform.apply(*value);
-        slot.copy_from_slice(&modality.0.to_le_bytes());
+    let (slots, remainder) = samples.as_chunks_mut::<4>();
+    match transform.rescale() {
+        Some((slope, intercept)) => {
+            #[cfg(test)]
+            RESCALE_WRITES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            for (value, slot) in stored.iter().zip(slots.iter_mut()) {
+                *slot = modality(*value, slope, intercept).0.to_le_bytes();
+            }
+        }
+        None => {
+            for (value, slot) in stored.iter().zip(slots.iter_mut()) {
+                *slot = transform.apply(*value).0.to_le_bytes();
+            }
+        }
     }
-    if !chunks.into_remainder().is_empty() {
+    if !remainder.is_empty() || stored.len() > slots.len() {
         return Err(RemoteError::Decode);
     }
     Ok(())
@@ -2778,12 +2968,24 @@ fn put_parse_count(facts: &mut [u8; FACTS_BYTES], parse_count: u32) {
 /// F-299. One staged identity on the wire: study, series and instance
 /// joined by `\`, PS3.5 6.2's value delimiter, which PS3.5 9.1 keeps out
 /// of every UID, so the three split back unambiguously.
+///
+/// Written into one pre-sized buffer rather than through `format!`. This
+/// runs once per staged slice, and `format!` into a fresh `String` grows
+/// as it writes, so a triple of two 12-byte UIDs and one 15-byte UID reserves
+/// 12 bytes and then regrows to 24 and 48, copying the bytes already written
+/// twice, on the pinned toolchain. One exact reservation and five
+/// pushes write the same bytes with no regrowth and no `format!` temporary.
 #[cfg(any(test, target_arch = "wasm32"))]
 fn identity_wire(identity: &ExpectedInstanceIdentity) -> String {
-    format!(
-        "{}\\{}\\{}",
-        identity.study_uid, identity.series_uid, identity.instance_uid
-    )
+    let mut out = String::with_capacity(
+        identity.study_uid.len() + identity.series_uid.len() + identity.instance_uid.len() + 2,
+    );
+    out.push_str(&identity.study_uid);
+    out.push('\\');
+    out.push_str(&identity.series_uid);
+    out.push('\\');
+    out.push_str(&identity.instance_uid);
+    out
 }
 
 const fn next_nonzero(current: u32) -> u32 {
@@ -3031,6 +3233,21 @@ mod exports {
         with(|staged| staged.sample_ptr()).unwrap_or(0)
     }
 
+    /// F-325. The u16 wire's write address, 0 before any decode of an
+    /// all-exact frame.
+    #[wasm_bindgen(js_name = sample_u16_ptr)]
+    pub fn sample_u16_ptr() -> u32 {
+        with(|staged| staged.sample_u16_ptr()).unwrap_or(0)
+    }
+
+    /// F-325. The last decode's u16 wire length in bytes, 0 when a sample
+    /// was not an exact unsigned integer, so the decode worker sends the f32
+    /// samples instead.
+    #[wasm_bindgen(js_name = sample_bytes_u16)]
+    pub fn sample_bytes_u16() -> u32 {
+        with(|staged| staged.sample_bytes_u16()).unwrap_or(0)
+    }
+
     #[wasm_bindgen(js_name = facts_ptr)]
     pub fn facts_ptr() -> u32 {
         with(|staged| staged.facts_ptr()).unwrap_or(0)
@@ -3149,6 +3366,136 @@ mod identity_wire_tests {
         assert_eq!(
             wire.split('\\').collect::<Vec<_>>(),
             ["2.25.1", "2.25.22", "2.25.333"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod modality_samples_tests {
+    use super::*;
+
+    /// Stage 1's previous body: one value at a time through
+    /// [`ModalityTransform::apply`], which the tightened loop must reproduce
+    /// byte for byte.
+    fn one_value_at_a_time(
+        stored: &[Stored],
+        transform: &ModalityTransform,
+        samples: &mut [u8],
+    ) -> Result<(), RemoteError> {
+        let mut chunks = samples.chunks_exact_mut(4);
+        for value in stored {
+            let Some(slot) = chunks.next() else {
+                return Err(RemoteError::Decode);
+            };
+            let modality = transform.apply(*value);
+            slot.copy_from_slice(&modality.0.to_le_bytes());
+        }
+        if !chunks.into_remainder().is_empty() {
+            return Err(RemoteError::Decode);
+        }
+        Ok(())
+    }
+
+    /// A rescale, the common CT stage 1, and a Modality LUT Sequence item,
+    /// PS3.3 C.11.1: the tightened loop writes the same bytes as the
+    /// one-value-at-a-time body over the same values.
+    #[test]
+    fn the_tightened_modality_write_matches_the_one_value_at_a_time_body() {
+        let stored: Vec<Stored> = (0..=2000_i16)
+            .map(|index| Stored(f32::from(index - 1024)))
+            .collect();
+        let rescale = ModalityTransform::new(None, Some(1.25), Some(-1024.0));
+        assert!(rescale.is_ok());
+        let Ok(rescale) = rescale else { return };
+        let lut = LutDescriptor::new(
+            2001,
+            -1024,
+            16,
+            (0..=2000_u16).map(|index| f32::from(index) * 2.0).collect(),
+        );
+        assert!(lut.is_ok());
+        let Ok(lut) = lut else { return };
+        let sequence = ModalityTransform::new(Some(lut), None, None);
+        assert!(sequence.is_ok());
+        let Ok(sequence) = sequence else { return };
+
+        for (name, transform) in [("rescale", &rescale), ("sequence", &sequence)] {
+            let mut tightened = vec![0_u8; stored.len() * 4];
+            let mut reference = vec![0_u8; stored.len() * 4];
+            assert_eq!(
+                write_modality_samples(&stored, transform, &mut tightened),
+                Ok(())
+            );
+            assert_eq!(
+                one_value_at_a_time(&stored, transform, &mut reference),
+                Ok(())
+            );
+            assert_eq!(
+                tightened, reference,
+                "the {name} stage 1 bytes are unchanged"
+            );
+        }
+    }
+
+    /// The length rule the tightened loop keeps is the previous body's, over
+    /// every pair of lengths and not only the exact match. For each stored
+    /// count and each destination length the two bodies must agree on the
+    /// outcome and on every byte, including the slots a refused call wrote
+    /// before it refused.
+    #[test]
+    fn the_sample_buffer_length_rule_matches_the_one_value_at_a_time_body() {
+        let stored: Vec<Stored> = (0..=3_i16).map(|index| Stored(f32::from(index))).collect();
+        let transform = ModalityTransform::new(None, Some(1.5), Some(-2.0));
+        assert!(transform.is_ok());
+        let Ok(transform) = transform else { return };
+        for stored_len in 0..=stored.len() {
+            let values = stored
+                .get(..stored_len)
+                .unwrap_or_else(|| unreachable!("the stored count is in range"));
+            // 0 to 32 bytes covers a short destination, the exact length, a
+            // trailing partial slot and whole slots beyond the samples: one,
+            // three, four and eight bytes longer are all in this range.
+            for samples_len in 0..=stored.len() * 4 + 16 {
+                let mut tightened = vec![0xa5_u8; samples_len];
+                let mut reference = vec![0xa5_u8; samples_len];
+                let tightened_result = write_modality_samples(values, &transform, &mut tightened);
+                let reference_result = one_value_at_a_time(values, &transform, &mut reference);
+                assert_eq!(
+                    tightened_result, reference_result,
+                    "{stored_len} stored samples into {samples_len} bytes"
+                );
+                assert_eq!(
+                    tightened, reference,
+                    "{stored_len} stored samples into {samples_len} bytes"
+                );
+            }
+        }
+    }
+
+    /// The rescale selection takes the hoisted branch, not the generic
+    /// `ModalityTransform::apply` one. A test-only counter records every call
+    /// that enters it, so a guard forced false fails here by name while the
+    /// equivalence test above would still pass, because both branches write
+    /// the same bytes for a rescale.
+    #[test]
+    fn the_rescale_selection_takes_the_hoisted_branch() {
+        let stored = [Stored(1.0), Stored(2.0), Stored(3.0)];
+        let transform = ModalityTransform::new(None, Some(2.0), Some(-1.0));
+        assert!(transform.is_ok());
+        let Ok(transform) = transform else { return };
+        assert!(
+            transform.rescale().is_some(),
+            "a rescale selection is a slope and an intercept"
+        );
+        let before = RESCALE_WRITES.load(core::sync::atomic::Ordering::Relaxed);
+        let mut samples = [0_u8; 12];
+        assert_eq!(
+            write_modality_samples(&stored, &transform, &mut samples),
+            Ok(())
+        );
+        assert!(
+            RESCALE_WRITES.load(core::sync::atomic::Ordering::Relaxed) > before,
+            "a rescale selection must enter the hoisted branch"
         );
     }
 }
@@ -3805,6 +4152,249 @@ mod metadata_tests {
         ] {
             assert!(!body.contains(forbidden), "{forbidden}");
         }
+    }
+
+    /// A 2 by 2, 16-bit unsigned MONOCHROME2 Part 10 file whose stored
+    /// samples are `pixels`, with `intercept` as its Rescale Intercept and
+    /// slope 1, so stage 1 writes `pixel + intercept` exactly.
+    fn part10_u16(intercept: &str, pixels: &[u16]) -> Vec<u8> {
+        part10_u16_rescale(intercept, "1", pixels)
+    }
+
+    /// The same file with a named Rescale Slope, so a fixture can write a
+    /// negative zero from slope `-1` and intercept `-0`.
+    fn part10_u16_rescale(intercept: &str, slope: &str, pixels: &[u16]) -> Vec<u8> {
+        let mut file = part10_header(SOP, EXPLICIT_LE, false);
+        file.extend(us(2, 1));
+        file.extend(text(0x28, 4, "CS", "MONOCHROME2"));
+        file.extend(us(0x10, 2));
+        file.extend(us(0x11, 2));
+        file.extend(us(0x100, 16));
+        file.extend(us(0x101, 16));
+        file.extend(us(0x102, 15));
+        file.extend(us(0x103, 0));
+        file.extend(text(0x28, 0x1050, "DS", "10"));
+        file.extend(text(0x28, 0x1051, "DS", "20"));
+        // PS3.3 C.11.1.1: Rescale Intercept is (0028,1052) and Rescale Slope
+        // is (0028,1053).
+        file.extend(text(0x28, 0x1052, "DS", intercept));
+        file.extend(text(0x28, 0x1053, "DS", slope));
+        let mut raw = Vec::new();
+        for pixel in pixels {
+            raw.extend_from_slice(&pixel.to_le_bytes());
+        }
+        file.extend(el(0x7fe0, 0x10, "OW", &raw));
+        file
+    }
+
+    /// F-325. The u16 wire the decode route reports, and its four refusals.
+    ///
+    /// The admission rule is `compact_word`'s, the one `new_compact` applies,
+    /// so this module proves the decode route applies that same rule to the
+    /// samples it just wrote: a frame with one sample above the range, one
+    /// negative, or one fraction reports no u16 wire, and the f32 wire is
+    /// the only one it can send. Negative zero does arise from integer Pixel
+    /// Data: Rescale Slope `-1` with Rescale Intercept `-0` writes
+    /// `0.0 * -1.0 + (-0.0)`, which is `-0.0`, for every stored zero, under
+    /// PS3.3 C.11.1.1 and IEEE 754. The refusal is proved here by
+    /// `decode_reports_no_u16_wire_for_a_negative_zero_sample` and at the
+    /// rule itself in `ocelli-cache`'s
+    /// `compact_word_admits_exactly_the_u16_range`.
+    #[test]
+    fn decode_reports_the_u16_wire_only_for_exact_samples() {
+        // Every value in the range, and the words are the samples.
+        let mut exact = stage(&part10_u16("0", &[0, 1, 65_535, 7]));
+        assert_eq!(exact.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(16));
+        assert_eq!(exact.sample_bytes_u16(), 8);
+        let words = exact.u16_wire().to_vec();
+        assert_eq!(words, vec![0_u8, 0, 1, 0, 255, 255, 7, 0]);
+        let samples = exact.samples().to_vec();
+        for (slot, word) in samples.chunks_exact(4).zip(words.chunks_exact(2)) {
+            let value = f32::from_le_bytes(
+                slot.try_into()
+                    .unwrap_or_else(|_| unreachable!("four-byte slot")),
+            );
+            let compact = u16::from_le_bytes(
+                word.try_into()
+                    .unwrap_or_else(|_| unreachable!("two-byte word")),
+            );
+            // Both sides are exact integers, so the bit patterns are the
+            // comparison that clippy's float rule asks for.
+            assert_eq!(value.to_bits(), f32::from(compact).to_bits());
+        }
+        // A second decode of the same frame reuses the reserved buffer and
+        // reports the same wire, the one-pass branch.
+        assert_eq!(exact.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(16));
+        assert_eq!(exact.sample_bytes_u16(), 8);
+        assert_eq!(exact.u16_wire(), words.as_slice());
+        assert_eq!(exact.release_body(), 1);
+
+        // One sample above the range: 3 + 65_533 = 65_536.
+        let mut above = stage(&part10_u16("65533", &[0, 0, 0, 3]));
+        assert_eq!(above.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(16));
+        assert_eq!(above.sample_bytes_u16(), 0);
+        assert!(above.u16_wire().is_empty());
+        assert_eq!(above.release_body(), 1);
+
+        // One negative sample: 3 - 10 = -7.
+        let mut negative = stage(&part10_u16("-10", &[20, 20, 20, 3]));
+        assert_eq!(negative.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(16));
+        assert_eq!(negative.sample_bytes_u16(), 0);
+        assert_eq!(negative.release_body(), 1);
+
+        // One fraction: 3 + 0.5 = 3.5.
+        let mut fraction = stage(&part10_u16("0.5", &[0, 0, 0, 3]));
+        assert_eq!(fraction.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(16));
+        assert_eq!(fraction.sample_bytes_u16(), 0);
+        assert_eq!(fraction.release_body(), 1);
+    }
+
+    /// F-325. Negative zero is reachable from integer Pixel Data, so the
+    /// decode route's refusal of it is a live branch, not a rule proved only
+    /// in `ocelli-cache`. Rescale Slope `-1` with Rescale Intercept `-0`
+    /// writes `0.0 * -1.0 + (-0.0)`, which is `-0.0`, for every stored zero,
+    /// PS3.3 C.11.1.1 and IEEE 754. The first sample's bits are the
+    /// negative-zero pattern and no u16 wire is reported, because a word
+    /// cannot stand for a bit pattern it does not carry.
+    #[test]
+    fn decode_reports_no_u16_wire_for_a_negative_zero_sample() {
+        let mut route = stage(&part10_u16_rescale("-0", "-1", &[0, 0, 0, 0]));
+        assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(16));
+        let first = route
+            .samples()
+            .get(..4)
+            .unwrap_or_else(|| unreachable!("a four-byte first sample"));
+        let bits = u32::from_le_bytes(
+            first
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("four-byte slot")),
+        );
+        assert_eq!(bits, 0x8000_0000);
+        assert_eq!(route.sample_bytes_u16(), 0);
+        assert!(route.u16_wire().is_empty());
+        assert_eq!(route.release_body(), 1);
+    }
+
+    /// F-325. A decode that refuses before its samples are written must not
+    /// leave the previous frame's u16 wire length answering for the refused
+    /// one. The length is read after a successful decode, then both named
+    /// refusals run and the length reads zero again.
+    #[test]
+    fn a_refused_decode_leaves_no_wire_length_answering() {
+        let mut route = stage(&part10_u16("0", &[0, 1, 65_535, 7]));
+        assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(16));
+        assert_eq!(route.sample_bytes_u16(), 8);
+
+        // A frame index past the kept frames is refused by name.
+        assert_eq!(
+            route.decode_staged(9, STUDY, SERIES, INSTANCE),
+            Err(RemoteError::Frame)
+        );
+        assert_eq!(route.sample_bytes_u16(), 0);
+
+        // A wrong identity is refused by name and the instance stays staged.
+        assert_eq!(
+            route.decode_staged(0, STUDY, SERIES, "2.25.2490099"),
+            Err(RemoteError::WrongUid)
+        );
+        assert_eq!(route.sample_bytes_u16(), 0);
+    }
+
+    /// F-325. The one-pass writer refuses a frame whose first samples pass
+    /// and whose last one does not, so a reserved buffer is never reported
+    /// as a whole wire.
+    #[test]
+    fn the_u16_wire_writer_refuses_a_partial_frame() {
+        let mut samples = Vec::new();
+        for value in [1.0_f32, 2.0, 3.0, 65_536.0] {
+            samples.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut wire = [0_u8; 8];
+        assert_eq!(write_u16_wire(&samples, &mut wire), None);
+        assert!(!samples_all_exact(&samples));
+        let mut good = Vec::new();
+        for value in [1.0_f32, 2.0, 3.0, 4.0] {
+            good.extend_from_slice(&value.to_le_bytes());
+        }
+        assert!(samples_all_exact(&good));
+        assert_eq!(write_u16_wire(&good, &mut wire), Some(8));
+        assert_eq!(wire, [1, 0, 2, 0, 3, 0, 4, 0]);
+        // A wire of the wrong length is refused rather than truncated.
+        let mut short = [0_u8; 6];
+        assert_eq!(write_u16_wire(&good, &mut short), None);
+        // The writer is the only admission check on a later decode into the
+        // reserved buffer, so it refuses negative zero itself: word 0 would
+        // answer +0.0 for a stored -0.0.
+        let mut signed_zero = Vec::new();
+        for value in [1.0_f32, -0.0, 3.0, 4.0] {
+            signed_zero.extend_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(write_u16_wire(&signed_zero, &mut wire), None);
+    }
+
+    /// F-325's decode-side timing, ignored by default.
+    ///
+    /// Run in release with `cargo test --release -p ocelli-wasm
+    /// --no-default-features --features decode-worker --lib -- --ignored
+    /// --nocapture u16_admission_timing`. Both arms turn the same eligible
+    /// 512 by 512 f32 wire into the form the render worker accepts: the f32
+    /// arm expands the bytes and runs `new_compact`'s eligibility pass, the
+    /// u16 arm runs the decode route's one-pass writer into a pre-sized
+    /// buffer. The medians are one frame's decode-side conversion.
+    #[test]
+    #[ignore = "timing measurement, run explicitly in release"]
+    fn u16_admission_timing() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        use ocelli_cache::CommittedFrame;
+        use ocelli_core::Stored;
+
+        const SIDE: usize = 512;
+        const ROUNDS: usize = 200;
+        let values: Vec<u16> = (0..SIDE * SIDE)
+            .map(|index| u16::try_from(index % 65_536).unwrap_or(0))
+            .collect();
+        let mut samples = Vec::with_capacity(values.len() * 4);
+        for value in &values {
+            samples.extend_from_slice(&f32::from(*value).to_le_bytes());
+        }
+        let mut wire = vec![0_u8; samples.len() / 2];
+        let mut f32_ns = Vec::with_capacity(ROUNDS);
+        let mut u16_ns = Vec::with_capacity(ROUNDS);
+        for _ in 0..ROUNDS {
+            let start = Instant::now();
+            let stored: Vec<Stored> = samples
+                .chunks_exact(4)
+                .map(|slot| {
+                    let mut word = [0_u8; 4];
+                    word.copy_from_slice(slot);
+                    Stored(f32::from_le_bytes(word))
+                })
+                .collect();
+            let frame = CommittedFrame::new_compact(
+                u32::try_from(SIDE).unwrap_or(0),
+                u32::try_from(SIDE).unwrap_or(0),
+                stored,
+            );
+            black_box(&frame);
+            f32_ns.push(start.elapsed().as_nanos());
+            let start = Instant::now();
+            black_box(write_u16_wire(samples.as_slice(), wire.as_mut_slice()));
+            u16_ns.push(start.elapsed().as_nanos());
+        }
+        f32_ns.sort_unstable();
+        u16_ns.sort_unstable();
+        let median = |ns: &[u128]| ns.get(ROUNDS / 2).copied().unwrap_or(0);
+        println!(
+            "512x512 decode-side conversion: f32 wire to entry {} ns, u16 wire {} ns",
+            median(&f32_ns),
+            median(&u16_ns)
+        );
+        assert_eq!(
+            write_u16_wire(samples.as_slice(), wire.as_mut_slice()),
+            Some(wire.len())
+        );
     }
 
     /// AC24's positive control. The route's one counted parse helper is

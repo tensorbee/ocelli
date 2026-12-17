@@ -7040,6 +7040,25 @@
       "notes": "Operator decision 2026-12-16, land everything from the F-322 CPU work. Found by the F-323 review. At ffe97ca9 a cache_frame for a frame already resident with the same content id and extent replaces the entry and drops its mask or VOI LUT table, and a repeated identical accept is a no-op, so a later resident show draws it unmasked or windowed. No shipped caller reaches it today. Predates S53.1."
     },
     {
+      "fid": "F-325",
+      "eid": "E17.19",
+      "phase": "P1",
+      "epic": "E17 Migration & rollout",
+      "epic_key": "E17",
+      "story": "Cut renderer CPU per image in dual-stack cine on the CPU raster with output bytes identical, by promoting the reviewed F-322 CPU experiments, and record the matched batch against the incumbent",
+      "sprint": "S53.1",
+      "weeks": 2,
+      "layer": "All",
+      "milestone": "M23",
+      "depends_eids": [
+        "E17.16"
+      ],
+      "depends_fids": [
+        "F-322"
+      ],
+      "notes": "Operator decision 2026-12-16, land everything from the F-322 CPU work. Promotes exp/f322-final-a onto F-323 and F-324. Onepost stays on its branch because the matched batch measured no gain. The 2026-12-16 matched batch recorded 27.8 against 32.7 ms CPU per image at DPR 1 CT/CT and 34.1 against 36.6 at DPR 2, with the incumbent at about 19.7."
+    },
+    {
       "fid": "F-311",
       "eid": "E4.16",
       "phase": "P1",

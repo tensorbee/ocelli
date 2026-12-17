@@ -1,6 +1,6 @@
 # Cache
 
-**F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227, F-246, F-248, F-275, F-279, F-203, F-277, F-251, F-257, F-120, F-302, F-310, F-324
+**F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227, F-246, F-248, F-275, F-279, F-203, F-277, F-251, F-257, F-120, F-302, F-310, F-324, F-325
 **Last updated:** 2026-12-16
 
 One budget, three tiers, explicit eviction. HLD section 8's sentence, and HLD
@@ -530,13 +530,18 @@ are unchanged. `set_budget` moves the budget and returns the evictions only,
 least recently used first, because F-034's order puts the budget-changed
 event after them and the caller writes that event.
 
-`CommittedFrame` is columns, rows, the `Stored` samples and, once accepted,
+`CommittedFrame` is columns, rows, a `CompactSamples` handle and, once accepted,
 the frame's presentation mask, one `Rc` holding shared with the session
-and the raster, and its VOI LUT table, an `Rc` the entry owns. The session receives no `StoredPixelDescription` and no `ImagePlane`,
-and building a `DecodedFrame` would mean fabricating a geometry. Its
-`bytes` is the sample count times `size_of::<Stored>()`, 4, plus the
-mask's and the table's own holdings, saturating at `usize::MAX`, so a
-512 by 512 monochrome frame with neither is 1,048,576 bytes. That is
+and the raster, and its VOI LUT table, an `Rc` the entry owns. The handle is
+`CompactSamples::Full`, the original `Vec<Stored>` byte for byte, or
+`CompactSamples::U16`, one `u16` word per sample for a frame whose every
+sample is an exact unsigned integer in `0..=65535`. A clone of the handle is a
+reference-count bump, not a sample copy. The session receives no
+`StoredPixelDescription` and no `ImagePlane`, and building a `DecodedFrame` would
+mean fabricating a geometry. Its `bytes` is the sample count times
+`size_of::<Stored>()`, 4, plus the mask's and the table's own holdings, saturating
+at `usize::MAX`, so a 512 by 512 monochrome frame with neither is 1,048,576 bytes,
+and a u16 frame is charged the same 4 bytes per sample. That is
 why this crate depends on `ocelli-core`, which `ocelli-pixel` already did.
 
 `crates/ocelli-wasm/src/session.rs` holds one `ImageCache<CommittedFrame>`
@@ -545,26 +550,35 @@ in the session of the render worker's instance, decision D5 unchanged.
 budget of 0 a commit inserts nothing and pushes no cache event, so a caller
 that never sets one commits as before. `commit_cached_frame` fills it,
 which is `commit_selected_frame` plus a content id, keyed by the stack's
-`FrameKey` at the committed index, and `cache_frame` fills it with a
-prefetched frame that is not displayed. A `cache_frame` whose content id
-and both axes match the resident entry under its key keeps that entry's
-mask and table, so the charge and the state a resident show restores are
-unchanged, F-324. A full commit carries nothing over. A commit with no content id, or
-one whose length is not a multiple of 4 and so holds no samples, is
-displayed and not cached. A `configure_stack` clears the displayed frame
+`FrameKey` at the committed index, and `commit_cached_frame_u16` does the same
+from a u16 wire without materialising an f32 plane, F-325. `cache_frame` and
+`cache_frame_u16` fill it with a prefetched frame that is not displayed. A
+`cache_frame` or `cache_frame_u16` whose content id and both axes match the
+resident entry under its key keeps that entry's mask and table, so the charge
+and the state a resident show restores are unchanged, F-324. A full commit
+carries nothing over. A commit with no content id is displayed and not cached.
+A commit of either form whose length is not one or three samples per pixel is
+refused `Shape` before anything is displayed and caches nothing. A `configure_stack` clears the displayed frame
 and keeps the cache, and the epoch gates every query and show, so a stale
 epoch answers 0.
 
 **Residency is a query that is not a use.** `is_resident` reads through
 `Lru::peek`, which moves no tick, and removes nothing on a mismatch.
 `show_resident` is the use. It refuses any index but the viewport's
-selected one with the `Selection` refusal and draws nothing, a hit copies
-the samples into the displayed frame's two buffers and adopts it with
-generation 0, a mismatch is F-224's stale removal and leaves the display as
-it was, and a miss changes nothing. **The displayed frame is outside the
-budget.** The CPU raster reads the session's own sample buffer, and the
-`Lru` has no pin, so a frame both displayed and cached costs 8 bytes per
-sample outside the budget and 4 inside it. A release that removes its
+selected one with the `Selection` refusal and draws nothing, a hit adopts the
+entry's shared `CompactSamples` handle with generation 0 and copies no sample,
+a mismatch is F-224's stale removal and leaves the display as it was, and a
+miss changes nothing. **The displayed frame is outside the budget.** The
+displayed handle owns its samples, so a later eviction or a replacement under
+the key cannot change what the session draws. The CPU raster's monochrome
+route reads that handle directly, and the colour routes materialise a u16
+handle once. The `Lru` has no pin. A resident show and a cold u16 commit
+share the entry's handle, so a frame both displayed and cached that way
+costs no extra sample bytes outside the budget. An f32 commit keeps its own
+plane of 4 bytes per sample outside the budget beside the entry it caches. The handle is a reference-count
+bump, and a full handle answers a decoded-plane read from its shared slice. For
+a u16 handle, the first reader that asks for the decoded plane materialises one
+`Vec<Stored>` of 4 bytes per sample outside it. A release that removes its
 cached copy leaves it on screen.
 
 **One frame can be released, F-302.** `release_frame(series, instance,

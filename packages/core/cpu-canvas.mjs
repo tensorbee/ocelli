@@ -269,11 +269,14 @@ self.onmessage = async () => {
     const canvas = new OffscreenCanvas(1, 1);
     api.bindCpuCanvas(canvas, 1, 1, 1);
     const afterBind = snap();
-    if (afterBind.image < 1) {
-      throw new Error("ImageData counter did not see bind");
+    if (afterBind.image !== 0 || afterBind.clamped !== 0) {
+      throw new Error("the bind retained an ImageData or a clamped array");
     }
     commitSample();
     api.publishCpuCanvas();
+    if (snap().image < 1) {
+      throw new Error("ImageData counter did not see a publish");
+    }
     setInvert(true);
     api.publishCpuCanvas();
     api.publishCpuCanvas();
@@ -881,15 +884,21 @@ try {
 
   assert.equal(alloc.error, undefined);
   assert.equal(alloc.counterSeesClamped, true);
-  assert.equal(sameCount(alloc.afterBind, alloc.afterPublish), true);
+  // The bind retains nothing, and each publish that writes builds one
+  // transient ImageData and one transient clamped view. Two of the three
+  // publishes above write, so the count is two of each.
+  assert.deepEqual(alloc.afterBind, { clamped: 0, image: 0 });
+  assert.deepEqual(alloc.afterPublish, { clamped: 2, image: 2 });
   assert.equal(sameCount(alloc.afterPublish, alloc.afterSame), true);
   assert.equal(
     alloc.rejectedError,
     "cpu raster extent is outside the pre-sized canvas",
   );
   assert.equal(sameCount(alloc.afterPublish, alloc.afterRejected), true);
-  assert.ok(alloc.afterResize.image > alloc.afterRejected.image);
-  assert.equal(sameCount(alloc.afterResize, alloc.afterResizePublish), true);
+  // A resize retains nothing, and the publish that follows it writes once.
+  assert.equal(sameCount(alloc.afterResize, alloc.afterRejected), true);
+  assert.equal(alloc.afterResizePublish.image, alloc.afterResize.image + 1);
+  assert.equal(alloc.afterResizePublish.clamped, alloc.afterResize.clamped + 1);
   assert.deepEqual(alloc.pixels, [0, 0, 0, 255]);
   assert.equal(alloc.width, 2);
   assert.equal(alloc.height, 1);
@@ -902,14 +911,18 @@ try {
   assert.equal(color.error, undefined);
   assert.equal(color.htmlContext, "undefined");
   assert.equal(color.bind.error, "");
-  assert.equal(color.bind.imageDelta, 1);
+  // The bind retains no ImageData and no clamped array. Every publish that
+  // writes builds one transient ImageData over a fresh Uint8ClampedArray
+  // view of the presented bytes, blits it and drops both, so the count rises
+  // by one of each per presented frame and not at all for an idle publish.
+  assert.equal(color.bind.imageDelta, 0);
   assert.equal(color.bind.width, 2);
   assert.equal(color.bind.height, 1);
 
   assert.equal(color.full.error, "");
   assert.deepEqual(color.full.pixels, fullRgba);
-  assert.equal(color.full.imageDelta, 0);
-  assert.equal(color.full.clampedDelta, 0);
+  assert.equal(color.full.imageDelta, 1);
+  assert.equal(color.full.clampedDelta, 1);
   assert.equal(color.full.putDelta, 1);
   assert.equal(color.full.events.length, 1);
   assert.equal(color.full.events[0].kind, 6);
@@ -923,8 +936,8 @@ try {
 
   assert.equal(color.interaction.error, "");
   assert.deepEqual(color.interaction.pixels, reducedRgba);
-  assert.equal(color.interaction.imageDelta, 0);
-  assert.equal(color.interaction.clampedDelta, 0);
+  assert.equal(color.interaction.imageDelta, 1);
+  assert.equal(color.interaction.clampedDelta, 1);
   assert.equal(color.interaction.putDelta, 1);
   assert.equal(color.interaction.events.length, 1);
   assert.equal(color.interaction.events[0].kind, 6);
@@ -938,8 +951,8 @@ try {
 
   assert.equal(color.failed.error, "canvas blit failed");
   assert.deepEqual(color.failed.pixels, reducedRgba);
-  assert.equal(color.failed.imageDelta, 0);
-  assert.equal(color.failed.clampedDelta, 0);
+  assert.equal(color.failed.imageDelta, 1);
+  assert.equal(color.failed.clampedDelta, 1);
   assert.equal(color.failed.putDelta, 1);
   assert.deepEqual(color.failed.events, []);
   assert.equal(color.failed.flags, 8);
@@ -948,8 +961,8 @@ try {
 
   assert.equal(color.retry.error, "");
   assert.deepEqual(color.retry.pixels, reducedRgba);
-  assert.equal(color.retry.imageDelta, 0);
-  assert.equal(color.retry.clampedDelta, 0);
+  assert.equal(color.retry.imageDelta, 1);
+  assert.equal(color.retry.clampedDelta, 1);
   assert.equal(color.retry.putDelta, 1);
   assert.equal(color.retry.events.length, 1);
   assert.equal(color.retry.events[0].kind, 6);
@@ -963,8 +976,8 @@ try {
 
   assert.equal(color.settled.error, "");
   assert.deepEqual(color.settled.pixels, fullRgba);
-  assert.equal(color.settled.imageDelta, 0);
-  assert.equal(color.settled.clampedDelta, 0);
+  assert.equal(color.settled.imageDelta, 1);
+  assert.equal(color.settled.clampedDelta, 1);
   assert.equal(color.settled.putDelta, 1);
   assert.equal(color.settled.events.length, 1);
   assert.equal(color.settled.events[0].kind, 6);

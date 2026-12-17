@@ -117,7 +117,7 @@ pub use contour::{ContourDrawError, ContourView};
 // names the mask's own type reaches it through this crate's surface, the
 // one edge the render-worker feature already declares.
 pub use cpu::{
-    CpuRaster, RasterColor, RasterError, RasterGrid, RasterQuality, RasterResult,
+    CpuRaster, MonoSource, RasterColor, RasterError, RasterGrid, RasterQuality, RasterResult,
     byte_from_channel, colour_bytes_into, converted_rgb_bytes_into,
     stored_colour_is_a_display_byte, texel_of,
 };

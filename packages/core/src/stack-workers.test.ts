@@ -20,6 +20,7 @@ import {
   postStackFetch,
   resolveFrameSource,
   startStackRenderWorker,
+  warmStackDecoder,
   type StackWorkerOptions,
 } from "./stack-workers.js";
 
@@ -60,6 +61,176 @@ function expectCode(run: () => unknown, code: string): void {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.doUnmock(DECODE_URL);
+});
+
+it("refuses on worker construction failure without touching render worker and retries in the same slot", async () => {
+  vi.stubGlobal("navigator", { hardwareConcurrency: 4 });
+  const workers: (Worker & Recorded)[] = [];
+  let failNext = false;
+  vi.stubGlobal("Worker", function () {
+    if (failNext) {
+      failNext = false;
+      throw new Error("boom");
+    }
+    const w = recordedWorker();
+    workers.push(w);
+    return w;
+  });
+  const pool = openStackDecodePool({}, { modules: MODULES });
+  expect(pool.size).toBe(4);
+  expect(workers.length).toBe(1);
+  const render = recordedWorker();
+  const link = connectStackRenderWorker(pool, render);
+  expect(render.messages.length).toBe(1);
+  const originalConnect = render.messages[0];
+  failNext = true;
+  const refusal = await postStackFetch(pool, 2, link, {
+    id: 1,
+    source: { url: "https://example.test/a", frame: 0 },
+    index: 0,
+    epoch: 1,
+  });
+  expect(refusal).toMatchObject({ ok: false, refusal: { code: "aborted" } });
+  expect(render.messages.length).toBe(1);
+  expect(render.messages[0]).toBe(originalConnect);
+  const retry = postStackFetch(pool, 2, link, {
+    id: 1,
+    source: { url: "https://example.test/a", frame: 0 },
+    index: 0,
+    epoch: 1,
+  });
+  expect(render.messages).toHaveLength(3);
+  expect(render.messages[2]).toMatchObject({ data: { kind: "request" } });
+  expect(render.messages[1]).toMatchObject({ data: { kind: "connect", slot: 2 } });
+  expect(workers.length).toBe(2);
+  pool.close();
+  await expect(retry).resolves.toMatchObject({ ok: false, refusal: { code: "aborted" } });
+  expect(workers.every((w) => w.terminated)).toBe(true);
+  expect(render.terminated).toBe(false);
+});
+
+it("warms stack decoder workers once and skips custom workers", () => {
+  const worker = recordedWorker();
+  vi.stubGlobal("Worker", function () { return worker; });
+  vi.stubGlobal("navigator", { hardwareConcurrency: 4 });
+
+  const pool = openStackDecodePool({}, { modules: MODULES });
+  expect(worker.messages).toHaveLength(1);
+  expect(worker.messages[0]?.data).toMatchObject({ kind: "start" });
+
+  warmStackDecoder(pool);
+  warmStackDecoder(pool);
+  expect(worker.messages).toHaveLength(2);
+  expect(worker.messages[1]?.data).toEqual({ kind: "warm" });
+
+  pool.close();
+  const count = worker.messages.length;
+  warmStackDecoder(pool);
+  expect(worker.messages).toHaveLength(count);
+  expect(worker.terminated).toBe(true);
+
+  const custom = recordedWorker();
+  const customPool = openStackDecodePool({}, {
+    modules: MODULES,
+    decodeWorkers: 1,
+    decodeWorker: () => custom,
+  });
+  warmStackDecoder(customPool);
+  expect(custom.messages.some((m) => (m.data as { kind?: string }).kind === "warm")).toBe(false);
+  customPool.close();
+});
+
+// D2. An explicit `decodeWorkers` count starts every slot eagerly, and the
+// stock factory still warms slot 0 once on the first show. Only a custom
+// factory is never warmed.
+it("warms the stock factory's slot 0 once for an explicit count", () => {
+  const workers: (Worker & Recorded)[] = [];
+  vi.stubGlobal("Worker", function () {
+    const worker = recordedWorker();
+    workers.push(worker);
+    return worker;
+  });
+  vi.stubGlobal("navigator", { hardwareConcurrency: 4 });
+  const kinds = (worker: Worker & Recorded): unknown[] =>
+    worker.messages.map((m) => (m.data as { kind?: string }).kind);
+
+  const pool = openStackDecodePool({}, { modules: MODULES, decodeWorkers: 2 });
+  expect(pool.size).toBe(2);
+  expect(workers).toHaveLength(2);
+  expect(kinds(workers[0] as Worker & Recorded)).toEqual(["start"]);
+  expect(kinds(workers[1] as Worker & Recorded)).toEqual(["start"]);
+
+  warmStackDecoder(pool);
+  warmStackDecoder(pool);
+  expect(kinds(workers[0] as Worker & Recorded)).toEqual(["start", "warm"]);
+  expect(kinds(workers[1] as Worker & Recorded)).toEqual(["start"]);
+  pool.close();
+});
+
+it("refuses on second render connection failure without dispatching a demand and retries in the same slot", async () => {
+  vi.stubGlobal("navigator", { hardwareConcurrency: 4 });
+  const workers: (Worker & Recorded)[] = [];
+  vi.stubGlobal("Worker", function () {
+    const w = recordedWorker();
+    workers.push(w);
+    return w;
+  });
+  const pool = openStackDecodePool({}, { modules: MODULES });
+  expect(pool.size).toBe(4);
+  expect(workers.length).toBe(1);
+  const fetchesAt = (slot: number) =>
+    workers[slot]?.messages.filter((m) => (m.data as { kind: string }).kind === "fetch");
+  const render = recordedWorker();
+  const renderB = recordedWorker();
+  const linkA = connectStackRenderWorker(pool, render);
+  const linkB = connectStackRenderWorker(pool, renderB);
+  expect(render.messages.length).toBe(1);
+  expect(renderB.messages.length).toBe(1);
+  const originalConnectA = render.messages[0];
+  const originalConnectB = renderB.messages[0];
+  const spy = vi.spyOn(renderB, "postMessage").mockImplementationOnce(() => {
+    throw new Error("test");
+  });
+  const refusal = await postStackFetch(pool, 2, linkA, {
+    id: 1,
+    source: { url: "https://example.test/a", frame: 0 },
+    index: 0,
+    epoch: 1,
+  });
+  expect(refusal).toMatchObject({ ok: false, refusal: { code: "aborted" } });
+  expect(render.messages.length).toBe(2);
+  expect(render.messages[0]).toBe(originalConnectA);
+  expect(render.messages[1]).toMatchObject({ data: { kind: "connect", slot: 2 } });
+  expect(renderB.messages.length).toBe(1);
+  expect(renderB.messages[0]).toBe(originalConnectB);
+  expect(workers[1]?.terminated).toBe(true);
+  expect(workers.length).toBe(2);
+  expect(fetchesAt(1)).toHaveLength(0);
+  spy.mockRestore();
+  const retry = postStackFetch(pool, 2, linkB, {
+    id: 1,
+    source: { url: "https://example.test/a", frame: 0 },
+    index: 0,
+    epoch: 1,
+  });
+  const demand = postStackFetch(pool, 2, linkA, {
+    id: 1,
+    source: { url: "https://example.test/a", frame: 0 },
+    index: 0,
+    epoch: 1,
+  });
+  expect(render.messages.at(-1)).toMatchObject({ data: { kind: "request", generation: 1 } });
+  expect(renderB.messages.at(-1)).toMatchObject({ data: { kind: "request", generation: 1 } });
+  expect(render.messages.at(-2)).toMatchObject({ data: { kind: "connect", slot: 2 } });
+  expect(renderB.messages.at(-2)).toMatchObject({ data: { kind: "connect", slot: 2 } });
+  expect(workers.length).toBe(3);
+  expect(fetchesAt(2)).toHaveLength(2);
+  pool.close();
+  await expect(retry).resolves.toMatchObject({ ok: false, refusal: { code: "aborted" } });
+  await expect(demand).resolves.toMatchObject({ ok: false, refusal: { code: "aborted" } });
+  expect(workers.every((w) => w.terminated)).toBe(true);
+  expect(render.terminated).toBe(false);
+  expect(renderB.terminated).toBe(false);
 });
 
 describe("F-300 AC17, the pool's options", () => {
@@ -332,6 +503,8 @@ function decodeNamespace(): Record<string, unknown> {
     },
     set_window_rules: () => 1,
     sample_ptr: () => 8192,
+    sample_u16_ptr: () => 0,
+    sample_bytes_u16: () => 0,
     facts_ptr: () => 4096,
     mask_ptr: () => 0,
     mask_len: () => 0,
@@ -570,6 +743,8 @@ function realmNamespace(trapFirstDecode: boolean): Record<string, unknown> {
     },
     set_window_rules: () => 1,
     sample_ptr: () => 8192,
+    sample_u16_ptr: () => 0,
+    sample_bytes_u16: () => 0,
     facts_ptr: () => 4096,
     mask_ptr: () => 0,
     mask_len: () => 0,

@@ -411,8 +411,21 @@ async function run(browser, root, second, engine, appDist, dpr, single = false) 
     }
     const census = [...counts.values()];
     assert.deepEqual(census, result.warmCounts, "fetch during resident window");
-    const cold = result.views.map((view) => measure(view, result.start, false));
-    const resident = result.views.map((view) => measure(view, result.warm, engine === "ocelli"));
+    let cold;
+    let resident;
+    try {
+      cold = result.views.map((view) => measure(view, result.start, false));
+      resident = result.views.map((view) => measure(view, result.warm, engine === "ocelli"));
+    } catch (error) {
+      // Keep the rows a failed check judged, so a rare failure can be read
+      // afterwards. The check itself is unchanged and still fails the run.
+      if (failureDir) {
+        await mkdir(failureDir, { recursive: true });
+        await writeFile(join(failureDir, "failed-" + engine + "-" + second + "-" + Date.now() + ".json"),
+          JSON.stringify({ engine, second, start: result.start, warm: result.warm, rows: result.views.map((view) => view.rows) }));
+      }
+      throw error;
+    }
     console.log(engine, second, { cold, resident, indicators: result.indicators.length, missing: result.coldCounts.filter((n) => !n).length,
       repeated: result.coldCounts.filter((n) => n > 1).length });
     return { engine, second, inputs, ...result, ...geometry, census, cold, resident, before, after, ...cost };
@@ -457,9 +470,12 @@ export async function compareViewport(reference, candidate, matched) {
   }
 }
 
+let failureDir = null;
+
 async function main() {
   const { values } = parseArgs({ options: { app: { type: "string" }, out: { type: "string" },
     single: { type: "boolean" }, baseline: { type: "string" }, matched: { type: "boolean" }, candidate: { type: "string" }, diagnostic: { type: "boolean" } } });
+  failureDir = values.out ? resolve(values.out) : null;
   const app = resolve(values.app);
   const root = join(app, "src/dicom_tools/viewer");
   const git = (...args) => execFileSync("git", ["-C", app, ...args], { encoding: "utf8" }).trim();

@@ -3585,19 +3585,58 @@ fn pt_instance_with_function(
     flat_instance(&elements.concat())
 }
 
+/// A `rows` by `columns` PT monochrome instance storing `index % 1000`
+/// across the frame, with slope 1 and intercept 0, so stage 1's values are
+/// the stored values themselves.
+fn pt_large_instance(rows: u16, columns: u16) -> Vec<u8> {
+    let count = usize::from(rows) * usize::from(columns);
+    let stored: Vec<u8> = (0..count)
+        .flat_map(|index| u16::try_from(index % 1000).unwrap_or(0).to_le_bytes())
+        .collect();
+    let elements = [
+        text(8, 0x16, "UI", SOP),
+        text(8, 0x18, "UI", INSTANCE),
+        text(8, 0x60, "CS", "PT"),
+        text(0x20, 0x0d, "UI", STUDY),
+        text(0x20, 0x0e, "UI", SERIES),
+        us(2, 1),
+        text(0x28, 4, "CS", "MONOCHROME2"),
+        text(0x28, 8, "IS", "1"),
+        us(0x10, rows),
+        us(0x11, columns),
+        us(0x100, 16),
+        us(0x101, 16),
+        us(0x102, 15),
+        us(0x103, 0),
+        text(0x28, 0x1052, "DS", "0"),
+        text(0x28, 0x1053, "DS", "1"),
+        el(0x7fe0, 0x10, "OW", stored),
+    ];
+    flat_instance(&elements.concat())
+}
+
 /// AC1's frame on the route: stored 0 to 15, slope 0.5, intercept -1, with
 /// the file pair 40 and 400.
 fn pt_ac1_instance(modality: Option<&str>) -> Vec<u8> {
     pt_instance(modality, "0.5", "-1", true, false)
 }
 
-/// Stage `body` afresh and decode frame 0, returning the record.
+/// Stage `body` afresh and decode frame 0, returning the record. The
+/// sixteen-sample fixtures answer with 64 sample bytes.
 fn decode_record(route: &mut StagedDecode, body: &[u8]) -> Vec<u8> {
+    decode_record_with_len(route, body, 64)
+}
+
+/// [`decode_record`] for a frame whose sample buffer is not 64 bytes.
+fn decode_record_with_len(route: &mut StagedDecode, body: &[u8], sample_len: u32) -> Vec<u8> {
     if route.stage_modality().is_ok() {
         assert_eq!(route.release_body(), 1);
     }
     stage_preset_fixture(route, &multipart(body.to_vec()));
-    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(64));
+    assert_eq!(
+        route.decode_staged(0, STUDY, SERIES, INSTANCE),
+        Ok(sample_len)
+    );
     route.facts().to_vec()
 }
 
@@ -3755,6 +3794,55 @@ fn f303_a_refused_pt_rule_keeps_the_previous_rules() {
         u32_at(&auto, 36),
         1,
         "the auto rule was kept, not the range rule"
+    );
+}
+
+/// F-303. The route's fused reader sees exactly the first four bytes per
+/// stored sample. An 800 by 500 PT frame stores 400,000 samples, so the
+/// incumbent rule's stride is 400,000 / 200,000 = 2, above one, and one fewer
+/// sample would step one. The window the route records is the unchanged
+/// reference function's window over the same stored values, not one derived
+/// from a longer buffer with an extra untouched slot.
+#[test]
+fn f303_a_large_pt_frame_matches_the_reference_window_at_a_stride_above_one() {
+    use ocelli_core::Stored;
+    use ocelli_pixel::{
+        ModalityTransform, PercentileRule, percentile_scratch_len, positive_percentile_window,
+    };
+
+    const ROWS: u16 = 500;
+    const COLUMNS: u16 = 800;
+    let stored: Vec<Stored> = (0..usize::from(ROWS) * usize::from(COLUMNS))
+        .map(|index| Stored(f32::from(u16::try_from(index % 1000).unwrap_or(0))))
+        .collect();
+    assert_eq!(stored.len() / 200_000, 2, "stride two at the trial cap");
+    let transform = ModalityTransform::new(None, Some(1.0), Some(0.0))
+        .unwrap_or_else(|_| unreachable!("slope one and intercept zero"));
+    let rule = PercentileRule::new(PT_UPPER, PT_TARGET, PT_MIN)
+        .unwrap_or_else(|_| unreachable!("the trial rule"));
+    let mut scratch: Vec<f32> = Vec::with_capacity(percentile_scratch_len(stored.len(), &rule));
+    let expected = positive_percentile_window(&stored, &transform, &rule, &mut scratch)
+        .unwrap_or_else(|error| unreachable!("the reference window: {error:?}"));
+
+    let mut route = StagedDecode::new();
+    assert_eq!(route.set_window_rules(1, 1, PT_UPPER, PT_TARGET, PT_MIN), 1);
+    let sample_len = u32::try_from(stored.len() * 4).unwrap_or(0);
+    let facts = decode_record_with_len(&mut route, &pt_large_instance(ROWS, COLUMNS), sample_len);
+    assert_eq!(
+        u32_at(&facts, 36),
+        4,
+        "window_source 4, the percentile window"
+    );
+    assert_eq!(u32_at(&facts, 28), 1, "window_fn LINEAR_EXACT");
+    assert_eq!(
+        f32_at(&facts, 24).to_bits(),
+        expected.width.to_bits(),
+        "width equals the reference function's"
+    );
+    assert_eq!(
+        f32_at(&facts, 20).to_bits(),
+        expected.center.to_bits(),
+        "centre equals the reference function's"
     );
 }
 

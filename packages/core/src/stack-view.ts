@@ -59,6 +59,7 @@ import {
   postStackRelease,
   resolveFrameSource,
   startStackRenderWorker,
+  warmStackDecoder,
   type FrameSource,
   type StackDecodePool,
   type StackFetchOutcome,
@@ -999,6 +1000,7 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
           }
         }
         if (ticket.done) return;
+        warmStackDecoder(pool);
         const atEpoch = await ensureStack();
         if (ticket.done) return;
         // A second fetch would abort the same port's in-flight prefetch.

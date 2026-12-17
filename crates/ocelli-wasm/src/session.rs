@@ -10,18 +10,20 @@
 //! current ticket and publishes nothing.
 
 use ocelli_cache::{
-    CacheEvent, CacheEvents, CommittedFrame, CommittedSource, ContentId, FrameKey, FrameLookup,
-    ImageCache, Pressure, PressureBand, SeriesId, TelemetryEvent, TierCounters, TierTelemetry,
+    CacheEvent, CacheEvents, CommittedFrame, CommittedSource, CompactSamples, ContentId, FrameKey,
+    FrameLookup, ImageCache, Pressure, PressureBand, SeriesId, TelemetryEvent, TierCounters,
+    TierTelemetry,
 };
 use ocelli_core::Stored;
 use ocelli_render::{
-    CpuRaster, PresentationMask, RasterError, RasterGrid, RasterQuality, RasterResult,
+    CpuRaster, MonoSource, PresentationMask, RasterError, RasterGrid, RasterQuality, RasterResult,
 };
 use ocelli_viewport::commands::{CommandError, STATE_BYTES, StackViewport};
 use ocelli_viewport::presentation::{LutDescriptor, VoiFunction};
 use ocelli_viewport::ring::EventRing;
 use ocelli_viewport::scroll::StackSequence;
 use ocelli_viewport::snapshot::{SnapshotError, VoiBinding};
+use std::cell::OnceCell;
 use std::rc::Rc;
 
 /// 64 MiB. A larger `alloc` is refused and leaves any outstanding buffer.
@@ -38,6 +40,59 @@ pub struct FrameMeta {
     pub rows: u32,
     /// Generation stored on the viewport and copied into a Presented event.
     pub generation: u32,
+}
+
+/// The wire form of the samples one commit accepts, F-325's experiment.
+///
+/// The form is named by the caller and never inferred from the length. A
+/// wire whose length does not match the named form's rule is refused with
+/// [`SessionError::Shape`] rather than reinterpreted, because a u16 wire read
+/// as f32 samples is a quietly wrong pixel rather than a refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SampleFormat {
+    /// Little-endian `f32` samples, four bytes each.
+    F32,
+    /// Little-endian exact unsigned integer words, two bytes each.
+    U16,
+}
+
+impl SampleFormat {
+    /// The bytes one sample occupies on this form's wire.
+    const fn bytes_per_sample(self) -> u64 {
+        match self {
+            Self::F32 => 4,
+            Self::U16 => 2,
+        }
+    }
+}
+
+/// The two wire lengths `format` admits for one extent: one or three samples
+/// per pixel, narrowed to this host's `usize`, or `None` when the product
+/// does not fit.
+///
+/// Two `u32` dimensions have a product that fits `u64`, so each product is
+/// computed exactly and then checked against this host's `usize`. A product
+/// that does not fit returns `None`, and the commit refuses with `Shape`.
+fn wire_shape(columns: u32, rows: u32, format: SampleFormat) -> (Option<usize>, Option<usize>) {
+    let pixels = u64::from(columns) * u64::from(rows);
+    let sample = format.bytes_per_sample();
+    let mono = pixels
+        .checked_mul(sample)
+        .and_then(|bytes| usize::try_from(bytes).ok());
+    let rgb = pixels
+        .checked_mul(3 * sample)
+        .and_then(|bytes| usize::try_from(bytes).ok());
+    (mono, rgb)
+}
+
+/// The little-endian words of a u16 wire, or `None` when the length is not a
+/// whole number of words.
+fn u16_words(bytes: &[u8]) -> Option<Vec<u16>> {
+    let (words, remainder) = bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    Some(words.iter().map(|word| u16::from_le_bytes(*word)).collect())
 }
 
 /// Exact identity of the currently adopted selected payload, not cache residency.
@@ -62,7 +117,8 @@ pub enum SessionError {
     Stale,
     /// The length is not the outstanding buffer's length.
     Length,
-    /// The buffer is neither one nor three f32 samples per extent pixel.
+    /// The buffer is not one or three samples per extent pixel in the form
+    /// the commit named: four bytes each for `f32`, two for `u16`.
     Shape,
     /// [`FrameMeta::viewport`] is not this session's viewport.
     Viewport,
@@ -112,7 +168,23 @@ pub struct Session {
     #[cfg(not(target_arch = "wasm32"))]
     next_address: u32,
     last_frame: Vec<u8>,
-    stored_samples: Vec<Stored>,
+    /// The displayed frame's samples by the cache entry's own shared handle,
+    /// when a resident show put them there. `None` means the samples were
+    /// committed through `remember_frame` and `stored_samples` owns them.
+    /// The handle owns its samples, so a cache eviction or a replacement
+    /// under the frame's key cannot change what this session draws.
+    displayed: Option<CompactSamples>,
+    /// The displayed samples as `Stored`. A resident show leaves this empty
+    /// and materializes it on the first read, so the show and the draw that
+    /// follows read the cached frame instead of restoring a plane.
+    stored_samples: OnceCell<Vec<Stored>>,
+    /// The plane buffer a show or a source clear moved aside instead of
+    /// dropping, so the draw's materialization reuses its capacity and a
+    /// colour cine of same-size frames allocates nothing after its first
+    /// frame. A shared-borrow reader cannot take it and allocates one fresh
+    /// plane beside it. The larger capacity wins, so a small frame never
+    /// shrinks it.
+    spare_plane: Vec<Stored>,
     last_meta: Option<FrameMeta>,
     adopted_payload: Option<FramePayloadIdentity>,
     ring: EventRing,
@@ -130,7 +202,7 @@ pub struct Session {
     /// The session's own decoded frame cache. The budget is the caller's and
     /// the default is zero, which is off: a caller that never sets one gets
     /// today's behaviour exactly.
-    frames: ImageCache<CommittedFrame>,
+    frames: ImageCache<CommittedFrame<CompactSamples>>,
     /// The last pressure band reported through the ring. F-034's caller
     /// keeps the band so a crossing is one event and not a stream.
     last_band: PressureBand,
@@ -175,7 +247,9 @@ impl Session {
             #[cfg(not(target_arch = "wasm32"))]
             next_address: 1,
             last_frame: Vec::new(),
-            stored_samples: Vec::new(),
+            displayed: None,
+            stored_samples: OnceCell::new(),
+            spare_plane: Vec::new(),
             last_meta: None,
             adopted_payload: None,
             ring: EventRing::new(),
@@ -221,10 +295,36 @@ impl Session {
         &self.viewport
     }
 
-    /// Bytes accepted by the last successful commit. Empty before that.
+    /// The displayed samples as little-endian f32 bytes, the bytes the last
+    /// successful f32 commit accepted. Empty before a commit. A u16 commit
+    /// answers its words expanded to f32, four bytes per sample.
+    ///
+    /// On a little-endian host this is a zero-copy view of the stored
+    /// samples. On a big-endian host, or when the raw bytes were not a
+    /// multiple of four, it is the retained raw mirror. A resident show
+    /// leaves the samples in the cache's shared handle, so this call
+    /// materializes them before it answers.
     #[must_use]
     pub fn last_frame(&self) -> &[u8] {
-        &self.last_frame
+        let samples = self.stored_samples();
+        if samples.is_empty() {
+            return &self.last_frame;
+        }
+        match Stored::as_le_bytes(samples) {
+            Some(bytes) => bytes,
+            None => &self.last_frame,
+        }
+    }
+
+    /// The displayed frame's sample count.
+    ///
+    /// Read from the shared handle when there is one, so a length query
+    /// does not materialize a compact frame's plane.
+    fn displayed_sample_count(&self) -> usize {
+        match &self.displayed {
+            Some(samples) => samples.len(),
+            None => self.stored_samples().len(),
+        }
     }
 
     /// Metadata accepted by the last successful commit.
@@ -257,12 +357,12 @@ impl Session {
         // adapter qualify it the way every colour source is qualified. The
         // plain build compiles HEAD's three-sample predicate alone below.
         #[cfg(feature = "mpeg2-worker")]
-        if pixels.is_some_and(|pixels| pixels > 0 && self.stored_samples.len() == pixels) {
+        if pixels.is_some_and(|pixels| pixels > 0 && self.displayed_sample_count() == pixels) {
             return meta.viewport == u32::from(self.viewport.id());
         }
         let samples = pixels.and_then(|pixels| pixels.checked_mul(3));
         meta.viewport == u32::from(self.viewport.id())
-            && samples.is_some_and(|count| count > 0 && self.stored_samples.len() == count)
+            && samples.is_some_and(|count| count > 0 && self.displayed_sample_count() == count)
     }
 
     /// Reserve `len` bytes and return the write address.
@@ -334,7 +434,8 @@ impl Session {
             let _released = self.release_bulk(ticket);
             return Err(SessionError::Selection);
         }
-        self.commit_current_frame(ticket, len, meta)
+        self.commit_current_frame(ticket, len, meta, SampleFormat::F32)
+            .map(|_words| ())
     }
 
     /// Commit only the selected immutable frame in the currently installed stack.
@@ -349,6 +450,26 @@ impl Session {
         index: u32,
         epoch: u32,
     ) -> Result<(), SessionError> {
+        self.commit_selected_frame_with_format(ticket, len, meta, index, epoch, SampleFormat::F32)
+            .map(|_words| ())
+    }
+
+    /// Commit one selected frame of `format`'s wire and hand back the u16
+    /// words when the wire was the compact one.
+    ///
+    /// The selection rule is `commit_selected_frame`'s. A u16 wire's words
+    /// are the shared handle the display and the cache entry both hold, so
+    /// the caller builds the entry without a second pass or a copy, and a
+    /// f32 wire hands back none.
+    fn commit_selected_frame_with_format(
+        &mut self,
+        ticket: u32,
+        len: u32,
+        meta: FrameMeta,
+        index: u32,
+        epoch: u32,
+        format: SampleFormat,
+    ) -> Result<Option<Rc<Vec<u16>>>, SessionError> {
         if !self.ticket_is_current(ticket) {
             return Err(SessionError::Stale);
         }
@@ -357,7 +478,7 @@ impl Session {
             let _released = self.release_bulk(ticket);
             return Err(SessionError::Selection);
         }
-        self.commit_current_frame(ticket, len, meta)
+        self.commit_current_frame(ticket, len, meta, format)
     }
 
     /// F-301. Let the explicit invert reach colour frames, or stop it. Off
@@ -454,6 +575,54 @@ impl Session {
         epoch: u32,
         content: u64,
     ) -> Result<(), SessionError> {
+        self.cache_frame_with_format(ticket, len, meta, index, epoch, content, SampleFormat::F32)
+    }
+
+    /// Cache one prefetched frame from a u16 wire, F-325's experiment.
+    ///
+    /// Every `u16` is the exact value `new_compact` admits, so the cache
+    /// entry is built from the words themselves and no eligibility pass
+    /// runs: the prefetch reads two bytes per sample and writes one word per
+    /// sample, and no `Stored` plane is materialized because nothing is
+    /// displayed. The shape rule is the f32 prefetch's with two bytes per
+    /// sample: one or three words per extent pixel. A wire of any other
+    /// length is refused with [`SessionError::Shape`].
+    ///
+    /// The prefetch runs `cache_frame`'s own body, so F-324's carry reaches
+    /// this arm unchanged: a resident entry under the same key that answers
+    /// for the same content id and extent keeps its mask and VOI LUT item,
+    /// attached to the new value by their shared handles.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError`] as `cache_frame` refuses.
+    pub fn cache_frame_u16(
+        &mut self,
+        ticket: u32,
+        len: u32,
+        meta: FrameMeta,
+        index: u32,
+        epoch: u32,
+        content: u64,
+    ) -> Result<(), SessionError> {
+        self.cache_frame_with_format(ticket, len, meta, index, epoch, content, SampleFormat::U16)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the two prefetch forms share one body, which takes cache_frame's \
+                  flat parameters and the named wire form beside them"
+    )]
+    fn cache_frame_with_format(
+        &mut self,
+        ticket: u32,
+        len: u32,
+        meta: FrameMeta,
+        index: u32,
+        epoch: u32,
+        content: u64,
+        format: SampleFormat,
+    ) -> Result<(), SessionError> {
         if !self.ticket_is_current(ticket) {
             return Err(SessionError::Stale);
         }
@@ -472,14 +641,9 @@ impl Session {
         let Some(key) = self.stack_key_at(index) else {
             return Err(SessionError::Selection);
         };
-        // The commit's own shape rule: one or three f32 samples per pixel.
-        let pixels = u64::from(meta.columns) * u64::from(meta.rows);
-        let mono = pixels
-            .checked_mul(4)
-            .and_then(|bytes| usize::try_from(bytes).ok());
-        let rgb = pixels
-            .checked_mul(12)
-            .and_then(|bytes| usize::try_from(bytes).ok());
+        // The commit's own shape rule in the named form: one or three
+        // samples per pixel, four bytes each for f32 and two for u16.
+        let (mono, rgb) = wire_shape(meta.columns, meta.rows, format);
         let actual = Some(bulk.bytes.len());
         if actual != mono && actual != rgb {
             return Err(SessionError::Shape);
@@ -487,16 +651,24 @@ impl Session {
         if self.frames.pressure().budget == 0 {
             return Ok(());
         }
-        let samples: Vec<Stored> = bulk
-            .bytes
-            .chunks_exact(4)
-            .map(|chunk| {
-                let mut word = [0_u8; 4];
-                word.copy_from_slice(chunk);
-                Stored(f32::from_le_bytes(word))
-            })
-            .collect();
-        let mut committed = CommittedFrame::new(meta.columns, meta.rows, samples);
+        let mut committed = match format {
+            SampleFormat::F32 => {
+                let samples: Vec<Stored> = bulk
+                    .bytes
+                    .chunks_exact(4)
+                    .map(|chunk| {
+                        let mut word = [0_u8; 4];
+                        word.copy_from_slice(chunk);
+                        Stored(f32::from_le_bytes(word))
+                    })
+                    .collect();
+                CommittedFrame::new_compact(meta.columns, meta.rows, samples)
+            }
+            SampleFormat::U16 => {
+                let words = u16_words(&bulk.bytes).ok_or(SessionError::Length)?;
+                CommittedFrame::new_u16(meta.columns, meta.rows, Rc::new(words))
+            }
+        };
         // F-324. A prefetch of a frame already resident under the same key
         // replaces its samples, and the entry's presentation state belongs to
         // the same content id and extent, so it is carried over by its shared
@@ -537,7 +709,8 @@ impl Session {
         self.adopted_payload = None;
         self.last_meta = None;
         self.last_frame.clear();
-        self.stored_samples.clear();
+        stash_plane(&mut self.stored_samples, &mut self.spare_plane);
+        self.displayed = None;
         // F-247. Source clearing never leaves a mask behind.
         self.clear_displayed_mask();
         // F-300. Nor a VOI LUT item, which belongs to the cleared frame.
@@ -564,7 +737,8 @@ impl Session {
         ticket: u32,
         len: u32,
         meta: FrameMeta,
-    ) -> Result<(), SessionError> {
+        format: SampleFormat,
+    ) -> Result<Option<Rc<Vec<u16>>>, SessionError> {
         if !self.ticket_is_current(ticket) {
             return Err(SessionError::Stale);
         }
@@ -580,16 +754,12 @@ impl Session {
         if meta.viewport != u32::from(self.viewport.id()) {
             return Err(SessionError::Viewport);
         }
-        // Two u32 dimensions have a product that fits u64. Check each
-        // f32 byte product separately before narrowing to this host's usize.
-        // This also refuses a non-multiple-of-four payload at admission.
-        let pixels = u64::from(meta.columns) * u64::from(meta.rows);
-        let mono_bytes = pixels
-            .checked_mul(4)
-            .and_then(|bytes| usize::try_from(bytes).ok());
-        let rgb_bytes = pixels
-            .checked_mul(12)
-            .and_then(|bytes| usize::try_from(bytes).ok());
+        // Two u32 dimensions have a product that fits u64. Check each byte
+        // product the named form admits separately before narrowing to this
+        // host's usize. This also refuses a payload that is not a whole
+        // number of the form's samples at admission: four-byte slots for
+        // f32, two-byte words for u16.
+        let (mono_bytes, rgb_bytes) = wire_shape(meta.columns, meta.rows, format);
         let actual = Some(bulk.bytes.len());
         if actual != mono_bytes && actual != rgb_bytes {
             return Err(SessionError::Shape);
@@ -603,11 +773,17 @@ impl Session {
         // frame, and the new frame's own item, if it has one, arrives
         // through `accept_voi_lut` after this commit.
         let _restored = self.drop_voi_lut();
-        self.remember_frame(&bulk.bytes);
+        let words = match format {
+            SampleFormat::F32 => {
+                self.remember_frame(&bulk.bytes);
+                None
+            }
+            SampleFormat::U16 => Some(self.remember_u16_frame(&bulk.bytes)?),
+        };
         self.last_meta = Some(meta);
         self.viewport.set_loading(false);
         self.adopt_cpu_source(meta.generation);
-        Ok(())
+        Ok(words)
     }
 
     /// Move the session frame cache's budget and emit the evictions, then
@@ -663,7 +839,59 @@ impl Session {
         content: u64,
     ) -> Result<(), SessionError> {
         self.commit_selected_frame(ticket, len, meta, index, epoch)?;
-        self.cache_committed_frame(index, meta, content);
+        self.cache_committed_frame(index, meta, content, None);
+        self.adopted_payload = Some(FramePayloadIdentity {
+            index,
+            epoch,
+            content,
+            columns: meta.columns,
+            rows: meta.rows,
+        });
+        Ok(())
+    }
+
+    /// Commit the selected frame of the current epoch from a u16 wire and
+    /// cache it under the stack key at `index` with `content` naming it,
+    /// F-325's experiment.
+    ///
+    /// Every `u16` is the exact value `new_compact` admits, so the cache
+    /// entry is built from the wire's own words with no eligibility pass:
+    /// the commit reads two bytes per sample once and wraps the words in the
+    /// one `Rc` the display and the cache entry share. It writes no `Stored`
+    /// plane. The display holds the compact handle, and a draw reads it
+    /// through `MonoSource::Compact`, whose `f32::from(word)` is the exact
+    /// value the f32 wire carried, so the drawn bytes are the ones a draw of
+    /// the f32 commit's plane writes. A reader that asks for the decoded
+    /// plane materializes it on first use, [`Self::stored_samples`]. The
+    /// shape rule is the f32 commit's with two bytes per sample: one or
+    /// three words per extent pixel, and any other length is refused with
+    /// [`SessionError::Shape`].
+    ///
+    /// The refusal is `commit_cached_frame`'s, and a refused commit caches
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError`] as `commit_cached_frame` refuses, including `Shape`
+    /// for a wire that is not `pixels * 2` or `pixels * 6` bytes.
+    pub fn commit_cached_frame_u16(
+        &mut self,
+        ticket: u32,
+        len: u32,
+        meta: FrameMeta,
+        index: u32,
+        epoch: u32,
+        content: u64,
+    ) -> Result<(), SessionError> {
+        let words = self.commit_selected_frame_with_format(
+            ticket,
+            len,
+            meta,
+            index,
+            epoch,
+            SampleFormat::U16,
+        )?;
+        self.cache_committed_frame(index, meta, content, words);
         self.adopted_payload = Some(FramePayloadIdentity {
             index,
             epoch,
@@ -676,17 +904,35 @@ impl Session {
 
     /// Insert the just-committed samples under the stack key at `index`.
     ///
-    /// The samples exist only when the committed length was a multiple of
-    /// four, and a budget of zero is a cache that is off. Both leave the
-    /// display as `commit_selected_frame` made it and emit nothing.
-    fn cache_committed_frame(&mut self, index: u32, meta: FrameMeta, content: u64) {
-        if self.stored_samples.is_empty() || self.frames.pressure().budget == 0 {
+    /// The samples exist only when the commit produced a whole frame, a
+    /// multiple of four bytes for the f32 wire or of two for the u16 wire,
+    /// and a budget of zero is a cache that is off. Both leave the display as
+    /// the commit made it and emit nothing.
+    ///
+    /// `words` are the u16 wire's own words when the commit was the compact
+    /// one, held by the same `Rc` the display now holds, so the entry takes
+    /// that handle instead of running the eligibility pass over a plane the
+    /// commit no longer writes.
+    fn cache_committed_frame(
+        &mut self,
+        index: u32,
+        meta: FrameMeta,
+        content: u64,
+        words: Option<Rc<Vec<u16>>>,
+    ) {
+        if self.displayed_sample_count() == 0 || self.frames.pressure().budget == 0 {
             return;
         }
         let Some(key) = self.stack_key_at(index) else {
             return;
         };
-        let committed = CommittedFrame::new(meta.columns, meta.rows, self.stored_samples.clone());
+        let committed = match words {
+            Some(words) => CommittedFrame::new_u16(meta.columns, meta.rows, words),
+            None => {
+                let samples = self.stored_samples().to_vec();
+                CommittedFrame::new_compact(meta.columns, meta.rows, samples)
+            }
+        };
         let events = self.frames.insert(key, ContentId(content), committed);
         self.emit(&events);
         self.note_counters(&events);
@@ -971,6 +1217,13 @@ impl Session {
             .install_voi_lut(lut)
             .map_err(|_| SessionError::VoiLut)?;
         self.window_under_lut = Some(under);
+        // F-325, belt and braces. The new item's descriptor has a fresh
+        // unique identity, so `prepare_table` would clear the table anyway.
+        // Keeping this call makes the mutation site self-contained even if a
+        // future identity change stops naming the descriptor by its id.
+        if let Some(raster) = self.cpu.as_mut() {
+            raster.invalidate_table();
+        }
         self.note_command_changed();
         Ok(())
     }
@@ -1047,6 +1300,13 @@ impl Session {
             .remove_voi_lut(center, width, function)
             .map_err(|_| SessionError::VoiLut)?;
         self.window_under_lut = None;
+        // F-325, belt and braces. Stage 2 is a window now, so its identity
+        // already differs from the removed item's. Keeping this call makes
+        // the mutation site self-contained even if a future identity change
+        // stops naming the descriptor by its id.
+        if let Some(raster) = self.cpu.as_mut() {
+            raster.invalidate_table();
+        }
         self.note_command_changed();
         Ok(())
     }
@@ -1122,17 +1382,23 @@ impl Session {
         let mut shown_lut = None;
         let shown = match self.frames.get(&key, &source) {
             FrameLookup::Hit(frame) => {
-                // The two buffers are reused, not replaced, so a show
-                // allocates nothing on a frame of the size already held.
-                let samples = frame.samples();
-                self.stored_samples.clear();
-                self.stored_samples.extend_from_slice(samples);
-                // Reserve the byte mirror once instead of growing its
-                // length for each sample. Stored contains one f32.
-                self.last_frame.resize(samples.len() * 4, 0);
-                let (slots, _) = self.last_frame.as_chunks_mut::<4>();
-                for (slot, stored) in slots.iter_mut().zip(samples) {
-                    *slot = stored.0.to_le_bytes();
+                // The shown samples stay in the cache entry's shared handle,
+                // so a show copies no sample. `stored_samples` is left empty
+                // and materializes only if a reader asks for the decoded
+                // plane. The plane the previous draw materialized moves into
+                // `spare_plane`, so its capacity survives the show and a
+                // colour cine of same-size frames allocates nothing after
+                // its first frame. The handle owns the samples, so a later
+                // eviction or a replacement under the key cannot change what
+                // this session draws: it draws the frame it was shown.
+                self.displayed = Some(frame.samples_shared());
+                stash_plane(&mut self.stored_samples, &mut self.spare_plane);
+                // On little-endian the byte view of the stored plane is
+                // zero-copy, so the raw mirror stays empty. On a big-endian
+                // host the wire form needs a per-sample copy.
+                self.last_frame.clear();
+                if Stored::as_le_bytes(&[]).is_none() {
+                    mirror_wire_bytes(&mut self.last_frame, self.displayed.as_ref());
                 }
                 self.last_meta = Some(FrameMeta {
                     viewport: u32::from(self.viewport.id()),
@@ -1393,7 +1659,7 @@ impl Session {
                     && meta.columns == identity.columns
                     && meta.rows == identity.rows
             })
-            || self.stored_samples.is_empty()
+            || self.displayed_sample_count() == 0
         {
             return 0;
         }
@@ -1453,14 +1719,70 @@ impl Session {
 
     fn remember_frame(&mut self, bytes: &[u8]) {
         self.last_frame.clear();
-        self.last_frame.extend_from_slice(bytes);
-        self.stored_samples.clear();
+        self.displayed = None;
+        let mut stored = take_plane(&mut self.stored_samples, &mut self.spare_plane);
+        stored.clear();
         if !bytes.len().is_multiple_of(4) {
+            self.last_frame.extend_from_slice(bytes);
+            let _ = self.stored_samples.set(stored);
             return;
         }
         let (words, _) = bytes.as_chunks::<4>();
-        self.stored_samples
-            .extend(words.iter().map(|word| Stored(f32::from_le_bytes(*word))));
+        stored.extend(words.iter().map(|word| Stored(f32::from_le_bytes(*word))));
+        // On little-endian the stored samples are the byte view. On a
+        // big-endian host the raw mirror keeps the wire form.
+        if Stored::as_le_bytes(&stored).is_none() {
+            self.last_frame.extend_from_slice(bytes);
+        }
+        let _ = self.stored_samples.set(stored);
+    }
+
+    /// Admit one u16 wire as the displayed samples and return their handle.
+    ///
+    /// The words are wrapped once in the `Rc` that the display and the cache
+    /// entry share, so the commit reads two bytes per sample and writes one
+    /// word per sample and materializes no `Stored` plane. A draw then reads
+    /// the compact arm, whose `f32::from(word)` is the exact value
+    /// `new_compact` stores for the same word, so it writes the pixels a draw
+    /// of the restored plane writes. A reader that asks for the decoded plane
+    /// still gets it, materialized on first use by [`Self::stored_samples`].
+    ///
+    /// The handle owns its samples, so a later cache eviction or a
+    /// replacement under the frame's key cannot change what this session
+    /// draws.
+    ///
+    /// The plane the previous frame left is taken out of the once-cell and
+    /// cleared, so it cannot answer a later read, and its buffer is kept in
+    /// `spare_plane` when it is the larger of the two. A draw's own
+    /// materialization reuses that capacity. The readers that ask for the
+    /// decoded plane through a shared borrow, [`Self::stored_samples`],
+    /// [`Self::last_frame`] and the video query built on them, cannot take
+    /// it: they hold `&self` and `spare_plane` is a field they may not move
+    /// from, so the first such read allocates one fresh plane beside the
+    /// spare. That is bounded to one plane of `size_of::<Stored>()` per
+    /// sample, cleared by the next commit's stash, and it is not charged,
+    /// because a cache entry's `bytes()` counts its own samples, mask and table
+    /// and never the session's own plane.
+    ///
+    /// On a little-endian host the plane's own byte view answers
+    /// `last_frame`. A big-endian host mirrors the words expanded to
+    /// little-endian f32 bytes, as a resident show does, so `last_frame` is
+    /// four bytes per sample on every host. A wire that is not a whole number
+    /// of words is refused with [`SessionError::Length`], which the caller's
+    /// shape check has already made unreachable.
+    fn remember_u16_frame(&mut self, bytes: &[u8]) -> Result<Rc<Vec<u16>>, SessionError> {
+        let Some(words) = u16_words(bytes) else {
+            return Err(SessionError::Length);
+        };
+        let words = Rc::new(words);
+        self.displayed = Some(CompactSamples::U16(words.clone()));
+        stash_plane(&mut self.stored_samples, &mut self.spare_plane);
+        if Stored::as_le_bytes(&[]).is_none() {
+            mirror_wire_bytes(&mut self.last_frame, self.displayed.as_ref());
+        } else {
+            self.last_frame.clear();
+        }
+        Ok(words)
     }
 
     fn adopt_cpu_source(&mut self, requested: u32) {
@@ -1568,6 +1890,14 @@ impl Session {
                     let lut = self.viewport.presentation().chain().voi().lut().cloned();
                     self.keep_voi_lut(bound.index, bound.content, lut.map(Rc::new));
                 }
+                // F-325, belt and braces. A decoded LUT gets a fresh unique
+                // identity, so a restore that replaces one already changes
+                // the table key. Keeping this call makes the mutation site
+                // self-contained even if a future identity change stops
+                // naming the descriptor by its id.
+                if let Some(raster) = self.cpu.as_mut() {
+                    raster.invalidate_table();
+                }
                 if self.viewport.is_video() {
                     self.cpu.as_mut().map(CpuRaster::invalidate);
                 }
@@ -1668,6 +1998,18 @@ impl Session {
         target: [u32; 2],
         quality: RasterQuality,
     ) -> Result<RasterResult, RasterError> {
+        self.draw_cpu_mono_source(MonoSource::Stored(stored), source, target, quality)
+    }
+
+    /// [`Self::draw_cpu_mono`] from either the decoded plane or the frame
+    /// cache's compact form, the resident show's own source.
+    fn draw_cpu_mono_source(
+        &mut self,
+        samples: MonoSource<'_>,
+        source: [u32; 2],
+        target: [u32; 2],
+        quality: RasterQuality,
+    ) -> Result<RasterResult, RasterError> {
         let width = usize::try_from(target[0]).map_err(|_| RasterError::Extent)?;
         let height = usize::try_from(target[1]).map_err(|_| RasterError::Extent)?;
         let needed = width
@@ -1689,10 +2031,10 @@ impl Session {
             let Some(slot) = cpu_rgba.get_mut(..needed) else {
                 return Err(RasterError::Extent);
             };
-            let outcome = raster.raster_into(
+            let outcome = raster.raster_mono_into(
                 &view,
                 presentation,
-                stored,
+                samples,
                 RasterGrid { source, target },
                 quality,
                 slot,
@@ -1920,7 +2262,7 @@ impl Session {
     fn committed_video_is_mono(&self) -> bool {
         self.last_meta.is_some_and(|meta| {
             let pixels = u64::from(meta.columns) * u64::from(meta.rows);
-            u64::try_from(self.stored_samples.len()).unwrap_or(u64::MAX) == pixels
+            u64::try_from(self.displayed_sample_count()).unwrap_or(u64::MAX) == pixels
         })
     }
 
@@ -1991,15 +2333,51 @@ impl Session {
     }
 
     /// Stored samples decoded from the last committed frame.
+    ///
+    /// A resident show leaves the samples in the cache's shared handle, so
+    /// this call materializes the decoded plane on first use. A full-precision
+    /// cached frame answers from the handle without copying. The draw does
+    /// not call this. The monochrome route reads the handle directly, and the
+    /// colour routes materialise a u16 handle once through the draw path.
     #[must_use]
     pub fn stored_samples(&self) -> &[Stored] {
-        &self.stored_samples
+        match &self.displayed {
+            Some(CompactSamples::Full(samples)) => samples,
+            Some(CompactSamples::U16(_)) => {
+                let displayed = &self.displayed;
+                self.stored_samples.get_or_init(|| {
+                    let mut restored = Vec::new();
+                    if let Some(samples) = displayed {
+                        samples.restore_into(&mut restored);
+                    }
+                    restored
+                })
+            }
+            None => self.stored_samples.get_or_init(Vec::new),
+        }
     }
 
     /// Device-sized bytes the canvas blits. The shell does not receive this slice.
     #[must_use]
     pub fn presented_frame(&self) -> &[u8] {
         &self.cpu_present
+    }
+
+    /// Test-only observation of the materialized plane's buffer: the heap
+    /// address and the capacity. The allocation test's point. Not an export.
+    #[cfg(test)]
+    fn stored_plane_buffer(&self) -> Option<(usize, usize)> {
+        self.stored_samples
+            .get()
+            .map(|plane| (plane.as_ptr() as usize, plane.capacity()))
+    }
+
+    /// Test-only capacity of the spare plane buffer, which keeps the
+    /// materialized plane's capacity across a show or a source clear. Not an
+    /// export.
+    #[cfg(test)]
+    fn spare_plane_capacity(&self) -> usize {
+        self.spare_plane.capacity()
     }
 
     /// Device extent of the bound raster.
@@ -2113,9 +2491,11 @@ impl Session {
         let meta = self.last_meta.ok_or(RasterError::Canvas)?;
         let source = [meta.columns, meta.rows];
         match self.shade {
-            CpuShade::Mono => CpuRaster::accept_mono_source(&self.stored_samples, source),
+            // The count is the whole check here, so a compact frame is
+            // accepted without materializing its plane.
+            CpuShade::Mono => CpuRaster::accept_mono_count(self.displayed_sample_count(), source),
             CpuShade::Rgb | CpuShade::Converted => {
-                CpuRaster::accept_rgb_source(&self.stored_samples, source)
+                CpuRaster::accept_rgb_source(self.stored_samples(), source)
             }
         }
     }
@@ -2130,14 +2510,101 @@ impl Session {
             return Err(RasterError::Canvas);
         };
         let source = [meta.columns, meta.rows];
-        let stored = core::mem::take(&mut self.stored_samples);
-        let drawn = match shade {
-            CpuShade::Mono => self.draw_cpu_mono(&stored, source, target, quality),
-            CpuShade::Rgb => self.draw_cpu_rgb(&stored, source, target, quality),
-            CpuShade::Converted => self.draw_cpu_converted(&stored, source, target, quality),
-        };
-        self.stored_samples = stored;
+        match shade {
+            CpuShade::Mono => self.draw_displayed_mono(source, target, quality),
+            CpuShade::Rgb => self.draw_displayed_rgb(source, target, quality),
+            CpuShade::Converted => self.draw_displayed_converted(source, target, quality),
+        }
+    }
+
+    /// Draw the displayed frame through the monochrome route.
+    ///
+    /// A resident show left the samples in the cache's shared handle, so
+    /// this reads that handle: a compact frame converts each `u16` with
+    /// `f32::from` as the restore does, exactly the same value, and a full
+    /// frame reads the handle's own plane. A commit left them in
+    /// `stored_samples`, which this takes and puts back, the buffer reuse
+    /// the draw always had.
+    fn draw_displayed_mono(
+        &mut self,
+        source: [u32; 2],
+        target: [u32; 2],
+        quality: RasterQuality,
+    ) -> Result<RasterResult, RasterError> {
+        match self.displayed.clone() {
+            Some(CompactSamples::U16(words)) => {
+                self.draw_cpu_mono_source(MonoSource::Compact(&words), source, target, quality)
+            }
+            Some(CompactSamples::Full(samples)) => {
+                self.draw_cpu_mono_source(MonoSource::Stored(&samples), source, target, quality)
+            }
+            None => {
+                let stored = self.take_stored_samples();
+                let drawn =
+                    self.draw_cpu_mono_source(MonoSource::Stored(&stored), source, target, quality);
+                self.restore_stored_samples(stored);
+                drawn
+            }
+        }
+    }
+
+    /// Draw the displayed frame through the interleaved RGB route.
+    ///
+    /// The colour resolution reads `Stored` samples. A full-precision
+    /// resident frame answers from the cache handle without a copy, and a
+    /// compact one is materialized once into `stored_samples` and reused by
+    /// every later draw, as a commit's own plane is.
+    fn draw_displayed_rgb(
+        &mut self,
+        source: [u32; 2],
+        target: [u32; 2],
+        quality: RasterQuality,
+    ) -> Result<RasterResult, RasterError> {
+        if let Some(CompactSamples::Full(samples)) = self.displayed.clone() {
+            return self.draw_cpu_rgb(&samples, source, target, quality);
+        }
+        let stored = self.take_stored_samples();
+        let drawn = self.draw_cpu_rgb(&stored, source, target, quality);
+        self.restore_stored_samples(stored);
         drawn
+    }
+
+    /// Draw the displayed frame through the converted video route, with the
+    /// same source the RGB route takes.
+    fn draw_displayed_converted(
+        &mut self,
+        source: [u32; 2],
+        target: [u32; 2],
+        quality: RasterQuality,
+    ) -> Result<RasterResult, RasterError> {
+        if let Some(CompactSamples::Full(samples)) = self.displayed.clone() {
+            return self.draw_cpu_converted(&samples, source, target, quality);
+        }
+        let stored = self.take_stored_samples();
+        let drawn = self.draw_cpu_converted(&stored, source, target, quality);
+        self.restore_stored_samples(stored);
+        drawn
+    }
+
+    /// Take the displayed samples as `Stored`, materializing a compact
+    /// frame's plane when the caller's route needs one.
+    ///
+    /// The buffer is the once-cell's own plane when it holds one, otherwise
+    /// the spare buffer a show or a source clear moved aside, so a restored
+    /// plane reuses that capacity and allocates only when it is too small.
+    fn take_stored_samples(&mut self) -> Vec<Stored> {
+        let mut stored = take_plane(&mut self.stored_samples, &mut self.spare_plane);
+        if stored.is_empty()
+            && let Some(displayed) = self.displayed.as_ref()
+        {
+            displayed.restore_into(&mut stored);
+        }
+        stored
+    }
+
+    /// Put a taken plane back, the draw's buffer reuse.
+    fn restore_stored_samples(&mut self, stored: Vec<Stored>) {
+        let _ = self.stored_samples.set(stored);
     }
 
     /// Exchange buffers on a successful full-size draw. For a smaller draw, zero bytes past the
@@ -2290,6 +2757,63 @@ fn replicate_cells(
 fn next_nonzero(current: u32) -> u32 {
     let next = current.wrapping_add(1);
     if next == 0 { 1 } else { next }
+}
+
+/// Fill `last_frame` with the little-endian wire bytes of `displayed`.
+///
+/// On a little-endian host `last_frame` returns the stored plane's own byte
+/// view, so this is only reached there when the plane cannot be viewed, which
+/// it never is, and the function is the big-endian mirror's only writer, on a
+/// resident show and on a u16 commit. No supported target is big-endian today, and the path stays
+/// so the code is correct if one is added. It is a free function rather than a
+/// method so a resident show can call it while the cache lookup still borrows
+/// `frames`.
+fn mirror_wire_bytes(last_frame: &mut Vec<u8>, displayed: Option<&CompactSamples>) {
+    last_frame.clear();
+    let Some(displayed) = displayed else {
+        return;
+    };
+    match displayed {
+        CompactSamples::Full(samples) => {
+            last_frame.reserve(samples.len() * 4);
+            for stored in samples.iter() {
+                last_frame.extend_from_slice(&stored.0.to_le_bytes());
+            }
+        }
+        CompactSamples::U16(words) => {
+            last_frame.reserve(words.len() * 4);
+            for word in words.iter() {
+                last_frame.extend_from_slice(&f32::from(*word).to_le_bytes());
+            }
+        }
+    }
+}
+
+/// Take the plane buffer a materialization may reuse: the once-cell's own
+/// plane when it holds one, otherwise the spare buffer, which keeps its
+/// capacity across a show or a source clear.
+///
+/// A free function rather than a method for `mirror_wire_bytes`' reason: a
+/// resident show moves the plane while the cache lookup still borrows
+/// `frames`, so only the two fields may be borrowed.
+fn take_plane(stored_samples: &mut OnceCell<Vec<Stored>>, spare: &mut Vec<Stored>) -> Vec<Stored> {
+    stored_samples
+        .take()
+        .unwrap_or_else(|| core::mem::take(spare))
+}
+
+/// Move the materialized plane into the spare buffer, keeping the larger
+/// capacity for the next materialization instead of dropping it.
+///
+/// A free function for the same reason as [`take_plane`].
+fn stash_plane(stored_samples: &mut OnceCell<Vec<Stored>>, spare: &mut Vec<Stored>) {
+    let Some(mut plane) = stored_samples.take() else {
+        return;
+    };
+    plane.clear();
+    if plane.capacity() > spare.capacity() {
+        *spare = plane;
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -2562,6 +3086,41 @@ pub(crate) mod bind {
         .unwrap_or(0)
     }
 
+    /// F-325. Commit the selected frame from a u16 wire and cache it under
+    /// `content`. 1 committed, 0 refused as `commit_cached_frame_u16`
+    /// refuses, including a wire that is not one or three words per pixel.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a wasm-bindgen export takes the frame's metadata as flat numbers, as \
+                  commit_cached_frame does, and the content id is the eighth"
+    )]
+    #[wasm_bindgen(js_name = commit_cached_frame_u16)]
+    pub fn commit_cached_frame_u16(
+        ticket: u32,
+        len: u32,
+        viewport: u32,
+        columns: u32,
+        rows: u32,
+        index: u32,
+        epoch: u32,
+        content: u64,
+    ) -> u32 {
+        with_session(|session| {
+            let meta = FrameMeta {
+                viewport,
+                columns,
+                rows,
+                generation: 0,
+            };
+            u32::from(
+                session
+                    .commit_cached_frame_u16(ticket, len, meta, index, epoch, content)
+                    .is_ok(),
+            )
+        })
+        .unwrap_or(0)
+    }
+
     /// F-301. 1 lets the explicit invert reach colour frames, the stack
     /// view's setting, and 0 draws colour as stored, the default. Any other
     /// value is refused with 0 and changes nothing. Returns 1 when set.
@@ -2607,6 +3166,40 @@ pub(crate) mod bind {
             u32::from(
                 session
                     .cache_frame(ticket, len, meta, index, epoch, content)
+                    .is_ok(),
+            )
+        })
+        .unwrap_or(0)
+    }
+
+    /// F-325. Cache one frame of the current epoch from a u16 wire without
+    /// displaying it. 1 accepted as `cache_frame_u16` accepts, 0 refused.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a wasm-bindgen export takes the frame's metadata as flat numbers, as \
+                  cache_frame does"
+    )]
+    #[wasm_bindgen(js_name = cache_frame_u16)]
+    pub fn cache_frame_u16(
+        ticket: u32,
+        len: u32,
+        viewport: u32,
+        columns: u32,
+        rows: u32,
+        index: u32,
+        epoch: u32,
+        content: u64,
+    ) -> u32 {
+        with_session(|session| {
+            let meta = FrameMeta {
+                viewport,
+                columns,
+                rows,
+                generation: 0,
+            };
+            u32::from(
+                session
+                    .cache_frame_u16(ticket, len, meta, index, epoch, content)
                     .is_ok(),
             )
         })
@@ -2853,6 +3446,60 @@ mod tests {
             Ok(epoch) => epoch,
             Err(_) => unreachable!("the test's own keys fit the bulk slot"),
         }
+    }
+
+    #[test]
+    fn last_frame_recovers_exact_wire_bytes() {
+        let mut session = Session::new(require_viewport(7));
+
+        // Empty: no samples, empty mirror, empty view.
+        session.remember_frame(&[]);
+        assert!(session.stored_samples().is_empty());
+        assert!(session.last_frame().is_empty());
+
+        // Aligned raw values: signed zero, signalling NaN payload, infinities.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(-0.0f32).to_le_bytes());
+        bytes.extend_from_slice(&f32::from_bits(0x7f80_0001).to_le_bytes());
+        bytes.extend_from_slice(&f32::INFINITY.to_le_bytes());
+        bytes.extend_from_slice(&f32::NEG_INFINITY.to_le_bytes());
+        session.remember_frame(&bytes);
+        assert_eq!(session.stored_samples().len(), 4);
+        assert_eq!(session.last_frame(), bytes.as_slice());
+
+        #[cfg(target_endian = "little")]
+        {
+            assert_eq!(
+                session.last_frame().as_ptr(),
+                session.stored_samples().as_ptr().cast::<u8>()
+            );
+        }
+
+        // Non-multiple tail: stored samples cleared, raw mirror retained.
+        let tail = [0x01u8, 0x02, 0x03];
+        session.remember_frame(&tail);
+        assert!(session.stored_samples().is_empty());
+        assert_eq!(session.last_frame(), tail.as_slice());
+
+        // Back to aligned: mirror must not be stale from the tail.
+        let aligned = 0x3f80_0000u32.to_le_bytes();
+        session.remember_frame(&aligned);
+        assert_eq!(session.stored_samples().len(), 1);
+        assert_eq!(session.last_frame(), aligned.as_slice());
+
+        #[cfg(target_endian = "little")]
+        {
+            assert_eq!(
+                session.last_frame().as_ptr(),
+                session.stored_samples().as_ptr().cast::<u8>()
+            );
+        }
+
+        // Self check: aligned nonempty view length matches sample count times four.
+        assert_eq!(
+            session.last_frame().len(),
+            session.stored_samples().len() * 4
+        );
     }
 
     #[test]
@@ -4569,6 +5216,358 @@ mod tests {
             let drawn = session.draw_committed_mono();
             assert!(matches!(drawn, Ok(result) if result.wrote && result.extent == [1, 1]));
             assert_eq!(session.frame_cache_pressure().used, 12);
+        }
+
+        #[test]
+        fn show_resident_restores_a_fallback_frame_bit_for_bit() {
+            // A committed frame whose samples are not all exact unsigned
+            // integers takes the `CompactSamples::Full` representation, so
+            // the resident hit restores the original bytes and not a `u16`
+            // round trip. 0.5 rounds to zero in the biased `f32` shift and
+            // -1.0 is outside `0..=65535`, so both force the fallback.
+            let keys: Vec<FrameKey> = (0..2).map(|instance| key(5, instance)).collect();
+            let (mut session, epoch) = cached_session(&keys);
+            with_budget(&mut session, 64);
+            let fallback = [0.5_f32, 1.0, 2.0, -1.0];
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &fallback);
+            assert!(samples_are(session.stored_samples(), &fallback));
+            assert!(session.frame_resident(0, epoch, CONTENTS[0], 2, 2));
+
+            // Show another frame, then return to frame 0 through the cache.
+            scroll(&mut session, 1);
+            commit_at(
+                &mut session,
+                1,
+                epoch,
+                CONTENTS[1],
+                2,
+                2,
+                &[10.0, 20.0, 30.0, 40.0],
+            );
+            assert!(samples_are(
+                session.stored_samples(),
+                &[10.0, 20.0, 30.0, 40.0]
+            ));
+            scroll(&mut session, -1);
+            assert_eq!(session.show_resident(0, epoch, CONTENTS[0], 2, 2), Ok(1));
+            assert!(samples_are(session.stored_samples(), &fallback));
+        }
+
+        /// Set D-29's window through command 7, centre `centre`, width
+        /// `width`, LINEAR, so the drawn bytes depend on the sample values
+        /// and not on the identity chain's threshold at 39.5.
+        fn set_window(session: &mut Session, centre: f64, width: f64) {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&centre.to_le_bytes());
+            payload.extend_from_slice(&width.to_le_bytes());
+            payload.push(0);
+            let bytes = command_bytes(7, &payload);
+            let len = u32::try_from(bytes.len()).unwrap_or(0);
+            let (address, ticket) = slot(session, len);
+            fill(session, address, &bytes);
+            assert_ne!(session.apply_commands(ticket, len), 0);
+        }
+
+        /// The resident show draws the same bytes the restore path draws.
+        ///
+        /// The restore path commits the frame and draws the plane the commit
+        /// left in `stored_samples`. The resident path caches the same frame,
+        /// shows it from the cache and draws the entry's shared handle. Every
+        /// presented byte must match, for a compact u16 frame and a full f32
+        /// frame, nearest and linear. A lossy u16 round trip or a stale
+        /// handle changes a byte here.
+        #[test]
+        fn resident_show_draws_the_same_bytes_as_the_restore() {
+            let compact: Vec<f32> = [10.0_f32, 50.0, 30.0, 60.0]
+                .into_iter()
+                .cycle()
+                .take(16)
+                .collect();
+            let full: Vec<f32> = compact.iter().map(|value| value + 0.5).collect();
+            let cases: [(&[f32], &str); 2] = [(&compact, "compact"), (&full, "full")];
+            for (samples, label) in cases {
+                for mode in [0_u32, 1_u32] {
+                    let keys = [key(5, 0), key(5, 1)];
+
+                    // The restore path: commit, then draw the committed plane.
+                    let (mut restored, epoch) = cached_session(&keys);
+                    assert!(restored.bind_cpu(8.0, 8.0, 1.0).is_ok());
+                    set_window(&mut restored, 40.0, 400.0);
+                    assert!(restored.set_interpolation(mode).is_ok());
+                    commit_at(&mut restored, 0, epoch, CONTENTS[0], 4, 4, samples);
+                    assert!(restored.draw_settled_committed().is_ok());
+                    let expected = restored.presented_frame().to_vec();
+
+                    // The resident path: cache frame 0, display frame 1,
+                    // return to frame 0 through the cache and draw it.
+                    let (mut resident, epoch) = cached_session(&keys);
+                    assert_eq!(resident.set_frame_budget(1024), 1);
+                    assert!(resident.bind_cpu(8.0, 8.0, 1.0).is_ok());
+                    set_window(&mut resident, 40.0, 400.0);
+                    assert!(resident.set_interpolation(mode).is_ok());
+                    commit_at(&mut resident, 0, epoch, CONTENTS[0], 4, 4, samples);
+                    scroll(&mut resident, 1);
+                    commit_at(&mut resident, 1, epoch, CONTENTS[1], 4, 4, samples);
+                    scroll(&mut resident, -1);
+                    assert_eq!(
+                        resident.show_resident(0, epoch, CONTENTS[0], 4, 4),
+                        Ok(1),
+                        "{label} mode {mode}"
+                    );
+                    assert!(resident.draw_settled_committed().is_ok());
+                    assert_eq!(
+                        resident.presented_frame(),
+                        &expected[..],
+                        "{label} mode {mode}"
+                    );
+                }
+            }
+
+            // The interleaved RGB route reads `Stored` samples, so a compact
+            // resident frame is materialized once before it draws. The bytes
+            // must still match the committed plane's draw exactly.
+            let rgb: Vec<f32> = [10.0_f32, 20.0, 30.0, 40.0, 50.0, 60.0].to_vec();
+            let keys = [key(5, 0), key(5, 1)];
+
+            let (mut restored, epoch) = cached_session(&keys);
+            assert!(restored.bind_cpu(2.0, 1.0, 1.0).is_ok());
+            commit_at(&mut restored, 0, epoch, CONTENTS[0], 2, 1, &rgb);
+            assert!(restored.select_supported_color(1).is_ok());
+            assert!(restored.draw_committed_rgb().is_ok());
+            let expected = restored.presented_frame().to_vec();
+
+            let (mut resident, epoch) = cached_session(&keys);
+            assert_eq!(resident.set_frame_budget(1024), 1);
+            assert!(resident.bind_cpu(2.0, 1.0, 1.0).is_ok());
+            commit_at(&mut resident, 0, epoch, CONTENTS[0], 2, 1, &rgb);
+            scroll(&mut resident, 1);
+            commit_at(&mut resident, 1, epoch, CONTENTS[1], 2, 1, &rgb);
+            scroll(&mut resident, -1);
+            assert_eq!(resident.show_resident(0, epoch, CONTENTS[0], 2, 1), Ok(1));
+            assert!(resident.select_supported_color(1).is_ok());
+            assert!(resident.draw_committed_rgb().is_ok());
+            assert_eq!(resident.presented_frame(), &expected[..], "rgb");
+        }
+
+        /// A shown frame owns its samples across every cache change.
+        ///
+        /// The shown frame's samples are held by the cache entry's shared
+        /// handle, so evicting the entry, or replacing it under the same key
+        /// with other bytes, must not change the pixels the next draw writes.
+        /// A handle that pointed into the cache instead of owning its samples
+        /// would draw the replacement here. A commit replaces the displayed
+        /// frame, so the pixels change when one lands: a session that kept the
+        /// resident handle across a commit would draw the old frame.
+        #[test]
+        fn a_shown_frame_owns_its_samples_across_cache_changes() {
+            let keys = [key(5, 0), key(5, 1)];
+            let (mut session, epoch) = cached_session(&keys);
+            assert_eq!(session.set_frame_budget(256), 1);
+            assert!(session.bind_cpu(4.0, 4.0, 1.0).is_ok());
+            set_window(&mut session, 40.0, 400.0);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 4, 4, &[10.0; 16]);
+            scroll(&mut session, 1);
+            commit_at(&mut session, 1, epoch, CONTENTS[1], 4, 4, &[80.0; 16]);
+            scroll(&mut session, -1);
+            assert_eq!(session.show_resident(0, epoch, CONTENTS[0], 4, 4), Ok(1));
+            assert!(session.draw_settled_committed().is_ok());
+            let shown = session.presented_frame().to_vec();
+            assert_eq!(shown.len(), 64);
+            assert!(samples_are(session.stored_samples(), &[10.0; 16]));
+
+            // Evict the entry. The displayed frame is outside the cache.
+            assert_eq!(session.release_frame(5, 0, 0), 1);
+            assert!(!session.frame_resident(0, epoch, CONTENTS[0], 4, 4));
+            assert!(session.draw_settled_committed().is_ok());
+            assert_eq!(
+                session.presented_frame(),
+                &shown[..],
+                "an eviction changed the drawn pixels"
+            );
+
+            // Replace the key with other bytes and another content id. The
+            // displayed frame is still the one that was shown.
+            let bytes: Vec<u8> = [90.0_f32; 16]
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect();
+            let len = u32::try_from(bytes.len()).unwrap_or(0);
+            let (address, ticket) = slot(&mut session, len);
+            fill(&mut session, address, &bytes);
+            let meta = FrameMeta {
+                viewport: 7,
+                columns: 4,
+                rows: 4,
+                generation: 0,
+            };
+            assert_eq!(
+                session.cache_frame(ticket, len, meta, 0, epoch, CONTENTS[2]),
+                Ok(())
+            );
+            assert!(session.frame_resident(0, epoch, CONTENTS[2], 4, 4));
+            assert!(session.draw_settled_committed().is_ok());
+            assert_eq!(
+                session.presented_frame(),
+                &shown[..],
+                "a replacement changed the drawn pixels"
+            );
+
+            // A commit replaces the displayed frame, so the handle goes and
+            // the committed plane is drawn.
+            commit_at(&mut session, 0, epoch, CONTENTS[3], 4, 4, &[200.0; 16]);
+            assert!(session.draw_settled_committed().is_ok());
+            assert_ne!(
+                session.presented_frame(),
+                &shown[..],
+                "a commit left the resident handle in place"
+            );
+        }
+
+        /// A colour cine reuses one materialized plane across shows and
+        /// draws.
+        ///
+        /// The interleaved RGB route reads `Stored` samples, so a compact
+        /// resident frame is materialized into `stored_samples`. A show
+        /// moves that plane into the spare buffer instead of dropping it, so
+        /// ten shows and draws of the same size restore into the same
+        /// allocation: the address and the capacity never move. The draw
+        /// after the first show is the one allocation, and every later frame
+        /// of the same size reuses it. A show that dropped the plane would
+        /// allocate a fresh one per frame, which is the regression this
+        /// pins.
+        #[test]
+        fn a_colour_cine_reuses_one_plane_across_shows_and_draws() {
+            let keys = [key(5, 0), key(5, 1)];
+            let (mut session, epoch) = cached_session(&keys);
+            assert_eq!(session.set_frame_budget(4096), 1);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            let rgb: Vec<f32> = (0..12)
+                .map(|index| f32::from(u16::try_from(index).unwrap_or(0)))
+                .collect();
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &rgb);
+            assert!(session.select_supported_color(1).is_ok());
+            assert!(session.draw_committed_rgb().is_ok());
+            scroll(&mut session, 1);
+            commit_at(&mut session, 1, epoch, CONTENTS[1], 2, 2, &rgb);
+            assert!(session.draw_committed_rgb().is_ok());
+            scroll(&mut session, -1);
+
+            let mut first = None;
+            for round in 0..10 {
+                assert_eq!(
+                    session.show_resident(0, epoch, CONTENTS[0], 2, 2),
+                    Ok(1),
+                    "round {round}"
+                );
+                // The plane the previous draw materialized survived the
+                // show in the spare buffer.
+                assert_eq!(
+                    session.spare_plane_capacity(),
+                    12,
+                    "round {round}: the show kept the plane's capacity"
+                );
+                assert!(
+                    session.draw_settled_committed().is_ok(),
+                    "round {round}: the colour draw"
+                );
+                let buffer = session
+                    .stored_plane_buffer()
+                    .unwrap_or_else(|| unreachable!("the colour draw materialized the plane"));
+                match first {
+                    None => first = Some(buffer),
+                    Some(first_buffer) => assert_eq!(buffer, first_buffer, "round {round}"),
+                }
+            }
+        }
+
+        /// The resident show and the draw that follows, timed natively.
+        ///
+        /// Ignored by default. Run in release with
+        /// `cargo test --release -p ocelli-wasm --lib -- --ignored
+        /// --nocapture resident_show_timing`. Each round scrolls to the
+        /// other frame, shows it and settles the draw, the sequence the cine
+        /// loop runs, and the three medians are the show, the draw and the
+        /// two together. The compact arm commits 512 by 512 frames whose
+        /// samples are exact unsigned integers, so the cache holds the
+        /// `CompactSamples::U16` form the cine path meets. The fallback arm
+        /// commits fractional samples, so the cache holds the f32 form and
+        /// the show has no compact handle to read.
+        #[test]
+        #[ignore]
+        fn resident_show_timing() {
+            use std::time::Instant;
+
+            const SIDE: u32 = 512;
+            const FRAMES: u32 = 2;
+            const ROUNDS: usize = 200;
+
+            fn content_at(index: u32) -> u64 {
+                CONTENTS
+                    .get(usize::try_from(index).unwrap_or(0))
+                    .copied()
+                    .unwrap_or(0)
+            }
+
+            // Scroll, show and draw one round, returning the show, the draw
+            // and the two together in nanoseconds.
+            fn rounds(samples: &[f32], side: u32) -> (u128, u128, u128) {
+                let keys: Vec<FrameKey> = (0..FRAMES).map(|instance| key(5, instance)).collect();
+                let (mut session, epoch) = cached_session(&keys);
+                assert_eq!(session.set_frame_budget(16 * 1024 * 1024), 1);
+                assert!(
+                    session
+                        .bind_cpu(f64::from(side), f64::from(side), 1.0)
+                        .is_ok()
+                );
+                commit_at(&mut session, 0, epoch, CONTENTS[0], side, side, samples);
+                scroll(&mut session, 1);
+                commit_at(&mut session, 1, epoch, CONTENTS[1], side, side, samples);
+                let mut shown = Vec::with_capacity(ROUNDS);
+                let mut drawn = Vec::with_capacity(ROUNDS);
+                let mut together = Vec::with_capacity(ROUNDS);
+                let mut current = 1_u32;
+                for _ in 0..ROUNDS {
+                    let next = if current == 0 { 1 } else { 0 };
+                    scroll(&mut session, if next == 1 { 1 } else { -1 });
+                    let content = content_at(next);
+                    let start = Instant::now();
+                    assert_eq!(
+                        session.show_resident(next, epoch, content, side, side),
+                        Ok(1)
+                    );
+                    let after_show = Instant::now();
+                    assert!(session.draw_settled_committed().is_ok());
+                    let after_draw = Instant::now();
+                    shown.push(after_show.duration_since(start).as_nanos());
+                    drawn.push(after_show.elapsed().as_nanos());
+                    together.push(after_draw.duration_since(start).as_nanos());
+                    current = next;
+                }
+                let median = |values: &mut Vec<u128>| -> u128 {
+                    values.sort_unstable();
+                    values.get(ROUNDS / 2).copied().unwrap_or(0)
+                };
+                (
+                    median(&mut shown),
+                    median(&mut drawn),
+                    median(&mut together),
+                )
+            }
+
+            let pixels = usize::try_from(SIDE).unwrap_or(0) * usize::try_from(SIDE).unwrap_or(0);
+            let compact: Vec<f32> = (0..pixels)
+                .map(|index| f32::from(u16::try_from(index % 4096).unwrap_or(0)))
+                .collect();
+            let fallback: Vec<f32> = compact.iter().map(|value| value + 0.5).collect();
+
+            let (compact_show, compact_draw, compact_both) = rounds(&compact, SIDE);
+            let (fallback_show, fallback_draw, fallback_both) = rounds(&fallback, SIDE);
+            println!(
+                "compact u16: show {compact_show} ns, draw {compact_draw} ns, both {compact_both} ns"
+            );
+            println!(
+                "f32 fallback: show {fallback_show} ns, draw {fallback_draw} ns, both {fallback_both} ns"
+            );
         }
 
         #[test]
@@ -6478,8 +7477,10 @@ mod tests {
                 .frames
                 .remove(&key)
                 .unwrap_or_else(|| unreachable!("the replacement is resident"));
+            let mut restored: Vec<Stored> = Vec::new();
+            entry.restore_into(&mut restored);
             assert!(
-                samples_are(entry.samples(), &[200.0; 4]),
+                samples_are(&restored, &[200.0; 4]),
                 "the replacement's pixels"
             );
             assert!(
@@ -6526,8 +7527,10 @@ mod tests {
                 .frames
                 .remove(&key)
                 .unwrap_or_else(|| unreachable!("the transposed entry is resident"));
+            let mut restored: Vec<Stored> = Vec::new();
+            entry.restore_into(&mut restored);
             assert!(
-                samples_are(entry.samples(), &[200.0; 8]),
+                samples_are(&restored, &[200.0; 8]),
                 "the transposed entry's pixels"
             );
             assert!(
@@ -6573,8 +7576,10 @@ mod tests {
                 .frames
                 .remove(&key)
                 .unwrap_or_else(|| unreachable!("the index 1 entry is resident"));
+            let mut restored: Vec<Stored> = Vec::new();
+            entry.restore_into(&mut restored);
             assert!(
-                samples_are(entry.samples(), &[200.0; 4]),
+                samples_are(&restored, &[200.0; 4]),
                 "the index 1 entry's pixels"
             );
             assert!(
@@ -7066,6 +8071,37 @@ mod tests {
             assert!(session.frame_resident(0, epoch, CONTENTS[1], 2, 2));
         }
 
+        /// F-325 review pass 1, S1. A resident show replaces the displayed
+        /// frame with the shown entry's handle even when another frame was on
+        /// screen. The reachable case is a cache-only commit that displaces
+        /// the displayed entry under the same key, then a resident show of the
+        /// new content. A guard on the assignment (`if self.displayed
+        /// .is_none()`) would keep the displaced frame's samples and draw
+        /// them.
+        #[test]
+        fn a_resident_show_over_a_displaced_displayed_frame_draws_the_new_contents_samples() {
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            // The displayed frame is content 0's. The Grey preset at centre
+            // 40 and width 400 maps 40 to 128 and 240 to 255, so the two
+            // contents' drawn bytes differ. A resident show puts content 0's
+            // handle in `displayed`.
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
+            assert_eq!(session.show_resident(0, epoch, CONTENTS[0], 2, 2), Ok(1));
+            assert_eq!(drawn_grey_bytes(&mut session), [128, 128, 128, 128]);
+            // A cache-only commit of other content at the same key displaces
+            // the displayed entry under the same key without touching the
+            // display.
+            cache_at(&mut session, 0, epoch, CONTENTS[1], 2, 2, &[240.0; 4]);
+            assert!(session.frame_resident(0, epoch, CONTENTS[1], 2, 2));
+            // The resident show adopts the new entry's samples, so the draw is
+            // the new content's, not the displaced frame's.
+            assert_eq!(session.show_resident(0, epoch, CONTENTS[1], 2, 2), Ok(1));
+            assert_eq!(drawn_grey_bytes(&mut session), [255, 255, 255, 255]);
+        }
+
         /// F-324 review pass 1, D1. A refused re-cache leaves the resident
         /// entry resident and unchanged and reports only its refusal. A
         /// `get`-based preserve removes the resident entry before the refusal
@@ -7126,8 +8162,10 @@ mod tests {
                 .unwrap_or_else(|| {
                     unreachable!("the refused insert leaves the resident entry in place")
                 });
+            let mut restored: Vec<Stored> = Vec::new();
+            resident.restore_into(&mut restored);
             assert!(
-                samples_are(resident.samples(), &[40.0; 4]),
+                samples_are(&restored, &[40.0; 4]),
                 "the resident samples are unchanged"
             );
             assert!(resident.mask_shared().is_some(), "the resident mask stays");
@@ -8333,5 +9371,1088 @@ mod tests {
         assert_eq!(apply_aspect(&mut session, &bytes, current), 0);
         assert_eq!(session.show_resident(0, new_epoch, 55, 4, 4), Ok(1));
         assert_eq!(apply_aspect(&mut session, &bytes, current), 1);
+    }
+
+    /// F-325. The u16 wire's session half.
+    ///
+    /// A commit from words builds the entry `new_compact` builds from the same
+    /// samples, word for word, charges the same bytes and answers under the same
+    /// content id, and draws the same pixels. A wire that is not one or three
+    /// words per extent pixel is refused with `Shape` and changes nothing. A
+    /// prefetch from words caches the entry without touching the display.
+    mod u16_wire {
+        use ocelli_cache::{
+            Budgeted, CommittedSource, CompactSamples, ContentId, FrameKey, FrameLookup, SeriesId,
+        };
+        use ocelli_core::Stored;
+        use ocelli_pixel::{MaskDisplay, PresentationMask};
+
+        use super::{FrameMeta, Session, SessionError};
+        use super::{fill, require_viewport, slot};
+
+        const SIDE: u32 = 512;
+        /// The sample count of a 512 by 512 frame.
+        const PIXELS: usize = 512 * 512;
+
+        fn key(series: u64, instance: u32) -> FrameKey {
+            FrameKey::new(SeriesId(series), instance, 0)
+        }
+
+        fn install_stack(session: &mut Session, keys: &[FrameKey]) -> u32 {
+            let mut raw = Vec::new();
+            for frame_key in keys {
+                raw.extend_from_slice(&frame_key.series.0.to_le_bytes());
+                raw.extend_from_slice(&frame_key.instance.to_le_bytes());
+                raw.extend_from_slice(&frame_key.frame.to_le_bytes());
+            }
+            let len = u32::try_from(raw.len()).unwrap_or(0);
+            let (address, ticket) = slot(session, len);
+            fill(session, address, &raw);
+            let epoch = session.configure_stack(ticket, len).unwrap_or(0);
+            assert_ne!(epoch, 0);
+            epoch
+        }
+
+        fn cached_session(keys: &[FrameKey]) -> (Session, u32) {
+            let mut session = Session::new(require_viewport(7));
+            assert!(
+                session
+                    .bind_cpu(f64::from(SIDE), f64::from(SIDE), 1.0)
+                    .is_ok()
+            );
+            let epoch = install_stack(&mut session, keys);
+            (session, epoch)
+        }
+
+        fn meta(columns: u32, rows: u32) -> FrameMeta {
+            FrameMeta {
+                viewport: 7,
+                columns,
+                rows,
+                generation: 0,
+            }
+        }
+
+        fn f32_wire(samples: &[f32]) -> Vec<u8> {
+            let mut bytes = Vec::with_capacity(samples.len() * 4);
+            for value in samples {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            bytes
+        }
+
+        fn u16_wire(words: &[u16]) -> Vec<u8> {
+            let mut bytes = Vec::with_capacity(words.len() * 2);
+            for word in words {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            bytes
+        }
+
+        /// Fill the slot with `bytes` and take its ticket and length.
+        fn staged(session: &mut Session, bytes: &[u8]) -> (u32, u32) {
+            let len = u32::try_from(bytes.len()).unwrap_or(0);
+            let (address, ticket) = slot(session, len);
+            fill(session, address, bytes);
+            (ticket, len)
+        }
+
+        fn commit_f32(
+            session: &mut Session,
+            bytes: &[u8],
+            index: u32,
+            epoch: u32,
+            content: u64,
+        ) -> Result<(), SessionError> {
+            commit_f32_at(session, bytes, index, epoch, content, SIDE, SIDE)
+        }
+
+        fn commit_f32_at(
+            session: &mut Session,
+            bytes: &[u8],
+            index: u32,
+            epoch: u32,
+            content: u64,
+            columns: u32,
+            rows: u32,
+        ) -> Result<(), SessionError> {
+            let (ticket, len) = staged(session, bytes);
+            session.commit_cached_frame(ticket, len, meta(columns, rows), index, epoch, content)
+        }
+
+        fn commit_u16(
+            session: &mut Session,
+            bytes: &[u8],
+            index: u32,
+            epoch: u32,
+            content: u64,
+        ) -> Result<(), SessionError> {
+            commit_u16_at(session, bytes, index, epoch, content, SIDE, SIDE)
+        }
+
+        fn commit_u16_at(
+            session: &mut Session,
+            bytes: &[u8],
+            index: u32,
+            epoch: u32,
+            content: u64,
+            columns: u32,
+            rows: u32,
+        ) -> Result<(), SessionError> {
+            let (ticket, len) = staged(session, bytes);
+            session.commit_cached_frame_u16(ticket, len, meta(columns, rows), index, epoch, content)
+        }
+
+        fn cache_u16(
+            session: &mut Session,
+            bytes: &[u8],
+            index: u32,
+            epoch: u32,
+            content: u64,
+        ) -> Result<(), SessionError> {
+            let (ticket, len) = staged(session, bytes);
+            session.cache_frame_u16(ticket, len, meta(SIDE, SIDE), index, epoch, content)
+        }
+
+        fn drawn(session: &mut Session) -> Vec<u8> {
+            assert!(session.draw_committed_mono().is_ok());
+            session.presented_frame().to_vec()
+        }
+
+        fn drawn_rgb(session: &mut Session) -> Vec<u8> {
+            assert!(session.draw_committed_rgb().is_ok());
+            session.presented_frame().to_vec()
+        }
+
+        fn scroll(session: &mut Session, step: i32) {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&11_u16.to_le_bytes());
+            bytes.extend_from_slice(&7_u16.to_le_bytes());
+            bytes.extend_from_slice(&4_u32.to_le_bytes());
+            bytes.extend_from_slice(&step.to_le_bytes());
+            let len = u32::try_from(bytes.len()).unwrap_or(0);
+            let (address, ticket) = slot(session, len);
+            fill(session, address, &bytes);
+            assert_ne!(session.apply_commands(ticket, len), 0);
+        }
+
+        /// The cached entry's samples by the cache's own shared handle.
+        fn entry(session: &mut Session, index: u32, content: u64) -> CompactSamples {
+            entry_at(session, index, content, SIDE, SIDE)
+        }
+
+        fn entry_at(
+            session: &mut Session,
+            index: u32,
+            content: u64,
+            columns: u32,
+            rows: u32,
+        ) -> CompactSamples {
+            let key = session
+                .stack_key_at(index)
+                .unwrap_or_else(|| unreachable!("the test installed this key"));
+            let source = CommittedSource {
+                content: ContentId(content),
+                columns,
+                rows,
+            };
+            match session.frames.get(&key, &source) {
+                FrameLookup::Hit(frame) => frame.samples_shared(),
+                _ => unreachable!("the test just committed this frame"),
+            }
+        }
+
+        /// The entry's charge, the budget's own figure.
+        fn charge(session: &mut Session, index: u32, content: u64) -> usize {
+            charge_at(session, index, content, SIDE, SIDE)
+        }
+
+        fn charge_at(
+            session: &mut Session,
+            index: u32,
+            content: u64,
+            columns: u32,
+            rows: u32,
+        ) -> usize {
+            let key = session
+                .stack_key_at(index)
+                .unwrap_or_else(|| unreachable!("the test installed this key"));
+            let source = CommittedSource {
+                content: ContentId(content),
+                columns,
+                rows,
+            };
+            match session.frames.get(&key, &source) {
+                FrameLookup::Hit(frame) => frame.bytes(),
+                _ => unreachable!("the test just committed this frame"),
+            }
+        }
+
+        /// The plan's eligible frame: every value in the u16 range, cycling
+        /// through all of them.
+        fn values() -> Vec<u16> {
+            (0..PIXELS)
+                .map(|index| u16::try_from(index % 65_536).unwrap_or(0))
+                .collect()
+        }
+
+        fn samples() -> Vec<f32> {
+            values().into_iter().map(f32::from).collect()
+        }
+
+        fn words() -> Vec<u16> {
+            values()
+        }
+
+        #[test]
+        fn u16_commit_builds_the_same_entry_and_draws_the_same_bytes() {
+            let keys = [key(5, 0), key(5, 1)];
+            let (mut session, epoch) = cached_session(&keys);
+            assert_eq!(session.set_frame_budget(16 * 1024 * 1024), 1);
+            let samples = samples();
+            let words = words();
+
+            assert_eq!(
+                commit_f32(&mut session, &f32_wire(&samples), 0, epoch, 0xa1),
+                Ok(())
+            );
+            let f32_drawn = drawn(&mut session);
+            let f32_charge = charge(&mut session, 0, 0xa1);
+
+            scroll(&mut session, 1);
+            assert_eq!(
+                commit_u16(&mut session, &u16_wire(&words), 1, epoch, 0xb2),
+                Ok(())
+            );
+            let u16_drawn = drawn(&mut session);
+            let u16_charge = charge(&mut session, 1, 0xb2);
+
+            // Every byte on screen is identical.
+            assert_eq!(f32_drawn, u16_drawn);
+            // The budget sees the same charge, because the charge is the sample
+            // count and not the wire's own bytes. The samples' one shared
+            // holding is not charged, so the figure is the sample bytes alone.
+            assert_eq!(f32_charge, u16_charge);
+            assert_eq!(f32_charge, PIXELS * core::mem::size_of::<Stored>());
+            // The entry built from words is the entry `new_compact` builds from
+            // the same samples, word for word.
+            let a = entry(&mut session, 0, 0xa1);
+            let b = entry(&mut session, 1, 0xb2);
+            match (&a, &b) {
+                (CompactSamples::U16(a), CompactSamples::U16(b)) => {
+                    assert_eq!(a.as_slice(), b.as_slice());
+                }
+                _ => unreachable!("both entries are the compact one"),
+            }
+            // The content id is unchanged: the entry answers for it.
+            assert!(session.frame_resident(1, epoch, 0xb2, SIDE, SIDE));
+        }
+
+        /// F-325. The three-samples-per-pixel form: a 5 by 3 RGB frame's u16
+        /// wire and f32 wire commit the same stored samples, draw the same
+        /// bytes and charge the same, the shape rule that admits one or three
+        /// samples per pixel applied to words as well as f32 slots.
+        #[test]
+        fn a_three_samples_per_pixel_u16_commit_matches_the_f32_route() {
+            const COLUMNS: u32 = 5;
+            const ROWS: u32 = 3;
+            const SAMPLES: usize = (COLUMNS as usize) * (ROWS as usize) * 3;
+
+            let keys = [key(5, 0), key(5, 1)];
+            let mut session = Session::new(require_viewport(7));
+            assert!(
+                session
+                    .bind_cpu(f64::from(COLUMNS), f64::from(ROWS), 1.0)
+                    .is_ok()
+            );
+            let epoch = install_stack(&mut session, &keys);
+            assert_eq!(session.set_frame_budget(16 * 1024 * 1024), 1);
+
+            // Native RGB draws display bytes, so every channel stays in
+            // `0..=255`, which is also inside the u16 wire's range.
+            let values: Vec<u16> = (0..SAMPLES)
+                .map(|index| u16::try_from((index * 37) % 256).unwrap_or(0))
+                .collect();
+            let samples: Vec<f32> = values.iter().copied().map(f32::from).collect();
+
+            assert_eq!(
+                commit_f32_at(
+                    &mut session,
+                    &f32_wire(&samples),
+                    0,
+                    epoch,
+                    0xa1,
+                    COLUMNS,
+                    ROWS
+                ),
+                Ok(())
+            );
+            let f32_drawn = drawn_rgb(&mut session);
+            let f32_stored = session.stored_samples().to_vec();
+            let f32_charge = charge_at(&mut session, 0, 0xa1, COLUMNS, ROWS);
+
+            scroll(&mut session, 1);
+            assert_eq!(
+                commit_u16_at(
+                    &mut session,
+                    &u16_wire(&values),
+                    1,
+                    epoch,
+                    0xb2,
+                    COLUMNS,
+                    ROWS
+                ),
+                Ok(())
+            );
+            let u16_drawn = drawn_rgb(&mut session);
+            let u16_stored = session.stored_samples().to_vec();
+            let u16_charge = charge_at(&mut session, 1, 0xb2, COLUMNS, ROWS);
+
+            // The stored samples are the same value, bit for bit.
+            assert_eq!(f32_stored.len(), SAMPLES);
+            assert_eq!(u16_stored.len(), SAMPLES);
+            for (f32_sample, u16_sample) in f32_stored.iter().zip(u16_stored.iter()) {
+                assert_eq!(f32_sample.0.to_bits(), u16_sample.0.to_bits());
+            }
+            // The drawn bytes are identical.
+            assert_eq!(f32_drawn, u16_drawn);
+            // The charge is the sample count, not the wire's own bytes. The
+            // samples' one shared holding is not charged, so the figure is
+            // the sample bytes alone, as the sibling test records.
+            assert_eq!(f32_charge, u16_charge);
+            assert_eq!(f32_charge, SAMPLES * core::mem::size_of::<Stored>());
+            // Both entries are the compact form with the same words.
+            let a = entry_at(&mut session, 0, 0xa1, COLUMNS, ROWS);
+            let b = entry_at(&mut session, 1, 0xb2, COLUMNS, ROWS);
+            match (&a, &b) {
+                (CompactSamples::U16(a), CompactSamples::U16(b)) => {
+                    assert_eq!(a.as_slice(), b.as_slice());
+                }
+                _ => unreachable!("both entries are the compact one"),
+            }
+            assert!(session.frame_resident(1, epoch, 0xb2, COLUMNS, ROWS));
+        }
+
+        #[test]
+        fn a_u16_wire_that_is_not_words_per_pixel_is_refused_and_changes_nothing() {
+            let keys = [key(5, 0), key(5, 1)];
+            let (mut session, epoch) = cached_session(&keys);
+            assert_eq!(session.set_frame_budget(16 * 1024 * 1024), 1);
+            let samples = vec![7.0_f32; PIXELS];
+            assert_eq!(
+                commit_f32(&mut session, &f32_wire(&samples), 0, epoch, 0xa1),
+                Ok(())
+            );
+            let before = drawn(&mut session);
+
+            // The f32 wire's length read as u16 words: twice the pixels.
+            let f32_length = vec![0_u8; PIXELS * 4];
+            assert_eq!(
+                commit_u16(&mut session, &f32_length, 0, epoch, 0xc3),
+                Err(SessionError::Shape)
+            );
+            // One whole word short of one per pixel.
+            let short = vec![0_u8; PIXELS * 2 - 2];
+            assert_eq!(
+                commit_u16(&mut session, &short, 0, epoch, 0xc3),
+                Err(SessionError::Shape)
+            );
+            // An odd length, which is not a whole number of words at all.
+            let odd = vec![0_u8; PIXELS * 2 - 1];
+            assert_eq!(
+                commit_u16(&mut session, &odd, 0, epoch, 0xc3),
+                Err(SessionError::Shape)
+            );
+            // The same three lengths are refused by the prefetch route.
+            assert_eq!(
+                cache_u16(&mut session, &f32_length, 1, epoch, 0xc3),
+                Err(SessionError::Shape)
+            );
+            // Nothing displayed changed and nothing was cached under the refused
+            // content id.
+            assert_eq!(drawn(&mut session), before);
+            assert!(!session.frame_resident(1, epoch, 0xc3, SIDE, SIDE));
+        }
+
+        /// F-325's render-worker timing, ignored by default.
+        ///
+        /// Run in release with `cargo test --release -p ocelli-wasm --lib --
+        /// --ignored --nocapture u16_wire_timing`. Both arms commit the same
+        /// eligible 512 by 512 frame `ROUNDS` times at the selected index: the
+        /// f32 arm copies the four-byte wire, expands it to `Stored` and runs
+        /// `new_compact`'s eligibility pass, the u16 arm copies the half-length
+        /// wire, expands each word once and takes the words as the entry. The
+        /// medians are one accept and one cache insert, which is the work the
+        /// render worker does per frame after the transfer.
+        #[test]
+        #[ignore = "timing measurement, run explicitly in release"]
+        fn u16_wire_timing() {
+            use std::time::Instant;
+
+            const ROUNDS: usize = 200;
+            let samples = samples();
+            let f32_bytes = f32_wire(&samples);
+            let u16_bytes = u16_wire(&words());
+            let keys = [key(5, 0), key(5, 1)];
+            let (mut session, epoch) = cached_session(&keys);
+            assert_eq!(session.set_frame_budget(16 * 1024 * 1024), 1);
+            let mut f32_ns = Vec::with_capacity(ROUNDS);
+            let mut u16_ns = Vec::with_capacity(ROUNDS);
+            for _ in 0..ROUNDS {
+                let start = Instant::now();
+                assert_eq!(commit_f32(&mut session, &f32_bytes, 0, epoch, 0xa1), Ok(()));
+                f32_ns.push(start.elapsed().as_nanos());
+                let start = Instant::now();
+                assert_eq!(commit_u16(&mut session, &u16_bytes, 0, epoch, 0xb2), Ok(()));
+                u16_ns.push(start.elapsed().as_nanos());
+            }
+            f32_ns.sort_unstable();
+            u16_ns.sort_unstable();
+            let median = |ns: &[u128]| ns.get(ROUNDS / 2).copied().unwrap_or(0);
+            println!(
+                "512x512 accept and cache: f32 wire {} ns, u16 wire {} ns",
+                median(&f32_ns),
+                median(&u16_ns)
+            );
+            // The u16 arm leaves the compact entry the cache holds.
+            let entry = entry(&mut session, 0, 0xb2);
+            assert!(matches!(entry, CompactSamples::U16(_)));
+        }
+
+        #[test]
+        fn u16_prefetch_caches_the_same_entry_without_touching_the_display() {
+            let keys = [key(5, 0), key(5, 1)];
+            let (mut session, epoch) = cached_session(&keys);
+            assert_eq!(session.set_frame_budget(16 * 1024 * 1024), 1);
+            let samples = samples();
+            let words = words();
+            assert_eq!(
+                commit_f32(&mut session, &f32_wire(&samples), 0, epoch, 0xa1),
+                Ok(())
+            );
+            let before = drawn(&mut session);
+            let generation = session.viewport().generation();
+            assert_eq!(
+                cache_u16(&mut session, &u16_wire(&words), 1, epoch, 0xb2),
+                Ok(())
+            );
+            // The display, the selection and the generation all stay.
+            assert_eq!(session.viewport().generation(), generation);
+            assert_eq!(drawn(&mut session), before);
+            assert!(session.frame_resident(1, epoch, 0xb2, SIDE, SIDE));
+            let a = entry(&mut session, 0, 0xa1);
+            let b = entry(&mut session, 1, 0xb2);
+            match (&a, &b) {
+                (CompactSamples::U16(a), CompactSamples::U16(b)) => {
+                    assert_eq!(a.as_slice(), b.as_slice());
+                }
+                _ => unreachable!("both entries are the compact one"),
+            }
+            assert_eq!(charge(&mut session, 0, 0xa1), charge(&mut session, 1, 0xb2));
+        }
+
+        /// F-325. A same-content same-extent `cache_frame_u16` of the
+        /// displayed frame keeps the entry's mask, so the resident show
+        /// restores it and the draw still writes the overlay maximum where the
+        /// mask sets a bit. The two prefetch forms share one body, so this is
+        /// F-324's carry reaching the u16 arm. Without the carry the insert is
+        /// maskless and the resident show draws the chain's bytes instead.
+        ///
+        /// Gated like F-324's f32 mirror, AC5: the video build compiles the
+        /// mask restore out of the show, because no session in that build ever
+        /// holds one.
+        #[test]
+        #[cfg(not(feature = "video-worker"))]
+        fn cache_frame_u16_keeps_the_resident_frames_mask_on_a_same_content_recache() {
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            assert_eq!(session.set_frame_budget(16 * 1024 * 1024), 1);
+            apply_spread_window(&mut session);
+            let wire = u16_wire(&words());
+            assert_eq!(commit_u16(&mut session, &wire, 0, epoch, 0xa1), Ok(()));
+            let unmasked = drawn(&mut session);
+
+            let mask = overlay_wire();
+            assert_eq!(accept_mask_wire(&mut session, 0, epoch, 0xa1, &mask), Ok(1));
+            let masked = drawn(&mut session);
+            assert_ne!(masked, unmasked, "the mask moves drawn bytes");
+            let used = charge(&mut session, 0, 0xa1);
+
+            assert_eq!(cache_u16(&mut session, &wire, 0, epoch, 0xa1), Ok(()));
+            assert_eq!(
+                charge(&mut session, 0, 0xa1),
+                used,
+                "the kept mask is still charged"
+            );
+            assert_eq!(session.show_resident(0, epoch, 0xa1, SIDE, SIDE), Ok(1));
+            assert_eq!(
+                drawn(&mut session),
+                masked,
+                "the u16 re-cache kept the resident mask"
+            );
+        }
+
+        /// F-325. The same for the frame's own VOI LUT item: a same-content
+        /// same-extent `cache_frame_u16` keeps it, so the resident show
+        /// installs it and the draw maps the stored words through the entries'
+        /// low bytes instead of the window.
+        #[test]
+        fn cache_frame_u16_keeps_the_resident_frames_voi_lut_on_a_same_content_recache() {
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            assert_eq!(session.set_frame_budget(16 * 1024 * 1024), 1);
+            apply_spread_window(&mut session);
+            let wire = u16_wire(&words());
+            assert_eq!(commit_u16(&mut session, &wire, 0, epoch, 0xa1), Ok(()));
+            let windowed = drawn(&mut session);
+
+            let voi = spread_voi_wire();
+            assert_eq!(accept_voi_wire(&mut session, 0, epoch, 0xa1, &voi), Ok(1));
+            let tabulated = drawn(&mut session);
+            assert_ne!(tabulated, windowed, "the table moves drawn bytes");
+            let used = charge(&mut session, 0, 0xa1);
+
+            assert_eq!(cache_u16(&mut session, &wire, 0, epoch, 0xa1), Ok(()));
+            assert_eq!(
+                charge(&mut session, 0, 0xa1),
+                used,
+                "the kept table is still charged"
+            );
+            assert_eq!(session.show_resident(0, epoch, 0xa1, SIDE, SIDE), Ok(1));
+            assert_eq!(
+                drawn(&mut session),
+                tabulated,
+                "the u16 re-cache kept the resident VOI LUT item"
+            );
+        }
+
+        /// The window the discriminating shapes use: LINEAR, centre 32,767.5
+        /// and width 65,535 over the identity rescale.
+        ///
+        /// The chain's own bounds are then 0 and 65,534, so every one of the
+        /// frame's 65,536 values lands on the 0 to 255 output ramp instead of
+        /// clamping at its top. Only the value 65,535, which the window's
+        /// upper bound excludes, clamps. A window whose ramp is the whole
+        /// stored range is the stage 2 the VOI LUT item replaces.
+        fn apply_spread_window(session: &mut Session) {
+            use ocelli_viewport::boundary::{COLORMAP_GREY, KIND_SET_COLORMAP, KIND_SET_WINDOW};
+            for (kind, payload) in [
+                (KIND_SET_COLORMAP, vec![COLORMAP_GREY]),
+                (KIND_SET_WINDOW, {
+                    let mut payload = Vec::new();
+                    payload.extend_from_slice(&32_767.5_f64.to_le_bytes());
+                    payload.extend_from_slice(&65_535.0_f64.to_le_bytes());
+                    payload.push(0_u8);
+                    payload
+                }),
+            ] {
+                let bytes = super::command_bytes(kind, &payload);
+                let len = u32::try_from(bytes.len()).unwrap_or(0);
+                let (address, ticket) = slot(session, len);
+                fill(session, address, &bytes);
+                assert_ne!(session.apply_commands(ticket, len), 0);
+            }
+        }
+
+        /// A `SIDE` by `SIDE` overlay mask whose set bits alternate by byte,
+        /// so half the pixels take the mask byte and half draw the chain.
+        /// The overlay display is the raw P-value `0xFFFF`, whose consumer
+        /// scale is exactly the byte 255.
+        fn overlay_wire() -> Vec<u8> {
+            let plane = PIXELS.div_ceil(8);
+            let bits: Vec<u8> = (0..plane)
+                .map(|index| if index % 2 == 0 { 0x55 } else { 0xAA })
+                .collect();
+            let mask = PresentationMask::new(
+                SIDE,
+                SIDE,
+                Some(bits.into_boxed_slice()),
+                None,
+                MaskDisplay::PValue(0xFFFF),
+                None,
+            )
+            .unwrap_or_else(|_| unreachable!("the SIDE by SIDE mask builds"));
+            let mut wire = Vec::new();
+            mask.encode(&mut wire);
+            wire
+        }
+
+        /// A 65,536-entry 8-bit VOI LUT whose entry is the input's low byte,
+        /// first mapped at 0, declared in DICOM's zero-means-65,536 form.
+        ///
+        /// A monotone table cannot move a drawn byte for a one-unit change of
+        /// a 16-bit input: 65,536 inputs share 256 output bytes, so a step of
+        /// one is a quarter of a ramp step. This table is not monotone, and
+        /// that is the point: entry `v` is `v % 256`, so every sample lands in
+        /// the table's full 0 to 255 output range and a one-unit change moves
+        /// the drawn byte by one. It is a legal item, because
+        /// `LutDescriptor::new` validates range and integrality and not
+        /// monotonicity, PS3.3 C.11.2.1.1.
+        fn spread_voi_wire() -> Vec<u8> {
+            const ENTRIES: u32 = 65_536;
+            let mut wire = Vec::new();
+            for field in [0_u32, 0, 8, ENTRIES] {
+                wire.extend_from_slice(&field.to_le_bytes());
+            }
+            for value in 0..ENTRIES {
+                let entry = f32::from(u16::try_from(value % 256).unwrap_or(0));
+                wire.extend_from_slice(&entry.to_le_bytes());
+            }
+            wire
+        }
+
+        /// Bind a device larger than the source and fit the image to it.
+        ///
+        /// The device is 640 by 640 for the 512 by 512 source, so the fit
+        /// scale is 1.25 and no linear footprint's fraction is zero. The
+        /// column and row fractions differ at a pixel whose column and row
+        /// differ, so the linear blend's two neighbour weights differ too and
+        /// a swapped neighbour corner moves a byte.
+        fn bind_interpolating(session: &mut Session) {
+            use ocelli_viewport::boundary::KIND_FIT;
+            assert!(session.bind_cpu(640.0, 640.0, 1.0).is_ok());
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&640.0_f64.to_le_bytes());
+            payload.extend_from_slice(&640.0_f64.to_le_bytes());
+            payload.extend_from_slice(&SIDE.to_le_bytes());
+            payload.extend_from_slice(&SIDE.to_le_bytes());
+            let bytes = super::command_bytes(KIND_FIT, &payload);
+            let len = u32::try_from(bytes.len()).unwrap_or(0);
+            let (address, ticket) = slot(session, len);
+            fill(session, address, &bytes);
+            assert_ne!(session.apply_commands(ticket, len), 0);
+        }
+
+        /// Whether every sample in `samples` is the exact `value`.
+        ///
+        /// Bit equality rather than `==`, so the answer cannot depend on a
+        /// float comparison's lint or on `-0.0`'s sign.
+        fn all_are(samples: &[Stored], value: f32) -> bool {
+            samples
+                .iter()
+                .all(|sample| sample.0.to_bits() == value.to_bits())
+        }
+
+        /// Whether two decoded planes hold the same bits, sample for sample.
+        ///
+        /// `Stored` has no value equality, and bit equality is the claim: the
+        /// compact arm's `f32::from(word)` is the same `f32` the f32 wire
+        /// carried, so no `-0.0` or rounding tolerance can differ.
+        fn same_samples(left: &[Stored], right: &[Stored]) -> bool {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right.iter())
+                    .all(|(a, b)| a.0.to_bits() == b.0.to_bits())
+        }
+
+        /// Accept `wire` as the displayed frame's mask under the enabled flag.
+        fn accept_mask_wire(
+            session: &mut Session,
+            index: u32,
+            epoch: u32,
+            content: u64,
+            wire: &[u8],
+        ) -> Result<u32, SessionError> {
+            let len = u32::try_from(wire.len()).unwrap_or(0);
+            let (address, ticket) = slot(session, len);
+            fill(session, address, wire);
+            session.accept_presentation_mask(ticket, len, true, index, epoch, content)
+        }
+
+        /// Install `wire` as the displayed frame's VOI LUT item.
+        fn accept_voi_wire(
+            session: &mut Session,
+            index: u32,
+            epoch: u32,
+            content: u64,
+            wire: &[u8],
+        ) -> Result<u32, SessionError> {
+            let len = u32::try_from(wire.len()).unwrap_or(0);
+            let (address, ticket) = slot(session, len);
+            fill(session, address, wire);
+            session.accept_voi_lut(ticket, len, true, index, epoch, content)
+        }
+
+        /// The cold u16 commit's display and its cache entry are one handle,
+        /// so the cold path holds one copy of the samples rather than two.
+        #[test]
+        fn the_cold_u16_commit_shares_one_handle_with_its_cache_entry() {
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            assert_eq!(session.set_frame_budget(16 * 1024 * 1024), 1);
+            assert_eq!(
+                commit_u16(&mut session, &u16_wire(&words()), 0, epoch, 0xb2),
+                Ok(())
+            );
+            let cached = entry(&mut session, 0, 0xb2);
+            let shared = matches!(
+                (&session.displayed, &cached),
+                (Some(CompactSamples::U16(shown)), CompactSamples::U16(held))
+                    if std::rc::Rc::ptr_eq(shown, held)
+            );
+            assert!(shared, "the display and the entry hold separate copies");
+        }
+
+        /// The cold u16 commit draws every byte the f32 commit draws.
+        ///
+        /// The u16 commit shares the cache entry's compact handle with the
+        /// display, so its draw reads `MonoSource::Compact` and never
+        /// materializes the decoded plane. The f32 commit leaves its plane in
+        /// `stored_samples` and draws `MonoSource::Stored`.
+        ///
+        /// The shapes are chosen to be discriminating, not merely equal. The
+        /// frame cycles through every `u16` value, the window spreads all of
+        /// them across the 0 to 255 ramp instead of clamping them away, and
+        /// the VOI LUT's entry is the input's low byte, so under that item a
+        /// one-unit difference in any sample moves a presented byte. The
+        /// device is 640 by 640 for the 512 by 512 source with the image fitted
+        /// to it, so every linear footprint's fraction is non-zero and the
+        /// blend really reads four corners. The four shapes are nearest and
+        /// linear, each with and without a mask and with and without a VOI LUT
+        /// item.
+        ///
+        /// The drawn bytes are the whole frame's, and the stored plane is
+        /// compared beside them, bit for bit. The draw exposes no pre-window
+        /// raster, so the plane is the finest differential comparison there
+        /// is: a one-unit difference the window's ramp cannot show at byte
+        /// resolution is still a difference here. The two unmasked VOI shapes
+        /// are also pinned against the reference blend kernel, because both
+        /// arms share `BlendWeights` and an arm-to-arm comparison cannot see a
+        /// defect in it.
+        #[test]
+        fn the_cold_u16_commit_draws_every_f32_commit_byte() {
+            let f32_bytes = f32_wire(&samples());
+            let u16_bytes = u16_wire(&words());
+            let mask = overlay_wire();
+            let voi = spread_voi_wire();
+            for mode in [0_u32, 1_u32] {
+                for masked in [false, true] {
+                    for voi_lut in [false, true] {
+                        let label = format!("mode {mode} masked {masked} voi {voi_lut}");
+                        let mut expected = Vec::new();
+                        let mut expected_samples: Vec<Stored> = Vec::new();
+                        for compact in [false, true] {
+                            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+                            assert_eq!(session.set_frame_budget(16 * 1024 * 1024), 1);
+                            bind_interpolating(&mut session);
+                            apply_spread_window(&mut session);
+                            assert!(session.set_interpolation(mode).is_ok(), "{label}");
+                            let content = if compact { 0xb2 } else { 0xa1 };
+                            let committed = if compact {
+                                commit_u16(&mut session, &u16_bytes, 0, epoch, content)
+                            } else {
+                                commit_f32(&mut session, &f32_bytes, 0, epoch, content)
+                            };
+                            assert_eq!(committed, Ok(()), "{label}");
+                            if compact {
+                                // The commit shared the entry's handle with
+                                // the display and left no plane behind, so
+                                // the draw cannot read `Stored`.
+                                assert!(
+                                    matches!(session.displayed, Some(CompactSamples::U16(_))),
+                                    "{label}: the compact handle is displayed"
+                                );
+                                assert!(
+                                    session.stored_plane_buffer().is_none(),
+                                    "{label}: the u16 commit left no plane"
+                                );
+                            } else {
+                                assert!(
+                                    session.displayed.is_none(),
+                                    "{label}: the f32 commit displays its plane"
+                                );
+                            }
+                            if masked {
+                                assert_eq!(
+                                    accept_mask_wire(&mut session, 0, epoch, content, &mask),
+                                    Ok(1),
+                                    "{label}"
+                                );
+                            }
+                            if voi_lut {
+                                assert_eq!(
+                                    accept_voi_wire(&mut session, 0, epoch, content, &voi),
+                                    Ok(1),
+                                    "{label}"
+                                );
+                            }
+                            let drawn = drawn(&mut session);
+                            if compact {
+                                assert_eq!(drawn, expected, "{label}: the u16 commit");
+                                assert!(
+                                    same_samples(session.stored_samples(), &expected_samples),
+                                    "{label}: the stored plane"
+                                );
+                            } else {
+                                expected = drawn;
+                                expected_samples = session.stored_samples().to_vec();
+                            }
+                            if voi_lut && !masked {
+                                assert_reference_bytes(&session, &label);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /// The byte the Grey preset writes for one display value when a VOI
+        /// LUT item is installed.
+        ///
+        /// `PresetAddress::rgba`'s non-ramp address is `display_index` of the
+        /// declared-range-scaled display, and an 8-bit item's declared maximum
+        /// is 255, so the scale is one. `display_index` is round half up: the
+        /// largest index whose `f32` is at or below `display + 0.5`, clamped to
+        /// the table's last index. The Grey preset's texel is that index in
+        /// every channel.
+        fn voi_display_byte(display: f32) -> u8 {
+            if !display.is_finite() || display <= 0.0 {
+                return 0;
+            }
+            let rounded = display + 0.5;
+            let mut byte = 0_u8;
+            for candidate in 0..=255_u8 {
+                if f32::from(candidate) <= rounded {
+                    byte = candidate;
+                } else {
+                    break;
+                }
+            }
+            byte
+        }
+
+        /// Pin a few drawn bytes against the reference blend kernel.
+        ///
+        /// Both arms blend through `BlendWeights`, so an arm-to-arm comparison
+        /// cannot see a defect in it. `CpuRaster::display_at` runs
+        /// `blend_points`, the reference kernel the fast draw must reproduce,
+        /// over the decoded plane. The pixels are interior ones the fit maps to
+        /// fractional footprints, plus the corner the fit leaves outside, whose
+        /// drawn byte is the opaque black of `OPAQUE_BLACK`.
+        fn assert_reference_bytes(session: &Session, label: &str) {
+            let target = session.cpu_device().unwrap_or([0, 0]);
+            let view = *session.viewport().view();
+            let presentation = session.viewport().presentation();
+            let plane = session.stored_samples();
+            let Some(raster) = session.cpu.as_ref() else {
+                unreachable!("the test bound the raster")
+            };
+            let presented = session.presented_frame();
+            for (x, y) in [(0_u32, 0_u32), (1, 1), (200, 300), (300, 200), (319, 320)] {
+                let display =
+                    raster.display_at(&view, presentation, plane, [SIDE, SIDE], target, [x, y]);
+                let expected = match display {
+                    Ok(Some(value)) => voi_display_byte(value),
+                    Ok(None) => 0,
+                    Err(_) => unreachable!("the reference draw accepts the decoded plane"),
+                };
+                let offset = usize::try_from(y)
+                    .unwrap_or(0)
+                    .saturating_mul(usize::try_from(target[0]).unwrap_or(0))
+                    .saturating_add(usize::try_from(x).unwrap_or(0))
+                    .saturating_mul(4);
+                let drawn = presented.get(offset).copied().unwrap_or(u8::MAX);
+                assert_eq!(drawn, expected, "{label}: the reference byte at ({x}, {y})");
+            }
+        }
+
+        /// A u16 commit must not leave the previous frame's plane where a
+        /// shared-borrow read can answer it.
+        ///
+        /// Frame A is a committed f32 plane, materialised by the first read,
+        /// so the once-cell holds it. Frame B replaces the displayed commit
+        /// under the same key from a u16 wire, and `remember_u16_frame` has to
+        /// take A's plane out of the cell. If it does not, the cell is still
+        /// set and [`Session::stored_samples`] answers A's values for B.
+        #[test]
+        fn a_u16_commit_clears_the_stale_plane_a_reader_would_answer() {
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            assert_eq!(session.set_frame_budget(16 * 1024 * 1024), 1);
+            let a = vec![10.0_f32; PIXELS];
+            assert_eq!(
+                commit_f32(&mut session, &f32_wire(&a), 0, epoch, 0xa1),
+                Ok(())
+            );
+            // The first read materialises A's plane into the once-cell.
+            assert!(all_are(session.stored_samples(), 10.0));
+            assert!(session.stored_plane_buffer().is_some());
+
+            // Frame B is displayed under the same key from a u16 wire.
+            let b = vec![20_u16; PIXELS];
+            assert_eq!(
+                commit_u16(&mut session, &u16_wire(&b), 0, epoch, 0xb2),
+                Ok(())
+            );
+            // A shared-borrow read answers B and not the stale A: the commit
+            // took A's plane out of the once-cell before the read could serve
+            // it, so the read materialises B's plane.
+            assert!(all_are(session.stored_samples(), 20.0));
+            // The taken plane is kept in the spare buffer rather than dropped,
+            // which is the stash the guard performs.
+            assert!(session.spare_plane_capacity() >= PIXELS);
+        }
+
+        /// A u16 commit after an RGB draw draws B, never A's stale plane.
+        ///
+        /// The RGB route materialises A's plane through the draw path, not
+        /// the shared-borrow reader. The u16 commit must stash that plane
+        /// cleared, or the next RGB draw takes it back non-empty and draws
+        /// A's samples for B.
+        #[test]
+        fn a_u16_commit_after_an_rgb_draw_never_draws_the_stale_plane() {
+            let a = colour_samples();
+            let b: Vec<u16> = colour_values()
+                .into_iter()
+                .map(|value| 255 - value)
+                .collect();
+            let (mut expected_session, expected_epoch) = cached_session(&[key(5, 0)]);
+            assert_eq!(expected_session.set_frame_budget(16 * 1024 * 1024), 1);
+            assert_eq!(
+                commit_u16(
+                    &mut expected_session,
+                    &u16_wire(&b),
+                    0,
+                    expected_epoch,
+                    0xb2
+                ),
+                Ok(())
+            );
+            let expected = rgb_drawn(&mut expected_session);
+
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            assert_eq!(session.set_frame_budget(16 * 1024 * 1024), 1);
+            assert_eq!(
+                commit_f32(&mut session, &f32_wire(&a), 0, epoch, 0xa1),
+                Ok(())
+            );
+            let first = rgb_drawn(&mut session);
+            assert_ne!(first, expected, "the two frames draw differently");
+            assert_eq!(
+                commit_u16(&mut session, &u16_wire(&b), 0, epoch, 0xb2),
+                Ok(())
+            );
+            assert_eq!(
+                rgb_drawn(&mut session),
+                expected,
+                "the stale plane answered the draw"
+            );
+        }
+
+        /// Three samples per pixel in 0 to 255, the colour routes' own ramp.
+        ///
+        /// The RGB and converted routes map a channel through the identity
+        /// window and clip at 255, so a frame of the whole `u16` range would
+        /// clamp almost every byte and compare equal by clamping. This frame
+        /// spreads the bytes over the ramp instead.
+        fn colour_values() -> Vec<u16> {
+            (0..PIXELS * 3)
+                .map(|index| u16::try_from(index % 256).unwrap_or(0))
+                .collect()
+        }
+
+        fn colour_samples() -> Vec<f32> {
+            colour_values().into_iter().map(f32::from).collect()
+        }
+
+        /// The video owner's session with the same stack and raster.
+        ///
+        /// The converted route refuses a viewport that is not the video
+        /// constructor's, so this is `open_video`'s session and not
+        /// `require_viewport`'s.
+        fn video_cached_session(keys: &[FrameKey]) -> (Session, u32) {
+            let mut session =
+                Session::open_video(7).unwrap_or_else(|_| unreachable!("the video owner opens"));
+            assert!(session.viewport().is_video());
+            assert!(
+                session
+                    .bind_cpu(f64::from(SIDE), f64::from(SIDE), 1.0)
+                    .is_ok()
+            );
+            let epoch = install_stack(&mut session, keys);
+            (session, epoch)
+        }
+
+        /// The RGB route's presented bytes.
+        fn rgb_drawn(session: &mut Session) -> Vec<u8> {
+            assert!(session.draw_committed_rgb().is_ok());
+            session.presented_frame().to_vec()
+        }
+
+        /// The converted video route's presented bytes.
+        fn converted_drawn(session: &mut Session) -> Vec<u8> {
+            assert!(session.draw_committed_video().is_ok());
+            session.presented_frame().to_vec()
+        }
+
+        /// A cold u16 commit answers the same decoded plane and the same
+        /// wire bytes as the f32 commit.
+        ///
+        /// `stored_samples` materializes the compact handle on first use and
+        /// `last_frame` answers from that plane's own byte view, so both
+        /// shared-borrow readers see the f32 commit's own values.
+        #[test]
+        fn the_cold_u16_commit_answers_the_same_stored_samples_and_last_frame() {
+            let f32_bytes = f32_wire(&samples());
+            let u16_bytes = u16_wire(&words());
+            let (mut f32_session, f32_epoch) = cached_session(&[key(5, 0)]);
+            assert_eq!(f32_session.set_frame_budget(16 * 1024 * 1024), 1);
+            assert_eq!(
+                commit_f32(&mut f32_session, &f32_bytes, 0, f32_epoch, 0xa1),
+                Ok(())
+            );
+            let (mut u16_session, u16_epoch) = cached_session(&[key(5, 0)]);
+            assert_eq!(u16_session.set_frame_budget(16 * 1024 * 1024), 1);
+            assert_eq!(
+                commit_u16(&mut u16_session, &u16_bytes, 0, u16_epoch, 0xb2),
+                Ok(())
+            );
+
+            assert!(
+                same_samples(u16_session.stored_samples(), f32_session.stored_samples()),
+                "the compact plane is not the f32 plane"
+            );
+            assert_eq!(u16_session.last_frame(), f32_session.last_frame());
+            assert_eq!(u16_session.last_frame(), f32_bytes.as_slice());
+        }
+
+        /// A cold u16 commit draws the same RGB and converted bytes as the
+        /// f32 commit.
+        ///
+        /// Both colour routes read `Stored`, so the compact handle is
+        /// materialized into `spare_plane`'s capacity before the draw. The
+        /// bytes are compared frame for frame, and the frame's channels spread
+        /// over the ramp so a wrong sample moves a byte.
+        #[test]
+        fn the_cold_u16_commit_draws_the_same_rgb_and_converted_bytes() {
+            let f32_bytes = f32_wire(&colour_samples());
+            let u16_bytes = u16_wire(&colour_values());
+            for converted in [false, true] {
+                let label = if converted { "converted" } else { "rgb" };
+                let mut expected = Vec::new();
+                for compact in [false, true] {
+                    let (mut session, epoch) = if converted {
+                        video_cached_session(&[key(5, 0)])
+                    } else {
+                        cached_session(&[key(5, 0)])
+                    };
+                    assert_eq!(session.set_frame_budget(16 * 1024 * 1024), 1);
+                    let content = if compact { 0xb2 } else { 0xa1 };
+                    let committed = if compact {
+                        commit_u16(&mut session, &u16_bytes, 0, epoch, content)
+                    } else {
+                        commit_f32(&mut session, &f32_bytes, 0, epoch, content)
+                    };
+                    assert_eq!(committed, Ok(()), "{label}");
+                    let drawn = if converted {
+                        converted_drawn(&mut session)
+                    } else {
+                        rgb_drawn(&mut session)
+                    };
+                    if compact {
+                        assert_eq!(drawn, expected, "{label}: the u16 commit");
+                    } else {
+                        expected = drawn;
+                    }
+                }
+            }
+        }
     }
 }

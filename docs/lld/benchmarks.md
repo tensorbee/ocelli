@@ -1,7 +1,7 @@
 # The benchmark harness
 
-**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-252, F-253, F-270, F-277, F-247, F-246, F-295, F-254, F-259, F-261, F-273, F-278, F-242, F-301, F-322
-**Last updated:** 2026-12-13
+**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203, F-252, F-253, F-270, F-277, F-247, F-246, F-295, F-254, F-259, F-261, F-273, F-278, F-242, F-301, F-322, F-325
+**Last updated:** 2026-12-16
 
 HLD `docs/hld/23-performance-rules.md` section 26 ends with a rule that names an
 instrument:
@@ -500,8 +500,9 @@ The CPU and RSS samples include these intervals. The opening sample
 starts on a blank tab. CPU time has coarse resolution on short actions.
 
 The diagnostic profile times the generated release glue in memory.
-Each F322 line reports milliseconds from entering the monochrome publisher
-to the retained copy, time in the typed array copy and time in putImageData.
+Each F322 line reports milliseconds for the draw, for building the transient
+`Uint8ClampedArray` view and `ImageData` over the presented bytes, and for
+putImageData.
 The first includes draw setup. F322-resident lines time show_resident
 separately. Profiling refuses the scored JSON mode.
 
@@ -697,6 +698,38 @@ idle for this view. The two workers can still prefetch in parallel.
 The single-view test checks backing and CSS size at each presentation,
 then compares the settled window, inversion and five landmarks with
 the same Cornerstone build for each action.
+
+### F-325 matched batch, 2026-12-16
+
+The equipped host ran the 2026-12-16 matched batch at load threshold 0.9. The
+three Ocelli trees were the pre-promotion startup build, the promoted `final-a`
+tree and the onepost `final-b` tree, with the legacy trial, Cornerstone 2.6.1
+at dicom-tools 966ff9d8, as the reference. The batch ran both DPRs, `--matched`
+for DPR 1 and without it for DPR 2. These rows are the batch record in
+`/data/projects/ocelli/.claude/scratch/F-322-progress.md` section "2026-12-16
+13:46".
+
+CPU ms per image, playback:
+
+| DPR | Series | Startup | final-a | Legacy |
+|---|---:|---:|---:|---:|
+| 1 | CT/CT | 32.72 | 27.77 | 19.6 to 20.1 |
+| 1 | CT/PT | 32.16 | 27.21 | 20.1 |
+| 2 | CT/CT | 36.64 | 34.14 | 19.7 |
+| 2 | CT/PT | 35.46 | 33.26 | 20.0 to 20.8 |
+
+RSS at DPR 1 fell from 1617 to 1562 MiB on CT/CT and from 1511 to 1395 MiB on
+CT/PT, against 1483 and 1348 MiB for the legacy trial. `final-a`'s DPR 1 p95 was
+6.5 ms against 18.6 ms for the legacy trial, its step p95 was 12.1 to 13.1 ms
+against 21.2 to 22.4 ms, and its next-image CT time was 17.1 ms against 30.8 ms.
+Every run held 30 fps with zero skipped and the full fetch census true.
+
+The onepost candidate `final-b` measured 28.00 against 27.77 ms per image at
+DPR 1 CT/CT and 34.05 against 34.14 at DPR 2, within noise, so it was dropped
+and F-325 takes `final-a`. The runner keeps the rows a failed cine check judged
+(`7b891e61`) in the `--out` directory, which the batch points at an ignored
+directory, and still fails the run, so a failure can be read afterwards without
+becoming a passed row.
 
 ## Timing is taken outside production code
 
