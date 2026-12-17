@@ -9675,3 +9675,34 @@ still true.
 CPU ms per image at DPR 1 CT/CT and 34.1 against 36.6 at DPR 2, with the
 incumbent at about 19.7. Each render worker still uses about 8 percent of a
 core after playback stops, cause unknown, left for the next tuning round.
+
+## F-327, Publish the stack playback patch, completed 2026-12-17
+
+**What was built.** Released the matching 0.1.1 WASM, Core and React packages
+to npm at commit `4f75d86f36d31d1208815ec8d159b0e016b90203`. The patch carries the Linux stack playback gains
+and the resident mask and VOI LUT fixes. The release notes state the benchmark
+conditions and the judged image comparison bound.
+**HLD sections implemented.** Sections 1 and 27.2 and decision D14.
+**Deviations.** D-04, D-37, D-38, D-40 and D-41 apply.
+**Crates / packages modified.** Rust workspace and public npm versions,
+release notes, package dependencies and consumer install examples.
+**Tests added.** Existing controls were repaired to isolate the LUT clone
+count, wait for the exact restored browser bitmap and exercise stale and
+honest build IDs at the workspace version.
+**Fixture provenance.** No pixel arithmetic was added. The verification
+used the approved oracle corpus and its declared fixtures.
+**Verification.** All 37 equipped gates and 74 judged views passed. The
+cold WASM build matched both packaged modules. npm served each approved
+tarball at 0.1.1 with matching integrity. The [GitHub release](https://github.com/tensorbee/ocelli/releases/tag/v0.1.1)
+names the verified candidate and its body matches the rendered notes.
+**Corpus.** Pass. The manifest verified 145 files.
+**Tier coverage.** The same public packages carry tier A, B and C. The
+equipped Mac verification included native video for the private viewer.
+**LLD updated.** Existing benchmark and release documentation supplies the
+measurements and release procedure.
+**User-facing documentation.** The changelog, README and Use book describe
+the patch and the matching package versions.
+**Deviations from the design plan.** None.
+**Notes for future sessions.** Final publication followed verification of
+the exact release commit. The sprint closure uses the post-publication
+ledger tree and its own verification evidence.

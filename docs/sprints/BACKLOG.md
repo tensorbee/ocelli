@@ -511,7 +511,7 @@ Qualify the packaged stack and target cine after the first npm release milestone
 | F-324 | E17.18 | S53.1 | A same-content, same-extent re-cache of a resident stack frame keeps the mask and VOI LUT table already accepted for it, so a later resident show never draws that frame unmasked or through the wrong window, predates S53.1 | Rust | 1w | F-301 | done |
 | F-325 | E17.19 | S53.1 | Cut renderer CPU per image in dual-stack cine on the CPU raster with output bytes identical, by promoting the reviewed F-322 CPU experiments, and record the matched batch against the incumbent | All | 2w | F-322 | done |
 | F-326 | E17.20 | - | A masked Stops linear monochrome draw through the render session reserves the display and colour planes it reads, or is refused as unavailable by name, rather than refused with Extent on every frame, predates S53.1 | Rust | 1w | F-301 | pending |
-| F-327 | E19.18 | S53.1 | Prepare and publish the 0.1.1 npm patch with stack playback improvements and resident mask and VOI LUT fixes | Build | 1w | F-308, F-323, F-324, F-325 | in-progress |
+| F-327 | E19.18 | S53.1 | Prepare and publish the 0.1.1 npm patch with stack playback improvements and resident mask and VOI LUT fixes | Build | 1w | F-308, F-323, F-324, F-325 | done |
 
 ### M14, Out-of-core volume streaming
 
