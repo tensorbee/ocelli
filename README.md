@@ -189,10 +189,10 @@ view.onView((map) => {
 Install the released browser packages from npm.
 
 ```sh
-npm install @ocelli/core@0.1.0 @ocelli/wasm@0.1.0
+npm install @ocelli/core@0.1.1 @ocelli/wasm@0.1.1
 ```
 
-React applications can also install `@ocelli/react@0.1.0`. The package guide
+React applications can also install `@ocelli/react@0.1.1`. The package guide
 shows how to build and install local tarballs from a source checkout.
 
 Coming from cornerstone-core 2.x? The

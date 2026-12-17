@@ -3382,20 +3382,6 @@ mod tests {
 
     use super::{FrameMeta, FramePayloadIdentity, Session, SessionError};
 
-    use std::sync::Mutex;
-
-    /// `lut_descriptor_clones` is a process-wide counter and the test binary
-    /// runs its tests on separate threads. Every test that can clone a
-    /// presentation takes this lock, so `draw_and_idle_do_not_clone_lut_buffers`
-    /// measures only its own draw and cannot see a sibling's legitimate clone.
-    static CLONE_LOCK: Mutex<()> = Mutex::new(());
-
-    fn clone_guard() -> std::sync::MutexGuard<'static, ()> {
-        CLONE_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
     fn require_viewport(id: u16) -> StackViewport {
         let built = StackViewport::try_identity(id);
         assert!(built.is_ok());
@@ -3624,7 +3610,6 @@ mod tests {
 
     #[test]
     fn apply_commands_uses_the_slot_once_and_a_refusal_returns_zero() {
-        let _clone_guard = clone_guard();
         let viewport = require_viewport(7);
         let mut session = Session::new(viewport);
         let bytes = fit_bytes(7);
@@ -3663,7 +3648,6 @@ mod tests {
 
     #[test]
     fn a_voi_sequence_batch_returns_zero_and_the_fit_does_not_stick() {
-        let _clone_guard = clone_guard();
         let table = LutDescriptor::new(3, 0, 8, vec![5.0, 15.0, 25.0]);
         assert!(table.is_ok());
         let Ok(table) = table else {
@@ -3788,8 +3772,27 @@ mod tests {
     }
 
     #[test]
-    fn draw_and_idle_do_not_clone_lut_buffers() {
-        let _clone_guard = clone_guard();
+    fn draw_and_idle_do_not_clone_lut_buffers() -> std::io::Result<()> {
+        // The counter belongs to the process. Run the measurement alone so
+        // another test's legitimate clones cannot enter the reading.
+        const CHILD: &str = "OCELLI_LUT_CLONE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let executable = std::env::current_exe()?;
+            let result = std::process::Command::new(executable)
+                .args([
+                    "--exact",
+                    "session::tests::draw_and_idle_do_not_clone_lut_buffers",
+                ])
+                .env(CHILD, "1")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "isolated LUT clone measurement failed:\n{stdout}\n{stderr}"
+            );
+            return Ok(());
+        }
         let table = LutDescriptor::new(3, 0, 8, vec![5.0, 15.0, 25.0]);
         assert!(table.is_ok());
         let Ok(table) = table else {
@@ -3854,6 +3857,7 @@ mod tests {
         );
         assert!(idle.is_ok());
         assert_eq!(lut_descriptor_clones(), before);
+        Ok(())
     }
 
     #[test]
@@ -4074,7 +4078,6 @@ mod tests {
 
     #[test]
     fn committed_rgb_replicates_the_reduced_sample_and_settles_latest() {
-        let _clone_guard = clone_guard();
         // Identity view, source 2 by 1, device 2 by 1, dpr 1.
         // Unfitted origin is 0.5 CSS pixels and the raster adds that half
         // back, so the image coordinate equals CSS. Full columns sample
@@ -4246,7 +4249,6 @@ mod tests {
 
     #[test]
     fn a_rejected_colour_request_keeps_the_monochrome_route() {
-        let _clone_guard = clone_guard();
         let mut session = Session::new(require_viewport(7));
         assert!(session.bind_cpu(1.0, 1.0, 1.0).is_ok());
         commit_stored(&mut session, &[40.0], 1, 1, 1);
@@ -4313,7 +4315,6 @@ mod tests {
 
     #[test]
     fn an_incompatible_interaction_does_not_bump_the_generation() {
-        let _clone_guard = clone_guard();
         let mut session = Session::new(require_viewport(7));
         assert!(session.bind_cpu(1.0, 1.0, 1.0).is_ok());
         commit_stored(&mut session, &[10.0, 20.0, 30.0], 1, 1, 1);
@@ -4355,7 +4356,6 @@ mod tests {
     /// reaches a colour frame.
     #[test]
     fn rgb_invert_draws_255_minus_each_stored_channel_and_ignores_the_window() {
-        let _clone_guard = clone_guard();
         let mut session = Session::new(require_viewport(7));
         assert!(session.bind_cpu(1.0, 1.0, 1.0).is_ok());
         let mut bytes = Vec::new();
@@ -4426,7 +4426,6 @@ mod tests {
     /// The cache is the caller's to release and stays.
     #[test]
     fn clear_cpu_source_drops_the_committed_frame_and_the_drawn_bytes() {
-        let _clone_guard = clone_guard();
         let mut session = Session::new(require_viewport(7));
         assert!(session.bind_cpu(2.0, 1.0, 1.0).is_ok());
         commit_stored(&mut session, &[40.0, 80.0], 2, 1, 1);
@@ -4494,7 +4493,6 @@ mod tests {
 
     #[test]
     fn configured_stack_rejects_neighbours_and_old_epochs_without_publishing() {
-        let _clone_guard = clone_guard();
         let mut session = Session::new(require_viewport(7));
         assert!(session.bind_cpu(1.0, 1.0, 1.0).is_ok());
         let keys: Vec<u8> = [7_u32, 3_u32]
@@ -4675,7 +4673,6 @@ mod tests {
 
     #[test]
     fn a_successful_command_or_frame_invalidates_the_settled_cpu_frame() {
-        let _clone_guard = clone_guard();
         let cases = [
             command_bytes(9, &[1]),
             command_bytes(7, &{

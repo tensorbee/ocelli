@@ -17,7 +17,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 # HLD section 15.2 gives 1.85, the dicom-rs MSRV floor. We pin 1.97.1, which
 # is above that floor so the floor is still satisfied. Recorded as D-01 in

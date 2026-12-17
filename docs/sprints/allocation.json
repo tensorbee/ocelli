@@ -7078,6 +7078,31 @@
       "notes": "Found by the S53.1 sprint review, pass 8. The render session's monochrome draw never reserves the display plane or the colour plane that write_mono_linear_colour_domain reads, so every masked Stops linear draw is refused with Extent, for f32 and u16 commits alike. No pixel is drawn wrong and no stock view selects Stops today. Reserving both planes on every monochrome draw would hold a colour plane the other routes never read, so the fix needs its own design. Predates S53.1, introduced in S48. Unscheduled."
     },
     {
+      "fid": "F-327",
+      "eid": "E19.18",
+      "phase": "P1",
+      "epic": "E19 Hardening & release",
+      "epic_key": "E19",
+      "story": "Prepare and publish the 0.1.1 npm patch with stack playback improvements and resident mask and VOI LUT fixes",
+      "sprint": "S53.1",
+      "weeks": 1,
+      "layer": "Build",
+      "milestone": "M23",
+      "depends_eids": [
+        "E19.17",
+        "E17.17",
+        "E17.18",
+        "E17.19"
+      ],
+      "depends_fids": [
+        "F-308",
+        "F-323",
+        "F-324",
+        "F-325"
+      ],
+      "notes": "Operator requested the npm patch before closing S53.1 on 2026-12-17. Publish the matched package versions from the exact verified candidate after separate approval."
+    },
+    {
       "fid": "F-311",
       "eid": "E4.16",
       "phase": "P1",

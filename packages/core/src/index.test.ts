@@ -328,7 +328,7 @@ describe("@ocelli/core", () => {
    * catches the constant drifting away from its own manifest.
    */
   it("declares the workspace version", () => {
-    expect(VERSION).toBe("0.1.0");
+    expect(VERSION).toBe("0.1.1");
   });
 
   /**

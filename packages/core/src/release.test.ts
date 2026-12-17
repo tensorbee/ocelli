@@ -59,7 +59,7 @@ describe("removalMinorsRemaining", () => {
 });
 
 describe("workspace version", () => {
-  it("stays 0.1.0", () => {
-    expect(VERSION).toBe("0.1.0");
+  it("stays 0.1.1", () => {
+    expect(VERSION).toBe("0.1.1");
   });
 });

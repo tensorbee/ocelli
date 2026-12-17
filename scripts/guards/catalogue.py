@@ -9261,7 +9261,7 @@ def names_for(name):
 def fake_tarball_paths(directory):
     if directory.name != 'wasm':
         return pathlib.Path(directory.name + '.tgz'), names_for(directory.name)
-    build_id = json.dumps({'version': '0.1.0', 'git_sha': '0' * 40,
+    build_id = json.dumps({'version': p.workspace_version(), 'git_sha': '0' * 40,
                            'tree': tree, 'dirty': False,
                            'modules': {'dist/ocelli_wasm_bg.wasm': digest,
                                        'dist/decode/ocelli_wasm_bg.wasm':
@@ -9351,7 +9351,7 @@ def names_for(name):
 def fake_tarball_paths(directory):
     if directory.name != 'wasm':
         return pathlib.Path(directory.name + '.tgz'), names_for(directory.name)
-    build_id = json.dumps({'version': '0.1.0', 'git_sha': head,
+    build_id = json.dumps({'version': p.workspace_version(), 'git_sha': head,
                            'tree': tree, 'dirty': False,
                            'modules': {'dist/ocelli_wasm_bg.wasm': digest,
                                        'dist/decode/ocelli_wasm_bg.wasm':

@@ -2208,7 +2208,7 @@ async function observeTierRestore(url, chromium, folder) {
     await waitPresented(page, 0);
     assert.equal((await state(page, 0)).index, 7,
       "the page's index left on the drawn plane");
-    assert.notEqual(await fingerprint(page, 0), planeFp,
+    assert.notEqual(await pollFingerprintAway(page, 0, planeFp), planeFp,
       "the plane at index 7 drew, the picture changed");
 
     // D1, slice 5 review pass 2, the scroll at a slab thickness: the
@@ -2225,7 +2225,7 @@ async function observeTierRestore(url, chromium, folder) {
     const backPlane = await waitOutMatch(page, "plane", { viewport: 0, index: 6 });
     await waitReply(page, backPlane.id, true);
     await waitPresented(page, 0);
-    assert.equal(await fingerprint(page, 0), planeFp,
+    assert.equal(await pollFingerprint(page, 0, planeFp), planeFp,
       "the plane at index 6 drew again, the still plane back under the same bytes");
     await page.evaluate(() => {
       const vp = viewports[0];
