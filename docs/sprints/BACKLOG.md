@@ -498,7 +498,7 @@ viewer. Every Phase 1.5 sprint from S52 moved two sprints later.
 | F-320 | E38.88 | S53 | Use the registered VIDEO_SOURCE_OPTION_KEYS in loadVideo so the option completeness check guards the same keys the entry point accepts | TS | 1w | F-241 | done |
 | F-321 | E38.89 | S53 | Refuse close-preflight when native video is unavailable and the sprint changed native video code, with a clear reason naming the missing equipped evidence | Build | 1w | F-310 | done |
 | F-311 | E4.16 | S54 | Linux native video backend for the folder viewer: H.264 and HEVC decoded through a hardware decode API behind the same native video ABI the VideoToolbox backend implements, under a licence the licence gate accepts, with its own equipped receipts on a Linux host | Rust | 3w | F-310 | pending |
-| F-312 | E4.17 | S54 | Windows native video backend for the folder viewer: H.264 and HEVC decoded through Media Foundation behind the same native video ABI the VideoToolbox backend implements, with its own equipped receipts on a Windows host | Rust | 3w | F-310 | pending |
+| F-312 | E4.17 | S54.1 | Windows native video backend for the folder viewer: H.264 and HEVC decoded through Media Foundation behind the same native video ABI the VideoToolbox backend implements, with its own equipped receipts on a Windows host | Rust | 3w | F-310 | pending |
 
 ### M23, Stack cine performance follow-up
 
@@ -512,6 +512,8 @@ Qualify the packaged stack and target cine after the first npm release milestone
 | F-325 | E17.19 | S53.1 | Cut renderer CPU per image in dual-stack cine on the CPU raster with output bytes identical, by promoting the reviewed F-322 CPU experiments, and record the matched batch against the incumbent | All | 2w | F-322 | done |
 | F-326 | E17.20 | - | A masked Stops linear monochrome draw through the render session reserves the display and colour planes it reads, or is refused as unavailable by name, rather than refused with Extent on every frame, predates S53.1 | Rust | 1w | F-301 | pending |
 | F-327 | E19.18 | S53.1 | Prepare and publish the 0.1.1 npm patch with stack playback improvements and resident mask and VOI LUT fixes | Build | 1w | F-308, F-323, F-324, F-325 | done |
+| F-328 | E17.21 | S54 | Upstream the target app's opt-in PET stack smoothing patch into Ocelli and verify playback and mask alignment | All | 1w | F-307, F-325 | pending |
+| F-329 | E19.19 | S54 | Audit and remediate known dependency vulnerabilities across Rust, npm and Python | Build | 2w | F-327 | pending |
 
 ### M14, Out-of-core volume streaming
 

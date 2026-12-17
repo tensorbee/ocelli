@@ -149,7 +149,7 @@
       "epics": [
         "E17"
       ],
-      "goal": "Qualify two linked stack views at 30 fps on equipped Linux and compare the migration target's two engines."
+      "goal": "Qualify two linked stack views at 30 fps on equipped Linux and compare the migration target's two engines. Upstream PET smoothing and remediate known dependency vulnerabilities."
     },
     {
       "key": "M14",
@@ -7103,6 +7103,46 @@
       "notes": "Operator requested the npm patch before closing S53.1 on 2026-12-17. Publish the matched package versions from the exact verified candidate after separate approval."
     },
     {
+      "fid": "F-328",
+      "eid": "E17.21",
+      "phase": "P1",
+      "epic": "E17 Migration & rollout",
+      "epic_key": "E17",
+      "story": "Upstream the target app's opt-in PET stack smoothing patch into Ocelli and verify playback and mask alignment",
+      "sprint": "S54",
+      "weeks": 1,
+      "layer": "All",
+      "milestone": "M23",
+      "depends_eids": [
+        "E17.14",
+        "E17.19"
+      ],
+      "depends_fids": [
+        "F-307",
+        "F-325"
+      ],
+      "notes": "Operator requested the upstream story during S53.1 closure. Port the target app's tested frontend/scripts/ocelli-pet.patch.txt from dicom-tools commit 7715244e to the current Ocelli source. Keep smoothing opt-in and limited to monochrome PT, with linear sampling at CSS resolution. Preserve the PT marker across decode, prefetched and resident frames, the presented pixel map used by masks, and the existing CT, MR and RGB path. Compare the supported routes and playback against the patched target with approved anonymised DICOM, including cold and resident cine and mask alignment at fit, pan and zoom. Prove an installed package can replace the target app's build patch. One engineer-week is provisional."
+    },
+    {
+      "fid": "F-329",
+      "eid": "E19.19",
+      "phase": "P1",
+      "epic": "E19 Hardening & release",
+      "epic_key": "E19",
+      "story": "Audit and remediate known dependency vulnerabilities across Rust, npm and Python",
+      "sprint": "S54",
+      "weeks": 2,
+      "layer": "Build",
+      "milestone": "M23",
+      "depends_eids": [
+        "E19.18"
+      ],
+      "depends_fids": [
+        "F-327"
+      ],
+      "notes": "Operator requested the comprehensive audit after npm 0.1.1 publication. Inventory direct, transitive and vendored dependencies in Cargo, every npm lock including bench and oracle, the installed published npm consumer graph, and uv for supported platforms. Scan with current advisory data and record advisory IDs, affected versions and consuming paths. Start with critical and high findings, including Vite CVE-2026-140097, cross-spawn, the dcmjs dependency on adm-zip, and RustSec findings for serde_json. Initial checked candidates are Vite 7.3.8, cross-spawn 7.1.1 and serde_json 1.0.157. The operator approved using dcmjs 1.1.1, whose isolated graph removes adm-zip. Verify its major-version compatibility and require the installed Ocelli consumer graph to contain no adm-zip. Upgrade, replace or remove affected dependencies, verify the installed-release graph and all affected consumers and rerun the audits. A workspace-only npm override does not remediate an installed consumer. Keep any finding without a compatible fix open with its owner and evidence for the operator. Extend recurring checks where current coverage misses a lock or ecosystem. Two engineer-weeks is provisional."
+    },
+    {
       "fid": "F-311",
       "eid": "E4.16",
       "phase": "P1",
@@ -7128,7 +7168,7 @@
       "epic": "E4 Pixel pipeline & codecs",
       "epic_key": "E4",
       "story": "Windows native video backend for the folder viewer: H.264 and HEVC decoded through Media Foundation behind the same native video ABI the VideoToolbox backend implements, with its own equipped receipts on a Windows host",
-      "sprint": "S54",
+      "sprint": "S54.1",
       "weeks": 3,
       "layer": "Rust",
       "milestone": "M21",
@@ -7138,7 +7178,7 @@
       "depends_fids": [
         "F-310"
       ],
-      "notes": "Requested by the operator on 2026-12-09 on the Linux development host, because Ocelli is meant to be OS-agnostic and today gate --sprint and gate --all refuse any host but macOS: bin/ocelli.sh equipped mode checks uname for Darwin because the folder viewer's native H.264 and HEVC receipts run through VideoToolbox. Option 2, Windows half, scheduled by the operator for a future sprint. Needs a Windows host for its receipts. Estimate is provisional."
+      "notes": "Requested by the operator on 2026-12-09 on the Linux development host, because Ocelli is meant to be OS-agnostic and today gate --sprint and gate --all refuse any host but macOS: bin/ocelli.sh equipped mode checks uname for Darwin because the folder viewer's native H.264 and HEVC receipts run through VideoToolbox. The operator moved this to the Windows-only S54.1. Qualify Media Foundation and port equipped verification on a Windows host. Start from the landed S54 native decoder contract. Estimate is provisional."
     }
   ]
 }
